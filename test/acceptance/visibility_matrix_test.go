@@ -38,17 +38,18 @@ package acceptance
 //     membership and never-snapshotted, unscoped, legacy and
 //     corpus-source items are admin-only (with admin still seeing
 //     everything on the stale deployment); admin sees everything; a
-//     zero-visible caller gets empty results in every leg and
-//     not-found on annotate. Every accepted read is a pagination walk
-//     (no duplicate constituent, no empty trailing page, has_more only
-//     before the last page) that returns exactly the caller's visible
+//     zero-visible caller gets empty results in every leg. Every
+//     accepted read is a pagination walk (no duplicate constituent, no
+//     empty trailing page, has_more only before the last page) that
+//     returns exactly the caller's visible
 //     items; browse total_matching counts them; a budget of exactly
 //     the visible count ends with more_beyond_budget false, where
 //     admin's larger count proves invisible matches would change each
-//     value. Annotate by both forms writes a visible item, and gives
-//     an invisible item the nonexistent item's not-found text (the
-//     same bytes once the echoed reference is swapped) and writes
-//     nothing. Membership reads: every fixture poster's conversations
+//     value. Annotate is admin only (b.hat): admin's annotate by both
+//     forms writes; every other accepted caller gets exactly "admin
+//     caller required" on both surfaces, the same bytes for an item it
+//     sees, one it does not and a nonexistent reference, and nothing is
+//     written. Membership reads: every fixture poster's conversations
 //     and every conversation's members (the never-snapshotted one
 //     included) are exactly the caller's scope (admin: every current
 //     membership; a bot: only the overlap with its visible set, so a DM
@@ -68,9 +69,9 @@ package acceptance
 //   - Undeclared, unknown, malformed, unconfigured-instance, gone,
 //     bot-flag-unknown and non-allowlisted human callers, and a grant
 //     to an unknown or gone poster, get their fixed text on every
-//     mode, on an admin-issued cursor and on annotate, on both
-//     surfaces: the CLI prints nothing on stdout and exactly
-//     "recall: <text>" on stderr, MCP one text block <text>, so the
+//     mode and on an admin-issued cursor, and "admin caller required"
+//     on annotate, on both surfaces: the CLI prints nothing on stdout
+//     and exactly "recall: <text>" on stderr, MCP one text block <text>, so the
 //     two match apart from the prefix and carry no request_id line or
 //     declared value. Both membership reads, fresh and continuing an
 //     admin-issued cursor, get the same; their status shows no row and a
@@ -99,22 +100,23 @@ package acceptance
 //     poster lookup) is rejected by every other (the membership reads'
 //     binding is cross_surface_cursor_test.go's).
 //   - TestVisibilityMatrix_AC5_MissingVisibilityYAML (query log on):
-//     visibility.yaml deleted and serve restarted: non-admin reads,
-//     annotate and membership reads are refused with "visibility config
-//     missing"; admin reads, annotate and membership reads, poster reads
-//     and status keep working. Before
-//     and after the restart, a gone-bot refusal and a "visibility
+//     visibility.yaml deleted and serve restarted: non-admin reads and
+//     membership reads are refused with "visibility config missing",
+//     and non-admin annotate with "admin caller required"; admin reads,
+//     annotate and membership reads, poster reads and status keep
+//     working. Before and after the restart, a gone-bot refusal and a "visibility
 //     config missing" refusal each write one refused query_log row per
 //     surface; TestVisibilityMatrix_RefusedQueryLogRows_LogOff shows
 //     neither writes one while the query log is off.
 //   - TestVisibilityMatrix_InvalidConfig: an invalid visibility.yaml,
 //     an invalid connectors.yaml, an invalid pair and a missing
 //     connectors.yaml over instance data each stop serve from starting
-//     (non-zero exit, output naming the file); CLI message reads,
-//     annotate and membership reads fail byte-identically for every
-//     caller (admin, an accepted bot, nothing declared, an unknown
-//     poster ID, the wrong secret); CLI poster reads and status keep
-//     working.
+//     (non-zero exit, output naming the file); CLI message reads and
+//     membership reads fail byte-identically for every caller (admin,
+//     an accepted bot, nothing declared, an unknown poster ID, the
+//     wrong secret), and so does CLI annotate, admin only (b.hat): with
+//     the config error for admin and "admin caller required" for every
+//     other caller; CLI poster reads and status keep working.
 //   - TestVisibilityMatrix_ColonRecord: a JSONL record whose
 //     conversation ID or message ID contains ':' is refused as
 //     malformed with its line in status, and its content is reachable
@@ -532,10 +534,10 @@ func sameOutcome(a, b testkit.MatrixOutcome) bool {
 // Annotate targets
 // ---------------------------------------------------------------------
 
-// matrixTargets are the annotate targets of a deployment. Only callers
-// that see a conversation annotate its write item; nobody who sees a
-// probe item ever annotates it, so "nothing is written" holds for a
-// probe whatever runs beside it.
+// matrixTargets are the annotate targets of a deployment. Only admin
+// annotates (b.hat), and only write items and the legacy item; every
+// other caller's annotate of a probe is refused, so "nothing is
+// written" holds for a probe whatever runs beside it.
 type matrixTargets struct {
 	// write and probe are the first and second item of each JSONL
 	// conversation (main fixture and never-snapshotted), by native ID.
@@ -595,10 +597,8 @@ type matrixAnnotateForm struct {
 	name string
 	ref  func(coretype.Item) testkit.RefusalAnnotate
 	// nonexistent is a reference of the form that no item answers to,
-	// with its source; echo is the part of the not-found text that
-	// shows the reference.
+	// with its source.
 	nonexistent func(tg matrixTargets, it coretype.Item) testkit.RefusalAnnotate
-	echo        func(a testkit.RefusalAnnotate) string
 }
 
 var matrixAnnotateForms = []matrixAnnotateForm{
@@ -608,7 +608,6 @@ var matrixAnnotateForms = []matrixAnnotateForm{
 		nonexistent: func(tg matrixTargets, _ coretype.Item) testkit.RefusalAnnotate {
 			return testkit.RefusalAnnotate{ItemID: tg.nonexistentID}
 		},
-		echo: func(a testkit.RefusalAnnotate) string { return strconv.FormatInt(a.ItemID, 10) },
 	},
 	{
 		name: "by_external_ID",
@@ -616,7 +615,6 @@ var matrixAnnotateForms = []matrixAnnotateForm{
 		nonexistent: func(tg matrixTargets, it coretype.Item) testkit.RefusalAnnotate {
 			return testkit.RefusalAnnotate{Source: it.Source, ExternalID: tg.nonexistentExt}
 		},
-		echo: func(a testkit.RefusalAnnotate) string { return a.ExternalID },
 	},
 }
 
@@ -823,7 +821,7 @@ func runAcceptedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEn
 		})
 	})
 	if annotate {
-		t.Run("annotate", func(t *testing.T) { runAnnotateRows(t, matrixContext(t), g, e) })
+		t.Run("annotate", func(t *testing.T) { runAnnotateRows(t, g, e) })
 	}
 	t.Run("membership_reads", func(t *testing.T) { runMembershipRows(t, d, e, testkit.MatrixMemberships()) })
 	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, matrixContext(t), d, e) })
@@ -925,105 +923,101 @@ func assertCounts(t *testing.T, ctx context.Context, g *matrixRosterGroup, e tes
 	}
 }
 
-// runAnnotateRows annotates by both forms: e's first visible
-// conversation's write item (admin: also the never-snapshotted
-// conversation's and the legacy item) is annotated; a probe of an
-// invisible conversation (a denied one when e has a deny), and, for a
-// caller with no grant or deny, of the never-snapshotted conversation
-// and the unscoped item (with a foreign grant: the corpus-source item)
-// each get the nonexistent reference's not-found text and keep no tag.
-func runAnnotateRows(t *testing.T, ctx context.Context, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
+// runAnnotateRows annotates by both forms. Annotate is admin only
+// (b.hat): admin annotates a visible conversation's write item, the
+// never-snapshotted conversation's and the legacy item. Every other
+// accepted caller is refused with exactly "admin caller required" on
+// both surfaces, byte for byte the same for a probe of a conversation it
+// sees, a probe of one it does not (a denied one when e has a deny),
+// and, for a caller with no grant or deny, the never-snapshotted
+// conversation's probe and the unscoped item (with a foreign grant: the
+// corpus-source item), as for a nonexistent reference; no target keeps a
+// tag. (Only admin writes, and only write items, so no probe is ever
+// tagged whatever runs beside it.)
+func runAnnotateRows(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
 	d, tg := g.d, g.targets
 	c := d.Caller(e)
 	type target struct {
-		name    string
-		it      coretype.Item
-		visible bool
+		name string
+		it   coretype.Item
 	}
-	var targets []target
 	if e.Admin() {
-		targets = []target{
-			{"visible_item", tg.write[testkit.JSONLChannelOne], true},
-			{"never-snapshotted_item", tg.write[testkit.JSONLNeverSnapshottedConversation], true},
-			{"legacy_tail_item", tg.legacy, true},
+		targets := []target{
+			{"visible_item", tg.write[testkit.JSONLChannelOne]},
+			{"never-snapshotted_item", tg.write[testkit.JSONLNeverSnapshottedConversation]},
+			{"legacy_tail_item", tg.legacy},
 		}
-	} else {
-		vis := e.VisibleConversations()
-		if len(vis) > 0 {
-			targets = append(targets, target{"visible_item", tg.write[vis[0]], true})
+		for _, form := range matrixAnnotateForms {
+			t.Run(form.name, func(t *testing.T) {
+				for _, tgt := range targets {
+					t.Run(tgt.name, func(t *testing.T) {
+						t.Parallel()
+						ctx := matrixContext(t)
+						for s, o := range d.Annotate(t, ctx, form.ref(tgt.it), c) {
+							if o.Refused {
+								t.Errorf("%s: admin annotate refused: %q", s, o.Text)
+							}
+						}
+						if !hasRefusalTag(t, ctx, d.StateDir, tgt.it) {
+							t.Errorf("admin annotate wrote no %q", testkit.RefusalAnnotateTag)
+						}
+					})
+				}
+			})
 		}
-		invisible := ""
-		if len(e.Denies) > 0 {
-			invisible = e.Denies[0]
-		}
-		for _, conv := range matrixConversations() {
-			if invisible == "" && conv != testkit.JSONLNeverSnapshottedConversation && !slices.Contains(vis, conv) {
-				invisible = conv
-			}
-		}
-		if invisible != "" {
-			targets = append(targets, target{"invisible_conversation_item", tg.probe[invisible], false})
-		}
-		switch {
-		case len(e.ForeignGrants) > 0:
-			targets = append(targets, target{"corpus_source_item", tg.corpus, false})
-		case len(e.Grants)+len(e.Denies) == 0:
-			targets = append(targets,
-				target{"never-snapshotted_item", tg.probe[testkit.JSONLNeverSnapshottedConversation], false},
-				target{"unscoped_item", tg.unscoped, false})
+		return
+	}
+
+	var targets []target
+	vis := e.VisibleConversations()
+	if len(vis) > 0 {
+		targets = append(targets, target{"visible_item", tg.probe[vis[0]]})
+	}
+	invisible := ""
+	if len(e.Denies) > 0 {
+		invisible = e.Denies[0]
+	}
+	for _, conv := range matrixConversations() {
+		if invisible == "" && conv != testkit.JSONLNeverSnapshottedConversation && !slices.Contains(vis, conv) {
+			invisible = conv
 		}
 	}
-	// The nonexistent references' outcomes, per form and source.
-	nonexistent := map[string]map[string]testkit.MatrixOutcome{}
-	for _, form := range matrixAnnotateForms {
-		for _, tgt := range targets {
-			ref := form.nonexistent(tg, tgt.it)
-			key := form.name + "/" + ref.Source
-			if tgt.visible || nonexistent[key] != nil {
-				continue
-			}
-			nonexistent[key] = d.Annotate(t, ctx, ref, c)
-		}
+	if invisible != "" {
+		targets = append(targets, target{"invisible_conversation_item", tg.probe[invisible]})
 	}
+	switch {
+	case len(e.ForeignGrants) > 0:
+		targets = append(targets, target{"corpus_source_item", tg.corpus})
+	case len(e.Grants)+len(e.Denies) == 0:
+		targets = append(targets,
+			target{"never-snapshotted_item", tg.probe[testkit.JSONLNeverSnapshottedConversation]},
+			target{"unscoped_item", tg.unscoped})
+	}
+	declared := ""
+	if e.Declares == testkit.RosterDeclaresPoster {
+		declared = e.Poster
+	}
+	secrets := []testkit.TestSecret{d.Secrets.AdminSecret, d.WrongSecretValue()}
 	for _, form := range matrixAnnotateForms {
 		t.Run(form.name, func(t *testing.T) {
+			// The nonexistent reference's outcome, every target's byte
+			// for byte.
+			nonexistent := d.Annotate(t, matrixContext(t), form.nonexistent(tg, tg.probe[testkit.JSONLChannelOne]), c)
 			for _, tgt := range targets {
 				t.Run(tgt.name, func(t *testing.T) {
 					t.Parallel()
 					ctx := matrixContext(t)
-					ref := form.ref(tgt.it)
-					outs := d.Annotate(t, ctx, ref, c)
-					if tgt.visible {
-						for _, s := range matrixSurfaces {
-							if o := outs[s]; o.Refused {
-								t.Errorf("%s: annotate of a visible item refused: %q", s, o.Text)
-							}
-						}
-						if !hasRefusalTag(t, ctx, d.StateDir, tgt.it) {
-							t.Errorf("annotate of a visible item wrote no %q", testkit.RefusalAnnotateTag)
-						}
-						return
-					}
-					none := form.nonexistent(tg, tgt.it)
-					ne := nonexistent[form.name+"/"+none.Source]
+					outs := d.Annotate(t, ctx, form.ref(tgt.it), c)
 					for _, s := range matrixSurfaces {
 						t.Run(s, func(t *testing.T) {
-							nt := ne[s].Text
-							if !ne[s].Refused || nt == "" {
-								t.Fatalf("nonexistent %s reference accepted on %s", form.name, s)
+							assertMatrixRefusal(t, "non-admin annotate", outs[s], core.RefusalAdminCallerRequired, declared, secrets...)
+							if !sameOutcome(outs[s], nonexistent[s]) {
+								t.Errorf("the refusal differs from a nonexistent reference's on %s", s)
 							}
-							want := strings.ReplaceAll(nt, form.echo(none), form.echo(ref))
-							assertMatrixRefusal(t, "annotate of an invisible item", outs[s], want, "")
 						})
 					}
-					t.Run("across_surfaces", func(t *testing.T) {
-						cliText, mcpText := outs[testkit.StatusSurfaceCLI].Text, outs[testkit.StatusSurfaceMCP].Text
-						if bare, ok := strings.CutPrefix(mcpText, toolAnnotate+": "); !ok || bare != cliText {
-							t.Errorf("not-found texts differ beyond the surface prefixes: cli %q, mcp %q", cliText, mcpText)
-						}
-					})
 					if hasRefusalTag(t, ctx, d.StateDir, tgt.it) {
-						t.Errorf("annotate of an invisible item wrote %q", testkit.RefusalAnnotateTag)
+						t.Errorf("a refused annotate wrote %q", testkit.RefusalAnnotateTag)
 					}
 				})
 			}
@@ -1032,9 +1026,10 @@ func runAnnotateRows(t *testing.T, ctx context.Context, g *matrixRosterGroup, e 
 }
 
 // runRefusedRow reads every mode, an admin-issued cursor and annotate as
-// the refused entry e on both surfaces: each gets e.Refusal and nothing
-// else. A wrong secret's every outcome is byte-identical to an unknown
-// poster ID's.
+// the refused entry e on both surfaces: each read gets e.Refusal and
+// nothing else, and annotate, admin only (b.hat), "admin caller
+// required". A wrong secret's every outcome is byte-identical to an
+// unknown poster ID's.
 func runRefusedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
 	d := g.d
 	c := d.Caller(e)
@@ -1044,9 +1039,9 @@ func runRefusedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEnt
 	}
 	secrets := []testkit.TestSecret{d.Secrets.AdminSecret, d.WrongSecretValue()}
 	unknown := testkit.CallerLiteral(testkit.CallerUnknownPosterID)
-	check := func(t *testing.T, what string, o testkit.MatrixOutcome, asUnknown func() testkit.MatrixOutcome) {
+	check := func(t *testing.T, what string, o testkit.MatrixOutcome, want string, asUnknown func() testkit.MatrixOutcome) {
 		t.Helper()
-		assertMatrixRefusal(t, what, o, e.Refusal, declared, secrets...)
+		assertMatrixRefusal(t, what, o, want, declared, secrets...)
 		if e.Declares == testkit.RosterDeclaresWrongSecret && !sameOutcome(o, asUnknown()) {
 			t.Errorf("%s on %s: the wrong secret's outcome differs from an unknown poster ID's", what, o.Surface)
 		}
@@ -1055,7 +1050,7 @@ func runRefusedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEnt
 		read := func(c testkit.SurfaceCaller) testkit.MatrixOutcome {
 			return matrixQuery(t, ctx, d, surface, matrixRequest(mode, c))
 		}
-		check(t, string(mode)+" read", read(c), func() testkit.MatrixOutcome { return read(unknown) })
+		check(t, string(mode)+" read", read(c), e.Refusal, func() testkit.MatrixOutcome { return read(unknown) })
 	})
 	t.Run("cursor_replay", func(t *testing.T) {
 		for _, mode := range matrixReplayModes {
@@ -1066,7 +1061,7 @@ func runRefusedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEnt
 					read := func(c testkit.SurfaceCaller) testkit.MatrixOutcome {
 						return matrixQuery(t, ctx, d, surface, testkit.SurfaceRequest{Cursor: g.adminCursor[mode], Caller: c})
 					}
-					check(t, "admin-issued "+string(mode)+" cursor", read(c), func() testkit.MatrixOutcome { return read(unknown) })
+					check(t, "admin-issued "+string(mode)+" cursor", read(c), e.Refusal, func() testkit.MatrixOutcome { return read(unknown) })
 				})
 			}
 		}
@@ -1081,7 +1076,7 @@ func runRefusedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEnt
 				var asUnknown map[string]testkit.MatrixOutcome
 				for _, s := range matrixSurfaces {
 					t.Run(s, func(t *testing.T) {
-						check(t, "annotate", outs[s], func() testkit.MatrixOutcome {
+						check(t, "annotate", outs[s], core.RefusalAdminCallerRequired, func() testkit.MatrixOutcome {
 							if asUnknown == nil {
 								asUnknown = d.Annotate(t, ctx, form.ref(probe), unknown)
 							}
@@ -1942,8 +1937,9 @@ func restartWithoutVisibility(t *testing.T, d *testkit.MatrixDeployment) {
 
 // TestVisibilityMatrix_AC5_MissingVisibilityYAML deletes visibility.yaml
 // from a running connector deployment and restarts serve (AC5), the
-// query log on throughout: non-admin message reads, annotates and
-// membership reads are refused, and admin's keep working.
+// query log on throughout: non-admin message reads, annotates (admin
+// only, b.hat) and membership reads are refused, and admin's keep
+// working.
 func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 	t.Parallel()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true})
@@ -1977,7 +1973,7 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 				probe := tg.probe[testkit.JSONLChannelOne]
 				outs := d.Annotate(t, ctx, form.ref(probe), bot1)
 				for _, s := range matrixSurfaces {
-					assertMatrixRefusal(t, "annotate", outs[s], core.RefusalVisibilityConfigMissing, testkit.RosterBotFresh.Poster, d.Secrets.AdminSecret)
+					assertMatrixRefusal(t, "annotate", outs[s], core.RefusalAdminCallerRequired, testkit.RosterBotFresh.Poster, d.Secrets.AdminSecret)
 				}
 				if hasRefusalTag(t, ctx, d.StateDir, probe) {
 					t.Errorf("a refused annotate wrote %q", testkit.RefusalAnnotateTag)
@@ -2114,8 +2110,10 @@ func rosterEntryDeclaring(t *testing.T, declares testkit.RosterDeclares) testkit
 
 // TestVisibilityMatrix_InvalidConfig puts each config serve refuses
 // into a prepared deployment: serve does not start, every caller's CLI
-// message reads, annotate and membership reads fail byte-identically,
-// and CLI poster reads and status keep working.
+// message reads and membership reads fail byte-identically, CLI annotate
+// (admin only, b.hat) gives admin the config error and every other
+// caller "admin caller required", and CLI poster reads and status keep
+// working.
 func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 	t.Parallel()
 	states := []struct {
@@ -2219,9 +2217,32 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 					t.Run(form.name+"/cli", func(t *testing.T) {
 						t.Parallel()
 						ctx := matrixContext(t)
-						refusedForAll(t, func(c testkit.SurfaceCaller) testkit.MatrixOutcome {
-							return d.Annotate(t, ctx, form.ref(it), c)[testkit.StatusSurfaceCLI]
-						})
+						annotate := func(e testkit.CallerRosterEntry) testkit.MatrixOutcome {
+							return d.Annotate(t, ctx, form.ref(it), d.Caller(e))[testkit.StatusSurfaceCLI]
+						}
+						// Admin passes the admin-only check and gets the
+						// config error, as its query does.
+						admin := annotate(testkit.RosterAdmin)
+						if !admin.Refused || admin.CLI.Stdout != "" {
+							t.Errorf("admin: exit %d, stdout %q; want a refusal", admin.CLI.ExitCode, admin.CLI.Stdout)
+						}
+						names(t, "admin stderr", admin.CLI.Stderr)
+						// Every other caller gets the admin-only refusal,
+						// byte-identical across callers.
+						var first testkit.MatrixOutcome
+						for i, e := range callers[1:] {
+							declared := ""
+							if e.Declares == testkit.RosterDeclaresPoster {
+								declared = e.Poster
+							}
+							o := annotate(e)
+							assertMatrixRefusal(t, e.Name+" annotate", o, core.RefusalAdminCallerRequired, declared, secrets...)
+							if i == 0 {
+								first = o
+							} else if o.CLI != first.CLI {
+								t.Errorf("%s's outcome differs from %s's", e.Name, callers[1].Name)
+							}
+						}
 					})
 				}
 				// Runs once the parallel annotates above have all run.

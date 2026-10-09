@@ -19,7 +19,8 @@ package mcp
 //     closure counter stays ZERO: row recorded => closure not invoked.
 //
 //   - A post-closure error (the closure ran and returned a plain error, a
-//     QueryRefusalError, an IngestRefusalError, a CursorError that
+//     QueryRefusalError, an IngestRefusalError, annotate's admin-only
+//     OperatorRefusalError, a CursorError that
 //     reshapeQueryError, handlePosterList or handlePosterLookup restates,
 //     a PosterNotFoundError, poster lookup's empty-after-normalization
 //     PosterValidationError, or a membership read's AccessRefusalError or
@@ -792,6 +793,24 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 				}
 			},
 			wantMsg:      "ingest path is down",
+			wantAnnotate: 1,
+		},
+		{
+			// Annotate closure returns the admin-only refusal (b.hat:
+			// annotate is admin only in a connector deployment) → its bare
+			// fixed text, NO recall_annotate prefix, the CLI's line minus
+			// "recall: ", no row.
+			name: "annotate/admin-only-refusal",
+			tool: annotateToolName,
+			raw:  json.RawMessage(`{"item_id":1,"tags":["x"]}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					annotate: func(context.Context, core.AnnotateRequest) (core.AnnotateResult, error) {
+						return core.AnnotateResult{}, &core.OperatorRefusalError{}
+					},
+				}
+			},
+			wantMsg:      core.RefusalAdminCallerRequired,
 			wantAnnotate: 1,
 		},
 		{

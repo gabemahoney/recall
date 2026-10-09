@@ -6,6 +6,11 @@ package main
 // `grep -R internal/store cmd/` returns empty — depends on that
 // discipline).
 //
+// Annotate is admin only in a connector deployment (core annotate.go):
+// bots are read-only on messages. Every other caller gets
+// `recall: admin caller required` on stderr, exit code 1, nothing on
+// stdout, unstamped.
+//
 // # Flag surface
 //
 //	<item-id>                positional; internal item ID (int64, > 0).
@@ -54,10 +59,14 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "annotate [item-id]",
-		Short: "Attach tags and key/value entries to an item",
+		Short: "Attach tags and key/value entries to an item (admin only in a connector deployment)",
 		Long: "Attach tags and key/value entries to an existing item. The item is named " +
 			"either by its internal ID (positional argument) or by its (source, external-id) " +
 			"pair via --source and --external-id; the two forms are mutually exclusive.\n" +
+			"\n" +
+			"In a connector deployment only admin may annotate: every other caller gets " +
+			"\"admin caller required\". Bots are read-only on messages; they keep what they " +
+			"want to remember in Topics (coming later). In open mode every call proceeds.\n" +
 			"\n" +
 			"Tags (--tag) and entries (--set key=value) are repeatable and additive: " +
 			"re-attaching an identical tag or an exact (key,value) pair is an idempotent " +
@@ -91,20 +100,22 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Tags:    append([]string(nil), rawTags...),
 				Entries: entries,
 				// The caller's declaration (--principal / --principal-env),
-				// resolved once before RunE; core's access gate is its only
-				// reader.
+				// resolved once before RunE and passed through uninterpreted.
+				// Only core reads it: the admin-only check (AuthorizeOperator
+				// below, requireAnnotateAdmin inside core) and then the
+				// access gate.
 				Caller: flags.callerDeclaration(),
 			}
 
 			// SR-13 deployment (connectors.yaml, visibility.yaml and the
 			// latch), resolved on EVERY invocation (SR-3.2, SR-3.3),
-			// then the SR-11.3 caller gate before the availability
-			// provider is opened or consulted. A refusal prints exactly
-			// "recall: <text>" (no request_id line) and exits 1,
-			// unstamped (no invocation-log row); no annotation is
-			// written. The gate's outcome is the decision that rides
-			// into core (GatedVisibility), whose gate takes it again for
-			// the write itself.
+			// then core's admin-only check and the SR-11.3 caller gate
+			// before the availability provider is opened or consulted. A
+			// refusal prints exactly "recall: <text>" (no request_id
+			// line) and exits 1, unstamped (no invocation-log row); no
+			// annotation is written. The gate's outcome is the decision
+			// that rides into core (GatedVisibility), which takes both
+			// again for the write itself.
 			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
 			if err != nil {
 				return err
@@ -116,6 +127,12 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// a rejected or insecure secret writes its fixed message to
 			// stderr ahead of any refusal. Open mode reads nothing.
 			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
+			// Admin only (core annotate.go): first, so every caller but
+			// admin gets "admin caller required", the operator-command
+			// refusal. It reads nothing; open mode proceeds.
+			if err := deployment.AuthorizeOperator(req.Caller); err != nil {
+				return err
+			}
 			// SR-11.3 caller gate and SR-12.1 visibility decision: the CLI
 			// annotate's one seam for them. The decision is the gate's
 			// outcome on this invocation's deployment: open in open and

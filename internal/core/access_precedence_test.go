@@ -33,12 +33,17 @@ package core_test
 //     their state-dir forms, under the gated decision) hand
 //     the request's declaration and deployment to the gate: admin
 //     proceeds, a wrong secret is not recognized, and without
-//     visibility.yaml a wrong secret is refused at step 3.
+//     visibility.yaml a wrong secret is refused at step 3. Annotate is
+//     admin only (b.hat), so there a wrong secret gets the admin-only
+//     refusal in both deployments.
 //   - TestCallerGate_NotRecognizedBeforeAvailability: with the embedder
 //     down and the ingest gate closed, a declaration resolution does not
-//     accept still gets "caller not recognized" from every entry point
-//     under the gated decision, before the availability gate is
-//     consulted; an accepted bot gets the availability refusal.
+//     accept still gets "caller not recognized" from every read entry
+//     point under the gated decision, before the availability gate is
+//     consulted; an accepted bot gets the availability refusal. Annotate
+//     is admin only (b.hat), so no other declaration reaches its caller
+//     gate: its one row is the control, admin passing the admin-only
+//     check and the caller gate to the closed ingest gate's refusal.
 //
 // Every secret is generated at run time by the testkit generators and
 // handed to the gate only through core.DeclareCaller; subtest names and
@@ -537,43 +542,46 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 	}
 	entries := []struct {
 		name string
-		run  func(d core.Deployment, caller core.CallerDeclaration, tag string) error
+		// annotate: admin only (b.hat), so any other declaration gets the
+		// admin-only refusal ahead of the gate.
+		annotate bool
+		run      func(d core.Deployment, caller core.CallerDeclaration, tag string) error
 	}{
-		{"Query", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+		{"Query", false, func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.Query(ctx, h.Store, core.QueryRequest{K: accessRefusalKA, Mode: coretype.RetrievalModeBrowse, Caller: caller}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"QueryPage", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+		{"QueryPage", false, func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.QueryPage(ctx, h.Store, browse(caller), testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"QueryPageStateDir", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+		{"QueryPageStateDir", false, func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.QueryPageStateDir(ctx, h.StateDir, browse(caller), testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"Annotate", func(d core.Deployment, caller core.CallerDeclaration, tag string) error {
+		{"Annotate", true, func(d core.Deployment, caller core.CallerDeclaration, tag string) error {
 			_, err := core.Annotate(ctx, h.Store, annotate(caller, tag), testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
-		{"AnnotateStateDir", func(d core.Deployment, caller core.CallerDeclaration, tag string) error {
+		{"AnnotateStateDir", true, func(d core.Deployment, caller core.CallerDeclaration, tag string) error {
 			_, err := core.AnnotateStateDir(ctx, h.StateDir, annotate(caller, tag), testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
 		// The membership reads take the deployment as the gated decision,
 		// as every surface passes it.
-		{"PosterConversations", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+		{"PosterConversations", false, func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.PosterConversations(ctx, h.Store, posterConvs(caller), core.GatedVisibility(d))
 			return err
 		}},
-		{"PosterConversationsStateDir", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+		{"PosterConversationsStateDir", false, func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.PosterConversationsStateDir(ctx, h.StateDir, posterConvs(caller), core.GatedVisibility(d))
 			return err
 		}},
-		{"ConversationMembers", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+		{"ConversationMembers", false, func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.ConversationMembers(ctx, h.Store, convMembers(caller), core.GatedVisibility(d))
 			return err
 		}},
-		{"ConversationMembersStateDir", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+		{"ConversationMembersStateDir", false, func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.ConversationMembersStateDir(ctx, h.StateDir, convMembers(caller), core.GatedVisibility(d))
 			return err
 		}},
@@ -596,7 +604,12 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 				}
 			})
 			t.Run(dep.name+"/"+e.name+"/another strong secret is refused", func(t *testing.T) {
-				err := e.run(dep.d, core.DeclareCaller(testkit.NewWrongSecret(t, admin).Reveal()), "caller-gate-wrong-"+tag)
+				wrong := testkit.NewWrongSecret(t, admin)
+				err := e.run(dep.d, core.DeclareCaller(wrong.Reveal()), "caller-gate-wrong-"+tag)
+				if e.annotate {
+					assertOperatorRefusalOA(t, err, "", admin, wrong)
+					return
+				}
 				assertAccessRefusalA(t, err, dep.wrongText, dep.wrongKind, nil)
 			})
 		}
@@ -607,11 +620,18 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 // resolution included, decides before the availability gates (SR-11.3).
 // With the embedder down (the query availability gate refusing) and the
 // ingest gate closed, a declaration resolution does not accept still gets
-// exactly "caller not recognized" from every entry point, through the
-// gated decision every surface passes, and the availability gate is
-// never consulted; nothing is delivered or written. An accepted bot,
-// the control, passes the gate and gets the availability refusal, so the
-// gates are really down.
+// exactly "caller not recognized" from every read entry point, through
+// the gated decision every surface passes, and the availability gate is
+// never consulted; nothing is delivered. An accepted bot, the control,
+// passes the gate and gets the availability refusal, so the gate is
+// really down. Annotate is admin only (b.hat): every other declaration
+// gets the admin-only refusal ahead of its caller gate, so none reaches
+// "caller not recognized" there (that refusal ahead of a closed ingest
+// gate is access_test.go's TestAccessGate_RefusalTable). Its one row is
+// the control: admin, declaring the deployment's generated admin secret,
+// passes the admin-only check and the caller gate and gets the closed
+// ingest gate's refusal, so that gate is really down, and nothing is
+// written.
 func TestCallerGate_NotRecognizedBeforeAvailability(t *testing.T) {
 	ctx := context.Background()
 	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
@@ -621,6 +641,11 @@ func TestCallerGate_NotRecognizedBeforeAvailability(t *testing.T) {
 	if d.Kind != core.DeploymentConnector || d.VisibilityConfigMissing || d.EnforcementDisabled() {
 		t.Fatalf("premise: resolved to %q (missing %v, disabled %v), want an enforced connector deployment",
 			d.Kind, d.VisibilityConfigMissing, d.EnforcementDisabled())
+	}
+	admin := testkit.NewAdminSecret(t)
+	d.AdminSecret = config.ClassifyAdminSecret(admin.Reveal())
+	if !d.AdminSecret.Enabled() {
+		t.Fatalf("premise: a generated admin secret classifies %q, want present", d.AdminSecret.State())
 	}
 	d.Clock = h.JSONL.Clock
 	vis := core.GatedVisibility(d)
@@ -691,13 +716,19 @@ func TestCallerGate_NotRecognizedBeforeAvailability(t *testing.T) {
 		{"malformed poster ID", testkit.CallerMalformedPosterID},
 	}
 	for _, e := range entries {
-		for _, c := range notRecognized {
+		// Annotate is admin only (b.hat): no other declaration reaches its
+		// caller gate, so it runs the admin control alone.
+		rows := notRecognized
+		if e.annotate {
+			rows = nil
+		}
+		for _, c := range rows {
 			t.Run(e.name+"/"+c.name, func(t *testing.T) {
 				logsBefore, annBefore := len(readQueryLog(t, h.Store)), countAnnotations2b(t, h.Store.DB())
 				delivered, availCalls, err := e.run(core.DeclareCaller(c.declared), "caller-gate-down-"+strings.ToLower(e.name)+"-"+strings.ReplaceAll(c.name, " ", "-"))
 				assertAccessRefusalA(t, err, core.RefusalCallerNotRecognized, core.AccessRefusalCaller, []string{c.declared})
 				if delivered {
-					t.Error("a refused call delivered a page or an annotate result")
+					t.Error("a refused call delivered a page")
 				}
 				if availCalls != 0 {
 					t.Errorf("the query availability gate was consulted %d time(s) before the caller refusal", availCalls)
@@ -706,7 +737,7 @@ func TestCallerGate_NotRecognizedBeforeAvailability(t *testing.T) {
 					t.Errorf("a refused call wrote annotations: %d -> %d", annBefore, n)
 				}
 				// A refused fresh page query logs its one refused row
-				// (logging is on); Query and annotate log nothing.
+				// (logging is on); Query logs nothing.
 				wantLogs := logsBefore
 				if strings.HasPrefix(e.name, "QueryPage") {
 					wantLogs++
@@ -716,13 +747,18 @@ func TestCallerGate_NotRecognizedBeforeAvailability(t *testing.T) {
 				}
 			})
 		}
-		t.Run(e.name+"/control: accepted bot gets the availability refusal", func(t *testing.T) {
+		control, caller := "control: accepted bot gets the availability refusal", core.DeclareCaller(poster(testkit.JSONLBotOne))
+		if e.annotate {
+			control, caller = "control: admin gets the ingest refusal", core.DeclareCaller(admin.Reveal())
+		}
+		t.Run(e.name+"/"+control, func(t *testing.T) {
 			annBefore := countAnnotations2b(t, h.Store.DB())
-			delivered, availCalls, err := e.run(core.DeclareCaller(poster(testkit.JSONLBotOne)), "caller-gate-down-"+strings.ToLower(e.name)+"-control")
+			delivered, availCalls, err := e.run(caller, "caller-gate-down-"+strings.ToLower(e.name)+"-control")
 			if delivered {
 				t.Error("a refused call delivered a page or an annotate result")
 			}
 			if e.annotate {
+				// Admin passes the admin-only check and the caller gate.
 				var refusal *core.IngestRefusalError
 				if !errors.As(err, &refusal) || refusal.Reason != testkit.FakeIngestGateReason {
 					t.Fatalf("err = %v, want the ingest refusal %q", err, testkit.FakeIngestGateReason)

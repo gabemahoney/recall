@@ -29,12 +29,15 @@ package acceptance
 //     of lexical, semantic and hybrid, annotate by internal and by
 //     external ID, the status rows and both membership reads. Each DM's
 //     token is reached by its partner bot, the token owner and admin,
-//     and by no other caller (an empty page, the not-found text of a
-//     nonexistent item with nothing written, no status row, a members
+//     and by no other caller (an empty page, no status row, a members
 //     page byte-identical to a nonexistent conversation's); no read
 //     reaches a conversation outside the caller's roster set; a DM's
-//     members are exactly its two parties. Expectations come from the
-//     roster, never from recall output.
+//     members are exactly its two parties. Annotate is admin only
+//     (b.hat): admin annotates every DM item, and every other caller,
+//     the DM's own parties included, gets exactly "admin caller
+//     required", the same text as for a nonexistent item, with nothing
+//     written. Expectations come from the roster, never from recall
+//     output.
 //   - "a DM that stops qualifying", TestSlackDM_StopsQualifying, in
 //     process on the harness clock: the partner reported human (its bot
 //     flag lands at a full poster refresh), the bot leaving every
@@ -271,9 +274,9 @@ func waitSlackDMServedCycle(t *testing.T, d *slackDMDeployment) {
 }
 
 // runSlackDMVisibility is the two-member visibility group. Phase 1 runs
-// every read leg and the annotates by callers who cannot see a DM;
-// phase 2, once phase 1 found nothing written, the annotates by callers
-// who see it.
+// every read leg and the annotates by every caller but admin (admin
+// only, b.hat); phase 2, once phase 1 found nothing written, admin's
+// annotates.
 func runSlackDMVisibility(t *testing.T, ctx context.Context, d *slackDMDeployment) {
 	t.Run("reads", func(t *testing.T) {
 		for _, e := range testkit.SlackDMRoster {
@@ -282,23 +285,24 @@ func runSlackDMVisibility(t *testing.T, ctx context.Context, d *slackDMDeploymen
 				runSlackDMReads(t, ctx, d, e)
 				t.Run("membership_reads", func(t *testing.T) { runSlackDMMembership(t, ctx, d, e) })
 				t.Run("status_rows", func(t *testing.T) { runSlackDMStatusRows(t, ctx, d, e) })
-				runSlackDMAnnotate(t, ctx, d, e, false)
+				if !e.Admin() {
+					runSlackDMAnnotate(t, ctx, d, e)
+				}
 			})
 		}
 	})
-	t.Run("annotate_by_a_caller_who_cannot_see_the_DM_wrote_nothing", func(t *testing.T) {
+	t.Run("annotate_by_a_non-admin_caller_wrote_nothing", func(t *testing.T) {
 		for _, dm := range testkit.SlackDMRosterDMs {
 			if it := d.dmItems[dm][0]; hasRefusalTag(t, ctx, d.srv.StateDir, it) {
-				t.Errorf("DM %s item %d carries %q after only callers who cannot see it annotated it", dm, it.ID, testkit.RefusalAnnotateTag)
+				t.Errorf("DM %s item %d carries %q after only non-admin callers annotated it", dm, it.ID, testkit.RefusalAnnotateTag)
 			}
 		}
 	})
-	t.Run("annotate_by_a_caller_who_sees_the_DM", func(t *testing.T) {
+	t.Run("annotate_by_admin", func(t *testing.T) {
 		for _, e := range testkit.SlackDMRoster {
-			t.Run(e.Name, func(t *testing.T) {
-				t.Parallel()
-				runSlackDMAnnotate(t, ctx, d, e, true)
-			})
+			if e.Admin() {
+				runSlackDMAnnotate(t, ctx, d, e)
+			}
 		}
 	})
 }
@@ -709,13 +713,11 @@ func runSlackDMStatusRows(t *testing.T, ctx context.Context, d *slackDMDeploymen
 }
 
 // slackDMAnnotateForm is one way annotate names a DM item, with the
-// reference of the same form no item answers to and the part of the
-// not-found text that echoes it.
+// reference of the same form no item answers to.
 type slackDMAnnotateForm struct {
 	name        string
 	ref         func(coretype.Item) testkit.RefusalAnnotate
 	nonexistent func(t *testing.T, d *slackDMDeployment, it coretype.Item) testkit.RefusalAnnotate
-	echo        func(testkit.RefusalAnnotate) string
 }
 
 var slackDMAnnotateForms = []slackDMAnnotateForm{
@@ -725,7 +727,6 @@ var slackDMAnnotateForms = []slackDMAnnotateForm{
 		nonexistent: func(_ *testing.T, d *slackDMDeployment, _ coretype.Item) testkit.RefusalAnnotate {
 			return testkit.RefusalAnnotate{ItemID: d.nonexistentID}
 		},
-		echo: func(a testkit.RefusalAnnotate) string { return strconv.FormatInt(a.ItemID, 10) },
 	},
 	{
 		name: "annotate_by_external_ID",
@@ -737,7 +738,6 @@ var slackDMAnnotateForms = []slackDMAnnotateForm{
 			}
 			return testkit.RefusalAnnotate{Source: string(it.Source), ExternalID: ext}
 		},
-		echo: func(a testkit.RefusalAnnotate) string { return a.ExternalID },
 	},
 }
 
@@ -762,40 +762,36 @@ func slackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment, su
 	return res.IsError, mcpTextContent(res)
 }
 
-// runSlackDMAnnotate annotates each roster DM's first item by both forms as
-// e on both surfaces: with visible set, only the DMs e sees (each
-// annotate is accepted and writes the tag); otherwise only the DMs it
-// cannot see (each gets the not-found text of the nonexistent reference
-// of the same form, with the reference swapped in).
-func runSlackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment, e testkit.SlackDMRosterEntry, visible bool) {
+// runSlackDMAnnotate annotates each roster DM's first item by both forms
+// as e on both surfaces. Annotate is admin only (b.hat): admin's annotate
+// is accepted and writes the tag; every other caller, whether it sees
+// the DM or not, gets exactly "admin caller required", the same text as
+// for the nonexistent reference of the same form.
+func runSlackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment, e testkit.SlackDMRosterEntry) {
 	c := d.srv.RosterCaller(t, e)
 	for _, form := range slackDMAnnotateForms {
 		t.Run(form.name, func(t *testing.T) {
 			for _, dm := range testkit.SlackDMRosterDMs {
-				if e.Sees(dm) != visible {
-					continue
-				}
 				for _, surface := range matrixSurfaces {
 					t.Run(dm+"/"+surface, func(t *testing.T) {
 						t.Parallel()
 						it := d.dmItems[dm][0]
-						ref := form.ref(it)
-						refused, text := slackDMAnnotate(t, ctx, d, surface, ref, c)
-						if visible {
+						refused, text := slackDMAnnotate(t, ctx, d, surface, form.ref(it), c)
+						if e.Admin() {
 							if refused {
-								t.Errorf("annotate of DM item %d refused: %q", it.ID, text)
+								t.Errorf("admin annotate of DM item %d refused: %q", it.ID, text)
 							} else if !hasRefusalTag(t, ctx, d.srv.StateDir, it) {
-								t.Errorf("annotate of DM item %d wrote no %q", it.ID, testkit.RefusalAnnotateTag)
+								t.Errorf("admin annotate of DM item %d wrote no %q", it.ID, testkit.RefusalAnnotateTag)
 							}
 							return
 						}
-						none := form.nonexistent(t, d, it)
-						noneRefused, noneText := slackDMAnnotate(t, ctx, d, surface, none, c)
-						if !noneRefused || noneText == "" {
-							t.Fatalf("premise: annotate of a nonexistent reference accepted")
+						noneRefused, noneText := slackDMAnnotate(t, ctx, d, surface, form.nonexistent(t, d, it), c)
+						if !refused || text != core.RefusalAdminCallerRequired {
+							t.Errorf("annotate of DM item %d (sees it: %v): refused %v, text %q; want %q",
+								it.ID, e.Sees(dm), refused, text, core.RefusalAdminCallerRequired)
 						}
-						if want := strings.ReplaceAll(noneText, form.echo(none), form.echo(ref)); !refused || text != want {
-							t.Errorf("annotate of DM item %d: refused %v, text %q; want the nonexistent item's %q", it.ID, refused, text, want)
+						if !noneRefused || noneText != text {
+							t.Errorf("annotate of a nonexistent reference: refused %v, text %q; want the same %q", noneRefused, noneText, text)
 						}
 					})
 				}

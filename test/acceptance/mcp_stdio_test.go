@@ -67,11 +67,11 @@ package acceptance
 //     echoed, stdout stays empty and nothing is dialled;
 //   - a bridge with no declaration in a connector deployment (Epic 10's
 //     connector fixture, Epic 11's poster-paging state) starts normally:
-//     recall_query (fresh and cursor), recall_annotate and the
-//     membership reads (recall_poster_conversations,
-//     recall_conversation_members) give
-//     core.RefusalCallerIdentityMissing, and the poster record tools and
-//     recall_status succeed.
+//     recall_query (fresh and cursor) and the membership reads
+//     (recall_poster_conversations, recall_conversation_members) give
+//     core.RefusalCallerIdentityMissing, recall_annotate (admin only,
+//     b.hat) core.RefusalAdminCallerRequired, and the poster record
+//     tools and recall_status succeed.
 //
 // Not covered here: the CLI flag surface (cmd/recall), serve's
 // per-request header read and the gate's use of the declaration (later
@@ -1206,8 +1206,9 @@ const noDeclarationAnnotateTag = "bridge-no-declaration"
 // bridge: in a connector deployment (the poster-paging state served
 // with both fixture instances, connectorServeEnv's fake sidecars) a
 // bridge with no declaration starts normally. recall_query, fresh and
-// continuing a real cursor, recall_annotate and both membership reads
-// return core.RefusalCallerIdentityMissing as a tool error;
+// continuing a real cursor, and both membership reads return
+// core.RefusalCallerIdentityMissing as a tool error, and
+// recall_annotate, admin only (b.hat), core.RefusalAdminCallerRequired;
 // recall_poster_list, recall_poster_get and recall_status succeed.
 //
 // The poster-paging directory holds instance data from the start, so it
@@ -1233,33 +1234,34 @@ func TestMCPStdio_NoDeclarationConnectorDeployment(t *testing.T) {
 		name string
 		tool string
 		args map[string]any
+		want string
 	}{
 		{"recall_query fresh", toolQuery, withDefaultMCPIntent(map[string]any{
 			"mode":   string(coretype.RetrievalModeBrowse),
 			"source": testkit.PosterPagingInstanceWork,
 			"scope":  testkit.PosterPagingWorkChannel,
-		})},
-		{"recall_query cursor", toolQuery, map[string]any{"cursor": openCursor}},
+		}), core.RefusalCallerIdentityMissing},
+		{"recall_query cursor", toolQuery, map[string]any{"cursor": openCursor}, core.RefusalCallerIdentityMissing},
 		{"recall_annotate", toolAnnotate, map[string]any{
 			"source":      testkit.PosterPagingInstanceWork,
 			"external_id": testkit.PosterPagingMsgWorkBot,
 			"tags":        []string{noDeclarationAnnotateTag},
-		}},
+		}, core.RefusalAdminCallerRequired},
 		{"recall_poster_conversations", toolPosterConversations, map[string]any{
 			string(core.PosterParamPosterID): testkit.PosterPagingWorkBotID,
-		}},
+		}, core.RefusalCallerIdentityMissing},
 		{"recall_conversation_members", toolConversationMembers, map[string]any{
 			string(core.PosterParamConversation): testkit.PosterPagingInstanceWork + ":" + testkit.PosterPagingWorkChannel,
-		}},
+		}, core.RefusalCallerIdentityMissing},
 	}
 	for _, c := range refused {
 		t.Run(c.name+" is refused", func(t *testing.T) {
 			res := callTool(t, bridge.Session, c.tool, c.args)
 			if !res.IsError {
-				t.Fatalf("%s returned success; want the %q tool error. text=%q", c.tool, core.RefusalCallerIdentityMissing, textOf(res))
+				t.Fatalf("%s returned success; want the %q tool error. text=%q", c.tool, c.want, textOf(res))
 			}
-			if got := textOf(res); got != core.RefusalCallerIdentityMissing {
-				t.Errorf("%s error text = %q; want %q", c.tool, got, core.RefusalCallerIdentityMissing)
+			if got := textOf(res); got != c.want {
+				t.Errorf("%s error text = %q; want %q", c.tool, got, c.want)
 			}
 		})
 	}

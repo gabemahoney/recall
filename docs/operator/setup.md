@@ -206,7 +206,7 @@ silently turns into an empty file. Install warns instead and goes on:
 install: warning: <state>/visibility.yaml not created: the state directory is a connector deployment, or install cannot establish that it is not one; non-admin reads stay refused (visibility config missing) until the operator writes the file
 ```
 
-Until the file exists, every non-admin query, annotate and membership read
+Until the file exists, every non-admin query and membership read
 (`recall poster conversations`, `recall conversation members`) is refused
 with `visibility config missing`; poster reads keep answering. The one action is to write
 `<state>/visibility.yaml` yourself, at the path the warning names, with
@@ -1233,11 +1233,12 @@ this section is the operator how-to.
 
 Configuring any instance makes the state directory a
 [connector deployment](#a-connector-deployment-is-permanent) for good: from
-then on every query, annotate and membership read
+then on every query and membership read
 (`recall poster conversations`, `recall conversation members`) is scoped
 to the declared caller by
 [`visibility.yaml`](#3d-visibilityyaml), and only the admin caller (see
-[Secrets file and admin](#3c-secrets-file-and-admin)) reads everything.
+[Secrets file and admin](#3c-secrets-file-and-admin)) reads everything and
+may annotate.
 
 ### Location
 
@@ -1410,9 +1411,10 @@ instance data, is a config problem:
   The line names the file, the kind of problem and, where they apply, the key
   and the line. Under the supervisor, serve is relaunched under the restart
   backoff until the file is fixed.
-- `recall query`, `recall annotate`, `recall poster conversations` and
+- `recall query`, `recall poster conversations` and
   `recall conversation members` fail with the same text after `recall: `,
-  for every caller, admin included.
+  for every caller, admin included. `recall annotate` fails with it for
+  admin and with `admin caller required` for every other caller.
 - `recall ingest …` commands run for admin only.
 - `recall status` keeps working, exits 0 and reports the problem with
   `mode: undetermined`; as admin it still shows every conversation.
@@ -1441,14 +1443,17 @@ a connector deployment. The mark is never cleared (the
 [read-path visibility architecture](../architecture/read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)
 covers the mark and the refusal order). In a connector deployment:
 
-- every message read (`recall query` in every mode, `recall_query`) and every
-  annotate (`recall annotate`, `recall_annotate`) runs for the declared
-  caller under [`visibility.yaml`](#3d-visibilityyaml): admin (see
-  [Admin through the CLI](#admin-through-the-cli)) sees everything, an
-  accepted bot sees only the conversations it is a member of, a caller that
-  declares nothing is refused with `caller identity missing`, and any other
-  declaration with `caller not recognized`. With `enforce: false` (disabled
-  mode) every caller sees everything;
+- every message read (`recall query` in every mode, `recall_query`) runs
+  for the declared caller under [`visibility.yaml`](#3d-visibilityyaml):
+  admin (see [Admin through the CLI](#admin-through-the-cli)) sees
+  everything, an accepted bot sees only the conversations it is a member
+  of, a caller that declares nothing is refused with
+  `caller identity missing`, and any other declaration with
+  `caller not recognized`. With `enforce: false` (disabled mode) every
+  caller sees everything;
+- annotate (`recall annotate`, `recall_annotate`) runs only as admin, with
+  enforcement on or off: bots are read-only on messages, and every other
+  caller gets `admin caller required`;
 - the membership reads (`recall poster conversations`,
   `recall conversation members` and their MCP tools) answer by the same
   rules, within the conversations the caller can see;
@@ -1663,10 +1668,11 @@ programs you would trust with that access.
 
 recall keeps every secret value in one file of its own, the secrets file.
 It holds the admin secret: the value that lets the operator
-read and annotate every message, see every conversation in status and run
+read every message, annotate, see every conversation in status and run
 the `recall ingest …` commands in a
 [connector deployment](#a-connector-deployment-is-permanent), where every other
-caller sees only what [`visibility.yaml`](#3d-visibilityyaml) allows it. It
+caller sees only what [`visibility.yaml`](#3d-visibilityyaml) allows it and
+cannot annotate. It
 also holds each [Slack connector](#3f-the-slack-connector) instance's user
 token, under the key the instance's `token_key` names.
 Writing the file is an
@@ -1890,10 +1896,11 @@ not `export` the secret in a shell startup file, and never print it.
 A wrong value is treated exactly like any unknown caller; nothing says
 whether it resembled the admin secret. What it gets depends on the command:
 
-- `recall query`, `recall annotate`, `recall poster conversations` and
+- `recall query`, `recall poster conversations` and
   `recall conversation members` refuse it with `caller not recognized` in
   an enforced connector deployment with `visibility.yaml` present.
-- Every `recall ingest …` command refuses it with `admin caller required`.
+- `recall annotate` and every `recall ingest …` command refuse it with
+  `admin caller required`.
 - `recall status` never refuses; it shows `caller: not_recognized`.
 
 If a correct value is refused, check that status shows
@@ -2081,8 +2088,9 @@ its conversations become admin-only once their last report is older than
 ### Disabled mode
 
 `enforce: false` turns enforcement off in a connector deployment: every
-caller sees everything, declared or not, exactly as admin does. The
-operator is warned every time with one fixed line on stderr:
+caller sees everything, declared or not, exactly as admin does.
+`recall annotate` and the `recall ingest …` commands still run only as
+admin. The operator is warned every time with one fixed line on stderr:
 
 - at every `recall serve` start (in `serve.log` under the supervisor), with
   the prefix `recall serve:`;
@@ -2125,9 +2133,10 @@ the wrong shape) is a config problem, exactly like an
   recall: visibility config "<state-dir>/visibility.yaml" invalid: malformed poster ID (key grants, line 2)
   ```
 
-- `recall query`, `recall annotate` and the membership reads fail with the
-  same text, for every caller, admin included. An invalid file that says
-  `enforce: false` is never disabled mode.
+- `recall query` and the membership reads fail with the same text, for
+  every caller, admin included; `recall annotate` fails with it for admin
+  and with `admin caller required` for every other caller. An invalid file
+  that says `enforce: false` is never disabled mode.
 - `recall ingest …` commands run for admin only.
 - `recall status` and the poster reads keep working; status shows
   `mode: undetermined` and the problem as a `config problem:` line.
@@ -2136,7 +2145,7 @@ The line names the file, the kind of problem, and the schema key and line;
 it never echoes a value from the file. Fix the file, then restart serve.
 
 Deleting `visibility.yaml` never widens access. In a connector deployment
-without the file, every non-admin message read, annotate and membership read
+without the file, every non-admin message read and membership read
 is refused with `visibility config missing`; admin and the poster reads keep
 working, and status shows:
 

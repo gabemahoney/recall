@@ -18,8 +18,11 @@ package core_test
 //     refuses with core.RefusalVisibilityConfigMissing (kind
 //     core.AccessRefusalVisibilityConfigMissing, step 3), or refuses
 //     with core.RefusalCallerIdentityMissing (kind
-//     core.AccessRefusalCaller). A refusal carries no page, items or
-//     counts, and annotate writes nothing. A fresh query refused at
+//     core.AccessRefusalCaller). Annotate is admin only (b.hat): in
+//     every state but open mode, the disabled one included, it refuses
+//     with *core.OperatorRefusalError ("admin caller required") ahead
+//     of the gate and of the ingest gate. A refusal carries no page,
+//     items or counts, and annotate writes nothing. A fresh query refused at
 //     step 3 or by the caller refusal writes exactly one refused
 //     query_log row (the refusal text as its reason, the requested k
 //     and mode, no query_results); a continuation and every
@@ -35,7 +38,7 @@ package core_test
 //     existing database.
 //   - The gate runs before request validation, cursor decode,
 //     item-reference resolution and opening the store, membership
-//     reads included.
+//     reads included; annotate's admin-only refusal does too.
 //   - Hand-built deployment values fail closed, and the zero and an
 //     unknown kind never grant admin; the missing condition refuses all
 //     but admin, and only a connector deployment with a present
@@ -379,6 +382,21 @@ func TestAccessGate_RefusalTable(t *testing.T) {
 					annAfter := countAnnotations2b(t, h.Store.DB())
 
 					switch {
+					case k.annotate && st.d.Kind != core.DeploymentOpen:
+						// Admin only (b.hat): outside open mode the
+						// undeclared caller gets the operator refusal,
+						// ahead of the gate's own outcome and of the
+						// ingest gate, and nothing is written or logged.
+						assertOperatorRefusalOA(t, err, "")
+						if delivered {
+							t.Error("the admin-only refusal delivered an annotate result")
+						}
+						if logsAfter != logsBefore {
+							t.Errorf("the admin-only refusal wrote query_log rows: %d -> %d", logsBefore, logsAfter)
+						}
+						if annAfter != annBefore {
+							t.Errorf("the admin-only refusal wrote annotations: %d -> %d", annBefore, annAfter)
+						}
 					case st.want != "":
 						assertAccessRefusalA(t, err, st.want, st.kind, st.planted)
 						if delivered {
@@ -584,7 +602,8 @@ func TestAccessGate_RefusedQueryLogRow(t *testing.T) {
 }
 
 // TestAccessGate_RunsBeforeEverythingElse: in a connector deployment the
-// refusal comes before request validation, cursor decode, item-reference
+// refusal (for annotate, its admin-only refusal, which comes first)
+// comes before request validation, cursor decode, item-reference
 // resolution and opening the store, so no other error can mask it and a
 // state-directory entry point creates no database.
 func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
@@ -596,51 +615,58 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 
 	cases := []struct {
 		name string
-		run  func() error
+		// annotate: the admin-only refusal (b.hat) is expected rather
+		// than the gate's.
+		annotate bool
+		run      func() error
 	}{
-		{"query page with an invalid page size", func() error {
+		{"query page with an invalid page size", false, func() error {
 			_, err := core.QueryPage(ctx, nil, core.PageRequest{K: -1, KHasValue: true}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"query page with a malformed cursor", func() error {
+		{"query page with a malformed cursor", false, func() error {
 			_, err := core.QueryPage(ctx, nil, core.PageRequest{Cursor: "not-a-cursor"}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"bare query with no store", func() error {
+		{"bare query with no store", false, func() error {
 			_, err := core.Query(ctx, nil, core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"annotate with nothing to attach and no store", func() error {
+		{"annotate with nothing to attach and no store", true, func() error {
 			_, err := core.Annotate(ctx, nil, core.AnnotateRequest{Ref: core.ItemRefByID(-1)}, testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
-		{"query page state-dir form", func() error {
+		{"query page state-dir form", false, func() error {
 			_, err := core.QueryPageStateDir(ctx, emptyDir, core.PageRequest{Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"annotate state-dir form", func() error {
+		{"annotate state-dir form", true, func() error {
 			_, err := core.AnnotateStateDir(ctx, emptyDir, core.AnnotateRequest{Ref: core.ItemRefByID(1), Tags: []string{"access-gate"}}, testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
-		{"poster conversations with a malformed poster ID and no store", func() error {
+		{"poster conversations with a malformed poster ID and no store", false, func() error {
 			_, err := core.PosterConversations(ctx, nil, core.PosterConversationsRequest{PosterID: &malformedPoster}, core.GatedVisibility(d))
 			return err
 		}},
-		{"conversation members with a malformed cursor and no store", func() error {
+		{"conversation members with a malformed cursor and no store", false, func() error {
 			_, err := core.ConversationMembers(ctx, nil, core.ConversationMembersRequest{Cursor: "not-a-cursor"}, core.GatedVisibility(d))
 			return err
 		}},
-		{"poster conversations state-dir form with a malformed cursor", func() error {
+		{"poster conversations state-dir form with a malformed cursor", false, func() error {
 			_, err := core.PosterConversationsStateDir(ctx, emptyDir, core.PosterConversationsRequest{Cursor: "not-a-cursor"}, core.GatedVisibility(d))
 			return err
 		}},
-		{"conversation members state-dir form with a malformed reference", func() error {
+		{"conversation members state-dir form with a malformed reference", false, func() error {
 			_, err := core.ConversationMembersStateDir(ctx, emptyDir, core.ConversationMembersRequest{Conversation: &malformedRef}, core.GatedVisibility(d))
 			return err
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.annotate {
+				assertOperatorRefusalOA(t, tc.run(), "")
+				return
+			}
 			assertAccessRefusalA(t, tc.run(), core.RefusalCallerIdentityMissing, core.AccessRefusalCaller, nil)
 		})
 	}

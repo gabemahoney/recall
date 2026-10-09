@@ -3,7 +3,7 @@ package core
 // The visibility decision (SR-12.1, SR-12.4, SR-12.5).
 //
 // Every core read entry point (Query, QueryPage, QueryPageStateDir) and
-// the caller write (Annotate, AnnotateStateDir) take a Visibility as a
+// the admin write (Annotate, AnnotateStateDir) take a Visibility as a
 // required parameter. (Status takes a StatusAudience instead, built by the
 // same caller classification: audience.go.) A decision is one of three
 // things:

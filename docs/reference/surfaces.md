@@ -78,15 +78,16 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
 - **Open mode ignores them.** Without connectors the flags are accepted and
   have no effect on any command.
 - **In a connector deployment** the declaration decides:
-  - whether a message read, an annotate or a membership read proceeds and
-    what it sees, when enforcement is on (see [The access gate](#the-access-gate),
+  - whether a message read or a membership read proceeds and what it sees,
+    when enforcement is on (see [The access gate](#the-access-gate),
     [Read scoping](#read-scoping) and
     [Membership filtering](#membership-filtering)); with `enforce: false`
     (disabled mode) these accept and ignore it;
   - what `recall status` shows, in either mode and under a config problem
     (see [Caller-scoped status](#caller-scoped-status));
-  - whether a `recall ingest …` command runs, in either mode and under a
-    config problem: only admin may run one (see
+  - whether an annotate or a `recall ingest …` command runs, in either mode
+    and under a config problem: only admin may run one (see
+    [`recall annotate`](#recall-annotate) and
     [`recall ingest slack forget`](#recall-ingest-slack-forget-cli-only-destructive)).
 
 On MCP the same declaration travels as a request header, never as a tool
@@ -238,9 +239,10 @@ starts normally and sends no header: `recall_poster_list`,
 (status shows service-level health only in an enforced connector deployment
 or under a config problem), and in
 an enforced [connector deployment](#connector-deployments) with valid config
-and `visibility.yaml` present, `recall_query`, `recall_annotate`,
+and `visibility.yaml` present, `recall_query`,
 `recall_poster_conversations` and `recall_conversation_members` return
-`caller identity missing`.
+`caller identity missing`. In any connector deployment, `recall_annotate`
+returns `admin caller required` ([`recall_annotate`](#recall_annotate)).
 A declaration that cannot be sent as a header value is refused at start,
 before anything is dialled, with exit 1 and (as `cli_validation`):
 
@@ -914,11 +916,35 @@ recall annotate [item-id | --source <s> --external-id <e>]
 ```
 
 Attach tags and key/value entries to an existing item. At least one `--tag`
-or `--set` is required. In a [connector deployment](#connector-deployments),
-an annotate first passes [the access gate](#the-access-gate), and an
-accepted caller can annotate only items in its visible conversations:
-annotating an invisible item gives the same not-found as a nonexistent item,
-and writes nothing (see [Read scoping](#read-scoping)).
+or `--set` is required.
+
+**Admin only in connector deployments.** Bots are read-only on messages:
+what a bot wants to remember later belongs in Topics, a later feature. In a
+[connector deployment](#connector-deployments), with enforcement on or off,
+and under a config problem, only [admin](#admin) may annotate, declared with
+`--principal-env` as for the
+[`recall ingest …` commands](#recall-ingest-slack-forget-cli-only-destructive).
+Any other caller, a declared bot or human caller, no declaration or a wrong
+admin secret, gets one fixed refusal on stderr, exit code 1, nothing on
+stdout, and nothing written:
+
+```
+recall: admin caller required
+```
+
+The refusal never echoes the declaration, carries no `request_id` line and
+writes no `invocation_log` row. Only the command-line parse runs before this
+check, so every caller sees its errors: a bad item reference (both forms,
+neither, a positional `item-id` that is not a positive integer, or
+`--source` without `--external-id` or the reverse) and a `--set` with no
+`=` or an empty key. Admin then passes [the access gate](#the-access-gate):
+under a config problem admin gets the config-problem text, and otherwise
+annotates any item. The remaining input checks run after the admin check and
+the gate, so only admin sees them: no `--tag` and no `--set`
+(`at least one --tag or --set is required`), and an empty or whitespace-only
+`--tag`. In open mode every call proceeds and the caller flags are ignored.
+Reading is not restricted this way: every caller that can see an item reads
+and filters (`--filter`) its annotations.
 
 #### Item reference (mutually exclusive forms)
 
@@ -984,7 +1010,7 @@ The upgrade progress line is present only when an upgrade is in progress. The
 counts (`re-embedded X of Y`, here and in the reasons) reach only admin and
 open mode; every other caller in a connector deployment or under a config
 problem sees `upgrade: in progress` and the bare reason `upgrade in progress`,
-in status and in query and annotate refusals (see
+in status and in query refusals (see
 [Upgrade counts are admin-only](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only)). The line also reads
 `upgrade: in progress` while the total is still 0.
 
@@ -1283,7 +1309,7 @@ and the JSON excerpt:
 | `config_problem.pair_file` | Cross-file rule only: the path of `visibility.yaml`. |
 | `config_problem.pair_key` | Cross-file rule only: `membership_max_age`. |
 | `config_problem.pair_line` | Cross-file rule only: the 1-based line of `membership_max_age`. Absent when the key is unset. |
-| `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query, annotate and membership-read refusals show (`visibility config missing` for that condition). |
+| `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query and membership-read refusals show (`visibility config missing` for that condition); an annotate shows a config-file problem's text to admin only. |
 | `admin_secret` | Present in a connector deployment and under a config problem; absent in open mode. |
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. The CLI reads the secrets file on every invocation; `recall_status` reports what `recall serve` read at start. |
 | `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. Followed only by `caller` and `conversations` ([Caller-scoped status](#caller-scoped-status)). |
@@ -2354,10 +2380,21 @@ Attach tags and key/value entries to an item.
 | `tags` | array of string | Bare tags to attach. |
 | `entries` | array of `{key, value}` | Key/value entries. `value` is required (empty string is valid). |
 
-In a [connector deployment](#connector-deployments), a `recall_annotate`
-call first passes [the access gate](#the-access-gate), and an invisible item
-gets the same not-found as a nonexistent one, exactly as with
-[`recall annotate`](#recall-annotate) (see [Read scoping](#read-scoping)).
+In a [connector deployment](#connector-deployments), enforced or disabled,
+only [admin](#admin) may call `recall_annotate`, exactly as with
+[`recall annotate`](#recall-annotate): every other caller, bots included,
+gets the bare text `admin caller required` as a tool error (an `isError`
+result, no tool-name prefix, no `request_id`), byte-identical to the CLI's
+apart from its `recall: ` prefix, and nothing is written. Only two argument
+checks run before this check, so every caller sees their errors: the
+decode and [schema validation](#argument-validation) of the arguments (an
+unknown property, a wrong type, an entry without `value`) and the item
+reference (both forms, neither, an `item_id` not greater than 0, or `source`
+without `external_id` or the reverse). The remaining input checks run after
+the admin check and [the access gate](#the-access-gate), so only admin sees
+them: no tags and no entries (`at least one tag or entry is required`), an
+empty or whitespace-only tag, and an entry with an empty `key`. In open mode
+every call proceeds.
 
 ### `recall_status`
 
@@ -2599,9 +2636,11 @@ recover from a missing or invalid one are in the
 ### The access gate
 
 In a connector deployment, every message read — `recall query` and
-`recall_query`, in every mode, fresh or continued with a cursor — every
-annotate — `recall annotate` and `recall_annotate` — and every
-[membership read](#conversation-membership) passes one access gate first. The gate takes the caller's [declaration](#caller-declaration) (the
+`recall_query`, in every mode, fresh or continued with a cursor — and every
+[membership read](#conversation-membership) passes one access gate first.
+An annotate — `recall annotate` and `recall_annotate` — passes its
+[admin-only check](#recall-annotate) first, so only admin reaches the gate.
+The gate takes the caller's [declaration](#caller-declaration) (the
 `--principal` or `--principal-env` flag on the CLI, the `X-Recall-Principal`
 header on MCP). The first step that applies decides:
 
@@ -2631,7 +2670,7 @@ applies, even in a directory that was never a connector deployment.
 
 ### Read scoping
 
-An accepted caller (step 6) reads and annotates only its visible
+An accepted caller (step 6) reads only its visible
 conversations: those its poster is currently a member of according to a
 fresh membership report, plus its `grants`, minus its `denies`. Conversations
 with stale or never-reported membership, items with no conversation, and
@@ -2642,9 +2681,6 @@ call. On both surfaces:
 - **Invisible looks nonexistent.** A query whose `--source` and `--scope`
   (`source` and `scope` on MCP) name an invisible conversation returns the
   same empty page as one naming a conversation that does not exist.
-  Annotating an invisible item, by internal ID or by source and external ID,
-  returns the same not-found, with the same text, as a nonexistent item, and
-  writes nothing.
 - **Counts are visible counts.** `has_more`, `more_beyond_budget` and
   [`total_matching`](#browse-total_matching) count visible results only;
   nothing in a response reveals that invisible results exist.
@@ -2663,9 +2699,10 @@ against a hostile bot (see
 ### Disabled mode
 
 With `enforce: false` in a valid `visibility.yaml`, a connector deployment
-is in disabled mode: every caller, declared or not, reads and annotates
-everything and sees every conversation's membership. `recall ingest …`
-commands still require admin. The operator is told every time, with one fixed line:
+is in disabled mode: every caller, declared or not, reads everything and
+sees every conversation's membership. [Annotate](#recall-annotate) and the
+`recall ingest …` commands still require admin. The operator is told every
+time, with one fixed line:
 
 ```
 visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
@@ -2735,8 +2772,8 @@ otherwise:
 - **Not an invocation-log rejection.** A refusal writes no `invocation_log`
   row; the five rejection classes are unchanged.
 - **Open and disabled mode.** Without connectors there is no gate, and in
-  disabled mode only the config-problem step applies: the flags and the
-  header are accepted and ignored.
+  disabled mode only the config-problem step applies: the gate accepts and
+  ignores the flags and the header (annotate still needs admin, below).
 
 Elsewhere in a connector deployment:
 
@@ -2750,7 +2787,9 @@ Elsewhere in a connector deployment:
 - **`recall serve` does not start** under a config problem (see
   [`recall serve`](#recall-serve)), so `recall_query`, `recall_annotate`
   and the membership tools never return the config-problem text: they
-  proceed for admin or an accepted caller, or return a caller refusal.
+  proceed for admin or an accepted caller, or return a caller refusal
+  (`recall_annotate`: proceeds for admin, `admin caller required` for
+  everyone else).
 - **Poster reads keep working**: `recall poster list|get|lookup` and
   `recall_poster_list|get|lookup` are never refused
   ([Availability and logging](#poster-availability-and-logging)).
@@ -2758,6 +2797,9 @@ Elsewhere in a connector deployment:
   every caller but admin with `admin caller required`, in either mode and
   under a config problem
   ([`recall ingest slack forget`](#recall-ingest-slack-forget-cli-only-destructive)).
+- **Annotate needs admin**: `recall annotate` and `recall_annotate` refuse
+  every caller but admin with the same `admin caller required`, in either
+  mode and under a config problem ([`recall annotate`](#recall-annotate)).
 
 ---
 

@@ -17,9 +17,15 @@ package core_test
 //     The StateDir entry points hand the audience on through two seams
 //     (QueryPageStateDir to QueryPage to Query), so each seam is pinned.
 //     A non-upgrade reason stays verbatim for a withholding audience.
+//     Annotate is admin only (b.hat): every withholding audience is a
+//     non-admin in a connector deployment, so its annotate gets the
+//     admin-only refusal ahead of the ingest gate and never reaches a
+//     reason at all; admin and open mode get the counted reason.
 //   - TestUpgradeRefusalRedaction_CombinedGates: a gated decision and a
 //     deployment option on one call: the audience withholds when either
 //     gate's does, and a later non-withholding gate never undoes it.
+//     On annotate, either deployment refusing the declaration as admin
+//     gives the admin-only refusal instead.
 //
 // Not here: status redaction (status_scoping_test.go, visibility_test.go
 // TestVisibility_StatusTable), refused callers' refusal texts
@@ -99,9 +105,16 @@ func queryReasonUR(t *testing.T, err error) string {
 	return asRefusal(t, err).Reason
 }
 
-// ingestReasonUR is err's ingest refusal reason.
+// ingestReasonUR is err's ingest refusal reason, or
+// core.RefusalAdminCallerRequired when err is annotate's admin-only
+// refusal (checked whole by assertOperatorRefusalOA).
 func ingestReasonUR(t *testing.T, err error) string {
 	t.Helper()
+	var operator *core.OperatorRefusalError
+	if errors.As(err, &operator) {
+		assertOperatorRefusalOA(t, err, "")
+		return core.RefusalAdminCallerRequired
+	}
 	var refusal *core.IngestRefusalError
 	if !errors.As(err, &refusal) {
 		t.Fatalf("expected *core.IngestRefusalError, got %T (%v)", err, err)
@@ -173,6 +186,10 @@ func statesByNameUR(states []statusStateSS) map[string]statusStateSS {
 // the bare one, with no count in any form.
 func assertReasonUR(t *testing.T, got string, counts bool) {
 	t.Helper()
+	if got == core.RefusalAdminCallerRequired {
+		t.Errorf("refusal %q, want an upgrade reason: the call was refused as admin only", got)
+		return
+	}
 	want := availability.ReasonUpgradeInProgress
 	if counts {
 		want = countedReasonUR
@@ -203,19 +220,22 @@ func TestUpgradeRefusalRedaction_PerAudience(t *testing.T) {
 	admin := core.DeclareCaller(sec.strong.AdminSecret.Reveal())
 	bot := core.DeclareCaller(statusBotSS.Poster)
 
+	// adminOnly: the audience is a non-admin in a connector deployment,
+	// so its annotate gets the admin-only refusal (b.hat).
 	audiences := []struct {
-		name   string
-		d      core.Deployment
-		decl   core.CallerDeclaration
-		counts bool
+		name      string
+		d         core.Deployment
+		decl      core.CallerDeclaration
+		counts    bool
+		adminOnly bool
 	}{
-		{"enforced/admin", st[stEnforcedSS].d, admin, true},
-		{"enforced/accepted bot", st[stEnforcedSS].d, bot, false},
-		{"disabled/admin", st[stDisabledSS].d, admin, true},
-		{"disabled/nothing declared", st[stDisabledSS].d, core.CallerDeclaration{}, false},
-		{"disabled/accepted bot", st[stDisabledSS].d, bot, false},
-		{"open/nothing declared", st[stOpenSS].d, core.CallerDeclaration{}, true},
-		{"open/poster declared", st[stOpenSS].d, bot, true},
+		{"enforced/admin", st[stEnforcedSS].d, admin, true, false},
+		{"enforced/accepted bot", st[stEnforcedSS].d, bot, false, true},
+		{"disabled/admin", st[stDisabledSS].d, admin, true, false},
+		{"disabled/nothing declared", st[stDisabledSS].d, core.CallerDeclaration{}, false, true},
+		{"disabled/accepted bot", st[stDisabledSS].d, bot, false, true},
+		{"open/nothing declared", st[stOpenSS].d, core.CallerDeclaration{}, true, false},
+		{"open/poster declared", st[stOpenSS].d, bot, true, false},
 	}
 	for _, a := range audiences {
 		for _, e := range entriesUR() {
@@ -223,26 +243,37 @@ func TestUpgradeRefusalRedaction_PerAudience(t *testing.T) {
 				env := env
 				env.t = t
 				got := e.run(env, core.GatedVisibility(a.d), nil, nil, a.decl, countedReasonUR)
+				if a.adminOnly && isAnnotateUR(e) {
+					if got != core.RefusalAdminCallerRequired {
+						t.Errorf("annotate refusal %q, want the admin-only refusal %q", got, core.RefusalAdminCallerRequired)
+					}
+					return
+				}
 				assertReasonUR(t, got, a.counts)
 			})
 		}
 	}
 
-	// A withholding audience gets every other reason verbatim.
+	// A withholding audience gets every other reason verbatim (its
+	// annotate, admin only, gets the admin-only refusal).
 	for _, e := range entriesUR() {
 		t.Run("enforced/accepted bot/non-upgrade reason/"+e.name, func(t *testing.T) {
 			env := env
 			env.t = t
-			reason := availability.ReasonEmbedderDown
-			if strings.HasPrefix(e.name, "Annotate") {
-				reason = testkit.FakeIngestGateReason
+			reason, want := availability.ReasonEmbedderDown, availability.ReasonEmbedderDown
+			if isAnnotateUR(e) {
+				// Admin only: refused before the ingest gate's reason.
+				reason, want = testkit.FakeIngestGateReason, core.RefusalAdminCallerRequired
 			}
-			if got := e.run(env, core.GatedVisibility(st[stEnforcedSS].d), nil, nil, bot, reason); got != reason {
-				t.Errorf("refusal reason %q, want %q verbatim", got, reason)
+			if got := e.run(env, core.GatedVisibility(st[stEnforcedSS].d), nil, nil, bot, reason); got != want {
+				t.Errorf("refusal %q, want %q verbatim", got, want)
 			}
 		})
 	}
 }
+
+// isAnnotateUR reports whether e is an annotate entry point.
+func isAnnotateUR(e entryUR) bool { return strings.HasPrefix(e.name, "Annotate") }
 
 // TestUpgradeRefusalRedaction_CombinedGates: one call carrying a gated
 // decision and a deployment option (core.WithDeployment,
@@ -259,6 +290,9 @@ func TestUpgradeRefusalRedaction_CombinedGates(t *testing.T) {
 	admin := core.DeclareCaller(sec.strong.AdminSecret.Reveal())
 	enforced, disabledWeak, open := st[stEnforcedSS].d, st[stDisabledSS].insecure, st[stOpenSS].d
 
+	// Every withholding case declares a non-admin to one of its two
+	// connector deployments, so its annotate gets the admin-only refusal
+	// (b.hat).
 	cases := []struct {
 		name          string
 		gated, option core.Deployment
@@ -280,6 +314,12 @@ func TestUpgradeRefusalRedaction_CombinedGates(t *testing.T) {
 				qo := []core.QueryOption{core.WithDeployment(c.option)}
 				ao := []core.AnnotateOption{core.WithWriteDeployment(c.option)}
 				got := e.run(env, core.GatedVisibility(c.gated), qo, ao, c.decl, countedReasonUR)
+				if !c.counts && isAnnotateUR(e) {
+					if got != core.RefusalAdminCallerRequired {
+						t.Errorf("annotate refusal %q, want the admin-only refusal %q", got, core.RefusalAdminCallerRequired)
+					}
+					return
+				}
 				assertReasonUR(t, got, c.counts)
 			})
 		}

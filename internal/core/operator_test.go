@@ -19,6 +19,17 @@ package core_test
 //     core.ErrAdminCallerRequired, is exactly
 //     core.RefusalAdminCallerRequired, and its every rendering is free
 //     of the declared value.
+//   - Annotate's admin-only check (annotate.go, b.hat: bots are
+//     read-only on messages), through Annotate and AnnotateStateDir on
+//     the corpus store, by mode and by the way the call carries its
+//     deployment (the gated decision, the WithWriteDeployment option,
+//     both, or neither): with no deployment and in open mode every
+//     declaration annotates; in a connector deployment, enforced,
+//     disabled or without visibility.yaml, only admin does and every
+//     other declaration, a declared bot poster included, gets the
+//     operator refusal and writes nothing; under a config error admin
+//     passes the check and gets the caller gate's config refusal; the
+//     zero kind refuses everyone.
 //
 // Not here: resolving a deployment from a state directory and loading
 // its secret (deployment_test.go), and the CLI's gate over the `ingest`
@@ -26,6 +37,7 @@ package core_test
 // cmd/recall/admingate_test.go).
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -122,15 +134,17 @@ func TestAuthorizeOperator_KindBySecretByCaller(t *testing.T) {
 }
 
 // assertOperatorRefusalOA fails t unless err is the operator refusal,
-// with no rendering holding declared or any test secret.
+// with no rendering holding declared or any test secret. Annotate's
+// admin-only refusal is the same value (annotate.go), so the annotate
+// tables check it here too.
 func assertOperatorRefusalOA(t *testing.T, err error, declared string, secrets ...testkit.TestSecret) {
 	t.Helper()
 	if err == nil {
-		t.Fatalf("AuthorizeOperator = nil, want %q", core.RefusalAdminCallerRequired)
+		t.Fatalf("err = nil, want %q", core.RefusalAdminCallerRequired)
 	}
 	var refusal *core.OperatorRefusalError
 	if !errors.As(err, &refusal) {
-		t.Fatalf("AuthorizeOperator = %T, want *core.OperatorRefusalError", err)
+		t.Fatalf("err = %T, want *core.OperatorRefusalError", err)
 	}
 	if !errors.Is(err, core.ErrAdminCallerRequired) {
 		t.Errorf("errors.Is(err, core.ErrAdminCallerRequired) = false")
@@ -142,5 +156,150 @@ func assertOperatorRefusalOA(t *testing.T, err error, declared string, secrets .
 	testkit.AssertNoSecrets(t, "refusal", []byte(rendered), secrets...)
 	if declared != "" && strings.Contains(rendered, declared) {
 		t.Errorf("a refusal rendering echoes the declared value")
+	}
+}
+
+// annotateOutcomeOA is what one annotate of TestAnnotateAdminOnly_ByMode
+// must get.
+type annotateOutcomeOA int
+
+const (
+	// annotatesOA: the annotate proceeds and writes its tag.
+	annotatesOA annotateOutcomeOA = iota
+	// adminOnlyOA: the admin-only refusal, nothing written.
+	adminOnlyOA
+	// configRefusalOA: past the admin-only check, the caller gate's config
+	// refusal (kind core.AccessRefusalConfig), nothing written.
+	configRefusalOA
+)
+
+// TestAnnotateAdminOnly_ByMode: annotate is admin only in a connector
+// deployment (b.hat). Every mode x carrier x declaration runs through
+// both annotate entry points against the corpus store; a call that
+// proceeds attaches a fresh tag (one annotations row), and a refused one
+// returns no result and writes nothing. Before the fix a disabled-mode
+// declaration annotated and an enforced-mode one got the caller gate's
+// refusal, so both fail here.
+func TestAnnotateAdminOnly_ByMode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h := testkit.Load(t)
+	target := h.Item(testkit.ItemInfraOncallBoot)
+	admin := testkit.NewAdminSecret(t)
+	wrong := testkit.NewWrongSecret(t, admin)
+	enabled := config.ClassifyAdminSecret(admin.Reveal())
+	if !enabled.Enabled() {
+		t.Fatalf("premise: a generated admin secret classifies %q, want present", enabled.State())
+	}
+
+	enforced := core.Deployment{Kind: core.DeploymentConnector, AdminSecret: enabled,
+		Config: core.DeploymentConfig{Visibility: config.VisibilityConfig{Present: true, Enforce: true}}}
+	disabled := core.Deployment{Kind: core.DeploymentConnector, AdminSecret: enabled,
+		Config: core.DeploymentConfig{Visibility: config.VisibilityConfig{Present: true, Enforce: false}}}
+	if !disabled.EnforcementDisabled() || enforced.EnforcementDisabled() {
+		t.Fatal("premise: the disabled deployment is not disabled, or the enforced one is")
+	}
+	missing := enforced
+	missing.VisibilityConfigMissing = true
+	open := core.Deployment{Kind: core.DeploymentOpen, AdminSecret: enabled}
+	configErr := core.Deployment{Kind: core.DeploymentConfigError, AdminSecret: enabled, ConfigError: &config.ConnectorsConfigError{}}
+
+	// A mode is the decision and options one call carries, and what each
+	// non-admin and the admin declaration get.
+	type modeOA struct {
+		name     string
+		vis      core.Visibility
+		opts     []core.AnnotateOption
+		nonAdmin annotateOutcomeOA
+		admin    annotateOutcomeOA
+	}
+	gated := func(name string, d core.Deployment, nonAdmin, asAdmin annotateOutcomeOA) []modeOA {
+		return []modeOA{
+			{name + "/gated decision", core.GatedVisibility(d), nil, nonAdmin, asAdmin},
+			{name + "/write deployment option", testkit.OpenVisibility, []core.AnnotateOption{core.WithWriteDeployment(d)}, nonAdmin, asAdmin},
+		}
+	}
+	modes := []modeOA{{"no deployment (explicit open decision)", testkit.OpenVisibility, nil, annotatesOA, annotatesOA}}
+	modes = append(modes, gated("open", open, annotatesOA, annotatesOA)...)
+	modes = append(modes, gated("connector enforced", enforced, adminOnlyOA, annotatesOA)...)
+	modes = append(modes, gated("connector disabled", disabled, adminOnlyOA, annotatesOA)...)
+	modes = append(modes, gated("connector, visibility config missing", missing, adminOnlyOA, annotatesOA)...)
+	modes = append(modes, gated("config error", configErr, adminOnlyOA, configRefusalOA)...)
+	modes = append(modes,
+		modeOA{"open gated decision, disabled option", core.GatedVisibility(open), []core.AnnotateOption{core.WithWriteDeployment(disabled)}, adminOnlyOA, annotatesOA},
+		modeOA{"disabled gated decision, open option", core.GatedVisibility(disabled), []core.AnnotateOption{core.WithWriteDeployment(open)}, adminOnlyOA, annotatesOA},
+		modeOA{"zero kind fails closed", core.GatedVisibility(core.Deployment{AdminSecret: enabled}), nil, adminOnlyOA, adminOnlyOA},
+	)
+
+	callers := []struct {
+		name    string
+		decl    core.CallerDeclaration
+		value   string
+		isAdmin bool
+	}{
+		{"nothing declared", core.CallerDeclaration{}, "", false},
+		{"declared bot poster", core.DeclareCaller(testkit.ContractPosterID), testkit.ContractPosterID, false},
+		{"wrong admin secret", core.DeclareCaller(wrong.Reveal()), wrong.Reveal(), false},
+		{"admin", core.DeclareCaller(admin.Reveal()), admin.Reveal(), true},
+	}
+	entries := []struct {
+		name string
+		run  func(req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error)
+	}{
+		{"Annotate", func(req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error) {
+			return core.Annotate(ctx, h.Store, req, vis, opts...)
+		}},
+		{"AnnotateStateDir", func(req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error) {
+			return core.AnnotateStateDir(ctx, h.StateDir, req, vis, opts...)
+		}},
+	}
+
+	seq := 0
+	for _, m := range modes {
+		for _, c := range callers {
+			want := m.nonAdmin
+			if c.isAdmin {
+				want = m.admin
+			}
+			for _, e := range entries {
+				t.Run(m.name+"/"+c.name+"/"+e.name, func(t *testing.T) {
+					seq++
+					tag := fmt.Sprintf("admin-only-%d", seq)
+					before := countAnnotations2b(t, h.Store.DB())
+					res, err := e.run(core.AnnotateRequest{Ref: core.ItemRefByID(target.ID), Tags: []string{tag}, Caller: c.decl}, m.vis, m.opts...)
+					after := countAnnotations2b(t, h.Store.DB())
+					switch want {
+					case annotatesOA:
+						if err != nil {
+							t.Fatalf("err = %T, want the annotate to proceed", err)
+						}
+						if res.ItemID != target.ID || len(res.NewTags) != 1 || res.NewTags[0] != tag {
+							t.Errorf("result %+v, want item %d with the new tag %q", res, target.ID, tag)
+						}
+						if after != before+1 {
+							t.Errorf("annotations went from %d to %d row(s), want one added", before, after)
+						}
+						return
+					case adminOnlyOA:
+						assertOperatorRefusalOA(t, err, c.value, admin, wrong)
+					case configRefusalOA:
+						var refusal *core.AccessRefusalError
+						if !errors.As(err, &refusal) || refusal.Kind != core.AccessRefusalConfig {
+							t.Fatalf("err = %T, want the caller gate's config refusal (kind %q)", err, core.AccessRefusalConfig)
+						}
+						if errors.Is(err, core.ErrAdminCallerRequired) {
+							t.Error("admin's config refusal reads as the admin-only refusal")
+						}
+						testkit.AssertNoSecrets(t, "config refusal", []byte(err.Error()), admin, wrong)
+					}
+					if res.ItemID != 0 || len(res.NewTags) != 0 {
+						t.Errorf("a refused annotate returned %+v", res)
+					}
+					if after != before {
+						t.Errorf("a refused annotate wrote annotations: %d -> %d", before, after)
+					}
+				})
+			}
+		}
 	}
 }

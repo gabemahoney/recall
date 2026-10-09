@@ -39,10 +39,11 @@ package core
 // Upgrade done and total counts reach only admin and open mode (SR-14.2).
 // An accepted or disabled-mode audience gets the bare "upgrade in
 // progress" reason in a query refusal and in annotate's ingest refusal
-// (withholdsUpgradeCounts), and status applies the same rule through its
-// one admin-only field selection (withholdAdminOnly). A call that ran no
-// gate (an explicit decision with no deployment: test entry points) has
-// the zero audience and keeps today's text.
+// (withholdsUpgradeCounts; annotate's admin-only check refuses such a
+// caller before its ingest gate today), and status applies the same rule
+// through its one admin-only field selection (withholdAdminOnly). A call
+// that ran no gate (an explicit decision with no deployment: test entry
+// points) has the zero audience and keeps today's text.
 
 import (
 	"context"

@@ -5,6 +5,21 @@ package core
 // recall_annotate MCP tool maps onto the same entry point, sharing
 // the reference union, validation errors, and result type.
 //
+// # Admin only
+//
+// Bots are read-only on messages (b.hat): they keep what they want to
+// remember in Topics. Annotate is therefore an admin write, under the
+// operator-command check (operator.go, Deployment.AuthorizeOperator):
+// every call proceeds in open mode, and in a connector deployment,
+// enforced or disabled, or under a config error only a declaration
+// matching the admin secret does. Every other caller, a declared bot
+// poster, no declaration or a wrong secret, gets *OperatorRefusalError
+// ("admin caller required") before the caller gate and everything else,
+// so a refused annotate reads, writes and creates nothing. Admin then
+// passes the caller gate (access.go) unchanged: a config error still
+// refuses it there. Existing annotation rows stay readable and
+// filterable; nothing here touches the read path.
+//
 // # Discipline
 //
 //   - Annotate touches the store only, through
@@ -199,9 +214,9 @@ type annotateConfig struct {
 	// IngestRefusalError contract. A nil checker is a no-op so unit
 	// tests that dial Annotate directly stay green.
 	ingest IngestChecker
-	// deployment, when non-nil, is the resolved deployment the access
-	// gate (access.go) checks first. Nil is open mode's no-op. Set via
-	// WithWriteDeployment by every surface.
+	// deployment, when non-nil, is the resolved deployment the admin-only
+	// check (requireAnnotateAdmin) and then the access gate (access.go)
+	// check first. Nil is open mode's no-op. Set via WithWriteDeployment.
 	deployment *Deployment
 	// withholdUpgradeCounts records that an access gate already taken
 	// classified a caller whose ingest refusal may not carry the upgrade
@@ -237,9 +252,10 @@ func WithIngestAvailability(c IngestChecker) AnnotateOption {
 // in flight (E15 D4 gate reuse).
 //
 // vis is the caller's visibility decision (SR-12.1, SR-12.4 item 9),
-// required: the SR-11.3 access gate runs first, then the zero Visibility
-// (no decision) fails closed with *MissingVisibilityError, both before the
-// ingest gate, validation and any store access. Under a restricted
+// required: the admin-only check (requireAnnotateAdmin) runs first, then
+// the SR-11.3 access gate, then the zero Visibility (no decision) fails
+// closed with *MissingVisibilityError, all before the ingest gate,
+// validation and any store access. Under a restricted
 // decision an item outside the visible set is not found: by either
 // reference form it returns the same typed not-found, with the same text,
 // as a nonexistent item, and nothing is written. The check rides inside
@@ -250,11 +266,16 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 	for _, o := range opts {
 		o(&cfg)
 	}
+	// Admin only (see the file comment): first of all, so every caller
+	// but admin sees the one refusal. Reads nothing; no-op in open mode.
+	if err := requireAnnotateAdmin(req.Caller, vis, cfg.deployment); err != nil {
+		return AnnotateResult{}, err
+	}
 	// SR-11.3 caller gate (access.go): before the ingest gate,
 	// validation, item-reference resolution and any other store access.
-	// A gated decision becomes the gate's outcome (open, or an accepted
-	// caller's visible set); a deployment option narrows the decision.
-	// No-op in open mode. A refused annotate writes nothing.
+	// A gated decision becomes the gate's outcome; a deployment option
+	// narrows the decision. No-op in open mode. A refused annotate writes
+	// nothing.
 	vis, aud, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
 	if err != nil {
 		return AnnotateResult{}, err
@@ -358,17 +379,22 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 // verbatim — the CLI passes WithIngestAvailability to inherit the
 // SR-8 gate in a standalone `recall annotate` process.
 //
-// vis is the required visibility decision. The access gate runs first,
-// reading the database read-only (accessDecisionStateDir), and then the
-// missing-decision check; both refuse before the store is opened, so a
-// refused call creates no database. Annotate then runs under the gate's
-// outcome, without running the gate again.
+// vis is the required visibility decision. The admin-only check runs
+// first, reading nothing, then the access gate, reading the database
+// read-only (accessDecisionStateDir), and then the missing-decision
+// check; all refuse before the store is opened, so a refused call creates
+// no database. Annotate then runs under the gate's outcome, without
+// running either check again.
 func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest, vis Visibility, opts ...AnnotateOption) (AnnotateResult, error) {
 	var cfg annotateConfig
 	for _, o := range opts {
 		o(&cfg)
 	}
-	// The access gate refuses before the store is opened.
+	// The admin-only check and the access gate refuse before the store
+	// is opened.
+	if err := requireAnnotateAdmin(req.Caller, vis, cfg.deployment); err != nil {
+		return AnnotateResult{}, err
+	}
 	vis, aud, err := accessDecisionStateDir(ctx, stateDir, req.Caller, vis, cfg.deployment)
 	if err != nil {
 		return AnnotateResult{}, err
@@ -384,6 +410,25 @@ func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest,
 	defer func() { _ = s.Close() }()
 	gated := append(append([]AnnotateOption(nil), opts...), withoutWriteGate(aud))
 	return Annotate(ctx, s, req, vis, gated...)
+}
+
+// requireAnnotateAdmin is annotate's admin-only check (see the file
+// comment): the operator-command check (Deployment.AuthorizeOperator) on
+// every deployment the call carries, the gated decision's and the
+// WithWriteDeployment option's, against the request's declaration. It
+// reads nothing. A call that carries no deployment (an explicit decision
+// alone: test entry points, and the inner call of AnnotateStateDir, whose
+// check has already run) is not checked, as the caller gate is not.
+func requireAnnotateAdmin(caller CallerDeclaration, vis Visibility, d *Deployment) error {
+	if vis.kind == visibilityGated {
+		if err := vis.gate.AuthorizeOperator(caller); err != nil {
+			return err
+		}
+	}
+	if d != nil {
+		return d.AuthorizeOperator(caller)
+	}
+	return nil
 }
 
 // notFoundForRef maps a store-level ErrNotFound (raised from inside

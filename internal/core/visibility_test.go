@@ -2597,8 +2597,10 @@ func TestVisibility_AnnotateTable(t *testing.T) {
 }
 
 // annotateRowsV: entry point x reference form x target x decision, with
-// no deployment and with a refusing one. A refusing deployment refuses
-// every decision, absent included; otherwise absent fails closed. A
+// no deployment and with a refusing one. A refusing deployment (a
+// connector deployment, nothing declared) refuses every decision, absent
+// included, with annotate's admin-only refusal (b.hat), which comes
+// first; otherwise absent fails closed. A
 // target the decision does not admit (and a nonexistent one under every
 // decision) gives the error the same request gives against the empty
 // twin store, a nonexistent item's, both under the row's decision and
@@ -2659,7 +2661,7 @@ func annotateRowsV(fx *visAnnotFixtureV) []visRowV {
 
 							switch {
 							case refused:
-								assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, core.AccessRefusalCaller, nil)
+								assertOperatorRefusalOA(t, err, "")
 							case d.absent():
 								assertMissingV(t, err)
 							default:
@@ -2690,10 +2692,11 @@ func annotateRowsV(fx *visAnnotFixtureV) []visRowV {
 }
 
 // annotateCheckOrderRowsV: the missing-decision check runs after the
-// access gate (the annotate rows pin a refusing deployment over every
-// decision) and before the ingest gate, request validation, reference
-// resolution and opening the store. AnnotateStateDir refused by either
-// creates no database. A decision is not a way past the ingest gate.
+// admin-only check and the access gate (the annotate rows pin a refusing
+// deployment over every decision) and before the ingest gate, request
+// validation, reference resolution and opening the store. AnnotateStateDir
+// refused by either creates no database. A decision is not a way past the
+// ingest gate.
 func annotateCheckOrderRowsV(fx *visAnnotFixtureV) []visRowV {
 	ctx := context.Background()
 	vis := fx.targets[0]
@@ -2771,7 +2774,7 @@ func annotateCheckOrderRowsV(fx *visAnnotFixtureV) []visRowV {
 				}
 				_, err := core.AnnotateStateDir(ctx, dir, req, dd.vis, opts...)
 				if refused {
-					assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, core.AccessRefusalCaller, nil)
+					assertOperatorRefusalOA(t, err, "")
 				} else {
 					assertMissingV(t, err)
 				}

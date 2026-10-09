@@ -476,7 +476,9 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   annotate reference form adds its rows there, on both surfaces, for
   every caller state of the caller roster (`testkit.CallerRoster` and
   `testkit.CallerRosterNotRecognized`, with expectations from
-  `VisibleTokens` and `Refusal`). Rows run on the testkit matrix
+  `VisibleTokens` and `Refusal`; annotate is admin only, so an annotate
+  row expects admin to write and every other state
+  `core.RefusalAdminCallerRequired`). Rows run on the testkit matrix
   harness (`testkit/visibility_matrix_harness.go`):
   `testkit.StartVisibilityMatrix` with `testkit.MatrixRosterGroups`
   for one deployment per roster group, and the deployment's `Query`,

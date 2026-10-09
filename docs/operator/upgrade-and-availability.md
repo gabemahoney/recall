@@ -111,7 +111,7 @@ While the upgrade is running:
   Progress is shown as `upgrade: re-embedded X of Y`.
 - **In a connector deployment the counts are admin-only.** Every other
   caller sees `upgrade: in progress` and the bare reason
-  `upgrade in progress`, in status and in its query and annotate refusals
+  `upgrade in progress`, in status and in its query refusals
   ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). Run the
   status command as admin
   ([Admin through the CLI](setup.md#admin-through-the-cli)) to watch the
@@ -317,11 +317,13 @@ the bare `upgrade in progress`:
 | Status table | `upgrade: re-embedded X of Y` | `upgrade: in progress` |
 | Status JSON `upgrade` | `{"in_progress": true, "done": X, "total": Y}` | `{"in_progress": true}` |
 | Path reasons in status | `upgrade in progress: re-embedded X of Y` | `upgrade in progress` |
-| Query refusals (every mode, fresh and continued) and annotate's ingest refusal | `upgrade in progress: re-embedded X of Y` | `upgrade in progress` |
+| Query refusals (every mode, fresh and continued) | `upgrade in progress: re-embedded X of Y` | `upgrade in progress` |
 
-Before the upgrade has counted its work (total 0), everyone sees the bare
-reason. In a connector deployment, monitor the upgrade by running
-`recall status` as admin
+Annotate's ingest refusal carries the counts too: in a connector deployment
+only admin may annotate, so no other caller reaches it. Before the upgrade
+has counted its work (total 0), everyone sees the bare reason. In a
+connector deployment, monitor the upgrade by running `recall status` as
+admin
 ([Admin through the CLI](setup.md#admin-through-the-cli)).
 
 ### Poster and membership reads keep answering

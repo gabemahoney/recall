@@ -57,8 +57,10 @@ package acceptance
 //     to the end while down, each page on the other surface from the
 //     last: every page served, no item twice, the union equal to the
 //     one-page read, no cursor on the last page.
-//   - Poster list and get, and annotate by the bot on a visible item,
-//     succeed on both surfaces.
+//   - Poster list and get by the bot, and annotate of a visible item by
+//     admin, succeed on both surfaces; the bot's annotate of it is
+//     refused with "admin caller required" (admin only, b.hat), as it
+//     is when the embedder is up.
 //   - A lexical chain spanning the outage: page 1 with the health switch
 //     on, the continuation served after it is turned off.
 //
@@ -622,13 +624,17 @@ func TestStatus_EmbedderDown_ConnectorDeployment(t *testing.T) {
 				if len(items) == 0 {
 					t.Fatalf("premise: no prepared item in the bot's member conversation")
 				}
-				outs := d.Annotate(t, ctx, testkit.AnnotateByID(items[0]), bot)
+				ref := testkit.AnnotateByID(items[0])
+				for s, o := range d.Annotate(t, ctx, ref, bot) {
+					assertMatrixRefusal(t, "bot annotate on "+s, o, core.RefusalAdminCallerRequired, testkit.DegradedAcceptedBot.Poster, d.Secrets.AdminSecret)
+				}
+				outs := d.Annotate(t, ctx, ref, d.Admin())
 				if len(outs) != len(matrixSurfaces) {
-					t.Fatalf("annotate came back on %d surfaces; want %d", len(outs), len(matrixSurfaces))
+					t.Fatalf("admin annotate came back on %d surfaces; want %d", len(outs), len(matrixSurfaces))
 				}
 				for s, o := range outs {
 					if o.Refused {
-						t.Errorf("%s: annotate refused %q; want it accepted", s, o.Text)
+						t.Errorf("%s: admin annotate refused %q; want it accepted", s, o.Text)
 					}
 				}
 			})

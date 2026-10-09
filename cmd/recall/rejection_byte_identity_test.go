@@ -32,14 +32,15 @@ import (
 // appended to stderr after the "recall: <err>" line ONLY for unknown-command
 // rejections (usageAugmentPrefix). Pinned verbatim so a change to the command
 // tree, flag set, or usage template is caught as a byte-identity regression.
-// The global --principal / --principal-env flags (SR-11.1) and the
+// The global --principal / --principal-env flags (SR-11.1), the
 // `conversation` command group (SR-8.1, whose name widens the command
-// column) are the extended --help SR-17 allows.
+// column) and annotate's admin-only note (b.hat) are the extended --help
+// SR-17 allows.
 const rootUsageBlock = "Usage:\n" +
 	"  recall [command]\n" +
 	"\n" +
 	"Available Commands:\n" +
-	"  annotate     Attach tags and key/value entries to an item\n" +
+	"  annotate     Attach tags and key/value entries to an item (admin only in a connector deployment)\n" +
 	"  completion   Generate the autocompletion script for the specified shell\n" +
 	"  conversation Read conversation membership, within the caller's visible conversations\n" +
 	"  help         Help about any command\n" +

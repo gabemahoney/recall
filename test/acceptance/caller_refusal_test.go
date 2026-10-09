@@ -30,8 +30,9 @@ package acceptance
 //   - AC 3: admin through a run-time-named variable reads everything:
 //     browse, lexical, semantic, hybrid, a cursor continuation and
 //     annotate by internal and by external ID proceed on both surfaces,
-//     where an undeclared caller is refused for each; refused annotates
-//     write nothing and admin's do. Under an invalid connectors.yaml the
+//     where an undeclared caller is refused for each (annotate, admin
+//     only since b.hat, with core.RefusalAdminCallerRequired); refused
+//     annotates write nothing and admin's do. Under an invalid connectors.yaml the
 //     admin declaration gets the config error, byte-identical to an
 //     undeclared caller's. After a chmod 0644 on the secrets file the
 //     CLI, which reads it per invocation, refuses admin with "caller not
@@ -39,7 +40,8 @@ package acceptance
 //     serve's start-time read.
 //   - AC 4: a wrong secret and an unknown poster ID give byte-identical
 //     CLI stdout, stderr and exit code, and identical MCP results, for a
-//     query and an annotate, with no request_id anywhere.
+//     query ("caller not recognized") and an annotate ("admin caller
+//     required"), with no request_id anywhere.
 //   - The header is read per request: one MCP session whose header
 //     changes between calls (unknown, cleared, admin, unknown again),
 //     and two concurrent sessions with different headers, each call
@@ -48,8 +50,9 @@ package acceptance
 //     secret's included, fresh pages are identical apart from request_id
 //     (and the cursor's minting time, see openModePageShape), and a
 //     continuation of one cursor is byte-identical, on both surfaces.
-//   - Caller refusals write no invocation_log row on either surface,
-//     against a control rejection that writes one on each.
+//   - Caller refusals, and annotate's admin-only refusals, write no
+//     invocation_log row on either surface, against a control rejection
+//     that writes one on each.
 //
 // Not covered here: request_id placement and the refused query_log rows
 // (refusal_request_id_placement_test.go), the gate's unit table
@@ -479,7 +482,7 @@ func TestCallerRefusal_AC3_AdminViaNamedVariableReadsEverything(t *testing.T) {
 	for _, an := range annotates {
 		t.Run(an.name, func(t *testing.T) {
 			cli, res := runAnnotateBoth(t, ctx, d.srv, an.a, testkit.SurfaceCaller{})
-			assertCallerRefusal(t, "undeclared "+an.name, cli, res, core.RefusalCallerIdentityMissing, "")
+			assertCallerRefusal(t, "undeclared "+an.name, cli, res, core.RefusalAdminCallerRequired, "")
 			if hasRefusalTag(t, ctx, d.srv.StateDir, an.target) {
 				t.Fatalf("refused annotates attached %q", testkit.RefusalAnnotateTag)
 			}
@@ -578,7 +581,8 @@ func hasRefusalTag(t *testing.T, ctx context.Context, stateDir string, it corety
 // TestCallerRefusal_AC4_WrongSecretIsAnUnknownCaller: a run-time wrong
 // secret and an unknown poster ID, declared in the same form, give
 // byte-identical CLI outcomes and identical MCP results, for a query and
-// an annotate, with no request_id anywhere.
+// an annotate (admin only, b.hat: "admin caller required" for both),
+// with no request_id anywhere.
 func TestCallerRefusal_AC4_WrongSecretIsAnUnknownCaller(t *testing.T) {
 	t.Parallel()
 	env := callerRefusalEnv(t)
@@ -602,20 +606,21 @@ func TestCallerRefusal_AC4_WrongSecretIsAnUnknownCaller(t *testing.T) {
 			}
 			ops := []struct {
 				name string
+				want string
 				run  func(c testkit.SurfaceCaller) outcome
 			}{
-				{"query", func(c testkit.SurfaceCaller) outcome {
+				{"query", core.RefusalCallerNotRecognized, func(c testkit.SurfaceCaller) outcome {
 					cli, res := runQueryBoth(t, ctx, d.srv, browseReq(c))
 					return outcome{cli, res}
 				}},
-				{"annotate", func(c testkit.SurfaceCaller) outcome {
+				{"annotate", core.RefusalAdminCallerRequired, func(c testkit.SurfaceCaller) outcome {
 					cli, res := runAnnotateBoth(t, ctx, d.srv, testkit.RefusalAnnotate{ItemID: d.target.ID}, c)
 					return outcome{cli, res}
 				}},
 			}
 			for _, op := range ops {
 				w, u := op.run(f.wrong), op.run(f.unknown)
-				assertCallerRefusal(t, op.name+" with a wrong secret", w.cli, w.mcp, core.RefusalCallerNotRecognized, "")
+				assertCallerRefusal(t, op.name+" with a wrong secret", w.cli, w.mcp, op.want, "")
 				if w.cli != u.cli {
 					t.Errorf("%s: CLI outcome with a wrong secret %+v differs from an unknown ID's %+v", op.name, w.cli, u.cli)
 				}
@@ -878,11 +883,11 @@ func TestCallerRefusal_OpenModeIgnoresDeclaration(t *testing.T) {
 }
 
 // TestCallerRefusal_WritesNoInvocationLogRows: caller refusals are not
-// invocation-log rejections. With the log on, refused queries and
-// annotates on both surfaces leave the invocation_log row count
-// unchanged, while a control rejection from admin adds one row per
-// surface: --k 0 on the CLI (cli_validation) and an out-of-enum mode
-// over MCP (mcp_schema).
+// invocation-log rejections, and neither is annotate's admin-only
+// refusal (b.hat). With the log on, refused queries and annotates on
+// both surfaces leave the invocation_log row count unchanged, while a
+// control rejection from admin adds one row per surface: --k 0 on the
+// CLI (cli_validation) and an out-of-enum mode over MCP (mcp_schema).
 func TestCallerRefusal_WritesNoInvocationLogRows(t *testing.T) {
 	t.Parallel()
 	env := callerRefusalEnv(t)
@@ -913,7 +918,7 @@ func TestCallerRefusal_WritesNoInvocationLogRows(t *testing.T) {
 		cli, res := runQueryBoth(t, ctx, d.srv, browseReq(r.caller))
 		assertCallerRefusal(t, r.name+" query", cli, res, r.want, "")
 		cli, res = runAnnotateBoth(t, ctx, d.srv, testkit.RefusalAnnotate{ItemID: d.target.ID}, r.caller)
-		assertCallerRefusal(t, r.name+" annotate", cli, res, r.want, "")
+		assertCallerRefusal(t, r.name+" annotate", cli, res, core.RefusalAdminCallerRequired, "")
 	}
 	if after := count(); after != before {
 		t.Errorf("caller refusals moved the invocation_log row count from %d to %d; want no rows", before, after)

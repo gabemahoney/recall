@@ -6,10 +6,11 @@ package acceptance
 // Covered here:
 //
 //   - In a connector deployment, every message read (browse, lexical,
-//     semantic, hybrid, a cursor continuation) and every annotate (by
-//     item ID, by external ref) is refused on the CLI and over MCP with
-//     core.RefusalCallerIdentityMissing, byte-identical apart from the
-//     CLI's "recall: " prefix, with no page, items or counts, and a
+//     semantic, hybrid, a cursor continuation) is refused on the CLI and
+//     over MCP with core.RefusalCallerIdentityMissing, and every
+//     annotate (by item ID, by external ref), admin only (b.hat), with
+//     core.RefusalAdminCallerRequired, each byte-identical apart from
+//     the CLI's "recall: " prefix, with no page, items or counts, and a
 //     refused annotate writes nothing (read back through the store).
 //   - `recall status` and recall_status keep working there.
 //   - The latch: serve sets it at start, and a one-shot `recall status`
@@ -109,16 +110,17 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 	cases := []struct {
 		name string
 		op   testkit.RefusalOp
+		want string
 	}{
-		{"browse", queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse)})},
-		{"lexical", queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeLexical), Text: deploymentRefusalQueryText})},
-		{"semantic", queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeSemantic), Text: deploymentRefusalQueryText})},
-		{"hybrid", queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeHybrid), Text: deploymentRefusalQueryText})},
-		{"cursor issued while open", queryOp(testkit.SurfaceRequest{Cursor: openCursor})},
-		{"annotate by item id", testkit.RefusalOp{Annotate: &testkit.RefusalAnnotate{ItemID: target.ID}}},
+		{"browse", queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse)}), core.RefusalCallerIdentityMissing},
+		{"lexical", queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeLexical), Text: deploymentRefusalQueryText}), core.RefusalCallerIdentityMissing},
+		{"semantic", queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeSemantic), Text: deploymentRefusalQueryText}), core.RefusalCallerIdentityMissing},
+		{"hybrid", queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeHybrid), Text: deploymentRefusalQueryText}), core.RefusalCallerIdentityMissing},
+		{"cursor issued while open", queryOp(testkit.SurfaceRequest{Cursor: openCursor}), core.RefusalCallerIdentityMissing},
+		{"annotate by item id", testkit.RefusalOp{Annotate: &testkit.RefusalAnnotate{ItemID: target.ID}}, core.RefusalAdminCallerRequired},
 		{"annotate by external ref", testkit.RefusalOp{Annotate: &testkit.RefusalAnnotate{
 			Source: target.Source, ExternalID: target.ExternalID,
-		}}},
+		}}, core.RefusalAdminCallerRequired},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,7 +128,7 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", tc.op, err)
 			}
-			if err := testkit.CheckRefusal(results, core.RefusalCallerIdentityMissing); err != nil {
+			if err := testkit.CheckRefusal(results, tc.want); err != nil {
 				t.Errorf("%s: %v", tc.op, err)
 			}
 		})
@@ -157,8 +159,9 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 // with a valid connectors.yaml, one `recall status` sets the latch, for
 // an enabled instance and for a disabled-only file (still a connector
 // deployment). Removing the file leaves the directory a deployment: it
-// holds no instance data, so this is no config error, and CLI reads and
-// annotate are still refused with "caller identity missing".
+// holds no instance data, so this is no config error, and CLI reads are
+// still refused with "caller identity missing" and annotate, admin only
+// (b.hat), with "admin caller required".
 func TestConnectorDeployment_OneShotStatusSetsLatch(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
@@ -189,19 +192,21 @@ func TestConnectorDeployment_OneShotStatusSetsLatch(t *testing.T) {
 			assertLatch(t, ctx, stateDir, true, "after one recall status")
 
 			testkit.ConnectorsAbsent().Write(t, stateDir)
-			for _, op := range []testkit.RefusalOp{
-				queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse)}),
-				// The gate refuses before the item is resolved, so the
+			for _, c := range []struct {
+				op   testkit.RefusalOp
+				want string
+			}{
+				{queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse)}), core.RefusalCallerIdentityMissing},
+				// The refusal comes before the item is resolved, so the
 				// empty database needs no item 1.
-				{Annotate: &testkit.RefusalAnnotate{ItemID: 1}},
+				{testkit.RefusalOp{Annotate: &testkit.RefusalAnnotate{ItemID: 1}}, core.RefusalAdminCallerRequired},
 			} {
-				res, err := testkit.RunCLIRefusal(ctx, cli, op)
+				res, err := testkit.RunCLIRefusal(ctx, cli, c.op)
 				if err != nil {
-					t.Fatalf("%s: %v", op, err)
+					t.Fatalf("%s: %v", c.op, err)
 				}
-				if err := testkit.CheckRefusal(map[string]testkit.RefusalResult{res.Surface: res},
-					core.RefusalCallerIdentityMissing); err != nil {
-					t.Errorf("%s after connectors.yaml was removed: %v", op, err)
+				if err := testkit.CheckRefusal(map[string]testkit.RefusalResult{res.Surface: res}, c.want); err != nil {
+					t.Errorf("%s after connectors.yaml was removed: %v", c.op, err)
 				}
 			}
 			assertLatch(t, ctx, stateDir, true, "after connectors.yaml was removed")

@@ -64,8 +64,10 @@ reach open access by leaving it out:
   or by a test.
 - **An unresolved deployment fails closed.** A `Deployment` whose
   `Kind` is the zero value (never resolved) or unknown refuses every
-  call: `caller identity missing` when nothing is declared,
-  `caller not recognized` otherwise. It never grants admin, open
+  call. An annotate is refused first, by its admin-only check, with
+  `admin caller required`, whatever is declared (§8); every other call
+  is refused at the gate with `caller identity missing` when nothing is
+  declared, `caller not recognized` otherwise. It never grants admin, open
   access or an accepted caller. A hand-built `serve.Runtime` whose
   `Deployment` is zero therefore refuses every message read and
   annotate.
@@ -110,9 +112,9 @@ environment variables and Slack credentials included, is an input.
     (including when it is missing, see
     [Invalid or missing config never widens access](#invalid-or-missing-config-never-widens-access)).
   - **Disabled:** a present, valid `visibility.yaml` says
-    `enforce: false`. Everyone sees everything: every read and
-    annotate proceeds, declared or not, through the explicit open
-    decision (§1). The operator is told every time: a fixed warning
+    `enforce: false`. Everyone sees everything: every read proceeds,
+    declared or not, through the explicit open decision (§1). Annotate
+    stays admin only (§8). The operator is told every time: a fixed warning
     line goes to stderr at every serve start and on every CLI read
     (`query`, `poster list|get|lookup`, `poster conversations`,
     `conversation members`), and status reports mode
@@ -259,8 +261,10 @@ or disabled (an invalid file that says `enforce: false` included), and:
   formatter line, and exits 1. No invocation-log row is written and
   the database is unchanged (a read-only probe may leave empty
   `-wal`/`-shm` files, [ingester.md §1h](ingester.md#instance-names-are-permanent)).
-- **CLI `query`, `annotate` and the membership reads** refuse with that
-  text, for every caller, admin included (step 1 below).
+- **CLI `query` and the membership reads** refuse with that text, for
+  every caller, admin included (step 1 below). CLI `annotate` refuses
+  admin with it too; every other caller stops earlier, at annotate's
+  admin-only check (§8).
 - **Poster reads** (`recall poster list|get|lookup`) keep working.
 - **`status`** exits 0 and reports mode `undetermined` and the config
   problem, so an operator can see what to fix. It still fails, like a
@@ -270,8 +274,9 @@ A **missing `visibility.yaml` in a connector deployment** is not a
 config error: the configuration is known and valid, and the mode is
 enforced. It is the "visibility config missing" condition:
 
-- every non-admin read and annotate is refused with the fixed text
-  `visibility config missing` (step 3 below); admin proceeds;
+- every non-admin read is refused with the fixed text
+  `visibility config missing` (step 3 below); admin proceeds (a non-admin
+  annotate stops earlier, at its admin-only check, §8);
 - serve starts normally, and poster reads keep working;
 - status reports it in `config_problem` (code
   `visibility_config_missing`, the file's path, and the refusal text
@@ -303,7 +308,9 @@ unchanged.
 
 Every message read (`query` in every mode, fresh and continued), every
 membership read (§9a) and every `annotate` passes one gate first,
-before the availability gate (membership reads have none).
+before the availability gate (membership reads have none). An
+`annotate` passes its admin-only check (§8) just before the gate, so in
+a connector deployment or under a config error only admin reaches it.
 The gate is in [`internal/core`](../../internal/core/access.go): the
 entry points take it from a gated decision (§1) through
 `accessDecision`, the single enforcement point (over the store they
@@ -367,8 +374,9 @@ What the gate reads:
 declaration it was launched with on every forwarded call; launched
 without one, it starts normally and sends none. In an enforced
 connector deployment with valid config and `visibility.yaml` present,
-every message read, membership read (§9a) and annotate it forwards
-therefore stops at step 4 with `caller identity missing`. The poster
+every message read and membership read (§9a) it forwards therefore
+stops at step 4 with `caller identity missing`, and every annotate at
+its admin-only check with `admin caller required` (§8). The poster
 record reads still work (§12).
 
 Admin invariants:
@@ -433,20 +441,24 @@ What a refusal carries:
 - **First within core.** The bindings check a request's shape before
   they call core: a malformed request is rejected there (stamped
   `cli_validation` on the CLI, `mcp_handler` on MCP) before the gate
-  runs, whoever the caller is. An undeclared caller sending a malformed
-  request therefore gets the validation error, not
-  `caller identity missing`, and the CLI writes no disabled-mode
-  warning for it. The refusal order applies to well-formed requests.
+  runs, and before annotate's admin-only check, whoever the caller is.
+  An undeclared caller sending a malformed request therefore gets the
+  validation error, not `caller identity missing`, and the CLI writes
+  no disabled-mode warning for it. The refusal order applies to
+  well-formed requests. Only the bindings' own checks come first:
+  annotate's payload checks are core's and run after its admin-only
+  check, the gate and the ingest gate (§8).
 
 Operator commands do not pass this gate; they pass their own admin
-check ([Operator commands](#operator-commands)).
+check ([Operator commands](#operator-commands)), the check annotate
+also takes (§8).
 
 ### Operator commands
 
 Every `recall ingest …` command (today `ingest slack forget`) passes one
 check, `core.Deployment.AuthorizeOperator` in
 [`internal/core`](../../internal/core/operator.go), before its body
-runs:
+runs (annotate takes the same check on both surfaces, §8):
 
 - **Open mode.** Every call proceeds. The declaration is ignored, the
   secrets file is not read, and output and exit codes are unchanged.
@@ -645,7 +657,8 @@ whether to refuse early, and the call proceeds under core's outcome.
 On every query and annotate entry point:
 
 1. The access gate runs first
-   ([§2a, The refusal order](#the-refusal-order)).
+   ([§2a, The refusal order](#the-refusal-order)). On annotate,
+   the admin-only check (§8) runs just before it.
 2. The missing-decision check runs right after it.
 3. Everything else follows. On query: request validation, cursor
    decode, the availability gate, opening the store and any data read.
@@ -658,8 +671,9 @@ narrows the explicit decision passed (§2). The gate runs once per entry
 point: an entry point that calls another passes on the outcome as an
 explicit decision, without the gate.
 
-`QueryPageStateDir` and `AnnotateStateDir` run both checks before they
-open the store, so a refused call creates no database. Their gate reads
+`QueryPageStateDir` and `AnnotateStateDir` run both checks (and
+`AnnotateStateDir` its admin-only check) before they open the store, so
+a refused call creates no database. Their gate reads
 the database read-only (§2a).
 `QueryPageStateDir` and `CheckQueryAccessStateDir` may open an existing
 database after a caller refusal, only to write the refused fresh
@@ -905,8 +919,55 @@ delivers every visible envelope, and a budget one short ends with
 
 ## 8. Annotate
 
-Annotate is the one caller write, and it reads to find its target, so
-it takes the decision too. Under a restricted or empty decision:
+Annotate is the one message write, and it is admin only: bots are
+read-only on messages (what a bot wants to remember later belongs in
+Topics, a later feature). Both entry points (`Annotate`,
+`AnnotateStateDir`) run the operator-command check,
+`core.Deployment.AuthorizeOperator`
+([Operator commands](#operator-commands)), first of all, on every
+deployment the call carries (the gated decision's and the
+`WithWriteDeployment` option's):
+
+- **Open mode.** Every call proceeds; the declaration is ignored.
+- **Connector deployment, enforced or disabled, or a config error.**
+  Only a declaration equal to the admin secret proceeds. Every other
+  call, a declared bot or human caller, no declaration or a wrong admin
+  secret, gets `*core.OperatorRefusalError`, the fixed text
+  `admin caller required`, and never the caller gate's texts. Disabled
+  mode does not open annotate to everyone.
+- **Zero or unknown deployment kind.** Fails closed with the same
+  refusal.
+
+The check reads nothing and runs before the caller gate, the ingest
+gate, request validation and any store access, so a refused annotate
+reads, writes and creates nothing. It carries what an operator-command
+refusal carries: no declared value, no `request_id`, no `query_log` or
+`invocation_log` row. MCP returns the bare text as a tool error; the CLI
+prints `recall: admin caller required` and exits 1, so the two are
+byte-identical apart from the prefix. The CLI `annotate` takes the check
+early, after loading the admin secret and before its early caller-gate
+check and its availability provider; a rejected or insecure secrets
+file writes its message line ahead of the refusal. Only the bindings'
+own argument checks run before the check
+([First within core](#the-refusal-order)), so every caller sees their
+errors: the item reference on both surfaces, the `--set key=value`
+parse (no `=`, an empty key) on the CLI, and the argument decode and
+schema validation on MCP. Core's payload checks, no tags and no
+entries, an empty or whitespace-only tag and an empty key, run after
+the check, the caller gate and the ingest gate, so outside open mode
+only admin can reach them. A call that carries no deployment (an
+explicit decision alone: test entry points) is not checked, as the
+caller gate is not.
+
+Admin then passes the caller gate unchanged: under a config error
+step 1 refuses it, and otherwise it proceeds under the open decision.
+Reads are not affected: every caller that can see an item reads and
+filters its annotations.
+
+Annotate also reads to find its target, so it takes the decision too.
+On the surfaces the decision is always open (admin, or open mode); the
+restriction below stays on the write path for an explicit decision.
+Under a restricted or empty decision:
 
 - **Invisible looks nonexistent.** Annotating an item outside the
   visible set, by internal ID or by (source, external ID), returns the
@@ -1051,7 +1112,9 @@ read with an empty set returns no row, never every row.
   disabled mode) gets the bare `upgrade in progress`. The read gate
   passes the caller's audience to the refusal, so the same
   classification decides both. A refused caller stops at the caller
-  gate first and never sees an upgrade text.
+  gate first and never sees an upgrade text. On annotate only admin
+  gets past its admin-only check (§8), so no other caller in a
+  connector deployment reaches its ingest refusal.
 - **`lag`.** For admin, a row's `lag` is the status call's time minus
   the timestamp of the conversation's newest stored item, in whole
   seconds, never capped. It is null when the conversation stores
@@ -1153,7 +1216,8 @@ status and forget paths in core, store and serve was audited against
 this rule, and none breaks it:
 
 - the access refusals are fixed config or caller texts, the same for
-  every resolution cause;
+  every resolution cause, and annotate's admin-only refusal is the fixed
+  `admin caller required`;
 - a caller-resolution read failure wraps the store error under a fixed
   prefix and never carries the declared value;
 - the fail-closed error is fixed text and does not wrap them;
@@ -1169,7 +1233,8 @@ this rule, and none breaks it:
 The upgrade done and total counts are message-derived. The query
 refusal and annotate's ingest refusal carry them only for admin and
 open mode; every other caller in a connector deployment gets the bare
-`upgrade in progress`, as in status (§9).
+`upgrade in progress`, as in status (§9), or, on annotate,
+`admin caller required` (§8).
 
 ## 11. Cursors
 
@@ -1199,13 +1264,13 @@ either: every page filters by it under the presenter's decision.
 | Chunkify (`foldItemHits` → `readChunkifySnapshot` → `ReadChunkifySnapshot`) | Chunk lookup on the chunk's (source, scope); item hydration on each item's | Enforced |
 | Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits` → `LexicalSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Same statement as the full-text match, before `LIMIT`; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
-| `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement | Enforced |
+| `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement; behind the admin-only check (§8) | Enforced; admin only in a connector deployment or under a config error |
 | `Status` conversation rows (`Deployment.StatusAudience` → `store.ConversationStatusRows`) | The caller's store restriction in the row read's WHERE; no read for a refused caller | Enforced |
 | `Status` admin-only fields (upgrade done and total, counted upgrade reasons, row `lag`, connector `request_counts`, DM-list warning `poster_ids`) | `withholdAdminOnly` in `core.Status`, for every audience but admin and open mode | Enforced |
 | Poster conversations (`PosterConversations` / `PosterConversationsStateDir` → `store.ListPosterConversations`) | The caller's store restriction on the conversation's (instance, native ID) in the read's WHERE, before the keyset `LIMIT` | Enforced |
 | Conversation members (`ConversationMembers` / `ConversationMembersStateDir` → `store.ListConversationMembers`) | The same restriction in the member read's WHERE, before the keyset `LIMIT`; one statement for invisible and nonexistent, no existence probe | Enforced |
 | Query and annotate refusal texts, upgrade counts | The read gate's audience, passed to the availability and ingest refusals | Enforced |
-| MCP query and annotate (serve closures, both transports) and CLI `query`, `annotate` | Pass `GatedVisibility`; in a connector deployment core takes the caller-derived decision per request (§2b) | Enforced in core |
+| MCP query and annotate (serve closures, both transports) and CLI `query`, `annotate` | Pass `GatedVisibility`; in a connector deployment core takes the caller-derived decision per request (§2b), after annotate's admin-only check (§8) | Enforced in core |
 | MCP `recall_poster_conversations`, `recall_conversation_members` (serve closures, both transports) and CLI `poster conversations`, `conversation members` | Pass `GatedVisibility`; core takes the caller-derived decision per request (§9a) | Enforced in core |
 | MCP status (serve closure, both transports) and CLI `status` | Pass the caller's declaration; core builds the audience per request (§9) | Enforced in core |
 | Operator forget (`recall ingest slack forget` → `serve.ForgetSlackChannel` → `ListItemIdentifiersBySourceScopeWithin`) | Enumeration WHERE, behind the admin check on every `recall ingest …` command ([Operator commands](#operator-commands)) | Enforced; admin only in a connector deployment or under a config error, then the command passes open |
@@ -1334,6 +1399,38 @@ they take no decision and read through the unrestricted zero value:
   lookup, including that the probe shares the write transaction.
 - **`internal/serve/forget_visibility_test.go`** pins the operator
   forget path.
+- **§8's admin-only check** is pinned by
+  `internal/core/operator_test.go` (`TestAnnotateAdminOnly_ByMode`:
+  every mode, way of carrying the deployment and declaration, a declared
+  bot included, through both entry points: only admin writes outside
+  open mode, and under a config error admin gets the gate's config
+  refusal), `internal/core/access_test.go`
+  (`TestAccessGate_RefusalTable`: outside open mode an undeclared
+  annotate by either reference form gets the admin-only refusal ahead
+  of the caller gate and of a closed ingest gate, writing and logging
+  nothing; `TestAccessGate_RunsBeforeEverythingElse`: the refusal ahead
+  of request validation and opening the store),
+  `internal/core/upgrade_refusal_redaction_test.go` (a non-admin's
+  annotate in a connector deployment, alone or under combined gates,
+  gets the admin-only refusal ahead of the ingest gate, never its
+  reason, upgrade or not), `internal/core/access_precedence_test.go`
+  (`TestCallerGate_EveryEntryPointPassesTheDeclaration`: a wrong
+  secret's annotate gets the admin-only refusal, with and without
+  `visibility.yaml`; `TestCallerGate_NotRecognizedBeforeAvailability`
+  pins the caller gate ahead of availability on the read entry points
+  only, and on annotate's two entry points runs just the control,
+  admin passing the admin-only check and the caller gate to the closed
+  ingest gate's refusal), and on both surfaces by
+  `test/acceptance/annotate_admin_only_test.go`
+  (`TestAnnotateAdminOnly_BotRefusedAdminWritesBotStillFilters`: an
+  accepted bot's annotate by internal ID refused with the same bytes on
+  CLI and MCP and nothing written; admin, as setup, annotating an item
+  the bot can read and one it cannot; the bot's tag filter then
+  returning only the item it can read and admin's both, with equivalent
+  pages on both surfaces), `test/acceptance/caller_refusal_test.go`,
+  `test/acceptance/connector_deployment_refusal_test.go`,
+  `test/acceptance/mcp_stdio_test.go`, `test/acceptance/slack_dm_test.go`
+  and the visibility matrix below.
 - **§2a** is pinned by `internal/config/visibility_test.go` (the
   path helper, defaults, every invalid class, problem precedence and
   the cross-file rule), `internal/core/deployment_test.go` and
@@ -1349,8 +1446,10 @@ they take no decision and read through the unrestricted zero value:
   annotate, through both of its entry points, under the gated decision,
   for every caller state of the testkit caller roster in an enforced
   deployment and in every other deployment state, with the admin-only
-  populations present. It also pins that a zero deployment, gated or as
-  an option, refuses every call, and that an option only narrows.
+  populations present; outside open mode every annotate but admin's gets
+  the admin-only refusal and writes nothing. It also pins that a zero
+  deployment, gated or as an option, refuses every call, and that an
+  option only narrows.
   `internal/store/fresh_memberships_test.go` pins the fresh-membership
   read and its read-only twin: each snapshot state, the age boundary,
   partial reports, no caching across an applied change, and a missing
@@ -1371,12 +1470,15 @@ they take no decision and read through the unrestricted zero value:
   conversation's visible items; unscoped, a member's lexical read of
   its conversation's token reaches that conversation and a
   non-member's page is empty, byte-identical (apart from `request_id`)
-  to the page for a token no item carries; invisible annotate targets
-  look nonexistent and nothing is written (§8); refused callers get the
-  fixed text on both surfaces, with no `request_id` or declared value,
-  and a wrong admin secret is byte-identical to an unknown poster ID
-  (§10); a replayed cursor returns only the presenter's visible results
-  (§11), and a cursor issued by one operation is rejected by every
+  to the page for a token no item carries; admin's annotate by both
+  forms writes, and every other caller's gets exactly
+  `admin caller required` on both surfaces, the same bytes for a target
+  it sees, one it does not and a nonexistent reference, with nothing
+  written (§8); refused callers get the fixed text on both surfaces,
+  with no `request_id` or declared value, and a wrong admin secret is
+  byte-identical to an unknown poster ID (§10); a replayed cursor
+  returns only the presenter's visible results (§11), and a cursor
+  issued by one operation is rejected by every
   other; a ranked replay reaches some of those results, except a
   hybrid one, which may legitimately be empty: hybrid fuses ranks over
   the presenter's visible results only, so they can all score above a
@@ -1385,9 +1487,11 @@ they take no decision and read through the unrestricted zero value:
   effect on the next query (§2b); a missing `visibility.yaml` refuses
   non-admin message reads while admin, poster reads and status keep
   working, an invalid config stops serve from starting and the CLI
-  refuses message reads and annotate with the same bytes for every
-  caller (admin, an accepted bot, nothing declared, an unrecognized ID,
-  the wrong secret) while poster reads and status keep working (§2a),
+  refuses message reads with the same bytes for every caller (admin, an
+  accepted bot, nothing declared, an unrecognized ID, the wrong secret),
+  and annotate with the config error for admin and
+  `admin caller required` for every other caller, while poster reads and
+  status keep working (§2a),
   and the refused `query_log` rows follow the query-log switch; a JSONL
   record with `:` in an ID, appended with the harness's
   `AppendMalformedRecord`, is refused as a malformed source with its

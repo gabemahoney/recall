@@ -12,9 +12,9 @@ package main
 // (group bits, or a parse failure) and an insecure admin secret (every
 // testkit.WeakSecretKinds kind). Every outcome is compared with the same
 // invocation's outcome with no secrets file, after a warm-up pass (the
-// first connector-deployment invocation sets the latch, a first annotate
-// adds what a repeat reports as a no-op), with request_id values and
-// printed cursors normalised.
+// first connector-deployment invocation sets the latch, a first open-mode
+// annotate adds what a repeat reports as a no-op), with request_id values
+// and printed cursors normalised.
 //
 //   - Connector deployment (Epic 10's connector fixture over instance
 //     data): the readers, `query` (browse, --json, lexical), `annotate`,
@@ -22,7 +22,8 @@ package main
 //     conversations` and `conversation members`, and `ingest slack
 //     forget` through its admin gate, write exactly one line,
 //     `recall: <fixed message>`, ahead of their unchanged stderr, so the
-//     read comes before the access gate's or the admin gate's refusal;
+//     read comes before the access gate's or the admin gate's refusal
+//     (annotate, admin only since b.hat, gets the admin gate's);
 //     every reader but status keeps its stdout and exit code. The
 //     rejection message names the path and the problem (and the line of
 //     a parse failure); the insecure one is
@@ -36,10 +37,10 @@ package main
 //     the table "admin secret: <state>" comes right after the
 //     config-problem line, the undeclared caller's block reads
 //     `missing`, and stderr is the fixed line for rejected and insecure
-//     and empty otherwise. `query`, `annotate` and the membership reads
-//     write the fixed line first, then their unchanged config-error
-//     refusal, with the refusal's exit code and empty stdout;
-//     `ingest slack forget` writes it ahead of its unchanged
+//     and empty otherwise. `query` and the membership reads write the
+//     fixed line first, then their unchanged config-error refusal, with
+//     the refusal's exit code and empty stdout; `annotate` (admin only,
+//     b.hat) and `ingest slack forget` write it ahead of their unchanged
 //     "admin caller required" refusal.
 //   - Open mode (a loaded legacy corpus, no connectors.yaml): with a
 //     rejected file (default location and override), an insecure file
@@ -291,7 +292,8 @@ func topLevelKeysInOrderSR(t *testing.T, js string) []string {
 // after config_problem in --json and its line right after the
 // config-problem line in the table; query, annotate, the membership
 // reads and ingest slack forget write the fixed line ahead of their
-// unchanged refusal.
+// unchanged refusal (annotate's and ingest slack forget's: "admin caller
+// required").
 func TestSecretsReaders_ConfigError(t *testing.T) {
 	isolateConnectorCLI(t)
 	stateDir := t.TempDir()
@@ -301,23 +303,27 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 		{"query", []string{"query"}},
 		{"query json", []string{"query", "--json"}},
 		{"query lexical", []string{"query", configErrorQueryText, "--mode", "lexical"}},
-		{"annotate", []string{"annotate", "1", "--tag", annotateTagSR}},
 		{"poster conversations", []string{"poster", "conversations", testkit.ContractPosterID}},
 		{"conversation members", []string{"conversation", "members", testkit.ContractConversationRef, "--json"}},
 	}
 	// Undeclared, so the admin gate's refusal rather than the config
-	// error's.
-	operator := invocationSR{"ingest slack forget", []string{"ingest", "slack", "forget", testkit.NonexistentConversation}}
-	base := baselineSR(t, stateDir, append(append([]invocationSR(nil), refused...), operator))
+	// error's: ingest slack forget, and annotate, admin only (b.hat).
+	operators := []invocationSR{
+		{"annotate", []string{"annotate", "1", "--tag", annotateTagSR}},
+		{"ingest slack forget", []string{"ingest", "slack", "forget", testkit.NonexistentConversation}},
+	}
+	base := baselineSR(t, stateDir, append(append([]invocationSR(nil), refused...), operators...))
 	for _, inv := range refused {
 		if b := base[inv.name]; b.code == 0 || b.stdout != "" || !strings.HasPrefix(b.stderr, "recall: connectors config ") || strings.Count(b.stderr, "\n") != 1 {
 			t.Fatalf("test-setup: %s with no secrets file is not the one-line config-error refusal: %+v", inv.name, b)
 		}
 	}
-	if b := base[operator.name]; b.code == 0 || b.stdout != "" || b.stderr != "recall: "+core.RefusalAdminCallerRequired+"\n" {
-		t.Fatalf("test-setup: %s with no secrets file is not the admin gate's refusal: %+v", operator.name, b)
+	for _, op := range operators {
+		if b := base[op.name]; b.code == 0 || b.stdout != "" || b.stderr != "recall: "+core.RefusalAdminCallerRequired+"\n" {
+			t.Fatalf("test-setup: %s with no secrets file is not the admin gate's refusal: %+v", op.name, b)
+		}
 	}
-	refused = append(refused, operator)
+	refused = append(refused, operators...)
 
 	cases := []secretsProbeSR{
 		{
