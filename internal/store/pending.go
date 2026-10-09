@@ -103,9 +103,10 @@ type PendingRow struct {
 // simple: pending → in_progress → done|failed|(back to pending on
 // retry). No distributed-lock ambition; the pod is single-process.
 //
-// The `exclude` slice is a small allowlist of row IDs the caller
-// wants to skip (used to honour in-memory retry backoff). Callers
-// with no backoff set pass a nil slice.
+// The `exclude` slice is a small list of row IDs the caller wants to
+// skip (used to honour in-memory retry backoff). It becomes one SQL
+// variable per ID, so callers keep it small. Callers with no backoff
+// set pass a nil slice.
 func (s *Store) ClaimPending(ctx context.Context, kind coretype.PendingKind, exclude []int64) (PendingRow, bool, error) {
 	if kind == "" {
 		return PendingRow{}, false, fmt.Errorf("store.ClaimPending: empty kind")
@@ -185,13 +186,36 @@ func (s *Store) RetryPending(ctx context.Context, id int64) error {
 	return nil
 }
 
+// RetryPendingLast is RetryPending that also moves the row behind
+// every other pending row of its kind. ClaimPending takes the oldest
+// enqueued_at first, so a row retried in place stays at the head of
+// its queue: when a few head rows keep failing and one pass over them
+// outlasts their backoff, no younger row is ever claimed (b.pg9).
+// RetryPendingLast sets the row's enqueued_at to one second past the
+// newest pending row of its kind (never earlier than its own value),
+// so every row already pending is claimed before it. enqueued_at is
+// only a claim-order key; nothing else reads it.
+func (s *Store) RetryPendingLast(ctx context.Context, id int64) error {
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE pending_work
+		SET status = 'pending',
+		    enqueued_at = MAX(enqueued_at, COALESCE((
+		        SELECT MAX(p.enqueued_at) + 1 FROM pending_work p
+		        WHERE p.status = 'pending' AND p.kind = pending_work.kind), 0))
+		WHERE id = ? AND status = 'in_progress'`,
+		id,
+	); err != nil {
+		return fmt.Errorf("store.RetryPendingLast: %w", err)
+	}
+	return nil
+}
+
 // FailPending marks a claimed row 'failed' — a terminal state
 // reserved for classes of error the worker knows will never succeed
-// on retry (e.g. malformed payload). Recall v1's embed worker does
-// not currently drive this path (typed-unreachable and
-// deleted-item are the only observed failure modes, and both have
-// non-terminal handling); it exists so future kinds have a
-// grep-visible terminal transition.
+// on retry: a malformed payload, or a summary row whose backend keeps
+// rejecting its own request (the summary worker's rejection cap,
+// internal/worker/retry.go). The embed and chunk workers drive it only
+// for a malformed payload.
 func (s *Store) FailPending(ctx context.Context, id int64) error {
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE pending_work SET status = 'failed' WHERE id = ? AND status IN ('in_progress','pending')`,

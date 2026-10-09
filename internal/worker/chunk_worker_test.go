@@ -27,9 +27,9 @@
 package worker_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -755,9 +755,12 @@ func TestChunkWorker_DrainN_ProcessesAtMostN(t *testing.T) {
 // TestChunkWorker_MalformedPayload_DeadLetters covers the sentinel
 // errChunkMalformedPayload path: an undecodable or missing-field
 // pending_chunk payload transitions to 'failed' via FailPending, not
-// 'pending' via RetryPending — the terminal dead-letter contract.
+// back to 'pending' — the terminal dead-letter contract — and each
+// one gets a line in the worker's log.
 func TestChunkWorker_MalformedPayload_DeadLetters(t *testing.T) {
 	h := newChunkHarness(t)
+	var log bytes.Buffer
+	h.wrk = newPolicyChunkWorker(t, h, worker.ChunkOptions{Resolver: h.rec, Clock: newFakeClock(), Log: &log})
 	// A well-formed sequence alongside so the drain does more than
 	// dead-letter — the good rows still land in 'done'.
 	h.seedChunkSequence([]testkit.ChunkMsgSpec{
@@ -792,6 +795,9 @@ func TestChunkWorker_MalformedPayload_DeadLetters(t *testing.T) {
 	}
 	if c.Failed != 3 {
 		t.Fatalf("Failed = %d, want 3", c.Failed)
+	}
+	if got := linesWith(log.String(), "malformed payload, marked failed"); len(got) != 3 {
+		t.Fatalf("malformed-payload lines = %d, want 3; log:\n%s", len(got), log.String())
 	}
 	// A second Drain is a no-op — the 'failed' rows are terminal.
 	stats2, err := h.wrk.Drain(h.ctx)
@@ -1008,101 +1014,6 @@ func TestChunkWorker_NilResolver_DropsBoundaries(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("chunks = %d, want 0 (nil resolver drops boundaries)", n)
 	}
-}
-
-// TestChunkWorker_ResolverError_RetriesRow_NoChunkWritten pins the
-// error-propagation contract: a Resolver that returns a typed llm
-// error must route the pending row through RetryPending (not
-// FailPending) so a transient LLM outage does not dead-letter valid
-// chunker work. No chunk row is written when the resolver errors.
-func TestChunkWorker_ResolverError_RetriesRow_NoChunkWritten(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	s, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
-		t.Fatalf("SetActiveModelID: %v", err)
-	}
-	tbl, _ := fake.NewConceptTable(map[string][]string{"chunker": {"chunker"}})
-	emb, _ := fake.New(tbl)
-
-	failing := &failingResolver{err: errors.New("synthetic llm outage")}
-	w, err := worker.NewChunkWorker(worker.ChunkOptions{
-		Store:       s,
-		Embedder:    emb,
-		Resolver:    failing,
-		Clock:       newFakeClock(),
-		BaseBackoff: 10 * time.Millisecond,
-		MaxBackoff:  10 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewChunkWorker: %v", err)
-	}
-
-	specs := []testkit.ChunkMsgSpec{
-		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0},
-		{Author: testkit.ChunkAuthorBeta, Text: testkit.ChunkTextB, OffsetFromBase: worker.ChunkBorderlineGapThreshold + 5*time.Minute},
-	}
-	items := testkit.BuildChunkSequence(specs)
-	for _, it := range items {
-		it.ID = 0
-		payload, _ := json.Marshal(map[string]string{
-			"source":      it.Source,
-			"external_id": it.ExternalID,
-		})
-		if _, err := s.InsertItem(ctx, it, store.PendingWork{
-			Kind:        coretype.PendingChunk,
-			PayloadJSON: string(payload),
-			EnqueuedAt:  it.Timestamp,
-		}); err != nil {
-			t.Fatalf("InsertItem: %v", err)
-		}
-	}
-
-	stats, err := w.Drain(ctx)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if stats.Processed != 0 || stats.Failed == 0 {
-		t.Fatalf("Drain stats = %+v, want Failed>0, Processed=0 (resolver error → retry)", stats)
-	}
-	if failing.calls.Load() == 0 {
-		t.Fatalf("resolver Complete calls = 0, want >= 1")
-	}
-	// Rows must be back in 'pending' (RetryPending path), NOT 'failed'
-	// (FailPending is reserved for terminal malformed payloads).
-	c, err := s.CountPending(ctx, coretype.PendingChunk)
-	if err != nil {
-		t.Fatalf("CountPending: %v", err)
-	}
-	if c.Failed != 0 {
-		t.Fatalf("Failed = %d, want 0 (resolver errors are retryable, not terminal)", c.Failed)
-	}
-	if c.Pending == 0 {
-		t.Fatalf("Pending = 0, want >= 1 (rows should be back on the queue for retry)")
-	}
-	var n int
-	if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks`).Scan(&n); err != nil {
-		t.Fatalf("count chunks: %v", err)
-	}
-	if n != 0 {
-		t.Fatalf("chunks = %d, want 0 (resolver error must not write a chunk)", n)
-	}
-}
-
-// failingResolver returns a fixed error from every Resolve call. Used
-// to prove the RetryPending contract on tier-2 outage.
-type failingResolver struct {
-	err   error
-	calls atomic.Int32
-}
-
-func (f *failingResolver) Resolve(_ context.Context, _ []worker.UnresolvedBoundary) ([]worker.BoundaryVerdict, error) {
-	f.calls.Add(1)
-	return nil, f.err
 }
 
 // TestChunkWorker_Tier1Resolvable_ZeroResolverDispatch pins the

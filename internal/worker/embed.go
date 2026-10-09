@@ -198,6 +198,12 @@ type Worker struct {
 type backoffEntry struct {
 	notBefore time.Time
 	attempts  int
+	// rejections counts the attempts that ended in a rejection of the
+	// row's own, and confirmed records that one was confirmed as such
+	// (retry.go). Only the summary worker sets them; it caps
+	// rejections.
+	rejections int
+	confirmed  bool
 }
 
 // New constructs a Worker. The Store and Embedder are required; a

@@ -20,14 +20,19 @@
 //     raw SQL rewrite of constituent_item_ids on an already-written
 //     chunk row; the worker treats the sentinel as a complete-no-op
 //     (row → done, no write).
-//   - No-retry on malformed LLM response: llmfake.WithMalformedResponse
-//     causes ProcessOne to observe EXACTLY ONE Complete call, route the
-//     row to RetryPending (not FailPending), and write nothing.
-//   - Malformed pending payload → FailPending (terminal).
+//   - No in-line retry on malformed LLM response:
+//     llmfake.WithMalformedResponse causes ProcessOne to observe EXACTLY
+//     ONE Complete call, put the row back to pending, and write
+//     nothing. When such rejections count and fail the row is pinned in
+//     retry_test.go (TestSummaryWorker_RowFailurePolicy,
+//     TestSummaryWorker_RejectionCountsOnlyOnceConfirmed).
+//   - Malformed pending payload → FailPending (terminal), with one log
+//     line per row.
 //   - Missing chunk (deleted between enqueue and drain) → complete-no-op.
 package worker_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,6 +63,7 @@ type summaryTestHarness struct {
 	llm   *llmfake.Client
 	gen   *worker.LLMSummaryGenerator
 	wrk   *worker.SummaryWorker
+	log   bytes.Buffer // wrk's log
 }
 
 // newSummaryHarness builds the store + chunk worker + summary worker
@@ -76,28 +82,29 @@ func newSummaryHarness(tb testing.TB, llmOpts ...llmfake.Option) *summaryTestHar
 	if err != nil {
 		tb.Fatalf("NewLLMSummaryGenerator: %v", err)
 	}
-	sw, err := worker.NewSummaryWorker(worker.SummaryOptions{
-		Store:       ch.store,
-		Generator:   gen,
-		Clock:       newFakeClock(),
-		BaseBackoff: 10 * time.Millisecond,
-		MaxBackoff:  10 * time.Millisecond,
-	})
-	if err != nil {
-		tb.Fatalf("NewSummaryWorker: %v", err)
-	}
 	// Attach the chunk-drain helper by exposing the whole chunkHarness
 	// via composition: return a summary harness whose fields include
 	// pointers back to the chunker's store + worker. The chunker is
 	// invoked directly from tests below.
-	return &summaryTestHarness{
+	h := &summaryTestHarness{
 		tb:    tb,
 		ctx:   ch.ctx,
 		store: ch.store,
 		llm:   client,
 		gen:   gen,
-		wrk:   sw,
 	}
+	h.wrk, err = worker.NewSummaryWorker(worker.SummaryOptions{
+		Store:       ch.store,
+		Generator:   gen,
+		Clock:       newFakeClock(),
+		BaseBackoff: 10 * time.Millisecond,
+		MaxBackoff:  10 * time.Millisecond,
+		Log:         &h.log,
+	})
+	if err != nil {
+		tb.Fatalf("NewSummaryWorker: %v", err)
+	}
+	return h
 }
 
 // seedAndChunk seeds `specs` through the chunk-worker pipeline and
@@ -386,13 +393,14 @@ func TestSummaryWorker_RebuildReplacement_SecondValueGone(t *testing.T) {
 	}
 }
 
-// TestSummaryWorker_MalformedLLMResponse_NoRetry_RetryPending is the
+// TestSummaryWorker_MalformedLLMResponse_OneCall_BackToPending is the
 // no-in-line-retry proof: with WithMalformedResponse installed, a
-// single ProcessOne must observe EXACTLY ONE Complete call, route the
-// pending row through RetryPending (not FailPending), and leave
-// topic_summary empty. The row is NOT dead-lettered — a bad response
-// is a transient class of failure per the llm-package contract.
-func TestSummaryWorker_MalformedLLMResponse_NoRetry_RetryPending(t *testing.T) {
+// single ProcessOne must observe EXACTLY ONE Complete call, put the
+// pending row back to pending, and leave topic_summary empty. A
+// malformed response is a rejection (retry.go): one attempt never
+// fails the row; MaxRejectedAttempts confirmed ones do
+// (TestSummaryWorker_RowFailurePolicy).
+func TestSummaryWorker_MalformedLLMResponse_OneCall_BackToPending(t *testing.T) {
 	h := newSummaryHarness(t, llmfake.WithMalformedResponse())
 	chunkIDs := h.seedAndChunk(twoChunkSpecs())
 	chunkID := chunkIDs[0]
@@ -412,11 +420,11 @@ func TestSummaryWorker_MalformedLLMResponse_NoRetry_RetryPending(t *testing.T) {
 		t.Fatalf("llm Recorded calls = %d, want 1 (no in-line retry on malformed response)", len(rec))
 	}
 
-	// Row routed through RetryPending, not FailPending. Failed==0
-	// distinguishes the two paths.
+	// Row back to pending, not failed: one rejected attempt never
+	// fails a row.
 	p, f, d := h.pendingSummaryCounts()
 	if f != 0 {
-		t.Fatalf("Failed = %d, want 0 (malformed response is retryable, not terminal)", f)
+		t.Fatalf("Failed = %d, want 0 (one malformed response never fails the row)", f)
 	}
 	if p == 0 {
 		t.Fatalf("Pending = 0, want >= 1 (row must be back on the queue for retry)")
@@ -431,11 +439,11 @@ func TestSummaryWorker_MalformedLLMResponse_NoRetry_RetryPending(t *testing.T) {
 	}
 }
 
-// TestSummaryWorker_LLMTransportError_RetryPending_NoWrite mirrors the
+// TestSummaryWorker_LLMTransportError_BackToPending_NoWrite mirrors the
 // malformed-response test for a transport-class error: an injected
-// *llm.UnreachableError must also route the row to RetryPending with
-// no partial write. Same one-Complete-call bound as the malformed path.
-func TestSummaryWorker_LLMTransportError_RetryPending_NoWrite(t *testing.T) {
+// *llm.UnreachableError must also put the row back to pending with no
+// partial write. Same one-Complete-call bound as the malformed path.
+func TestSummaryWorker_LLMTransportError_BackToPending_NoWrite(t *testing.T) {
 	inj := &llm.UnreachableError{Op: "complete", Err: errors.New("synthetic outage")}
 	h := newSummaryHarness(t, llmfake.WithCompleteError(inj))
 	chunkIDs := h.seedAndChunk(twoChunkSpecs())
@@ -524,8 +532,9 @@ func TestSummaryWorker_Singleton_CompleteNoOp_NoWrite(t *testing.T) {
 // TestSummaryWorker_MalformedPayload_FailPending covers the terminal
 // dead-letter path: a pending_summary row whose payload is not valid
 // JSON, or which is missing chunk_id, transitions to Failed via
-// FailPending. Not retryable — a bad payload cannot ever succeed. No
-// llm.Complete call happens.
+// FailPending, and each one gets a line in the worker's log. Not
+// retryable — a bad payload cannot ever succeed. No llm.Complete call
+// happens.
 func TestSummaryWorker_MalformedPayload_FailPending(t *testing.T) {
 	h := newSummaryHarness(t)
 
@@ -553,6 +562,9 @@ func TestSummaryWorker_MalformedPayload_FailPending(t *testing.T) {
 	}
 	if got := len(h.llm.Recorded()); got != 0 {
 		t.Fatalf("llm Recorded = %d after malformed payloads, want 0 (worker never reaches generator)", got)
+	}
+	if got := linesWith(h.log.String(), "recall summary worker: row ", ": malformed payload, marked failed"); len(got) != 3 {
+		t.Fatalf("malformed-payload lines = %d, want 3; log:\n%s", len(got), h.log.String())
 	}
 	// A second Drain is a no-op — Failed rows are terminal.
 	stats2, err := h.wrk.Drain(h.ctx)

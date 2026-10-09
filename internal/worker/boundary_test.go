@@ -4,8 +4,10 @@
 //   - Exactly ONE llm.Complete call per Resolve (batched dispatch).
 //   - Deterministic split/no-split extraction from canned model
 //     responses.
-//   - Length invariant enforcement: short/long/missing/duplicate/
-//     out-of-range echoed indices produce a typed local error.
+//   - The response budget (MaxTokens, llama-server's n_predict) grows
+//     with the batch: 32 tokens plus 32 per boundary.
+//   - Length invariant enforcement: short/long/duplicate/out-of-range
+//     echoed indices produce an error wrapping errVerdictMismatch.
 //   - Error propagation without retry: an llm typed error surfaces
 //     untouched so errors.As on the pointer type succeeds.
 //   - Empty input short-circuits without touching the client.
@@ -22,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,6 +154,36 @@ func TestLLMBoundaryResolver_SplitNoSplit_DeterministicFromCannedResponse(t *tes
 	}
 }
 
+// TestLLMBoundaryResolver_MaxTokens_GrowWithBatch pins the response
+// budget the resolver asks the model for: 32 tokens for the envelope
+// plus 32 per boundary, 160 for a full call of BoundaryBatchMaxForTest,
+// so a runaway decode is cut off within seconds on a CPU-only chunker
+// rather than outlasting the llm client's timeout.
+func TestLLMBoundaryResolver_MaxTokens_GrowWithBatch(t *testing.T) {
+	for _, n := range []int{1, 2, worker.BoundaryBatchMaxForTest} {
+		t.Run(fmt.Sprintf("%d_boundaries", n), func(t *testing.T) {
+			decisions := make([]string, n)
+			for i := range decisions {
+				decisions[i] = fmt.Sprintf(`{"index":%d,"split":false}`, i+1)
+			}
+			stub := &stubLLMClient{response: `{"decisions":[` + strings.Join(decisions, ",") + `]}`}
+			r, err := worker.NewLLMBoundaryResolver(stub)
+			if err != nil {
+				t.Fatalf("NewLLMBoundaryResolver: %v", err)
+			}
+			if _, err := r.Resolve(context.Background(), borderlineBoundaries(n)); err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			stub.mu.Lock()
+			got := stub.captured.MaxTokens
+			stub.mu.Unlock()
+			if want := 32 + 32*n; got != want {
+				t.Fatalf("Complete MaxTokens = %d, want %d (32 + 32 per boundary)", got, want)
+			}
+		})
+	}
+}
+
 // TestLLMBoundaryResolver_UnorderedIndices_SortedIntoInputOrder pins
 // the sort-by-echoed-index step: the model is free to emit decisions
 // in any order (the schema does not force one), and the resolver
@@ -256,7 +289,9 @@ func TestLLMBoundaryResolver_LLMError_PropagatesUntouched(t *testing.T) {
 // length/uniqueness/range invariants the resolver enforces on the
 // model's echoed indices. Each sub-case pins one violation the
 // GBNF-constrained decode should have made impossible but which the
-// resolver still refuses defensively.
+// resolver still refuses defensively, with an error wrapping
+// errVerdictMismatch, which the ChunkWorker treats as a rejection and
+// bisects around (TestChunkWorker_LLMResolverVerdictMismatch_Bisects).
 func TestLLMBoundaryResolver_IndexValidation(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -288,8 +323,8 @@ func TestLLMBoundaryResolver_IndexValidation(t *testing.T) {
 			stub := &stubLLMClient{response: c.response}
 			r, _ := worker.NewLLMBoundaryResolver(stub)
 			_, err := r.Resolve(context.Background(), borderlineBoundaries(2))
-			if err == nil {
-				t.Fatalf("Resolve: want validation error, got nil")
+			if !errors.Is(err, worker.ErrVerdictMismatchForTest) {
+				t.Fatalf("Resolve: err = %v, want one wrapping errVerdictMismatch", err)
 			}
 			if got := stub.completeCalls.Load(); got != 1 {
 				t.Fatalf("Complete calls = %d, want 1 (no retry on validation failure)", got)

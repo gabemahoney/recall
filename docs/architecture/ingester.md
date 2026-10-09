@@ -487,15 +487,24 @@ For each `pending_chunk` row the ChunkWorker:
    embedder sidecar the embed worker uses). Tier-1 splits at each
    unresolved boundary, so each side becomes its own chunk when it holds
    two or more items; only a one-item side stays a singleton. Before any
-   chunk is written, unresolved boundaries are forwarded to the optional
-   tier-2 LLM `Resolver` (E8): a no-split verdict merges the two spans, a
-   split verdict keeps them apart, and an error sends the row to retry.
-   Without a Resolver, the split stands.
-5. Marks the `pending_chunk` row complete (or retries on transient failure).
+   chunk is written, unresolved boundaries are sent in order to the
+   optional tier-2 LLM `Resolver` (E8), at most four (and 1,800
+   bytes of rendered items) per request: a
+   no-split verdict merges the two spans and a split verdict keeps them
+   apart. Without a Resolver, the split stands. A rejected Resolver
+   request is bisected, and a span whose chunk text the embedder rejects
+   is halved where it can be
+   ([Failures and retries](#failures-and-retries)); any other error
+   sends the row to retry, which keeps the verdicts already given and
+   the spans already written.
+5. Marks the `pending_chunk` row complete or sends it back to retry.
+   Only a row whose payload does not decode is marked `failed`
+   ([Failures and retries](#failures-and-retries)).
 
-The worker is structurally isomorphic to the embed worker: same
-`Start` / `Stop` / `Drain` lifecycle, same in-memory exponential backoff,
-same `RequeueInProgress` backstop on restart.
+The worker has the embed worker's shape: the same `Start` / `Stop` /
+`Drain` lifecycle, an in-memory exponential backoff per row, and the same
+`RequeueInProgress` backstop on restart. Its failure policy differs
+([Failures and retries](#failures-and-retries)).
 
 ### Idempotency and serialization
 
@@ -513,8 +522,175 @@ lock is shared by the `Start` pool and any concurrent `Drain` / `DrainN` /
 `ProcessOne` caller. Two rows that share a source+scope can't both see the
 same items as uncovered. As a consequence, a pool size above one doesn't
 parallelize chunk derivation (the default pool is one goroutine). The lock
-covers one worker instance only. Two processes chunking the same database
-isn't a supported deployment.
+is held for a whole attempt, Resolver requests included, so a long
+uncovered backlog holds up every other conversation's derivation: on the
+CPU-only chunker, ~150 unresolved boundaries take ~38 requests, about 15
+minutes (Tier-2 requests in
+[Failures and retries](#failures-and-retries)). The lock covers one
+worker instance only. Two processes chunking the same database isn't a
+supported deployment.
+
+### Failures and retries
+
+The policy is in `internal/worker/retry.go`, whose header is its full
+statement. The ChunkWorker shares it with the summary worker, which
+drains `pending_summary` rows into chunk topic summaries. The embed
+worker keeps its own policy: it fails a row only for a malformed
+payload, retries every other failure in place without limit, and logs
+nothing. Every failed attempt of a chunk or summary row is one of three
+kinds:
+
+- **A rejection.** The backend was reached and refused or garbled one
+  request: an LLM or embedder HTTP 400, 413 or 422 (a prompt over the
+  chunker's context, a chunk text over the embedder's limit); an
+  embedder answer that does not decode or has the wrong vector count; a
+  malformed or truncated LLM response; a Resolver answer whose verdicts
+  do not match its boundaries. A row builds the same requests on every
+  attempt, so a rejection of the row's own request repeats.
+- **A malformed payload.** The row is marked `failed` at once.
+- **Anything else**: a backend that is unreachable, times out or
+  answers 5xx, any other 4xx (401, 403, 404 or 405 from a wrong URL or
+  key, 408 or 429 when busy, TEI's 424), a cancelled context, a store
+  error, an untyped error. These fail every row alike until the sidecar
+  or its configuration is fixed, so they are retried without limit and
+  never halve a batch, split a span or count against a row.
+
+**The health breaker.** A backend that refuses every request (a context
+too small for any prompt, the wrong model, an endpoint that answers
+garbage) rejects every row the same way, and must not fail or
+permanently split the whole queue. So a rejection is the row's own only
+when the backend answered another request of the same attempt, or
+answers the probe: a re-send of the latest request it answered. Each
+worker keeps one breaker per backend (the ChunkWorker one for the
+chunker and one for the embedder, the summary worker one for the
+chunker), in one of two states:
+
+- **healthy**: the latest evidence is an answer. An attempt works
+  around its rejections in full. Before it keeps a result that rests on
+  them, it sends the probe if none of its requests was answered. A
+  refused probe turns the breaker refusing, and the attempt keeps
+  nothing for that backend and is retried.
+- **refusing**: the latest probe was refused, or the backend has
+  answered nothing since the worker started. A new worker starts here,
+  with a trial due at once. An attempt stops at its first rejection, one
+  request spent, and is retried, with nothing written or counted for
+  that backend. One trial attempt per minute works around in full, as a
+  healthy one does, so a backend that answers only small requests still
+  proves healthy. Any answer turns the breaker healthy.
+
+A summary worker probe whose chunk has since been dissolved or deleted,
+or is now a singleton, sends nothing and counts as no probe: the
+breaker turns refusing and the row is retried. A probe that fails any
+other way (the backend unreachable) proves nothing and changes no
+state; the attempt is retried.
+
+| Failure | Tier-2 Resolver (chunk) | Embedder (chunk) | Summary |
+|---------|-------------------------|------------------|---------|
+| Rejection, the row's own | Request bisected; a single boundary still rejected stands as a split; the row completes | Span halved; a rejected span or piece of 2 or 3 items is given up; the row completes | Counts toward the row's cap of 3; the third marks it `failed` |
+| Rejection, not confirmed (backend refusing, or the probe could not reach it) | Retried without limit; nothing written | Retried without limit; spans already written stay | Retried without limit; not counted |
+| Anything else | Retried without limit | Retried without limit | Retried without limit |
+
+**Tier-2 requests.** The ChunkWorker sends a job's unresolved boundaries
+to the Resolver in order and recombines the verdicts in order. A request
+takes the next boundaries while they fit both caps: at most four
+(`boundaryBatchMax`) and at most 1,800 bytes of rendered items, both
+items of each boundary with timestamp and author (`boundaryBatchBytes`).
+It always takes at least one, so the job advances. The caps keep each
+request inside the LLM client's 90 s timeout on the documented CPU-only
+chunker (~34 prompt tokens/s), whatever the text. Its tokenizer takes
+~0.4 tokens a byte of prose but makes every digit a token, so IDs,
+hashes and log lines "approach 1 token a byte (measured: 0.93 for random
+digits, 0.82 for hex)": four such boundaries would take ~3,600 prompt
+tokens, ~105 s. Under the byte cap a request takes at most ~2,060 prompt
+tokens, ~61 s, plus at most 160 output tokens, ~8 s, which leaves room
+to wait behind a summary request for the chunker's one slot unless both
+are near their maximum. Ordinary chat still fits four boundaries a
+request. A timeout is an outage, not a rejection, so a request too slow
+for the chunker would fail every attempt. The response budget is
+32 + 32·n tokens for n boundaries, so a runaway decode ends quickly, as
+a truncated response, which is a rejection. A request that fails other
+than by a rejection ends the attempt, but the verdicts the chunker
+already gave are kept in memory and reused by the next attempt that
+meets the same boundaries, between the same items with the same texts
+(an edited item's boundaries are asked again), so a timeout costs one
+request. A
+completed row drops any verdicts still carried for its conversation, so
+a healthy run leaves none. That memory holds at most 1024 verdicts
+(`maxRememberedRuns`; it is emptied when a failed attempt's verdicts
+would overflow it) and is lost on restart.
+
+**Tier-2 bisection.** A rejected request is halved and each half
+resolved in its own request, recursively; a prompt over the chunker's
+context fits once the batch is small enough. A single boundary that is
+still rejected stands as a split, the no-Resolver outcome, so search
+stays correct: the spans on its two sides stay apart. A rejected request
+of n boundaries costs at most 2n−1 requests (seven for four), and an
+attempt sends the chunker at most one probe.
+
+**Embedder halving.** A span whose chunk text the embedder rejects is
+halved into two pieces of at least two items each, in order, and each
+piece is written the same way, recursively. A rejected span or piece of
+two or three items, too small to halve, is given up: its items get no
+chunk, and stay searchable through the item-side retrieval path
+([Relationship to the query path](#relationship-to-the-query-path)).
+The row's other spans are written either way.
+
+**Remembered splits and pieces.** When a row completes, its given-up
+pieces are remembered, and so is every boundary standing as a split
+with one item alone on each side, whether the chunker answered split,
+refused it even alone, or a failed attempt's carried verdict was split:
+those two items get no chunk and stay uncovered, so every later row of
+the conversation derives the boundary again. Later rows re-send neither:
+a remembered boundary stands as a split without a request, and a
+given-up piece's items are left out of every later span, as if covered.
+A split with two or more items on a side, and a merge verdict, need no
+memory: a written chunk covers a side, so the boundary is never derived
+again. Each remembered boundary and piece is keyed by its items' texts
+as well as their IDs (`runKey`), because an edit rewrites an item's
+text in place under the same ID: an edited item's boundaries are new
+ones, asked about again by whichever row meets them first, and a
+given-up piece is forgotten by the first row that finds one of its
+items edited or deleted, so its items are tried again. The memory is
+in-process and lost on restart, and holds at most
+65,536 boundaries and 65,536 pieces (`maxRunSetMembers`, the oldest
+forgotten first; "~20 MB of knownSplits and ~30 MB of givenUp" at
+most). Every row of a conversation meets all of its remembered runs, so
+one holding more than the cap would re-send runs on every row; 65,536
+puts that out of any real conversation's reach. A forgotten one is sent
+once more by the next row of its conversation, which remembers its split
+again, or gives the piece up again if it is still refused.
+
+**Summary rejection cap.** The cap is `DefaultMaxRejectedAttempts` (3).
+Once a row's rejection is confirmed by the probe, its later rejections
+count without another probe while the breaker stays healthy. The count
+is kept in memory, so a restart allows a fresh 3. The summary worker
+makes one request per row and has no workaround.
+
+**Failed rows.** A `failed` row is never claimed again, not even after a
+restart. A `failed` summary row leaves its chunk without a topic
+summary; the chunk itself is still searchable. `recall status` does not
+show failed rows; they appear only in the log and in `pending_work`.
+
+**Retried rows step aside.** `ClaimPending` takes the oldest
+`enqueued_at` first. Every retry goes through `store.RetryPendingLast`,
+which sets the row's `enqueued_at` one second past the newest pending row
+of its kind (never earlier than its own), so a few failing rows at the
+head cannot keep younger rows and other conversations from being
+claimed. `enqueued_at` is only a claim-order key: during a long outage
+the moved values can run ahead of wall time. A chunk or summary claim
+skips at most 256 rows still in backoff (the list becomes one SQL
+variable per ID); a row left off the list sits behind every other
+pending row anyway.
+
+**Logging.** Both workers write lines to `recall serve`'s stderr,
+prefixed `recall chunk worker: ` or `recall summary worker: `: each row
+marked `failed`, each completed chunk row that worked around a
+rejection (the bisected requests, the halved span and every piece given
+up), and retries. Retry lines, those for a backend that appears to
+refuse every request included, are rate-limited to one per minute per
+worker; the next line of any kind reports how many were left out. The
+line formats and what an operator does about them are in
+[Chunk and summary worker log lines](../operator/setup.md#chunk-and-summary-worker-log-lines).
 
 ### Relationship to the query path
 
