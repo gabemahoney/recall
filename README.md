@@ -246,10 +246,14 @@ nothing, so after either run `recall supervise stop`, then the start command.
 
 ### 8. Create the Slack app and get the user token
 
+recall needs exactly one Slack credential: the user token (`xoxp-`) made
+here. It needs no bot token (`xoxb-`) and no app-level token (`xapp-`); do
+not create either, and set no Slack environment variable.
+
 1. At [api.slack.com/apps](https://api.slack.com/apps), choose **Create New
    App**, **From an app manifest**, pick the workspace and paste
-   `slack-connector-app-manifest.yml` from the repo root. Add no scope and no
-   app-level token, and never turn on token rotation.
+   `slack-connector-app-manifest.yml` from the repo root. Add no scope, and
+   never turn on token rotation.
 2. Under **OAuth & Permissions**, install the app as the user whose access
    recall should have (a workspace admin may need to approve it). Copy the
    **User OAuth Token**, which starts `xoxp-`. recall sees what that user sees
@@ -379,6 +383,8 @@ bots would declare one ID. In a git repository, add
 | Symptom | Cause and fix |
 |---------|---------------|
 | Instance `auth`; ingest `not_operational` (`connector instance "work": auth error`) | Slack refused the token, or none was found. Check that `token_key` names the key in the secrets file, the token starts `xoxp-` (a rotating app's `xoxe.xoxp-` fails) and status shows `admin secret: present` (else the file was not loaded). A fixed token is picked up within about 5 minutes, without a restart. |
+| From step 10 on, `recall status` shows ingest `not_operational` with `ingest tail unavailable` | Your shell exports `RECALL_SLACK_APP_TOKEN` or `RECALL_SLACK_BOT_TOKEN`, variables of a legacy Slack path this install does not use. Run `unset RECALL_SLACK_APP_TOKEN RECALL_SLACK_BOT_TOKEN RECALL_SLACK_TOKEN` and remove them from your profile: the `xoxp-` token in the secrets file is the only Slack credential. |
+| `serve.log` has `slack cold-start backfill skipped` with `slackdump not found on PATH` | Expected at serve start, and harmless: that legacy Slack path is not used by the connector. Install no slackdump and set no token for it. |
 | `admin secret: rejected`; stderr `secrets file "<path>" not loaded: group or other permission bits are set` | `chmod 600` the file, then `recall supervise restart serve`. Re-check after every reboot. Other problems are named on the same line; `insecure` means the secret was not made with step 9's command. |
 | Chunking stalls; `chunker.log` has `exceeds the available context size` | Set `--ctx-size 16384` or more in `chunker.args`, then `recall supervise stop` and start again. |
 | `caller identity missing` | No caller was declared. Pass `--principal <instance>:<ID>`, or check the bot's entry with `claude mcp get recall` in its directory and restart the bot. |
