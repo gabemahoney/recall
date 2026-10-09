@@ -32,33 +32,42 @@ package slack
 //
 // # Pass lifecycle
 //
-// The ctx a pass runs on is the tail's per-connection context, so it
-// is cancelled by every reconnect as well as by shutdown. One repair
+// The ctx a pass runs on is the one the tail hands OnConnect: the
+// context of the tail's current SocketConnection. Shutdown cancels
+// it, and so does a reconnect through the tail's supervisor (a new
+// SocketConnection), but slack-go's own reconnects inside one
+// SocketConnection (after a Slack `disconnect` request, a ping
+// timeout or an unexpected close) do not: each fires OnConnect again
+// with the same, still-live ctx. So a pass learns of a reconnect from
+// the pending reconnect below, never from ctx alone. One repair
 // goroutine runs at a time; under the lock (see GapRepairer.mu) a
 // pass ends in one of three ways:
 //
 //   - Hand-over (b.xbc). An OnConnect that arrives while a pass runs,
 //     during its repair or its drain, records its ctx as the pending
-//     reconnect (the latest one wins) and stores gapComplete=false.
-//     The running pass never marks success while a reconnect is
-//     pending: it checks once its repair is done and before each
-//     drained event, and on seeing one it stops and the same
-//     goroutine starts a fresh pass on the pending ctx. `repairing`
+//     reconnect (the latest one wins; after a slack-go reconnect it
+//     is the ctx the pass already runs on) and stores
+//     gapComplete=false. The running pass never marks success while a
+//     reconnect is pending: it checks once its repair is done and
+//     before each drained event, and on seeing one it stops and the
+//     same goroutine starts a fresh pass on the pending ctx. `repairing`
 //     stays true and the undrained buffer stays in place, so the
 //     fresh pass drains it, in arrival order, once it has repaired
 //     the new gap.
 //   - Connection gone (b.6eo). ctx is cancelled and no reconnect is
-//     pending: a reconnect that has not connected yet, or shutdown.
-//     The pass clears `repairing`, so the next OnConnect starts a
-//     fresh pass, and does not mark success (not even when the cancel
-//     lands during the last dispatch, since the closed connection
-//     opened a gap no pass has fetched yet). The undrained buffer is KEPT:
+//     pending: a supervisor reconnect that has not connected yet, or
+//     shutdown. The pass clears `repairing`, so the next
+//     OnConnect starts a fresh pass, and does not mark
+//     success (not even when the cancel lands during the last
+//     dispatch, since the closed connection opened a gap no
+//     pass has fetched yet). The undrained buffer is KEPT:
 //     Run keeps appending behind it (see Buffering) and the next
 //     pass drains all of it once it has repaired. Little is appended
 //     meanwhile: the tail's backlog from the old connection and
 //     connection-lifecycle events, since Slack events flow only on a
-//     connection and every connection fires OnConnect (starting the
-//     next pass) before its first Slack event reaches Run. On
+//     connection and every connection, slack-go's own redials
+//     included, fires OnConnect (starting the next pass) before its
+//     first Slack event reaches Run (see Tail.observeEvent). On
 //     shutdown no next pass comes and the buffer is discarded with
 //     the process; the next serve start's first pass refetches what
 //     it can from the stored HWMs (live dispatch never advances an
@@ -68,7 +77,10 @@ package slack
 //     §4.8).
 //   - Done. ctx is live, no reconnect is pending, the buffer is
 //     empty: clear `repairing` and, if every channel repaired, set
-//     gapComplete.
+//     gapComplete. A pass can end this way while slack-go redials,
+//     since that leaves ctx live: TailConnected stays false until the
+//     redial connects, and the redial's OnConnect then clears
+//     gapComplete and starts the pass that covers the new gap.
 //
 // The pass decides between these under the lock, before each drained
 // event, never during one: a buffered event whose dispatch is under
@@ -289,8 +301,10 @@ func (r *GapRepairer) GapRepairComplete() bool {
 	return r.gapComplete.Load()
 }
 
-// OnConnect is the hook to install on Tail.OnConnect. ctx is the new
-// connection's context. OnConnect stores gapComplete=false, since the
+// OnConnect is the hook to install on Tail.OnConnect. ctx is the
+// tail's connection context: a new one after a supervisor reconnect,
+// the one already in use after a slack-go reconnect (see the file
+// comment, Pass lifecycle). OnConnect stores gapComplete=false, since the
 // gap before this connect is not repaired yet, and makes sure a pass
 // that starts after this connect will run on ctx. It never blocks:
 // the tail runs OnConnect synchronously on its event goroutine.
@@ -419,10 +433,10 @@ func (r *GapRepairer) runRepair(ctx context.Context) bool {
 	allOK := true
 	for _, ch := range eligible {
 		if err := ctx.Err(); err != nil {
-			// The connection ended (a reconnect or shutdown) during
-			// repair — do NOT declare success. gapComplete stays false
-			// until the next connect's pass, here or after the next
-			// serve start, repairs from the HWMs this pass left.
+			// The connection ended (a supervisor reconnect or shutdown)
+			// during repair — do NOT declare success. gapComplete stays
+			// false until the next connect's pass, here or after the
+			// next serve start, repairs from the HWMs this pass left.
 			fmt.Fprintf(r.logSink, "slack gaprepair: cancelled: %v\n", err)
 			r.markFailed()
 			return false
@@ -646,12 +660,12 @@ const drainDispatchTimeout = 10 * time.Second
 
 // dispatchBuffered dispatches one event popped from the buffer, on a
 // ctx detached from ctx's cancellation: the connection closing (a
-// reconnect or shutdown) while the event is in flight does not cut it
-// short. The buffer is kept across reconnects so that its events are
-// not lost (file comment, Pass lifecycle); cutting short the one in
-// flight would lose it all the same, since with a cancelled ctx the
-// channel lookup fails, which drops an event whose payload lacks the
-// channel type, or the store write fails.
+// supervisor reconnect or shutdown) while the event is in flight does
+// not cut it short. The buffer is kept across reconnects so that its
+// events are not lost (file comment, Pass lifecycle); cutting short
+// the one in flight would lose it all the same, since with a
+// cancelled ctx the channel lookup fails, which drops an event whose
+// payload lacks the channel type, or the store write fails.
 //
 // drainDispatchTimeout bounds the dispatch instead, from the moment it
 // starts and whether or not ctx is cancelled meanwhile, so a hung

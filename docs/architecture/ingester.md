@@ -3268,8 +3268,10 @@ The Socket Mode session is driven by [`slack-go/slack`'s
 `socketmode.Client`](https://github.com/slack-go/slack) via a small
 seam defined in [`client.go`](../../internal/ingest/slack/client.go):
 `SocketConnection` is the interface the supervised tail runs against,
-and `SocketFactory` is how a fresh connection is dialed on each
-(re)connect. Production wires the real `socketmode.Client`; tests
+and `SocketFactory` is how the supervisor gets a fresh connection for
+the first connect and each supervisor reconnect; slack-go's own
+redials stay inside one connection (§4.1). Production wires the real
+`socketmode.Client`; tests
 substitute a five-line fake. The seam exists so `tail_test.go` can
 exercise connect / graceful disconnect / dropped-connection reconnect
 scenarios without a live WebSocket.
@@ -3383,10 +3385,33 @@ tail's construction does not depend on the repairer's).
 
 `Tail.observeEvent` in [`tail.go`](../../internal/ingest/slack/tail.go)
 flips `TailConnected` to true on `EventTypeConnected` and invokes the
-OnConnect hook exactly once per successful connect. That means:
+OnConnect hook on that false→true transition only, so once per
+successful connect. It resets the flag to false on
+`EventTypeConnecting`, which slack-go emits before every dial, and on
+the disconnect and error events. The tail reconnects in two ways, and
+the `Connecting` reset is what makes the second fire the hook:
+
+- **Supervisor reconnect.** The connection's `RunContext` returns, or
+  an upgrade-window pause (§7.2) ends it; the supervisor clears the
+  flag and dials a new `SocketConnection`, which gets a new connection
+  context.
+- **slack-go redial.** slack-go (v0.29.0) reconnects on its own inside
+  one `RunContext`, on the same connection context, after a Slack
+  `disconnect` request (Slack refreshes Socket Mode connections every
+  few hours), a ping timeout or an unexpected close, and retries a
+  failed dial with its own backoff. For such a redial it emits only
+  `Connecting` and then `Connected`: it consumes Slack's `disconnect`
+  request itself, so `EventTypeDisconnect` never reaches the tail, and
+  only the `Connecting` reset clears the flag before the `Connected`.
+
+A failed dial emits `Connecting` and then `ConnectionError`, never
+`Connected`, so it fires nothing, and the retry that connects fires
+the hook once. What `TailConnected` reads while slack-go redials is in
+§5. So every successful connect fires repair:
 
 - First `recall serve` start after downtime → connect → repair fires.
-- Network drop → reconnect after backoff → repair fires again.
+- Slack connection refresh, ping timeout or network drop → slack-go
+  redials, after its backoff if a dial fails → repair fires again.
 - E15 upgrade window: `Tail.Disconnect()` pauses the tail without
   process exit; `Tail.Reconnect()` (or the natural end of the window)
   resumes it; the following connect fires repair again. (See §7.)
@@ -3559,9 +3584,10 @@ the plain `Dispatcher.Run(ctx, tail.Events())` wiring:
 
 1. `OnConnect` clears `gapComplete`, since the gap before this
    connect is not repaired yet. With no pass running it sets
-   `repairing = true` and starts the repair goroutine on the new
-   connection's context; with a pass running it records a pending
-   reconnect instead (see *A pass across reconnects* below).
+   `repairing = true` and starts the repair goroutine on the
+   connection context it received (§4.1); with a pass running it
+   records a pending reconnect instead (see *A pass across reconnects*
+   below).
 2. `Run` drains `tail.Events()`: while a pass is running, or while
    earlier events are still buffered, events are appended to an
    in-memory slice under `mu`; otherwise they are dispatched
@@ -3599,28 +3625,33 @@ logged, its HWM is left untouched, and the pass proceeds to the next
 channel. This matches the "GapRepairComplete stays false while any
 channel remains failed" rule.
 
-**A pass across reconnects.** A pass runs on the tail's
-per-connection context, which every reconnect cancels, as does
-shutdown. One repair goroutine runs at a time, and a pass ends in one
-of three ways, decided under `mu` once its repair step has ended and
-before each drained event, never during a dispatch. So a reconnect or
-close during the drain does not cut short the event in flight: it
-finishes, or runs out the 10 s and fails (step 3), and then the pass
-ends as below.
+**A pass across reconnects.** A pass runs on the context `OnConnect`
+received: the context of the tail's current `SocketConnection`.
+Shutdown and a supervisor reconnect cancel it; a slack-go redial does
+not, and fires `OnConnect` again with the same, still-live context
+(§4.1). So a pass learns of a reconnect from the pending reconnect
+below, never from its context alone. One repair goroutine runs at a
+time, and a pass ends in one of three ways, decided under `mu` once
+its repair step has ended and before each drained event, never during
+a dispatch. So a reconnect or close during the drain does not cut
+short the event in flight: it finishes, or runs out the 10 s and fails
+(step 3), and then the pass ends as below.
 
 - **A reconnect arrives during the pass**, in its repair or its
-  drain. `OnConnect` records the new connection's context as the
-  pending reconnect; a later one replaces it. The running pass never
-  marks success while a reconnect is pending: on finding one at
+  drain. `OnConnect` records the context it received as the pending
+  reconnect (after a slack-go redial, the context the pass already
+  runs on); a later one replaces it. The running pass never marks
+  success while a reconnect is pending: on finding one at
   either check, it hands over to a fresh pass on that context, run by
   the same goroutine. `repairing` stays set and the undrained buffer
   stays in place, so the fresh pass drains it, in arrival order, once
   its repair step for the new gap has ended. One fresh pass covers
   every reconnect recorded meanwhile, since every pass fetches every
   channel from its stored HWM.
-- **The connection is gone and no reconnect is pending** (a
-  reconnect that has not connected yet, or shutdown). The pass clears
-  `repairing`, so the next `OnConnect` starts a fresh pass, and does
+- **The connection is gone and no reconnect is pending**: its
+  context is cancelled, by a supervisor reconnect that has not
+  connected yet or by shutdown. The pass clears `repairing`, so the
+  next `OnConnect` starts a fresh pass, and does
   not mark success, even when the event in dispatch as the
   connection closed was the last one buffered: the closed connection
   opened a gap no pass has fetched yet. It keeps the rest of the
@@ -3631,7 +3662,11 @@ ends as below.
   messages among them from the stored HWMs, which live dispatch
   never advances.
 - **The pass is done**: its connection context is live, no reconnect
-  is pending and the buffer is empty.
+  is pending and the buffer is empty. A pass can end this way while
+  slack-go redials, since a redial leaves the context live:
+  `TailConnected` reads false until the redial connects, and the
+  redial's `OnConnect` then clears `gapComplete` and starts the pass
+  that covers the new gap.
 
 Rationale: a pass that ignored a reconnect could report the gap
 repaired although the reconnect's gap was never fetched, and a pass
@@ -3704,6 +3739,19 @@ and `IngestHealthy`, which is true exactly when both are.
 `Tail.TailConnected` is backed by an `atomic.Bool` flipped in
 `observeEvent`. `GapRepairer.GapRepairComplete` is likewise atomic.
 Both are lock-free reads on the hot polling path.
+
+`TailConnected` is false from each dial's `EventTypeConnecting`,
+slack-go's own redials included (§4.1), until that dial's
+`EventTypeConnected`, after a disconnect or error event, and once a
+connection's `RunContext` has returned. `GapRepairComplete` reports on
+the most recent connect, so a drop does not clear it; the next
+connect's `OnConnect` does (§4.7). `IngestHealthy` is therefore false,
+through `TailConnected`, from the moment slack-go reports a drop (its
+`Connecting` or an error event), and stays false until a pass that
+started after the reconnect has completed. slack-go reports a ping
+timeout only on its 30 s ping check, once Slack's last WebSocket ping
+is over 30 s old, so after a silent drop status can read healthy for
+up to about a minute after that last ping.
 
 E14 is the consumer. E14 aggregates signals across sources,
 renders human-facing reason strings, and decides when a transition
@@ -3960,4 +4008,5 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D74  | Status shows each rescanning instance's `rescan_window` and `rescan_period` from its configuration to every caller, and omits them for an instance whose kind runs no rescan (§1j). | Every caller learns how far back edits and deletes are picked up and how soon, without any conversation being named. |
 | D75  | With `thread_reread_window` (D) below `thread_horizon`, the Slack connector re-reads the older band, the horizon older than D, once per `rescan_period` on the trailing rescan's per-conversation schedule, before the rescan's own steps: history over the band and the replies of every thread whose `latest_reply` moved past its mark or that has replies and no mark, emitting only unfetched messages and no presence report, save two harmless re-deliveries core takes as unchanged (a reply also sent to the channel that the pass emitted, and the threads a resumed band re-reads below the current horizon, whose marks the next pass prunes again); with D equal to the horizon (the default) there is no band and no extra request; recall never changes D, the horizon or the pacing (§1k). | Lag gives way, never coverage: a lowered D keeps every thread inside the horizon followed, a late reply between D and the horizon findable within a period plus a cycle; band first keeps the rescan's re-delivery the only one, and edits and deletes stay the rescan's alone. |
 | D76  | On every exit serve cancels its run context, waits for the legacy tail (`Tail.Run`, its dispatch consumer and any gap-repair pass) and the upgrade engine, then closes the runtime; the wait is bounded by the shutdown grace, and a writer still running then is left behind and named in one stderr line, the store closes anyway and serve exits non-zero (§5). | No store write races the close, and a wedged writer cannot hold the process. |
-| D77  | A reconnect during a legacy gap-repair pass is recorded, and the pass hands over to one fresh pass on the latest connection instead of marking `GapRepairComplete`; a pass whose connection closes with no reconnect pending ends without success, lets the next connect start a pass, and keeps its undrained live events for that pass; a drained event in dispatch when its connection closes finishes, within a 10 s bound, instead of being cut short (§4.7). | `GapRepairComplete` never reports a gap repaired that was not fetched, a routine reconnect never stops live ingest, and a buffered live edit or delete gap repair could not refetch is not dropped. |
+| D77  | A reconnect during a legacy gap-repair pass is recorded, and the pass hands over to one fresh pass on the latest connection instead of marking `GapRepairComplete`; a pass whose connection context is cancelled (a supervisor reconnect or shutdown) with no reconnect pending ends without success, lets the next connect start a pass, and keeps its undrained live events for that pass; a drained event in dispatch when its connection closes finishes, within a 10 s bound, instead of being cut short (§4.7). | `GapRepairComplete` never reports a gap repaired that was not fetched, a routine reconnect never stops live ingest, and a buffered live edit or delete gap repair could not refetch is not dropped. |
+| D78  | The legacy tail resets `TailConnected` on `EventTypeConnecting` as well as on the disconnect and error events, so every successful connect, slack-go's own redials inside one `SocketConnection` included, fires `OnConnect` exactly once, a failed dial fires nothing, and `TailConnected` reads false while slack-go redials (§4.1, §5). | slack-go reports a redial after a Slack `disconnect` request, a ping timeout or an unexpected close only as `Connecting` then `Connected`; a reconnect that skipped `OnConnect` would leave its gap unfetched while status reads ingest healthy. |
