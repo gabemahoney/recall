@@ -1,6 +1,7 @@
 package acceptance
 
-// E15 SR-4.2 resume-after-interrupt acceptance (t3.o7w.zn.r4.3w).
+// E15 SR-4.2 resume-after-interrupt acceptance (t3.o7w.zn.r4.3w), and
+// serve's wait for the engine when a SIGTERM interrupts it (b.6d6).
 //
 // # Contract under test
 //
@@ -41,6 +42,30 @@ package acceptance
 // (row.Done == 32), not by an elapsed-time comparison. The unblock
 // file never exists (a t.TempDir()-derived path) so the subprocess
 // is guaranteed to be parked when Kill fires.
+//
+// # SIGTERM mid-batch: serve waits for the engine, within the grace
+//
+// TestUpgrade_SIGTERMMidBatch_ServeWaitsForEngineWithinGrace interrupts
+// the engine with SIGTERM instead. The engine writes into the store, so
+// serve must not close the store under it: it waits for the engine, but
+// only until the shutdown grace (RECALL_SHUTDOWN_GRACE) runs out, so a
+// wedged engine cannot hold the process. The test holds the engine in
+// its second batch's Embed call with a pause that ignores cancellation
+// (RECALL_FAKE_PAUSE_IGNORES_CANCEL), as a backend call that does not
+// honour cancellation would. At the grace serve names the engine on
+// stderr, closes the store anyway and exits non-zero with "graceful
+// shutdown exceeded". The durable row keeps the first batch's progress,
+// so the next start resumes from it. A serve that does not wait for the
+// engine closes the store under it as soon as the host has drained and
+// exits 0, without the line.
+//
+// The test sends SIGTERM only once the engine is held. The held call
+// says so: as it enters the pause, after every cancellation check in
+// the call, the fake creates the file named by RECALL_FAKE_PAUSED_FILE,
+// and from then on only the unblock file releases the call. So the
+// SIGTERM's cancel always finds the engine in the held call, never
+// between batches. The engine commits the first batch's progress before
+// it makes that call, so the durable row then reads Done == 32.
 
 import (
 	"context"
@@ -50,6 +75,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -76,6 +102,27 @@ const (
 	// lifecycle respectively.
 	resumePollInterval = 25 * time.Millisecond
 	resumePhaseBudget  = 30 * time.Second
+
+	// sigtermHoldTimeout bounds the wait, from serve's start, for the
+	// engine's second Embed call to enter the pause: serve's startup and
+	// the first batch, with room for a loaded host.
+	sigtermHoldTimeout = 2 * time.Minute
+
+	// sigtermShutdownGrace is the RECALL_SHUTDOWN_GRACE serve runs under.
+	// Long enough for the drain of an idle host, short to keep the test
+	// fast. A drain that overruns it forces the same exit, and the
+	// teardown then still finds the engine held.
+	sigtermShutdownGrace = 2 * time.Second
+
+	// sigtermExitTimeout bounds serve's exit after the SIGTERM: the
+	// grace, then the runtime's worker stops (each bounded by
+	// serve.DefaultWorkerStopTimeout), with room for a loaded host.
+	sigtermExitTimeout = 2 * time.Minute
+
+	// engineLeftBehindLine is the stderr line serve writes when the
+	// upgrade engine is still running at the shutdown grace
+	// (leftBehindLine in cmd/recall/serve.go).
+	engineLeftBehindLine = "recall serve: upgrade engine still running at shutdown grace; closing store anyway"
 )
 
 // TestUpgrade_Resume_AfterMidUpgradeInterrupt drives the SR-4.2
@@ -277,6 +324,95 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	assertExactlyOnceCallLog(t, callLog, items, wantTotal)
 }
 
+// TestUpgrade_SIGTERMMidBatch_ServeWaitsForEngineWithinGrace pins serve's
+// upgrade wiring (b.6d6): on a SIGTERM exit serve waits for the upgrade
+// engine before it closes the store, until the shutdown grace runs out,
+// then names the engine, closes the store anyway and exits non-zero. See
+// the file comment, "SIGTERM mid-batch".
+func TestUpgrade_SIGTERMMidBatch_ServeWaitsForEngineWithinGrace(t *testing.T) {
+	t.Parallel()
+	const oldModel = testkit.UpgradeFakeModelIDAlpha
+	const newModel = testkit.UpgradeFakeModelIDBeta
+
+	dir := t.TempDir()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	testkit.WithActiveModelInDB(t, dir, oldModel)
+	seed := testkit.SeedUpgradeCorpus(t, dir, ct, oldModel, buildDurableProgressCorpus(resumeCorpusSize))
+	wantTotal := seed.EmbeddingCount
+	testkit.WithConfigModel(t, dir, newModel)
+	llmSrv := startFakeLlamaServer(t)
+
+	// From the second Embed call on, the fake holds every call until the
+	// unblock file exists, cancelled or not. Only the cleanup below creates
+	// it. The first call to be held creates the paused file.
+	unblock := filepath.Join(dir, "unblock-paused-embed")
+	paused := filepath.Join(dir, "embed-call-paused")
+	cmd, buf, _, _ := startServe(t, context.Background(), dir,
+		fake.EnvFakeModelID+"="+newModel,
+		fake.EnvFakeBasisSeed+"="+fmt.Sprintf("0x%016x", testkit.UpgradeFakeSeedBeta),
+		fake.EnvFakePauseAfterN+"=1",
+		fake.EnvFakeUnblockFile+"="+unblock,
+		fake.EnvFakePauseIgnoresCancel+"=1",
+		fake.EnvFakePausedFile+"="+paused,
+		config.LLMEndpointEnvVar+"="+llmSrv.URL,
+		"RECALL_SHUTDOWN_GRACE="+sigtermShutdownGrace.String(),
+	)
+	waitErr := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		waitErr <- cmd.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		// Matters when the test stopped before serve exited: release the
+		// held call so serve is not left hung, and make sure it is gone.
+		if err := os.WriteFile(unblock, nil, 0o600); err != nil {
+			t.Errorf("create the unblock file: %v", err)
+		}
+		_ = cmd.Process.Kill()
+		<-exited
+	})
+
+	insp := testkit.OpenStateForInspection(t, dir)
+	// Once the paused file exists, the engine's second Embed call is held
+	// past the point where a cancel could release it, with the first
+	// batch committed.
+	waitForPausedEmbed(t, paused, sigtermHoldTimeout, waitErr, buf)
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM: %v", err)
+	}
+	var exitErr error
+	select {
+	case exitErr = <-waitErr:
+	case <-time.After(sigtermExitTimeout):
+		t.Fatalf("serve did not exit within %s of SIGTERM\n--- subprocess output ---\n%s", sigtermExitTimeout, buf.String())
+	}
+
+	out := buf.String()
+	if exitCode(exitErr) == 0 {
+		t.Errorf("exit code 0; want non-zero: serve must wait for the held upgrade engine until the shutdown grace runs out, then force the exit")
+	}
+	if n := strings.Count(out, engineLeftBehindLine); n != 1 {
+		t.Errorf("%q appears %d times in the output; want once (serve waited for the engine until the grace, then closed the store without it)",
+			engineLeftBehindLine, n)
+	}
+	if !strings.Contains(out, "graceful shutdown exceeded") {
+		t.Errorf("output lacks %q; want the forced exit's error", "graceful shutdown exceeded")
+	}
+	row := testkit.ReadUpgradeStateRow(t, insp.DB())
+	if !row.InProgress || row.Done != resumeInterruptExpectedDone || row.Total != wantTotal {
+		t.Errorf("upgrade_state after the exit = %+v; want InProgress with Done=%d, Total=%d (the next start resumes after the first batch)",
+			row, resumeInterruptExpectedDone, wantTotal)
+	}
+	if t.Failed() {
+		t.Logf("--- subprocess output ---\n%s", out)
+	}
+}
+
 // assertExactlyOnceCallLog reads the persisted embed call log
 // (union of every Embed input across both subprocess runs) and
 // asserts each corpus entry — 40 items + one aggregate chunk —
@@ -379,6 +515,30 @@ func waitForDurableDone(
 		row := testkit.ReadUpgradeStateRow(t, db)
 		if row.InProgress && row.Done >= wantDone && row.Total == wantTotal {
 			return
+		}
+	}
+}
+
+// waitForPausedEmbed polls every resumePollInterval for path, the file
+// the fake embedder creates as an Embed call enters its pause
+// (fake.EnvFakePausedFile). Fatals if the subprocess exits first or
+// path has not appeared within timeout.
+func waitForPausedEmbed(t *testing.T, path string, timeout time.Duration, subprocessDone <-chan error, buf *safeBuffer) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no Embed call entered the pause within %s (%s never appeared)\n--- subprocess output ---\n%s",
+				timeout, path, buf.String())
+		}
+		select {
+		case err := <-subprocessDone:
+			t.Fatalf("subprocess exited before an Embed call entered the pause (err=%v)\n--- output ---\n%s",
+				err, buf.String())
+		case <-time.After(resumePollInterval):
 		}
 	}
 }

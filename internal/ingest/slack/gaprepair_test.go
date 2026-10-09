@@ -29,13 +29,16 @@ package slack
 //     GapRepairComplete.
 //   - Live events arriving during a repair pass are buffered and
 //     dispatched IN ORDER after the repair completes.
+//   - Wait (which serve calls before closing the store, b.6d6) blocks
+//     until every repair pass OnConnect started has returned.
 //   - Config validation.
 //
 // # Waiting
 //
-// OnConnect exposes no completion signal, and a drain cut short by
-// shutdown leaves no other trace. Tests that must know a repair pass
-// has returned, or that must observe the drain mid-way, therefore run
+// OnConnect's only completion signal is Wait, which is itself under
+// test, and a drain cut short by shutdown leaves no other trace. Tests
+// that must know a repair pass has returned, that must observe the
+// drain mid-way, or that must observe Wait still blocked, therefore run
 // in a testing/synctest bubble and step with synctest.Wait, which
 // returns once every other goroutine in the bubble is blocked on a
 // bubble channel or has exited (Run idle on its event channel, the
@@ -949,6 +952,110 @@ func TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained(t *testing.T) {
 				}
 				if n := rig.held.attemptCount(); n != tc.wantAttempts {
 					t.Errorf("Sink.Emit calls = %d, want %d", n, tc.wantAttempts)
+				}
+			})
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// TestGapRepairer_WaitBlocksUntilPassReturns — b.6d6. A repair pass
+// writes into the store, so serve calls Wait before closing it. With a
+// pass parked in its store write (the Sink.Emit of a gap-repaired
+// message), Wait blocks; it returns only once the pass has returned,
+// after the write landed and the pass's outcome is final, or after the
+// pass gave up on its cancelled connection ctx. With no pass started it
+// returns at once. Runs in a synctest bubble (see the file comment,
+// Waiting).
+// ---------------------------------------------------------------------
+
+func TestGapRepairer_WaitBlocksUntilPassReturns(t *testing.T) {
+	t.Parallel()
+
+	page := []slack.Message{gapMsg(orchTsNewA, orchTextA)}
+	cases := []struct {
+		name string
+		// connect starts a repair pass, which parks in its store write.
+		connect bool
+		// cancelPass ends the parked pass by cancelling its connection
+		// ctx instead of letting its store write through.
+		cancelPass bool
+		// What Wait's caller sees right after Wait returns.
+		wantStored   int
+		wantComplete bool
+	}{
+		{
+			name: "no pass started: returns at once",
+		},
+		{
+			name:         "pass parked in its store write: returns once the write landed and the pass returned",
+			connect:      true,
+			wantStored:   1,
+			wantComplete: true,
+		},
+		{
+			name:       "pass parked in its store write, connection ctx cancelled: returns once the pass gave up",
+			connect:    true,
+			cancelPass: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				rig := buildOrchRig(t,
+					withEligible(Channel{ID: orchChanIDA, Name: orchChanNameA, Kind: KindPublicChannel}),
+					withHeldSink(),
+				)
+				rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(page, false, "")})
+				connCtx, cancelConn := context.WithCancel(context.Background())
+				defer cancelConn()
+
+				if tc.connect {
+					rig.repairer.OnConnect(connCtx)
+					synctest.Wait() // pass parked in its store write
+					if n := rig.held.attemptCount(); n != 1 {
+						t.Fatalf("test-setup: the repair pass made %d Sink.Emit calls before parking; want 1 (its gap-repaired message)", n)
+					}
+				}
+
+				type atReturn struct {
+					stored   int
+					complete bool
+				}
+				returned := make(chan atReturn, 1)
+				go func() {
+					rig.repairer.Wait()
+					returned <- atReturn{stored: rig.sink.callCount(), complete: rig.repairer.GapRepairComplete()}
+				}()
+				synctest.Wait() // Wait returned, or is blocked
+
+				if tc.connect {
+					select {
+					case <-returned:
+						t.Fatalf("Wait returned while a repair pass was parked in its store write; want it to block until the pass returns")
+					default:
+					}
+					if tc.cancelPass {
+						cancelConn()
+					} else {
+						close(rig.held.release)
+					}
+					synctest.Wait() // pass returned, then Wait
+				}
+
+				var got atReturn
+				select {
+				case got = <-returned:
+				default:
+					t.Fatalf("Wait still blocked after every repair pass returned")
+				}
+				if got.stored != tc.wantStored {
+					t.Errorf("gap-repaired messages stored when Wait returned = %d, want %d", got.stored, tc.wantStored)
+				}
+				if got.complete != tc.wantComplete {
+					t.Errorf("GapRepairComplete when Wait returned = %v, want %v (the pass's outcome must be final)", got.complete, tc.wantComplete)
 				}
 			})
 		})

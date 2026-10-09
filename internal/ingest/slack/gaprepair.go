@@ -155,7 +155,8 @@ type GapRepairerConfig struct {
 
 // GapRepairer is the orchestrator. Construct via NewGapRepairer;
 // install its OnConnect on Tail.OnConnect and its Run in place of
-// Dispatcher.Run(ctx, tail.Events()).
+// Dispatcher.Run(ctx, tail.Events()); once Tail.Run has returned,
+// call Wait before closing the store.
 type GapRepairer struct {
 	fetcher    *GapFetcher
 	reconciler *Reconciler
@@ -177,6 +178,10 @@ type GapRepairer struct {
 	mu        sync.Mutex
 	repairing bool
 	buffered  []socketmode.Event
+
+	// passes counts the repair goroutines OnConnect started that have
+	// not yet returned; Wait blocks on it.
+	passes sync.WaitGroup
 }
 
 // NewGapRepairer validates the config and returns a GapRepairer.
@@ -252,7 +257,24 @@ func (r *GapRepairer) OnConnect(ctx context.Context) {
 	r.repairing = true
 	r.gapComplete.Store(false)
 	r.mu.Unlock()
-	go r.runRepair(ctx)
+	r.passes.Add(1)
+	go func() {
+		defer r.passes.Done()
+		r.runRepair(ctx)
+	}()
+}
+
+// Wait blocks until every repair pass OnConnect started has returned.
+// A pass writes into the store, so serve waits here before closing
+// it. Call Wait only after Tail.Run has returned: the tail calls
+// OnConnect only from inside Run, so no pass can start during the
+// wait. A pass stops early once its ctx (the tail's connection
+// context) is cancelled.
+func (r *GapRepairer) Wait() {
+	if r == nil {
+		return
+	}
+	r.passes.Wait()
 }
 
 // Run consumes tail events, buffering while a repair is in flight
