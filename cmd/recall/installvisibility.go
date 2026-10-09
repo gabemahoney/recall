@@ -24,7 +24,10 @@ package main
 //
 // The state directory is the global --state-dir, required and taken as
 // given: neither RECALL_STATE_DIR nor the default applies, and nothing is
-// created while it is resolved. Then, in order:
+// created while it is resolved. Absent, the helper refuses
+// (errInstallVisibilityStateDir); given empty or whitespace-only, it is
+// refused before the helper runs, like on every command
+// (errStateDirFlagEmpty, statedirflag.go). Then, in order:
 //
 //   - visibility.yaml present (any file type, a symlink included,
 //     whatever its content): nothing is touched; one status line on
@@ -108,7 +111,9 @@ const (
 const visibilityConfigFilePerm os.FileMode = 0o644
 
 // errInstallVisibilityStateDir is the cli_validation refusal of an
-// invocation without --state-dir (or with an empty one).
+// invocation without --state-dir. One given empty never reaches the
+// helper: the check every command runs first refuses it
+// (statedirflag.go).
 var errInstallVisibilityStateDir = errors.New(installVisibilityCmdPath + ": --state-dir is required")
 
 // installHelperAnnotations are the annotations of the hidden group and
@@ -170,6 +175,8 @@ func runInstallVisibility(ctx context.Context, stateDirFlag string, stdout, stde
 		ctx = context.Background()
 	}
 	if stateDirFlag == "" {
+		// The flag is absent: through the command, a value given empty or
+		// whitespace-only was already refused (statedirflag.go).
 		return &rejectionError{class: core.RejectionCLIValidation, err: errInstallVisibilityStateDir}
 	}
 	// The flag is non-empty, so StateDirPath takes it as given (made

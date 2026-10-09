@@ -1132,7 +1132,9 @@ its log uncapped until the next `recall supervise run` adopts it.
 `recall` keeps all persistent state in a single directory on the host.
 Resolution order (first non-empty wins):
 
-1. `--state-dir <path>` flag passed to every `recall` subcommand
+1. `--state-dir <path>` flag passed to every `recall` subcommand. Given
+   empty or whitespace-only, the flag is refused, not skipped (see the
+   [global flags](../reference/surfaces.md#cli-recall))
 2. `RECALL_STATE_DIR` environment variable
 3. Default: `$XDG_DATA_HOME/recall` when `XDG_DATA_HOME` is set, otherwise
    `$HOME/.local/share/recall`
@@ -4634,7 +4636,7 @@ command, an unknown flag — came before the flag was parsed;
 `RECALL_STATE_DIR` and the default never apply. Only an
 invocation without `--state-dir` records its row in the directory
 `RECALL_STATE_DIR` or the default resolves (§1). A `--state-dir` with an
-empty or missing value writes no row anywhere.
+empty, whitespace-only or missing value writes no row anywhere.
 
 **The install step writes no row.** Rejections of the hidden
 [`recall install visibility-config`](../reference/surfaces.md#recall-install-visibility-config-cli-only-install-step)
@@ -4657,7 +4659,7 @@ things and the table cannot distinguish them: logging was off (`RECALL_QUERY_LOG
 swallowed — see the query-log non-fatality note above), the rejection was one
 of the pre-dispatch MCP cases that never reaches the hook, it was a rejection
 of the install step above, or it was a CLI rejection whose `--state-dir` was
-empty or missing its value. Do not read a missing
+empty, whitespace-only or missing its value. Do not read a missing
 row as proof an invocation was accepted.
 
 **JSON-RPC code and data are not stored.** For an MCP dispatch rejection only the

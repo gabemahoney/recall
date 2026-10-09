@@ -20,15 +20,16 @@ package main
 //
 // # Where the gate runs
 //
-// buildRootCmd calls installAdminGate before installCallerFlagValidation,
-// so a gated leaf runs, in order:
+// buildRootCmd calls installAdminGate before installCallerFlagValidation
+// and installStateDirFlagValidation, so a gated leaf runs, in order:
 //
 //  1. cobra's parsing (flags and the positional-argument count) and the
 //     root PersistentPreRun;
-//  2. the caller-flag validation (principal.go), which resolves the
+//  2. the refusal of a --state-dir given empty (statedirflag.go);
+//  3. the caller-flag validation (principal.go), which resolves the
 //     declaration;
-//  3. this gate;
-//  4. the leaf's own body: its argument validation, state access and any
+//  4. this gate;
+//  5. the leaf's own body: its argument validation, state access and any
 //     store open.
 //
 // The gate resolves the state directory and evaluates the deployment

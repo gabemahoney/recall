@@ -41,6 +41,11 @@ func DefaultStateDir() (string, error) {
 // ResolveStateDir returns the absolute path to the state directory, applying
 // the precedence: flag > RECALL_STATE_DIR env var > documented default.
 //
+// flagVal "" means no flag, so the env var or the default applies; internal
+// callers with no flag pass "". A CLI flag given with an empty value is not
+// "no flag": cmd/recall refuses it before calling here (statedirflag.go),
+// where cobra knows the flag was given.
+//
 // The directory is created if it does not exist. If the path exists but is
 // not a directory, or is not writable, a clear error is returned. Callers
 // map that error to a non-zero exit code.
@@ -62,10 +67,10 @@ func ResolveStateDir(flagVal string) (string, error) {
 }
 
 // StateDirPath applies the same precedence as ResolveStateDir (flag >
-// RECALL_STATE_DIR > documented default) and returns the absolute path,
-// but never touches the filesystem: nothing is created or probed. It is
-// for callers that must write nothing, such as the secrets-exposure
-// check.
+// RECALL_STATE_DIR > documented default, flagVal "" meaning no flag) and
+// returns the absolute path, but never touches the filesystem: nothing is
+// created or probed. It is for callers that must write nothing, such as
+// the secrets-exposure check.
 func StateDirPath(flagVal string) (string, error) {
 	raw, source := pickStateDir(flagVal)
 	if raw == "" {

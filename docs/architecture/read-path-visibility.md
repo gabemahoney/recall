@@ -500,10 +500,14 @@ Where the check sits, in order:
 1. Cobra's parsing: flags and the positional-argument count, so a
    missing argument stays a `cli_parse` rejection.
 2. The root pre-run.
-3. The caller-flag validation, which resolves the declaration, as it
+3. The refusal of a `--state-dir` given with an empty or whitespace-only
+   value (see the [global flags](../reference/surfaces.md#cli-recall)).
+   `buildRootCmd` installs that check last, so it wraps the other two
+   and runs before anything resolves the state directory.
+4. The caller-flag validation, which resolves the declaration, as it
    does for the reads.
-4. The admin check.
-5. The command's own body: argument validation, state access and any
+5. The admin check.
+6. The command's own body: argument validation, state access and any
    store open.
 
 It is not the read gate: steps 3 to 6 of the
