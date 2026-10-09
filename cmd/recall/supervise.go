@@ -45,9 +45,6 @@ import (
 	"github.com/gabemahoney/recall/internal/supervise"
 )
 
-// stateDirFlagName is the global flag `recall supervise` refuses.
-const stateDirFlagName = "state-dir"
-
 // errSuperviseStateDir is the refusal for a --state-dir passed to
 // `recall supervise`.
 var errSuperviseStateDir = errors.New("supervise: --state-dir does not apply; the supervised state directory is serve.state_dir in supervisor.yaml")

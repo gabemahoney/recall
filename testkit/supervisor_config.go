@@ -1354,10 +1354,10 @@ var harnessDataHomeOnce sync.Once
 
 // HarnessDataHome returns the data home every harness subprocess sees as
 // XDG_DATA_HOME (sanitisedServeEnv), with RECALL_STATE_DIR stripped. A
-// child that resolves the state directory without --state-dir (an
-// unknown command is rejected before cobra parses the flag, and its
-// invocation-log write then resolves the default) lands on
-// HarnessDataHome()/recall, which cannot be created, so no child ever
+// child that resolves the state directory without --state-dir (a
+// rejected command run without the flag, whose invocation-log write then
+// resolves the default) lands on HarnessDataHome()/recall, which cannot
+// be created, so no child ever
 // resolves or writes the developer's real ~/.local/share/recall. It is
 // one stable, empty, read-only directory under the testkit stable root,
 // like HarnessConfigHome. The path is returned even if creating the

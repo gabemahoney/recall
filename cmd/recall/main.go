@@ -92,14 +92,33 @@ type classification struct {
 	present bool
 }
 
-// invocationMarker is PER-INVOCATION execution-reached state. The root
+// invocationMarker is PER-INVOCATION parse/execution state. The root
 // PersistentPreRun sets reached=true, which proves cobra advanced past parse
-// and Args validation into the run phase for this one invocation. It is NEVER
+// and Args validation into the run phase for this one invocation. The
+// flag-error hook sets flagError=true, which proves the flag parse stopped at
+// a bad token, so argv after it was never parsed. It is NEVER
 // process-global: a fresh marker is threaded through the same construction
 // path that threads stdout/stderr (buildRootCmd), so main_test.go's in-process
 // pattern (many Execute calls in one process) stays valid.
 type invocationMarker struct {
-	reached bool
+	reached   bool
+	flagError bool
+}
+
+// parsedStateDir is what cobra's parse of one invocation left of the global
+// --state-dir flag: the input rejectionStateDirFlag picks a rejection row's
+// state dir from.
+type parsedStateDir struct {
+	// value is the parsed flag value; "" when the flag was not parsed or was
+	// given empty.
+	value string
+	// changed reports that the parse set the flag from argv
+	// (Flags().Changed): an empty value was given, not defaulted.
+	changed bool
+	// complete reports that cobra parsed the whole command line: it found
+	// the command and ran the flag parse to the end without a flag error.
+	// When false, argv holds tokens the parser never reached.
+	complete bool
 }
 
 // Execute builds the root command with the given I/O and runs it against
@@ -115,9 +134,9 @@ type invocationMarker struct {
 // recorded, so no path of that command opens, creates or migrates the state
 // database. Its classification is unchanged; only the write is skipped.
 func Execute(args []string, stdout, stderr io.Writer) int {
-	code, cls, errText, stateDirFlag, exempt := executeWithDetails(args, stdout, stderr)
+	code, cls, errText, stateDir, exempt := executeWithDetails(args, stdout, stderr)
 	if !exempt {
-		recordCLIRejection(args, cls, errText, stateDirFlag)
+		recordCLIRejection(args, cls, errText, stateDir)
 	}
 	return code
 }
@@ -155,29 +174,30 @@ func execute(args []string, stdout, stderr io.Writer) (int, classification) {
 // ExecuteC path with the per-invocation marker and flag-error hook installed
 // and returns the exit code, the SR-3.2 classification outcome, the exact
 // printed error text (the message after the "recall: " prefix — the typed
-// stamp's Error() is byte-identical to the wrapped text), and the raw parsed
-// --state-dir flag value (threaded out of buildRootCmd's per-invocation
-// rootFlags, never process-global), and whether the command cobra resolved
-// is exempt from the funnel write (invocationLogExempt). It stays write-free;
-// the funnel write lives in the PUBLIC Execute wrapper. On the no-error path
-// errText is "" and the state-dir value is still returned (unused when there
-// is no class).
-func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classification, string, string, bool) {
+// stamp's Error() is byte-identical to the wrapped text), what the parse left
+// of --state-dir (parsedStateDirOf; the value is threaded out of
+// buildRootCmd's per-invocation rootFlags, never process-global), and whether
+// the command cobra resolved is exempt from the funnel write
+// (invocationLogExempt). It stays write-free; the funnel write lives in the
+// PUBLIC Execute wrapper. On the no-error path errText is "" and the
+// state-dir parse is still returned (unused when there is no class).
+func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classification, string, parsedStateDir, bool) {
 	root, marker, flags := buildRootCmd(stdout, stderr)
 	root.SetArgs(args)
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 	cmd, err := root.ExecuteC()
 	exempt := invocationLogExempt(cmd)
+	stateDir := parsedStateDirOf(cmd, marker, flags)
 	if err == nil {
-		return 0, classification{}, "", flags.stateDir, exempt
+		return 0, classification{}, "", stateDir, exempt
 	}
 	// A command that already wrote its own operator-facing line (the
 	// supervisor config refusal) exits 1 with nothing added: no
 	// "recall:" line, no usage block.
 	var reported *reportedError
 	if errors.As(err, &reported) {
-		return 1, classifyOutcome(marker, err), err.Error(), flags.stateDir, exempt
+		return 1, classifyOutcome(marker, err), err.Error(), stateDir, exempt
 	}
 	fmt.Fprintln(stderr, "recall:", err)
 	// Cobra only prints usage automatically for RunE errors (and to stdout).
@@ -196,7 +216,22 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 	// err.Error() is exactly the text printed after the "recall: " prefix
 	// above (fmt.Fprintln adds only the prefix and trailing newline); the typed
 	// stamp's Error() returns the wrapped text byte-for-byte (SR-3.1).
-	return 1, classifyOutcome(marker, err), err.Error(), flags.stateDir, exempt
+	return 1, classifyOutcome(marker, err), err.Error(), stateDir, exempt
+}
+
+// parsedStateDirOf reads what cobra's parse left of --state-dir, given the
+// command ExecuteC returned. The parse is complete when the flag set was
+// parsed (cobra rejects an unknown command before running the flag parse)
+// and the flag-error hook did not fire (a flag error stops the parse at the
+// bad token).
+func parsedStateDirOf(cmd *cobra.Command, marker *invocationMarker, flags *rootFlags) parsedStateDir {
+	p := parsedStateDir{value: flags.stateDir}
+	if cmd == nil {
+		return p
+	}
+	p.changed = cmd.Flags().Changed(stateDirFlagName)
+	p.complete = cmd.Flags().Parsed() && !marker.flagError
+	return p
 }
 
 // recordCLIRejection is the funnel write: the SOLE CLI invocation-log write
@@ -212,6 +247,11 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 // variable names are kept, and argv without --principal is recorded
 // verbatim.
 //
+// The row goes to the caller's state dir (rejectionStateDirFlag): when the
+// invocation gave --state-dir, only ever the directory it names, never
+// RECALL_STATE_DIR or the default, even when cobra rejected the invocation
+// before parsing that flag.
+//
 // Implementer note: RECALL_QUERY_LOG defaults to enabled and
 // config.ResolveStateDir creates the directory if missing, so a rejection under
 // the default env may create a state dir/DB where none existed. Byte-identity
@@ -219,7 +259,7 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 // the query path, which also creates the state dir on a one-shot run. The one
 // command for which that is not acceptable, the install helper, never reaches
 // this function (Execute, invocationLogExemptAnnotation).
-func recordCLIRejection(args []string, cls classification, errText, stateDirFlag string) {
+func recordCLIRejection(args []string, cls classification, errText string, parsed parsedStateDir) {
 	if !cls.present {
 		return // SR-2.2 default-deny: no class, no row.
 	}
@@ -237,10 +277,16 @@ func recordCLIRejection(args []string, cls classification, errText, stateDirFlag
 	if err != nil {
 		return
 	}
-	// (3) State dir, resolved from the raw parsed --state-dir via the existing
-	// resolveStateDir path. Unresolvable (including a bad --state-dir being
-	// ITSELF the rejection being recorded) => skip silently.
-	stateDir, err := resolveStateDir(&rootFlags{stateDir: stateDirFlag})
+	// (3) State dir: the caller's --state-dir (rejectionStateDirFlag), resolved
+	// via the existing resolveStateDir path. A --state-dir given with no
+	// usable value => skip silently rather than fall back to RECALL_STATE_DIR
+	// or the default. Unresolvable (including a bad --state-dir being ITSELF
+	// the rejection being recorded) => skip silently.
+	flagVal, ok := rejectionStateDirFlag(args, parsed)
+	if !ok {
+		return
+	}
+	stateDir, err := resolveStateDir(&rootFlags{stateDir: flagVal})
 	if err != nil {
 		return
 	}
@@ -260,6 +306,53 @@ func recordCLIRejection(args []string, cls classification, errText, stateDirFlag
 		Timestamp: time.Now().Unix(),
 		Cap:       cap,
 	})
+}
+
+// rejectionStateDirFlag returns the --state-dir value a rejection row is
+// written under, given argv and what cobra's parse left of the flag. ok is
+// false when the row must not be written at all. Whatever the source, a
+// --state-dir given with no usable value (empty, or a trailing bare flag)
+// yields ok=false: the caller asked for a state dir and none is usable, so
+// nothing is written rather than falling back to RECALL_STATE_DIR or the
+// default. Otherwise "" with ok=true (no --state-dir) leaves resolution to
+// the environment or the default, exactly as the command itself resolves it.
+//
+// When the parse set the flag, or parsed the whole command line, its answer
+// is the caller's: the parsed value, or, when the flag was absent, "" with
+// ok=true. argv is not read then, so a token that only looks like
+// --state-dir (another flag's value, a positional after `--`) never picks
+// the directory.
+//
+// Otherwise cobra never reached the flag: it rejects an unknown command
+// before running the flag parse, and a flag error stops the parse at the bad
+// token. Only then is argv itself read, in every position (including after
+// `--`, as the parser never got there to tell): the token after a bare
+// `--state-dir` (whatever it is, as the flag parser would take it) or the
+// part after `--state-dir=`, the last occurrence winning as it does in the
+// parser.
+func rejectionStateDirFlag(args []string, parsed parsedStateDir) (value string, ok bool) {
+	if parsed.changed || parsed.complete {
+		return parsed.value, !parsed.changed || parsed.value != ""
+	}
+	const bare = "--" + stateDirFlagName
+	const withValue = bare + "="
+	present := false
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == bare:
+			present, value = true, ""
+			if i+1 < len(args) {
+				value = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(args[i], withValue):
+			present, value = true, strings.TrimPrefix(args[i], withValue)
+		}
+	}
+	if present && value == "" {
+		return "", false
+	}
+	return value, true
 }
 
 // classifyOutcome implements the SR-3.2 three-way rule as data-driven reads —
@@ -334,6 +427,10 @@ func main() {
 	os.Exit(Execute(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+// stateDirFlagName is the name of the global --state-dir flag (buildRootCmd),
+// without the leading dashes. `recall supervise` refuses it (supervise.go).
+const stateDirFlagName = "state-dir"
+
 // rootFlags holds parsed global flags available to every subcommand.
 type rootFlags struct {
 	stateDir string
@@ -397,12 +494,15 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	// cli_parse as DATA. Mechanical — it never inspects error text. Cobra calls
 	// FlagErrorFunc()(c, err) only from the ParseFlags failure branch of
 	// Command.execute; setting it on the root covers every subcommand because
-	// FlagErrorFunc() walks to the parent when a child has none.
+	// FlagErrorFunc() walks to the parent when a child has none. It also
+	// records on the marker that the flag parse stopped short
+	// (parsedStateDirOf).
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		marker.flagError = true
 		return &rejectionError{class: core.RejectionCLIParse, err: err}
 	})
 
-	root.PersistentFlags().StringVar(&flags.stateDir, "state-dir", "",
+	root.PersistentFlags().StringVar(&flags.stateDir, stateDirFlagName, "",
 		"path to the recall state directory (overrides "+config.StateDirEnvVar+")")
 	root.PersistentFlags().StringVar(&flags.principal, principalFlagName, "",
 		"declare the caller's poster ID (<instance>:<native-id>); exclusive with --"+principalEnvFlagName)

@@ -65,7 +65,6 @@ package acceptance
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -188,9 +187,9 @@ func TestInvocationLogCLI_EmbedderDownWritesZeroRows(t *testing.T) {
 // and skips silently.
 //
 // This case does NOT use runRecallCLI: that helper hardwires a VALID
-// --state-dir and RECALL_STATE_DIR, which is the opposite of the fault under
-// test. It runs a raw exec built from the same serveEnv() base, with
-// RECALL_STATE_DIR explicitly cleared so the flag is the sole state-dir source.
+// --state-dir, which is the opposite of the fault under test. It calls
+// runRecallArgv with the same serveEnv() base, which strips RECALL_STATE_DIR,
+// so the flag is the sole state-dir source.
 //
 // "Zero rows" is proven by a NO-DIR-CREATED PROXY: because the resolver refuses
 // before creating anything, the child state-dir path never comes into
@@ -206,29 +205,16 @@ func TestInvocationLogCLI_UnresolvableStateDirWritesZeroRows(t *testing.T) {
 	}
 	badStateDir := filepath.Join(parent, "sub", "statedir")
 
-	cmd := exec.Command(requireRecallBin(t),
-		"--state-dir", badStateDir,
-		"query", "--mode", "browse",
-		"--source", testkit.SourceSlackfake,
-		"--scope", testkit.ChannelSecTriageRing,
+	// serveEnv() base with the invocation log forced ON.
+	res := runRecallArgv(t,
+		append(serveEnv(), config.QueryLogEnvVar+"="+config.QueryLogOn),
+		append([]string{"--state-dir", badStateDir}, browseQueryArgv()...),
 	)
-	// serveEnv() base with the invocation log forced ON, and RECALL_STATE_DIR
-	// cleared LAST so ONLY the bad --state-dir flag drives resolution (the env
-	// fallback must not smuggle in a valid dir).
-	cmd.Env = append(serveEnv(),
-		config.QueryLogEnvVar+"="+config.QueryLogOn,
-		config.StateDirEnvVar+"=",
-	)
-	var stdout, stderr safeBuffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-
-	if code := exitCode(runErr); code == 0 {
+	if res.exitCode == 0 {
 		t.Fatalf("exit code = 0; want non-zero for an unresolvable --state-dir usage error\n--- stderr ---\n%s\n--- stdout ---\n%s",
-			stderr.String(), stdout.String())
+			res.stderr, res.stdout)
 	}
-	if stderr.String() == "" {
+	if res.stderr == "" {
 		t.Fatalf("stderr empty; an unresolvable-state-dir usage error must report the error")
 	}
 

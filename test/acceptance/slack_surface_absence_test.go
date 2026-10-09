@@ -104,10 +104,10 @@ func TestSlackSurfaceAbsence_CLI(t *testing.T) {
 	t.Parallel()
 	bin := requireRecallBin(t)
 	// Every child runs hermetically: `recall backfill --help` is an unknown
-	// command, rejected before cobra parses any --state-dir, so its cli_parse
-	// invocation-log row resolves the state dir from the environment. The
-	// inherited env would put that row in the developer's real default state
-	// dir; hermeticCLIEnv pins it into this test's temp dir.
+	// command run without --state-dir, so its cli_parse invocation-log row
+	// resolves the state dir from the environment. The inherited env would
+	// put that row in the developer's real default state dir; hermeticCLIEnv
+	// pins it into this test's temp dir.
 	env := hermeticCLIEnv(t)
 
 	tree, err := walkCLICommandTree(bin, env)
