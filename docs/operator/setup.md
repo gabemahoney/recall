@@ -404,7 +404,9 @@ cap its memory and threads:
 
 - `--ctx-size 8192`: without it, llama-server sizes its context as the
   model's training context times its automatic slot count, which for this
-  model is tens of GB of RAM.
+  model is tens of GB of RAM. A chunking request larger than the context
+  is refused; recall then splits it into smaller requests and logs it
+  (see [Chunk and summary worker log lines](#chunk-and-summary-worker-log-lines)).
 - `--parallel 1`: keeps the whole context in one slot.
 - `--threads 8`: without it, llama-server can start one thread per CPU it
   detects, which in a VM or container may be the physical host's count.
@@ -1048,7 +1050,8 @@ Logs go to `log_dir` (default: `logs` inside the state directory):
 
 - `supervisor.log` — the supervisor's own decisions: launches, readiness,
   exits, backoff, adoption and stops;
-- `serve.log` — serve's stdout and stderr;
+- `serve.log` — serve's stdout and stderr, including the
+  [chunk and summary worker lines](#chunk-and-summary-worker-log-lines);
 - `embedder.log` and `chunker.log` — each sidecar's stdout and stderr.
 
 The respawn loop's log is `loop.log` in the control directory
@@ -2870,7 +2873,10 @@ historical data because the ChunkWorker processes all `pending_chunk` rows
 regardless of when items were originally ingested. Any item ingested before the
 chunker started (or while the chunker was lagged) accumulates a `pending_chunk`
 row that is processed on the next ChunkWorker drain cycle — no separate backfill
-path or operator action is required.
+path or operator action is required. The exception is a piece of two or
+three messages whose chunk text the embedder refuses even on its own: it
+is left without a chunk, and its messages stay searchable on their own
+(see [Chunk and summary worker log lines](#chunk-and-summary-worker-log-lines)).
 
 Like the embedder, the chunker is stateless. Restarting it
 (`recall supervise restart chunker`) loses no data.
@@ -2884,6 +2890,76 @@ default port:
 ```
 export RECALL_LLM_ENDPOINT=http://127.0.0.1:<chunker.port>
 ```
+
+### Chunk and summary worker log lines
+
+The chunk and summary workers inside `recall serve` write a line to serve's
+stderr (`serve.log` under the supervisor, see [Logs](#logs)) when a queue
+row needs a workaround, is retried or fails. `recall status` does not show
+these rows; this log is where they appear. A chunk worker line names the
+row and its conversation, a summary worker line the row and its chunk:
+
+```
+recall chunk worker: row <id> (source "<source>", scope "<scope>"): <event>
+recall summary worker: row <id> (chunk <chunk id>): <event>
+```
+
+A row whose stored payload cannot be read is `failed`; its line names only
+the row: `row <id>: malformed payload, marked failed`.
+
+A chunk row that completed after a workaround gets one line, with one or
+both of these events, separated by `; `:
+
+| `<event>` | Meaning |
+|-----------|---------|
+| `tier-2 resolver rejected a request for <n> boundaries: <error>; bisected into <m> more requests, <k> boundaries left as splits` | The chunker refused or garbled one of the row's boundary requests (`<error>` says how), so recall split it into smaller requests. A request holds at most 4 boundaries and at most 1,800 bytes of their messages as shown to the chunker (fewer boundaries when the messages are long), but always at least one: `<n>` is the size of the first one refused, and `<m>` counts the smaller requests for the whole row. The `<k>` boundaries the chunker refused even one at a time stay as splits, which only makes chunks smaller. When the chunker refused every request of the row but answered recall's check, the event ends with `(it rejected every request for this row, but still answers others)`. |
+| `embedder rejected the chunk text of a span of <n> items: <error>; split it and wrote the pieces it accepted` | The embedder refused one chunk's text, so recall wrote it as smaller chunks where it could. Refused pieces of two or three messages, too small to split, add `; gave up on <k> pieces it still rejected, left unchunked and skipped by later rows until one of their items is edited or deleted, or recall restarts: items <first>-<last>, …` (item IDs; five pieces at most, then `and <j> more`). Those messages get no chunk but stay searchable on their own; editing or deleting one of a piece's messages makes the next row of the conversation try that piece's messages again. |
+
+Retries and failures:
+
+| `<event>` | Meaning |
+|-----------|---------|
+| `will retry: the chunker appears to refuse every request, not only this row's (check its context size per slot, version and model); its latest rejection: <error>` | The chunker refused this row's request and is not known to answer any other: it refused recall's latest check, has answered nothing since serve started, or (summary rows) the chunk recall checks with has since changed or been deleted. The fault is then the sidecar, not the row, so nothing is split, given up or counted against the row. The embedder's line reads `the embedder appears to refuse every request, not only this row's (check its maximum input length, version and model)`. |
+| `will retry: could not check whether the <chunker or embedder> still answers other requests, its probe failed: <error>; its latest rejection: <error>` | The sidecar refused this row's request, then could not be reached for the check. Retried like an outage. |
+| `will retry: <error>`, any other `<error>` | The sidecar is down, busy or timed out, or its endpoint or credentials are wrong. A chunk row's next attempt reuses the boundary verdicts the chunker already gave it. |
+| `rejected (<n> of 3 before failing), will retry: <error>` | Summary rows only. The chunker refused or garbled this row's own summary request while it answers others. |
+| `rejected 3 times, marked failed; the chunk keeps no topic summary: <error>` | Summary rows only. The row is `failed` and is never retried, not even after a restart. The chunk is still searchable. |
+
+Retry lines are written at most once a minute per worker. The next line
+of any kind after left-out retries ends with
+`(plus <n> retries not logged)`. A chunk worker retry line lists its
+attempt's workarounds in `[…]` after `<error>` and before that count;
+there the embedder event ends with
+`; <k> pieces too small to split were still rejected` instead of
+`gave up on …`, since the row did not complete.
+
+What to do:
+
+- **Occasional `tier-2 resolver rejected` or `embedder rejected` lines:**
+  nothing; chunking goes on. If `tier-2 resolver rejected` lines are
+  frequent, `<error>` and `chunker.log` show why; with
+  `exceeds the available context size`, a larger `--ctx-size` saves the
+  extra requests. For an `embedder rejected` line, `embedder.log` shows
+  the refused request.
+- **`appears to refuse every request` lines that keep coming:** for the
+  chunker, its context per slot (`--ctx-size` divided by `--parallel`) is
+  too small for any request, or the llama-server binary or model is not
+  the provisioned one. Raise `--ctx-size` in `chunker.args` (a larger
+  context takes more RAM) or restore the binary and model, run
+  `recall supervise stop` and the start command, and repeat the four
+  checks above; check 3 then reports the new `n_ctx`. For the embedder,
+  `embedder.log` shows the refused requests. The rows wait meanwhile and
+  resume within a minute of the fix. Until a sidecar has answered a
+  request since serve started, recall cannot tell a row's own refusal
+  from this, so one such line just after a start, followed by normal
+  progress, needs no action.
+- **Other `will retry` lines that keep coming, `could not check`
+  included:** fix the sidecar named in `<error>`: its row in
+  [Health check](#health-check), its log and its port. The rows drain
+  once it answers.
+- **Summary `rejected` lines:** `<error>` and `chunker.log` show the
+  refusal. With `exceeds the available context size`, raise `--ctx-size`
+  as above; rows already `failed` stay without a topic summary.
 
 ---
 
@@ -3708,7 +3784,11 @@ How to read it against the targets:
 - `embed_drain: incomplete` at the timeout, or any failed embed rows: the
   embed target is missed.
 - Record the failed chunk and summary rows from `chunk_drain` too, even when
-  the chunk drain completed.
+  the chunk drain completed. The reasons, and any messages left unchunked,
+  are in the [worker lines](#chunk-and-summary-worker-log-lines) of the
+  test serve's log, `<test state directory>/.drainrun/serve.log`. The
+  driver removes it at teardown, so copy the `recall chunk worker:` and
+  `recall summary worker:` lines out while the run is going.
 
 ### Recovery after a killed driver
 

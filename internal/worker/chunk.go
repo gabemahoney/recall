@@ -39,10 +39,14 @@ package worker
 //
 // # Tier-2 seam (E8)
 //
-// Resolver receives every unresolved boundary of ONE chunker job in
-// a single batched call and returns a per-boundary split/no-split
-// verdict. A no-split verdict MERGES the two spans partitionSpans
-// left on either side of the boundary; a split keeps them apart.
+// The Resolver receives the unresolved boundaries of one chunker job
+// in order, in batched calls of at most boundaryBatchMax boundaries and
+// boundaryBatchBytes of rendered items (small enough for a CPU-only
+// chunker to answer each inside the llm client's timeout, whatever the
+// text; see boundary.go), and returns a per-boundary
+// split/no-split verdict. A no-split verdict MERGES the two spans
+// partitionSpans left on either side of the boundary; a split keeps
+// them apart.
 // The Resolver interface lives in boundary.go; a nil Resolver on
 // ChunkOptions preserves the exact E7 behaviour (unresolved
 // boundaries are not escalated and stand as splits; each side still
@@ -50,9 +54,59 @@ package worker
 // one-item side stays a singleton per SR-1.3) so the pure-tier-1
 // wiring is untouched.
 //
+// A rejected Resolver call (isRejection: the prompt overflows the
+// chunker's context, the response is truncated or malformed) would be
+// rejected again on every retry, because the row re-derives the same
+// batch. resolveBoundaries therefore halves the call's batch and
+// resolves each half in its own call, recursively; a single boundary
+// that is still rejected falls back to the E7 outcome and stands as a
+// split. Search stays correct either way: the spans on its two sides
+// stay apart, as they would with no Resolver. All of that only while
+// the chunker is known to answer other requests (the health breaker in
+// retry.go): a chunker that refuses every request (its setup, not this
+// row's size) gets no bisection and no split; the row writes nothing
+// and is retried.
+//
+// A boundary that stands as a split, answered so or refused even
+// alone, with one item alone on each side leaves both items uncovered,
+// so every later row of the conversation derives it again. A completed
+// row remembers such boundaries, and later rows let them stand as
+// splits without asking again (ChunkWorker.knownSplits). Any other
+// boundary needs no memory: a no-split verdict merges its two sides
+// into a span that is written, and a split with two or more items on
+// a side writes that side; either way a side is covered, so the
+// boundary is never derived again.
+//
+// A call that fails any other way (a timeout, an outage) ends the
+// attempt and the row is retried, but the verdicts the attempt was
+// given are not lost: the next attempt that meets the same boundaries
+// uses them without asking again (ChunkWorker.carried), so a long
+// backlog advances even when some of its calls time out.
+//
+// What the worker remembers holds only while the items are as they
+// were. An edit rewrites an item's text in place, under the same ID
+// (store.PropagateEdit), so a remembered boundary or carried verdict is
+// keyed by its two items' texts as well as their IDs (runKey): an edited
+// item's boundaries are new ones, asked about again by whichever row
+// meets them first. A piece given up on (below) is forgotten by the
+// first row that finds one of its items edited or deleted
+// (runSet.forgetChanged), so its items are tried again.
+//
 // The old fire-and-forget UnresolvedHandler seam (E7) has been
 // superseded — a decision-returning Resolver replaces it. See the
 // t3.o7w.fq.kn ticket's stale-check amendments.
+//
+// # Failures
+//
+// The failure policy is shared with SummaryWorker and documented in
+// retry.go. The chunk worker never fails a row for a rejection: a
+// rejection that is the row's own is worked around in the same attempt
+// (the halved Resolver batch above; a span whose chunk text the
+// embedder rejects is halved too, and a piece too small to halve is
+// given up, see writeSpan), and any other failure, a backend that
+// appears to refuse every request included, is retried without limit.
+// Every retry moves the row behind the rest of the queue; failures and
+// workarounds are logged to ChunkOptions.Log.
 //
 // # Threshold constants
 //
@@ -64,16 +118,22 @@ package worker
 // # SR-9 isolation
 //
 // Nothing in this file reads pending_work outside the ClaimPending /
-// CompletePending / RetryPending / RequeueInProgress state machine
-// that already gates the embed worker. Nothing here is imported by
-// internal/core query files or by cmd/recall; the structural
-// isolation test in internal/core/imports_test.go pins that.
+// CompletePending / RetryPendingLast / FailPending / RequeueInProgress
+// state machine that already gates the embed worker. Nothing here is
+// imported by internal/core query files or by cmd/recall; the
+// structural isolation test in internal/core/imports_test.go pins
+// that.
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"io"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -377,7 +437,7 @@ func partitionSpans(batch []coretype.Item) ([]span, []UnresolvedBoundary, []int)
 
 // ChunkOptions configures NewChunkWorker. Store and Embedder are
 // required; the rest fall back to Default* constants shared with
-// embed.go.
+// embed.go and retry.go.
 type ChunkOptions struct {
 	Store    *store.Store
 	Embedder core.Embedder
@@ -386,10 +446,13 @@ type ChunkOptions struct {
 	// exact E7 behaviour: unresolved boundaries are not escalated and
 	// stand as splits — the spans on either side stay apart, and each
 	// still becomes a chunk when it holds two or more items. Non-nil:
-	// after tier-1 partitions the batch, ONE Resolver call routes every
-	// unresolved boundary through tier-2 and the returned verdicts
-	// merge or keep-apart the adjacent spans before chunk rows are
-	// written.
+	// after tier-1 partitions the batch, Resolver calls of at most
+	// boundaryBatchMax boundaries and boundaryBatchBytes of rendered
+	// items each route every unresolved boundary through tier-2, in
+	// order, and the returned verdicts merge or
+	// keep-apart the adjacent spans before chunk rows are written. If a
+	// call is rejected, smaller calls over halves of its batch replace
+	// it (see resolveBoundaries).
 	Resolver Resolver
 
 	// PoolSize sets the Start goroutine count. Derivations are
@@ -400,6 +463,11 @@ type ChunkOptions struct {
 	MaxBackoff   time.Duration
 	PollInterval time.Duration
 	Clock        Clock
+
+	// Log receives the worker's failure and workaround lines
+	// (retry.go). Nil discards them. Lines are written whole, one
+	// Write each, from the pool's goroutines.
+	Log io.Writer
 }
 
 // ChunkWorker drains pending_chunk rows and writes derived chunks
@@ -418,6 +486,12 @@ type ChunkWorker struct {
 	maxBackoff   time.Duration
 	pollInterval time.Duration
 	clock        Clock
+	log          *failureLog
+
+	// resolverHealth and embedderHealth are the health breakers of the
+	// chunker and the embedder (retry.go).
+	resolverHealth *backendHealth
+	embedderHealth *backendHealth
 
 	bootstrapMu   sync.Mutex
 	bootstrapped  bool
@@ -425,6 +499,32 @@ type ChunkWorker struct {
 
 	backoffMu sync.Mutex
 	backoff   map[int64]backoffEntry
+
+	// givenUp holds the pieces of conversations whose chunk text the
+	// embedder kept rejecting (writeSpan), whose items later rows of the
+	// conversation leave out of every span (processRow), and knownSplits
+	// the boundaries completed rows left as splits with one uncovered
+	// item on each side, answered split or refused even alone
+	// (rememberSplits), which later rows let stand as splits
+	// (resolveUnresolved); so neither is re-sent. Their keys hold their
+	// items' texts (runKey), so an edited item's boundaries are new ones,
+	// and processRow forgets a piece one of whose items has been edited
+	// or deleted (runSet.forgetChanged). Both are guarded by deriveMu.
+	givenUp     *runSet
+	knownSplits *runSet
+
+	// carried holds the verdicts the chunker gave attempts that then
+	// failed (a later call timed out, say), by boundary (runKey, its
+	// items' texts included, so an edit makes a new boundary), so the next
+	// attempt that meets the same boundary uses its verdict without
+	// asking again (resolveUnresolved): a failure partway through a long
+	// backlog does not undo the calls before it. An entry is dropped
+	// when used, and carried again if that attempt fails too
+	// (carryVerdicts). A completed row drops the rest carried for its
+	// conversation, whose boundaries no longer stand between two
+	// uncovered items (processRow), so a healthy run leaves nothing
+	// carried. Guarded by deriveMu.
+	carried map[runKey]bool
 
 	// deriveMu serializes processRow across every claimer on this
 	// worker: the Start pool goroutines and any concurrent Drain,
@@ -437,7 +537,10 @@ type ChunkWorker struct {
 	// behave as if drained one after another. It is held across the
 	// Resolver and embed calls; the pool defaults to one goroutine, so
 	// the lock is uncontended unless a caller drains alongside a
-	// started worker.
+	// started worker. On a CPU-only chunker a long uncovered backlog
+	// holds it for minutes: ~150 unresolved boundaries of ordinary chat
+	// take ~38 Resolver calls, about 15 minutes, and text near 1 token a
+	// byte about five times as long (boundaryBatchMax, boundaryBatchBytes).
 	deriveMu sync.Mutex
 
 	lifeMu   sync.Mutex
@@ -469,6 +572,9 @@ func NewChunkWorker(opts ChunkOptions) (*ChunkWorker, error) {
 		pollInterval: opts.PollInterval,
 		clock:        opts.Clock,
 		backoff:      map[int64]backoffEntry{},
+		givenUp:      newRunSet(),
+		knownSplits:  newRunSet(),
+		carried:      map[runKey]bool{},
 		inFlight:     map[int64]struct{}{},
 	}
 	if w.poolSize <= 0 {
@@ -486,8 +592,16 @@ func NewChunkWorker(opts ChunkOptions) (*ChunkWorker, error) {
 	if w.clock == nil {
 		w.clock = RealClock{}
 	}
+	w.log = newFailureLog(opts.Log, "recall chunk worker: ", w.clock)
+	w.resolverHealth = newBackendHealth("chunker", chunkerRefusingHint, w.clock)
+	w.embedderHealth = newBackendHealth("embedder",
+		"check its maximum input length, version and model", w.clock)
 	return w, nil
 }
+
+// chunkerRefusingHint is what to check when the chunker (llama-server)
+// appears to refuse every request, for the chunk and summary workers.
+const chunkerRefusingHint = "check its context size per slot, version and model"
 
 // Start mirrors Worker.Start on the chunk pending kind. See embed.go
 // for the shared lifecycle contract.
@@ -630,9 +744,10 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 	w.markInFlight(row.ID, true)
 	defer w.markInFlight(row.ID, false)
 
-	attemptErr := w.processRow(ctx, row)
+	info, attemptErr := w.processRow(ctx, row)
 	if errors.Is(attemptErr, errChunkMalformedPayload) {
 		w.clearBackoff(row.ID)
+		w.log.printf("row %d: malformed payload, marked failed", row.ID)
 		if err := w.store.FailPending(ctx, row.ID); err != nil {
 			return Stats{Failed: 1}, true, err
 		}
@@ -640,13 +755,24 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 	}
 	if attemptErr == nil {
 		w.clearBackoff(row.ID)
+		if note := info.workarounds(); note != "" {
+			w.log.printf("row %d (%s): %s", row.ID, info, note)
+		}
 		if err := w.store.CompletePending(ctx, row.ID); err != nil {
 			return Stats{Processed: 1}, true, err
 		}
 		return Stats{Processed: 1}, true, nil
 	}
+	// Every other failure is retried: processRow has already worked
+	// around each rejection that was the row's own, and a backend that
+	// appears to refuse every request says so in attemptErr.
+	note := info.workarounds()
+	if note != "" {
+		note = " [" + note + "]"
+	}
+	w.log.retry("row %d (%s): will retry: %v%s", row.ID, info, attemptErr, note)
 	w.bumpBackoff(row.ID)
-	if err := w.store.RetryPending(ctx, row.ID); err != nil {
+	if err := w.store.RetryPendingLast(ctx, row.ID); err != nil {
 		return Stats{Failed: 1}, true, err
 	}
 	return Stats{Failed: 1}, true, nil
@@ -658,96 +784,405 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 // errMalformedPayload.
 var errChunkMalformedPayload = errors.New("worker: malformed chunk payload")
 
+// chunkRowInfo is what processRow learned about its row, for
+// processOne's log lines.
+type chunkRowInfo struct {
+	// source and scope name the row's conversation; scope is empty
+	// until the trigger item has been read.
+	source, scope string
+	// tier2 records the Resolver rejections resolveBoundaries worked
+	// around; embed the embedder rejections writeSpan worked around.
+	tier2 tier2Fallback
+	embed embedFallback
+}
+
+func (i chunkRowInfo) String() string {
+	return fmt.Sprintf("source %q, scope %q", i.source, i.scope)
+}
+
+// workarounds describes the rejections the attempt worked around, for
+// the completed row's line or the tail of its retry line, so they are
+// logged even when the row does not complete. It leaves out a backend
+// the attempt stopped at, because it appears to refuse every request or
+// its probe failed (its error reports that), and is empty when there
+// is nothing to say.
+func (i chunkRowInfo) workarounds() string {
+	var parts []string
+	if i.tier2.kept() {
+		parts = append(parts, i.tier2.String())
+	}
+	if i.embed.kept() {
+		parts = append(parts, i.embed.String())
+	}
+	return strings.Join(parts, "; ")
+}
+
+// tier2Fallback records one row's tier-2 resolution: the verdicts the
+// chunker gave, and how resolveBoundaries worked around rejected
+// Resolver calls.
+type tier2Fallback struct {
+	refusals
+	batch  int // boundaries in the first rejected request
+	halves int // Resolver calls made for halves of rejected requests
+	splits int // boundaries left as splits because a one-boundary request was rejected
+
+	// verdicts holds every verdict the chunker gave the attempt, by
+	// boundary, those carried from earlier attempts included; should
+	// the attempt fail, processRow carries them over to the next one
+	// (carryVerdicts).
+	verdicts map[runKey]bool
+}
+
+// noteVerdict records the chunker's verdict for the boundary k.
+func (fb *tier2Fallback) noteVerdict(k runKey, split bool) {
+	if fb.verdicts == nil {
+		fb.verdicts = map[runKey]bool{}
+	}
+	fb.verdicts[k] = split
+}
+
+// String describes the workaround for the operator log. Only
+// meaningful when kept reports true.
+func (fb tier2Fallback) String() string {
+	s := fmt.Sprintf("tier-2 resolver rejected a request for %d boundaries: %v; "+
+		"bisected into %d more requests, %d boundaries left as splits",
+		fb.batch, fb.first, fb.halves, fb.splits)
+	if fb.answered == 0 {
+		s += " (it rejected every request for this row, but still answers others)"
+	}
+	return s
+}
+
+// embedFallback records how writeSpan worked around chunk texts the
+// embedder rejected for one row.
+type embedFallback struct {
+	refusals
+	batch      int            // items in the first span whose chunk text was rejected
+	gaveUp     []givenUpPiece // pieces still rejected when too small to halve
+	remembered bool           // the row completed and gaveUp was remembered
+}
+
+// givenUpPiece is a piece of a span whose chunk text the embedder kept
+// rejecting (writeSpan): its run, and the IDs of its items.
+type givenUpPiece struct {
+	key runKey
+	ids []int64
+}
+
+// String describes the workaround for the operator log. Only
+// meaningful when kept reports true.
+func (ef embedFallback) String() string {
+	s := fmt.Sprintf("embedder rejected the chunk text of a span of %d items: %v; "+
+		"split it and wrote the pieces it accepted", ef.batch, ef.first)
+	if len(ef.gaveUp) == 0 {
+		return s
+	}
+	if !ef.remembered {
+		return fmt.Sprintf("%s; %d pieces too small to split were still rejected", s, len(ef.gaveUp))
+	}
+	const listed = 5
+	ranges := make([]string, 0, listed)
+	for k, p := range ef.gaveUp {
+		if k == listed {
+			ranges = append(ranges, fmt.Sprintf("and %d more", len(ef.gaveUp)-listed))
+			break
+		}
+		ranges = append(ranges, fmt.Sprintf("items %d-%d", p.key.first, p.key.last))
+	}
+	return fmt.Sprintf("%s; gave up on %d pieces it still rejected, left unchunked "+
+		"and skipped by later rows until one of their items is edited or deleted, "+
+		"or recall restarts: %s",
+		s, len(ef.gaveUp), strings.Join(ranges, ", "))
+}
+
+// runKey names a run of a conversation's items (runKeyOf): a piece of a
+// span whose chunk text the embedder kept rejecting (writeSpan), or the
+// two items of a boundary (boundaryKey) left as a split (rememberSplits)
+// or given a verdict (resolveUnresolved). It holds the run's source,
+// scope, first and last item ID, and a fingerprint of its items' texts.
+// The texts are what the outcome remembered for the run depends on (its
+// chunk text, or its boundary's prompt, whose timestamps and authors an
+// edit keeps), and an edit rewrites them in place, under the same IDs
+// (store.PropagateEdit): an edited item's runs get new keys, so a
+// remembered boundary is asked about again. The stale key is never met
+// again and goes in time: knownSplits forgets its oldest past
+// maxRunSetMembers, and carried drops a conversation's verdicts when a
+// row of it completes. A given-up piece needs more (runSet.forgetChanged),
+// since later rows skip its items by ID.
+type runKey struct {
+	source, scope string
+	first, last   int64
+	texts         uint64 // textsFingerprint of the run's items
+}
+
+// runKeyOf is the runKey of items, a run of one conversation's items in
+// chronological order.
+func runKeyOf(items ...coretype.Item) runKey {
+	first, last := items[0], items[len(items)-1]
+	return runKey{source: first.Source, scope: first.Scope, first: first.ID, last: last.ID,
+		texts: textsFingerprint(items)}
+}
+
+// boundaryKey is the runKey of a boundary's two items.
+func boundaryKey(b UnresolvedBoundary) runKey {
+	return runKeyOf(b.Left, b.Right)
+}
+
+// runTextSeed seeds textsFingerprint. Runs are remembered in memory
+// only, so a seed drawn per process serves.
+var runTextSeed = maphash.MakeSeed()
+
+// textsFingerprint hashes the texts of items in order, each after its
+// length, so that two different lists of texts share a fingerprint only
+// by a 64-bit collision.
+func textsFingerprint(items []coretype.Item) uint64 {
+	var h maphash.Hash
+	h.SetSeed(runTextSeed)
+	var n [8]byte
+	for _, it := range items {
+		binary.LittleEndian.PutUint64(n[:], uint64(len(it.Text)))
+		_, _ = h.Write(n[:])
+		_, _ = h.WriteString(it.Text)
+	}
+	return h.Sum64()
+}
+
+// maxRunSetMembers bounds each runSet (ChunkWorker.givenUp and
+// ChunkWorker.knownSplits). Past it the oldest run is forgotten, so
+// later rows of its conversation may send it once more and give up on
+// it, or remember its split, again; the memory stays bounded however
+// much a backend refuses or a conversation is split. Every row of a
+// conversation meets all of its remembered runs again, so one holding
+// more than the bound would evict and re-send runs on every row: 65,536
+// puts that out of any real conversation's reach for at most ~20 MB of
+// knownSplits and ~30 MB of givenUp (measured, keys under 100 bytes).
+const maxRunSetMembers = 1 << 16
+
+// maxRememberedRuns bounds ChunkWorker.carried (carryVerdicts), which a
+// completed row empties of its conversation's verdicts, so it holds
+// only what failed attempts left for their next attempt.
+const maxRememberedRuns = 1024
+
+// runSet is a set of runs, each with the IDs of the items hasItem
+// reports for it, that forgets its oldest member past
+// maxRunSetMembers, and on forgetChanged each member whose items have
+// changed. Not safe for concurrent use.
+type runSet struct {
+	runs  map[runKey][]int64 // each member's item IDs, nil when it has none
+	order []runKey           // insertion order, oldest first
+	items map[int64]struct{} // the item IDs of every member
+}
+
+func newRunSet() *runSet {
+	return &runSet{runs: map[runKey][]int64{}, items: map[int64]struct{}{}}
+}
+
+// has reports whether the run k is a member.
+func (s *runSet) has(k runKey) bool {
+	_, ok := s.runs[k]
+	return ok
+}
+
+// hasItem reports whether the item id belongs to a member.
+func (s *runSet) hasItem(id int64) bool {
+	_, ok := s.items[id]
+	return ok
+}
+
+// add makes the run k a member, with the IDs ids (nil when only has is
+// asked about it), unless it is one already.
+func (s *runSet) add(k runKey, ids []int64) {
+	if s.has(k) {
+		return
+	}
+	if len(s.order) == maxRunSetMembers {
+		oldest := s.order[0]
+		for _, id := range s.runs[oldest] {
+			delete(s.items, id)
+		}
+		delete(s.runs, oldest)
+		s.order = s.order[1:]
+	}
+	s.runs[k] = ids
+	s.order = append(s.order, k)
+	for _, id := range ids {
+		s.items[id] = struct{}{}
+	}
+}
+
+// forgetChanged forgets each member that holds an item of batch, one
+// conversation's items in chronological order, and whose items are no
+// longer all in batch with the texts its key was made from (runKeyOf):
+// one of them has been edited in place (store.PropagateEdit keeps the
+// item's ID) or deleted since it was added. hasItem then no longer
+// reports its items, so they are tried again. The members must have
+// their items' IDs in chronological order, and no item in two members,
+// as givenUp's do: their items are left out of every later piece. A
+// conversation with no member's item costs one lookup per item.
+func (s *runSet) forgetChanged(batch []coretype.Item) {
+	var held map[int64]coretype.Item // the items of batch some member holds
+	for _, it := range batch {
+		if s.hasItem(it.ID) {
+			if held == nil {
+				held = map[int64]coretype.Item{}
+			}
+			held[it.ID] = it
+		}
+	}
+	if held == nil {
+		return
+	}
+	for k, ids := range s.runs {
+		n := 0
+		for _, id := range ids {
+			if _, ok := held[id]; ok {
+				n++
+			}
+		}
+		if n == 0 {
+			continue // it holds no item of batch
+		}
+		if n == len(ids) {
+			items := make([]coretype.Item, len(ids))
+			for i, id := range ids {
+				items[i] = held[id]
+			}
+			if runKeyOf(items...) == k {
+				continue // unchanged
+			}
+		}
+		s.remove(k)
+	}
+}
+
+// remove forgets the member k and its items, which no other member may
+// hold.
+func (s *runSet) remove(k runKey) {
+	for _, id := range s.runs[k] {
+		delete(s.items, id)
+	}
+	delete(s.runs, k)
+	s.order = slices.DeleteFunc(s.order, func(o runKey) bool { return o == k })
+}
+
 // processRow is the pure per-row work: resolve the trigger item,
 // load its source+scope batch, filter to uncovered items, partition
 // into spans, and write chunks for confident spans of >=2 items.
 // The trigger item itself may end up in a chunk, in a singleton
-// span, or already covered by a prior chunker run — all three
-// outcomes complete the pending row. Calls are serialized by
-// deriveMu so concurrent claimers cannot write the same chunk twice.
-func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) error {
+// span, already covered by a prior chunker run, or in a piece an
+// earlier row gave up on — all four outcomes complete the pending row.
+// Calls are serialized by deriveMu so concurrent claimers cannot write
+// the same chunk twice. An attempt that fails carries the verdicts the
+// chunker gave it over to the next attempt (carryVerdicts); one that
+// completes remembers its splits between two uncovered items
+// (rememberSplits) and drops what is still carried for its
+// conversation.
+func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) (info chunkRowInfo, err error) {
 	w.deriveMu.Lock()
 	defer w.deriveMu.Unlock()
+	defer func() {
+		if err != nil {
+			w.carryVerdicts(info.tier2.verdicts)
+		}
+	}()
 
 	var payload struct {
 		Source     string `json:"source"`
 		ExternalID string `json:"external_id"`
 	}
 	if err := json.Unmarshal([]byte(row.PayloadJSON), &payload); err != nil {
-		return errChunkMalformedPayload
+		return info, errChunkMalformedPayload
 	}
 	if payload.Source == "" || payload.ExternalID == "" {
-		return errChunkMalformedPayload
+		return info, errChunkMalformedPayload
 	}
+	info.source = payload.Source
 
 	trigger, err := w.store.LookupItemByExternalID(ctx, payload.Source, payload.ExternalID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			// Deleted-item no-op: matches the embed worker's
 			// deleted-item path. Complete the row without side effect.
-			return nil
+			return info, nil
 		}
-		return err
+		return info, err
 	}
+	info.scope = trigger.Scope
 
 	batch, err := w.store.ListItemsChronological(ctx, trigger.Source, trigger.Scope)
 	if err != nil {
-		return err
+		return info, err
 	}
 	if len(batch) < 2 {
 		// Nothing to chunk: at most one item in this source+scope,
 		// so no adjacent pair exists.
-		return nil
+		return info, nil
 	}
 
 	covered, err := w.store.ChunkCoveredItemIDs(ctx, trigger.Source, trigger.Scope)
 	if err != nil {
-		return err
+		return info, err
 	}
+
+	// A piece an earlier row gave up on stands only while its items are
+	// as they were: one of them edited in place since (store.PropagateEdit
+	// keeps the item's ID) or deleted, the piece is forgotten, so its
+	// items are tried again below. Whichever row of the conversation comes
+	// first does it, the edit's own or another. The remembered splits and
+	// carried verdicts need no such step: their keys hold their items'
+	// texts (runKey), so an edited item's boundaries are new ones.
+	w.givenUp.forgetChanged(batch)
 
 	// Filter the batch to items not already grouped by a prior
 	// chunker run. Skipping covered items keeps re-drains idempotent
 	// (SR-1.7): the same pending row processed twice produces the
 	// same result the second time — the covered set has grown to
 	// include whatever spans the first pass wrote.
+	//
+	// The items of a piece an earlier row gave up on (w.givenUp) are
+	// skipped as if covered. Kept, they would join the items around them,
+	// pieces given up apart included, in a new span whose chunk text the
+	// embedder rejects again for the same items: every later row would
+	// re-send it, halve it back into the remembered pieces and log a
+	// workaround that writes nothing.
 	uncovered := make([]coretype.Item, 0, len(batch))
 	for _, it := range batch {
 		if _, ok := covered[it.ID]; ok {
 			continue
 		}
+		if w.givenUp.hasItem(it.ID) {
+			continue
+		}
 		uncovered = append(uncovered, it)
 	}
 	if len(uncovered) < 2 {
-		return nil
+		return info, nil
 	}
 
 	spans, unresolved, boundaryAfterSpanIdx := partitionSpans(uncovered)
 
-	// Tier-2 escalation (E8). With a Resolver wired, batch every
-	// unresolved boundary of this job into ONE Resolver call and
-	// fold "no-split" verdicts by merging the adjacent spans. With
-	// no Resolver (E7 semantics), unresolved boundaries stand as
-	// splits silently: the spans on either side stay apart, and each
-	// still becomes a chunk below when it holds two or more items.
+	// Tier-2 escalation (E8). With a Resolver wired, send the
+	// unresolved boundaries of this job to it in order, at most
+	// boundaryBatchMax and boundaryBatchBytes of rendered items per call
+	// (resolveUnresolved), and fold
+	// "no-split" verdicts by merging the adjacent spans. With no
+	// Resolver (E7 semantics), unresolved boundaries stand as splits
+	// silently: the spans on either side stay apart, and each still
+	// becomes a chunk below when it holds two or more items.
 	//
-	// Errors from the Resolver propagate untouched so processOne
-	// routes the row to RetryPending — queue-level retry is
-	// deliberately the only retry surface (tier-2 must not spin
-	// against a wedged LLM sidecar; SR-9 keeps the drain honest).
+	// A rejected call is not retried as is: resolveBoundaries halves
+	// its batch instead, and stops the attempt, writing nothing, when
+	// the chunker appears to refuse every request (retry.go). Any other
+	// Resolver error propagates untouched so processOne routes the row
+	// to retry — queue-level retry stays the only retry surface for an
+	// outage (tier-2 must not spin against a wedged LLM sidecar; SR-9
+	// keeps the drain honest) — and the verdicts already given are
+	// carried over to the next attempt.
+	info.tier2.h = w.resolverHealth
+	var verdicts []BoundaryVerdict
 	if w.resolver != nil && len(unresolved) > 0 {
-		verdicts, err := w.resolver.Resolve(ctx, unresolved)
-		if err != nil {
-			return err
-		}
-		if len(verdicts) != len(unresolved) {
-			// Belt-and-braces: the Resolver contract requires a
-			// verdict per boundary, but a mis-behaving implementation
-			// must not silently produce a wrong merge. Treat this as
-			// a retryable error — the row goes back on the queue and
-			// a re-drain re-derives the batch.
-			return fmt.Errorf(
-				"worker.ChunkWorker.processRow: resolver returned %d verdicts, want %d",
-				len(verdicts), len(unresolved))
+		if verdicts, err = w.resolveUnresolved(ctx, unresolved, &info.tier2); err != nil {
+			return info, err
 		}
 		spans = applyBoundaryVerdicts(spans, verdicts, boundaryAfterSpanIdx)
 	}
@@ -756,15 +1191,242 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) erro
 	// span is never a chunk row — the acceptance criterion, the 003
 	// trigger, and the Go-side ErrChunkTooFewItems all agree on
 	// that.
+	//
+	// A span whose chunk text the embedder rejects (isRejection: a
+	// text over its token limit, say) is halved and its pieces written
+	// (writeSpan); the row's other spans are written either way. Any
+	// other error (an outage, a store failure), or an embedder that
+	// appears to refuse every request, returns at once; the spans
+	// already written stay written, and their items are covered, so a
+	// later attempt only re-derives the rest.
+	info.embed.h = w.embedderHealth
 	for _, sp := range spans {
 		if len(sp.items) < 2 {
 			continue
 		}
-		if err := w.writeChunkSpan(ctx, sp.items); err != nil {
-			return err
+		if err := w.writeSpan(ctx, sp.items, &info.embed); err != nil {
+			return info, err
 		}
 	}
-	return nil
+	if len(info.embed.gaveUp) > 0 && !info.embed.rowsOwn(ctx) {
+		return info, info.embed.stop()
+	}
+
+	// The row completes. Remember the splits whose two items stay
+	// uncovered and what it gave up on, so later rows of the
+	// conversation skip them instead of re-sending them, and the
+	// completed row's log line is the only one that reports what it gave
+	// up on. Every boundary of the conversation still between two
+	// uncovered items has been met, and its carried verdict, if any,
+	// used and dropped; the rest carried for the conversation is for
+	// boundaries no later row meets (a failed attempt wrote the chunk
+	// around them, say), so it is dropped too.
+	w.rememberSplits(spans, unresolved, verdicts)
+	for _, p := range info.embed.gaveUp {
+		w.givenUp.add(p.key, p.ids)
+	}
+	info.embed.remembered = true
+	maps.DeleteFunc(w.carried, func(k runKey, _ bool) bool {
+		return k.source == trigger.Source && k.scope == trigger.Scope
+	})
+	return info, nil
+}
+
+// rememberSplits adds to w.knownSplits every boundary of unresolved
+// whose verdict (verdicts, in the same order; nil when none was asked
+// for) is a split with one item alone on each side in spans, the row's
+// spans once the verdicts are applied. Those two items get no chunk and
+// stay uncovered, so every later row of the conversation derives the
+// same boundary and would ask about it again. Any other boundary has a
+// written span on a side and is never derived again. The caller holds
+// deriveMu.
+func (w *ChunkWorker) rememberSplits(spans []span, unresolved []UnresolvedBoundary, verdicts []BoundaryVerdict) {
+	if len(verdicts) == 0 {
+		return
+	}
+	alone := map[int64]bool{}
+	for _, sp := range spans {
+		if len(sp.items) == 1 {
+			alone[sp.items[0].ID] = true
+		}
+	}
+	for k, v := range verdicts {
+		if b := unresolved[k]; v.Split && alone[b.Left.ID] && alone[b.Right.ID] {
+			w.knownSplits.add(boundaryKey(b), nil)
+		}
+	}
+}
+
+// resolveUnresolved returns a verdict for every unresolved boundary, in
+// order. A boundary an earlier row left as a split between two items
+// that stayed uncovered (w.knownSplits), because the chunker answered
+// split or refused it even alone as the row's own refusal, stands as a
+// split without a request: the same request would get the same split
+// or refusal. A boundary the chunker gave a verdict for in an earlier
+// attempt that failed (w.carried) gets that verdict without a request.
+// Both match a boundary by its items' IDs and texts (boundaryKey), so a
+// boundary with an item edited since is asked about again.
+// resolveBoundaries resolves the rest, in order, each call taking as
+// many as fit boundaryBatchMax and boundaryBatchBytes, and at least one
+// (boundaryBatchLen), so that no request outlasts the llm client's
+// timeout on a CPU-only chunker, whatever the text (see
+// boundaryBatchMax); a failed call ends the attempt, and the verdicts of
+// the calls before it are carried over (carryVerdicts).
+func (w *ChunkWorker) resolveUnresolved(ctx context.Context, unresolved []UnresolvedBoundary, fb *tier2Fallback) ([]BoundaryVerdict, error) {
+	verdicts := make([]BoundaryVerdict, len(unresolved))
+	ask := make([]UnresolvedBoundary, 0, len(unresolved))
+	at := make([]int, 0, len(unresolved)) // at[j]: the index in unresolved of ask[j]
+	for k, b := range unresolved {
+		key := boundaryKey(b)
+		if w.knownSplits.has(key) {
+			verdicts[k] = BoundaryVerdict{Split: true}
+			continue
+		}
+		if split, ok := w.carried[key]; ok {
+			delete(w.carried, key)
+			fb.noteVerdict(key, split)
+			verdicts[k] = BoundaryVerdict{Split: split}
+			continue
+		}
+		ask = append(ask, b)
+		at = append(at, k)
+	}
+	for start := 0; start < len(ask); {
+		end := start + boundaryBatchLen(ask[start:])
+		got, err := w.resolveBoundaries(ctx, ask[start:end], fb)
+		if err != nil {
+			return nil, err
+		}
+		for j, v := range got {
+			verdicts[at[start+j]] = v
+		}
+		start = end
+	}
+	return verdicts, nil
+}
+
+// carryVerdicts keeps the verdicts the chunker gave a failed attempt
+// (tier2Fallback.verdicts) for the next attempt that meets the same
+// boundaries (w.carried). It empties w.carried first when the verdicts
+// would take it past maxRememberedRuns, so it holds at most that many,
+// or one attempt's verdicts; a verdict dropped that way is asked for
+// again. The caller holds deriveMu.
+func (w *ChunkWorker) carryVerdicts(verdicts map[runKey]bool) {
+	if len(w.carried)+len(verdicts) > maxRememberedRuns {
+		clear(w.carried)
+	}
+	maps.Copy(w.carried, verdicts)
+}
+
+// resolveBoundaries returns the Resolver's verdict for every boundary
+// of bs, one call's batch (boundaryBatchLen), in input order.
+// When the call is rejected (isRejection), it halves the batch and
+// resolves each half in its own call, recursively: a prompt over the
+// chunker's context fits once the batch is small enough. A single
+// boundary that is still rejected stands as a split, the nil-Resolver
+// (E7) outcome, so the row can complete.
+//
+// All of that only while the rejections are the row's own, which the
+// chunker's health breaker decides (retry.go). At the first rejection
+// the breaker stops the attempt at once, one request spent, when the
+// chunker appears to refuse every request, except for a trial attempt.
+// And when the halving is done, the splits stand only if the chunker
+// answered another request of the attempt, or the probe sent then
+// because it answered none: a one-boundary prompt is small
+// (boundaryItemTextMax caps each item), so a chunker that refuses it
+// and everything else is refusing every request (a context too small
+// for any prompt, a server that cannot take the schema, a model that
+// ignores it), not this row's size. Splitting would then write that
+// fault into the chunks for good, so the attempt stops instead,
+// writing nothing, and its items stay uncovered for a later attempt.
+// That costs 2n-1 requests for the n boundaries of the first call and
+// the probe, once: the breaker then stops every later attempt at its
+// first rejection. Once a call of the attempt was answered, or the
+// probe was, a later rejected call of the attempt is worked around
+// without another probe. None of it changes what a healthy chunker is
+// sent or what is written: the same halves are requested in the same
+// order, and the probe's answer is discarded.
+//
+// Any other error aborts the whole resolution and propagates, so
+// processOne retries the row. fb records the calls, verdicts and
+// rejections.
+func (w *ChunkWorker) resolveBoundaries(ctx context.Context, bs []UnresolvedBoundary, fb *tier2Fallback) ([]BoundaryVerdict, error) {
+	verdicts, err := w.resolve(ctx, bs, fb)
+	if err == nil || !isRejection(err) {
+		return verdicts, err
+	}
+	if fb.first == nil {
+		fb.batch = len(bs)
+	}
+	if !fb.reject(err) {
+		return nil, fb.stop()
+	}
+	if verdicts, err = w.bisectBoundaries(ctx, bs, fb); err != nil {
+		return nil, err
+	}
+	if !fb.rowsOwn(ctx) {
+		return nil, fb.stop()
+	}
+	return verdicts, nil
+}
+
+// bisectBoundaries resolves bs, whose own request was rejected: a
+// single boundary stands as a split (resolveBoundaries keeps it only if
+// the rejections are the row's own); otherwise each half gets its own
+// request, and a half that is rejected too is bisected in turn.
+func (w *ChunkWorker) bisectBoundaries(ctx context.Context, bs []UnresolvedBoundary, fb *tier2Fallback) ([]BoundaryVerdict, error) {
+	if len(bs) == 1 {
+		fb.splits++
+		return []BoundaryVerdict{{Split: true}}, nil
+	}
+	mid := len(bs) / 2
+	out := make([]BoundaryVerdict, 0, len(bs))
+	for _, half := range [][]UnresolvedBoundary{bs[:mid], bs[mid:]} {
+		fb.halves++
+		verdicts, err := w.resolve(ctx, half, fb)
+		if err != nil {
+			if !isRejection(err) {
+				return nil, err
+			}
+			fb.reject(err)
+			if verdicts, err = w.bisectBoundaries(ctx, half, fb); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, verdicts...)
+	}
+	return out, nil
+}
+
+// resolve makes one Resolver call for bs and, when answered, records it
+// and its verdicts in fb and in the chunker's health breaker.
+func (w *ChunkWorker) resolve(ctx context.Context, bs []UnresolvedBoundary, fb *tier2Fallback) ([]BoundaryVerdict, error) {
+	verdicts, err := w.callResolver(ctx, bs)
+	if err != nil {
+		return nil, err
+	}
+	fb.answer(func(ctx context.Context) error {
+		_, err := w.callResolver(ctx, bs)
+		return err
+	})
+	for j, b := range bs {
+		fb.noteVerdict(boundaryKey(b), verdicts[j].Split)
+	}
+	return verdicts, nil
+}
+
+// callResolver is one Resolver call that also checks the verdict count.
+func (w *ChunkWorker) callResolver(ctx context.Context, bs []UnresolvedBoundary) ([]BoundaryVerdict, error) {
+	verdicts, err := w.resolver.Resolve(ctx, bs)
+	if err == nil && len(verdicts) != len(bs) {
+		// Belt-and-braces: the Resolver contract requires a verdict
+		// per boundary, but a mis-behaving implementation must not
+		// silently produce a wrong merge. The same request would get
+		// the same answer, so it counts as a rejection.
+		return nil, fmt.Errorf("worker.ChunkWorker: resolver returned %d verdicts, want %d: %w",
+			len(verdicts), len(bs), errVerdictMismatch)
+	}
+	return verdicts, err
 }
 
 // applyBoundaryVerdicts folds a Resolver's per-boundary verdicts back
@@ -826,12 +1488,59 @@ func applyBoundaryVerdicts(spans []span, verdicts []BoundaryVerdict, boundaryAft
 	return out
 }
 
+// writeSpan writes items, a span of two or more of a conversation's
+// uncovered items in chronological order, as one chunk. It never holds
+// an item of a piece an earlier row gave up on: processRow leaves those
+// out of every span.
+//
+// When the embedder rejects the span's chunk text (isRejection: over
+// its token limit, say), the same text would be rejected on every
+// attempt and by every later row of the conversation, which re-derives
+// the same span. So, once the embedder's health breaker admits the
+// workaround (retry.go), the span is halved into two pieces of at least
+// two items each, in order, and each is written the same way,
+// recursively. A piece too small to halve (two or three items) that is
+// still rejected is added to ef.gaveUp. Once every span is done,
+// processRow gives up on those pieces only if the rejections are the
+// row's own: the embedder answered another request of the attempt, or
+// the probe. Then it remembers them, so later rows leave their items
+// out, and the row completes; their items stay unchunked. When the
+// breaker stops the attempt instead (the embedder appears to refuse
+// every request), writeSpan returns ef.stop, writing nothing more. Any
+// other error returns as is.
+func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, ef *embedFallback) error {
+	err := w.writeChunkSpan(ctx, items, ef)
+	if err == nil || !isRejection(err) {
+		return err
+	}
+	if ef.first == nil {
+		ef.batch = len(items)
+	}
+	if !ef.reject(err) {
+		return ef.stop()
+	}
+	if len(items) < 4 {
+		p := givenUpPiece{key: runKeyOf(items...)}
+		for _, it := range items {
+			p.ids = append(p.ids, it.ID)
+		}
+		ef.gaveUp = append(ef.gaveUp, p)
+		return nil
+	}
+	mid := len(items) / 2
+	if err := w.writeSpan(ctx, items[:mid], ef); err != nil {
+		return err
+	}
+	return w.writeSpan(ctx, items[mid:], ef)
+}
+
 // writeChunkSpan builds the derived chunk text, embeds it, and
-// commits the transactional chunk write. Any error from embedding
-// or writing is returned so processOne routes the row to RetryPending
-// and the chunker re-runs later — the write is fully rolled back on
-// failure, so a retry sees a clean slate.
-func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item) error {
+// commits the transactional chunk write, recording the embedder's
+// answer in ef and its health breaker. Any error from embedding or
+// writing is returned (writeSpan works around an embedder rejection);
+// the write is fully rolled back on failure, so a retry sees a clean
+// slate.
+func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item, ef *embedFallback) error {
 	if len(items) < 2 {
 		// Defensive: partitionSpans + processRow already gate this,
 		// but the assertion keeps the invariant visible.
@@ -853,6 +1562,10 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item)
 	if err != nil {
 		return err
 	}
+	ef.answer(func(ctx context.Context) error {
+		_, err := w.emb.EmbedOne(ctx, chunkText)
+		return err
+	})
 
 	// TSStart / TSEnd bracket the constituent timestamps. Because the
 	// batch was chronologically ordered, the first and last items
@@ -893,6 +1606,9 @@ func (w *ChunkWorker) ensureBootstrap(ctx context.Context) error {
 	return nil
 }
 
+// backoffExclusions returns at most maxBackoffExclusions of the IDs
+// whose backoff has not yet elapsed (see maxBackoffExclusions for why
+// the cap is safe).
 func (w *ChunkWorker) backoffExclusions() []int64 {
 	w.backoffMu.Lock()
 	defer w.backoffMu.Unlock()
@@ -904,6 +1620,9 @@ func (w *ChunkWorker) backoffExclusions() []int64 {
 	for id, e := range w.backoff {
 		if now.Before(e.notBefore) {
 			out = append(out, id)
+			if len(out) == maxBackoffExclusions {
+				break
+			}
 		}
 	}
 	return out

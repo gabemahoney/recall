@@ -173,8 +173,11 @@ type Runtime struct {
 //
 // logSink receives operator-facing warning lines when a worker is
 // degraded (backend unavailable, worker constructor rejected, etc.).
-// It is only used at construction — no async logging goroutine is
-// started here. Pass io.Discard to suppress.
+// The chunk and summary workers also keep it and write their row
+// failure lines to it from their own goroutines while they run, one
+// whole line per Write (worker.ChunkOptions.Log), so it must accept
+// concurrent writes; serve passes its stderr. Pass io.Discard to
+// suppress.
 func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runtime, error) {
 	if stateDir == "" {
 		return nil, errors.New("serve.OpenRuntime: state directory is required")
@@ -347,7 +350,8 @@ func (rt *Runtime) startEmbedWorker(ctx context.Context, emb core.Embedder, _ io
 // LLM Resolver is optional — a nil Resolver preserves the E7
 // drop-the-boundary tier-1 semantics documented in
 // internal/worker/chunk.go. Reflecting that policy here means the
-// worker still runs when the llama-server sidecar is offline.
+// worker still runs when the llama-server sidecar is offline. The
+// worker logs its row failures to logSink.
 func (rt *Runtime) startChunkWorker(ctx context.Context, emb core.Embedder, logSink io.Writer) error {
 	var resolver worker.Resolver
 	if client, err := resolveLLMClient(); err == nil {
@@ -364,6 +368,7 @@ func (rt *Runtime) startChunkWorker(ctx context.Context, emb core.Embedder, logS
 		Store:    rt.Store,
 		Embedder: emb,
 		Resolver: resolver,
+		Log:      logSink,
 	})
 	if err != nil {
 		return err
@@ -377,8 +382,9 @@ func (rt *Runtime) startChunkWorker(ctx context.Context, emb core.Embedder, logS
 
 // startSummaryWorker builds and starts the summary worker if the
 // LLM sidecar resolves. Independent of the embedder gate — the
-// summary path never touches the embedder.
-func (rt *Runtime) startSummaryWorker(ctx context.Context, _ io.Writer) error {
+// summary path never touches the embedder. The worker logs its row
+// failures to logSink.
+func (rt *Runtime) startSummaryWorker(ctx context.Context, logSink io.Writer) error {
 	client, err := resolveLLMClient()
 	if err != nil {
 		return err
@@ -390,6 +396,7 @@ func (rt *Runtime) startSummaryWorker(ctx context.Context, _ io.Writer) error {
 	w, err := worker.NewSummaryWorker(worker.SummaryOptions{
 		Store:     rt.Store,
 		Generator: gen,
+		Log:       logSink,
 	})
 	if err != nil {
 		return err

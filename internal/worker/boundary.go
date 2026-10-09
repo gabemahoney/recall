@@ -9,21 +9,28 @@ package worker
 //
 // # Contract summary
 //
-//   - One resolver call per chunker job. Every unresolved boundary of
-//     that job is batched into ONE llm.Complete round-trip. This keeps
-//     per-drain LLM load bounded by the number of chunker jobs, not by
-//     the number of boundaries; llama.cpp's schema-constrained decode
-//     comfortably fits a handful of decisions in one shot.
+//   - Small batches. Resolve batches the boundaries it is given into
+//     ONE llm.Complete round-trip; llama.cpp's schema-constrained
+//     decode comfortably fits a handful of decisions in one shot. The
+//     ChunkWorker gives it a job's unresolved boundaries in order, at
+//     most boundaryBatchMax per call and at most boundaryBatchBytes of
+//     rendered items (ChunkWorker.resolveUnresolved), so that every
+//     request finishes inside the llm client's timeout on a CPU-only
+//     chunker, whatever the text. A rejected call (a prompt over
+//     the chunker's context, a truncated or malformed response) is
+//     not repeated: the ChunkWorker halves its batch and resolves each
+//     half in its own call (ChunkWorker.resolveBoundaries), because
+//     the same call would be rejected again.
 //   - Stateless. Concurrent invocations from multiple worker
 //     goroutines are safe because the resolver holds only immutable
 //     configuration (the llm.Client, which is itself concurrency-safe
 //     per its interface contract).
 //   - No retry. Errors from llm.Client propagate untouched — the
-//     caller (ChunkWorker.processRow) routes the containing pending_
-//     chunk row to RetryPending, which is the queue-level retry
-//     surface. A parse-loop here would double-count backoff and
-//     defeat SR-9's promise that tier-2 latency cannot back-pressure
-//     the tier-1 drain.
+//     caller (ChunkWorker.processRow) halves the batch on a rejection
+//     and otherwise routes the containing pending_chunk row to
+//     retry, the queue-level retry surface. A parse-loop here would
+//     double-count backoff and defeat SR-9's promise that tier-2
+//     latency cannot back-pressure the tier-1 drain.
 //   - Deterministic prompt assembly. All heuristic-ish choices
 //     (window size around a boundary, max output tokens, temperature)
 //     are internal constants. No operator knobs, no config surface —
@@ -33,7 +40,9 @@ package worker
 //     A short/long response is a MalformedResponseError at the llm
 //     layer (GBNF constrains the count via the schema's fixed
 //     minItems/maxItems), but the resolver enforces it defensively so
-//     a schema drift never yields a silent mis-alignment.
+//     a schema drift never yields a silent mis-alignment. A violation
+//     wraps errVerdictMismatch, which the chunker treats as a
+//     rejection.
 //
 // # Prompt shape
 //
@@ -87,9 +96,13 @@ type BoundaryVerdict struct {
 // HTTP client.
 //
 // Resolve MUST return a verdict for every boundary in the input, in
-// the same order. Implementations MUST NOT retry — the queue owns
+// the same order. Implementations MUST NOT retry — the caller owns
 // retry policy — and MUST propagate the underlying error verbatim so
-// the caller can errors.As on the llm.* typed errors.
+// the caller can errors.As on the llm.* typed errors: the ChunkWorker
+// halves the batch on a rejection (isRejection) and retries the row
+// on any other error. The ChunkWorker may also re-send a request that
+// was answered before, as its health probe (retry.go), so the same
+// input must get the same kind of outcome.
 //
 // A nil or empty boundaries input is a legal call (the ChunkWorker
 // short-circuits before invoking, but the interface tolerates it to
@@ -98,6 +111,13 @@ type BoundaryVerdict struct {
 type Resolver interface {
 	Resolve(ctx context.Context, boundaries []UnresolvedBoundary) ([]BoundaryVerdict, error)
 }
+
+// errVerdictMismatch marks a Resolver response that does not give
+// exactly one verdict per boundary: the wrong count, or an index out
+// of range, repeated or missing. At temperature zero the same request
+// gets the same response, so the chunker treats it as a rejection
+// (isRejection) rather than retrying the row forever.
+var errVerdictMismatch = errors.New("resolver verdicts do not match the boundaries")
 
 // LLMBoundaryResolver is the production Resolver. It renders a
 // deterministic prompt over the unresolved boundaries and one call
@@ -131,14 +151,105 @@ func NewLLMBoundaryResolver(client llm.Client) (*LLMBoundaryResolver, error) {
 // mid-token cut.
 const boundaryItemTextMax = 400
 
-// boundaryMaxTokens caps the model's response budget. A verdict for
-// one boundary is a ~20-byte JSON object; 32 boundaries in one job
-// (the practical upper bound for a per-source+scope batch drained by
-// one pending_chunk row) stay well under 4096 tokens with slack for
-// GBNF's structural overhead. The GBNF grammar already terminates
-// output at the schema's closing brace so this cap primarily bounds
-// a runaway server rather than shaping normal output.
-const boundaryMaxTokens = 4096
+// boundaryBatchMax and boundaryBatchBytes bound one Resolver call of the
+// ChunkWorker, which resolves a job's unresolved boundaries in order, each
+// call taking the next ones while they fit both bounds, and always at
+// least one (boundaryBatchLen, ChunkWorker.resolveUnresolved). A request
+// must finish inside the llm client's timeout (llm.DefaultRequestTimeout,
+// 90 s): one that does not fails like an outage, never a rejection the
+// worker can work around, so a request too slow for the chunker would be
+// sent again by every later attempt, each waiting out the timeout, and
+// its conversation's rows would never complete. The documented chunker
+// is a CPU-only llama-server with one slot, measured at ~34 prompt
+// tokens/s uncached and ~20 output tokens/s. Its tokenizer (Qwen2.5)
+// takes ~0.4 tokens a byte of prose, but makes every digit a token, so
+// IDs, hashes and log lines approach 1 token a byte (measured: 0.93 for
+// random digits, 0.82 for hex):
+//
+//   - A boundary's two items render (renderItemForPrompt) in at most ~880
+//     bytes: boundaryItemTextMax of text each, with a timestamp and an
+//     author. Its labels and gap add ~35 tokens, and every request ~120
+//     tokens of preamble and trailer, prefix-cached between consecutive
+//     requests. Four boundaries of digits take ~3,600 prompt tokens,
+//     ~105 s, so a count alone does not bound the time.
+//   - boundaryBatchBytes caps the rendered items of one call. It leaves a
+//     call ~60 s of uncached prompt at worst, ~2,040 tokens at 1 token a
+//     byte: less ~140 tokens of labels for four boundaries and ~120 of
+//     preamble, ~1,800 bytes. Such a call then takes at most ~2,060
+//     prompt tokens, ~61 s, and boundaryMaxTokens(4) = 160 output tokens,
+//     ~8 s: ~69 s, inside the 90 s. Two boundaries of the largest size
+//     (~1,750 bytes) still share a call, and one alone takes at most
+//     ~35 s. Only an author name of hundreds of bytes makes a boundary
+//     exceed the cap on its own; it still gets a call of its own, so the
+//     job advances.
+//   - boundaryBatchMax caps the count, which bounds the response, at four:
+//     ordinary chat still fits four boundaries a call, the byte cap
+//     allowing rendered items of ~225 bytes on average, a message of
+//     ~190 bytes with its timestamp and author. The b.pg9 drain run's
+//     generated messages render ~315 bytes a boundary, ~180 tokens with
+//     the labels: four take ~1,260 bytes, ~730 prompt tokens and, with
+//     the answer, ~25 s.
+//   - That leaves room in the 90 s for waiting behind one summary
+//     request, which shares the slot (at most ~1,200 prompt and 256
+//     output tokens, ~50 s), unless both are near their maximum. A
+//     request that times out even so costs little: the conversation's
+//     next attempt reuses the verdicts already given
+//     (ChunkWorker.carried). And every prompt stays far below any usable
+//     context size.
+//   - Small calls cost little: a job sends the same prompt tokens in
+//     total, plus per call the uncached part of the preamble and ~10
+//     tokens of JSON envelope.
+//
+// A job of n boundaries of ordinary chat takes about n/4 calls in
+// sequence: ~150 boundaries, ~38 calls, about 15 minutes on that chunker.
+// Text near 1 token a byte takes up to n/2 calls and about five times as
+// long, the same prompt tokens it would take in calls of any size.
+const (
+	boundaryBatchMax   = 4
+	boundaryBatchBytes = 1800
+)
+
+// boundaryItemBytes is the size of b's two items in the prompt
+// (renderItemForPrompt), which boundaryBatchBytes caps per call.
+func boundaryItemBytes(b UnresolvedBoundary) int {
+	return len(renderItemForPrompt(b.Left)) + len(renderItemForPrompt(b.Right))
+}
+
+// boundaryBatchLen is how many of bs, from the first, the ChunkWorker's
+// next Resolver call takes: as many as fit both boundaryBatchMax and
+// boundaryBatchBytes, and at least one when bs is not empty, however
+// large it renders, so the job always advances.
+func boundaryBatchLen(bs []UnresolvedBoundary) int {
+	n, size := 0, 0
+	for n < len(bs) && n < boundaryBatchMax {
+		size += boundaryItemBytes(bs[n])
+		if n > 0 && size > boundaryBatchBytes {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// boundaryVerdictTokens and boundaryEnvelopeTokens size the model's
+// response budget (boundaryMaxTokens). A verdict such as
+// {"index": 3, "split": false} is ~12 tokens and the {"decisions": [...]}
+// envelope ~10; the budget leaves room for GBNF's optional whitespace.
+const (
+	boundaryVerdictTokens  = 32
+	boundaryEnvelopeTokens = 32
+)
+
+// boundaryMaxTokens caps the model's response for a request of n
+// boundaries. The GBNF grammar already ends the output at the schema's
+// closing brace, so the cap bounds a runaway decode rather than shaping
+// a normal one, and it grows with n so that it does so quickly: 160
+// tokens for boundaryBatchMax boundaries, ~8 s on the CPU chunker. A
+// response cut at the cap is a malformed response, a rejection the
+// ChunkWorker works around, never a timeout it can only retry.
+func boundaryMaxTokens(n int) int {
+	return boundaryEnvelopeTokens + n*boundaryVerdictTokens
+}
 
 // boundaryTemperature pins the sampling temperature at zero so
 // repeated invocations against the same prompt return the same
@@ -177,14 +288,14 @@ func (r *LLMBoundaryResolver) Resolve(ctx context.Context, boundaries []Unresolv
 	if err := r.client.Complete(ctx, llm.CompletionRequest{
 		Prompt:      prompt,
 		Schema:      schema,
-		MaxTokens:   boundaryMaxTokens,
+		MaxTokens:   boundaryMaxTokens(len(boundaries)),
 		Temperature: boundaryTemperature,
 	}, &resp); err != nil {
 		// Errors propagate untouched: llm typed errors (Unreachable /
 		// BackendRejectedRequest / MalformedResponse) reach the
-		// ChunkWorker caller and route the row to RetryPending. No
-		// wrap here so errors.As on the llm.* pointer types works
-		// without a nested-Is dance.
+		// ChunkWorker caller, which halves the batch on a rejection
+		// and otherwise retries the row. No wrap here so errors.As on
+		// the llm.* pointer types works without a nested-Is dance.
 		return nil, err
 	}
 
@@ -193,8 +304,8 @@ func (r *LLMBoundaryResolver) Resolve(ctx context.Context, boundaries []Unresolv
 	// must not silently corrupt boundary alignment.
 	if len(resp.Decisions) != len(boundaries) {
 		return nil, fmt.Errorf(
-			"worker.LLMBoundaryResolver: expected %d decisions, got %d",
-			len(boundaries), len(resp.Decisions),
+			"worker.LLMBoundaryResolver: expected %d decisions, got %d: %w",
+			len(boundaries), len(resp.Decisions), errVerdictMismatch,
 		)
 	}
 
@@ -210,14 +321,15 @@ func (r *LLMBoundaryResolver) Resolve(ctx context.Context, boundaries []Unresolv
 	for _, d := range resp.Decisions {
 		if d.Index < 1 || d.Index > len(boundaries) {
 			return nil, fmt.Errorf(
-				"worker.LLMBoundaryResolver: decision index %d out of range [1,%d]",
-				d.Index, len(boundaries),
+				"worker.LLMBoundaryResolver: decision index %d out of range [1,%d]: %w",
+				d.Index, len(boundaries), errVerdictMismatch,
 			)
 		}
 		i := d.Index - 1
 		if seen[i] {
 			return nil, fmt.Errorf(
-				"worker.LLMBoundaryResolver: duplicate decision for index %d", d.Index,
+				"worker.LLMBoundaryResolver: duplicate decision for index %d: %w",
+				d.Index, errVerdictMismatch,
 			)
 		}
 		seen[i] = true
@@ -229,7 +341,8 @@ func (r *LLMBoundaryResolver) Resolve(ctx context.Context, boundaries []Unresolv
 	for i, ok := range seen {
 		if !ok {
 			return nil, fmt.Errorf(
-				"worker.LLMBoundaryResolver: missing decision for index %d", i+1,
+				"worker.LLMBoundaryResolver: missing decision for index %d: %w",
+				i+1, errVerdictMismatch,
 			)
 		}
 	}

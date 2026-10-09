@@ -18,11 +18,22 @@ package worker
 //
 // # Retry policy
 //
-// LLM errors (Unreachable / BackendRejectedRequest / MalformedResponse
-// from llm.Client, or a non-typed generator error) route the row to
-// RetryPending — queue-level retry is the ONLY retry surface. The
-// generator itself performs exactly one llm.Complete call per drain
-// attempt and never retries in-line (SR-3.2 / llm-package contract).
+// Queue-level retry is the ONLY retry surface: the generator performs
+// exactly one llm.Complete call per drain attempt and never retries
+// in-line (SR-3.2 / llm-package contract); the health breaker's probe
+// (below) is the worker's, not the generator's. The worker follows the
+// failure policy in retry.go, shared with ChunkWorker. A rejection
+// (BackendRejectedRequest with status 400, 413 or 422,
+// MalformedResponse — e.g. a summary truncated at summaryMaxTokens)
+// counts against the row only when it is the row's own: the chunker
+// answers the probe, a re-send of the latest summary request it
+// answered. A row with MaxRejectedAttempts of those is marked failed,
+// and the chunk keeps no topic summary. A rejection while the chunker
+// appears to refuse every request, and any other error (Unreachable,
+// any other 4xx such as a wrong endpoint's 404 or a 429, a non-typed
+// generator error), is retried without limit. Every retry moves the
+// row behind the rest of the queue; failures are logged to
+// SummaryOptions.Log.
 //
 // # Singleton refusal
 //
@@ -43,7 +54,7 @@ package worker
 // pins internal/llm off the query path — this file imports it, which
 // is fine because worker/ is already excluded from core's import
 // graph). Nothing in this file reads pending_work outside the
-// ClaimPending/CompletePending/RetryPending/FailPending/
+// ClaimPending/CompletePending/RetryPendingLast/FailPending/
 // RequeueInProgress state machine.
 
 import (
@@ -51,6 +62,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -173,8 +185,8 @@ func (g *LLMSummaryGenerator) Generate(ctx context.Context, chunkID int64) (stri
 		MaxTokens:   summaryMaxTokens,
 		Temperature: summaryTemperature,
 	}, &resp); err != nil {
-		// Propagate untouched: typed llm errors reach the worker and
-		// route to RetryPending.
+		// Propagate untouched: typed llm errors reach the worker, which
+		// retries the row, or fails it after repeated rejections.
 		return "", err
 	}
 	return normalizeSummaryLine(resp.Summary), nil
@@ -254,7 +266,7 @@ func normalizeSummaryLine(s string) string {
 
 // SummaryOptions configures NewSummaryWorker. Store and Generator are
 // required; the rest fall back to Default* constants shared with
-// embed.go / chunk.go.
+// embed.go / chunk.go / retry.go.
 type SummaryOptions struct {
 	Store     *store.Store
 	Generator SummaryGenerator
@@ -264,6 +276,16 @@ type SummaryOptions struct {
 	MaxBackoff   time.Duration
 	PollInterval time.Duration
 	Clock        Clock
+
+	// MaxRejectedAttempts is how many attempts of one row may end in a
+	// rejection that is the row's own before the row is marked failed
+	// (retry.go). Zero uses DefaultMaxRejectedAttempts.
+	MaxRejectedAttempts int
+
+	// Log receives the worker's failure lines (retry.go). Nil discards
+	// them. Lines are written whole, one Write each, from the pool's
+	// goroutines.
+	Log io.Writer
 }
 
 // SummaryWorker drains coretype.PendingSummary rows and persists
@@ -280,6 +302,9 @@ type SummaryWorker struct {
 	maxBackoff   time.Duration
 	pollInterval time.Duration
 	clock        Clock
+	maxRejected  int
+	log          *failureLog
+	health       *backendHealth // the chunker's health breaker (retry.go)
 
 	backoffMu sync.Mutex
 	backoff   map[int64]backoffEntry
@@ -308,6 +333,7 @@ func NewSummaryWorker(opts SummaryOptions) (*SummaryWorker, error) {
 		maxBackoff:   opts.MaxBackoff,
 		pollInterval: opts.PollInterval,
 		clock:        opts.Clock,
+		maxRejected:  opts.MaxRejectedAttempts,
 		backoff:      map[int64]backoffEntry{},
 		inFlight:     map[int64]struct{}{},
 	}
@@ -326,6 +352,11 @@ func NewSummaryWorker(opts SummaryOptions) (*SummaryWorker, error) {
 	if w.clock == nil {
 		w.clock = RealClock{}
 	}
+	if w.maxRejected <= 0 {
+		w.maxRejected = DefaultMaxRejectedAttempts
+	}
+	w.log = newFailureLog(opts.Log, "recall summary worker: ", w.clock)
+	w.health = newBackendHealth("chunker", chunkerRefusingHint, w.clock)
 	return w, nil
 }
 
@@ -411,7 +442,8 @@ func (w *SummaryWorker) runLoop(ctx context.Context) {
 
 // Drain mirrors Worker.Drain / ChunkWorker.Drain. Retryable failures
 // are absorbed as Failed counts; returned rows are left pending for
-// the next Drain.
+// the next Drain, except a row past its rejection cap, which is
+// marked failed.
 func (w *SummaryWorker) Drain(ctx context.Context) (Stats, error) {
 	var stats Stats
 	for {
@@ -468,9 +500,10 @@ func (w *SummaryWorker) processOne(ctx context.Context) (Stats, bool, error) {
 	w.markInFlight(row.ID, true)
 	defer w.markInFlight(row.ID, false)
 
-	attemptErr := w.processRow(ctx, row)
+	chunkID, attemptErr := w.processRow(ctx, row)
 	if errors.Is(attemptErr, errSummaryMalformedPayload) {
 		w.clearBackoff(row.ID)
+		w.log.printf("row %d: malformed payload, marked failed", row.ID)
 		if err := w.store.FailPending(ctx, row.ID); err != nil {
 			return Stats{Failed: 1}, true, err
 		}
@@ -483,8 +516,35 @@ func (w *SummaryWorker) processOne(ctx context.Context) (Stats, bool, error) {
 		}
 		return Stats{Processed: 1}, true, nil
 	}
+	rejected := isRejection(attemptErr)
+	var own bool
+	var probeErr error
+	if rejected {
+		own, probeErr = w.rejectionIsRowsOwn(ctx, row.ID)
+	}
+	switch {
+	case !rejected:
+		w.log.retry("row %d (chunk %d): will retry: %v", row.ID, chunkID, attemptErr)
+	case probeErr != nil:
+		w.log.retry("row %d (chunk %d): will retry: %v", row.ID, chunkID, w.health.uncheckedErr(attemptErr, probeErr))
+	case !own:
+		w.log.retry("row %d (chunk %d): will retry: %v", row.ID, chunkID, w.health.refusingErr(attemptErr))
+	default:
+		n := w.recordRejection(row.ID)
+		if n >= w.maxRejected {
+			w.clearBackoff(row.ID)
+			w.log.printf("row %d (chunk %d): rejected %d times, marked failed; the chunk keeps no topic summary: %v",
+				row.ID, chunkID, n, attemptErr)
+			if err := w.store.FailPending(ctx, row.ID); err != nil {
+				return Stats{Failed: 1}, true, err
+			}
+			return Stats{Failed: 1}, true, nil
+		}
+		w.log.retry("row %d (chunk %d): rejected (%d of %d before failing), will retry: %v",
+			row.ID, chunkID, n, w.maxRejected, attemptErr)
+	}
 	w.bumpBackoff(row.ID)
-	if err := w.store.RetryPending(ctx, row.ID); err != nil {
+	if err := w.store.RetryPendingLast(ctx, row.ID); err != nil {
 		return Stats{Failed: 1}, true, err
 	}
 	return Stats{Failed: 1}, true, nil
@@ -494,22 +554,26 @@ func (w *SummaryWorker) processOne(ctx context.Context) (Stats, bool, error) {
 // payload, invoke the generator, persist the result. Deleted-chunk
 // and singleton refusals both complete-no-op (row moves to 'done'
 // without a side effect) — the same discipline the embed worker's
-// deleted-item path uses.
-func (w *SummaryWorker) processRow(ctx context.Context, row store.PendingRow) error {
+// deleted-item path uses. An answered Generate is recorded in the
+// chunker's health breaker, with a re-send of it as the probe
+// (retry.go); once the chunk is gone, the probe reports errProbeGone,
+// which the breaker treats as no probe. It returns the payload's chunk
+// ID (zero when the payload is malformed) for processOne's log lines.
+func (w *SummaryWorker) processRow(ctx context.Context, row store.PendingRow) (int64, error) {
 	var payload struct {
 		ChunkID int64 `json:"chunk_id"`
 	}
 	if err := json.Unmarshal([]byte(row.PayloadJSON), &payload); err != nil {
-		return errSummaryMalformedPayload
+		return 0, errSummaryMalformedPayload
 	}
 	if payload.ChunkID <= 0 {
-		return errSummaryMalformedPayload
+		return 0, errSummaryMalformedPayload
 	}
 	summary, err := w.gen.Generate(ctx, payload.ChunkID)
 	if err != nil {
 		if errors.Is(err, store.ErrChunkNotFound) {
 			// Chunk deleted between enqueue and drain — complete-no-op.
-			return nil
+			return payload.ChunkID, nil
 		}
 		if errors.Is(err, ErrSingletonSummary) {
 			// Singleton refusal — cannot ever succeed on retry, but
@@ -518,21 +582,34 @@ func (w *SummaryWorker) processRow(ctx context.Context, row store.PendingRow) er
 			// the row (no side effect) rather than dead-letter: the
 			// row's absence of a summary is the correct terminal
 			// state.
-			return nil
+			return payload.ChunkID, nil
+		}
+		return payload.ChunkID, err
+	}
+	w.health.answered(func(ctx context.Context) error {
+		_, err := w.gen.Generate(ctx, payload.ChunkID)
+		if errors.Is(err, store.ErrChunkNotFound) || errors.Is(err, ErrSingletonSummary) {
+			// The chunk has been dissolved or deleted since (or no
+			// longer has two constituents), so the generator sent the
+			// chunker nothing: there is no probe.
+			return fmt.Errorf("chunk %d: %w", payload.ChunkID, errProbeGone)
 		}
 		return err
-	}
+	})
 	if err := w.store.UpdateChunkTopicSummary(ctx, payload.ChunkID, summary); err != nil {
 		if errors.Is(err, store.ErrChunkNotFound) {
 			// Race: chunk deleted between Generate and UPDATE. Same
 			// complete-no-op as above.
-			return nil
+			return payload.ChunkID, nil
 		}
-		return err
+		return payload.ChunkID, err
 	}
-	return nil
+	return payload.ChunkID, nil
 }
 
+// backoffExclusions returns at most maxBackoffExclusions of the IDs
+// whose backoff has not yet elapsed (see maxBackoffExclusions for why
+// the cap is safe).
 func (w *SummaryWorker) backoffExclusions() []int64 {
 	w.backoffMu.Lock()
 	defer w.backoffMu.Unlock()
@@ -544,6 +621,9 @@ func (w *SummaryWorker) backoffExclusions() []int64 {
 	for id, e := range w.backoff {
 		if now.Before(e.notBefore) {
 			out = append(out, id)
+			if len(out) == maxBackoffExclusions {
+				break
+			}
 		}
 	}
 	return out
@@ -553,6 +633,53 @@ func (w *SummaryWorker) clearBackoff(id int64) {
 	w.backoffMu.Lock()
 	delete(w.backoff, id)
 	w.backoffMu.Unlock()
+}
+
+// rejectionIsRowsOwn decides whether the rejection that ended the
+// row's attempt is the row's own, so it counts against the row
+// (retry.go). The chunker's health breaker must admit it: a chunker
+// that appears to refuse every request gets no count, except in a
+// trial. Then the chunker must answer the probe, unless the breaker is
+// healthy and an earlier rejection of this row was already confirmed
+// that way: a summary request is deterministic, so the row's later
+// rejections are the same refusal. A probe that fails other than by a
+// rejection (the chunker unreachable, say) decides nothing: it is
+// returned as probeErr, with own false.
+func (w *SummaryWorker) rejectionIsRowsOwn(ctx context.Context, id int64) (own bool, probeErr error) {
+	admitted, trial := w.health.admit()
+	if !admitted {
+		return false, nil
+	}
+	if trial || !w.rowConfirmed(id) {
+		if ok, err := w.health.confirm(ctx); !ok {
+			return false, err
+		}
+	}
+	w.backoffMu.Lock()
+	e := w.backoff[id]
+	e.confirmed = true
+	w.backoff[id] = e
+	w.backoffMu.Unlock()
+	return true, nil
+}
+
+// rowConfirmed reports whether an earlier rejection of the row was
+// confirmed as its own.
+func (w *SummaryWorker) rowConfirmed(id int64) bool {
+	w.backoffMu.Lock()
+	defer w.backoffMu.Unlock()
+	return w.backoff[id].confirmed
+}
+
+// recordRejection counts one more attempt of the row that ended in a
+// rejection of its own and returns its total.
+func (w *SummaryWorker) recordRejection(id int64) int {
+	w.backoffMu.Lock()
+	defer w.backoffMu.Unlock()
+	e := w.backoff[id]
+	e.rejections++
+	w.backoff[id] = e
+	return e.rejections
 }
 
 func (w *SummaryWorker) bumpBackoff(id int64) {

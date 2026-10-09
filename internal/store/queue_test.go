@@ -1,3 +1,7 @@
+// pending_work queue tests: durability across reopen, the enqueued_at
+// clock seam, the kind and status CHECK constraints, and the claim
+// order after store.RetryPendingLast. The workers' use of the queue is
+// tested in internal/worker.
 package store
 
 import (
@@ -204,5 +208,135 @@ func TestQueue_AllKindsAccepted(t *testing.T) {
 		if err := s.EnqueuePending(ctx, PendingWork{Kind: k, PayloadJSON: `{}`}); err != nil {
 			t.Errorf("EnqueuePending(%q): %v", k, err)
 		}
+	}
+}
+
+// TestQueue_RetryPendingLast pins the claim order after a retry
+// (b.pg9): RetryPendingLast puts a claimed row back behind every other
+// pending row of its kind, so ClaimPending takes each of those first,
+// and never moves a row earlier than it was. Each case seeds rows by
+// kind, enqueued_at and status, retries one, and checks that row's
+// enqueued_at and status and the order in which ClaimPending then
+// returns the chunk rows.
+func TestQueue_RetryPendingLast(t *testing.T) {
+	const chunk, embed = coretype.PendingChunk, coretype.PendingEmbed
+	type seed struct {
+		kind   coretype.PendingKind
+		at     int64
+		status string
+	}
+	cases := []struct {
+		name       string
+		rows       []seed
+		retry      int    // index of the row to retry
+		wantAt     int64  // its enqueued_at afterwards
+		wantStatus string // its status afterwards; "" means pending
+		wantOrder  []int  // indexes of the chunk rows ClaimPending returns, in order
+	}{
+		{
+			name:      "moves_behind_every_pending_row",
+			rows:      []seed{{chunk, 100, "in_progress"}, {chunk, 200, "pending"}, {chunk, 300, "pending"}},
+			retry:     0,
+			wantAt:    301,
+			wantOrder: []int{1, 2, 0},
+		},
+		{
+			name:      "lone_row_keeps_its_place",
+			rows:      []seed{{chunk, 100, "in_progress"}},
+			retry:     0,
+			wantAt:    100,
+			wantOrder: []int{0},
+		},
+		{
+			name:      "never_moves_earlier",
+			rows:      []seed{{chunk, 100, "pending"}, {chunk, 500, "in_progress"}},
+			retry:     1,
+			wantAt:    500,
+			wantOrder: []int{0, 1},
+		},
+		{
+			name: "ignores_other_kinds_and_rows_not_pending",
+			rows: []seed{
+				{chunk, 100, "in_progress"}, {chunk, 150, "pending"}, {embed, 900, "pending"},
+				{chunk, 800, "in_progress"}, {chunk, 700, "done"}, {chunk, 600, "failed"},
+			},
+			retry:     0,
+			wantAt:    151,
+			wantOrder: []int{1, 0},
+		},
+		{
+			name:      "pending_row_untouched",
+			rows:      []seed{{chunk, 100, "pending"}, {chunk, 200, "pending"}},
+			retry:     0,
+			wantAt:    100,
+			wantOrder: []int{0, 1},
+		},
+		{
+			name:       "done_row_untouched",
+			rows:       []seed{{chunk, 100, "done"}, {chunk, 200, "pending"}},
+			retry:      0,
+			wantAt:     100,
+			wantStatus: "done",
+			wantOrder:  []int{1},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := openStoreB(t)
+			ctx := context.Background()
+			ids := make([]int64, len(c.rows))
+			index := map[int64]int{}
+			for i, r := range c.rows {
+				res, err := s.DB().ExecContext(ctx,
+					`INSERT INTO pending_work (kind, payload_json, enqueued_at, status) VALUES (?, '{}', ?, ?)`,
+					string(r.kind), r.at, r.status)
+				if err != nil {
+					t.Fatalf("seed row %d: %v", i, err)
+				}
+				if ids[i], err = res.LastInsertId(); err != nil {
+					t.Fatalf("seed row %d id: %v", i, err)
+				}
+				index[ids[i]] = i
+			}
+
+			if err := s.RetryPendingLast(ctx, ids[c.retry]); err != nil {
+				t.Fatalf("RetryPendingLast: %v", err)
+			}
+
+			var at int64
+			var status string
+			if err := s.DB().QueryRowContext(ctx,
+				`SELECT enqueued_at, status FROM pending_work WHERE id = ?`, ids[c.retry],
+			).Scan(&at, &status); err != nil {
+				t.Fatalf("read retried row: %v", err)
+			}
+			wantStatus := c.wantStatus
+			if wantStatus == "" {
+				wantStatus = "pending"
+			}
+			if at != c.wantAt || status != wantStatus {
+				t.Fatalf("retried row = (enqueued_at %d, %s), want (%d, %s)", at, status, c.wantAt, wantStatus)
+			}
+
+			var order []int
+			for {
+				row, ok, err := s.ClaimPending(ctx, chunk, nil)
+				if err != nil {
+					t.Fatalf("ClaimPending: %v", err)
+				}
+				if !ok {
+					break
+				}
+				order = append(order, index[row.ID])
+			}
+			if len(order) != len(c.wantOrder) {
+				t.Fatalf("claim order = %v, want %v", order, c.wantOrder)
+			}
+			for i := range order {
+				if order[i] != c.wantOrder[i] {
+					t.Fatalf("claim order = %v, want %v", order, c.wantOrder)
+				}
+			}
+		})
 	}
 }

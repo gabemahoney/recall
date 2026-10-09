@@ -1,6 +1,8 @@
 package worker
 
-// Test-only re-exports of the unexported chunker boundary primitives.
+// Test-only re-exports of the unexported chunker boundary primitives,
+// of the failure policy's constants (retry.go, boundary.go) and of
+// read-only views of what a ChunkWorker remembers across rows.
 // The heuristic tests live in package worker_test (so they can import
 // testkit for fixture constants without a cycle), but partitionSpans /
 // decideBoundary / the span type itself are correctly unexported on
@@ -9,6 +11,49 @@ package worker
 // includes it in a normal build.
 
 import "github.com/gabemahoney/recall/internal/coretype"
+
+// RetryLogIntervalForTest is retryLogInterval, the minimum time between
+// two retry lines in a worker's log, so the rate-limit test can step the
+// fake clock past it.
+const RetryLogIntervalForTest = retryLogInterval
+
+// RefusingTrialIntervalForTest is refusingTrialInterval, the time
+// between two trial attempts while a backend appears to refuse every
+// request, so a test can step the fake clock to the next trial.
+const RefusingTrialIntervalForTest = refusingTrialInterval
+
+// BoundaryBatchMaxForTest is boundaryBatchMax, the most boundaries the
+// ChunkWorker puts in one Resolver call, so a test can predict how a
+// job's boundaries are split into calls.
+const BoundaryBatchMaxForTest = boundaryBatchMax
+
+// ErrVerdictMismatchForTest is errVerdictMismatch, which every
+// LLMBoundaryResolver error for a response that does not match its
+// boundaries wraps.
+var ErrVerdictMismatchForTest = errVerdictMismatch
+
+// CarriedLenForTest is how many verdicts w carries over from failed
+// attempts for the next attempt that meets their boundaries
+// (ChunkWorker.carried), so a test can check that a completed row
+// leaves none of its conversation's behind.
+func CarriedLenForTest(w *ChunkWorker) int {
+	w.deriveMu.Lock()
+	defer w.deriveMu.Unlock()
+	return len(w.carried)
+}
+
+// KnownSplitsForTest lists the boundaries w remembers as splits
+// (ChunkWorker.knownSplits), each as its left and right item IDs, oldest
+// first, so a test can check which splits a completed row remembered.
+func KnownSplitsForTest(w *ChunkWorker) [][2]int64 {
+	w.deriveMu.Lock()
+	defer w.deriveMu.Unlock()
+	out := make([][2]int64, 0, len(w.knownSplits.order))
+	for _, k := range w.knownSplits.order {
+		out = append(out, [2]int64{k.first, k.last})
+	}
+	return out
+}
 
 // DecideBoundaryForTest wraps decideBoundary so the boundary decision
 // is directly testable from worker_test. Argument order matches
