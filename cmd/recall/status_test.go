@@ -30,6 +30,9 @@ package main
 //     between the reason and the backoff), and the embedder's selected
 //     device (DETAIL "device <uuid> (GPU <i>[, MIG device <j>])", after
 //     the degraded start and before the backoff) or the device reason it
+//     was not started for; the chunker's device mode (DETAIL "cpu" in the
+//     cpu mode; its device, in the same form, in the dedicated and shared
+//     modes, the mode itself not shown) or the chunker device reason it
 //     was not started for. One test pins the table's
 //     exact bytes against the three table examples under "Supervisor
 //     block" in docs/reference/surfaces.md (serve in backoff; the three
@@ -452,6 +455,7 @@ func supervisorTableCases() []supervisorTableCase {
 	exitAt := beat.Add(-5 * time.Second)
 	nextAt := beat.Add(3 * time.Second)
 	migZero := 0
+	migOne := 1
 	prog := availability.UpgradeProgress{InProgress: true, Done: 2, Total: 5}
 	progReason := availability.FormatUpgradeReason(prog)
 	return []supervisorTableCase{
@@ -662,6 +666,172 @@ func supervisorTableCases() []supervisorTableCase {
 					{
 						Child: supervise.ChildServe, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
 						LastExit: testkit.SupervisorTableEmptyCell, Detail: testkit.SupervisorTableEmptyCell,
+					},
+				},
+			},
+		},
+		{
+			// The chunker on the CPU, relaunched after an exit and waiting
+			// for its health check: DETAIL "cpu"; the embedder shows its
+			// MIG device.
+			name: "chunker_device_mode_cpu",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{
+							Name: supervise.ChildChunker, State: testkit.SupervisorChildWaiting, RestartsLastHour: 1,
+							LastExit:   &availability.SupervisorChildExit{At: exitAt, Code: &code, Description: "exit status 1"},
+							DeviceMode: testkit.SupervisorDeviceModeCPU,
+						},
+						{
+							Name: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning,
+							Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureMIGDevice, MIGDeviceIndex: &migZero},
+						},
+						{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildWaiting, RestartsLastHour: "1",
+						LastExit: fmt.Sprintf(testkit.SupervisorTableLastExitFormat, "exit status 1", stamp(exitAt)),
+						Detail:   testkit.SupervisorTableCPU,
+					},
+					{
+						Child: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDeviceDetail(testkit.SupervisorFixtureMIGDevice, 0, &migZero),
+					},
+					{
+						Child: supervise.ChildServe, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: testkit.SupervisorTableEmptyCell,
+					},
+				},
+			},
+		},
+		{
+			// The chunker on a MIG device of its own (dedicated) beside the
+			// embedder's: each shows its device, the mode not shown.
+			name: "chunker_device_dedicated_mig",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{
+							Name: supervise.ChildChunker, State: testkit.SupervisorChildRunning, DeviceMode: testkit.SupervisorDeviceModeDedicated,
+							Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureChunkerDevice, MIGDeviceIndex: &migOne},
+						},
+						{
+							Name: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning,
+							Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureMIGDevice, MIGDeviceIndex: &migZero},
+						},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDeviceDetail(testkit.SupervisorFixtureChunkerDevice, 0, &migOne),
+					},
+					{
+						Child: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDeviceDetail(testkit.SupervisorFixtureMIGDevice, 0, &migZero),
+					},
+				},
+			},
+		},
+		{
+			// The chunker sharing the embedder's whole GPU: both show the
+			// same device.
+			name: "chunker_device_shared_gpu",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{
+							Name: supervise.ChildChunker, State: testkit.SupervisorChildRunning, DeviceMode: testkit.SupervisorDeviceModeShared,
+							Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
+						},
+						{
+							Name: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning,
+							Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
+						},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDeviceDetail(testkit.SupervisorFixtureGPUDevice, 0, nil),
+					},
+					{
+						Child: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDeviceDetail(testkit.SupervisorFixtureGPUDevice, 0, nil),
+					},
+				},
+			},
+		},
+		{
+			// A dedicated chunker with no spare device: its reason and
+			// pending recheck, no mode, no device; serve started degraded
+			// without it.
+			name: "chunker_device_refused_serve_degraded",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{
+							Name: supervise.ChildChunker, State: testkit.SupervisorChildNotStarted,
+							Reason:  testkit.SupervisorReasonChunkerDeviceNoneSpare,
+							Backoff: &availability.SupervisorChildBackoff{Delay: "2s", NextAttempt: nextAt},
+						},
+						{
+							Name: supervise.ChildServe, State: testkit.SupervisorChildRunning,
+							StartedDegraded: true, MissingSidecars: []string{supervise.ChildChunker},
+						},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildNotStarted, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail: testkit.SupervisorReasonChunkerDeviceNoneSpare + testkit.SupervisorTableDetailSeparator +
+							fmt.Sprintf(testkit.SupervisorTableBackoffFormat, "2s", stamp(nextAt)),
+					},
+					{
+						Child: supervise.ChildServe, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDegradedDetail(supervise.ChildChunker),
 					},
 				},
 			},
@@ -925,23 +1095,25 @@ serve  backoff  3                   exit status 1 at 2026-10-03T11:59:55Z  backo
 `
 
 // supervisorDocExampleSidecarsBlock is the three-child example in the
-// same section, byte for byte: the embedder's port held by another
-// program and serve launched degraded without it. The doc shows the
-// supervisor block alone (from its verdict line on).
+// same section, byte for byte: the chunker running in cpu mode, the
+// embedder's port held by another program and serve launched degraded
+// without it. The doc shows the supervisor block alone (from its
+// verdict line on).
 const supervisorDocExampleSidecarsBlock = `supervisor: running, last heartbeat 2026-10-03T12:00:00Z
 CHILD     STATE          RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
-chunker   running        0                   -          -
+chunker   running        0                   -          cpu
 embedder  port_conflict  0                   -          port 8080 is held by a process this supervisor did not start; backoff 8s, next attempt at 2026-10-03T12:00:03Z
 serve     running        0                   -          started degraded, not ready: embedder
 `
 
 // supervisorDocExampleMIGBlock is the third table example in the same
-// section, byte for byte: every child running and the embedder launched
-// on the first MIG device of GPU 0. The doc shows the supervisor block
-// alone and the placeholder "MIG-<uuid>" as the device UUID.
+// section, byte for byte: every child running, the chunker in cpu mode
+// and the embedder launched on the first MIG device of GPU 0. The doc
+// shows the supervisor block alone and the placeholder "MIG-<uuid>" as
+// the device UUID.
 const supervisorDocExampleMIGBlock = `supervisor: running, last heartbeat 2026-10-03T12:00:00Z
 CHILD     STATE    RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
-chunker   running  0                   -          -
+chunker   running  0                   -          cpu
 embedder  running  0                   -          device MIG-<uuid> (GPU 0, MIG device 0)
 serve     running  0                   -          -
 `
@@ -1000,7 +1172,7 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 		{
 			name: "embedder port conflict, serve degraded",
 			children: []availability.SupervisorChild{
-				{Name: "chunker", State: testkit.SupervisorChildRunning},
+				{Name: "chunker", State: testkit.SupervisorChildRunning, DeviceMode: testkit.SupervisorDeviceModeCPU},
 				{
 					Name:    "embedder",
 					State:   testkit.SupervisorChildPortConflict,
@@ -1015,7 +1187,7 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 		{
 			name: "all running, embedder on a MIG device",
 			children: []availability.SupervisorChild{
-				{Name: "chunker", State: testkit.SupervisorChildRunning},
+				{Name: "chunker", State: testkit.SupervisorChildRunning, DeviceMode: testkit.SupervisorDeviceModeCPU},
 				{
 					Name:   "embedder",
 					State:  testkit.SupervisorChildRunning,

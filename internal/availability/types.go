@@ -726,13 +726,20 @@ type SupervisorChild struct {
 	// StartedDegraded.
 	MissingSidecars []string `json:"missing_sidecars,omitempty"`
 
-	// Device (embedder only) is the device the embedder's current process
-	// was launched on, chosen from `nvidia-smi -L` at that launch. Absent
-	// while no embedder process is recorded.
+	// DeviceMode (chunker only) is the chunker.device_mode the chunker's
+	// current process was launched in: cpu, dedicated or shared. Absent
+	// while no chunker process is recorded (and for a chunker recorded
+	// before the supervisor recorded modes).
+	DeviceMode string `json:"device_mode,omitempty"`
+
+	// Device (embedder, and chunker in a GPU mode) is the device the
+	// child's current process was launched on, chosen from `nvidia-smi -L`
+	// at that launch. Absent while no such process is recorded, and for a
+	// chunker on the CPU.
 	Device *SupervisorChildDevice `json:"device,omitempty"`
 }
 
-// SupervisorChildDevice is the embedder's selected device: its UUID as
+// SupervisorChildDevice is a sidecar's selected device: its UUID as
 // `nvidia-smi -L` lists it, the GPU index, and for a MIG device its MIG
 // device index, so an operator can match it to its row in `nvidia-smi`.
 type SupervisorChildDevice struct {

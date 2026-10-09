@@ -111,9 +111,11 @@ func newSuperviseRunCmd(stderr io.Writer) *cobra.Command {
 				Config:     cfg,
 				ControlDir: controlDir,
 				Stderr:     stderr,
-				// The embedder's device: `nvidia-smi -L` at every launch
-				// (a test build's stand-in under NvidiaSMILinkSymbol).
-				DeviceResolver: supervise.NvidiaSMIDeviceResolver(),
+				// The embedder's device, and the chunker's in a GPU
+				// chunker.device_mode: `nvidia-smi -L` at every launch (a
+				// test build's stand-in under NvidiaSMILinkSymbol).
+				DeviceResolver:        supervise.NvidiaSMIDeviceResolver(),
+				ChunkerDeviceResolver: supervise.NvidiaSMIChunkerDeviceResolver(),
 			})
 			switch {
 			case err == nil:

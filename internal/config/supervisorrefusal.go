@@ -29,13 +29,21 @@ package config
 //  11. non-positive duration
 //  12. embedder.model_id is a local path (starts with /, . or ~)
 //  13. embedder.device not a GPU or MIG UUID
-//  14. heartbeat_staleness not greater than heartbeat_interval
-//  15. serve.mcp_port, embedder.port and chunker.port not distinct
-//  16. embedder.runtime_lib_dir directly holds a libcuda.so* entry
+//  14. chunker.device not a GPU or MIG UUID
+//  15. chunker.device_mode not one of cpu, dedicated, shared
+//  16. heartbeat_staleness not greater than heartbeat_interval
+//  17. serve.mcp_port, embedder.port and chunker.port not distinct
+//  18. chunker.device set while chunker.device_mode is not dedicated
+//  19. chunker.device equals embedder.device (ignoring case): that is
+//     shared mode
+//  20. chunker.args holds a llama-server device flag chunker.device_mode
+//     does not allow (chunkerdevice.go)
+//  21. embedder.runtime_lib_dir directly holds a libcuda.so* entry
+//  22. chunker.runtime_lib_dir directly holds a libcuda.so* entry
 //
-// Classes 1-3 stop at the first one found. Classes 1-13 are found by one
-// walk of the document. Classes 14-16 compare resolved values or read the
-// filesystem, so they are checked only when classes 1-13 found nothing, in
+// Classes 1-3 stop at the first one found. Classes 1-15 are found by one
+// walk of the document. Classes 16-22 compare resolved values or read the
+// filesystem, so they are checked only when classes 1-15 found nothing, in
 // rank order, stopping at the first. New classes are appended to the enum
 // (their numeric value is not their rank) and placed in
 // supervisorConfigPrecedence at their rank.
@@ -65,6 +73,12 @@ const (
 	SupervisorConfigModelIDLocalPath
 	SupervisorConfigDeviceMalformed
 	SupervisorConfigRuntimeLibDirHoldsLibcuda
+	SupervisorConfigChunkerDeviceMalformed
+	SupervisorConfigChunkerDeviceModeUnknown
+	SupervisorConfigChunkerDeviceWithoutDedicated
+	SupervisorConfigChunkerDeviceIsEmbedderDevice
+	SupervisorConfigChunkerArgsDeviceFlag
+	SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda
 )
 
 // supervisorConfigLabels holds each class's fixed, value-free label.
@@ -85,6 +99,13 @@ var supervisorConfigLabels = map[SupervisorConfigClass]string{
 	SupervisorConfigModelIDLocalPath:          "embedder.model_id is a local path, not a hub model ID",
 	SupervisorConfigDeviceMalformed:           "embedder.device not a GPU or MIG UUID",
 	SupervisorConfigRuntimeLibDirHoldsLibcuda: "embedder.runtime_lib_dir directly holds a libcuda.so* entry",
+
+	SupervisorConfigChunkerDeviceMalformed:           "chunker.device not a GPU or MIG UUID",
+	SupervisorConfigChunkerDeviceModeUnknown:         "chunker.device_mode not one of cpu, dedicated, shared",
+	SupervisorConfigChunkerDeviceWithoutDedicated:    "chunker.device set without chunker.device_mode dedicated",
+	SupervisorConfigChunkerDeviceIsEmbedderDevice:    "chunker.device equals embedder.device; sharing the embedder's device is chunker.device_mode shared",
+	SupervisorConfigChunkerArgsDeviceFlag:            "chunker.args holds a device flag chunker.device_mode does not allow",
+	SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda: "chunker.runtime_lib_dir directly holds a libcuda.so* entry",
 }
 
 // supervisorConfigPrecedence ranks the classes: when a file has several
@@ -103,9 +124,15 @@ var supervisorConfigPrecedence = []SupervisorConfigClass{
 	SupervisorConfigNonPositiveDuration,
 	SupervisorConfigModelIDLocalPath,
 	SupervisorConfigDeviceMalformed,
+	SupervisorConfigChunkerDeviceMalformed,
+	SupervisorConfigChunkerDeviceModeUnknown,
 	SupervisorConfigStalenessNotAboveInterval,
 	SupervisorConfigPortsNotDistinct,
+	SupervisorConfigChunkerDeviceWithoutDedicated,
+	SupervisorConfigChunkerDeviceIsEmbedderDevice,
+	SupervisorConfigChunkerArgsDeviceFlag,
 	SupervisorConfigRuntimeLibDirHoldsLibcuda,
+	SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda,
 }
 
 // SupervisorConfigClasses returns every class in precedence order.

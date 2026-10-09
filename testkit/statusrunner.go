@@ -262,7 +262,8 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 // diverging field's path — the served-modes element as
 // "query_modes_served" with both lists quoted ("nil" when absent) —
 // inside the supervisor block too, down to one
-// child's field (for example "supervisor.children[0].last_exit.code" or
+// child's field (for example "supervisor.children[0].last_exit.code",
+// "supervisor.children[0].device_mode" or
 // "supervisor.children[0].device.mig_device_index"), inside the
 // config problem (for example "config_problem.key"), and down to one
 // conversation row's column, named by the row's reference (for example
@@ -437,6 +438,7 @@ func (w *statusDiffWalker) child(path string, a, b availability.SupervisorChild)
 	}
 	w.str(p+SupervisorChildFieldStartedDegraded, fmt.Sprint(a.StartedDegraded), fmt.Sprint(b.StartedDegraded))
 	w.quotedList(p+SupervisorChildFieldMissingSidecars, a.MissingSidecars, b.MissingSidecars)
+	w.quoted(p+SupervisorChildFieldDeviceMode, a.DeviceMode, b.DeviceMode)
 	if w.presence(p+SupervisorChildFieldDevice, a.Device != nil, b.Device != nil) {
 		d := p + SupervisorChildFieldDevice + "."
 		w.quoted(d+SupervisorDeviceFieldUUID, a.Device.UUID, b.Device.UUID)

@@ -24,7 +24,10 @@ package availability_test
 //     in start order) is copied, not shared, and absent on a child that
 //     did not start degraded. The embedder's selected device (UUID, GPU
 //     index, MIG device index for a MIG device, indices kept at 0) is
-//     copied, not shared, and absent on an embedder not launched.
+//     copied, not shared, and absent on an embedder not launched. The
+//     chunker's device mode is copied as recorded (cpu alone, a GPU mode
+//     with its copied device), and absent on a chunker not launched or
+//     recorded before modes.
 //   - Probes.Status: the block is attached when the seam is wired and
 //     state exists, absent otherwise; the query/ingest paths and the
 //     QueryRefusalReason/IngestRefusalReason gates are identical with and
@@ -518,21 +521,26 @@ func TestSupervisorReader_DegradedStartPassThrough(t *testing.T) {
 	}
 }
 
-// TestSupervisorReader_DevicePassThrough: the embedder's recorded device
+// TestSupervisorReader_DevicePassThrough: a sidecar's recorded device
 // comes back as recorded (a whole GPU without a MIG index, a MIG device
-// with its index, both at index 0), and an embedder not launched for a
-// device reason carries the reason and no device. The block owns its
+// with its index, both at index 0), and one not launched for a device
+// reason carries the reason and no device; the chunker's device mode
+// comes back as recorded, with no device on the CPU. The block owns its
 // device: a later change to the recorded state does not reach it.
 func TestSupervisorReader_DevicePassThrough(t *testing.T) {
 	t.Parallel()
 	gpuUUID, migUUID := testkit.SupervisorFixtureGPUDevice, testkit.SupervisorFixtureMIGDevice
+	chunkerUUID := testkit.SupervisorFixtureChunkerDevice
 	// Each case gets its own index variables: the recorded state and the
 	// expectation must not share one.
 	idx := func(n int) *int { return &n }
 	cases := []struct {
-		name     string
+		name string
+		// child is the recorded child (the embedder when "").
+		child    string
 		recorded supervise.ChildState
 		want     *availability.SupervisorChildDevice
+		wantMode string
 	}{
 		{
 			name:     "gpu_index_0",
@@ -553,21 +561,55 @@ func TestSupervisorReader_DevicePassThrough(t *testing.T) {
 			name:     "not_launched",
 			recorded: supervise.ChildState{State: supervise.ChildNotStarted, Reason: supervise.ReasonDeviceNoneListed},
 		},
+		{
+			name: "chunker_cpu", child: supervise.ChildChunker,
+			recorded: supervise.ChildState{State: supervise.ChildRunning, DeviceMode: config.ChunkerDeviceModeCPU},
+			wantMode: testkit.SupervisorDeviceModeCPU,
+		},
+		{
+			name: "chunker_dedicated_mig_device_1", child: supervise.ChildChunker,
+			recorded: supervise.ChildState{State: supervise.ChildRunning, DeviceMode: config.ChunkerDeviceModeDedicated,
+				Device: &supervise.SelectedDevice{UUID: chunkerUUID, MIGDeviceIndex: idx(1)}},
+			want:     &availability.SupervisorChildDevice{UUID: chunkerUUID, MIGDeviceIndex: idx(1)},
+			wantMode: testkit.SupervisorDeviceModeDedicated,
+		},
+		{
+			name: "chunker_shared_gpu_index_0", child: supervise.ChildChunker,
+			recorded: supervise.ChildState{State: supervise.ChildRunning, DeviceMode: config.ChunkerDeviceModeShared,
+				Device: &supervise.SelectedDevice{UUID: gpuUUID}},
+			want:     &availability.SupervisorChildDevice{UUID: gpuUUID},
+			wantMode: testkit.SupervisorDeviceModeShared,
+		},
+		{
+			name: "chunker_not_launched", child: supervise.ChildChunker,
+			recorded: supervise.ChildState{State: supervise.ChildNotStarted, Reason: supervise.ReasonChunkerDeviceNoneSpare},
+		},
+		{
+			name: "chunker_recorded_before_modes", child: supervise.ChildChunker,
+			recorded: supervise.ChildState{State: supervise.ChildRunning},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			child := tc.child
+			if child == "" {
+				child = supervise.ChildEmbedder
+			}
 			recorded := supervise.State{
 				Heartbeat: supHeartbeat(),
-				Children:  map[string]supervise.ChildState{supervise.ChildEmbedder: tc.recorded},
+				Children:  map[string]supervise.ChildState{child: tc.recorded},
 			}
 			got := readAt(writeSupState(t, recorded), supBeatAt)
-			if got == nil || len(got.Children) != 1 {
-				t.Fatalf("Read() = %+v, want a block with the embedder", got)
+			if got == nil || len(got.Children) != 1 || got.Children[0].Name != child {
+				t.Fatalf("Read() = %+v, want a block with the %s", got, child)
 			}
 			c := got.Children[0]
 			if c.State != string(tc.recorded.State) || c.Reason != tc.recorded.Reason {
 				t.Errorf("state/reason = %q/%q, want %q/%q", c.State, c.Reason, tc.recorded.State, tc.recorded.Reason)
+			}
+			if c.DeviceMode != tc.wantMode {
+				t.Errorf("DeviceMode = %q, want %q", c.DeviceMode, tc.wantMode)
 			}
 			if !reflect.DeepEqual(c.Device, tc.want) {
 				t.Fatalf("Device = %s, want %s", fmtDevice(c.Device), fmtDevice(tc.want))
@@ -577,7 +619,7 @@ func TestSupervisorReader_DevicePassThrough(t *testing.T) {
 			}
 
 			block := availability.NewSupervisorStatus(recorded, supBeatAt)
-			d := recorded.Children[supervise.ChildEmbedder].Device
+			d := recorded.Children[child].Device
 			d.UUID, d.GPUIndex = "mutated", 9
 			if d.MIGDeviceIndex != nil {
 				*d.MIGDeviceIndex = 9

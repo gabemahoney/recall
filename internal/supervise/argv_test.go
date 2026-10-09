@@ -8,7 +8,9 @@ package supervise_test
 //   - the sidecars' argv, spelled out here from the config: the embedder
 //     gets --model-id <model_id>, --huggingface-hub-cache <model>, its
 //     loopback host and port and the configured args; the chunker its
-//     model, loopback host and port and the configured args;
+//     model, loopback host and port, the configured args and, last, the
+//     layer count its device mode sets (--n-gpu-layers 0 in the default
+//     cpu mode; the GPU modes are in chunker_device_test.go);
 //   - every process the supervisor runs is one of the configured
 //     executables, launched directly (its parent is the supervisor, and
 //     the supervisor has no other descendant): no shell, no script;
@@ -124,11 +126,11 @@ func TestSupervisorLaunchesConfiguredBinariesWithTheirArgvOffline(t *testing.T) 
 			"--hostname", loopback,
 			"--port", strconv.Itoa(h.EmbedderPort),
 		}, h.Config.Embedder.Args...),
-		supervise.ChildChunker: append([]string{
+		supervise.ChildChunker: append(append([]string{
 			"--model", h.Config.Chunker.Model,
 			"--host", loopback,
 			"--port", strconv.Itoa(h.ChunkerPort),
-		}, h.Config.Chunker.Args...),
+		}, h.Config.Chunker.Args...), "--n-gpu-layers", "0"),
 	}
 	// The configured args are the fixture's, so they are really appended.
 	if len(h.Config.Embedder.Args) == 0 || len(h.Config.Chunker.Args) == 0 {

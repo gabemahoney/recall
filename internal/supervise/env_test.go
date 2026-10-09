@@ -7,20 +7,26 @@ package supervise_test
 // CUDA compat directory, model-hub variables, a device restriction and an
 // unrelated variable. Each fake records the environment it actually
 // received. Asserted, per child, with and without
-// embedder.runtime_lib_dir: it equals that child's exported allowlist
+// embedder.runtime_lib_dir, and with the chunker on the CPU (the default
+// device mode) and sharing the embedder's device with its own
+// chunker.runtime_lib_dir: it equals that child's exported allowlist
 // (supervise.ServeEnvAllowlist, EmbedderEnvAllowlist, ChunkerEnvAllowlist)
 // exactly, with the derived values spelled out independently (serve's
-// endpoints on the configured sidecar ports, the embedder's library path
-// equal to runtime_lib_dir and absent without it, its HF_ENDPOINT a
-// loopback URL nothing listens on, its device the one the nvidia-smi
-// stand-in's default listing gives), and its variable names are the
-// literal set the case pins; each allowlist's entries are themselves
-// pinned literally (name and kind); only the embedder has a library path;
-// no value holds a compat path segment; and no sentinel name or generated
-// value reaches a child, the state or the logs. The two secrets-file
-// locators (XDG_CONFIG_HOME and config.SecretsFileEnvVar) reach serve
-// verbatim when set and are absent when unset or empty, both through the
-// harness and through ServeEnvironment with a stub lookup.
+// endpoints on the configured sidecar ports, each sidecar's library path
+// equal to its runtime_lib_dir and absent without it, the embedder's
+// HF_ENDPOINT a loopback URL nothing listens on, its device the one the
+// nvidia-smi stand-in's default listing gives, the chunker's device empty
+// in the cpu mode, hiding every CUDA device, and the embedder's in the
+// shared mode, and each sidecar's HOME the supervisor's, the chunker's in
+// the cpu and shared modes alike), and its variable names are the literal
+// set the case pins; each allowlist's entries are themselves pinned
+// literally (name and kind); only a sidecar with its runtime_lib_dir set
+// has a library path; no value holds a compat path segment; and no
+// sentinel name or generated value reaches a child, the state or the
+// logs. The two secrets-file locators (XDG_CONFIG_HOME and
+// config.SecretsFileEnvVar) reach serve verbatim when set and are absent
+// when unset or empty, both through the harness and through
+// ServeEnvironment with a stub lookup.
 //
 // Every secret-shaped value is generated at run time, and no failure
 // message in this file prints a value: mismatches are reported by variable
@@ -131,27 +137,14 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 	// case's polluted environment (RECALL_QUERY_LOG is set empty there,
 	// so serve does not get it; XDG_CONFIG_HOME is the harness's fixture,
 	// always set; RECALL_SECRETS_FILE is set only where secretsFile is).
-	cases := []struct {
-		name    string
-		variant testkit.SupervisorConfigVariant
-		// libDir: the variant sets embedder.runtime_lib_dir (and a device).
-		libDir bool
-		// device: the embedder's device under the nvidia-smi stand-in's
-		// default listing (the override when the variant sets one, else
-		// the listing's first MIG device).
-		device string
-		// secretsFile: the supervisor's environment sets the secrets-file
-		// override (config.SecretsFileEnvVar); otherwise it is unset.
-		secretsFile bool
-		received    map[string][]string
-	}{
+	cases := []envCase{
 		{
 			name: "runtime_lib_dir set", variant: testkit.SupervisorVariantFull, libDir: true, device: testkit.SupervisorFixtureGPUDevice,
 			secretsFile: true,
 			received: map[string][]string{
 				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME", "RECALL_SECRETS_FILE"},
 				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"},
-				"chunker":  {"PATH", "LANG"},
+				"chunker":  {"HOME", "PATH", "LANG", "CUDA_VISIBLE_DEVICES"},
 			},
 		},
 		{
@@ -159,16 +152,50 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 			received: map[string][]string{
 				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME"},
 				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "CUDA_VISIBLE_DEVICES"},
-				"chunker":  {"PATH", "LANG"},
+				"chunker":  {"HOME", "PATH", "LANG", "CUDA_VISIBLE_DEVICES"},
+			},
+		},
+		{
+			name: "chunker shared, chunker.runtime_lib_dir set", variant: testkit.SupervisorVariantMinimal, device: supervisorfake.MIGDevice0,
+			chunkerMode: config.ChunkerDeviceModeShared, chunkerLibDir: true, chunkerDevice: supervisorfake.MIGDevice0,
+			received: map[string][]string{
+				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME"},
+				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "CUDA_VISIBLE_DEVICES"},
+				"chunker":  {"HOME", "PATH", "LANG", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"},
 			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			envRequireExactAllowlists(t, tc.variant, tc.libDir, tc.device, tc.secretsFile, tc.received)
+			envRequireExactAllowlists(t, tc)
 		})
 	}
+}
+
+// envCase is one supervisor run of
+// TestChildEnvironmentsAreExactlyTheirAllowlists. received pins,
+// literally, the variable names each child gets.
+type envCase struct {
+	name    string
+	variant testkit.SupervisorConfigVariant
+	// libDir: the variant sets embedder.runtime_lib_dir (and a device).
+	libDir bool
+	// device: the embedder's device under the nvidia-smi stand-in's
+	// default listing (the override when the variant sets one, else the
+	// listing's first MIG device).
+	device string
+	// chunkerMode is chunker.device_mode ("" leaves it to the default,
+	// cpu); chunkerLibDir sets chunker.runtime_lib_dir to a stand-in;
+	// chunkerDevice is the chunker's device under the default listing
+	// ("" on the CPU, where its device variable is set empty).
+	chunkerMode   config.ChunkerDeviceMode
+	chunkerLibDir bool
+	chunkerDevice string
+	// secretsFile: the supervisor's environment sets the secrets-file
+	// override (config.SecretsFileEnvVar); otherwise it is unset.
+	secretsFile bool
+	received    map[string][]string
 }
 
 // TestChildEnvAllowlistsArePinned pins every exported allowlist entry
@@ -214,8 +241,11 @@ func TestChildEnvAllowlistsArePinned(t *testing.T) {
 			child:     "chunker",
 			allowlist: supervise.ChunkerEnvAllowlist,
 			want: []string{
+				"HOME pass-through",
 				"PATH = /usr/local/bin:/usr/bin:/bin",
 				"LANG = C.UTF-8",
+				"LD_LIBRARY_PATH from chunker.runtime_lib_dir",
+				"CUDA_VISIBLE_DEVICES from device, set when empty",
 			},
 		},
 	}
@@ -225,6 +255,8 @@ func TestChildEnvAllowlistsArePinned(t *testing.T) {
 			var got []string
 			for _, e := range tc.allowlist {
 				switch {
+				case e.From != "" && e.KeepEmpty:
+					got = append(got, e.Name+" from "+string(e.From)+", set when empty")
 				case e.From != "":
 					got = append(got, e.Name+" from "+string(e.From))
 				case e.PassThrough:
@@ -326,8 +358,9 @@ func TestServeEnvironmentPassesSecretsLocatorsOnlyWhenSet(t *testing.T) {
 	}
 }
 
-func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVariant, libDir bool, device string, secretsFile bool, pinnedNames map[string][]string) {
+func envRequireExactAllowlists(t *testing.T, tc envCase) {
 	t.Helper()
+	variant, libDir, secretsFile, pinnedNames := tc.variant, tc.libDir, tc.secretsFile, tc.received
 	// Sentinels in the supervisor's environment that no child may get: an
 	// arbitrary variable, each Slack token variable (the Socket Mode app
 	// and bot tokens and the backfill token; token-shaped, generated now),
@@ -370,7 +403,15 @@ func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVar
 		supervisorEnv = append(supervisorEnv, config.SecretsFileEnvVar+"="+secretsPath)
 	}
 	generated := append([]sentinel(nil), sentinels...)
-	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessVariant(variant), testkit.WithSupervisorHarnessEnv(supervisorEnv...))
+	var chunkerOpts []testkit.SupervisorConfigOption
+	if tc.chunkerMode != "" {
+		chunkerOpts = append(chunkerOpts, testkit.WithSupervisorChunkerDeviceMode(tc.chunkerMode))
+	}
+	if tc.chunkerLibDir {
+		chunkerOpts = append(chunkerOpts, testkit.WithSupervisorChunkerRuntimeLibDir(testkit.WriteRuntimeLibDir(t, testkit.RuntimeLibDirOtherLibsOnly)))
+	}
+	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessVariant(variant), testkit.WithSupervisorHarnessEnv(supervisorEnv...),
+		testkit.WithSupervisorHarnessConfig(chunkerOpts...))
 	if got := h.Config.Embedder.RuntimeLibDir != ""; got != libDir {
 		t.Fatalf("variant %s: runtime_lib_dir set = %v, the case needs %v", variant, got, libDir)
 	}
@@ -388,11 +429,18 @@ func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVar
 	// The expectation, from each exported allowlist: fixed entries carry
 	// their value; pass-through entries the supervisor's value when set
 	// and non-empty; derived entries the values spelled out here.
-	derived := map[supervise.EnvSource]string{
-		supervise.EnvFromEmbedderPort:  "http://127.0.0.1:" + strconv.Itoa(h.EmbedderPort),
-		supervise.EnvFromChunkerPort:   "http://127.0.0.1:" + strconv.Itoa(h.ChunkerPort),
-		supervise.EnvFromRuntimeLibDir: h.Config.Embedder.RuntimeLibDir,
-		supervise.EnvFromDevice:        device,
+	derivedFor := func(child string) map[supervise.EnvSource]string {
+		device := tc.device
+		if child == supervise.ChildChunker {
+			device = tc.chunkerDevice
+		}
+		return map[supervise.EnvSource]string{
+			supervise.EnvFromEmbedderPort:         "http://127.0.0.1:" + strconv.Itoa(h.EmbedderPort),
+			supervise.EnvFromChunkerPort:          "http://127.0.0.1:" + strconv.Itoa(h.ChunkerPort),
+			supervise.EnvFromRuntimeLibDir:        h.Config.Embedder.RuntimeLibDir,
+			supervise.EnvFromChunkerRuntimeLibDir: h.Config.Chunker.RuntimeLibDir,
+			supervise.EnvFromDevice:               device,
+		}
 	}
 	allowlists := map[string][]supervise.EnvEntry{
 		supervise.ChildServe:    supervise.ServeEnvAllowlist,
@@ -417,10 +465,11 @@ func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVar
 		}
 
 		want := map[string]string{}
+		derived := derivedFor(child)
 		for _, e := range allowlists[child] {
 			switch {
 			case e.From != "":
-				if v := derived[e.From]; v != "" {
+				if v := derived[e.From]; v != "" || e.KeepEmpty {
 					want[e.Name] = v
 				}
 			case e.PassThrough:
@@ -439,10 +488,14 @@ func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVar
 		switch {
 		case child == supervise.ChildEmbedder && libDir:
 			if lib != h.Config.Embedder.RuntimeLibDir {
-				t.Errorf("embedder %s is not exactly runtime_lib_dir", supervise.EmbedderLibraryPathEnvVar)
+				t.Errorf("embedder %s is not exactly embedder.runtime_lib_dir", supervise.EmbedderLibraryPathEnvVar)
+			}
+		case child == supervise.ChildChunker && tc.chunkerLibDir:
+			if lib == "" || lib != h.Config.Chunker.RuntimeLibDir {
+				t.Errorf("chunker %s is not exactly chunker.runtime_lib_dir", supervise.ChunkerLibraryPathEnvVar)
 			}
 		case hasLib:
-			t.Errorf("%s has %s; only the embedder may, and only with runtime_lib_dir set", child, supervise.EmbedderLibraryPathEnvVar)
+			t.Errorf("%s has %s; only a sidecar may, and only with its own runtime_lib_dir set", child, supervise.EmbedderLibraryPathEnvVar)
 		}
 		for name, v := range got {
 			if envHasSegment(v, envCompatSegment) {

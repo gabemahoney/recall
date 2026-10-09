@@ -38,6 +38,14 @@ package testkit
 //   - A runtime_lib_dir stand-in that a variant needs (runtime_lib_dir.go)
 //     lives in its own tb.TempDir(), outside the fixture's root, so a
 //     refused variant leaves nothing beside the config home in that root.
+//   - The chunker's device keys (chunker.device_mode, chunker.device,
+//     chunker.runtime_lib_dir) and its args can be set on Minimal,
+//     IntervalOnly and every full-based variant with the
+//     WithSupervisorChunker* options, so one table can run a key's
+//     accepted and refused values (and a supervisor harness can run each
+//     mode) without a variant per value. The refused variants for the
+//     chunker's classes are in SupervisorConfigRefusalCases like every
+//     other class.
 //   - HarnessConfigHome is the empty, read-only config home the serve
 //     harness pins XDG_CONFIG_HOME to (see sanitisedServeEnv).
 //
@@ -126,6 +134,14 @@ var (
 	// SupervisorFixtureMIGDevice is the MIG-form device the MIG variant
 	// writes.
 	SupervisorFixtureMIGDevice = supervisorfake.FixtureMIGDevice
+
+	// SupervisorFixtureChunkerDevice is the chunker.device the chunker
+	// variants write: the stand-in's second MIG device on its first GPU
+	// (supervisorfake.MIGDevice1). The stand-in's default and MIG
+	// listings name it, and it overlaps neither SupervisorFixtureGPUDevice
+	// nor the first MIG device the embedder takes without an override, so
+	// a dedicated chunker with this override launches under either.
+	SupervisorFixtureChunkerDevice = supervisorfake.MIGDevice1
 )
 
 // Directory and file names inside a fixture's test-owned root.
@@ -173,6 +189,7 @@ const (
 	supYAMLModelID            = "model_id"
 	supYAMLPort               = "port"
 	supYAMLDevice             = "device"
+	supYAMLDeviceMode         = "device_mode"
 	supYAMLRuntimeLibDir      = "runtime_lib_dir"
 	supYAMLArgs               = "args"
 	supYAMLReadinessBound     = "readiness_bound"
@@ -435,6 +452,43 @@ const (
 	// model_id, a malformed device, equal sidecar ports and a libcuda
 	// runtime_lib_dir; the model_id ranks first.
 	SupervisorVariantSeveralSidecarProblems
+
+	// The chunker's device classes.
+
+	// SupervisorVariantChunkerDeviceMalformed sets chunker.device_mode
+	// dedicated and chunker.device to text that is no device UUID.
+	SupervisorVariantChunkerDeviceMalformed
+
+	// SupervisorVariantChunkerDeviceModeUnknown sets chunker.device_mode
+	// to a value that is none of cpu, dedicated and shared.
+	SupervisorVariantChunkerDeviceModeUnknown
+
+	// SupervisorVariantChunkerDeviceWithoutDedicated sets chunker.device
+	// (SupervisorFixtureChunkerDevice) and leaves chunker.device_mode to
+	// its default, cpu.
+	SupervisorVariantChunkerDeviceWithoutDedicated
+
+	// SupervisorVariantChunkerDeviceIsEmbedderDevice sets chunker.device_mode
+	// dedicated, embedder.device to SupervisorFixtureMIGDevice (upper-case
+	// hex digits) and chunker.device to the same UUID with lower-case hex
+	// digits (supervisorfake.ListedFixtureMIGDevice): the comparison
+	// ignores case.
+	SupervisorVariantChunkerDeviceIsEmbedderDevice
+
+	// SupervisorVariantChunkerArgsDeviceFlag sets chunker.device_mode
+	// dedicated and gives chunker.args a layer count flag
+	// (config.ChunkerGPULayersFlag), which only the supervisor sets in a
+	// GPU mode.
+	SupervisorVariantChunkerArgsDeviceFlag
+
+	// SupervisorVariantChunkerRuntimeLibDirLibcuda points
+	// chunker.runtime_lib_dir at a directory directly holding libcuda.so.
+	SupervisorVariantChunkerRuntimeLibDirLibcuda
+
+	// SupervisorVariantSeveralChunkerProblems combines a malformed
+	// chunker.device, an unknown chunker.device_mode, equal sidecar ports
+	// and a libcuda chunker.runtime_lib_dir; the device ranks first.
+	SupervisorVariantSeveralChunkerProblems
 )
 
 // supervisorVariantSlugs names each variant (test names, sentinels).
@@ -508,6 +562,13 @@ var supervisorVariantSlugs = map[SupervisorConfigVariant]string{
 	SupervisorVariantArgsEmptyItem:                 "args-empty-item",
 	SupervisorVariantServePortDefaultClash:         "serve-port-default-clash",
 	SupervisorVariantSeveralSidecarProblems:        "several-sidecar-problems",
+	SupervisorVariantChunkerDeviceMalformed:        "chunker-device-malformed",
+	SupervisorVariantChunkerDeviceModeUnknown:      "chunker-device-mode-unknown",
+	SupervisorVariantChunkerDeviceWithoutDedicated: "chunker-device-without-dedicated",
+	SupervisorVariantChunkerDeviceIsEmbedderDevice: "chunker-device-is-embedder-device",
+	SupervisorVariantChunkerArgsDeviceFlag:         "chunker-args-device-flag",
+	SupervisorVariantChunkerRuntimeLibDirLibcuda:   "chunker-runtime-lib-dir-libcuda",
+	SupervisorVariantSeveralChunkerProblems:        "several-chunker-problems",
 }
 
 // String returns the variant's slug.
@@ -544,13 +605,19 @@ var SupervisorConfigRefusalCases = []SupervisorConfigRefusalCase{
 	{SupervisorVariantModelIDRelative, config.SupervisorConfigModelIDLocalPath},
 	{SupervisorVariantModelIDHome, config.SupervisorConfigModelIDLocalPath},
 	{SupervisorVariantDeviceMalformed, config.SupervisorConfigDeviceMalformed},
+	{SupervisorVariantChunkerDeviceMalformed, config.SupervisorConfigChunkerDeviceMalformed},
+	{SupervisorVariantChunkerDeviceModeUnknown, config.SupervisorConfigChunkerDeviceModeUnknown},
 	{SupervisorVariantStalenessEqualsInterval, config.SupervisorConfigStalenessNotAboveInterval},
 	{SupervisorVariantStalenessBelowInterval, config.SupervisorConfigStalenessNotAboveInterval},
 	{SupervisorVariantSidecarPortsEqual, config.SupervisorConfigPortsNotDistinct},
 	{SupervisorVariantEmbedderPortIsServe, config.SupervisorConfigPortsNotDistinct},
 	{SupervisorVariantChunkerPortIsServe, config.SupervisorConfigPortsNotDistinct},
+	{SupervisorVariantChunkerDeviceWithoutDedicated, config.SupervisorConfigChunkerDeviceWithoutDedicated},
+	{SupervisorVariantChunkerDeviceIsEmbedderDevice, config.SupervisorConfigChunkerDeviceIsEmbedderDevice},
+	{SupervisorVariantChunkerArgsDeviceFlag, config.SupervisorConfigChunkerArgsDeviceFlag},
 	{SupervisorVariantRuntimeLibDirLibcuda, config.SupervisorConfigRuntimeLibDirHoldsLibcuda},
 	{SupervisorVariantRuntimeLibDirLibcudaVersioned, config.SupervisorConfigRuntimeLibDirHoldsLibcuda},
+	{SupervisorVariantChunkerRuntimeLibDirLibcuda, config.SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda},
 	{SupervisorVariantDuplicateKey, config.SupervisorConfigUnparsable},
 	{SupervisorVariantSecondDocument, config.SupervisorConfigUnparsable},
 	{SupervisorVariantDottedKey, config.SupervisorConfigUnknownKey},
@@ -584,6 +651,7 @@ var SupervisorConfigRefusalCases = []SupervisorConfigRefusalCase{
 	{SupervisorVariantArgsEmptyItem, config.SupervisorConfigEmptyValue},
 	{SupervisorVariantServePortDefaultClash, config.SupervisorConfigPortsNotDistinct},
 	{SupervisorVariantSeveralSidecarProblems, config.SupervisorConfigModelIDLocalPath},
+	{SupervisorVariantSeveralChunkerProblems, config.SupervisorConfigChunkerDeviceMalformed},
 }
 
 // SupervisorConfigFixture is a supervisor config written by
@@ -610,9 +678,9 @@ type SupervisorConfigFixture struct {
 
 	// Embedder and Chunker are the sidecar values an accepted variant
 	// writes, as the loader decodes them: a field is zero (Port 0, Args
-	// nil, Device and RuntimeLibDir "") when the variant leaves that key
-	// to its default or to the template. Both are zero for a refused
-	// variant.
+	// nil, Device, DeviceMode and RuntimeLibDir "") when the variant
+	// leaves that key to its default or to the template (the loader fills
+	// chunker.device_mode with cpu). Both are zero for a refused variant.
 	Embedder config.SupervisorEmbedderConfig
 	Chunker  config.SupervisorChunkerConfig
 
@@ -646,6 +714,41 @@ type supervisorConfigOptions struct {
 	freePorts                 bool
 	sidecarBinary             string
 	readinessBound            time.Duration
+
+	// The chunker's device keys and args (WithSupervisorChunker*); zero
+	// leaves the variant's own.
+	chunkerDeviceMode    config.ChunkerDeviceMode
+	chunkerDevice        string
+	chunkerRuntimeLibDir string
+	chunkerArgs          []string
+}
+
+// WithSupervisorChunkerDeviceMode writes chunker.device_mode mode in
+// Minimal, IntervalOnly and every full-based variant (accepted or
+// refused). Any text can be written, so a test can also write a mode the
+// loader refuses.
+func WithSupervisorChunkerDeviceMode(mode config.ChunkerDeviceMode) SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.chunkerDeviceMode = mode }
+}
+
+// WithSupervisorChunkerDevice writes chunker.device uuid in the variants
+// WithSupervisorChunkerDeviceMode names.
+func WithSupervisorChunkerDevice(uuid string) SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.chunkerDevice = uuid }
+}
+
+// WithSupervisorChunkerRuntimeLibDir writes chunker.runtime_lib_dir dir
+// (a WriteRuntimeLibDir stand-in, or any path) in the variants
+// WithSupervisorChunkerDeviceMode names.
+func WithSupervisorChunkerRuntimeLibDir(dir string) SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.chunkerRuntimeLibDir = dir }
+}
+
+// WithSupervisorChunkerArgs writes chunker.args args in the variants
+// WithSupervisorChunkerDeviceMode names, instead of the full variant's
+// SupervisorFixtureChunkerArg. No args leaves the variant's own.
+func WithSupervisorChunkerArgs(args ...string) SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.chunkerArgs = append([]string(nil), args...) }
 }
 
 // WithSupervisorMCPPort sets serve.mcp_port for every variant whose
@@ -781,8 +884,8 @@ type supervisorEmbedderDoc struct {
 
 // supervisorChunkerDoc is the chunker section as rendered scalars.
 type supervisorChunkerDoc struct {
-	binary, model, port, args string
-	extraLines                []string
+	binary, model, port, deviceMode, device, runtimeLibDir, args string
+	extraLines                                                   []string
 }
 
 // render writes the document in schema order, then extraLines. A section
@@ -825,10 +928,13 @@ func (d supervisorDoc) render() []byte {
 		}
 	}
 	c := d.chunker
-	if section(supYAMLChunker, c.extraLines, c.binary, c.model, c.port, c.args) {
+	if section(supYAMLChunker, c.extraLines, c.binary, c.model, c.port, c.deviceMode, c.device, c.runtimeLibDir, c.args) {
 		line(supYAMLIndent, supYAMLBinary, c.binary)
 		line(supYAMLIndent, supYAMLModel, c.model)
 		line(supYAMLIndent, supYAMLPort, c.port)
+		line(supYAMLIndent, supYAMLDeviceMode, c.deviceMode)
+		line(supYAMLIndent, supYAMLDevice, c.device)
+		line(supYAMLIndent, supYAMLRuntimeLibDir, c.runtimeLibDir)
 		line(supYAMLIndent, supYAMLArgs, c.args)
 		for _, l := range c.extraLines {
 			b.WriteString(supYAMLIndent + l + "\n")
@@ -858,10 +964,13 @@ func (d supervisorDoc) withSidecars(e config.SupervisorEmbedderConfig, c config.
 		args:          yamlListIfSet(e.Args),
 	}
 	d.chunker = supervisorChunkerDoc{
-		binary: quoteYAMLIfSet(c.Binary),
-		model:  quoteYAMLIfSet(c.Model),
-		port:   portIfSet(c.Port),
-		args:   yamlListIfSet(c.Args),
+		binary:        quoteYAMLIfSet(c.Binary),
+		model:         quoteYAMLIfSet(c.Model),
+		port:          portIfSet(c.Port),
+		deviceMode:    quoteYAMLIfSet(string(c.DeviceMode)),
+		device:        quoteYAMLIfSet(c.Device),
+		runtimeLibDir: quoteYAMLIfSet(c.RuntimeLibDir),
+		args:          yamlListIfSet(c.Args),
 	}
 	return d
 }
@@ -897,6 +1006,10 @@ func supervisorConfigDoc(tb testing.TB, v SupervisorConfigVariant, root string, 
 	}
 	minimalEmbedder, minimalChunker := requiredEmbedder, requiredChunker
 	minimalEmbedder.Port, minimalChunker.Port = o.embedderPort, o.chunkerPort
+	minimalChunker.DeviceMode = o.chunkerDeviceMode
+	minimalChunker.Device = o.chunkerDevice
+	minimalChunker.RuntimeLibDir = o.chunkerRuntimeLibDir
+	minimalChunker.Args = o.chunkerArgs
 	readinessBound := SupervisorFixtureReadinessBound
 	optionalBound := ""
 	if o.readinessBound != 0 {
@@ -907,7 +1020,9 @@ func supervisorConfigDoc(tb testing.TB, v SupervisorConfigVariant, root string, 
 	fullEmbedder.Device = SupervisorFixtureGPUDevice
 	fullEmbedder.RuntimeLibDir = filepath.Join(root, SupervisorFixtureRuntimeLibDirName)
 	fullEmbedder.Args = []string{SupervisorFixtureEmbedderArg}
-	fullChunker.Args = []string{SupervisorFixtureChunkerArg}
+	if fullChunker.Args == nil {
+		fullChunker.Args = []string{SupervisorFixtureChunkerArg}
+	}
 
 	full := supervisorDoc{
 		stateDir:           quoteYAML(stateDir),
@@ -1156,6 +1271,42 @@ func supervisorConfigDoc(tb testing.TB, v SupervisorConfigVariant, root string, 
 		d.embedder.device = quoteYAML(sentinel)
 		d.chunker.port = d.embedder.port
 		d.embedder.runtimeLibDir = quoteYAML(libcudaDir(RuntimeLibDirLibcudaBare))
+		return plant(d), nil
+
+	case SupervisorVariantChunkerDeviceMalformed:
+		d := full
+		d.chunker.deviceMode = quoteYAML(string(config.ChunkerDeviceModeDedicated))
+		d.chunker.device = quoteYAML(sentinel)
+		return plant(d), nil
+	case SupervisorVariantChunkerDeviceModeUnknown:
+		d := full
+		d.chunker.deviceMode = quoteYAML(sentinel)
+		return plant(d), nil
+	case SupervisorVariantChunkerDeviceWithoutDedicated:
+		d := full
+		d.chunker.device = quoteYAML(SupervisorFixtureChunkerDevice)
+		return refuse(d), nil
+	case SupervisorVariantChunkerDeviceIsEmbedderDevice:
+		d := full
+		d.embedder.device = quoteYAML(SupervisorFixtureMIGDevice)
+		d.chunker.deviceMode = quoteYAML(string(config.ChunkerDeviceModeDedicated))
+		d.chunker.device = quoteYAML(supervisorfake.ListedFixtureMIGDevice)
+		return refuse(d), nil
+	case SupervisorVariantChunkerArgsDeviceFlag:
+		d := full
+		d.chunker.deviceMode = quoteYAML(string(config.ChunkerDeviceModeDedicated))
+		d.chunker.args = yamlList([]string{SupervisorFixtureChunkerArg, config.ChunkerGPULayersFlag, sentinel})
+		return plant(d), nil
+	case SupervisorVariantChunkerRuntimeLibDirLibcuda:
+		d := full
+		d.chunker.runtimeLibDir = quoteYAML(libcudaDir(RuntimeLibDirLibcudaBare))
+		return plant(d), nil
+	case SupervisorVariantSeveralChunkerProblems:
+		d := full
+		d.chunker.device = quoteYAML(sentinel)
+		d.chunker.deviceMode = quoteYAML(sentinel)
+		d.chunker.port = d.embedder.port
+		d.chunker.runtimeLibDir = quoteYAML(libcudaDir(RuntimeLibDirLibcudaBare))
 		return plant(d), nil
 
 	case SupervisorVariantEmbedderBinaryMissing:

@@ -17,12 +17,18 @@ package acceptance
 //     serve started degraded with the embedder missing and with both
 //     missing (what status shows once readiness_bound expired), the
 //     embedder running on its selected device (a whole GPU, a MIG
-//     device), and the embedder not started for each of the four device
-//     reasons with serve started degraded without it. Both surfaces agree
-//     field by field, name the missing sidecars, show the device (absent
-//     when the embedder was not launched) and each device reason; the
-//     table shows them in DETAIL; and with the block cut out every output
-//     is the 237ea59 healthy golden byte for byte.
+//     device), the embedder not started for each of the four device
+//     reasons with serve started degraded without it, the chunker in each
+//     device mode (cpu; dedicated on a MIG device of its own; shared on
+//     the embedder's GPU), and the chunker not started for each of its
+//     three device reasons with serve started degraded without it. Both
+//     surfaces agree field by field, name the missing sidecars, show the
+//     device (absent when the sidecar was not launched, and for a chunker
+//     on the CPU), the chunker's device_mode (absent when it was not
+//     launched) and each device reason; the table shows them in DETAIL
+//     ("cpu" for a chunker on the CPU, its device otherwise); and with the
+//     block cut out every output is the 237ea59 healthy golden byte for
+//     byte.
 //
 // The fresh-heartbeat cross-surface case and the 237ea59 byte identity
 // live in cross_surface_status_test.go; the verdict boundary, missing
@@ -91,6 +97,9 @@ func assertSupervisorTable(t *testing.T, out []byte, wantVerdict string, written
 		if d := c.Device; d != nil && !slices.Contains(parts, testkit.SupervisorTableDeviceDetail(d.UUID, d.GPUIndex, d.MIGDeviceIndex)) {
 			t.Fatalf("child %q: table detail %q does not show device %+v", name, row.Detail, *d)
 		}
+		if onCPU := string(c.DeviceMode) == testkit.SupervisorDeviceModeCPU; onCPU != slices.Contains(parts, testkit.SupervisorTableCPU) {
+			t.Fatalf("child %q: table detail %q, want %q shown %v (device mode %q)", name, row.Detail, testkit.SupervisorTableCPU, onCPU, c.DeviceMode)
+		}
 	}
 }
 
@@ -126,6 +135,9 @@ func assertSupervisorChildren(t *testing.T, surface string, got []availability.S
 		}
 		if !sameDevice(c.Device, w.Device) {
 			t.Fatalf("surface %q: child %q device %+v, want %+v", surface, c.Name, c.Device, w.Device)
+		}
+		if c.DeviceMode != string(w.DeviceMode) {
+			t.Fatalf("surface %q: child %q device_mode %q, want %q", surface, c.Name, c.DeviceMode, w.DeviceMode)
 		}
 	}
 }
@@ -371,6 +383,46 @@ func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {
 				running(supervise.ChildChunker),
 			},
 		},
+	}
+	cases = append(cases,
+		sidecarCase{
+			name: "chunker_device_mode_cpu",
+			children: []testkit.SupervisorChildFixture{
+				running(supervise.ChildServe),
+				testkit.RunningEmbedderFixture(testkit.SupervisorMIGDevice(0, 0)),
+				testkit.RunningChunkerFixture(testkit.SupervisorDeviceModeCPU, nil),
+			},
+		},
+		sidecarCase{
+			name: "chunker_device_dedicated_mig",
+			children: []testkit.SupervisorChildFixture{
+				running(supervise.ChildServe),
+				testkit.RunningEmbedderFixture(testkit.SupervisorMIGDevice(0, 0)),
+				testkit.RunningChunkerFixture(testkit.SupervisorDeviceModeDedicated, testkit.SupervisorChunkerMIGDevice(0, 1)),
+			},
+		},
+		sidecarCase{
+			name: "chunker_device_shared_gpu",
+			children: []testkit.SupervisorChildFixture{
+				running(supervise.ChildServe),
+				testkit.RunningEmbedderFixture(testkit.SupervisorGPUDevice(0)),
+				testkit.RunningChunkerFixture(testkit.SupervisorDeviceModeShared, testkit.SupervisorGPUDevice(0)),
+			},
+		},
+	)
+	// No device could be used for a GPU-mode chunker: it is not started
+	// with the reason, no mode and no device, its listing due again under
+	// backoff, and serve started degraded without it.
+	for _, reason := range testkit.SupervisorChunkerDeviceReasons {
+		cases = append(cases, sidecarCase{
+			name: "chunker_device_refused/" + reason,
+			children: []testkit.SupervisorChildFixture{
+				testkit.DegradedServeFixture(supervise.ChildChunker),
+				testkit.RunningEmbedderFixture(testkit.SupervisorGPUDevice(0)),
+				testkit.DeviceRefusedChunkerFixture(reason, testkit.SupervisorBackoff(2*time.Second, now.Add(2*time.Second))),
+			},
+			wantMissing: []string{supervise.ChildChunker},
+		})
 	}
 	// No device could be used: the embedder is not started with the
 	// reason and no device, its listing due again under backoff, and

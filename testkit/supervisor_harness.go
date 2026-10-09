@@ -180,6 +180,14 @@ type supervisorHarnessOptions struct {
 	behaviors      map[string]SupervisorFakeBehavior
 	readinessBound time.Duration
 	listing        supervisorfake.DeviceListing
+	configOpts     []SupervisorConfigOption
+}
+
+// WithSupervisorHarnessConfig passes opts to WriteSupervisorConfig after
+// the harness's own (the fake sidecar binary, the free ports), for
+// example a chunker.device_mode (WithSupervisorChunkerDeviceMode).
+func WithSupervisorHarnessConfig(opts ...SupervisorConfigOption) SupervisorHarnessOption {
+	return func(o *supervisorHarnessOptions) { o.configOpts = append(o.configOpts, opts...) }
 }
 
 // WithSupervisorHarnessVariant writes variant v instead of the full
@@ -241,6 +249,7 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	if o.readinessBound != 0 {
 		cfgOpts = append(cfgOpts, WithSupervisorReadinessBound(o.readinessBound))
 	}
+	cfgOpts = append(cfgOpts, o.configOpts...)
 	cfg := WriteSupervisorConfig(tb, o.variant, cfgOpts...)
 	root := tb.TempDir()
 	h := &SupervisorHarness{

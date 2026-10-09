@@ -111,6 +111,7 @@ func newSupervisorChild(name string, c supervise.ChildState) SupervisorChild {
 		Reason:           c.Reason,
 		RestartsLastHour: c.RestartsLastHour,
 		StartedDegraded:  c.StartedDegraded,
+		DeviceMode:       string(c.DeviceMode),
 	}
 	if len(c.MissingSidecars) > 0 {
 		child.MissingSidecars = append([]string(nil), c.MissingSidecars...)

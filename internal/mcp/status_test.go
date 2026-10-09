@@ -333,14 +333,25 @@ const (
 	placeholderMIGDevice = "MIG-FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"
 )
 
+// The chunker's device modes as status shows them, the same values as
+// testkit's SupervisorDeviceMode* (pinned against internal/config there).
+const (
+	chunkerModeCPU       = "cpu"
+	chunkerModeDedicated = "dedicated"
+	chunkerModeShared    = "shared"
+)
+
 // TestStatusMCP_SupervisorBlockCarriedVerbatim pins that a status with
 // a supervisor block (SR-16.4) comes back verbatim in both
 // StructuredContent and the TextContent JSON, every child field
 // included: a stopped supervisor with serve in backoff; every child the
 // supervisor runs with serve started degraded (both sidecars named) and
 // the embedder held by a port conflict; the embedder running on a MIG
-// device (index 0) and on a whole GPU; and the embedder not started for
-// each device reason with serve degraded without it. The cases in
+// device (index 0) and on a whole GPU; the embedder not started for
+// each device reason with serve degraded without it; the chunker on the
+// CPU (device_mode alone), on a MIG device of its own and sharing the
+// embedder's GPU (device_mode and device), and not started for each
+// chunker device reason. The cases in
 // mcpStatusCases
 // carry no block and pin the unchanged no-block rendering. (This
 // internal package cannot import testkit, which imports it, so child
@@ -388,7 +399,45 @@ func TestStatusMCP_SupervisorBlockCarriedVerbatim(t *testing.T) {
 			},
 		}}
 	}
+	chunkerRunning := func(name, mode string, dev *availability.SupervisorChildDevice) blockCase {
+		return blockCase{name: name, block: availability.SupervisorStatus{
+			Heartbeat:       availability.SupervisorRunning,
+			LastHeartbeatAt: &beat,
+			Children: []availability.SupervisorChild{
+				{Name: supervise.ChildChunker, State: string(supervise.ChildRunning), DeviceMode: mode, Device: dev},
+				{Name: supervise.ChildEmbedder, State: string(supervise.ChildRunning), Device: &availability.SupervisorChildDevice{UUID: placeholderGPUDevice}},
+				{Name: supervise.ChildServe, State: string(supervise.ChildRunning)},
+			},
+		}}
+	}
+	chunkerRefused := func(reason string) blockCase {
+		return blockCase{name: "chunker_device_refused/" + reason, block: availability.SupervisorStatus{
+			Heartbeat:       availability.SupervisorRunning,
+			LastHeartbeatAt: &beat,
+			Children: []availability.SupervisorChild{
+				{
+					Name:    supervise.ChildChunker,
+					State:   string(supervise.ChildNotStarted),
+					Reason:  reason,
+					Backoff: &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: beat.Add(time.Second)},
+				},
+				{Name: supervise.ChildEmbedder, State: string(supervise.ChildRunning), Device: &availability.SupervisorChildDevice{UUID: placeholderGPUDevice}},
+				{
+					Name:            supervise.ChildServe,
+					State:           string(supervise.ChildRunning),
+					StartedDegraded: true,
+					MissingSidecars: []string{supervise.ChildChunker},
+				},
+			},
+		}}
+	}
 	cases := []blockCase{
+		chunkerRunning("chunker_device_mode_cpu", chunkerModeCPU, nil),
+		chunkerRunning("chunker_dedicated_mig", chunkerModeDedicated, &availability.SupervisorChildDevice{UUID: placeholderMIGDevice, GPUIndex: 1, MIGDeviceIndex: &migZero}),
+		chunkerRunning("chunker_shared_gpu", chunkerModeShared, &availability.SupervisorChildDevice{UUID: placeholderGPUDevice}),
+		chunkerRefused(supervise.ReasonChunkerDeviceOverrideNotListed),
+		chunkerRefused(supervise.ReasonChunkerDeviceOverlapsEmbedder),
+		chunkerRefused(supervise.ReasonChunkerDeviceNoneSpare),
 		deviceRunning("embedder_device_gpu", availability.SupervisorChildDevice{UUID: placeholderGPUDevice}),
 		deviceRunning("embedder_device_mig", availability.SupervisorChildDevice{UUID: placeholderMIGDevice, GPUIndex: 1, MIGDeviceIndex: &migZero}),
 		deviceRefused(supervise.ReasonDeviceOverrideNotListed),

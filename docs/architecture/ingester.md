@@ -523,8 +523,8 @@ lock is shared by the `Start` pool and any concurrent `Drain` / `DrainN` /
 same items as uncovered. As a consequence, a pool size above one doesn't
 parallelize chunk derivation (the default pool is one goroutine). The lock
 is held for a whole attempt, Resolver requests included, so a long
-uncovered backlog holds up every other conversation's derivation: on the
-CPU-only chunker, ~150 unresolved boundaries take ~38 requests, about 15
+uncovered backlog holds up every other conversation's derivation: on a
+chunker in `cpu` mode, ~150 unresolved boundaries take ~38 requests, about 15
 minutes (Tier-2 requests in
 [Failures and retries](#failures-and-retries)). The lock covers one
 worker instance only. Two processes chunking the same database isn't a
@@ -596,9 +596,10 @@ takes the next boundaries while they fit both caps: at most four
 (`boundaryBatchMax`) and at most 1,800 bytes of rendered items, both
 items of each boundary with timestamp and author (`boundaryBatchBytes`).
 It always takes at least one, so the job advances. The caps keep each
-request inside the LLM client's 90 s timeout on the documented CPU-only
-chunker (~34 prompt tokens/s), whatever the text. Its tokenizer takes
-~0.4 tokens a byte of prose but makes every digit a token, so IDs,
+request inside the LLM client's 90 s timeout on the slowest documented
+chunker, `chunker.device_mode` `cpu` (~34 prompt tokens/s), whatever the
+text. Its tokenizer takes ~0.4 tokens a byte of prose but makes every
+digit a token, so IDs,
 hashes and log lines "approach 1 token a byte (measured: 0.93 for random
 digits, 0.82 for hex)": four such boundaries would take ~3,600 prompt
 tokens, ~105 s. Under the byte cap a request takes at most ~2,060 prompt

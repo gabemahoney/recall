@@ -306,8 +306,8 @@ recall reads only these inputs:
 - its secrets file, `secrets.env`, in the same directory or at the path
   named by `RECALL_SECRETS_FILE` (see [Secrets](#secrets));
 - paths an operator names in `supervisor.yaml` (the sidecar binaries, the
-  model directories and the directory named by `embedder.runtime_lib_dir`,
-  whose entries the config loader lists);
+  model directories and the directories named by `embedder.runtime_lib_dir`
+  and `chunker.runtime_lib_dir`, whose entries the config loader lists);
 - the supervisor control directory, `$XDG_STATE_HOME/recall/supervisor` (or
   `~/.local/state/recall/supervisor`);
 - `/proc` (`/proc/<pid>/stat`, `/proc/<pid>/fd` links, `/proc/net/tcp` and

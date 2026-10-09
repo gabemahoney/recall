@@ -41,13 +41,17 @@ package supervise
 //	                              launched before every sidecar was ready,
 //	      "missing_sidecars":     serve only: the sidecars not ready at that
 //	                              launch, in start order (embedder, chunker),
-//	      "device":               embedder only: the device its current process
-//	                              was launched on, {"uuid", "gpu_index",
+//	      "device_mode":          chunker only: the chunker.device_mode its
+//	                              current process was launched in (cpu,
+//	                              dedicated or shared),
+//	      "device":               embedder, and chunker in a GPU mode: the
+//	                              device its current process was launched
+//	                              on, {"uuid", "gpu_index",
 //	                              "mig_device_index" (MIG devices only)},
 //	      "updated_at":           when this record last changed
 //	    },
-//	    "embedder": { the same keys, without the serve-only ones },
-//	    "chunker":  { the same keys, without the serve-only and embedder-only ones }
+//	    "embedder": { the same keys, without the serve-only and chunker-only ones },
+//	    "chunker":  { the same keys, without the serve-only ones }
 //	  }
 //	}
 //
@@ -59,10 +63,10 @@ package supervise
 //
 // Growth is additive: the sidecar children (embedder, chunker) are
 // entries under "children", and serve's degraded-start fields
-// (started_degraded, missing_sidecars) and the embedder's device are keys
-// omitted when unset, so a serve-only state written before them reads the
-// same. StateSchemaVersion
-// changes only for an incompatible change.
+// (started_degraded, missing_sidecars), the sidecars' device and the
+// chunker's device_mode are keys omitted when unset, so a state written
+// before them reads the same (a chunker recorded before device_mode has
+// none). StateSchemaVersion changes only for an incompatible change.
 //
 // # Atomicity
 //
@@ -110,7 +114,8 @@ const (
 	// ChildEmbedder is the embedding sidecar (TEI, GPU build).
 	ChildEmbedder = "embedder"
 
-	// ChildChunker is the chunking sidecar (llama-server, CPU).
+	// ChildChunker is the chunking sidecar (llama-server; on the CPU, or
+	// on a GPU as chunker.device_mode says).
 	ChildChunker = "chunker"
 )
 
@@ -234,8 +239,14 @@ type ChildState struct {
 	// at that launch, in start order. Empty unless StartedDegraded.
 	MissingSidecars []string `json:"missing_sidecars,omitempty"`
 
-	// Device (embedder only) is the device the current process was
-	// launched on (see device.go). Absent while no process is recorded.
+	// DeviceMode (chunker only) is the chunker.device_mode the current
+	// process was launched in (see device.go). Absent while no process is
+	// recorded.
+	DeviceMode config.ChunkerDeviceMode `json:"device_mode,omitempty"`
+
+	// Device (embedder, and chunker in a GPU mode) is the device the
+	// current process was launched on (see device.go). Absent while no
+	// process is recorded.
 	Device *SelectedDevice `json:"device,omitempty"`
 
 	UpdatedAt time.Time `json:"updated_at"`

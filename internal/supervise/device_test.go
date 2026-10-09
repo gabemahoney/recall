@@ -26,14 +26,16 @@ package supervise_test
 //     CUDA_VISIBLE_DEVICES and the child state; no usable device leaves
 //     the embedder not started with a reason telling the cases apart,
 //     the cause in the supervisor log and never in state.json, serve
-//     degraded naming it and the chunker untouched; an unlisted
+//     degraded naming it and the chunker (in the default cpu device mode)
+//     untouched, its device variable set empty; an unlisted
 //     override is rechecked under backoff and never replaced by another
 //     device until the listing names it; a relaunch takes the listing
 //     again (a new first device is used, an empty listing launches
 //     nothing rather than reusing the old device).
 //
 // Not here: how the status surfaces render the device and the reasons
-// (status tests), the embedder's other environment entries (env_test.go).
+// (status tests), the embedder's other environment entries (env_test.go),
+// the chunker's device modes and its device rule (chunker_device_test.go).
 
 import (
 	"context"
@@ -565,20 +567,29 @@ type devInProcess struct {
 
 func devStartInProcess(t *testing.T, cfg config.SupervisorConfig, resolver supervise.DeviceResolver) *devInProcess {
 	t.Helper()
+	return devStartInProcessWith(t, cfg, func(o *supervise.Options) { o.DeviceResolver = resolver })
+}
+
+// devStartInProcessWith starts supervise.Run in process on a FakeClock
+// with cfg, a fixed restart policy, an empty environment and no resolver,
+// after adjust has changed those options.
+func devStartInProcessWith(t *testing.T, cfg config.SupervisorConfig, adjust func(*supervise.Options)) *devInProcess {
+	t.Helper()
 	const realBound = 10 * time.Second
 	clk := supervise.NewFakeClock(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	opts := supervise.Options{
+		Config:     cfg,
+		ControlDir: filepath.Join(filepath.Dir(cfg.Serve.StateDir), "control"),
+		Clock:      clk,
+		Stderr:     &testkit.SafeBuffer{},
+		Policy:     supervise.RestartPolicy{First: time.Minute, Max: time.Minute, HealthyAfter: time.Hour},
+		LookupEnv:  func(string) (string, bool) { return "", false },
+	}
+	adjust(&opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- supervise.Run(ctx, supervise.Options{
-			Config:         cfg,
-			ControlDir:     filepath.Join(filepath.Dir(cfg.Serve.StateDir), "control"),
-			Clock:          clk,
-			Stderr:         &testkit.SafeBuffer{},
-			Policy:         supervise.RestartPolicy{First: time.Minute, Max: time.Minute, HealthyAfter: time.Hour},
-			LookupEnv:      func(string) (string, bool) { return "", false },
-			DeviceResolver: resolver,
-		})
+		done <- supervise.Run(ctx, opts)
 	}()
 	var once sync.Once
 	var runErr error
@@ -605,14 +616,21 @@ func devStartInProcess(t *testing.T, cfg config.SupervisorConfig, resolver super
 // embedder's record satisfies pred, and returns the state.
 func (r *devInProcess) waitEmbedder(t *testing.T, pred func(supervise.ChildState) bool) supervise.State {
 	t.Helper()
+	return r.waitChild(t, supervise.ChildEmbedder, pred)
+}
+
+// waitChild moves the fake clock to each next timer until child's record
+// satisfies pred, and returns the state.
+func (r *devInProcess) waitChild(t *testing.T, child string, pred func(supervise.ChildState) bool) supervise.State {
+	t.Helper()
 	deadline := time.Now().Add(supStartupBound)
 	for {
 		st, err := supervise.ReadState(r.cfg.Serve.StateDir)
-		if err == nil && pred(st.Children[supervise.ChildEmbedder]) {
+		if err == nil && pred(st.Children[child]) {
 			return st
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatalf("embedder never reached the wanted record within %s (last %+v, read error %v)", supStartupBound, st.Children[supervise.ChildEmbedder], err)
+			t.Fatalf("%s never reached the wanted record within %s (last %+v, read error %v)", child, supStartupBound, st.Children[child], err)
 		}
 		if next, ok := r.clk.NextDeadline(); ok {
 			r.clk.Set(next)
@@ -669,21 +687,26 @@ func devRequireLaunchedOn(t *testing.T, h *testkit.SupervisorHarness, cs supervi
 	}
 }
 
-// devRequireChunkerHasNoDevice fails unless the running chunker got no
-// device variable and records no device.
-func devRequireChunkerHasNoDevice(t *testing.T, h *testkit.SupervisorHarness, st supervise.State) {
+// devRequireChunkerOnCPU fails unless the running chunker is in the
+// default device mode, cpu, untouched by the embedder's device: its
+// device variable set empty (every CUDA device hidden), its mode recorded
+// as cpu, and no device recorded on it or on serve.
+func devRequireChunkerOnCPU(t *testing.T, h *testkit.SupervisorHarness, st supervise.State) {
 	t.Helper()
 	ch := st.Children[supervise.ChildChunker]
 	if ch.State != supervise.ChildRunning {
 		t.Errorf("chunker state %q (%s); want running, unaffected by the embedder's device", ch.State, ch.Reason)
 		return
 	}
-	if v, ok := devEnv(h.FakeRecordOf(supervise.ChildChunker, ch.PID), supervise.EmbedderDeviceEnvVar); ok {
-		t.Errorf("chunker received %s=%q; only the embedder gets a device", supervise.EmbedderDeviceEnvVar, v)
+	if v, ok := devEnv(h.FakeRecordOf(supervise.ChildChunker, ch.PID), supervise.ChunkerDeviceEnvVar); !ok || v != "" {
+		t.Errorf("chunker received %s=%q (set %v); want it set empty, every CUDA device hidden", supervise.ChunkerDeviceEnvVar, v, ok)
+	}
+	if ch.DeviceMode != config.ChunkerDeviceModeCPU {
+		t.Errorf("chunker records device mode %q; want %q", ch.DeviceMode, config.ChunkerDeviceModeCPU)
 	}
 	for _, child := range []string{supervise.ChildServe, supervise.ChildChunker} {
 		if d := st.Children[child].Device; d != nil {
-			t.Errorf("%s records device %+v; only the embedder has one", child, d)
+			t.Errorf("%s records device %+v; only the embedder has one here", child, d)
 		}
 	}
 }
@@ -735,7 +758,7 @@ func TestSupervisorEmbedderDeviceFromListing(t *testing.T) {
 			st := h.WaitAllRunning(supStartupBound)
 			emb := st.Children[supervise.ChildEmbedder]
 			devRequireLaunchedOn(t, h, emb, tc.want)
-			devRequireChunkerHasNoDevice(t, h, st)
+			devRequireChunkerOnCPU(t, h, st)
 			calls := h.NvidiaSMICalls()
 			if launches := len(h.FakeRecordsOf(supervise.ChildEmbedder)); len(calls) != launches {
 				t.Errorf("stand-in ran %d times for %d embedder launches; want one listing per launch", len(calls), launches)
@@ -804,7 +827,7 @@ func TestSupervisorEmbedderNotStartedWithoutUsableDevice(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read state: %v", err)
 			}
-			devRequireChunkerHasNoDevice(t, h, st)
+			devRequireChunkerOnCPU(t, h, st)
 			devRequireCalls(t, h.NvidiaSMICalls(), tc.listing)
 			if tc.cause != "" {
 				if want, log := supervise.ChildEmbedder+": device listing: "+tc.cause, h.SupervisorLog(); !strings.Contains(log, want) {

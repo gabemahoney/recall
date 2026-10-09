@@ -4,9 +4,10 @@ package config
 //
 // `nvidia-smi -L` names each GPU by a UUID of the form GPU-<uuid> and each
 // MIG device by MIG-<uuid>, where <uuid> is the canonical 8-4-4-4-12
-// hexadecimal form. The supervisor config's embedder.device override must
-// have one of these forms, and the embedder's device pick reads the same
-// forms out of the listing: both use DeviceUUIDPattern.
+// hexadecimal form. The supervisor config's embedder.device and
+// chunker.device overrides must have one of these forms, and the
+// embedder's and the chunker's device picks read the same forms out of the
+// listing: all use DeviceUUIDPattern.
 
 import "regexp"
 

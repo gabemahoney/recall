@@ -13,7 +13,8 @@ package config_test
 //   - SupervisorConfigPath: both XDG_CONFIG_HOME branches, and that it
 //     creates nothing; SupervisorConfigPathIn: pure, and agrees with it.
 //   - Defaults: every documented default (sidecar ports 8080 and 8081,
-//     no device, runtime_lib_dir or args), staleness as three times an
+//     the chunker's device mode cpu, no device, runtime_lib_dir or args),
+//     staleness as three times an
 //     explicit interval, log_dir inside the resolved state directory, and
 //     a default state directory that cannot be resolved.
 //   - Every key honoured, and the accepted boundaries (ports 1 and 65535,
@@ -25,7 +26,14 @@ package config_test
 //     class (serve-only and comments-only files lack required keys;
 //     libcuda.so* directly in runtime_lib_dir; model_id starting with /,
 //     . or ~, also after leading whitespace; ...); each gives exactly one fixed-form line naming the
-//     file and the class label, never the variant's sentinel.
+//     file and the class label, never the variant's sentinel; the classes'
+//     documented precedence.
+//   - The chunker's device keys (TestLoadSupervisorConfig_ChunkerDevice):
+//     each chunker.device_mode, chunker.device and chunker.runtime_lib_dir
+//     honoured; a pre-device_mode config keeping the chunker on the CPU
+//     with "--n-gpu-layers 0 --device none" still loads, in the cpu mode;
+//     the device flags chunker.args may and may not carry per mode; each
+//     chunker class's sub-cases and its rank against its neighbours.
 //   - The deploy template: refused verbatim (empty required values, a
 //     refusal row), accepted once filled in (a defaults row); documents
 //     every key; holds no user-specific path, device UUID or
@@ -48,6 +56,7 @@ import (
 	"github.com/gabemahoney/recall/deploy"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/testkit"
+	sf "github.com/gabemahoney/recall/testkit/supervisorfake"
 	"gopkg.in/yaml.v3"
 )
 
@@ -61,6 +70,10 @@ const (
 	documentedLogDirName        = "logs"
 	documentedEmbedderPort      = 8080
 	documentedChunkerPort       = 8081
+
+	// documentedChunkerDeviceMode is chunker.device_mode's default: the
+	// chunker on the CPU.
+	documentedChunkerDeviceMode = config.ChunkerDeviceMode("cpu")
 )
 
 // documentedLabels is each class's operator-facing label.
@@ -81,6 +94,41 @@ var documentedLabels = map[config.SupervisorConfigClass]string{
 	config.SupervisorConfigDeviceMalformed:           "embedder.device not a GPU or MIG UUID",
 	config.SupervisorConfigPortsNotDistinct:          "serve.mcp_port, embedder.port and chunker.port not distinct",
 	config.SupervisorConfigRuntimeLibDirHoldsLibcuda: "embedder.runtime_lib_dir directly holds a libcuda.so* entry",
+
+	config.SupervisorConfigChunkerDeviceMalformed:           "chunker.device not a GPU or MIG UUID",
+	config.SupervisorConfigChunkerDeviceModeUnknown:         "chunker.device_mode not one of cpu, dedicated, shared",
+	config.SupervisorConfigChunkerDeviceWithoutDedicated:    "chunker.device set without chunker.device_mode dedicated",
+	config.SupervisorConfigChunkerDeviceIsEmbedderDevice:    "chunker.device equals embedder.device; sharing the embedder's device is chunker.device_mode shared",
+	config.SupervisorConfigChunkerArgsDeviceFlag:            "chunker.args holds a device flag chunker.device_mode does not allow",
+	config.SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda: "chunker.runtime_lib_dir directly holds a libcuda.so* entry",
+}
+
+// documentedPrecedence is the documented rank of every class
+// (supervisorrefusal.go): when a file has several problems, the first
+// one here is reported.
+var documentedPrecedence = []config.SupervisorConfigClass{
+	config.SupervisorConfigFileMissing,
+	config.SupervisorConfigFileUnreadable,
+	config.SupervisorConfigUnparsable,
+	config.SupervisorConfigUnknownKey,
+	config.SupervisorConfigWrongType,
+	config.SupervisorConfigEmptyValue,
+	config.SupervisorConfigRequiredKeyMissing,
+	config.SupervisorConfigPathNotAbsolute,
+	config.SupervisorConfigPortOutOfRange,
+	config.SupervisorConfigMalformedDuration,
+	config.SupervisorConfigNonPositiveDuration,
+	config.SupervisorConfigModelIDLocalPath,
+	config.SupervisorConfigDeviceMalformed,
+	config.SupervisorConfigChunkerDeviceMalformed,
+	config.SupervisorConfigChunkerDeviceModeUnknown,
+	config.SupervisorConfigStalenessNotAboveInterval,
+	config.SupervisorConfigPortsNotDistinct,
+	config.SupervisorConfigChunkerDeviceWithoutDedicated,
+	config.SupervisorConfigChunkerDeviceIsEmbedderDevice,
+	config.SupervisorConfigChunkerArgsDeviceFlag,
+	config.SupervisorConfigRuntimeLibDirHoldsLibcuda,
+	config.SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda,
 }
 
 // pinSupervisorEnv points every variable the path helper and the state
@@ -96,11 +144,11 @@ func pinSupervisorEnv(t *testing.T) string {
 	return stateDir
 }
 
-// loadFixture writes variant v, points the path helper at it and loads
-// the file the helper resolves.
-func loadFixture(t *testing.T, v testkit.SupervisorConfigVariant) (testkit.SupervisorConfigFixture, config.SupervisorConfig, error) {
+// loadFixture writes variant v with opts, points the path helper at it
+// and loads the file the helper resolves.
+func loadFixture(t *testing.T, v testkit.SupervisorConfigVariant, opts ...testkit.SupervisorConfigOption) (testkit.SupervisorConfigFixture, config.SupervisorConfig, error) {
 	t.Helper()
-	f := testkit.WriteSupervisorConfig(t, v)
+	f := testkit.WriteSupervisorConfig(t, v, opts...)
 	f.Setenv(t)
 	path, err := config.SupervisorConfigPath()
 	if err != nil {
@@ -123,6 +171,9 @@ func documentedDefaults(stateDir string, f testkit.SupervisorConfigFixture) conf
 	}
 	if chunker.Port == 0 {
 		chunker.Port = documentedChunkerPort
+	}
+	if chunker.DeviceMode == "" {
+		chunker.DeviceMode = documentedChunkerDeviceMode
 	}
 	return config.SupervisorConfig{
 		Serve:              config.SupervisorServeConfig{StateDir: stateDir, MCPPort: documentedMCPPort},
@@ -232,7 +283,7 @@ func TestLoadSupervisorConfig_Defaults(t *testing.T) {
 		want func(f testkit.SupervisorConfigFixture, envStateDir string) config.SupervisorConfig
 	}{
 		{
-			name:    "required keys only: every default, sidecar ports 8080 and 8081, no device, lib dir or args",
+			name:    "required keys only: every default, sidecar ports 8080 and 8081, chunker on the cpu, no device, lib dir or args",
 			variant: testkit.SupervisorVariantRequiredOnly,
 			want: func(f testkit.SupervisorConfigFixture, envStateDir string) config.SupervisorConfig {
 				return config.SupervisorConfig{
@@ -244,9 +295,10 @@ func TestLoadSupervisorConfig_Defaults(t *testing.T) {
 						Port:    documentedEmbedderPort,
 					},
 					Chunker: config.SupervisorChunkerConfig{
-						Binary: f.Chunker.Binary,
-						Model:  f.Chunker.Model,
-						Port:   documentedChunkerPort,
+						Binary:     f.Chunker.Binary,
+						Model:      f.Chunker.Model,
+						Port:       documentedChunkerPort,
+						DeviceMode: documentedChunkerDeviceMode,
 					},
 					ReadinessBound:     documentedReadinessBound,
 					HeartbeatInterval:  documentedHeartbeatInterval,
@@ -398,33 +450,7 @@ func TestLoadSupervisorConfig_Accepted(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadSupervisorConfig(%s): %v", tc.variant, err)
 			}
-			want := config.SupervisorConfig{
-				Serve: config.SupervisorServeConfig{StateDir: f.StateDir, MCPPort: testkit.SupervisorFixtureMCPPort},
-				Embedder: config.SupervisorEmbedderConfig{
-					Binary:        f.Embedder.Binary,
-					Model:         f.Embedder.Model,
-					ModelID:       testkit.SupervisorFixtureModelID,
-					Port:          testkit.SupervisorFixtureEmbedderPort,
-					Device:        testkit.SupervisorFixtureGPUDevice,
-					RuntimeLibDir: filepath.Join(filepath.Dir(f.ConfigHome), testkit.SupervisorFixtureRuntimeLibDirName),
-					Args:          []string{testkit.SupervisorFixtureEmbedderArg},
-				},
-				Chunker: config.SupervisorChunkerConfig{
-					Binary: f.Chunker.Binary,
-					Model:  f.Chunker.Model,
-					Port:   testkit.SupervisorFixtureChunkerPort,
-					Args:   []string{testkit.SupervisorFixtureChunkerArg},
-				},
-				ReadinessBound:     testkit.SupervisorFixtureReadinessBound,
-				HeartbeatInterval:  testkit.SupervisorFixtureHeartbeatInterval,
-				HeartbeatStaleness: testkit.SupervisorFixtureHeartbeatStaleness,
-				LogDir:             f.LogDir,
-			}
-			for _, p := range []string{want.Embedder.Binary, want.Embedder.Model, want.Chunker.Binary, want.Chunker.Model} {
-				if !filepath.IsAbs(p) {
-					t.Fatalf("fixture sidecar path %q is not absolute", p)
-				}
-			}
+			want := fullVariantWant(t, f)
 			if tc.adjust != nil {
 				tc.adjust(t, f, &want)
 			}
@@ -433,6 +459,42 @@ func TestLoadSupervisorConfig_Accepted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fullVariantWant is the config the full variant loads to, built from the
+// testkit constants (paths from the fixture's test-owned root): every key
+// honoured, the chunker in its default device mode, cpu.
+func fullVariantWant(t *testing.T, f testkit.SupervisorConfigFixture) config.SupervisorConfig {
+	t.Helper()
+	want := config.SupervisorConfig{
+		Serve: config.SupervisorServeConfig{StateDir: f.StateDir, MCPPort: testkit.SupervisorFixtureMCPPort},
+		Embedder: config.SupervisorEmbedderConfig{
+			Binary:        f.Embedder.Binary,
+			Model:         f.Embedder.Model,
+			ModelID:       testkit.SupervisorFixtureModelID,
+			Port:          testkit.SupervisorFixtureEmbedderPort,
+			Device:        testkit.SupervisorFixtureGPUDevice,
+			RuntimeLibDir: filepath.Join(filepath.Dir(f.ConfigHome), testkit.SupervisorFixtureRuntimeLibDirName),
+			Args:          []string{testkit.SupervisorFixtureEmbedderArg},
+		},
+		Chunker: config.SupervisorChunkerConfig{
+			Binary:     f.Chunker.Binary,
+			Model:      f.Chunker.Model,
+			Port:       testkit.SupervisorFixtureChunkerPort,
+			DeviceMode: documentedChunkerDeviceMode,
+			Args:       []string{testkit.SupervisorFixtureChunkerArg},
+		},
+		ReadinessBound:     testkit.SupervisorFixtureReadinessBound,
+		HeartbeatInterval:  testkit.SupervisorFixtureHeartbeatInterval,
+		HeartbeatStaleness: testkit.SupervisorFixtureHeartbeatStaleness,
+		LogDir:             f.LogDir,
+	}
+	for _, p := range []string{want.Embedder.Binary, want.Embedder.Model, want.Chunker.Binary, want.Chunker.Model} {
+		if !filepath.IsAbs(p) {
+			t.Fatalf("fixture sidecar path %q is not absolute", p)
+		}
+	}
+	return want
 }
 
 // requireRuntimeLibDir fails the test unless dir is an existing stand-in
@@ -524,6 +586,195 @@ func TestLoadSupervisorConfig_Refusals(t *testing.T) {
 	if got, want := len(config.SupervisorConfigClasses()), len(documentedLabels); got != want {
 		t.Errorf("SupervisorConfigClasses has %d classes, want the %d documented", got, want)
 	}
+	if got := config.SupervisorConfigClasses(); !reflect.DeepEqual(got, documentedPrecedence) {
+		t.Errorf("SupervisorConfigClasses precedence =\n  %v\nwant the documented\n  %v", got, documentedPrecedence)
+	}
+}
+
+// chunkerDeviceFlags is every llama-server device-placement flag
+// chunker.args may not carry in a GPU device mode (each spelling).
+var chunkerDeviceFlags = []string{
+	"-ngl", "--gpu-layers", "--n-gpu-layers",
+	"-dev", "--device",
+	"-mg", "--main-gpu",
+	"-ts", "--tensor-split",
+	"-sm", "--split-mode",
+}
+
+// chunkerDeviceCase is one row of TestLoadSupervisorConfig_ChunkerDevice:
+// variant (the full variant when zero) with opts. A row with no class is
+// accepted: the full variant's config with the chunker's device mode,
+// device and args as the want* fields say (wantArgs nil keeps the full
+// variant's), embedder.device embedderDevice when set, and
+// chunker.runtime_lib_dir the stand-in the row wrote when libDir (one
+// holding libcuda.so* only in a subdirectory when libSubdir). A row with
+// a class is refused with it.
+type chunkerDeviceCase struct {
+	name    string
+	variant testkit.SupervisorConfigVariant
+	opts    []testkit.SupervisorConfigOption
+
+	wantMode          config.ChunkerDeviceMode
+	wantDevice        string
+	wantArgs          []string
+	embedderDevice    string
+	libDir, libSubdir bool
+
+	class config.SupervisorConfigClass
+}
+
+// TestLoadSupervisorConfig_ChunkerDevice covers the chunker's device
+// keys (chunker.device_mode, chunker.device, chunker.runtime_lib_dir)
+// and the device flags chunker.args may carry in each mode, on the full
+// variant (or the variant a row names) through the testkit chunker
+// options:
+//
+//   - each mode honoured; a config written before device_mode existed,
+//     keeping the chunker on the CPU with "--n-gpu-layers 0 --device
+//     none", still loads, in the cpu mode; every tolerated spelling of
+//     the two CPU flags loads in the cpu mode; ordinary llama-server args
+//     load in a GPU mode;
+//   - chunker.device in GPU and MIG form under dedicated, including the
+//     GPU whose MIG device embedder.device names (only equality is a
+//     config problem; overlap is the launch's);
+//   - chunker.runtime_lib_dir with libcuda.so* only in a subdirectory, or
+//     no libcuda at all, in any mode;
+//   - each device flag, in both forms, refused under both GPU modes; under
+//     cpu any other value, a flag without a value, and a device flag
+//     standing where another flag's value would;
+//   - the other chunker classes' sub-cases (shared or cpu with a device,
+//     the embedder's exact device, an unknown or upper-case mode, a
+//     relative or versioned-libcuda runtime_lib_dir), and the rank of each
+//     new class against its neighbours when a file has several problems.
+func TestLoadSupervisorConfig_ChunkerDevice(t *testing.T) {
+	const (
+		cpu       = config.ChunkerDeviceModeCPU
+		dedicated = config.ChunkerDeviceModeDedicated
+		shared    = config.ChunkerDeviceModeShared
+	)
+	mode := testkit.WithSupervisorChunkerDeviceMode
+	device := testkit.WithSupervisorChunkerDevice
+	args := testkit.WithSupervisorChunkerArgs
+	libDir := func(layout testkit.RuntimeLibDirLayout) testkit.SupervisorConfigOption {
+		return testkit.WithSupervisorChunkerRuntimeLibDir(testkit.WriteRuntimeLibDir(t, layout))
+	}
+	opts := func(o ...testkit.SupervisorConfigOption) []testkit.SupervisorConfigOption { return o }
+	legacyCPUArgs := []string{"--n-gpu-layers", "0", "--device", "none"}
+	everyCPUSpelling := []string{"-ngl", "0", "--gpu-layers=0", "--n-gpu-layers", "0", "-ngl=0", "-dev", "none", "--device=none", "--device", "none", "-dev=none"}
+	ordinaryArgs := []string{"--ctx-size", "16384", "--parallel", "1", "--threads", "8", "--flash-attn", "on"}
+	argsFlag := config.SupervisorConfigChunkerArgsDeviceFlag
+
+	cases := []chunkerDeviceCase{
+		{name: "device_mode cpu", opts: opts(mode(cpu)), wantMode: cpu},
+		{name: "device_mode dedicated, device picked at launch", opts: opts(mode(dedicated)), wantMode: dedicated},
+		{name: "device_mode shared", opts: opts(mode(shared)), wantMode: shared},
+		{name: "dedicated with a MIG-form device", opts: opts(mode(dedicated), device(testkit.SupervisorFixtureChunkerDevice)),
+			wantMode: dedicated, wantDevice: testkit.SupervisorFixtureChunkerDevice},
+		{name: "dedicated with a GPU-form device", opts: opts(mode(dedicated), device(sf.GPUDevice1)),
+			wantMode: dedicated, wantDevice: sf.GPUDevice1},
+		{name: "dedicated on the GPU holding embedder.device's MIG device: a launch-time overlap, not a config problem",
+			variant: testkit.SupervisorVariantMIGDevice, opts: opts(mode(dedicated), device(testkit.SupervisorFixtureGPUDevice)),
+			wantMode: dedicated, wantDevice: testkit.SupervisorFixtureGPUDevice, embedderDevice: testkit.SupervisorFixtureMIGDevice},
+		{name: "runtime_lib_dir with libcuda only in a subdirectory, cpu", opts: opts(libDir(testkit.RuntimeLibDirLibcudaInSubdir)),
+			wantMode: cpu, libDir: true, libSubdir: true},
+		{name: "runtime_lib_dir with other libraries only, shared", opts: opts(mode(shared), libDir(testkit.RuntimeLibDirOtherLibsOnly)),
+			wantMode: shared, libDir: true},
+		{name: "pre-device_mode config: --n-gpu-layers 0 --device none loads in the cpu mode", opts: opts(args(legacyCPUArgs...)),
+			wantMode: cpu, wantArgs: legacyCPUArgs},
+		{name: "every tolerated spelling of the CPU flags, device_mode cpu", opts: opts(mode(cpu), args(everyCPUSpelling...)),
+			wantMode: cpu, wantArgs: everyCPUSpelling},
+		{name: "ordinary llama-server args, dedicated", opts: opts(mode(dedicated), args(ordinaryArgs...)),
+			wantMode: dedicated, wantArgs: ordinaryArgs},
+
+		{name: "cpu: a layer count other than 0", opts: opts(args("--n-gpu-layers", "99")), class: argsFlag},
+		{name: "cpu: -ngl=1", opts: opts(mode(cpu), args("-ngl=1")), class: argsFlag},
+		{name: "cpu: a device other than none", opts: opts(args("--device", "CUDA0")), class: argsFlag},
+		{name: "cpu: --main-gpu has no CPU value", opts: opts(args("--main-gpu", "0")), class: argsFlag},
+		{name: "cpu: --tensor-split has no CPU value", opts: opts(args("-ts=1,0")), class: argsFlag},
+		{name: "cpu: --split-mode has no CPU value", opts: opts(args("--split-mode", "none")), class: argsFlag},
+		{name: "cpu: layer count flag with no value", opts: opts(args("--ctx-size", "16384", "--n-gpu-layers")), class: argsFlag},
+		{name: "cpu: device flag with no value", opts: opts(args("--device")), class: argsFlag},
+		{name: "cpu: device flag standing as another flag's value", opts: opts(args("--alias", "-mg", "0")), class: argsFlag},
+
+		{name: "device with device_mode shared", opts: opts(mode(shared), device(testkit.SupervisorFixtureChunkerDevice)),
+			class: config.SupervisorConfigChunkerDeviceWithoutDedicated},
+		{name: "device with device_mode cpu written", opts: opts(mode(cpu), device(testkit.SupervisorFixtureChunkerDevice)),
+			class: config.SupervisorConfigChunkerDeviceWithoutDedicated},
+		{name: "dedicated on embedder.device itself", opts: opts(mode(dedicated), device(testkit.SupervisorFixtureGPUDevice)),
+			class: config.SupervisorConfigChunkerDeviceIsEmbedderDevice},
+		{name: "device_mode in upper case", opts: opts(mode("CPU")), class: config.SupervisorConfigChunkerDeviceModeUnknown},
+		{name: "device_mode gpu", opts: opts(mode("gpu")), class: config.SupervisorConfigChunkerDeviceModeUnknown},
+		{name: "device with trailing text", opts: opts(mode(dedicated), device(testkit.SupervisorFixtureChunkerDevice+"0")),
+			class: config.SupervisorConfigChunkerDeviceMalformed},
+		{name: "runtime_lib_dir relative", opts: opts(testkit.WithSupervisorChunkerRuntimeLibDir(testkit.RuntimeLibDirStandInName)),
+			class: config.SupervisorConfigPathNotAbsolute},
+		{name: "runtime_lib_dir directly holding libcuda.so.1", opts: opts(libDir(testkit.RuntimeLibDirLibcudaVersioned)),
+			class: config.SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda},
+
+		// Ranks: each row's class outranks every other problem in it.
+		{name: "rank: embedder.device malformed before chunker.device malformed", variant: testkit.SupervisorVariantDeviceMalformed,
+			opts: opts(mode(dedicated), device("not-a-device")), class: config.SupervisorConfigDeviceMalformed},
+		{name: "rank: unknown device_mode before staleness", variant: testkit.SupervisorVariantStalenessEqualsInterval,
+			opts: opts(mode("gpu")), class: config.SupervisorConfigChunkerDeviceModeUnknown},
+		{name: "rank: staleness before device without dedicated", variant: testkit.SupervisorVariantStalenessEqualsInterval,
+			opts: opts(device(testkit.SupervisorFixtureChunkerDevice)), class: config.SupervisorConfigStalenessNotAboveInterval},
+		{name: "rank: ports before device without dedicated", variant: testkit.SupervisorVariantSidecarPortsEqual,
+			opts: opts(device(testkit.SupervisorFixtureChunkerDevice)), class: config.SupervisorConfigPortsNotDistinct},
+		{name: "rank: device without dedicated before a device flag and libcuda",
+			opts:  opts(device(testkit.SupervisorFixtureChunkerDevice), args("-mg", "0"), libDir(testkit.RuntimeLibDirLibcudaBare)),
+			class: config.SupervisorConfigChunkerDeviceWithoutDedicated},
+		{name: "rank: embedder's device before a device flag",
+			opts:  opts(mode(dedicated), device(testkit.SupervisorFixtureGPUDevice), args("-ngl", "1")),
+			class: config.SupervisorConfigChunkerDeviceIsEmbedderDevice},
+		{name: "rank: a device flag before the chunker's libcuda",
+			opts:  opts(mode(shared), args("-ngl", "1"), libDir(testkit.RuntimeLibDirLibcudaBare)),
+			class: argsFlag},
+		{name: "rank: the embedder's libcuda before the chunker's", variant: testkit.SupervisorVariantRuntimeLibDirLibcuda,
+			opts: opts(libDir(testkit.RuntimeLibDirLibcudaBare)), class: config.SupervisorConfigRuntimeLibDirHoldsLibcuda},
+	}
+	// Every device flag, in each form, under each GPU mode, even with the
+	// value that keeps the chunker on the CPU.
+	for _, flag := range chunkerDeviceFlags {
+		cases = append(cases,
+			chunkerDeviceCase{name: "shared: " + flag + " 0", opts: opts(mode(shared), args(flag, "0")), class: argsFlag},
+			chunkerDeviceCase{name: "dedicated: " + flag + "=none", opts: opts(mode(dedicated), args(testkit.SupervisorFixtureChunkerArg, flag+"=none")), class: argsFlag},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pinSupervisorEnv(t)
+			variant := tc.variant
+			if variant == 0 {
+				variant = testkit.SupervisorVariantFull
+			}
+			f, got, err := loadFixture(t, variant, tc.opts...)
+			if tc.class != 0 {
+				var refusal *config.SupervisorConfigError
+				if !errors.As(err, &refusal) || refusal.Class != tc.class {
+					t.Fatalf("LoadSupervisorConfig = (chunker %+v, %v), want refusal class %q", got.Chunker, err, tc.class)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadSupervisorConfig: %v", err)
+			}
+			want := fullVariantWant(t, f)
+			want.Chunker.DeviceMode, want.Chunker.Device = tc.wantMode, tc.wantDevice
+			if tc.wantArgs != nil {
+				want.Chunker.Args = tc.wantArgs
+			}
+			if tc.embedderDevice != "" {
+				want.Embedder.Device = tc.embedderDevice
+			}
+			if tc.libDir {
+				requireRuntimeLibDir(t, f.Chunker.RuntimeLibDir, tc.libSubdir)
+				want.Chunker.RuntimeLibDir = f.Chunker.RuntimeLibDir
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("LoadSupervisorConfig =\n  %+v\nwant\n  %+v", got, want)
+			}
+		})
+	}
 }
 
 // TestLoadSupervisorConfig_RefusalPathIsOneLine: a path holding a newline
@@ -553,7 +804,8 @@ var documentedTemplateKeys = []string{
 	"serve", "serve.state_dir", "serve.mcp_port",
 	"embedder", "embedder.binary", "embedder.model", "embedder.model_id", "embedder.port",
 	"embedder.device", "embedder.runtime_lib_dir", "embedder.args",
-	"chunker", "chunker.binary", "chunker.model", "chunker.port", "chunker.args",
+	"chunker", "chunker.binary", "chunker.model", "chunker.port",
+	"chunker.device_mode", "chunker.device", "chunker.runtime_lib_dir", "chunker.args",
 	"readiness_bound", "heartbeat_interval", "heartbeat_staleness", "log_dir",
 }
 

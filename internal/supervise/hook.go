@@ -23,12 +23,13 @@ package supervise
 //     affected: they always run the configured embedder.binary and
 //     chunker.binary, so a test points those keys at its fakes.
 //   - NvidiaSMILinkSymbol: absolute path of the program run as
-//     `<path> -L` in place of nvidia-smi for the embedder's device listing
-//     (NvidiaSMIProgram, device.go). It inherits the supervisor's
-//     environment and its standard output is parsed as `nvidia-smi -L`
-//     output, so a stand-in can choose its listing from a variable the
-//     test sets in the supervisor's environment. A test build that leaves
-//     it empty runs the real nvidia-smi, so every test build sets it.
+//     `<path> -L` in place of nvidia-smi for the embedder's and the
+//     chunker's device listings (NvidiaSMIProgram, device.go). It inherits
+//     the supervisor's environment and its standard output is parsed as
+//     `nvidia-smi -L` output, so a stand-in can choose its listing from a
+//     variable the test sets in the supervisor's environment. A test build
+//     that leaves it empty runs the real nvidia-smi, so every test build
+//     sets it.
 //   - StopGraceLinkSymbol: a Go duration replacing DefaultStopGrace, so
 //     the SIGTERM-to-SIGKILL escalation is testable without waiting the
 //     production grace. Empty or unparsable means DefaultStopGrace.
