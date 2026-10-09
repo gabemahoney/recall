@@ -3557,41 +3557,95 @@ the "external ID exists before edit" ordering the sink relies on.
 [`gaprepair.go`](../../internal/ingest/slack/gaprepair.go) replaces
 the plain `Dispatcher.Run(ctx, tail.Events())` wiring:
 
-1. `OnConnect` sets `repairing = true` and clears
-   `gapComplete`.
-2. `Run` drains `tail.Events()`: while `repairing`, events are
-   appended to an in-memory slice under `mu`; otherwise dispatched
+1. `OnConnect` clears `gapComplete`, since the gap before this
+   connect is not repaired yet. With no pass running it sets
+   `repairing = true` and starts the repair goroutine on the new
+   connection's context; with a pass running it records a pending
+   reconnect instead (see *A pass across reconnects* below).
+2. `Run` drains `tail.Events()`: while a pass is running, or while
+   earlier events are still buffered, events are appended to an
+   in-memory slice under `mu`; otherwise they are dispatched
    immediately via `Dispatcher.DispatchEvent`.
-3. When the repair goroutine finishes, `finishRepair` drains the
-   buffered slice **in arrival order** through `DispatchEvent`
-   (events buffered meanwhile join the drain), then, with the buffer
-   empty, flips `repairing` off — under the SAME mutex the `Run` append side
+3. Once a pass's repair step has ended, whether or not it repaired
+   every channel, and even when the eligible channels could not be
+   listed, `finishRepair` drains the buffered slice **in arrival
+   order**, one event at a time, through `DispatchEvent` (events
+   buffered meanwhile join the drain), then, with the buffer empty,
+   clears `repairing` — under the SAME mutex the `Run` append side
    uses. That interlock is what keeps a late-arriving live event from
-   being dispatched before an earlier-arriving buffered event.
+   being dispatched before an earlier-arriving buffered event. The repair
+   step's outcome decides only `gapComplete` (step 4). Each drained
+   event is dispatched detached from the connection context's
+   cancellation and bounded by `drainDispatchTimeout` (10 s), on a
+   live connection as on a closing one; a dispatch that runs out the
+   10 s fails like any dispatch error: it is logged and not retried
+   (§4.8 lists what that loses).
 4. `gapComplete` flips true iff every eligible channel repaired
    successfully (or no channel was eligible) AND the buffered live
-   events have all been dispatched. `finishRepair` sets it in the
-   same locked step that clears `repairing`, once the buffer is
+   events have all been dispatched AND the pass's connection context
+   is still live with no reconnect pending. `finishRepair` sets it in
+   the same locked step that clears `repairing`, once the buffer is
    empty, so `GapRepairComplete` never reads true while a buffered
    event is still on its way to the sink, and a following
    `OnConnect` (which takes the same lock) cannot be overwritten by
-   a late success. It never flips true when the repair ctx was
-   cancelled, whether the drain was cut short (the remaining buffered
-   events are dropped) or the cancel came during the last dispatch. A
-   single per-channel failure leaves it false so the composite
-   health signal (§5) stays red until a later reconnect's repair
-   succeeds cleanly.
+   a late success. So it reads true only after a pass that started
+   after the latest connect has repaired every channel and drained
+   the buffer. A single per-channel failure leaves it false so the
+   composite health signal (§5) stays red until a later reconnect's
+   repair succeeds cleanly.
 
 Per-channel failures do NOT abort the pass: the failing channel is
 logged, its HWM is left untouched, and the pass proceeds to the next
 channel. This matches the "GapRepairComplete stays false while any
 channel remains failed" rule.
 
-Rapid disconnect/reconnect is handled defensively: if `OnConnect`
-fires while a prior repair is still in flight, the new call
-short-circuits and the in-flight repair's outcome governs
-`gapComplete` for the current connect cycle too. A subsequent
-reconnect will trigger a fresh repair.
+**A pass across reconnects.** A pass runs on the tail's
+per-connection context, which every reconnect cancels, as does
+shutdown. One repair goroutine runs at a time, and a pass ends in one
+of three ways, decided under `mu` once its repair step has ended and
+before each drained event, never during a dispatch. So a reconnect or
+close during the drain does not cut short the event in flight: it
+finishes, or runs out the 10 s and fails (step 3), and then the pass
+ends as below.
+
+- **A reconnect arrives during the pass**, in its repair or its
+  drain. `OnConnect` records the new connection's context as the
+  pending reconnect; a later one replaces it. The running pass never
+  marks success while a reconnect is pending: on finding one at
+  either check, it hands over to a fresh pass on that context, run by
+  the same goroutine. `repairing` stays set and the undrained buffer
+  stays in place, so the fresh pass drains it, in arrival order, once
+  its repair step for the new gap has ended. One fresh pass covers
+  every reconnect recorded meanwhile, since every pass fetches every
+  channel from its stored HWM.
+- **The connection is gone and no reconnect is pending** (a
+  reconnect that has not connected yet, or shutdown). The pass clears
+  `repairing`, so the next `OnConnect` starts a fresh pass, and does
+  not mark success, even when the event in dispatch as the
+  connection closed was the last one buffered: the closed connection
+  opened a gap no pass has fetched yet. It keeps the rest of the
+  buffer: `Run` queues later events behind it, and the next pass
+  drains all of it once its repair step has ended. On shutdown no
+  next pass comes, so the events not yet popped are discarded with
+  the process; the next serve start's first pass refetches the new
+  messages among them from the stored HWMs, which live dispatch
+  never advances.
+- **The pass is done**: its connection context is live, no reconnect
+  is pending and the buffer is empty.
+
+Rationale: a pass that ignored a reconnect could report the gap
+repaired although the reconnect's gap was never fetched, and a pass
+that left `repairing` set when its connection closed would buffer
+every later live event and never let another pass start. The buffer
+is kept rather than dropped because gap repair cannot recover an
+edit or delete of a message older than the HWM (§4.8); what the
+buffer still loses is listed there. A drained dispatch is detached
+from the connection's cancellation because on a cancelled context
+its channel lookup or store write fails, losing the event all the
+same. Its 10 s bound, the one serve puts on a single Slack Web API
+call (`SlackWorkspaceProbeTimeout`, D1 in §3), keeps a hung call from
+holding up the drain, a hand-over or the shutdown wait (§5) for
+longer.
 
 ### 4.8 Known limitations
 
@@ -3609,6 +3663,28 @@ post-HWM window because that is the only region where a bounded,
 frequent, per-reconnect pass can stay cheap. This is an honest
 boundary, not a bug — operators who need edit/delete recovery
 older than the HWM should run cold backfill.
+
+The same holds for a live edit or delete of such a message that was
+buffered during a pass (§4.7) and never applied: one whose drained
+dispatch ran out the 10 s bound, or one still buffered at shutdown.
+A new message in either case is refetched by a later pass.
+
+**A buffered event can undo a change made during a reconnect gap.**
+Events buffered before a reconnect are dispatched only after the
+next pass has fetched the newer history of that reconnect's gap. An
+edit carries only the new text, with no version to compare, so a
+buffered edit overwrites a later edit made during the gap, and a
+buffered new message is stored although it was deleted during the
+gap. Once that pass has repaired the channel, its HWM is past the
+message, and gap repair never fetches below the HWM, so no later
+pass corrects it.
+
+**The live-event buffer has no bound.** Live events stay in memory
+from the start of a pass until a pass whose repair step has ended
+drains them, which it does only while its connection is live and no
+reconnect is pending. A long pass grows the buffer with the live
+event rate, and a connection that keeps reconnecting before any pass
+has emptied it grows it without limit.
 
 ---
 
@@ -3687,7 +3763,13 @@ consumer (it stops when `Tail.Run` closes the events channel, after
 finishing the event in hand), then any repair pass in flight
 (`GapRepairer.Wait`). `Wait` is called only
 after `Tail.Run` has returned: `OnConnect` fires only inside `Run`,
-so no pass can start during the wait. A terminal tail error reaches
+so no repair goroutine starts and no reconnect is recorded during the
+wait. A pass handed over to an earlier reconnect (§4.7) runs on the
+goroutine `Wait` already covers, and stops early like any pass on a
+closed connection, since `Tail.Run` cancels every connection context
+before it returns. A pass in its drain first finishes the buffered
+event in hand, within the drain's 10 s dispatch bound (§4.7), well
+inside the 30 s shutdown grace below. A terminal tail error reaches
 serve before this wait, so serve still sees it at once.
 
 The wait is bounded by the shutdown grace (30 s). After a signal the
@@ -3805,7 +3887,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D1   | Permalinks are BUILT from `<workspace>.slack.com/archives/<C>/p<ts>`; workspace URL from a cached `auth.test` probe. No `chat.getPermalink`. | Deterministic URL, zero per-message API cost, graceful empty-URL fallback on probe failure.         |
 | D2   | Retention-truncated gap fetch is ACCEPTED with a warning log naming the channel and oldest ts.                                              | Slack-expired history cannot be recovered; failing would strand health red on a legitimate gap.     |
 | D3 (amended) | Eligible channels = stored-HWM channels + no-HWM bot-visible channels; no-HWM channels get a bounded initial fetch (default `now − 30d` via `UnknownJoinResolver`, pluggable via `ChannelJoinResolver`), capped by D2. | Slack does not expose bot-join time; bounded window keeps first-touch scans finite.                 |
-| D4   | Live events are BUFFERED during a repair pass and DRAINED in arrival order once the pass completes, under a mutex that also gates the `repairing` flag. | Prevents `ClassNew` (from reconciler) racing a live `ClassEdit` on the same external ID.            |
+| D4   | Live events are BUFFERED during a repair pass and DRAINED in arrival order once a pass's repair step has ended, whether or not every channel repaired, under a mutex that also gates the `repairing` flag. | Prevents `ClassNew` (from reconciler) racing a live `ClassEdit` on the same external ID.            |
 | D5   | The ingester exposes `TailConnected`, `GapRepairComplete`, and their `&&` composite — nothing more. E14 owns aggregation and rendering. | Signals-only keeps E13 stable; E14 builds whatever operator surface it wants without re-touching E13. |
 | D6   | Connectors report only the present (messages, poster reports, conversation descriptors, membership reports); the contract has no history fields, and `recall` records observation times itself (§1.3). | History rules are written and tested once in core; connectors stay stateless and cannot invent history. |
 | D7   | Connectors are pulled by one generic runner (`internal/connector`); scheduling, backfill, cursors, catch-up, idempotency, edit detection and health live in core (§1d). | Every source behaves the same; a new connector implements only reading its source. |
@@ -3878,3 +3960,4 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D74  | Status shows each rescanning instance's `rescan_window` and `rescan_period` from its configuration to every caller, and omits them for an instance whose kind runs no rescan (§1j). | Every caller learns how far back edits and deletes are picked up and how soon, without any conversation being named. |
 | D75  | With `thread_reread_window` (D) below `thread_horizon`, the Slack connector re-reads the older band, the horizon older than D, once per `rescan_period` on the trailing rescan's per-conversation schedule, before the rescan's own steps: history over the band and the replies of every thread whose `latest_reply` moved past its mark or that has replies and no mark, emitting only unfetched messages and no presence report, save two harmless re-deliveries core takes as unchanged (a reply also sent to the channel that the pass emitted, and the threads a resumed band re-reads below the current horizon, whose marks the next pass prunes again); with D equal to the horizon (the default) there is no band and no extra request; recall never changes D, the horizon or the pacing (§1k). | Lag gives way, never coverage: a lowered D keeps every thread inside the horizon followed, a late reply between D and the horizon findable within a period plus a cycle; band first keeps the rescan's re-delivery the only one, and edits and deletes stay the rescan's alone. |
 | D76  | On every exit serve cancels its run context, waits for the legacy tail (`Tail.Run`, its dispatch consumer and any gap-repair pass) and the upgrade engine, then closes the runtime; the wait is bounded by the shutdown grace, and a writer still running then is left behind and named in one stderr line, the store closes anyway and serve exits non-zero (§5). | No store write races the close, and a wedged writer cannot hold the process. |
+| D77  | A reconnect during a legacy gap-repair pass is recorded, and the pass hands over to one fresh pass on the latest connection instead of marking `GapRepairComplete`; a pass whose connection closes with no reconnect pending ends without success, lets the next connect start a pass, and keeps its undrained live events for that pass; a drained event in dispatch when its connection closes finishes, within a 10 s bound, instead of being cut short (§4.7). | `GapRepairComplete` never reports a gap repaired that was not fetched, a routine reconnect never stops live ingest, and a buffered live edit or delete gap repair could not refetch is not dropped. |
