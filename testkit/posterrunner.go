@@ -439,6 +439,9 @@ func RunCLIPoster(ctx context.Context, h *ServeHarness, req PosterRequest) (Post
 	}
 	cmd := exec.CommandContext(ctx, h.BinPath, args...)
 	cmd.Env = append(sanitisedServeEnv(), h.Env...)
+	if err := CheckSidecarEnv(cmd.Env); err != nil {
+		return PosterResult{}, fmt.Errorf("run recall %s: %w", posterCommandName(req.Op), err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -830,6 +833,9 @@ func RunCLIPosterHelp(ctx context.Context, h *ServeHarness, op PosterOp) (string
 	args := append(append([]string{"--state-dir", h.StateDir}, o.Command...), "--help")
 	cmd := exec.CommandContext(ctx, h.BinPath, args...)
 	cmd.Env = append(sanitisedServeEnv(), h.Env...)
+	if err := CheckSidecarEnv(cmd.Env); err != nil {
+		return "", fmt.Errorf("recall %s --help: %w", strings.Join(o.Command, " "), err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

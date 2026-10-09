@@ -131,9 +131,12 @@ func runRecallCLI(t *testing.T, stateDir string, argv []string, extraEnv ...stri
 // runRecallArgv runs the real recall binary once with exactly env and args,
 // and captures the exit code plus the full stdout and stderr. runRecallCLI
 // builds on it; a case that must place --state-dir itself (or omit it) calls
-// it directly.
+// it directly. An env that leaves a sidecar endpoint unset, empty or on a
+// production sidecar port fails the test before the child starts
+// (testkit.RequireSidecarEnv).
 func runRecallArgv(t *testing.T, env, args []string) recallCLIResult {
 	t.Helper()
+	testkit.RequireSidecarEnv(t, env)
 	cmd := exec.Command(requireRecallBin(t), args...)
 	cmd.Env = env
 	var stdout, stderr safeBuffer

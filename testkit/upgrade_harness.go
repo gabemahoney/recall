@@ -511,7 +511,9 @@ func contains(hay, needle string) bool {
 // XDG_DATA_HOME to the read-only HarnessDataHome(), so no child can
 // resolve, or write to, the developer's real default state directory; a
 // rejection's invocation-log row, an unknown command's included, goes to
-// stateDir (the --state-dir passed).
+// stateDir (the --state-dir passed). An env that leaves either sidecar
+// endpoint unset, empty or on a production sidecar port is refused before
+// the child starts: CheckSidecarEnv's error, exit code -1.
 func SpawnStandaloneCLI(ctx context.Context, stateDir string, env []string, args ...string) (int, []byte, error) {
 	if stateDir == "" {
 		return -1, nil, errors.New("testkit.SpawnStandaloneCLI: empty stateDir")
@@ -523,6 +525,9 @@ func SpawnStandaloneCLI(ctx context.Context, stateDir string, env []string, args
 	fullArgs := append([]string{"--state-dir", stateDir}, args...)
 	cmd := exec.CommandContext(ctx, bin, fullArgs...)
 	cmd.Env = append(sanitisedServeEnv(), env...)
+	if err := CheckSidecarEnv(cmd.Env); err != nil {
+		return -1, nil, fmt.Errorf("testkit.SpawnStandaloneCLI: %w", err)
+	}
 	out, err := cmd.CombinedOutput()
 	code := 0
 	if err != nil {

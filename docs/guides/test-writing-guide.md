@@ -11,16 +11,71 @@ alike; the companion self-review checklist is
 | Unit tests | Next to the code (`internal/<pkg>/*_test.go`) | `go test ./...` |
 | Acceptance tests | `test/acceptance/` | `go test ./...` (untagged tier) |
 | Release-tier acceptance | `test/acceptance/` with `//go:build release` | `make release-validate` only |
+| Live llama-server probes | `internal/llm/`, `test/acceptance/` with `//go:build integration` | `go test -tags integration`, against the server `RECALL_LLM_INTEGRATION_URL` names (see below) |
 | Shared scaffolding | `testkit/` | imported by the above |
 
 Untagged `go test ./...` must NEVER dial real backends, require a GPU, or
 touch release state directories. Tests that need the real TEI or
-llama-server sidecars carry the `release` build tag and run only through
-`make release-validate`. A test that runs `recall status`, or anything that
-builds it, in process sets `RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT` to
-closed loopback ports: the availability probes otherwise dial the default
-sidecar ports, where a developer's real sidecars may be listening (see the
-`closedEndpointEnv` helper in `cmd/recall/secrets_test.go`).
+llama-server sidecars carry the `release` or `integration` build tag. The
+integration tests dial the llama-server `RECALL_LLM_INTEGRATION_URL`
+names, meant to be a scratch server. Unset, they fall back to
+`RECALL_LLM_ENDPOINT` and then to the production default,
+`127.0.0.1:8081`, the live chunker on a host running a recall stack. The
+one untagged real-backend test, the TEI smoke test
+(`internal/embed/tei/smoke_test.go`), skips unless `RECALL_TEI_SMOKE_URL`
+names a TEI endpoint.
+
+**Untagged tests never reach a live sidecar.** recall resolves the
+embedder's URL from `RECALL_TEI_ENDPOINT` and the chunker's from
+`RECALL_LLM_ENDPOINT`. Unset or empty, each falls back to its production
+default (`127.0.0.1:8080`, `127.0.0.1:8081`), where a host running a recall
+stack serves its live sidecars. Serve's chunk and summary workers, and the
+availability probe every status and query runs, call the chunker whatever
+the embedder tier. So every test environment pins both variables to
+`testkit.ClosedSidecarEndpoint`, a loopback port where a connection is
+refused at once:
+
+- testkit's serve environment (`sanitisedServeEnv`), the base of
+  `testkit.StartServe`, `RunCLI` and the other serve and CLI runners, pins
+  them. The acceptance suite's mirrors of it (`serveEnv`,
+  `hermeticCLIEnv`, `sanitisedCLIEnv`) and the eval harness's
+  `sanitizedEnv` (`test/eval/harness/exec.go`) pin them too.
+- `cmd/recall`'s `TestMain` (`cmd/recall/testmain_test.go`) pins them for
+  every test in the package and every re-exec'd child.
+- Any other test that runs recall code in process (such as
+  `serve.OpenRuntime`) calls `testkit.SetClosedSidecarEnv(t)`.
+- A new process-launching helper appends `testkit.ClosedSidecarEnv()`,
+  joins its package's pin test (`TestSanitisedServeEnv_PinsClosedSidecars`
+  in `testkit`, `TestChildEnvs_PinClosedSidecars` in `test/acceptance`,
+  `TestSanitizedEnv_PinsConfigIsolation` in the eval harness), and checks
+  the child's final environment before starting it:
+  `testkit.CheckSidecarEnv(env)` returns the refusal as an error, and
+  `testkit.RequireSidecarEnv(t, env)` fails the test with it.
+
+The launchers enforce the pin. Each of testkit's launchers (`StartServe`
+and the other serve runners, `RunCLI` and the CLI status and outcome
+runners, `RunCLIPoster`, `RunCLIPosterHelp`, `SpawnStandaloneCLI`, the
+matrix deployment's `StartExpectingRefusal`) and of the acceptance suite's
+own (`startServe`, `runRecallArgv`, `runServeExpectingExit`) runs
+`CheckSidecarEnv` on the child's final environment, after every override,
+with the last entry for a name winning as `os/exec` applies it. It starts
+no child whose `RECALL_TEI_ENDPOINT` or `RECALL_LLM_ENDPOINT` is unset,
+empty, or on port 8080 or 8081 on any host. The check only reads the
+environment; it dials and binds nothing. A `-tags release` build, whose
+harness serves the real sidecars, is exempt from the port rule only: it
+still refuses an unset or empty endpoint.
+
+A test that wants a sidecar opts in explicitly: it starts a fake
+(`testkit.StartFakeTEIServer`, `testkit.StartFakeLlamaServer`) and sets the
+variable to the fake's `URL` after the pin, through `ServeOptions.Env` (the
+later entry wins) or `t.Setenv`. With no fake, status depends on the
+embedder tier. Under the fake embedder, the harness default, which embeds
+in process, query stays operational and ingest is down with
+`availability.ReasonChunkerDown`. Under the TEI embedder the closed TEI
+endpoint is down too, and `availability.ReasonEmbedderDown` takes both
+query and ingest. No test sets either variable to empty, which restores
+the production default (the launchers refuse such a child), and no test
+binds or dials port 8080 or 8081.
 
 ## Core principles
 
@@ -522,25 +577,33 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     (`testkit.CallerEnv`), never `--principal` or any other argv slot.
     `testkit.CallerLiteral` is for non-secret values only (placeholder
     poster IDs, a `NewWrongSecret` value).
-  - Every helper that launches a recall process keeps the config
-    isolation pins: `XDG_CONFIG_HOME` set to a test-owned directory and
+  - Every helper that launches a recall process keeps the isolation
+    pins: `XDG_CONFIG_HOME` set to a test-owned directory and
     `RECALL_SECRETS_FILE` set (empty, or to the test's own file), so no
-    child can read the developer's real secrets file; and
+    child can read the developer's real secrets file;
     `XDG_DATA_HOME` set to a test-owned directory with
     `RECALL_STATE_DIR` stripped, so a child that resolves the default
     state directory (any invocation without `--state-dir`, including a
     rejected one, whose invocation-log row then goes to the default) can
-    never reach the developer's real state directory. The harness pins
+    never reach the developer's real state directory; and
+    `RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT` set to
+    `testkit.ClosedSidecarEndpoint`, so no child reaches a live sidecar
+    (see [Where tests live](#where-tests-live)). The harness pins
     `XDG_DATA_HOME` to `testkit.HarnessDataHome()`, a read-only
     directory where no state directory can be created; `cmd/recall`'s
-    `TestMain` (`cmd/recall/testmain_test.go`) clears `RECALL_STATE_DIR`
-    and points `XDG_DATA_HOME` at a package-owned temp dir for every
-    in-process test and re-exec'd child. Pass the harness's environment
-    on (`ServeHarness.Env`, `WrittenSecrets.Env`) rather than building a
-    new one, and in an in-process test call `WrittenSecrets.Setenv`. A
-    new process-launching helper adds all four pins; a test that wants
-    an environment-resolved state directory sets `RECALL_STATE_DIR` to
-    its own temp dir explicitly.
+    `TestMain` (`cmd/recall/testmain_test.go`) clears `RECALL_STATE_DIR`,
+    points `XDG_DATA_HOME` at a package-owned temp dir and pins both
+    sidecar endpoints closed for every in-process test and re-exec'd
+    child. Pass the harness's environment on (`ServeHarness.Env`,
+    `WrittenSecrets.Env`) rather than building a new one, and in an
+    in-process test call `WrittenSecrets.Setenv`. A new
+    process-launching helper adds all six pins
+    (`testkit.ClosedSidecarEnv()` supplies the two sidecar entries) and
+    runs `testkit.CheckSidecarEnv` or `testkit.RequireSidecarEnv` on the
+    child's final environment before starting it; a
+    test that wants an environment-resolved state directory sets
+    `RECALL_STATE_DIR` to its own temp dir explicitly, and one that
+    wants a sidecar sets its variable to a fake's URL.
 - **Fixtures and helpers go in `testkit/`,** not copy-pasted setup blocks.
   If two test files need the same setup, promote it to a testkit helper.
 - **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes

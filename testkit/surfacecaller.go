@@ -264,11 +264,15 @@ func withCallerArgs(args []string, c SurfaceCaller) []string {
 
 // cliCommand returns the CLI subprocess for args against h with RunCLI's
 // env discipline (sanitisedServeEnv, then the harness env) and c's
-// variable applied.
-func cliCommand(ctx context.Context, h *ServeHarness, args []string, c SurfaceCaller) *exec.Cmd {
+// variable applied. It returns CheckSidecarEnv's error instead when that
+// environment could reach a live sidecar; the caller starts no child.
+func cliCommand(ctx context.Context, h *ServeHarness, args []string, c SurfaceCaller) (*exec.Cmd, error) {
 	cmd := exec.CommandContext(ctx, h.BinPath, args...)
 	cmd.Env = c.childEnv(append(sanitisedServeEnv(), h.Env...))
-	return cmd
+	if err := CheckSidecarEnv(cmd.Env); err != nil {
+		return nil, err
+	}
+	return cmd, nil
 }
 
 // CLIOutcome is what a CLI subprocess returned, unredacted.
@@ -282,7 +286,10 @@ type CLIOutcome struct {
 // outcome; the error (redacted) is for a failure to run, including a
 // child killed because ctx ended (cliRunErr).
 func runCLIOutcome(ctx context.Context, h *ServeHarness, what string, args []string, c SurfaceCaller) (CLIOutcome, error) {
-	cmd := cliCommand(ctx, h, args, c)
+	cmd, err := cliCommand(ctx, h, args, c)
+	if err != nil {
+		return CLIOutcome{}, c.redactErr(fmt.Errorf("run recall %s: %w", what, err))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

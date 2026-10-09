@@ -135,31 +135,23 @@ func TestInvocationLogCLI_StoreOpenFailureWritesZeroRows(t *testing.T) {
 
 // TestInvocationLogCLI_EmbedderDownWritesZeroRows pins SR-8.1: an unreachable
 // embedder on a valid well-formed semantic query fails the command and records
-// nothing. The embedder tier is forced OFF the fake default and pointed at a
-// CLOSED loopback port (the free-port helper hands back a port with no
-// listener), so the semantic query's embed step fails end-to-end — mirroring
-// status_embedder_down_test.go's closed-backend approach but on the one-shot
-// CLI path. The query is well-formed, so no rejection class is stamped and the
-// funnel's SR-2.2 default-deny leaves the invocation_log empty.
-//
-// Serial: the embedder endpoint is a closed port that must stay closed; a
-// parallel test could bind it.
+// nothing. The embedder tier is forced OFF the fake default, with its
+// endpoint left on serveEnv's CLOSED loopback pin (testkit.ClosedSidecarEndpoint,
+// where nothing listens), so the semantic query's embed step fails end-to-end
+// — mirroring status_embedder_down_test.go's closed-backend approach but on
+// the one-shot CLI path. The query is well-formed, so no rejection class is
+// stamped and the funnel's SR-2.2 default-deny leaves the invocation_log
+// empty.
 func TestInvocationLogCLI_EmbedderDownWritesZeroRows(t *testing.T) {
 	ctx := context.Background()
 	stateDir := prepareStateDir(t)
 
-	// A port that nothing listens on: pickFreePort binds :0, reads the
-	// resolved port, and closes the listener, so a dial to it is refused.
-	closedPort := pickFreePort(t)
-	closedEndpoint := mcpBaseURL(closedPort) // http://127.0.0.1:<closed-port>
-
 	argv := []string{"query", "--mode", "semantic", embedderDownQueryText}
-	// Clear the fake-tier default (RECALL_EMBEDDER=) and select the TEI tier
-	// against the closed endpoint; both appended AFTER runRecallCLI's own env,
-	// so os/exec KEY=VALUE last-wins makes them take effect.
+	// Clear the fake-tier default (RECALL_EMBEDDER=), appended AFTER
+	// runRecallCLI's own env so os/exec KEY=VALUE last-wins makes it take
+	// effect: the child selects the TEI tier, whose endpoint is the closed pin.
 	res := runRecallCLI(t, stateDir, argv,
 		config.EmbedderEnvVar+"=",
-		config.TEIEndpointEnvVar+"="+closedEndpoint,
 	)
 	if res.exitCode == 0 {
 		t.Fatalf("exit code = 0; want non-zero when the embedder is unreachable\n--- stderr ---\n%s\n--- stdout ---\n%s",

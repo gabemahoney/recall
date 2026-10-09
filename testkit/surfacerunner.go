@@ -452,15 +452,20 @@ func PickFreePort() (int, error) {
 // The subprocess env is sanitised: RECALL_EMBEDDER, RECALL_TEI_ENDPOINT,
 // RECALL_LLM_ENDPOINT, RECALL_FAKE_CONCEPT_TABLE, and RECALL_QUERY_LOG
 // (config.QueryLogEnvVar) are stripped from the parent env before
-// opts.Env is appended, XDG_CONFIG_HOME is pinned to
+// opts.Env is appended, RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT are
+// pinned to ClosedSidecarEndpoint, XDG_CONFIG_HOME is pinned to
 // HarnessConfigHome() and RECALL_SECRETS_FILE (config.SecretsFileEnvVar)
 // to empty. This prevents a stray value on the developer's
 // shell from steering the subprocess into an unreachable backend or the
 // wrong query-log posture, or into reading the developer's real
-// supervisor config or secrets file; a suite that WANTS a specific
-// embedder tier, query-log posture or config home passes the env vars
+// supervisor config or secrets file, and keeps serve off the host's live
+// sidecars; a suite that WANTS a specific embedder tier, sidecar (a
+// fake's URL), query-log posture or config home passes the env vars
 // via opts.Env, and a secrets file via opts.Secrets (written before
-// launch; its pins are appended after opts.Env).
+// launch; its pins are appended after opts.Env). StartServe refuses to
+// launch serve, returning CheckSidecarEnv's error, when opts.Env leaves
+// either sidecar endpoint unset, empty or on a production sidecar port;
+// every runner refuses its CLI child the same way.
 func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	tb.Helper()
 	return startServe(tb, opts, PickServePort)
@@ -576,7 +581,9 @@ func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) 
 }
 
 // launchServe starts `recall serve` on mcpPort and returns its harness;
-// it does not wait for readiness.
+// it does not wait for readiness. It refuses to start serve, returning
+// CheckSidecarEnv's error, when serve's final environment could reach a
+// live sidecar (opts.Env undoing the closed-sidecar pin, say).
 func launchServe(bin string, opts ServeOptions, env []string, secrets *WrittenSecrets, mcpPort int, shutdown time.Duration) (*ServeHarness, error) {
 	buf := &SafeBuffer{}
 	cmd := exec.Command(bin,
@@ -588,6 +595,9 @@ func launchServe(bin string, opts ServeOptions, env []string, secrets *WrittenSe
 	if opts.ConnectorBaseURL != "" {
 		// Serve's environment only: a CLI child never calls a source.
 		cmd.Env = append(cmd.Env, config.ConnectorBaseURLEnvVar+"="+opts.ConnectorBaseURL)
+	}
+	if err := CheckSidecarEnv(cmd.Env); err != nil {
+		return nil, fmt.Errorf("start recall serve: %w", err)
 	}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -695,7 +705,8 @@ func (h *ServeHarness) Close() error {
 //
 // Environment: the CLI subprocess sees BYTE-IDENTICAL env to the
 // resident serve process — sanitisedServeEnv() (parent env minus the
-// RECALL_* backend selectors) with the harness's recorded
+// RECALL_* backend selectors, sidecar endpoints on
+// ClosedSidecarEndpoint) with the harness's recorded
 // ServeOptions.Env appended. That means the embedder tier a suite
 // picked via ServeOptions.Env (RECALL_EMBEDDER + tier-specific knobs
 // like RECALL_TEI_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE) flows into
@@ -712,7 +723,10 @@ func RunCLI(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 		return nil, errors.New("testkit.RunCLI: nil harness")
 	}
 	args := buildCLIArgs(h.StateDir, req)
-	cmd := cliCommand(ctx, h, args, req.Caller)
+	cmd, err := cliCommand(ctx, h, args, req.Caller)
+	if err != nil {
+		return nil, req.Caller.redactErr(fmt.Errorf("recall query: %w", err))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -1262,7 +1276,8 @@ func sortStrings(s []string) {
 }
 
 // sanitisedServeEnv returns the parent process env with the recall
-// backend selectors stripped, XDG_CONFIG_HOME pinned to
+// backend selectors stripped, RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT
+// pinned to ClosedSidecarEndpoint, XDG_CONFIG_HOME pinned to
 // HarnessConfigHome(), RECALL_SECRETS_FILE pinned to empty,
 // RECALL_STATE_DIR stripped, XDG_DATA_HOME pinned to HarnessDataHome(),
 // and a fake-tier default APPENDED:
@@ -1276,6 +1291,15 @@ func sortStrings(s []string) {
 //     shell can't steer the subprocess into an unreachable backend, and a
 //     stray RECALL_QUERY_LOG (config.QueryLogEnvVar) can't flip the SR-3
 //     capture posture or hard-fail serve startup on an invalid value.
+//   - Pin: RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT are re-set to
+//     ClosedSidecarEndpoint (ClosedSidecarEnv, sidecar_endpoints.go)
+//     rather than left unset, so the child never falls back to the
+//     production defaults (127.0.0.1:8080 and :8081), the live sidecars of
+//     a host running a recall stack. Serve dials the chunker whatever the
+//     embedder tier: its chunker health probe on every status and query,
+//     and its chunk and summary workers. A test that wants a sidecar sets
+//     the variable to a fake's URL (StartFakeTEIServer,
+//     StartFakeLlamaServer) via ServeOptions.Env.
 //   - Prime: E14 t2.o7w.kh.33's SR-8 status wiring introduced a
 //     tier-aware embedder health probe. Without RECALL_EMBEDDER=fake +
 //     RECALL_FAKE_CONCEPT_TABLE=<valid path>, the subprocess resolves
@@ -1325,8 +1349,8 @@ func sortStrings(s []string) {
 // signal: the priming pair is dropped so the sanitised env stays
 // forward-compatible with callers that supply their own tier. In that
 // (extremely unlikely) path the subprocess reverts to the default TEI
-// tier and callers see the pre-fix behavior — same as before this
-// rework.
+// tier, whose endpoint is still ClosedSidecarEndpoint, so its embedder
+// reports down rather than reaching a live one.
 func sanitisedServeEnv() []string {
 	strip := map[string]struct{}{
 		"RECALL_EMBEDDER":           {},
@@ -1366,7 +1390,7 @@ func sanitisedServeEnv() []string {
 		config.ConnectorBaseURLEnvVar: {},
 	}
 	parent := os.Environ()
-	out := make([]string, 0, len(parent)+3)
+	out := make([]string, 0, len(parent)+7)
 	for _, kv := range parent {
 		eq := strings.IndexByte(kv, '=')
 		if eq < 0 {
@@ -1378,6 +1402,7 @@ func sanitisedServeEnv() []string {
 		}
 		out = append(out, kv)
 	}
+	out = append(out, ClosedSidecarEnv()...)
 	out = append(out, secretsEnv(HarnessConfigHome(), "")...)
 	out = append(out, xdgDataHomeEnvVar+"="+HarnessDataHome())
 	if path, err := EnsureFakeConceptTablePath(); err == nil && path != "" {

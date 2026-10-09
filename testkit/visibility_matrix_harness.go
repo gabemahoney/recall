@@ -591,6 +591,7 @@ func (d *MatrixDeployment) StartExpectingRefusal(tb testing.TB) MatrixServeRefus
 	buf := &SafeBuffer{}
 	cmd := exec.Command(bin, "--state-dir", d.StateDir, "serve", "--mcp-port", fmt.Sprintf("%d", port))
 	cmd.Env = append(sanitisedServeEnv(), d.Env...)
+	RequireSidecarEnv(tb, cmd.Env)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
