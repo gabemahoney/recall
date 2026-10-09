@@ -34,7 +34,14 @@ core implementation — every operation executes through one core package, and
 the bindings only parse args and render results. The MCP surface's stdio and
 HTTP transports are not secondary access paths; both expose every registered
 tool (the canonical `toolNames` collection in `internal/mcp`) through that
-same core package.
+same core package. `mcp.Tools()` is the one source of the advertised tool
+descriptors: serve registers exactly those, and the `recall mcp-stdio` bridge
+advertises the same list from its own binary without asking serve, so the two
+`tools/list` answers are identical for one build and the bridge can answer
+while serve is down. The bridge forwards every `tools/call` by name and never
+rejects a tool name itself; serve stays the authority on what it accepts. Its
+availability posture (it never exits because serve is unreachable) is in
+[docs/reference/surfaces.md](../reference/surfaces.md#recall-mcp-stdio).
 
 ### Recorded deviation: query `intent` requiredness
 
@@ -179,7 +186,8 @@ actionable.
   test (`test/acceptance/secrets_never_exposed_test.go`) enforces this: it
   sweeps every CLI stdout and stderr, MCP tool result, runner error, serve
   output, serve's argv and environment, the stdio bridge's argv and stderr
-  (including a bridge whose upstream is unreachable), every file under the state
+  (including a bridge whose upstream is unreachable) and that unreachable
+  bridge's raw stdout with its unavailable tool error, every file under the state
   directory, every `query_log`, `query_results` and `invocation_log` column,
   and the supervisor's and its children's output, logs, argv and
   environment. Add any new place a value could surface to that sweep.

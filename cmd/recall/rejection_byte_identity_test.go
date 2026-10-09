@@ -44,7 +44,7 @@ const rootUsageBlock = "Usage:\n" +
 	"  conversation Read conversation membership, within the caller's visible conversations\n" +
 	"  help         Help about any command\n" +
 	"  ingest       Operator commands for ingestion pipelines\n" +
-	"  mcp-stdio    Bridge a stdio MCP client to a running recall serve MCP surface\n" +
+	"  mcp-stdio    Bridge a stdio MCP client to a recall serve MCP surface\n" +
 	"  poster       List and read poster records\n" +
 	"  query        Browse or search items in the recall index\n" +
 	"  secrets      Operator checks on recall's secrets file (CLI-only)\n" +

@@ -286,6 +286,78 @@ func isRegisteredTool(name string) bool {
 	return false
 }
 
+// Tools returns the manifest descriptor (name, description, input schema)
+// of every recall MCP tool, in toolNames order. It is the one source of
+// the advertised tool set: newSDKServer registers exactly these
+// descriptors, so serve's tools/list is built from them, and the stdio
+// bridge (cmd/recall/mcpstdio.go) advertises the same list without
+// asking serve, so its tools/list is byte-identical to serve's even while
+// serve is down. Each call returns fresh descriptors; a caller may hand
+// them to an SDK server as they are.
+//
+// A name in toolNames with no descriptor is a programmer error in this
+// package's own constants, so it panics.
+func Tools() []*sdk.Tool {
+	descriptors := toolDescriptors()
+	tools := make([]*sdk.Tool, 0, len(toolNames))
+	for _, name := range toolNames {
+		tool, ok := descriptors[name]
+		if !ok {
+			panic(fmt.Sprintf("mcp.Tools: tool %q is in toolNames but has no descriptor", name))
+		}
+		tools = append(tools, tool)
+	}
+	return tools
+}
+
+// toolDescriptors builds a fresh descriptor for each tool, keyed by wire
+// name. The input schemas travel as the hand-written JSON (json.RawMessage),
+// so the SDK sends them byte for byte.
+func toolDescriptors() map[string]*sdk.Tool {
+	return map[string]*sdk.Tool{
+		queryToolName: {
+			Name:        queryToolName,
+			Description: queryToolDescription,
+			InputSchema: json.RawMessage(queryInputSchema),
+		},
+		annotateToolName: {
+			Name:        annotateToolName,
+			Description: annotateToolDescription,
+			InputSchema: json.RawMessage(annotateInputSchema),
+		},
+		statusToolName: {
+			Name:        statusToolName,
+			Description: statusToolDescription,
+			InputSchema: json.RawMessage(statusInputSchema),
+		},
+		posterListToolName: {
+			Name:        posterListToolName,
+			Description: posterListToolDescription,
+			InputSchema: json.RawMessage(posterListInputSchema),
+		},
+		posterGetToolName: {
+			Name:        posterGetToolName,
+			Description: posterGetToolDescription,
+			InputSchema: json.RawMessage(posterGetInputSchema),
+		},
+		posterLookupToolName: {
+			Name:        posterLookupToolName,
+			Description: posterLookupToolDescription,
+			InputSchema: json.RawMessage(posterLookupInputSchema),
+		},
+		posterConversationsToolName: {
+			Name:        posterConversationsToolName,
+			Description: posterConversationsToolDescription,
+			InputSchema: json.RawMessage(posterConversationsInputSchema),
+		},
+		conversationMembersToolName: {
+			Name:        conversationMembersToolName,
+			Description: conversationMembersToolDescription,
+			InputSchema: json.RawMessage(conversationMembersInputSchema),
+		},
+	}
+}
+
 // newSDKServer builds an *sdk.Server with every recall tool in
 // toolNames registered against deps. The caller owns the returned handle.
 // This function panics only if deps is invalid — that is a
@@ -372,128 +444,71 @@ func newSDKServer(deps Deps) *sdk.Server {
 		Version: implVersion,
 	}, nil)
 
-	// Each registrable tool's SDK descriptor + handler, keyed by wire
-	// name. This map holds the per-tool wiring; the canonical toolNames
-	// collection (below) drives WHICH of them are registered and in what
-	// order — so a tool cannot be registered without being a member of
-	// the collection, and adding a name to the collection without an
-	// entry here fails loudly at construction rather than silently
+	// Each registrable tool's handler, keyed by wire name. The descriptor
+	// each one is registered under comes from Tools (the same list the
+	// stdio bridge advertises); the canonical toolNames collection drives
+	// WHICH tools are registered and in what order — so a tool cannot be
+	// registered without being a member of the collection, and adding a
+	// name to the collection without an entry here (or in
+	// toolDescriptors) fails loudly at construction rather than silently
 	// skipping a tool.
-	registrations := map[string]struct {
-		tool    *sdk.Tool
-		handler sdk.ToolHandler
-	}{
-		queryToolName: {
-			tool: &sdk.Tool{
-				Name:        queryToolName,
-				Description: queryToolDescription,
-				InputSchema: json.RawMessage(queryInputSchema),
-			},
-			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-				if res := queryValidator.validate(req.Params.Arguments); res != nil {
-					return res, nil
-				}
-				return handleQuery(ctx, req, deps.Query, record)
-			},
+	handlers := map[string]sdk.ToolHandler{
+		queryToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := queryValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleQuery(ctx, req, deps.Query, record)
 		},
-		annotateToolName: {
-			tool: &sdk.Tool{
-				Name:        annotateToolName,
-				Description: annotateToolDescription,
-				InputSchema: json.RawMessage(annotateInputSchema),
-			},
-			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-				if res := annotateValidator.validate(req.Params.Arguments); res != nil {
-					return res, nil
-				}
-				return handleAnnotate(ctx, req, deps.Annotate, record)
-			},
+		annotateToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := annotateValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleAnnotate(ctx, req, deps.Annotate, record)
 		},
-		statusToolName: {
-			tool: &sdk.Tool{
-				Name:        statusToolName,
-				Description: statusToolDescription,
-				InputSchema: json.RawMessage(statusInputSchema),
-			},
-			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-				if res := statusValidator.validate(req.Params.Arguments); res != nil {
-					return res, nil
-				}
-				return handleStatus(ctx, req, deps.Status, record)
-			},
+		statusToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := statusValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleStatus(ctx, req, deps.Status, record)
 		},
-		posterListToolName: {
-			tool: &sdk.Tool{
-				Name:        posterListToolName,
-				Description: posterListToolDescription,
-				InputSchema: json.RawMessage(posterListInputSchema),
-			},
-			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-				if res := posterListValidator.validate(req.Params.Arguments); res != nil {
-					return res, nil
-				}
-				return handlePosterList(ctx, req, deps.PosterList, record)
-			},
+		posterListToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := posterListValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handlePosterList(ctx, req, deps.PosterList, record)
 		},
-		posterGetToolName: {
-			tool: &sdk.Tool{
-				Name:        posterGetToolName,
-				Description: posterGetToolDescription,
-				InputSchema: json.RawMessage(posterGetInputSchema),
-			},
-			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-				if res := posterGetValidator.validate(req.Params.Arguments); res != nil {
-					return res, nil
-				}
-				return handlePosterGet(ctx, req, deps.PosterGet, record)
-			},
+		posterGetToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := posterGetValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handlePosterGet(ctx, req, deps.PosterGet, record)
 		},
-		posterLookupToolName: {
-			tool: &sdk.Tool{
-				Name:        posterLookupToolName,
-				Description: posterLookupToolDescription,
-				InputSchema: json.RawMessage(posterLookupInputSchema),
-			},
-			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-				if res := posterLookupValidator.validate(req.Params.Arguments); res != nil {
-					return res, nil
-				}
-				return handlePosterLookup(ctx, req, deps.PosterLookup, record)
-			},
+		posterLookupToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := posterLookupValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handlePosterLookup(ctx, req, deps.PosterLookup, record)
 		},
-		posterConversationsToolName: {
-			tool: &sdk.Tool{
-				Name:        posterConversationsToolName,
-				Description: posterConversationsToolDescription,
-				InputSchema: json.RawMessage(posterConversationsInputSchema),
-			},
-			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-				if res := posterConversationsValidator.validate(req.Params.Arguments); res != nil {
-					return res, nil
-				}
-				return handlePosterConversations(ctx, req, deps.PosterConversations, record)
-			},
+		posterConversationsToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := posterConversationsValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handlePosterConversations(ctx, req, deps.PosterConversations, record)
 		},
-		conversationMembersToolName: {
-			tool: &sdk.Tool{
-				Name:        conversationMembersToolName,
-				Description: conversationMembersToolDescription,
-				InputSchema: json.RawMessage(conversationMembersInputSchema),
-			},
-			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-				if res := conversationMembersValidator.validate(req.Params.Arguments); res != nil {
-					return res, nil
-				}
-				return handleConversationMembers(ctx, req, deps.ConversationMembers, record)
-			},
+		conversationMembersToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := conversationMembersValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleConversationMembers(ctx, req, deps.ConversationMembers, record)
 		},
 	}
 
-	// Register by iterating the canonical collection: membership in
-	// toolNames is the necessary and sufficient condition for a tool to
-	// be registered. A name listed in toolNames with no registrations
-	// entry is a programmer error in this package's own constants, so we
-	// panic — same spirit as the schema/nil-deps panics above.
+	// Register by iterating the canonical collection (Tools walks
+	// toolNames): membership in toolNames is the necessary and sufficient
+	// condition for a tool to be registered. A name listed in toolNames
+	// with no handlers entry is a programmer error in this package's own
+	// constants, so we panic — same spirit as the schema/nil-deps panics
+	// above.
 	//
 	// SR-4.3 invariant (1): every handler above returns its validation and
 	// execution failures as an IsError CallToolResult with a NIL Go error
@@ -521,12 +536,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// (as an IsError result, invariant (1) intact) and serve keeps running.
 	// Only this per-request path recovers; see recover.go for the paths that
 	// deliberately still crash.
-	for _, name := range toolNames {
-		reg, ok := registrations[name]
+	for _, tool := range Tools() {
+		handler, ok := handlers[tool.Name]
 		if !ok {
-			panic(fmt.Sprintf("mcp.newSDKServer: tool %q is in toolNames but has no registration", name))
+			panic(fmt.Sprintf("mcp.newSDKServer: tool %q is in toolNames but has no handler", tool.Name))
 		}
-		s.AddTool(reg.tool, recoverToolPanics(name, deps.Diagnostics, reg.handler))
+		s.AddTool(tool, recoverToolPanics(tool.Name, deps.Diagnostics, handler))
 	}
 
 	// Install the dispatch-rejection middleware ONLY when a recorder is

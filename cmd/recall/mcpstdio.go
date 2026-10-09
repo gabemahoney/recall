@@ -2,19 +2,18 @@ package main
 
 // `recall mcp-stdio` binding (SR-2, E1 Task gy subtask o7). This file
 // is the stdio side of the MCP surface: a bridge subcommand that
-// attaches to a running `recall serve` process's loopback HTTP MCP
-// endpoint and re-serves that MCP session over its own stdin/stdout,
-// so a standard stdio MCP client (e.g. a `claude -p --mcp-config`
-// command entry) drives all three tools against live resident state
-// (SR-9.1).
+// re-serves a running `recall serve` process's loopback HTTP MCP
+// endpoint over its own stdin/stdout, so a standard stdio MCP client
+// (e.g. a `claude -p --mcp-config` command entry) drives the recall
+// tools against live resident state (SR-9.1).
 //
 // # No tool logic here
 //
-// This bridge carries no recall tool logic (SR-2.2). The upstream
-// resident process is the sole authority on the tool set. At attach
-// time we call tools/list once and mirror each tool verbatim (name,
-// description, input/output schemas) into a local SDK Server. Those
-// mirrored registrations answer ONLY the initialize handshake and
+// This bridge carries no recall tool logic (SR-2.2). It advertises the
+// tool set internal/mcp's Tools returns — the very descriptors serve
+// registers, compiled into this same binary — so its tools/list is
+// byte-identical to serve's and is answered even while serve is down.
+// Those registrations answer ONLY the initialize handshake and
 // tools/list; they never gate tools/call.
 //
 // tools/call is forwarded by a receiving middleware on the local
@@ -22,7 +21,7 @@ package main
 // middleware intercepts every tools/call OUTERMOST — before the SDK's
 // per-method dispatch and before the local Server.callTool "unknown
 // tool" rejection — and relays the attempted Name and verbatim raw
-// Arguments upstream over the existing client session, returning the
+// Arguments upstream over the current upstream session, returning the
 // upstream result unchanged. Consequently a hallucinated tool name is
 // forwarded to the resident process (which owns the authoritative
 // unknown-tool error, SR-4.4) rather than being rejected bridge-local,
@@ -36,13 +35,14 @@ package main
 //
 // # Accepted deviations (SR-5)
 //
-//   - tools/list is mirrored once at attach; a later upstream
-//     listChanged is not forwarded (the tool set is static per
-//     SR-5.2).
+//   - tools/list is this binary's own list (mcp.Tools), never asked of
+//     the resident process, and is static (SR-5.2). A resident process
+//     running a different build may accept a different set; calls are
+//     forwarded by name either way, so the resident process stays the
+//     authority on what it accepts.
 //   - the stdio client's initialize handshake is answered by the
-//     local mirrored server, so serverInfo/capabilities are the
-//     bridge's, not upstream's (SR-5.1). Parity binds tool results
-//     only.
+//     local server, so serverInfo/capabilities are the bridge's, not
+//     upstream's (SR-5.1). Parity binds tool results only.
 //   - the forwarding middleware drops req.Params.Meta (the inbound
 //     stdio _meta) when relaying tools/call upstream; only Name and
 //     Arguments cross. The go-sdk v1.8.0 stateful HTTP server rejects
@@ -51,54 +51,100 @@ package main
 //     session; dropping Meta lets the upstream session use its own
 //     negotiated version rather than one leaked in from the stdio
 //     client's handshake. Tool arguments and results are unaffected.
+//   - while no resident process answers, tools/call gets a bridge-local
+//     result (see "Availability posture"), not a forwarded one.
 //
-// # Failure posture (SR-2.3 / SR-2.4)
+// # Availability posture
 //
-// Upstream Connect (the initialize handshake) happens BEFORE any
-// stdio MCP serving begins. An unreachable target yields a clear
-// actionable error naming the dial target and suggesting the fix,
-// a non-zero exit via main's Execute error path, and nothing
-// MCP-shaped on stdout. Connection establishment is bounded.
+// The bridge never exits because the resident process is unreachable:
+// not at start, not mid-session, not after any deadline. A stdio MCP
+// client does not restart a server that exits, so a bridge started
+// before `recall serve` (at boot, say), or one whose serve restarts,
+// must outlive the outage. The bridge exits only when the stdio client
+// disconnects (stdin closes) or its context ends — and, before anything
+// starts, when the declared caller cannot be sent (see below).
 //
-// Mid-session, MaxRetries is never set (the SDK default bounded
-// retry budget applies, never a negative disable). When the upstream
-// session is lost and that budget is spent — observed here as the
-// client session's Wait returning — we close the stdio MCP session so
-// the attached client observes session-closed, then exit non-zero. No
-// reconnection loop is layered on top of the SDK's.
+// Stdio serving starts at once: initialize and tools/list are answered
+// locally whatever the resident process's state. The upstream is dialled
+// lazily: the first tools/call starts a background dial loop
+// (upstream.run), which then runs until the bridge stops. It attaches to
+// the resident process, each attempt bounded by
+// DefaultUpstreamConnectTimeout, retrying with capped exponential
+// backoff (upstreamRetryMinDelay doubling up to upstreamRetryMaxDelay)
+// until one succeeds. An attached session is lost when its Wait returns
+// or when a forwarded call fails at the connection level — anything but
+// a JSON-RPC error object the resident process itself answered with, or
+// the stdio caller's own cancellation. The loss of a session that stayed
+// attached for upstreamRetryMaxDelay or longer is redialled at once, so a
+// serve restart is invisible to the stdio client, which never has to
+// reconnect. A session lost sooner is redialled only after the backoff
+// wait, which keeps growing, so a resident process that drops every
+// session soon after accepting it is not redialled in a tight loop.
+//
+// Each attempt dials in a goroutine of its own, and the loop waits for it
+// at most DefaultUpstreamConnectTimeout, and only while the bridge runs.
+// The go-sdk (v1.8.0) opens a session's standalone SSE stream inside
+// Connect, on a context detached from Connect's, so a peer that answers
+// initialize but never answers that GET holds Connect past its deadline
+// and past the bridge's stop; nothing the bridge holds can cancel it. An
+// attempt that times out keeps running, and the next attempt waits for
+// that same dial instead of opening another connection, so at most one
+// dial is ever under way. When the bridge stops, a dial still under way
+// is abandoned: nothing waits for it, and a session it yields later is
+// closed.
+//
+// A tools/call made with no attached session asks the loop to dial now
+// and waits at most upstreamCallDialWait for that attempt. A call that
+// fails at the connection level is retried once on a fresh session. A
+// call can therefore run twice when the resident process dies mid-call;
+// every recall tool is a read or the idempotent annotate, so the only
+// effect is one more query_log row. When no session can be had, the
+// call returns a tool result with IsError set whose text begins
+// upstreamUnavailableText and names the endpoint. It
+// is a tool error rather than a JSON-RPC error so that the model sees
+// it and can call again — the convention the recall tools follow for
+// their own failures.
+//
+// Mid-session, MaxRetries is never set (the SDK default bounded retry
+// budget for a session's event streams applies, never a negative
+// disable); the dial loop above is what outlives that budget.
 //
 // # Caller declaration (SR-11.1, SR-11.5)
 //
 // The global --principal / --principal-env declaration is resolved once,
 // before the bridge starts, and sent as the mcp.PrincipalHeader on every
-// upstream HTTP request the session makes (initialize, tools/list, every
-// tools/call, the standalone stream and the closing DELETE), through a
-// header-setting http.RoundTripper on the transport's client
-// (newPrincipalClient). The client has no client-wide timeout, exactly
-// like the SDK default it replaces, so the long-lived session is never
-// severed. The declaration never leaves for another host: the client
-// follows no redirect (a redirect response is returned as is), and the
-// round tripper adds the header only to requests addressed to the
-// configured upstream host:port. The model drives the bridge
-// over stdio and cannot see or change the header: only Name and Arguments
-// cross upstream, and no tool takes an identity argument.
+// upstream HTTP request of every session the bridge dials (initialize,
+// every tools/call, the standalone stream and the closing DELETE, on the
+// first attach and every reattach alike), through a header-setting
+// http.RoundTripper on the transport's client (newPrincipalClient). The
+// client has no client-wide timeout, exactly like the SDK default it
+// replaces, so a long-lived session is never severed. The declaration
+// never leaves for another host: the client follows no redirect (a
+// redirect response is returned as is), and the round tripper adds the
+// header only to requests addressed to the configured upstream
+// host:port. The model drives the bridge over stdio and cannot see or
+// change the header: only Name and Arguments cross upstream, and no
+// tool takes an identity argument.
 //
 // With no declaration the transport is the SDK default and no request
-// carries the header; startup and tool mirroring are unchanged. A value
-// that cannot be sent as a header value (principalHeaderValueOK) is
-// refused before anything is dialled or written to stdout, with the fixed
-// mcp.UnrepresentablePrincipalText. The value never appears in stderr,
-// error texts or mirrored results.
+// carries the header; startup and the advertised tool set are
+// unchanged. A value that cannot be sent as a header value
+// (principalHeaderValueOK) is refused before anything is dialled or
+// written to stdout, with the fixed mcp.UnrepresentablePrincipalText.
+// The value never appears in stderr, error texts or forwarded results.
 //
 // # Dependency charter (SR-2.5)
 //
 // Bridge code lives under cmd/recall only. Imports are limited to the
 // go-sdk client/stdio transport API, internal/mcp (loopback and header
-// constants), cobra, and the standard library. All diagnostics go to
-// stderr — stdout belongs exclusively to the stdio MCP transport.
+// constants, and the tool list), cobra, and the standard library. All
+// diagnostics go to stderr — stdout belongs exclusively to the stdio
+// MCP transport — and they are state transitions only (attached, lost,
+// unavailable, reattached), never one line per backoff attempt.
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -107,6 +153,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -121,9 +168,9 @@ import (
 //
 // Flag surface:
 //
-//	--mcp-port   loopback TCP port of the running `recall serve` MCP
-//	             Streamable HTTP surface to attach to (default
-//	             DefaultMCPPort). Must match the serve process.
+//	--mcp-port   loopback TCP port of the `recall serve` MCP Streamable
+//	             HTTP surface to attach to (default DefaultMCPPort).
+//	             Must match the serve process.
 //
 // The global --state-dir flag (env: RECALL_STATE_DIR) is inherited
 // from the root command; this bridge does not open the state
@@ -143,12 +190,16 @@ func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "mcp-stdio",
-		Short: "Bridge a stdio MCP client to a running recall serve MCP surface",
-		Long: "Attach to a running `recall serve` at 127.0.0.1:<--mcp-port> and re-serve its MCP session over this process's stdin/stdout, " +
+		Short: "Bridge a stdio MCP client to a recall serve MCP surface",
+		Long: "Re-serve the MCP surface of a `recall serve` at 127.0.0.1:<--mcp-port> over this process's stdin/stdout, " +
 			"so a standard stdio MCP client (e.g. a `claude -p --mcp-config` command entry) drives the recall tools against live resident state. " +
-			"The tool set is mirrored verbatim from the resident process at attach time; this bridge carries no tool logic of its own. " +
+			"The bridge carries no tool logic of its own: it advertises the recall tool set built into this binary (the same list recall serve advertises) " +
+			"and forwards every tool call to the resident process. " +
 			"Both processes must be given the same explicit --mcp-port (env: RECALL_STATE_DIR selects the shared state directory the resident process serves). " +
-			"The bridge dials loopback before serving anything on stdout: if no resident process answers it prints an error to stderr and exits non-zero without emitting a partial MCP session.",
+			"The bridge starts serving on stdin/stdout at once, whether or not recall serve is running, and never exits because recall serve is unreachable: " +
+			"from the first tool call on it attaches in the background, retrying with backoff, and reattaches by itself when recall serve restarts, so the stdio client never has to reconnect. " +
+			"While recall serve is unreachable, a tool call returns a tool error saying recall serve is unavailable and the bridge is retrying. " +
+			"The bridge exits when its stdio client disconnects.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -159,7 +210,7 @@ func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 	cmd.SetContext(context.Background())
 	cmd.Flags().IntVar(&mcpPort, "mcp-port", DefaultMCPPort,
-		fmt.Sprintf("loopback TCP port of the running recall serve MCP surface to attach to (%s:<port>, default %d)",
+		fmt.Sprintf("loopback TCP port of the recall serve MCP surface to attach to (%s:<port>, default %d)",
 			mcp.LoopbackHost, DefaultMCPPort))
 	return cmd
 }
@@ -172,15 +223,11 @@ func loopbackMCPEndpoint(port int) string {
 	return "http://" + net.JoinHostPort(mcp.LoopbackHost, strconv.Itoa(port))
 }
 
-// runMCPStdio dials the resident MCP surface, mirrors its tool set,
-// and re-serves the mirrored surface over stdin/stdout until either
-// side closes.
-//
-// Order is load-bearing for the SR-2.3 fail-fast contract: the
-// upstream Connect (initialize handshake) must complete before the
-// local server touches stdout, so an unreachable target produces a
-// clean stderr error and a non-zero exit with nothing MCP-shaped
-// written to stdout.
+// runMCPStdio serves the recall tool set over stdin/stdout at once and
+// attaches to the resident MCP surface from the first tools/call on,
+// until the stdio client disconnects or ctx ends. An unreachable
+// resident process never ends it (see the file comment's "Availability
+// posture").
 //
 // No stdout writer is threaded in: serving happens over
 // sdk.StdioTransport, which binds os.Stdin/os.Stdout directly, and
@@ -199,86 +246,81 @@ func runMCPStdio(ctx context.Context, mcpPort int, principal string, stderr io.W
 	}
 
 	endpoint := loopbackMCPEndpoint(mcpPort)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	// Attach to the resident process. StreamableClientTransport with
-	// MaxRetries left unset selects the SDK's default bounded retry
-	// budget (SR-2.4); no negative disable, no custom loop.
-	upstream, err := connectUpstream(ctx, endpoint, principal)
-	if err != nil {
-		return fmt.Errorf("cannot reach the recall MCP surface at %s: %w\n"+
-			"start a resident process with `recall serve` and pass the same --mcp-port to both commands",
-			endpoint, err)
-	}
-	defer upstream.Close()
+	up := newUpstream(runCtx, endpoint, principal, stderr)
+	local := newBridgeServer(up)
 
-	// Mirror the resident tool set once at attach (SR-5.2: static set).
-	local, err := mirrorServer(ctx, upstream)
-	if err != nil {
-		return fmt.Errorf("cannot mirror the recall tool set from %s: %w", endpoint, err)
-	}
+	// Written before serving starts, so before any tools/call can start
+	// the dial loop: from here on only the loop writes to stderr, and the
+	// writer is never shared between goroutines.
+	fmt.Fprintf(stderr, "recall mcp-stdio: serving MCP over stdin/stdout; recall serve endpoint %s\n", endpoint)
 
-	fmt.Fprintf(stderr, "recall mcp-stdio: attached to %s; serving MCP over stdin/stdout\n", endpoint)
-
-	// Re-serve the mirrored surface over this process's stdin/stdout.
-	// Run returns when the stdio client disconnects, ctx is cancelled,
-	// or (via the watcher below) the upstream session is lost.
-	//
-	// The watcher observes upstream loss at the client session's Wait
-	// point. When the SDK's bounded retry budget is spent Wait returns;
-	// cancelling the serve context then closes the stdio session so the
-	// attached client observes session-closed, and we exit non-zero
-	// (SR-2.4).
-	serveCtx, cancelServe := context.WithCancel(ctx)
-	defer cancelServe()
-
-	upstreamLost := make(chan error, 1)
-	go func() { upstreamLost <- upstream.Wait() }()
-
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- local.Run(serveCtx, &sdk.StdioTransport{})
-	}()
-
-	// The select arm that fires first decides the path — this ordering is
-	// the sole disambiguator between clean disconnect and upstream loss.
-	// On the clean path we then close the upstream session so its Wait
-	// returns and the watcher goroutine exits before we do (no leak); that
-	// Close-induced Wait return is NOT upstream loss because the clean arm
-	// already won, so it is drained and discarded rather than surfaced.
-	select {
-	case err := <-upstreamLost:
-		// Upstream gone after the retry budget: tear down stdio serving
-		// so the client sees session-closed, then exit non-zero.
-		cancelServe()
-		<-serveDone
-		return fmt.Errorf("recall MCP surface at %s was lost: %w", endpoint, errOrClosed(err))
-	case err := <-serveDone:
-		// Stdio client disconnected (or ctx cancelled): normal teardown.
-		// Close the upstream session so the watcher's upstream.Wait()
-		// returns promptly; drain it so the goroutine exits before we
-		// return. This Wait return is a consequence of our own Close on
-		// the clean path, not upstream loss, so its value is discarded.
-		upstream.Close()
-		<-upstreamLost
-		return err
-	}
+	// Run returns when the stdio client disconnects or ctx ends — never
+	// because of the upstream. Stopping the dial loop then closes the
+	// attached session (its closing DELETE included) and waits for every
+	// session it retired. The one goroutine that can outlive this call is
+	// a dial the loop abandoned because nothing can cancel it (see the
+	// file comment's "Availability posture"); it holds nothing the exit
+	// needs.
+	err := local.Run(runCtx, &sdk.StdioTransport{})
+	cancel()
+	up.stop()
+	return err
 }
 
-// DefaultUpstreamConnectTimeout bounds the upstream initialize
-// handshake (SR-2.3: "bounded connection establishment"). Without it
-// the SDK's default http.Client has no timeout, so a squatter that
-// accepts the TCP connection but never answers HTTP would hang the
-// bridge indefinitely before any stdio serving begins.
+// DefaultUpstreamConnectTimeout bounds one upstream dial attempt (the
+// initialize handshake). Without it the SDK's default http.Client has no
+// timeout, so a squatter that accepts the TCP connection but never
+// answers HTTP would hold an attempt open indefinitely. The bridge's
+// dial loop retries after a timed-out attempt like after any other
+// failure; a tool call waits for an attempt at most upstreamCallDialWait.
 //
-// The timeout is applied as a deadline on the ctx passed to Connect,
-// not via http.Client.Timeout: the StreamableClientTransport's HTTP
+// The timeout is applied twice. It is a deadline on the ctx passed to
+// Connect, not http.Client.Timeout: the StreamableClientTransport's HTTP
 // client is reused for the long-lived session (SSE/long-poll), so a
-// blanket client-level timeout could sever the live session. The
-// go-sdk (v1.8.0) drives the whole handshake off the Connect ctx but
-// runs the post-connect session listen on a background context, so a
-// deadline scoped to Connect bounds establishment without touching the
-// established session.
+// blanket client-level timeout could sever the live session. The go-sdk
+// (v1.8.0) sends the handshake's requests on the Connect ctx and runs
+// the established session on a context detached from it, so the deadline
+// bounds those requests without touching the session. But Connect also
+// opens the session's standalone SSE GET, on that detached context, and
+// waits for its response headers, which the deadline cannot cut short.
+// So the dial loop also stops waiting for an attempt after this long
+// (see upstream.run).
 const DefaultUpstreamConnectTimeout = 10 * time.Second
+
+// Dial-loop timing. After a failed attempt the loop waits
+// upstreamRetryMinDelay, doubling after each further failure up to
+// upstreamRetryMaxDelay, so a resident process that comes up is attached
+// within upstreamRetryMaxDelay (or at once, when a tool call asks). The
+// loss of a session that stayed attached for upstreamRetryMaxDelay or
+// longer is redialled with no wait and starts the backoff over; a
+// session lost sooner is redialled after the backoff wait, as after a
+// failed attempt, and the wait keeps growing. A tool call made with no
+// attached session waits at most upstreamCallDialWait for the attempt it
+// asks for, so a call never blocks long on a resident process that is
+// down or hanging.
+const (
+	upstreamRetryMinDelay = 250 * time.Millisecond
+	upstreamRetryMaxDelay = 5 * time.Second
+	upstreamCallDialWait  = 3 * time.Second
+)
+
+// upstreamUnavailableText begins the text of the tool error a tools/call
+// gets while no resident process answers.
+const upstreamUnavailableText = "recall serve unavailable, retrying"
+
+// The go-sdk's jsonrpc2 layer reports these connection states of its own
+// as *jsonrpc.Error values (internal/jsonrpc2's ErrClientClosing,
+// ErrServerClosing and ErrRejected, which the SDK does not export), so
+// a forwarded call failing with one of these codes means the session is
+// unusable, not that the resident process answered.
+const (
+	sdkCodeClientClosing = -32003
+	sdkCodeServerClosing = -32004
+	sdkCodeRejected      = -32005
+)
 
 // connectUpstream opens a client session against the resident MCP
 // surface. The initialize handshake happens inside Connect, so a
@@ -287,8 +329,9 @@ const DefaultUpstreamConnectTimeout = 10 * time.Second
 // request of the session.
 func connectUpstream(ctx context.Context, endpoint, principal string) (*sdk.ClientSession, error) {
 	client := sdk.NewClient(&sdk.Implementation{Name: "recall-mcp-stdio", Version: "1"}, nil)
-	// MaxRetries deliberately left at its zero value so the SDK applies
-	// its default bounded budget (SR-2.4). Do not set it.
+	// MaxRetries deliberately left at its zero value: the SDK's default
+	// per-session retry budget applies, and the dial loop outlives it
+	// (see the file comment's "Availability posture"). Do not set it.
 	transport := &sdk.StreamableClientTransport{Endpoint: endpoint}
 	if principal != "" {
 		// Every session request goes through this client. No Timeout:
@@ -300,41 +343,478 @@ func connectUpstream(ctx context.Context, endpoint, principal string) (*sdk.Clie
 		}
 		transport.HTTPClient = hc
 	}
-	// Bound only the handshake: the deadline lives on this derived ctx,
-	// which the SDK stops consulting once the session is established.
+	// Bound only the handshake's requests: the deadline lives on this
+	// derived ctx, which the SDK stops consulting once the session is
+	// established. It does not reach the standalone SSE GET (see
+	// DefaultUpstreamConnectTimeout).
 	connectCtx, cancel := context.WithTimeout(ctx, DefaultUpstreamConnectTimeout)
 	defer cancel()
 	return client.Connect(connectCtx, transport, nil)
 }
 
-// mirrorServer builds a local SDK Server whose tool set is a verbatim
-// mirror of the resident process's tools/list. The mirrored tools
-// answer only initialize and tools/list; tools/call is forwarded by a
-// receiving middleware registered on the server (see
-// forwardCallToolMiddleware), not by the per-tool handler.
-func mirrorServer(ctx context.Context, upstream *sdk.ClientSession) (*sdk.Server, error) {
-	// Attach is not complete until tools/list returns, so this step is
-	// part of bounded connection establishment (SR-2.3): bound it with
-	// the same DefaultUpstreamConnectTimeout as the initialize handshake.
-	// Without it, a squatter that completes initialize but never answers
-	// tools/list would hang the bridge before any stdio serving begins,
-	// defeating the fail-fast posture. The bound lives on this derived
-	// ctx only; the long-lived session ctx stays unbounded so the
-	// established session (forwarding tools/call) is never severed.
-	listCtx, cancel := context.WithTimeout(ctx, DefaultUpstreamConnectTimeout)
-	defer cancel()
-	listed, err := upstream.ListTools(listCtx, &sdk.ListToolsParams{})
-	if err != nil {
-		return nil, err
+// upstream owns the bridge's session with the resident process: the
+// dial loop (run) that attaches and reattaches it, and the forwarding of
+// tool calls over it (callTool). The loop starts with the first
+// tools/call and then runs until the bridge stops. It is safe for
+// concurrent tool calls.
+type upstream struct {
+	// ctx is the bridge's run context: the dial loop stops when it ends.
+	// Held here because the loop starts lazily, from a tool call whose
+	// own context is shorter-lived.
+	ctx       context.Context
+	endpoint  string
+	principal string
+	stderr    io.Writer // written only by run's goroutine
+
+	// wake lets a tool call cut the loop's backoff wait short. Buffered,
+	// so asking never blocks; a stale request only skips one wait.
+	wake chan struct{}
+
+	mu       sync.Mutex
+	started  bool          // the dial loop has been started
+	stopping bool          // stop has been called; the loop never starts now
+	loopDone chan struct{} // closed when the dial loop returns
+	conn     *upstreamConn // the attached session; nil while none is
+	lastErr  error         // why the latest attempt failed; nil once attached
+	attempts uint64        // dial attempts finished, successful or not
+	changed  chan struct{} // closed and replaced on every change above
+
+	// retiring counts lost sessions being closed in the background; run
+	// waits for them before it returns.
+	retiring sync.WaitGroup
+}
+
+// upstreamConn is one attached session. dead is closed, once, when a
+// forwarded call finds the session unusable (drop); dropErr says why.
+type upstreamConn struct {
+	session  *sdk.ClientSession
+	dead     chan struct{}
+	dropOnce sync.Once
+	dropErr  error
+}
+
+// newUpstream returns an upstream for endpoint whose dial loop, once
+// started, runs until ctx ends.
+func newUpstream(ctx context.Context, endpoint, principal string, stderr io.Writer) *upstream {
+	return &upstream{
+		ctx:       ctx,
+		endpoint:  endpoint,
+		principal: principal,
+		stderr:    stderr,
+		wake:      make(chan struct{}, 1),
+		changed:   make(chan struct{}),
+	}
+}
+
+// start starts the dial loop unless it has started already or stop has
+// been called.
+func (u *upstream) start() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.started || u.stopping {
+		return
+	}
+	u.started = true
+	u.loopDone = make(chan struct{})
+	go func() {
+		defer close(u.loopDone)
+		u.run(u.ctx)
+	}()
+}
+
+// stop waits for the dial loop, if it ever started, to close its
+// sessions and return, and keeps it from starting afterwards. The
+// upstream's ctx must already be ended.
+func (u *upstream) stop() {
+	u.mu.Lock()
+	u.stopping = true
+	done := u.loopDone
+	u.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// errDialTimedOut is why an attempt failed when its dial did not finish
+// within DefaultUpstreamConnectTimeout.
+var errDialTimedOut = errors.New("connection not established within " + DefaultUpstreamConnectTimeout.String())
+
+// dialResult is what one connectUpstream call returned.
+type dialResult struct {
+	session *sdk.ClientSession
+	err     error
+}
+
+// run attaches to the resident process and keeps it attached until ctx
+// ends: it dials, and on a failure waits out the backoff and dials
+// again; once attached it holds the session until it is lost, then dials
+// again — at once if the session lasted, else after the backoff wait. It
+// never gives up. When ctx ends it closes the attached session, abandons
+// a dial still under way, and waits for every session it retired, then
+// returns.
+func (u *upstream) run(ctx context.Context) {
+	defer u.retiring.Wait()
+	// pending is the dial under way. It outlives an attempt that timed
+	// out, so the next attempt waits for it rather than opening another
+	// connection; whatever is under way when run returns is abandoned.
+	var pending <-chan dialResult
+	defer func() {
+		if pending != nil {
+			abandon(pending)
+		}
+	}()
+	delay := upstreamRetryMinDelay
+	attachedBefore := false
+	reported := false // the current outage is already on stderr
+	for {
+		if pending == nil {
+			pending = u.dial(ctx)
+		}
+		var r dialResult
+		attemptCap := time.NewTimer(DefaultUpstreamConnectTimeout)
+		select {
+		case r = <-pending:
+			pending = nil
+		case <-attemptCap.C:
+			r.err = errDialTimedOut
+		case <-ctx.Done():
+		}
+		attemptCap.Stop()
+		if ctx.Err() != nil {
+			if r.session != nil {
+				// Attached just as the bridge stopped: close it so its
+				// closing DELETE is sent. Nothing is left to report a
+				// failure to.
+				_ = r.session.Close()
+			}
+			return
+		}
+		if r.err != nil {
+			u.failed(r.err)
+			if !reported {
+				u.logf("cannot reach the recall MCP surface at %s (%v); %s in the background until it answers "+
+					"(start `recall serve` with the same --mcp-port as this bridge)", u.endpoint, r.err, upstreamUnavailableText)
+				reported = true
+			}
+			if !u.pause(ctx, delay) {
+				return
+			}
+			delay = min(2*delay, upstreamRetryMaxDelay)
+			continue
+		}
+
+		conn := &upstreamConn{session: r.session, dead: make(chan struct{})}
+		u.attach(conn)
+		if attachedBefore {
+			u.logf("reattached to recall serve at %s", u.endpoint)
+		} else {
+			u.logf("attached to recall serve at %s", u.endpoint)
+		}
+		attachedBefore, reported = true, false
+		attachedAt := time.Now()
+
+		lost, ok := u.hold(ctx, conn)
+		if !ok {
+			return
+		}
+		u.logf("lost the recall serve session at %s (%v); reconnecting", u.endpoint, lost)
+		if time.Since(attachedAt) >= upstreamRetryMaxDelay {
+			// A session that lasted: the resident process went away or
+			// restarted. Redial at once and start the backoff over.
+			delay = upstreamRetryMinDelay
+			continue
+		}
+		// Lost soon after attaching: back off as after a failed attempt,
+		// so a resident process that drops every session is not redialled
+		// in a tight loop.
+		if !u.pause(ctx, delay) {
+			return
+		}
+		delay = min(2*delay, upstreamRetryMaxDelay)
+	}
+}
+
+// dial runs one connectUpstream in a goroutine of its own and returns the
+// channel its result arrives on, buffered so the goroutine never waits
+// for a reader. ctx ending cancels the handshake's requests, but not a
+// standalone SSE GET the SDK opened inside Connect (see
+// DefaultUpstreamConnectTimeout), so the dial may finish long after ctx
+// ends, or never.
+func (u *upstream) dial(ctx context.Context) <-chan dialResult {
+	res := make(chan dialResult, 1)
+	go func() {
+		session, err := connectUpstream(ctx, u.endpoint, u.principal)
+		res <- dialResult{session: session, err: err}
+	}()
+	return res
+}
+
+// abandon leaves the dial whose result pending carries to finish on its
+// own and closes the session it yields, if any, so its closing DELETE is
+// sent. Nothing waits for it: the dial may never finish, so neither
+// run's retiring wait nor the bridge's exit may depend on it.
+func abandon(pending <-chan dialResult) {
+	go func() {
+		if r := <-pending; r.session != nil {
+			// Nobody is left to tell whether the DELETE arrived.
+			_ = r.session.Close()
+		}
+	}()
+}
+
+// hold keeps conn attached until it is lost — its Wait returns, or a
+// tool call drops it — and returns why, with ok true. When ctx ends
+// first, it detaches and closes conn (sending the closing DELETE) and
+// returns ok false.
+func (u *upstream) hold(ctx context.Context, conn *upstreamConn) (lost error, ok bool) {
+	ended := make(chan error, 1)
+	go func() { ended <- conn.session.Wait() }()
+
+	select {
+	case <-ctx.Done():
+		u.detach(conn)
+		// Best effort at shutdown: the session's closing DELETE either
+		// reaches the resident process or not, and there is no caller
+		// left to tell.
+		_ = conn.session.Close()
+		<-ended
+		return nil, false
+	case err := <-ended:
+		u.detach(conn)
+		u.retire(conn.session, nil)
+		return errOrClosed(err), true
+	case <-conn.dead:
+		// drop has already detached it.
+		u.retire(conn.session, ended)
+		return conn.dropErr, true
+	}
+}
+
+// retire closes a lost session in the background, so the next dial need
+// not wait for its closing DELETE, then waits for its Wait goroutine
+// (ended, unless already received) to finish. run waits for every
+// retirement before returning.
+func (u *upstream) retire(session *sdk.ClientSession, ended <-chan error) {
+	u.retiring.Add(1)
+	go func() {
+		defer u.retiring.Done()
+		// The session is already lost; its closing DELETE is best effort
+		// and its failure has nobody to inform.
+		_ = session.Close()
+		if ended != nil {
+			<-ended
+		}
+	}()
+}
+
+// pause waits d, or less when a tool call asks for an attempt now. It
+// reports false when ctx ends.
+func (u *upstream) pause(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-u.wake:
+		return true
+	case <-t.C:
+		return true
+	}
+}
+
+// attach records conn as the attached session.
+func (u *upstream) attach(conn *upstreamConn) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.conn, u.lastErr = conn, nil
+	u.attempts++
+	u.changedLocked()
+	// A request for an attempt that arrived while dialling is answered.
+	select {
+	case <-u.wake:
+	default:
+	}
+}
+
+// failed records a failed dial attempt.
+func (u *upstream) failed(err error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.lastErr = err
+	u.attempts++
+	u.changedLocked()
+}
+
+// detach clears conn as the attached session, if it still is.
+func (u *upstream) detach(conn *upstreamConn) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.conn == conn {
+		u.conn = nil
+		u.changedLocked()
+	}
+}
+
+// changedLocked wakes every tool call waiting for a change. u.mu is held.
+func (u *upstream) changedLocked() {
+	close(u.changed)
+	u.changed = make(chan struct{})
+}
+
+// drop marks conn lost after a forwarded call failed on it at the
+// connection level: no further call gets it, and the dial loop retires
+// it and dials a fresh session at once.
+func (u *upstream) drop(conn *upstreamConn, err error) {
+	conn.dropOnce.Do(func() {
+		conn.dropErr = err
+		close(conn.dead)
+	})
+	u.detach(conn)
+}
+
+// acquire returns the attached session, or nil when there is none to
+// be had. It starts the dial loop on first use. With no session attached
+// it asks the loop for an attempt now and waits for the next attempt to
+// finish — at most upstreamCallDialWait, and no longer than ctx.
+func (u *upstream) acquire(ctx context.Context) *upstreamConn {
+	u.start()
+	u.mu.Lock()
+	conn, start := u.conn, u.attempts
+	u.mu.Unlock()
+	if conn != nil {
+		return conn
 	}
 
+	select {
+	case u.wake <- struct{}{}:
+	default:
+	}
+
+	timer := time.NewTimer(upstreamCallDialWait)
+	defer timer.Stop()
+	for {
+		u.mu.Lock()
+		conn, tried, changed := u.conn, u.attempts != start, u.changed
+		u.mu.Unlock()
+		if conn != nil || tried {
+			return conn
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+// callTool forwards one tools/call (only name and the verbatim raw
+// arguments) to the resident process and returns its answer unchanged:
+// its result, or the JSON-RPC error object it answered with. A call that
+// fails at the connection level drops the session and is retried once on
+// a fresh one. With no session to be had it returns the
+// upstreamUnavailableText tool error. Only the caller's own cancellation
+// returns any other error.
+func (u *upstream) callTool(ctx context.Context, name string, args json.RawMessage) (*sdk.CallToolResult, error) {
+	var cause error
+	for range 2 {
+		conn := u.acquire(ctx)
+		if conn == nil {
+			break
+		}
+		// Fresh params per attempt: CallTool may add the session's own
+		// request metadata to them.
+		res, err := conn.session.CallTool(ctx, &sdk.CallToolParams{
+			Name:      name,
+			Arguments: args,
+		})
+		if err == nil {
+			return res, nil
+		}
+		if wire := servedError(err); wire != nil {
+			return nil, wire
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		u.drop(conn, err)
+		cause = err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return u.unavailable(cause), nil
+}
+
+// servedError returns the JSON-RPC error object the resident process
+// itself answered a forwarded call with, or nil when err is not one: a
+// transport failure, a lost session, or one of the SDK's own connection
+// states (sdkCodeClientClosing, sdkCodeServerClosing, sdkCodeRejected).
+//
+// The client session's CallTool wraps an upstream JSON-RPC error as
+// fmt.Errorf("calling %q: %w", ...). Returning that wrapper as-is would
+// make the local outbound toWireError synthesize a FRESH wire error: the
+// "calling \"tools/call\":" prefix would bake into Message and Data would
+// be dropped (toWireError only recovers Code via errors.As). Returning
+// the bare *jsonrpc.Error (the exported alias of the jsonrpc2 WireError)
+// lets local serialization pass Code/Message/Data through untouched, so
+// the stdio client sees the resident's error object byte-identical to
+// the Streamable HTTP path.
+func servedError(err error) *jsonrpc.Error {
+	var wire *jsonrpc.Error
+	if !errors.As(err, &wire) {
+		return nil
+	}
+	switch wire.Code {
+	case sdkCodeClientClosing, sdkCodeServerClosing, sdkCodeRejected:
+		return nil
+	}
+	return wire
+}
+
+// unavailable is the tool error a tools/call gets while no resident
+// process answers. It names the endpoint and why it is unreachable: the
+// latest dial failure, or else cause (the failure that dropped the
+// session).
+func (u *upstream) unavailable(cause error) *sdk.CallToolResult {
+	u.mu.Lock()
+	if u.lastErr != nil {
+		cause = u.lastErr
+	}
+	u.mu.Unlock()
+
+	text := fmt.Sprintf("%s: cannot reach the recall MCP surface at %s", upstreamUnavailableText, u.endpoint)
+	if cause != nil {
+		text += fmt.Sprintf(" (%v)", cause)
+	} else {
+		text += " (it has not answered yet)"
+	}
+	text += ". The bridge reconnects by itself; call the tool again shortly. " +
+		"If this persists, start `recall serve` with the same --mcp-port as this bridge."
+	return &sdk.CallToolResult{
+		IsError: true,
+		Content: []sdk.Content{&sdk.TextContent{Text: text}},
+	}
+}
+
+// logf writes one diagnostic line to stderr. Called only from run's
+// goroutine.
+func (u *upstream) logf(format string, args ...any) {
+	fmt.Fprintf(u.stderr, "recall mcp-stdio: "+format+"\n", args...)
+}
+
+// newBridgeServer builds the local SDK Server the stdio client talks
+// to. It registers mcp.Tools verbatim — the untyped Server.AddTool takes
+// the schemas as-is (no SDK re-inference), preserving byte-parity of
+// tools/list with serve — and those registrations answer only
+// initialize and tools/list; tools/call is forwarded by a receiving
+// middleware registered on the server (see forwardCallToolMiddleware),
+// not by the per-tool handler.
+func newBridgeServer(up *upstream) *sdk.Server {
 	local := sdk.NewServer(&sdk.Implementation{Name: "recall-mcp-stdio", Version: "1"}, nil)
-	handler := forwardingHandler(upstream)
-	for _, tool := range listed.Tools {
-		// Re-register verbatim: name, description, and input/output
-		// schemas travel exactly as the resident process reported them.
-		// The untyped Server.AddTool takes the schemas as-is (no SDK
-		// re-inference), preserving byte-parity of tools/list.
+	handler := forwardingHandler(up)
+	for _, tool := range mcp.Tools() {
 		local.AddTool(tool, handler)
 	}
 
@@ -344,9 +824,8 @@ func mirrorServer(ctx context.Context, upstream *sdk.ClientSession) (*sdk.Server
 	// Server.callTool "unknown tool" rejection. This is what lets a
 	// hallucinated tool name reach the resident process instead of being
 	// rejected bridge-local (SR-4.4).
-	local.AddReceivingMiddleware(forwardCallToolMiddleware(upstream))
-
-	return local, nil
+	local.AddReceivingMiddleware(forwardCallToolMiddleware(up))
+	return local
 }
 
 // forwardCallToolMiddleware returns a receiving middleware for the local
@@ -357,16 +836,16 @@ func mirrorServer(ctx context.Context, upstream *sdk.ClientSession) (*sdk.Server
 // It runs OUTERMOST in the receiving chain (registered after the SDK's
 // own middleware), so tools/call is intercepted before the SDK dispatches
 // to Server.callTool — the method that would otherwise reject any name
-// absent from the mirrored set with a bridge-local "unknown tool" error.
-// Relaying here means the resident process is the sole authority on the
-// tool set for calls as well as for listing: hallucinated names, argument
-// schemas, and result content all round-trip through upstream unchanged
-// (SR-2.2, SR-4.4). No local schema validation runs for tools/call.
+// absent from the advertised set with a bridge-local "unknown tool"
+// error. Relaying here means the resident process is the sole authority
+// on what it accepts: hallucinated names, argument schemas, and result
+// content all round-trip through upstream unchanged (SR-2.2, SR-4.4). No
+// local schema validation runs for tools/call.
 //
 // The receiving-side params arrive as *sdk.CallToolParamsRaw; only Name
 // and the verbatim raw Arguments cross upstream. req.Params.Meta is
 // dropped per this file's "Accepted deviations" header.
-func forwardCallToolMiddleware(upstream *sdk.ClientSession) sdk.Middleware {
+func forwardCallToolMiddleware(up *upstream) sdk.Middleware {
 	return func(next sdk.MethodHandler) sdk.MethodHandler {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
 			// The SDK's method constant (methodCallTool) is unexported;
@@ -382,27 +861,8 @@ func forwardCallToolMiddleware(upstream *sdk.ClientSession) sdk.Middleware {
 				return next(ctx, method, req)
 			}
 
-			res, err := upstream.CallTool(ctx, &sdk.CallToolParams{
-				Name:      params.Name,
-				Arguments: params.Arguments,
-			})
+			res, err := up.callTool(ctx, params.Name, params.Arguments)
 			if err != nil {
-				// The client session's CallTool wraps an upstream JSON-RPC
-				// error as fmt.Errorf("calling %q: %w", ...). Returning that
-				// wrapper as-is would make the local outbound toWireError
-				// synthesize a FRESH wire error: the "calling \"tools/call\":"
-				// prefix would bake into Message and Data would be dropped
-				// (toWireError only recovers Code via errors.As). Unwrap to
-				// the bare *jsonrpc.Error (the exported alias of the jsonrpc2
-				// WireError) so local serialization passes Code/Message/Data
-				// through untouched and the stdio client sees the resident's
-				// error object byte-identical to the Streamable HTTP path.
-				// Non-JSON-RPC failures (context deadline, closed connection
-				// — wrapped with %v, so errors.As does not match) return as-is.
-				var wire *jsonrpc.Error
-				if errors.As(err, &wire) {
-					return nil, wire
-				}
 				return nil, err
 			}
 			return res, nil
@@ -410,22 +870,18 @@ func forwardCallToolMiddleware(upstream *sdk.ClientSession) sdk.Middleware {
 	}
 }
 
-// forwardingHandler is the non-nil handler each mirrored AddTool
-// registration requires: AddTool panics on a nil input schema, and a
-// nil handler would nil-panic if any future path reached it. It is
-// UNREACHABLE for tools/call in normal operation — the receiving
-// middleware (forwardCallToolMiddleware) intercepts tools/call
-// outermost, before the SDK dispatches to the registered per-tool
-// handler — and is retained solely to satisfy the SDK registration
-// constraint. Its body still forwards Name and Arguments upstream (Meta
-// dropped) so that, were it ever reached, behavior would match the
-// middleware.
-func forwardingHandler(upstream *sdk.ClientSession) sdk.ToolHandler {
+// forwardingHandler is the non-nil handler each AddTool registration
+// requires: AddTool panics on a nil input schema, and a nil handler would
+// nil-panic if any future path reached it. It is UNREACHABLE for
+// tools/call in normal operation — the receiving middleware
+// (forwardCallToolMiddleware) intercepts tools/call outermost, before the
+// SDK dispatches to the registered per-tool handler — and is retained
+// solely to satisfy the SDK registration constraint. Its body still
+// forwards through upstream.callTool so that, were it ever reached,
+// behavior would match the middleware.
+func forwardingHandler(up *upstream) sdk.ToolHandler {
 	return func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-		return upstream.CallTool(ctx, &sdk.CallToolParams{
-			Name:      req.Params.Name,
-			Arguments: req.Params.Arguments,
-		})
+		return up.callTool(ctx, req.Params.Name, req.Params.Arguments)
 	}
 }
 
@@ -511,7 +967,7 @@ func principalHeaderValueOK(v string) bool {
 }
 
 // errOrClosed normalizes a nil Wait error into an explicit
-// "connection closed" so the surfaced message is never empty when the
+// "connection closed" so the logged reason is never empty when the
 // upstream simply went away without a protocol error.
 func errOrClosed(err error) error {
 	if err == nil {

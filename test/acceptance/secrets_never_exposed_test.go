@@ -64,10 +64,11 @@ package acceptance
 // secret and the unknown ID): every CLI stdout and stderr, every MCP tool
 // result (all content and structured content), every runner error text,
 // serve's output, serve's argv and environment (/proc), the bridge's
-// argv (/proc), every bridge's stderr (the attach line, or the dial
-// error of a bridge whose upstream is unreachable) and the unreachable
-// bridges' stdout, every file under each state directory (logs, the
-// database and its WAL), and every column of every query_log,
+// argv (/proc), every bridge's stderr (its startup and attach lines, or
+// the failed-dial line of a bridge whose upstream is unreachable) and the
+// unreachable bridges' raw stdout (the MCP stream, with their "recall
+// serve unavailable" tool error), every file under each state directory
+// (logs, the database and its WAL), and every column of every query_log,
 // query_results and invocation_log row. A positive control reads each
 // secrets file and requires the value there, so the matcher is not
 // vacuous. Request headers sent to serve are the declared values, so the
@@ -100,13 +101,13 @@ package acceptance
 // allowlists (internal/supervise).
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -933,12 +934,13 @@ func driveMembership(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 // driveBridge declares through the stdio bridge: the present secret via
 // its named variable (accepted) and the unknown ID as a literal
 // (refused), each against the serve and against a port nothing listens
-// on, where the bridge fails its upstream dial and reports it on stderr.
-// Every bridge's stderr is swept, and the reachable bridges' tool
-// results. The named-variable bridge's argv must not hold the secret;
-// the literal bridge's argv holds the unknown ID by design, and every
-// bridge's environment holds the variable by design, so neither is
-// swept.
+// on, where a tool call makes the bridge dial, fail, report it on stderr
+// and answer with its unavailable tool error. Every bridge's stderr is
+// swept, the reachable bridges' tool results, and the unreachable
+// bridges' raw stdout. The named-variable bridge's argv must not hold
+// the secret; the literal bridge's argv holds the unknown ID by design,
+// and every bridge's environment holds the variable by design, so
+// neither is swept.
 func driveBridge(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, srv *testkit.ServeHarness) {
 	t.Helper()
 	args := map[string]any{
@@ -961,7 +963,9 @@ func driveBridge(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 		if b.argv {
 			sw.process(t, "bridge ("+b.name+")", bridge.Cmd.Process.Pid, false)
 		}
-		res, err := bridge.Session.CallTool(ctx, &sdk.CallToolParams{Name: testkit.MCPQueryToolName, Arguments: args})
+		// The bridge's first call: callToolRaw calls again while the
+		// bridge's dial is still under way.
+		res, err := callToolRaw(t, bridge.Session, testkit.MCPQueryToolName, args)
 		checkMCPResult(t, sw, "bridge query ("+b.name+")", res, err, b.accepted)
 		res, err = bridge.Session.CallTool(ctx, &sdk.CallToolParams{Name: toolStatus, Arguments: map[string]any{}})
 		if err != nil {
@@ -970,23 +974,27 @@ func driveBridge(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 		sw.json(t, "bridge status ("+b.name+")", res)
 		// Close waits for the bridge to exit, so its stderr is complete.
 		_ = bridge.Session.Close()
-		if stderr.String() == "" {
-			t.Errorf("bridge (%s) wrote no stderr; want its attach line, so the stderr sweep is not vacuous", b.name)
+		if !strings.Contains(stderr.String(), bridgeAttachedText) {
+			t.Errorf("bridge (%s) stderr lacks %q; want its attach line, so the stderr sweep is not vacuous", b.name, bridgeAttachedText)
 		}
 		sw.text(t, "bridge stderr ("+b.name+")", stderr.String())
 	}
 	for _, b := range bridges {
-		stdout, stderr := runUnreachableBridge(t, srv.StateDir, b.decl)
+		stdout, stderr := runUnreachableBridge(t, ctx, srv.StateDir, b.decl)
 		sw.text(t, "unreachable bridge stdout ("+b.name+")", stdout)
 		sw.text(t, "unreachable bridge stderr ("+b.name+")", stderr)
 	}
 }
 
 // runUnreachableBridge runs the bridge with decl against a free port
-// nothing listens on, owning its Wait (no SDK), and returns its stdout
-// and stderr. It requires the dial-failure outcome: a non-zero exit, an
-// empty stdout and the unreachable-surface error on stderr.
-func runUnreachableBridge(t *testing.T, stateDir string, decl bridgeDeclaration) (stdout, stderr string) {
+// nothing listens on and drives one stdio session through it:
+// initialize, a recall_status call, which must be the bridge's "recall
+// serve unavailable" tool error, then stdin closed. It owns the process
+// and its Wait (no SDK CommandTransport, so it sees the raw stdout) and
+// returns everything the bridge wrote: its stdout, the MCP stream with
+// the unavailable result in it, and its stderr, which must report the
+// failed dial. The bridge must exit 0. Nothing it wrote is shown.
+func runUnreachableBridge(t *testing.T, ctx context.Context, stateDir string, decl bridgeDeclaration) (stdout, stderr string) {
 	t.Helper()
 	bin, err := testkit.EnsureRecallBinary()
 	if err != nil {
@@ -996,20 +1004,64 @@ func runUnreachableBridge(t *testing.T, stateDir string, decl bridgeDeclaration)
 	if err != nil {
 		t.Fatalf("testkit.PickFreePort: %v", err)
 	}
-	var out, errOut bytes.Buffer
+	var out, errOut safeBuffer
 	cmd := exec.Command(bin, decl.command(stateDir, port)...)
 	cmd.Env = decl.env(serveEnv())
-	cmd.Stdout = &out
 	cmd.Stderr = &errOut
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("unreachable bridge stdin: %v", err)
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("unreachable bridge stdout: %v", err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start unreachable bridge: %v", err)
 	}
-	waitErr := ownedWait(t, cmd, unreachableExitDeadline)
-	switch {
-	case bridgeExitCode(waitErr) == 0:
-		t.Errorf("unreachable bridge exited 0; want the dial failure")
-	case !strings.Contains(errOut.String(), neverExposedUnreachableText):
-		t.Errorf("unreachable bridge stderr (%d bytes) lacks %q; the stderr is swept, not shown", errOut.Len(), neverExposedUnreachableText)
+	// Until the session ends, a failure here leaves the bridge running;
+	// killing it at the end is harmless once it has exited.
+	defer func() { _ = cmd.Process.Kill() }()
+
+	reader := struct {
+		io.Reader
+		io.Closer
+	}{io.TeeReader(stdoutPipe, &out), stdoutPipe}
+	client := sdk.NewClient(&sdk.Implementation{Name: "never-exposed-unreachable-bridge", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &sdk.IOTransport{Reader: reader, Writer: stdin}, nil)
+	if err != nil {
+		t.Fatalf("initialize the unreachable bridge: %v", err)
+	}
+	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: toolStatus, Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatalf("unreachable bridge status: transport error (not shown); want the unavailable tool error")
+	}
+	if !res.IsError || !strings.HasPrefix(neverExposedResultText(res), bridgeUnavailableText) {
+		t.Errorf("unreachable bridge status: is_error %v; want the %q tool error (the text is swept, not shown)", res.IsError, bridgeUnavailableText)
+	}
+
+	// Close stdin, as a stdio client that goes away does, and read the
+	// stdout to its end (the session's reader sees EOF when the bridge
+	// exits) before Wait closes the pipe.
+	if err := stdin.Close(); err != nil {
+		t.Fatalf("close the unreachable bridge's stdin: %v", err)
+	}
+	ended := make(chan struct{})
+	go func() {
+		_ = session.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(bridgeOutageDeadline):
+		t.Fatalf("the unreachable bridge's stdout did not end within %s of its stdin closing", bridgeOutageDeadline)
+	}
+	if code := bridgeExitCode(ownedWait(t, cmd, bridgeOutageDeadline)); code != 0 {
+		t.Errorf("unreachable bridge exit code %d after its stdin closed; want 0", code)
+	}
+	if !strings.Contains(errOut.String(), neverExposedUnreachableText) {
+		t.Errorf("unreachable bridge stderr (%d bytes) lacks %q; the stderr is swept, not shown", len(errOut.String()), neverExposedUnreachableText)
 	}
 	return out.String(), errOut.String()
 }

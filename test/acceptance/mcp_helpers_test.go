@@ -46,6 +46,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -268,8 +269,31 @@ func callRecallQueryRaw(t *testing.T, mt *mcpTest, args map[string]any) *sdk.Cal
 // path a raw CallTool for an arbitrary (unregistered) tool name takes.
 // First consumer is the epic t1.d9w.36 transparency test; epic
 // t1.d9w.72 reuses it for the row-assertion tests.
+//
+// A call that gets the stdio bridge's own unavailable tool error
+// (bridgeUnavailableText) is made again on the same session until serve
+// answers it, for up to bridgeOutageDeadline: the bridge dials serve only
+// from its first tool call on, and a call waits a few seconds at most for
+// that dial (or for the redial after serve restarted), so on a loaded host
+// a call can come back unavailable although serve is up. Such a call
+// never reached serve, so calling again leaves no trace there. No
+// Streamable HTTP answer carries that text. A test that expects the
+// unavailable error uses callToolOnce.
 func callToolRaw(t *testing.T, session *sdk.ClientSession, name string, args map[string]any) (*sdk.CallToolResult, error) {
 	t.Helper()
+	deadline := time.Now().Add(bridgeOutageDeadline)
+	for {
+		res, err := callToolOnce(session, name, args)
+		if err != nil || res == nil || !res.IsError || !strings.HasPrefix(textOf(res), bridgeUnavailableText) || time.Now().After(deadline) {
+			return res, err
+		}
+		time.Sleep(bridgePoll)
+	}
+}
+
+// callToolOnce makes exactly one tools/call on session, bounded by
+// toolCallTimeout, and returns its result and transport error.
+func callToolOnce(session *sdk.ClientSession, name string, args map[string]any) (*sdk.CallToolResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
 	defer cancel()
 	return session.CallTool(ctx, &sdk.CallToolParams{

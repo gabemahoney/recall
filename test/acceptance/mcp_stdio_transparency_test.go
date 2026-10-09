@@ -68,8 +68,9 @@ package acceptance
 //     cursor chains, validation, CLI/MCP parity, open records) — the
 //     poster acceptance files and the core, store and MCP unit tests;
 //     here the poster calls only prove verbatim forwarding.
-//   - the bridge's failure/exit posture (unreachable target, upstream
-//     loss, exit-status attribution) — mcp_stdio_failure_test.go.
+//   - the bridge's availability and exit posture (serve down at start,
+//     serve restarts, upstream loss, exit status) —
+//     mcp_stdio_failure_test.go.
 //   - transport frames, _meta propagation, retry counts, or JSON-RPC
 //     session-ID / error-framing envelope fields.
 
@@ -89,8 +90,9 @@ import (
 )
 
 // unknownToolName is a tool name that is deliberately NOT a registered
-// recall tool (the mirrored set is whatever the resident lists:
-// toolQuery/toolStatus/toolAnnotate and the poster tools) and is NOT a corpus literal — it names nothing in the fixture. Driving
+// recall tool (the advertised set is the one serve lists, which the
+// bridge advertises too: toolQuery/toolStatus/toolAnnotate and the poster
+// tools) and is NOT a corpus literal — it names nothing in the fixture. Driving
 // a tools/call with it exercises the resident's authoritative
 // unknown-tool rejection (SR-4.4), whose wire error the bridge must
 // forward byte-identically. Named (not a bare string) per the
