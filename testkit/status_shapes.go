@@ -122,11 +122,18 @@ const (
 	SupervisorChildFieldStartedDegraded = "started_degraded"
 	SupervisorChildFieldMissingSidecars = "missing_sidecars"
 
-	// SupervisorChildFieldDevice is the embedder's selected device:
-	// present only while an embedder process is recorded, with the
-	// device it was launched on (chosen from `nvidia-smi -L` at that
-	// launch). Its keys are the SupervisorDeviceField* constants;
-	// mig_device_index is present only for a MIG device.
+	// SupervisorChildFieldDeviceMode is the chunker's device mode: the
+	// chunker.device_mode its current process was launched in (one of
+	// SupervisorDeviceModes). Present only while a chunker process is
+	// recorded, and never on serve or the embedder.
+	SupervisorChildFieldDeviceMode = "device_mode"
+
+	// SupervisorChildFieldDevice is a sidecar's selected device: present
+	// only while an embedder process, or a chunker process in a GPU
+	// device mode (dedicated or shared), is recorded, with the device it
+	// was launched on (chosen from `nvidia-smi -L` at that launch). Its
+	// keys are the SupervisorDeviceField* constants; mig_device_index is
+	// present only for a MIG device.
 	SupervisorChildFieldDevice = "device"
 
 	SupervisorDeviceFieldUUID           = "uuid"
@@ -755,6 +762,45 @@ var SupervisorChildKeysDevice = []string{
 	SupervisorChildFieldDevice,
 }
 
+// SupervisorChildKeysCPUChunker is the per-child key set for the chunker
+// running in the cpu device mode with nothing else to show: the base
+// keys plus device_mode, and no device. A reason, last exit or backoff
+// adds its own key.
+var SupervisorChildKeysCPUChunker = []string{
+	SupervisorChildFieldName,
+	SupervisorChildFieldState,
+	SupervisorChildFieldRestartsLastHour,
+	SupervisorChildFieldDeviceMode,
+}
+
+// SupervisorChildKeysGPUChunker is the per-child key set for the chunker
+// running in a GPU device mode (dedicated or shared) with nothing else
+// to show: the base keys plus device_mode and device.
+var SupervisorChildKeysGPUChunker = []string{
+	SupervisorChildFieldName,
+	SupervisorChildFieldState,
+	SupervisorChildFieldRestartsLastHour,
+	SupervisorChildFieldDeviceMode,
+	SupervisorChildFieldDevice,
+}
+
+// Chunker device modes, as status shows them in device_mode (the
+// supervisor-config values of chunker.device_mode). A test pins the
+// internal/config ChunkerDeviceMode* constants to these.
+const (
+	SupervisorDeviceModeCPU       = "cpu"
+	SupervisorDeviceModeDedicated = "dedicated"
+	SupervisorDeviceModeShared    = "shared"
+)
+
+// SupervisorDeviceModes lists the chunker device modes, the default
+// (cpu) first.
+var SupervisorDeviceModes = []string{
+	SupervisorDeviceModeCPU,
+	SupervisorDeviceModeDedicated,
+	SupervisorDeviceModeShared,
+}
+
 // SupervisorDeviceKeysGPU is the device key set for a whole GPU.
 // gpu_index is present even when it is 0.
 var SupervisorDeviceKeysGPU = []string{
@@ -799,6 +845,33 @@ var SupervisorDeviceReasons = []string{
 	SupervisorReasonDeviceNoneListed,
 	SupervisorReasonDeviceListingUnavailable,
 	SupervisorReasonDeviceListingUnreadable,
+}
+
+// Chunker device not_started reasons in the dedicated device mode, as
+// status shows them (beside the embedder's four, which a chunker in
+// either GPU mode is also refused with). They are wire text: a test pins
+// the internal/supervise ReasonChunkerDevice* constants to these.
+const (
+	// SupervisorReasonChunkerDeviceOverrideNotListed: chunker.device
+	// names a device `nvidia-smi -L` does not list.
+	SupervisorReasonChunkerDeviceOverrideNotListed = "chunker.device is not listed by nvidia-smi -L"
+
+	// SupervisorReasonChunkerDeviceOverlapsEmbedder: chunker.device is
+	// the embedder's device, a MIG device of it, or the GPU it is a MIG
+	// device of.
+	SupervisorReasonChunkerDeviceOverlapsEmbedder = "chunker.device overlaps the embedder's device"
+
+	// SupervisorReasonChunkerDeviceNoneSpare: chunker.device is unset and
+	// every listed device overlaps the embedder's.
+	SupervisorReasonChunkerDeviceNoneSpare = "nvidia-smi -L lists no GPU or MIG device besides the embedder's"
+)
+
+// SupervisorChunkerDeviceReasons lists the three chunker device reasons
+// in the order above, for tests that show each one.
+var SupervisorChunkerDeviceReasons = []string{
+	SupervisorReasonChunkerDeviceOverrideNotListed,
+	SupervisorReasonChunkerDeviceOverlapsEmbedder,
+	SupervisorReasonChunkerDeviceNoneSpare,
 }
 
 // SupervisorExitKeysCode is the last_exit key set for an exit with a
@@ -866,6 +939,12 @@ const (
 	SupervisorTableDeviceFormat = SupervisorTableDevicePrefix + "%s (%s)"
 	SupervisorTableGPUFormat    = "GPU %d"
 	SupervisorTableMIGFormat    = ", MIG device %d"
+
+	// SupervisorTableCPU is the DETAIL part for a chunker whose current
+	// process runs in the cpu device mode. It sits where the device part
+	// would (a chunker in a GPU mode shows its device part instead; the
+	// mode itself is not shown).
+	SupervisorTableCPU = SupervisorDeviceModeCPU
 )
 
 // SupervisorTableDeviceDetail returns the DETAIL part for a selected

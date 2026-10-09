@@ -1,6 +1,6 @@
 package supervise
 
-// The embedder's device rule (SR-16.3).
+// The embedder's device rule (SR-16.3) and the chunker's.
 //
 // # Rule
 //
@@ -10,8 +10,11 @@ package supervise
 //   - embedder.device set: that device, only if the listing names it (as a
 //     GPU or as a MIG device). An override the listing does not name is
 //     never replaced by another device: the embedder is not launched.
-//   - embedder.device unset: the first MIG device listed (in listing
-//     order), else the first GPU listed.
+//   - embedder.device unset: the first device in device order: the MIG
+//     devices in listing order (across GPUs), then the whole GPUs that
+//     have no MIG device, in listing order; that is, the first MIG device
+//     listed, else the first GPU listed. Without an override a GPU with
+//     MIG devices is never picked as a whole GPU.
 //   - nothing listed: the embedder is not launched.
 //
 // The chosen UUID becomes the embedder's EmbedderDeviceEnvVar. A launch
@@ -23,6 +26,52 @@ package supervise
 // restart backoff. The selected device of a launched embedder is recorded
 // in its child state (ChildState.Device) and shown in the status
 // supervisor block.
+//
+// # The chunker's rule
+//
+// chunker.device_mode (config.ChunkerDeviceMode) says where the chunker
+// runs. The supervisor owns the chunker's device flags: it appends
+// ChunkerGPULayersFlag after chunker.args (child.go) and sets
+// ChunkerDeviceEnvVar in its environment (env.go).
+//
+//   - cpu (the default): no listing is taken. The chunker's
+//     ChunkerDeviceEnvVar is set to the empty string, which hides every
+//     CUDA device even from a CUDA build, and it is given
+//     ChunkerGPULayersFlag ChunkerCPUGPULayers. The supported chunker
+//     builds are llama.cpp's CPU build and a CUDA build; a build on
+//     another GPU backend ignores ChunkerDeviceEnvVar.
+//   - shared: before every launch one listing is taken and the chunker
+//     gets exactly the device the embedder's rule picks from it, with the
+//     embedder's not_started reasons when that rule picks none.
+//   - dedicated: before every launch one listing is taken and the
+//     embedder's pick computed from it (a failure is the chunker's
+//     not_started reason too: without the embedder's pick nothing can be
+//     kept apart from it). With chunker.device set the chunker gets that
+//     device only if the listing names it
+//     (ReasonChunkerDeviceOverrideNotListed) and it does not overlap the
+//     embedder's pick (ReasonChunkerDeviceOverlapsEmbedder). With
+//     chunker.device unset it gets the first device in device order that
+//     does not overlap the embedder's pick, and none
+//     (ReasonChunkerDeviceNoneSpare) when there is no such device.
+//
+// Two devices overlap when they are the same device (UUIDs compared
+// ignoring case), or when one is a MIG device of the other, a whole GPU.
+// Two MIG devices of one GPU do not overlap. In both GPU modes the chosen
+// UUID becomes the chunker's ChunkerDeviceEnvVar and it is given
+// ChunkerGPULayersFlag ChunkerAllGPULayers. The chunker is never launched
+// in a GPU mode without a device: it never falls back to the CPU, and in
+// dedicated mode never to the embedder's device. A chunker that cannot be
+// placed is not_started with the fixed reason, serve's gate treats it as
+// not ready, and the listing is taken again at the next attempt under the
+// restart backoff, exactly as for the embedder. The launch's mode and, in
+// a GPU mode, its device are recorded in the chunker's child state
+// (ChildState.DeviceMode, ChildState.Device) and shown in the status
+// supervisor block.
+//
+// The chunker's listing is its own, taken at its own launch: the
+// embedder's pick is recomputed from it, never read from the embedder's
+// recorded device, so the chunker's placement depends only on the config
+// and that one listing.
 //
 // # Listing format
 //
@@ -46,7 +95,8 @@ package supervise
 //
 // # Running nvidia-smi
 //
-// NvidiaSMIDeviceResolver runs `<program> -L`, where <program> is
+// NvidiaSMIDeviceResolver and NvidiaSMIChunkerDeviceResolver each run
+// `<program> -L` once per launch, where <program> is
 // NvidiaSMIProgram: "nvidia-smi", resolved through the supervisor's own
 // PATH when it runs (under the respawn loop that is
 // /usr/local/bin:/usr/bin:/bin, which holds the driver's nvidia-smi on a
@@ -66,9 +116,14 @@ package supervise
 //
 //   - in process: Options.DeviceResolver takes any DeviceResolver, for
 //     example ListingDeviceResolver over a DeviceLister returning stand-in
-//     text. A nil Options.DeviceResolver never runs a program: every
-//     embedder launch is refused with ReasonDeviceListingUnavailable.
-//     Production (cmd/recall) passes NvidiaSMIDeviceResolver explicitly.
+//     text, and Options.ChunkerDeviceResolver any ChunkerDeviceResolver
+//     (ListingChunkerDeviceResolver). A nil Options.DeviceResolver never
+//     runs a program: every embedder launch is refused with
+//     ReasonDeviceListingUnavailable; a nil Options.ChunkerDeviceResolver
+//     likewise refuses every chunker launch in a GPU mode (a cpu chunker
+//     never consults it). Production (cmd/recall) passes
+//     NvidiaSMIDeviceResolver and NvidiaSMIChunkerDeviceResolver
+//     explicitly.
 //   - in a test-build supervisor binary: NvidiaSMILinkSymbol (hook.go)
 //     replaces NvidiaSMIProgram with a stand-in program's absolute path.
 //
@@ -118,6 +173,24 @@ const (
 	ReasonDeviceListingUnreadable = "nvidia-smi -L output is not in the recognised format"
 )
 
+// Fixed not_started reasons for a chunker launch in dedicated mode that
+// has no usable device, beside the embedder's reasons above (which the
+// chunker shares in both GPU modes). They name no device.
+const (
+	// ReasonChunkerDeviceOverrideNotListed: chunker.device is set and the
+	// listing does not name it.
+	ReasonChunkerDeviceOverrideNotListed = "chunker.device is not listed by nvidia-smi -L"
+
+	// ReasonChunkerDeviceOverlapsEmbedder: chunker.device is listed and is
+	// the embedder's pick, or a MIG device of it, or the GPU it is a MIG
+	// device of.
+	ReasonChunkerDeviceOverlapsEmbedder = "chunker.device overlaps the embedder's device"
+
+	// ReasonChunkerDeviceNoneSpare: chunker.device is unset and every
+	// device in device order overlaps the embedder's pick.
+	ReasonChunkerDeviceNoneSpare = "nvidia-smi -L lists no GPU or MIG device besides the embedder's"
+)
+
 // Errors for each reason, matched with errors.Is. Each one's text is its
 // Reason* constant.
 var (
@@ -125,6 +198,10 @@ var (
 	ErrDeviceNoneListed         = errors.New(ReasonDeviceNoneListed)
 	ErrDeviceListingUnavailable = errors.New(ReasonDeviceListingUnavailable)
 	ErrDeviceListingUnreadable  = errors.New(ReasonDeviceListingUnreadable)
+
+	ErrChunkerDeviceOverrideNotListed = errors.New(ReasonChunkerDeviceOverrideNotListed)
+	ErrChunkerDeviceOverlapsEmbedder  = errors.New(ReasonChunkerDeviceOverlapsEmbedder)
+	ErrChunkerDeviceNoneSpare         = errors.New(ReasonChunkerDeviceNoneSpare)
 )
 
 // DeviceError is a resolver failure: Reason (one of the Err* above) is
@@ -194,7 +271,7 @@ type ListedMIG struct {
 	UUID string
 }
 
-// SelectedDevice is the device chosen for one embedder launch.
+// SelectedDevice is the device chosen for one embedder or chunker launch.
 type SelectedDevice struct {
 	// UUID is the GPU or MIG device UUID, as listed.
 	UUID string `json:"uuid"`
@@ -282,12 +359,94 @@ func SelectDevice(l DeviceListing, override string) (SelectedDevice, error) {
 		}
 		return SelectedDevice{}, &DeviceError{Reason: ErrDeviceOverrideNotListed}
 	}
-	for _, g := range l.GPUs {
-		if len(g.MIG) > 0 {
-			return migSelection(g, g.MIG[0]), nil
+	// A non-empty listing always has a device in device order: each GPU
+	// either has MIG devices or is in the order itself.
+	return deviceOrder(l)[0], nil
+}
+
+// SelectDedicatedDevice applies the chunker's dedicated rule to a parsed
+// listing (see the package comment's "The chunker's rule").
+// embedderDevice is embedder.device and chunkerDevice chunker.device (""
+// when unset); each matches a listed UUID ignoring the case of its hex
+// digits, and the listed form is returned. Errors are SelectDevice's for
+// the embedder's pick, then ErrChunkerDeviceOverrideNotListed,
+// ErrChunkerDeviceOverlapsEmbedder and ErrChunkerDeviceNoneSpare (via
+// DeviceError). The result never overlaps the embedder's pick.
+func SelectDedicatedDevice(l DeviceListing, embedderDevice, chunkerDevice string) (SelectedDevice, error) {
+	embedder, err := SelectDevice(l, embedderDevice)
+	if err != nil {
+		return SelectedDevice{}, err
+	}
+	if chunkerDevice != "" {
+		d, err := SelectDevice(l, chunkerDevice)
+		if err != nil {
+			// The listing is not empty (the embedder's pick succeeded), so
+			// the only failure is an override the listing does not name.
+			return SelectedDevice{}, &DeviceError{Reason: ErrChunkerDeviceOverrideNotListed}
+		}
+		if devicesOverlap(embedder, d) {
+			return SelectedDevice{}, &DeviceError{Reason: ErrChunkerDeviceOverlapsEmbedder}
+		}
+		return d, nil
+	}
+	for _, d := range deviceOrder(l) {
+		if !devicesOverlap(embedder, d) {
+			return d, nil
 		}
 	}
-	return SelectedDevice{UUID: l.GPUs[0].UUID, GPUIndex: l.GPUs[0].Index}, nil
+	return SelectedDevice{}, &DeviceError{Reason: ErrChunkerDeviceNoneSpare}
+}
+
+// SelectChunkerDevice applies the chunker's rule for a GPU mode to a parsed
+// listing: shared is SelectDevice(l, embedderDevice), dedicated is
+// SelectDedicatedDevice. Any other mode takes no device and is refused with
+// errNotGPUMode.
+func SelectChunkerDevice(l DeviceListing, mode config.ChunkerDeviceMode, embedderDevice, chunkerDevice string) (SelectedDevice, error) {
+	switch mode {
+	case config.ChunkerDeviceModeShared:
+		return SelectDevice(l, embedderDevice)
+	case config.ChunkerDeviceModeDedicated:
+		return SelectDedicatedDevice(l, embedderDevice, chunkerDevice)
+	}
+	return SelectedDevice{}, errNotGPUMode(mode)
+}
+
+// errNotGPUMode refuses a chunker device asked for in a mode that takes
+// none (ErrDeviceListingUnavailable: no listing is taken for it). The
+// supervisor never asks: a cpu chunker takes no listing.
+func errNotGPUMode(mode config.ChunkerDeviceMode) error {
+	return &DeviceError{Reason: ErrDeviceListingUnavailable,
+		Cause: fmt.Errorf("chunker.device_mode %q takes no device", mode)}
+}
+
+// deviceOrder lists l's devices in the order the rules pick from: every
+// MIG device in listing order (across GPUs), then every whole GPU that has
+// no MIG device, in listing order. A GPU with MIG devices is never in it
+// as a whole GPU.
+func deviceOrder(l DeviceListing) []SelectedDevice {
+	var migs, whole []SelectedDevice
+	for _, g := range l.GPUs {
+		if len(g.MIG) == 0 {
+			whole = append(whole, SelectedDevice{UUID: g.UUID, GPUIndex: g.Index})
+			continue
+		}
+		for _, m := range g.MIG {
+			migs = append(migs, migSelection(g, m))
+		}
+	}
+	return append(migs, whole...)
+}
+
+// devicesOverlap reports whether a and b, chosen from one listing, share
+// hardware: the same device (UUIDs compared ignoring case), or a MIG
+// device and the whole GPU it belongs to. Two MIG devices of one GPU do
+// not overlap.
+func devicesOverlap(a, b SelectedDevice) bool {
+	if strings.EqualFold(a.UUID, b.UUID) {
+		return true
+	}
+	aMIG, bMIG := a.MIGDeviceIndex != nil, b.MIGDeviceIndex != nil
+	return aMIG != bMIG && a.GPUIndex == b.GPUIndex
 }
 
 func migSelection(g ListedGPU, m ListedMIG) SelectedDevice {
@@ -306,6 +465,14 @@ type DeviceResolver func(ctx context.Context, configured string) (SelectedDevice
 // `nvidia-smi -L` in production, stand-in text in tests.
 type DeviceLister func(ctx context.Context) (string, error)
 
+// ChunkerDeviceResolver chooses the chunker's device for one launch in a
+// GPU mode. mode is chunker.device_mode (shared or dedicated),
+// embedderDevice embedder.device and chunkerDevice chunker.device (""
+// when unset). It returns the device to run on, or an error when the
+// chunker must not be launched, with the same contract as DeviceResolver:
+// the error's text is the fixed not_started reason.
+type ChunkerDeviceResolver func(ctx context.Context, mode config.ChunkerDeviceMode, embedderDevice, chunkerDevice string) (SelectedDevice, error)
+
 // ListingDeviceResolver returns the DeviceResolver that takes a listing
 // from list, parses it and applies the rule. A list error that is a
 // *DeviceError is returned as it is; any other list error is
@@ -314,18 +481,7 @@ type DeviceLister func(ctx context.Context) (string, error)
 // nothing.
 func ListingDeviceResolver(list DeviceLister) DeviceResolver {
 	return func(ctx context.Context, configured string) (SelectedDevice, error) {
-		if list == nil {
-			return SelectedDevice{}, &DeviceError{Reason: ErrDeviceListingUnavailable, Cause: errors.New("no device lister configured")}
-		}
-		out, err := list(ctx)
-		if err != nil {
-			var de *DeviceError
-			if errors.As(err, &de) {
-				return SelectedDevice{}, de
-			}
-			return SelectedDevice{}, &DeviceError{Reason: ErrDeviceListingUnavailable, Cause: err}
-		}
-		l, err := ParseDeviceListing(out)
+		l, err := takeListing(ctx, list)
 		if err != nil {
 			return SelectedDevice{}, err
 		}
@@ -333,8 +489,44 @@ func ListingDeviceResolver(list DeviceLister) DeviceResolver {
 	}
 }
 
-// NvidiaSMIProgram is the program NvidiaSMIDeviceResolver runs: the
-// test-build stand-in when NvidiaSMILinkSymbol is set, else NvidiaSMIName
+// ListingChunkerDeviceResolver returns the ChunkerDeviceResolver that takes
+// one listing from list, parses it and applies the chunker's rule
+// (SelectChunkerDevice). List errors and a nil list are as for
+// ListingDeviceResolver. A mode that takes no device is refused before
+// anything runs.
+func ListingChunkerDeviceResolver(list DeviceLister) ChunkerDeviceResolver {
+	return func(ctx context.Context, mode config.ChunkerDeviceMode, embedderDevice, chunkerDevice string) (SelectedDevice, error) {
+		if !mode.OnGPU() {
+			return SelectedDevice{}, errNotGPUMode(mode)
+		}
+		l, err := takeListing(ctx, list)
+		if err != nil {
+			return SelectedDevice{}, err
+		}
+		return SelectChunkerDevice(l, mode, embedderDevice, chunkerDevice)
+	}
+}
+
+// takeListing takes one listing from list and parses it. Errors are
+// *DeviceError values (see ListingDeviceResolver).
+func takeListing(ctx context.Context, list DeviceLister) (DeviceListing, error) {
+	if list == nil {
+		return DeviceListing{}, &DeviceError{Reason: ErrDeviceListingUnavailable, Cause: errors.New("no device lister configured")}
+	}
+	out, err := list(ctx)
+	if err != nil {
+		var de *DeviceError
+		if errors.As(err, &de) {
+			return DeviceListing{}, de
+		}
+		return DeviceListing{}, &DeviceError{Reason: ErrDeviceListingUnavailable, Cause: err}
+	}
+	return ParseDeviceListing(out)
+}
+
+// NvidiaSMIProgram is the program NvidiaSMIDeviceResolver and
+// NvidiaSMIChunkerDeviceResolver run: the test-build stand-in when
+// NvidiaSMILinkSymbol is set, else NvidiaSMIName
 // (resolved through PATH at each run).
 func NvidiaSMIProgram() string {
 	if testBuildNvidiaSMI != "" {
@@ -390,6 +582,13 @@ func NvidiaSMILister(program string, timeout time.Duration) DeviceLister {
 // DeviceListingTimeout).
 func NvidiaSMIDeviceResolver() DeviceResolver {
 	return ListingDeviceResolver(NvidiaSMILister(NvidiaSMIProgram(), DeviceListingTimeout))
+}
+
+// NvidiaSMIChunkerDeviceResolver is the production ChunkerDeviceResolver:
+// ListingChunkerDeviceResolver over the same lister as
+// NvidiaSMIDeviceResolver.
+func NvidiaSMIChunkerDeviceResolver() ChunkerDeviceResolver {
+	return ListingChunkerDeviceResolver(NvidiaSMILister(NvidiaSMIProgram(), DeviceListingTimeout))
 }
 
 // onlyNoDevicesFound reports whether out's only non-blank line is

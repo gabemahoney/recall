@@ -10,13 +10,14 @@ package supervise_test
 //     the supervisor logs its exit with that delay as the backoff and
 //     launches it within the backoff plus scheduling slack of the exit
 //     line, with its exit and restart in its record; repeated failure
-//     puts it in backoff with growing consecutive failures; serve and the
-//     other sidecar keep their PIDs throughout and serve is never
-//     signalled or relaunched;
+//     puts it in backoff with growing consecutive failures, recording no
+//     device mode or device; serve and the other sidecar keep their PIDs
+//     throughout and serve is never signalled or relaunched;
 //   - a supervisor SIGKILLed while the sidecars run is replaced by one
 //     that adopts them: no second sidecar launch, never recorded as a
-//     port conflict or not started, serve's PID unchanged, the embedder's
-//     recorded device kept without a new device listing;
+//     port conflict or not started, serve's PID unchanged, each sidecar's
+//     recorded device mode and device kept (the chunker on the CPU and on
+//     a dedicated device) without a new device listing;
 //   - `recall supervise restart embedder|chunker` restarts only that
 //     child: a new PID for it, the same PIDs for serve and the other
 //     sidecar;
@@ -37,6 +38,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -129,6 +131,15 @@ func TestSupervisorRelaunchesKilledSidecarLeavingServe(t *testing.T) {
 			if le := backoff.LastExit; le == nil || le.Code == nil || *le.Code != restartQuickExitCode {
 				t.Errorf("%s last_exit = %+v; want code %d", child, le, restartQuickExitCode)
 			}
+			// The device mode and device describe a launch; a sidecar in
+			// backoff has none, so it records neither (the running sidecar
+			// had them: the chunker its cpu mode, the embedder its device).
+			if running.DeviceMode == "" && running.Device == nil {
+				t.Errorf("running %s records no device mode or device; the backoff check below would be vacuous", child)
+			}
+			if backoff.DeviceMode != "" || backoff.Device != nil {
+				t.Errorf("%s in backoff records device mode %q device %+v; want neither", child, backoff.DeviceMode, backoff.Device)
+			}
 			restartRequireUnchanged(t, h, before, supervise.ChildServe, restartOther(child))
 			if sup.Exited() {
 				t.Errorf("supervisor exited (code %d)", sup.ExitCode())
@@ -137,11 +148,48 @@ func TestSupervisorRelaunchesKilledSidecarLeavingServe(t *testing.T) {
 	}
 }
 
+// TestSupervisorAdoptsSidecarsAfterSupervisorKilled runs with the chunker
+// on the CPU (the default device mode) and on a dedicated device, so the
+// adopted chunker's recorded mode is checked against a cpu and a GPU
+// launch and its recorded device against none and one.
 func TestSupervisorAdoptsSidecarsAfterSupervisorKilled(t *testing.T) {
 	t.Parallel()
-	h := testkit.NewSupervisorHarness(t)
+	cases := []struct {
+		name string
+		// opts configure the chunker's device mode; none leaves the
+		// default, cpu.
+		opts []testkit.SupervisorConfigOption
+		mode config.ChunkerDeviceMode
+	}{
+		{name: "chunker on the CPU", mode: config.ChunkerDeviceModeCPU},
+		{name: "chunker on a dedicated device", mode: config.ChunkerDeviceModeDedicated,
+			opts: []testkit.SupervisorConfigOption{testkit.WithSupervisorChunkerDeviceMode(config.ChunkerDeviceModeDedicated)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			restartRequireAdoption(t, tc.opts, tc.mode)
+		})
+	}
+}
+
+// restartRequireAdoption is one case of
+// TestSupervisorAdoptsSidecarsAfterSupervisorKilled: the chunker launched
+// in mode (configured by opts), the supervisor SIGKILLed, and a new one
+// adopting every child with its recorded launch kept.
+func restartRequireAdoption(t *testing.T, opts []testkit.SupervisorConfigOption, mode config.ChunkerDeviceMode) {
+	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessConfig(opts...))
 	first := h.StartSupervisor()
 	before := h.WaitAllRunning(supStartupBound)
+	// Not vacuous: the chunker was launched in the case's mode, with a
+	// device exactly when that mode is a GPU mode, and the embedder on its
+	// device.
+	if ch := before.Children[supervise.ChildChunker]; ch.DeviceMode != mode || (ch.Device != nil) != mode.OnGPU() {
+		t.Fatalf("chunker launched in mode %q on device %+v; the case needs mode %q, with a device only in a GPU mode", ch.DeviceMode, ch.Device, mode)
+	}
+	if before.Children[supervise.ChildEmbedder].Device == nil {
+		t.Fatalf("embedder launched with no recorded device")
+	}
 	first.Kill(t)
 
 	// The new supervisor adopts all three; no state read on the way may
@@ -192,11 +240,24 @@ func TestSupervisorAdoptsSidecarsAfterSupervisorKilled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read state: %v", err)
 	}
-	if got, want := st.Children[supervise.ChildEmbedder].Device, before.Children[supervise.ChildEmbedder].Device; want == nil || !reflect.DeepEqual(got, want) {
-		t.Errorf("adopted embedder device %+v; want the device it was launched on, %+v", got, want)
+	// Each sidecar keeps the device mode and device recorded at its launch.
+	for _, child := range restartSidecars {
+		got, want := st.Children[child], before.Children[child]
+		if got.DeviceMode != want.DeviceMode {
+			t.Errorf("adopted %s device mode %q; want the mode it was launched in, %q", child, got.DeviceMode, want.DeviceMode)
+		}
+		if !reflect.DeepEqual(got.Device, want.Device) {
+			t.Errorf("adopted %s device %+v; want the device it was launched on, %+v", child, got.Device, want.Device)
+		}
 	}
-	if calls := h.NvidiaSMICalls(); len(calls) != 1 {
-		t.Errorf("nvidia-smi stand-in ran %d times; want once (the first launch; adoption takes no listing)", len(calls))
+	// One listing per first launch that takes one: the embedder's, and the
+	// chunker's in a GPU mode.
+	listings := 1
+	if mode.OnGPU() {
+		listings++
+	}
+	if calls := h.NvidiaSMICalls(); len(calls) != listings {
+		t.Errorf("nvidia-smi stand-in ran %d times; want %d (the first launches; adoption takes no listing)", len(calls), listings)
 	}
 	if second.Exited() {
 		t.Errorf("new supervisor exited (code %d)\nstderr: %s", second.ExitCode(), second.Stderr())

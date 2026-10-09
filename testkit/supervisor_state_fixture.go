@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/supervise"
 )
 
@@ -85,10 +86,16 @@ type SupervisorChildFixture struct {
 	StartedDegraded bool
 	MissingSidecars []string
 
-	// Device is the embedder's selected device: the device its current
+	// DeviceMode is the chunker's device mode: the chunker.device_mode
+	// its current process was launched in. The supervisor records it on a
+	// launched chunker only; "" means none (no chunker process recorded,
+	// or one recorded before the supervisor recorded modes).
+	DeviceMode config.ChunkerDeviceMode
+
+	// Device is a sidecar's selected device: the device its current
 	// process was launched on. The supervisor records it on a launched
-	// embedder only; nil means none (the embedder was not launched).
-	// The written state holds a copy.
+	// embedder, and on a chunker launched in a GPU device mode; nil means
+	// none. The written state holds a copy.
 	Device *supervise.SelectedDevice
 }
 
@@ -105,9 +112,37 @@ func SupervisorMIGDevice(gpuIndex, migIndex int) *supervise.SelectedDevice {
 	return &supervise.SelectedDevice{UUID: SupervisorFixtureMIGDevice, GPUIndex: gpuIndex, MIGDeviceIndex: &migIndex}
 }
 
+// SupervisorChunkerMIGDevice returns a MIG selected device with the
+// placeholder chunker UUID (SupervisorFixtureChunkerDevice): MIG device
+// migIndex on GPU gpuIndex.
+func SupervisorChunkerMIGDevice(gpuIndex, migIndex int) *supervise.SelectedDevice {
+	return &supervise.SelectedDevice{UUID: SupervisorFixtureChunkerDevice, GPUIndex: gpuIndex, MIGDeviceIndex: &migIndex}
+}
+
 // RunningEmbedderFixture returns a running embedder launched on device.
 func RunningEmbedderFixture(device *supervise.SelectedDevice) SupervisorChildFixture {
 	return SupervisorChildFixture{Name: supervise.ChildEmbedder, State: supervise.ChildRunning, Device: device}
+}
+
+// RunningChunkerFixture returns a running chunker launched in device
+// mode mode: on the CPU (device nil) in the cpu mode, on device in a GPU
+// mode.
+func RunningChunkerFixture(mode config.ChunkerDeviceMode, device *supervise.SelectedDevice) SupervisorChildFixture {
+	return SupervisorChildFixture{Name: supervise.ChildChunker, State: supervise.ChildRunning, DeviceMode: mode, Device: device}
+}
+
+// DeviceRefusedChunkerFixture returns the chunker the supervisor did not
+// launch in a GPU device mode because no device could be used:
+// not_started with reason (an internal/supervise ReasonChunkerDevice* or
+// ReasonDevice* text), no device mode, no device, and the listing due
+// to be taken again at backoff's next attempt.
+func DeviceRefusedChunkerFixture(reason string, backoff *supervise.BackoffState) SupervisorChildFixture {
+	return SupervisorChildFixture{
+		Name:    supervise.ChildChunker,
+		State:   supervise.ChildNotStarted,
+		Reason:  reason,
+		Backoff: backoff,
+	}
 }
 
 // DeviceRefusedEmbedderFixture returns the embedder the supervisor did
@@ -219,6 +254,7 @@ func BuildSupervisorState(f SupervisorStateFixture) (supervise.State, error) {
 			Backoff:          c.Backoff,
 			StartedDegraded:  c.StartedDegraded,
 			MissingSidecars:  missing,
+			DeviceMode:       c.DeviceMode,
 			Device:           copyDevice(c.Device),
 			UpdatedAt:        beat,
 		}

@@ -27,8 +27,9 @@
 #
 # Deployment validated: the sidecars the recall supervisor runs — the
 # embedder (TEI) on a GPU (a MIG device or a whole GPU; never on the CPU)
-# and the chunker (llama-server) on the CPU. Both MUST be live before this
-# target runs; release validation needs the embedder and the chunker.
+# and the chunker (llama-server) where chunker.device_mode puts it (the CPU
+# by default, or a GPU). Both MUST be live before this target runs; release
+# validation needs the embedder and the chunker.
 #
 # Runtime: the reachability probe returns in ~1s on a warm loopback backend
 # and fails fast within ~10s when a backend is missing. Full test-suite

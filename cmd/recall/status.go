@@ -40,6 +40,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/serve"
 )
@@ -545,10 +546,11 @@ func supervisorLastExit(e *availability.SupervisorChildExit) string {
 }
 
 // supervisorChildDetail renders a child's reason, serve's degraded start
-// ("started degraded, not ready: <sidecar>[, <sidecar>]"), the embedder's
-// device ("device <uuid> (GPU <i>[, MIG device <j>])") and pending
-// backoff ("backoff <delay>, next attempt at <time>"), joined by "; ", or
-// "-" when it has none of them.
+// ("started degraded, not ready: <sidecar>[, <sidecar>]"), where a
+// sidecar's current process runs (the chunker's "cpu" when its device
+// mode is cpu; a selected device as "device <uuid> (GPU <i>[, MIG device
+// <j>])") and pending backoff ("backoff <delay>, next attempt at
+// <time>"), joined by "; ", or "-" when it has none of them.
 func supervisorChildDetail(c availability.SupervisorChild) string {
 	var parts []string
 	if c.Reason != "" {
@@ -560,6 +562,9 @@ func supervisorChildDetail(c availability.SupervisorChild) string {
 			degraded += ", not ready: " + strings.Join(c.MissingSidecars, ", ")
 		}
 		parts = append(parts, degraded)
+	}
+	if c.DeviceMode == string(config.ChunkerDeviceModeCPU) {
+		parts = append(parts, string(config.ChunkerDeviceModeCPU))
 	}
 	if d := c.Device; d != nil {
 		where := fmt.Sprintf("GPU %d", d.GPUIndex)

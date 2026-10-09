@@ -29,7 +29,8 @@ once serve is up, even when they start first
 Then run the
 [post-provisioning check](#post-provisioning-check) and the
 [GPU proof](#gpu-proof), reading the embedder log as in
-[After a pod resume](#after-a-pod-resume).
+[After a pod resume](#after-a-pod-resume), and with the chunker in a GPU
+mode the [chunker GPU proof](#chunker-gpu-proof).
 
 ### Rebuilding the GPU embedding binary
 
@@ -368,7 +369,10 @@ duration strings such as `90s`, `10m` or `1h30m`.
 | `chunker.binary` | Absolute path of the chunking sidecar's executable | Required |
 | `chunker.model` | Absolute path of the chunking model; for a split model, its first part | Required |
 | `chunker.port` | Integer, 1-65535 | `8081` |
-| `chunker.args` | List of extra arguments, one non-empty item each | None |
+| `chunker.device_mode` | Where the chunker runs: `cpu`, `dedicated` (a GPU or MIG device of its own) or `shared` (the embedder's device). See [§5](#5-chunking-sidecar-chunker) | `cpu` |
+| `chunker.device` | One GPU or MIG device UUID as `nvidia-smi -L` prints it, only with `chunker.device_mode` `dedicated`, and never the same as `embedder.device`. Checked against `nvidia-smi -L` at every chunker launch: an unlisted device, or one that overlaps the embedder's, holds the chunker back (`not_started`) and is never replaced by another | None: at every chunker launch, the first device that does not overlap the embedder's (see [Device rule](#device-rule)) |
+| `chunker.runtime_lib_dir` | Absolute path of a CUDA runtime library directory; its own entries must include no `libcuda.so*` | None |
+| `chunker.args` | List of extra arguments, one non-empty item each, holding no llama-server device flag (see below) | None |
 | `readiness_bound` | Positive duration | `5m` |
 | `heartbeat_interval` | Positive duration | `10s` |
 | `heartbeat_staleness` | Positive duration, greater than `heartbeat_interval` | 3 × the effective `heartbeat_interval` (`30s` with the default interval) |
@@ -397,17 +401,27 @@ embedder:
 chunker:
   binary: <absolute path of llama-server>
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
+  # device_mode: dedicated
+  # runtime_lib_dir: <recall sidecar dir>/cuda-runtime
+  args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 ```
 
-`chunker.args` must keep the chunker on the CPU (`--n-gpu-layers 0`, plus
-`--device none` only when llama-server's `--help` lists `--device`; drop
-it from the examples otherwise, see [§5](#5-chunking-sidecar-chunker)) and
-cap its memory and threads:
+The supervisor owns the chunker's device: it adds llama-server's
+`--n-gpu-layers` itself and sets the chunker's `CUDA_VISIBLE_DEVICES` from
+`chunker.device_mode` (see [§5](#5-chunking-sidecar-chunker)). So
+`chunker.args` holds none of llama-server's device flags: `-ngl`,
+`--gpu-layers`, `--n-gpu-layers`, `-dev`, `--device`, `-mg`, `--main-gpu`,
+`-ts`, `--tensor-split`, `-sm` or `--split-mode`, as `<flag> <value>` or
+`<flag>=<value>`. In `cpu` mode only, `--n-gpu-layers 0` (or `-ngl` or
+`--gpu-layers` with `0`) and `--device none` (or `-dev none`) are accepted
+and change nothing. Any other device flag is refused (see
+[Refusal](#refusal)).
+
+`chunker.args` caps the chunker's memory and threads:
 
 - `--ctx-size 16384`: without it, llama-server sizes its context as the
   model's training context times its automatic slot count, which for this
-  model is tens of GB of RAM. Do not go below 16384. A chunking request
+  model is tens of GB of memory. Do not go below 16384. A chunking request
   larger than the context is refused (`request (<n> tokens) exceeds the
   available context size` in `chunker.log`); recall then splits it into
   smaller requests and logs it (see
@@ -415,9 +429,11 @@ cap its memory and threads:
 - `--parallel 1`: keeps the whole context in one slot.
 - `--threads 8`: without it, llama-server can start one thread per CPU it
   detects, which in a VM or container may be the physical host's count.
-  Size it to your host, well under its CPU count.
+  Size it to your host, well under its CPU count. It matters little in the
+  GPU modes.
 
-With these caps the chunker uses about 7 GB of RAM.
+With these caps the chunker uses about 7 GB of RAM in `cpu` mode, or about
+6 GB of its device's memory in a GPU mode.
 
 The `embedder.args` above are the ones to use for TEI's flashless GPU build
 on a 24 GB MIG device. With no `embedder.args`, TEI runs float16 at its
@@ -453,15 +469,21 @@ that comes first in this table, wherever the problems sit in the file:
 | `value of the wrong type` | `serve`, `embedder`, `chunker` or the whole file is not a mapping; an `args` key is not a list or holds a list or mapping item; or another value is a list or mapping instead of a single value |
 | `empty value` | A key with no value (`key:`, `null`, `~`, or blank text), or an empty `args` item |
 | `required key missing` | One of `embedder.binary`, `embedder.model`, `embedder.model_id`, `chunker.binary` or `chunker.model` is absent |
-| `path not absolute` | A path key (`serve.state_dir`, `log_dir`, `embedder.binary`, `embedder.model`, `embedder.runtime_lib_dir`, `chunker.binary` or `chunker.model`) is a relative path |
+| `path not absolute` | A path key (`serve.state_dir`, `log_dir`, `embedder.binary`, `embedder.model`, `embedder.runtime_lib_dir`, `chunker.binary`, `chunker.model` or `chunker.runtime_lib_dir`) is a relative path |
 | `port outside 1-65535` | `serve.mcp_port`, `embedder.port` or `chunker.port` is not an integer from 1 to 65535 |
 | `malformed duration` | A duration key does not hold a Go duration string |
 | `duration not positive` | A duration key is zero or negative |
 | `embedder.model_id is a local path, not a hub model ID` | `embedder.model_id` starts with `/`, `.` or `~` |
 | `embedder.device not a GPU or MIG UUID` | `embedder.device` is not exactly one `GPU-<uuid>` or `MIG-<uuid>` |
+| `chunker.device not a GPU or MIG UUID` | `chunker.device` is not exactly one `GPU-<uuid>` or `MIG-<uuid>` |
+| `chunker.device_mode not one of cpu, dedicated, shared` | `chunker.device_mode` holds another value |
 | `heartbeat_staleness not greater than heartbeat_interval` | The effective `heartbeat_staleness` does not exceed the effective `heartbeat_interval` |
 | `serve.mcp_port, embedder.port and chunker.port not distinct` | Two of the three effective ports are equal |
+| `chunker.device set without chunker.device_mode dedicated` | `chunker.device` is set while the effective `chunker.device_mode` is `cpu` or `shared` |
+| `chunker.device equals embedder.device; sharing the embedder's device is chunker.device_mode shared` | `chunker.device` and `embedder.device` name the same device, ignoring case |
+| `chunker.args holds a device flag chunker.device_mode does not allow` | `chunker.args` holds a llama-server device flag (see [Keys](#keys)) in `dedicated` or `shared` mode; in `cpu` mode, one other than `--n-gpu-layers 0` and `--device none` in any of their spellings, or a device flag with no value after it |
 | `embedder.runtime_lib_dir directly holds a libcuda.so* entry` | An entry directly in `embedder.runtime_lib_dir` has a name starting `libcuda.so`; subdirectories are not looked at, and a directory that cannot be listed passes this check |
+| `chunker.runtime_lib_dir directly holds a libcuda.so* entry` | The same check for `chunker.runtime_lib_dir` |
 
 A file that passes every check above can still be refused when it omits
 `serve.state_dir` and no default state directory resolves (see §1). The
@@ -553,7 +575,7 @@ every child `running`. With no exits recorded, it reads:
 ```
 supervisor: running, last heartbeat <time>
 CHILD     STATE    RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
-chunker   running  0                   -          -
+chunker   running  0                   -          cpu
 embedder  running  0                   -          device MIG-<uuid> (GPU 0, MIG device 0)
 serve     running  0                   -          -
 ```
@@ -568,8 +590,11 @@ embedder's `DETAIL` names the device it was launched on (here the first MIG
 device of GPU 0; a whole GPU shows as `device GPU-<uuid> (GPU <i>)`), and
 `--json` carries the same in the embedder's `device` object (`uuid`, `gpu_index`, and
 `mig_device_index` for a MIG device; see the
-[surface reference](../reference/surfaces.md#supervisor-block)). How to
-read other states:
+[surface reference](../reference/surfaces.md#supervisor-block)). A launched
+chunker's `DETAIL` says where it runs: `cpu` (here), or in the `dedicated`
+and `shared` modes its device in the embedder's form; `--json` carries its
+`device_mode` and, in a GPU mode, its `device` object. How to read other
+states:
 
 | Status shows | Meaning |
 |---|---|
@@ -588,6 +613,13 @@ read other states:
 | embedder `not_started`, `DETAIL` `nvidia-smi -L could not be run; backoff ...` | `nvidia-smi` could not be found, failed or did not finish (conditions: [device selection](../architecture/supervisor.md#16-sidecar-children)). `supervisor.log` has the cause; for a non-zero exit it quotes `nvidia-smi`'s first output line |
 | embedder `not_started`, `DETAIL` `nvidia-smi -L output is not in the recognised format; backoff ...` | The listing has a GPU or MIG line recall does not parse, such as the legacy `MIG-GPU-<uuid>/<gi>/<ci>` form (conditions: [device selection](../architecture/supervisor.md#16-sidecar-children)). `supervisor.log` names the line number and quotes the line |
 | embedder `DETAIL` `device <uuid> (GPU <i>[, MIG device <j>])` | The device the embedder's current process was launched on, as `nvidia-smi -L` lists it: its UUID, its GPU index and, for a MIG device, its MIG device index. The operator's GPU proof matches the embedder's process against this device |
+| chunker `DETAIL` `cpu` | The chunker's current process was launched in `cpu` mode: on the CPU, with `--n-gpu-layers 0` and every CUDA device hidden from it (an empty `CUDA_VISIBLE_DEVICES`) |
+| chunker `DETAIL` `device <uuid> (GPU <i>[, MIG device <j>])` | The chunker's current process was launched in the `dedicated` or `shared` mode on this device, in the embedder's form. The [chunker GPU proof](#chunker-gpu-proof) matches its process against this device |
+| chunker `running` or `waiting`, `DETAIL` `-` | The chunker's process was [adopted](#relaunch-and-adoption) from a launch that recorded no device mode. `recall supervise restart chunker` relaunches it under `chunker.device_mode` |
+| chunker `not_started` with one of the four embedder device reasons above | `chunker.device_mode` is `dedicated` or `shared`, and the embedder's device cannot be picked for the same reason; the chunker is not placed without it. Fix the cause as for the embedder |
+| chunker `not_started`, `DETAIL` `chunker.device is not listed by nvidia-smi -L; backoff ...` | `dedicated` mode: `nvidia-smi -L` does not list the device `chunker.device` names. The chunker is not run on another device; fix or remove the key, or restore the device |
+| chunker `not_started`, `DETAIL` `chunker.device overlaps the embedder's device; backoff ...` | `dedicated` mode: `chunker.device` is the embedder's device, a MIG device of it, or the GPU it is a MIG device of. Name another device, remove the key, or use `shared` mode |
+| chunker `not_started`, `DETAIL` `nvidia-smi -L lists no GPU or MIG device besides the embedder's; backoff ...` | `dedicated` mode with no `chunker.device`: every listed device overlaps the embedder's. Use `shared` mode on a host with one GPU, or `cpu` mode |
 | A child `stopped` | The child was stopped on purpose; it stays down until the next start |
 
 #### Post-provisioning check
@@ -599,7 +631,8 @@ port (default `8080`).
 1. **Every child is running.** `recall status --state-dir <serve.state_dir>`
    shows `supervisor: running` with a heartbeat no older than
    `heartbeat_staleness`, and `chunker`, `embedder` and `serve` all
-   `running`, as in the healthy start above.
+   `running`, as in the healthy start above. The chunker's `DETAIL`
+   matches `chunker.device_mode`: `cpu`, or a device in a GPU mode.
 2. **The embedder serves the configured model.** Both commands print the
    same hub ID, byte for byte (see [Model identity](#model-identity)):
 
@@ -906,8 +939,11 @@ The supervisor starts its children in this order:
    It is ready once `GET /info` on its port answers 2xx.
 2. **The chunker**, `chunker.binary`, run directly as
    `--model <chunker.model> --host 127.0.0.1 --port <chunker.port>` followed
-   by `chunker.args`. It is ready once `GET /health` on its port answers 2xx
-   (it answers 503 while the model loads).
+   by `chunker.args`, then `--n-gpu-layers 0` in `cpu` mode or
+   `--n-gpu-layers 999` in the `dedicated` and `shared` modes. In those two
+   modes the device is picked from `nvidia-smi -L` before every launch (see
+   [§5](#5-chunking-sidecar-chunker)). It is ready once `GET /health` on its
+   port answers 2xx (it answers 503 while the model loads).
 3. **serve**, launched as soon as both sidecars are ready. If
    `readiness_bound` (default `5m`, measured from the supervisor's start)
    expires first, serve is launched anyway and starts degraded: status shows
@@ -1050,13 +1086,17 @@ The chunker:
 
 | Variable | Value |
 |----------|-------|
+| `HOME` | Passed through, in every mode `cpu` included (a CUDA build without native kernels for its GPU compiles them at its first launch and keeps them in the driver's per-user cache, `~/.nv/ComputeCache`, for later launches) |
 | `PATH` | Fixed: `/usr/local/bin:/usr/bin:/bin` |
 | `LANG` | Fixed: `C.UTF-8` |
+| `LD_LIBRARY_PATH` | Derived: `chunker.runtime_lib_dir`, and nothing else; absent when the key is unset |
+| `CUDA_VISIBLE_DEVICES` | Derived from `chunker.device_mode`. `cpu`: set and empty, which hides every CUDA device, so even a CUDA build of llama-server sees none (a Vulkan or SYCL build ignores it, see [§5](#5-chunking-sidecar-chunker)). `dedicated` and `shared`: the UUID of the device chosen from `nvidia-smi -L` for this launch (see [Device rule](#device-rule)). Always set: in a GPU mode with no usable device the chunker is not launched |
 
-Only the embedder gets a library search path, and only
-`embedder.runtime_lib_dir`. No child's library search path ever includes a
-CUDA `compat` directory: nothing else can add one, and a `runtime_lib_dir`
-that directly holds a `libcuda.so*` entry is refused (see [Refusal](#refusal)).
+Only the sidecars get a library search path: the embedder only
+`embedder.runtime_lib_dir`, the chunker only `chunker.runtime_lib_dir`. No
+child's library search path ever includes a CUDA `compat` directory: nothing
+else can add one, and a `runtime_lib_dir` that directly holds a
+`libcuda.so*` entry is refused (see [Refusal](#refusal)).
 
 No Slack token variable reaches supervised serve, so the legacy Slack tail
 (§6) does not run under the supervisor. Foreground `recall serve` (§9)
@@ -2809,28 +2849,59 @@ offline without a GPU. It is not intended for production deployments.
 
 **Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class, in two split
 parts  
-**Server:** llama-server, on the CPU  
+**Server:** llama-server, on the CPU or a GPU, as `chunker.device_mode` says  
 **Port:** `chunker.port`, default `8081`, on `127.0.0.1`
 
-The [supervisor](#supervisor) launches the chunker on the CPU from the
-`chunker` keys of its [config file](#config-file) and keeps it running.
-Nothing in the supervisor forces llama-server onto the CPU, and the
-llama-server binary on a host may be a CUDA build, which by default puts
-model layers on the GPU. `chunker.args` must therefore include
-`--n-gpu-layers 0`, which keeps every layer on the CPU with either build
-(llama-server's `-ngl, --gpu-layers, --n-gpu-layers N` option). Add
-`--device none` only when llama-server's `--help` lists `--device`. The
-`--ctx-size`, `--parallel` and `--threads` caps are explained under
+The [supervisor](#supervisor) launches the chunker from the `chunker` keys
+of its [config file](#config-file) and keeps it running.
+`chunker.device_mode` says where it runs. The supervisor owns the device:
+it adds `--n-gpu-layers` after `chunker.args` and sets the chunker's
+`CUDA_VISIBLE_DEVICES` (see [Child environments](#child-environments)):
+
+| `chunker.device_mode` | Where the chunker runs | llama-server build |
+|---|---|---|
+| `cpu` (default) | On the CPU, with `--n-gpu-layers 0` and an empty `CUDA_VISIBLE_DEVICES`, which hides every CUDA device even from a CUDA build. The supervisor runs no `nvidia-smi` for it | The CPU build, or a CUDA build whose CUDA libraries resolve |
+| `dedicated` | On a GPU or MIG device of its own that does not overlap the embedder's: `chunker.device` when set, else picked at each launch (see [Device rule](#device-rule)). `--n-gpu-layers 999` | A CUDA build ([step 5](#step-5-cuda-chunker-only-for-a-gpu-mode)) |
+| `shared` | On the embedder's device, both resident at once. `--n-gpu-layers 999` | A CUDA build ([step 5](#step-5-cuda-chunker-only-for-a-gpu-mode)) |
+
+The supported chunker builds are llama.cpp's CPU build and a CUDA build.
+`CUDA_VISIBLE_DEVICES` hides CUDA devices only: a build on another GPU
+backend, such as Vulkan or SYCL, ignores it, so `cpu` mode cannot keep such
+a build off its GPU.
+
+Use `dedicated` on a host with a second GPU or MIG device, and `shared` on
+a host with one GPU whose memory holds both sidecars. On a 24 GB device
+the embedder with the `embedder.args` from [Config file](#config-file)
+takes about 2.6 GB and the chunker with the caps below about 6 GB, so both
+fit; under full load from
+both at once each slows down, but both keep making progress. On a device
+too small for both, use `cpu`. On a 24 GB MIG device a chunking request
+runs about 30 times faster on the GPU than on the CPU.
+
+A GPU mode never falls back. When no device can be used, the chunker is
+`not_started` with the reason in status (see [Health check](#health-check)),
+the supervisor retries under the restart backoff, serve starts degraded
+once `readiness_bound` expires, and ingest reports `chunking backend
+unavailable` until the chunker runs. The chunker is never launched on the
+CPU instead, and in `dedicated` mode never on the embedder's device. At
+each launch attempt that reaches device placement, `supervisor.log` gets
+`chunker: device_mode <mode>`, and in a GPU mode, once a device is chosen,
+`chunker: device <uuid> (GPU <i>[, MIG device <j>])`. An attempt held back
+by a [port conflict](#port-conflicts) ends before device placement and logs
+neither.
+
+The `--ctx-size`, `--parallel` and `--threads` caps are explained under
 [Config file](#config-file):
 
 ```yaml
 chunker:
-  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
+  # device_mode: cpu
+  args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 ```
 
-Confirm a CPU-only, capped start after the chunker reaches `running`.
-`chunker.log` (see [Logs](#logs)) is appended to across launches, so record
-its line count before the chunker is launched or restarted:
+Confirm the start after the chunker reaches `running`. `chunker.log` (see
+[Logs](#logs)) is appended to across launches, so record its line count
+before the chunker is launched or restarted:
 
 ```
 chunker_log_mark=$(wc -l 2>/dev/null < <log_dir>/chunker.log || echo 0)
@@ -2838,20 +2909,20 @@ chunker_log_mark=$(wc -l 2>/dev/null < <log_dir>/chunker.log || echo 0)
 
 Then, with `<pid>` the chunker's PID (the `pid=` in
 `ss -ltnp 'sport = :<chunker.port>'`, or the new PID that
-`recall supervise restart chunker` prints), all four checks must pass:
+`recall supervise restart chunker` prints), these three checks must pass in
+every mode:
 
-1. No CUDA, GPU or offload line in the log since the mark. This prints
-   nothing (if the log rotated, so it now holds fewer lines than the mark,
-   read the whole file instead):
+1. Status shows the mode: the chunker's `DETAIL` is `cpu` in `cpu` mode,
+   and `device <uuid> (GPU <i>[, MIG device <j>])` in a GPU mode.
+2. The process runs with the supervisor's device settings. The first
+   command prints `CUDA_VISIBLE_DEVICES=` with nothing after it in `cpu`
+   mode, and the device UUID from status in a GPU mode. The second prints
+   the command line, which ends `--n-gpu-layers 0` in `cpu` mode and
+   `--n-gpu-layers 999` in a GPU mode:
 
    ```
-   tail -n +"$((chunker_log_mark + 1))" <log_dir>/chunker.log | grep -i -E 'cuda|gpu|offload'
-   ```
-
-2. No CUDA library is mapped into the process. This prints nothing:
-
-   ```
-   grep -i cuda /proc/<pid>/maps
+   tr '\0' '\n' < /proc/<pid>/environ | grep '^CUDA_VISIBLE_DEVICES='
+   xargs -0 < /proc/<pid>/cmdline
    ```
 
 3. `GET /props` reports the configured caps: `n_ctx` 16384 and
@@ -2862,6 +2933,8 @@ Then, with `<pid>` the chunker's PID (the `pid=` in
      | python3 -c 'import json,sys; p=json.load(sys.stdin); print(p["default_generation_settings"]["n_ctx"], p["total_slots"])'
    ```
 
+In `cpu` mode two more checks must pass:
+
 4. The chunker's memory is well under the host's memory limit: its `VmRSS`
    is roughly the model's size plus a GB or two (about 7 GB with the
    caps above), not tens of GB:
@@ -2870,9 +2943,28 @@ Then, with `<pid>` the chunker's PID (the `pid=` in
    grep VmRSS /proc/<pid>/status
    ```
 
-A failed check means `chunker.args` is wrong or not applied: fix it, then run
-`recall supervise stop` and the start command (the supervisor reads its
-config only at start).
+5. Nothing of the GPU is in use. With the CPU build, no CUDA, GPU or
+   offload line is in the log since the mark, and no CUDA library is
+   mapped into the process. Both commands print nothing (if the log
+   rotated, so it now holds fewer lines than the mark, read the whole file
+   instead):
+
+   ```
+   tail -n +"$((chunker_log_mark + 1))" <log_dir>/chunker.log | grep -i -E 'cuda|gpu|offload'
+   grep -i cuda /proc/<pid>/maps
+   ```
+
+   A CUDA build loads its CUDA libraries in `cpu` mode too, so neither
+   command applies to it. For a CUDA build, check 2's empty
+   `CUDA_VISIBLE_DEVICES` is the proof, and the "Processes" table of plain
+   `nvidia-smi` lists no `llama-server` process.
+
+In a GPU mode, run the [chunker GPU proof](#chunker-gpu-proof) instead of
+checks 4 and 5.
+
+A failed check means `chunker.device_mode` or `chunker.args` is wrong or not
+applied: fix it, then run `recall supervise stop` and the start command (the
+supervisor reads its config only at start).
 
 `chunker.model` is the model's first part; llama-server finds and loads the
 other part itself. The parts stay as [provisioning](#provisioning) downloads
@@ -2995,12 +3087,16 @@ Provisioning puts in place exactly what the two sidecars need, in this order:
    embedding binary on the system's CUDA runtime;
 3. [a CUDA runtime of 12.8 or later](#step-3-cuda-runtime-only-if-step-2-failed),
    only if step 2 failed, then the GPU attempt and proof again;
-4. [the chunking model](#step-4-chunking-model), as its split parts.
+4. [the chunking model](#step-4-chunking-model), as its split parts;
+5. [a CUDA build of the chunker](#step-5-cuda-chunker-only-for-a-gpu-mode),
+   only to run the chunker on a GPU (`chunker.device_mode` `dedicated` or
+   `shared`), then the [chunker GPU proof](#chunker-gpu-proof).
 
 The procedure is repeatable and idempotent: each step starts by checking
 whether it is already done, and a finished step changes nothing when run
-again. It reuses the sidecar binaries already on the host and leaves no
-archives and no build intermediates. It is the only thing that downloads
+again. It reuses the sidecar binaries already on the host, except the CUDA
+chunker step 5 fetches or builds, and leaves no archives and no build
+intermediates. It is the only thing that downloads
 anything; starting a sidecar never does. The [rules](#provisioning-rules)
 the steps follow are listed after them.
 
@@ -3014,7 +3110,7 @@ file:
 |-------------|------------|
 | `<recall sidecar dir>` | A recall-owned directory for the models and, if fetched, the CUDA runtime. Put it outside the state directory and outside every checkout, on the filesystem that holds the state directory |
 | `<embedder binary>` | The GPU build of TEI's `text-embeddings-router` already on the host (`embedder.binary`); the README's install step 3 shows which build fits which GPU and how to build it |
-| `<chunker binary>` | llama-server already on the host (`chunker.binary`), such as llama.cpp's prebuilt CPU release archive (README install step 3) |
+| `<chunker binary>` | llama-server already on the host (`chunker.binary`), such as llama.cpp's prebuilt CPU release archive (README install step 3). Step 5 replaces it with a CUDA build for a GPU mode |
 | `<serve.state_dir>` | The supervised state directory (see [Supervised state directory](#supervised-state-directory)) |
 | `<log_dir>` | The supervisor's log directory (see [Logs](#logs)) |
 
@@ -3026,6 +3122,8 @@ Provisioning creates this layout:
   chunker/        the chunking model's two parts; chunker.model is the first
   cuda-runtime/   embedder.runtime_lib_dir; only if step 3 runs
   cuda-download/  step 3's archives; transient, deleted by step 3
+  llama-cuda/     the CUDA build of llama-server; only if step 5 runs
+  chunker-build/  step 5's CUDA toolkit, source and build; transient, deleted by step 5
 ```
 
 Check before step 1:
@@ -3033,8 +3131,8 @@ Check before step 1:
 - `curl`, `python3`, `tar` with xz support and `ldd` are installed.
 - `nvidia-smi` is found on the supervisor's minimal `PATH`. The supervisor
   finds it only there, with no fixed-location fallback; when it is missing,
-  the embedder is never launched (`nvidia-smi -L could not be run`). This
-  must print a path:
+  neither the embedder nor a chunker in a GPU mode is ever launched
+  (`nvidia-smi -L could not be run`). This must print a path:
 
   ```
   env -i PATH=/usr/local/bin:/usr/bin:/bin sh -c 'command -v nvidia-smi'
@@ -3090,9 +3188,10 @@ echo 'embedding_model: Qwen/Qwen3-Embedding-0.6B' > <serve.state_dir>/model_conf
 Then fill in `supervisor.yaml` (see [Config file](#config-file)) for the
 layout above. Leave `embedder.runtime_lib_dir` and `embedder.device` unset,
 set the embedder's dtype and batch arguments (see
-[Config file](#config-file) for why), and keep the chunker on the CPU with
-its memory and thread caps (see [Config file](#config-file) and
-[§5](#5-chunking-sidecar-chunker); size `--threads` to your host):
+[Config file](#config-file) for why), and leave the chunker in its default
+`cpu` mode, with its memory and thread caps (see [Config file](#config-file)
+and [§5](#5-chunking-sidecar-chunker); size `--threads` to your host).
+Step 5 moves it to a GPU:
 
 ```yaml
 embedder:
@@ -3104,7 +3203,7 @@ embedder:
 chunker:
   binary: <chunker binary>
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
+  args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 ```
 
 ### Disk pre-flight
@@ -3133,6 +3232,8 @@ df -h <recall sidecar dir>
 | 2. GPU attempt and proof | 0 GB (downloads nothing) | 8.6 + 0 = **8.6 GB** |
 | 3. CUDA runtime | 2.0 GB: about 1 GB of archives plus about 1 GB of extracted libraries | 8.6 + 2.0 = **10.6 GB** |
 | 4. Chunking model | 5.4 GB | 8.6 + 5.4 = **14.0 GB** |
+| 5. CUDA chunker, built from source | 5.0 GB: about 1 GB of CUDA archives, about 3 GB of extracted toolkit and about 1 GB of llama.cpp source and build files | 8.6 + 5.0 = **13.6 GB** |
+| 5. CUDA chunker, prebuilt | 0.2 GB | 8.6 + 0.2 = **8.8 GB** |
 
 `Avail` already reflects the earlier steps, so each step only adds its own
 size. When `Avail` is below the step's requirement, the step does not run:
@@ -3152,6 +3253,7 @@ file.
 | Embedding model | about 1.2 GB |
 | Chunking model | about 5.4 GB, in two parts |
 | CUDA runtime | about 1 GB, only if step 3 fetched it |
+| CUDA chunker | about 0.2 GB, only if step 5 installed it |
 | Database | about 0.5 GB at 50,000 messages |
 | Logs | at most 0.1 GB |
 
@@ -3159,7 +3261,8 @@ The CUDA runtime's archives (about 1 GB) exist only during step 3, beside the
 embedding model and the extracted libraries: about 3.2 GB in all. The peak
 added use is therefore the final footprint of the models and runtime: about
 **7.6 GB with the CUDA runtime** and about **6.6 GB without**, before
-database growth.
+database growth. A source build in step 5 adds about 5 GB on top of that
+while it runs and leaves about 0.2 GB.
 
 ### Step 1: embedding model
 
@@ -3412,15 +3515,179 @@ chunker with the other children:
 ```
 
 The chunker shows `waiting` while the model loads, then `running`. Then
-run [§5](#5-chunking-sidecar-chunker)'s checks to confirm it started
-CPU-only with its caps.
+run [§5](#5-chunking-sidecar-chunker)'s checks to confirm it started on the
+CPU with its caps.
+
+### Step 5: CUDA chunker (only for a GPU mode)
+
+Skip this step to keep the chunker in `cpu` mode. To run it on a GPU
+(`chunker.device_mode` `dedicated` or `shared`, see
+[§5](#5-chunking-sidecar-chunker)), `chunker.binary` must be a CUDA build of
+llama-server. This step installs one in `<recall sidecar dir>/llama-cuda`:
+llama.cpp's prebuilt CUDA archive where it runs on the host, otherwise a
+build from source, without root. The step is done when
+`<recall sidecar dir>/llama-cuda/llama-server` exists and its libraries
+resolve (step 5.3). Set the variables. `<tag>` is a llama.cpp release tag,
+such as the CPU build's `b11026` from the README:
+
+```
+dst=<recall sidecar dir>/llama-cuda
+src=<recall sidecar dir>/chunker-build
+tag=<tag>
+```
+
+1. **The prebuilt archive.** Pre-flight: **8.8 GB** free. Fetch the
+   release's CUDA archive and check whether its libraries resolve on this
+   host:
+
+   ```
+   mkdir -p "$dst"
+   curl -fsSL "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-ubuntu-cuda-12.8-x64.tar.gz" | tar -xz -C "$dst" --strip-components=1
+   env -i PATH=/usr/local/bin:/usr/bin:/bin ldd -r "$dst/llama-server" "$dst/libggml-cuda.so" | grep -E 'not found|compat'
+   ```
+
+   Nothing printed means it runs here: go to step 5.4. When the only lines
+   name a CUDA library (`libcudart.so.12`, `libcublas.so.12` or
+   `libcublasLt.so.12`) as `not found`, the archive runs with a CUDA
+   runtime directory: go to step 5.3. These archives are built against
+   glibc 2.38, so on an older system, such as Ubuntu 22.04 with glibc 2.35,
+   lines read `` version `GLIBC_2.38' not found ``. Then remove the
+   archive's files and build from source (step 5.2):
+
+   ```
+   rm -rf -- "$dst"
+   ```
+
+2. **Build from source.** Pre-flight: **13.6 GB** free. The build needs
+   `git`, `cmake` 3.18 or later, `ninja`, a C++17 compiler such as gcc 11
+   and `patchelf`. Set the source variables. `<release>` is a CUDA release
+   of 12.8 or later with a `redistrib_<release>.json` manifest, preferably
+   the one step 3 fetched; `<arch>` is the GPU's `compute_cap` without the
+   dot (`nvidia-smi --query-gpu=compute_cap --format=csv`), such as `120`
+   for Blackwell or `89` for Ada Lovelace:
+
+   ```
+   release=<release>
+   arch=<arch>
+   base=https://developer.download.nvidia.com/compute/cuda/redist
+   ```
+
+   Fetch the parts of the CUDA toolkit the build needs into
+   `$src/toolkit`, the same way step 3 fetches the runtime, and link
+   `lib64` to `lib`, where `nvcc` looks for its libraries:
+
+   ```
+   (
+     set -euo pipefail
+     mkdir -p "$src/toolkit" "$src/download"
+     curl -fsS "$base/redistrib_$release.json" \
+       | python3 -c 'import json,sys; d=json.load(sys.stdin); print("\n".join(d[k]["linux-x86_64"]["relative_path"] for k in ("cuda_nvcc","cuda_cudart","cuda_cccl","libcublas","cuda_profiler_api","cuda_nvrtc")))' \
+       | while IFS= read -r p; do
+           curl -fsSL --retry 3 -o "$src/download/$(basename "$p")" "$base/$p"
+         done
+     for a in "$src"/download/*.tar.xz; do
+       tar -xJf "$a" -C "$src/toolkit" --strip-components=1
+     done
+     ln -sfn lib "$src/toolkit/lib64"
+     rm -- "$src"/download/*.tar.xz
+     rmdir -- "$src/download"
+   )
+   ```
+
+   Build llama-server at the release tag. On a host that is already
+   serving, keep the build at low priority with a modest job count:
+
+   ```
+   (
+     set -eu
+     git clone --depth 1 --branch "$tag" https://github.com/ggml-org/llama.cpp "$src/llama.cpp"
+     cmake -S "$src/llama.cpp" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+       -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$arch" \
+       -DCMAKE_CUDA_COMPILER="$src/toolkit/bin/nvcc" -DCUDAToolkit_ROOT="$src/toolkit" \
+       -DLLAMA_CURL=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+     nice -n 19 ninja -C "$src/build" -j 4 llama-server
+   )
+   ```
+
+   Copy the build's `bin` directory to `$dst` and point each binary's
+   library search path at its own directory: the build's points into the
+   build tree. Then delete the toolkit, source and build:
+
+   ```
+   (
+     set -eu
+     mkdir -p "$dst"
+     cp -a "$src/build/bin/." "$dst/"
+     for f in "$dst"/llama-server "$dst"/*.so*; do
+       [ -L "$f" ] || patchelf --set-rpath '$ORIGIN' "$f"
+     done
+     rm -rf -- "$src"
+   )
+   ```
+
+   If a block fails, fix the cause, run `rm -rf -- "$src"`, and start
+   this part again.
+3. **Check the libraries.** At run time the CUDA build needs
+   `libcudart.so.12`, `libcublas.so.12` and `libcublasLt.so.12`. Check that
+   they resolve on the system runtime, with nothing printed:
+
+   ```
+   env -i PATH=/usr/local/bin:/usr/bin:/bin ldd -r "$dst/llama-server" "$dst/libggml-cuda.so" | grep -E 'not found|compat'
+   ```
+
+   If they do not, use a CUDA runtime directory of 12.8 or later, such as
+   step 3's `<recall sidecar dir>/cuda-runtime` (it holds all three), and
+   check again with it:
+
+   ```
+   env -i PATH=/usr/local/bin:/usr/bin:/bin LD_LIBRARY_PATH=<recall sidecar dir>/cuda-runtime ldd -r "$dst/llama-server" "$dst/libggml-cuda.so" | grep -E 'not found|compat'
+   ```
+
+   Then set `chunker.runtime_lib_dir` to that directory below. Never use a
+   `compat` directory (see [No `compat` directory](#no-compat-directory)).
+4. **Configure and start.** A first install from the README skips this
+   part: its step 5 sets these chunker keys as it writes the whole
+   `supervisor.yaml`, and its step 7 starts the supervisor for the first
+   time. Otherwise point `chunker.binary` at the CUDA build, set the mode,
+   and remove any device flag from `chunker.args` (see
+   [Config file](#config-file)):
+
+   ```yaml
+   chunker:
+     binary: <recall sidecar dir>/llama-cuda/llama-server
+     model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
+     device_mode: dedicated            # or shared on a host with one GPU
+     # runtime_lib_dir: <recall sidecar dir>/cuda-runtime   # only if step 5.3 needed it
+     args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
+   ```
+
+   The supervisor reads its config only at start. Stop it, take the
+   "before" reading of the device's memory while the chunker is not
+   running, and start it again:
+
+   ```
+   recall supervise stop
+   nvidia-smi
+   ~/.local/bin/recall-supervise-start
+   ```
+
+   Wait for the chunker to show `running`, then run
+   [§5](#5-chunking-sidecar-chunker)'s checks 1 to 3 and the
+   [chunker GPU proof](#chunker-gpu-proof). A `not_started` chunker names
+   its reason in status (see [Health check](#health-check)).
+
+The CUDA build also runs in `cpu` mode, with `--n-gpu-layers 0` and every
+CUDA device hidden, as long as its CUDA libraries resolve. To move the
+chunker back to the CPU, remove `chunker.device_mode` (or set it to `cpu`)
+and restart the supervisor.
 
 ### GPU proof
 
 The GPU proof shows that the embedder serves from the GPU device the
 supervisor picked. Record all three checks as evidence in the rollout notes
 or the ticket (device UUIDs and readings never go into a tracked file). All
-three must pass.
+three must pass. A chunker in a GPU mode has its own
+[chunker GPU proof](#chunker-gpu-proof).
 
 1. **The embedder log names CUDA.** The embedder's log (`embedder.log`, see
    [Logs](#logs)) is appended to across launches, so earlier launches' lines
@@ -3521,6 +3788,55 @@ launch:
   `Memory-Usage` in the upper table.
 - **The test embed** is check 3, unchanged.
 
+#### Chunker GPU proof
+
+In the `dedicated` and `shared` modes, the chunker GPU proof shows that
+the chunker serves from the device the supervisor picked. Record its
+evidence as for the embedder's proof. It needs a plain `nvidia-smi`
+reading taken while the chunker was not running (step 5.4 takes it), except
+where noted after the checks.
+llama-server may print no CUDA or offload line at its default log level,
+so the proof never reads `chunker.log`: it reads the device from status
+and `nvidia-smi`. All four checks must pass.
+
+1. **Status names the device.** The chunker is `running`, with `DETAIL`
+   `device <uuid> (GPU <i>[, MIG device <j>])`; in
+   `recall status --state-dir <serve.state_dir> --json`, its `device_mode`
+   and `device` object (`uuid`, `gpu_index`, `mig_device_index`). Confirm
+   with `nvidia-smi -L` that this UUID is listed there. In `shared` mode it
+   is the embedder's device. In `dedicated` mode it is not the embedder's
+   device, not the GPU the embedder's MIG device belongs to, and not a MIG
+   device of the GPU the embedder runs on whole.
+2. **A `llama-server` process uses the device.** Run plain `nvidia-smi`:
+
+   ```
+   nvidia-smi
+   ```
+
+   Its "Processes" table lists a `llama-server` process on GPU `<i>`, using
+   roughly 6 GB with the caps in [Config file](#config-file). For a MIG
+   device, the process's `GI ID` is the one the "MIG devices" table shows
+   for GPU `<i>` and `MIG Dev` `<j>`. That device's used `Memory-Usage` (its
+   row in the "MIG devices" table, or for a whole GPU its row in the upper
+   table) has risen since the "before" reading by roughly those 6 GB in
+   `dedicated` mode, and in `shared` mode by the chunker's and the
+   embedder's together, about 9 GB with the documented arguments.
+3. **A completion runs.** A short warm-up request prints a number greater
+   than 0, the tokens it generated, and the chunker stays `running`:
+
+   ```
+   curl -fsS http://127.0.0.1:<chunker.port>/completion -H 'Content-Type: application/json' -d '{"prompt":"recall GPU proof","n_predict":8}' \
+     | python3 -c 'import json,sys; print(json.load(sys.stdin)["tokens_predicted"])'
+   ```
+
+4. **The caps hold.** `GET /props` prints `16384 1`
+   ([§5](#5-chunking-sidecar-chunker)'s check 3).
+
+With no "before" reading, after a [pod resume](#pod-resume) or a first
+install from the README, check 2's device must use at least roughly 6 GB
+for the chunker, about 9 GB with the embedder in `shared` mode; the other
+checks are unchanged.
+
 ### Provisioning rules
 
 #### Device rule
@@ -3538,8 +3854,28 @@ launch:
 - The supervisor never runs a CPU build of the embedder and never falls back
   to the CPU. TEI's own CPU fallback inside its process is caught by the
   [GPU proof](#gpu-proof).
+- The chunker follows `chunker.device_mode`. In `cpu` mode no listing is
+  taken. In the GPU modes, at every chunker launch the supervisor runs
+  `nvidia-smi -L` once and first works out the embedder's pick from that
+  listing by the rule above; when that fails, the chunker is held back with
+  the embedder's reason.
+  - `shared`: the chunker gets the embedder's pick.
+  - `dedicated` with `chunker.device` set: that device, only if the
+    listing names it and it does not overlap the embedder's pick.
+  - `dedicated` without `chunker.device`: the first device that does not
+    overlap the embedder's pick, taking the MIG devices in listing order,
+    then the whole GPUs that have no MIG device. A GPU with MIG devices is
+    never picked whole.
+
+  Two devices overlap when they are the same device, or one is a MIG
+  device of the other. Two MIG devices of one GPU do not overlap, so
+  `dedicated` works on a host with two MIG devices of one GPU. A chunker
+  that cannot be placed is `not_started` with the reason in status (see the
+  [health check](#health-check) table), checked again at each relaunch
+  attempt under the restart backoff, and never moved to the CPU or, in
+  `dedicated` mode, to the embedder's device.
 - No device UUID is written anywhere but your own `supervisor.yaml`, and
-  only when you set the override.
+  only when you set an override.
 
 #### CUDA runtime fallback
 
@@ -3559,9 +3895,10 @@ binary is rebuilt on another machine, an
 No child's library search path ever includes a CUDA `compat` directory. A
 `compat` directory holds a forward-compatibility `libcuda` that overrides the
 host driver's own and breaks GPU start-up when the two do not match. The
-supervisor gives only the embedder a library search path, and only
-`embedder.runtime_lib_dir`; it refuses a `runtime_lib_dir` that directly
-holds a `libcuda.so*` entry (see [Refusal](#refusal)). Never point
+supervisor gives only the sidecars a library search path, and only their
+own `runtime_lib_dir` (`embedder.runtime_lib_dir`,
+`chunker.runtime_lib_dir`); it refuses either when it directly holds a
+`libcuda.so*` entry (see [Refusal](#refusal)). Never point a
 `runtime_lib_dir` at a `compat` directory and never copy `libcuda.so*` into
 it.
 
@@ -4113,7 +4450,8 @@ This command:
    unreachable.
 2. Builds the `recall` binary.
 3. Runs the release-tagged acceptance suite against the live sidecars the
-   supervisor runs: the embedder on the GPU and the chunker on the CPU.
+   supervisor runs: the embedder on the GPU and the chunker where
+   `chunker.device_mode` puts it (the CPU by default, or a GPU).
 
 Override endpoints or the drain budget when `embedder.port` or
 `chunker.port` is not the default, or a slower box needs more time:

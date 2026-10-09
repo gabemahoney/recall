@@ -13,7 +13,8 @@ package supervise
 //     environment, only when set and non-empty;
 //   - derived: computed by the supervisor from supervisor.yaml or from the
 //     launch (the entry's From names the source), and absent when that
-//     source is empty.
+//     source is empty, unless the entry is KeepEmpty: then it is set to
+//     the empty string (the chunker's CUDA_VISIBLE_DEVICES in cpu mode).
 //
 // There is no prefix matching. The global state-directory variable is not
 // listed: serve receives its state directory as an explicit --state-dir
@@ -34,12 +35,29 @@ package supervise
 // the CLI resolve the same file. Both name a path, never a secret, and
 // the supervisor never opens the file.
 //
-// Library search path: only the embedder's allowlist has one
-// (EmbedderLibraryPathEnvVar), set only when embedder.runtime_lib_dir is
-// configured and then to that directory alone. No other entry can carry a
-// library directory, so no child's library search path includes a CUDA
-// compat directory (the config loader refuses a runtime_lib_dir that
-// directly holds a libcuda.so* entry, which every compat directory does).
+// Library search path: only the sidecars' allowlists have one. The
+// embedder's (EmbedderLibraryPathEnvVar) is set only when
+// embedder.runtime_lib_dir is configured and then to that directory
+// alone; the chunker's (ChunkerLibraryPathEnvVar) likewise only from
+// chunker.runtime_lib_dir. No other entry can carry a library directory,
+// so no child's library search path includes a CUDA compat directory (the
+// config loader refuses either runtime_lib_dir when it directly holds a
+// libcuda.so* entry, which every compat directory does).
+//
+// Devices: the embedder's CUDA_VISIBLE_DEVICES (EmbedderDeviceEnvVar) is
+// always the device chosen at its launch (device.go). The chunker's
+// (ChunkerDeviceEnvVar) is the device chosen at its launch in a GPU mode,
+// and set to the empty string in cpu mode, which hides every CUDA device,
+// so even a CUDA build of the chunker sees none. It hides only CUDA
+// devices: a build on another GPU backend (Vulkan, SYCL) ignores it, so
+// the supported chunker builds are llama.cpp's CPU build and a CUDA
+// build. Serve gets neither.
+//
+// Home: the embedder and the chunker each get HOME (pass-through), so the
+// driver's per-user compute cache (~/.nv/ComputeCache) persists across
+// launches: a CUDA build without native kernels for the GPU compiles them
+// at its first launch and reuses them afterwards. The chunker gets HOME
+// in every mode, cpu included.
 //
 // Offline embedder: HF_ENDPOINT is fixed to EmbedderHFEndpoint, a closed
 // loopback URL, so every model-hub lookup outside the recall-owned cache
@@ -77,6 +95,17 @@ const (
 	EmbedderDeviceEnvVar = "CUDA_VISIBLE_DEVICES"
 )
 
+// Chunker environment variable names.
+const (
+	// ChunkerLibraryPathEnvVar is the dynamic loader's library search
+	// path, set for the chunker only from chunker.runtime_lib_dir.
+	ChunkerLibraryPathEnvVar = "LD_LIBRARY_PATH"
+
+	// ChunkerDeviceEnvVar restricts the chunker to the device chosen at
+	// launch in a GPU mode; empty in cpu mode, hiding every CUDA device.
+	ChunkerDeviceEnvVar = "CUDA_VISIBLE_DEVICES"
+)
+
 // EnvSource names where a derived entry's value comes from.
 type EnvSource string
 
@@ -91,9 +120,14 @@ const (
 	// EnvFromRuntimeLibDir: embedder.runtime_lib_dir; absent when unset.
 	EnvFromRuntimeLibDir EnvSource = "embedder.runtime_lib_dir"
 
-	// EnvFromDevice: the device the DeviceResolver chose for this launch.
-	// The embedder is never launched without one (see device.go); the
-	// other children never get this entry.
+	// EnvFromChunkerRuntimeLibDir: chunker.runtime_lib_dir; absent when
+	// unset.
+	EnvFromChunkerRuntimeLibDir EnvSource = "chunker.runtime_lib_dir"
+
+	// EnvFromDevice: the device chosen for this launch of the child being
+	// built (see device.go). The embedder is never launched without one;
+	// the chunker has one in a GPU mode and none ("") in cpu mode; serve
+	// never gets this entry.
 	EnvFromDevice EnvSource = "device"
 )
 
@@ -112,6 +146,10 @@ type EnvEntry struct {
 
 	// From, when set, derives the value from that source (EnvValues).
 	From EnvSource
+
+	// KeepEmpty sets a derived entry even when its value is empty, as
+	// "NAME=". Without it an empty derived value leaves the entry out.
+	KeepEmpty bool
 }
 
 // ServeEnvAllowlist is the complete definition of serve's environment
@@ -146,10 +184,19 @@ var EmbedderEnvAllowlist = []EnvEntry{
 }
 
 // ChunkerEnvAllowlist is the complete definition of the chunker's
-// environment: fixed values only, and no library search path.
+// environment: HOME, fixed values, the library search path from
+// chunker.runtime_lib_dir, and the device chosen at launch, always set
+// (empty in cpu mode, hiding every CUDA device). HOME is passed in every
+// mode, as for the embedder, so a CUDA build of the chunker without native
+// kernels for its GPU keeps the driver's compute cache
+// (~/.nv/ComputeCache) across launches instead of recompiling them at
+// each; nothing else is taken from the supervisor.
 var ChunkerEnvAllowlist = []EnvEntry{
+	{Name: "HOME", PassThrough: true},
 	{Name: "PATH", Value: ServeEnvPath},
 	{Name: "LANG", Value: ServeEnvLang},
+	{Name: ChunkerLibraryPathEnvVar, From: EnvFromChunkerRuntimeLibDir},
+	{Name: ChunkerDeviceEnvVar, From: EnvFromDevice, KeepEmpty: true},
 }
 
 // LoopbackURL returns http://127.0.0.1:<port>, the URL serve is given for
@@ -160,13 +207,14 @@ func LoopbackURL(port int) string {
 
 // EnvValues returns the derived-entry values for one launch from the
 // supervisor config and the device chosen for it ("" when none). An
-// empty value means the derived entry is absent.
+// empty value means the derived entry is absent, unless it is KeepEmpty.
 func EnvValues(cfg config.SupervisorConfig, device string) map[EnvSource]string {
 	return map[EnvSource]string{
-		EnvFromEmbedderPort:  LoopbackURL(cfg.Embedder.Port),
-		EnvFromChunkerPort:   LoopbackURL(cfg.Chunker.Port),
-		EnvFromRuntimeLibDir: cfg.Embedder.RuntimeLibDir,
-		EnvFromDevice:        device,
+		EnvFromEmbedderPort:         LoopbackURL(cfg.Embedder.Port),
+		EnvFromChunkerPort:          LoopbackURL(cfg.Chunker.Port),
+		EnvFromRuntimeLibDir:        cfg.Embedder.RuntimeLibDir,
+		EnvFromChunkerRuntimeLibDir: cfg.Chunker.RuntimeLibDir,
+		EnvFromDevice:               device,
 	}
 }
 
@@ -180,7 +228,7 @@ func BuildEnvironment(allowlist []EnvEntry, lookup func(string) (string, bool), 
 	for _, e := range allowlist {
 		switch {
 		case e.From != "":
-			if v := derived[e.From]; v != "" {
+			if v := derived[e.From]; v != "" || e.KeepEmpty {
 				env = append(env, e.Name+"="+v)
 			}
 		case e.PassThrough:
@@ -207,7 +255,9 @@ func EmbedderEnvironment(cfg config.SupervisorConfig, device string, lookup func
 }
 
 // ChunkerEnvironment builds the chunker's environment from
-// ChunkerEnvAllowlist.
-func ChunkerEnvironment(cfg config.SupervisorConfig, lookup func(string) (string, bool)) []string {
-	return BuildEnvironment(ChunkerEnvAllowlist, lookup, EnvValues(cfg, ""))
+// ChunkerEnvAllowlist for a launch on device: the UUID the
+// ChunkerDeviceResolver chose in a GPU mode, or "" in cpu mode (an empty
+// ChunkerDeviceEnvVar, hiding every CUDA device).
+func ChunkerEnvironment(cfg config.SupervisorConfig, device string, lookup func(string) (string, bool)) []string {
+	return BuildEnvironment(ChunkerEnvAllowlist, lookup, EnvValues(cfg, device))
 }

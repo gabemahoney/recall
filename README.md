@@ -43,8 +43,10 @@ STATE="$HOME/.local/share/recall"              # recall's default state director
 - **Disk and memory:** 17 GB free for `$SIDECARS` and `$STATE` (6.6 GB of
   models, 1 GB of CUDA runtime if fetched, the 8 GB floor recall keeps free,
   and about 0.5 GB of database per 50,000 messages; see
-  [Disk pre-flight](docs/operator/setup.md#disk-pre-flight)). 16 GB of RAM or
-  more: the chunker takes about 7 GB, the embedder 3 GB plus 3 GB on its GPU.
+  [Disk pre-flight](docs/operator/setup.md#disk-pre-flight)), plus about 5 GB
+  while a GPU chunker is built from source. 16 GB of RAM or more: the
+  chunker takes about 7 GB on the CPU (or about 6 GB on its GPU instead), the
+  embedder 3 GB plus 3 GB on its GPU.
 
 ### 2. Install recall
 
@@ -85,13 +87,42 @@ mkdir -p "$SIDECARS/bin" && cp target/release/text-embeddings-router "$SIDECARS/
 
 **Chunker:** llama.cpp's prebuilt CPU `llama-server`
 ([§5](docs/operator/setup.md#5-chunking-sidecar-chunker)); build `b11026` is
-proven live. Keep `--device none` in step 5 only if the second line prints
-more than 0:
+proven live:
 
 ```
 curl -fsSL https://github.com/ggml-org/llama.cpp/releases/download/b11026/llama-b11026-bin-ubuntu-x64.tar.gz | tar -xz -C "$SIDECARS"
-"$SIDECARS/llama-b11026/llama-server" --help | grep -c -- '--device'
 ```
+
+**GPU chunker (optional):** the chunker runs on the CPU by default. To run
+it on a second GPU or MIG device (`chunker.device_mode: dedicated`) or on
+the embedder's (`shared`), it needs a CUDA build of `llama-server` in its
+own directory. Try the prebuilt one; nothing printed means it runs here:
+
+```
+mkdir -p "$SIDECARS/llama-cuda" && curl -fsSL https://github.com/ggml-org/llama.cpp/releases/download/b11026/llama-b11026-bin-ubuntu-cuda-12.8-x64.tar.gz | tar -xz -C "$SIDECARS/llama-cuda" --strip-components=1
+env -i PATH=/usr/local/bin:/usr/bin:/bin ldd -r "$SIDECARS/llama-cuda/llama-server" "$SIDECARS/llama-cuda/libggml-cuda.so" | grep -E 'not found|compat'
+```
+
+The prebuilt CUDA archives need glibc 2.38, so on Ubuntu 22.04 the check
+prints `` `GLIBC_2.38' not found ``. Then build it from source, without
+root: delete the archive's files and set these variables, with `<arch>` your
+`compute_cap` without the dot (such as `120` on Blackwell):
+
+```
+rm -rf -- "$SIDECARS/llama-cuda"
+dst="$SIDECARS/llama-cuda" src="$SIDECARS/chunker-build" tag=b11026 release=12.8.1 arch=<arch>
+base=https://developer.download.nvidia.com/compute/cuda/redist
+```
+
+Then, in
+[Step 5: CUDA chunker](docs/operator/setup.md#step-5-cuda-chunker-only-for-a-gpu-mode),
+run only part 2's three blocks after its variables (part 2 lists the build
+tools) and part 3's first check, which is the check above on the new build.
+The variables above replace Step 5's and part 2's. Skip part 1, which you
+just ran, and part 4: step 5 below configures the chunker and step 7 starts
+it. Lines naming only `libcudart`, `libcublas` or `libcublasLt` as
+`not found`, from either build, mean fetching step 4's CUDA runtime and
+setting `chunker.runtime_lib_dir` to it in step 5.
 
 ### 4. Fetch the models and, if needed, the CUDA runtime
 
@@ -121,7 +152,8 @@ env -i PATH=/usr/local/bin:/usr/bin:/bin ldd -r "$SIDECARS/bin/text-embeddings-r
 
 If a line reads `not found`, or the runtime is older than 12.8 on Blackwell,
 fetch the four libraries (any release from 12.8 on) and set `runtime_lib_dir`
-in step 5. Never use a `compat` directory
+in step 5. Fetch them too when step 3's GPU chunker check named a CUDA
+library. Never use a `compat` directory
 ([CUDA runtime](docs/operator/setup.md#step-3-cuda-runtime-only-if-step-2-failed)):
 
 ```
@@ -152,16 +184,22 @@ embedder:
   # device: MIG-<uuid>                         # default: the first MIG device, else the first GPU
   args: ["--dtype", "float32", "--max-batch-tokens", "8192", "--max-batch-requests", "1"]
 chunker:
-  binary: $SIDECARS/llama-b11026/llama-server
+  binary: $SIDECARS/llama-b11026/llama-server       # a GPU mode: $SIDECARS/llama-cuda/llama-server
   model: $SIDECARS/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
+  # device_mode: dedicated                         # default cpu; dedicated or shared need the CUDA build
+  # runtime_lib_dir: $SIDECARS/cuda-runtime        # only if step 3's check needed it
+  args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 EOF
 ```
 
 Without `embedder.args` the flashless build fails its warm-up with a
 `CUDA_ERROR`. `--ctx-size 16384` is the minimum: at 8192 long conversations
 overflow the chunker's context and chunking stalls. Keep `--threads` well under
-`nproc` ([Config file](docs/operator/setup.md#config-file)).
+`nproc` ([Config file](docs/operator/setup.md#config-file)). The supervisor
+sets the chunker's device itself, so `chunker.args` holds no device flag
+such as `--n-gpu-layers` or `--device`. `shared` suits a single GPU with
+room for both sidecars (about 9 GB of a 24 GB device);
+[§5](docs/operator/setup.md#5-chunking-sidecar-chunker) compares the modes.
 
 ### 6. Write `model_config.yaml`
 
@@ -199,9 +237,12 @@ The log shows `Starting ... on Cuda`, `Warming up model` and `Ready`, with no
 table on a MIG slice) uses about 2.5 GB or more. The next two lines print the
 same hub ID, and the last prints `16384 1`
 ([Health check](docs/operator/setup.md#health-check),
-[GPU proof](docs/operator/setup.md#gpu-proof)). The supervisor reads
-`supervisor.yaml` only at start and `make install` restarts nothing, so after
-either run `recall supervise stop`, then the start command.
+[GPU proof](docs/operator/setup.md#gpu-proof)). The chunker's status row
+shows `cpu` in `DETAIL`, or in a GPU mode its device; there `nvidia-smi`
+lists a `llama-server` process using about 6 GB on that device
+([Chunker GPU proof](docs/operator/setup.md#chunker-gpu-proof)). The
+supervisor reads `supervisor.yaml` only at start and `make install` restarts
+nothing, so after either run `recall supervise stop`, then the start command.
 
 ### 8. Create the Slack app and get the user token
 
@@ -346,6 +387,7 @@ bots would declare one ID. In a git repository, add
 | `visibility config missing` | Write an empty `$STATE/visibility.yaml`, then `recall supervise restart serve`. |
 | Embedder log has `Using CPU instead`, `DriverError` or `CUDA_ERROR` | Check `embedder.args` (step 5) and the CUDA runtime (step 4); a MIG-enabled GPU needs a MIG device ([Step 2](docs/operator/setup.md#step-2-gpu-attempt-and-proof)). |
 | A child shows `port_conflict` | Another process holds the port; find it with `ss -ltnp 'sport = :8080'`. |
+| chunker `not_started`, `nvidia-smi -L lists no GPU or MIG device besides the embedder's` | `dedicated` needs a second GPU or MIG device. On a single GPU use `device_mode: shared`, or remove the key for `cpu`, then `recall supervise stop` and start again. |
 | No child starts | `~/.local/state/recall/supervisor/loop.log` has `supervisor config "<path>" refused: <problem>`; fix that key. |
 
 More: [Health check](docs/operator/setup.md#health-check),

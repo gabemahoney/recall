@@ -40,7 +40,18 @@ package config
 //	chunker.model            required; absolute path of the chunking model
 //	                         (for a split model, its first part)
 //	chunker.port             1-65535; default DefaultChunkerPort
-//	chunker.args             list of extra arguments; default: none
+//	chunker.device_mode      cpu, dedicated or shared (ChunkerDeviceMode,
+//	                         chunkerdevice.go); default cpu
+//	chunker.device           GPU or MIG device UUID (DeviceUUIDPattern);
+//	                         only with chunker.device_mode dedicated, and
+//	                         never embedder.device (compared ignoring
+//	                         case); default: picked at each launch
+//	chunker.runtime_lib_dir  as embedder.runtime_lib_dir; default: none
+//	chunker.args             list of extra arguments; default: none. Under
+//	                         dedicated and shared it holds no llama-server
+//	                         device flag; under cpu only --n-gpu-layers 0
+//	                         and --device none (and their aliases; see
+//	                         chunkerdevice.go)
 //	readiness_bound          positive duration; default DefaultReadinessBound
 //	heartbeat_interval       positive duration; default
 //	                         DefaultHeartbeatInterval
@@ -131,9 +142,9 @@ const (
 )
 
 // runtimeLibDirLibcudaPrefix starts the name of every entry
-// embedder.runtime_lib_dir may not hold directly (libcuda.so*): the driver
-// library must come from the host's driver, never from the runtime
-// directory.
+// embedder.runtime_lib_dir and chunker.runtime_lib_dir may not hold
+// directly (libcuda.so*): the driver library must come from the host's
+// driver, never from a runtime directory.
 const runtimeLibDirLibcudaPrefix = "libcuda.so"
 
 // SupervisorConfig is a loaded supervisor.yaml with every default filled
@@ -208,6 +219,17 @@ type SupervisorChunkerConfig struct {
 	// Port is chunker.port.
 	Port int
 
+	// DeviceMode is chunker.device_mode, ChunkerDeviceModeCPU when the key
+	// is absent.
+	DeviceMode ChunkerDeviceMode
+
+	// Device is chunker.device, or "" when the device is picked at each
+	// launch. Set only with DeviceMode ChunkerDeviceModeDedicated.
+	Device string
+
+	// RuntimeLibDir is chunker.runtime_lib_dir, or "" when unset.
+	RuntimeLibDir string
+
 	// Args is chunker.args; nil when absent or empty.
 	Args []string
 }
@@ -262,8 +284,9 @@ func LoadSupervisorConfig(path string) (SupervisorConfig, error) {
 
 // ParseSupervisorConfig parses supervisor config content. path is used only
 // to name the file in a refusal; it is never read. The one filesystem access
-// is listing embedder.runtime_lib_dir's own entries, once every other check
-// has passed. Errors are as for LoadSupervisorConfig.
+// is listing embedder.runtime_lib_dir's and chunker.runtime_lib_dir's own
+// entries, once every other check has passed. Errors are as for
+// LoadSupervisorConfig.
 func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 	refuse := func(class SupervisorConfigClass) (SupervisorConfig, error) {
 		return SupervisorConfig{}, &SupervisorConfigError{Path: path, Class: class}
@@ -302,13 +325,19 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 			Args:          p.lists[supKeyEmbedderArgs],
 		},
 		Chunker: SupervisorChunkerConfig{
-			Binary: p.paths[supKeyChunkerBinary],
-			Model:  p.paths[supKeyChunkerModel],
-			Port:   p.port(supKeyChunkerPort, DefaultChunkerPort),
-			Args:   p.lists[supKeyChunkerArgs],
+			Binary:        p.paths[supKeyChunkerBinary],
+			Model:         p.paths[supKeyChunkerModel],
+			Port:          p.port(supKeyChunkerPort, DefaultChunkerPort),
+			DeviceMode:    ChunkerDeviceModeCPU,
+			Device:        p.scalars[supKeyChunkerDevice],
+			RuntimeLibDir: p.paths[supKeyChunkerRuntimeLibDir],
+			Args:          p.lists[supKeyChunkerArgs],
 		},
 		ReadinessBound:    DefaultReadinessBound,
 		HeartbeatInterval: DefaultHeartbeatInterval,
+	}
+	if v, ok := p.scalars[supKeyChunkerDeviceMode]; ok {
+		cfg.Chunker.DeviceMode = ChunkerDeviceMode(v)
 	}
 	if v, ok := p.durations[supKeyReadinessBound]; ok {
 		cfg.ReadinessBound = v
@@ -327,8 +356,20 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 	if cfg.Serve.MCPPort == cfg.Embedder.Port || cfg.Serve.MCPPort == cfg.Chunker.Port || cfg.Embedder.Port == cfg.Chunker.Port {
 		return refuse(SupervisorConfigPortsNotDistinct)
 	}
+	if cfg.Chunker.Device != "" && cfg.Chunker.DeviceMode != ChunkerDeviceModeDedicated {
+		return refuse(SupervisorConfigChunkerDeviceWithoutDedicated)
+	}
+	if cfg.Chunker.Device != "" && strings.EqualFold(cfg.Chunker.Device, cfg.Embedder.Device) {
+		return refuse(SupervisorConfigChunkerDeviceIsEmbedderDevice)
+	}
+	if !chunkerArgsLeaveDevice(cfg.Chunker.DeviceMode, cfg.Chunker.Args) {
+		return refuse(SupervisorConfigChunkerArgsDeviceFlag)
+	}
 	if cfg.Embedder.RuntimeLibDir != "" && dirHoldsLibcuda(cfg.Embedder.RuntimeLibDir) {
 		return refuse(SupervisorConfigRuntimeLibDirHoldsLibcuda)
+	}
+	if cfg.Chunker.RuntimeLibDir != "" && dirHoldsLibcuda(cfg.Chunker.RuntimeLibDir) {
+		return refuse(SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda)
 	}
 
 	if v, ok := p.paths[supKeyServeStateDir]; ok {
@@ -351,7 +392,7 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 // dirHoldsLibcuda reports whether dir's own entries include one whose name
 // starts with "libcuda.so". Entries of its subdirectories do not count. A
 // directory that cannot be listed (missing, not a directory, unreadable)
-// reports false: that is not a config problem, and surfaces as an embedder
+// reports false: that is not a config problem, and surfaces as a sidecar
 // start failure instead.
 func dirHoldsLibcuda(dir string) bool {
 	entries, err := os.ReadDir(dir)
@@ -406,24 +447,28 @@ const (
 	supKeyEmbedderRuntimeLibDir = "embedder.runtime_lib_dir"
 	supKeyEmbedderArgs          = "embedder.args"
 
-	supKeyChunker       = "chunker"
-	supKeyChunkerBinary = "chunker.binary"
-	supKeyChunkerModel  = "chunker.model"
-	supKeyChunkerPort   = "chunker.port"
-	supKeyChunkerArgs   = "chunker.args"
+	supKeyChunker              = "chunker"
+	supKeyChunkerBinary        = "chunker.binary"
+	supKeyChunkerModel         = "chunker.model"
+	supKeyChunkerPort          = "chunker.port"
+	supKeyChunkerDeviceMode    = "chunker.device_mode"
+	supKeyChunkerDevice        = "chunker.device"
+	supKeyChunkerRuntimeLibDir = "chunker.runtime_lib_dir"
+	supKeyChunkerArgs          = "chunker.args"
 )
 
 // supervisorKeyKind says how a key's value is checked and decoded.
 type supervisorKeyKind int
 
 const (
-	supervisorKeySection  supervisorKeyKind = iota + 1 // a mapping of further keys
-	supervisorKeyPath                                  // an absolute path
-	supervisorKeyPort                                  // an integer in 1-65535
-	supervisorKeyDuration                              // a positive Go duration
-	supervisorKeyHubID                                 // a hub model ID, not a local path
-	supervisorKeyDevice                                // a GPU or MIG device UUID
-	supervisorKeyArgs                                  // a list of scalar arguments
+	supervisorKeySection    supervisorKeyKind = iota + 1 // a mapping of further keys
+	supervisorKeyPath                                    // an absolute path
+	supervisorKeyPort                                    // an integer in 1-65535
+	supervisorKeyDuration                                // a positive Go duration
+	supervisorKeyHubID                                   // a hub model ID, not a local path
+	supervisorKeyDevice                                  // a GPU or MIG device UUID
+	supervisorKeyArgs                                    // a list of scalar arguments
+	supervisorKeyDeviceMode                              // a ChunkerDeviceMode
 )
 
 // supervisorSchema lists every key the file may hold, by dotted name. A
@@ -446,11 +491,21 @@ var supervisorSchema = map[string]supervisorKeyKind{
 	supKeyEmbedderRuntimeLibDir: supervisorKeyPath,
 	supKeyEmbedderArgs:          supervisorKeyArgs,
 
-	supKeyChunker:       supervisorKeySection,
-	supKeyChunkerBinary: supervisorKeyPath,
-	supKeyChunkerModel:  supervisorKeyPath,
-	supKeyChunkerPort:   supervisorKeyPort,
-	supKeyChunkerArgs:   supervisorKeyArgs,
+	supKeyChunker:              supervisorKeySection,
+	supKeyChunkerBinary:        supervisorKeyPath,
+	supKeyChunkerModel:         supervisorKeyPath,
+	supKeyChunkerPort:          supervisorKeyPort,
+	supKeyChunkerDeviceMode:    supervisorKeyDeviceMode,
+	supKeyChunkerDevice:        supervisorKeyDevice,
+	supKeyChunkerRuntimeLibDir: supervisorKeyPath,
+	supKeyChunkerArgs:          supervisorKeyArgs,
+}
+
+// supervisorDeviceMalformedClass is the class for each device key whose
+// value is not a GPU or MIG UUID.
+var supervisorDeviceMalformedClass = map[string]SupervisorConfigClass{
+	supKeyEmbedderDevice: SupervisorConfigDeviceMalformed,
+	supKeyChunkerDevice:  SupervisorConfigChunkerDeviceMalformed,
 }
 
 // supervisorRequiredKeys lists the keys that must be present. A required key
@@ -587,7 +642,13 @@ func (p *supervisorParse) walkValue(name string, kind supervisorKeyKind, v *yaml
 		p.scalars[name] = id
 	case supervisorKeyDevice:
 		if !IsDeviceUUID(v.Value) {
-			p.classes[SupervisorConfigDeviceMalformed] = true
+			p.classes[supervisorDeviceMalformedClass[name]] = true
+			return
+		}
+		p.scalars[name] = v.Value
+	case supervisorKeyDeviceMode:
+		if !ChunkerDeviceMode(v.Value).valid() {
+			p.classes[SupervisorConfigChunkerDeviceModeUnknown] = true
 			return
 		}
 		p.scalars[name] = v.Value

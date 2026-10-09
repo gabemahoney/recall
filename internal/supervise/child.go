@@ -32,7 +32,10 @@ package supervise
 // substitute, hook.go); the sidecars are the configured embedder.binary
 // and chunker.binary. Both sidecars are always given their loopback host
 // and their configured port explicitly (neither binary's own default
-// port is the configured default), followed by the operator's args.
+// port is the configured default), followed by the operator's args. The
+// chunker's argv ends with the GPU layer count its chunker.device_mode
+// sets (ChunkerGPULayersFlag), after the operator's args, so the
+// supervisor's value is the one the chunker applies.
 //
 // Stopping: SIGTERM to the child's process group, then SIGKILL to the
 // group if it has not exited after the stop grace (DefaultStopGrace).
@@ -108,6 +111,18 @@ const (
 
 	// SidecarPortFlag carries embedder.port or chunker.port.
 	SidecarPortFlag = "--port"
+
+	// ChunkerGPULayersFlag carries how many of the chunker model's layers
+	// are offloaded to its GPU: ChunkerCPUGPULayers in cpu mode,
+	// ChunkerAllGPULayers in a GPU mode (dedicated or shared).
+	ChunkerGPULayersFlag = config.ChunkerGPULayersFlag
+
+	// ChunkerCPUGPULayers offloads no layer: the chunker runs on the CPU.
+	ChunkerCPUGPULayers = "0"
+
+	// ChunkerAllGPULayers offloads every layer of any model the chunker
+	// loads to its GPU.
+	ChunkerAllGPULayers = "999"
 )
 
 // ServeArgs returns serve's argv after the program name, from the
@@ -134,14 +149,22 @@ func EmbedderArgs(cfg config.SupervisorConfig) []string {
 // ChunkerArgs returns the chunker's argv after the program name:
 //
 //	--model <chunker.model> --host 127.0.0.1 --port <chunker.port>
-//	<chunker.args...>
+//	<chunker.args...> --n-gpu-layers <0 | 999>
+//
+// The layer count is ChunkerAllGPULayers when chunker.device_mode is a GPU
+// mode and ChunkerCPUGPULayers otherwise (cpu, the default).
 func ChunkerArgs(cfg config.SupervisorConfig) []string {
+	layers := ChunkerCPUGPULayers
+	if cfg.Chunker.DeviceMode.OnGPU() {
+		layers = ChunkerAllGPULayers
+	}
 	args := []string{
 		ChunkerModelFlag, cfg.Chunker.Model,
 		ChunkerHostFlag, probeHost,
 		SidecarPortFlag, strconv.Itoa(cfg.Chunker.Port),
 	}
-	return append(args, cfg.Chunker.Args...)
+	args = append(args, cfg.Chunker.Args...)
+	return append(args, ChunkerGPULayersFlag, layers)
 }
 
 // childSpec says how to launch one child.
@@ -149,7 +172,7 @@ type childSpec struct {
 	name    string
 	program string   // absolute path of the executable
 	args    []string // argv after the program name
-	env     []string // the complete environment (the embedder's is rebuilt per launch)
+	env     []string // the complete environment (the embedder's, and a GPU-mode chunker's, are rebuilt per launch)
 	port    int      // readiness port
 	logPath string
 
@@ -192,13 +215,15 @@ func embedderSpec(cfg config.SupervisorConfig, lookup func(string) (string, bool
 	}
 }
 
-// chunkerSpec builds the chunker's spec.
+// chunkerSpec builds the chunker's spec. Its environment here is the cpu
+// one, every CUDA device hidden; in a GPU mode the supervisor sets env per
+// launch for the device chosen then (ChunkerEnvironment).
 func chunkerSpec(cfg config.SupervisorConfig, lookup func(string) (string, bool)) childSpec {
 	return childSpec{
 		name:       ChildChunker,
 		program:    cfg.Chunker.Binary,
 		args:       ChunkerArgs(cfg),
-		env:        ChunkerEnvironment(cfg, lookup),
+		env:        ChunkerEnvironment(cfg, "", lookup),
 		port:       cfg.Chunker.Port,
 		logPath:    filepath.Join(cfg.LogDir, LogFileName(LogWriterChunker)),
 		healthPath: ChunkerHealthPath,

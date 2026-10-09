@@ -26,7 +26,7 @@ embedder:
   # Optional: extra arguments, one list item each.
   # args: []
 
-# Chunking sidecar (CPU).
+# Chunking sidecar: llama.cpp's llama-server, its CPU build or a CUDA build (on the CPU by default; device_mode can put it on a GPU).
 chunker:
   # Required: absolute path of the chunking sidecar's executable.
   binary:
@@ -34,7 +34,15 @@ chunker:
   model:
   # Loopback TCP port (1-65535).
   port: 8081
-  # Optional: extra arguments, one list item each.
+  # Optional: cpu (every CUDA device hidden), dedicated (a GPU or MIG device the embedder does not use) or shared (the embedder's device); default: cpu.
+  # device_mode: cpu
+  # Optional, dedicated only: GPU or MIG device UUID as `nvidia-smi -L` prints it, never embedder.device; default: picked at each launch.
+  # device: <GPU or MIG UUID>
+  # Optional: absolute directory of CUDA runtime libraries; must not directly hold a libcuda.so* entry.
+  # runtime_lib_dir: <absolute path>
+  # Optional: extra arguments, one list item each. The supervisor owns the chunker's device flags (it adds --n-gpu-layers):
+  # under dedicated and shared no -ngl, --gpu-layers, --n-gpu-layers, -dev, --device, -mg, --main-gpu, -ts, --tensor-split,
+  # -sm or --split-mode is accepted; under cpu only -ngl/--gpu-layers/--n-gpu-layers 0 and -dev/--device none.
   # args: []
 
 # Readiness time bound (positive duration): how long serve's launch waits for both sidecars to answer their health endpoints before serve starts degraded.

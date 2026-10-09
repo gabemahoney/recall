@@ -140,8 +140,9 @@ counted as owned.
 - Each backoff decision is one supervisor log line with a stable shape:
   `<child> exited (<description>); backoff <delay>, next attempt at <time>`.
 - **Held-back launches.** A sidecar launch the supervisor holds back (its
-  port held by an unknown process, or no usable device for the embedder,
-  §16) is retried on the same schedule. Each held-back attempt counts as a
+  port held by an unknown process, or no usable device for the embedder or
+  for a chunker in a GPU mode, §16) is retried on the same schedule. Each
+  held-back attempt counts as a
   quick failure for the delay but not as a relaunch, and leaves the last exit
   as it was; its log line is
   `<child> not launched (<reason>); backoff <delay>, next attempt at <time>`.
@@ -212,6 +213,9 @@ fields and rendering are in the
   over when that process is adopted. The embedder's selected device (§16)
   is the `device` key on its entry, under the same rules: omitted when no
   embedder process is recorded, cleared with it, carried over on adoption.
+  The chunker's entry carries `device_mode` and, in a GPU mode, `device`
+  under the same rules; a chunker adopted from a record with no mode shows
+  none until it is relaunched.
 - **Not an availability signal.** The block plays no part in the query and
   ingest path states, and the query and ingest refusal gates skip the
   supervisor read entirely, so queries and ingest writes never pay for it.
@@ -237,7 +241,8 @@ fields and rendering are in the
 - Each child's environment is built from an empty set using that child's
   explicit allowlist. Each entry is a fixed value, a pass-through by exact
   name (only when set and non-empty), or a value the supervisor derives from
-  `supervisor.yaml` or the launch (absent when its source is empty). There
+  `supervisor.yaml` or the launch (absent when its source is empty, except
+  the chunker's `CUDA_VISIBLE_DEVICES`, set and empty in `cpu` mode, §16). There
   is no prefix matching, nothing is inherited and nothing is unset from an
   inherited environment. The sidecar-specific entries are covered in §16.
 - No secret-bearing variable is on the allowlist, so the supervisor reads and
@@ -295,10 +300,11 @@ them. See [Error handling](engineering-best-practices.md#error-handling).
 - **Injectable clock.** Every timer, sleep and timestamp goes through a clock
   interface; a fake clock fires timers when advanced, so backoff, heartbeat
   and stop-grace timing are tested without waiting.
-- **Injectable policy, log limits, environment lookup and device resolver**
-  in the Go API only. In-process tests give the device resolver stand-in
-  `nvidia-smi -L` text (or an error) through a listing function; no test
-  runs the real `nvidia-smi` (§16).
+- **Injectable policy, log limits, environment lookup and device
+  resolvers** (the embedder's and the chunker's) in the Go API only.
+  In-process tests give each device resolver stand-in `nvidia-smi -L` text
+  (or an error) through a listing function; no test runs the real
+  `nvidia-smi` (§16).
 - **Fakes.** Process-level tests run the supervisor against one fake child
   program that plays each role from its arguments (serve, the embedder or the
   chunker) and answers HTTP, including the sidecar health endpoints, on a
@@ -308,7 +314,7 @@ them. See [Error handling](engineering-best-practices.md#error-handling).
   sidecar port stands in for an unknown holder.
 - **The test-build hook.** Three link-time values, set only by test
   builds, replace serve's executable (recall's own), the program run as
-  `nvidia-smi` for the device listing, and the stop grace. Production
+  `nvidia-smi` for the device listings, and the stop grace. Production
   builds leave them empty. The stand-in `nvidia-smi` inherits the
   supervisor's environment, so a test picks its listing through a variable
   it sets there; production reads no such variable. A test build that left
@@ -466,12 +472,11 @@ bytes install copies.
 ## 16. Sidecar children
 
 The embedder (an embedding server on the GPU) and the chunker (an LLM server
-on the CPU) are supervised children like serve. The supervisor does not
-itself force the chunker onto the CPU: the operator's `chunker.args` carries
-llama-server's `--n-gpu-layers 0`, which keeps every layer on the CPU with a
-CPU or a CUDA build (see the operator guide's
-[§5](../operator/setup.md#5-chunking-sidecar-chunker)). Operator steps and the
-allowlist contents are in the operator guide's
+on the CPU or a GPU, as `chunker.device_mode` says) are supervised children
+like serve. The supervisor places both: it picks the embedder's GPU and
+owns the chunker's device (see the chunker's device below and the operator
+guide's [§5](../operator/setup.md#5-chunking-sidecar-chunker)). Operator
+steps and the allowlist contents are in the operator guide's
 [Children and start order](../operator/setup.md#children-and-start-order),
 [Port conflicts](../operator/setup.md#port-conflicts) and
 [Child environments](../operator/setup.md#child-environments).
@@ -600,6 +605,84 @@ allowlist contents are in the operator guide's
     run`; `recall supervise run` wires the `nvidia-smi` resolver
     explicitly. A caller that forgets the resolver therefore never reaches
     the real `nvidia-smi` and never launches the embedder without a device.
+- **The chunker's device.** `chunker.device_mode` places the chunker:
+  `cpu` (the default), `dedicated` (a GPU or MIG device of its own) or
+  `shared` (the embedder's device). The supervisor owns the placement. It
+  appends `--n-gpu-layers` after `chunker.args` (`0` in `cpu`, `999` in a
+  GPU mode) and always sets the chunker's `CUDA_VISIBLE_DEVICES`: empty in
+  `cpu`, which hides every CUDA device even from a CUDA build, and the
+  chosen UUID in a GPU mode. That variable hides CUDA devices only, and a
+  build on another GPU backend (Vulkan, SYCL) ignores it, so the supported
+  chunker builds are llama.cpp's CPU build and a CUDA build. The config
+  loader refuses any llama-server device flag in `chunker.args` that could
+  contradict the mode (`cpu` tolerates only the values that keep the
+  chunker on the CPU). Rationale: a CUDA build of
+  llama-server offloads layers to a visible GPU by default, so with the
+  device left to `chunker.args` a binary swap could silently move the
+  chunker onto, and into contention with, the embedder's device. With the
+  supervisor's flag last and the device variable always set, the mode
+  alone decides.
+
+  In `cpu` mode no listing is taken, so a host with no GPU or driver runs
+  the default chunker. In a GPU mode, before every chunker launch the
+  supervisor runs `nvidia-smi -L` once (the same lookup, bound and parser
+  as the embedder's) and computes the embedder's pick from that listing:
+  - `shared`: the chunker gets the embedder's pick, and the embedder's
+    four reasons when there is none.
+  - `dedicated`: a failed embedder pick is the chunker's reason too, since
+    nothing can be kept apart from an unknown device. Otherwise the
+    chunker gets `chunker.device` when the listing names it and it does
+    not overlap the embedder's pick, or with no `chunker.device`, the first
+    device in device order that does not overlap it. Device order is the
+    MIG devices in listing order, then the whole GPUs that have no MIG
+    device, so a GPU with MIG devices is never picked whole (see MIG first
+    above).
+
+  Two devices overlap when they are the same device (UUIDs compared
+  ignoring case) or one is a MIG device of the other; two MIG devices of
+  one GPU do not. The chosen device is logged as
+  `chunker: device <uuid> (GPU <i>[, MIG device <j>])`, after
+  `chunker: device_mode <mode>`, which each launch attempt that reaches
+  device placement logs (an attempt held back by a port conflict, see
+  above, ends before it). The
+  launch records the mode and, in a GPU mode, the device in the chunker's
+  child state, cleared with the process and kept on adoption (§8).
+
+  A chunker that cannot be placed is `not_started`, held back like the
+  embedder (§6), with the embedder's reasons or one of three of its own:
+
+  | Case (`dedicated`) | Reason |
+  |------|--------|
+  | `chunker.device` is set and the listing does not name it | `chunker.device is not listed by nvidia-smi -L` |
+  | `chunker.device` overlaps the embedder's pick | `chunker.device overlaps the embedder's device` |
+  | `chunker.device` is unset and every device overlaps the embedder's pick | `nvidia-smi -L lists no GPU or MIG device besides the embedder's` |
+
+  Design rules and their rationale:
+  - **Never a silent move.** A GPU-mode chunker is never launched on the
+    CPU, and a `dedicated` one never on the embedder's device. Rationale:
+    a CPU fallback would hide the misconfiguration behind a chunker tens
+    of times slower and a growing backlog, and an unasked-for move onto
+    the embedder's device would make it compete for that device's memory
+    and compute; the status reason makes the problem visible instead.
+    Sharing is the explicit `shared` mode, and the config loader refuses a
+    `chunker.device` equal to `embedder.device`, which would ask for it
+    under the wrong name.
+  - **Its own listing.** The chunker's placement is computed from its own
+    listing at its own launch and never read from the embedder's recorded
+    device. Rationale: the placement then depends only on the config and
+    one listing, so it is the same whichever sidecar launched first or
+    was relaunched since.
+  - **Co-residence, not turn-taking.** In `shared` mode both sidecars stay
+    resident and run concurrently; nothing arbitrates between them or
+    swaps either out. Rationale: measured on a 24 GB MIG device, the
+    embedder (about 2.6 GB) and the chunker (about 6 GB) fit together, and
+    under full concurrent load both kept making progress with no errors,
+    each slower than alone. A device too small for both is the operator's
+    cue for `dedicated` or `cpu`.
+  - **Fails closed.** A nil chunker device resolver in the Go API runs no
+    program and refuses every GPU-mode chunker launch with
+    `nvidia-smi -L could not be run`; a `cpu` chunker never consults it.
+    `recall supervise run` wires the `nvidia-smi` resolver explicitly.
 - **Environment model.** Every child's allowlist is built from scratch
   (§10).
   - serve's TEI and LLM endpoints are derived from `embedder.port` and
@@ -612,18 +695,27 @@ allowlist contents are in the operator guide's
     lacks. With the hub endpoint closed by construction, that lookup fails
     locally and at once, so a sidecar start needs no network and can never
     download into the cache.
-  - Only the embedder gets a library search path, and only
-    `embedder.runtime_lib_dir`. No entry can carry a CUDA `compat`
-    directory, and the config loader refuses a `runtime_lib_dir` that
-    directly holds a `libcuda.so*` entry, which every `compat` directory
+  - Only the sidecars get a library search path, each only its own
+    `runtime_lib_dir` (`embedder.runtime_lib_dir`,
+    `chunker.runtime_lib_dir`). No entry can carry a CUDA `compat`
+    directory, and the config loader refuses either `runtime_lib_dir` when
+    it directly holds a `libcuda.so*` entry, which every `compat` directory
     does. Rationale: a forward-compatibility `libcuda` shadows the host
     driver's, and a mismatch with the kernel driver breaks GPU start-up.
-  - The chunker gets a fixed `PATH` and `LANG` only.
+  - Both sidecars get `HOME` passed through, the chunker in every mode,
+    `cpu` included. Rationale: the GPU driver keeps its per-user compute
+    cache (`~/.nv/ComputeCache`) there, so a CUDA build without native
+    kernels for its GPU compiles them at its first launch and reuses them
+    afterwards instead of recompiling them at every launch.
+  - The chunker gets `HOME`, a fixed `PATH` and `LANG`, its library search
+    path and its `CUDA_VISIBLE_DEVICES` (see the chunker's device above).
 - **The model cache is never written.** The supervisor writes nothing into
   the embedder's hub cache; in particular it never writes a stub
   `sentence_*_config.json`. Rationale: a stub's `max_seq_length` would
   silently cap how much text is embedded, with no error anywhere.
-- **Status.** Sidecar child state, serve's degraded start and the
-  embedder's selected device reach `recall status` and `recall_status`
-  through the shared struct (§8). The CLI table renders the degraded start
-  in serve's `DETAIL` and the device in the embedder's.
+- **Status.** Sidecar child state, serve's degraded start, the embedder's
+  selected device and the chunker's device mode and device reach
+  `recall status` and `recall_status` through the shared struct (§8). The
+  CLI table renders the degraded start in serve's `DETAIL`, the device in
+  the embedder's, and in the chunker's `cpu` for the `cpu` mode or its
+  device for a GPU mode.

@@ -81,6 +81,12 @@ const (
 	// override: GPUDevice0.
 	ListingGPUs DeviceListing = "gpus"
 
+	// ListingSingleMIG: GPU 0 (GPUDevice0) with one MIG device
+	// (MIGDevice0) and nothing else: the embedder takes MIGDevice0 and a
+	// dedicated chunker has no device left (the GPU itself holds the
+	// embedder's MIG device).
+	ListingSingleMIG DeviceListing = "single-mig"
+
 	// ListingWithoutOverride: ListingMIG plus a third GPU and MIG device
 	// whose UUIDs differ from the fixture overrides in their last digit
 	// only (NearMissGPUDevice, NearMissMIGDevice): neither fixture
@@ -243,6 +249,8 @@ func NvidiaSMIOutputOf(l DeviceListing) (NvidiaSMIOutput, bool) {
 		return NvidiaSMIOutput{Stdout: mig}, true
 	case ListingGPUs:
 		return NvidiaSMIOutput{Stdout: GPULine(ListedGPU0, GPUDevice0) + GPULine(ListedGPU1, GPUDevice1)}, true
+	case ListingSingleMIG:
+		return NvidiaSMIOutput{Stdout: GPULine(ListedGPU0, GPUDevice0) + MIGLine(ListedMIG0, MIGDevice0)}, true
 	case ListingWithoutOverride:
 		return NvidiaSMIOutput{Stdout: mig + GPULine(ListedFixtureGPU, NearMissGPUDevice) + MIGLine(ListedMIG0, NearMissMIGDevice)}, true
 	case ListingEmpty:

@@ -4,8 +4,8 @@ package testkit
 // have their own bugs: the CheckStatusEquivalence field paths inside the
 // block, the byte-level block strip used against the 237ea59 goldens,
 // and the state fixture writer's round trip through the production
-// reader (sidecar children, serve's degraded start and the embedder's
-// selected device included). The
+// reader (sidecar children, serve's degraded start, the embedder's
+// selected device and the chunker's device mode and device included). The
 // table parser, StripSupervisorTable and SupervisorTableDegradedDetail
 // are exercised against the real renderer in cmd/recall/status_test.go;
 // the goldens are exercised by the acceptance tests that use them.
@@ -22,9 +22,10 @@ import (
 )
 
 // supervisorStatusFixture returns a status whose block has two
-// children: the embedder running on a MIG device, and serve with a
-// reason, a code exit, a pending backoff and a degraded start, so every
-// nested field the diff walker names is populated.
+// children: the chunker running in the dedicated device mode on a MIG
+// device, and serve with a reason, a code exit, a pending backoff and a
+// degraded start, so every nested field the diff walker names is
+// populated.
 func supervisorStatusFixture() availability.Status {
 	beat := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
 	code := 1
@@ -37,9 +38,10 @@ func supervisorStatusFixture() availability.Status {
 			LastHeartbeatAt: &beat,
 			Children: []availability.SupervisorChild{
 				{
-					Name:   "embedder",
-					State:  SupervisorChildRunning,
-					Device: &availability.SupervisorChildDevice{UUID: SupervisorFixtureMIGDevice, GPUIndex: 1, MIGDeviceIndex: &mig},
+					Name:       "chunker",
+					State:      SupervisorChildRunning,
+					DeviceMode: SupervisorDeviceModeDedicated,
+					Device:     &availability.SupervisorChildDevice{UUID: SupervisorFixtureMIGDevice, GPUIndex: 1, MIGDeviceIndex: &mig},
 				},
 				{
 					Name:             "serve",
@@ -183,6 +185,18 @@ func TestCheckStatusEquivalence_NamesSupervisorFieldPath(t *testing.T) {
 			mutate:   func(s *availability.Status) { s.Supervisor.Children[1].MissingSidecars = nil },
 			wantPath: StatusFieldSupervisor + "." + SupervisorFieldChildren + "[1]." + SupervisorChildFieldMissingSidecars,
 			wantVals: []string{`["embedder"]`, "nil"},
+		},
+		{
+			name:     "device mode",
+			mutate:   func(s *availability.Status) { s.Supervisor.Children[0].DeviceMode = SupervisorDeviceModeShared },
+			wantPath: StatusFieldSupervisor + "." + SupervisorFieldChildren + "[0]." + SupervisorChildFieldDeviceMode,
+			wantVals: []string{`"` + SupervisorDeviceModeDedicated + `"`, `"` + SupervisorDeviceModeShared + `"`},
+		},
+		{
+			name:     "device mode absent",
+			mutate:   func(s *availability.Status) { s.Supervisor.Children[0].DeviceMode = "" },
+			wantPath: StatusFieldSupervisor + "." + SupervisorFieldChildren + "[0]." + SupervisorChildFieldDeviceMode,
+			wantVals: []string{`"` + SupervisorDeviceModeDedicated + `"`, `""`},
 		},
 		{
 			name:     "device presence",
@@ -378,6 +392,47 @@ func TestWriteSupervisorState_RoundTripsEmbedderDevice(t *testing.T) {
 			for _, name := range []string{supervise.ChildServe, supervise.ChildChunker} {
 				if d := read.Children[name].Device; d != nil {
 					t.Fatalf("%s carries a device: %+v", name, d)
+				}
+			}
+		})
+	}
+}
+
+// TestWriteSupervisorState_RoundTripsChunkerDeviceMode writes a running
+// chunker in the cpu device mode (no device) and in the dedicated mode on
+// a MIG device at index 0, and requires supervise.ReadState to return
+// exactly the state the writer reports: the mode and device on the
+// chunker alone.
+func TestWriteSupervisorState_RoundTripsChunkerDeviceMode(t *testing.T) {
+	cases := []struct {
+		name  string
+		child SupervisorChildFixture
+	}{
+		{name: "cpu", child: RunningChunkerFixture(SupervisorDeviceModeCPU, nil)},
+		{name: "dedicated mig index 0", child: RunningChunkerFixture(SupervisorDeviceModeDedicated, SupervisorChunkerMIGDevice(0, 0))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			written := WriteSupervisorState(t, dir, FreshSupervisorState(
+				SupervisorChildFixture{Name: supervise.ChildServe, State: supervise.ChildRunning},
+				RunningEmbedderFixture(SupervisorGPUDevice(0)),
+				tc.child,
+			))
+			read, err := supervise.ReadState(dir)
+			if err != nil {
+				t.Fatalf("supervise.ReadState: %v", err)
+			}
+			if !reflect.DeepEqual(read, written) {
+				t.Fatalf("read state differs from the state the writer reported\nwritten: %+v\n   read: %+v", written, read)
+			}
+			chunker := read.Children[supervise.ChildChunker]
+			if chunker.DeviceMode != tc.child.DeviceMode || !reflect.DeepEqual(chunker.Device, tc.child.Device) {
+				t.Fatalf("chunker mode %q device %+v, want %q %+v", chunker.DeviceMode, chunker.Device, tc.child.DeviceMode, tc.child.Device)
+			}
+			for _, name := range []string{supervise.ChildServe, supervise.ChildEmbedder} {
+				if m := read.Children[name].DeviceMode; m != "" {
+					t.Fatalf("%s carries device mode %q", name, m)
 				}
 			}
 		})

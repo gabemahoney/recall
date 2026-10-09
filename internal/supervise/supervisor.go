@@ -26,6 +26,12 @@ package supervise
 //     launch (the rule in device.go); a resolver error leaves it
 //     not_started with that fixed reason, never launched on another
 //     device, and rechecked under the restart backoff;
+//   - the chunker's device follows chunker.device_mode (device.go): in
+//     cpu mode it is launched with every CUDA device hidden and asks no
+//     resolver;
+//     in a GPU mode its device comes from the ChunkerDeviceResolver at
+//     every launch, and a resolver error leaves it not_started exactly as
+//     for the embedder, never launched on the CPU or another device;
 //   - adoption: a child recorded in the durable state whose PID is alive
 //     with the recorded start identity is supervised again without being
 //     relaunched; a recorded PID that is dead, or alive with another
@@ -106,6 +112,13 @@ type Options struct {
 	// so a caller that wires no resolver never reaches the real
 	// nvidia-smi and never launches the embedder without a device.
 	DeviceResolver DeviceResolver
+
+	// ChunkerDeviceResolver chooses the chunker's device at each launch in
+	// a GPU mode (production: NvidiaSMIChunkerDeviceResolver). nil runs no
+	// program and refuses every such launch with
+	// ReasonDeviceListingUnavailable. A cpu-mode chunker never consults
+	// it.
+	ChunkerDeviceResolver ChunkerDeviceResolver
 }
 
 // Run supervises until stopped. It returns ErrSupervisorRunning when
@@ -180,6 +193,9 @@ type supervisor struct {
 	log    *RotatingWriter
 	grace  time.Duration
 
+	// chunkerDevice chooses the chunker's device in a GPU mode.
+	chunkerDevice ChunkerDeviceResolver
+
 	// bg outlives the run loop's context so stopping children during
 	// shutdown still observes their exits; cancelled by close.
 	bg       context.Context
@@ -244,18 +260,23 @@ func newSupervisor(opts Options, clk Clock, cfg config.SupervisorConfig, now tim
 	if device == nil {
 		device = ListingDeviceResolver(nil)
 	}
+	chunkerDevice := opts.ChunkerDeviceResolver
+	if chunkerDevice == nil {
+		chunkerDevice = ListingChunkerDeviceResolver(nil)
+	}
 	s := &supervisor{
-		opts:     opts,
-		clk:      clk,
-		cfg:      cfg,
-		lookup:   lookup,
-		device:   device,
-		policy:   opts.Policy.orDefault(),
-		limits:   opts.LogLimits.orDefault(),
-		grace:    stopGrace(),
-		bg:       bg,
-		bgCancel: cancel,
-		events:   make(chan event, 16),
+		opts:          opts,
+		clk:           clk,
+		cfg:           cfg,
+		lookup:        lookup,
+		device:        device,
+		policy:        opts.Policy.orDefault(),
+		limits:        opts.LogLimits.orDefault(),
+		grace:         stopGrace(),
+		chunkerDevice: chunkerDevice,
+		bg:            bg,
+		bgCancel:      cancel,
+		events:        make(chan event, 16),
 	}
 	stderr := opts.Stderr
 	s.log = NewRotatingWriter(filepath.Join(cfg.LogDir, LogFileName(LogWriterSupervisor)), s.limits, func(err error) {
@@ -411,7 +432,7 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 				cs.StartedAt, cs.ReadyAt, cs.Backoff = prior.StartedAt, nil, nil
 				// The adopted process's launch record stays with it.
 				cs.StartedDegraded, cs.MissingSidecars = prior.StartedDegraded, prior.MissingSidecars
-				cs.Device = prior.Device
+				cs.DeviceMode, cs.Device = prior.DeviceMode, prior.Device
 			})
 			s.logf("%s: adopted recorded pid %d", name, prior.PID)
 			if !c.spec.sidecar {
@@ -433,9 +454,9 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 //     ReasonAwaitingSidecars) until the gate opens;
 //   - a sidecar whose port another process holds: port_conflict, retried
 //     under the restart backoff;
-//   - the embedder when no device can be used (resolveDevice):
-//     not_started with the resolver's fixed reason, retried under the
-//     restart backoff.
+//   - the embedder, or the chunker in a GPU mode, when no device can be
+//     used (resolveDevice, resolveChunkerDevice): not_started with the
+//     resolver's fixed reason, retried under the restart backoff.
 //
 // counted records the launch as a relaunch in the restart accounting; it
 // is recorded only when a process is actually launched.
@@ -456,13 +477,26 @@ func (s *supervisor) launch(c *child, counted bool) {
 		return
 	}
 	var device *SelectedDevice
-	if name == ChildEmbedder {
+	var mode config.ChunkerDeviceMode
+	switch name {
+	case ChildEmbedder:
 		d, ok := s.resolveDevice(c)
 		if !ok {
 			return
 		}
 		device = &d
 		spec.env = EmbedderEnvironment(s.cfg, d.UUID, s.lookup)
+	case ChildChunker:
+		mode = s.chunkerDeviceMode()
+		s.logf("%s: device_mode %s", name, mode)
+		if mode.OnGPU() {
+			d, ok := s.resolveChunkerDevice(c, mode)
+			if !ok {
+				return
+			}
+			device = &d
+			spec.env = ChunkerEnvironment(s.cfg, d.UUID, s.lookup)
+		}
 	}
 
 	now := s.clk.Now()
@@ -492,7 +526,7 @@ func (s *supervisor) launch(c *child, counted bool) {
 		cs.PID, cs.StartIdentity, cs.Adopted = p.pid, p.identity, false
 		cs.StartedAt, cs.ReadyAt, cs.Backoff = &now, nil, nil
 		cs.StartedDegraded, cs.MissingSidecars = len(missing) > 0, missing
-		cs.Device = device
+		cs.DeviceMode, cs.Device = mode, device
 	})
 	if len(missing) > 0 {
 		s.logf("%s: launched pid %d degraded (not ready: %s)", name, p.pid, strings.Join(missing, ", "))
@@ -502,14 +536,40 @@ func (s *supervisor) launch(c *child, counted bool) {
 }
 
 // resolveDevice asks the DeviceResolver for the embedder's device before
-// a launch. On failure c is not launched: it is recorded not_started with
-// the resolver's fixed reason, the cause (when any) goes to the supervisor
-// log, and the listing is taken again at the next attempt under the
-// restart backoff. A success with no UUID is treated as a failure, so the
-// embedder never runs without a device.
+// a launch (see placeDevice).
 func (s *supervisor) resolveDevice(c *child) (SelectedDevice, bool) {
+	return s.placeDevice(c, func() (SelectedDevice, error) {
+		return s.device(s.bg, s.cfg.Embedder.Device)
+	})
+}
+
+// resolveChunkerDevice asks the ChunkerDeviceResolver for the chunker's
+// device before a launch in GPU mode mode (see placeDevice).
+func (s *supervisor) resolveChunkerDevice(c *child, mode config.ChunkerDeviceMode) (SelectedDevice, bool) {
+	return s.placeDevice(c, func() (SelectedDevice, error) {
+		return s.chunkerDevice(s.bg, mode, s.cfg.Embedder.Device, s.cfg.Chunker.Device)
+	})
+}
+
+// chunkerDeviceMode is the mode the chunker is launched in:
+// chunker.device_mode when it is a GPU mode, else cpu (the loader's
+// default, and the mode of a config built without one).
+func (s *supervisor) chunkerDeviceMode() config.ChunkerDeviceMode {
+	if s.cfg.Chunker.DeviceMode.OnGPU() {
+		return s.cfg.Chunker.DeviceMode
+	}
+	return config.ChunkerDeviceModeCPU
+}
+
+// placeDevice runs resolve for sidecar c's device before a launch. On
+// failure c is not launched: it is recorded not_started with the
+// resolver's fixed reason, the cause (when any) goes to the supervisor
+// log, and the listing is taken again at the next attempt under the
+// restart backoff. A success with no UUID is treated as a failure, so a
+// sidecar that needs a device never runs without one.
+func (s *supervisor) placeDevice(c *child, resolve func() (SelectedDevice, error)) (SelectedDevice, bool) {
 	name := c.spec.name
-	d, err := s.device(s.bg, s.cfg.Embedder.Device)
+	d, err := resolve()
 	if err == nil && d.UUID == "" {
 		err = &DeviceError{Reason: ErrDeviceNoneListed, Cause: errors.New("device resolver returned no device")}
 	}

@@ -16,9 +16,11 @@ package availability_test
 //     sub-object emitted unconditionally).
 //   - Supervisor block (SR-16.4) presence only when set, its key sets
 //     per verdict and per child (sidecar children, serve's
-//     degraded-start keys and the embedder's selected device included),
-//     and its wire values, including the four device not_started
-//     reasons.
+//     degraded-start keys, the embedder's selected device and the
+//     chunker's device mode, alone on the CPU and with its device in a
+//     GPU mode, included), and its wire values, including the four device
+//     not_started reasons, the three chunker device reasons and the
+//     device modes.
 //   - Deployment fields (SR-14.2, SR-3.4, SR-13.1): the `mode`,
 //     `mode_warnings` and `config_problem` keys appear only when set (a
 //     connector deployment, disabled mode's warning, or a config
@@ -513,6 +515,7 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 	beat := supervisorBlockTime
 	code := 1
 	migZero := 0
+	migOne := 1
 	cases := []struct {
 		name        string
 		block       availability.SupervisorStatus
@@ -613,6 +616,99 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 			wantKeys:    testkit.SupervisorKeysWithChildren,
 		},
 		{
+			// The chunker on the CPU: device_mode cpu and no device; the
+			// embedder on its GPU carries no device_mode.
+			name: "chunker_device_mode_cpu",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{Name: supervise.ChildChunker, State: testkit.SupervisorChildRunning, DeviceMode: testkit.SupervisorDeviceModeCPU},
+					{
+						Name:   supervise.ChildEmbedder,
+						State:  testkit.SupervisorChildRunning,
+						Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
+			// The chunker on a MIG device of its own (dedicated) after a
+			// relaunch: device_mode and the device object together.
+			name: "chunker_device_mode_dedicated_mig",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{
+						Name:             supervise.ChildChunker,
+						State:            testkit.SupervisorChildRunning,
+						RestartsLastHour: 1,
+						LastExit:         &availability.SupervisorChildExit{At: beat.Add(-time.Minute), Code: &code, Description: "exit status 1"},
+						DeviceMode:       testkit.SupervisorDeviceModeDedicated,
+						Device:           &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureChunkerDevice, MIGDeviceIndex: &migOne},
+					},
+					{
+						Name:   supervise.ChildEmbedder,
+						State:  testkit.SupervisorChildRunning,
+						Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureMIGDevice, MIGDeviceIndex: &migZero},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
+			name: "chunker_device_mode_shared_gpu",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{
+						Name:       supervise.ChildChunker,
+						State:      testkit.SupervisorChildWaiting,
+						DeviceMode: testkit.SupervisorDeviceModeShared,
+						Device:     &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
+					},
+					{
+						Name:   supervise.ChildEmbedder,
+						State:  testkit.SupervisorChildRunning,
+						Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
+			// No device could be used for a GPU-mode chunker: not_started
+			// with its reason, neither device_mode nor device; serve
+			// degraded without it.
+			name: "chunker_device_refused",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{
+						Name:    supervise.ChildChunker,
+						State:   testkit.SupervisorChildNotStarted,
+						Reason:  testkit.SupervisorReasonChunkerDeviceNoneSpare,
+						Backoff: &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: beat.Add(time.Second)},
+					},
+					{
+						Name:            supervise.ChildServe,
+						State:           testkit.SupervisorChildRunning,
+						StartedDegraded: true,
+						MissingSidecars: []string{supervise.ChildChunker},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
 			// No device could be used: the embedder not_started with a
 			// device reason and no device key; serve degraded without it.
 			name: "embedder_device_refused",
@@ -699,7 +795,12 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 				if want.StartedDegraded {
 					keys = append([]string(nil), testkit.SupervisorChildKeysDegraded...)
 				}
-				if want.Device != nil {
+				switch {
+				case want.DeviceMode != "" && want.Device != nil:
+					keys = append([]string(nil), testkit.SupervisorChildKeysGPUChunker...)
+				case want.DeviceMode != "":
+					keys = append([]string(nil), testkit.SupervisorChildKeysCPUChunker...)
+				case want.Device != nil:
 					keys = append([]string(nil), testkit.SupervisorChildKeysDevice...)
 				}
 				if want.Reason != "" {
@@ -735,6 +836,11 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 						if missing[j] != name {
 							t.Fatalf("%s.%s = %v, want %q (start order)", cl, testkit.SupervisorChildFieldMissingSidecars, missing, want.MissingSidecars)
 						}
+					}
+				}
+				if want.DeviceMode != "" {
+					if got := mustString(t, cl, c, testkit.SupervisorChildFieldDeviceMode); got != want.DeviceMode {
+						t.Fatalf("%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldDeviceMode, got, want.DeviceMode)
 					}
 				}
 				if want.Device != nil {
@@ -838,6 +944,31 @@ func TestStatusJSON_SupervisorWireValuesMatchTestkit(t *testing.T) {
 			t.Fatalf("supervise device reason %q, want the status text %q", got, want)
 		}
 	}
+	chunkerReasons := map[string]string{
+		supervise.ReasonChunkerDeviceOverrideNotListed: testkit.SupervisorReasonChunkerDeviceOverrideNotListed,
+		supervise.ReasonChunkerDeviceOverlapsEmbedder:  testkit.SupervisorReasonChunkerDeviceOverlapsEmbedder,
+		supervise.ReasonChunkerDeviceNoneSpare:         testkit.SupervisorReasonChunkerDeviceNoneSpare,
+	}
+	if len(chunkerReasons) != len(testkit.SupervisorChunkerDeviceReasons) {
+		t.Fatalf("supervise has %d distinct chunker device reasons, testkit lists %d", len(chunkerReasons), len(testkit.SupervisorChunkerDeviceReasons))
+	}
+	for got, want := range chunkerReasons {
+		if got != want {
+			t.Fatalf("supervise chunker device reason %q, want the status text %q", got, want)
+		}
+		if _, dup := reasons[got]; dup {
+			t.Fatalf("chunker device reason %q is also an embedder device reason; status could not tell them apart", got)
+		}
+	}
+	modes := config.ChunkerDeviceModes()
+	if len(modes) != len(testkit.SupervisorDeviceModes) {
+		t.Fatalf("config has %d chunker device modes, testkit lists %d", len(modes), len(testkit.SupervisorDeviceModes))
+	}
+	for i, m := range modes {
+		if string(m) != testkit.SupervisorDeviceModes[i] {
+			t.Fatalf("chunker device mode %d is %q, want the status text %q", i, m, testkit.SupervisorDeviceModes[i])
+		}
+	}
 }
 
 // TestStatusJSON_SupervisorChildJSONTagsMatchTestkit guards the testkit
@@ -856,6 +987,7 @@ func TestStatusJSON_SupervisorChildJSONTagsMatchTestkit(t *testing.T) {
 		Backoff:          &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: supervisorBlockTime},
 		StartedDegraded:  true,
 		MissingSidecars:  []string{supervise.ChildEmbedder},
+		DeviceMode:       testkit.SupervisorDeviceModeShared,
 		Device:           &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
 	}
 	want := []string{
@@ -867,6 +999,7 @@ func TestStatusJSON_SupervisorChildJSONTagsMatchTestkit(t *testing.T) {
 		testkit.SupervisorChildFieldBackoff,
 		testkit.SupervisorChildFieldStartedDegraded,
 		testkit.SupervisorChildFieldMissingSidecars,
+		testkit.SupervisorChildFieldDeviceMode,
 		testkit.SupervisorChildFieldDevice,
 	}
 	decodeChild := func(c availability.SupervisorChild) map[string]any {
