@@ -1934,53 +1934,48 @@ func chunkCountRowsV(fx *visChunkFixtureV) []visRowV {
 		}
 		return p
 	}
+	// countRow reads one page at k and max_total, which at(n) gives as
+	// functions of n, the visible envelope count, with the delivery it
+	// expects: want distinct visible envelopes (all n when want is n),
+	// more_beyond_budget mbb, has_more false and no cursor. Its premise is
+	// that the same request under open sees more: has_more where k bounds
+	// the page, more_beyond_budget where max_total does.
+	countRow := func(leg visChunkLegV, name string, at func(n int) (k, maxTotal, want int, mbb bool)) visRowV {
+		return visRowV{name: leg.name + "/" + string(leg.mode) + "/" + name, decision: d, run: func(t *testing.T) error {
+			visible := fx.visibleKeysV(t, leg, d)
+			k, maxTotal, want, wantMBB := at(len(visible))
+			req := reqV(t, leg.mode, leg.text, leg.spec, k, maxTotal)
+			if open := page(t, req, testkit.OpenVisibility); (maxTotal < k && !open.MoreBeyondBudget) || (maxTotal >= k && !open.HasMore) {
+				t.Fatalf("premise: under open the same request (k=%d, max_total=%d) has has_more=%v, more_beyond_budget=%v; want it to see more",
+					k, maxTotal, open.HasMore, open.MoreBeyondBudget)
+			}
+			p := page(t, req, d.vis)
+			got := visReadV{envs: p.Results, pages: []*core.Page{p}}
+			fx.assertNoInvisibleV(t, d, got)
+			keys := got.keys()
+			for _, key := range keys {
+				if !slices.Contains(visible, key) {
+					t.Errorf("delivered %s, not a visible envelope %v", key, visible)
+				}
+			}
+			distinct := len(slices.Compact(slices.Sorted(slices.Values(keys))))
+			if len(keys) != want || distinct != want || p.HasMore || p.MoreBeyondBudget != wantMBB || p.NextCursor != nil {
+				t.Errorf("k=%d, max_total=%d: delivered %v, has_more=%v, more_beyond_budget=%v, cursor=%v; want %d distinct visible envelope(s) of %d, has_more false, more_beyond_budget %v and no cursor",
+					k, maxTotal, keys, p.HasMore, p.MoreBeyondBudget, p.NextCursor != nil, want, len(visible), wantMBB)
+			}
+			return nil
+		}}
+	}
 	var rows []visRowV
 	for _, leg := range visChunkModeLegsV() {
 		prefix := leg.name + "/" + string(leg.mode) + "/"
 		rows = append(rows,
-			visRowV{name: prefix + "k equals the visible count", decision: d, run: func(t *testing.T) error {
-				want := fx.visibleKeysV(t, leg, d)
-				req := reqV(t, leg.mode, leg.text, leg.spec, len(want), visMaxTotalV)
-				if !page(t, req, testkit.OpenVisibility).HasMore {
-					t.Fatal("premise: under open the same request has more")
-				}
-				p := page(t, req, d.vis)
-				got := visReadV{envs: p.Results, pages: []*core.Page{p}}
-				fx.assertNoInvisibleV(t, d, got)
-				assertKeysV(t, got.keys(), want)
-				if p.HasMore || p.MoreBeyondBudget || p.NextCursor != nil {
-					t.Errorf("has_more=%v, more_beyond_budget=%v, cursor=%v; want all %d visible envelopes and nothing more",
-						p.HasMore, p.MoreBeyondBudget, p.NextCursor != nil, len(want))
-				}
-				return nil
-			}},
-			// Bug b.vwm: the legs' depth is max_total+1 items, which
-			// chunkify folds into fewer envelopes, so at a budget near the
-			// envelope count semantic and hybrid can deliver fewer than the
-			// budget allows, short by as many as the fold removed, and
-			// can report more_beyond_budget false when more remains (at
-			// max_total n-1, say). It happens under open with the
-			// conversation filter too. The row therefore compares with
-			// that open read, not with every visible envelope; tighten it
-			// when b.vwm is fixed.
-			visRowV{name: prefix + "max_total equals the visible count", decision: d, run: func(t *testing.T) error {
-				n := len(fx.visibleKeysV(t, leg, d))
-				req := reqV(t, leg.mode, leg.text, leg.spec, core.MaxK, n)
-				if !page(t, req, testkit.OpenVisibility).MoreBeyondBudget {
-					t.Fatal("premise: under open the same request ends with more_beyond_budget")
-				}
-				p := page(t, req, d.vis)
-				got := visReadV{envs: p.Results, pages: []*core.Page{p}}
-				fx.assertNoInvisibleV(t, d, got)
-				oracle := page(t, reqV(t, leg.mode, leg.text, withConvV(t, leg.spec, d), core.MaxK, n), testkit.OpenVisibility)
-				if g, w := got.jsonV(t, true), (visReadV{pages: []*core.Page{oracle}}).jsonV(t, true); g != w {
-					t.Errorf("restricted page differs from the open page filtered to the visible conversation\n got: %s\nwant: %s", g, w)
-				}
-				if p.HasMore || p.MoreBeyondBudget {
-					t.Errorf("has_more=%v, more_beyond_budget=%v; want the budget not exceeded", p.HasMore, p.MoreBeyondBudget)
-				}
-				return nil
-			}},
+			countRow(leg, "k equals the visible count", func(n int) (int, int, int, bool) { return n, visMaxTotalV, n, false }),
+			// The ranked legs fold item hits into chunk envelopes, and
+			// the budget rows hold where the fold makes fewer envelopes
+			// than items ranked (b.vwm).
+			countRow(leg, "max_total equals the visible count", func(n int) (int, int, int, bool) { return core.MaxK, n, n, false }),
+			countRow(leg, "max_total one short of the visible count", func(n int) (int, int, int, bool) { return core.MaxK, n - 1, n - 1, true }),
 			visRowV{name: prefix + "k one short of the visible count", decision: d, run: func(t *testing.T) error {
 				want := fx.visibleKeysV(t, leg, d)
 				n := len(want)
@@ -3144,24 +3139,24 @@ var visCoverageV = []struct {
 		"TestVisibility_ReadPathTable/invisible filter matches nonexistent",
 		"TestVisibility_ReadPathTable/check order",
 	}, nil},
-	{3, "queryLexicalImpl -> lexicalSearchImpl", []string{
+	{3, "lexicalLeg.rank -> LexicalSearch / LexicalSearchAny -> lexicalSearchImpl", []string{
 		"TestVisibility_ReadPathTable/item legs",
 		"TestVisibility_ReadPathTable/visible-only counts",
 		"TestVisibility_ReadPathTable/invisible filter matches nonexistent",
 		"TestVisibility_ReadPathTable/cursors",
 	}, nil},
-	{4, "querySemanticWithVec -> filteredItems -> ListItems -> SemanticSearch -> KNNSearch, with b.e4t paging past vec0MaxK and b.xtx unembedded candidates", []string{
+	{4, "newSemanticLeg -> filteredItems -> ListItems, then semanticLeg.rank -> SemanticSearch -> KNNSearch, with b.e4t paging past vec0MaxK and b.xtx unembedded candidates", []string{
 		"TestVisibility_ReadPathTable/item legs",
 		"TestVisibility_ReadPathTable/KNN past 4096 under restriction",
 		"TestVisibility_ReadPathTable/max_total at max int under restriction",
 		"TestVisibility_RestrictedSemanticPagesPastVec0MaxK",
 	}, nil},
-	{5, "queryHybrid", []string{
+	{5, "hybridLegs (semanticLeg and lexicalLeg, deepened together by foldItemHits)", []string{
 		"TestVisibility_ReadPathTable/item legs",
 		"TestVisibility_ReadPathTable/KNN past 4096 under restriction",
 		"TestVisibility_ReadPathTable/max_total at max int under restriction",
 	}, nil},
-	{6, "chunkifyEnvelopes -> ReadChunkifySnapshot", []string{
+	{6, "foldItemHits -> readChunkifySnapshot -> ReadChunkifySnapshot", []string{
 		"TestVisibility_ChunkLegTable/chunk legs",
 		"TestVisibility_ChunkLegTable/visible-only counts",
 		"TestVisibility_ChunkLegTable/cursors",

@@ -910,14 +910,11 @@ func assertCounts(t *testing.T, ctx context.Context, g *matrixRosterGroup, e tes
 			t.Errorf("browse total_matching %s; want the visible item count %d", totalText(tm), visibleItems)
 		}
 	}
-	if e.Admin() {
-		// Admin's read has no invisible match to leave out (it is the
-		// premise of the other rows' budget reads), and its budget read
-		// hits bug b.vwm: semantic and hybrid at k = max_total near the
-		// result count under-deliver with more_beyond_budget false once
-		// chunkify folds items (admin semantic at 8 delivers 7 of 8).
-		return
-	}
+	// Admin's read leaves no invisible match out (it is the premise of the
+	// other rows), and its budget read pins b.vwm: at k = max_total of the
+	// result count, semantic and hybrid under-delivered with
+	// more_beyond_budget false once chunkify folded the items (admin
+	// semantic at 8 delivered 7).
 	budget := max(n, 1)
 	req := matrixRequest(mode, g.d.Caller(e))
 	req.K, req.MaxTotal = &budget, budget

@@ -449,9 +449,10 @@ type KNNQuery struct {
 // # Paging (b.e4t)
 //
 // vec0 refuses a k above vec0MaxK, but K has no upper bound of its own:
-// QueryPage asks each leg for max_total+1 hits (saturating at
-// math.MaxInt), and max_total is unbounded. A candidate-set KNN therefore returns its exact top-K for
-// any K. K past the set size is first cut to the set size, since the
+// QueryPage asks each leg for at least max_total+1 hits (saturating at
+// math.MaxInt; the item legs go deeper when chunk constituents fold), and
+// max_total is unbounded. A candidate-set KNN therefore returns its exact
+// top-K for any K. K past the set size is first cut to the set size, since the
 // set can yield no more hits than it has candidates, so the result is
 // unchanged and a huge K sizes no huge slice. A K still above vec0MaxK
 // runs as a sequence of statements over the same predicates, each capped

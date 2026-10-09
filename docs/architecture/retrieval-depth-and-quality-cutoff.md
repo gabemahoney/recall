@@ -2,7 +2,7 @@
 
 **Status: research analysis, 2026-09-20.** Written in response to the product
 owner's question about `retrievalLimit := maxTotal + 1`
-(internal/core/pagination_engine.go:283): *"for ranked search the system never
+(internal/core/pagination_engine.go QueryPage): *"for ranked search the system never
 looks at more than 101 candidates. why? There are probably best practices for
 returning matches that meet some level of quality and then drawing a line
 somewhere."*
@@ -28,23 +28,84 @@ and a chain must deliver **no overlap and no omission** across pages. The
 engine achieves that by requiring every page of a chain to recompute the *same
 total order* over the *same candidate pool*, then keyset-slicing its page out
 of it. That works only if the retrieval depth is a **pure function of the
-cursor-frozen normalized query** — if page 3 retrieved deeper than page 1 and
-the deeper retrieval reshuffled the order, items would repeat or vanish across
-pages. **[source]** pagination_engine.go:258–283.
+cursor-frozen normalized query** (and the store it reads) — if page 3
+retrieved deeper than page 1 and the deeper retrieval reshuffled the order,
+items would repeat or vanish across pages. **[source]**
+pagination_engine.go QueryPage.
 
 The only depth-shaped value inside the frozen normalized query is `MaxTotal`
-(default `DefaultMaxTotal = 100`, internal/core/pagination.go:53; frozen into
-the cursor, no upper bound at either surface). So the engine pins
+(default `DefaultMaxTotal = 100`, internal/core/pagination.go; frozen into
+the cursor, no upper bound at either surface). So the engine sets the
+retrieval limit to `maxTotal + 1` for **all** modes (QueryPage). The `+1` is
+the has-more probe: after slicing a page, if more than `pageSize` candidates
+remain, `moreCandidates = true` (QueryPage). The uniform
+depth (rather than the earlier mode-split) was the "deep fusion" decision
+recorded in /tmp/hybrid-mode-analysis.md.
 
-```go
-retrievalLimit := maxTotal + 1   // pagination_engine.go:283
-```
+The limit is counted in **envelopes**, as `max_total` and the probe are.
+Browse returns singletons, so its limit is `maxTotal + 1` items. The ranked
+modes' item legs rank items, and the chunkify fold (readChunkifySnapshot,
+then chunkifySnapshot.fold, chunkify.go) turns every hit in a chunk into
+that chunk's one envelope, so `maxTotal + 1` ranked items can fold into
+fewer envelopes. If the legs stopped there, the probe slot and then delivery
+slots would go to extra constituents of a chunk already in the list, while
+matching items ranked below the cut went unseen: the chain would under-deliver
+and report `more_beyond_budget` false with results remaining. The item-leg
+depth is therefore
 
-for **all** modes. The `+1` is the has-more probe: after slicing a page, if
-more than `pageSize` candidates remain, `moreCandidates = true`
-(pagination_engine.go:344–352). The uniform depth (rather than the earlier
-mode-split) was the "deep fusion" decision recorded in
-/tmp/hybrid-mode-analysis.md.
+> the smallest depth ≥ `maxTotal + 1` whose hits fold into at least
+> `maxTotal + 1` envelopes, or the legs' whole population when no depth does.
+
+`foldItemHits` finds it: it ranks at `maxTotal + 1`; while the fold is short
+and the legs have more, it re-ranks at doubling depths; then it
+binary-searches back to the smallest sufficient depth, counting and folding
+against the deepest round's chunkify snapshot (one consistent read, SR-2.3).
+For a single leg (lexical, semantic) a shallower ranking is a prefix of the
+deepest one. Hybrid re-fuses the legs' shallower prefixes, and RRF order
+changes with leg depth, so its shallower fused list is a subset of the deeper
+one, not a prefix. The search needs only the subset: the deepest snapshot
+covers every shallower hit, and the fold count only grows with depth.
+The depth does not depend on the doubling schedule (up to vec0 tie handling
+at the cut, §4 item 3), and every page of a chain runs the same rankings, so
+every page sees the same total order. Hybrid deepens both legs together, so
+its depth stays uniform. On a store without chunks, or where constituents do
+not crowd the head, the depth is `maxTotal + 1`. Pinned by
+`TestFoldItemHits_DepthIsTheMinimalSufficientOne` (item_legs_test.go) and the
+chunked-boundary tests in more_beyond_budget_test.go. **[source]**
+item_legs.go foldItemHits (b.vwm).
+
+The direct chunk legs rank chunks, so their depth (`maxTotal + 1`) already
+counts envelopes and is not deepened. They run after the fold, and a chunk
+the fold already holds keeps its folded score; the chunk leg's hit for it is
+deduplicated away. Deepened item legs reach more chunks through
+lower-ranked constituents before the chunk legs run, so such a chunk can
+rank below where its own chunk-leg score would put it (open ranking risk
+b.qu7).
+
+The list QueryPage slices therefore holds at least `maxTotal + 1` envelopes
+whenever the matching population does (up to the direct chunk legs'
+`--after`/`--before` caveat, below), so neither the budget nor the probe is
+spent on a chunk's extra constituents. A stronger claim, that no
+item-derived envelope left below the depth could rank among the first
+`maxTotal + 1`, holds only for the head-stable modes (lexical, semantic)
+without recency decay. There a folded chunk scores as its best constituent,
+so each of the fold's `maxTotal + 1` envelopes scores at least as high as
+any item left out. It does not hold in two cases:
+
+- **Hybrid.** RRF fused scores change with leg depth, so an item left below
+  the depth could fuse higher at a deeper one (§2).
+- **`--half-life-days`.** applyRecencyDecay re-scores the list after the
+  fold, so a recent item left below the depth could outrank a delivered one
+  once decay applies.
+
+Both limits come from ranking at any fixed depth and predate the
+envelope-counted depth (b.vwm). Deepening does not widen them: it only adds
+items to the ranking, so it leaves out a subset of what `maxTotal + 1` would.
+
+Single-shot `core.Query`, which has no retrieval limit, ranks once at its `k`
+and does not deepen, so it can return fewer than `k` envelopes when
+constituents fold (open bug b.kvm). No CLI or MCP path uses it; its callers
+are testkit runners and the eval `score-probe`.
 
 The `+1` saturates at the int maximum. At `max_total` = 9223372036854775807
 (`math.MaxInt`) the depth is `maxTotal` itself, with no probe slot. That loses
@@ -65,17 +126,18 @@ blends two different things:
   browse/lexical/semantic the modes are head-stable (deeper retrieval only
   extends the tail), so correctness alone would tolerate varying depth there —
   with one tie-handling caveat, see §4.
-- **A design choice, not a requirement:** that the frozen depth *equals*
-  `maxTotal + 1`. Nothing about SR-5.4 forces depth to equal the delivery
-  budget. Any pure function of the frozen query — `3*maxTotal + 1`, a
-  constant 500, a separate frozen `depth` field — satisfies page-invariance
+- **A design choice, not a requirement:** that the frozen depth *is*
+  `maxTotal + 1` envelopes. Nothing about SR-5.4 forces depth to equal the
+  delivery budget. Any pure function of the frozen query — `3*maxTotal + 1`,
+  a constant 500, a separate frozen `depth` field — satisfies page-invariance
   identically. The equality is "don't retrieve more than the chain can ever
-  deliver": a cost bound that happens to reuse the budget number.
+  deliver, plus the probe": a cost bound that happens to reuse the budget
+  number.
 
-So `maxTotal` is doing **two jobs**: (a) the delivery quota (checked at
-pagination_engine.go:234 and 358), which is what the caller means by it, and
-(b) the candidate/ranking depth for every mode (line 283), which the caller
-almost certainly does not mean by it. For browse, job (b) is harmless (browse
+So `maxTotal` is doing **two jobs**: (a) the delivery quota (checked in
+QueryPage), which is what the caller means by it, and (b) the
+candidate/ranking depth for every mode (the retrieval limit QueryPage derives
+from it), which the caller almost certainly does not mean by it. For browse, job (b) is harmless (browse
 order doesn't depend on depth). For lexical and semantic, (b) bounds the
 reachable tail. For hybrid, (b) *shapes the ranking itself*, including the
 first page (§2).
@@ -90,18 +152,20 @@ true, and the distinction matters:
   gets a distance computed; only the *retained* set is capped at
   `retrievalLimit`. **[source]** internal/store/embeddings.go KNNSearch.
 - The lexical leg with pair predicates fetches the **full ranked match set**
-  (`limit = 0` when `HasPairs()`, internal/core/query_lexical.go:87–91) and
-  caps after Go-side filtering.
+  (`limit = 0` when `HasPairs()`, lexicalLeg.rank in
+  internal/core/query_lexical.go) and caps after Go-side filtering.
 
 What the 101 actually bounds is the **retained, orderable, deliverable pool**
-— what fusion sees (hybrid) and what a chain can ever emit (all ranked modes).
+of envelopes — what fusion sees (hybrid; on a chunked store the legs retain
+as many items as it takes to fold into 101 envelopes) and what a chain can
+ever emit (all ranked modes).
 Relatedly, *filtered queries where predicates shrink the pool after
 retrieval* do **not** occur, apart from one time-only case on the direct chunk
 legs (below). Both item legs are filter-first: semantic pushes the candidate
 IDs into the KNN as a `row_key` pre-filter (SR-5.2), and lexical evaluates
 pairs on an unbounded fetch before applying k. The cap is applied to an
-already-correctly-filtered population. **[source]** query_semantic.go:100–125,
-query_lexical.go:83–110.
+already-correctly-filtered population. **[source]** query_semantic.go
+newSemanticLeg and semanticLeg.rank, query_lexical.go lexicalLeg.rank.
 
 The `row_key` candidate pushdown into the KNN holds for any candidate count,
 including one, on item and chunk KNN alike. **[source]** store/embeddings.go
@@ -164,8 +228,9 @@ admitted constituent takes one of the capped fetch's rows and is then
 suppressed, so the leg can retain fewer than `retrievalLimit` direct chunk
 envelopes. This is the §4 item 4 pgvector pathology, scoped to straddling
 chunks. A chunk wholly inside the window always admits, and item-leg hits
-still fold into their chunks via chunkifyEnvelopes. Admission is a pure
-function of the cursor-frozen filter, which includes the poster set resolved
+still fold into their chunks through the chunkify fold (foldItemHits).
+Admission is a pure function of the cursor-frozen filter, which includes the
+poster set resolved
 on the first page; continuation pages admit by that frozen set and never
 re-resolve, so a rename mid-chain changes no page and SR-5.4 page invariance
 holds. **[source]** query_chunk.go file header ("Filter admission (SR-5.2)",
@@ -240,7 +305,7 @@ Two distinct mechanisms, one structural and one measured:
    `#dev-help` deploy-failure and postmortem messages at ranks 1–2) while the
    shallow head is dominated by unrelated #food/#movies/#music items
    **[measured]** (appendix, experiment 3). Mechanism: hybrid's lexical leg is
-   OR-token (**[source]** query_hybrid.go:128–137), so a stopword-heavy
+   OR-token (**[source]** query_hybrid.go newHybridLegs), so a stopword-heavy
    natural-language query floods it with weak matches; at depth 101 the
    fusion sees only that noisy head and consensus-rewards items that match
    stopwords in both legs; at depth 2001 the legs are effectively complete
@@ -420,11 +485,26 @@ Decision-relevant consequences:
    protects very little on the semantic leg today. This holds up to a depth of
    4096. Past that, KNNSearch pages (§1), and each further 4096 rows of depth
    costs one more scan over the candidates not yet returned.
+
+   Envelope-counted depth (§1) adds rankings on a chunked store. When
+   `maxTotal + 1` items already fold into `maxTotal + 1` envelopes, a query
+   ranks once. Otherwise each doubling round re-ranks the item legs from
+   state resolved once per query: the semantic leg reuses its one query
+   embedding (SR-9) and candidate list, so a round is one more KNN over the
+   visible candidates; the lexical leg issues one more FTS statement, or none
+   on the pairs path, whose full ranked fetch is reused. Each round also takes
+   one chunkify snapshot read. A query therefore takes at most about
+   1 + log2(population / (`maxTotal` + 1)) rankings. When the fold reaches
+   `maxTotal + 1` envelopes, the deepest ranking asked for less than twice the
+   depth finally used. The cut-back to that depth reads nothing: it is served
+   from the legs' caches and the deepest round's snapshot. On a chunked
+   corpus a crowded head makes deepening routine rather than rare.
 3. **One boundary caveat [source/measured]:** vec0 truncates at `k` *within*
    tie classes arbitrarily; the core re-sorts deterministically
    (similarity DESC, item-ID DESC, store/semantic.go:211) but only over the
    rows vec0 returned. Within one chain the frozen depth makes this
-   invisible (same rows every page — SR-5.4 holds), but two chains at
+   invisible (same rows every page — SR-5.4 holds; every page also runs the
+   same deepening rounds, §1), but two chains at
    different depths can disagree about *which* members of a tie class
    straddling the cap appear. Observed on the fake embedder, where the −√2
    noise floor is a giant tie class (appendix, experiment 2: rank-100 score

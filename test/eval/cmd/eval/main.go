@@ -16,10 +16,11 @@
 // exists so an operator can run the graded depth sweep the b.wxp evidence gate
 // requires (PRD t1.wxp.7o); without it the planner, not the operator, sets
 // --max-total, so no depth sweep is possible. The override forces the delivery
-// budget MECHANICALLY — it is NOT a "depth" knob (pre-b.wxp, retrieval depth ==
-// maxTotal+1 [saturating at math.MaxInt; see core.QueryPage], so forcing the
-// budget is currently the only way to reach a depth; post-b.wxp a depth
-// override would get its own flag). If the planner also set
+// budget MECHANICALLY — it is NOT a "depth" knob (pre-b.wxp, retrieval depth is
+// maxTotal+1 envelopes [saturating at math.MaxInt; see core.QueryPage and
+// core.foldItemHits], so forcing the budget is currently the only way to reach
+// a depth; post-b.wxp a depth override would get its own flag). If the planner
+// also set
 // a DIFFERENT --max-total on any query, the whole run aborts with an error
 // naming the conflicts (no silent override). When active, the grader consumes
 // only a fixed 100-envelope head (see harness.forcedGradeHead) and the report

@@ -345,13 +345,18 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 		pageSize = quota
 	}
 
-	// Retrieval depth is a pure function of the normalized query
-	// (SR-5.4 no-overlap/no-omission). Every page of a chain computes
+	// Retrieval depth is a pure function of the normalized query and the
+	// store (SR-5.4 no-overlap/no-omission). Every page of a chain computes
 	// the same depth and therefore sees the same total order.
 	//
 	// Uniform depth = maxTotal + 1 for ALL modes (deep-fusion decision,
 	// /tmp/hybrid-mode-analysis.md, superseding the E5 escalation-#1
-	// cursor-frozen-k mode-split):
+	// cursor-frozen-k mode-split), counted in ENVELOPES (b.vwm): when the
+	// ranked modes' item hits fold into fewer than maxTotal + 1 envelopes
+	// (several hits in one chunk), the item legs are deepened to the
+	// smallest depth whose hits fold into maxTotal + 1, or to their whole
+	// population (foldItemHits, item_legs.go), so the +1 probe and the
+	// budget are never spent on a chunk's extra constituents:
 	//
 	//   - Browse / lexical / semantic are head-stable — the ranking of
 	//     the first N results is independent of the retrieval limit for
@@ -368,8 +373,9 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	//     sits ~rank 14 instead of top-10 on the seed corpus; the
 	//     SR-10.4 trio pin is top-20 accordingly) and buy back a fully
 	//     paginable hybrid pool (~maxTotal envelopes instead of ~2k).
-	//     Single-shot hybrid is unchanged (queryHybrid retains its
-	//     final `fused[:k]` cap when retrievalLimit==0).
+	//     Single-shot hybrid is unchanged (hybridLegs retains its
+	//     final `fused[:k]` cap when retrievalLimit==0). Deepening runs
+	//     both legs at the same depth, so the depth stays uniform.
 	//
 	// The +1 SATURATES at math.MaxInt (b.im2). An unsaturated
 	// maxTotal+1 wraps negative for max_total == MaxInt, every mode's
@@ -474,8 +480,9 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	// genuine completion — see moreBeyondBudget below, which carries the
 	// truthful "delivered N, there are more" signal (b.rgh). The engine
 	// already knows this for free: the retrievalLimit = maxTotal + 1
-	// probe above (saturated at MaxInt) makes moreCandidates true whenever
-	// a surviving probe item exists beyond what this page delivered.
+	// probe above (saturated at MaxInt, and counted in envelopes on a
+	// chunked store) makes moreCandidates true whenever a surviving probe
+	// envelope exists beyond what this page delivered.
 	hasMore := moreCandidates && newDelivered < maxTotal
 	// moreBeyondBudget is TRUE exactly when the chain stops HERE because
 	// the delivery budget is exhausted (newDelivered >= maxTotal) while

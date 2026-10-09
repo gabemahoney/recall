@@ -517,8 +517,8 @@ var HybridTokenBearingIDs = []string{
 // -----------------------------------------------------------------------
 
 // TokenChunkable appears in EVERY recall-standup item exactly once. A
-// lexical query for it selects all six items in that scope — after
-// chunkifyEnvelopes folds C1..C4 into their chunk envelope, the
+// lexical query for it selects all six items in that scope — after the
+// chunkify fold folds C1..C4 into their chunk envelope, the
 // returned population is exactly three envelopes (chunk + SingleAlpha
 // + SingleBeta), the shape the chunk-shape entry expects.
 const TokenChunkable = "ChunkableSentinel99"
@@ -531,6 +531,19 @@ const TokenChunkable = "ChunkableSentinel99"
 // contains the chunk envelope + one singleton, page 2 contains the
 // remaining singleton — no constituent co-occurs with the chunk.
 const TokenChunkPeak = "ChunkablePeak77"
+
+// StandupConstituentPhrase is a natural-language query made of one
+// distinctive word from each chunk constituent's text (C1..C4: kickoff,
+// followup, action, wrap) and none from a singleton's. The word choice
+// shapes only hybrid's ranking: hybrid's OR-token lexical leg matches
+// chunk constituents alone, so they crowd the head of the fused item
+// ranking, and the item hits at a depth of max_total+1 fold into fewer
+// envelopes than that (b.vwm). The semantic ranking is not designed: the
+// phrase carries no concept keyword, so the fake embedder orders the
+// items by its hash component, which a small text edit can change. A test
+// that relies on constituents outranking a singleton in either mode
+// asserts it as a premise.
+const StandupConstituentPhrase = "morning standup kickoff followup action wrap"
 
 // StandupChunkConstituentsInOrder is the constituent list of the ONE
 // tier-1 chunk written by the chunker for recall-standup. Chunk write
@@ -553,8 +566,8 @@ var StandupSingletons = []string{
 }
 
 // StandupAllPopulation is the full three-envelope population a
-// TokenChunkable query on scope=recall-standup returns after
-// chunkifyEnvelopes folds C1..C4. Order-agnostic — used with
+// TokenChunkable query on scope=recall-standup returns after the
+// chunkify fold folds C1..C4. Order-agnostic — used with
 // ordering=set assertions.
 var StandupAllPopulation = []string{
 	ItemStandupChunkOne, // first constituent identifies the chunk envelope in runner GotIDs

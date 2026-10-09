@@ -43,7 +43,7 @@ package core_test
 // any selected poster, and would admit a chunk whose selected poster and
 // other passing filter sit on different constituents.
 // The file deliberately does not cover the item->chunk fold path
-// (chunkifyEnvelopes) on its own; the acceptance suite
+// (the chunkify fold, foldItemHits) on its own; the acceptance suite
 // (queries_chunking_behavioral_test.go) owns that.
 //
 // # Isolating each leg
@@ -56,7 +56,7 @@ package core_test
 //     envelope can only come from the chunk FTS leg.
 //   - Hybrid "site movies": hybrid's item lexical leg is OR, so a
 //     token-matching constituent (A, B) that passes the filter folds in
-//     through chunkifyEnvelopes. The direct legs decide every row where
+//     through the chunkify fold. The direct legs decide every row where
 //     no token-matching constituent passes: the chunk FTS leg must
 //     suppress the chunk, then the chunk KNN leg must admit exactly the
 //     passing non-token-matching constituent (C) or nothing.
@@ -765,8 +765,8 @@ func TestChunkFilterFirst_KIsTakenOverAdmissibleChunks(t *testing.T) {
 
 // TestChunkFTSLeg_DuplicateHitSpendsASlot pins the other kind of slot on
 // the chunk FTS leg's walk (appendChunkLexicalHits): a hit already
-// represented in the result, folded in from an item hit by
-// chunkifyEnvelopes, spends one of the k slots just as an admitted hit
+// represented in the result, folded in from an item hit by the chunkify
+// fold (foldItemHits), spends one of the k slots just as an admitted hit
 // does, so the walk does not reach past it.
 //
 // X1 outranks T1 on the FTS leg, and pb's own X1 message holds every

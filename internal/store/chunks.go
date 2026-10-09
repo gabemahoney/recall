@@ -737,7 +737,8 @@ func jsonIntArray(ids []int64) string {
 // ListChunkIDs returns the internal IDs of all chunks matching the given
 // filter dimensions (source, scope, and time range). Used by the chunk
 // semantic leg to build the candidate set for KNNSearch, mirroring how
-// querySemantic calls ListItems to resolve item candidates.
+// the item semantic leg (core's newSemanticLeg) calls ListItems to
+// resolve item candidates.
 //
 // An empty result is valid — no chunks meet the filter. A nil filter is
 // treated as "no constraints" (all chunks). Time-range semantics: a

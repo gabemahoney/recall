@@ -67,9 +67,10 @@ type queryer interface {
 // tolerated; an empty slice returns two empty maps and does not touch
 // the store.
 //
-// The caller (core.chunkifyEnvelopes) is responsible for the envelope
-// assembly logic — this method only owns the store-side "two reads,
-// one snapshot" primitive.
+// The caller (core.readChunkifySnapshot, whose snapshot
+// chunkifySnapshot.fold assembles into envelopes) is responsible for the
+// envelope assembly logic — this method only owns the store-side "two
+// reads, one snapshot" primitive.
 //
 // r is the caller's conversation restriction (SR-12.4 item 6), applied
 // inside the snapshot to both reads: a chunk whose own (source, scope) is
