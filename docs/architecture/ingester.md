@@ -3893,7 +3893,8 @@ downtime edits and deletes.
 
 During a model-upgrade window (E15) the ingest gate refuses message
 ingestion. Connector instances and the legacy Slack tail meet it
-differently.
+differently. What opens and closes the window (startup routing and the
+upgrade engine) is in [model-upgrade.md](model-upgrade.md).
 
 ### 7.1 Connector instances
 
