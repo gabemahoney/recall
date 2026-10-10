@@ -48,6 +48,23 @@ package upgrade
 // contract that TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry
 // pins.
 //
+// # Embedder gate (SR-10.5, SR-15.1)
+//
+// With ReEmbedConfig.EmbedGate set, every enumerated batch passes serve's
+// embedder gate (internal/embedgate) as message work: a stretch opens
+// once a non-empty batch is enumerated, the batch's one Embed call is
+// admitted as one message batch of len(batch) inputs and completed when
+// the call returns, before the write re-checks each entry's text
+// (b.kvg), and the stretch closes after the batch's write, that
+// re-check included, and its progress publish, or on halt, error or
+// cancellation. Batches, order, durable progress, the skip rule and the
+// halt rules are unchanged. A gate wait ended
+// by cancellation surfaces as the loop's context error, never as a
+// HaltError. Without a gate the loop runs exactly as before. The gate
+// is not the flip pause gate (WaitForFlipPauseGate, flip.go). The
+// pre-flip coverage check (coverage.go) passes it too, through the same
+// admission (admitEmbedBatch): every upgrade embed call is gated work.
+//
 // # No goroutines
 //
 // The loop is deliberately sequential: SR-1.4 write-serialisation is
@@ -65,6 +82,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -108,7 +126,8 @@ type ProgressWriter interface {
 }
 
 // ReEmbedConfig bundles the inputs to ReEmbed. Every field is
-// required except BatchSize (defaults to DefaultBatchSize).
+// required except BatchSize (defaults to DefaultBatchSize) and
+// EmbedGate (nil means ungated).
 type ReEmbedConfig struct {
 	// Enumerator emits the corpus in stable order (items then chunks).
 	// Constructed by the caller from EntryResult.MaxItemID /
@@ -162,6 +181,13 @@ type ReEmbedConfig struct {
 	// if it skipped entries edited or deleted while they were re-embedded.
 	// Optional: nil writes nothing.
 	Log io.Writer
+
+	// EmbedGate is serve's embedder gate (SR-10.5), not the flip pause
+	// gate. Optional: nil means ungated, and the loop runs exactly as
+	// without it. With a gate, each enumerated batch is one embedding
+	// stretch (embedgate.ProducerUpgradeReembed) and its Embed call is
+	// one admitted message batch; see the file header.
+	EmbedGate *embedgate.Gate
 }
 
 // HaltError signals a TEI (embed backend) failure that halts the
@@ -209,6 +235,10 @@ func (e *HaltError) Unwrap() error { return e.Cause }
 //     A failure here means the vec0 rows landed but neither Done nor
 //     the key advanced — the resume path redoes this batch (idempotent)
 //     so they catch up.
+//
+// With cfg.EmbedGate set, steps 2 to 4 run inside one embedding stretch
+// (the write's re-check of each entry's text included) and step 2's
+// Embed call first waits for the gate's admission (reembedBatch).
 func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 	if cfg.Enumerator == nil {
 		return fmt.Errorf("upgrade.ReEmbed: nil Enumerator")
@@ -259,25 +289,100 @@ func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 			return nil
 		}
 
-		batchSkipped, err := embedAndWrite(ctx, cfg.Embedder, cfg.Writer, cfg.NewModelID, batch, done, cfg.Total)
-		if err != nil {
-			if IsHalt(err) {
-				return err
-			}
-			return fmt.Errorf("upgrade.ReEmbed: %w", err)
+		var batchSkipped int
+		if done, batchSkipped, err = reembedBatch(ctx, cfg, batch, done); err != nil {
+			return err
 		}
 		skipped += batchSkipped
-		done += len(batch)
-		if done > cfg.Total {
-			// Defensive: enumerator emitted more than expected. This
-			// would be a Task-1 bug; surface it clearly rather than
-			// letting the counter overshoot the SR-8 renderer.
-			done = cfg.Total
-		}
-		if err := cfg.Progress.SetInProgressAt(cfg.NewModelID, done, cfg.Total, cfg.Enumerator.ResumeKey()); err != nil {
-			return fmt.Errorf("upgrade.ReEmbed: publish progress at done=%d: %w", done, err)
-		}
 	}
+}
+
+// reembedBatch runs steps 2 to 4 of ReEmbed's trip for one enumerated,
+// non-empty batch and returns the new durable done and how many entries
+// the write skipped as edited or deleted since their text was read
+// (b.kvg).
+//
+// With cfg.EmbedGate set, the batch is one embedding stretch, opened
+// here and closed on return, whatever the outcome: after the write
+// (its re-check of each entry's text included) and the progress
+// publish, or on halt, error or cancellation. The Embed call is
+// admitted as one message batch of len(batch) inputs, completed as soon
+// as the call returns, before the re-check and the write. A gate wait
+// ended by cancellation (or a cancellation seen right after admission)
+// returns the loop's context error and never reaches Embed, so it is
+// never a HaltError. With a nil gate, the stretch and batch are nil
+// no-ops and Embed is called as is.
+func reembedBatch(ctx context.Context, cfg ReEmbedConfig, batch []CorpusEntry, done int) (int, int, error) {
+	stretch := cfg.EmbedGate.StartStretch(embedgate.ProducerUpgradeReembed)
+	defer stretch.End()
+
+	emb, admitted, err := admitEmbedBatch(ctx, cfg.EmbedGate, cfg.Embedder, len(batch))
+	if err != nil {
+		// Only a cancelled context ends a gate wait: the loop's context
+		// error, not a halt.
+		return done, 0, fmt.Errorf("upgrade.ReEmbed: context: %w", err)
+	}
+	defer admitted.Done()
+
+	skipped, err := embedAndWrite(ctx, emb, cfg.Writer, cfg.NewModelID, batch, done, cfg.Total)
+	if err != nil {
+		if IsHalt(err) {
+			return done, 0, err
+		}
+		return done, 0, fmt.Errorf("upgrade.ReEmbed: %w", err)
+	}
+	done += len(batch)
+	if done > cfg.Total {
+		// Defensive: enumerator emitted more than expected. This
+		// would be a Task-1 bug; surface it clearly rather than
+		// letting the counter overshoot the SR-8 renderer.
+		done = cfg.Total
+	}
+	if err := cfg.Progress.SetInProgressAt(cfg.NewModelID, done, cfg.Total, cfg.Enumerator.ResumeKey()); err != nil {
+		return done, skipped, fmt.Errorf("upgrade.ReEmbed: publish progress at done=%d: %w", done, err)
+	}
+	return done, skipped, nil
+}
+
+// admitEmbedBatch admits one Embed call of inputs texts through serve's
+// embedder gate as one message batch, and returns the embedder to call
+// it on and the admitted batch. The embedder is emb wrapped so the
+// batch completes as soon as Embed returns (doneOnReturnEmbedder); the
+// caller also defers the batch's Done, which is then a no-op, so a path
+// that never reaches Embed still completes it. The caller opens the
+// stretch around this call and closes it after the write.
+//
+// The returned error is a cancellation only: a gate wait ended by ctx,
+// or ctx found cancelled right after admission (the batch is completed
+// before returning). It wraps ctx's error and is never a HaltError.
+// With a nil gate it returns emb and a nil batch (Done is a no-op) at
+// once.
+func admitEmbedBatch(ctx context.Context, gate *embedgate.Gate, emb Embedder, inputs int) (Embedder, *embedgate.Batch, error) {
+	if gate == nil {
+		return emb, nil, nil
+	}
+	admitted, err := gate.AdmitMessage(ctx, inputs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		admitted.Done()
+		return nil, nil, err
+	}
+	return doneOnReturnEmbedder{Embedder: emb, batch: admitted}, admitted, nil
+}
+
+// doneOnReturnEmbedder completes an admitted embedder-gate batch as soon
+// as its Embed call returns, whatever the outcome, so the batch's flight
+// ends before the store write rather than after it.
+type doneOnReturnEmbedder struct {
+	Embedder
+	batch *embedgate.Batch
+}
+
+func (e doneOnReturnEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	defer e.batch.Done()
+	return e.Embedder.Embed(ctx, texts)
 }
 
 // clampBatchSize applies the D1 ceiling to a configured batch size:

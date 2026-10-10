@@ -508,6 +508,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					StateReader: availability.NewUpgradeStateReader(rt.Store.DB()),
 					StateWriter: availability.NewUpgradeStateWriter(rt.Store.DB()),
 					Log:         stderr,
+					EmbedGate:   rt.EmbedGate(),
 				}
 				upgradeParams = upgrade.Params{
 					OldModelID: decision.PriorActiveModelID,

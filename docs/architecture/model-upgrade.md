@@ -377,6 +377,20 @@ with the number of entries it skipped, only when it skipped any (the line is
 in the runbook's
 [During the upgrade window](../operator/upgrade-and-availability.md#during-the-upgrade-window)).
 
+Stage 2's embed calls, and the coverage check's, pass serve's embedder gate,
+which serve supplies through `EngineDeps.EmbedGate` (optional: nil means
+ungated). Each batch is one embedding stretch: it opens once the batch is
+enumerated and closes after step 3 (so it encloses the write and its text
+re-check), or earlier on a halt, error or cancellation. The batch's embed call in step
+1 first waits for admission as one message batch of the batch's texts, and
+that gate batch completes as soon as the embed call returns, before the
+re-check and the write. A gate wait ended by the context's cancellation
+returns the context's error, never a `*HaltError`. Entry, the flip, the
+superseded and foreign deletions and orphan cleanup make no embed call and
+never touch the gate
+([ingester §1j, What serve runs](ingester.md#what-serve-runs),
+[`internal/embedgate`](../../internal/embedgate/doc.go)).
+
 Stage 2 is skipped when `done >= total` (an empty corpus, or a resume of a
 completed pass); the run goes on to the coverage check. When
 `OldModelID == NewModelID` (the store would refuse the writes) stage 2 and
@@ -405,7 +419,12 @@ when stage 2 had nothing to do, and before the pause seam:
 3. Re-embeds those entries in batches through the same steps 1 and 2 as the
    re-embed loop, so it writes through `WriteUpgradeEmbeddings`, which the
    upgrade gate does not refuse, and the write skips an entry edited or
-   deleted between step 2's text load and its batch's write.
+   deleted between step 2's text load and its batch's write. Each batch
+   passes serve's embedder gate as the re-embed loop's do
+   ([Re-embed with saved progress](#re-embed-with-saved-progress)): one
+   stretch that closes after the batch's write and its re-check, and one
+   admitted message batch that completes when the embed call returns. The ID
+   walk and the text reads run outside the gate.
 
 It writes vectors only, never progress. An embed failure returns a
 `*HaltError` carrying the saved progress, another failure a plain error;

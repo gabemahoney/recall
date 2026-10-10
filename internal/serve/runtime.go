@@ -41,6 +41,19 @@ package serve
 // not an error. When the operator brings up the backend later, the
 // running workers pick it up on the next drain — none of them require
 // process restart to reach the network.
+//
+// # Embedder gate
+//
+// OpenRuntime creates the process's one embedder gate (SR-10.5,
+// internal/embedgate) before any worker starts, whether or not an
+// embedder resolved, with its log sink built from the
+// RECALL_EMBED_GATE_LOG test seam (an unopenable path is silent). The
+// embed and chunk workers receive it; EmbedGate exposes it for
+// cmd/recall/serve.go (the upgrade engine) and later producers. Only
+// background embed calls pass the gate: Runtime.Embedder, which serves
+// semantic and hybrid queries, and every availability probe stay on the
+// raw, ungated embedder. With no embedder the gate exists but stays
+// idle. Close closes the log sink after every worker has stopped.
 
 import (
 	"context"
@@ -57,6 +70,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/embed/tei"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/llm"
 	"github.com/gabemahoney/recall/internal/propagate"
 	"github.com/gabemahoney/recall/internal/store"
@@ -117,7 +131,8 @@ type Runtime struct {
 	// core.WithEmbedder when non-nil so semantic / hybrid modes can
 	// reach the vector backend without a per-request resolve. Lexical
 	// and browse queries never touch it, so a nil Embedder still
-	// serves those modes.
+	// serves those modes. It is the raw embedder: query embeds never
+	// pass the embedder gate (EmbedGate).
 	Embedder core.Embedder
 
 	// Deployment is the deployment state serve resolved once, at start
@@ -143,6 +158,17 @@ type Runtime struct {
 	// once it is set (StartConnectors), so no connector emission can
 	// bypass the gate.
 	sinkGateBound bool
+
+	// embedGate is the process's one embedder gate (SR-10.5), created
+	// by OpenRuntime before any worker starts and handed to the embed
+	// and chunk workers. Read it through EmbedGate. Nil on a Runtime
+	// not built by OpenRuntime, which is valid and ungated.
+	embedGate *embedgate.Gate
+
+	// embedGateLog is the gate's RECALL_EMBED_GATE_LOG sink, nil when
+	// the seam is off. The gate never closes it; Close does, after
+	// every worker has stopped.
+	embedGateLog *embedgate.LogSink
 
 	// workers holds the started background workers in construction
 	// order. Close stops them in REVERSE order (summary before
@@ -190,6 +216,14 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 		return nil, fmt.Errorf("serve.OpenRuntime: %w", err)
 	}
 	rt := &Runtime{Store: s, workerStopTimeout: DefaultWorkerStopTimeout, stateDir: stateDir}
+
+	// The embedder gate (SR-10.5) exists before any worker starts and
+	// whether or not an embedder resolves: later producers take it from
+	// the runtime, and with no embedder it simply stays idle. Its log
+	// sink is the RECALL_EMBED_GATE_LOG test seam (nil when unset; an
+	// unopenable path is silent).
+	rt.embedGateLog = embedgate.LogSinkFromEnv()
+	rt.embedGate = embedgate.New(embedgate.Options{Log: rt.embedGateLog})
 
 	// Embedder gates the embed AND chunk workers — both worker
 	// constructors reject a nil Embedder. When the resolver fails,
@@ -255,10 +289,27 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 	return dep, nil
 }
 
-// Close stops the background workers (in reverse start order) and
-// closes the store. Errors from any stop or the close are folded
-// into a single returned error (first non-nil wins); subsequent
-// Close calls are no-ops.
+// EmbedGate returns the process's one embedder gate (SR-10.5), created
+// by OpenRuntime before any worker started and already handed to the
+// embed and chunk workers. Every other background embed producer in
+// serve passes it too: cmd/recall/serve.go hands it to the upgrade
+// engine, and later producers take it from here. Query embeds
+// (Runtime.Embedder) and availability probes never pass it. It is
+// non-nil on every Runtime OpenRuntime returned, with or without an
+// embedder (with none it stays idle), and stays valid after Close. A
+// nil Runtime, or one not built by OpenRuntime, returns nil, which
+// producers treat as ungated.
+func (rt *Runtime) EmbedGate() *embedgate.Gate {
+	if rt == nil {
+		return nil
+	}
+	return rt.embedGate
+}
+
+// Close stops the background workers (in reverse start order), then
+// closes the embedder gate's log sink and the store. Errors from any
+// stop or the close are folded into a single returned error (first
+// non-nil wins); subsequent Close calls are no-ops.
 //
 // The workerStopTimeout is applied per worker. On a wedged worker,
 // the timeout budget elapses and Close moves on to the next — the
@@ -287,6 +338,13 @@ func (rt *Runtime) Close() error {
 		cancel()
 	}
 	rt.workers = nil
+
+	// Every gate producer has stopped, so no batch or stretch line can
+	// follow: close the gate's log sink. Its close error is swallowed,
+	// like every RECALL_EMBED_GATE_LOG failure (the test seam never
+	// fails serve). The gate stays readable through EmbedGate.
+	_ = rt.embedGateLog.Close()
+	rt.embedGateLog = nil
 
 	if rt.Store != nil {
 		if err := rt.Store.Close(); err != nil && firstErr == nil {
@@ -335,9 +393,10 @@ func (rt *Runtime) resolveEmbedder() (core.Embedder, error) {
 // startEmbedWorker builds and starts the embed worker. A construct
 // error surfaces to the caller so OpenRuntime can log-and-skip; a
 // Start error does the same. Successful workers are appended to
-// rt.workers so Close stops them in the right order.
+// rt.workers so Close stops them in the right order. Its embed calls
+// pass the runtime's embedder gate.
 func (rt *Runtime) startEmbedWorker(ctx context.Context, emb core.Embedder, _ io.Writer) error {
-	w, err := worker.New(worker.Options{Store: rt.Store, Embedder: emb})
+	w, err := worker.New(worker.Options{Store: rt.Store, Embedder: emb, Gate: rt.embedGate})
 	if err != nil {
 		return err
 	}
@@ -353,7 +412,8 @@ func (rt *Runtime) startEmbedWorker(ctx context.Context, emb core.Embedder, _ io
 // drop-the-boundary tier-1 semantics documented in
 // internal/worker/chunk.go. Reflecting that policy here means the
 // worker still runs when the llama-server sidecar is offline. The
-// worker logs its row failures to logSink.
+// worker logs its row failures to logSink. Its chunk-text embeds and
+// embed-health answer pass the runtime's embedder gate.
 func (rt *Runtime) startChunkWorker(ctx context.Context, emb core.Embedder, logSink io.Writer) error {
 	var resolver worker.Resolver
 	if client, err := resolveLLMClient(); err == nil {
@@ -371,6 +431,7 @@ func (rt *Runtime) startChunkWorker(ctx context.Context, emb core.Embedder, logS
 		Embedder: emb,
 		Resolver: resolver,
 		Log:      logSink,
+		Gate:     rt.embedGate,
 	})
 	if err != nil {
 		return err

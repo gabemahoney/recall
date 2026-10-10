@@ -496,6 +496,11 @@ The worker has the embed worker's shape: the same `Start` / `Stop` /
 `RequeueInProgress` backstop on restart. Its failure policy differs
 ([Failures and retries](#failures-and-retries)).
 
+Every chunk-text embed, a halved piece's included, and the embedder health
+breaker's re-send of the latest answered chunk text
+([Failures and retries](#failures-and-retries)) pass serve's embedder gate,
+as the embed worker's item embeds do ([What serve runs](#what-serve-runs)).
+
 ### Idempotency and serialization
 
 Re-draining a row is idempotent. Step 3 skips items that a prior chunker
@@ -2147,6 +2152,23 @@ and the ingest-path rules are in
   then the scheduler is the first of the runtime's workers stopped,
   before the chunk and embed workers, within the per-worker stop
   budget.
+- **One embedder gate.** The runtime creates serve's embedder gate when
+  it opens, before any worker starts and whether or not an embedder
+  resolves. The embed worker, the chunk worker (§1a) and the upgrade
+  engine share it, and each of their message embed calls passes it: in
+  the upgrade, the re-embed loop's and the coverage check's
+  ([Model upgrade §4](model-upgrade.md#4-the-upgrade-engine)). The
+  tier-2 Resolver and the summary worker do not pass it. While no
+  Topic-side batch is waiting or in flight, the gate admits every batch
+  at once, with no added wait and no limit on concurrency. It holds no
+  database lock. Query embeds and availability probes use the raw
+  embedder and never pass it. A batch waiting at the gate when its
+  context is cancelled returns at once with the context's error, so the
+  gate does not delay shutdown: in the embed and chunk workers it takes
+  the same path as a cancelled embed call, and in the upgrade it is
+  never a halt. The design is in the
+  [`internal/embedgate`](../../internal/embedgate/doc.go) package
+  documentation.
 
 ### Isolation and restart
 

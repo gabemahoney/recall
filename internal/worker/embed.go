@@ -55,6 +55,24 @@
 // with pool=N it drains in parallel, and either way each row runs
 // exactly once per successful attempt.
 //
+// # The embedder gate
+//
+// In recall serve the worker is a message producer of the embedder
+// gate (Options.Gate, internal/embedgate, SR-10.5). Each attempt opens
+// one stretch (embedgate.ProducerItemEmbed) once its row is claimed and
+// closes it, deferred, after the row's outcome is recorded: complete
+// (a vector the store's re-check skipped because the item changed,
+// b.ug1, included), retry, dead-letter, the deleted-item / empty-text
+// no-op, or the row returned for a model upgrade (heldWrite). So a
+// stretch never spans a retry backoff, an idle poll or an upgrade hold,
+// all of which happen between attempts. The embed call is admitted as
+// one message batch of one input immediately before it and completed as
+// soon as it returns, before that re-check and the vector write. Pool goroutines run their stretches and
+// batches independently; the gate admits message batches concurrently.
+// A gate wait ended by the context fails the attempt with an error
+// wrapping the context's, exactly as a cancelled embed call does. With
+// no gate (nil, every construction outside serve) nothing changes.
+//
 // # Retry & backoff (in-memory)
 //
 // Typed embedder-unreachable errors are retried, not failed: the row
@@ -78,6 +96,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -154,6 +173,11 @@ type Options struct {
 	// Clock is the wall-time abstraction (see Clock). Zero uses
 	// RealClock; tests inject a controllable one.
 	Clock Clock
+
+	// Gate is the embedder gate the worker's embed calls pass (see
+	// "The embedder gate" in the package doc). Nil is ungated: the
+	// worker behaves exactly as it does without one.
+	Gate *embedgate.Gate
 }
 
 // Stats is the drain result reported by Drain / DrainN.
@@ -188,6 +212,9 @@ type Worker struct {
 	maxBackoff   time.Duration
 	pollInterval time.Duration
 	clock        Clock
+
+	// gate is the embedder gate (Options.Gate); nil is ungated.
+	gate *embedgate.Gate
 
 	// upgradeState reads the upgrade_state row, the upgrade gate,
 	// before each claim (writeModel).
@@ -237,6 +264,7 @@ func New(opts Options) (*Worker, error) {
 		maxBackoff:   opts.MaxBackoff,
 		pollInterval: opts.PollInterval,
 		clock:        opts.Clock,
+		gate:         opts.Gate,
 		backoff:      map[int64]backoffEntry{},
 		inFlight:     map[int64]struct{}{},
 	}
@@ -467,6 +495,13 @@ func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
 	}
 	w.markInFlight(row.ID, true)
 	defer w.markInFlight(row.ID, false)
+	// The row's embedding stretch: from the claim until its outcome is
+	// recorded below, on every path (complete, retry, dead-letter,
+	// no-op, held for an upgrade). Ended here, before the caller's
+	// backoff, idle poll or next writeModel check. A nil gate's stretch
+	// is nil and End does nothing.
+	stretch := w.gate.StartStretch(embedgate.ProducerItemEmbed)
+	defer stretch.End()
 
 	attemptErr := w.processRow(ctx, row, model)
 	if heldWrite(attemptErr) {
@@ -565,7 +600,21 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 	// call is one text. BatchSize matters for E7 chunk batching
 	// later; keeping the Embed call shape here means the batch
 	// path is exercised even in the item-only world of E3.
-	vectors, err := w.emb.Embed(ctx, []string{it.Text})
+	//
+	// The call is one message batch of the embedder gate, admitted
+	// immediately before it and completed as soon as it returns, before
+	// the write. A gate wait the context ends returns an error wrapping
+	// the context's, which takes the retry path below exactly as a
+	// cancelled embed call does. ctx reaches the embedder unchanged.
+	// Done is idempotent; the deferred call only covers a panic.
+	texts := []string{it.Text}
+	batch, err := w.gate.AdmitMessage(ctx, len(texts))
+	if err != nil {
+		return err
+	}
+	defer batch.Done()
+	vectors, err := w.emb.Embed(ctx, texts)
+	batch.Done()
 	if err != nil {
 		// Typed-unreachable → retry. Rejected-input on the
 		// item's own text is a permanent problem (unlikely, but

@@ -12,8 +12,17 @@ package upgrade
 // "Re-embed engine"). It does not know about the surrounding process
 // (workers, MCP host, availability provider) — the caller
 // gives it a store handle, an embedder bound to the incoming model,
-// the durable state accessors, the two model IDs, and a log sink for
-// operator diagnostics.
+// the durable state accessors, the two model IDs, a log sink for
+// operator diagnostics and, optionally, serve's embedder gate.
+//
+// # Embedder gate
+//
+// EngineDeps.EmbedGate (SR-10.5; not the flip pause gate of stage 3)
+// reaches the two stages that make Embed calls, the re-embed loop
+// (stage 2) and the pre-flip coverage check (stage 2b), whose embed
+// calls pass it as message work. No other stage touches it: the entry,
+// the foreign-vector deletion, the flip, the superseded-vector deletion
+// and the orphan cleanup run as without it.
 
 import (
 	"context"
@@ -25,13 +34,16 @@ import (
 	"strings"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
 // EngineDeps bundles the process-provided handles. Every field is
-// required. The Log sink receives one operator-facing line per major
-// stage (entry, re-embed complete, flip complete, deletion complete);
-// pass io.Discard to suppress.
+// required except EmbedGate, the one optional dependency: nil means
+// ungated, which tests use. The Log sink receives one operator-facing
+// line per major stage (entry, re-embed complete, flip complete,
+// deletion complete); pass io.Discard to suppress (Run also treats a
+// nil Log as io.Discard).
 type EngineDeps struct {
 	// DB is the store handle used for enter counts + flip transaction.
 	DB *sql.DB
@@ -58,6 +70,13 @@ type EngineDeps struct {
 	}
 
 	Log io.Writer
+
+	// EmbedGate is serve's embedder gate (SR-10.5), not the flip pause
+	// gate. Optional: nil means ungated, which tests use. Run passes it
+	// to the re-embed loop (ReEmbedConfig.EmbedGate) and the pre-flip
+	// coverage check (CoverageConfig.EmbedGate) only; no other stage
+	// touches it.
+	EmbedGate *embedgate.Gate
 }
 
 // Params are the routing-decision inputs threaded from
@@ -232,6 +251,7 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 				Total:       entry.Total,
 				BatchSize:   p.BatchSize,
 				Log:         log,
+				EmbedGate:   deps.EmbedGate,
 			}); err != nil {
 				// A HaltError flows out verbatim so the caller can
 				// classify. Other errors get context.
@@ -323,6 +343,7 @@ func coverBeforeFlip(ctx context.Context, deps EngineDeps, p Params, entry Entry
 		Total:      progress.Total,
 		BatchSize:  p.BatchSize,
 		Log:        log,
+		EmbedGate:  deps.EmbedGate,
 	})
 	if err != nil {
 		if IsHalt(err) {

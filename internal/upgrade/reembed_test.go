@@ -34,6 +34,31 @@ package upgrade
 //     their count
 //   - IsHalt classifies HaltError under wrap
 //
+// Embedder gate (SR-10.5, SR-15.1). Every ReEmbed call here runs through
+// a real gate (embedgate.New): the reEmbed fixture gives each pass its
+// own and, where no Topic-side work exists, checks afterwards that the
+// record holds only message batches admitted at once and no open
+// stretch, so every case above also holds unchanged through the gate.
+// The gate cases below assert what the loop does with it:
+//
+//   - each Embed call is one admitted message batch of its input count
+//     (never above the clamp), admitted in enumeration order, in flight
+//     during the call and completed before the write, inside its own
+//     re-embed stretch that ends after the write and the publish; the
+//     upgrade embedder's Probe calls are never batches
+//   - the stretch ends on completion, on a halt at the first batch and
+//     at batch K, on a writer failure and on a publish failure
+//   - with a synthetic Topic work batch in flight, the next batch is
+//     held at the gate holding no database lock (a second store
+//     handle's write with no busy wait commits), then proceeds with the
+//     progress writes, durable row, texts and vectors of an unheld pass
+//   - a cancellation while held ends the loop with its existing context
+//     error, as one between batches does: never a halt, Done preserved,
+//     nothing embedded or written for the held batch
+//
+// They do not re-test the gate's admission rules (internal/embedgate).
+// Run's hand-off of EngineDeps.EmbedGate is in engine_test.go.
+//
 // The two-model fake embedder from testkit/upgrade_embedder.go feeds
 // CallLog assertions where the spec references it; for the "TEI
 // fails partway" acceptance a hand-rolled controlled embedder wraps
@@ -53,13 +78,16 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"math"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -75,7 +103,14 @@ import (
 // the store handle; caller uses store.DB() and store.WriteEmbedding.
 func openReembedStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open(t.TempDir())
+	return openReembedStoreIn(t, t.TempDir())
+}
+
+// openReembedStoreIn is openReembedStore over a given state directory,
+// for a test that opens a second store handle on the same database.
+func openReembedStoreIn(t *testing.T, dir string) *store.Store {
+	t.Helper()
+	s, err := store.Open(dir)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -164,6 +199,25 @@ func enterAndBuildEnumerator(t *testing.T, s *store.Store, initialDone int) (Ent
 		}
 	}
 	return res, e
+}
+
+// reEmbed runs ReEmbed through a real embedder gate, as serve runs it:
+// a fresh gate unless cfg already carries one. On a gate it created,
+// where no Topic-side work exists, it then checks the record for a run
+// with no Topic-side work (testkit.GateNoTopicViolations): only message
+// batches, each admitted at once, and every stretch ended, whatever the
+// outcome.
+func reEmbed(t *testing.T, ctx context.Context, cfg ReEmbedConfig) error {
+	t.Helper()
+	own := cfg.EmbedGate == nil
+	if own {
+		cfg.EmbedGate = embedgate.New(embedgate.Options{})
+	}
+	err := ReEmbed(ctx, cfg)
+	if own {
+		testkit.CheckGate(t, testkit.ReadGateRecord(t, cfg.EmbedGate), testkit.GateNoTopicViolations)
+	}
+	return err
 }
 
 // -----------------------------------------------------------------------------
@@ -450,7 +504,7 @@ func TestReEmbed_NilAndInvalidArgs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base
 			tc.mut(&cfg)
-			if err := ReEmbed(context.Background(), cfg); err == nil {
+			if err := reEmbed(t, context.Background(), cfg); err == nil {
 				t.Fatalf("accepted invalid config: %s", tc.name)
 			}
 		})
@@ -467,7 +521,7 @@ func TestReEmbed_EmptyCorpus_NoOp(t *testing.T) {
 	prog := &recordingProgress{failAt: -1}
 	emb := newBetaEmbedder(t)
 
-	err := ReEmbed(context.Background(), ReEmbedConfig{
+	err := reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e, Embedder: emb, Writer: s, Progress: prog,
 		NewModelID: testkit.UpgradeFakeModelIDBeta,
 		Total:      0, InitialDone: 0,
@@ -503,7 +557,7 @@ func TestReEmbed_AlreadyComplete_NoOp(t *testing.T) {
 	if err := e2.SeekTo(context.Background(), res.Total); err != nil {
 		t.Fatalf("SeekTo(total): %v", err)
 	}
-	err := ReEmbed(context.Background(), ReEmbedConfig{
+	err := reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e2, Embedder: emb, Writer: s, Progress: prog,
 		NewModelID:  testkit.UpgradeFakeModelIDBeta,
 		Total:       res.Total,
@@ -603,7 +657,7 @@ func TestReEmbed_HappyPath_CoversEveryEntry(t *testing.T) {
 				})}
 			emb := newBetaEmbedder(t)
 
-			err := ReEmbed(context.Background(), ReEmbedConfig{
+			err := reEmbed(t, context.Background(), ReEmbedConfig{
 				Enumerator: e, Embedder: emb, Writer: s, Progress: prog,
 				NewModelID:  testkit.UpgradeFakeModelIDBeta,
 				InitialDone: tc.start,
@@ -665,7 +719,7 @@ func TestReEmbed_BatchSizeClampedToMax(t *testing.T) {
 
 	// Track per-Embed-call sizes via a tiny sniffer.
 	sniff := &sizeSniffer{delegate: newBetaEmbedder(t)}
-	err := ReEmbed(context.Background(), ReEmbedConfig{
+	err := reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e, Embedder: sniff, Writer: s,
 		Progress:   &recordingProgress{failAt: -1},
 		NewModelID: testkit.UpgradeFakeModelIDBeta,
@@ -717,7 +771,7 @@ func TestReEmbed_TEIFailureFirstBatch_HaltDonePreserved(t *testing.T) {
 
 	failEmb := &controlledEmbedder{delegate: newBetaEmbedder(t), failAt: 0}
 	prog := &recordingProgress{failAt: -1}
-	err := ReEmbed(context.Background(), ReEmbedConfig{
+	err := reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e, Embedder: failEmb, Writer: s, Progress: prog,
 		NewModelID: testkit.UpgradeFakeModelIDBeta,
 		Total:      res.Total,
@@ -777,7 +831,7 @@ func TestReEmbed_TEIFailsAtBatchK_ResumeCompletes(t *testing.T) {
 		failAt:   successBatches,
 	}
 	prog := &recordingProgress{failAt: -1, tee: availability.NewUpgradeStateWriter(s.DB())}
-	err := ReEmbed(context.Background(), ReEmbedConfig{
+	err := reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e, Embedder: phase1, Writer: s, Progress: prog,
 		NewModelID: testkit.UpgradeFakeModelIDBeta,
 		Total:      res.Total, BatchSize: batch,
@@ -812,7 +866,7 @@ func TestReEmbed_TEIFailsAtBatchK_ResumeCompletes(t *testing.T) {
 		t.Fatalf("ResumeAfter(%+v): %v", row.ResumeKey, err)
 	}
 	phase2 := newBetaEmbedder(t)
-	err = ReEmbed(context.Background(), ReEmbedConfig{
+	err = reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e2, Embedder: phase2, Writer: s,
 		Progress:    &recordingProgress{failAt: -1, tee: availability.NewUpgradeStateWriter(s.DB())},
 		NewModelID:  testkit.UpgradeFakeModelIDBeta,
@@ -883,7 +937,7 @@ func TestReEmbed_WriterFailure_NotHaltDonePreserved(t *testing.T) {
 			res, e := enterAndBuildEnumerator(t, s, 0)
 
 			prog := &recordingProgress{failAt: -1, tee: availability.NewUpgradeStateWriter(s.DB())}
-			err := ReEmbed(context.Background(), ReEmbedConfig{
+			err := reEmbed(t, context.Background(), ReEmbedConfig{
 				Enumerator: e, Embedder: newBetaEmbedder(t),
 				Writer:     &failingWriter{delegate: s, passes: tc.passes, err: errors.New("simulated commit error")},
 				Progress:   prog,
@@ -932,7 +986,7 @@ func TestReEmbed_ProgressPublishFailure_ErrorsNoHalt(t *testing.T) {
 	res, e := enterAndBuildEnumerator(t, s, 0)
 
 	prog := &recordingProgress{failAt: 0} // first publish fails
-	err := ReEmbed(context.Background(), ReEmbedConfig{
+	err := reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e, Embedder: newBetaEmbedder(t), Writer: s, Progress: prog,
 		NewModelID: testkit.UpgradeFakeModelIDBeta,
 		Total:      res.Total, BatchSize: 2,
@@ -996,7 +1050,7 @@ func TestReEmbed_OldModelRowsUntouched(t *testing.T) {
 
 	// Run the upgrade pass.
 	res, e := enterAndBuildEnumerator(t, s, 0)
-	err = ReEmbed(context.Background(), ReEmbedConfig{
+	err = reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e, Embedder: newBetaEmbedder(t), Writer: s,
 		Progress:   &recordingProgress{failAt: -1},
 		NewModelID: testkit.UpgradeFakeModelIDBeta,
@@ -1069,7 +1123,7 @@ func TestReEmbed_ResumeFromExactBoundary_NoDoubleEmbed(t *testing.T) {
 		t.Fatalf("SeekTo(%d): %v", alreadyDone, err)
 	}
 	emb := newBetaEmbedder(t)
-	err := ReEmbed(context.Background(), ReEmbedConfig{
+	err := reEmbed(t, context.Background(), ReEmbedConfig{
 		Enumerator: e2, Embedder: emb, Writer: s,
 		Progress:    &recordingProgress{failAt: -1},
 		NewModelID:  testkit.UpgradeFakeModelIDBeta,
@@ -1147,7 +1201,7 @@ func TestReEmbed_EntryEditedOrDeletedBeforeItsWrite_Skipped(t *testing.T) {
 			prog := &recordingProgress{failAt: -1}
 			var log bytes.Buffer
 
-			if err := ReEmbed(context.Background(), ReEmbedConfig{
+			if err := reEmbed(t, context.Background(), ReEmbedConfig{
 				Enumerator: e, Embedder: emb, Writer: s, Progress: prog,
 				NewModelID: tTarget, Total: res.Total, BatchSize: tc.batchSize, Log: &log,
 			}); err != nil {
@@ -1174,6 +1228,588 @@ func TestReEmbed_EntryEditedOrDeletedBeforeItsWrite_Skipped(t *testing.T) {
 			}
 			if line := raceSkipLine("re-embed", tc.wantSkipped); !strings.Contains(log.String(), line) || strings.Count(log.String(), "skipped") != 1 {
 				t.Errorf("log = %q; want the one line %q", log.String(), line)
+			}
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Embedder gate (SR-10.5, SR-15.1) — each batch passes serve's gate
+// -----------------------------------------------------------------------------
+
+// openGateStretches returns rec's stretches that have not ended.
+func openGateStretches(rec testkit.GateRecord) []testkit.GateStretch {
+	var out []testkit.GateStretch
+	for _, st := range rec.Stretches {
+		if st.Open() {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// gateObserver is an Embedder, writer and progress publisher in one
+// that reads the gate's record at each of the loop's steps, so a test
+// sees where the batch and the stretch stand while the step runs: at
+// Embed, the batch for exactly these texts is in flight inside one
+// open re-embed stretch; at the write and at the publish, the batch has
+// completed and the stretch is still open. It records each Embed
+// call's size, and probes the upgrade embedder at each publish.
+type gateObserver struct {
+	t        *testing.T
+	g        *embedgate.Gate
+	emb      *testkit.UpgradeFakeEmbedder
+	writer   UpgradeEmbeddingsWriter
+	sizes    []int
+	probeErr error
+}
+
+func (o *gateObserver) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	o.t.Helper()
+	o.sizes = append(o.sizes, len(texts))
+	call := len(o.sizes)
+	rec := testkit.ReadGateRecord(o.t, o.g)
+	if n := len(rec.Batches); n != call {
+		o.t.Errorf("Embed call %d: gate record holds %d batches; want %d (one admitted per call, before it)", call, n, call)
+	} else if b := rec.Batches[n-1]; b.Kind != embedgate.KindMessage || b.Inputs != len(texts) || !b.Completed.IsZero() {
+		o.t.Errorf("Embed call %d of %d texts: latest gate batch = %+v; want a message batch of %d inputs in flight",
+			call, len(texts), b, len(texts))
+	}
+	o.requireOneOpenStretch(rec, fmt.Sprintf("Embed call %d", call))
+	return o.emb.Embed(ctx, texts)
+}
+
+func (o *gateObserver) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) (int, error) {
+	o.t.Helper()
+	rec := testkit.ReadGateRecord(o.t, o.g)
+	for _, b := range rec.Batches {
+		if b.Completed.IsZero() {
+			o.t.Errorf("write after Embed call %d: gate batch %d still in flight; want it completed when Embed returned", len(o.sizes), b.Seq)
+		}
+	}
+	o.requireOneOpenStretch(rec, fmt.Sprintf("write after Embed call %d", len(o.sizes)))
+	return o.writer.WriteUpgradeEmbeddings(ctx, modelID, entries)
+}
+
+func (o *gateObserver) SetInProgressAt(target string, done, total int, key availability.UpgradeResumeKey) error {
+	o.t.Helper()
+	o.requireOneOpenStretch(testkit.ReadGateRecord(o.t, o.g), fmt.Sprintf("progress publish at done=%d", done))
+	// An availability probe of the upgrade embedder while the loop runs.
+	if _, err := o.emb.Probe(context.Background()); err != nil && o.probeErr == nil {
+		o.probeErr = err
+	}
+	return nil
+}
+
+func (o *gateObserver) requireOneOpenStretch(rec testkit.GateRecord, at string) {
+	o.t.Helper()
+	open := openGateStretches(rec)
+	if len(open) != 1 || open[0].Producer != embedgate.ProducerUpgradeReembed {
+		o.t.Errorf("%s: open gate stretches = %+v; want exactly one, the upgrade re-embed loop's (%q)",
+			at, open, embedgate.ProducerUpgradeReembed)
+	}
+}
+
+// TestReEmbed_EmbedGate_EachEmbedCallIsOneAdmittedBatch pins the loop's
+// use of the gate on a pass of two batches, the first at the D1 clamp:
+// each Embed call is one message batch admitted before it, of the
+// call's input count (never above MaxBatchSize), in flight during the
+// call and completed before the write; batches are admitted in call
+// order, so in enumeration order; each batch lies inside its own
+// upgrade re-embed stretch, opened before the batch reached the gate
+// and ended after the write and the publish, one stretch at a time.
+// The upgrade embedder's Probe calls, before the pass (as startup
+// routing makes) and during it, are never batches. Nothing waits at
+// the gate, with no Topic-side work.
+func TestReEmbed_EmbedGate_EachEmbedCallIsOneAdmittedBatch(t *testing.T) {
+	ctx := context.Background()
+	s := openReembedStore(t)
+	const nItems, nChunks = MaxBatchSize + 7, 3
+	var texts []string // in enumeration order
+	for i := 0; i < nItems; i++ {
+		txt := fmt.Sprintf("gate-item-%d", i)
+		seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), txt)
+		texts = append(texts, txt)
+	}
+	for i := 0; i < nChunks; i++ {
+		txt := fmt.Sprintf("gate-chunk-%d", i)
+		seedChunkDB(t, s.DB(), txt)
+		texts = append(texts, txt)
+	}
+	res, e := enterAndBuildEnumerator(t, s, 0)
+	g := embedgate.New(embedgate.Options{})
+	beta := newBetaEmbedder(t)
+	if _, err := beta.Probe(ctx); err != nil {
+		t.Fatalf("Probe before the pass: %v", err)
+	}
+	obs := &gateObserver{t: t, g: g, emb: beta, writer: s}
+
+	if err := ReEmbed(ctx, ReEmbedConfig{
+		Enumerator: e, Embedder: obs, Writer: obs, Progress: obs,
+		NewModelID: testkit.UpgradeFakeModelIDBeta,
+		Total:      res.Total,
+		BatchSize:  MaxBatchSize * 1000, // clamped to MaxBatchSize
+		EmbedGate:  g,
+	}); err != nil {
+		t.Fatalf("ReEmbed: %v", err)
+	}
+	if obs.probeErr != nil {
+		t.Fatalf("Probe during the pass: %v", obs.probeErr)
+	}
+	if want := []int{MaxBatchSize, nItems + nChunks - MaxBatchSize}; !slices.Equal(obs.sizes, want) {
+		t.Fatalf("Embed call sizes = %v; want %v (the clamp, then the rest)", obs.sizes, want)
+	}
+	if got := beta.CallLog(); !slices.Equal(got, texts) {
+		t.Errorf("embedded %q; want %q, in enumeration order", got, texts)
+	}
+
+	rec := testkit.ReadGateRecord(t, g)
+	if len(rec.Batches) != len(obs.sizes) || len(rec.Stretches) != len(obs.sizes) {
+		t.Fatalf("gate record = %d batches, %d stretches; want one of each per Embed call (%d)",
+			len(rec.Batches), len(rec.Stretches), len(obs.sizes))
+	}
+	for i, b := range rec.Batches {
+		st := rec.Stretches[i]
+		if b.Seq != uint64(i+1) || b.Kind != embedgate.KindMessage || b.Inputs != obs.sizes[i] || b.Inputs > MaxBatchSize {
+			t.Errorf("gate batch %d = %+v; want message batch %d of Embed call %d's %d inputs",
+				i, b, i+1, i+1, obs.sizes[i])
+		}
+		if st.Producer != embedgate.ProducerUpgradeReembed || st.Open() ||
+			st.Start.After(b.Reached) || b.Completed.IsZero() || b.Completed.After(st.End) {
+			t.Errorf("batch %d (reached %s, completed %s) does not lie inside ended re-embed stretch %+v",
+				b.Seq, b.Reached, b.Completed, st)
+		}
+		if i > 0 && rec.Stretches[i-1].End.After(st.Start) {
+			t.Errorf("stretch %+v starts before the previous one %+v ended", st, rec.Stretches[i-1])
+		}
+	}
+	if n := beta.ProbeCalls(); n != int64(1+len(obs.sizes)) {
+		t.Errorf("Probe calls = %d; want %d (one before the pass, one per publish)", n, 1+len(obs.sizes))
+	}
+	if n := beta.EmbedCalls(); n != int64(len(rec.Batches)) {
+		t.Errorf("Embed calls = %d; want the %d admitted batches, Probe calls adding none", n, len(rec.Batches))
+	}
+	testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
+}
+
+// TestReEmbed_EmbedGate_EveryStretchEnds pins that the loop's stretch
+// ends on every outcome: completion, an embed backend halt at the first
+// batch and at batch K, a store write failure and a progress publish
+// failure. The record then holds one ended re-embed stretch per batch
+// the loop enumerated and one completed message batch per Embed call,
+// and nothing waits at the gate.
+func TestReEmbed_EmbedGate_EveryStretchEnds(t *testing.T) {
+	const nItems, batch = 6, 2
+	healthy := func(t *testing.T) Embedder { return newBetaEmbedder(t) }
+	haltAfter := func(passes int) func(*testing.T) Embedder {
+		return func(t *testing.T) Embedder { return &controlledEmbedder{delegate: newBetaEmbedder(t), failAt: passes} }
+	}
+	errCommit := errors.New("simulated commit error")
+	for _, tc := range []struct {
+		name          string
+		embedder      func(*testing.T) Embedder
+		writerPasses  int // batches the writer commits before failing; -1 = never fails
+		publishFailAt int // as recordingProgress.failAt
+		wantHalt      bool
+		wantErr       error // nil with wantHalt false: the pass completes
+		wantBatches   int   // enumerated batches = stretches = Embed calls
+	}{
+		{name: "completion", embedder: healthy, writerPasses: -1, publishFailAt: -1, wantBatches: 3},
+		{name: "halt at the first batch", embedder: haltAfter(0), writerPasses: -1, publishFailAt: -1,
+			wantHalt: true, wantErr: errBackendDown, wantBatches: 1},
+		{name: "halt at batch K", embedder: haltAfter(2), writerPasses: -1, publishFailAt: -1,
+			wantHalt: true, wantErr: errBackendDown, wantBatches: 3},
+		{name: "writer failure", embedder: healthy, writerPasses: 1, publishFailAt: -1,
+			wantErr: errCommit, wantBatches: 2},
+		{name: "progress publish failure", embedder: healthy, writerPasses: -1, publishFailAt: 0,
+			wantErr: errProgressPublish, wantBatches: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t)
+			for i := 0; i < nItems; i++ {
+				seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
+			}
+			res, e := enterAndBuildEnumerator(t, s, 0)
+			var w UpgradeEmbeddingsWriter = s
+			if tc.writerPasses >= 0 {
+				w = &failingWriter{delegate: s, passes: tc.writerPasses, err: errCommit}
+			}
+			sniff := &sizeSniffer{delegate: tc.embedder(t)}
+			g := embedgate.New(embedgate.Options{})
+
+			err := ReEmbed(context.Background(), ReEmbedConfig{
+				Enumerator: e, Embedder: sniff, Writer: w,
+				Progress:   &recordingProgress{failAt: tc.publishFailAt},
+				NewModelID: testkit.UpgradeFakeModelIDBeta,
+				Total:      res.Total, BatchSize: batch,
+				EmbedGate: g,
+			})
+			switch {
+			case tc.wantErr == nil && err != nil:
+				t.Fatalf("ReEmbed: %v; want the pass to complete", err)
+			case tc.wantErr != nil && (!errors.Is(err, tc.wantErr) || IsHalt(err) != tc.wantHalt):
+				t.Fatalf("ReEmbed: err = %v (halt %v); want %v (halt %v)", err, IsHalt(err), tc.wantErr, tc.wantHalt)
+			}
+			if len(sniff.sizes) != tc.wantBatches {
+				t.Fatalf("Embed calls = %d; want %d", len(sniff.sizes), tc.wantBatches)
+			}
+
+			rec := testkit.ReadGateRecord(t, g)
+			if len(rec.Stretches) != tc.wantBatches || len(rec.Batches) != tc.wantBatches {
+				t.Errorf("gate record = %d stretches, %d batches; want %d of each (one per enumerated batch)",
+					len(rec.Stretches), len(rec.Batches), tc.wantBatches)
+			}
+			for _, st := range rec.Stretches {
+				if st.Open() || st.Producer != embedgate.ProducerUpgradeReembed {
+					t.Errorf("stretch %+v; want an ended upgrade re-embed stretch", st)
+				}
+			}
+			for _, b := range rec.Batches {
+				if b.Kind != embedgate.KindMessage || b.Completed.IsZero() {
+					t.Errorf("gate batch %+v; want a completed message batch", b)
+				}
+			}
+			if c := g.Waiting(); c.Total() != 0 {
+				t.Errorf("gate waiting counts = %+v after ReEmbed returned; want none", c)
+			}
+		})
+	}
+}
+
+// vectorsByModel returns each vec0 row under modelID as row_key to the
+// raw embedding bytes, so two passes' vectors compare exactly.
+func vectorsByModel(t *testing.T, s *store.Store, modelID string) map[string]string {
+	t.Helper()
+	rows, err := s.DB().QueryContext(context.Background(),
+		`SELECT row_key, embedding FROM embeddings WHERE model_id = ?`, modelID)
+	if err != nil {
+		t.Fatalf("query vectors model=%q: %v", modelID, err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k string
+		var v []byte
+		if err := rows.Scan(&k, &v); err != nil {
+			t.Fatalf("scan vector: %v", err)
+		}
+		out[k] = string(v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	return out
+}
+
+// noBusyWaitConn opens a second store handle on the database in dir
+// and returns one of its connections with busy_timeout 0: a write
+// through it fails at once with SQLITE_BUSY, never waiting out
+// store.BusyTimeout, if any other connection holds the write lock.
+// Open it before the loop runs (store.Open writes while migrating).
+func noBusyWaitConn(t *testing.T, dir string) *sql.Conn {
+	t.Helper()
+	ctx := context.Background()
+	second, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("second store handle: %v", err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+	conn, err := second.DB().Conn(ctx)
+	if err != nil {
+		t.Fatalf("second handle's connection: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = 0"); err != nil {
+		t.Fatalf("PRAGMA busy_timeout = 0: %v", err)
+	}
+	var ms int
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&ms); err != nil || ms != 0 {
+		t.Fatalf("second handle's busy_timeout = %d ms (err %v); want 0", ms, err)
+	}
+	return conn
+}
+
+// requireNoLockWhileHeld pins that nothing holds the database's write
+// lock while a batch is held at the gate: a write transaction through
+// conn (from noBusyWaitConn, so it never waits for the lock) inserts an
+// item and commits, and s, the held stage's handle, sees the row. The
+// row is created after any snapshot cap the test took, so it is outside
+// the pass.
+func requireNoLockWhileHeld(t *testing.T, ctx context.Context, conn *sql.Conn, s *store.Store) {
+	t.Helper()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("second handle's write transaction while the batch is held: %v; want it to begin at once", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO items (source, external_id, scope, timestamp, text, metadata_json)
+		VALUES (?, 'second-handle-write', ?, ?, 'second handle', '{}')`,
+		tSource, tScope, int64(1_700_000_000)); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("second handle's insert while the batch is held: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("second handle's commit while the batch is held: %v", err)
+	}
+	var n int
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM items WHERE external_id = 'second-handle-write'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("second handle's row seen by the held stage's handle: count %d (err %v); want 1", n, err)
+	}
+}
+
+// heldReEmbed runs ReEmbed on its own goroutine with a progress tee that,
+// at the publish after the first batch (done == firstBatch), acts as
+// atFirstPublish says and then writes the durable row through s. The
+// first batch's flight has ended then and its stretch is still open,
+// so a Topic work batch submitted there is admitted at once and holds
+// the next batch. The tee hands the test whatever atFirstPublish
+// returns.
+type heldReEmbed struct {
+	prog    *recordingProgress
+	emb     *testkit.UpgradeFakeEmbedder
+	handoff chan *testkit.GateSubmission
+	errc    chan error
+}
+
+func startHeldReEmbed(t *testing.T, ctx context.Context, s *store.Store, g *embedgate.Gate, firstBatch int,
+	atFirstPublish func() *testkit.GateSubmission) *heldReEmbed {
+	t.Helper()
+	res, e := enterAndBuildEnumerator(t, s, 0)
+	h := &heldReEmbed{
+		emb:     newBetaEmbedder(t),
+		handoff: make(chan *testkit.GateSubmission, 1),
+		errc:    make(chan error, 1),
+	}
+	durable := availability.NewUpgradeStateWriter(s.DB())
+	h.prog = &recordingProgress{failAt: -1, tee: progressFunc(
+		func(target string, done, total int, key availability.UpgradeResumeKey) error {
+			if done == firstBatch {
+				h.handoff <- atFirstPublish()
+			}
+			return durable.SetInProgressAt(target, done, total, key)
+		})}
+	cfg := ReEmbedConfig{
+		Enumerator: e, Embedder: h.emb, Writer: s, Progress: h.prog,
+		NewModelID: testkit.UpgradeFakeModelIDBeta,
+		Total:      res.Total, BatchSize: firstBatch,
+		EmbedGate: g,
+	}
+	go func() { h.errc <- ReEmbed(ctx, cfg) }()
+	return h
+}
+
+// submitTopicWorkAdmitted submits a synthetic Topic work batch to g and
+// waits, up to testkit.GatePollDeadline, for its admit call to return.
+// It runs on the loop's goroutine (inside the progress tee), so it
+// reports a missed admission through the returned submission
+// (Admitted false), never through t.
+func submitTopicWorkAdmitted(ctx context.Context, g *embedgate.Gate) *testkit.GateSubmission {
+	sub := testkit.SubmitTopicWork(ctx, g)
+	select {
+	case <-sub.Returned():
+	case <-time.After(testkit.GatePollDeadline):
+	}
+	return sub
+}
+
+// handedOff waits for the tee's handoff, failing t if the loop returns
+// first or nothing arrives by testkit.GatePollDeadline.
+func (h *heldReEmbed) handedOff(t *testing.T) *testkit.GateSubmission {
+	t.Helper()
+	select {
+	case sub := <-h.handoff:
+		return sub
+	case err := <-h.errc:
+		t.Fatalf("ReEmbed returned %v before its first progress publish", err)
+	case <-time.After(testkit.GatePollDeadline):
+		t.Fatalf("ReEmbed made no progress publish within %s", testkit.GatePollDeadline)
+	}
+	return nil
+}
+
+// result waits for ReEmbed's return, failing t at testkit.GatePollDeadline.
+func (h *heldReEmbed) result(t *testing.T) error {
+	t.Helper()
+	select {
+	case err := <-h.errc:
+		return err
+	case <-time.After(testkit.GatePollDeadline):
+		t.Fatalf("ReEmbed did not return within %s", testkit.GatePollDeadline)
+	}
+	return nil
+}
+
+// TestReEmbed_EmbedGate_HeldBehindTopicWork_ProceedsUnchanged pins the
+// loop under a Topic-side batch in flight. A synthetic Topic work batch
+// is admitted at the first batch's publish; the second batch is then
+// held at the gate (seen in its waiting count) before its Embed call.
+// While it is held, the loop holds no database lock: a write through a
+// second store handle with no busy wait commits. Once the Topic work
+// batch completes, the loop proceeds, and its progress writes, durable
+// row, embedded texts and vectors are exactly those of the same pass
+// through a gate with no Topic-side work.
+func TestReEmbed_EmbedGate_HeldBehindTopicWork_ProceedsUnchanged(t *testing.T) {
+	const nItems, batch = 6, 2
+	seed := func(s *store.Store) {
+		for i := 0; i < nItems; i++ {
+			seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), fmt.Sprintf("held-item-%d", i))
+		}
+	}
+
+	// The same pass with no Topic-side work.
+	base := openReembedStore(t)
+	seed(base)
+	baseRun := startHeldReEmbed(t, context.Background(), base, embedgate.New(embedgate.Options{}), batch,
+		func() *testkit.GateSubmission { return nil })
+	baseRun.handedOff(t)
+	if err := baseRun.result(t); err != nil {
+		t.Fatalf("ReEmbed with no Topic-side work: %v", err)
+	}
+
+	dir := t.TempDir()
+	s := openReembedStoreIn(t, dir)
+	seed(s)
+	conn := noBusyWaitConn(t, dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := embedgate.New(embedgate.Options{})
+	run := startHeldReEmbed(t, ctx, s, g, batch, func() *testkit.GateSubmission { return submitTopicWorkAdmitted(ctx, g) })
+
+	topic := run.handedOff(t)
+	if !topic.Admitted() {
+		t.Fatalf("synthetic Topic work batch not admitted at the first publish (waiting %v, error %v)", topic.Waiting(), topic.Err())
+	}
+	testkit.WaitGateWaiting(t, g, "the second re-embed batch held at the gate",
+		func(c embedgate.WaitCounts) bool { return c.Message == 1 })
+	if n := run.emb.EmbedCalls(); n != 1 {
+		t.Errorf("Embed calls while the second batch is held = %d; want 1 (the held batch has not reached Embed)", n)
+	}
+
+	requireNoLockWhileHeld(t, ctx, conn, s)
+
+	topic.Complete(t)
+	if err := run.result(t); err != nil {
+		t.Fatalf("ReEmbed after the Topic work batch completed: %v", err)
+	}
+
+	if !slices.Equal(run.prog.calls, baseRun.prog.calls) {
+		t.Errorf("progress writes = %+v;\nwant %+v (as with no Topic-side work)", run.prog.calls, baseRun.prog.calls)
+	}
+	if got, want := readStateRow(t, s.DB()), readStateRow(t, base.DB()); got != want {
+		t.Errorf("durable row = %+v; want %+v (as with no Topic-side work)", got, want)
+	}
+	if got, want := run.emb.CallLog(), baseRun.emb.CallLog(); !slices.Equal(got, want) {
+		t.Errorf("embedded %q; want %q (as with no Topic-side work)", got, want)
+	}
+	if got, want := vectorsByModel(t, s, testkit.UpgradeFakeModelIDBeta), vectorsByModel(t, base, testkit.UpgradeFakeModelIDBeta); !maps.Equal(got, want) || len(got) != nItems {
+		t.Errorf("target vectors = %d rows; want the %d of the pass with no Topic-side work, byte for byte", len(got), len(want))
+	}
+
+	rec := testkit.ReadGateRecord(t, g)
+	var kinds []embedgate.Kind
+	for _, b := range rec.Batches {
+		kinds = append(kinds, b.Kind)
+	}
+	wantKinds := []embedgate.Kind{embedgate.KindMessage, embedgate.KindTopicWork, embedgate.KindMessage, embedgate.KindMessage}
+	if !slices.Equal(kinds, wantKinds) {
+		t.Fatalf("gate batches by sequence = %v; want %v", kinds, wantKinds)
+	}
+	if tw, held := rec.Batches[1], rec.Batches[2]; !held.Reached.Before(tw.Completed) || held.Admitted.Before(tw.Completed) {
+		t.Errorf("second re-embed batch reached %s, admitted %s; want it held at the gate until the Topic work batch completed at %s",
+			held.Reached, held.Admitted, tw.Completed)
+	}
+	if open := openGateStretches(rec); len(open) != 0 || len(rec.Stretches) != nItems/batch {
+		t.Errorf("gate stretches = %d, open %+v; want %d, all ended", len(rec.Stretches), open, nItems/batch)
+	}
+}
+
+// TestReEmbed_EmbedGate_CancelledWhileHeld_EndsAsContextError pins that
+// a cancellation while a batch is held at the gate ends the loop with
+// the loop's existing context error, as a cancellation seen between two
+// batches does: errors.Is context.Canceled, never a HaltError, the
+// durable Done and progress writes left at the last committed batch,
+// no Embed call and no vector for the held batch, every stretch ended
+// and nothing left waiting at the gate. The held batch is never
+// admitted.
+func TestReEmbed_EmbedGate_CancelledWhileHeld_EndsAsContextError(t *testing.T) {
+	const nItems, batch = 4, 2
+	for _, tc := range []struct {
+		name          string
+		held          bool // cancel while the second batch is held; false = at the first publish
+		wantStretches int
+	}{
+		{"cancelled between batches (the loop's existing context error)", false, 1},
+		{"cancelled while the second batch is held at the gate", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t)
+			var ids []int64
+			for i := 0; i < nItems; i++ {
+				ids = append(ids, seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			g := embedgate.New(embedgate.Options{})
+			atFirstPublish := func() *testkit.GateSubmission {
+				if tc.held {
+					return submitTopicWorkAdmitted(ctx, g)
+				}
+				cancel()
+				return nil
+			}
+			run := startHeldReEmbed(t, ctx, s, g, batch, atFirstPublish)
+
+			topic := run.handedOff(t)
+			if tc.held {
+				if !topic.Admitted() {
+					t.Fatalf("synthetic Topic work batch not admitted at the first publish (waiting %v, error %v)", topic.Waiting(), topic.Err())
+				}
+				testkit.WaitGateWaiting(t, g, "the second re-embed batch held at the gate",
+					func(c embedgate.WaitCounts) bool { return c.Message == 1 })
+				cancel()
+			}
+			err := run.result(t)
+			if tc.held {
+				topic.Complete(t)
+			}
+
+			if err == nil || !errors.Is(err, context.Canceled) || IsHalt(err) {
+				t.Fatalf("ReEmbed: err = %v (halt %v); want the loop's context error wrapping context.Canceled, never a halt", err, IsHalt(err))
+			}
+			key := availability.UpgradeResumeKey{ItemID: ids[batch-1]}
+			want := []progressTick{{target: testkit.UpgradeFakeModelIDBeta, done: batch, total: nItems, key: key}}
+			if !slices.Equal(run.prog.calls, want) {
+				t.Errorf("progress writes = %+v; want %+v (the first batch's only)", run.prog.calls, want)
+			}
+			wantRow := availability.UpgradeStateRow{
+				InProgress: true, Done: batch, Total: nItems, TargetModelID: testkit.UpgradeFakeModelIDBeta,
+				HasResumeKey: true, ResumeKey: key,
+			}
+			if row := readStateRow(t, s.DB()); row != wantRow {
+				t.Errorf("durable row = %+v; want %+v (Done preserved)", row, wantRow)
+			}
+			if n := run.emb.EmbedCalls(); n != 1 {
+				t.Errorf("Embed calls = %d; want 1 (none for the cancelled batch)", n)
+			}
+			if got := countEmbeddingsByModel(t, s, testkit.UpgradeFakeModelIDBeta); got != batch {
+				t.Errorf("beta rows = %d; want %d (nothing written for the cancelled batch)", got, batch)
+			}
+
+			rec := testkit.ReadGateRecord(t, g)
+			var messages int
+			for _, b := range rec.Batches {
+				if b.Kind == embedgate.KindMessage {
+					messages++
+				}
+			}
+			if messages != 1 {
+				t.Errorf("message batches admitted = %d; want 1 (the cancelled batch never admitted)", messages)
+			}
+			if open := openGateStretches(rec); len(open) != 0 || len(rec.Stretches) != tc.wantStretches {
+				t.Errorf("gate stretches = %d, open %+v; want %d, all ended", len(rec.Stretches), open, tc.wantStretches)
+			}
+			if c := g.Waiting(); c.Total() != 0 {
+				t.Errorf("gate waiting counts = %+v after ReEmbed returned; want none", c)
 			}
 		})
 	}

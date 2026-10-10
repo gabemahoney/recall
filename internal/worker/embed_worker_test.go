@@ -21,6 +21,23 @@
 //   - active model stamping: every WriteEmbedding stamps the DB's
 //     recorded active model ID (set once by startup routing per E15
 //     t3.o7w.zn.3b.kc; the harness seeds it before the worker runs).
+//   - the embedder gate (SR-10.5, SR-17.5): the harness builds its
+//     worker with a real gate (harness.gate), so every test here runs
+//     through one; the tests that build a worker with no harness run
+//     ungated, as every construction outside serve does. The
+//     TestEmbedWorker_Gate_* tests assert the worker as a gate
+//     producer: one stretch per claimed row, ended on every outcome;
+//     one message batch of one input per embed call, inside the row's
+//     stretch, so Embed calls equal admitted batches and Start makes
+//     none; no wait behind Topic work when there is none; held at the
+//     gate behind a synthetic Topic work batch (testkit/embed_gate.go)
+//     with no database lock held, then embedded as before; and stopped
+//     while held, the row left pending and no stretch open. The gate's
+//     admission rules themselves are internal/embedgate's tests; the
+//     upgrade re-embed loop's gate use is internal/upgrade's.
+//
+// The gate tests that hold a batch wait by polling the gate's waiting
+// count or record under testkit.GatePollDeadline, never by sleeping.
 package worker_test
 
 import (
@@ -34,8 +51,10 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // --- FakeClock ------------------------------------------------------
@@ -132,6 +151,14 @@ func (s *scriptedEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 	return s.inner.Embed(ctx, texts)
 }
 
+// calls returns the number of Embed calls made so far; safe while a
+// drain runs on another goroutine.
+func (s *scriptedEmbedder) calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.callCount
+}
+
 func (s *scriptedEmbedder) EmbedOne(ctx context.Context, text string) ([]float32, error) {
 	return s.inner.EmbedOne(ctx, text)
 }
@@ -165,6 +192,9 @@ type harness struct {
 	wrk   *worker.Worker
 	clock *fakeClock
 	dir   string
+	// gate is the real embedder gate wrk passes; nothing else uses it
+	// unless a test submits synthetic batches to it.
+	gate *embedgate.Gate
 }
 
 func newHarness(tb testing.TB) *harness {
@@ -200,11 +230,13 @@ func newHarness(tb testing.TB) *harness {
 	}
 	emb := newScriptedEmbedder(inner)
 	clock := newFakeClock()
+	gate := embedgate.New(embedgate.Options{})
 
 	w, err := worker.New(worker.Options{
 		Store:    s,
 		Embedder: emb,
 		Clock:    clock,
+		Gate:     gate,
 		// Snap backoff so a single clock advance clears it.
 		BaseBackoff: 10 * time.Millisecond,
 		MaxBackoff:  10 * time.Millisecond,
@@ -212,7 +244,42 @@ func newHarness(tb testing.TB) *harness {
 	if err != nil {
 		tb.Fatalf("worker.New: %v", err)
 	}
-	return &harness{tb: tb, ctx: ctx, store: s, emb: emb, wrk: w, clock: clock, dir: dir}
+	return &harness{tb: tb, ctx: ctx, store: s, emb: emb, wrk: w, clock: clock, dir: dir, gate: gate}
+}
+
+// gateStopBound is the bound the package's Start/Stop tests give Stop.
+const gateStopBound = 5 * time.Second
+
+// startWorker builds a second worker over h's store, embedder and gate,
+// one pool goroutine on the real clock (so its idle poll is a real,
+// cancellable sleep rather than a spin), and starts it on the returned
+// context. The cleanup, which runs before the harness closes the store,
+// cancels that context and stops the worker.
+func (h *harness) startWorker(t *testing.T) (*worker.Worker, context.CancelFunc) {
+	t.Helper()
+	w, err := worker.New(worker.Options{
+		Store:        h.store,
+		Embedder:     h.emb,
+		Gate:         h.gate,
+		Clock:        worker.RealClock{},
+		PoolSize:     1,
+		PollInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("worker.New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(h.ctx)
+	if err := w.Start(ctx); err != nil {
+		cancel()
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), gateStopBound)
+		defer cancelStop()
+		_ = w.Stop(stopCtx)
+	})
+	return w, cancel
 }
 
 // seedItem inserts one canonical item + one embed pending row (the
@@ -897,7 +964,7 @@ func TestEmbedWorker_Start_RequeuesPriorInProgress(t *testing.T) {
 
 	// Build a NEW worker (simulating restart) so Start runs
 	// bootstrap-once against a fresh Worker.
-	w2, err := worker.New(worker.Options{Store: h.store, Embedder: h.emb, Clock: h.clock})
+	w2, err := worker.New(worker.Options{Store: h.store, Embedder: h.emb, Clock: h.clock, Gate: h.gate})
 	if err != nil {
 		t.Fatalf("worker.New (restart): %v", err)
 	}
@@ -1086,6 +1153,348 @@ func TestEmbedWorker_CrashSurvivesReopen(t *testing.T) {
 	if pending != 0 || done != 1 {
 		t.Fatalf("pending=%d done=%d, want 0/1", pending, done)
 	}
+}
+
+// --- the embedder gate (SR-10.5) ------------------------------------
+
+// TestEmbedWorker_Gate_OneBatchPerRow_EveryStretchEnded drains rows of
+// each outcome through the harness's real gate, with no Topic-side
+// work. Every claimed row is one stretch of the item embed producer,
+// ended once its outcome is recorded; a row that reaches the embedder
+// is one message batch of one input inside its stretch, completed, and
+// a row that never does (deleted item, empty text, malformed payload)
+// is a stretch with no batch. Embed calls equal admitted batches, and
+// no batch waits at the gate. The rows end as they do ungated.
+func TestEmbedWorker_Gate_OneBatchPerRow_EveryStretchEnded(t *testing.T) {
+	cases := []struct {
+		name    string
+		seed    func(t *testing.T, h *harness)
+		rows    int
+		batched bool // each row's attempt calls the embedder
+		want    store.PendingCounts
+	}{
+		{
+			name: "success",
+			seed: func(_ *testing.T, h *harness) {
+				for i := 0; i < 3; i++ {
+					h.seedItem(fmt.Sprintf("gate-ok-%d", i), fmt.Sprintf("hello gate %d", i))
+				}
+			},
+			rows: 3, batched: true, want: store.PendingCounts{Done: 3},
+		},
+		{
+			name: "embedder_error_left_for_retry",
+			seed: func(_ *testing.T, h *harness) {
+				h.seedItem("gate-err", "hello gate broken")
+				h.emb.failNextN("hello gate broken", 1)
+			},
+			rows: 1, batched: true, want: store.PendingCounts{Pending: 1},
+		},
+		{
+			name: "deleted_item",
+			seed: func(_ *testing.T, h *harness) { h.deleteItemBySQL(h.seedItem("gate-gone", "hello gone").ID) },
+			rows: 1, want: store.PendingCounts{Done: 1},
+		},
+		{
+			name: "empty_text",
+			seed: func(_ *testing.T, h *harness) { h.seedItem("gate-empty", "") },
+			rows: 1, want: store.PendingCounts{Done: 1},
+		},
+		{
+			name: "malformed_payload",
+			seed: func(t *testing.T, h *harness) {
+				if err := h.store.EnqueuePending(h.ctx, store.PendingWork{
+					Kind:        coretype.PendingEmbed,
+					PayloadJSON: `{not json`,
+				}); err != nil {
+					t.Fatalf("enqueue malformed: %v", err)
+				}
+			},
+			rows: 1, want: store.PendingCounts{Failed: 1},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			c.seed(t, h)
+
+			if _, err := h.wrk.Drain(h.ctx); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+
+			if got := h.counts(coretype.PendingEmbed); got != c.want {
+				t.Fatalf("embed counts = %+v, want %+v", got, c.want)
+			}
+			rec := testkit.ReadGateRecord(t, h.gate)
+			batches := assertGatedOneByOne(t, rec, embedgate.ProducerItemEmbed, c.rows, c.batched)
+			if got := h.emb.calls(); got != len(batches) {
+				t.Fatalf("Embed calls = %d, admitted batches = %d; want equal", got, len(batches))
+			}
+			testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
+			for _, b := range batches {
+				if w := testkit.GateWaitBehindTopic(rec, b); w != 0 {
+					t.Errorf("batch %d waited %s behind Topic work, want 0 (there is none)", b.Seq, w)
+				}
+			}
+		})
+	}
+}
+
+// TestEmbedWorker_Gate_StartedPool_BatchPerEmbedCall runs the started
+// worker's pool over three rows. Start (the worker's bootstrap) admits
+// no batch and calls no embedder, its idle polls open no stretch, and
+// the admitted batches are exactly the Embed calls, one per row.
+func TestEmbedWorker_Gate_StartedPool_BatchPerEmbedCall(t *testing.T) {
+	h := newHarness(t)
+	const rows = 3
+	for i := 0; i < rows; i++ {
+		h.seedItem(fmt.Sprintf("gate-pool-%d", i), fmt.Sprintf("hello pool %d", i))
+	}
+	w, _ := h.startWorker(t)
+	testkit.WaitGateRecord(t, h.gate, "every row's item embed stretch ended", func(rec testkit.GateRecord) bool {
+		return endedStretches(rec) == rows
+	})
+	stopCtx, cancel := context.WithTimeout(context.Background(), gateStopBound)
+	defer cancel()
+	if err := w.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Done: rows}) {
+		t.Fatalf("embed counts = %+v, want {Done:%d}", got, rows)
+	}
+	rec := testkit.ReadGateRecord(t, h.gate)
+	batches := assertGatedOneByOne(t, rec, embedgate.ProducerItemEmbed, rows, true)
+	if got := h.emb.calls(); got != len(batches) {
+		t.Fatalf("Embed calls = %d, admitted batches = %d; want equal", got, len(batches))
+	}
+	testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
+}
+
+// TestEmbedWorker_Gate_HeldBehindTopicWork holds the worker's embed
+// call at the gate behind a synthetic Topic work batch in flight. While
+// held: the row is claimed, its stretch is open, the embedder has not
+// been called, and a second store handle's write commits, so the
+// waiting worker holds no database lock. Once the Topic work batch
+// completes, the row's batch is admitted and the row is embedded and
+// completed as before, its one batch inside its stretch.
+func TestEmbedWorker_Gate_HeldBehindTopicWork(t *testing.T) {
+	h := newHarness(t)
+	it := h.seedItem("gate-held", "hello held")
+	topic := admitTopicWork(t, h.gate)
+	drained := drainInBackground(t, h.wrk)
+
+	testkit.WaitGateWaiting(t, h.gate, "the item embed batch waiting behind Topic work", func(c embedgate.WaitCounts) bool {
+		return c.Message == 1
+	})
+	if got := h.emb.calls(); got != 0 {
+		t.Fatalf("Embed calls while held = %d, want 0", got)
+	}
+	if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{InProgress: 1}) {
+		t.Fatalf("embed counts while held = %+v, want {InProgress:1}", got)
+	}
+	if rec := testkit.ReadGateRecord(t, h.gate); len(rec.Stretches) != 1 || !rec.Stretches[0].Open() {
+		t.Fatalf("stretches while held = %+v, want the row's one, open", rec.Stretches)
+	}
+	assertSecondHandleWrites(t, h.dir, coretype.PendingChunk)
+
+	topic.Complete(t)
+	r := waitDrained(t, drained)
+
+	if r.err != nil || r.stats != (worker.Stats{Processed: 1}) {
+		t.Fatalf("Drain = (%+v, %v), want ({Processed:1}, nil)", r.stats, r.err)
+	}
+	if has, err := h.store.HasEmbedding(h.ctx, store.EmbeddingKindItem, it.ID); err != nil || !has {
+		t.Fatalf("item embedding after the gate admitted it: has=%v err=%v", has, err)
+	}
+	if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Done: 1}) {
+		t.Fatalf("embed counts = %+v, want {Done:1}", got)
+	}
+	if got := h.emb.calls(); got != 1 {
+		t.Fatalf("Embed calls = %d, want 1", got)
+	}
+	assertGatedOneByOne(t, testkit.ReadGateRecord(t, h.gate), embedgate.ProducerItemEmbed, 1, true)
+}
+
+// TestEmbedWorker_Gate_StopWhileHeld stops the started worker while
+// its embed call is held at the gate, the way serve does: the run
+// context is cancelled, then Stop is called. Stop returns within the
+// package's stop bound; the row is pending again, as after an
+// interrupted embed call; no batch was admitted, the embedder was never
+// called, and the row's stretch has ended.
+func TestEmbedWorker_Gate_StopWhileHeld(t *testing.T) {
+	h := newHarness(t)
+	topic := admitTopicWork(t, h.gate)
+	defer topic.Complete(t)
+	h.seedItem("gate-stop", "hello stop")
+	w, cancelRun := h.startWorker(t)
+
+	testkit.WaitGateWaiting(t, h.gate, "the item embed batch waiting behind Topic work", func(c embedgate.WaitCounts) bool {
+		return c.Message == 1
+	})
+	cancelRun()
+	stopCtx, cancel := context.WithTimeout(context.Background(), gateStopBound)
+	defer cancel()
+	if err := w.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop while held at the gate: %v", err)
+	}
+
+	if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Pending: 1}) {
+		t.Fatalf("embed counts after Stop = %+v, want {Pending:1}", got)
+	}
+	if got := h.emb.calls(); got != 0 {
+		t.Fatalf("Embed calls = %d, want 0", got)
+	}
+	if got := h.gate.Waiting(); got.Total() != 0 {
+		t.Fatalf("gate waiting after Stop = %+v, want nothing", got)
+	}
+	assertGatedOneByOne(t, testkit.ReadGateRecord(t, h.gate), embedgate.ProducerItemEmbed, 1, false)
+}
+
+// --- gate helpers (shared with chunk_worker_test.go) ----------------
+
+// assertGatedOneByOne checks the gate record a producer leaves when it
+// works one row or span at a time: stretches of producer, every one
+// ended and none overlapping the next; and, when batched, exactly one
+// message batch of one input inside each stretch, completed, so the
+// message batches number the stretches (unbatched: none). Topic-side
+// batches in rec are left out. It returns the message batches.
+func assertGatedOneByOne(t *testing.T, rec testkit.GateRecord, producer embedgate.Producer, stretches int, batched bool) []embedgate.BatchRecord {
+	t.Helper()
+	if len(rec.Stretches) != stretches {
+		t.Fatalf("gate stretches = %d, want %d: %+v", len(rec.Stretches), stretches, rec.Stretches)
+	}
+	for i, s := range rec.Stretches {
+		if s.Producer != producer {
+			t.Errorf("stretch %d is %q's, want %q's", s.ID, s.Producer, producer)
+		}
+		if s.Open() {
+			t.Errorf("stretch %d never ended", s.ID)
+		}
+		if i > 0 && rec.Stretches[i-1].End.After(s.Start) {
+			t.Errorf("stretch %d starts before stretch %d ends", s.ID, rec.Stretches[i-1].ID)
+		}
+	}
+	var msgs []embedgate.BatchRecord
+	for _, b := range rec.Batches {
+		if b.Kind == embedgate.KindMessage {
+			msgs = append(msgs, b)
+		}
+	}
+	want := 0
+	if batched {
+		want = stretches
+	}
+	if len(msgs) != want {
+		t.Fatalf("message batches = %d, want %d (one per stretch: %v): %+v", len(msgs), want, batched, msgs)
+	}
+	for i, b := range msgs {
+		s := rec.Stretches[i]
+		if b.Inputs != 1 {
+			t.Errorf("message batch %d has %d inputs, want 1", b.Seq, b.Inputs)
+		}
+		if b.Completed.IsZero() {
+			t.Errorf("message batch %d never completed", b.Seq)
+			continue
+		}
+		if b.Reached.Before(s.Start) || b.Completed.After(s.End) {
+			t.Errorf("message batch %d (reached %s, completed %s) lies outside stretch %d (%s to %s)",
+				b.Seq, b.Reached, b.Completed, s.ID, s.Start, s.End)
+		}
+	}
+	return msgs
+}
+
+// endedStretches counts rec's stretches that have ended.
+func endedStretches(rec testkit.GateRecord) int {
+	n := 0
+	for _, s := range rec.Stretches {
+		if !s.Open() {
+			n++
+		}
+	}
+	return n
+}
+
+// admitTopicWork submits a synthetic Topic work batch to g and waits
+// for its admission. It stays in flight, holding every message batch
+// that reaches the gate, until the test completes it.
+func admitTopicWork(t *testing.T, g *embedgate.Gate) *testkit.GateSubmission {
+	t.Helper()
+	topic := testkit.SubmitTopicWork(context.Background(), g)
+	topic.WaitReturned(t)
+	if !topic.Admitted() {
+		t.Fatalf("synthetic Topic work batch not admitted: %v", topic.Err())
+	}
+	return topic
+}
+
+// assertSecondHandleWrites commits a write through a second store
+// handle on dir while a producer is held at the gate. The gate holds
+// the producer until the test releases it, after this returns, so a
+// producer holding the write lock across its wait would make this write
+// wait out store.BusyTimeout and fail. kind is a pending kind the held
+// worker does not drain.
+func assertSecondHandleWrites(t *testing.T, dir string, kind coretype.PendingKind) {
+	t.Helper()
+	second, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open (second handle): %v", err)
+	}
+	defer second.Close()
+	payload, err := json.Marshal(map[string]string{"source": "slackfake", "external_id": "gate-second-handle"})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	if err := second.EnqueuePending(context.Background(), store.PendingWork{Kind: kind, PayloadJSON: string(payload)}); err != nil {
+		t.Fatalf("second store handle's write while a producer waits at the gate: %v (a lock held across the gate wait?)", err)
+	}
+}
+
+// drainResult is one Drain call's return.
+type drainResult struct {
+	stats worker.Stats
+	err   error
+}
+
+// drainInBackground runs d.Drain on its own goroutine and returns its
+// result. The cleanup, which runs before the harness closes the store,
+// cancels the drain's context and joins the goroutine, so a test that
+// fails while the drain is held at the gate leaves nothing running.
+func drainInBackground(t *testing.T, d interface {
+	Drain(context.Context) (worker.Stats, error)
+}) <-chan drainResult {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan drainResult, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stats, err := d.Drain(ctx)
+		out <- drainResult{stats, err}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(testkit.GatePollDeadline):
+			t.Errorf("drain still running %s after cleanup cancelled it", testkit.GatePollDeadline)
+		}
+	})
+	return out
+}
+
+// waitDrained waits for a drainInBackground result under
+// testkit.GatePollDeadline.
+func waitDrained(t *testing.T, ch <-chan drainResult) drainResult {
+	t.Helper()
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(testkit.GatePollDeadline):
+		t.Fatalf("drain did not return within %s of the gate releasing it", testkit.GatePollDeadline)
+	}
+	return drainResult{}
 }
 
 // --- misc helpers ---------------------------------------------------
