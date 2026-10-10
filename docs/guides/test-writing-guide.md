@@ -762,3 +762,31 @@ Before a long suite (acceptance or eval), check free space first — `df -h
 "$HOME"`. Below ~8 GB free, clean your own stale `recall-*` scratch or
 stop and escalate rather than running; see
 [engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md).
+
+### On the job scheduler
+
+The untagged suite also runs as a remote Docker job, off the development
+host:
+
+```
+deploy/jobsched/untagged/submit.sh --channel C0EXAMPLE01 [--context-dir DIR] [--jobsched PATH] [--dry-run]
+```
+
+- **What it submits.** `submit.sh` clones the committed `HEAD` into a fresh
+  context directory (default `../recall-jobctx-untagged-<sha>` next to the
+  checkout): full history, because the host-neutrality test scans every
+  commit message, and no remote. Uncommitted changes are not included. It
+  then submits `deploy/jobsched/untagged/Dockerfile` with `--network off`,
+  16 GiB, 8 CPUs and a 2 h timeout, under the name `recall-untagged-<sha>`.
+  The scheduler CLI is `--jobsched`, else `$JOBSCHED`, else `jobsched` on
+  `PATH`.
+- **What the job runs.** The image is a Go 1.26 base with the module cache
+  downloaded at build time, running as a non-root user. The run, with no
+  network, executes `run-suite.sh`: `go test -count=1 -timeout 45m ./...`,
+  then `make fmt-check`.
+- **The verdict is the last line of the output:** `RECALL-SUITE: PASS
+  <ok>/<packages>`, or `RECALL-SUITE: FAIL <ok>/<packages>; go test exit
+  <n>; fmt-check exit <n>; failed: <packages>`. The job exits 0 on PASS and
+  1 on FAIL.
+- **The context directory.** The scheduler reads it again when the job leaves
+  its queue, so keep it until the job has started, then remove it.
