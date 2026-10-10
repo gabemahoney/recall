@@ -24,9 +24,10 @@ Concretely:
 - Surface bindings only parse arguments and render results; all behavior
   lives in one core implementation. A surface binding is the wrong place for
   logic — the bindings parse, the core executes.
-- Deliberate exceptions (e.g. `recall ingest slack forget` being CLI-only
-  for destructive-operation safety) must be documented with rationale in
-  [docs/reference/surfaces.md](../reference/surfaces.md), not left implicit.
+- Deliberate exceptions (e.g. `recall secrets check-exposure` being
+  CLI-only because it reads the secrets file) must be documented with
+  rationale in [docs/reference/surfaces.md](../reference/surfaces.md), not
+  left implicit.
 
 This generalizes the SR-7.1 principle documented in
 [docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
@@ -269,9 +270,9 @@ actionable.
   unaffected. See
   [Connectors in serve](ingester.md#1j-connectors-in-serve).
 - Everything else crashes by design: startup and model-config checks, runtime
-  open, other ingest and background workers, cold-start backfill, the Slack tail,
-  dispatcher and gap repair, the upgrade engine and orphan cleanup, the serve
-  host and the transport shutdown watcher. Do not add `recover` there: a panic
+  open, other ingest and background workers, the upgrade engine and orphan
+  cleanup, the serve host and the transport shutdown watcher. Do not add
+  `recover` there: a panic
   in those paths is a process-level fault, and crashing is the intended
   posture. The one overlap is the ingest availability gate: every ingest
   `Emit` runs the `Status` probe fan-out (via `IngestRefusalReason`, which
@@ -363,8 +364,7 @@ recall reads only these inputs:
 - the Topic caps file, `topics.yaml`, in the state directory;
 - the environment variables documented in
   [docs/operator/setup.md](../operator/setup.md);
-- files an operator names in those variables (the `slackdump` binary, the
-  channel disallow list and the fake-tier concept table);
+- files an operator names in those variables (the fake-tier concept table);
 - the supervisor's config file, `supervisor.yaml`, in
   `$XDG_CONFIG_HOME/recall/` (or `~/.config/recall/`);
 - its secrets file, `secrets.env`, in the same directory or at the path
@@ -426,9 +426,8 @@ admin secret; a change takes effect at the next start) and again at
 every authentication of a Slack connector instance, which reads its
 `token_key` from the file as it is then, with every load check (see
 [ingester.md §1k](ingester.md#1k-the-slack-connector)), and `recall query`,
-`recall annotate`, `recall status`, the membership reads
-`recall poster conversations` and `recall conversation members`, and
-every `recall ingest …` command (through its admin gate) on every
+`recall annotate`, `recall status`, and the membership reads
+`recall poster conversations` and `recall conversation members` on every
 invocation. Under a deployment config error the same CLI commands
 still read it (serve refuses to start then). `recall poster list`,
 `get` and `lookup` and `recall mcp-stdio` never read it. In open mode,

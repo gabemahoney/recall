@@ -9,11 +9,8 @@ surfaces, and passes release validation.
 
 A Slack install needs one Slack credential: the Slack connector's user token
 (`xoxp-`), stored in the [secrets file](#3c-secrets-file-and-admin). It needs
-no bot token (`xoxb-`) and no app-level token (`xapp-`). Those belong only to
-the legacy Socket Mode tail, which a new install never sets up; it is
-documented in the
-[appendix](#appendix-legacy-socket-mode-tail-not-needed-for-new-installs) at
-the end of this guide.
+no bot token (`xoxb-`), no app-level token (`xapp-`) and no Slack environment
+variable.
 
 All concrete values — ports, env vars, file names, error strings — are taken
 directly from the shipped implementation.
@@ -759,8 +756,8 @@ rmdir "$D"
 
 Replace `7318` with `serve.mcp_port` if you changed it. In open mode the
 answer reports the query path `operational`, the supervisor `running` and
-every child `running`; the ingest path stays `not_operational` until a
-source is configured. With connector instances configured, verify each bot
+every child `running`; the ingest path stays `not_operational`, with
+`no ingest source configured`, until a connector instance is configured. With connector instances configured, verify each bot
 as in [Bot onboarding step 5](#step-5-verify-from-a-neutral-directory).
 An answer quoting `recall serve unavailable, retrying` means serve did not
 answer on that port: check the `ss` line above and the port in the config.
@@ -1164,12 +1161,8 @@ child's library search path ever includes a CUDA `compat` directory: nothing
 else can add one, and a `runtime_lib_dir` that directly holds a
 `libcuda.so*` entry is refused (see [Refusal](#refusal)).
 
-None of the legacy Socket Mode tail's environment variables reaches
-supervised serve, so that tail
-([appendix](#appendix-legacy-socket-mode-tail-not-needed-for-new-installs))
-never runs under the supervisor; only a foreground `recall serve` (§6) runs
-it. The [Slack connector](#3f-the-slack-connector) is unaffected: supervised
-serve reads its user token from the secrets file.
+Supervised serve reads the [Slack connector](#3f-the-slack-connector)'s user
+token from the secrets file, never from its environment.
 
 ### Logs
 
@@ -1267,23 +1260,17 @@ when the embedder responds definitively.
 
 ## 3. Supported ingest surfaces
 
-`recall serve` ingests content through two supported surfaces, which can run
-side by side:
+`recall serve` ingests content through one surface: the **connector
+instances** declared in `connectors.yaml`. The `jsonl` kind reads a file in
+recall's JSONL format; the `slack` kind polls a Slack workspace's Web API with
+the user token (`xoxp-`) of a recall-owned internal app
+([The Slack connector](#3f-the-slack-connector)). `recall serve` runs every
+enabled instance on the configured cycle. See
+[`connectors.yaml` and the JSONL format](#3a-connectorsyaml-and-the-jsonl-format).
 
-- **Connector instances** declared in `connectors.yaml`, the surface a new
-  install uses. The `jsonl` kind reads a file in recall's JSONL format; the
-  `slack` kind polls a Slack workspace's Web API with the user token
-  (`xoxp-`) of a recall-owned internal app
-  ([The Slack connector](#3f-the-slack-connector)). `recall serve` runs every
-  enabled instance on the configured cycle. See
-  [`connectors.yaml` and the JSONL format](#3a-connectorsyaml-and-the-jsonl-format).
-- **The legacy Slack tail and backfill**, not needed for new installs: a
-  Socket Mode tail and a slackdump cold-start backfill, each driven by its
-  own environment variables
-  ([appendix](#appendix-legacy-socket-mode-tail-not-needed-for-new-installs)).
-  With none of those variables set, `recall serve` starts without them.
-
-With neither configured, `recall serve` starts and ingests nothing.
+With no instance configured, `recall serve` starts and ingests nothing, and
+`recall status` reports the ingest path `not_operational` with the reason
+`no ingest source configured`.
 
 The internal Go packages the eval suite uses to load a test corpus
 (`internal/ingest/testingester`, `core.NewIngestSink` and a worker drain, as in
@@ -1346,7 +1333,7 @@ recall serve: connector instance "work" (jsonl) started: cycle interval 2m0s
 `recall status --state-dir <serve.state_dir>` then shows the instance. The
 ingest path reads
 `not_operational` until the instance's first successful cycle, which runs as
-serve starts. With no Slack tail [configured](upgrade-and-availability.md#when-the-legacy-slack-tail-is-configured):
+serve starts. Then:
 
 ```
 PATH    STATE        REASON
@@ -1486,7 +1473,6 @@ instance data, is a config problem:
   `recall conversation members` fail with the same text after `recall: `,
   for every caller, admin included. `recall annotate` fails with it for
   admin and with `admin caller required` for every other caller.
-- `recall ingest …` commands run for admin only.
 - `recall status` keeps working, exits 0 and reports the problem with
   `mode: undetermined`; as admin it still shows every conversation.
 - `recall poster list`, `recall poster get` and `recall poster lookup` keep
@@ -1534,9 +1520,7 @@ covers the mark and the refusal order). In a connector deployment:
 - the poster reads (`recall poster list|get|lookup`,
   `recall_poster_list|get|lookup`) keep working and return the same records
   to every caller, whatever it declares (see
-  [Privacy and limits](#3b-privacy-and-limits));
-- every `recall ingest …` command runs only as admin (see
-  [Retroactive prune](#retroactive-prune)).
+  [Privacy and limits](#3b-privacy-and-limits)).
 
 Removing `connectors.yaml` never returns the directory to open mode. With
 instance data in the database, a missing file is the config problem above;
@@ -1739,8 +1723,7 @@ programs you would trust with that access.
 
 recall keeps every secret value in one file of its own, the secrets file.
 It holds the admin secret: the value that lets the operator
-read every message, annotate, see every conversation in status and run
-the `recall ingest …` commands in a
+read every message, annotate and see every conversation in status in a
 [connector deployment](#a-connector-deployment-is-permanent), where every other
 caller sees only what [`visibility.yaml`](#3d-visibilityyaml) allows it and
 cannot annotate. It
@@ -1843,9 +1826,9 @@ recall supervise restart serve
 - `recall serve`, at start, in a connector deployment, and again each time a
   Slack connector instance authenticates (to read its `token_key`).
 - `recall query`, `recall annotate`, `recall status`,
-  `recall poster conversations`, `recall conversation members` and every
-  `recall ingest …` command, on every invocation, in a connector deployment
-  or under a [config problem](#invalid-or-missing-file).
+  `recall poster conversations` and `recall conversation members`, on every
+  invocation, in a connector deployment or under a
+  [config problem](#invalid-or-missing-file).
 - `recall secrets check-exposure`, the one documented exception, in any
   deployment (see [Secrets-exposure check](#secrets-exposure-check)).
 
@@ -1954,8 +1937,7 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
 The value never appears on a command line, on screen or in your shell
 history, and the variable is set only in that one `recall` process. The same
 form works for `recall annotate`, `recall status`,
-`recall poster conversations`, `recall conversation members` and every
-`recall ingest …` command.
+`recall poster conversations` and `recall conversation members`.
 
 Never give the admin secret with `--principal`: a command line is visible to
 every process on the host (`ps`), and the secret would sit in that process's
@@ -1970,8 +1952,7 @@ whether it resembled the admin secret. What it gets depends on the command:
 - `recall query`, `recall poster conversations` and
   `recall conversation members` refuse it with `caller not recognized` in
   an enforced connector deployment with `visibility.yaml` present.
-- `recall annotate` and every `recall ingest …` command refuse it with
-  `admin caller required`.
+- `recall annotate` refuses it with `admin caller required`.
 - `recall status` never refuses; it shows `caller: not_recognized`.
 
 If a correct value is refused, check that status shows
@@ -2067,8 +2048,9 @@ of, plus its grants, minus its denies. Membership comes from the source: each
 connector cycle reports who is in each conversation, and a join or a leave
 applies on the next query. A conversation whose membership is stale (not
 refreshed within `membership_max_age`) or was never reported, items with no
-conversation, and items that belong to no connector conversation (legacy
-Slack tail items and other items already in the database) are admin-only.
+conversation, and items that belong to no connector conversation (such as
+items with source `slack` that an older database may still hold) are
+admin-only.
 Admin sees everything. Renaming a poster or a conversation never changes
 what anyone sees.
 
@@ -2160,8 +2142,8 @@ its conversations become admin-only once their last report is older than
 
 `enforce: false` turns enforcement off in a connector deployment: every
 caller sees everything, declared or not, exactly as admin does.
-`recall annotate` and the `recall ingest …` commands still run only as
-admin. The operator is warned every time with one fixed line on stderr:
+`recall annotate` still runs only as admin. The operator is warned every
+time with one fixed line on stderr:
 
 - at every `recall serve` start (in `serve.log` under the supervisor), with
   the prefix `recall serve:`;
@@ -2208,7 +2190,6 @@ the wrong shape) is a config problem, exactly like an
   every caller, admin included; `recall annotate` fails with it for admin
   and with `admin caller required` for every other caller. An invalid file
   that says `enforce: false` is never disabled mode.
-- `recall ingest …` commands run for admin only.
 - `recall status` and the poster reads keep working; status shows
   `mode: undetermined` and the problem as a `config problem:` line.
 
@@ -2405,9 +2386,7 @@ engineer-facing rules are in the
 (`xapp-`); do not create either, and set no Slack environment variable. The
 connector app holds only the read scopes the connector needs, and its token
 lives in recall's [secrets file](#3c-secrets-file-and-admin), never in an
-environment variable. The legacy Socket Mode tail is a separate app with its
-own tokens, not needed for new installs
-([appendix](#appendix-legacy-socket-mode-tail-not-needed-for-new-installs)).
+environment variable.
 
 ### Step 1: create the app from the connector manifest
 
@@ -4403,10 +4382,7 @@ is a `recall serve` too.
 `recall serve` runs either under the supervisor, which launches it with the
 state directory and port from `supervisor.yaml` (see [Supervisor](#supervisor)),
 or in the foreground with the command below. A new install, the Slack
-connector included, runs it under the supervisor. Only the legacy Socket Mode
-tail
-([appendix](#appendix-legacy-socket-mode-tail-not-needed-for-new-installs))
-needs a foreground serve, because the supervisor does not pass its variables.
+connector included, runs it under the supervisor.
 
 ```
 recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
@@ -4443,17 +4419,9 @@ On startup:
    an upgrade, and an unfinished upgrade whose `model_config.yaml` names the
    active model again is cancelled (see the
    [upgrade runbook](upgrade-and-availability.md#rolling-back-a-model-upgrade)).
-6. The legacy slackdump cold-start backfill is tried when the database holds
-   no legacy Slack items (source `slack`; Slack connector items never have
-   it). Without `slackdump`, as on every new install, serve logs one
-   `recall serve: slack cold-start backfill skipped: ...` line containing
-   `slackdump not found on PATH` and carries on. That line is expected and
-   needs no action: the Slack connector does not use slackdump.
-7. The legacy Socket Mode tail starts, only when its variables are set
-   ([appendix](#appendix-legacy-socket-mode-tail-not-needed-for-new-installs)).
-8. One cycle loop starts for each enabled connector instance, and logs
+6. One cycle loop starts for each enabled connector instance, and logs
    `recall serve: connector instance "<name>" (<kind>) started: cycle interval <interval>`.
-9. The MCP surface (`127.0.0.1:7318`) becomes ready.
+7. The MCP surface (`127.0.0.1:7318`) becomes ready.
 
 Serve reads `connectors.yaml`, `topics.yaml` and the admin secret only here;
 see [The restart rule](#the-restart-rule),
@@ -4473,8 +4441,8 @@ RECALL_CONNECTOR_BASE_URL must be unset or a loopback http URL such as http://12
 Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
 drains in-flight requests, stops background workers, and closes the store. A
 second signal or a 30-second drain timeout forces an exit; after a second
-signal, serve still gives the Slack tail and any running upgrade the rest of
-the same 30-second grace to stop before it closes the store.
+signal, serve still gives any running upgrade the rest of the same 30-second
+grace to stop before it closes the store.
 
 **Fault containment.** A panic while serving one MCP tool call fails only that
 call — the caller gets the generic
@@ -4502,9 +4470,8 @@ A panic in one connector instance's cycle loop is contained to that instance:
 it is logged with its stack (the entry contains `recovered panic`), and the
 instance starts again after one `cycle_interval` while every other instance
 keeps running. A panic anywhere else — startup and `model_config.yaml` checks,
-the ingest and background workers, the cold-start backfill, the Slack tail and
-gap repair, the upgrade engine — deliberately crashes the process with Go's
-panic trace on stderr and a non-zero exit.
+the ingest and background workers, the upgrade engine — deliberately crashes
+the process with Go's panic trace on stderr and a non-zero exit.
 
 ### Test seams
 
@@ -4601,7 +4568,7 @@ for rejected invocations (documented under the evidence contract further down):
 
 **Privacy implication.** The raw query and intent text is persisted in the state
 directory in cleartext, and `query_results` rows outlive the items they reference
-(deleting or forgetting an item does not purge log rows). On a shared box, a
+(deleting an item does not purge log rows). On a shared box, a
 privacy-sensitive corpus, or an ephemeral debugging run, treat the state
 directory as containing a durable record of every search.
 
@@ -4804,176 +4771,3 @@ sqlite3 "$RECALL_STATE_DIR/recall.db" \
      ORDER BY id DESC
      LIMIT 20;"
 ```
-
----
-
-## Appendix: Legacy Socket Mode tail (not needed for new installs)
-
-**The Slack connector ([§3f](#3f-the-slack-connector)) needs only the
-`xoxp-` user token. It needs no `xoxb-` bot token and no `xapp-` app-level
-token.** Skip this appendix for a new install, and set none of the
-variables in it.
-
-This appendix covers the legacy Socket Mode tail, its slackdump cold-start
-backfill and its channel disallow list. They are not connectors, and only a
-foreground `recall serve` ([§6](#6-starting-recall-serve)) whose environment
-sets their variables runs them: supervised serve never receives those
-variables ([Child environments](#child-environments)).
-
-### Slack app provisioning
-
-`recall` uses its own dedicated Slack app, independent of any other app
-installed to the workspace. This is intentional: sharing an app would couple
-two projects' credential surfaces and expand recall's install footprint to
-scopes it does not need.
-
-**What the legacy app never ingests:** direct messages and group DMs
-(MPDMs). The legacy app's manifest deliberately omits `im:history`,
-`mpim:history` and the corresponding event subscriptions, so DM content is
-unreachable through the legacy tail by construction. The Slack connector
-reads the token owner's 1:1 DMs with qualifying bots under its own rule
-([DMs with bots](#dms-with-bots)).
-
-#### Step 1 — Create the app from the manifest
-
-The legacy tail's app definition is at `slack-app-manifest.yml` in the repo
-root (the connector's is `slack-connector-app-manifest.yml`). It declares:
-
-- Bot scopes: `channels:history`, `groups:history`, `channels:read`,
-  `groups:read`, `users:read`
-- Event subscriptions: `message.channels`, `message.groups`
-- Socket Mode enabled
-
-Go to [api.slack.com/apps](https://api.slack.com/apps), click **Create New
-App**, choose **From an app manifest**, paste the contents of
-`slack-app-manifest.yml`, and create the app.
-
-#### Step 2 — Add the app-level token
-
-The manifest schema cannot express the `connections:write` app-level token
-scope. After the app is created:
-
-1. In the app settings page, go to **Settings → Basic Information**.
-2. Under **App-Level Tokens**, click **Generate Token and Scopes**.
-3. Add the `connections:write` scope.
-4. Generate the token. It begins with `xapp-`.
-
-#### Step 3 — Install the app to the workspace
-
-In **Settings → Install App**, install the app to your workspace. After
-installation you will have a bot token beginning with `xoxb-`.
-
-#### Step 4 — Set environment variables
-
-```
-export RECALL_SLACK_APP_TOKEN=xapp-...   # app-level token (connections:write)
-export RECALL_SLACK_BOT_TOKEN=xoxb-...  # bot token (API calls)
-```
-
-Both are required for the Socket Mode tail. If either is set without the
-other, `recall serve` exits non-zero naming the missing credential.
-
-If neither is set, `recall serve` runs without the Socket Mode tail, as every
-new install does, the Slack connector included.
-
-Note: `RECALL_SLACK_BOT_TOKEN` (Socket Mode tail) is distinct from
-`RECALL_SLACK_TOKEN` (slackdump-driven cold-start backfill). Set both when
-using both paths.
-
-### slackdump auth (cold-start backfill)
-
-`recall serve` runs a cold-start backfill via `slackdump` at startup while the
-store has no legacy Slack items (source `slack`; Slack connector items never
-count). This subprocess is AGPL-contained — its code is never linked or
-imported.
-
-**Binary path:** `slackdump` must be on `PATH`, or override with:
-
-```
-export RECALL_SLACKDUMP_BIN=/path/to/slackdump
-```
-
-**Auth:** slackdump uses the Slack bot token passed as `RECALL_SLACK_TOKEN`
-(note: not `RECALL_SLACK_BOT_TOKEN` — the backfill and tail paths use
-separate variable names). Set it to the `xoxb-...` bot token:
-
-```
-export RECALL_SLACK_TOKEN=xoxb-...
-```
-
-slackdump writes its export archive into a staging area inside the state
-directory. The path is managed automatically; no operator configuration is
-needed for the staging location.
-
-### Channel disallow list
-
-The disallow list applies only to the legacy Socket Mode tail and its
-slackdump backfill, which by default ingest every channel their bot token
-can see. The [Slack connector](#3f-the-slack-connector) never reads it: an
-instance reads only the channels on its `channels` allowlist, plus the DMs
-its DM rule selects ([DMs with bots](#dms-with-bots)). To leave a channel out
-of a Slack connector instance, remove it from `channels`.
-
-To exclude channels from the legacy tail, create a text file at any path and
-point `recall serve` at it:
-
-```
-export RECALL_SLACK_DISALLOW=/path/to/disallow.txt
-```
-
-File format:
-
-```
-# One channel ID per line (e.g. C0123ABCD)
-# Blank lines and comment lines are ignored
-C0123ABCD
-C9EXAMPLE
-```
-
-The file is consulted at each ingest boundary (not cached). An edit takes
-effect on the next message or backfill pass without a restart.
-
-A missing file is not an error; absence admits every channel.
-
-#### Retroactive prune
-
-Adding a channel to the disallow list after it has already been ingested does
-not remove existing items. To retroactively remove all items for a channel:
-
-```
-recall ingest slack forget <channel-id>
-```
-
-In a [connector deployment](#a-connector-deployment-is-permanent), enforced
-or disabled, and while a recall config file is
-[invalid](#invalid-or-missing-file), every `recall ingest …` command runs
-only as admin. Declare the admin secret with `--principal-env`, naming a
-variable you choose, as in
-[Admin through the CLI](#admin-through-the-cli); never put the secret on the
-command line:
-
-```
-f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
-ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
-  recall ingest slack forget <channel-id> --principal-env ADMIN_CALLER --state-dir <serve.state_dir>
-```
-
-Any other caller, declared or not, gets `recall: admin caller required`,
-exit code 1, and nothing is printed or changed. Without connectors (open
-mode) it runs as `recall ingest slack forget <channel-id>`, with no
-declaration.
-
-This command is CLI-only, destructive, and cannot be undone. It deletes every
-item for the channel, runs the full delete cascade (FTS, embeddings,
-annotations), and resets the channel's backfill high-water mark so a
-subsequent re-add re-ingests from origin. It acts only on legacy Slack items
-(source `slack`): connector items and poster, name and membership records
-are never touched.
-
-The rationale for CLI-only: `recall serve` and any agent process it hosts
-share the same Unix user. Exposing a destructive operation on the MCP
-surface would allow an agent to trigger it accidentally. On the CLI it stays
-an operator command, and in a connector deployment only admin can run it.
-
-For architecture details on the ingester, see
-[docs/architecture/ingester.md](../architecture/ingester.md).

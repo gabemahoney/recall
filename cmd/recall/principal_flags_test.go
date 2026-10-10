@@ -6,7 +6,7 @@ package main
 //
 // Covers:
 //   - acceptance: query, annotate, status, poster list, poster get,
-//     poster lookup, the ingest subcommands and mcp-stdio take `--principal V`,
+//     poster lookup and mcp-stdio take `--principal V`,
 //     `--principal=V` and `--principal-env VAR`, before or after the
 //     command, and in open mode give exactly the exit code, stdout and
 //     stderr of the same invocation with no flag. An unset or empty
@@ -181,7 +181,6 @@ func acceptingCommandsPF(port int) map[string][]string {
 		"poster list":             {"poster", "list"},
 		"poster get":              {"poster", "get", testkit.ContractPosterID},
 		"poster lookup":           {"poster", "lookup", testkit.NameLookupQueryMycc},
-		"ingest slack forget":     {"ingest", "slack", "forget", testkit.NonexistentConversation},
 		"mcp-stdio, stdin at EOF": {"mcp-stdio", "--mcp-port", fmt.Sprint(port)},
 	}
 }

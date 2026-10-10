@@ -5,9 +5,7 @@
 # through. The connector authenticates with this app's user token
 # (prefix xoxp-, stored in the secrets file under the instance's
 # token_key) and polls the Slack Web API. It reads only; it writes
-# nothing back to Slack. It is separate from the legacy Socket Mode
-# ingest app defined in slack-app-manifest.yml, which it does not
-# replace or change.
+# nothing back to Slack.
 #
 # What this app deliberately does not have:
 #   - No bot user and no bot scopes: every call is made with the user

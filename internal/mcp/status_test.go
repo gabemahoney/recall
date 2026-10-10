@@ -490,7 +490,7 @@ func TestStatusMCP_SupervisorBlockCarriedVerbatim(t *testing.T) {
 			block := tc.block
 			in := availability.Status{
 				Query:      availability.PathStatus{State: availability.StateOperational},
-				Ingest:     availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest:     availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &block,
 			}
 			res, err := handleStatus(context.Background(), emptyReq(), countingStatusStub(in, new(int)))

@@ -2,9 +2,9 @@ package core
 
 // The connector message path (SR-4.2, SR-4.4). Every connector message
 // is emitted through IngestSink, whose ingest gate refuses it during
-// an upgrade window before any store read or write. The legacy Emit
-// path (Slack tail, gap repair, backfill, testingester) is untouched:
-// this path is a separate method on the same sink.
+// an upgrade window before any store read or write. The Emit path
+// (testingester, the eval and perf corpus loaders, testkit) is
+// separate: this path is a separate method on the same sink.
 //
 // Effects, by message kind and stored state ((source, external ID)
 // identifies the item; source is the instance):

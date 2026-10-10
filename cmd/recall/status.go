@@ -59,12 +59,11 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Use:   "status",
 		Short: "Report the query and ingest path availability",
 		Long: "Report the SR-8 availability of the query and ingest paths as observed from a one-shot CLI process. " +
-			"Two paths are reported independently: query (database + embedder) and ingest (chunker + tail). " +
+			"Two paths are reported independently: query (database + embedder) and ingest (chunker, plus the enabled connector instances' health in a connector deployment). " +
 			"When an upgrade is in progress the reason includes the re-embed progress fraction in open mode and for admin; " +
 			"any other caller in a connector deployment, or while a recall config file is invalid, sees the bare \"upgrade in progress\" reason. " +
-			"A one-shot CLI has no ingest tail — the ingest row reports down with the tail-unavailable reason when the process runs alone; " +
-			"a resident `recall serve` against the same state directory serves live tail signals via its own status surface. " +
-			"The tail signal does not apply when only connector instances are configured (no legacy Slack tail). " +
+			"When no connector instance is configured, or a recall config file is invalid, the ingest row reports not_operational " +
+			"with the reason \"" + availability.ReasonNoIngestSource + "\". " +
 			"In a connector deployment, and whenever a recall config file is invalid, what status shows depends on the caller " +
 			"(--principal or --principal-env): every caller sees service-level health and a caller block; an accepted caller also sees " +
 			"one row per conversation it can see (in disabled mode, every row); admin sees every row with its lag, and the upgrade progress counts. " +

@@ -250,8 +250,7 @@ fields and rendering are in the
   is no prefix matching, nothing is inherited and nothing is unset from an
   inherited environment. The sidecar-specific entries are covered in §16.
 - No secret-bearing variable is on the allowlist, so the supervisor reads and
-  passes no secret. The consequence is deliberate: supervised serve runs
-  without the Slack tail.
+  passes no secret.
 - serve reads the secrets file itself (see
   [engineering-best-practices.md — Secrets](engineering-best-practices.md#secrets)).
   Its allowlist passes the two variables that locate the file,

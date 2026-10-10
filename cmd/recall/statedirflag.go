@@ -39,8 +39,8 @@ package main
 //     does not apply there, and its actions refuse it whatever its value
 //     (supervise.go), so that refusal stays the answer.
 //   - Commands with no body (bare `recall` and the grouping commands
-//     that set neither Run nor RunE: `poster`, `conversation`, `ingest`,
-//     `ingest slack`) and cobra's help and completion commands, which
+//     that set neither Run nor RunE: `poster`, `conversation`) and
+//     cobra's help and completion commands, which
 //     cobra adds at execution, after the wrapping: they print help or a
 //     script and resolve no state directory. A grouping command whose
 //     body prints help (`secrets`, `install`) is runnable, so it is

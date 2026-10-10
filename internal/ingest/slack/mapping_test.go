@@ -14,18 +14,12 @@ package slack
 //     channel_archive, channel_unarchive, pinned_item, unpinned_item,
 //     tombstone) → skipped (ok=false);
 //   - bot_message WITH text or blocks → NewItem (regression guard: the
-//     PM was explicit that bot posts are not on the skip list, and an
-//     earlier draft over-skipped them);
-//   - edited message → KindEdit event carrying the new text and the
-//     composite external ID;
-//   - DM / MPDM channels → never produce an event (belt-and-suspenders
-//     because the manifest omits im:history/mpim:history);
+//     PM was explicit that bot posts are not on the skip list);
+//   - DM / MPDM channels → never produce an event;
 //   - external-ID uniqueness: same ts observed in two different channels
 //     must yield distinct ExternalIDs — the composite channel+ts key is
 //     the whole reason the mapper exists in its current shape;
-//   - permalink and author propagate to NewItem.SourceRef and .Author;
-//   - delete symmetry: MapDeletedMessage produces KindDelete with the
-//     same composite external ID and refuses DMs / missing ts.
+//   - permalink and author propagate to NewItem.SourceRef and .Author.
 //
 // # No-literals discipline
 //
@@ -44,6 +38,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/ingest"
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
 )
 
 // ---------------------------------------------------------------------
@@ -87,9 +82,8 @@ const (
 	// Message bodies. Intentionally short and non-narrative so they
 	// cannot collide with any corpus text fragment tracked by the
 	// SR-10.1 deny-set.
-	fixText     = "fixture body alpha"
-	fixEditText = "fixture body alpha (edited)"
-	fixBotText  = "fixture body from bot"
+	fixText    = "fixture body alpha"
+	fixBotText = "fixture body from bot"
 )
 
 // fixBlocks is a minimal Block Kit payload used to prove that a bot
@@ -214,16 +208,6 @@ func botMessageEmpty() Message {
 	}
 }
 
-// editedMessage is the shape the caller unwraps from a message_changed
-// envelope: the inner .message with the updated text. Ts identifies
-// the ORIGINAL post, which is why the composite ExternalID lets the
-// sink stitch the edit to its item.
-func editedMessage() Message {
-	m := plainMessage()
-	m.Text = fixEditText
-	return m
-}
-
 // ---------------------------------------------------------------------
 // Helpers used by multiple test cases.
 // ---------------------------------------------------------------------
@@ -252,30 +236,6 @@ func requireNewItem(t *testing.T, ev ingest.Event) *ingest.NewItem {
 		t.Fatalf("event Kind = new but NewItem is nil")
 	}
 	return ev.NewItem
-}
-
-// requireEdit pulls the Edit out of an Event with the same discipline.
-func requireEdit(t *testing.T, ev ingest.Event) *ingest.Edit {
-	t.Helper()
-	if ev.Kind != ingest.KindEdit {
-		t.Fatalf("event Kind = %q, want %q", ev.Kind, ingest.KindEdit)
-	}
-	if ev.Edit == nil {
-		t.Fatalf("event Kind = edit but Edit is nil")
-	}
-	return ev.Edit
-}
-
-// requireDelete pulls the Delete out of an Event.
-func requireDelete(t *testing.T, ev ingest.Event) *ingest.Delete {
-	t.Helper()
-	if ev.Kind != ingest.KindDelete {
-		t.Fatalf("event Kind = %q, want %q", ev.Kind, ingest.KindDelete)
-	}
-	if ev.Delete == nil {
-		t.Fatalf("event Kind = delete but Delete is nil")
-	}
-	return ev.Delete
 }
 
 // ---------------------------------------------------------------------
@@ -546,149 +506,8 @@ func TestMapNewMessage_AuthorAndPermalinkPropagate(t *testing.T) {
 	}
 }
 
-// TestMapEditedMessage_TableDriven covers the edit path: the happy case
-// (content-bearing edit → KindEdit with composite external ID and the
-// new text), the skip-list carry-over (an edit of a subtype-skipped
-// message still skips), and the DM guard.
-func TestMapEditedMessage_TableDriven(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name    string
-		ch      Channel
-		msg     Message
-		wantOK  bool
-		wantErr bool
-	}{
-		{
-			name:   "content edit → KindEdit",
-			ch:     channelA(),
-			msg:    editedMessage(),
-			wantOK: true,
-		},
-		{
-			name:   "edit of skipped subtype → skipped",
-			ch:     channelA(),
-			msg:    skippedMessage("channel_topic"),
-			wantOK: false,
-		},
-		{
-			name:   "edit in DM → skipped (defensive)",
-			ch:     channelDM(),
-			msg:    editedMessage(),
-			wantOK: false,
-		},
-		{
-			name:    "edit missing ts → error",
-			ch:      channelA(),
-			msg:     Message{Type: "message", User: fixUserID, Text: fixEditText},
-			wantErr: true,
-		},
-	}
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ev, ok, err := MapEditedMessage(tc.ch, tc.msg)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got ok=%v ev=%+v", ok, ev)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if ok != tc.wantOK {
-				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
-			}
-			if !tc.wantOK {
-				return
-			}
-			edit := requireEdit(t, ev)
-			if edit.Source != Source {
-				t.Errorf("Source = %q, want %q", edit.Source, Source)
-			}
-			wantExtID := ExternalID(tc.ch.ID, tc.msg.Ts)
-			if edit.ExternalID != wantExtID {
-				t.Errorf("ExternalID = %q, want %q", edit.ExternalID, wantExtID)
-			}
-			if edit.NewText != tc.msg.Text {
-				t.Errorf("NewText = %q, want %q", edit.NewText, tc.msg.Text)
-			}
-		})
-	}
-}
-
-// TestMapDeletedMessage covers the third event kind: the composite
-// external ID must be identical to what the corresponding NewItem
-// carried (the sink joins on it), DM channels are refused, and an
-// empty ts is a hard error.
-func TestMapDeletedMessage(t *testing.T) {
-	t.Parallel()
-
-	t.Run("happy path → KindDelete with composite external ID", func(t *testing.T) {
-		t.Parallel()
-		ev, ok, err := MapDeletedMessage(channelA(), fixTsOther)
-		if err != nil || !ok {
-			t.Fatalf("ok=%v err=%v", ok, err)
-		}
-		del := requireDelete(t, ev)
-		if del.Source != Source {
-			t.Errorf("Source = %q, want %q", del.Source, Source)
-		}
-		want := ExternalID(fixChannelIDA, fixTsOther)
-		if del.ExternalID != want {
-			t.Errorf("ExternalID = %q, want %q", del.ExternalID, want)
-		}
-		// The NewItem for the same (channel, ts) MUST share the
-		// external ID with this delete — otherwise the propagation
-		// enqueue could never find the item to remove. Assert it
-		// directly rather than trusting that ExternalID is a pure
-		// function (which it currently is, but future callers might
-		// wrap it).
-		newMsg := plainMessage()
-		newMsg.Ts = fixTsOther
-		newEv, newOK, newErr := MapNewMessage(channelA(), newMsg)
-		if newErr != nil || !newOK {
-			t.Fatalf("NewItem baseline: ok=%v err=%v", newOK, newErr)
-		}
-		if requireNewItem(t, newEv).ExternalID != del.ExternalID {
-			t.Errorf("delete/new external ID mismatch: new=%q del=%q",
-				newEv.NewItem.ExternalID, del.ExternalID)
-		}
-	})
-
-	t.Run("DM channel → skipped", func(t *testing.T) {
-		t.Parallel()
-		ev, ok, err := MapDeletedMessage(channelDM(), fixTsOther)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if ok {
-			t.Fatalf("ok=true for DM; want skipped. ev=%+v", ev)
-		}
-	})
-
-	t.Run("MPDM channel → skipped", func(t *testing.T) {
-		t.Parallel()
-		_, ok, err := MapDeletedMessage(channelGroupDM(), fixTsOther)
-		if err != nil || ok {
-			t.Fatalf("mpdm delete not skipped: ok=%v err=%v", ok, err)
-		}
-	})
-
-	t.Run("empty ts → error", func(t *testing.T) {
-		t.Parallel()
-		_, ok, err := MapDeletedMessage(channelA(), "")
-		if err == nil {
-			t.Fatalf("expected error for empty ts, got ok=%v", ok)
-		}
-	})
-}
-
-// TestIsSkippedSubtype_ExactSet is a targeted probe of the exported
-// predicate: every enumerated subtype is a member, and a handful of
+// TestIsSkippedSubtype_ExactSet is a targeted probe of the skip-list
+// predicate (isSkippedSubtype): every enumerated subtype is a member, and a handful of
 // nearby values (empty, bot_message, me_message, a random unknown) are
 // NOT members. The point is to catch a maintainer who quietly adds
 // bot_message to the skip map — which would silently regress the
@@ -697,8 +516,8 @@ func TestIsSkippedSubtype_ExactSet(t *testing.T) {
 	t.Parallel()
 
 	for _, sub := range enumeratedSkipSubtypes {
-		if !IsSkippedSubtype(sub) {
-			t.Errorf("IsSkippedSubtype(%q) = false, want true", sub)
+		if !isSkippedSubtype(sub) {
+			t.Errorf("isSkippedSubtype(%q) = false, want true", sub)
 		}
 	}
 
@@ -708,8 +527,8 @@ func TestIsSkippedSubtype_ExactSet(t *testing.T) {
 	// subtype the mapper has never heard of".
 	notSkipped := []string{"", "bot_message", "me_message", "thread_broadcast", "reply_broadcast"}
 	for _, sub := range notSkipped {
-		if IsSkippedSubtype(sub) {
-			t.Errorf("IsSkippedSubtype(%q) = true, want false (over-skipping)", sub)
+		if isSkippedSubtype(sub) {
+			t.Errorf("isSkippedSubtype(%q) = true, want false (over-skipping)", sub)
 		}
 	}
 }

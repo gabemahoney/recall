@@ -101,13 +101,13 @@ type Runtime struct {
 	Store *store.Store
 
 	// Availability is the SR-8 status provider assembled by
-	// BuildAvailabilityProbes. cmd/recall/serve.go sets this after
-	// the Slack tail has been wired so the composite carries the
-	// live tail signals. Binding surfaces read it: buildQueryClosure
-	// passes it to core.WithAvailability so every query on the
-	// resident-process path inherits the pre-dispatch refusal gate
-	// (SR-4.2); the MCP recall_status closure calls its Status method
-	// (via core.Status).
+	// BuildAvailabilityProbes. cmd/recall/serve.go sets this once at
+	// start, after ResolveDeployment, so a connector deployment's
+	// connector health is wired in. Binding surfaces read it:
+	// buildQueryClosure passes it to core.WithAvailability so every
+	// query on the resident-process path inherits the pre-dispatch
+	// refusal gate (SR-4.2); the MCP recall_status closure calls its
+	// Status method (via core.Status).
 	Availability core.StatusProvider
 
 	// Embedder is the resolved semantic embedder — set only when the
@@ -132,13 +132,10 @@ type Runtime struct {
 	// annotate.
 	Deployment core.Deployment
 
-	// ingestSink is the canonical core-side ingest sink lazily built
-	// on the first NewIngestSink() call. Cached so a late
-	// SetSinkAvailability call (cmd/recall/serve.go after the tail
-	// composite lands) reaches the SAME sink instance the tail
-	// dispatcher and cold-start backfill already hold (E15 D4 — the
-	// ingest-refusal gate must apply to every ingest entry point
-	// including ones constructed before Availability is assembled).
+	// ingestSink is the canonical core-side ingest sink, built by
+	// SetSinkAvailability, which also binds its ingest-refusal gate
+	// (E15 D4). The connector scheduler emits through it
+	// (StartConnectors).
 	ingestSink *core.IngestSink
 
 	// sinkGateBound reports that SetSinkAvailability bound a non-nil
@@ -454,17 +451,15 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 //     precedence as the embed worker; a mis-configured or unreachable
 //     TEI reports the corresponding probe down at Status() time.
 //   - Chunker: a llama-server health seam via llm.HTTPClient.Health.
-//   - Tail: the caller-supplied composite (E13's slack.Health). A nil
-//     tail is legal — the tail probe reports down with ReasonTailDown,
-//     which matches the SR-8 contract for an absent ingest tail.
+//   - Ingest source: rt.Deployment (resolved at start, so call this
+//     after ResolveDeployment) — set when a connector instance is
+//     configured, enabled or not; open mode has none, so its ingest
+//     path reports ReasonNoIngestSource.
 //   - Upgrade: the canonical upgrade-state reader over the store DB.
 //
-// In a connector deployment (rt.Deployment, resolved at start, so call
-// this after ResolveDeployment) it also wires the connector health of
-// the enabled instances (SR-14.3), read from the store's durable rows,
-// and marks the tail signal not applicable when the legacy tail is not
-// configured and at least one instance is. Open mode wires neither, so
-// its status is unchanged.
+// In a connector deployment it also wires the connector health of the
+// enabled instances (SR-14.3), read from the store's durable rows. Open
+// mode wires none.
 //
 // It also wires the supervisor block reader (SR-16.4) over the runtime's
 // state directory, the same directory the one-shot CLI path reads, so
@@ -480,7 +475,7 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 // The returned *availability.Probes satisfies core.StatusProvider —
 // callers pass it to both the MCP recall_status closure (via
 // core.Status) and core.WithAvailability (via the query call site).
-func (rt *Runtime) BuildAvailabilityProbes(tail availability.TailSignals, logSink io.Writer) *availability.Probes {
+func (rt *Runtime) BuildAvailabilityProbes(logSink io.Writer) *availability.Probes {
 	if logSink == nil {
 		logSink = io.Discard
 	}
@@ -503,28 +498,48 @@ func (rt *Runtime) BuildAvailabilityProbes(tail availability.TailSignals, logSin
 	var db *sql.DB
 	var supervisor *availability.SupervisorStateReader
 	var connectors availability.ConnectorHealthSource
-	var noTail bool
+	var ingestSource bool
 	if rt != nil && rt.Store != nil {
 		db = rt.Store.DB()
 		connectors = newConnectorHealthSource(rt.Store, rt.Deployment)
 	}
 	if rt != nil {
-		noTail = tailNotApplicable(rt.Deployment)
+		ingestSource = hasIngestSource(rt.Deployment)
 	}
 	if rt != nil && rt.stateDir != "" {
 		supervisor = availability.NewSupervisorStateReader(rt.stateDir, nil)
 	}
 	return &availability.Probes{
-		DB:                db,
-		Embedder:          embHealth,
-		Chunker:           chunkHealth,
-		Tail:              tail,
-		TailNotApplicable: noTail,
-		Upgrade:           availability.NewUpgradeStateReader(db),
-		Supervisor:        supervisor,
-		Connectors:        connectors,
-		Log:               logSink,
+		DB:                     db,
+		Embedder:               embHealth,
+		Chunker:                chunkHealth,
+		IngestSourceConfigured: ingestSource,
+		Upgrade:                availability.NewUpgradeStateReader(db),
+		Supervisor:             supervisor,
+		Connectors:             connectors,
+		Log:                    logSink,
 	}
+}
+
+// SetSinkAvailability binds the SR-8 ingest-refusal gate (E15 D4) on
+// the runtime's canonical ingest sink, building the sink on first use.
+// cmd/recall/serve.go calls it once the availability provider is built
+// and before StartConnectors, which refuses to start until a non-nil
+// gate is bound, so no connector emission bypasses the gate. A nil gate
+// clears the binding.
+func (rt *Runtime) SetSinkAvailability(g core.IngestChecker) {
+	if rt == nil {
+		return
+	}
+	if rt.ingestSink == nil {
+		if rt.Store == nil {
+			return
+		}
+		rt.ingestSink = core.NewIngestSink(rt.Store)
+	}
+	rt.ingestSink.SetIngestAvailability(g)
+	// StartConnectors refuses to start before the gate is bound.
+	rt.sinkGateBound = g != nil
 }
 
 // resolveLLMClient builds a loopback llama-server client from the

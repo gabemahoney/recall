@@ -15,10 +15,8 @@ package testkit
 // break reachability of the real backend for the length of the window
 // and restore it after.
 //
-// The precedent for this shape is availability.TailControl (E15 Task 3
-// D5) — a testkit-side seam that intercepts a transport-layer boundary
-// the production code owns. We do the analogous thing at the TCP layer:
-// a tiny localhost forward proxy in front of each backend. The release
+// The seam sits at the TCP layer: a tiny localhost forward proxy in
+// front of each backend. The release
 // harness points RECALL_TEI_ENDPOINT / RECALL_LLM_ENDPOINT at the
 // proxy addresses; a fault-matrix entry flips the proxy to "block" mode
 // (accepted TCP connections are closed immediately, no bytes forwarded),

@@ -1,14 +1,14 @@
 package acceptance
 
 // SR-8 failure-matrix row: embedder down (E14 Task 3, t3.o7w.kh.hh.jc),
-// in its two rules: the open and legacy-only rule (every mode fails
-// together) and the connector-deployment rule (browse and lexical are
-// still served, SR-14.4, PRD Q31).
+// in its two rules: the open-mode rule (every mode fails together) and
+// the connector-deployment rule (browse and lexical are still served,
+// SR-14.4, PRD Q31).
 //
-// # The open and legacy-only rule: TestStatus_EmbedderDown_Row
+// # The open-mode rule: TestStatus_EmbedderDown_Row
 //
 // Contract (from the ticket / SR-8 no-partial-degradation rule, which
-// SR-14.4 and SR-17 keep for open mode, legacy-only installs included):
+// SR-14.4 and SR-17 keep for open mode):
 //
 //   - BOTH paths report not_operational with availability.ReasonEmbedderDown
 //     on every surface (CLI, MCP), byte-identical reason across surfaces.

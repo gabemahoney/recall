@@ -1,12 +1,16 @@
 package main
 
-// Startup failures of the resident `recall serve`, in two scopes:
+// Startup of the resident `recall serve`, in three scopes:
 //
 //   - Teardown when startup fails after the runtime has started its
-//     background workers (b.pea): the first half of this file.
+//     background workers (b.pea): the first part of this file.
 //   - The topics.yaml start gate (SR-4.2, CE-15): serve refuses an invalid
 //     topics.yaml before anything is written, and passes a valid or
-//     absent one: the second half of this file.
+//     absent one: the second part.
+//   - No legacy Slack path (b.u26): a start that passes every gate writes
+//     no line about the removed Socket Mode tail or its slackdump
+//     cold-start backfill, whatever legacy variables the environment
+//     holds: the last part.
 //
 // # Teardown after the runtime is up
 //
@@ -15,9 +19,30 @@ package main
 // a backend that never answers is cancelled and serve returns at once.
 // Without the cancel, each worker's Stop waits out
 // serve.DefaultWorkerStopTimeout for the request it holds. Two failures
-// are covered: a refused MCP bind (the host returns on its own) and a
-// refused Slack tail credential (an early return, torn down by the
-// deferred close).
+// are covered, one row each:
+//
+//   - A refused MCP bind (the host returns on its own).
+//   - A panic in RunE after the runtime opens, which only serve's
+//     deferred teardown handles (the deferred call that also covers every
+//     early return). holdingStderr panics with the test's own value
+//     (errInjectedStartupPanic) once the request has released its hold.
+//     Nothing between RunE and Execute's caller recovers a panic, so it
+//     reaches the goroutine running Execute, which recovers it and
+//     records when serve returned: after every deferred call in RunE,
+//     the teardown included, has run. The recovered value must be the
+//     injected one.
+//
+// Each row also checks that the runtime was closed, not merely left
+// behind once its run context was cancelled (RunE's own deferred cancel
+// does that much on any exit, so a missing teardown still returns
+// quickly): the database's write-ahead log, present at the startup hold
+// while the store is open, is gone once serve has returned, which SQLite
+// does when the store's last connection closes.
+//
+// Until b.u26 a refused Slack tail credential was an early return after
+// the runtime opened; no such return is left that a test can cause, so
+// the panic row exercises the deferred teardown. The teardown's own
+// order is pinned in serve_teardown_test.go.
 //
 // What is exercised: RunE in process (Execute, with isolate's environment
 // and the sidecar endpoints on TestMain's closed pin) over a state
@@ -30,21 +55,21 @@ package main
 // is refused if serve gets that far.
 //
 // The worker's request must be in flight before serve fails, and nothing
-// in serve's startup waits for it. So serve's cold-start Slack backfill,
-// which runs after the runtime opens and before the Slack tail and the
-// bind, is held: RECALL_SLACKDUMP_BIN names a stand-in that waits until
-// the fake LLM has received the summary request, then fails. The loaded
-// corpus holds no source=slack items, so the backfill always runs. The
-// test checks that the stand-in ran and that the request, not the
-// stand-in's give-up, released it, so a reordered startup fails on that
-// premise rather than on a request that was or was not in flight by
-// chance.
+// in serve's startup waits for it. So startup is held at serve's startup
+// routing line (startupHoldLine), which serve writes after the runtime
+// opens (its workers started) and before the MCP bind: serve's stderr is
+// a writer (holdingStderr) whose write of that line returns (in the panic
+// row, panics) only once the fake LLM has received the summary request,
+// or half of startupFailureBackstop has passed. (The legacy slackdump
+// cold-start backfill held it until b.u26 removed it.) Each row checks
+// that the hold happened and that the request, not the give-up, released
+// it, so a reordered startup fails on that premise rather than on a
+// request that was or was not in flight by chance.
 //
 // # The topics.yaml start gate
 //
 // RunE in process (Execute under isolate, both sidecar endpoints on
-// TestMain's closed pin, the Slack credentials empty and the slackdump
-// binary a path that does not exist), with the MCP port held by the test,
+// TestMain's closed pin), with the MCP port held by the test,
 // so a serve that gets past every gate fails at the bind instead of
 // serving. The files come from the testkit topics.yaml fixture family
 // (testkit/topics_config_fixture.go), written with the fixture's own
@@ -68,13 +93,31 @@ package main
 //     prints the connectors.yaml line, because the deployment-config gate
 //     runs first.
 //
+// # No legacy Slack path
+//
+// An open-mode serve (fake embedder tier, a fresh state directory, which
+// holds no Slack item) runs to the MCP bind the test holds, with every
+// variable the removed tail and backfill read (testkit.LegacySlackEnvVars)
+// set to a fresh xoxp- user token: the wrong kind for each token the tail
+// and backfill took, which the tail refused at start, and no file as a
+// slackdump binary or disallow list. It must reach the bind, and no line
+// of its output may hold the removed path's own text (removedSlackPathRE:
+// slackdump, the cold-start backfill, the "slack backfill", "slack
+// gaprepair" and "slack workspace" prefixes, Socket Mode, a RECALL_SLACK_
+// variable, the tail); every line that path wrote holds one of them.
+// Until b.u26 every such start logged "slack cold-start backfill skipped
+// ... slackdump not found" (b.u26 part 1), and the wrong-kind tokens
+// stopped it with a tail error. The scan does not look for the bare word
+// "slack": serve's lines can name the test's temp directories, whose
+// names hold the test's own name.
+//
 // # Out of scope
 //
 //   - The signal path (SIGTERM in steady state): serve_lifecycle_test.go in
 //     test/acceptance, which also pins that a refused bind exits non-zero
 //     and leaves no listener behind.
-//   - A failure while a Slack tail is running (serve waits for the tail to
-//     stop): the tail dials Slack, which no unit test may do.
+//   - A connector deployment's start log: test/acceptance
+//     (connector_serve_test.go).
 //   - Worker Stop semantics on their own: internal/worker.
 //   - The loader's own rules (every spelling, precedence, the sum rule):
 //     internal/config. An edit to topics.yaml reaching serve only at its
@@ -86,7 +129,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -94,6 +136,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,7 +146,6 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/embed/fake"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/testkit"
@@ -119,58 +161,42 @@ const startupFailureExitBound = serve.DefaultWorkerStopTimeout * 2 / 3
 
 // startupFailureBackstop bounds every wait in this file. It is far beyond
 // the uncancelled teardown (one stop budget per worker holding a request).
-// The stand-in slackdump gives up at half of it, so a summary request that
-// never comes is reported as the stand-in's give-up, not as a timeout.
+// The startup hold gives up at half of it, so a summary request that
+// never comes is reported as the hold's give-up, not as a timeout.
 const startupFailureBackstop = 2 * time.Minute
 
+// startupHoldLine starts the line serve writes once its startup routing
+// is decided: after the runtime has opened and started its workers, and
+// before the MCP bind. holdingStderr holds startup at it.
+const startupHoldLine = "recall serve: startup routing: "
+
+// errInjectedStartupPanic is what serve's RunE panics with in the panic
+// row: holdingStderr's held write of the startup routing line panics
+// with it once the hold is released.
+var errInjectedStartupPanic = errors.New("test-injected panic at serve's startup routing line")
+
 // TestServeStartupFailureCancelsInFlightWorkerRequest pins b.pea: when
-// serve's startup fails after the runtime is up, the summary worker's
-// in-flight LLM request is cancelled, and serve returns well within one
-// worker stop budget of that request arriving.
+// serve's startup fails after the runtime is up, by a refused MCP bind
+// or by a panic in RunE, the summary worker's in-flight LLM request is
+// cancelled, serve returns well within one worker stop budget of that
+// request arriving, and its runtime is closed.
 //
 // Serial: it sets the environment with t.Setenv.
 func TestServeStartupFailureCancelsInFlightWorkerRequest(t *testing.T) {
-	for _, tc := range []struct {
+	cases := []struct {
 		name string
-		// setenv sets what makes this startup fail, beyond the held port,
-		// and returns the secret it put into serve's environment (the
-		// zero TestSecret if none), which serve's output must not hold.
-		setenv func(t *testing.T) testkit.TestSecret
-		// failedHere reports whether serve's stderr shows this failure.
-		failedHere func(stderr string, port int) bool
+		// panicWith, when non-nil, is what serve's RunE panics with once
+		// the summary request has released the startup hold.
+		panicWith any
 	}{
-		{
-			name:   "mcp bind refused",
-			setenv: func(*testing.T) testkit.TestSecret { return testkit.TestSecret{} },
-			failedHere: func(stderr string, port int) bool {
-				return testkit.ServePortLost(testkit.ErrProcessExited, stderr, port)
-			},
-		},
-		{
-			name: "slack tail credential refused",
-			setenv: func(t *testing.T) testkit.TestSecret {
-				token := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
-				t.Setenv(slack.AppTokenEnvVar, token.Reveal())
-				return token
-			},
-			failedHere: func(stderr string, port int) bool {
-				return strings.Contains(stderr, slack.AppTokenEnvVar) &&
-					!testkit.ServePortLost(testkit.ErrProcessExited, stderr, port)
-			},
-		},
-	} {
+		{name: "refused MCP bind"},
+		{name: "panic after the runtime opens", panicWith: errInjectedStartupPanic},
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			isolate(t)
-			t.Setenv(slack.AppTokenEnvVar, "")
-			t.Setenv(slack.BotTokenEnvVar, "")
-			secret := tc.setenv(t)
-
-			gate := filepath.Join(t.TempDir(), "summary-request-arrived")
-			llm := startHungLLM(t, gate)
+			llm := startHungLLM(t)
 			t.Setenv(config.LLMEndpointEnvVar, llm.srv.URL)
-			slackdump := writeGatedSlackdump(t, gate)
-			t.Setenv(SlackBackfillBinaryEnvVar, slackdump.path)
-
 			stateDir := prepareSummaryPendingState(t)
 
 			blocker, err := net.Listen("tcp", net.JoinHostPort(mcp.LoopbackHost, "0"))
@@ -181,15 +207,39 @@ func TestServeStartupFailureCancelsInFlightWorkerRequest(t *testing.T) {
 			port := blocker.Addr().(*net.TCPAddr).Port
 
 			type result struct {
-				code           int
-				stdout, stderr string
-				returned       time.Time
+				code      int
+				stdout    string
+				recovered any // the panic that reached Execute's caller, if any
+				returned  time.Time
+			}
+			// The database's write-ahead log, present while serve's store
+			// is open. walWhileHeld is written in RunE's goroutine and read
+			// only after Execute has returned.
+			walPath := config.DBPath(stateDir) + "-wal"
+			var walWhileHeld bool
+			stderrW := &holdingStderr{
+				release:   llm.arrived,
+				giveUp:    startupFailureBackstop / 2,
+				panicWith: tc.panicWith,
+				atHold: func() {
+					_, err := os.Lstat(walPath)
+					walWhileHeld = err == nil
+				},
 			}
 			done := make(chan result, 1)
 			go func() {
-				var stdout, stderr bytes.Buffer
-				code := Execute([]string{"--state-dir", stateDir, "serve", "--mcp-port", strconv.Itoa(port)}, &stdout, &stderr)
-				done <- result{code: code, stdout: stdout.String(), stderr: stderr.String(), returned: time.Now()}
+				var stdout bytes.Buffer
+				var res result
+				// Runs when Execute returns or a panic unwinds out of it,
+				// after every deferred call in RunE (the teardown among
+				// them) has run.
+				defer func() {
+					res.recovered = recover()
+					res.returned = time.Now()
+					res.stdout = stdout.String()
+					done <- res
+				}()
+				res.code = Execute([]string{"--state-dir", stateDir, "serve", "--mcp-port", strconv.Itoa(port)}, &stdout, stderrW)
 			}()
 			var res result
 			select {
@@ -197,38 +247,41 @@ func TestServeStartupFailureCancelsInFlightWorkerRequest(t *testing.T) {
 			case <-time.After(startupFailureBackstop):
 				t.Fatalf("serve did not return within %s", startupFailureBackstop)
 			}
+			stderr := stderrW.String()
 
-			testkit.AssertNoSecrets(t, "serve stdout", []byte(res.stdout), secret)
-			testkit.AssertNoSecrets(t, "serve stderr", []byte(res.stderr), secret)
-			stderr := shown(res.stderr, secret)
-
-			if res.code == 0 {
-				t.Fatalf("serve exited 0; want a startup failure\nstderr:\n%s", stderr)
+			if tc.panicWith == nil {
+				if res.recovered != nil {
+					t.Fatalf("serve panicked (%v); want it to return with the refused MCP bind\nstderr:\n%s", res.recovered, stderr)
+				}
+				if res.code == 0 {
+					t.Fatalf("serve exited 0; want a startup failure\nstderr:\n%s", stderr)
+				}
+				if !testkit.ServePortLost(testkit.ErrProcessExited, stderr, port) {
+					t.Fatalf("serve failed, but not with the refused MCP bind\nstderr:\n%s", stderr)
+				}
+			} else if res.recovered != tc.panicWith {
+				held, _ := stderrW.outcome()
+				t.Fatalf("Execute's caller recovered %v (serve exit %d, startup hold reached %v); want the panic injected "+
+					"at serve's startup routing line, %q, unrecovered between RunE and the caller\nstderr:\n%s",
+					res.recovered, res.code, held, tc.panicWith, stderr)
 			}
-			if !tc.failedHere(res.stderr, port) {
-				t.Fatalf("serve failed, but not with the %s failure\nstderr:\n%s", tc.name, stderr)
-			}
 
-			// The premise: serve's cold-start Slack backfill, which runs
-			// after the runtime opens and before the Slack tail and the
-			// MCP bind, held startup until the summary worker's request
-			// was in flight.
-			const ordering = "serve's cold-start Slack backfill must run after the runtime opens (its workers started) " +
-				"and before the Slack tail and the MCP bind"
-			switch ran, by := slackdump.outcome(t); {
-			case !ran:
-				t.Fatalf("the stand-in slackdump never ran, so nothing held startup until the summary worker's request "+
-					"was in flight: %s\nstderr:\n%s", ordering, stderr)
-			case by == "":
-				t.Fatalf("the stand-in slackdump ran but was stopped before the summary worker's request released it: "+
-					"%s, and nothing may cancel it first\nstderr:\n%s", ordering, stderr)
-			case by != slackdumpReleasedByGate:
-				t.Fatalf("the stand-in slackdump gave up after %s with no summary request at the fake LLM, "+
+			// The premise: serve's startup routing line, which serve writes
+			// after the runtime opens and before the MCP bind, held startup
+			// until the summary worker's request was in flight.
+			const ordering = "serve must write its startup routing line after the runtime opens (its workers started) " +
+				"and before the MCP bind"
+			switch held, by := stderrW.outcome(); {
+			case !held:
+				t.Fatalf("serve never wrote a line starting %q, so nothing held startup until the summary worker's request "+
+					"was in flight: %s\nstderr:\n%s", startupHoldLine, ordering, stderr)
+			case by != holdReleasedByRequest:
+				t.Fatalf("the startup hold gave up after %s with no summary request at the fake LLM, "+
 					"so the summary worker was not running while it held startup: %s\nstderr:\n%s",
 					startupFailureBackstop/2, ordering, stderr)
 			}
 
-			// Released by the gate, so the request reached the fake LLM.
+			// Released by the request, so it reached the fake LLM.
 			took := res.returned.Sub(llm.firstArrival())
 			if took >= startupFailureExitBound {
 				t.Fatalf("serve returned %s after the summary worker's request reached the fake LLM, want under %s: "+
@@ -236,8 +289,98 @@ func TestServeStartupFailureCancelsInFlightWorkerRequest(t *testing.T) {
 					took.Round(time.Millisecond), startupFailureExitBound, stderr)
 			}
 			t.Logf("serve returned %s after the summary worker's request reached the fake LLM", took.Round(time.Millisecond))
+
+			// The runtime was closed, not merely abandoned once its run
+			// context was cancelled (RunE's own deferred cancel does that
+			// much on any exit): its store's last connection closed, so
+			// SQLite removed the write-ahead log it held while open.
+			if !walWhileHeld {
+				t.Fatalf("premise: no %s while serve's runtime was open (at the startup hold), so its removal cannot show "+
+					"that the store closed\nstderr:\n%s", filepath.Base(walPath), stderr)
+			}
+			if _, err := os.Lstat(walPath); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s is still beside the database after serve returned (stat error %v): serve returned without "+
+					"closing its runtime\nstderr:\n%s", filepath.Base(walPath), err, stderr)
+			}
 		})
 	}
+}
+
+// What released the startup hold: the summary request arrived, or
+// holdingStderr.giveUp passed without it.
+const (
+	holdReleasedByRequest = "request"
+	holdReleasedByGiveUp  = "give-up"
+)
+
+// holdingStderr is serve's stderr in the b.pea test. Its first write of a
+// line starting startupHoldLine waits, in the goroutine that writes it
+// (serve's RunE), until release closes or giveUp passes, and records
+// which came first; so serve's startup is held there. Every write is
+// kept. Writes from other goroutines go through while the hold waits.
+// Once released, the held write runs atHold, if set, while serve's
+// runtime is still open; with panicWith set, it then keeps its line and
+// panics with panicWith, in RunE's goroutine, holding no lock.
+type holdingStderr struct {
+	release   <-chan struct{}
+	giveUp    time.Duration
+	atHold    func()
+	panicWith any
+
+	mu         sync.Mutex
+	buf        bytes.Buffer
+	held       bool
+	releasedBy string
+}
+
+func (w *holdingStderr) Write(p []byte) (int, error) {
+	hold := bytes.HasPrefix(p, []byte(startupHoldLine)) && w.claimHold()
+	if hold {
+		by := holdReleasedByRequest
+		select {
+		case <-w.release:
+		case <-time.After(w.giveUp):
+			by = holdReleasedByGiveUp
+		}
+		w.mu.Lock()
+		w.releasedBy = by
+		w.mu.Unlock()
+		if w.atHold != nil {
+			w.atHold()
+		}
+	}
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	if hold && w.panicWith != nil {
+		panic(w.panicWith)
+	}
+	return n, err
+}
+
+// claimHold reports whether this is the first write to hold.
+func (w *holdingStderr) claimHold() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.held {
+		return false
+	}
+	w.held = true
+	return true
+}
+
+// String returns everything written.
+func (w *holdingStderr) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+// outcome reports whether a write held startup, and what released it.
+func (w *holdingStderr) outcome() (held bool, releasedBy string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.held, w.releasedBy
 }
 
 // hungLLM is a loopback LLM sidecar that accepts every request and never
@@ -245,19 +388,18 @@ func TestServeStartupFailureCancelsInFlightWorkerRequest(t *testing.T) {
 // request context ends) or the test's cleanup releases it.
 type hungLLM struct {
 	srv     *httptest.Server
-	gate    string
+	arrived chan struct{} // closed when the first completion request arrives
 	release chan struct{}
 
-	mu      sync.Mutex
-	arrived time.Time // when the first completion request arrived
+	mu        sync.Mutex
+	arrivedAt time.Time // when the first completion request arrived
 }
 
-// startHungLLM starts the fake. The first completion request it receives
-// creates the file gate. Cleanup releases every held handler, then closes
-// the server, which waits for them.
-func startHungLLM(t *testing.T, gate string) *hungLLM {
+// startHungLLM starts the fake. Cleanup releases every held handler, then
+// closes the server, which waits for them.
+func startHungLLM(t *testing.T) *hungLLM {
 	t.Helper()
-	f := &hungLLM{gate: gate, release: make(chan struct{})}
+	f := &hungLLM{arrived: make(chan struct{}), release: make(chan struct{})}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
 	t.Cleanup(func() {
 		close(f.release)
@@ -271,9 +413,9 @@ func (f *hungLLM) serveHTTP(_ http.ResponseWriter, r *http.Request) {
 	// connection and end the request context when the client goes away.
 	_, _ = io.Copy(io.Discard, r.Body)
 	f.mu.Lock()
-	if r.URL.Path == "/completion" && f.arrived.IsZero() {
-		f.arrived = time.Now()
-		_ = os.WriteFile(f.gate, nil, 0o600)
+	if r.URL.Path == "/completion" && f.arrivedAt.IsZero() {
+		f.arrivedAt = time.Now()
+		close(f.arrived)
 	}
 	f.mu.Unlock()
 	select {
@@ -287,69 +429,7 @@ func (f *hungLLM) serveHTTP(_ http.ResponseWriter, r *http.Request) {
 func (f *hungLLM) firstArrival() time.Time {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.arrived
-}
-
-// What released a run of the stand-in slackdump: the gate appeared, or
-// half of startupFailureBackstop passed without it.
-const (
-	slackdumpReleasedByGate   = "gate"
-	slackdumpReleasedByGiveUp = "give-up"
-)
-
-// gatedSlackdump is a stand-in slackdump written by writeGatedSlackdump.
-type gatedSlackdump struct {
-	path     string // the executable
-	invoked  string // created when a run starts
-	released string // one line per released run: what released it
-}
-
-// writeGatedSlackdump writes a stand-in slackdump. Whatever it is asked to
-// do, it records that it ran, waits until the file gate exists or half of
-// startupFailureBackstop passes, records which of the two released it,
-// then fails, which serve's cold-start backfill logs and moves past.
-func writeGatedSlackdump(t *testing.T, gate string) gatedSlackdump {
-	t.Helper()
-	dir := t.TempDir()
-	s := gatedSlackdump{
-		path:     filepath.Join(dir, "slackdump"),
-		invoked:  filepath.Join(dir, "invoked"),
-		released: filepath.Join(dir, "released"),
-	}
-	script := fmt.Sprintf("#!/bin/sh\n"+
-		": > '%[1]s'\n"+
-		"end=$(( $(date +%%s) + %[2]d ))\n"+
-		"while [ ! -e '%[3]s' ] && [ \"$(date +%%s)\" -lt \"$end\" ]; do sleep 0.01; done\n"+
-		"if [ -e '%[3]s' ]; then by=%[4]s; else by=%[5]s; fi\n"+
-		"echo \"$by\" >> '%[6]s'\n"+
-		"exit 1\n",
-		s.invoked, int(startupFailureBackstop/2/time.Second), gate,
-		slackdumpReleasedByGate, slackdumpReleasedByGiveUp, s.released)
-	if err := testkit.WriteExecutable(s.path, []byte(script), 0o700); err != nil {
-		t.Fatalf("test-setup: write stand-in slackdump: %v", err)
-	}
-	return s
-}
-
-// outcome reports whether the stand-in ran, and what released its first
-// run ("" if no run was released).
-func (s gatedSlackdump) outcome(t *testing.T) (ran bool, releasedBy string) {
-	t.Helper()
-	if _, err := os.Stat(s.invoked); err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("read the stand-in slackdump's invoked marker: %v", err)
-		}
-		return false, ""
-	}
-	b, err := os.ReadFile(s.released)
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("read the stand-in slackdump's release record: %v", err)
-		}
-		return true, ""
-	}
-	first, _, _ := strings.Cut(string(b), "\n")
-	return true, first
+	return f.arrivedAt
 }
 
 // prepareSummaryPendingState loads testkit.ChannelRecallStandup with the
@@ -389,19 +469,6 @@ var topicsGateTiers = []topicsGateTier{
 	{"tei embedder down", config.EmbedderTierTEI},
 }
 
-// isolateTopicsGate is isolate plus what keeps an in-process serve that
-// gets past the gate hermetic: no Slack credential, so no tail starts,
-// and a slackdump path that does not exist, so the cold-start backfill
-// fails at once rather than run a slackdump on the PATH.
-func isolateTopicsGate(t *testing.T) {
-	t.Helper()
-	isolate(t)
-	t.Setenv(slack.AppTokenEnvVar, "")
-	t.Setenv(slack.BotTokenEnvVar, "")
-	t.Setenv(slack.BackfillTokenEnvVar, "")
-	t.Setenv(SlackBackfillBinaryEnvVar, filepath.Join(t.TempDir(), "no-slackdump"))
-}
-
 // topicsGateRun is the outcome of one in-process serve.
 type topicsGateRun struct {
 	code           int
@@ -411,7 +478,8 @@ type topicsGateRun struct {
 
 // runServeTopicsGate runs `recall --state-dir stateDir serve` in process
 // on an MCP port the test holds, so serve can never serve, and waits for
-// it under startupFailureBackstop.
+// it under startupFailureBackstop. The no-legacy-Slack test runs serve
+// the same way.
 func runServeTopicsGate(t *testing.T, stateDir string) topicsGateRun {
 	t.Helper()
 	blocker, err := net.Listen("tcp", net.JoinHostPort(mcp.LoopbackHost, "0"))
@@ -490,7 +558,7 @@ func assertTopicsRefusal(t *testing.T, stateDir string, f testkit.TopicsConfigFi
 //
 // Serial: it sets the environment with t.Setenv.
 func TestServeStartup_InvalidTopicsConfigRefusedWritingNothing(t *testing.T) {
-	isolateTopicsGate(t)
+	isolate(t)
 	prepared := prepareSummaryPendingState(t)
 	// The deployment-config gate, which runs before the topics.yaml gate,
 	// probes an existing database read-only, and that open leaves SQLite's
@@ -539,7 +607,7 @@ func TestServeStartup_InvalidTopicsConfigRefusedWritingNothing(t *testing.T) {
 //
 // Serial: it sets the environment with t.Setenv.
 func TestServeStartup_TopicsConfigDemoLine(t *testing.T) {
-	isolateTopicsGate(t)
+	isolate(t)
 	f := testkit.TopicsConfigCE15NonPositive()
 	if f.Problem != config.TopicsConfigNotPositive || f.Key != testkit.TopicsConfigKeyMaxTopics || f.Line != 1 {
 		t.Fatalf("test-setup: fixture %q reports %v key %q line %d, want the demo's not-positive max_topics at line 1",
@@ -568,7 +636,7 @@ func TestServeStartup_TopicsConfigDemoLine(t *testing.T) {
 //
 // Serial: it sets the environment with t.Setenv.
 func TestServeStartup_ValidOrAbsentTopicsConfigPassesGate(t *testing.T) {
-	isolateTopicsGate(t)
+	isolate(t)
 	fixtures := []testkit.TopicsConfigFixture{
 		testkit.TopicsConfigAbsent(),
 		testkit.TopicsConfigEmpty(),
@@ -610,7 +678,7 @@ func TestServeStartup_ValidOrAbsentTopicsConfigPassesGate(t *testing.T) {
 //
 // Serial: it sets the environment with t.Setenv.
 func TestServeStartup_DeploymentConfigGateRunsBeforeTopicsGate(t *testing.T) {
-	isolateTopicsGate(t)
+	isolate(t)
 	stateDir := t.TempDir()
 	testkit.ConnectorsInvalidUnknownKey().Write(t, stateDir)
 	testkit.TopicsConfigCE15NonPositive().Write(t, stateDir)
@@ -628,5 +696,54 @@ func TestServeStartup_DeploymentConfigGateRunsBeforeTopicsGate(t *testing.T) {
 	}
 	if diffs := before.Diff(testkit.SnapshotDir(t, stateDir)); len(diffs) > 0 {
 		t.Errorf("a refused serve wrote under the state directory:\n  %s", strings.Join(diffs, "\n  "))
+	}
+}
+
+// ---------------------------------------------------------------------
+// No legacy Slack path (b.u26)
+// ---------------------------------------------------------------------
+
+// removedSlackPathRE matches the removed legacy Slack path's own text in
+// a line of serve's output (b.u26): every line the cold-start backfill,
+// the Socket Mode tail and its gap repair wrote holds one of these.
+var removedSlackPathRE = regexp.MustCompile(`(?i)slackdump|cold-?start ?backfill|slack (backfill|gap-?repair|workspace)|socket mode|RECALL_SLACK_|\btail\b`)
+
+// TestServeStartup_NoLegacySlackPath pins b.u26: an open-mode serve start
+// reaches the MCP bind and writes no line of the removed legacy Slack
+// path, with every variable that path read set. Before b.u26 it logged
+// the cold-start backfill's "slack cold-start backfill skipped" line on
+// every start (part 1 of the bug), and the tail refused the wrong-kind
+// tokens and stopped serve. The values are user tokens generated at run
+// time, the wrong kind for every token the tail and backfill took, so no
+// version of serve could have dialled Slack with them, and serve's
+// output must not hold them.
+//
+// Serial: it sets the environment with t.Setenv.
+func TestServeStartup_NoLegacySlackPath(t *testing.T) {
+	isolate(t)
+	t.Setenv(config.EmbedderEnvVar, config.EmbedderTierFake)
+	var secrets []testkit.TestSecret
+	for _, name := range testkit.LegacySlackEnvVars {
+		token := testkit.NewSlackUserToken(t)
+		t.Setenv(name, token.Reveal())
+		secrets = append(secrets, token)
+	}
+
+	stateDir := t.TempDir()
+	testkit.WithConfigModel(t, stateDir, fake.ModelID)
+	got := runServeTopicsGate(t, stateDir)
+
+	testkit.AssertNoSecrets(t, "serve stdout", []byte(got.stdout), secrets...)
+	testkit.AssertNoSecrets(t, "serve stderr", []byte(got.stderr), secrets...)
+	stderr := shown(got.stderr, secrets...)
+	if !testkit.ServePortLost(testkit.ErrProcessExited, got.stderr, got.port) {
+		t.Fatalf("serve did not reach the MCP bind (exit %d): a legacy Slack variable stopped it?\nstderr:\n%s", got.code, stderr)
+	}
+	for _, out := range []struct{ name, text string }{{"stdout", got.stdout}, {"stderr", got.stderr}} {
+		for i, line := range strings.Split(out.text, "\n") {
+			if m := removedSlackPathRE.FindString(line); m != "" {
+				t.Errorf("serve %s line %d holds %q, text of the removed legacy Slack path: %q", out.name, i+1, m, shown(line, secrets...))
+			}
+		}
 	}
 }

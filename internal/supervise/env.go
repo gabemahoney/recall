@@ -20,10 +20,8 @@ package supervise
 // listed: serve receives its state directory as an explicit --state-dir
 // argument.
 //
-// No Slack token and no other secret-bearing variable is listed, so the
-// supervisor reads and passes no secret. Supervised serve therefore runs
-// without the legacy Slack tail (it takes serve's no-credentials path);
-// foreground `recall serve` remains the way to run the tail.
+// No secret-bearing variable is listed, so the supervisor reads and
+// passes no secret.
 //
 // config.ConnectorBaseURLEnvVar, the connectors' test-only base-URL
 // override, is never listed either, so supervised serve always calls

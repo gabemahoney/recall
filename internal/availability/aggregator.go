@@ -16,7 +16,7 @@ import (
 //	database unavailable   →  not_op         not_op          ReasonDatabaseUnavailable                   false
 //	embedder down          →  not_op         not_op          ReasonEmbedderDown                          true
 //	chunker down           →  operational    not_op          ReasonChunkerDown                           false
-//	tail down or gap gap   →  operational    not_op          ReasonTailDown                              false
+//	no ingest source       →  operational    not_op          ReasonNoIngestSource                        false
 //	all up                 →  operational    operational     (empty)                                     false
 //
 // The embedder-only column is Status.EmbedderOnlyOutage: true exactly
@@ -31,18 +31,19 @@ import (
 //
 // When more than one signal is down, precedence is:
 //
-//	upgrade > DB > embedder > (chunker, tail) for the ingest path
+//	upgrade > DB > embedder > chunker > ingest source
 //
-// Chunker and tail are independent ingest signals — the SRD does not
-// order them relative to each other, so the aggregator applies a plan-
-// level tiebreak: chunker wins because it is the deeper dependency
-// (nothing chunk-shaped enters the store without it). Callers that need
-// per-signal detail can inspect the raw ProbeResults themselves.
+// The chunker and the ingest source are both ingest-only signals; the
+// chunker wins because it is the deeper dependency (nothing chunk-shaped
+// enters the store without it). The ingest source holds the last slot,
+// the one the legacy tail held. Callers that need per-signal detail can
+// inspect the raw ProbeResults themselves. AggregateConnectors applies
+// the connector rules on top, without displacing a reason set here.
 //
 // Aggregate is pure: no I/O, no goroutines, no reads outside its
 // arguments. That property is the whole point of separating aggregation
 // from probing — the SR-8 matrix stays reviewable as a table.
-func Aggregate(db, embedder, chunker, tail ProbeResult, upgrade UpgradeProbeResult) Status {
+func Aggregate(db, embedder, chunker, ingestSource ProbeResult, upgrade UpgradeProbeResult) Status {
 	// D5 precedence — upgrade > DB > embedder — is expressed as a
 	// straight-line fall-through: the first winning condition returns.
 	//
@@ -74,9 +75,8 @@ func Aggregate(db, embedder, chunker, tail ProbeResult, upgrade UpgradeProbeResu
 			EmbedderOnlyOutage: true,
 		}
 	}
-	// Query path is up. Ingest path has two independent dependencies —
-	// chunker and tail. When BOTH are down the plan-level tiebreak
-	// (chunker before tail) picks the reason.
+	// Query path is up. The chunker and the ingest source gate the
+	// ingest path only; when both are down the chunker names it.
 	status := Status{
 		Query:  PathStatus{State: StateOperational},
 		Ingest: PathStatus{State: StateOperational},
@@ -84,8 +84,8 @@ func Aggregate(db, embedder, chunker, tail ProbeResult, upgrade UpgradeProbeResu
 	switch {
 	case !chunker.Up:
 		status.Ingest = PathStatus{State: StateNotOperational, Reason: chunker.Reason}
-	case !tail.Up:
-		status.Ingest = PathStatus{State: StateNotOperational, Reason: tail.Reason}
+	case !ingestSource.Up:
+		status.Ingest = PathStatus{State: StateNotOperational, Reason: ingestSource.Reason}
 	}
 	return status
 }
@@ -249,23 +249,25 @@ func QueryVerdictOf(s Status) QueryVerdict {
 // # Scope of the ingest refusal
 //
 // The SR-8 aggregator marks the ingest path not-operational whenever
-// ANY of {upgrade, DB, embedder, chunker, tail} signals down (embedder
-// and DB gate the query path too; chunker and tail are ingest-only).
-// The ingest REFUSAL gate is narrower: it fires when a write against
-// the store would be unsafe or semantically wrong, not merely when
-// downstream ingest workers can't drain. Concretely:
+// ANY of {upgrade, DB, embedder, chunker, ingest source} signals down
+// (embedder and DB gate the query path too; the chunker and the ingest
+// source are ingest-only), and in a connector deployment when a
+// connector rule applies. The ingest REFUSAL gate is narrower: it fires
+// when a write against the store would be unsafe or semantically wrong,
+// not merely when downstream ingest workers can't drain. Concretely:
 //
 //   - Upgrade in progress → refuse. This is the E15 D4 target: an
-//     annotate or a tail-dispatch write during the window could race
+//     annotate or a connector write during the window could race
 //     the atomic model flip and land on stale rows. The reason string
 //     is the byte-identical FormatUpgradeReason output the query gate
 //     surfaces.
-//   - Otherwise → allow. A chunker-down or tail-down state is a
-//     drain-side degradation (SR-8 still reports it via Status), but
-//     annotate touches neither seam and Emit can safely enqueue items
+//   - Otherwise → allow. A chunker-down state is a drain-side
+//     degradation (SR-8 still reports it via Status), but annotate
+//     does not touch the chunker and Emit can safely enqueue items
 //     whose downstream chunking / embedding will happen once the
-//     dependency recovers. Refusing here would regress the existing
-//     annotate-during-degradation contract.
+//     dependency recovers. Refusing here would break the
+//     annotate-during-degradation contract. No ingest source is not
+//     a write hazard either: annotate needs none.
 //
 // DB-unavailable is not gated here — the store call itself will fail
 // with the driver's error, which surfaces to the operator with more
@@ -303,10 +305,11 @@ type IngestGate interface {
 	IngestRefusalReason(ctx context.Context) (reason string, refuse bool)
 }
 
-// Status fans the five probes out concurrently under a shared context,
-// waits for all five, and applies Aggregate. When the Supervisor seam is
-// wired, the supervisor block is read alongside them and attached to the
-// result; it plays no part in aggregation. When the Connectors seam is
+// Status fans the four I/O probes out concurrently under a shared
+// context, waits for all four, reads the ingest-source signal (no I/O)
+// and applies Aggregate. When the Supervisor seam is wired, the
+// supervisor block is read alongside them and attached to the result;
+// it plays no part in aggregation. When the Connectors seam is
 // wired (a connector deployment), the connector health is read alongside
 // them too and AggregateConnectors applies SR-14.3's connector rules.
 //
@@ -335,19 +338,17 @@ func (p Probes) Status(ctx context.Context) Status {
 // during an upgrade).
 func (p Probes) status(ctx context.Context, full bool) Status {
 	var (
-		wg                sync.WaitGroup
-		dbRes, embRes     ProbeResult
-		chunkRes, tailRes ProbeResult
-		upRes             UpgradeProbeResult
-		supRes            *SupervisorStatus
-		connRes           ConnectorProbeResult
+		wg                      sync.WaitGroup
+		dbRes, embRes, chunkRes ProbeResult
+		upRes                   UpgradeProbeResult
+		supRes                  *SupervisorStatus
+		connRes                 ConnectorProbeResult
 	)
 
-	wg.Add(5)
+	wg.Add(4)
 	go func() { defer wg.Done(); dbRes = p.ProbeDB(ctx) }()
 	go func() { defer wg.Done(); embRes = p.ProbeEmbedder(ctx) }()
 	go func() { defer wg.Done(); chunkRes = p.ProbeChunker(ctx) }()
-	go func() { defer wg.Done(); tailRes = p.ProbeTail(ctx) }()
 	go func() { defer wg.Done(); upRes = p.ProbeUpgrade(ctx) }()
 	if full && p.Supervisor != nil {
 		wg.Add(1)
@@ -359,7 +360,7 @@ func (p Probes) status(ctx context.Context, full bool) Status {
 	}
 	wg.Wait()
 
-	status := Aggregate(dbRes, embRes, chunkRes, tailRes, upRes)
+	status := Aggregate(dbRes, embRes, chunkRes, p.ProbeIngestSource(), upRes)
 	status.Supervisor = supRes
 	return AggregateConnectors(status, connRes)
 }

@@ -185,7 +185,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					}
 				}
 				if len(offenders) > 0 {
-					// Placement rule (shared with annotate.go/ingest.go per
+					// Placement rule (shared with annotate.go/poster.go per
 					// t2.d9w.4i.7z): stamp cli_validation at the point the
 					// validation error value is CONSTRUCTED. Inline checks with
 					// no helper (here, --k, --max-total, --half-life-days) are
@@ -376,9 +376,8 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// (all four in open mode; semantic and hybrid only in a
 			// connector deployment whose embedder alone is down,
 			// SR-14.4). In a one-shot CLI the provider is
-			// built from the store handle + sidecar health seams;
-			// tail signals are absent by design (see
-			// serve.OpenOneshotAvailability's file header). The
+			// built from the store handle + sidecar health seams
+			// (serve.OpenOneshotAvailability). The
 			// provider's underlying store handle is separate from
 			// the one QueryPageStateDir opens for the query — SQLite
 			// WAL journal mode makes concurrent reads safe.

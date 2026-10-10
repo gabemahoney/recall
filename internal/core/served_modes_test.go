@@ -24,8 +24,8 @@ import (
 )
 
 // TestServedQueryModes_RuleTable: deployment kind x outage. All four
-// modes are served whenever the query path is operational, a chunker or
-// tail outage included; a connector deployment whose embedder alone is
+// modes are served whenever the query path is operational, a chunker
+// outage or no ingest source included; a connector deployment whose embedder alone is
 // down (plain or probe-timeout reason, an ingest-only outage on top or
 // not) serves browse and lexical; nothing is served otherwise. Modes come
 // in the fixed order browse, lexical, semantic, hybrid.
@@ -39,7 +39,7 @@ func TestServedQueryModes_RuleTable(t *testing.T) {
 	embedderTimeout := down(availability.FormatTimeoutReason(availability.ReasonEmbedderDown, availability.DefaultProbeTimeout))
 	dbDown := down(availability.ReasonDatabaseUnavailable)
 	chunkerDown := down(availability.ReasonChunkerDown)
-	tailDown := down(availability.ReasonTailDown)
+	noIngestSource := down(availability.ReasonNoIngestSource)
 
 	all := []coretype.RetrievalMode{
 		coretype.RetrievalModeBrowse, coretype.RetrievalModeLexical,
@@ -62,7 +62,7 @@ func TestServedQueryModes_RuleTable(t *testing.T) {
 		{"database and embedder down", availability.Aggregate(dbDown, embedderDown, up, up, noUpgrade), nil, nil},
 		{"upgrade and embedder down", availability.Aggregate(up, embedderDown, up, up, upgrade), nil, nil},
 		{"chunker down", availability.Aggregate(up, up, chunkerDown, up, noUpgrade), all, all},
-		{"tail down", availability.Aggregate(up, up, up, tailDown, noUpgrade), all, all},
+		{"no ingest source", availability.Aggregate(up, up, up, noIngestSource, noUpgrade), all, all},
 		{"chunker and embedder down", availability.Aggregate(up, embedderDown, chunkerDown, up, noUpgrade), degraded, nil},
 	}
 	kinds := []struct {

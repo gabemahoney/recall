@@ -2,9 +2,11 @@ package main
 
 // Serve's ordered runtime teardown (runtimeTeardown in serve.go, b.6d6).
 // Scope: run cancels the run context, waits for every tracked writer (a
-// goroutine outside the runtime that writes into the store: the Slack
-// tail and the upgrade engine) until its bound is done, and only then
-// closes the runtime, once. Pinned here:
+// goroutine outside the runtime that writes into the store: today the
+// upgrade engine; the legacy Slack tail was one until b.u26 removed it)
+// until its bound is done, and only then closes the runtime, once. The
+// cases track a second writer, otherWriterName, so the order and naming
+// rules for several writers stay pinned. Pinned here:
 //
 //   - a writer that unwinds after the cancel makes its last store write
 //     before the store closes, and run waits no longer than that;
@@ -41,13 +43,6 @@ package main
 //     without an engine are pinned by
 //     test/acceptance/serve_lifecycle_test.go, and an early return's
 //     cancel-before-close by serve_startup_failure_test.go.
-//   - Not covered anywhere: serve's wiring of the Slack tail into the
-//     teardown, and the order in which startSlackTail's done channel
-//     closes (only after Tail.Run, its dispatch consumer and any
-//     gap-repair pass have returned). Both need a running tail, which
-//     dials Slack's Socket Mode; no test may do that, and the fake Slack
-//     serves only the Web API. GapRepairer.Wait, which that order relies
-//     on, is pinned in internal/ingest/slack/gaprepair_test.go.
 
 import (
 	"context"
@@ -84,17 +79,21 @@ type teardownWriter int
 
 const (
 	// writerUnwinds stops on the run context's cancel, but only after
-	// teardownWriterUnwind, with one last store write on the way out: a
-	// Slack tail mid-dispatch, or the upgrade engine mid-batch.
+	// teardownWriterUnwind, with one last store write on the way out: the
+	// upgrade engine mid-batch.
 	writerUnwinds teardownWriter = iota
 	// writerWedged ignores the cancel; it returns only when the case ends.
 	writerWedged
 	// writerReturned had already returned when the teardown began.
 	writerReturned
 	// writerNeverStarted was never started: its stopped channel is nil
-	// (no Slack tail configured, or not an upgrade boot).
+	// (not an upgrade boot).
 	writerNeverStarted
 )
+
+// otherWriterName names the second tracked writer the cases use beside
+// the upgrade engine.
+const otherWriterName = "other writer"
 
 // teardownStore stands in for the runtime and its store: the close func
 // closes it, and a writer's write records whether it came after the close.
@@ -138,7 +137,7 @@ func (s *teardownStore) snapshot() teardownStoreState {
 }
 
 // startTeardownWriter starts a writer of kind w and returns its stopped
-// channel, as serve hands the tail's and the upgrade engine's to track. A
+// channel, as serve hands the upgrade engine's to track. A
 // wedged writer returns once release closes.
 func startTeardownWriter(runCtx context.Context, w teardownWriter, store *teardownStore, release <-chan struct{}) <-chan struct{} {
 	if w == writerNeverStarted {
@@ -168,8 +167,8 @@ func startTeardownWriter(runCtx context.Context, w teardownWriter, store *teardo
 // cancels the run context, waits for the tracked writers within its bound,
 // and only then closes the runtime, exactly once, passing Close's error
 // through. Before the fix serve closed the runtime right after the cancel
-// and only then waited for the Slack tail (never for the upgrade engine),
-// so a writer still unwinding wrote into a closed store.
+// and only then waited for the legacy Slack tail (never for the upgrade
+// engine), so a writer still unwinding wrote into a closed store.
 func TestRuntimeTeardownClosesStoreOnlyAfterWritersStop(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -181,7 +180,7 @@ func TestRuntimeTeardownClosesStoreOnlyAfterWritersStop(t *testing.T) {
 		wantElapsed time.Duration // bubble time run takes
 	}{
 		{
-			name:        "tail and upgrade engine unwinding after the cancel: both last writes land before the store closes",
+			name:        "two writers unwinding after the cancel: both last writes land before the store closes",
 			writers:     []teardownWriter{writerUnwinds, writerUnwinds},
 			wantStopped: true,
 			wantElapsed: teardownWriterUnwind,
@@ -281,24 +280,24 @@ func TestRuntimeTeardownNamesWritersLeftBehind(t *testing.T) {
 		wantStopped bool
 	}{
 		{
-			name:      "the tail wedged, the upgrade engine unwinding: names the tail alone",
-			writers:   []trackedWriter{{"Slack tail", writerWedged}, {"upgrade engine", writerUnwinds}},
-			wantNames: "Slack tail",
+			name:      "the other writer wedged, the upgrade engine unwinding: names the other writer alone",
+			writers:   []trackedWriter{{otherWriterName, writerWedged}, {"upgrade engine", writerUnwinds}},
+			wantNames: otherWriterName,
 		},
 		{
-			name:      "the tail already returned, the upgrade engine wedged: names the engine alone",
-			writers:   []trackedWriter{{"Slack tail", writerReturned}, {"upgrade engine", writerWedged}},
+			name:      "the other writer already returned, the upgrade engine wedged: names the engine alone",
+			writers:   []trackedWriter{{otherWriterName, writerReturned}, {"upgrade engine", writerWedged}},
 			wantNames: "upgrade engine",
 		},
 		{
 			name:      "both wedged: names both in the order tracked",
-			writers:   []trackedWriter{{"Slack tail", writerWedged}, {"upgrade engine", writerWedged}},
-			wantNames: "Slack tail and upgrade engine",
+			writers:   []trackedWriter{{otherWriterName, writerWedged}, {"upgrade engine", writerWedged}},
+			wantNames: otherWriterName + " and upgrade engine",
 		},
 		{
 			name:      "both wedged, tracked the other way round: names both in that order",
-			writers:   []trackedWriter{{"upgrade engine", writerWedged}, {"Slack tail", writerWedged}},
-			wantNames: "upgrade engine and Slack tail",
+			writers:   []trackedWriter{{"upgrade engine", writerWedged}, {otherWriterName, writerWedged}},
+			wantNames: "upgrade engine and " + otherWriterName,
 		},
 		{
 			name:      "a wedged writer tracked unnamed: names it as a store writer",
@@ -307,12 +306,12 @@ func TestRuntimeTeardownNamesWritersLeftBehind(t *testing.T) {
 		},
 		{
 			name:        "every writer stops within the grace: no line",
-			writers:     []trackedWriter{{"Slack tail", writerUnwinds}, {"upgrade engine", writerReturned}},
+			writers:     []trackedWriter{{otherWriterName, writerUnwinds}, {"upgrade engine", writerReturned}},
 			wantStopped: true,
 		},
 		{
 			name:        "writers never started or already returned, the grace already spent: no line",
-			writers:     []trackedWriter{{"Slack tail", writerNeverStarted}, {"upgrade engine", writerReturned}},
+			writers:     []trackedWriter{{otherWriterName, writerNeverStarted}, {"upgrade engine", writerReturned}},
 			boundSpent:  true,
 			wantStopped: true,
 		},

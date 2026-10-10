@@ -11,7 +11,7 @@ package testkit
 //     status shape drifts from availability's canon, the entries fail
 //     here before the runner ever runs.
 //   - Every FaultMode in AllFaultModes has at least one shipped entry
-//     (the four-row coverage requirement). SQLite-down is deliberately
+//     (the three-row coverage requirement). SQLite-down is deliberately
 //     excluded per the COVERAGE.md documented exception.
 //   - Query-behavior contract: refusal entries pin
 //     expected_query_error; success entries do not.
@@ -39,14 +39,14 @@ import (
 //   - Not-operational reasons contain the availability-pinned reason
 //     constant for that Fault (matches the runner's substring rule).
 //   - UpgradePresent flips ⇔ Fault == FaultModeUpgradeInProgress.
-//   - Query-up rows (chunker/tail) have empty ExpectedQueryError and
+//   - Query-up rows (chunker) have empty ExpectedQueryError and
 //     a non-empty Expected.ItemIDs; query-down rows have non-empty
 //     ExpectedQueryError and ordering=empty items.
 func TestFailureMatrix_ShippedEntriesPinExpectedShapes(t *testing.T) {
 	h := Load(t)
 	entries := LoadQueriesInCategory(t, h, "failure_matrix")
 	if len(entries) == 0 {
-		t.Fatalf("no shipped failure_matrix entries — SR-8 row coverage requires 4")
+		t.Fatalf("no shipped failure_matrix entries — SR-8 row coverage requires %d", len(AllFaultModes))
 	}
 
 	seenFaults := map[FaultMode]int{}
@@ -113,7 +113,7 @@ func TestFailureMatrix_ShippedEntriesPinExpectedShapes(t *testing.T) {
 		})
 	}
 
-	// SR-8 four-row coverage: every non-SQLite FaultMode has at least
+	// SR-8 three-row coverage: every non-SQLite FaultMode has at least
 	// one shipped entry. SQLite-down stays unit-tier-only per the
 	// COVERAGE.md documented exception (E14 amendment).
 	for _, fm := range AllFaultModes {
@@ -136,7 +136,6 @@ func TestFaultModeReason_MatchesAvailabilityConstants(t *testing.T) {
 	}{
 		{FaultModeEmbedderDown, availability.ReasonEmbedderDown},
 		{FaultModeChunkerDown, availability.ReasonChunkerDown},
-		{FaultModeTailDown, availability.ReasonTailDown},
 		{FaultModeUpgradeInProgress, availability.ReasonUpgradeInProgress},
 	}
 	for _, tc := range cases {
@@ -290,9 +289,9 @@ func TestFailureMatrix_MalformedRejections(t *testing.T) {
 }
 
 // TestFaultMode_QueryPathStaysUp locks the mapping table used by both
-// the loader (validateFailureMatrixFields) and the runner: chunker
-// and tail are ingest-only signals, embedder and upgrade take the
-// query path down.
+// the loader (validateFailureMatrixFields) and the runner: the chunker
+// is an ingest-only signal, embedder and upgrade take the query path
+// down.
 func TestFaultMode_QueryPathStaysUp(t *testing.T) {
 	cases := []struct {
 		mode FaultMode
@@ -300,7 +299,6 @@ func TestFaultMode_QueryPathStaysUp(t *testing.T) {
 	}{
 		{FaultModeEmbedderDown, false},
 		{FaultModeChunkerDown, true},
-		{FaultModeTailDown, true},
 		{FaultModeUpgradeInProgress, false},
 	}
 	for _, tc := range cases {

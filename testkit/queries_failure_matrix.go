@@ -11,8 +11,8 @@ package testkit
 //     whether the upgrade sub-object is present.
 //   - The expected query behavior during the fault: either a refusal
 //     with a reason substring (embedder down, upgrade in progress) OR
-//     a normal successful query (chunker down, tail down — the query
-//     path stays operational per SR-8's D5 aggregator).
+//     a normal successful query (chunker down — the query path stays
+//     operational per SR-8's D5 aggregator).
 //
 // The extension is deliberately additive: the four new fields on
 // rawEntry / QueryEntry are all optional. Every pre-existing entry
@@ -32,10 +32,10 @@ package testkit
 //
 // # Fault-mode constants
 //
-// The four fault modes match the four non-SQLite rows of SR-8's
-// failure matrix. The fifth (SQLite unavailable) is deliberately
-// unit-tier-only per the E14 amendment and lives outside this
-// schema — see COVERAGE.md's documented exception.
+// The three fault modes match the three non-SQLite fault rows of
+// SR-8's failure matrix. The fourth (SQLite unavailable) is
+// deliberately unit-tier-only per the E14 amendment and lives outside
+// this schema — see COVERAGE.md's documented exception.
 
 import (
 	"fmt"
@@ -54,8 +54,8 @@ const (
 	// FaultModeEmbedderDown — the TEI embedding backend is unavailable.
 	// SR-8: both query AND ingest paths report not_operational with
 	// availability.ReasonEmbedderDown. In open mode, which includes every
-	// legacy-only install and every entry this matrix runs, every query
-	// mode refuses with that reason (SR-8 no-partial-degradation rule).
+	// entry this matrix runs, every query mode refuses with that reason
+	// (SR-8 no-partial-degradation rule).
 	// In a connector deployment browse and lexical are still served and
 	// only semantic and hybrid refuse with it (SR-14.4,
 	// core.ServedQueryModes).
@@ -67,13 +67,6 @@ const (
 	// availability.ReasonChunkerDown. A query issued during the
 	// outage must SUCCEED.
 	FaultModeChunkerDown FaultMode = "chunker_down"
-
-	// FaultModeTailDown — the Slack ingest tail is disconnected (or
-	// its gap-repair composite is incomplete). SR-8: query path stays
-	// operational; ingest path reports not_operational with
-	// availability.ReasonTailDown. A query issued during the outage
-	// must SUCCEED.
-	FaultModeTailDown FaultMode = "tail_down"
 
 	// FaultModeUpgradeInProgress — a durable upgrade_state row is
 	// present. SR-8 D5 gives this precedence over every other signal:
@@ -89,7 +82,6 @@ const (
 var AllFaultModes = []FaultMode{
 	FaultModeEmbedderDown,
 	FaultModeChunkerDown,
-	FaultModeTailDown,
 	FaultModeUpgradeInProgress,
 }
 
@@ -102,7 +94,6 @@ var AllFaultModes = []FaultMode{
 var faultModeReason = map[FaultMode]string{
 	FaultModeEmbedderDown:      availability.ReasonEmbedderDown,
 	FaultModeChunkerDown:       availability.ReasonChunkerDown,
-	FaultModeTailDown:          availability.ReasonTailDown,
 	FaultModeUpgradeInProgress: availability.ReasonUpgradeInProgress,
 }
 
@@ -116,15 +107,11 @@ func FaultModeReason(mode FaultMode) (string, bool) {
 }
 
 // QueryPathStaysUp reports whether the SR-8 aggregator leaves the
-// query path operational under this fault mode. Chunker-down and
-// tail-down are ingest-only signals (D5); embedder-down and upgrade-
-// in-progress take the query path down as well.
+// query path operational under this fault mode. Chunker-down is an
+// ingest-only signal (D5); embedder-down and upgrade-in-progress take
+// the query path down as well.
 func (m FaultMode) QueryPathStaysUp() bool {
-	switch m {
-	case FaultModeChunkerDown, FaultModeTailDown:
-		return true
-	}
-	return false
+	return m == FaultModeChunkerDown
 }
 
 // ExpectedPathStatus is the per-path assertion the failure-matrix
@@ -189,7 +176,7 @@ type rawPathStatus struct {
 //     REQUIRE ExpectedQueryError non-empty AND the entry's
 //     Expected.Ordering to be OrderingEmpty with no items — the
 //     runner short-circuits to the refusal check.
-//   - Query path UP modes (chunker_down, tail_down) FORBID
+//   - The query path UP mode (chunker_down) FORBIDS
 //     ExpectedQueryError. The entry's normal Expected (ordering +
 //     items) describes the success case.
 func validateFailureMatrixFields(name string, raw rawEntry, expected ExpectedResult) (FaultMode, *ExpectedStatusTriple, string, error) {
@@ -248,7 +235,7 @@ func validateFailureMatrixFields(name string, raw rawEntry, expected ExpectedRes
 					"got %q, want %q",
 				name, mode, i.State, StatusStateNotOperational)
 		}
-	case FaultModeChunkerDown, FaultModeTailDown:
+	case FaultModeChunkerDown:
 		if q.State != StatusStateOperational {
 			return "", nil, "", fmt.Errorf(
 				"entry %q: expected_status.query.state: fault=%s is an ingest-only signal "+

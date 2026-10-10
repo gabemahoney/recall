@@ -1317,7 +1317,8 @@ func TestMCPStdio_NoDeclarationConnectorDeployment(t *testing.T) {
 }
 
 // mintOpenModeCursor runs one CLI browse of a testkit corpus channel in
-// a fresh legacy-only (open) directory and returns the page's cursor.
+// a fresh open directory (the testkit corpus only) and returns the
+// page's cursor.
 func mintOpenModeCursor(t *testing.T, ctx context.Context, env []string) string {
 	t.Helper()
 	h := testkit.Load(t)

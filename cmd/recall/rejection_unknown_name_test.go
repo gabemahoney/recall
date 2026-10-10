@@ -126,10 +126,12 @@ func TestRejectionRowInput(t *testing.T) {
 		// An empty token is never a name; `--` ends the reading.
 		{"empty_token_skipped", []string{"", n, "x"}, false, []string{"", n}, printedText},
 		{"double_dash_before_name", []string{"--", n, "x"}, false, []string{"--", n, "x"}, printedText},
-		// Unknown subcommand of a group, at any depth.
+		// Unknown subcommand of a group. recall has no group under a group
+		// since `ingest slack` was removed (b.u26), so a group that does not
+		// run (conversation) stands in for it.
 		{"secrets_unknown_sub", []string{"secrets", s, "x"}, false, []string{"secrets", s}, printedText},
 		{"supervise_unknown_sub", []string{"supervise", s, "x"}, false, []string{"supervise", s}, printedText},
-		{"nested_group_unknown_sub", []string{"ingest", "slack", s, "x"}, false, []string{"ingest", "slack", s}, printedText},
+		{"non_runnable_group_unknown_sub", []string{"conversation", s, "x"}, false, []string{"conversation", s}, printedText},
 		{"group_flag_before_sub", []string{"--state-dir", "/a", "poster", s, "x"}, false, []string{"--state-dir", "/a", "poster", s}, printedText},
 		// A runnable group (secrets, supervise) with no flag error: the name
 		// is pflag's first positional. After `--` the next token is the
@@ -155,7 +157,7 @@ func TestRejectionRowInput(t *testing.T) {
 		// printed text.
 		{"flag_error_root", []string{n, "x", "--y"}, true, []string{n}, unknownCommandText(n, "recall")},
 		{"flag_error_group", []string{"poster", s, "x", "--y"}, true, []string{"poster", s}, unknownCommandText(s, "recall poster")},
-		{"flag_error_nested_group", []string{"ingest", "slack", s, "x", "--y"}, true, []string{"ingest", "slack", s}, unknownCommandText(s, "recall ingest slack")},
+		{"flag_error_non_runnable_group", []string{"conversation", s, "x", "--y"}, true, []string{"conversation", s}, unknownCommandText(s, "recall conversation")},
 		// No unknown name: whole redacted argv, printed text, flag error
 		// or not.
 		{"leaf_extra_argument", []string{"status", "x", "y"}, false, []string{"status", "x", "y"}, printedText},
@@ -504,10 +506,10 @@ func TestRejectionRow_UnknownName(t *testing.T) {
 			absent:   []string{markA, markB},
 		},
 		{
-			name:     "flag_error/ingest_slack",
-			args:     []string{"ingest", "slack", s, markA, "--" + markB},
-			wantRaw:  []string{"ingest", "slack", s},
-			wantText: unknownCommandText(s, "recall ingest slack"),
+			name:     "flag_error/conversation",
+			args:     []string{"conversation", s, markA, "--" + markB},
+			wantRaw:  []string{"conversation", s},
+			wantText: unknownCommandText(s, "recall conversation"),
 			fixed:    true,
 			absent:   []string{markA, markB},
 		},

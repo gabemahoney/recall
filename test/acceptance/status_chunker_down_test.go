@@ -5,25 +5,22 @@ package acceptance
 // Contract (from the ticket / SR-8 aggregator):
 //
 //   - Query path OPERATIONAL and all four query modes succeed while the
-//     chunker is down — SR-8 evaluates chunker/tail independently on the
-//     ingest path only (D5).
+//     chunker is down — SR-8 evaluates the chunker and the ingest source
+//     on the ingest path only (D5).
 //   - Ingest path NOT_OPERATIONAL with availability.ReasonChunkerDown
 //     across all surfaces (CLI, MCP); parity honoured (byte-identical
-//     reason).
+//     reason). The serve runs in open mode, with no ingest source, so
+//     this also shows the chunker naming the ingest path ahead of the
+//     ingest source (b.u26).
 //   - Events accepted during the outage remain in the pending-work queue
 //     (durable enqueue per SR-1.7, nothing dropped) — proven by a
 //     store-side count that no chunk row is lost between enqueue and
 //     the count re-read.
-//   - After restore, the chunker signal clears from the SR-8 status
-//     (ingest reason is no longer ReasonChunkerDown) AND the
-//     pending-chunk queue drains within a bounded deadline. The full
-//     ingest=operational transition additionally requires a live Slack
-//     tail (E13's TailConnected + GapRepairComplete composite), which
-//     the subprocess-mode harness intentionally does not wire — task #4
-//     covers the tail-recovery half of the ingest lifecycle. Here the
-//     property under test is chunker RECOVERY on the SR-8 side, plus
-//     the queue-drain property; the tail's contribution to ingest.state
-//     is out of scope.
+//   - After restore, the chunker signal clears from the SR-8 status:
+//     the ingest reason falls through to ReasonNoIngestSource, the one
+//     signal left in open mode, AND the pending-chunk queue drains
+//     within a bounded deadline. ingest=operational would need a
+//     connector instance, which this harness does not configure.
 //
 // The scenario runs a `recall serve` subprocess with the FAKE embedder
 // tier (so the embedder probe reports up in-process without a network
@@ -31,7 +28,7 @@ package acceptance
 // the chunker probe genuinely fails end-to-end. The test opens a
 // second SQLite handle against the same state directory (WAL journal
 // mode makes cross-process reads/writes safe) to enqueue and count
-// pending-chunk rows without waiting for a Slack tail.
+// pending-chunk rows without running a connector.
 
 import (
 	"context"
@@ -194,13 +191,12 @@ func TestStatus_ChunkerDown_Row(t *testing.T) {
 	pollCtx, pollCancel := context.WithTimeout(ctx, chunkerDownDrainDeadline)
 	defer pollCancel()
 
-	// Status transition: the chunker signal clears — ingest.reason is
-	// no longer ReasonChunkerDown. Full ingest=operational requires a
-	// live Slack tail (task #4); this subprocess-mode test only proves
-	// the chunker probe recovered.
+	// Status transition: the chunker signal clears — ingest.reason
+	// falls through to ReasonNoIngestSource (open mode, no connector
+	// instance), which proves the chunker probe recovered.
 	if err := pollUntilChunkerSignalCleared(pollCtx, h); err != nil {
-		t.Fatalf("post-restore ingest reason still names the chunker: %v\n--- serve output ---\n%s",
-			err, h.Output.String())
+		t.Fatalf("post-restore ingest reason never fell through to %q: %v\n--- serve output ---\n%s",
+			availability.ReasonNoIngestSource, err, h.Output.String())
 	}
 
 	// Queue drain: no pending-chunk rows remain. The chunk worker
@@ -270,17 +266,16 @@ func itoa(n int) string {
 }
 
 // pollUntilChunkerSignalCleared polls the CLI status surface until
-// availability.Status.Ingest.Reason no longer equals
-// ReasonChunkerDown, or the context deadline elapses. The CLI is the
-// polling probe because its subprocess overhead is the higher of
-// the two — if CLI sees the transition, MCP has too.
+// availability.Status.Ingest.Reason equals ReasonNoIngestSource, or
+// the context deadline elapses. The CLI is the polling probe because
+// its subprocess overhead is the higher of the two — if CLI sees the
+// transition, MCP has too.
 //
-// Full ingest=operational would additionally require the tail to be
-// up; the tail is intentionally not wired in this subprocess harness
-// (task #4 owns tail-recovery). Once the chunker recovers, D5's
-// aggregator falls through to the tail's contribution — the reason
-// text CHANGES away from the chunker constant, which is the signal
-// this poller watches for.
+// The serve runs in open mode, with no connector instance, so once the
+// chunker recovers D5's aggregator falls through to the ingest source,
+// the last signal down (b.u26): the reason changes from the chunker
+// constant to ReasonNoIngestSource, which is the signal this poller
+// watches for.
 func pollUntilChunkerSignalCleared(ctx context.Context, h *testkit.ServeHarness) error {
 	for {
 		select {
@@ -291,7 +286,7 @@ func pollUntilChunkerSignalCleared(ctx context.Context, h *testkit.ServeHarness)
 		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		s, err := testkit.RunCLIStatus(callCtx, h)
 		cancel()
-		if err == nil && s.Ingest.Reason != availability.ReasonChunkerDown {
+		if err == nil && s.Ingest.Reason == availability.ReasonNoIngestSource {
 			return nil
 		}
 		select {

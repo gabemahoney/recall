@@ -28,19 +28,6 @@ package testkit
 //     the harness's state dir. The resident subprocess's aggregator
 //     reads the row on the next Status call and reports the upgrade
 //     reason (D5 precedence). Teardown DELETEs the row.
-//   - FaultModeTailDown — NO INJECT/CLEAR CYCLE at release tier. The
-//     tail row asserts the NATURAL DISCONNECTED STATE of the release
-//     harness (no RECALL_SLACK_* env in the make release-validate path,
-//     so the resident subprocess never wires a slack tail — the
-//     aggregator's TailConnected signal is always false and its ingest
-//     path already reports availability.ReasonTailDown). The failure-
-//     matrix subtest therefore asserts the entry's expected triple
-//     against that natural state — the "expected triple across
-//     surfaces" pin holds without an active fault flip. This is a
-//     documentation decision, not an inject/clear the harness skips:
-//     there is no fault to inject because the target state already
-//     obtains. A future E16.x change that wires slack at release tier
-//     will need to add an active injection alongside the new env.
 //
 // # Non-destructive teardown
 //
@@ -136,9 +123,6 @@ func StartReleaseServeWithFaultProxies(tb testing.TB, opts ReleaseHarnessOptions
 // do not leak across subtests. Clear is also registered via tb.Cleanup
 // as a belt-and-braces so a test that fatals before its manual Clear
 // still restores the baseline.
-//
-// FaultModeTailDown returns a no-op Clear per the release-tier design
-// decision documented at the file head.
 func (h *ReleaseFaultHarness) InjectFault(tb testing.TB, mode FaultMode) (clear func()) {
 	tb.Helper()
 	switch mode {
@@ -164,9 +148,6 @@ func (h *ReleaseFaultHarness) InjectFault(tb testing.TB, mode FaultMode) (clear 
 		}
 	case FaultModeUpgradeInProgress:
 		clear = h.injectUpgradeInProgress(tb)
-	case FaultModeTailDown:
-		// Documented no-op at release tier — see file head.
-		clear = func() {}
 	default:
 		tb.Fatalf("InjectFault: unknown mode %q", mode)
 	}

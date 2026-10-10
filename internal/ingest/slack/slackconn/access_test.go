@@ -12,9 +12,11 @@ package slackconn_test
 //     the fake, naming the token key and never the value;
 //   - switching the fake's token owner and restarting changes the
 //     recorded owner with no configuration change;
-//   - the legacy RECALL_SLACK_* token variables play no part: alone they
-//     do not stand in for the secrets-file key, and beside it only the
-//     secrets-file token reaches the fake;
+//   - the removed legacy Slack path's variables (b.u26,
+//     testkit.LegacySlackEnvVars, its RECALL_SLACK_* tokens among them),
+//     which an upgraded host's environment may still hold, play no part:
+//     alone they do not stand in for the secrets-file key, and beside it
+//     only the secrets-file token reaches the fake;
 //   - polling only: over several cycles the fake sees no method outside
 //     the eight it serves, and every request the client sends goes to
 //     the fake's host (a recording Transport), none elsewhere.
@@ -36,7 +38,6 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/ingest"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
@@ -131,11 +132,14 @@ func TestAccess_OwnerFollowsTheFakeAcrossARestart(t *testing.T) {
 	}
 }
 
-// TestAccess_LegacyTokenVariablesPlayNoPart sets the legacy variables
-// with t.Setenv, so it does not run in parallel.
+// TestAccess_LegacyTokenVariablesPlayNoPart sets every variable of the
+// removed legacy Slack path (testkit.LegacySlackEnvVars: the Socket Mode
+// tail's and the slackdump backfill's tokens among them) to a fresh user
+// token, the kind the connector takes. It sets them with t.Setenv, so it
+// does not run in parallel.
 func TestAccess_LegacyTokenVariablesPlayNoPart(t *testing.T) {
 	var values []testkit.TestSecret
-	for _, name := range []string{slack.AppTokenEnvVar, slack.BotTokenEnvVar, slack.BackfillTokenEnvVar} {
+	for _, name := range testkit.LegacySlackEnvVars {
 		v := testkit.NewSlackUserToken(t)
 		values = append(values, v)
 		t.Setenv(name, v.Reveal())

@@ -2179,14 +2179,14 @@ func TestSchema010_CountsFollowItemWrites(t *testing.T) {
 		{"one statement moving several items", func(t *testing.T) {
 			csExec(t, db, `UPDATE items SET scope = ? WHERE source = ? AND scope = ?`, c3, srcB, c1)
 		}, map[string]int64{key(srcA, c1): 3, key(srcA, c2): 1, key(srcB, c3): 2}},
-		{"forgetting a conversation leaves no row", func(t *testing.T) {
-			idents, err := s.ListItemIdentifiersBySourceScopeWithin(ctx, srcA, c1, Unrestricted())
-			if err != nil || len(idents) != 3 {
-				t.Fatalf("enumerate (%s, %s): %d items, %v; want 3", srcA, c1, len(idents), err)
+		{"deleting a conversation's items leaves no row", func(t *testing.T) {
+			items, err := s.ListItems(ctx, ListFilter{Source: srcA, Scope: c1})
+			if err != nil || len(items) != 3 {
+				t.Fatalf("enumerate (%s, %s): %d items, %v; want 3", srcA, c1, len(items), err)
 			}
-			for _, id := range idents {
-				if err := s.PropagateDelete(ctx, DeletePropagation{ItemID: id.ID}); err != nil {
-					t.Fatalf("PropagateDelete(%d): %v", id.ID, err)
+			for _, it := range items {
+				if err := s.PropagateDelete(ctx, DeletePropagation{ItemID: it.ID}); err != nil {
+					t.Fatalf("PropagateDelete(%d): %v", it.ID, err)
 				}
 			}
 		}, map[string]int64{key(srcA, c2): 1, key(srcB, c3): 2}},

@@ -30,8 +30,8 @@ package testkit
 //     connector conversation.
 //
 // The three item populations go through the legacy ingest path
-// (core.IngestSink.Emit), the way the Slack tail and the seed corpus
-// store items: honest means, never ad hoc SQL.
+// (core.IngestSink.Emit), the way the seed corpus stores items: honest
+// means, never ad hoc SQL.
 //
 // Load builds them (Options.AdminOnly) on the JSONL path, and the item
 // populations on the corpus path too, before it drains any queue, so a

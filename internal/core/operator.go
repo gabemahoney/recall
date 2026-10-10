@@ -3,11 +3,11 @@ package core
 // The operator-command authorization check (SR-12.6, SR-3.4, SR-13.1,
 // SR-15.1, decision 50).
 //
-// Operator commands (every `recall ingest …` command) act on the state
-// directory as a whole, so in a deployment where callers are told apart
-// only admin may run them. Annotate, the one message write, takes the
-// same check on both surfaces (annotate.go): bots are read-only on
-// messages.
+// Operator commands (every CLI command behind the admin gate,
+// cmd/recall/admingate.go) act on the state directory as a whole, so in
+// a deployment where callers are told apart only admin may run them.
+// Annotate, the one message write, takes the same check on both
+// surfaces (annotate.go): bots are read-only on messages.
 //
 //   - open mode: every call proceeds and the declaration is ignored. The
 //     secrets file is never read (Deployment.LoadAdminSecret leaves an

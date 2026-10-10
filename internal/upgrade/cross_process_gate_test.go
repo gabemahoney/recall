@@ -36,8 +36,8 @@ package upgrade_test
 // # No externally-visible refusal state on the second handle
 //
 // The second handle's availability.Probes bundle wires only DB +
-// Upgrade (leaving Embedder/Chunker/Tail nil, which would normally
-// project "down" reasons on their own). D5 upgrade precedence pre-
+// Upgrade (leaving Embedder/Chunker nil and no ingest source, which
+// would normally project "down" reasons on their own). D5 upgrade precedence pre-
 // empts every other down signal, so the observed refusal text on both
 // query and ingest paths is unambiguously the upgrade reason — a lock
 // error or a probe timeout would break precedence and surface a
@@ -105,11 +105,12 @@ func setupCrossProcGate(t *testing.T) *crossProcGateFixture {
 		readerProbe: availability.Probes{
 			DB:      readerStore.DB(),
 			Upgrade: availability.NewUpgradeStateReader(readerStore.DB()),
-			// Embedder / Chunker / Tail are intentionally nil. D5
-			// upgrade precedence must pre-empt those "down" reasons —
-			// asserting the reason IS the upgrade reason (not
-			// ReasonEmbedderDown / ReasonTailDown / etc.) proves the
-			// precedence in play.
+			// Embedder / Chunker are intentionally nil and no ingest
+			// source is configured. D5 upgrade precedence must pre-empt
+			// those "down" reasons — asserting the reason IS the
+			// upgrade reason (not ReasonEmbedderDown /
+			// ReasonNoIngestSource / etc.) proves the precedence in
+			// play.
 			Timeout: 500 * time.Millisecond,
 		},
 	}
@@ -362,7 +363,7 @@ func TestCrossProcess_DurableGate_RefusalStandsWhileWriterChurns(t *testing.T) {
 // complement: once the writer clears the row (mimicking the flip
 // transaction's DELETE-then-commit), the reader handle's gate no
 // longer refuses on the upgrade path. The reader still has nil
-// Embedder/Chunker/Tail probes, so the aggregator still projects a
+// Embedder/Chunker probes and no ingest source, so the aggregator still projects a
 // down reason on other paths — but that reason is NOT the upgrade
 // reason (D5 upgrade precedence is off now), which is what this test
 // asserts: any residual refusal reason must NOT contain
@@ -412,8 +413,8 @@ func TestCrossProcess_DurableGate_ClearAllowsSecondHandleAgain(t *testing.T) {
 	if iRefuse {
 		// IngestRefusalReason is scoped ONLY to Upgrade.InProgress
 		// (see aggregator.IngestRefusalReason). After Clear it must
-		// return refuse=false — a chunker/tail-down state does not
-		// gate annotate.
+		// return refuse=false — a chunker-down state or no ingest
+		// source does not gate annotate.
 		t.Fatalf("reader-side IngestRefusalReason after Clear: reason=%q refuse=true; want refuse=false (non-upgrade projections must not gate ingest)",
 			iReason)
 	}

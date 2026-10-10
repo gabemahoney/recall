@@ -1,5 +1,5 @@
 // Package availability owns SR-8: the single computation that turns
-// five lightweight health signals (DB, embedder, chunker, ingest tail,
+// five lightweight signals (DB, embedder, chunker, ingest source,
 // upgrade flag) into two independent binary path states — query and
 // ingest — plus a short operator-facing reason. Callers everywhere
 // (CLI /status, MCP recall_status, and the query-refusal
@@ -7,11 +7,10 @@
 // "operational" means the same thing in every surface, and so a
 // refused query carries byte-identical text in every mode that refuses.
 // Which modes a degraded query path still serves is core's one
-// served-modes rule (core.ServedQueryModes): in open mode, which
-// includes every legacy-only install, a down query path refuses ALL
-// modes — semantic, lexical, hybrid, browse — together; in a connector
-// deployment an embedder-only outage (Status.EmbedderOnlyOutage) still
-// serves browse and lexical (SR-14.4).
+// served-modes rule (core.ServedQueryModes): in open mode a down query
+// path refuses ALL modes — semantic, lexical, hybrid, browse —
+// together; in a connector deployment an embedder-only outage
+// (Status.EmbedderOnlyOutage) still serves browse and lexical (SR-14.4).
 //
 // # Package layout
 //
@@ -24,8 +23,9 @@
 //     only.
 //   - upgrade_reader.go — read-only accessor over the canonical schema.
 //     Absent record → not in progress, no error.
-//   - probes.go        — the five timeout-bounded probes (D1: no cache,
-//     per-call fan-out, default 500ms).
+//   - probes.go        — the timeout-bounded probes (D1: no cache,
+//     per-call fan-out, default 500ms) and the
+//     ingest-source signal, which needs no I/O.
 //   - supervisor_reader.go — read-only accessor over the supervisor's
 //     durable state (internal/supervise) and the pure
 //     mapping to the status supervisor block. No
@@ -777,24 +777,27 @@ const (
 
 	// ReasonEmbedderDown names the TEI embedder as the failing
 	// dependency. Semantic and hybrid retrieval require the embedder;
-	// SR-8 collapses the loss of it into "query path down". In open mode,
-	// which includes every legacy-only install, lexical and browse ALSO
-	// refuse with it (SR-8's no-partial-degradation rule, kept by SR-14.4
-	// and SR-17). In a connector deployment, when the embedder is the
-	// only outage (Status.EmbedderOnlyOutage), browse and lexical are
-	// still served and only semantic and hybrid refuse with it (SR-14.4,
-	// core.ServedQueryModes); a hybrid query is never run as lexical.
+	// SR-8 collapses the loss of it into "query path down". In open mode
+	// lexical and browse ALSO refuse with it (SR-8's no-partial-degradation
+	// rule, kept by SR-14.4 and SR-17). In a connector deployment, when
+	// the embedder is the only outage (Status.EmbedderOnlyOutage), browse
+	// and lexical are still served and only semantic and hybrid refuse
+	// with it (SR-14.4, core.ServedQueryModes); a hybrid query is never
+	// run as lexical.
 	ReasonEmbedderDown = "embedding backend unavailable"
 
 	// ReasonChunkerDown names the llama-server chunker as the failing
-	// dependency. Chunking only gates ingest; query proceeds normally
-	// (D5: chunker/tail evaluated independently for the ingest path).
+	// dependency. Chunking only gates ingest; query proceeds normally.
 	ReasonChunkerDown = "chunking backend unavailable"
 
-	// ReasonTailDown names the ingest tail composite (E13's
-	// TailConnected && GapRepairComplete) as the failing dependency.
-	// Like the chunker, only ingest is affected.
-	ReasonTailDown = "ingest tail unavailable"
+	// ReasonNoIngestSource: the deployment has no ingest source, because
+	// no connector instance is configured (open mode, and a config error,
+	// whose instances are unknown), so nothing ingests. Only the ingest
+	// path is affected, and it ranks last: upgrade, DB, embedder and
+	// chunker each name the ingest path first. A deployment with an
+	// instance configured never reports it; the connector rules judge its
+	// ingest path instead (SR-14.3).
+	ReasonNoIngestSource = "no ingest source configured"
 
 	// ReasonUpgradeInProgress is the reason-text PREFIX used when a
 	// durable upgrade record is present. Callers format the full

@@ -4,9 +4,8 @@ package store
 // SR-12.4; Epic 8 t1.4oh.9c).
 //
 // Scope: ConversationRestriction as applied in store query construction
-// by ListItems, CountItems, LexicalSearch, LexicalSearchAny and the forget
-// enumeration (ListItemIdentifiersBySourceScopeWithin), and the KNNSearch
-// empty-candidate contract that keeps a restricted-empty semantic leg from
+// by ListItems, CountItems, LexicalSearch and LexicalSearchAny, and the
+// KNNSearch empty-candidate contract that keeps a restricted-empty semantic leg from
 // widening to an unconstrained search. Pinned here:
 //
 //   - the zero value and Unrestricted() admit every row (the control);
@@ -39,9 +38,8 @@ package store
 //
 // Not here: chunk primitives (visibility_chunks_test.go), the core read
 // path x decision matrix, including core annotate by both reference forms
-// and status (internal/core/visibility_test.go), the forget path's
-// decision handling (internal/serve/forget_visibility_test.go), and
-// unrestricted candidate-set KNN paging itself (modelid_test.go).
+// and status (internal/core/visibility_test.go), and unrestricted
+// candidate-set KNN paging itself (modelid_test.go).
 //
 // The seeding helper (seedVisStore) is the store-package visibility
 // fixture: package store cannot import testkit, so it is synthetic and
@@ -399,17 +397,6 @@ func TestVisibilityItems_PrimitivesHonourRestriction(t *testing.T) {
 			}
 			return lexicalIDsVis(hits)
 		}},
-		{"ForgetEnumeration", fx.idsIn(visConvA1), func(t *testing.T, r ConversationRestriction) []int64 {
-			idents, err := fx.S.ListItemIdentifiersBySourceScopeWithin(fx.Ctx, visSourceA, visScope1, r)
-			if err != nil {
-				t.Fatalf("ListItemIdentifiersBySourceScopeWithin: %v", err)
-			}
-			ids := make([]int64, 0, len(idents))
-			for _, id := range idents {
-				ids = append(ids, id.ID)
-			}
-			return ids
-		}},
 	}
 
 	restrictions := visRestrictionCases()
@@ -451,43 +438,6 @@ func TestVisibilityItems_PrimitivesHonourRestriction(t *testing.T) {
 			}
 			if n != int64(want) || n != int64(len(items)) {
 				t.Fatalf("CountItems = %d, want %d (len(ListItems) = %d)", n, want, len(items))
-			}
-		})
-	}
-}
-
-// TestVisibilityItems_ForgetEnumerationOfEmptyScope pins that the empty
-// scope never matches a restriction even when it is the forget target
-// itself: unrestricted, (A, empty scope) enumerates the empty-string-scope
-// row; under a restriction naming (A, empty scope) it enumerates nothing.
-func TestVisibilityItems_ForgetEnumerationOfEmptyScope(t *testing.T) {
-	fx := seedVisStore(t)
-	var blank int64
-	for _, it := range fx.Items {
-		if it.ExternalID == "vis-a-empty-scope" {
-			blank = it.ID
-		}
-	}
-
-	for _, tc := range []struct {
-		name string
-		r    ConversationRestriction
-		want []int64
-	}{
-		{"unrestricted", Unrestricted(), []int64{blank}},
-		{"restricted to empty-scope key", RestrictToConversations([]ConversationKey{{Source: visSourceA, Scope: ""}}), []int64{}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			idents, err := fx.S.ListItemIdentifiersBySourceScopeWithin(fx.Ctx, visSourceA, "", tc.r)
-			if err != nil {
-				t.Fatalf("ListItemIdentifiersBySourceScopeWithin: %v", err)
-			}
-			got := make([]int64, 0, len(idents))
-			for _, id := range idents {
-				got = append(got, id.ID)
-			}
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("IDs = %v, want %v", got, tc.want)
 			}
 		})
 	}

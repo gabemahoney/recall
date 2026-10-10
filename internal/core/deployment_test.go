@@ -13,8 +13,8 @@ package core_test
 // configuration declaring an instance, never by an invalid file or
 // pair, never cleared and never re-stamped. enforce: false disables
 // only a connector deployment (a configured instance or the latch) and
-// only from a valid file; in open mode, the legacy tail included, it
-// changes nothing, and an absent or empty visibility.yaml is no
+// only from a valid file; in open mode, a directory of legacy items
+// included, it changes nothing, and an absent or empty visibility.yaml is no
 // condition. Open-mode CLI resolution creates no database, a declared
 // instance over a missing or pre-latch database creates or migrates it
 // and sets the latch, CLI resolution of an already-latched connector

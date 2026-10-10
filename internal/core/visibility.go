@@ -94,8 +94,8 @@ type Visibility struct {
 }
 
 // OpenVisibility returns the explicit open decision: every row is
-// visible. The paths that are open by design pass it (legacy forget, the
-// eval tools), as do testkit and in-process suites. No message read or
+// visible. The paths that are open by design pass it (the eval tools),
+// as do testkit and in-process suites. No message read or
 // annotate seam builds it: they pass GatedVisibility, whose gate yields
 // it where it applies.
 func OpenVisibility() Visibility {

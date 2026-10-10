@@ -4,6 +4,6 @@
   },
   "ingest": {
     "state": "not_operational",
-    "reason": "ingest tail unavailable"
+    "reason": "no ingest source configured"
   }
 }

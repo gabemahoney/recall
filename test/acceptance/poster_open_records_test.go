@@ -496,7 +496,7 @@ func TestPosterOpenRecords(t *testing.T) {
 }
 
 // TestPosterOpenRecords_OpenMode reads posters in an open directory (a
-// legacy-only corpus: no connectors.yaml, no instance data), where a
+// testkit corpus only: no connectors.yaml, no instance data), where a
 // message query succeeds and writes a query_log row while the poster
 // reads write none, then makes the directory a connector deployment and
 // requires byte-identical poster reads there, where a message query is

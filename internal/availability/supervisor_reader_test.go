@@ -660,18 +660,19 @@ func TestSupervisorReader_HeartbeatOnlyStateHasNoChildren(t *testing.T) {
 // -----------------------------------------------------------------------
 
 // supProbes returns Probes with a single-connection in-memory DB, a
-// healthy chunker and tail, and the given embedder. When upgrading is
-// true an upgrade is recorded in progress. Supervisor is left nil.
+// healthy chunker, an ingest source, and the given embedder. When
+// upgrading is true an upgrade is recorded in progress. Supervisor is
+// left nil.
 func supProbes(t *testing.T, embedderErr error, upgrading bool) availability.Probes {
 	t.Helper()
 	db := openMemDB(t)
 	db.SetMaxOpenConns(1) // ":memory:" is per connection; keep one
 	p := availability.Probes{
-		DB:       db,
-		Embedder: hcFunc(func(context.Context) error { return embedderErr }),
-		Chunker:  hcFunc(func(context.Context) error { return nil }),
-		Tail:     &fakeTail{tailConnected: true, gapRepairComplete: true},
-		Timeout:  probeDeadline,
+		DB:                     db,
+		Embedder:               hcFunc(func(context.Context) error { return embedderErr }),
+		Chunker:                hcFunc(func(context.Context) error { return nil }),
+		IngestSourceConfigured: true,
+		Timeout:                probeDeadline,
 	}
 	if upgrading {
 		installUpgradeSchema(t, db)

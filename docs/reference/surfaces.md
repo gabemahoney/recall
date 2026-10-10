@@ -33,7 +33,7 @@ with the exceptions noted:
 
 | Flag | Notes |
 |------|-------|
-| `--state-dir <path>` | The state directory (overrides the `RECALL_STATE_DIR` environment variable). A value with any non-whitespace character is used as given. An empty or whitespace-only value, such as an unset variable in `--state-dir "$DIR"`, never falls back to `RECALL_STATE_DIR` or the default: the command refuses before it resolves, creates or writes anything, with `recall: --state-dir: empty value; give a state directory, or omit the flag to use RECALL_STATE_DIR or the default` on stderr (`cli_validation`), nothing on stdout, exit 1 and no `invocation_log` row. Every `recall supervise` action refuses the flag whatever its value (see [`recall supervise`](#recall-supervise-cli-only)). These commands only print help or a script and do not check it: bare `recall`, the `recall poster`, `recall conversation`, `recall ingest`, `recall ingest slack` and `recall supervise` groups, and `recall help` and `recall completion`. The `recall secrets` and `recall install` groups print help too, but still refuse an empty value. |
+| `--state-dir <path>` | The state directory (overrides the `RECALL_STATE_DIR` environment variable). A value with any non-whitespace character is used as given. An empty or whitespace-only value, such as an unset variable in `--state-dir "$DIR"`, never falls back to `RECALL_STATE_DIR` or the default: the command refuses before it resolves, creates or writes anything, with `recall: --state-dir: empty value; give a state directory, or omit the flag to use RECALL_STATE_DIR or the default` on stderr (`cli_validation`), nothing on stdout, exit 1 and no `invocation_log` row. Every `recall supervise` action refuses the flag whatever its value (see [`recall supervise`](#recall-supervise-cli-only)). These commands only print help or a script and do not check it: bare `recall`, the `recall poster`, `recall conversation` and `recall supervise` groups, and `recall help` and `recall completion`. The `recall secrets` and `recall install` groups print help too, but still refuse an empty value. |
 | `--principal <id>` | Declares the caller's poster ID, such as `work:U0EXAMPLE01`. See [Caller declaration](#caller-declaration). |
 | `--principal-env <VAR>` | Declares the caller by naming an environment variable that holds its poster ID or the admin secret. See [Caller declaration](#caller-declaration). |
 
@@ -42,9 +42,8 @@ with the exceptions noted:
 A caller declares who it is with `--principal <id>` or `--principal-env <VAR>`.
 These commands use the declaration: `recall query`, `recall annotate`,
 `recall status`, the membership reads `recall poster conversations` and
-`recall conversation members`, every `recall ingest …` command, and
-`recall mcp-stdio`, which forwards it. Every other command that accepts the
-flags ignores them.
+`recall conversation members`, and `recall mcp-stdio`, which forwards it.
+Every other command that accepts the flags ignores them.
 
 ```
 recall query "release status" --principal work:U0EXAMPLE01
@@ -85,10 +84,8 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
     (disabled mode) these accept and ignore it;
   - what `recall status` shows, in either mode and under a config problem
     (see [Caller-scoped status](#caller-scoped-status));
-  - whether an annotate or a `recall ingest …` command runs, in either mode
-    and under a config problem: only admin may run one (see
-    [`recall annotate`](#recall-annotate) and
-    [`recall ingest slack forget`](#recall-ingest-slack-forget-cli-only-destructive)).
+  - whether an annotate runs, in either mode and under a config problem:
+    only admin may annotate (see [`recall annotate`](#recall-annotate)).
 
 On MCP the same declaration travels as a request header, never as a tool
 argument (see [MCP tools](#mcp-tools)). This carrier difference is a recorded
@@ -143,8 +140,8 @@ per-surface column semantics are the
 recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
 ```
 
-Starts the resident process: MCP surface, Slack ingest tail, one cycle loop
-per enabled connector instance in `connectors.yaml` (see the
+Starts the resident process: MCP surface, one cycle loop per enabled
+connector instance in `connectors.yaml` (see the
 [operator setup guide](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format)),
 and background chunk/embed workers.
 
@@ -500,8 +497,8 @@ Items not yet embedded are absent from the semantic leg until embedded;
 whose database is available and which is not upgrading keeps serving
 `browse` and `lexical`, and refuses `semantic` and `hybrid` (and text with no
 mode, which is semantic) with `embedding backend unavailable`. A `hybrid`
-query is never downgraded to `lexical`. Open mode, legacy-only installs
-included, refuses every mode. Cursor chains follow the same split
+query is never downgraded to `lexical`. Open mode refuses every mode. Cursor
+chains follow the same split
 ([Cursors while the embedder is down](#cursors-while-the-embedder-is-down)),
 and status lists the served modes
 ([`recall status`](#recall-status)). The full rule is in
@@ -556,9 +553,9 @@ written once when the item is stored. This is the canonical list; the MCP
   so the bare key `--filter thread_key` selects threaded connector messages
   and `--filter conversation_kind` selects connector items (plus any item
   annotated with a key of the same name).
-- Items from the legacy Slack ingest keep their existing metadata (`channel`,
-  `author_user_id`, `permalink`, `subtype`, `thread_ts`) and carry none of
-  these keys.
+- Legacy Slack items (source `slack`), which an older database may still
+  hold, keep their existing metadata (`channel`, `author_user_id`,
+  `permalink`, `subtype`, `thread_ts`) and carry none of these keys.
 
 ##### Poster filter
 
@@ -578,7 +575,7 @@ resolved once, on the fresh query:
   match on the item author and can be combined with `--poster`: a message
   then satisfies both.
 - **Only poster authors match.** An item whose author is not a poster ID,
-  such as a legacy Slack tail item, never matches.
+  such as a legacy Slack item (source `slack`), never matches.
 - **An empty value is a validation error.** A value that is empty after
   normalization (`""`, whitespace only, a lone `@`) is rejected before
   anything is read:
@@ -901,9 +898,9 @@ context alike. Each entry:
 
 - **Absent without poster authors.** An envelope none of whose authors is a
   known poster has no `posters` key. Open mode has no poster records (only
-  connector ingest creates them), and legacy Slack tail authors are not
-  poster IDs, so open-mode output and legacy items' envelopes carry no
-  `posters`.
+  connector ingest creates them), and the authors of legacy Slack items
+  (source `slack`) an older database may hold are not poster IDs, so
+  open-mode output and legacy items' envelopes carry no `posters`.
 - **Relation to `author`.** A singleton always carries its `author` field;
   when that author is a known poster, `posters` has one entry whose
   `poster_id` equals `author`. A chunk envelope has no `author` field, and
@@ -992,8 +989,8 @@ or `--set` is required.
 what a bot wants to remember later belongs in Topics, a later feature. In a
 [connector deployment](#connector-deployments), with enforcement on or off,
 and under a config problem, only [admin](#admin) may annotate, declared with
-`--principal-env` as for the
-[`recall ingest …` commands](#recall-ingest-slack-forget-cli-only-destructive).
+`--principal-env` as in
+[Admin through the CLI](../operator/setup.md#admin-through-the-cli).
 Any other caller, a declared bot or human caller, no declaration or a wrong
 admin secret, gets one fixed refusal on stderr, exit code 1, nothing on
 stdout, and nothing written:
@@ -1067,12 +1064,21 @@ shows also depends on the [declared caller](#caller-declaration)
 ([Caller-scoped status](#caller-scoped-status)); in open mode the
 declaration is ignored.
 
-Output (table mode):
+Output (table mode), in open mode with no upgrade in progress:
 
 ```
 PATH    STATE            REASON
 query   operational      -
-ingest  not_operational  ingest tail unavailable
+ingest  not_operational  no ingest source configured
+```
+
+During an upgrade both paths read `not_operational` with the upgrade reason,
+and an upgrade progress line follows the path table:
+
+```
+PATH    STATE            REASON
+query   not_operational  upgrade in progress: re-embedded 42 of 1000
+ingest  not_operational  upgrade in progress: re-embedded 42 of 1000
 upgrade: re-embedded 42 of 1000
 ```
 
@@ -1102,12 +1108,12 @@ open-mode output never contains it
 | `--json` | Emit the `availability.Status` struct as JSON. |
 | `--principal <id>`, `--principal-env <VAR>` | Global flags: the [caller](#caller-declaration) whose view status shows in a connector deployment or under a config problem ([Caller-scoped status](#caller-scoped-status)). Ignored in open mode. |
 
-JSON shape:
+JSON shape, during an upgrade:
 
 ```json
 {
-  "query":  {"state": "operational"},
-  "ingest": {"state": "not_operational", "reason": "ingest tail unavailable"},
+  "query":  {"state": "not_operational", "reason": "upgrade in progress: re-embedded 42 of 1000"},
+  "ingest": {"state": "not_operational", "reason": "upgrade in progress: re-embedded 42 of 1000"},
   "upgrade": {"in_progress": true, "done": 42, "total": 1000}
 }
 ```
@@ -1122,12 +1128,14 @@ modes line: an array of mode names, `["browse", "lexical"]`, present under the
 same condition and omitted otherwise (see
 [JSON shape](../operator/upgrade-and-availability.md#json-shape)).
 
-A one-shot `recall status` invocation has no live Slack tail, so where the
-tail signal applies the ingest path reports `not_operational` /
-`ingest tail unavailable` when run standalone. `recall serve`'s own status
-surface reflects live tail signals. The tail signal does not apply when at
-least one connector instance is configured (enabled or not) and the legacy
-Slack tail is [not configured](../operator/upgrade-and-availability.md#when-the-legacy-slack-tail-is-configured).
+When no connector instance is configured (open mode, or a connector
+deployment whose `connectors.yaml` lists no instance), or a recall config
+file is invalid, nothing ingests, and the ingest path reports
+`not_operational` with `no ingest source configured`, on `recall status` and
+`recall_status` alike. An upgrade, database, embedder or chunker reason
+names the path before it; a deployment with at least one instance
+configured, enabled or not, never reports it
+([Reason strings](../operator/upgrade-and-availability.md#reason-strings)).
 
 #### Connector deployment status
 
@@ -1189,8 +1197,7 @@ or reports `conversation_unavailable` for one of its conversations. The exact te
 [Reason strings](../operator/upgrade-and-availability.md#reason-strings).
 
 Table mode, for instance `work` stopped at a malformed line 8 for more than 5
-minutes, with no Slack tail [configured](../operator/upgrade-and-availability.md#when-the-legacy-slack-tail-is-configured),
-for a caller that declares nothing:
+minutes, for a caller that declares nothing:
 
 ```
 PATH    STATE            REASON
@@ -1683,7 +1690,7 @@ waiting to be relaunched:
 ```
 PATH    STATE            REASON
 query   operational      -
-ingest  not_operational  ingest tail unavailable
+ingest  not_operational  no ingest source configured
 supervisor: running, last heartbeat 2026-10-03T12:00:00Z
 CHILD  STATE    RESTARTS_LAST_HOUR  LAST_EXIT                              DETAIL
 serve  backoff  3                   exit status 1 at 2026-10-03T11:59:55Z  backoff 8s, next attempt at 2026-10-03T12:00:03Z
@@ -1715,7 +1722,7 @@ JSON shape (`--json`) for the same status:
   },
   "ingest": {
     "state": "not_operational",
-    "reason": "ingest tail unavailable"
+    "reason": "no ingest source configured"
   },
   "supervisor": {
     "heartbeat": "running",
@@ -2132,63 +2139,6 @@ Rejections and refusals are in [Membership errors](#membership-errors).
 
 ---
 
-### `recall ingest slack forget` (CLI-only, destructive)
-
-```
-recall ingest slack forget <channel-id> [--state-dir <path>]
-                           [--principal <id> | --principal-env <VAR>]
-```
-
-Retroactively remove all items ingested from a Slack channel. Runs
-synchronously; exits only after the full delete cascade (FTS, embeddings,
-annotations) completes. Exits non-zero when the channel yields zero items.
-It acts on legacy Slack items only (source `slack`): no connector item, and
-no poster, name or membership record, is ever touched.
-
-| Argument or flag | Notes |
-|------------------|-------|
-| `<channel-id>` positional | Required. The Slack channel ID, for example `C0EXAMPLE01`. |
-| `--state-dir <path>` | Global flag. |
-| `--principal <id>`, `--principal-env <VAR>` | Global flags. In a connector deployment, or under a config problem, the admin secret declared with `--principal-env` (never `--principal`); ignored in open mode. |
-
-**Admin only in connector deployments.** In a
-[connector deployment](#connector-deployments), with enforcement on or off,
-and whenever a recall config file is invalid (a config problem), every
-`recall ingest …` command, this one included, runs only for
-[admin](#admin). Any other caller, declared or not, a wrong admin secret
-included, gets one fixed refusal on stderr, exit code 1, nothing on stdout,
-and nothing deleted or reset:
-
-```
-recall: admin caller required
-```
-
-The refusal never echoes the declaration and writes no `invocation_log`
-row. A config problem does not refuse admin, unlike the
-[caller refusals](#caller-refusals) of message reads. In open mode the
-command is unchanged: the caller flags are accepted and ignored and the
-secrets file is not read. The operator runs it as admin as in the
-[operator setup guide](../operator/setup.md#admin-through-the-cli):
-
-```
-f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
-ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
-  recall ingest slack forget C0EXAMPLE01 --principal-env ADMIN_CALLER
-```
-
-**Rationale for CLI-only surface:** `recall serve` and any agent process it
-hosts share the same Unix user. Exposing this destructive operation on MCP
-would let an agent trigger it accidentally. On the CLI it stays an operator
-command, and in a connector deployment the admin check above restricts it to
-the operator's own caller.
-
-This command is intended for use after adding a channel to the legacy tail's
-[channel disallow list](../operator/setup.md#channel-disallow-list), which
-the Slack connector does not use; it resets the channel's backfill
-high-water mark so a subsequent re-add re-ingests from origin.
-
----
-
 ### `recall supervise` (CLI-only)
 
 ```
@@ -2427,7 +2377,7 @@ Search or browse the index. Returns the shared paginated page envelope.
 | Parameter | Type | Default | Notes |
 |-----------|------|---------|-------|
 | `text` | string | (absent = browse) | Query payload. |
-| `mode` | enum | `semantic` | `browse`, `lexical`, `semantic`, `hybrid`. Ignored when text absent. Mode semantics as in CLI [Retrieval mode](#retrieval-mode). While the embedder is down, a connector deployment serves `browse` and `lexical` and refuses `semantic` and `hybrid` (never downgraded to `lexical`); open mode, legacy-only installs included, refuses every mode (see [Retrieval mode](#retrieval-mode)). |
+| `mode` | enum | `semantic` | `browse`, `lexical`, `semantic`, `hybrid`. Ignored when text absent. Mode semantics as in CLI [Retrieval mode](#retrieval-mode). While the embedder is down, a connector deployment serves `browse` and `lexical` and refuses `semantic` and `hybrid` (never downgraded to `lexical`); open mode refuses every mode (see [Retrieval mode](#retrieval-mode)). |
 | `source` | string | — | Filter by source. |
 | `scope` | string | — | Filter by scope. |
 | `author` | string | — | Filter by author. |
@@ -2779,9 +2729,9 @@ An accepted caller (step 6) reads only its visible
 conversations: those its poster is currently a member of according to a
 fresh membership report, plus its `grants`, minus its `denies`. Conversations
 with stale or never-reported membership, items with no conversation, and
-items that belong to no connector conversation (such as legacy Slack tail
-items) are visible to admin only. A membership change applies on the next
-call. On both surfaces:
+items that belong to no connector conversation (such as legacy Slack items,
+source `slack`, an older database may hold) are visible to admin only. A
+membership change applies on the next call. On both surfaces:
 
 - **Invisible looks nonexistent.** A query whose `--source` and `--scope`
   (`source` and `scope` on MCP) name an invisible conversation returns the
@@ -2805,9 +2755,8 @@ against a hostile bot (see
 
 With `enforce: false` in a valid `visibility.yaml`, a connector deployment
 is in disabled mode: every caller, declared or not, reads everything and
-sees every conversation's membership. [Annotate](#recall-annotate) and the
-`recall ingest …` commands still require admin. The operator is told every
-time, with one fixed line:
+sees every conversation's membership. [Annotate](#recall-annotate) still
+requires admin. The operator is told every time, with one fixed line:
 
 ```
 visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
@@ -2898,12 +2847,8 @@ Elsewhere in a connector deployment:
 - **Poster reads keep working**: `recall poster list|get|lookup` and
   `recall_poster_list|get|lookup` are never refused
   ([Availability and logging](#poster-availability-and-logging)).
-- **Operator commands need admin**: every `recall ingest …` command refuses
-  every caller but admin with `admin caller required`, in either mode and
-  under a config problem
-  ([`recall ingest slack forget`](#recall-ingest-slack-forget-cli-only-destructive)).
 - **Annotate needs admin**: `recall annotate` and `recall_annotate` refuse
-  every caller but admin with the same `admin caller required`, in either
+  every caller but admin with `admin caller required`, in either
   mode and under a config problem ([`recall annotate`](#recall-annotate)).
 
 ---
@@ -3242,7 +3187,7 @@ matches neither, and `Mike` returns only `work:U0EXAMPLE01` at `1` `exact`.
 
 ### Poster availability and logging
 
-- **Served whenever the database is readable.** Embedder, chunker, tail,
+- **Served whenever the database is readable.** Embedder, chunker,
   connector and upgrade state do not affect the poster operations, and they
   never refuse on caller identity or on configuration state. The CLI commands
   answer even under a config problem: `connectors.yaml` invalid, or missing
@@ -3420,7 +3365,7 @@ result. `results` is `[]` on an empty page. Neither page carries
 
 ### Membership availability and logging
 
-- **Served whenever the database is readable.** Embedder, chunker, tail,
+- **Served whenever the database is readable.** Embedder, chunker,
   connector and upgrade state do not affect the membership reads; they keep
   answering throughout an upgrade. Only the access gate refuses them. Under
   a config problem the gate refuses every caller, and `recall serve` does
@@ -3617,8 +3562,8 @@ A query cursor resumes in the mode it was issued with. While a
 normally, including one started before the outage. A `semantic` or `hybrid`
 continuation is refused like a fresh query, with the
 [refusal request id](#query-refusal-request-id) of its chain, and resumes
-once the embedder is back. In open mode, legacy-only installs included, every
-continuation is refused while the query path is down.
+once the embedder is back. In open mode every continuation is refused while
+the query path is down.
 
 ### has-more and final-page cursor
 

@@ -22,13 +22,18 @@ package availability_test
 // both sides of its boundary, the never-succeeded case (no startup
 // grace), auth, the error classes and backfilling that leave the ingest
 // path operational, two instances, precedence against the existing
-// conditions, the legacy tail reason, the health block's content (the
+// conditions, the no-ingest-source reason (which the connector rules
+// never replace), the health block's content (the
 // rate-limited flag, thread windows, rescan window and period and
 // request counts included), and
 // the reason text. Which instances reach the aggregator (enabled only)
-// and when the tail signal does not apply are decided in internal/serve
-// (connector_health_test.go); the block's wire shape is pinned in
-// status_serialization_test.go.
+// and when a deployment has an ingest source are decided in
+// internal/serve (connector_health_test.go); the block's wire shape is
+// pinned in status_serialization_test.go.
+//
+// The ingest source (b.u26) holds the last precedence slot, the one the
+// removed legacy tail held: upgrade, DB, embedder and chunker each name
+// the ingest path before it.
 //
 // SR-10: reasons compare to the exported availability.* constants.
 
@@ -77,10 +82,10 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 	)
 
 	cases := []struct {
-		name          string
-		db, embedder  availability.ProbeResult
-		chunker, tail availability.ProbeResult
-		upgrade       availability.UpgradeProbeResult
+		name                  string
+		db, embedder          availability.ProbeResult
+		chunker, ingestSource availability.ProbeResult
+		upgrade               availability.UpgradeProbeResult
 
 		wantQueryState   availability.PathState
 		wantIngestState  availability.PathState
@@ -94,7 +99,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			db:              upResult(),
 			embedder:        upResult(),
 			chunker:         upResult(),
-			tail:            upResult(),
+			ingestSource:    upResult(),
 			upgrade:         noUpgrade(),
 			wantQueryState:  availability.StateOperational,
 			wantIngestState: availability.StateOperational,
@@ -104,7 +109,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			db:               upResult(),
 			embedder:         downResult(availability.ReasonEmbedderDown),
 			chunker:          upResult(),
-			tail:             upResult(),
+			ingestSource:     upResult(),
 			upgrade:          noUpgrade(),
 			wantQueryState:   availability.StateNotOperational,
 			wantIngestState:  availability.StateNotOperational,
@@ -116,29 +121,29 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			db:               upResult(),
 			embedder:         upResult(),
 			chunker:          downResult(availability.ReasonChunkerDown),
-			tail:             upResult(),
+			ingestSource:     upResult(),
 			upgrade:          noUpgrade(),
 			wantQueryState:   availability.StateOperational,
 			wantIngestState:  availability.StateNotOperational,
 			wantIngestReason: availability.ReasonChunkerDown,
 		},
 		{
-			name:             "tail_down_query_up_ingest_down",
+			name:             "no_ingest_source_query_up_ingest_down",
 			db:               upResult(),
 			embedder:         upResult(),
 			chunker:          upResult(),
-			tail:             downResult(availability.ReasonTailDown),
+			ingestSource:     downResult(availability.ReasonNoIngestSource),
 			upgrade:          noUpgrade(),
 			wantQueryState:   availability.StateOperational,
 			wantIngestState:  availability.StateNotOperational,
-			wantIngestReason: availability.ReasonTailDown,
+			wantIngestReason: availability.ReasonNoIngestSource,
 		},
 		{
 			name:             "db_down_both_down_with_database_reason",
 			db:               downResult(availability.ReasonDatabaseUnavailable),
 			embedder:         upResult(),
 			chunker:          upResult(),
-			tail:             upResult(),
+			ingestSource:     upResult(),
 			upgrade:          noUpgrade(),
 			wantQueryState:   availability.StateNotOperational,
 			wantIngestState:  availability.StateNotOperational,
@@ -150,7 +155,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			db:               upResult(),
 			embedder:         upResult(),
 			chunker:          upResult(),
-			tail:             upResult(),
+			ingestSource:     upResult(),
 			upgrade:          upgradeInProgress(5, 10),
 			wantQueryState:   availability.StateNotOperational,
 			wantIngestState:  availability.StateNotOperational,
@@ -165,7 +170,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			db:               upResult(),
 			embedder:         downResult(availability.ReasonEmbedderDown),
 			chunker:          downResult(availability.ReasonChunkerDown),
-			tail:             upResult(),
+			ingestSource:     upResult(),
 			upgrade:          noUpgrade(),
 			wantQueryState:   availability.StateNotOperational,
 			wantIngestState:  availability.StateNotOperational,
@@ -177,7 +182,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			db:               upResult(),
 			embedder:         downResult(availability.ReasonEmbedderDown),
 			chunker:          upResult(),
-			tail:             upResult(),
+			ingestSource:     upResult(),
 			upgrade:          upgradeInProgress(3, 7),
 			wantQueryState:   availability.StateNotOperational,
 			wantIngestState:  availability.StateNotOperational,
@@ -190,7 +195,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			db:               downResult(availability.ReasonDatabaseUnavailable),
 			embedder:         upResult(),
 			chunker:          upResult(),
-			tail:             upResult(),
+			ingestSource:     upResult(),
 			upgrade:          upgradeInProgress(0, 0),
 			wantQueryState:   availability.StateNotOperational,
 			wantIngestState:  availability.StateNotOperational,
@@ -203,7 +208,44 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			db:               downResult(availability.ReasonDatabaseUnavailable),
 			embedder:         downResult(availability.ReasonEmbedderDown),
 			chunker:          upResult(),
-			tail:             upResult(),
+			ingestSource:     upResult(),
+			upgrade:          noUpgrade(),
+			wantQueryState:   availability.StateNotOperational,
+			wantIngestState:  availability.StateNotOperational,
+			wantQueryReason:  availability.ReasonDatabaseUnavailable,
+			wantIngestReason: availability.ReasonDatabaseUnavailable,
+		},
+		// The ingest source ranks last: every other down signal names
+		// the ingest path first.
+		{
+			name:             "precedence_chunker_beats_no_ingest_source",
+			db:               upResult(),
+			embedder:         upResult(),
+			chunker:          downResult(availability.ReasonChunkerDown),
+			ingestSource:     downResult(availability.ReasonNoIngestSource),
+			upgrade:          noUpgrade(),
+			wantQueryState:   availability.StateOperational,
+			wantIngestState:  availability.StateNotOperational,
+			wantIngestReason: availability.ReasonChunkerDown,
+		},
+		{
+			name:             "precedence_embedder_beats_no_ingest_source",
+			db:               upResult(),
+			embedder:         downResult(availability.ReasonEmbedderDown),
+			chunker:          upResult(),
+			ingestSource:     downResult(availability.ReasonNoIngestSource),
+			upgrade:          noUpgrade(),
+			wantQueryState:   availability.StateNotOperational,
+			wantIngestState:  availability.StateNotOperational,
+			wantQueryReason:  availability.ReasonEmbedderDown,
+			wantIngestReason: availability.ReasonEmbedderDown,
+		},
+		{
+			name:             "precedence_db_beats_no_ingest_source",
+			db:               downResult(availability.ReasonDatabaseUnavailable),
+			embedder:         upResult(),
+			chunker:          upResult(),
+			ingestSource:     downResult(availability.ReasonNoIngestSource),
 			upgrade:          noUpgrade(),
 			wantQueryState:   availability.StateNotOperational,
 			wantIngestState:  availability.StateNotOperational,
@@ -211,15 +253,17 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			wantIngestReason: availability.ReasonDatabaseUnavailable,
 		},
 		{
-			name:             "precedence_chunker_and_tail_down_chunker_wins_ingest",
+			name:             "precedence_upgrade_beats_no_ingest_source",
 			db:               upResult(),
 			embedder:         upResult(),
-			chunker:          downResult(availability.ReasonChunkerDown),
-			tail:             downResult(availability.ReasonTailDown),
-			upgrade:          noUpgrade(),
-			wantQueryState:   availability.StateOperational,
+			chunker:          upResult(),
+			ingestSource:     downResult(availability.ReasonNoIngestSource),
+			upgrade:          upgradeInProgress(5, 10),
+			wantQueryState:   availability.StateNotOperational,
 			wantIngestState:  availability.StateNotOperational,
-			wantIngestReason: availability.ReasonChunkerDown,
+			wantQueryReason:  upgradeReason5of10,
+			wantIngestReason: upgradeReason5of10,
+			wantUpgrade:      &availability.UpgradeProgress{InProgress: true, Done: 5, Total: 10},
 		},
 	}
 
@@ -227,7 +271,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := availability.Aggregate(tc.db, tc.embedder, tc.chunker, tc.tail, tc.upgrade)
+			got := availability.Aggregate(tc.db, tc.embedder, tc.chunker, tc.ingestSource, tc.upgrade)
 
 			if got.Query.State != tc.wantQueryState {
 				t.Fatalf("Query.State = %q, want %q", got.Query.State, tc.wantQueryState)
@@ -383,7 +427,7 @@ func TestAggregate_EmbedderOnlyOutage(t *testing.T) {
 	cases := []struct {
 		name                   string
 		db, embedder           availability.ProbeResult
-		chunker, tail          availability.ProbeResult
+		chunker, ingestSource  availability.ProbeResult
 		upgrade                availability.UpgradeProbeResult
 		wantQuery, wantIngest  availability.PathStatus
 		wantEmbedderOnlyOutage bool
@@ -395,12 +439,12 @@ func TestAggregate_EmbedderOnlyOutage(t *testing.T) {
 			down(embedderTimeout), down(embedderTimeout), true},
 		{"embedder_and_chunker_down", upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(),
 			down(availability.ReasonEmbedderDown), down(availability.ReasonEmbedderDown), true},
-		{"embedder_and_tail_down", upResult(), downResult(availability.ReasonEmbedderDown), upResult(), downResult(availability.ReasonTailDown), noUpgrade(),
+		{"embedder_down_and_no_ingest_source", upResult(), downResult(availability.ReasonEmbedderDown), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade(),
 			down(availability.ReasonEmbedderDown), down(availability.ReasonEmbedderDown), true},
 		{"chunker_down", upResult(), upResult(), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(),
 			up, down(availability.ReasonChunkerDown), false},
-		{"tail_down", upResult(), upResult(), upResult(), downResult(availability.ReasonTailDown), noUpgrade(),
-			up, down(availability.ReasonTailDown), false},
+		{"no_ingest_source", upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade(),
+			up, down(availability.ReasonNoIngestSource), false},
 		{"db_down", downResult(availability.ReasonDatabaseUnavailable), upResult(), upResult(), upResult(), noUpgrade(),
 			down(availability.ReasonDatabaseUnavailable), down(availability.ReasonDatabaseUnavailable), false},
 		{"db_and_embedder_down", downResult(availability.ReasonDatabaseUnavailable), downResult(availability.ReasonEmbedderDown), upResult(), upResult(), noUpgrade(),
@@ -413,7 +457,7 @@ func TestAggregate_EmbedderOnlyOutage(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := availability.Aggregate(tc.db, tc.embedder, tc.chunker, tc.tail, tc.upgrade)
+			got := availability.Aggregate(tc.db, tc.embedder, tc.chunker, tc.ingestSource, tc.upgrade)
 			if got.EmbedderOnlyOutage != tc.wantEmbedderOnlyOutage {
 				t.Errorf("EmbedderOnlyOutage = %v, want %v", got.EmbedderOnlyOutage, tc.wantEmbedderOnlyOutage)
 			}
@@ -631,10 +675,10 @@ func TestAggregateConnectors_SR14_3Matrix(t *testing.T) {
 
 // TestAggregateConnectors_ExistingConditionsKeepTheirReasons pins the
 // precedence: with a connector fault on top, each existing condition
-// (the database, the embedder, the chunker, an upgrade, a configured
-// legacy tail that is down) keeps its own reason on both paths, and the
-// health block is still attached. A healthy connector set leaves a
-// down legacy tail's reason in place too.
+// (the database, the embedder, the chunker, an upgrade, no ingest
+// source) keeps its own reason on both paths, and the health block is
+// still attached. A healthy connector set leaves the no-ingest-source
+// reason in place too: the connector rules never replace it.
 func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
 	t.Parallel()
 	upgrade := availability.FormatUpgradeReason(availability.UpgradeProgress{InProgress: true, Done: 1, Total: 4})
@@ -659,12 +703,15 @@ func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
 		{"upgrade_with_stale",
 			availability.Aggregate(upResult(), upResult(), upResult(), upResult(), upgradeInProgress(1, 4)),
 			staleFault, notOperational(upgrade), notOperational(upgrade)},
-		{"legacy_tail_down_with_auth",
-			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonTailDown), noUpgrade()),
-			authFault, operational, notOperational(availability.ReasonTailDown)},
-		{"legacy_tail_down_with_healthy_instances",
-			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonTailDown), noUpgrade()),
-			healthy, operational, notOperational(availability.ReasonTailDown)},
+		{"no_ingest_source_with_auth",
+			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade()),
+			authFault, operational, notOperational(availability.ReasonNoIngestSource)},
+		{"no_ingest_source_with_stale",
+			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade()),
+			staleFault, operational, notOperational(availability.ReasonNoIngestSource)},
+		{"no_ingest_source_with_healthy_instances",
+			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade()),
+			healthy, operational, notOperational(availability.ReasonNoIngestSource)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -689,13 +736,13 @@ func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
 // TestAggregateConnectors_NoRecordsLeavesStatusUnchanged pins today's
 // behaviour when there is no connector health to apply (open mode, a
 // config problem, or no enabled instance): the Status Aggregate made,
-// legacy tail reason included, comes back unchanged, with no block.
+// no-ingest-source reason included, comes back unchanged, with no block.
 func TestAggregateConnectors_NoRecordsLeavesStatusUnchanged(t *testing.T) {
 	t.Parallel()
 	bases := map[string]availability.Status{
-		"healthy":   healthyStatus(),
-		"tail_down": availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonTailDown), noUpgrade()),
-		"upgrade":   availability.Aggregate(upResult(), upResult(), upResult(), upResult(), upgradeInProgress(2, 3)),
+		"healthy":          healthyStatus(),
+		"no_ingest_source": availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade()),
+		"upgrade":          availability.Aggregate(upResult(), upResult(), upResult(), upResult(), upgradeInProgress(2, 3)),
 	}
 	results := map[string]availability.ConnectorProbeResult{
 		"zero_result":   {},
@@ -740,6 +787,12 @@ func TestAggregateConnectors_HealthUnavailable(t *testing.T) {
 	got = availability.AggregateConnectors(chunkerDown, failed)
 	if want := notOperational(availability.ReasonChunkerDown); got.Ingest != want {
 		t.Errorf("chunker down: Ingest = %+v, want %+v (existing reason kept)", got.Ingest, want)
+	}
+
+	noSource := availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade())
+	got = availability.AggregateConnectors(noSource, failed)
+	if want := notOperational(availability.ReasonNoIngestSource); got.Ingest != want {
+		t.Errorf("no ingest source: Ingest = %+v, want %+v (existing reason kept)", got.Ingest, want)
 	}
 }
 

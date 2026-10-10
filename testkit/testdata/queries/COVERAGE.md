@@ -214,24 +214,23 @@ reason.
 
 ### 18. SR-8 failure matrix — PRESENT with documented exception
 
-SR-8 lists five rows (embedder down, chunker down, tail down, upgrade in
-progress, SQLite unavailable). Coverage today:
+SR-8 lists four rows (embedder down, chunker down, upgrade in progress,
+SQLite unavailable). Coverage today:
 
 | Row                             | Queries-tier entry (t3.o7w.yr.sc.wu)                                        | Acceptance-tier                                                                                                |
 |---------------------------------|-----------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------|
 | Embedding backend down          | `failure_matrix/embedder_down.jsonl` (`failure-matrix-embedder-down`)       | `test/acceptance/status_embedder_down_test.go` + `queries_semantic_test.go` refusal assertions.               |
 | Chunking backend down           | `failure_matrix/chunker_down.jsonl` (`failure-matrix-chunker-down`)         | `test/acceptance/status_chunker_down_test.go`; query path unaffected (asserted in same file).                 |
-| Slack tail down                 | `failure_matrix/tail_down.jsonl` (`failure-matrix-tail-down`)               | `test/acceptance/status_tail_down_test.go`; gap-repair reconnect asserted in `gap_repair_test.go`.            |
 | Upgrade in progress             | `failure_matrix/upgrade_in_progress.jsonl` (`failure-matrix-upgrade-in-progress`) | `test/acceptance/status_upgrade_in_progress_test.go` + the upgrade_*_test.go family.                          |
 | SQLite unavailable              | — (documented exception below)                                              | `test/acceptance/status_sqlite_down_and_hang_test.go` — DOCUMENTED EXCEPTION, unit-tier only per E14 and the E16 amendment. |
 
 Each queries-tier entry names its fault via a `testkit.FaultMode`
 constant (`FaultModeEmbedderDown`, `FaultModeChunkerDown`,
-`FaultModeTailDown`, `FaultModeUpgradeInProgress`) and pins the
-per-surface status triple (query state + ingest state + reason
-contract) plus the expected query behavior during the fault
-(refusal-with-reason for the two query-down rows; a lexical query
-that must SUCCEED for the two ingest-only rows). Schema extension
+`FaultModeUpgradeInProgress`) and pins the per-surface status triple
+(query state + ingest state + reason contract) plus the expected
+query behavior during the fault (refusal-with-reason for the two
+query-down rows; a lexical query that must SUCCEED for the
+ingest-only chunker row). Schema extension
 lives in `testkit/queries_failure_matrix.go` (`Fault`,
 `ExpectedStatus`, `ExpectedQueryError` fields on `rawEntry` /
 `QueryEntry`); loader validation asserts every not-operational

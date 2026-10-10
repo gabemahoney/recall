@@ -223,7 +223,9 @@ recall status
 ```
 
 Within a few minutes status shows `supervisor: running`, `chunker`,
-`embedder` and `serve` all `running`, and the query path `operational`. serve's
+`embedder` and `serve` all `running`, and the query path `operational`. The
+ingest path reads `not_operational` with `no ingest source configured` until
+steps 10 and 11 declare the Slack instance. serve's
 MCP surface listens on `127.0.0.1:7318` only; stdio clients attach through
 `recall mcp-stdio`. Then
 prove the embedder runs on the GPU and check the model identity and chunker:
@@ -389,8 +391,7 @@ bots would declare one ID. In a git repository, add
 | Symptom | Cause and fix |
 |---------|---------------|
 | Instance `auth`; ingest `not_operational` (`connector instance "work": auth error`) | Slack refused the token, or none was found. Check that `token_key` names the key in the secrets file, the token starts `xoxp-` (a rotating app's `xoxe.xoxp-` fails) and status shows `admin secret: present` (else the file was not loaded). A fixed token is picked up within about 5 minutes, without a restart. |
-| From step 10 on, `recall status` shows ingest `not_operational` with `ingest tail unavailable` | Your shell exports `RECALL_SLACK_APP_TOKEN` or `RECALL_SLACK_BOT_TOKEN`, variables of a legacy Slack path this install does not use. Run `unset RECALL_SLACK_APP_TOKEN RECALL_SLACK_BOT_TOKEN RECALL_SLACK_TOKEN` and remove them from your profile: the `xoxp-` token in the secrets file is the only Slack credential. |
-| `serve.log` has `slack cold-start backfill skipped` with `slackdump not found on PATH` | Expected at serve start, and harmless: that legacy Slack path is not used by the connector. Install no slackdump and set no token for it. |
+| After step 11, `recall status` still shows ingest `not_operational` with `no ingest source configured` | serve found no connector instance: `$STATE/connectors.yaml` is missing or lists no instance (step 10), or a `config problem:` line names a file to fix. Fix it, then `recall supervise restart serve`. |
 | `admin secret: rejected`; stderr `secrets file "<path>" not loaded: group or other permission bits are set` | `chmod 600` the file, then `recall supervise restart serve`. Re-check after every reboot. Other problems are named on the same line; `insecure` means the secret was not made with step 9's command. |
 | Chunking stalls; `chunker.log` has `exceeds the available context size` | Set `--ctx-size 16384` or more in `chunker.args`, then `recall supervise stop` and start again. |
 | `caller identity missing` | No caller was declared. Pass `--principal <instance>:<ID>`, or check the bot's entry with `claude mcp get recall` in its directory and restart the bot. |
@@ -447,16 +448,15 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
 - `enforce: false` in `visibility.yaml` turns enforcement off: every caller
   sees everything, and `recall query`, the poster and membership reads and
   `recall serve` print a warning on stderr while `recall status` shows
-  `mode: disabled`. `recall annotate` and the `recall ingest …` commands
-  still run only as admin.
+  `mode: disabled`. `recall annotate` still runs only as admin.
 - The poster reads (`recall poster list`, `recall poster get`,
   `recall poster lookup` and their MCP tools) accept a declaration and ignore
   it in either mode: poster records are public, so they are never refused for
   who is asking.
 - The operator acts as admin with `--principal-env`, naming a variable that
   holds the admin secret from recall's secrets file, to read everything, to
-  see every conversation and the upgrade progress in `recall status`, to
-  annotate, and to run the `recall ingest …` commands. The admin secret
+  see every conversation and the upgrade progress in `recall status`, and to
+  annotate. The admin secret
   never goes on the command line, so never use `--principal` for it.
 
 ## Privacy and limits

@@ -25,10 +25,9 @@ During the upgrade window, both the query path and the ingest path are
 `not_operational`. All queries and ingest calls are refused with the reason
 `upgrade in progress: re-embedded X of Y`, or the bare
 `upgrade in progress` for callers the counts are withheld from (see
-[Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). The Slack
-tail disconnects for the duration, and connector instances store no
-messages. Progress is visible via `recall status` (CLI) or `recall_status`
-(MCP).
+[Upgrade counts are admin-only](#upgrade-counts-are-admin-only)), and
+connector instances store no messages. Progress is visible via
+`recall status` (CLI) or `recall_status` (MCP).
 
 How serve chooses its startup route and how the upgrade stays safe across a
 crash at any step are in the
@@ -127,7 +126,7 @@ While the upgrade is running:
   never by itself makes a conversation's membership stale or a poster's
   name out of date. A refused message is not a failure and not an error
   class. Details are in
-  [ingester architecture §7.1](../architecture/ingester.md#71-connector-instances).
+  [ingester architecture §2](../architecture/ingester.md#2-the-upgrade-window).
 - **Chunking and embedding wait.** Messages stored before the window whose
   chunks or vectors were not yet written are not processed while the
   upgrade runs. They are processed once it completes, under the new model,
@@ -138,9 +137,6 @@ While the upgrade is running:
   a separate terminal while `recall serve` is running the upgrade in another
   process will also refuse with the upgrade reason. The upgrade gate is
   enforced against durable database state, not against the live process.
-- **Slack tail** — disconnected for the duration of the upgrade window. On
-  reconnect after the upgrade completes, the gap-repair pass runs automatically
-  and fills in any messages that arrived at Slack during the outage.
 
 Just before switching to the new model, serve checks that every item and
 chunk stored before the upgrade began has a vector under it and re-embeds
@@ -178,10 +174,12 @@ When the upgrade completes:
 
 - `recall serve` logs:
   ```
-  recall serve: upgrade complete; releasing Slack tail
+  recall serve: upgrade complete
   ```
-- Both paths return to `operational`.
-- The Slack tail reconnects and runs gap repair.
+- Both paths return to their state without an upgrade: `operational` when
+  healthy, except that with no connector instance configured (as in open
+  mode) the ingest path reads `not_operational` with
+  `no ingest source configured` ([Failure matrix](#failure-matrix-sr-8)).
 - Connector instances resume message ingest at their next cycle, from their
   stored cursors. A page cut short by the window is fetched again;
   re-delivery is idempotent, so that is harmless.
@@ -243,7 +241,7 @@ instead, see [Rolling back a model upgrade](#rolling-back-a-model-upgrade).
 
 How to roll back depends on whether the upgrade has completed: while it runs,
 `recall status` shows an `upgrade:` line, and once it completes `serve.log`
-shows `recall serve: upgrade complete; releasing Slack tail`. Until it
+shows `recall serve: upgrade complete`. Until it
 completes, the old model stays the active model: the database switches to the
 new model only in the upgrade's last step, and the old model's vectors are
 kept until then. Serve reads `model_config.yaml` only when it starts, so every
@@ -376,7 +374,7 @@ plan a full table rebuild before attempting the upgrade.
 
 The path state is always one of the two. When the query path is
 `not_operational`, every mode it refuses fails with the path's reason. In open
-mode (which includes a legacy-only install) that is every mode. In a connector
+mode that is every mode. In a connector
 deployment whose embedder alone is down, browse and lexical keep serving
 (see [Query modes while the query path is down](#query-modes-while-the-query-path-is-down)).
 The query path still reports `not_operational` with the embedder's reason
@@ -396,7 +394,7 @@ reported down with that dependency's usual reason string (a panicking upgrade
 probe reads as no upgrade in progress), and the panic is written with a stack
 to stderr — `recall serve`'s, or the one-shot command's — as
 `recall availability: recovered panic in <probe> probe: <value>`, where
-`<probe>` is `database`, `embedder`, `chunker`, `tail`, `upgrade`,
+`<probe>` is `database`, `embedder`, `chunker`, `upgrade`,
 `connector health`, or `supervisor`. The `supervisor` probe reads the
 [supervisor block](../reference/surfaces.md#supervisor-block); when it panics
 or does not finish within the probe timeout, the block reads
@@ -494,7 +492,7 @@ admin
 ### Poster and membership reads keep answering
 
 `recall poster list|get|lookup` and `recall_poster_list|get|lookup` answer
-whenever the database is readable. Embedder, chunker, tail, connector and
+whenever the database is readable. Embedder, chunker, connector and
 upgrade state do not affect them (a name lookup never calls the embedder),
 and the query-path state `recall status` reports does not apply to them: they
 keep answering throughout an upgrade and while the query path is
@@ -520,10 +518,10 @@ membership reads answer alongside browse and lexical (see
 Which retrieval modes a `not_operational` query path still serves depends on
 the deployment kind and on why the path is down.
 
-#### Open and legacy-only installs: all modes fail together
+#### Open mode: all modes fail together
 
-In open mode, which includes a legacy-only install (no connector instance
-configured), every retrieval mode (browse, lexical, semantic, hybrid) returns
+In open mode (no connector instance configured), every retrieval mode
+(browse, lexical, semantic, hybrid) returns
 the same refusal reason whenever the query path is down, whatever the reason.
 A caller cannot keep lexical retrieval serving while semantic is broken.
 
@@ -579,10 +577,10 @@ serve start; a one-shot `recall query` resolves the kind on each invocation.
 
 | Failure condition | Query path | Ingest path | Notes |
 |-------------------|-----------|-------------|-------|
-| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. Open and legacy-only installs refuse every query mode. A connector deployment (database available, no upgrade) serves browse and lexical, refuses semantic and hybrid, and lists `query_modes_served` in status ([Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)). |
+| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. Open mode refuses every query mode. A connector deployment (database available, no upgrade) serves browse and lexical, refuses semantic and hybrid, and lists `query_modes_served` in status ([Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)). |
 | Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. "not_operational" means the ingest pipeline is not draining — events are being durably queued, not dropped. The queue drains once the chunker recovers. |
 | Chunker or embedder up but refusing a chunk or summary row's requests (e.g. a prompt over the chunker's context) | `operational` | `operational` | Not shown in status; other rows keep draining. Chunk rows work around the refusal and complete; a summary row is marked failed after 3 refusals of its own. A sidecar that refuses every request fails no row: the rows wait until it is fixed. See [Chunk and summary worker log lines](setup.md#chunk-and-summary-worker-log-lines). |
-| Slack tail down (disconnected or gap repair running) | `operational` | `not_operational` — reason: `ingest tail unavailable` | Query is unaffected. On tail reconnect, gap repair runs before live events are dispatched; the ingest path returns to `operational` once both the tail is connected and gap repair has completed. Every reconnect counts, including the one Slack asks for every few hours to refresh the connection, so even a healthy deployment reads `ingest tail unavailable` from each such drop until that reconnect's gap repair completes. Does not apply when at least one connector instance is configured (enabled or not) and the legacy Slack tail is [not configured](#when-the-legacy-slack-tail-is-configured). |
+| No connector instance configured (open mode, a config error, or a connector deployment whose `connectors.yaml` lists no instance) | `operational` | `not_operational` — reason: `no ingest source configured` | Query is unaffected. Nothing ingests until an instance is declared in [`connectors.yaml`](setup.md#3a-connectorsyaml-and-the-jsonl-format) (or, under a config error, the file is fixed) and serve restarts. A deployment with at least one instance configured, enabled or not, never reports it. |
 | Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`, for admin and in open mode only; every other caller in a connector deployment gets the bare `upgrade in progress` ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). The `upgrade` field in the status JSON carries `{in_progress, done, total}`, or `{in_progress}` alone for those callers. |
 | Connector instance credentials refused (`auth`) | `operational` | `not_operational` — reason: `connector instance "<name>": auth error` | Indexed data stays queryable. The instance retries at most once every 5 minutes, re-reading the secrets file, and resumes on its own once the token is fixed; no restart is needed ([Connector health and backfilling](#connector-health-and-backfilling)). |
 | Connector instance rate limited | `operational` | `operational`, unless no successful cycle within 5 minutes | Status shows `rate_limited` while the instance waits out the source's retry instruction ([Connector health and backfilling](#connector-health-and-backfilling)). |
@@ -592,9 +590,9 @@ serve start; a one-shot `recall query` resolves the kind on each invocation.
 
 When the chunking backend is unavailable, the ingest path is reported as
 `not_operational`. This means the chunk-and-embed pipeline is not processing
-the pending-work queue — not that new events are being lost. The Slack tail
-continues to accept new messages and enqueue them durably. Once the chunker
-recovers, the queue drains.
+the pending-work queue — not that new events are being lost. Connector
+instances continue to store new messages and enqueue them durably. Once the
+chunker recovers, the queue drains.
 
 ### Reason strings
 
@@ -604,7 +602,7 @@ The exact reason strings emitted are:
 |----------|-------|
 | Embedder down | `embedding backend unavailable` |
 | Chunker down | `chunking backend unavailable` |
-| Tail down | `ingest tail unavailable` |
+| No connector instance configured | `no ingest source configured` |
 | Database unavailable | `database unavailable` |
 | Upgrade in progress (no count yet, or counts withheld from the caller) | `upgrade in progress` |
 | Upgrade in progress (with count; admin and open mode only) | `upgrade in progress: re-embedded X of Y` |
@@ -613,9 +611,12 @@ The exact reason strings emitted are:
 | Connector instance with no successful cycle within 5 minutes, health recorded | `connector instance "<name>": no successful cycle within 5 minutes (state <state>)` |
 | Connector health could not be read | `connector health unavailable` |
 
-The `ingest tail unavailable` reason does not apply when at least one connector
-instance is configured (enabled or not) and the legacy Slack tail is
-[not configured](#when-the-legacy-slack-tail-is-configured).
+`no ingest source configured` applies to the ingest path only, when no
+connector instance is configured: in open mode, under a config error (whose
+instances are unknown), and in a connector deployment whose `connectors.yaml`
+lists no instance. Upgrade, database, embedder and chunker reasons each name
+the ingest path before it. A deployment with at least one instance
+configured, enabled or not, never reports it.
 
 The four connector reasons apply to the ingest path only, in a connector
 deployment. The three per-instance reasons name enabled instances only;
@@ -626,24 +627,10 @@ instance's health failed, timed out or panicked. The ingest path carries one
 reason, chosen in this order:
 
 1. The reasons above the connector rows (database, embedder, chunker,
-   upgrade, tail) win over every connector reason.
+   upgrade, no ingest source) win over every connector reason.
 2. Otherwise `connector health unavailable`, when the read failed.
 3. Otherwise the first enabled instance, by name, that forces a reason. For
    one instance, `auth error` wins over `no successful cycle within 5 minutes`.
-
-#### When the legacy Slack tail is configured
-
-The legacy Slack tail is configured when `RECALL_SLACK_APP_TOKEN` or
-`RECALL_SLACK_BOT_TOKEN` is set to a non-blank value in the environment of the
-process reporting status: `recall serve` for `recall_status`, the `recall
-status` process itself for the CLI. It is the same check `recall serve` uses to
-decide whether to start the tail. A one-shot `recall status` run from a shell
-that exports either token therefore applies the tail signal, and, having no
-live tail, reports `ingest tail unavailable`, even when supervised serve runs
-without the tokens. A new install sets neither: the Slack connector needs
-only its user token in the secrets file
-([legacy appendix](setup.md#appendix-legacy-socket-mode-tail-not-needed-for-new-installs)).
-If a shell exports either, unset it there.
 
 These strings are identical across both surfaces (CLI, MCP). The
 query-refusal gate uses the same constants as the status surface, so

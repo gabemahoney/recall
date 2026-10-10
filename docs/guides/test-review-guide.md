@@ -41,8 +41,8 @@ meaningful. Coverage comes from cases, not test count.
 - [ ] **No corpus literals (SR-10.1).** Scope: the testkit acceptance
       corpus. Corpus references go through testkit named constants.
 - [ ] **Core reads pass `testkit.OpenVisibility` (SR-18.2).** In-process
-      calls to `core.Query`, `core.QueryPage`, `core.QueryPageStateDir`
-      or `serve.ForgetSlackChannel` with the open decision pass
+      calls to `core.Query`, `core.QueryPage`, `core.QueryPageStateDir`,
+      `core.Annotate` or `core.AnnotateStateDir` with the open decision pass
       `testkit.OpenVisibility`, not an ad hoc `core.OpenVisibility()`.
       Restricted and empty decisions are built only through
       `core.RestrictedVisibility`, from testkit constants or the test's

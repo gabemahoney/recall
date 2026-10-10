@@ -49,7 +49,6 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/supervisorfake"
@@ -362,16 +361,17 @@ func envRequireExactAllowlists(t *testing.T, tc envCase) {
 	t.Helper()
 	variant, libDir, secretsFile, pinnedNames := tc.variant, tc.libDir, tc.secretsFile, tc.received
 	// Sentinels in the supervisor's environment that no child may get: an
-	// arbitrary variable, each Slack token variable (the Socket Mode app
-	// and bot tokens and the backfill token; token-shaped, generated now),
-	// the model-hub variables and a device restriction.
+	// arbitrary variable, each variable of the removed legacy Slack tail
+	// and backfill (b.u26, testkit.LegacySlackEnvVars), which an upgraded
+	// host's environment may still hold (token-shaped, generated now), the
+	// model-hub variables and a device restriction.
 	type sentinel struct{ name, value string }
 	sentinels := []sentinel{
 		{envArbitraryVarName, envGenerated(t, "arbitrary-")},
-		{slack.AppTokenEnvVar, envGenerated(t, slack.AppTokenPrefix)},
-		{slack.BotTokenEnvVar, envGenerated(t, slack.BotTokenPrefix)},
-		{slack.BackfillTokenEnvVar, envGenerated(t, slack.BotTokenPrefix)},
 		{supervise.EmbedderDeviceEnvVar, envGenerated(t, "sentinel-device-")},
+	}
+	for _, name := range testkit.LegacySlackEnvVars {
+		sentinels = append(sentinels, sentinel{name, envGenerated(t, testkit.SlackBotTokenPrefix)})
 	}
 	for _, name := range envHubVars {
 		sentinels = append(sentinels, sentinel{name, envGenerated(t, "/sentinel-hub-")})

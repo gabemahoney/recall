@@ -367,7 +367,7 @@ func (c *Connector) TakeRequestCounts() []ingest.RequestCount {
 }
 
 // ExternalID composes a message's external ID, channelID:ts (SR-1.3),
-// with the legacy mapping's helper (slack.ExternalID), after checking
+// with the shared mapping helper (slack.ExternalID), after checking
 // that both parts are composable native IDs.
 func (c *Connector) ExternalID(conversationID, messageID string) (string, error) {
 	for _, id := range []string{conversationID, messageID} {

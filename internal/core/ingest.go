@@ -57,11 +57,11 @@ import (
 type IngestSink struct {
 	s *store.Store
 	// ingest is the SR-8 ingest-refusal gate consulted at the top of
-	// every Emit call (E15 D4). Nil is legal — tests and pre-E14
-	// callers that build a sink directly skip the gate. Surface wiring
-	// (serve.Runtime.NewIngestSink) sets it once availability is
-	// assembled so the tail's dispatcher, cold-start backfill, and
-	// gap-repair all inherit the SAME refusal decision.
+	// every Emit call and every connector message (E15 D4). Nil is
+	// legal — tests and in-process loaders that build a sink directly
+	// skip the gate. Serve's wiring (serve.Runtime.SetSinkAvailability)
+	// sets it once availability is assembled, before the connector
+	// scheduler starts.
 	ingest IngestChecker
 }
 
@@ -90,13 +90,10 @@ func NewIngestSink(s *store.Store, opts ...IngestSinkOption) *IngestSink {
 	return sink
 }
 
-// SetIngestAvailability late-binds the SR-8 ingest-refusal gate on a
-// sink after construction. cmd/recall/serve.go builds the runtime's
-// canonical ingest sink BEFORE the availability provider is assembled
-// (the provider needs the tail composite, which is wired later), so
-// the seam has to be a setter — not another constructor option. Safe
-// to call from serve wiring before any Emit fires; not safe under
-// concurrent Emit.
+// SetIngestAvailability binds the SR-8 ingest-refusal gate on a sink
+// after construction (serve.Runtime.SetSinkAvailability). Safe to call
+// from serve wiring before any Emit fires; not safe under concurrent
+// Emit.
 func (c *IngestSink) SetIngestAvailability(g IngestChecker) {
 	if c == nil {
 		return
@@ -115,11 +112,7 @@ func (c *IngestSink) Emit(ctx context.Context, ev ingest.Event) error {
 	// SR-8 ingest-refusal gate (E15 D4). The SAME reason string every
 	// other ingest entry point surfaces — "upgrade in progress" in
 	// particular — refuses the event before any store touch. On
-	// refusal the ingester's supervisor sees *IngestRefusalError; the
-	// upstream tail is expected to be stopped for the duration of the
-	// window (D5), so a hit here is the belt-and-braces path for any
-	// caller that reached Emit while the durable state says "in
-	// progress" (backfill, gap repair, tests).
+	// refusal the caller sees *IngestRefusalError.
 	if err := checkIngestGate(ctx, c.ingest); err != nil {
 		return err
 	}

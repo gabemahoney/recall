@@ -15,7 +15,7 @@ package main
 // Covered:
 //   - every runnable command outside `supervise` (query, annotate,
 //     status, serve, mcp-stdio, the poster and conversation leaves,
-//     ingest slack forget, secrets check-exposure, the hidden install
+//     secrets check-exposure, the hidden install
 //     helper, and the secrets and install groups, whose body prints
 //     help), given --state-dir empty (an empty argument or the `=` form),
 //     spaces only or a tab, before or after the command: exit 1, exactly
@@ -25,7 +25,7 @@ package main
 //     database and no invocation-log row;
 //   - that table covers the wired tree: every runnable command outside
 //     `supervise` has a row, and every other command (bare recall and the
-//     poster, conversation, ingest and ingest slack groups, which have no
+//     poster and conversation groups, which have no
 //     body) has a row of the help table, so a command added later fails
 //     here until it is covered;
 //   - those commands with no body run nothing, so they print the same
@@ -151,7 +151,6 @@ func commandsSDF(port int) []commandSDF {
 		{name: "poster lookup", args: []string{"poster", "lookup", testkit.NameLookupQueryLadder}},
 		{name: "poster conversations", args: []string{"poster", "conversations", testkit.ContractPosterID}},
 		{name: "conversation members", args: []string{"conversation", "members", testkit.NonexistentConversation}},
-		{name: "ingest slack forget", args: []string{"ingest", "slack", "forget", testkit.NonexistentConversation}},
 		// The secrets and install groups have a body (it prints help), so
 		// they are checked like any other runnable command.
 		{name: "secrets", args: []string{"secrets"}},
@@ -172,8 +171,6 @@ var groupsSDF = []struct {
 	{"bare recall", []string{}},
 	{"poster", []string{"poster"}},
 	{"conversation", []string{"conversation"}},
-	{"ingest", []string{"ingest"}},
-	{"ingest slack", []string{"ingest", "slack"}},
 }
 
 // TestStateDirFlag_EmptyValueRefusedWritingNothing: every command refuses

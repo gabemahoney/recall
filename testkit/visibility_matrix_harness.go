@@ -34,8 +34,8 @@ package testkit
 // file holding a run-time admin secret (WriteSecretsFile, outside the
 // state directory), a fake llama-server (StartFakeLlamaServer) for the
 // chunker endpoint, and the serve process. The embedder is the fake tier
-// sanitisedServeEnv primes; the legacy Slack tail is unconfigured. Serve
-// runs ConnectorsSingleCycle at ConnectorsServeCycleInterval. Nothing is
+// sanitisedServeEnv primes. Serve runs ConnectorsSingleCycle at
+// ConnectorsServeCycleInterval. Nothing is
 // shared between two deployments, so callers run with t.Parallel().
 //
 // Every child, serve or CLI, gets sanitisedServeEnv plus MatrixDeployment
@@ -140,7 +140,6 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -252,8 +251,8 @@ type MatrixDeployment struct {
 	SourcePath string
 
 	// Env is what every serve and CLI child gets after
-	// sanitisedServeEnv: the fake llama-server endpoint, the unconfigured
-	// Slack tail, the query-log switch and the secrets file's pins.
+	// sanitisedServeEnv: the fake llama-server endpoint, the query-log
+	// switch and the secrets file's pins.
 	Env []string
 
 	// Secrets is the secrets file; Secrets.AdminSecret is the run-time
@@ -437,9 +436,6 @@ func newMatrixDeployment(tb testing.TB, tmpl *matrixTemplate, queryLog, sourceGo
 	}
 	env := []string{
 		config.LLMEndpointEnvVar + "=" + llama.URL,
-		slack.AppTokenEnvVar + "=",
-		slack.BotTokenEnvVar + "=",
-		slack.BackfillTokenEnvVar + "=",
 		config.QueryLogEnvVar + "=" + queryLogValue,
 	}
 	env = append(env, secrets.Env...)

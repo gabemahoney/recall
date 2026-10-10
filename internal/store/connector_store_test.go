@@ -11,8 +11,7 @@ package store_test
 //
 // Not here: the SR-7 rules (current name, A->B->A ordering, which
 // observations create posters) and the membership complete/incomplete
-// semantics live in internal/core/connector_posters_test.go; the legacy
-// forget lifetime case lives in internal/serve/forget_lifetime_test.go.
+// semantics live in internal/core/connector_posters_test.go.
 
 import (
 	"context"

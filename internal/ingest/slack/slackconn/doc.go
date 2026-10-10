@@ -1,9 +1,9 @@
 // Package slackconn is the Slack connector (SR-5): an ingest.Connector
 // for one `kind: slack` instance of connectors.yaml, reading Slack only
-// through the Web API with a user token. It is separate from the legacy
-// Socket Mode tail (package slack, its parent directory): it shares no
-// code path, token or variable with it, and RECALL_SLACK_APP_TOKEN,
-// RECALL_SLACK_BOT_TOKEN and RECALL_SLACK_TOKEN play no part in it.
+// through the Web API with a user token. It maps messages with the
+// helpers of package slack, its parent directory: the closed skip list
+// (slack.IsSkippedMessage), the external ID (slack.ExternalID) and ts
+// parsing (slack.ParseTS). See History and threads.
 //
 // # Access (SR-5.1)
 //
@@ -142,11 +142,11 @@
 // # History and threads (SR-5.4, SR-2.2, SR-4.5, SR-1.3)
 //
 // Messages map to contract messages as mapping.go describes: the ID is
-// the ts, the external ID channelID:ts (the legacy mapping's
-// slack.ExternalID), a reply's thread root its thread_ts, a root's its
-// own ts. Skipped messages (slack.IsSkippedMessage: the closed skip
-// list and the no-content rule) are never emitted, so they are the only
-// messages left out of the fetched count.
+// the ts, the external ID channelID:ts (slack.ExternalID), a reply's
+// thread root its thread_ts, a root's its own ts. Skipped messages
+// (slack.IsSkippedMessage: the closed skip list and the no-content rule)
+// are never emitted, so they are the only messages left out of the
+// fetched count.
 //
 // Each Fetch is one step of a walk over history (history.go): one
 // conversations.history page, bounded by explicit oldest and latest

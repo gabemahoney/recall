@@ -4,14 +4,16 @@ package main
 // SR-15.1).
 //
 // In every connector deployment, enforced or disabled, and whenever a
-// recall config file is invalid, every `recall ingest …` command requires
-// admin. The rule is core's (core.Deployment.AuthorizeOperator); this
-// file applies it to the command tree.
+// recall config file is invalid, every command under a command carrying
+// requiresAdminAnnotation requires admin. The rule is core's
+// (core.Deployment.AuthorizeOperator); this file applies it to the
+// command tree. No registered command carries the annotation;
+// admingate_test.go exercises the gate over a synthetic tree.
 //
 // # One registration-time mechanism
 //
-// A command carrying requiresAdminAnnotation (today `recall ingest`)
-// puts its whole subtree behind the gate. installAdminGate walks the
+// A command carrying requiresAdminAnnotation puts its whole subtree
+// behind the gate. installAdminGate walks the
 // wired tree once, at registration, and wraps the RunE (or Run) of every
 // runnable command under an annotated ancestor with requireOperatorAdmin,
 // so a leaf added to the subtree later is gated with no code at its
@@ -60,8 +62,8 @@ import (
 )
 
 // requiresAdminAnnotation marks a command whose subtree is admin-only in
-// connector deployments and under a config error (installAdminGate). Set
-// by `recall ingest`.
+// connector deployments and under a config error (installAdminGate). No
+// registered command sets it.
 const requiresAdminAnnotation = "recall/requires-admin"
 
 // installAdminGate wraps every runnable command under a command carrying

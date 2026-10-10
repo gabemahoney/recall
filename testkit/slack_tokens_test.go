@@ -9,15 +9,13 @@ package testkit
 // Not here: writing tokens to a secrets file and rotating them
 // (secrets_test.go), the fake Slack Web API that accepts them
 // (testkit/fakeslack), and the connector's own structural token check
-// (internal/ingest/slack).
+// (internal/ingest/slack/slackconn).
 
 import (
 	"fmt"
 	"regexp"
 	"strings"
 	"testing"
-
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 )
 
 // slackTokenBodyPattern is the `<digits>-<digits>-<digits>-<hex>` body
@@ -54,8 +52,8 @@ func TestNewSlackUserToken_Shape(t *testing.T) {
 func TestNewSlackWrongShapeToken_Shapes(t *testing.T) {
 	t.Parallel()
 	shapes := map[SlackTokenShape]func(v string) bool{
-		SlackTokenBot: tokenShape(slack.BotTokenPrefix).MatchString,
-		SlackTokenApp: tokenShape(slack.AppTokenPrefix).MatchString,
+		SlackTokenBot: tokenShape(SlackBotTokenPrefix).MatchString,
+		SlackTokenApp: tokenShape(SlackAppTokenPrefix).MatchString,
 		SlackTokenEmpty: func(v string) bool {
 			return v == ""
 		},

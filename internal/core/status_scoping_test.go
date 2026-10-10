@@ -595,7 +595,7 @@ func assertUpgradeSS(t *testing.T, got, prov availability.Status, counts bool) {
 
 // e15statusAggregatedSS is a provider status Aggregate computes, with
 // the supervisor and connector blocks: the database up or down as given,
-// the embedder as given, the chunker and tail up, and an upgrade with
+// the embedder as given, the chunker and ingest source up, and an upgrade with
 // counts in progress when upgrading.
 func e15statusAggregatedSS(dbUp bool, embedder availability.ProbeResult, upgrading bool) func() availability.Status {
 	return func() availability.Status {

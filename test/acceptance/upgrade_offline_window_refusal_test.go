@@ -410,9 +410,9 @@ func assertPostCompletionCLIStatus(t *testing.T, ctx context.Context, h *testkit
 		t.Errorf("post-completion CLI status: Query.State = %q reason=%q; want operational",
 			cli.Query.State, cli.Query.Reason)
 	}
-	// Ingest may still be down (tail-down or gap-repair pending) —
+	// Ingest may still be down (open mode has no ingest source) —
 	// SR-4.2's post-completion clause is about the UPGRADE gate
-	// lifting, not the tail health. Any non-upgrade Ingest reason
+	// lifting, not the ingest path. Any non-upgrade Ingest reason
 	// is acceptable here; only guard against the upgrade reason
 	// leaking through.
 	if strings.Contains(cli.Ingest.Reason, availability.ReasonUpgradeInProgress) {

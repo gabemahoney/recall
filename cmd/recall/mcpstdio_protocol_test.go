@@ -359,7 +359,7 @@ func startRecallSurface(t *testing.T) int {
 	if _, err := rt.ResolveDeployment(ctx, core.DeploymentConfig{}); err != nil {
 		t.Fatalf("ResolveDeployment: %v", err)
 	}
-	probes := rt.BuildAvailabilityProbes(nil, io.Discard)
+	probes := rt.BuildAvailabilityProbes(io.Discard)
 	rt.Availability = probes
 	srv := mcp.New(0, buildMCPDeps(rt, probes, io.Discard, false, nil))
 

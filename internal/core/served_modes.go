@@ -23,12 +23,12 @@ package core
 //
 //   - A connector deployment is enforced or disabled alike (SR-13.1):
 //     the kind, never the visibility decision, decides.
-//   - Open mode includes every legacy-only install: an embedder outage
-//     there still refuses every mode together, as at 237ea59 (SR-17).
+//   - In open mode an embedder outage still refuses every mode
+//     together, as at 237ea59 (SR-17).
 //   - Under a config error the mode is undetermined and the caller
 //     checks refuse every read anyway (SR-11.3 step 1), so nothing is
 //     served while the query path is down.
-//   - A chunker or tail outage never makes the query path not
+//   - A chunker outage never makes the query path not
 //     operational (the aggregator's matrix), so it never removes a mode.
 //   - Semantic and hybrid need the embedder; browse and lexical never
 //     call it. A hybrid query is never run as lexical: an unserved mode

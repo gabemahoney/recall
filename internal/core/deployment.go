@@ -41,9 +41,8 @@ package core
 //     not touched, and the outcome is never treated as open or
 //     disabled.
 //
-// visibility.yaml never sets or affects the latch. The legacy Slack tail
-// never counts, and no environment variable (the Slack credentials
-// included) is read.
+// visibility.yaml never sets or affects the latch, and no environment
+// variable is read.
 //
 // # Extension
 //
@@ -222,8 +221,8 @@ func (d Deployment) readsSecretsFile() bool {
 // (always a connector or open deployment: serve refuses to start under
 // a config error), and the CLI commands that resolve a caller (query,
 // annotate, status, poster conversations, conversation members, and
-// every `ingest …` command through its admin gate, AuthorizeOperator) on
-// every invocation. The binding writes
+// every command behind the admin gate, admingate.go) on every
+// invocation. The binding writes
 // AdminSecret.Message, when non-empty, to its stderr; a rejected or
 // insecure secret leaves admin disabled and is never an error.
 func (d Deployment) LoadAdminSecret(stateDir string) Deployment {
@@ -484,9 +483,9 @@ func EnforcementLatchStateDir(ctx context.Context, stateDir string) (Enforcement
 
 // resolvedDeployment combines a valid configuration and the latch. A
 // multi-poster source (a configured instance, enabled or not, or the
-// latch) makes a connector deployment; the legacy tail never counts.
-// visibility.yaml decides only what a connector deployment's mode and
-// conditions are, never whether it is one.
+// latch) makes a connector deployment. visibility.yaml decides only
+// what a connector deployment's mode and conditions are, never whether
+// it is one.
 func resolvedDeployment(cfg DeploymentConfig, latch store.EnforcementLatch) Deployment {
 	d := Deployment{Kind: DeploymentOpen, Config: cfg, Latch: EnforcementLatch(latch)}
 	if cfg.Connectors.Configured() || latch.Set {

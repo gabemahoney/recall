@@ -48,8 +48,7 @@ place they meet, and only until the gate has run.
 
 `core.Query`, `core.QueryPage`, `core.QueryPageStateDir`,
 `core.Annotate` and `core.AnnotateStateDir` take the decision as a
-required parameter, as does the operator forget path
-(`serve.ForgetSlackChannel`). Given no decision, each returns
+required parameter. Given no decision, each returns
 `*core.MissingVisibilityError` (which unwraps to
 `core.ErrVisibilityMissing`) and reads no data. Its text is fixed and
 carries no message-derived data and no conversation identifier. It is
@@ -123,8 +122,8 @@ environment variables and Slack credentials included, is an input.
     warning; status carries it in-band, so stdout, `--json` and MCP
     results stay identical across surfaces.
 
-The legacy Slack tail never counts. Legacy items, a running tail or
-Slack credentials never make a directory a connector deployment.
+Legacy Slack items (source `slack`, which an older database may still
+hold) never make a directory a connector deployment.
 
 ### `visibility.yaml`
 
@@ -234,9 +233,9 @@ declares at least one instance sets it: serve at start, and one-shot
 `query`, `annotate`, `status` and the membership reads (`poster
 conversations`, `conversation members`) on every invocation. Setting it again
 changes nothing; its time is the first set. The poster reads'
-disabled-mode check, the admin check on every `recall ingest …`
-command, and the operator's secrets-exposure check evaluate read-only
-and never set it.
+disabled-mode check, the CLI admin gate
+([The admin check](#the-admin-check)), and the operator's
+secrets-exposure check evaluate read-only and never set it.
 
 The latch is never cleared. Removing `connectors.yaml`, or every
 instance from it, never returns the directory to open mode. A config
@@ -454,100 +453,51 @@ What a refusal carries:
   annotate's payload checks are core's and run after its admin-only
   check, the gate and the ingest gate (§8).
 
-Operator commands do not pass this gate; they pass their own admin
-check ([Operator commands](#operator-commands)), the check annotate
-also takes (§8).
+### The admin check
 
-### Operator commands
+`core.Deployment.AuthorizeOperator`
+([`internal/core`](../../internal/core/operator.go)) decides whether a
+caller may take an admin-only action. Annotate is the only shipped
+action that takes it (§8): core's annotate runs it on both surfaces,
+and the CLI `annotate` binding also runs it before its early
+caller-gate check. Its one other caller, the CLI admin gate (below),
+gates no registered command.
 
-Every `recall ingest …` command (today `ingest slack forget`) passes one
-check, `core.Deployment.AuthorizeOperator` in
-[`internal/core`](../../internal/core/operator.go), before its body
-runs (annotate takes the same check on both surfaces, §8):
-
-- **Open mode.** Every call proceeds. The declaration is ignored, the
-  secrets file is not read, and output and exit codes are unchanged.
+- **Open mode.** Every call proceeds. The declaration is ignored and
+  the secrets file is not read.
 - **Connector deployment, enforced or disabled, or a config error.**
   A config error is any invalid recall config file, an invalid pair, or
   a missing `connectors.yaml` over instance data. Only a declaration
   equal to the admin secret, with the secret's state `present`
   ([Secrets](engineering-best-practices.md#secrets)), proceeds. Every
-  other call, declared or not, a wrong admin secret included, is
-  refused with `admin caller required`. Disabled mode does not open the
-  commands to everyone. Unlike step 1 of the
-  [refusal order](#the-refusal-order), a config error does not refuse
-  admin: admin may run an operator command to repair the state
-  directory.
+  other call, declared or not, a wrong admin secret included, gets
+  `*core.OperatorRefusalError`, the fixed text `admin caller required`,
+  which never echoes the declared value or says why it did not match.
+  Disabled mode does not open the check to everyone. Under a config
+  error admin passes this check, and step 1 of the
+  [refusal order](#the-refusal-order), which annotate takes next,
+  refuses it.
 - **Zero or unknown deployment kind.** Fails closed with the same
   refusal.
 
-The check reads nothing itself. Before it runs, the CLI resolves the
-state directory and the deployment read-only (no latch is set, and no
-database is created, migrated or written) and, in a connector
-deployment or under a config error, loads the admin secret through the
-CLI's secrets-file loader. A rejected or insecure secrets file writes
-its fixed message line to stderr before the refusal. A failure to
-resolve the state directory or the deployment fails the call closed
-with that error.
+The check reads nothing: the binding resolves the deployment and loads
+its admin secret first. A deployment whose secret was not loaded has
+admin disabled, so the check refuses everyone. A refusal is not an
+invocation-log rejection. `internal/core/operator_test.go` pins the
+check over every deployment kind, secret state and caller.
 
-What a refusal carries:
-
-- **Fixed text only.** The CLI prints `recall: admin caller required`
-  on stderr and exits 1, with nothing on stdout. The text never echoes
-  the declared value or says why a declaration did not match.
-- **Nothing changed.** The command's body never runs, so nothing is
-  deleted and no high-water mark is cleared.
-- **Not an invocation-log rejection.** The five rejection classes are
-  unchanged.
-
-Where the check sits, in order:
-
-1. Cobra's parsing: flags and the positional-argument count, so a
-   missing argument stays a `cli_parse` rejection.
-2. The root pre-run.
-3. The refusal of a `--state-dir` given with an empty or whitespace-only
-   value (see the [global flags](../reference/surfaces.md#cli-recall)).
-   `buildRootCmd` installs that check last, so it wraps the other two
-   and runs before anything resolves the state directory.
-4. The caller-flag validation, which resolves the declaration, as it
-   does for the reads.
-5. The admin check.
-6. The command's own body: argument validation, state access and any
-   store open.
-
-It is not the read gate: steps 3 to 6 of the
-[refusal order](#the-refusal-order) never apply, and the check reads no
-poster or membership record.
-
-The mechanism is an annotation on the `ingest` command. At
-registration, `installAdminGate` walks the command tree and wraps every
-runnable command under an annotated ancestor, so a leaf added to the
-subtree later is gated with no code at its definition. No non-root
-persistent pre-run hook is used; `TestNoNonRootPersistentPreRun`
-(`cmd/recall/persistentprerun_guard_test.go`) guards that, and
+The CLI admin gate (`cmd/recall/admingate.go`) applies the check to
+whole command subtrees. At registration, `installAdminGate` wraps every
+runnable command that carries the `recall/requires-admin` annotation or
+sits under one that does, so `requireOperatorAdmin` runs the check
+before the command's body. No registered command carries the
+annotation.
 `TestInstallAdminGate_GatesEveryRunnableUnderTheAnnotation`
-(`cmd/recall/admingate_test.go`) checks every runnable command under
-the annotation is gated.
-
-Forget acts on legacy items only. Its enumeration selects source
-`slack`, a reserved name no connector instance may take, so no
-connector item matches, and it never touches a poster, name or
-membership record. Behind the admin check it passes the open decision
-(§12).
-
-The check is pinned by `internal/core/operator_test.go` (every
-deployment kind, secret state and caller),
-`cmd/recall/ingest_admin_gate_test.go` (every caller in every
-connector and config-error state: the exact refusal, empty stdout and
-nothing changed, admin proceeding; every runnable `ingest` command
-refusing; open mode ignoring caller flags),
-`cmd/recall/secrets_readers_test.go` (`ingest` reads the secrets file
-in a connector deployment or under a config error only, its message
-line ahead of the refusal, open mode byte-identical),
-`cmd/recall/rejection_classify_test.go` (a missing positional stays
-`cli_parse`) and
-`test/acceptance/slack_forget_test.go`
-(`TestAcceptance_ForgetChannel_ConnectorDeploymentLegacyOnly`).
+(`cmd/recall/admingate_test.go`) checks, over a synthetic command tree,
+that every runnable command under the annotation is gated, and
+`TestNoNonRootPersistentPreRun`
+(`cmd/recall/persistentprerun_guard_test.go`) guards that no non-root
+persistent pre-run hook is used.
 
 ## 2b. Caller resolution and the visible set
 
@@ -633,10 +583,10 @@ or disabled mode):
   than `membership_max_age`, unless a grant names the conversation;
 - items with no scope, which no key matches (§1), grant or not;
 - items whose (source, scope) matches no connector conversation:
-  legacy Slack tail items (source `slack`, which can never be an
-  instance name), testkit corpus items and any other items already in
-  the database, including those whose scope equals a connector
-  conversation's native ID.
+  legacy Slack items an older database may hold (source `slack`, which
+  can never be an instance name), testkit corpus items and any other
+  items already in the database, including those whose scope equals a
+  connector conversation's native ID.
 
 ### Changes over time
 
@@ -692,11 +642,6 @@ deployment returns its access refusal whatever decision is passed. An
 open decision never bypasses the access gate; it only decides which
 rows a read that passed the gate may see.
 
-The operator forget path has no access gate of its own: the admin
-check on every `recall ingest …` command runs before it
-([Operator commands](#operator-commands)). Its decision is checked
-before argument validation and before the store is opened.
-
 ## 4. One enforcement point
 
 Visibility is enforced in core and in store query construction, and
@@ -707,9 +652,8 @@ read path.
 
 Surface bindings only choose which decision to pass: the serve query
 and annotate closures behind both MCP transports, the CLI `query` and
-`annotate` commands, the operator forget command and the eval
-`score-probe` tool. Each has one seam where the decision is chosen,
-and none computes visibility. Status bindings pass a declaration
+`annotate` commands, and the eval `score-probe` tool. Each has one seam
+where the decision is chosen, and none computes visibility. Status bindings pass a declaration
 instead of a decision (below).
 
 - **Message reads and annotate** pass `core.GatedVisibility` on the
@@ -726,12 +670,9 @@ instead of a decision (below).
   the CLI `status` command) passes the caller's declaration to
   `core.Deployment.StatusAudience`, on serve's start-time deployment or
   the invocation's; core scopes the result (§9).
-- **The paths open by design** pass the explicit open decision: the
-  operator forget command
-  (an operator command over legacy Slack items, whose declaration is
-  read only for the admin check on `recall ingest …`, never for
-  visibility) and `score-probe` (an operator scoring tool over a
-  corpus it seeds itself, with no caller and no connector deployment).
+- **The path open by design** passes the explicit open decision:
+  `score-probe` (an operator scoring tool over a corpus it seeds
+  itself, with no caller and no connector deployment).
 
 The stdio MCP transport is a bridge that forwards tool calls to the
 serve process, so it reaches the same serve closures and holds no
@@ -747,8 +688,8 @@ requires.
 `store.ConversationRestriction` holds these invariants on every store
 primitive that accepts it:
 
-- **Zero value is unrestricted.** Non-caller paths (the workers, gap
-  repair, backfill, propagate, ingest, the upgrade engine) never set it
+- **Zero value is unrestricted.** Non-caller paths (the workers,
+  propagate, ingest, the upgrade engine) never set it
   and read every row. Unrestricted adds no SQL text and no bind
   parameter, so their statements are unchanged.
 - **Restricted-ness is explicit.** It is set by
@@ -859,11 +800,6 @@ These hold on browse, lexical, semantic and hybrid:
   delivers the whole visible population and ends with
   `more_beyond_budget` false (b.im2).
 
-The operator forget path applies the restriction to its enumeration of
-the channel's items, so a channel outside a restricted set behaves
-exactly like a nonexistent channel: nothing is forgotten and the
-high-water mark is untouched.
-
 ## 7. Chunk-leg rules
 
 These hold on the chunkify fold (the item legs' hits folded into chunk
@@ -934,9 +870,9 @@ delivers every visible envelope, and a budget one short ends with
 Annotate is the one message write, and it is admin only: bots are
 read-only on messages (what a bot wants to remember later belongs in
 Topics, a later feature). Both entry points (`Annotate`,
-`AnnotateStateDir`) run the operator-command check,
+`AnnotateStateDir`) run the admin check,
 `core.Deployment.AuthorizeOperator`
-([Operator commands](#operator-commands)), first of all, on every
+([The admin check](#the-admin-check)), first of all, on every
 deployment the call carries (the gated decision's and the
 `WithWriteDeployment` option's):
 
@@ -952,9 +888,8 @@ deployment the call carries (the gated decision's and the
 
 The check reads nothing and runs before the caller gate, the ingest
 gate, request validation and any store access, so a refused annotate
-reads, writes and creates nothing. It carries what an operator-command
-refusal carries: no declared value, no `request_id`, no `query_log` or
-`invocation_log` row. MCP returns the bare text as a tool error; the CLI
+reads, writes and creates nothing. Its refusal carries no declared
+value, no `request_id`, no `query_log` or `invocation_log` row. MCP returns the bare text as a tool error; the CLI
 prints `recall: admin caller required` and exits 1, so the two are
 byte-identical apart from the prefix. The CLI `annotate` takes the check
 early, after loading the admin secret and before its early caller-gate
@@ -1211,21 +1146,21 @@ answered only within the caller's visible conversations.
   the store only after all of these pass, so a refused or invalid call
   creates nothing.
 - **Served whenever the database is readable.** No availability gate
-  applies: the embedder, chunker, tail, connectors and an upgrade do
+  applies: the embedder, chunker, connectors and an upgrade do
   not affect them. They write no `query_log` row and carry no
   `request_id`.
 
 ## 10. Error text
 
-No caller-reachable error on a read path, annotate or the forget path
+No caller-reachable error on a read path or annotate
 carries message-derived data (item text, metadata, author) or the
 source or scope of a conversation the caller cannot see. An error may
 echo caller input (such as the reference in annotate's not-found) only
 where its text is identical for an invisible and a nonexistent item.
 
-Every error constructed or wrapped on the query, chunk, annotate,
-status and forget paths in core, store and serve was audited against
-this rule, and none breaks it:
+Every error constructed or wrapped on the query, chunk, annotate and
+status paths in core, store and serve was audited against this rule,
+and none breaks it:
 
 - the access refusals are fixed config or caller texts, the same for
   every resolution cause, and annotate's admin-only refusal is the fixed
@@ -1285,7 +1220,6 @@ either: every page filters by it under the presenter's decision.
 | MCP query and annotate (serve closures, both transports) and CLI `query`, `annotate` | Pass `GatedVisibility`; in a connector deployment core takes the caller-derived decision per request (§2b), after annotate's admin-only check (§8) | Enforced in core |
 | MCP `recall_poster_conversations`, `recall_conversation_members` (serve closures, both transports) and CLI `poster conversations`, `conversation members` | Pass `GatedVisibility`; core takes the caller-derived decision per request (§9a) | Enforced in core |
 | MCP status (serve closure, both transports) and CLI `status` | Pass the caller's declaration; core builds the audience per request (§9) | Enforced in core |
-| Operator forget (`recall ingest slack forget` → `serve.ForgetSlackChannel` → `ListItemIdentifiersBySourceScopeWithin`) | Enumeration WHERE, behind the admin check on every `recall ingest …` command ([Operator commands](#operator-commands)) | Enforced; admin only in a connector deployment or under a config error, then the command passes open |
 | Eval `score-probe` (`core.Query`) | Passes open | Enforced in core |
 
 The stdio MCP bridge reaches the same serve closures (§4).
@@ -1302,16 +1236,17 @@ it reveals nothing beyond the poster reads below. No other
 message-derived data is read. An envelope with no poster author
 carries no `posters` field. Open mode has no poster records (only
 connector ingest creates them, and a configured connector sets the
-latch), so open-mode output is byte-identical (SR-17); so are
-legacy-only envelopes in a connector deployment.
+latch), so open-mode output is byte-identical (SR-17); so is a
+connector deployment's envelope made only of legacy Slack items (source
+`slack`, which an older database may still hold).
 
 ### Paths that deliberately take no decision
 
 These paths are not caller reads, or return no message-derived data, so
 they take no decision and read through the unrestricted zero value:
 
-- the workers (embed, chunk), gap repair, backfill, propagate, ingest
-  and the upgrade engine;
+- the workers (embed, chunk), propagate, ingest and the upgrade
+  engine;
 - the connector cycle's `ConnectorCore` and `ConnectorInstance`
   operations;
 - the deployment evaluation (`LoadDeploymentConfig`,
@@ -1409,8 +1344,6 @@ they take no decision and read through the unrestricted zero value:
   never widening, restriction before `LIMIT` and KNN, the constituent
   filter, the snapshot readers, and the annotate probe and external-ID
   lookup, including that the probe shares the write transaction.
-- **`internal/serve/forget_visibility_test.go`** pins the operator
-  forget path.
 - **§8's admin-only check** is pinned by
   `internal/core/operator_test.go` (`TestAnnotateAdminOnly_ByMode`:
   every mode, way of carrying the deployment and declaration, a declared
@@ -1553,8 +1486,8 @@ they take no decision and read through the unrestricted zero value:
 - **`internal/core/open_visibility_sites_test.go`** holds
   `TestOpenVisibility_ProductionSites`, a source audit of the module
   that pins every production reference to `core.OpenVisibility`: the
-  caller classification (`classifySteps`), the operator forget command, the eval score probe
-  and testkit's re-export. A new production site fails it until it is
+  caller classification (`classifySteps`), the eval score probe and
+  testkit's re-export. A new production site fails it until it is
   listed with its reason.
 - The open-mode acceptance tests (`test/acceptance`: cross-surface
   parity, MCP annotate and status) pin that the surfaces are unchanged

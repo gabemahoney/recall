@@ -1,9 +1,0 @@
-# SR-8 failure-matrix row: Slack tail down (t3.o7w.yr.sc.wu).
-# The E13 TailConnected + GapRepairComplete composite is false; SR-8
-# D5 gates ingest only. Ingest reports availability.ReasonTailDown
-# ("ingest tail unavailable"); query path stays operational and a
-# lexical query issued during the outage MUST succeed. Uses the same
-# single-item TokenSolo probe as the chunker-down row so the two
-# query-up cases exercise identical successful-query behavior against
-# different fault dependencies.
-{"name":"failure-matrix-tail-down","fault":"tail_down","mode":"lexical","text":"xenolithprobe","expected_status":{"query":{"state":"operational"},"ingest":{"state":"not_operational","reason":"ingest tail unavailable"}},"expected":{"ordering":"set","items":["corp-alpha-solo-token"]}}

@@ -42,7 +42,8 @@ import (
 // The global --principal / --principal-env flags (SR-11.1), the
 // `conversation` command group (SR-8.1, whose name widens the command
 // column) and annotate's admin-only note (b.hat) are the extended --help
-// SR-17 allows.
+// SR-17 allows. The `ingest` group (`ingest slack forget`) was removed
+// with the legacy Slack tail (b.u26).
 const rootUsageBlock = "Usage:\n" +
 	"  recall [command]\n" +
 	"\n" +
@@ -51,7 +52,6 @@ const rootUsageBlock = "Usage:\n" +
 	"  completion   Generate the autocompletion script for the specified shell\n" +
 	"  conversation Read conversation membership, within the caller's visible conversations\n" +
 	"  help         Help about any command\n" +
-	"  ingest       Operator commands for ingestion pipelines\n" +
 	"  mcp-stdio    Bridge a stdio MCP client to a recall serve MCP surface\n" +
 	"  poster       List and read poster records\n" +
 	"  query        Browse or search items in the recall index\n" +

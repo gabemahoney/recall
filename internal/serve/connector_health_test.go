@@ -1,7 +1,7 @@
 package serve_test
 
-// Connector health and the tail rule as serve wires them into status
-// (SR-14.3).
+// Connector health and the ingest source as serve wires them into
+// status (SR-14.3, b.u26).
 //
 // Scope: what the store-backed health source hands the aggregator (one
 // record per enabled instance, sorted by name; a disabled instance's
@@ -10,13 +10,14 @@ package serve_test
 // stored detail, its free text never passed on; the rate-limited flag
 // and the per-method request counts over the window on the probes'
 // clock), when there is no
-// source (open mode, a config error), and when the tail signal does not
-// apply (no legacy tail configured and at least one instance
-// configured). Each case runs against both providers, the resident
+// source (open mode, a config error), and when the deployment has an
+// ingest source (at least one instance configured, enabled or not).
+// Each case runs against both providers, the resident
 // process's (Runtime.BuildAvailabilityProbes) and the one-shot CLI's
 // (OpenOneshotAvailability with WithOneshotDeployment), so both status
 // surfaces read the same durable rows the same way. Only the connector
-// seam and the tail probe run: the other probes would dial sidecars.
+// seam and the ingest-source signal are read: the other probes would
+// dial sidecars.
 // The connector read runs under healthProbeTimeout, not serve's
 // per-probe deadline, so a read slower than serve's deadline on a loaded
 // host still hands over its records (b.eft).
@@ -42,7 +43,6 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
@@ -60,7 +60,7 @@ type healthProvider func(t *testing.T, s *store.Store, dir string, dep core.Depl
 var healthProviders = map[string]healthProvider{
 	"resident": func(t *testing.T, s *store.Store, _ string, dep core.Deployment) *availability.Probes {
 		rt := &serve.Runtime{Store: s, Deployment: dep}
-		return rt.BuildAvailabilityProbes(nil, io.Discard)
+		return rt.BuildAvailabilityProbes(io.Discard)
 	},
 	"oneshot": func(t *testing.T, _ *store.Store, dir string, dep core.Deployment) *availability.Probes {
 		t.Helper()
@@ -140,13 +140,6 @@ func readHealth(t *testing.T, p *availability.Probes) availability.ConnectorProb
 	return probe.ProbeConnectors(ctx)
 }
 
-// healthClearSlackTokens unsets the legacy tail's credentials, so the
-// tail is not configured.
-func healthClearSlackTokens(t *testing.T) {
-	t.Setenv(slack.AppTokenEnvVar, "")
-	t.Setenv(slack.BotTokenEnvVar, "")
-}
-
 // TestConnectorHealthSource_EnabledInstancesOnly pins the records both
 // providers read. The disabled instance's auth row is ignored although
 // its name sorts first, so the ingest reason names the enabled instance
@@ -165,7 +158,6 @@ func TestConnectorHealthSource_EnabledInstancesOnly(t *testing.T) {
 
 	for surface, provider := range healthProviders {
 		t.Run(surface, func(t *testing.T) {
-			healthClearSlackTokens(t)
 			s, dir := openHealthStore(t)
 			writeHealth(t, s, work, store.HealthUpdate{State: malClass, ErrorDetail: detail, LastSuccessfulCycleAt: healthLastOK})
 			writeHealth(t, s, archive, store.HealthUpdate{State: string(ingest.ClassAuth), LastSuccessfulCycleAt: healthLastOK})
@@ -219,7 +211,6 @@ func TestConnectorHealthSource_LineOnlyForMalformedSource(t *testing.T) {
 	)
 	for surface, provider := range healthProviders {
 		t.Run(surface, func(t *testing.T) {
-			healthClearSlackTokens(t)
 			for _, class := range []ingest.ErrorClass{ingest.ClassSourceUnavailable, ingest.ClassInternal} {
 				s, dir := openHealthStore(t)
 				detail := (&ingest.Error{Class: class, Line: badLine, Detail: "read failed"}).HealthDetail()
@@ -257,7 +248,6 @@ func TestConnectorHealthSource_NoBlockWithoutEnabledInstances(t *testing.T) {
 	for surface, provider := range healthProviders {
 		for _, tc := range deps {
 			t.Run(surface+"/"+tc.name, func(t *testing.T) {
-				healthClearSlackTokens(t)
 				s, dir := openHealthStore(t)
 				writeHealth(t, s, testkit.ConnectorsInstanceDisabled, store.HealthUpdate{State: string(ingest.ClassAuth)})
 
@@ -274,50 +264,41 @@ func TestConnectorHealthSource_NoBlockWithoutEnabledInstances(t *testing.T) {
 	}
 }
 
-// TestTailNotApplicable pins SR-14.3's tail rule on both providers: the
-// tail signal does not apply exactly when the legacy tail is not
-// configured and at least one instance, enabled or not, is. Open mode,
-// a config error and a latch with no instance keep it, so their tail
-// probe still reports ReasonTailDown with no tail running.
-func TestTailNotApplicable(t *testing.T) {
-	const token = "placeholder"
+// TestIngestSourceConfigured pins the ingest-source rule on both
+// providers (b.u26): a deployment has an ingest source exactly when at
+// least one connector instance, enabled or not, is configured. Open
+// mode, a config error (its instances are unknown) and a latch with no
+// instance have none, so their ingest path reports ReasonNoIngestSource,
+// the reason the removed legacy tail's slot now carries.
+func TestIngestSourceConfigured(t *testing.T) {
 	enabled := healthInstance(testkit.ConnectorsInstanceWork, true)
 	disabled := healthInstance(testkit.ConnectorsInstanceDisabled, false)
 	cases := []struct {
-		name              string
-		dep               core.Deployment
-		appToken          string
-		botToken          string
-		wantNotApplicable bool
+		name string
+		dep  core.Deployment
+		want bool
 	}{
-		{"enabled_instance_no_legacy_tail", healthDeployment(enabled), "", "", true},
-		{"only_a_disabled_instance_no_legacy_tail", healthDeployment(disabled), "", "", true},
-		{"instance_and_app_token", healthDeployment(enabled), slack.AppTokenPrefix + token, "", false},
-		{"instance_and_bot_token", healthDeployment(enabled), "", slack.BotTokenPrefix + token, false},
-		{"open_mode_no_legacy_tail", core.Deployment{Kind: core.DeploymentOpen}, "", "", false},
-		{"config_error_no_legacy_tail", core.Deployment{Kind: core.DeploymentConfigError, ConfigError: &config.ConnectorsConfigError{}}, "", "", false},
-		{"latch_without_instances_no_legacy_tail", core.Deployment{Kind: core.DeploymentConnector, Latch: core.EnforcementLatch{Set: true, SetAt: healthLastOK}}, "", "", false},
+		{"enabled_instance", healthDeployment(enabled), true},
+		{"only_a_disabled_instance", healthDeployment(disabled), true},
+		{"open_mode", core.Deployment{Kind: core.DeploymentOpen}, false},
+		{"config_error", core.Deployment{Kind: core.DeploymentConfigError, ConfigError: &config.ConnectorsConfigError{}}, false},
+		{"latch_without_instances", core.Deployment{Kind: core.DeploymentConnector, Latch: core.EnforcementLatch{Set: true, SetAt: healthLastOK}}, false},
 	}
 	for surface, provider := range healthProviders {
 		for _, tc := range cases {
 			t.Run(surface+"/"+tc.name, func(t *testing.T) {
-				t.Setenv(slack.AppTokenEnvVar, tc.appToken)
-				t.Setenv(slack.BotTokenEnvVar, tc.botToken)
 				s, dir := openHealthStore(t)
 
 				p := provider(t, s, dir, tc.dep)
-				if p.TailNotApplicable != tc.wantNotApplicable {
-					t.Fatalf("TailNotApplicable = %v, want %v", p.TailNotApplicable, tc.wantNotApplicable)
+				if p.IngestSourceConfigured != tc.want {
+					t.Fatalf("IngestSourceConfigured = %v, want %v", p.IngestSourceConfigured, tc.want)
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), healthProbeTimeout)
-				defer cancel()
-				// No tail is wired, as in a process with no legacy tail.
 				want := availability.ProbeResult{Up: true}
-				if !tc.wantNotApplicable {
-					want = availability.ProbeResult{Reason: availability.ReasonTailDown}
+				if !tc.want {
+					want = availability.ProbeResult{Reason: availability.ReasonNoIngestSource}
 				}
-				if got := p.ProbeTail(ctx); got != want {
-					t.Fatalf("ProbeTail = %+v, want %+v", got, want)
+				if got := p.ProbeIngestSource(); got != want {
+					t.Fatalf("ProbeIngestSource = %+v, want %+v", got, want)
 				}
 			})
 		}
@@ -341,7 +322,6 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 	ctx := context.Background()
 	for surface, provider := range healthProviders {
 		t.Run(surface, func(t *testing.T) {
-			healthClearSlackTokens(t)
 			s, dir := openHealthStore(t)
 			writeHealth(t, s, work, store.HealthUpdate{State: string(ingest.ClassRateLimited), LastSuccessfulCycleAt: healthLastOK,
 				RateLimited: true, At: healthLastOK})
@@ -400,7 +380,6 @@ func TestConnectorHealthSource_SlowReadKeepsTheRecords(t *testing.T) {
 	const work = testkit.ConnectorsInstanceWork
 	for surface, provider := range healthProviders {
 		t.Run(surface, func(t *testing.T) {
-			healthClearSlackTokens(t)
 			s, dir := openHealthStore(t)
 			writeHealth(t, s, work, store.HealthUpdate{State: availability.ConnectorStateOK, LastSuccessfulCycleAt: healthLastOK})
 			p := provider(t, s, dir, healthDeployment(healthInstance(work, true)))

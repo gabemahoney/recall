@@ -207,9 +207,10 @@ func startStatusHarness(t *testing.T, extraEnv []string) *testkit.ServeHarness {
 // TestStatus_CrossSurfaceEquivalence_Healthy pins the epic parity
 // criterion in the "everything reachable" case: both surfaces
 // return field-identical availability.Status structs, and the query
-// path is operational on every surface. Ingest may be down (a
-// loopback serve process has no Slack tail — ProbeTail reports
-// tail-unavailable), but the state MUST match on both surfaces.
+// path is operational on every surface. The serve runs in open mode,
+// with no connector instance, so nothing ingests: every surface reports
+// the ingest path not_operational with ReasonNoIngestSource (b.u26,
+// which took the removed legacy tail's slot).
 func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 	t.Parallel()
 	llmSrv := startFakeLlamaServer(t)
@@ -248,6 +249,12 @@ func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 	}
 	if baseline.Query.Reason != "" {
 		t.Fatalf("operational query path must carry empty Reason; got %q", baseline.Query.Reason)
+	}
+	wantIngest := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource}
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		if got := statuses[surface].Ingest; got != wantIngest {
+			t.Errorf("surface %q: open-mode ingest path %+v; want %+v (no connector instance, no ingest source)", surface, got, wantIngest)
+		}
 	}
 	assertStatusGoldens(t, testkit.StatusScenarioHealthy, captureStatusOutputs(ctx, t, h), false)
 }

@@ -1,12 +1,14 @@
 package acceptance
 
 // Surface-absence acceptance for slack backfill (E1 subtask
-// t3.o7w.ve.cf.y4).
+// t3.o7w.ve.cf.y4) and the forget command.
 //
 // # What the ticket pins
 //
-// The cold-start hook in internal/serve is the ONLY runtime entry
-// point through which backfill can fire. There must NOT be:
+// The cold-start hook in internal/serve was the ONLY runtime entry
+// point through which backfill could fire; b.u26 removed it, the
+// legacy backfill and the `ingest slack forget` command. There must
+// NOT be:
 //
 //   - a CLI subcommand named "backfill" anywhere in the recall command
 //     tree (at any depth);
@@ -62,38 +64,34 @@ import (
 
 // bannedSurfaceSubstrings is the source-of-truth list of substrings
 // forbidden on the RUNTIME surface — the resident `recall serve`'s
-// MCP tool manifest. Both "backfill" (E1 cold-start; runtime-only, no
-// operator surface) and "forget" (E12 operator prune; CLI-only, no
-// runtime surface) share this pin.
+// MCP tool manifest. Both "backfill" (E1 cold-start, now removed) and
+// "forget" (E12 operator prune, now removed) share this pin.
 //
 // # Why the CLI has its own list
 //
-// The forget command DOES exist on the CLI — the ticket registers it
-// as `recall ingest slack forget <channel-id>` — so the CLI-tree walk
-// must NOT flag "forget" as a substring hit. Only the runtime surface
-// (MCP) holds the "no forget anywhere" invariant. The CLI's separate
-// list therefore continues to ban "backfill" alone: the E1 pin that
-// there is no CLI subcommand named `backfill` (its cold-start hook is
-// unreachable from the operator command tree).
+// Until b.u26 the forget command existed on the CLI, as `recall ingest
+// slack forget <channel-id>`, so the CLI list carved "forget" out. b.u26
+// removed it with the legacy Slack tail and its slackdump backfill, so
+// the CLI list bans both substrings again: no CLI subcommand named
+// `backfill` or `forget` at any depth. The list stays separate so a
+// future runtime-only ban can stay off the CLI.
 //
 // Concretely: this file's TestSlackSurfaceAbsence_MCP iterates
 // bannedSurfaceSubstrings; TestSlackSurfaceAbsence_CLI iterates
-// bannedCLISubstrings — the intentional carve-out for the forget CLI
-// leaf.
+// bannedCLISubstrings.
 var bannedSurfaceSubstrings = []string{
 	"backfill",
 	"forget",
 }
 
 // bannedCLISubstrings is the SUBSET of bannedSurfaceSubstrings whose
-// pin extends to the CLI command tree. "forget" is deliberately
-// absent: the E12 ticket registers `ingest slack forget` as an
-// operator command, so a CLI-tree hit on "forget" is by design and
-// must not fail this suite. Any FUTURE additions to
-// bannedSurfaceSubstrings that ALSO must not appear on the CLI should
-// be added here; additions that are runtime-only stay off this list.
+// pin extends to the CLI command tree: today all of it. Any FUTURE
+// additions to bannedSurfaceSubstrings that ALSO must not appear on the
+// CLI should be added here; additions that are runtime-only stay off
+// this list.
 var bannedCLISubstrings = []string{
 	"backfill",
+	"forget",
 }
 
 // TestSlackSurfaceAbsence_CLI walks the compiled binary's command
@@ -300,10 +298,9 @@ func TestSlackSurfaceAbsence_MCP(t *testing.T) {
 //     iterate zero times and trivially pass) fails HERE;
 //   - an empty bannedCLISubstrings (same trap for the CLI legs) fails
 //     HERE;
-//   - bannedCLISubstrings must stay a strict SUBSET of
-//     bannedSurfaceSubstrings — the CLI carve-out is "some
-//     runtime-banned substrings are also banned on the CLI", never the
-//     reverse.
+//   - bannedCLISubstrings must stay a SUBSET of
+//     bannedSurfaceSubstrings — the CLI list is "runtime-banned
+//     substrings that are also banned on the CLI", never the reverse.
 //
 // The MCP and CLI Test* functions above supply the complementary half
 // of non-triviality: they t.Fatal if the probed surface returns an
