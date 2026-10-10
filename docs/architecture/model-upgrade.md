@@ -1,0 +1,479 @@
+# Model upgrade: startup routing and the upgrade engine
+
+Scope: how `recall serve` decides at startup what to do about the embedding
+model, how it acts on that decision, and how the upgrade engine moves the
+corpus from the active model to the configured one, with the crash safety of
+each step and the invariants that hold it together. Operator steps, the log
+lines an operator sees and the rollback procedure are in the
+[upgrade runbook](../operator/upgrade-and-availability.md#part-1-upgrade-runbook);
+what status, queries and ingest report during the window is in its
+[Part 2](../operator/upgrade-and-availability.md#part-2-availability-semantics);
+what connector ingest and the legacy Slack tail do during the window is in
+[ingester.md §7](ingester.md#7-the-upgrade-window). None of that is repeated
+here.
+
+| File | Owns |
+|------|------|
+| `internal/startup/modelcheck.go` | `DecideStartup`: the routing decision |
+| `cmd/recall/serve.go` | Acting on each route; the engine goroutine; exit posture |
+| `internal/upgrade/engine.go` | `Run`: the engine's stages, third-model handling |
+| `internal/upgrade/enter.go` | `EnterUpgradeMode`: durable entry and resume |
+| `internal/upgrade/enumerator.go` | The resumable corpus cursor |
+| `internal/upgrade/reembed.go` | `ReEmbed`: the batched re-embed loop, `HaltError` |
+| `internal/upgrade/flip.go` | `Flip`, `ErrNothingToFlip`, deferred deletion, `OrphanCleanup`, `CancelPendingUpgrade` |
+| `internal/availability/upgrade_schema.go` | The `upgrade_state` schema, its migration, the row type |
+| `internal/availability/upgrade_writer.go`, `upgrade_reader.go` | The row's only writer and reader |
+| `internal/store/upgrade.go` | Upgrade-side vector writes, deletion by model |
+
+---
+
+## 1. Durable state
+
+Three pieces of database state drive everything below.
+
+- **The active model**: the `active_embedding_model_id` row of
+  `service_metadata`. Every query's KNN filter scores only vectors under it
+  (`store.KNNSearch` is the single construction site), and the ordinary
+  vector writes (`WriteEmbedding`, and `WriteChunk` for a new chunk) refuse
+  any other model. Exactly two
+  production code paths set it: first-run initialization in `DecideStartup`
+  and the flip transaction.
+- **The upgrade-state row**: the `upgrade_state` table holds at most one row
+  (`id = 1`). Its presence with `in_progress = 1` means an upgrade is in
+  progress. It is the upgrade gate: status, the query gate and the ingest
+  gate all read it, in serve and in one-shot CLI commands alike, so the gate
+  holds across processes and across restarts.
+- **Vectors**: rows of the `embeddings` vec0 table, keyed
+  `kind:id:model_id`. Vectors of two models for the same item or chunk sit
+  at different keys and coexist; that is what lets the engine build the new
+  model's index beside the live one.
+
+### The `upgrade_state` row
+
+| Column | Meaning |
+|--------|---------|
+| `id` | Always 1 (`CHECK (id = 1)`); the row is a singleton |
+| `in_progress` | 1 while an upgrade is in progress |
+| `done` | Corpus entries re-embedded and saved, as a position in the enumeration order (§4) |
+| `total` | Items plus chunks within the entry snapshot |
+| `target_model` | The model the upgrade is heading to, recorded at entry; NULL when the row was written before the column existed |
+
+Writers, all in `availability.UpgradeStateSQLWriter`:
+
+- `SetInProgressFor(target, done, total)` rewrites the whole row, target
+  included, in one statement. The engine's entry is its only caller, so the
+  target is recorded in the same transaction that sets `in_progress`.
+- `SetInProgress(done, total)` updates the counters and keeps the recorded
+  target. The re-embed loop's progress ticks and the engine's progress reset
+  use it.
+- `Clear()` deletes the row. Cancelling a pending upgrade uses it.
+- `Flip` deletes the row itself, inside its own transaction (§5).
+
+Schema and migration: the table is not one of the store's numbered
+migrations. Every write runs `EnsureUpgradeStateSchema` inside the
+transaction of that write: it creates the table when absent and adds
+`target_model` to a table that lacks it. Store transactions begin
+`IMMEDIATE`, so the column check and the `ALTER` run under the write lock and
+two processes cannot both add the column. The reader never migrates: a
+missing table or row reads as no upgrade, and a table without
+`target_model` reads with an empty target, the same as a NULL one. That keeps
+`recall status`, which opens the database read-only, working against any
+database. The DDL, table and column names live only in
+`upgrade_schema.go`; nothing else spells them.
+
+---
+
+## 2. Startup routing
+
+`DecideStartup` runs in serve after `model_config.yaml` has been accepted and
+its model probed (a refusal there exits before the database is touched; see
+[Configuration refusal cases](../operator/upgrade-and-availability.md#configuration-refusal-cases)),
+after the store is open and the deployment resolved, and before the Slack
+tail, the connector scheduler and the MCP host start. Its inputs are the
+configured model ID, the recorded active model and the `upgrade_state` row.
+
+Routing does not hold back the runtime's background workers.
+`serve.OpenRuntime`, which opens the store, also starts them (embed, chunk,
+summary, edit-propagate and delete-propagate, each when its dependencies
+resolve), so they are running before `DecideStartup` and keep running on
+every route, through the whole upgrade window. The embed and chunk workers
+write ordinary vectors (`WriteEmbedding` for an item, `WriteChunk` for a new
+chunk), and the propagate workers delete items and chunks.
+
+| `upgrade_state` row | Recorded active model | Route (`startup.Kind…`) | Reason |
+|---------------------|-----------------------|-------------------------|--------|
+| In progress | Set and equal to the configured model | `KindCancelUpgrade` | The operator reverted the config mid-upgrade. Only the flip changes the active model, so the active model never changed; resuming could never finish, because the engine cannot re-embed under, or flip to, the model that is already active. Applies whatever target the row recorded. |
+| In progress | Anything else (differs from the configured model, or unset) | `KindResumeUpgrade` | An interrupted upgrade owns the routing. The engine, not the router, decides whether the saved progress is reusable: it resumes toward the recorded target and restarts from 0 when the config names a third model (§4). |
+| Absent | Unset | `KindFirstRunInit` | Nothing has ever been embedded. `DecideStartup` records the configured model as the active one. This is initialization, not an upgrade: no upgrade state is written. |
+| Absent | Equal to the configured model | `KindNormalStartup` | Config and database agree. |
+| Absent | Differs from the configured model | `KindUpgrade` | The operator changed the model. |
+
+Rules of the decision:
+
+- **The row is checked first.** An in-progress row decides between cancel and
+  resume whatever else holds; first-run, normal and upgrade are reached only
+  without one.
+- **Deciding the resume-versus-restart question in the engine** keeps the
+  upgrade gate up throughout a restart toward a third model: the row is never
+  cleared and re-created.
+- **`DecideStartup` only decides.** First-run initialization's active-model
+  write is its one write. Cancelling is serve's step.
+- **Errors surface.** A failure to read the row or the active model, or to
+  record the first-run active model, is returned and serve exits non-zero.
+  This differs from the availability probes behind status and the query and
+  ingest gates, where an unreadable row reads as no upgrade: routing never
+  guesses.
+- A row in progress with no recorded active model routes to resume, and the
+  engine's precondition (§4) then refuses it. Normal operation never produces
+  that state.
+
+---
+
+## 3. How serve acts on each route
+
+| Route | Serve's action | Fatal (exit non-zero) | Logged, serve continues |
+|-------|----------------|-----------------------|-------------------------|
+| Normal | `upgrade.OrphanCleanup` (§6) | — | Orphan cleanup failure |
+| First-run init | Nothing further | — | — |
+| Cancel | `upgrade.CancelPendingUpgrade` (§5), then a log line built by `cancelledUpgradeSummary` | A cancel error that does not wrap `ErrAbandonedVectorsNotDeleted`: the row is still set, and the next start routes back here | An error wrapping `ErrAbandonedVectorsNotDeleted`: the cancellation took effect, and the next start's orphan cleanup deletes the leftovers |
+| Upgrade, resume | Launch `upgrade.Run` in a goroutine, concurrently with the host | No embedder resolved (a wiring gap; the config probe already passed) | — |
+| Unrecognized kind | — | Always | — |
+
+A `DecideStartup` error is fatal before any route is taken. Every fatal exit
+above happens before the host starts, so nothing has served.
+
+`cancelledUpgradeSummary` names the target the row recorded and says whether
+its partial vectors were deleted, there were none (no re-embed batch had
+committed), or not all were deleted. For a row with no recorded target it
+names the target from the model IDs `CancelPendingUpgrade` deleted. The
+exact lines are in the runbook's
+[rollback section](../operator/upgrade-and-availability.md#during-the-upgrade-return-to-the-old-model).
+
+### The upgrade path
+
+Upgrade and resume set `isUpgradePath`. Cancel does not: by the time serve
+continues past it the row is cleared, so it proceeds like a normal start.
+On the upgrade path:
+
+- **The cold-start Slack backfill is skipped**, so the backfill does not
+  run during the window.
+- **The legacy Slack tail is built paused**, before the engine goroutine
+  starts, so it never dials Slack during the window. Only a `nil` return from
+  `Run` releases it (`Tail.Reconnect`, whose connect triggers gap repair;
+  [ingester.md §7.2](ingester.md#72-the-legacy-slack-tail)). A failed run
+  never releases it; while the row survives, the next start routes to resume
+  and builds it paused again.
+- **The surfaces are up during the window.** The host starts in its own
+  goroutine and answers status; queries and ingest are refused by the
+  availability gate, which reads the row.
+- **The engine goroutine is tracked by the teardown**, so the store never
+  closes under it
+  ([The store closes after its writers stop](ingester.md#serve-posture-the-store-closes-after-its-writers-stop)).
+
+`Run`'s result reaches serve's main select once:
+
+| `Run` returns | Serve |
+|---------------|-------|
+| `nil` (flipped, or nothing to flip) | Logs completion, releases the tail, keeps serving |
+| `*HaltError` (embed backend failure) | Logs `upgrade halted`, shuts down, exits non-zero |
+| Any other error | Logs `upgrade failed ...; shutting down`, shuts down, exits non-zero |
+
+A failure before the flip commits leaves the row set, so the next start
+routes to resume. The one failure after it, the superseded deletion (§6),
+leaves no row, so the next start routes to normal. The engine's error takes
+precedence over a tail or host error as the exit cause. Exiting rather than
+idling is deliberate: a process that cannot finish the upgrade never sits
+refusing every query with no sign of failure.
+
+---
+
+## 4. The upgrade engine
+
+`upgrade.Run(deps, Params{OldModelID, NewModelID})` is the single entry
+point. Serve passes the recorded active model as `OldModelID` and the
+configured model as `NewModelID`. Its stages run in this order:
+
+| Stage | What it does | Durable writes |
+|-------|--------------|----------------|
+| Precondition | Reads the active model. Refuses with an error unless one is recorded and it equals `OldModelID` | None |
+| 0. Progress ownership | Reads the row and lists foreign model IDs (vectors under neither `OldModelID` nor `NewModelID`). When `abandonedTargets` names an abandoned target and `done > 0`, resets `done` to 0 | `SetInProgress(0, total)` |
+| 1. Entry | `EnterUpgradeMode`: captures the snapshot, counts the corpus, decides fresh or resume | `SetInProgressFor(NewModelID, done, total)` |
+| 1b. Foreign deletion | Deletes every foreign model's vectors | Vector deletes |
+| 2. Re-embed | `ReEmbed` from `done` to `total` | Vector batches, then `SetInProgress(done, total)` per batch |
+| 3. Pause seam | Blocks while `RECALL_UPGRADE_PAUSE_BEFORE_FLIP` names a file that does not exist yet (acceptance tests only; unset in production) | None |
+| 4. Flip | `Flip(OldModelID, NewModelID)`: one transaction (§5) | Active model and row |
+| 5. Superseded deletion | `DeleteSupersededVectors(OldModelID)` | Vector deletes |
+
+### The precondition
+
+Stage 0 treats every vector under neither model as foreign and stage 1b
+deletes it, both before the flip's own direction check runs. A run whose
+`OldModelID` is not the active model (active A, old B, new C), or one with no
+active model at all, would therefore delete the live index. `Run` refuses
+both before writing or deleting anything. Old and new both equal to the
+active model is allowed and finishes as nothing to flip; current routing
+never produces it, since the active model configured routes to cancel with
+an in-progress row and to normal without one.
+
+### Entry and resume
+
+`EnterUpgradeMode` captures `MAX(id)` of `items` and `chunks` as snapshot
+caps, then counts rows at or below them: `total` is items plus chunks. It
+does both at every entry, fresh or resume, so the caps and `total` (and the
+status built on it) reflect the corpus as it is at that entry. It resumes,
+keeping `done` (capped at `total`), only when the row is in progress with
+`done > 0` and its recorded target is `NewModelID` or not recorded.
+Otherwise it starts fresh with `done = 0`. Either way it writes the whole row
+with `NewModelID` as the target, so a row with no recorded target gains one
+at its first entry.
+
+Within one run, rows created after the caps were captured are outside the
+pass. A resume captures new caps, so rows created since the previous entry
+join the pass: items at the end of the item segment, which comes before
+every chunk, and chunks at the end of the chunk segment.
+
+### Re-embed with saved progress
+
+The enumerator walks items, then chunks, each in ascending ID within the
+caps, with keyset pages and no read transaction held across pages.
+`SeekTo(done)` positions it so the next entry is stream position `done`.
+
+The seek is by position, not by key. It skips the first `done` entries of
+the corpus as it stands at this entry, within this entry's caps (an `OFFSET`
+query), and the row does not record which entries `done` counted. The seek
+therefore lands on the first entry not yet re-embedded only if the corpus
+below position `done` has not changed since those entries were re-embedded.
+Two changes before a resume shift it:
+
+- **An entry deleted below `done`.** The propagate workers keep running
+  during the window (§2). Each entry they delete below `done` moves the seek
+  one entry further along, past an entry the pass never re-embedded.
+- **Items created since the previous entry, with `done` in the chunk
+  segment.** The new items take positions before every chunk (above), so
+  the seek skips some of them and redoes as many chunks that were already
+  re-embedded.
+
+The pass never returns to an entry the seek skipped.
+
+Chunks are re-embedded from their stored `chunk_text`; the chunker is never
+called. Each batch (at most 32 texts, `MaxBatchSize`) goes:
+
+1. Embed the batch. Any embed failure, or a vector count that does not match,
+   returns a `*HaltError` carrying the saved `done`; nothing was written.
+2. `store.WriteUpgradeEmbeddings(NewModelID, batch)`: one transaction, each
+   row a delete then insert by its full row key. It reads the active model
+   inside the transaction and refuses a write under it
+   (`ErrUpgradeModelIsActive`) or with none recorded. A failure rolls the
+   whole batch back and is returned as a plain error, not a halt.
+3. Only then `SetInProgress(done + len(batch), total)`.
+
+So `done` never counts a vector that was not written. A crash between steps
+2 and 3 leaves the batch written and `done` behind it; with the corpus below
+`done` unchanged, the resume redoes that one batch, and the row-key delete
+then insert makes the redo idempotent. The loop is sequential by design,
+which keeps `done` monotonic while it runs.
+
+Stage 2 is skipped when `OldModelID == NewModelID` (the store would refuse
+the writes) and when `done >= total` (an empty corpus, or a resume of a
+completed pass); the run goes straight to the flip.
+
+### A third model mid-upgrade
+
+When the config names a third model (neither the active model nor the
+upgrade's target), the saved `done` counts entries embedded under another
+model. Resuming from it would leave the first `done` entries with no vector
+under `NewModelID` after the flip. `abandonedTargets` decides whose progress
+the row holds:
+
+| Row | `abandonedTargets` | Effect |
+|-----|--------------------|--------|
+| Not in progress | none | Fresh entry |
+| Target recorded, equal to `NewModelID` | none | Resume. Foreign vectors are a crash's orphans and are deleted |
+| Target recorded, another model | that target | Progress reset (when `done > 0`), fresh entry, its vectors deleted as foreign |
+| No target recorded, foreign vectors present | the foreign models | Progress reset (when `done > 0`), fresh entry, those vectors deleted |
+| No target recorded, no foreign vectors | none | Resume |
+
+A recorded target is compared directly and vectors play no part. Only a row
+with no recorded target falls back to vector evidence, which is sound
+because, while an upgrade is in progress, the engine is the only writer of
+non-active vectors (under its target), and every entry deletes foreign ones.
+Foreign vectors beside saved progress therefore mean it was made toward that
+foreign model.
+
+Ordering: the progress reset (stage 0) commits before the foreign vectors are
+deleted (stage 1b), and the deletion runs after the entry, with the gate
+already up. A crash in between finds `done = 0`, never a stale `done` with the
+vectors it counted gone.
+
+---
+
+## 5. Flip, nothing to flip, and cancel
+
+### The flip
+
+`Flip` is one transaction over two real tables (decision D2 in the code
+comments):
+
+1. Read the active model. An absent or empty row is an error (a startup
+   ordering bug).
+2. If the active model already equals the target: delete the row, commit, and
+   return `ErrNothingToFlip` (wrapped).
+3. If the active model is not the expected old model: roll back with an error
+   (routing chose the wrong direction).
+4. Otherwise set the active model to the target and delete the row, then
+   commit.
+
+The vec0 table is neither read nor written inside it, because vec0 writes are
+not relied on for transactional atomicity. The old model's vectors are
+deleted afterwards, in a separate, idempotent step. Until then they sit under
+a non-active model ID, so no query scores them.
+
+The nothing-to-flip check comes before the direction check, so a target
+already reached never reads as a wrong direction.
+
+### Nothing to flip
+
+`ErrNothingToFlip` means the upgrade is finished: the row is already cleared
+and committed, and the active model is untouched. `Run` treats it as success.
+It must not run `DeleteSupersededVectors`, because the "old" model it would
+delete may be the active one. It runs `OrphanCleanup` instead, which deletes
+only non-active vectors; a failure there is logged, not returned.
+
+### Cancel
+
+`CancelPendingUpgrade` abandons an in-flight upgrade on the cancel route:
+
+1. `Clear()` the row, which lifts the gate.
+2. Delete every vector whose model is not the active one: the abandoned
+   target's partial re-embed. This is the same deletion `OrphanCleanup` runs.
+
+It returns the model IDs it deleted. Errors tell the two steps apart: a
+step-2 failure wraps `ErrAbandonedVectorsNotDeleted` and returns the IDs
+deleted before it (the cancellation took effect, so serve logs it and
+continues); any other error means nothing changed (serve exits).
+
+Clearing first is the crash-safe order. A crash after step 1 leaves no row,
+so the next start routes to normal and its orphan cleanup finishes step 2. A
+crash before step 1 commits routes back to cancel. Both steps are
+idempotent.
+
+---
+
+## 6. Deferred deletion and orphan cleanup
+
+Every vector deletion is by model ID (`DeleteEmbeddingsByModel`) and is
+idempotent. Three passes exist:
+
+- **`DeleteSupersededVectors(old)`** runs right after a committed flip, in
+  the same process. If it fails, `Run` returns an error and serve exits
+  non-zero, though the upgrade itself has committed; the next start routes to
+  normal and its orphan cleanup finishes the deletion.
+- **`OrphanCleanup`** deletes every vector whose model is not the active
+  one. It runs on the normal route at every start, and in the engine after
+  nothing to flip. With no active model recorded it does nothing, since there
+  is no reference to define an orphan against.
+- **Foreign deletion** (stage 1b) is the engine's own pass, on the upgrade
+  and resume routes.
+
+A leftover non-active vector is never a correctness problem, because the KNN
+filter never scores it. Cleanup is about reclaiming space and leaving one
+model's vectors after an upgrade, so its failures are logged, except the
+superseded deletion's, which ends the run.
+
+---
+
+## 7. Crash safety
+
+What the next start does after a crash at each point, with
+`model_config.yaml` unchanged. (A config changed in between is routed by §2:
+back to the active model cancels; to a third model resumes, then restarts
+from 0.)
+
+| Crash or halt point | Durable state left | Next start routes | Outcome |
+|-------------|--------------------|-------------------|---------|
+| First-run init, after the active-model write | Active model set, no row | Normal | Nothing else to do |
+| Upgrade route, before the entry commits | No row; nothing written | Upgrade | Starts the upgrade afresh |
+| After stage 0's progress reset, before the entry | Row in progress, `done = 0`, abandoned target | Resume | Fresh entry toward the configured model; the abandoned vectors are deleted as foreign |
+| After the entry, before foreign deletion | Row with the new target | Resume | Stage 0 finds the same foreign vectors; stage 1b deletes them |
+| Inside a batch's transaction | Batch rolled back, `done = k` | Resume | Seeks to position `k` and re-embeds from there (see below) |
+| After a batch committed, before its progress write | Batch written, `done = k` | Resume | Seeks to position `k`, redoing that one batch idempotently (see below) |
+| Embed backend failure (`HaltError`) | `done` as saved | Resume | Seeks to position `done` and resumes (see below); this process exits non-zero |
+| Re-embed complete, before the flip commits | `done = total` | Resume | Nothing to re-embed (see below); flips |
+| After the flip commits, before superseded deletion | New active model, no row, old vectors | Normal | Orphan cleanup deletes the old vectors |
+| Nothing to flip, after the clear commits | No row | Normal | Orphan cleanup |
+| Cancel, before the clear commits | Row still set | Cancel | Cancels again |
+| Cancel, after the clear, before or during vector deletion | No row, non-active vectors | Normal | Orphan cleanup deletes them |
+
+The gate state (the row) and the active model change only in committed
+real-table transactions, so no crash leaves them out of step with each
+other. Every vector step either writes keys it can rewrite or deletes by
+model ID, so redoing one is harmless.
+
+Where a resume lands is a separate question. The rows that resume from a
+saved `done` continue from the first entry not
+yet re-embedded only if the corpus below position `done` has not changed
+since those entries were re-embedded. `done` is a position, not a key
+(§4): an entry deleted below it, or items created since the previous entry
+while it lies in the chunk segment, make the resume skip entries the pass
+never re-embedded.
+
+---
+
+## 8. Invariants
+
+An engineer changing routing, serve's handling of a route or the engine must
+preserve these:
+
+1. **Only first-run initialization and the flip set the active model.** No
+   worker, write path or other step sets it.
+2. **The flip is one real-table transaction.** It sets the active model and
+   deletes the `upgrade_state` row together, and never reads or writes vec0.
+   Vector deletion is a separate, idempotent step after it commits.
+3. **Vectors are written before progress is saved.** `done` advances only
+   after the batch's vector transaction committed, so `done` never counts a
+   vector that was not written.
+4. **Upgrade vector writes are idempotent and never under the active
+   model.** A batch rewrites its rows by full row key; the store refuses an
+   upgrade write under the active model.
+5. **Nothing is written or deleted before `Run`'s active-model check.** The
+   recorded active model must exist and equal `OldModelID` before stage 0
+   lists foreign vectors.
+6. **The target is recorded with the entry.** `SetInProgressFor` writes
+   `in_progress` and `target_model` in one statement; progress ticks keep
+   the target. Saved progress is reused only toward the same target (or a
+   row with none recorded, judged by its vectors).
+7. **Abandoned progress is reset before abandoned vectors are deleted**, and
+   foreign vectors are deleted only after the entry has committed, with the
+   gate up.
+8. **Cancel clears the row before deleting vectors.** A failure before the
+   clear commits is fatal; one after it is logged.
+9. **Nothing to flip never runs the superseded deletion.**
+10. **The `upgrade_state` row is the only upgrade gate.** It is durable and
+    read by every process. Routing treats an unreadable row as an error;
+    only the availability probes read one as no upgrade.
+11. **The tail stays paused for the whole window**, across a failed run and
+    the next start, and is released only after `Run` returns `nil`.
+12. **`DecideStartup` decides and does not act**, apart from first-run
+    initialization.
+13. **The schema has one home.** The `upgrade_state` DDL and identifiers live
+    only in `upgrade_schema.go`; every writer runs `EnsureUpgradeStateSchema`
+    inside its own write transaction; the reader never migrates.
+14. **The engine and orphan cleanup do not recover panics.** A panic there is
+    a process-level fault (see
+    [Error handling](engineering-best-practices.md#error-handling)); the
+    durable state above makes the next start safe.
+
+---
+
+## 9. How it is verified
+
+- Routing: `internal/startup/modelcheck_test.go`.
+- Serve's cancel route and its log line: `cmd/recall/serve_cancel_upgrade_test.go`.
+- The engine, entry, re-embed and flip, including the precondition,
+  third-model handling, nothing to flip and cancel:
+  `internal/upgrade/*_test.go`.
+- The row's schema, migration and reader: `internal/availability/upgrade_state_test.go`.
+- End to end in a resident process (routing, resume, atomic flip, re-embed
+  correctness, the window's refusals and tail behaviour):
+  `test/acceptance/upgrade_*_test.go` and
+  `test/acceptance/status_upgrade_in_progress_test.go`.

@@ -30,6 +30,10 @@ tail disconnects for the duration, and connector instances store no
 messages. Progress is visible via `recall status` (CLI) or `recall_status`
 (MCP).
 
+How serve chooses its startup route and how the upgrade stays safe across a
+crash at any step are in the
+[model upgrade architecture](../architecture/model-upgrade.md).
+
 ### Preconditions
 
 Before starting an upgrade:
