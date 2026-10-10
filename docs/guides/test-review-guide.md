@@ -163,6 +163,13 @@ meaningful. Coverage comes from cases, not test count.
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Cross-surface changes tested cross-surface.** Behavior touching
       CLI/MCP is exercised through the shared surface runners.
+- [ ] **Compared ranked pages come from a settled serve.** A test that
+      compares lexical, semantic or hybrid pages read at different
+      moments from running serves (transports, surfaces, callers, serves
+      in turn) starts serve on `prepareSettledStateDir` or `loadSettled`,
+      never `prepareStateDir` or a bare `testkit.Load`: queued work lets
+      serve write into `search_fts` between the reads and shift BM25
+      scores; see [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

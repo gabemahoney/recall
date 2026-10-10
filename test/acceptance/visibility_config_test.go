@@ -327,12 +327,12 @@ func TestVisibilityConfig_DisabledMode(t *testing.T) {
 	t.Parallel()
 	env, ctx := visSetup(t)
 
-	h := testkit.Load(t)
-	if err := h.Close(); err != nil {
-		t.Fatalf("testkit.Handle.Close: %v", err)
-	}
+	// Settled: admin's and the undeclared caller's lexical pages on both
+	// surfaces are compared exactly, so serve must write nothing
+	// meanwhile (b.8f6).
+	stateDir := prepareSettledStateDir(t)
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{
-		StateDir:   h.StateDir,
+		StateDir:   stateDir,
 		Env:        env,
 		Connectors: visConnectors(t),
 		Visibility: ptr(testkit.VisibilityDisabled()),
@@ -814,11 +814,10 @@ func TestVisibilityConfig_OpenMode(t *testing.T) {
 	env, ctx := visSetup(t)
 	env = append(env, w.Env...)
 
-	h := testkit.Load(t)
+	// Settled: the three serves' lexical pages are compared exactly, so
+	// none of them may find queued work to write (b.8f6).
+	h := loadSettled(t)
 	target := h.Item(testkit.ItemInfraOncallBoot)
-	if err := h.Close(); err != nil {
-		t.Fatalf("testkit.Handle.Close: %v", err)
-	}
 	stateDir := h.StateDir
 
 	var base *visOpenOutputs
