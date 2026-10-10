@@ -235,8 +235,9 @@ embedding arm's run leaves the table and threshold unchanged
   algorithm description. The typo distance and trigram Dice are in-repo
   on the standard library. The matcher adds no module.
 - **Normalization comes from `golang.org/x/text`**, which `go.mod`
-  already carries, used only through `internal/namenorm`. The matcher's
-  production imports are the standard library and `internal/namenorm`.
+  already carries. The matcher uses it only through
+  `internal/namenorm`. The matcher's production imports are the
+  standard library and `internal/namenorm`.
 - Both are pure Go and license-compatible. No cgo and no service is
   involved, so the matcher runs anywhere the binary runs.
 - Should a `go.sum` line ever match the host-neutrality check by

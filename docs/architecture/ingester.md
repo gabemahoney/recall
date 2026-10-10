@@ -1499,7 +1499,7 @@ in §1c.
   (§1c). A name that is empty after normalization is unknown and never
   accrues.
 - [`internal/namenorm`](../../internal/namenorm/namenorm.go) is the
-  one normalization implementation. The store applies both forms on
+  one name normalization implementation. The store applies both forms on
   every name write, and name lookup applies `Lookup` to queries. A
   second implementation would let stored rows and queries drift apart.
   How lookup forms are matched is in
@@ -3949,7 +3949,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D13  | Membership and poster refresh bypass the ingest gate; messages do not (§7.1). | A long upgrade window never by itself makes membership or names stale. |
 | D14  | Only poster reports set a poster's current name; author names at ingest only accrue (§1e). | Backfilling old messages can never flip a current name. |
 | D15  | Name order comes from a durable observation sequence, not timestamps (§1e). | A→B→A within one second still leaves A current and ordered after B. |
-| D16  | One normalization package, `internal/namenorm`, provides both the compare form and the lookup form (§1e). | Stored names and queries cannot drift apart. |
+| D16  | One name normalization package, `internal/namenorm`, provides both the compare form and the lookup form (§1e). | Stored names and queries cannot drift apart. |
 | D17  | Posters are never merged by name; each has exactly one linked identity, its own ID (§1e). | Names are not identities; any number of posters may share one. |
 | D18  | After any applied membership report, complete or not, only the listed members are current; rows are never deleted. A failed read with no report changes no row; a read that fails part-way applies the rows it read and still records the attempt as failed, without advancing the last successful snapshot time (§1e). | A current row always means "listed by the most recent report applied"; leavers stay on record; a failure with no report never clears membership, and rows read before a failure are not lost. |
 | D19  | A connector may report which posters changed (`ingest.PosterChangeReporter`); the runner adds them to every non-full poster refresh, and `Posters` may report one poster once per recorded state, in order (§1.1, §1d). | A source that restates posters gets renames and flag changes recorded every cycle, intermediate names included, without waiting for a full refresh. |
