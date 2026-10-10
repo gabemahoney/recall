@@ -7,9 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"maps"
+	"math"
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -1033,8 +1037,13 @@ func csUserVersion(t *testing.T, db *sql.DB) int {
 	return v
 }
 
+// csQueryer is a *sql.DB or a *sql.Tx.
+type csQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 // csDumpRows returns every row of query as a slice of column values.
-func csDumpRows(t *testing.T, db *sql.DB, query string) [][]any {
+func csDumpRows(t *testing.T, db csQueryer, query string) [][]any {
 	t.Helper()
 	rows, err := db.QueryContext(context.Background(), query)
 	if err != nil {
@@ -1076,13 +1085,15 @@ type csSnapshot struct {
 func csTakeSnapshot(t *testing.T, db *sql.DB, tables []string) csSnapshot {
 	t.Helper()
 	s := csSnapshot{rows: map[string][][]any{}, sequence: map[string]any{}, master: map[string][]any{}}
+	textKeys := csVec0TextKeys(t, db)
 	for _, tbl := range tables {
 		q := "SELECT rowid, * FROM " + tbl + " ORDER BY rowid"
-		if tbl == "embeddings" {
-			// vec0 with a TEXT primary key exposes no rowid column;
-			// its internal rowids live in the embeddings_rowids shadow.
-			q = "SELECT * FROM embeddings ORDER BY row_key"
-			s.rows["embeddings_rowids"] = csDumpRows(t, db, "SELECT rowid, * FROM embeddings_rowids ORDER BY rowid")
+		if key, ok := textKeys[tbl]; ok {
+			// vec0 with a TEXT primary key (embeddings, topic_vectors)
+			// exposes no rowid column; its internal rowids live in the
+			// <table>_rowids shadow.
+			q = "SELECT * FROM " + tbl + " ORDER BY " + key
+			s.rows[tbl+"_rowids"] = csDumpRows(t, db, "SELECT rowid, * FROM "+tbl+"_rowids ORDER BY rowid")
 		}
 		s.rows[tbl] = csDumpRows(t, db, q)
 	}
@@ -1202,6 +1213,181 @@ func TestSchema_Migrations001To006MatchPinnedDigests(t *testing.T) {
 	}
 }
 
+// csMigrationVersionProblems returns one problem per duplicate or
+// missing version in a list of migration file names, or none when the
+// versions run from 1 to the highest with no repeats. It works on file
+// names, not loadMigrations' sorted output, so it sees a second file at
+// one version, which Migrate would apply one of and silently skip the
+// other.
+func csMigrationVersionProblems(names []string) []string {
+	var problems []string
+	byVersion := map[int][]string{}
+	highest := 0
+	for _, name := range names {
+		v, err := parseVersion(name)
+		if err != nil {
+			problems = append(problems, err.Error())
+			continue
+		}
+		byVersion[v] = append(byVersion[v], name)
+		highest = max(highest, v)
+	}
+	for v := 1; v <= highest; v++ {
+		switch files := byVersion[v]; {
+		case len(files) == 0:
+			problems = append(problems, fmt.Sprintf("version %03d is missing", v))
+		case len(files) > 1:
+			problems = append(problems, fmt.Sprintf("version %03d is claimed by %s", v, strings.Join(files, ", ")))
+		}
+	}
+	return problems
+}
+
+// TestSchema_MigrationVersionsUniqueAndContiguous proves the embedded
+// migration files' versions are unique and run from 1 to the highest,
+// so two parallel branches that each add a migration at one number
+// collide here, not in a database. The table shows the check failing
+// on a duplicate and on a gap, naming the files or the missing version.
+func TestSchema_MigrationVersionsUniqueAndContiguous(t *testing.T) {
+	t.Run("embedded set", func(t *testing.T) {
+		entries, err := fs.ReadDir(migrationsFS, "migrations")
+		if err != nil {
+			t.Fatalf("read embedded migrations: %v", err)
+		}
+		var names []string
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+				names = append(names, e.Name())
+			}
+		}
+		if len(names) == 0 {
+			t.Fatal("no embedded migration files")
+		}
+		for _, p := range csMigrationVersionProblems(names) {
+			t.Error(p)
+		}
+	})
+
+	cases := []struct {
+		name  string
+		files []string
+		want  []string // one substring per expected problem
+	}{
+		{"contiguous from 1", []string{"001_a.sql", "002_b.sql", "003_c.sql"}, nil},
+		{"duplicate version", []string{"001_a.sql", "002_b.sql", "002_c.sql", "003_d.sql"},
+			[]string{"version 002 is claimed by 002_b.sql, 002_c.sql"}},
+		{"gap", []string{"001_a.sql", "002_b.sql", "004_d.sql"},
+			[]string{"version 003 is missing"}},
+		{"does not start at 1", []string{"002_b.sql", "003_c.sql"},
+			[]string{"version 001 is missing"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := csMigrationVersionProblems(tc.files)
+			if len(got) != len(tc.want) {
+				t.Fatalf("problems = %q, want %d matching %q", got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if !strings.Contains(got[i], w) {
+					t.Errorf("problem %d = %q, want it to contain %q", i, got[i], w)
+				}
+			}
+		})
+	}
+}
+
+// csTopicPinnedDigests are the SHA-256 digests of the Topic migrations
+// 015 and 016 as merged. These files are never edited once merged: a
+// later schema need takes a new forward migration with the next free
+// number, never an edit to 015 or 016, and never a change to these
+// digests.
+var csTopicPinnedDigests = map[string]string{
+	"015_topics.sql":          "30e1d481977b28238a866f9cf25d05c363a2b4a9d160940634600feb9f98d25b",
+	"016_topic_query_log.sql": "030e5bf3913ce0bc42cdec7fb952685b11da31b8a2f5cc0aa4aa80973ce8e0cb",
+}
+
+// csDigestProblems returns one problem per pinned file whose bytes in
+// files are missing or hash to a SHA-256 other than its pinned digest,
+// naming the file, in file-name order; none when every pinned file
+// matches. Files in the set that are not pinned are ignored.
+func csDigestProblems(files map[string][]byte, pinned map[string]string) []string {
+	var problems []string
+	for _, name := range slices.Sorted(maps.Keys(pinned)) {
+		body, ok := files[name]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("pinned migration %s is missing from the set", name))
+			continue
+		}
+		sum := sha256.Sum256(body)
+		if got := hex.EncodeToString(sum[:]); got != pinned[name] {
+			problems = append(problems, fmt.Sprintf("%s changed: sha256 %s, pinned %s", name, got, pinned[name]))
+		}
+	}
+	return problems
+}
+
+// TestSchema_Migrations015And016MatchPinnedDigests proves the embedded
+// 015 and 016 are byte-identical to their pinned digests, so any edit
+// after merge fails the suite: a later schema need takes a new
+// migration with the next free number, never an edit. The table shows
+// the check on test-only copies: an unchanged copy passes, a one-byte
+// change fails naming the file, and a pinned file missing from the set
+// fails.
+func TestSchema_Migrations015And016MatchPinnedDigests(t *testing.T) {
+	embedded := map[string][]byte{}
+	for name := range csTopicPinnedDigests {
+		body, err := fs.ReadFile(migrationsFS, "migrations/"+name)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", name, err)
+		}
+		embedded[name] = body
+	}
+
+	t.Run("embedded set", func(t *testing.T) {
+		for _, p := range csDigestProblems(embedded, csTopicPinnedDigests) {
+			t.Error(p)
+		}
+	})
+
+	// copySet returns a test-only copy of the embedded bytes, so a case's
+	// change never reaches the embedded files or another case.
+	copySet := func() map[string][]byte {
+		out := map[string][]byte{}
+		for name, body := range embedded {
+			out[name] = slices.Clone(body)
+		}
+		return out
+	}
+	cases := []struct {
+		name   string
+		mutate func(files map[string][]byte)
+		want   []string // one substring per expected problem
+	}{
+		{"unchanged copy", func(map[string][]byte) {}, nil},
+		{"one byte changed in 015", func(f map[string][]byte) { f["015_topics.sql"][len(f["015_topics.sql"])/2] ^= 0x01 },
+			[]string{"015_topics.sql changed"}},
+		{"one byte changed in 016", func(f map[string][]byte) { f["016_topic_query_log.sql"][0] ^= 0x01 },
+			[]string{"016_topic_query_log.sql changed"}},
+		{"pinned file missing", func(f map[string][]byte) { delete(f, "016_topic_query_log.sql") },
+			[]string{"pinned migration 016_topic_query_log.sql is missing"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := copySet()
+			tc.mutate(files)
+			got := csDigestProblems(files, csTopicPinnedDigests)
+			if len(got) != len(tc.want) {
+				t.Fatalf("problems = %q, want %d matching %q", got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if !strings.Contains(got[i], w) {
+					t.Errorf("problem %d = %q, want it to contain %q", i, got[i], w)
+				}
+			}
+		})
+	}
+}
+
 // csAssertObjects fails unless each named table has exactly its
 // documented columns and each named index and trigger exists.
 func csAssertObjects(t *testing.T, db *sql.DB, tables []string, indexes, triggers []string) {
@@ -1266,15 +1452,36 @@ func TestSchema008_FreshMigrate(t *testing.T) {
 }
 
 // csTableNames returns the database's tables, sorted, without SQLite's
-// own and the vec0/FTS5 shadow tables.
+// own and the shadow tables of every virtual table (vec0 and FTS5: a
+// table named <virtual table>_<suffix>). A shadow table stays covered
+// by csSnapshot.master, root page included.
 func csTableNames(t *testing.T, db *sql.DB) []string {
 	t.Helper()
+	var virtual []string
+	for _, r := range csDumpRows(t, db, `SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE %'`) {
+		virtual = append(virtual, r[0].(string)+"_")
+	}
 	var names []string
-	for _, r := range csDumpRows(t, db, `SELECT name FROM sqlite_master WHERE type = 'table'
-		AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'embeddings_%' AND name NOT LIKE 'search_fts_%' ORDER BY name`) {
-		names = append(names, r[0].(string))
+	for _, r := range csDumpRows(t, db, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name`) {
+		name := r[0].(string)
+		if !slices.ContainsFunc(virtual, func(prefix string) bool { return strings.HasPrefix(name, prefix) }) {
+			names = append(names, name)
+		}
 	}
 	return names
+}
+
+// csVec0TextKeys maps every vec0 table with a TEXT primary key to that
+// key column. Such a table exposes no rowid, so csTakeSnapshot reads it
+// by its key.
+func csVec0TextKeys(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	keys := map[string]string{}
+	for _, r := range csDumpRows(t, db, `SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c
+		WHERE m.type = 'table' AND m.sql LIKE 'CREATE VIRTUAL TABLE % USING vec0(%' AND c.pk > 0`) {
+		keys[r[0].(string)] = r[1].(string)
+	}
+	return keys
 }
 
 // csPreLatchVersion is the last version before 009 added the
@@ -1316,14 +1523,17 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 // TestSchema_ForwardMigration covers SR-2.1 and SR-13.2: a version-6
 // (237ea59) database, a pre-latch (version 8) database, a database
 // before the thread-key index (version 10), one before the thread
-// state (version 11), one before request accounting (version 12) and
-// one before the list warning (version 13), each with a row in every
-// table it holds, open
+// state (version 11), one before request accounting (version 12), one
+// before the list warning (version 13), one before Topics (version 14)
+// and one before the Topic query-log companion table (version 15, every
+// 015 table populated), each with a row in every table it holds, open
 // through Open and reach the latest version with exactly a fresh
 // database's tables, every row, rowid, AUTOINCREMENT counter and schema
-// object intact (no table rebuilt; at version 11 the thread-key index
-// too), and the enforcement latch as it was: unset when the database
-// predates it, its row kept when set. A reopen is a no-op.
+// object intact (no table rebuilt, query_log included; at version 11
+// the thread-key index too; the vec0 tables read by key with their
+// rowids shadow), and the enforcement
+// latch as it was: unset when the database predates it, its row kept
+// when set. A reopen is a no-op.
 func TestSchema_ForwardMigration(t *testing.T) {
 	latest := latestMigrationVersion(t)
 	freshTables := csTableNames(t, openStoreB(t).DB())
@@ -1340,6 +1550,8 @@ func TestSchema_ForwardMigration(t *testing.T) {
 		{"pre-thread-state database (version 11)", cs011Version, csPreThreadTables(), csSeedPreThread, true},
 		{"pre-request-accounting database (version 12)", cs013Version - 1, csPreAccountingTables(), csSeedPreAccounting, true},
 		{"pre-list-warning database (version 13)", cs014Version - 1, csPreListWarningTables(), csSeedPreListWarning, true},
+		{"pre-topics database (version 14)", cs015Version - 1, csPreTopicsTables(), csSeedPreTopics, true},
+		{"pre-topic-query-log database (version 15)", cs016Version - 1, csPreTopicQueryLogTables(), csSeedPreTopicQueryLog, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2535,10 +2747,11 @@ func TestSchema013_RerunIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestSchema011To014_HeadersDocumentUnenforcedConstraints: each
-// migration's header carries a DELIBERATELY UNENFORCED CONSTRAINT entry
-// for every rule the schema leaves to the application.
-func TestSchema011To014_HeadersDocumentUnenforcedConstraints(t *testing.T) {
+// TestSchema011Onward_HeadersDocumentUnenforcedConstraints: the header
+// of each migration from 011 onward carries a DELIBERATELY UNENFORCED
+// CONSTRAINT entry for every rule the schema leaves to the application,
+// exactly those entries, in the listed order.
+func TestSchema011Onward_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 	const marker = "DELIBERATELY UNENFORCED CONSTRAINT:"
 	cases := []struct {
 		file  string
@@ -2565,6 +2778,35 @@ func TestSchema011To014_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 			"instance is a valid instance name",
 			"poster_id references no posters row",
 			"an instance's rows are written only with its health",
+		}},
+		{"015_topics.sql", []string{
+			"a value's bytes are unique among the live values of the Topic it belongs to",
+			"liveness (SR-2.5) is derived, never stored",
+			"positions stay unique within the Topic a value belongs to",
+			"the usage counters (topics_used, values_used, bytes_used) and every Topic's live_values and live_bytes equal the totals",
+			"a merge target is a Topic of the same owner, and no value is ever more than one merge away",
+			"a key's, a value's and a stage's owner_id equals the owner_id of every Topic it references",
+			"the current Topic model is never on the model list",
+			"a value row records a vector (vector_model, vector_key_version) only while that vector exists",
+			"the awaiting-purge count is never below the owner's values that are no longer live and still have a vector",
+			"hash is one fixed 64-bit function of the bytes alone",
+			"vector_key is derived from the value number and the model by one function",
+			"each owner's two lexical indexes exist from the creation of its owner record",
+			"only the Topic paths of SR-2.4 write these tables",
+			"the key-place rule above (SR-3.3)",
+			"written and folded come from the key pipeline",
+			"counters only move forward and hand out unique numbers",
+			"the lease (SR-8.3)",
+			"stage marks name stages of the right kind and owner",
+			"the embedding facts follow SR-10.7 and SR-11",
+			"pass progress belongs to the note or list it was made for",
+		}},
+		{"016_topic_query_log.sql", []string{
+			"a companion row is written only in the same transaction as its query_log row",
+			"operation is a Topic tool name without the recall_ prefix",
+			"topic_params_json holds only key, into_key, from_key and aliases, as submitted",
+			"message rows have no companion row",
+			"query_log rows are never deleted",
 		}},
 	}
 	ms, err := loadMigrations()
@@ -2635,6 +2877,22 @@ func csSeedPreListWarning(t *testing.T, db *sql.DB) {
 	csExec(t, db, `INSERT INTO connector_request_counts (instance, method, minute_at, count) VALUES (?, ?, ?, ?)`,
 		csInstance, "test.read", cs013Minute, 3)
 	csExec(t, db, `INSERT INTO connector_rate_limits (instance, limited_since) VALUES (?, ?)`, csInstance, cs013Minute)
+}
+
+// csPreTopicsTables lists every non-shadow table a version-14 database
+// holds.
+func csPreTopicsTables() []string {
+	tables := append(csPreListWarningTables(), cs014Table)
+	sort.Strings(tables)
+	return tables
+}
+
+// csSeedPreTopics writes at least one row into every table of a
+// version-14 database through raw SQL.
+func csSeedPreTopics(t *testing.T, db *sql.DB) {
+	t.Helper()
+	csSeedPreListWarning(t, db)
+	csExec(t, db, `INSERT INTO connector_list_exclusions (instance, poster_id) VALUES (?, ?)`, csInstance, csPoster)
 }
 
 // TestSchema014_FreshMigrate covers 014 on a fresh database: the table
@@ -2723,5 +2981,1083 @@ func TestSchema014_RerunIsIdempotent(t *testing.T) {
 	h, err := s2.GetConnectorHealth(ctx, csInstance)
 	if want := []string{csPoster, csPoster2}; err != nil || !reflect.DeepEqual(h.ListExcluded, want) {
 		t.Fatalf("health after the re-run = %+v, %v; want posters %v", h, err, want)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Migration 015 (the Topic store) — SR-2.1, SR-6.3, SR-8.4 (part: the
+// vector layout), SR-10.6 (part: the counters), SR-11.1 (the seed),
+// Resolutions 25 and 41, Plan Decision 15.
+//
+// Here: the nine objects 015 creates, with exactly their columns, keys,
+// foreign keys (none with an action), defaults and indexes, no trigger
+// and no row but the seeded records; the Topic vector table's vec0
+// layout and shadow tables under recall's WASM SQLite; every constraint
+// 015's header lists as schema-enforced, and a not-refused case for
+// each unenforced entry rows can exercise; the internal numbers never
+// reused; a re-run over 015's own objects. The forward migration from
+// version 14 is TestSchema_ForwardMigration, the header entries
+// TestSchema011Onward_HeadersDocumentUnenforcedConstraints. Not here:
+// which index each access path's query uses (schema_plan_test.go), and
+// vec0's internal chunk behaviour (vec_test.go).
+//
+// Package store cannot import testkit, so SR-17.6's testkit-literal
+// rule is met through these schema-local placeholders, distinct from
+// testkit's Topic and Topic-config fixture literals.
+// ---------------------------------------------------------------------
+
+// The version and tables 015 adds.
+const (
+	cs015Version     = 15
+	cs015Owners      = "topic_owners"
+	cs015Topics      = "topics"
+	cs015Keys        = "topic_keys"
+	cs015Values      = "topic_values"
+	cs015Stages      = "topic_stages"
+	cs015Vectors     = "topic_vectors"
+	cs015State       = "topic_embedding_state"
+	cs015Spacing     = "topic_batch_spacing"
+	cs015KeyVersions = "topic_key_version_counter"
+)
+
+// cs015Tables lists every table 015 creates, sorted.
+var cs015Tables = []string{
+	cs015Spacing, cs015State, cs015KeyVersions, cs015Keys, cs015Owners,
+	cs015Stages, cs015Values, cs015Vectors, cs015Topics,
+}
+
+// cs015Table is a 015 table's documented shape: its columns (sorted),
+// primary key, foreign keys ("from -> table.to", sorted) and the number
+// of rows a fresh database holds (its seeded records).
+type cs015Table struct {
+	columns []string
+	pk      []string
+	fks     []string
+	rows    int
+}
+
+var cs015TableShapes = map[string]cs015Table{
+	cs015Owners: {
+		columns: []string{"awaiting_purge", "bytes_used", "lease_expires_ms", "lease_stage_id", "owner", "owner_id",
+			"topic_counter", "topics_used", "values_used"},
+		pk:  []string{"owner_id"},
+		fks: []string{"lease_stage_id -> topic_stages.stage_id"},
+	},
+	cs015Topics: {
+		columns: []string{"key_version", "live_bytes", "live_values", "merge_offset", "merged_into", "owner_id",
+			"position_counter", "state", "topic_id", "topic_number"},
+		pk:  []string{"topic_id"},
+		fks: []string{"merged_into -> topics.topic_id", "owner_id -> topic_owners.owner_id"},
+	},
+	cs015Keys: {
+		columns: []string{"folded", "key_bytes", "key_id", "owner_id", "place", "topic_id", "written"},
+		pk:      []string{"key_id"},
+		fks:     []string{"owner_id -> topic_owners.owner_id", "topic_id -> topics.topic_id"},
+	},
+	cs015Values: {
+		columns: []string{"byte_length", "bytes", "charged_failures", "collapsed", "collapsed_by", "failed",
+			"failed_retries", "first_outcome_phase", "hash", "latest_attempt_phase", "owner_id", "position",
+			"removed", "removed_by", "retry_due_ms", "staged_by", "topic_id", "value_number",
+			"vector_key_version", "vector_model"},
+		pk: []string{"value_number"},
+		fks: []string{"collapsed_by -> topic_stages.stage_id", "owner_id -> topic_owners.owner_id",
+			"removed_by -> topic_stages.stage_id", "staged_by -> topic_stages.stage_id", "topic_id -> topics.topic_id"},
+	},
+	cs015Stages: {
+		columns: []string{"from_topic_delta_bytes", "from_topic_delta_values", "from_topic_id", "kind",
+			"owner_delta_awaiting_purge", "owner_delta_bytes", "owner_delta_topics", "owner_delta_values", "owner_id",
+			"stage_id", "state", "topic_delta_bytes", "topic_delta_values", "topic_id"},
+		pk:  []string{"stage_id"},
+		fks: []string{"from_topic_id -> topics.topic_id", "owner_id -> topic_owners.owner_id", "topic_id -> topics.topic_id"},
+	},
+	cs015Vectors: {
+		columns: []string{"embedding", "model_id", "owner", "vector_key"},
+		pk:      []string{"vector_key"},
+	},
+	cs015State: {
+		columns: []string{"current_model", "deletion_pass_progress", "id", "model_list", "phase", "phase_number",
+			"stale_pass_progress", "stale_vector_model", "upgrade_start_number"},
+		pk:   []string{"id"},
+		rows: 1,
+	},
+	cs015Spacing:     {columns: []string{"id", "last_end_ms"}, pk: []string{"id"}, rows: 1},
+	cs015KeyVersions: {columns: []string{"id", "last_value"}, pk: []string{"id"}, rows: 1},
+}
+
+// cs015Index is one index on a 015 table: unique or not, its key
+// columns in order and its partial condition ("" for a full index).
+// The sqlite_autoindex_* entries are the UNIQUE constraints.
+type cs015Index struct {
+	table  string
+	unique bool
+	keys   []string
+	where  string
+}
+
+// cs015Indexes are the indexes 015's header lists, by name.
+var cs015Indexes = map[string]cs015Index{
+	"sqlite_autoindex_topic_owners_1": {cs015Owners, true, []string{"owner"}, ""},
+	"topic_owners_with_topics":        {cs015Owners, false, []string{"owner"}, "topics_used > 0"},
+	"topic_owners_by_lease_expiry":    {cs015Owners, false, []string{"lease_expires_ms"}, "lease_expires_ms IS NOT NULL"},
+	"topic_owners_by_lease_stage":     {cs015Owners, false, []string{"lease_stage_id"}, "lease_stage_id IS NOT NULL"},
+
+	"sqlite_autoindex_topics_1":  {cs015Topics, true, []string{"owner_id", "topic_number"}, ""},
+	"topics_by_merged_into":      {cs015Topics, false, []string{"merged_into"}, "merged_into IS NOT NULL"},
+	"topics_deleted":             {cs015Topics, false, []string{"owner_id"}, "state = 'deleted'"},
+	"topics_live_by_key_version": {cs015Topics, true, []string{"key_version"}, "state = 'live'"},
+
+	"sqlite_autoindex_topic_keys_1": {cs015Keys, true, []string{"owner_id", "folded"}, ""},
+	"sqlite_autoindex_topic_keys_2": {cs015Keys, true, []string{"topic_id", "place"}, ""},
+	"topic_keys_display":            {cs015Keys, false, []string{"owner_id", "folded", "topic_id"}, "place = 0"},
+
+	"sqlite_autoindex_topic_values_1":  {cs015Values, true, []string{"topic_id", "position"}, ""},
+	"topic_values_by_hash":             {cs015Values, false, []string{"topic_id", "hash"}, ""},
+	"topic_values_by_length":           {cs015Values, false, []string{"topic_id", "byte_length"}, ""},
+	"topic_values_by_topic_model":      {cs015Values, false, []string{"topic_id", "vector_model", "vector_key_version", "position"}, ""},
+	"topic_values_by_model":            {cs015Values, false, []string{"vector_model", "first_outcome_phase"}, ""},
+	"topic_values_by_staging_stage":    {cs015Values, false, []string{"staged_by"}, "staged_by IS NOT NULL"},
+	"topic_values_by_removing_stage":   {cs015Values, false, []string{"removed_by"}, "removed_by IS NOT NULL"},
+	"topic_values_by_collapsing_stage": {cs015Values, false, []string{"collapsed_by"}, "collapsed_by IS NOT NULL"},
+	"topic_values_removed":             {cs015Values, false, []string{"owner_id"}, "removed = 1"},
+	"topic_values_collapsed":           {cs015Values, false, []string{"owner_id"}, "collapsed = 1"},
+	"topic_values_failed_by_due":       {cs015Values, false, []string{"retry_due_ms"}, "failed = 1"},
+	"topic_values_failed_by_owner":     {cs015Values, false, []string{"owner_id"}, "failed = 1"},
+
+	"topic_stages_by_owner_state": {cs015Stages, false, []string{"owner_id", "state"}, ""},
+	"topic_stages_finished":       {cs015Stages, false, []string{"state"}, "state <> 'staging'"},
+	"topic_stages_by_topic":       {cs015Stages, false, []string{"topic_id"}, "topic_id IS NOT NULL"},
+	"topic_stages_by_from_topic":  {cs015Stages, false, []string{"from_topic_id"}, "from_topic_id IS NOT NULL"},
+}
+
+// cs015ActualIndexes reads every index on the 015 tables, failing on a
+// key column that does not use binary collation (the owner identity and
+// folded key compare bytewise, SR-1.5, SR-5.9).
+func cs015ActualIndexes(t *testing.T, db *sql.DB) map[string]cs015Index {
+	t.Helper()
+	got := map[string]cs015Index{}
+	for _, tbl := range cs015Tables {
+		if tbl == cs015Vectors {
+			continue
+		}
+		for _, r := range csDumpRows(t, db, `SELECT l.name, l."unique", m.sql FROM pragma_index_list('`+tbl+`') l
+			JOIN sqlite_master m ON m.type = 'index' AND m.name = l.name`) {
+			name := r[0].(string)
+			idx := cs015Index{table: tbl, unique: r[1].(int64) == 1, keys: csIndexKeys(t, db, name)}
+			if src, ok := r[2].(string); ok {
+				if _, cond, partial := strings.Cut(strings.Join(strings.Fields(src), " "), " WHERE "); partial {
+					idx.where = cond
+				}
+			}
+			for _, c := range csDumpRows(t, db, `SELECT name, coll FROM pragma_index_xinfo('`+name+`') WHERE key = 1`) {
+				if c[1] != "BINARY" {
+					t.Errorf("index %s: column %v collates %v, want BINARY", name, c[0], c[1])
+				}
+			}
+			got[name] = idx
+		}
+	}
+	return got
+}
+
+// TestSchema015_FreshMigrate covers 015 on a fresh database: it creates
+// exactly cs015Tables, each with exactly its columns, primary key and
+// foreign keys (no ON DELETE or ON UPDATE action), no trigger on any of
+// them, and no row but the seeded records; exactly the indexes its
+// header lists, with their uniqueness, keys, partial conditions and
+// binary collation, and an index usable by an equality on every foreign
+// key whose parent rows a Topic path deletes; the defaults (the
+// awaiting-purge count 0, Decision 15); the seeded embedding-state,
+// batch-spacing and key-version records and the value-number counter at
+// their starting state; and the latest user_version.
+func TestSchema015_FreshMigrate(t *testing.T) {
+	dir := t.TempDir()
+	at15 := rawOpenMigratedTo(t, dir, cs015Version)
+	want := append(csPreTopicsTables(), cs015Tables...)
+	sort.Strings(want)
+	if got := csTableNames(t, at15); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tables at version 15 %v, want version 14's plus 015's %v", got, want)
+	}
+	if err := at15.Close(); err != nil {
+		t.Fatalf("close version-15 db: %v", err)
+	}
+	s := openStoreBAt(t, dir)
+	defer s.Close()
+	db := s.DB()
+	ctx := context.Background()
+
+	for _, tbl := range cs015Tables {
+		t.Run("table "+tbl, func(t *testing.T) {
+			shape := cs015TableShapes[tbl]
+			if got := columnNames(t, db, tbl); !reflect.DeepEqual(got, shape.columns) {
+				t.Errorf("%s columns %v, want %v", tbl, got, shape.columns)
+			}
+			var pk []string
+			for _, r := range csDumpRows(t, db, `SELECT name FROM pragma_table_info('`+tbl+`') WHERE pk > 0 ORDER BY pk`) {
+				pk = append(pk, r[0].(string))
+			}
+			if !reflect.DeepEqual(pk, shape.pk) {
+				t.Errorf("%s primary key %v, want %v", tbl, pk, shape.pk)
+			}
+			var fks []string
+			for _, r := range csDumpRows(t, db, `SELECT "from", "table", "to", on_update, on_delete FROM pragma_foreign_key_list('`+tbl+`') ORDER BY "from"`) {
+				fks = append(fks, fmt.Sprintf("%s -> %s.%s", r[0], r[1], r[2]))
+				if r[3] != "NO ACTION" || r[4] != "NO ACTION" {
+					t.Errorf("%s foreign key %s has ON UPDATE %v ON DELETE %v, want no action", tbl, fks[len(fks)-1], r[3], r[4])
+				}
+			}
+			if !reflect.DeepEqual(fks, shape.fks) {
+				t.Errorf("%s foreign keys %v, want %v", tbl, fks, shape.fks)
+			}
+			if n := roCount(t, db, tbl); n != shape.rows {
+				t.Errorf("%s holds %d rows on a fresh database, want %d", tbl, n, shape.rows)
+			}
+		})
+	}
+	inList := "'" + strings.Join(cs015Tables, "', '") + "'"
+	if got := csDumpRows(t, db, `SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN (`+inList+`)`); len(got) != 0 {
+		t.Errorf("triggers on Topic tables %v, want none", got)
+	}
+
+	t.Run("indexes", func(t *testing.T) {
+		got := cs015ActualIndexes(t, db)
+		for name, want := range cs015Indexes {
+			if g, ok := got[name]; !ok {
+				t.Errorf("index %s missing", name)
+			} else if !reflect.DeepEqual(g, want) {
+				t.Errorf("index %s = %+v, want %+v", name, g, want)
+			}
+		}
+		for name, g := range got {
+			if _, ok := cs015Indexes[name]; !ok {
+				t.Errorf("index %s (%+v) is not one 015's header lists", name, g)
+			}
+		}
+		// Clean-up deletes Topic and stage records, so each reference
+		// to them needs an index an equality on the column alone uses.
+		for _, tbl := range cs015Tables {
+			for _, fk := range cs015TableShapes[tbl].fks {
+				from, parent, _ := strings.Cut(fk, " -> ")
+				if strings.HasPrefix(parent, cs015Owners+".") {
+					continue // owner records are never deleted
+				}
+				if !slices.ContainsFunc(slices.Collect(maps.Values(got)), func(i cs015Index) bool {
+					return i.table == tbl && i.keys[0] == from && (i.where == "" || i.where == from+" IS NOT NULL")
+				}) {
+					t.Errorf("foreign key %s.%s: no index an equality on %s alone can use", tbl, fk, from)
+				}
+			}
+		}
+	})
+
+	t.Run("defaults", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+		exec(`INSERT INTO topic_owners (owner_id, owner) VALUES (1, ?)`, cs015Owner)
+		exec(`INSERT INTO topics (topic_id, owner_id, topic_number, state, key_version) VALUES (1, 1, 1, 'live', 1)`)
+		exec(`INSERT INTO topic_stages (stage_id, owner_id, kind) VALUES (1, 1, 'add')`)
+		exec(`INSERT INTO topic_values (owner_id, topic_id, position, bytes, byte_length, hash) VALUES (1, 1, 0, x'61', 1, 1)`)
+		for _, tc := range []struct {
+			query string
+			want  []any
+		}{
+			{`SELECT topics_used, values_used, bytes_used, topic_counter, awaiting_purge, lease_stage_id, lease_expires_ms FROM topic_owners`,
+				[]any{int64(0), int64(0), int64(0), int64(0), int64(0), nil, nil}},
+			{`SELECT position_counter, live_values, live_bytes, merged_into, merge_offset FROM topics`,
+				[]any{int64(0), int64(0), int64(0), nil, nil}},
+			{`SELECT state, topic_id, from_topic_id, owner_delta_topics, owner_delta_values, owner_delta_bytes,
+				owner_delta_awaiting_purge, topic_delta_values, topic_delta_bytes, from_topic_delta_values, from_topic_delta_bytes FROM topic_stages`,
+				[]any{"staging", nil, nil, int64(0), int64(0), int64(0), int64(0), int64(0), int64(0), int64(0), int64(0)}},
+			{`SELECT staged_by, removed, removed_by, collapsed, collapsed_by, vector_model, vector_key_version, failed,
+				charged_failures, failed_retries, retry_due_ms, first_outcome_phase, latest_attempt_phase FROM topic_values`,
+				[]any{nil, int64(0), nil, int64(0), nil, nil, nil, int64(0), int64(0), int64(0), nil, nil, nil}},
+		} {
+			if got := csDumpRows(t, tx, tc.query); !reflect.DeepEqual(got, [][]any{tc.want}) {
+				t.Errorf("%s\n got:  %v\n want: [%v]", tc.query, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("seeded records and counters", func(t *testing.T) {
+		for _, tc := range []struct {
+			query string
+			want  [][]any
+		}{
+			// Steady, phase 0, no current model (Resolution 25), an
+			// empty model list, no note, no progress on either pass.
+			{`SELECT id, phase, phase_number, current_model, upgrade_start_number, model_list, stale_vector_model,
+				deletion_pass_progress, stale_pass_progress FROM topic_embedding_state`,
+				[][]any{{int64(1), "steady", int64(0), nil, nil, "[]", nil, nil, nil}}},
+			{`SELECT id, last_end_ms FROM topic_batch_spacing`, [][]any{{int64(1), nil}}},
+			{`SELECT id, last_value FROM topic_key_version_counter`, [][]any{{int64(1), int64(0)}}},
+			// The value-number counter is topic_values' AUTOINCREMENT
+			// sequence: no entry until the first value.
+			{`SELECT name, seq FROM sqlite_sequence WHERE name IN (` + inList + `)`, nil},
+		} {
+			if got := csDumpRows(t, db, tc.query); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s\n got:  %v\n want: %v", tc.query, got, tc.want)
+			}
+		}
+	})
+
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// cs015Vec0Args returns a vec0 table's declaration, one column or
+// option per entry, whitespace normalised.
+func cs015Vec0Args(t *testing.T, db *sql.DB, table string) []string {
+	t.Helper()
+	var src string
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&src); err != nil {
+		t.Fatalf("sqlite_master entry of %s: %v", table, err)
+	}
+	head, body, ok := strings.Cut(src, "(")
+	if want := "CREATE VIRTUAL TABLE " + table + " USING vec0"; !ok || strings.Join(strings.Fields(head), " ") != want {
+		t.Fatalf("%s is not a vec0 table: %q", table, src)
+	}
+	body = body[:strings.LastIndex(body, ")")]
+	var args []string
+	for _, a := range strings.Split(body, ",") {
+		args = append(args, strings.Join(strings.Fields(a), " "))
+	}
+	return args
+}
+
+// TestSchema015_TopicVectorTable covers the Topic vector table's layout
+// under recall's WASM SQLite (SR-8.4, Resolution 41): a vec0 table with
+// a TEXT key, the owner then model_id partitions and an EmbeddingDim
+// float column declared as embeddings' is (same element type, default
+// distance metric), and nothing else (no chunk-size option, no metadata
+// or auxiliary column), so exactly the four shadow tables SR-8.4 lists;
+// a vector stored under a key in an owner and model partition reads
+// back by that key, and one of the wrong dimension is refused.
+func TestSchema015_TopicVectorTable(t *testing.T) {
+	db := openStoreB(t).DB()
+	embedding := fmt.Sprintf("embedding float[%d]", EmbeddingDim)
+	want := []string{"vector_key TEXT PRIMARY KEY", "owner TEXT PARTITION KEY", "model_id TEXT PARTITION KEY", embedding}
+	if got := cs015Vec0Args(t, db, cs015Vectors); !reflect.DeepEqual(got, want) {
+		t.Errorf("%s declares %q, want exactly %q", cs015Vectors, got, want)
+	}
+	if !slices.Contains(cs015Vec0Args(t, db, "embeddings"), embedding) {
+		t.Errorf("embeddings does not declare %q: %s's vector column no longer matches it", embedding, cs015Vectors)
+	}
+	shadows := csDumpRows(t, db, `SELECT name FROM sqlite_master WHERE name LIKE 'topic\_vectors\_%' ESCAPE '\' ORDER BY name`)
+	wantShadows := [][]any{{"topic_vectors_chunks"}, {"topic_vectors_info"}, {"topic_vectors_rowids"}, {"topic_vectors_vector_chunks00"}}
+	if !reflect.DeepEqual(shadows, wantShadows) {
+		t.Errorf("%s shadow tables %v, want exactly %v", cs015Vectors, shadows, wantShadows)
+	}
+
+	vec := make([]float32, EmbeddingDim)
+	for i := range vec {
+		vec[i] = float32(i) / EmbeddingDim
+	}
+	blob, err := sqlitevec.SerializeFloat32(vec)
+	if err != nil {
+		t.Fatalf("serialize vector: %v", err)
+	}
+	insert := `INSERT INTO topic_vectors (vector_key, owner, model_id, embedding) VALUES (?, ?, ?, ?)`
+	csExec(t, db, insert, cs015VectorKey, cs015Owner, cs015Model, blob)
+	got := csDumpRows(t, db, `SELECT owner, model_id, embedding FROM topic_vectors WHERE vector_key = '`+cs015VectorKey+`'`)
+	if want := [][]any{{cs015Owner, cs015Model, blob}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("vector read back by key: got %d rows, want the stored owner, model and %d bytes", len(got), len(blob))
+	}
+	short, err := sqlitevec.SerializeFloat32(vec[:EmbeddingDim-1])
+	if err != nil {
+		t.Fatalf("serialize vector: %v", err)
+	}
+	if _, err := db.ExecContext(context.Background(), insert, cs015VectorKey+"-short", cs015Owner, cs015Model, short); err == nil ||
+		!strings.Contains(err.Error(), "Dimension mismatch") {
+		t.Errorf("a %d-float vector: got %v, want a dimension mismatch", EmbeddingDim-1, err)
+	}
+}
+
+// The schema-local placeholders 015's tests write.
+const (
+	cs015Owner      = csPoster  // owner A's identity
+	cs015OwnerOther = csPoster2 // owner B's identity
+	cs015Model      = "schema-model-a"
+	cs015ModelOther = "schema-model-b"
+	cs015VectorKey  = "schema-vector-1"
+	cs015Due        = 1_700_000_060_000 // a time in unix milliseconds
+)
+
+// The ids cs015Seed writes. Owner A has a Topic in each state (the
+// merged one merged into the live one); owner B has one live Topic.
+// Stages cover each kind and each state; the two staging stages hold
+// their owners' leases.
+const (
+	cs015OwnerA, cs015OwnerB = 1, 2
+
+	cs015TopicLive, cs015TopicStaged, cs015TopicDeleted, cs015TopicMerged = 1, 2, 3, 4
+	cs015TopicOther                                                       = 5 // owner B's
+
+	cs015StageAdd, cs015StageAlias, cs015StageMerge, cs015StageRemove, cs015StageStaging = 1, 2, 3, 4, 5
+	cs015StageOther                                                                      = 6 // owner B's
+)
+
+// cs015Seed writes, through raw SQL (no Topic store API exists yet), at
+// least one row into every 015 table besides its seeded records: two
+// owners, a Topic in each state, keys, values with hashes, positions,
+// stage marks, a vector record and a failed value, a stage of each kind
+// and state, held leases, a vector, and the key-version counter
+// advanced past every Topic's key version. It fails if a 015 table is
+// left without a row.
+func cs015Seed(t *testing.T, db *sql.DB) {
+	t.Helper()
+	owner := `INSERT INTO topic_owners (owner_id, owner, topics_used, values_used, bytes_used, topic_counter, awaiting_purge)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`
+	csExec(t, db, owner, cs015OwnerA, cs015Owner, 1, 2, 64, 4, 3)
+	csExec(t, db, owner, cs015OwnerB, cs015OwnerOther, 1, 1, 40, 1, 0)
+
+	topic := `INSERT INTO topics (topic_id, owner_id, topic_number, state, merged_into, merge_offset, key_version,
+		position_counter, live_values, live_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	for _, r := range [][]any{
+		{cs015TopicLive, cs015OwnerA, 1, "live", nil, nil, 1, 4, 2, 34},
+		{cs015TopicStaged, cs015OwnerA, 2, "staged", nil, nil, 2, 1, 0, 0},
+		{cs015TopicDeleted, cs015OwnerA, 3, "deleted", nil, nil, 3, 1, 0, 0},
+		{cs015TopicMerged, cs015OwnerA, 4, "merged", cs015TopicLive, 2, 4, 2, 0, 0},
+		{cs015TopicOther, cs015OwnerB, 1, "live", nil, nil, 5, 1, 1, 18},
+	} {
+		csExec(t, db, topic, r...)
+	}
+
+	stage := `INSERT INTO topic_stages (stage_id, owner_id, kind, state, topic_id, from_topic_id, owner_delta_topics,
+		owner_delta_values, owner_delta_bytes, owner_delta_awaiting_purge, topic_delta_values, topic_delta_bytes,
+		from_topic_delta_values, from_topic_delta_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	for _, r := range [][]any{
+		{cs015StageAdd, cs015OwnerA, "add", "published", cs015TopicLive, nil, 1, 1, 16, 0, 1, 16, 0, 0},
+		{cs015StageAlias, cs015OwnerA, "alias_add", "abandoned", cs015TopicLive, nil, 0, 0, 11, 0, 0, 0, 0, 0},
+		{cs015StageMerge, cs015OwnerA, "merge", "published", cs015TopicLive, cs015TopicMerged, -1, -1, -18, 1, 1, 18, -2, -36},
+		{cs015StageRemove, cs015OwnerA, "remove", "published", cs015TopicLive, nil, 0, -1, -16, 1, -1, -16, 0, 0},
+		{cs015StageStaging, cs015OwnerA, "add", "staging", cs015TopicStaged, nil, 1, 1, 17, 0, 1, 17, 0, 0},
+		{cs015StageOther, cs015OwnerB, "alias_add", "staging", cs015TopicOther, nil, 0, 0, 10, 0, 0, 0, 0, 0},
+	} {
+		csExec(t, db, stage, r...)
+	}
+
+	key := `INSERT INTO topic_keys (key_id, topic_id, owner_id, written, folded, place, key_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)`
+	for i, r := range []struct {
+		topic, owner    int
+		written, folded string
+		place           int
+	}{
+		{cs015TopicLive, cs015OwnerA, "Schema Topic Alpha", "schema topic alpha", 0},
+		{cs015TopicLive, cs015OwnerA, "Alpha Alias", "alpha alias", 1},
+		{cs015TopicStaged, cs015OwnerA, "Schema Topic Staged", "schema topic staged", 0},
+		{cs015TopicOther, cs015OwnerB, "Schema Topic Beta", "schema topic beta", 0},
+	} {
+		csExec(t, db, key, i+1, r.topic, r.owner, r.written, r.folded, r.place, len(r.written))
+	}
+
+	value := `INSERT INTO topic_values (value_number, owner_id, topic_id, position, bytes, byte_length, hash) VALUES (?, ?, ?, ?, ?, ?, ?)`
+	for i, r := range []struct {
+		owner, topic, position int
+		bytes                  string
+		hash                   int64
+		set                    string // the value's marks and embedding facts
+	}{
+		{cs015OwnerA, cs015TopicLive, 0, "schema value one", 1001, fmt.Sprintf(
+			"staged_by = %d, vector_model = '%s', vector_key_version = 1, first_outcome_phase = 0, latest_attempt_phase = 0",
+			cs015StageAdd, cs015Model)},
+		{cs015OwnerA, cs015TopicLive, 1, "schema value two", -1002, fmt.Sprintf("removed = 1, removed_by = %d", cs015StageRemove)},
+		{cs015OwnerA, cs015TopicMerged, 0, "schema value three", 1003, fmt.Sprintf("collapsed = 1, collapsed_by = %d", cs015StageMerge)},
+		{cs015OwnerA, cs015TopicMerged, 1, "schema value four", 1004, ""},
+		{cs015OwnerA, cs015TopicStaged, 0, "schema value five", 1005, fmt.Sprintf("staged_by = %d", cs015StageStaging)},
+		{cs015OwnerA, cs015TopicDeleted, 0, "schema value six", 1006, ""},
+		{cs015OwnerB, cs015TopicOther, 0, "schema value seven", 1007, fmt.Sprintf(
+			"failed = 1, charged_failures = 3, retry_due_ms = %d, first_outcome_phase = 0, latest_attempt_phase = 0", cs015Due)},
+	} {
+		csExec(t, db, value, i+1, r.owner, r.topic, r.position, []byte(r.bytes), len(r.bytes), r.hash)
+		if r.set != "" {
+			csExec(t, db, `UPDATE topic_values SET `+r.set+` WHERE value_number = ?`, i+1)
+		}
+	}
+
+	lease := `UPDATE topic_owners SET lease_stage_id = ?, lease_expires_ms = ? WHERE owner_id = ?`
+	csExec(t, db, lease, cs015StageStaging, cs015Due-30_000, cs015OwnerA)
+	csExec(t, db, lease, cs015StageOther, cs015Due, cs015OwnerB)
+	blob, err := sqlitevec.SerializeFloat32(mkVec(1, 1))
+	if err != nil {
+		t.Fatalf("serialize vector: %v", err)
+	}
+	csExec(t, db, `INSERT INTO topic_vectors (vector_key, owner, model_id, embedding) VALUES (?, ?, ?, ?)`,
+		cs015VectorKey, cs015Owner, cs015Model, blob)
+	csExec(t, db, `UPDATE topic_key_version_counter SET last_value = 5`)
+
+	for _, tbl := range cs015Tables {
+		if roCount(t, db, tbl) == 0 {
+			t.Fatalf("cs015Seed wrote no row in %s", tbl)
+		}
+	}
+}
+
+// cs015SeededStore opens a fresh store holding cs015Seed's rows.
+func cs015SeededStore(t *testing.T) *sql.DB {
+	t.Helper()
+	db := openStoreB(t).DB()
+	cs015Seed(t, db)
+	return db
+}
+
+// cs015Insert returns a case inserting base with over applied (a nil
+// override writes NULL), so each case changes only what it names.
+func cs015Insert(name, table string, base, over map[string]any, want string) csCase {
+	row := maps.Clone(base)
+	maps.Copy(row, over)
+	cols := slices.Sorted(maps.Keys(row))
+	args := make([]any, len(cols))
+	for i, c := range cols {
+		args[i] = row[c]
+	}
+	stmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", table, strings.Join(cols, ", "),
+		strings.TrimSuffix(strings.Repeat("?, ", len(cols)), ", "))
+	return csCase{name, stmt, args, want}
+}
+
+// Valid new rows for cs015Seed's database, owner B's unless named.
+var (
+	cs015OwnerRow = map[string]any{"owner": csInstance + ":U0SCHEMA09"}
+	cs015TopicRow = map[string]any{"owner_id": cs015OwnerB, "topic_number": 2, "state": "live", "key_version": 6}
+	cs015KeyRow   = map[string]any{"topic_id": cs015TopicOther, "owner_id": cs015OwnerB, "written": "Beta Alias",
+		"folded": "beta alias", "place": 1, "key_bytes": 10}
+	cs015ValueRow = map[string]any{"owner_id": cs015OwnerB, "topic_id": cs015TopicOther, "position": 1,
+		"bytes": []byte("schema value eight"), "byte_length": 18, "hash": 1008}
+	cs015StageRow = map[string]any{"owner_id": cs015OwnerB, "kind": "add"}
+)
+
+// TestSchema015_Constraints covers every constraint 015's header lists
+// as schema-enforced, each with a refused case and, where it is scoped
+// to an owner or a Topic, an accepted case just outside that scope:
+// every NOT NULL, CHECK and foreign key; the owner identity, the
+// owner-local Topic number, the folded key, the key place and the
+// stored position unique within their scope; a live Topic's key version
+// unique; the sets of the Topic state, stage kind and state and the
+// embedding phase; the merged state's into-Topic and offset; a value's
+// vector model and key version set together; the single-record tables;
+// a duplicate Topic vector key; and no foreign key cascading a delete.
+func TestSchema015_Constraints(t *testing.T) {
+	db := cs015SeededStore(t)
+	const fk = "FOREIGN KEY constraint failed"
+	nn := func(col string) string { return "NOT NULL constraint failed: " + col }
+	ck := func(expr string) string { return "CHECK constraint failed: " + expr }
+	uq := func(cols string) string { return "UNIQUE constraint failed: " + cols }
+	owner := func(name string, over map[string]any, want string) csCase {
+		return cs015Insert(name, cs015Owners, cs015OwnerRow, over, want)
+	}
+	topic := func(name string, over map[string]any, want string) csCase {
+		return cs015Insert(name, cs015Topics, cs015TopicRow, over, want)
+	}
+	key := func(name string, over map[string]any, want string) csCase {
+		return cs015Insert(name, cs015Keys, cs015KeyRow, over, want)
+	}
+	value := func(name string, over map[string]any, want string) csCase {
+		return cs015Insert(name, cs015Values, cs015ValueRow, over, want)
+	}
+	stage := func(name string, over map[string]any, want string) csCase {
+		return cs015Insert(name, cs015Stages, cs015StageRow, over, want)
+	}
+	state := func(name, set, want string) csCase {
+		return csCase{name, "UPDATE topic_embedding_state SET " + set, nil, want}
+	}
+	merged := map[string]any{"state": "merged", "merged_into": cs015TopicOther, "merge_offset": 1}
+	with := func(m map[string]any, kv ...any) map[string]any {
+		out := maps.Clone(m)
+		for i := 0; i < len(kv); i += 2 {
+			out[kv[i].(string)] = kv[i+1]
+		}
+		return out
+	}
+	blob, err := sqlitevec.SerializeFloat32(mkVec(2, 1))
+	if err != nil {
+		t.Fatalf("serialize vector: %v", err)
+	}
+
+	cases := []csCase{
+		// topic_owners
+		owner("an owner identity already recorded", map[string]any{"owner": cs015Owner}, uq("topic_owners.owner")),
+		owner("an owner identity differing only in case (bytewise)", map[string]any{"owner": strings.ToUpper(cs015Owner)}, ""),
+		owner("an empty owner identity", map[string]any{"owner": ""}, ck("typeof(owner) = 'text' AND owner <> ''")),
+		owner("an owner identity stored as a blob", map[string]any{"owner": []byte(cs015OwnerRow["owner"].(string))},
+			ck("typeof(owner) = 'text' AND owner <> ''")),
+		owner("a held lease", map[string]any{"lease_stage_id": cs015StageAlias, "lease_expires_ms": cs015Due}, ""),
+		owner("a lease holder without an expiry", map[string]any{"lease_stage_id": cs015StageAlias},
+			ck("(lease_stage_id IS NULL) = (lease_expires_ms IS NULL)")),
+		owner("a lease expiry without a holder", map[string]any{"lease_expires_ms": cs015Due},
+			ck("(lease_stage_id IS NULL) = (lease_expires_ms IS NULL)")),
+		owner("a lease held by a stage that does not exist", map[string]any{"lease_stage_id": 99, "lease_expires_ms": cs015Due}, fk),
+		{"a lease holder's stage deleted", `DELETE FROM topic_stages WHERE stage_id = ?`, []any{cs015StageOther}, fk},
+		{"an owner with Topics deleted", `DELETE FROM topic_owners WHERE owner_id = ?`, []any{cs015OwnerB}, fk},
+
+		// topics
+		topic("a Topic number another owner uses", nil, ""),
+		topic("a Topic number the owner already uses", map[string]any{"owner_id": cs015OwnerA, "topic_number": 1},
+			uq("topics.owner_id, topics.topic_number")),
+		topic("Topic number 0", map[string]any{"topic_number": 0}, ck("topic_number > 0")),
+		topic("a state outside the four", map[string]any{"state": "archived"}, ck("state IN ('live', 'staged', 'deleted', 'merged')")),
+		topic("a merged Topic with its into-Topic and offset", merged, ""),
+		topic("a merged Topic without its into-Topic", with(merged, "merged_into", nil), ck("(state = 'merged') = (merged_into IS NOT NULL)")),
+		topic("a merged Topic without its offset", with(merged, "merge_offset", nil), ck("(state = 'merged') = (merge_offset IS NOT NULL)")),
+		topic("a live Topic with an into-Topic", map[string]any{"merged_into": cs015TopicOther}, ck("(state = 'merged') = (merged_into IS NOT NULL)")),
+		topic("a live Topic with an offset", map[string]any{"merge_offset": 0}, ck("(state = 'merged') = (merge_offset IS NOT NULL)")),
+		topic("a negative merge offset", with(merged, "merge_offset", -1), ck("merge_offset >= 0")),
+		topic("a merge into a Topic that does not exist", with(merged, "merged_into", 99), fk),
+		{"a Topic merged into itself", `UPDATE topics SET merged_into = topic_id WHERE topic_id = ?`, []any{cs015TopicMerged},
+			ck("merged_into IS NULL OR merged_into <> topic_id")},
+		topic("a Topic of an owner that does not exist", map[string]any{"owner_id": 99}, fk),
+		topic("key version 0", map[string]any{"key_version": 0}, ck("key_version > 0")),
+		topic("a live Topic with a live Topic's key version", map[string]any{"key_version": 1}, uq("topics.key_version")),
+		topic("a live Topic with a staged Topic's key version", map[string]any{"key_version": 2}, ""),
+		topic("a deleted Topic with a live Topic's key version", map[string]any{"state": "deleted", "key_version": 1}, ""),
+		{"a Topic with keys, values and stages deleted", `DELETE FROM topics WHERE topic_id = ?`, []any{cs015TopicOther}, fk},
+		{"a merge's into-Topic deleted", `DELETE FROM topics WHERE topic_id = ?`, []any{cs015TopicLive}, fk},
+
+		// topic_keys
+		key("a place another Topic uses", nil, ""),
+		key("a place the Topic already uses", map[string]any{"place": 0}, uq("topic_keys.topic_id, topic_keys.place")),
+		key("a folded form the owner already uses", map[string]any{"folded": "schema topic beta"},
+			uq("topic_keys.owner_id, topic_keys.folded")),
+		key("a folded form another owner uses", map[string]any{"folded": "schema topic alpha"}, ""),
+		key("a folded form differing only in case (bytewise)", map[string]any{"folded": "Schema Topic Beta"}, ""),
+		key("a negative place", map[string]any{"place": -1}, ck("place >= 0")),
+		key("an empty written form", map[string]any{"written": ""}, ck("typeof(written) = 'text' AND written <> ''")),
+		key("a written form stored as a blob", map[string]any{"written": []byte("Beta Alias")}, ck("typeof(written) = 'text' AND written <> ''")),
+		key("an empty folded form", map[string]any{"folded": ""}, ck("typeof(folded) = 'text' AND folded <> ''")),
+		key("a folded form stored as a blob", map[string]any{"folded": []byte("beta alias")}, ck("typeof(folded) = 'text' AND folded <> ''")),
+		key("a zero byte length", map[string]any{"key_bytes": 0}, ck("key_bytes > 0 AND key_bytes = length(CAST(written AS BLOB))")),
+		key("a byte length counting characters", map[string]any{"written": "Bêta Alias"},
+			ck("key_bytes > 0 AND key_bytes = length(CAST(written AS BLOB))")),
+		key("a byte length counting UTF-8 bytes", map[string]any{"written": "Bêta Alias", "key_bytes": 11}, ""),
+		key("a key of a Topic that does not exist", map[string]any{"topic_id": 99}, fk),
+		key("a key of an owner that does not exist", map[string]any{"owner_id": 99}, fk),
+		{"a merge's key move after the into-Topic's keys", `UPDATE topic_keys SET topic_id = ?, place = place + 2 WHERE topic_id = ?`,
+			[]any{cs015TopicLive, cs015TopicStaged}, ""},
+		{"an alias add at the highest place + 1", `INSERT INTO topic_keys (topic_id, owner_id, written, folded, place, key_bytes)
+			SELECT topic_id, owner_id, 'Alpha Second', 'alpha second', max(place) + 1, 12 FROM topic_keys WHERE topic_id = ?`,
+			[]any{cs015TopicLive}, ""},
+
+		// topic_values
+		value("a position another Topic uses", nil, ""),
+		value("a position the stored Topic already uses", map[string]any{"position": 0}, uq("topic_values.topic_id, topic_values.position")),
+		value("a negative position", map[string]any{"position": -1}, ck("position >= 0")),
+		value("bytes stored as text", map[string]any{"bytes": "schema value eight"}, ck("typeof(bytes) = 'blob' AND instr(bytes, x'00') = 0")),
+		value("bytes with a 0x00 byte", map[string]any{"bytes": []byte("schema value\x00eight")},
+			ck("typeof(bytes) = 'blob' AND instr(bytes, x'00') = 0")),
+		value("a byte length other than the bytes' length", map[string]any{"byte_length": 17}, ck("byte_length > 0 AND byte_length = length(bytes)")),
+		value("empty bytes", map[string]any{"bytes": []byte{}, "byte_length": 0}, ck("byte_length > 0 AND byte_length = length(bytes)")),
+		value("a hash stored as text", map[string]any{"hash": "not a hash"}, ck("typeof(hash) = 'integer'")),
+		value("a hash stored as a real", map[string]any{"hash": 1.5}, ck("typeof(hash) = 'integer'")),
+		value("the largest 64-bit hash", map[string]any{"hash": int64(math.MaxInt64)}, ""),
+		value("the smallest 64-bit hash", map[string]any{"hash": int64(math.MinInt64)}, ""),
+		value("removed outside 0/1", map[string]any{"removed": 2}, ck("removed IN (0, 1)")),
+		value("a remove stage's mark on a value not removed", map[string]any{"removed_by": cs015StageRemove}, ck("removed_by IS NULL OR removed = 1")),
+		value("collapsed outside 0/1", map[string]any{"collapsed": 2}, ck("collapsed IN (0, 1)")),
+		value("a merge stage's mark on a value not collapsed", map[string]any{"collapsed_by": cs015StageMerge},
+			ck("collapsed_by IS NULL OR collapsed = 1")),
+		value("a vector model and key version", map[string]any{"vector_model": cs015Model, "vector_key_version": 1}, ""),
+		value("a vector model without a key version", map[string]any{"vector_model": cs015Model},
+			ck("(vector_model IS NULL) = (vector_key_version IS NULL)")),
+		value("a key version without a vector model", map[string]any{"vector_key_version": 1},
+			ck("(vector_model IS NULL) = (vector_key_version IS NULL)")),
+		value("an empty vector model", map[string]any{"vector_model": "", "vector_key_version": 1},
+			ck("vector_model IS NULL OR (typeof(vector_model) = 'text' AND vector_model <> '')")),
+		value("vector key version 0", map[string]any{"vector_model": cs015Model, "vector_key_version": 0},
+			ck("vector_key_version IS NULL OR vector_key_version > 0")),
+		value("failed outside 0/1", map[string]any{"failed": 2, "retry_due_ms": cs015Due}, ck("failed IN (0, 1)")),
+		value("a failed value with a retry due time", map[string]any{"failed": 1, "retry_due_ms": cs015Due}, ""),
+		value("a failed value without a retry due time", map[string]any{"failed": 1}, ck("failed = 0 OR retry_due_ms IS NOT NULL")),
+		value("negative charged failures", map[string]any{"charged_failures": -1}, ck("charged_failures >= 0")),
+		value("negative failed retries", map[string]any{"failed_retries": -1}, ck("failed_retries >= 0")),
+		value("a negative first-outcome phase", map[string]any{"first_outcome_phase": -1}, ck("first_outcome_phase >= 0")),
+		value("a negative latest-attempt phase", map[string]any{"latest_attempt_phase": -1}, ck("latest_attempt_phase >= 0")),
+		value("a value of an owner that does not exist", map[string]any{"owner_id": 99}, fk),
+		value("a value of a Topic that does not exist", map[string]any{"topic_id": 99}, fk),
+		value("a value staged by a stage that does not exist", map[string]any{"staged_by": 99}, fk),
+		value("a value removed by a stage that does not exist", map[string]any{"removed": 1, "removed_by": 99}, fk),
+		value("a value collapsed by a stage that does not exist", map[string]any{"collapsed": 1, "collapsed_by": 99}, fk),
+		{"a stage marking values deleted", `DELETE FROM topic_stages WHERE stage_id = ?`, []any{cs015StageRemove}, fk},
+
+		// topic_stages
+		stage("a stage", nil, ""),
+		stage("a kind outside the four", map[string]any{"kind": "rename"}, ck("kind IN ('add', 'remove', 'merge', 'alias_add')")),
+		stage("a state outside the three", map[string]any{"state": "done"}, ck("state IN ('staging', 'published', 'abandoned')")),
+		stage("a merge with its into- and from-Topic", map[string]any{"kind": "merge", "topic_id": cs015TopicOther, "from_topic_id": cs015TopicLive}, ""),
+		stage("a from-Topic on a stage that is not a merge", map[string]any{"topic_id": cs015TopicOther, "from_topic_id": cs015TopicLive},
+			ck("from_topic_id IS NULL OR kind = 'merge'")),
+		stage("a merge from its own into-Topic", map[string]any{"kind": "merge", "topic_id": cs015TopicOther, "from_topic_id": cs015TopicOther},
+			ck("from_topic_id IS NULL OR topic_id IS NULL OR from_topic_id <> topic_id")),
+		stage("a remove's negative usage and Topic deltas", map[string]any{"kind": "remove", "owner_delta_values": -1,
+			"owner_delta_bytes": -16, "topic_delta_values": -1, "topic_delta_bytes": -16}, ""),
+		stage("a negative awaiting-purge raise", map[string]any{"owner_delta_awaiting_purge": -1}, ck("owner_delta_awaiting_purge >= 0")),
+		stage("a stage of an owner that does not exist", map[string]any{"owner_id": 99}, fk),
+		stage("a stage acting on a Topic that does not exist", map[string]any{"topic_id": 99}, fk),
+		stage("a merge from a Topic that does not exist", map[string]any{"kind": "merge", "from_topic_id": 99}, fk),
+
+		// topic_embedding_state
+		{"a second embedding-state record", `INSERT INTO topic_embedding_state (id, phase, phase_number, model_list) VALUES (1, 'steady', 0, '[]')`,
+			nil, uq("topic_embedding_state.id")},
+		{"an embedding-state record with another id", `INSERT INTO topic_embedding_state (id, phase, phase_number, model_list) VALUES (2, 'steady', 0, '[]')`,
+			nil, ck("id = 1")},
+		state("a phase outside the three", "phase = 'paused'", ck("phase IN ('steady', 'message_upgrade', 'topic_reembed')")),
+		state("the message upgrade with a current model and start number",
+			"current_model = '"+cs015Model+"', phase = 'message_upgrade', phase_number = 1, upgrade_start_number = 1", ""),
+		state("the message upgrade without a current model", "phase = 'message_upgrade', upgrade_start_number = 0",
+			ck("phase = 'steady' OR (current_model IS NOT NULL AND upgrade_start_number IS NOT NULL)")),
+		state("the Topic re-embed phase without a start number", "current_model = '"+cs015Model+"', phase = 'topic_reembed'",
+			ck("phase = 'steady' OR (current_model IS NOT NULL AND upgrade_start_number IS NOT NULL)")),
+		state("a negative phase number", "phase_number = -1", ck("phase_number >= 0")),
+		state("a negative start number", "upgrade_start_number = -1", ck("upgrade_start_number >= 0")),
+		state("a start number above the phase number", "upgrade_start_number = 1",
+			ck("upgrade_start_number IS NULL OR upgrade_start_number <= phase_number")),
+		state("an empty current model", "current_model = ''", ck("current_model IS NULL OR (typeof(current_model) = 'text' AND current_model <> '')")),
+		state("a model list of model ids", `model_list = '["`+cs015ModelOther+`"]'`, ""),
+		state("a model list that is not JSON", "model_list = 'none'", ck("json_valid(model_list) AND json_type(model_list) = 'array'")),
+		state("a model list that is a JSON object", "model_list = '{}'", ck("json_valid(model_list) AND json_type(model_list) = 'array'")),
+		state("a stale-vector note on the current model", "current_model = '"+cs015Model+"', stale_vector_model = '"+cs015Model+"'", ""),
+		state("a stale-vector note while no model is current", "stale_vector_model = '"+cs015Model+"'",
+			ck("stale_vector_model IS NULL OR stale_vector_model IS current_model")),
+		state("a stale-vector note on another model", "current_model = '"+cs015Model+"', stale_vector_model = '"+cs015ModelOther+"'",
+			ck("stale_vector_model IS NULL OR stale_vector_model IS current_model")),
+		state("negative vector-deletion pass progress", "deletion_pass_progress = -1", ck("deletion_pass_progress >= 0")),
+		state("negative stale-vector pass progress", "stale_pass_progress = -1", ck("stale_pass_progress >= 0")),
+
+		// topic_batch_spacing and topic_key_version_counter
+		{"a second batch-spacing record", `INSERT INTO topic_batch_spacing (id, last_end_ms) VALUES (1, 0)`, nil, uq("topic_batch_spacing.id")},
+		{"a batch-spacing record with another id", `INSERT INTO topic_batch_spacing (id, last_end_ms) VALUES (2, 0)`, nil, ck("id = 1")},
+		{"a batch end recorded", `UPDATE topic_batch_spacing SET last_end_ms = ?`, []any{cs015Due}, ""},
+		{"a negative batch end", `UPDATE topic_batch_spacing SET last_end_ms = -1`, nil, ck("last_end_ms >= 0")},
+		{"a second key-version counter", `INSERT INTO topic_key_version_counter (id, last_value) VALUES (1, 0)`, nil,
+			uq("topic_key_version_counter.id")},
+		{"a key-version counter with another id", `INSERT INTO topic_key_version_counter (id, last_value) VALUES (2, 0)`, nil, ck("id = 1")},
+		{"the key-version counter advanced", `UPDATE topic_key_version_counter SET last_value = last_value + 1`, nil, ""},
+		{"no key-version counter value", `UPDATE topic_key_version_counter SET last_value = NULL`, nil, nn("topic_key_version_counter.last_value")},
+		{"a negative key-version counter", `UPDATE topic_key_version_counter SET last_value = -1`, nil, ck("last_value >= 0")},
+
+		// topic_vectors
+		{"a Topic vector key already stored", `INSERT INTO topic_vectors (vector_key, owner, model_id, embedding) VALUES (?, ?, ?, ?)`,
+			[]any{cs015VectorKey, cs015OwnerOther, cs015ModelOther, blob}, "UNIQUE constraint failed on topic_vectors primary key"},
+	}
+	// Every NOT NULL column, and every counter's floor.
+	notNull := map[string][]string{
+		cs015Owners: {"owner", "topics_used", "values_used", "bytes_used", "topic_counter", "awaiting_purge"},
+		cs015Topics: {"owner_id", "topic_number", "state", "key_version", "position_counter", "live_values", "live_bytes"},
+		cs015Keys:   {"topic_id", "owner_id", "written", "folded", "place", "key_bytes"},
+		cs015Values: {"owner_id", "topic_id", "position", "bytes", "byte_length", "hash", "removed", "collapsed", "failed",
+			"charged_failures", "failed_retries"},
+		cs015Stages: {"owner_id", "kind", "state", "owner_delta_topics", "owner_delta_values", "owner_delta_bytes",
+			"owner_delta_awaiting_purge", "topic_delta_values", "topic_delta_bytes", "from_topic_delta_values", "from_topic_delta_bytes"},
+	}
+	bases := map[string]map[string]any{cs015Owners: cs015OwnerRow, cs015Topics: cs015TopicRow, cs015Keys: cs015KeyRow,
+		cs015Values: cs015ValueRow, cs015Stages: cs015StageRow}
+	for _, tbl := range slices.Sorted(maps.Keys(notNull)) {
+		for _, col := range notNull[tbl] {
+			cases = append(cases, cs015Insert("no "+tbl+"."+col, tbl, bases[tbl], map[string]any{col: nil}, nn(tbl+"."+col)))
+		}
+	}
+	for _, c := range [][2]string{
+		{cs015Owners, "topics_used"}, {cs015Owners, "values_used"}, {cs015Owners, "bytes_used"}, {cs015Owners, "topic_counter"},
+		{cs015Owners, "awaiting_purge"}, {cs015Topics, "position_counter"}, {cs015Topics, "live_values"}, {cs015Topics, "live_bytes"},
+	} {
+		cases = append(cases, cs015Insert("negative "+c[0]+"."+c[1], c[0], bases[c[0]], map[string]any{c[1]: -1}, ck(c[1]+" >= 0")))
+	}
+	for _, col := range []string{"phase", "phase_number", "model_list"} {
+		cases = append(cases, state("no topic_embedding_state."+col, col+" = NULL", nn("topic_embedding_state."+col)))
+	}
+	csRunCases(t, db, cases)
+}
+
+// TestSchema015_UnenforcedConstraintsNotRefused shows the schema does not
+// refuse what each DELIBERATELY UNENFORCED CONSTRAINT entry in 015's
+// header leaves to the store, for every entry rows can exercise (the
+// writers of SR-2.4 cannot be). Each case breaks the rule in one
+// rolled-back statement.
+func TestSchema015_UnenforcedConstraintsNotRefused(t *testing.T) {
+	db := cs015SeededStore(t)
+	blob, err := sqlitevec.SerializeFloat32(mkVec(2, 1))
+	if err != nil {
+		t.Fatalf("serialize vector: %v", err)
+	}
+	set := func(name, table, set string, args ...any) csCase {
+		return csCase{name, "UPDATE " + table + " SET " + set, args, ""}
+	}
+	csRunCases(t, db, []csCase{
+		cs015Insert("two live values with the same bytes in one Topic", cs015Values, cs015ValueRow,
+			map[string]any{"bytes": []byte("schema value seven"), "hash": 1007}, ""),
+		cs015Insert("liveness is not stored: an unmarked value added to a deleted Topic", cs015Values, cs015ValueRow,
+			map[string]any{"owner_id": cs015OwnerA, "topic_id": cs015TopicDeleted}, ""),
+		cs015Insert("a stored position that meets a merged-in value's position plus the offset", cs015Values, cs015ValueRow,
+			map[string]any{"owner_id": cs015OwnerA, "topic_id": cs015TopicLive, "position": 2}, ""),
+		set("usage counters that are not the live totals", cs015Owners, "values_used = 99, bytes_used = 1, topics_used = 7 WHERE owner_id = ?", cs015OwnerA),
+		set("a Topic's live count and bytes that are not its live values'", cs015Topics, "live_values = 7, live_bytes = 1 WHERE topic_id = ?", cs015TopicOther),
+		set("a merge into another owner's Topic", cs015Topics, "merged_into = ? WHERE topic_id = ?", cs015TopicOther, cs015TopicMerged),
+		set("a merge into a merged Topic (two merges away)", cs015Topics, "state = 'merged', merged_into = ?, merge_offset = 0 WHERE topic_id = ?",
+			cs015TopicMerged, cs015TopicDeleted),
+		cs015Insert("a key whose owner is not its Topic's owner", cs015Keys, cs015KeyRow, map[string]any{"owner_id": cs015OwnerA}, ""),
+		cs015Insert("a value whose owner is not its Topic's owner", cs015Values, cs015ValueRow, map[string]any{"owner_id": cs015OwnerA}, ""),
+		cs015Insert("a stage whose owner is not its Topic's owner", cs015Stages, cs015StageRow,
+			map[string]any{"owner_id": cs015OwnerA, "topic_id": cs015TopicOther}, ""),
+		set("the current Topic model on the model list", cs015State, "current_model = ?, model_list = ?", cs015Model, `["`+cs015Model+`"]`),
+		set("a value row recording a vector that does not exist", cs015Values, "vector_model = ?, vector_key_version = 1 WHERE value_number = 4",
+			cs015ModelOther),
+		set("an awaiting-purge count below the owner's non-live values with a vector", cs015Owners, "awaiting_purge = 0 WHERE owner_id = ?", cs015OwnerA),
+		set("a hash that is not the bytes' hash", cs015Values, "hash = 0 WHERE value_number = 7"),
+		cs015Insert("a vector under a key no value derives, in a partition no owner has", cs015Vectors,
+			map[string]any{"vector_key": "not-a-derived-key", "owner": csInstance + ":U0SCHEMA09", "model_id": cs015ModelOther, "embedding": blob}, nil, ""),
+		cs015Insert("an owner record without its lexical indexes", cs015Owners, cs015OwnerRow, nil, ""),
+		set("a Topic whose keys have no place 0", cs015Keys, "place = 5 WHERE key_id = 1"),
+		cs015Insert("a key row on a deleted Topic", cs015Keys, cs015KeyRow,
+			map[string]any{"topic_id": cs015TopicDeleted, "owner_id": cs015OwnerA, "place": 0}, ""),
+		cs015Insert("a folded form that is not the written form's fold", cs015Keys, cs015KeyRow, map[string]any{"folded": "unrelated"}, ""),
+		cs015Insert("a value that is not valid UTF-8", cs015Values, cs015ValueRow, map[string]any{"bytes": []byte{0xff, 0xfe}, "byte_length": 2}, ""),
+		set("the key-version counter moved back", cs015KeyVersions, "last_value = 0"),
+		set("an owner's Topic counter moved below its Topic numbers", cs015Owners, "topic_counter = 0 WHERE owner_id = ?", cs015OwnerA),
+		set("a lease held by another owner's published stage", cs015Owners, "lease_stage_id = ? WHERE owner_id = ?", cs015StageAdd, cs015OwnerB),
+		set("a value staged by a remove stage", cs015Values, "staged_by = ? WHERE value_number = 4", cs015StageRemove),
+		set("a value's phase numbers above the state record's", cs015Values,
+			"first_outcome_phase = 9, latest_attempt_phase = 9, failed_retries = 7 WHERE value_number = 7"),
+		set("pass progress kept across a new stale-vector note", cs015State,
+			"current_model = ?, stale_vector_model = ?, stale_pass_progress = 9", cs015Model, cs015Model),
+	})
+}
+
+// TestSchema015_InternalNumbersNeverReused covers the AUTOINCREMENT
+// numbers 015's header documents: owner, Topic, stage and value numbers
+// come from sqlite_sequence counters (topic_keys has none), and a
+// deleted highest value number is not handed out again (the
+// value-number counter, which the derived vector key depends on).
+func TestSchema015_InternalNumbersNeverReused(t *testing.T) {
+	db := cs015SeededStore(t)
+	inList := "'" + strings.Join(cs015Tables, "', '") + "'"
+	got := csDumpRows(t, db, `SELECT name, seq FROM sqlite_sequence WHERE name IN (`+inList+`) ORDER BY name`)
+	want := [][]any{{cs015Owners, int64(2)}, {cs015Stages, int64(6)}, {cs015Values, int64(7)}, {cs015Topics, int64(5)}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sqlite_sequence for the Topic tables %v, want %v", got, want)
+	}
+	csExec(t, db, `DELETE FROM topic_values WHERE value_number = 7`)
+	insert := cs015Insert("", cs015Values, cs015ValueRow, nil, "")
+	id, err := csExec(t, db, insert.stmt, insert.args...).LastInsertId()
+	if err != nil || id != 8 {
+		t.Fatalf("value number after deleting value 7: %d, %v; want 8", id, err)
+	}
+}
+
+// TestSchema015_RerunIsIdempotent covers a re-run of 015 over its own
+// objects: a database holding cs015Seed's rows, with the embedding-state
+// and batch-spacing records changed from their seeded values, whose
+// user_version was set back to 14, reopens with every 015 table's rows
+// (the Topic vector table's by key, with its rowids shadow), every
+// sqlite_master entry (same SQL and root page) and every counter
+// unchanged: no object rebuilt, no record reseeded.
+func TestSchema015_RerunIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	s1 := openStoreBAt(t, dir)
+	db := s1.DB()
+	cs015Seed(t, db)
+	csExec(t, db, `UPDATE topic_embedding_state SET current_model = ?, phase = 'topic_reembed', phase_number = 3,
+		upgrade_start_number = 2, model_list = ?, stale_vector_model = ?, deletion_pass_progress = 4, stale_pass_progress = 5`,
+		cs015ModelOther, `["`+cs015Model+`"]`, cs015ModelOther)
+	csExec(t, db, `UPDATE topic_batch_spacing SET last_end_ms = ?`, cs015Due)
+	csExec(t, db, fmt.Sprintf(`PRAGMA user_version = %d`, cs015Version-1))
+	before := csTakeSnapshot(t, db, cs015Tables)
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
+	}
+	after := csTakeSnapshot(t, s2.DB(), cs015Tables)
+	csAssertPreserved(t, before, after)
+	for key := range after.master {
+		if _, ok := before.master[key]; !ok {
+			t.Errorf("schema object %q added by the re-run", key)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------
+// Migration 016 (the Topic query-log companion table) — SR-13.1 (part:
+// the schema), SR-15.1 (part: query_log's columns unchanged),
+// Resolution 34.
+//
+// Here: the one table and the one (automatic) index 016 adds and
+// nothing else, with exactly its columns, its unique reference and its
+// foreign key to query_log (no action), no trigger and no row; every
+// constraint 016's header lists as schema-enforced, and a not-refused
+// case for each unenforced entry rows can exercise; a re-run over 016's
+// own objects. The forward migration from version 15 is
+// TestSchema_ForwardMigration (query_log's schema entry and rows byte-
+// identical there), query_log's columns TestSchema005_QueryLogColumns,
+// the header entries
+// TestSchema011Onward_HeadersDocumentUnenforcedConstraints. Not here:
+// writing companion rows and reading them back (Epic 20's).
+// ---------------------------------------------------------------------
+
+// The version and table 016 adds.
+const (
+	cs016Version = 16
+	cs016Table   = "topic_query_log"
+)
+
+// cs016Insert writes one companion row.
+const cs016Insert = `INSERT INTO topic_query_log (query_log_id, operation, topic_params_json) VALUES (?, ?, ?)`
+
+// csPreTopicQueryLogTables lists every non-shadow table a version-15
+// database holds.
+func csPreTopicQueryLogTables() []string {
+	tables := append(csPreTopicsTables(), cs015Tables...)
+	sort.Strings(tables)
+	return tables
+}
+
+// csSeedPreTopicQueryLog writes at least one row into every table of a
+// version-15 database through raw SQL.
+func csSeedPreTopicQueryLog(t *testing.T, db *sql.DB) {
+	t.Helper()
+	csSeedPreTopics(t, db)
+	cs015Seed(t, db)
+}
+
+// TestSchema016_FreshMigrate covers 016 over a version-15 database: it
+// adds exactly the companion table and its UNIQUE constraint's index,
+// and no other schema object; the table has exactly its documented
+// columns, no declared primary key, one foreign key (query_log_id to
+// query_log.id, no ON DELETE or ON UPDATE action), the unique
+// query_log_id as its only index, no trigger and no row; and
+// user_version is the latest.
+func TestSchema016_FreshMigrate(t *testing.T) {
+	dir := t.TempDir()
+	at15 := rawOpenMigratedTo(t, dir, cs016Version-1)
+	before := csTakeSnapshot(t, at15, nil)
+	if err := at15.Close(); err != nil {
+		t.Fatalf("close version-15 db: %v", err)
+	}
+	s := openStoreBAt(t, dir)
+	defer s.Close()
+	db := s.DB()
+
+	var added []string
+	for key := range csTakeSnapshot(t, db, nil).master {
+		if _, ok := before.master[key]; !ok {
+			added = append(added, key)
+		}
+	}
+	sort.Strings(added)
+	if want := []string{"index sqlite_autoindex_topic_query_log_1", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
+		t.Errorf("schema objects 016 added %v, want exactly %v", added, want)
+	}
+
+	if got, want := columnNames(t, db, cs016Table), []string{"operation", "query_log_id", "topic_params_json"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s columns %v, want %v", cs016Table, got, want)
+	}
+	if pk := csDumpRows(t, db, `SELECT name FROM pragma_table_info('`+cs016Table+`') WHERE pk > 0`); len(pk) != 0 {
+		t.Errorf("%s primary key %v, want none declared", cs016Table, pk)
+	}
+	fks := csDumpRows(t, db, `SELECT "from", "table", "to", on_update, on_delete FROM pragma_foreign_key_list('`+cs016Table+`')`)
+	if want := [][]any{{"query_log_id", "query_log", "id", "NO ACTION", "NO ACTION"}}; !reflect.DeepEqual(fks, want) {
+		t.Errorf("%s foreign keys %v, want %v", cs016Table, fks, want)
+	}
+	idx := csDumpRows(t, db, `SELECT name, "unique", partial FROM pragma_index_list('`+cs016Table+`')`)
+	if want := [][]any{{"sqlite_autoindex_topic_query_log_1", int64(1), int64(0)}}; !reflect.DeepEqual(idx, want) {
+		t.Errorf("%s indexes %v, want %v", cs016Table, idx, want)
+	} else if keys := csIndexKeys(t, db, "sqlite_autoindex_topic_query_log_1"); !reflect.DeepEqual(keys, []string{"query_log_id"}) {
+		t.Errorf("%s unique index keys %v, want [query_log_id]", cs016Table, keys)
+	}
+	if n := roCount(t, db, cs016Table); n != 0 {
+		t.Errorf("%s holds %d rows, want 0", cs016Table, n)
+	}
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema016_Constraints covers what 016's header lists as
+// schema-enforced (one companion row per query_log row; a companion row
+// only for an existing query_log row, which then cannot be deleted or
+// renumbered; every column NOT NULL; operation non-empty text) and,
+// for each DELIBERATELY UNENFORCED CONSTRAINT entry rows can exercise,
+// that the schema does not refuse a row breaking it.
+func TestSchema016_Constraints(t *testing.T) {
+	db := openStoreB(t).DB()
+	topicRow := insertQueryLog(t, db, "req-topic-1", "mcp")
+	otherRow := insertQueryLog(t, db, "req-topic-2", "mcp")
+	messageRow := insertQueryLog(t, db, "req-message-1", "cli")
+	csExec(t, db, `INSERT INTO query_results (query_log_id, rank, item_id, score) VALUES (?, 1, 1, 0.5)`, messageRow)
+	csExec(t, db, cs016Insert, topicRow, "topic_add", `{"key":"Schema Topic Alpha"}`)
+	missing := messageRow + 100
+	const fk = "FOREIGN KEY constraint failed"
+	const ck = "CHECK constraint failed: typeof(operation) = 'text' AND operation <> ''"
+	nn := "NOT NULL constraint failed: " + cs016Table + "."
+	csRunCases(t, db, []csCase{
+		// Schema-enforced.
+		{"a companion row for another query_log row", cs016Insert, []any{otherRow, "topic_list", `{}`}, ""},
+		{"a second companion row for one query_log row", cs016Insert, []any{topicRow, "topic_get", `{}`},
+			"UNIQUE constraint failed: topic_query_log.query_log_id"},
+		{"a companion row with no query_log row", cs016Insert, []any{missing, "topic_add", `{}`}, fk},
+		{"a query_log row with a companion row deleted", `DELETE FROM query_log WHERE id = ?`, []any{topicRow}, fk},
+		{"a query_log row with a companion row renumbered", `UPDATE query_log SET id = ? WHERE id = ?`, []any{missing, topicRow}, fk},
+		{"no query_log row", cs016Insert, []any{nil, "topic_add", `{}`}, nn + "query_log_id"},
+		{"no operation", cs016Insert, []any{otherRow, nil, `{}`}, nn + "operation"},
+		{"no parameters", cs016Insert, []any{otherRow, "topic_add", nil}, nn + "topic_params_json"},
+		{"an empty operation", cs016Insert, []any{otherRow, "", `{}`}, ck},
+		{"an operation stored as a blob", cs016Insert, []any{otherRow, []byte("topic_add"), `{}`}, ck},
+
+		// Deliberately unenforced: not refused by the schema.
+		{"a companion row written after its query_log row's transaction", cs016Insert,
+			[]any{otherRow, "topic_add", `{"key":"Schema Topic Beta"}`}, ""},
+		{"a companion row updated", `UPDATE topic_query_log SET operation = 'topic_remove' WHERE query_log_id = ?`, []any{topicRow}, ""},
+		{"a companion row deleted", `DELETE FROM topic_query_log WHERE query_log_id = ?`, []any{topicRow}, ""},
+		{"an operation with the recall_ prefix", cs016Insert, []any{otherRow, "recall_topic_add", `{}`}, ""},
+		{"an operation that is no Topic tool", cs016Insert, []any{otherRow, "search", `{}`}, ""},
+		{"parameters that are not JSON", cs016Insert, []any{otherRow, "topic_add", "not json"}, ""},
+		{"parameters that are a JSON array", cs016Insert, []any{otherRow, "topic_add", `["Schema Topic Beta"]`}, ""},
+		{"parameters holding values and the owner", cs016Insert,
+			[]any{otherRow, "topic_add", `{"key":"Schema Topic Beta","values":["schema value one"],"owner":"` + csPoster + `"}`}, ""},
+		{"a companion row on a message row (one with query_results rows)", cs016Insert, []any{messageRow, "topic_get", `{}`}, ""},
+		{"a query_log row with no companion row deleted", `DELETE FROM query_log WHERE id = ?`, []any{otherRow}, ""},
+	})
+}
+
+// TestSchema016_RerunIsIdempotent covers a re-run of 016 over its own
+// objects: a database holding a query_log row and its companion row
+// (raw SQL), whose user_version was set back to 15, reopens with both
+// tables' rows and every sqlite_master entry (same SQL and root page)
+// unchanged, and no object added.
+func TestSchema016_RerunIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	s1 := openStoreBAt(t, dir)
+	db := s1.DB()
+	logID := insertQueryLog(t, db, "req-topic-rerun", "mcp")
+	csExec(t, db, cs016Insert, logID, "topic_alias_add", `{"aliases":["Alpha Alias"],"key":"Schema Topic Alpha"}`)
+	csExec(t, db, fmt.Sprintf(`PRAGMA user_version = %d`, cs016Version-1))
+	tables := []string{"query_log", cs016Table}
+	before := csTakeSnapshot(t, db, tables)
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
+	}
+	after := csTakeSnapshot(t, s2.DB(), tables)
+	csAssertPreserved(t, before, after)
+	for key := range after.master {
+		if _, ok := before.master[key]; !ok {
+			t.Errorf("schema object %q added by the re-run", key)
+		}
 	}
 }

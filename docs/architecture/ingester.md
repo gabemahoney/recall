@@ -803,7 +803,25 @@ and
 [`014_connector_list_exclusions.sql`](../../internal/store/migrations/014_connector_list_exclusions.sql)
 (below). Migrations 009 and 010 belong to the read path
 ([read-path-visibility.md](read-path-visibility.md)).
-`internal/store/schema_test.go` pins this. Each migration's header
+[`015_topics.sql`](../../internal/store/migrations/015_topics.sql)
+holds the Topic store, which is not connector state. Its header
+documents the Topic schema, its indexes and the constraints it
+deliberately leaves unenforced.
+[`016_topic_query_log.sql`](../../internal/store/migrations/016_topic_query_log.sql)
+adds `topic_query_log`, the Topic query-log companion table, which is
+not connector state either. It is one new table, at most one row per
+`query_log` row; `query_log` itself is unchanged. Its header documents
+the table and the constraints it deliberately leaves unenforced.
+`internal/store/schema_test.go` pins this. It also pins the SHA-256
+digests of 015 and 016
+(`TestSchema_Migrations015And016MatchPinnedDigests`), so neither is
+ever edited: a later schema need, such as an index a Topic access path
+lacks, takes a new forward migration with the next free number.
+`TestSchema_MigrationVersionsUniqueAndContiguous` fails if the embedded
+migration versions repeat or skip a number. The expected query plan of
+each Topic access path is asserted by the case table of
+`TestTopicPlan_AccessPaths` in `internal/store/schema_plan_test.go`,
+which is the access-path table of record. Each migration's header
 lists which rules the schema enforces and which it deliberately leaves
 to the application. Read the headers for the full set; this section
 gives the invariants and the reasons for them.
