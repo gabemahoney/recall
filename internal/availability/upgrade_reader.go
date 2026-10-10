@@ -38,24 +38,24 @@ func NewUpgradeStateReader(db *sql.DB) *UpgradeStateReader {
 
 // Read returns the current upgrade-state row. See the type comment for
 // the absence semantics.
+//
+// # Legacy table
+//
+// A table created before target_model existed (b.uei) and not yet
+// migrated — the reader never migrates, and `recall status` opens the
+// database read-only — is read without the column: the row's
+// TargetModelID is empty, exactly as for a legacy row whose
+// target_model is NULL.
 func (r *UpgradeStateReader) Read(ctx context.Context) (UpgradeStateRow, error) {
 	if r == nil || r.db == nil {
 		return UpgradeStateRow{}, nil
 	}
-	query := fmt.Sprintf(
-		"SELECT %s, %s, %s FROM %s WHERE %s = 1",
-		UpgradeStateColInProgress,
-		UpgradeStateColDone,
-		UpgradeStateColTotal,
-		UpgradeStateTableName,
-		UpgradeStateColID,
-	)
-	var row UpgradeStateRow
-	var inProgressInt int
-	err := r.db.QueryRowContext(ctx, query).Scan(&inProgressInt, &row.Done, &row.Total)
+	row, err := r.readRow(ctx, true)
+	if isMissingColumnErr(err) {
+		row, err = r.readRow(ctx, false)
+	}
 	switch {
 	case err == nil:
-		row.InProgress = inProgressInt != 0
 		return row, nil
 	case errors.Is(err, sql.ErrNoRows):
 		// No record — E15 has not opened an upgrade. Not in progress.
@@ -68,6 +68,39 @@ func (r *UpgradeStateReader) Read(ctx context.Context) (UpgradeStateRow, error) 
 	default:
 		return UpgradeStateRow{}, fmt.Errorf("availability: read upgrade state: %w", err)
 	}
+}
+
+// readRow reads the singleton row, with its target_model column when
+// withTarget is set (a NULL target reads as empty).
+func (r *UpgradeStateReader) readRow(ctx context.Context, withTarget bool) (UpgradeStateRow, error) {
+	cols := fmt.Sprintf("%s, %s, %s", UpgradeStateColInProgress, UpgradeStateColDone, UpgradeStateColTotal)
+	if withTarget {
+		cols += ", " + UpgradeStateColTargetModel
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s = 1", cols, UpgradeStateTableName, UpgradeStateColID)
+	var row UpgradeStateRow
+	var inProgressInt int
+	var target sql.NullString
+	dest := []any{&inProgressInt, &row.Done, &row.Total}
+	if withTarget {
+		dest = append(dest, &target)
+	}
+	if err := r.db.QueryRowContext(ctx, query).Scan(dest...); err != nil {
+		return UpgradeStateRow{}, err
+	}
+	row.InProgress = inProgressInt != 0
+	row.TargetModelID = target.String
+	return row, nil
+}
+
+// isMissingColumnErr checks whether err is SQLite's "no such column"
+// signal — here, a table created before target_model existed. Matched
+// by text for the reason isMissingTableErr gives.
+func isMissingColumnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no such column")
 }
 
 // isMissingTableErr checks whether err is SQLite's "no such table"

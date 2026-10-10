@@ -13,6 +13,9 @@ package upgrade
 //     whatever the expected old): a finished upgrade, not a failure — Flip
 //     returns ErrNothingToFlip, clears upgrade_state and keeps the
 //     active model.
+//   - An upgrade_state table created before it recorded the target
+//     (b.uei): Flip adds the column in its transaction and clears the
+//     row, on both the flip and the nothing-to-flip path.
 //   - Flip guardrail failures never yield a mixed state — active
 //     model_id and upgrade_state row are BOTH byte-identical to their
 //     pre-Flip values on any error path. The wrong-direction guardrail
@@ -255,6 +258,43 @@ func TestFlip_ActiveEqualsNew_NothingToFlip(t *testing.T) {
 			}
 			if after.row != (availability.UpgradeStateRow{}) {
 				t.Fatalf("upgrade_state = %+v on nothing-to-flip; want cleared", after.row)
+			}
+		})
+	}
+}
+
+// TestFlip_PreTargetUpgradeStateTable_MigratesAndClears pins Flip on an
+// upgrade_state table created before it recorded the target (b.uei): the
+// flip transaction adds the target_model column and clears the row, so
+// a later write finds the current schema. Both clearing paths are
+// covered: a real flip and nothing to flip.
+func TestFlip_PreTargetUpgradeStateTable_MigratesAndClears(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newModel   string
+		wantErr    error // nil = a real flip
+		wantActive string
+	}{
+		{"flip to the target", testkit.UpgradeFakeModelIDBeta, nil, testkit.UpgradeFakeModelIDBeta},
+		{"nothing to flip", testkit.UpgradeFakeModelIDAlpha, ErrNothingToFlip, testkit.UpgradeFakeModelIDAlpha},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t) // active Alpha, no upgrade_state table yet
+			testkit.SeedLegacyUpgradeState(t, s.DB(), 3, 5)
+
+			err := Flip(context.Background(), s.DB(), testkit.UpgradeFakeModelIDAlpha, tc.newModel)
+			if !errors.Is(err, tc.wantErr) { // errors.Is(err, nil) holds only for a nil err
+				t.Fatalf("Flip on a pre-b.uei upgrade_state table: err = %v; want %v", err, tc.wantErr)
+			}
+			got := snapshotFlipState(t, s)
+			if !got.ok || got.active != tc.wantActive {
+				t.Errorf("active = (%q, ok=%v); want (%q, true)", got.active, got.ok, tc.wantActive)
+			}
+			if got.row != (availability.UpgradeStateRow{}) {
+				t.Errorf("upgrade_state = %+v; want cleared", got.row)
+			}
+			if !testkit.UpgradeStateHasTargetModelColumn(t, s.DB()) {
+				t.Errorf("upgrade_state has no %s column after Flip; want it added", availability.UpgradeStateColTargetModel)
 			}
 		})
 	}

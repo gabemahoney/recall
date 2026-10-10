@@ -72,8 +72,8 @@ type Decision struct {
 	// UpgradeState is the durable upgrade-state row that was read.
 	// Only meaningful for KindResumeUpgrade and KindCancelUpgrade
 	// (in_progress=true) and exposed so consumers can render "resume
-	// from Done/Total" or "cancelled at Done/Total" without re-reading
-	// the row.
+	// from Done/Total" or "cancelled the upgrade to TargetModelID at
+	// Done/Total" without re-reading the row.
 	UpgradeState availability.UpgradeStateRow
 }
 
@@ -102,11 +102,14 @@ const (
 	// KindResumeUpgrade — the durable in-progress flag is set and the
 	// config names a model other than the DB's active one. A prior
 	// upgrade was interrupted; serve routes to the resume path without
-	// resetting progress. The durable row does not record the target
-	// model, so this route also covers a config changed to a THIRD
-	// model mid-upgrade: the upgrade engine detects that from the
-	// partial vectors' model ID and restarts the re-embed from 0
-	// toward the configured model (upgrade.Run, stage 0).
+	// resetting progress. This route also covers a config changed to a
+	// THIRD model mid-upgrade: the upgrade engine compares the target
+	// the row recorded at entry with the configured model — equal
+	// resumes, different cancels the stale upgrade and restarts the
+	// re-embed from 0 toward the configured model (upgrade.Run, stage
+	// 0). A legacy row that records no target is judged by the partial
+	// vectors' model IDs instead. Deciding in the engine keeps the
+	// durable upgrade gate up throughout the restart.
 	KindResumeUpgrade
 
 	// KindCancelUpgrade — the durable in-progress flag is set but the
@@ -149,8 +152,11 @@ func (k DecisionKind) String() string {
 //  1. Durable in-progress flag set (a prior run's interrupted upgrade
 //     owns the routing):
 //     a. recorded active model matches config → KindCancelUpgrade
-//     (the config was reverted mid-upgrade);
-//     b. otherwise → KindResumeUpgrade.
+//     (the config was reverted mid-upgrade), whatever target the row
+//     recorded;
+//     b. otherwise → KindResumeUpgrade; the engine resumes when the
+//     config names the row's recorded target and restarts from 0
+//     when it names a third model.
 //  2. No recorded active model ID → KindFirstRunInit; the writer is
 //     invoked to record configModelID as the initial active ID. Never
 //     writes upgrade state.

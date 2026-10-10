@@ -290,10 +290,14 @@ func TestDecideStartup_FirstRun_ActiveIDWriteFailurePropagates(t *testing.T) {
 // A config naming the recorded active model means the operator reverted
 // it mid-upgrade (b.8cm): routing to resume would drive an upgrade to
 // the model already active, which can never finish, so the route is
-// cancel. Any other config resumes. Either way the Decision carries the
-// reader's Done/Total unchanged — a rewrite by DecideStartup (or a
-// zeroing on the way out) would cost the operator the progress they
-// last saw on the status surface — and nothing is written.
+// cancel. Any other config resumes; the engine then tells the row's own
+// target from a third model (internal/upgrade/engine_test.go). The
+// route is the same whether the row recorded its target at entry
+// (b.uei) or is a legacy row that records none. Either way the Decision
+// carries the reader's row unchanged — Done/Total (a rewrite by
+// DecideStartup, or a zeroing on the way out, would cost the operator
+// the progress they last saw on the status surface) and the recorded
+// target the cancel route names — and nothing is written.
 // -----------------------------------------------------------------------
 
 func TestDecideStartup_InProgress_CancelsOnRevertedConfigElseResumes(t *testing.T) {
@@ -307,24 +311,32 @@ func TestDecideStartup_InProgress_CancelsOnRevertedConfigElseResumes(t *testing.
 	cases := []struct {
 		name     string
 		active   string // "" = no recorded active model
+		target   string // the row's recorded target; "" = legacy row
 		config   string
 		wantKind startup.DecisionKind
 	}{
-		{"config reverted to the active model cancels",
-			testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDAlpha, startup.KindCancelUpgrade},
-		{"config names the upgrade's target resumes",
-			testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, startup.KindResumeUpgrade},
-		{"config names a third model resumes",
-			testkit.UpgradeFakeModelIDAlpha, thirdModel, startup.KindResumeUpgrade},
+		{"recorded target: config reverted to the active model cancels",
+			testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeModelIDAlpha, startup.KindCancelUpgrade},
+		{"recorded target: config names the target resumes",
+			testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeModelIDBeta, startup.KindResumeUpgrade},
+		{"recorded target: config names a third model resumes",
+			testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, thirdModel, startup.KindResumeUpgrade},
+		{"legacy row: config reverted to the active model cancels",
+			testkit.UpgradeFakeModelIDAlpha, "", testkit.UpgradeFakeModelIDAlpha, startup.KindCancelUpgrade},
+		{"legacy row: config names the upgrade's target resumes",
+			testkit.UpgradeFakeModelIDAlpha, "", testkit.UpgradeFakeModelIDBeta, startup.KindResumeUpgrade},
+		{"legacy row: config names a third model resumes",
+			testkit.UpgradeFakeModelIDAlpha, "", thirdModel, startup.KindResumeUpgrade},
 		{"no recorded active model resumes, never cancels",
-			"", testkit.UpgradeFakeModelIDAlpha, startup.KindResumeUpgrade},
+			"", "", testkit.UpgradeFakeModelIDAlpha, startup.KindResumeUpgrade},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeActiveStore{id: tc.active, hasID: tc.active != ""}
-			reader := &fakeUpgradeReader{
-				row: availability.UpgradeStateRow{InProgress: true, Done: priorDone, Total: priorTotal},
+			want := availability.UpgradeStateRow{
+				InProgress: true, Done: priorDone, Total: priorTotal, TargetModelID: tc.target,
 			}
+			reader := &fakeUpgradeReader{row: want}
 
 			d, err := startup.DecideStartup(context.Background(), tc.config, store, reader)
 			if err != nil {
@@ -337,9 +349,9 @@ func TestDecideStartup_InProgress_CancelsOnRevertedConfigElseResumes(t *testing.
 				t.Errorf("IDs = (config %q, prior active %q); want (%q, %q)",
 					d.ConfigModelID, d.PriorActiveModelID, tc.config, tc.active)
 			}
-			want := availability.UpgradeStateRow{InProgress: true, Done: priorDone, Total: priorTotal}
 			if d.UpgradeState != want {
-				t.Errorf("UpgradeState = %+v; want %+v (progress must NOT be reset)", d.UpgradeState, want)
+				t.Errorf("UpgradeState = %+v; want %+v (progress and recorded target must pass through unchanged)",
+					d.UpgradeState, want)
 			}
 			if store.setCalls != 0 {
 				t.Errorf("SetActiveModelID calls = %d; want 0 (routing an in-progress upgrade writes nothing)",

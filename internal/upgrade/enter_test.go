@@ -3,9 +3,15 @@ package upgrade
 // Unit tests for E15 t3.o7w.zn.r4.sw — upgrade entry + resumable corpus
 // enumerator. Covers the acceptance criteria on the spec:
 //
-//   - fresh entry: total = items + chunks (D8), done = 0
+//   - fresh entry: total = items + chunks (D8), done = 0, and the
+//     entry's target model recorded on the durable row (b.uei)
 //   - resume: done preserved (capped at total), total recomputed
+//   - which prior progress resumes (b.uei): progress recorded toward
+//     the entry's own target, or by a legacy row that records no
+//     target, resumes; progress recorded toward another model starts
+//     fresh; either way the row then records the entry's target
 //   - empty corpus: total = 0
+//   - argument guards: nil handles and an empty target, nothing written
 //   - enumerator paging correctness across multiple pages
 //   - stable ID-ASC order across runs / across resumes
 //   - skip-first-done: SeekTo(N) → first Next() emits entry N
@@ -26,6 +32,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // Test-local partition strings. Deliberately not corpus-derived — the
@@ -38,6 +45,11 @@ const (
 	// tPageSize is well below DefaultPageSize (256) so a small
 	// synthetic corpus still crosses the multi-page boundary.
 	tPageSize = 3
+
+	// tTarget is the model the entries in this package's tests upgrade
+	// to: the Beta fake model, which the re-embed and engine tests'
+	// embedder writes as.
+	tTarget = testkit.UpgradeFakeModelIDBeta
 )
 
 // -----------------------------------------------------------------------------
@@ -154,7 +166,7 @@ func TestEnter_FreshEntry_TotalItemsPlusChunks_DoneZero(t *testing.T) {
 	}
 	r, w := stateIO(db)
 
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -171,10 +183,11 @@ func TestEnter_FreshEntry_TotalItemsPlusChunks_DoneZero(t *testing.T) {
 		t.Fatalf("snapshot caps = (item=%d, chunk=%d), both must be > 0", res.MaxItemID, res.MaxChunkID)
 	}
 
-	// The canonical durable row must reflect what we returned.
-	row := readStateRow(t, db)
-	if !row.InProgress || row.Done != 0 || row.Total != 6 {
-		t.Fatalf("state row = %+v, want in_progress=true done=0 total=6", row)
+	// The canonical durable row must reflect what we returned, and
+	// record the upgrade's target.
+	want := availability.UpgradeStateRow{InProgress: true, Done: 0, Total: 6, TargetModelID: tTarget}
+	if row := readStateRow(t, db); row != want {
+		t.Fatalf("state row = %+v, want %+v", row, want)
 	}
 }
 
@@ -185,7 +198,7 @@ func TestEnter_EmptyCorpus_TotalZero(t *testing.T) {
 	db := openUpgradeDB(t)
 	r, w := stateIO(db)
 
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -209,17 +222,21 @@ func TestEnter_EmptyCorpus_TotalZero(t *testing.T) {
 //     observes new item arrivals updates the denominator visibly —
 //     tests the "status surface reflects new arrivals immediately" note
 //     on EntryResult.Total.
+//
+// The prior run's progress is recorded toward the entry's own target,
+// as every entry since b.uei records it, and the durable row keeps that
+// target.
 func TestEnter_Resume_PreservesDoneAndRecomputesTotal(t *testing.T) {
 	db := openUpgradeDB(t)
-	// Prior run: 3 items + 1 chunk, done=2.
+	// Prior run toward tTarget: 3 items + 1 chunk, done=2.
 	for i := 0; i < 3; i++ {
 		seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
 	}
 	seedChunk(t, db, "c0")
 
 	writer := availability.NewUpgradeStateWriter(db)
-	if err := writer.SetInProgress(2, 4); err != nil {
-		t.Fatalf("prior SetInProgress: %v", err)
+	if err := writer.SetInProgressFor(tTarget, 2, 4); err != nil {
+		t.Fatalf("prior SetInProgressFor: %v", err)
 	}
 
 	// Between runs: two more items land. Total on resume must recount.
@@ -227,7 +244,7 @@ func TestEnter_Resume_PreservesDoneAndRecomputesTotal(t *testing.T) {
 	seedItem(t, db, "it-new-b", "new-b")
 
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -239,6 +256,10 @@ func TestEnter_Resume_PreservesDoneAndRecomputesTotal(t *testing.T) {
 	}
 	if !res.Resumed {
 		t.Fatalf("Resumed = false, want true (durable row had done=2)")
+	}
+	want := availability.UpgradeStateRow{InProgress: true, Done: 2, Total: 6, TargetModelID: tTarget}
+	if row := readStateRow(t, db); row != want {
+		t.Fatalf("state row = %+v, want %+v (recomputed total, target kept)", row, want)
 	}
 }
 
@@ -254,8 +275,8 @@ func TestEnter_Resume_CapsDoneAtTotalWhenCorpusShrinks(t *testing.T) {
 	_ = id1
 
 	writer := availability.NewUpgradeStateWriter(db)
-	if err := writer.SetInProgress(3, 3); err != nil {
-		t.Fatalf("prior SetInProgress: %v", err)
+	if err := writer.SetInProgressFor(tTarget, 3, 3); err != nil {
+		t.Fatalf("prior SetInProgressFor: %v", err)
 	}
 
 	// Delete two items. New total will be 1.
@@ -264,7 +285,7 @@ func TestEnter_Resume_CapsDoneAtTotalWhenCorpusShrinks(t *testing.T) {
 	}
 
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -291,12 +312,12 @@ func TestEnter_PriorInProgressWithZeroDone_IsFresh(t *testing.T) {
 	seedItem(t, db, "it-b", "b")
 
 	writer := availability.NewUpgradeStateWriter(db)
-	if err := writer.SetInProgress(0, 2); err != nil {
-		t.Fatalf("prior SetInProgress: %v", err)
+	if err := writer.SetInProgressFor(tTarget, 0, 2); err != nil {
+		t.Fatalf("prior SetInProgressFor: %v", err)
 	}
 
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -308,23 +329,87 @@ func TestEnter_PriorInProgressWithZeroDone_IsFresh(t *testing.T) {
 	}
 }
 
+// TestEnter_PriorProgress_ResumesOnlyTowardItsOwnTarget pins which prior
+// progress an entry resumes, by the target the row recorded (b.uei).
+// Progress recorded toward another model counts entries re-embedded
+// under that model: resuming from it would leave them without a vector
+// under this entry's target after the flip, so the entry starts fresh.
+// Progress recorded toward this entry's target resumes
+// (TestEnter_Resume_* above). A legacy row, written before the target
+// was recorded (an upgrade in flight across the version that added it),
+// resumes as before; the engine's stage 0 has already reset it when the
+// partial vectors say it belongs to another model. Every entry leaves
+// the row recording its own target.
+func TestEnter_PriorProgress_ResumesOnlyTowardItsOwnTarget(t *testing.T) {
+	const priorDone, nItems = 2, 4
+	for _, tc := range []struct {
+		name        string
+		prior       func(w *availability.UpgradeStateSQLWriter) error
+		wantDone    int
+		wantResumed bool
+	}{
+		{"progress recorded toward another model starts fresh",
+			func(w *availability.UpgradeStateSQLWriter) error {
+				return w.SetInProgressFor(tModelGamma, priorDone, nItems)
+			}, 0, false},
+		{"legacy row recording no target resumes",
+			func(w *availability.UpgradeStateSQLWriter) error {
+				return w.SetInProgress(priorDone, nItems)
+			}, priorDone, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openUpgradeDB(t)
+			for i := 0; i < nItems; i++ {
+				seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
+			}
+			if err := tc.prior(availability.NewUpgradeStateWriter(db)); err != nil {
+				t.Fatalf("seed prior upgrade_state: %v", err)
+			}
+
+			r, w := stateIO(db)
+			res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
+			if err != nil {
+				t.Fatalf("EnterUpgradeMode: %v", err)
+			}
+			if res.Done != tc.wantDone || res.Resumed != tc.wantResumed || res.Total != nItems {
+				t.Fatalf("res = (Done=%d, Resumed=%v, Total=%d); want (Done=%d, Resumed=%v, Total=%d)",
+					res.Done, res.Resumed, res.Total, tc.wantDone, tc.wantResumed, nItems)
+			}
+			want := availability.UpgradeStateRow{
+				InProgress: true, Done: tc.wantDone, Total: nItems, TargetModelID: tTarget,
+			}
+			if row := readStateRow(t, db); row != want {
+				t.Fatalf("state row = %+v; want %+v", row, want)
+			}
+		})
+	}
+}
+
 // TestEnter_NilArguments_Rejected pins the wiring guard: a caller who
-// forgets to hand in the store handle or one of the state accessors
-// gets a clear error rather than a nil-pointer panic somewhere deep in
-// the SELECT.
+// forgets to hand in the store handle or one of the state accessors, or
+// names no target model, gets a clear error rather than a nil-pointer
+// panic somewhere deep in the SELECT or a row that records no target —
+// and nothing is written.
 func TestEnter_NilArguments_Rejected(t *testing.T) {
 	db := openUpgradeDB(t)
+	seedItem(t, db, "it-a", "a")
 	r, w := stateIO(db)
 	ctx := context.Background()
 
-	if _, err := EnterUpgradeMode(ctx, nil, r, w); err == nil {
+	if _, err := EnterUpgradeMode(ctx, nil, r, w, tTarget); err == nil {
 		t.Fatalf("nil db accepted")
 	}
-	if _, err := EnterUpgradeMode(ctx, db, nil, w); err == nil {
+	if _, err := EnterUpgradeMode(ctx, db, nil, w, tTarget); err == nil {
 		t.Fatalf("nil reader accepted")
 	}
-	if _, err := EnterUpgradeMode(ctx, db, r, nil); err == nil {
+	if _, err := EnterUpgradeMode(ctx, db, r, nil, tTarget); err == nil {
 		t.Fatalf("nil writer accepted")
+	}
+	if _, err := EnterUpgradeMode(ctx, db, r, w, ""); err == nil {
+		t.Fatalf("empty target model ID accepted")
+	}
+	if row := readStateRow(t, db); row != (availability.UpgradeStateRow{}) {
+		t.Fatalf("state row = %+v after rejected entries; want none written", row)
 	}
 }
 
@@ -348,7 +433,7 @@ func TestEnumerator_ItemsThenChunks_StableIDOrder(t *testing.T) {
 		chunkIDs = append(chunkIDs, seedChunk(t, db, fmt.Sprintf("c%d", i)))
 	}
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -415,7 +500,7 @@ func TestEnumerator_PagingCrossesMultiplePages(t *testing.T) {
 		wantChunkIDs = append(wantChunkIDs, seedChunk(t, db, fmt.Sprintf("c%d", i)))
 	}
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -447,7 +532,7 @@ func TestEnumerator_NextBatch_FillsAndShortsAtEOF(t *testing.T) {
 		seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
 	}
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -474,7 +559,7 @@ func TestEnumerator_NextAfterEOF_Idempotent(t *testing.T) {
 	db := openUpgradeDB(t)
 	seedItem(t, db, "it-only", "only")
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -512,7 +597,7 @@ func TestEnumerator_SeekTo_Zero_IsNoop(t *testing.T) {
 	seedItem(t, db, "it-a", "a")
 	seedItem(t, db, "it-b", "b")
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -537,7 +622,7 @@ func TestEnumerator_SeekTo_MidItems_YieldsRemainder(t *testing.T) {
 	}
 	seedChunk(t, db, "c-tail")
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -577,7 +662,7 @@ func TestEnumerator_SeekTo_AtItemsBoundary(t *testing.T) {
 	seedChunk(t, db, "c1")
 
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -603,7 +688,7 @@ func TestEnumerator_SeekTo_MidChunks(t *testing.T) {
 		chunkIDs = append(chunkIDs, seedChunk(t, db, fmt.Sprintf("c%d", i)))
 	}
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -633,7 +718,7 @@ func TestEnumerator_SeekTo_PastEOF(t *testing.T) {
 	seedItem(t, db, "it-a", "a")
 	seedChunk(t, db, "c0")
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -696,7 +781,7 @@ func TestEnter_SnapshotCapsExcludeMidUpgradeArrivals(t *testing.T) {
 	preChunk := seedChunk(t, db, "cpre")
 
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
@@ -754,7 +839,7 @@ func TestEnumerator_ConcurrentWriteNotBlocked(t *testing.T) {
 		seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
 	}
 	r, w := stateIO(db)
-	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
