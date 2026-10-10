@@ -502,11 +502,13 @@ persistent pre-run hook is used.
 ## 2b. Caller resolution and the visible set
 
 Both are in [`internal/core`](../../internal/core/caller_resolution.go)
-and run only at steps 5 and 6 of the refusal order (§2a), so only for
+and, for message reads, run only at steps 5 and 6 of the refusal order (§2a), so only for
 a non-admin declaration in an enforced connector deployment with
 `visibility.yaml` present. Caller-scoped status runs the same
 resolution, and in disabled mode too, where it only reports the
-identity (§9).
+identity (§9). The Topic caller classification applies the acceptance
+rule below, unchanged, outside this gate and builds no visible set
+([topics.md §1](topics.md#1-caller-identity)).
 
 ### Acceptance
 
@@ -1279,7 +1281,15 @@ they take no decision and read through the unrestricted zero value:
   which return no message-derived data and are
   open to every caller by design: they take no caller and no decision (see
   [Poster records](../reference/surfaces.md#poster-records)). The
-  membership reads beside them take a decision (§9a).
+  membership reads beside them take a decision (§9a);
+- the Topic caller classification (`Deployment.ClassifyTopicCaller` /
+  `ClassifyTopicCallerStateDir`, through `store.GetPoster` or
+  `store.WithReadOnlyRecords`) and the Topic usage read (`TopicUsage` /
+  `TopicUsageStateDir` → `store.Store.TopicUsage` /
+  `store.ReadTopicUsage`), which read poster records and Topic tables,
+  never messages. Topics are scoped by owner, not by message
+  visibility, and Topic calls never pass this gate
+  ([topics.md](topics.md)).
 
 ## 13. How it is verified
 

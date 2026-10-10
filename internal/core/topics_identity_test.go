@@ -1,0 +1,841 @@
+package core_test
+
+// Scope: the Topic caller classification (Topics SRD SR-1) across every
+// deployment state and the whole caller roster, on both core forms of
+// the usage operation: serve's open-store form (core.TopicUsage) and the
+// CLI's state-directory form (core.TopicUsageStateDir). Covers SR-1.1,
+// SR-1.2 (the refusal's byte identity across causes), SR-1.3 (part: a
+// retired owner), SR-1.4 (the classification side: who is admin) and
+// SR-2.3 (part: a caller reads exactly its own owner's record);
+// Resolutions 1, 2 and 3; PRD II-1, II-2, II-3, II-5 (part) and AD-1
+// (usage) at unit level.
+//
+// In process, as caller_visibility_test.go does: testkit.Load with
+// Options.JSONL (the JSONL main fixture, one cycle), each deployment
+// resolved the way a one-shot Topic CLI call resolves it
+// (core.ResolveTopicDeploymentStateDir, then LoadAdminSecret) from the
+// state directory's real connectors.yaml and the entry's own
+// visibility.yaml for that state (testkit.CallerRosterEntry
+// .TopicVisibility), with membership freshness on the deployment's
+// clock. Open mode is testkit.Load with no connectors; a config error is
+// testkit.ConnectorsInvalidUnknownKey; the unresolved kind is the zero
+// core.Deployment (serve form only: the CLI always resolves). The same
+// resolved deployment drives both forms.
+//
+// The usage operation is the probe. Every SR-17.2 fixture owner has its
+// own seeded figure set (testkit.TopicUsageSeeds, distinct in every
+// counter), so an owner that read another's record would show it:
+//
+//   - TestTopicsIdentity_DeploymentStateByRoster: every SR-1.1 state x
+//     every entry of testkit.CallerRoster and
+//     testkit.CallerRosterNotRecognized x both forms, against the
+//     roster's computed expectation (TopicExpectation): an owner reads
+//     its own seeded figures, admin with `owner` reads each seeded
+//     owner's, anything else gets exactly the tier-3 refusal and no
+//     result.
+//   - TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome: II-3,
+//     for bot A and the human, with human_callers fixed.
+//   - TestTopicsIdentity_AdminNeedsAPresentSecret: with the admin secret
+//     absent, rejected or insecure, declaring a secret is refused.
+//   - TestTopicsIdentity_NoCachingAndRetiredOwner: no caching between
+//     calls, and admin still reads a retired owner's figures (SR-1.3).
+//   - TestTopicsIdentity_ClassifiedCallerAndTarget: the classification's
+//     and targeting's own values, no store, and the zero caller.
+//   - TestTopicsIdentity_TargetThenCheckOwner: the two targeting steps
+//     (Target: tiers 3 and 4; CheckOwner: the tier-5 owner check) each
+//     return only their own tiers, and a refused or zero pending target
+//     fails closed.
+//   - TestTopicsIdentity_RefusalIsOneTextForEveryCause: SR-1.2.
+//
+// Not here: the catalogue texts, the tier table and pairs, and no-echo
+// of `owner` and `intent` (topics_errors_test.go); the usage result's
+// shape and limits (topics_ops_test.go); the store's usage read
+// (internal/store/topic_read_test.go); both surfaces end to end and the
+// identity matrix (the acceptance identity tests).
+//
+// Helpers use the TI suffix; topics_errors_test.go and
+// topics_ops_test.go reuse topicFixtureTI, topicFormsTI,
+// topicSecretsTI, usageWantTI and assertTopicErrorTI. callerSecretsCV
+// and its declareCV are caller_visibility_test.go's.
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// ---------------------------------------------------------------------------
+// Shared fixture and forms (also used by topics_errors_test.go and
+// topics_ops_test.go)
+// ---------------------------------------------------------------------------
+
+// topicFixtureTI is one loaded state directory and the test's secrets.
+type topicFixtureTI struct {
+	h       *testkit.Handle
+	secrets callerSecretsCV
+}
+
+// topicSecretsTI writes the test's secrets file (a present admin
+// secret), applies it to the process and returns the admin secret and a
+// wrong one. The test cannot then run in parallel (t.Setenv).
+func topicSecretsTI(t *testing.T) callerSecretsCV {
+	t.Helper()
+	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	w.Setenv(t)
+	return callerSecretsCV{admin: w.AdminSecret, wrong: testkit.NewWrongSecret(t, w.AdminSecret)}
+}
+
+// loadTopicFixtureTI loads the JSONL main fixture (one cycle) and, when
+// seed is set, every named usage figure set. Its state directory has no
+// connectors.yaml until resolveTI writes one.
+func loadTopicFixtureTI(t *testing.T, secrets callerSecretsCV, seed bool) *topicFixtureTI {
+	t.Helper()
+	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+	if seed {
+		testkit.SeedTopicUsageOwners(t, h.Store.DB())
+	}
+	return &topicFixtureTI{h: h, secrets: secrets}
+}
+
+// loadOpenTopicFixtureTI loads the corpus with no connectors (open mode)
+// and seeds every named figure set, so a refusal there is never an
+// owner with no record.
+func loadOpenTopicFixtureTI(t *testing.T, secrets callerSecretsCV) *topicFixtureTI {
+	t.Helper()
+	h := testkit.Load(t)
+	testkit.SeedTopicUsageOwners(t, h.Store.DB())
+	return &topicFixtureTI{h: h, secrets: secrets}
+}
+
+// resolveTopicTI resolves dir as a one-shot Topic CLI call does and loads
+// the admin secret.
+func resolveTopicTI(t *testing.T, dir string) core.Deployment {
+	t.Helper()
+	d, err := core.ResolveTopicDeploymentStateDir(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ResolveTopicDeploymentStateDir: %v", err)
+	}
+	return d.LoadAdminSecret(dir)
+}
+
+// resolveTI writes conn and vis into fx's state directory, resolves it
+// (resolveTopicTI) and sets clock.
+func (fx *topicFixtureTI) resolveTI(t *testing.T, conn testkit.ConnectorsFixture, vis testkit.VisibilityFixture, clock core.Clock) core.Deployment {
+	t.Helper()
+	conn.Write(t, fx.h.StateDir)
+	vis.Write(t, fx.h.StateDir)
+	d := resolveTopicTI(t, fx.h.StateDir)
+	d.Clock = clock
+	return d
+}
+
+// enforcedTI resolves fx's state directory as an enforced connector
+// deployment with an empty visibility.yaml (bots accepted, no human
+// caller), at the harness clock.
+func (fx *topicFixtureTI) enforcedTI(t *testing.T) core.Deployment {
+	t.Helper()
+	d := fx.resolveTI(t, testkit.ConnectorsSingle(fx.h.JSONL.Path), testkit.VisibilityEmpty(), fx.h.JSONL.Clock)
+	if d.Kind != core.DeploymentConnector || d.VisibilityConfigMissing || d.EnforcementDisabled() || d.AdminSecret.State() != config.AdminSecretPresent {
+		t.Fatalf("premise: resolved to %q (missing %v, disabled %v, admin secret %v), want an enforced connector deployment with a present admin secret",
+			d.Kind, d.VisibilityConfigMissing, d.EnforcementDisabled(), d.AdminSecret.State())
+	}
+	return d
+}
+
+// topicFormTI is one core form of the usage operation.
+type topicFormTI struct {
+	name string
+	// stateDir: the CLI's state-directory form.
+	stateDir bool
+	usage    func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicRequest, opts ...core.TopicOption) (core.TopicUsageResult, error)
+}
+
+// topicFormsTI are both forms. Each passes d as the deployment, ahead of
+// opts.
+var topicFormsTI = []topicFormTI{
+	{"open store", false, func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicRequest, opts ...core.TopicOption) (core.TopicUsageResult, error) {
+		return core.TopicUsage(ctx, fx.h.Store, req, append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)...)
+	}},
+	{"state directory", true, func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicRequest, opts ...core.TopicOption) (core.TopicUsageResult, error) {
+		return core.TopicUsageStateDir(ctx, fx.h.StateDir, req, append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)...)
+	}},
+}
+
+// usageWantTI is the usage result for figures u under caps.
+func usageWantTI(u store.TopicUsage, caps testkit.TopicsCaps) core.TopicUsageResult {
+	return core.TopicUsageResult{
+		TopicsUsed: u.TopicsUsed, TopicsLimit: caps.MaxTopics,
+		ValuesUsed: u.ValuesUsed, ValuesLimit: caps.MaxValues,
+		BytesUsed: u.BytesUsed, BytesLimit: caps.MaxStorageBytes,
+	}
+}
+
+// seededWantTI is the result owner reads with the default caps: its
+// named figure set, or zeros when it has none.
+func seededWantTI(owner string) core.TopicUsageResult {
+	seed, _ := testkit.TopicUsageSeedOf(owner)
+	return usageWantTI(seed.Usage, testkit.TopicsConfigDefaults())
+}
+
+// assertTopicErrorTI checks a refused call: err is exactly want (the
+// catalogue error, by errors.Is and byte for byte, with want's tier), the
+// result is zero, and the error text holds none of submitted nor any of
+// secrets.
+func assertTopicErrorTI(t *testing.T, what string, res core.TopicUsageResult, err error, want *core.TopicError, submitted []string, secrets ...testkit.TestSecret) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s: no error (result %+v), want %q", what, res, want.Error())
+		return
+	}
+	if !errors.Is(err, want) || err.Error() != want.Error() {
+		t.Errorf("%s: error %q, want exactly %q", what, err.Error(), want.Error())
+	}
+	if tier, ok := core.TopicErrorTier(err); !ok || tier != want.Tier() {
+		t.Errorf("%s: tier (%d, %v), want %d", what, tier, ok, want.Tier())
+	}
+	if res != (core.TopicUsageResult{}) {
+		t.Errorf("%s: a refused call returned %+v", what, res)
+	}
+	for _, s := range submitted {
+		if s != "" && strings.Contains(err.Error(), s) {
+			t.Errorf("%s: the error text echoes a submitted value", what)
+		}
+	}
+	testkit.AssertNoSecrets(t, what+" error", []byte(err.Error()), secrets...)
+}
+
+// assertSeedsDistinctTI fails unless the named figure sets differ in
+// every counter, so a read of another owner's record shows.
+func assertSeedsDistinctTI(t *testing.T) {
+	t.Helper()
+	seeds := testkit.TopicUsageSeeds
+	for i := range seeds {
+		for j := i + 1; j < len(seeds); j++ {
+			a, b := seeds[i].Usage, seeds[j].Usage
+			if a.TopicsUsed == b.TopicsUsed || a.ValuesUsed == b.ValuesUsed || a.BytesUsed == b.BytesUsed {
+				t.Fatalf("premise: %s's and %s's figures share a counter", seeds[i].Name, seeds[j].Name)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------
+
+// stateTI is the fixture and the deployment of state s for entry e: the
+// entry's own visibility.yaml for s, its clock (stale entries read
+// testkit.RosterStaleAfter after the cycle), and a premise check of the
+// resolved kind.
+func (fx *topicFixtureTI) stateTI(t *testing.T, s testkit.TopicDeploymentState, e testkit.CallerRosterEntry, open *topicFixtureTI) (*topicFixtureTI, core.Deployment) {
+	t.Helper()
+	clock := core.Clock(fx.h.JSONL.Clock)
+	if e.Stale {
+		clock = testkit.NewTestClock(fx.h.JSONL.Clock.Now().Add(testkit.RosterStaleAfter))
+	}
+	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+	var d core.Deployment
+	switch s {
+	case testkit.TopicStateOpen:
+		d = resolveTopicTI(t, open.h.StateDir)
+		d.Clock = clock
+		if d.Kind != core.DeploymentOpen {
+			t.Fatalf("premise: open mode resolved to %q", d.Kind)
+		}
+		return open, d
+	case testkit.TopicStateEnforced, testkit.TopicStateDisabled, testkit.TopicStateVisibilityMissing:
+		d = fx.resolveTI(t, conn, e.TopicVisibility(s), clock)
+		if d.Kind != core.DeploymentConnector || d.EnforcementDisabled() != (s == testkit.TopicStateDisabled) ||
+			d.VisibilityConfigMissing != (s == testkit.TopicStateVisibilityMissing) {
+			t.Fatalf("premise: %s/%s resolved to {%q, disabled %v, missing %v}", s, e.Name, d.Kind, d.EnforcementDisabled(), d.VisibilityConfigMissing)
+		}
+	case testkit.TopicStateConfigError:
+		d = fx.resolveTI(t, testkit.ConnectorsInvalidUnknownKey(), e.TopicVisibility(s), clock)
+		if d.Kind != core.DeploymentConfigError {
+			t.Fatalf("premise: the config error resolved to %q", d.Kind)
+		}
+	case testkit.TopicStateUnresolved:
+		d = core.Deployment{}
+	default:
+		t.Fatalf("unknown Topic deployment state %v", s)
+	}
+	if s != testkit.TopicStateUnresolved && s != testkit.TopicStateOpen && d.AdminSecret.State() != config.AdminSecretPresent {
+		t.Fatalf("premise: %s admin secret %v, want present", s, d.AdminSecret.State())
+	}
+	return fx, d
+}
+
+// checkExpectationTI runs entry e's call on form f and checks it against
+// exp.
+func checkExpectationTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.Deployment, e testkit.CallerRosterEntry, exp testkit.TopicExpectation) {
+	t.Helper()
+	ctx := context.Background()
+	decl := fx.secrets.declareCV(e)
+	switch exp.Outcome {
+	case testkit.TopicOwner:
+		res, err := f.usage(ctx, fx, d, core.TopicRequest{Caller: decl})
+		if want := seededWantTI(exp.Owner); err != nil || res != want {
+			t.Errorf("owner usage = (%+v, %v), want its own (%+v, nil)", res, err, want)
+		}
+	case testkit.TopicAdmin:
+		for _, seed := range testkit.TopicUsageSeeds {
+			res, err := f.usage(ctx, fx, d, core.TopicRequest{Caller: decl, Owner: seed.Owner, OwnerSupplied: true})
+			if want := seededWantTI(seed.Owner); err != nil || res != want {
+				t.Errorf("admin usage of %s = (%+v, %v), want (%+v, nil)", seed.Name, res, err, want)
+			}
+		}
+	case testkit.TopicRefused:
+		if exp.Refusal != core.ErrTopicCallerIdentityRequired.Error() {
+			t.Fatalf("premise: the roster's refusal text is not the core tier-3 constant")
+		}
+		var submitted []string
+		if e.Declares == testkit.RosterDeclaresPoster {
+			submitted = []string{e.Poster}
+		}
+		res, err := f.usage(ctx, fx, d, core.TopicRequest{Caller: decl})
+		assertTopicErrorTI(t, "refused usage", res, err, core.ErrTopicCallerIdentityRequired, submitted, fx.secrets.admin, fx.secrets.wrong)
+	default:
+		t.Fatalf("unknown Topic outcome %v", exp.Outcome)
+	}
+}
+
+// TestTopicsIdentity_DeploymentStateByRoster: every SR-1.1 deployment
+// state x every roster entry x both forms matches the roster's computed
+// Topic expectation (see the file comment). Rows run in sequence: the
+// deployments load the admin secret from the test's own secrets file.
+func TestTopicsIdentity_DeploymentStateByRoster(t *testing.T) {
+	assertSeedsDistinctTI(t)
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, true)
+	open := loadOpenTopicFixtureTI(t, secrets)
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+
+	// Premise: in each connector state the roster holds an admin, an
+	// owner and a refused entry, so a classification that ignored the
+	// caller would fail rows; and the human's outcome depends on
+	// visibility.yaml being present (Resolution 1).
+	for _, s := range testkit.TopicDeploymentStates {
+		seen := map[testkit.TopicOutcome]bool{}
+		for _, e := range entries {
+			seen[e.TopicExpectation(s).Outcome] = true
+		}
+		if s.Connector() && (!seen[testkit.TopicAdmin] || !seen[testkit.TopicOwner] || !seen[testkit.TopicRefused]) {
+			t.Fatalf("premise: %s has outcomes %v, want admin, owner and refused", s, seen)
+		}
+	}
+	human := testkit.RosterHumanAllowlisted
+	if human.TopicExpectation(testkit.TopicStateEnforced).Outcome != testkit.TopicOwner ||
+		human.TopicExpectation(testkit.TopicStateVisibilityMissing).Outcome != testkit.TopicRefused {
+		t.Fatalf("premise: the allowlisted human is not an owner only where visibility.yaml lists it")
+	}
+
+	for _, s := range testkit.TopicDeploymentStates {
+		for _, e := range entries {
+			sfx, d := fx.stateTI(t, s, e, open)
+			exp := e.TopicExpectation(s)
+			for _, f := range topicFormsTI {
+				if f.stateDir && s == testkit.TopicStateUnresolved {
+					continue // the CLI always resolves its deployment
+				}
+				t.Run(s.String()+"/"+e.Name+"/"+f.name, func(t *testing.T) {
+					checkExpectationTI(t, sfx, f, d, e, exp)
+				})
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// II-3: message-visibility settings change no outcome
+// ---------------------------------------------------------------------------
+
+// TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome: for bot A
+// and the human, with human_callers fixed (listing the human), varying
+// grants, denies, membership_max_age, enforce and the memberships
+// themselves (fresh, stale, and changed by a cycle) leaves each caller
+// reading exactly its own figures on both forms, byte for byte the same
+// result under every variant (Resolution 1, PRD II-3).
+func TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome(t *testing.T) {
+	assertSeedsDistinctTI(t)
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, true)
+	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+	fresh := fx.h.JSONL.Clock
+	stale := testkit.NewTestClock(fresh.Now().Add(testkit.RosterStaleAfter))
+	humanID := testkit.JSONLPosterID(testkit.JSONLHuman)
+
+	callers := []struct {
+		name   string
+		native string
+		owner  string
+	}{
+		{"bot A", testkit.JSONLBotOne, testkit.TopicUsageBotOne.Owner},
+		{"human", testkit.JSONLHuman, testkit.TopicUsageHuman.Owner},
+	}
+	// variants: each a visibility.yaml with human_callers fixed, read at
+	// a fresh or stale clock.
+	type variantTI struct {
+		name  string
+		spec  func(native string) testkit.VisibilitySpec
+		clock core.Clock
+	}
+	base := func(string) testkit.VisibilitySpec { return testkit.VisibilitySpec{HumanCallers: []string{humanID}} }
+	with := func(mod func(native string, s *testkit.VisibilitySpec)) func(string) testkit.VisibilitySpec {
+		return func(native string) testkit.VisibilitySpec {
+			s := base(native)
+			mod(native, &s)
+			return s
+		}
+	}
+	variants := []variantTI{
+		{"defaults, fresh memberships", base, fresh},
+		{"defaults, stale memberships", base, stale},
+		{"a grant", with(func(n string, s *testkit.VisibilitySpec) {
+			s.Grants = []testkit.VisibilityEntry{testkit.VisibilityGrant(n, testkit.JSONLChannelTwo)}
+		}), fresh},
+		{"denies on member conversations", with(func(n string, s *testkit.VisibilitySpec) {
+			s.Denies = []testkit.VisibilityEntry{testkit.VisibilityGrant(n, testkit.JSONLChannelOne, testkit.JSONLDM)}
+		}), fresh},
+		{"a grant and a deny, stale memberships", with(func(n string, s *testkit.VisibilitySpec) {
+			s.Grants = []testkit.VisibilityEntry{testkit.VisibilityGrant(n, testkit.JSONLChannelTwo)}
+			s.Denies = []testkit.VisibilityEntry{testkit.VisibilityGrant(n, testkit.JSONLChannelOne)}
+		}), stale},
+		{"a longer membership_max_age, stale clock", with(func(_ string, s *testkit.VisibilitySpec) {
+			s.MembershipMaxAge = (2 * testkit.RosterStaleAfter).String()
+		}), stale},
+		{"enforce: true", with(func(_ string, s *testkit.VisibilitySpec) { s.Enforce = testkit.JSONLBool(true) }), fresh},
+		{"enforce: false", with(func(_ string, s *testkit.VisibilitySpec) { s.Enforce = testkit.JSONLBool(false) }), fresh},
+	}
+
+	ctx := context.Background()
+	for _, c := range callers {
+		want := seededWantTI(c.owner)
+		var first []byte
+		check := func(t *testing.T, what string, d core.Deployment) {
+			t.Helper()
+			for _, f := range topicFormsTI {
+				res, err := f.usage(ctx, fx, d, core.TopicRequest{Caller: core.DeclareCaller(c.owner)})
+				if err != nil || res != want {
+					t.Errorf("%s/%s: usage = (%+v, %v), want (%+v, nil)", what, f.name, res, err, want)
+					continue
+				}
+				b, err := core.EncodeTopicResult(res)
+				if err != nil {
+					t.Fatalf("EncodeTopicResult: %v", err)
+				}
+				if first == nil {
+					first = b
+				} else if string(b) != string(first) {
+					t.Errorf("%s/%s: result bytes differ from the first variant's", what, f.name)
+				}
+			}
+		}
+		for _, v := range variants {
+			t.Run(c.name+"/"+v.name, func(t *testing.T) {
+				d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-"+v.name, v.spec(c.native)), v.clock)
+				if d.Kind != core.DeploymentConnector || d.VisibilityConfigMissing {
+					t.Fatalf("premise: resolved to %q (missing %v)", d.Kind, d.VisibilityConfigMissing)
+				}
+				check(t, v.name, d)
+			})
+		}
+	}
+
+	// The memberships themselves change: bot A leaves channel one in a
+	// new cycle. Last, since it changes the fixture.
+	if len(testkit.JSONLScriptLeave.Records) == 0 {
+		t.Fatalf("premise: the leave script is empty")
+	}
+	fx.h.JSONL.AppendScript(t, testkit.JSONLScriptLeave)
+	fx.h.JSONL.Cycle(t)
+	for _, c := range callers {
+		t.Run(c.name+"/after a membership change", func(t *testing.T) {
+			d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-after-leave", base(c.native)), fx.h.JSONL.Clock)
+			for _, f := range topicFormsTI {
+				res, err := f.usage(ctx, fx, d, core.TopicRequest{Caller: core.DeclareCaller(c.owner)})
+				if want := seededWantTI(c.owner); err != nil || res != want {
+					t.Errorf("%s: usage = (%+v, %v), want (%+v, nil)", f.name, res, err, want)
+				}
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Admin needs a present secret
+// ---------------------------------------------------------------------------
+
+// TestTopicsIdentity_AdminNeedsAPresentSecret: with the admin secret
+// absent, rejected or insecure, admin is disabled in every state that
+// offers it (a connector deployment and a config error): declaring the
+// configured value, and declaring a fresh strong secret, are each the
+// tier-3 refusal on both forms, with `owner` naming a seeded bot or not.
+// Admin with a present secret, and its absence in open and unresolved
+// states, are TestTopicsIdentity_DeploymentStateByRoster's rows.
+func TestTopicsIdentity_AdminNeedsAPresentSecret(t *testing.T) {
+	type secretCaseTI struct {
+		name    string
+		secrets testkit.SecretsFixture
+		state   config.AdminSecretState
+	}
+	cases := []secretCaseTI{
+		{"absent, no file", testkit.SecretsFixture{Variant: testkit.SecretsAbsent}, config.AdminSecretAbsent},
+		{"absent, no admin key", testkit.SecretsFixture{Variant: testkit.SecretsNoAdminKey}, config.AdminSecretAbsent},
+		{"rejected, group bits", testkit.SecretsFixture{Variant: testkit.SecretsGroupBits}, config.AdminSecretRejected},
+		{"rejected, parse failure", testkit.SecretsFixture{Variant: testkit.SecretsParseFailure}, config.AdminSecretRejected},
+	}
+	for _, kind := range testkit.WeakSecretKinds {
+		cases = append(cases, secretCaseTI{"insecure, " + kind.String(),
+			testkit.SecretsFixture{AdminSecret: testkit.NewWeakSecret(t, kind)}, config.AdminSecretInsecure})
+	}
+
+	fx := loadTopicFixtureTI(t, callerSecretsCV{}, true)
+	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+	ctx := context.Background()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := testkit.WriteSecretsFile(t, c.secrets)
+			w.Setenv(t)
+			strong := testkit.NewAdminSecret(t)
+			states := []struct {
+				name string
+				d    core.Deployment
+			}{
+				{"enforced", fx.resolveTI(t, conn, testkit.VisibilityEmpty(), fx.h.JSONL.Clock)},
+				{"visibility config missing", fx.resolveTI(t, conn, testkit.VisibilityAbsent(), fx.h.JSONL.Clock)},
+				{"disabled", fx.resolveTI(t, conn, testkit.VisibilityDisabled(), fx.h.JSONL.Clock)},
+				{"config error", fx.resolveTI(t, testkit.ConnectorsInvalidUnknownKey(), testkit.VisibilityEmpty(), fx.h.JSONL.Clock)},
+			}
+			for _, st := range states {
+				if st.d.AdminSecret.State() != c.state {
+					t.Fatalf("premise: %s admin secret state %v, want %v", st.name, st.d.AdminSecret.State(), c.state)
+				}
+				for _, decl := range []struct {
+					name   string
+					secret testkit.TestSecret
+				}{{"the configured value", w.AdminSecret}, {"a fresh strong secret", strong}} {
+					for _, owner := range []bool{false, true} {
+						req := core.TopicRequest{Caller: core.DeclareCaller(decl.secret.Reveal())}
+						if owner {
+							req.Owner, req.OwnerSupplied = testkit.TopicUsageBotOne.Owner, true
+						}
+						for _, f := range topicFormsTI {
+							res, err := f.usage(ctx, fx, st.d, req)
+							what := st.name + "/" + decl.name + "/" + f.name
+							if owner {
+								what += "/with owner"
+							}
+							assertTopicErrorTI(t, what, res, err, core.ErrTopicCallerIdentityRequired, nil, w.AdminSecret, strong)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// No caching; the retired owner
+// ---------------------------------------------------------------------------
+
+// TestTopicsIdentity_NoCachingAndRetiredOwner: bot B, accepted on one
+// call, is refused on the next once a JSONL script reports it gone and
+// the cycle runs, on the deployment already resolved (nothing is cached
+// between calls) and on a fresh resolution alike. Admin naming it then
+// still reads its seeded figures unchanged (SR-1.3: a retired owner's
+// Topics stay, reachable by admin only).
+func TestTopicsIdentity_NoCachingAndRetiredOwner(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, true)
+	bot := testkit.TopicUsageBotTwo
+	if script := testkit.JSONLScriptGoingGone.Records; len(script) != 1 || testkit.JSONLPosterID(script[0].ID) != bot.Owner {
+		t.Fatalf("premise: the going-gone script does not report bot B alone")
+	}
+	d := fx.enforcedTI(t)
+	ctx := context.Background()
+	asBot := core.TopicRequest{Caller: core.DeclareCaller(bot.Owner)}
+	asAdmin := core.TopicRequest{Caller: core.DeclareCaller(secrets.admin.Reveal()), Owner: bot.Owner, OwnerSupplied: true}
+	want := seededWantTI(bot.Owner)
+
+	for _, f := range topicFormsTI {
+		if res, err := f.usage(ctx, fx, d, asBot); err != nil || res != want {
+			t.Fatalf("%s: before: usage = (%+v, %v), want (%+v, nil)", f.name, res, err, want)
+		}
+	}
+
+	fx.h.JSONL.AppendScript(t, testkit.JSONLScriptGoingGone)
+	fx.h.JSONL.Cycle(t)
+
+	fresh := fx.enforcedTI(t)
+	for _, f := range topicFormsTI {
+		for _, dd := range []struct {
+			name string
+			d    core.Deployment
+		}{{"same deployment", d}, {"fresh resolution", fresh}} {
+			res, err := f.usage(ctx, fx, dd.d, asBot)
+			assertTopicErrorTI(t, f.name+"/"+dd.name+"/gone bot", res, err, core.ErrTopicCallerIdentityRequired, []string{bot.Owner}, secrets.admin)
+			if res, err := f.usage(ctx, fx, dd.d, asAdmin); err != nil || res != want {
+				t.Errorf("%s/%s: admin usage of the retired owner = (%+v, %v), want (%+v, nil)", f.name, dd.name, res, err, want)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The classification's values
+// ---------------------------------------------------------------------------
+
+// TestTopicsIdentity_ClassifiedCallerAndTarget: the classification's
+// own values, on both its forms (over the open store and over the state
+// directory): admin is admin and owns nothing; an accepted bot is an
+// owner whose identity is its poster ID; with no store (an empty
+// database) the bot is refused and admin is still admin. Targeting (both
+// steps, targetTI) gives an owner its own identity and admin its
+// well-formed target, flagged ByAdmin. The zero TopicCaller is refused at
+// every step, and so is the pending target it gets.
+func TestTopicsIdentity_ClassifiedCallerAndTarget(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	d := fx.enforcedTI(t)
+	ctx := context.Background()
+	bot := testkit.TopicUsageBotOne.Owner
+	admin := core.DeclareCaller(secrets.admin.Reveal())
+	forms := []struct {
+		name     string
+		classify func(core.CallerDeclaration) (core.TopicCaller, error)
+	}{
+		{"open store", func(c core.CallerDeclaration) (core.TopicCaller, error) {
+			return d.ClassifyTopicCaller(ctx, fx.h.Store, c)
+		}},
+		{"state directory", func(c core.CallerDeclaration) (core.TopicCaller, error) {
+			return d.ClassifyTopicCallerStateDir(ctx, fx.h.StateDir, c)
+		}},
+	}
+	for _, f := range forms {
+		t.Run(f.name, func(t *testing.T) {
+			a, err := f.classify(admin)
+			if err != nil || !a.IsAdmin() || a.IsOwner() || a.Owner() != "" {
+				t.Errorf("admin = {admin %v, owner %v, %q} (%v), want admin owning nothing", a.IsAdmin(), a.IsOwner(), a.Owner(), err)
+			}
+			o, err := f.classify(core.DeclareCaller(bot))
+			if err != nil || o.IsAdmin() || !o.IsOwner() || o.Owner() != bot {
+				t.Errorf("bot = {admin %v, owner %v, %q} (%v), want the owner %q", o.IsAdmin(), o.IsOwner(), o.Owner(), err, bot)
+			}
+			if tg, err := targetTI(o, core.TopicTargeting{}); err != nil || tg.Owner() != bot || tg.ByAdmin() {
+				t.Errorf("bot target = {%q, by admin %v} (%v), want its own identity", tg.Owner(), tg.ByAdmin(), err)
+			}
+			if tg, err := targetTI(a, core.TopicTargeting{Owner: bot, OwnerSupplied: true}); err != nil || tg.Owner() != bot || !tg.ByAdmin() {
+				t.Errorf("admin target = {%q, by admin %v} (%v), want the named owner by admin", tg.Owner(), tg.ByAdmin(), err)
+			}
+		})
+	}
+
+	t.Run("no store", func(t *testing.T) {
+		c, err := d.ClassifyTopicCaller(ctx, nil, core.DeclareCaller(bot))
+		assertTopicErrorTI(t, "bot over no store", core.TopicUsageResult{}, err, core.ErrTopicCallerIdentityRequired, []string{bot})
+		if c.IsAdmin() || c.IsOwner() {
+			t.Errorf("a refused classification is admin %v, owner %v", c.IsAdmin(), c.IsOwner())
+		}
+		if a, err := d.ClassifyTopicCaller(ctx, nil, admin); err != nil || !a.IsAdmin() {
+			t.Errorf("admin over no store = admin %v (%v), want admin", a.IsAdmin(), err)
+		}
+	})
+
+	t.Run("zero caller", func(t *testing.T) {
+		var zero core.TopicCaller
+		if zero.IsAdmin() || zero.IsOwner() || zero.Owner() != "" {
+			t.Errorf("zero caller = {admin %v, owner %v, %q}, want refused", zero.IsAdmin(), zero.IsOwner(), zero.Owner())
+		}
+		for _, in := range []core.TopicTargeting{{}, {Owner: bot, OwnerSupplied: true}, {OwnerSupplied: true}} {
+			p, err := zero.Target(in)
+			assertTopicErrorTI(t, "zero caller target", core.TopicUsageResult{}, err, core.ErrTopicCallerIdentityRequired, []string{in.Owner})
+			// The pending target it returns fails closed too: no owner.
+			tg, err := p.CheckOwner()
+			assertTopicErrorTI(t, "zero caller's pending target", core.TopicUsageResult{}, err, core.ErrTopicCallerIdentityRequired, []string{in.Owner})
+			if tg.Owner() != "" || tg.ByAdmin() {
+				t.Errorf("zero caller target = {%q, by admin %v}, want none", tg.Owner(), tg.ByAdmin())
+			}
+		}
+	})
+}
+
+// targetTI runs both targeting steps, as an operation with no other
+// tier-5 check does: Target, then CheckOwner on its result. The first
+// error is returned.
+func targetTI(c core.TopicCaller, in core.TopicTargeting) (core.TopicTarget, error) {
+	p, err := c.Target(in)
+	if err != nil {
+		return core.TopicTarget{}, err
+	}
+	return p.CheckOwner()
+}
+
+// TestTopicsIdentity_TargetThenCheckOwner: the two targeting steps each
+// return only their own tiers (SR-7.2). Target, over a classified admin
+// and bot, is tiers 3 and 4 only: it passes every supplied admin
+// `owner`, malformed, empty or the admin secret included, and never
+// returns the tier-5 error; a non-admin supplying `owner` (empty, its own
+// identity, another bot's, malformed) is tier 4
+// ErrTopicAdminCallerRequired, and admin with no `owner` tier 4
+// ErrTopicOwnerRequired. CheckOwner on a passed pending target is the
+// tier-5 step: ErrTopicOwnerMalformed and no target for admin's
+// malformed, empty, admin-secret or other-secret `owner`; the named owner
+// by admin for a well-formed one, known to recall or not; the bot's own
+// identity for the bot. The pending target returned with a Target error,
+// and the zero PendingTopicTarget, fail closed at CheckOwner with tier
+// 3. The usage operation's end-to-end tier rows are
+// topics_errors_test.go's.
+func TestTopicsIdentity_TargetThenCheckOwner(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	d := fx.enforcedTI(t)
+	ctx := context.Background()
+	bot := testkit.TopicUsageBotOne.Owner
+	other := testkit.TopicUsageBotTwo.Owner
+	admin, err := d.ClassifyTopicCaller(ctx, fx.h.Store, core.DeclareCaller(secrets.admin.Reveal()))
+	if err != nil || !admin.IsAdmin() {
+		t.Fatalf("premise: admin classified as admin %v (%v)", admin.IsAdmin(), err)
+	}
+	owner, err := d.ClassifyTopicCaller(ctx, fx.h.Store, core.DeclareCaller(bot))
+	if err != nil || owner.Owner() != bot {
+		t.Fatalf("premise: the bot classified as owner %q (%v), want %q", owner.Owner(), err, bot)
+	}
+	supplied := func(v string) core.TopicTargeting { return core.TopicTargeting{Owner: v, OwnerSupplied: true} }
+
+	rows := []struct {
+		name   string
+		caller core.TopicCaller
+		in     core.TopicTargeting
+		// targetErr is Target's error; nil means it passes.
+		targetErr *core.TopicError
+		// checkErr is CheckOwner's error on Target's result; nil means
+		// the target is wantOwner, by admin when byAdmin.
+		checkErr  *core.TopicError
+		wantOwner string
+		byAdmin   bool
+	}{
+		{"admin, malformed owner", admin, supplied(testkit.CallerMalformedPosterID), nil, core.ErrTopicOwnerMalformed, "", false},
+		{"admin, empty owner", admin, supplied(""), nil, core.ErrTopicOwnerMalformed, "", false},
+		{"admin, the admin secret as owner", admin, supplied(secrets.admin.Reveal()), nil, core.ErrTopicOwnerMalformed, "", false},
+		{"admin, another strong secret as owner", admin, supplied(secrets.wrong.Reveal()), nil, core.ErrTopicOwnerMalformed, "", false},
+		{"admin, a known owner", admin, supplied(bot), nil, nil, bot, true},
+		{"admin, a well-formed unknown owner", admin, supplied(testkit.CallerUnknownPosterID), nil, nil, testkit.CallerUnknownPosterID, true},
+		{"admin, an unconfigured instance's owner", admin, supplied(testkit.CallerUnconfiguredInstancePosterID), nil, nil, testkit.CallerUnconfiguredInstancePosterID, true},
+		{"admin, no owner", admin, core.TopicTargeting{}, core.ErrTopicOwnerRequired, core.ErrTopicCallerIdentityRequired, "", false},
+		{"admin, owner value but not supplied", admin, core.TopicTargeting{Owner: bot}, core.ErrTopicOwnerRequired, core.ErrTopicCallerIdentityRequired, "", false},
+		{"bot, no owner", owner, core.TopicTargeting{}, nil, nil, bot, false},
+		{"bot, empty owner", owner, supplied(""), core.ErrTopicAdminCallerRequired, core.ErrTopicCallerIdentityRequired, "", false},
+		{"bot, its own identity", owner, supplied(bot), core.ErrTopicAdminCallerRequired, core.ErrTopicCallerIdentityRequired, "", false},
+		{"bot, another bot", owner, supplied(other), core.ErrTopicAdminCallerRequired, core.ErrTopicCallerIdentityRequired, "", false},
+		{"bot, a malformed owner", owner, supplied(testkit.CallerMalformedPosterID), core.ErrTopicAdminCallerRequired, core.ErrTopicCallerIdentityRequired, "", false},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			submitted := []string{r.in.Owner}
+			p, err := r.caller.Target(r.in)
+			if errors.Is(err, core.ErrTopicOwnerMalformed) {
+				t.Fatalf("Target returned the tier-5 error %q", err.Error())
+			}
+			if r.targetErr == nil {
+				if err != nil {
+					t.Fatalf("Target = %v, want it to pass", err)
+				}
+			} else {
+				assertTopicErrorTI(t, "Target", core.TopicUsageResult{}, err, r.targetErr, submitted, secrets.admin, secrets.wrong)
+			}
+			tg, err := p.CheckOwner()
+			if r.checkErr != nil {
+				assertTopicErrorTI(t, "CheckOwner", core.TopicUsageResult{}, err, r.checkErr, submitted, secrets.admin, secrets.wrong)
+				if tg != (core.TopicTarget{}) {
+					t.Errorf("CheckOwner refused but returned {%q, by admin %v}", tg.Owner(), tg.ByAdmin())
+				}
+				return
+			}
+			if err != nil || tg.Owner() != r.wantOwner || tg.ByAdmin() != r.byAdmin {
+				t.Errorf("CheckOwner = {%q, by admin %v} (%v), want {%q, by admin %v}", tg.Owner(), tg.ByAdmin(), err, r.wantOwner, r.byAdmin)
+			}
+		})
+	}
+
+	t.Run("zero pending target", func(t *testing.T) {
+		var zero core.PendingTopicTarget
+		tg, err := zero.CheckOwner()
+		assertTopicErrorTI(t, "zero pending target", core.TopicUsageResult{}, err, core.ErrTopicCallerIdentityRequired, nil)
+		if tg != (core.TopicTarget{}) {
+			t.Errorf("zero pending target = {%q, by admin %v}, want none", tg.Owner(), tg.ByAdmin())
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// SR-1.2: one text for every cause
+// ---------------------------------------------------------------------------
+
+// TestTopicsIdentity_RefusalIsOneTextForEveryCause: the refusal is
+// byte-identical for nothing declared, an unknown poster, a malformed
+// ID, an unconfigured instance, a wrong secret, open mode, a config
+// error and the unresolved kind, on every form each cause reaches; it is
+// tier 3, names no cause and mentions neither admin nor any owner.
+func TestTopicsIdentity_RefusalIsOneTextForEveryCause(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, true)
+	open := loadOpenTopicFixtureTI(t, secrets)
+	enforced := fx.enforcedTI(t)
+	configError := fx.resolveTI(t, testkit.ConnectorsInvalidUnknownKey(), testkit.VisibilityEmpty(), fx.h.JSONL.Clock)
+	if configError.Kind != core.DeploymentConfigError {
+		t.Fatalf("premise: the config error resolved to %q", configError.Kind)
+	}
+	openD := resolveTopicTI(t, open.h.StateDir)
+	if openD.Kind != core.DeploymentOpen {
+		t.Fatalf("premise: open mode resolved to %q", openD.Kind)
+	}
+	bot := testkit.TopicUsageBotOne.Owner
+
+	causes := []struct {
+		name     string
+		fx       *topicFixtureTI
+		d        core.Deployment
+		decl     core.CallerDeclaration
+		declared string
+		serve    bool // serve form only
+	}{
+		{"nothing declared", fx, enforced, core.CallerDeclaration{}, "", false},
+		{"an unknown poster", fx, enforced, core.DeclareCaller(testkit.CallerUnknownPosterID), testkit.CallerUnknownPosterID, false},
+		{"a malformed ID", fx, enforced, core.DeclareCaller(testkit.CallerMalformedPosterID), testkit.CallerMalformedPosterID, false},
+		{"an unconfigured instance", fx, enforced, core.DeclareCaller(testkit.CallerUnconfiguredInstancePosterID), testkit.CallerUnconfiguredInstancePosterID, false},
+		{"a wrong secret", fx, enforced, core.DeclareCaller(secrets.wrong.Reveal()), "", false},
+		{"open mode", open, openD, core.DeclareCaller(bot), bot, false},
+		{"a config error", fx, configError, core.DeclareCaller(bot), bot, false},
+		{"the unresolved kind", fx, core.Deployment{}, core.DeclareCaller(bot), bot, true},
+	}
+	texts := map[string][]string{}
+	for _, c := range causes {
+		for _, f := range topicFormsTI {
+			if c.serve && f.stateDir {
+				continue
+			}
+			what := c.name + "/" + f.name
+			res, err := f.usage(context.Background(), c.fx, c.d, core.TopicRequest{Caller: c.decl})
+			assertTopicErrorTI(t, what, res, err, core.ErrTopicCallerIdentityRequired, []string{c.declared}, secrets.admin, secrets.wrong)
+			if err != nil {
+				texts[err.Error()] = append(texts[err.Error()], what)
+			}
+		}
+	}
+	if len(texts) != 1 {
+		t.Errorf("the refusal has %d distinct texts across causes, want 1: %v", len(texts), texts)
+	}
+	for text := range texts {
+		lower := strings.ToLower(text)
+		if strings.Contains(lower, "admin") || strings.Contains(lower, "owner") {
+			t.Errorf("the refusal %q mentions admin or an owner", text)
+		}
+	}
+}

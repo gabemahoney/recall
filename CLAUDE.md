@@ -19,6 +19,7 @@ removed (per idea bee b.256).
 - **Read-path visibility (the decision every core message read takes, and where it is enforced)**: docs/architecture/read-path-visibility.md
 - **Name matching (how name queries are scored and posters ranked, and the tuning rule)**: docs/architecture/name-matching.md
 - **Model upgrade (serve's startup routing on the embedding model, the upgrade engine's lifecycle, crash safety and invariants)**: docs/architecture/model-upgrade.md
+- **Topics (the Topic caller classification, admin targeting, the error tiers and catalogue, the usage read)**: docs/architecture/topics.md
 - **Customer-facing docs**: README.md, docs/operator/, docs/reference/surfaces.md
 - **recall-search skill (the agent skill operators copy into each bot's directory; README install step 13)**: docs/skills/recall-search/SKILL.md
 - **Release procedure (validate, tag, install, version check)**: docs/release.md

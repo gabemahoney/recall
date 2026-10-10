@@ -38,12 +38,20 @@ package testkit
 // clock (core.Deployment.Clock in process; the matrix harness its own
 // way), never real time.
 //
+// Each entry also carries its Topic expectation (Topics SRD SR-1.1,
+// SR-17.3): TopicExpectation names, for every Topic deployment state
+// (TopicDeploymentStates), whether the entry is admin, the owner it
+// acts as, or the one caller-identity refusal; TopicVisibility is the
+// visibility.yaml it runs under in that state. Refusal above stays the
+// message gate's text and says nothing about Topics.
+//
 // The roster's distinctive literal (the unknown poster's native ID) is
 // registered in the SR-10.1 deny-set (AllCallerRosterLiterals, see
 // lint_test.go). Every ID is a host-neutral placeholder (REQ-0).
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -337,4 +345,172 @@ var CallerRosterNotRecognized = []CallerRosterEntry{
 	{Name: "gone bot with a grant", Poster: JSONLPosterID(JSONLGoneBot), Grants: []string{JSONLChannelOne}, Refusal: core.RefusalCallerNotRecognized},
 	{Name: "bot flag unknown", Poster: JSONLPosterID(JSONLUnknownFlagPoster), Refusal: core.RefusalCallerNotRecognized},
 	{Name: "human not in human_callers", Poster: JSONLPosterID(JSONLHuman), Refusal: core.RefusalCallerNotRecognized},
+}
+
+// ---------------------------------------------------------------------
+// The Topic expectation (Topics SRD SR-1.1, SR-1.2, SR-17.3)
+// ---------------------------------------------------------------------
+
+// TopicDeploymentState is one deployment state of the Topic caller
+// classification's table (Topics SRD SR-1.1). The zero value is no
+// state.
+type TopicDeploymentState int
+
+// The Topic deployment states, in the SR-1.1 table's order.
+const (
+	// TopicStateOpen: open mode (no connector instance configured).
+	TopicStateOpen TopicDeploymentState = iota + 1
+	// TopicStateEnforced: a connector deployment, enforced, with
+	// visibility.yaml present (the entry's own).
+	TopicStateEnforced
+	// TopicStateDisabled: a connector deployment in disabled mode (the
+	// entry's own visibility.yaml with enforce: false).
+	TopicStateDisabled
+	// TopicStateVisibilityMissing: a connector deployment with no
+	// visibility.yaml, so no human_callers.
+	TopicStateVisibilityMissing
+	// TopicStateConfigError: a config error (one-shot CLI only; serve
+	// does not start).
+	TopicStateConfigError
+	// TopicStateUnresolved: an unresolved or unknown deployment kind (the
+	// zero core.Deployment).
+	TopicStateUnresolved
+)
+
+// TopicDeploymentStates lists every TopicDeploymentState, in the SR-1.1
+// table's order.
+var TopicDeploymentStates = []TopicDeploymentState{
+	TopicStateOpen,
+	TopicStateEnforced,
+	TopicStateDisabled,
+	TopicStateVisibilityMissing,
+	TopicStateConfigError,
+	TopicStateUnresolved,
+}
+
+// topicDeploymentStateNames are the subtest names.
+var topicDeploymentStateNames = map[TopicDeploymentState]string{
+	TopicStateOpen:              "open",
+	TopicStateEnforced:          "enforced",
+	TopicStateDisabled:          "disabled",
+	TopicStateVisibilityMissing: "visibility config missing",
+	TopicStateConfigError:       "config error",
+	TopicStateUnresolved:        "unresolved",
+}
+
+// String returns the state's subtest name.
+func (s TopicDeploymentState) String() string {
+	if n, ok := topicDeploymentStateNames[s]; ok {
+		return n
+	}
+	return "TopicDeploymentState(" + strconv.Itoa(int(s)) + ")"
+}
+
+// Connector reports whether s is a connector deployment: enforced,
+// disabled or without visibility.yaml.
+func (s TopicDeploymentState) Connector() bool {
+	return s == TopicStateEnforced || s == TopicStateDisabled || s == TopicStateVisibilityMissing
+}
+
+// humanCallers reports whether the entry's human_callers entry is part
+// of the deployment in state s: in a connector deployment whose
+// visibility.yaml is present.
+func (s TopicDeploymentState) humanCallers() bool {
+	return s == TopicStateEnforced || s == TopicStateDisabled
+}
+
+// TopicOutcome is what the Topic caller classification makes of a
+// caller.
+type TopicOutcome int
+
+// Topic outcomes.
+const (
+	// TopicRefused: the caller-identity refusal (tier 3).
+	TopicRefused TopicOutcome = iota
+	// TopicAdmin: admin, which acts on the owner its `owner` names.
+	TopicAdmin
+	// TopicOwner: an accepted owner, which acts on its own Topics.
+	TopicOwner
+)
+
+// TopicExpectation is what an entry gets from a Topic call in one
+// deployment state.
+type TopicExpectation struct {
+	// Outcome is the classification.
+	Outcome TopicOutcome
+
+	// Owner is the owner identity under TopicOwner (the declared poster
+	// ID, which is the stored record's ID bytewise); "" otherwise.
+	Owner string
+
+	// Refusal is the refusal text under TopicRefused
+	// (core.RefusalAcceptedCallerIdentityRequired, whatever the cause);
+	// "" otherwise.
+	Refusal string
+}
+
+// TopicExpectation is the entry's Topic expectation in state s, over the
+// JSONL main fixture after one cycle (JSONLExpectedPosters), computed
+// from fixture constants alone and never from recall:
+//
+//   - in a connector deployment (TopicStateEnforced, TopicStateDisabled,
+//     TopicStateVisibilityMissing) the entry is admin when it declares
+//     the admin secret (Admin), and an owner exactly when its
+//     declaration passes the personas acceptance rule: a poster ID of
+//     JSONLInstance (the instance the JSONL deployments configure)
+//     naming a fixture poster that is not gone and is a bot or, where
+//     visibility.yaml is present, is listed in human_callers
+//     (HumanCaller). Without visibility.yaml no human caller is listed.
+//     Staleness, grants, denies and enforce never matter;
+//   - under TopicStateConfigError only admin proceeds;
+//   - TopicStateOpen and TopicStateUnresolved refuse every entry.
+//
+// Every refusal is the one text core.RefusalAcceptedCallerIdentityRequired.
+func (e CallerRosterEntry) TopicExpectation(s TopicDeploymentState) TopicExpectation {
+	switch {
+	case e.Admin() && (s.Connector() || s == TopicStateConfigError):
+		return TopicExpectation{Outcome: TopicAdmin}
+	case s.Connector() && e.topicAccepted(s.humanCallers()):
+		return TopicExpectation{Outcome: TopicOwner, Owner: e.Poster}
+	}
+	return TopicExpectation{Outcome: TopicRefused, Refusal: core.RefusalAcceptedCallerIdentityRequired}
+}
+
+// topicAccepted applies the personas acceptance rule to the entry's
+// declaration over the fixture constants, with or without its
+// human_callers entry.
+func (e CallerRosterEntry) topicAccepted(humanCallers bool) bool {
+	if e.Declares != RosterDeclaresPoster {
+		return false
+	}
+	native, ok := strings.CutPrefix(e.Poster, JSONLInstance+ident.Separator)
+	if !ok {
+		return false
+	}
+	for _, p := range JSONLExpectedPosters {
+		if p.ID != native {
+			continue
+		}
+		if p.Gone != nil && *p.Gone {
+			return false
+		}
+		return (p.IsBot != nil && *p.IsBot) || (humanCallers && e.HumanCaller)
+	}
+	return false
+}
+
+// TopicVisibility is the visibility.yaml the entry runs under in state
+// s: none (VisibilityAbsent) for TopicStateVisibilityMissing, its own
+// VisibilitySpec with enforce: false for TopicStateDisabled, and its own
+// Visibility in every other state.
+func (e CallerRosterEntry) TopicVisibility(s TopicDeploymentState) VisibilityFixture {
+	switch s {
+	case TopicStateVisibilityMissing:
+		return VisibilityAbsent()
+	case TopicStateDisabled:
+		spec := e.VisibilitySpec()
+		spec.Enforce = JSONLBool(false)
+		return VisibilityPresent("roster-disabled-"+e.Name, spec)
+	}
+	return e.Visibility()
 }

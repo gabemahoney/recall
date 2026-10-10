@@ -1,0 +1,366 @@
+package core_test
+
+// Content of the shared Topic help texts (SR-14.6, Resolution 38, PRD
+// SD-4): the usage operation's description (TopicUsageDescription, both
+// the recall_topic_usage tool description and `recall topic usage`'s long
+// help), the `recall topic` group help (TopicGroupHelp) and the two
+// one-line summaries.
+//
+// Every check is a stable substring or an order of substrings, never the
+// whole prose, so rewording a sentence passes while dropping a required
+// item fails the case that names it. Refusal texts are matched through
+// the catalogue constants (topics_errors.go, access.go), quoted, so a
+// retyped or drifted text fails; result keys come from TopicUsageResult's
+// JSON tags; the example owner comes from testkit.
+//
+// Not here: byte equality between the MCP tool description and the CLI
+// long help, pinned once over the real binaries in the surface tests; the
+// catalogue's own texts and tiers (topics_errors_test.go). The value-input
+// guidance of SR-14.6 arrives with the first value-taking operation and is
+// not checked yet.
+
+import (
+	"fmt"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/mcp"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// describeUsageParams is usage's parameters in SR-5.1's documented
+// order, by MCP property name.
+var describeUsageParams = []string{"owner", "intent"}
+
+// describeUsageRefusals is usage's refusals in tier order, and within a
+// tier in the order SR-7.2 checks them, each with its catalogue error.
+var describeUsageRefusals = []struct {
+	text string
+	err  *core.TopicError
+}{
+	{core.TopicTextDatabaseUnavailable, core.ErrTopicDatabaseUnavailable},
+	{core.RefusalAcceptedCallerIdentityRequired, core.ErrTopicCallerIdentityRequired},
+	{core.TopicTextAdminCallerRequired, core.ErrTopicAdminCallerRequired},
+	{core.TopicTextOwnerRequired, core.ErrTopicOwnerRequired},
+	{core.TopicTextOwnerMalformed, core.ErrTopicOwnerMalformed},
+}
+
+// describeCase is one named content requirement: check returns nil when
+// the text meets it.
+type describeCase struct {
+	name  string
+	check func(text string) error
+}
+
+func runDescribeCases(t *testing.T, text string, cases []describeCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.check(text); err != nil {
+				t.Errorf("%v\ntext:\n%s", err, text)
+			}
+		})
+	}
+}
+
+func describeQuoted(s string) string { return `"` + s + `"` }
+
+// describeContainsFold requires every want, case-insensitively.
+func describeContainsFold(text string, wants ...string) error {
+	lower := strings.ToLower(text)
+	for _, w := range wants {
+		if !strings.Contains(lower, strings.ToLower(w)) {
+			return fmt.Errorf("missing %q", w)
+		}
+	}
+	return nil
+}
+
+// describeContainsExact requires every want byte for byte.
+func describeContainsExact(text string, wants ...string) error {
+	for _, w := range wants {
+		if !strings.Contains(text, w) {
+			return fmt.Errorf("missing %q (exact)", w)
+		}
+	}
+	return nil
+}
+
+// describeInOrder requires every want, each first occurring after the previous
+// one's first occurrence.
+func describeInOrder(text string, wants ...string) error {
+	prev, prevWant := -1, ""
+	for _, w := range wants {
+		i := strings.Index(text, w)
+		if i < 0 {
+			return fmt.Errorf("missing %q (exact)", w)
+		}
+		if i <= prev {
+			return fmt.Errorf("%q comes before %q; want it after", w, prevWant)
+		}
+		prev, prevWant = i, w
+	}
+	return nil
+}
+
+// describeBareParamIndex is the index of name's first occurrence at or
+// after from as a bare MCP property name: a whole word, not a CLI flag
+// (`--owner`) and not part of a longer word (`owners`). -1 if none.
+func describeBareParamIndex(text, name string, from int) int {
+	re := regexp.MustCompile(`(^|[^-\w])(` + regexp.QuoteMeta(name) + `)\b`)
+	loc := re.FindStringSubmatchIndex(text[from:])
+	if loc == nil {
+		return -1
+	}
+	return from + loc[4]
+}
+
+// describeParamSegments splits the parameters part of a description (from
+// the word "parameters" to the next blank line) into one segment per
+// parameter, from its bare name to the next parameter's. It fails when
+// the part is missing or a parameter is absent from it or out of the
+// documented order.
+func describeParamSegments(text string, params []string) (map[string]string, error) {
+	start := strings.Index(strings.ToLower(text), "parameters")
+	if start < 0 {
+		return nil, fmt.Errorf("no parameters part (missing %q)", "parameters")
+	}
+	part := text[start:]
+	if j := strings.Index(part, "\n\n"); j >= 0 {
+		part = part[:j]
+	}
+	idx := make([]int, len(params))
+	from := 0
+	for i, p := range params {
+		idx[i] = describeBareParamIndex(part, p, from)
+		if idx[i] < 0 {
+			return nil, fmt.Errorf("parameter %q not named by its MCP name in the parameters part, in documented order %v", p, params)
+		}
+		from = idx[i] + len(p)
+	}
+	segs := make(map[string]string, len(params))
+	for i, p := range params {
+		end := len(part)
+		if i+1 < len(params) {
+			end = idx[i+1]
+		}
+		segs[p] = part[idx[i]:end]
+	}
+	return segs, nil
+}
+
+func describeParamSegmentContains(text, param string, wants ...string) error {
+	segs, err := describeParamSegments(text, describeUsageParams)
+	if err != nil {
+		return err
+	}
+	if err := describeContainsFold(segs[param], wants...); err != nil {
+		return fmt.Errorf("parameter %q: %v in %q", param, err, segs[param])
+	}
+	return nil
+}
+
+// describeUsageResultKeys is the usage result's keys in field order, read from
+// TopicUsageResult's JSON tags (SR-5.9's order).
+func describeUsageResultKeys(t *testing.T) []string {
+	t.Helper()
+	rt := reflect.TypeOf(core.TopicUsageResult{})
+	keys := make([]string, 0, rt.NumField())
+	for i := 0; i < rt.NumField(); i++ {
+		tag, _, _ := strings.Cut(rt.Field(i).Tag.Get("json"), ",")
+		if tag == "" || tag == "-" {
+			t.Fatalf("TopicUsageResult.%s has no JSON key", rt.Field(i).Name)
+		}
+		keys = append(keys, tag)
+	}
+	if len(keys) == 0 {
+		t.Fatal("TopicUsageResult has no fields")
+	}
+	return keys
+}
+
+// describeQuotedTextsAllowed requires every double-quoted string in text to be
+// one of allowed: a quoted refusal is a catalogue constant, never a
+// retyped or invented text.
+func describeQuotedTextsAllowed(text string, allowed []string) error {
+	ok := make(map[string]bool, len(allowed))
+	for _, a := range allowed {
+		ok[a] = true
+	}
+	var bad []string
+	for _, m := range regexp.MustCompile(`"([^"]*)"`).FindAllStringSubmatch(text, -1) {
+		if !ok[m[1]] {
+			bad = append(bad, m[1])
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("quoted texts %q are neither catalogue texts nor result keys", bad)
+	}
+	return nil
+}
+
+// describeExamplePosterIDPattern matches a poster-ID-shaped token (an instance,
+// a colon and a Slack-style native ID) or a bare native ID.
+var describeExamplePosterIDPattern = regexp.MustCompile(`\b(?:[a-z][a-z0-9_-]*:)?[UW][0-9A-Z]{8,}\b`)
+
+// describeExamplesArePlaceholder requires every example owner to be the REQ-0
+// placeholder poster ID.
+func describeExamplesArePlaceholder(text string) error {
+	for _, m := range describeExamplePosterIDPattern.FindAllString(text, -1) {
+		if m != testkit.ContractPosterID {
+			return fmt.Errorf("example owner %q is not the placeholder %q", m, testkit.ContractPosterID)
+		}
+	}
+	return nil
+}
+
+// TestTopicsDescribe_UsageDescription pins what SR-14.6 requires of the
+// usage operation's description.
+func TestTopicsDescribe_UsageDescription(t *testing.T) {
+	desc := core.TopicUsageDescription
+	keys := describeUsageResultKeys(t)
+
+	for i, r := range describeUsageRefusals {
+		if r.err.Text() != r.text {
+			t.Fatalf("test table: error %q paired with text %q", r.err.Text(), r.text)
+		}
+		if i > 0 && r.err.Tier() < describeUsageRefusals[i-1].err.Tier() {
+			t.Fatalf("test table: %q (tier %d) listed after %q (tier %d)",
+				r.text, r.err.Tier(), describeUsageRefusals[i-1].text, describeUsageRefusals[i-1].err.Tier())
+		}
+	}
+	var refusalsQuoted, allowedQuotes []string
+	for _, r := range describeUsageRefusals {
+		refusalsQuoted = append(refusalsQuoted, describeQuoted(r.text))
+		allowedQuotes = append(allowedQuotes, r.text)
+	}
+	var keysQuoted []string
+	for _, k := range keys {
+		keysQuoted = append(keysQuoted, describeQuoted(k))
+	}
+	allowedQuotes = append(allowedQuotes, keys...)
+
+	runDescribeCases(t, desc, []describeCase{
+		{"states what usage does: usage and limits", func(s string) error {
+			return describeContainsFold(s, "usage", "limit")
+		}},
+		{"names parameters by MCP name in documented order", func(s string) error {
+			_, err := describeParamSegments(s, describeUsageParams)
+			return err
+		}},
+		{"owner states its default", func(s string) error {
+			return describeParamSegmentContains(s, "owner", "default")
+		}},
+		{"intent states its default", func(s string) error {
+			return describeParamSegmentContains(s, "intent", "default")
+		}},
+		{"intent has no effect on the result", func(s string) error {
+			return describeParamSegmentContains(s, "intent", "no effect")
+		}},
+		{"owner rule: admin only, and required of admin", func(s string) error {
+			return describeParamSegmentContains(s, "owner", "admin only", "required")
+		}},
+		{"owner rule: a non-admin is refused even for an empty owner or its own identity", func(s string) error {
+			return describeContainsFold(s, "empty", "own identity")
+		}},
+		{"result shape lists the usage keys in order", func(s string) error {
+			return describeInOrder(s, keysQuoted...)
+		}},
+		{"refusals quoted verbatim from the catalogue in tier order", func(s string) error {
+			return describeInOrder(s, refusalsQuoted...)
+		}},
+		{"every quoted text is a catalogue text or a result key", func(s string) error {
+			return describeQuotedTextsAllowed(s, allowedQuotes)
+		}},
+		{"Topics are private to their owner", func(s string) error {
+			return describeContainsFold(s, "private to their owner")
+		}},
+		{"Topics are unrelated to topic_summary", func(s string) error {
+			return describeContainsFold(s, "unrelated", "topic_summary")
+		}},
+		{"example owners are the placeholder", describeExamplesArePlaceholder},
+	})
+}
+
+// TestTopicsDescribe_GroupHelp pins what SR-14.6 and the Subtask require
+// of the `recall topic` group help.
+func TestTopicsDescribe_GroupHelp(t *testing.T) {
+	allowedQuotes := []string{
+		core.RefusalAcceptedCallerIdentityRequired,
+		core.TopicTextAdminCallerRequired,
+		core.TopicTextOwnerRequired,
+		core.TopicTextOwnerMalformed,
+		core.TopicTextDatabaseUnavailable,
+	}
+	runDescribeCases(t, core.TopicGroupHelp, []describeCase{
+		{"states what a Topic is", func(s string) error {
+			return describeContainsExact(s, "A Topic is")
+		}},
+		{"names the owner and its declaration on both surfaces", func(s string) error {
+			if err := describeContainsFold(s, "owner"); err != nil {
+				return err
+			}
+			return describeContainsExact(s, "--principal", mcp.PrincipalHeader)
+		}},
+		{"Topics are private to their owner", func(s string) error {
+			return describeContainsFold(s, "private to their owner")
+		}},
+		{"owner rule: admin names one bot with owner", func(s string) error {
+			if err := describeContainsFold(s, "admin"); err != nil {
+				return err
+			}
+			if describeBareParamIndex(s, "owner", 0) < 0 {
+				return fmt.Errorf("the MCP parameter %q is not named", "owner")
+			}
+			return describeContainsExact(s, "--owner")
+		}},
+		{"owner rule: admin only, refused verbatim even for an empty owner or its own identity", func(s string) error {
+			if err := describeContainsFold(s, "admin only", "empty", "own identity"); err != nil {
+				return err
+			}
+			return describeContainsExact(s, describeQuoted(core.TopicTextAdminCallerRequired))
+		}},
+		{"identity refusal quoted verbatim, open mode included", func(s string) error {
+			if err := describeContainsExact(s, describeQuoted(core.RefusalAcceptedCallerIdentityRequired)); err != nil {
+				return err
+			}
+			return describeContainsFold(s, "open mode")
+		}},
+		{"every quoted text is a catalogue text", func(s string) error {
+			return describeQuotedTextsAllowed(s, allowedQuotes)
+		}},
+		{"Topics are unrelated to topic_summary", func(s string) error {
+			return describeContainsFold(s, "unrelated", "topic_summary")
+		}},
+		{"example owners are the placeholder", describeExamplesArePlaceholder},
+	})
+}
+
+// TestTopicsDescribe_ShortSummaries pins the one-line summaries: present,
+// one line, about Topics.
+func TestTopicsDescribe_ShortSummaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+	}{
+		{"group", core.TopicGroupShort},
+		{"usage", core.TopicUsageShort},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.TrimSpace(tc.text) == "" {
+				t.Fatal("empty summary")
+			}
+			if strings.ContainsAny(tc.text, "\r\n") {
+				t.Errorf("summary %q spans more than one line", tc.text)
+			}
+			if err := describeContainsFold(tc.text, "topic"); err != nil {
+				t.Errorf("summary %q: %v", tc.text, err)
+			}
+			if err := describeExamplesArePlaceholder(tc.text); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}

@@ -250,6 +250,19 @@ actionable.
   directory, every `query_log`, `query_results` and `invocation_log` column,
   and the supervisor's and its children's output, logs, argv and
   environment. Add any new place a value could surface to that sweep.
+- Topic errors are fixed texts from one catalogue in core
+  (`internal/core/topics_errors.go`), one per call at the earliest tier.
+  `accepted caller identity required` is the one caller-identity
+  refusal, byte-identical whatever was declared (nothing, an unknown
+  poster ID, a wrong admin secret) and in every deployment state;
+  `admin caller required` answers any non-admin that supplies `owner`,
+  whatever its value; an admin call naming no owner gets `owner
+  required: name the bot whose Topics this admin call acts on`; and a
+  malformed `owner` gets `owner: not a well-formed caller identity`,
+  which never echoes the value. No Topic error text at any tier carries
+  submitted text (owner, key, alias, value, query, cursor or the
+  declaration), and store errors are dropped at the core boundary, not
+  wrapped into them. See [topics.md §3](topics.md#3-errors-and-tiers).
 - Recover panics only on the resident process's per-request path: the MCP
   tool handlers and rejection recorder (`internal/mcp/recover.go`) and the
   availability probe goroutines (`internal/availability/probes.go`, plus

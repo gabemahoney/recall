@@ -363,6 +363,39 @@
 // CallerMalformedPosterID; the roster's distinctive literal is
 // registered in the SR-10.1 deny-set as AllCallerRosterLiterals.
 //
+// Each entry also carries its Topic expectation (Topics SRD SR-1.1,
+// SR-17.3), apart from Refusal, which stays the message gate's text.
+// TopicDeploymentState names every row of SR-1.1's table
+// (TopicStateOpen, TopicStateEnforced, TopicStateDisabled,
+// TopicStateVisibilityMissing, TopicStateConfigError,
+// TopicStateUnresolved; all listed by TopicDeploymentStates).
+// CallerRosterEntry.TopicExpectation(state) is a TopicExpectation:
+// TopicAdmin, TopicOwner with the owner identity, or TopicRefused with
+// core.RefusalAcceptedCallerIdentityRequired, computed from fixture
+// constants alone: in a connector state an entry is an owner exactly
+// when its declaration passes the acceptance rule with that state's
+// human_callers (none without visibility.yaml; staleness, grants,
+// denies and enforce never matter), admin when Admin; a config error
+// admits admin only; open and unresolved refuse every entry.
+// CallerRosterEntry.TopicVisibility(state) is the visibility.yaml the
+// entry runs under in that state.
+//
+// # The usage-only Topic owner seed
+//
+// topic_usage_seed.go sets one owner record's usage counters directly
+// (raw SQL against migration 015), because Topic usage is all zero until
+// Topic writes exist: SeedTopicUsage over a database handle,
+// SeedTopicUsageStateDir over a state directory (busy_timeout set first,
+// so it can write into a served deployment), SeedTopicUsageOwners for
+// every named figure set. It is usage-only: it creates no Topic, key or
+// value and bypasses the owner's lexical-index creation; Epic 6a's
+// seeding entry point supersedes it for anything else. The named figure
+// sets are TopicUsageBotOne, TopicUsageBotTwo and TopicUsageHuman (one
+// per SR-17.2 fixture owner, distinct in every counter), listed by
+// TopicUsageSeeds and looked up with TopicUsageSeedOf, so no count
+// literal appears outside testkit. TopicUsageResultKeys is SR-5.9's
+// usage object keys in order.
+//
 // jsonl_admin_only.go builds the admin-only populations (SR-12.3), each
 // an AdminOnlyPopulation with its own token (Token):
 // AdminOnlyNeverSnapshotted (a JSONL connector conversation,
