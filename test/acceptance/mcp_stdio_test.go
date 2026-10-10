@@ -33,7 +33,9 @@ package acceptance
 // The bridge's own availability and exit posture (serve down at start,
 // serve restarts, upstream loss, exit status) lives in
 // mcp_stdio_failure_test.go, which reuses the spawn seam
-// (spawnBridgeCapturingStderr / bridgeSession) below.
+// (spawnBridgeCapturingStderr / bridgeSession) below. Results under MCP
+// protocol revision 2026-07-28 (b.tzh) live in mcp_stdio_protocol_test.go,
+// which speaks raw JSON-RPC to a bridge from the same seam (bridgeCommand).
 //
 // # Caller declaration through the bridge (SR-11.1, SR-11.5)
 //
@@ -271,6 +273,37 @@ func spawnBridgeDeclaring(t *testing.T, stateDir string, mcpPort int, decl bridg
 // Session.Close has returned, which waits for the bridge to exit.
 func spawnBridgeCapturingStderr(t *testing.T, stateDir string, mcpPort int, decl bridgeDeclaration, stderr *safeBuffer) *bridgeSession {
 	t.Helper()
+	cmd := bridgeCommand(t, stateDir, mcpPort, decl, stderr)
+	transport := &sdk.CommandTransport{Command: cmd, TerminateDuration: bridgeTerminateDuration}
+	client := sdk.NewClient(&sdk.Implementation{
+		Name:    "recall-acceptance-stdio-client",
+		Version: "0.1.0",
+	}, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), bridgeDialTimeout)
+	defer cancel()
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatalf("connect stdio bridge over mcp-stdio: %v", err)
+	}
+
+	bs := &bridgeSession{Session: session, Cmd: cmd}
+	t.Cleanup(func() {
+		// Session.Close closes stdin, which CommandTransport uses to
+		// drive the subprocess to exit (then Wait). Best-effort — a
+		// failed close must not mask a genuine test failure.
+		_ = bs.Session.Close()
+	})
+	return bs
+}
+
+// bridgeCommand is the unstarted `recall mcp-stdio` command of the spawn
+// seam: the guard, binary, argv, environment, stderr and death signal of
+// spawnBridgeCapturingStderr, which connects an SDK client to it. A test
+// that speaks raw JSON-RPC to the bridge hands it to an
+// sdk.CommandTransport itself (spawnRawBridge).
+func bridgeCommand(t *testing.T, stateDir string, mcpPort int, decl bridgeDeclaration, stderr *safeBuffer) *exec.Cmd {
+	t.Helper()
 
 	// PM guard: never let an ephemeral 0 cross the process boundary.
 	if mcpPort <= 0 {
@@ -298,28 +331,7 @@ func spawnBridgeCapturingStderr(t *testing.T, stateDir string, mcpPort int, decl
 	// closes, so it dies with the test process, which a go test timeout
 	// ends without running t.Cleanup.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-
-	transport := &sdk.CommandTransport{Command: cmd, TerminateDuration: bridgeTerminateDuration}
-	client := sdk.NewClient(&sdk.Implementation{
-		Name:    "recall-acceptance-stdio-client",
-		Version: "0.1.0",
-	}, nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), bridgeDialTimeout)
-	defer cancel()
-	session, err := client.Connect(ctx, transport, nil)
-	if err != nil {
-		t.Fatalf("connect stdio bridge over mcp-stdio: %v", err)
-	}
-
-	bs := &bridgeSession{Session: session, Cmd: cmd}
-	t.Cleanup(func() {
-		// Session.Close closes stdin, which CommandTransport uses to
-		// drive the subprocess to exit (then Wait). Best-effort — a
-		// failed close must not mask a genuine test failure.
-		_ = bs.Session.Close()
-	})
-	return bs
+	return cmd
 }
 
 // callTool invokes a named tool on a session and returns the raw result,

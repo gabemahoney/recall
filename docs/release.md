@@ -53,7 +53,10 @@ git checkout main
 ```
 
 `make install` builds only when HEAD is the commit local `main` points to;
-a detached HEAD at the tag is accepted. See [Reinstall](operator/setup.md#reinstall).
+a detached HEAD at the tag is accepted. The supervisor restart does not reach
+the bots: a bot gets the new `recall mcp-stdio` bridge only when its MCP
+client relaunches it, in a new session or after a bot restart. See
+[Reinstall](operator/setup.md#reinstall).
 
 ## 5. Check the installed version
 

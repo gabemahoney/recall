@@ -300,7 +300,9 @@ Update `main`, check it out, and run `make install` again. The new binary is
 written in full to a temporary file in the install directory and renamed over
 `recall`, so a running process never sees a partially written binary. Install
 starts, stops and restarts nothing: a running supervisor, respawn loop and
-`recall serve` keep the binary and scripts they started with.
+`recall serve` keep the binary and scripts they started with. So does each
+bot's running `recall mcp-stdio` bridge: a bot runs the new bridge once its
+MCP client launches it again, in a new session or after a bot restart.
 
 To run the new version under the supervisor, stop it, then start it again
 with the start command:

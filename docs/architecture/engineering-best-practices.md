@@ -39,8 +39,14 @@ descriptors: serve registers exactly those, and the `recall mcp-stdio` bridge
 advertises the same list from its own binary without asking serve, so the two
 `tools/list` answers are identical for one build and the bridge can answer
 while serve is down. The bridge forwards every `tools/call` by name and never
-rejects a tool name itself; serve stays the authority on what it accepts. Its
-availability posture (it never exits because serve is unreachable) is in
+rejects a tool name itself; serve stays the authority on what it accepts.
+Under MCP revision 2026-07-28 the bridge labels each tool result
+`resultType: "complete"` itself, because go-sdk v1.8.0 sets `resultType` only
+inside its own tool dispatch, which the forwarding middleware bypasses (go-sdk
+issue #1225). Keep the label until an SDK release sets it on forwarded
+results. What the bridge returns under each protocol revision (its
+**Protocol revisions** part) and its availability posture (it never exits
+because serve is unreachable) are in
 [docs/reference/surfaces.md](../reference/surfaces.md#recall-mcp-stdio).
 
 ### Recorded deviation: query `intent` requiredness
