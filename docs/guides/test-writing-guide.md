@@ -966,6 +966,12 @@ binds or dials port 8080 or 8081.
   returns only once they have all run, so a deadline set before either
   wait runs down while nothing happens (`matrixContext` in
   `test/acceptance/visibility_matrix_test.go`).
+  `TestParallelSubtests_TakeTheirOwnDeadlines`
+  (`test/acceptance/parallel_deadlines_test.go`) scans the package's test
+  source and fails when a function literal that calls `t.Parallel()` names
+  a context declared outside it. It does not see a context reached
+  through a closure the parent built, or one used after a `t.Run` whose
+  subtests are parallel; review checks those.
 
 ## Running
 
