@@ -24,9 +24,16 @@ package testkit
 // Reusability: FaultOn is generic over (table, event, when, name) so a
 // future test that needs to fault a different write path can call it
 // without touching this file.
+//
+// A TEMP trigger lives on the one pooled connection that created it, so
+// a write through another connection of the store's *sql.DB, or from
+// another process, misses it. BlockVectorDeletes is the exception that
+// needs every connection: it installs a permanent trigger in the
+// database file.
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 
@@ -132,6 +139,48 @@ func InstallFault(tb testing.TB, s *store.Store, spec FaultSpec) (clear func()) 
 	}
 	tb.Cleanup(clear)
 	return clear
+}
+
+// blockVectorDeletesTrigger names BlockVectorDeletes' trigger.
+const blockVectorDeletesTrigger = "testkit_block_vector_deletes"
+
+// BlockVectorDeletes makes every delete of an embeddings (vec0) row
+// fail, through any connection and in any process that opens the
+// database, until the returned unblock drops the fault. A virtual table
+// takes no trigger, so the fault is a permanent BEFORE DELETE trigger
+// on vec0's rowid shadow table, embeddings_rowids, which every row
+// delete writes. vec0 reports the failure without the trigger's
+// message, so a test proves the fault fired by the rows it left, not by
+// the error text.
+//
+// The trigger lives in the database file: it outlives db, and a serve
+// started on the state directory afterwards hits it. It also refuses
+// the delete-before-insert of a vector being re-written
+// (WriteUpgradeEmbeddings over an existing row); a write of a new
+// vector is unaffected. Nothing drops it at test end: call unblock, or
+// let the test's temp state directory go.
+func BlockVectorDeletes(tb testing.TB, db *sql.DB) (unblock func()) {
+	tb.Helper()
+	if db == nil {
+		tb.Fatalf("testkit.BlockVectorDeletes: nil db")
+	}
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(
+		`CREATE TRIGGER %s BEFORE DELETE ON embeddings_rowids
+		 BEGIN
+		     SELECT RAISE(ABORT, 'testkit: vector deletes blocked');
+		 END`, blockVectorDeletesTrigger),
+	); err != nil {
+		tb.Fatalf("testkit.BlockVectorDeletes: create trigger: %v", err)
+	}
+	return func() {
+		tb.Helper()
+		if _, err := db.ExecContext(ctx,
+			fmt.Sprintf(`DROP TRIGGER %s`, blockVectorDeletesTrigger),
+		); err != nil {
+			tb.Fatalf("testkit.BlockVectorDeletes: drop trigger: %v", err)
+		}
+	}
 }
 
 // sqlQuoteLiteral produces a single-quoted SQL string literal safe to

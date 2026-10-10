@@ -86,14 +86,6 @@ func WaitForFlipPauseGate(ctx context.Context) error {
 	}
 }
 
-// FlipStore is the narrow store surface Flip needs — SetActiveModelID
-// is the sole SR-1.4-endorsed writer for the singleton row (see
-// internal/store/embeddings.go's design note pinning that
-// responsibility to startup/upgrade). Satisfied by *store.Store.
-type FlipStore interface {
-	GetActiveModelID(ctx context.Context) (string, bool, error)
-}
-
 // ErrNothingToFlip is returned (wrapped) by Flip when the recorded
 // active model already equals the upgrade's target. That is a
 // finished (or cancelled) upgrade, not a failure: Flip has already
@@ -242,7 +234,7 @@ var _ VectorDeleter = (*store.Store)(nil)
 //
 // Called immediately after Flip on the same process, AND indirectly
 // by OrphanCleanup on a subsequent startup if that first call was
-// interrupted. Together the two invocations guarantee the eventual
+// interrupted or failed. Together the two invocations guarantee the eventual
 // "zero old-model rows" acceptance state regardless of when the
 // process was killed.
 func DeleteSupersededVectors(ctx context.Context, del VectorDeleter, supersededModelID string) error {

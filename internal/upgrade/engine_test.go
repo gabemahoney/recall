@@ -35,6 +35,10 @@ package upgrade
 //     bug) or that finds no active model recorded: a fatal error, no
 //     Embed call, and every vector (the active model's included), the
 //     durable row and the active model unchanged.
+//   - Stage 5 (b.qob): a superseded-model deletion that fails after the
+//     flip committed is logged, not returned. The upgrade is complete,
+//     the leftover vectors are never queried, and the next start on
+//     the new model deletes them (OrphanCleanup).
 //
 // Each stage is unit-tested on its own in enter_test.go,
 // reembed_test.go, coverage_test.go and flip_test.go, which share
@@ -611,5 +615,79 @@ func TestRun_RefusesUnlessOldModelIsActive(t *testing.T) {
 				t.Errorf("active model / upgrade_state changed on a refused run: before=%+v after=%+v", stateBefore, after)
 			}
 		})
+	}
+}
+
+// TestRun_SupersededDeletionFails_UpgradeStillCompletes pins stage 5
+// (b.qob). Once Flip has committed, the upgrade is complete, so a
+// failure to delete the superseded model's vectors is logged, not
+// returned: Run returns nil, so serve reports the upgrade complete
+// rather than failed and does not exit non-zero. The active model is the
+// target and the durable row is cleared, so the next start routes to
+// normal startup, and the superseded rows are left for that start's
+// OrphanCleanup, which then deletes them.
+//
+// On a fresh upgrade nothing deletes a vector before stage 5, so the
+// first delete testkit.BlockVectorDeletes refuses is the superseded
+// pass. The rows it leaves prove the fault fired.
+func TestRun_SupersededDeletionFails_UpgradeStillCompletes(t *testing.T) {
+	const nItems = 3
+	ctx := context.Background()
+	s := openReembedStore(t) // active Alpha
+	for i := 0; i < nItems; i++ {
+		id := seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), fmt.Sprintf("engine-item-%d", i))
+		seedOldModelEmbedding(t, s, store.EmbeddingKindItem, id)
+	}
+	unblock := testkit.BlockVectorDeletes(t, s.DB())
+	var log bytes.Buffer
+
+	err := Run(ctx, engineDeps(s, newBetaEmbedder(t), &log), Params{
+		OldModelID: testkit.UpgradeFakeModelIDAlpha,
+		NewModelID: testkit.UpgradeFakeModelIDBeta,
+	})
+	if err != nil {
+		t.Fatalf("Run with the superseded deletion failing after the flip: %v; want nil (the upgrade is complete)\n--- engine log ---\n%s",
+			err, log.String())
+	}
+	if got := activeModel(t, s); got != testkit.UpgradeFakeModelIDBeta {
+		t.Errorf("active = %q; want %q (flipped)", got, testkit.UpgradeFakeModelIDBeta)
+	}
+	if row := readStateRow(t, s.DB()); row != (availability.UpgradeStateRow{}) {
+		t.Errorf("upgrade_state = %+v; want cleared by the flip, so the next start routes to normal", row)
+	}
+	for model, n := range map[string]int{
+		testkit.UpgradeFakeModelIDAlpha: nItems, // the failed deletion left them
+		testkit.UpgradeFakeModelIDBeta:  nItems,
+	} {
+		if got := countEmbeddingsByModel(t, s, model); got != n {
+			t.Errorf("after Run, %q rows = %d; want %d", model, got, n)
+		}
+	}
+	for _, want := range []string{
+		fmt.Sprintf("upgrade engine: delete superseded-model vectors (model=%q): ", testkit.UpgradeFakeModelIDAlpha),
+		"the upgrade is complete",
+		// Names the new model, the one whose start deletes the rows.
+		fmt.Sprintf("the next start on model %q deletes them", testkit.UpgradeFakeModelIDBeta),
+	} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("engine log lacks %q\n--- engine log ---\n%s", want, log.String())
+		}
+	}
+	if strings.Contains(log.String(), "deleted superseded-model vectors") {
+		t.Errorf("engine log reports the superseded vectors deleted; the deletion failed\n--- engine log ---\n%s", log.String())
+	}
+
+	// The next start's normal route.
+	unblock()
+	if err := OrphanCleanup(ctx, s); err != nil {
+		t.Fatalf("OrphanCleanup: %v", err)
+	}
+	for model, n := range map[string]int{
+		testkit.UpgradeFakeModelIDAlpha: 0,
+		testkit.UpgradeFakeModelIDBeta:  nItems,
+	} {
+		if got := countEmbeddingsByModel(t, s, model); got != n {
+			t.Errorf("after OrphanCleanup, %q rows = %d; want %d", model, got, n)
+		}
 	}
 }

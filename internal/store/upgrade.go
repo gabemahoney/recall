@@ -117,7 +117,7 @@ func (s *Store) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entr
 	defer func() { _ = tx.Rollback() }()
 
 	// Active-model guardrail. Read inside the tx so a concurrent
-	// SetActiveModelID (e.g. the flip transaction landing at the
+	// active-model write (e.g. the flip transaction landing at the
 	// same moment) cannot race between guard and INSERT.
 	var activeNS sql.NullString
 	if err := tx.QueryRowContext(ctx,

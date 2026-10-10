@@ -17,17 +17,20 @@ package availability
 //
 // # Contract
 //
-// Two exported surfaces:
+// Three exported surfaces:
 //
-//   - UpgradeStateSchema     — the DDL + column/table identifiers E15
-//                              uses to install the schema (via
-//                              EnsureUpgradeStateSchema) and to build
-//                              parameterized writes.
+//   - The schema             — the DDL (UpgradeStateCreateTableSQL),
+//                              table and column identifiers
+//                              (UpgradeStateTableName, UpgradeStateCol*)
+//                              and EnsureUpgradeStateSchema, which every
+//                              writer runs to install the schema; writes
+//                              build their parameterized statements from
+//                              the identifiers.
 //   - UpgradeStateReader     — E14's read accessor (upgrade_reader.go).
 //                              Absent record / missing table reads as
-//                              "no upgrade in progress" with no error,
-//                              so E14 works before E15 lands.
-//   - UpgradeStateWriter     — the write surface E15 will implement.
+//                              "no upgrade in progress" with no error.
+//   - UpgradeStateWriter     — the write surface, implemented by
+//                              UpgradeStateSQLWriter (upgrade_writer.go).
 //                              Declared here so the two sides can't
 //                              drift on field names or semantics.
 //

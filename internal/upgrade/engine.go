@@ -77,12 +77,15 @@ type Params struct {
 	BatchSize int
 }
 
-// Run performs the full upgrade lifecycle. Returns nil on successful
-// completion — including a target that is already the active model
-// (nothing to flip: the durable row is cleared and the upgrade counts
-// as finished); a *HaltError on TEI-side failure; any other error on
-// storage or state issues. The caller (cmd/recall/serve.go) inspects
-// the return via errors.As(*HaltError) to decide the operator-facing
+// Run performs the full upgrade lifecycle. Returns nil once the
+// upgrade is complete: the flip has committed (a failure of the
+// superseded-model deletion after it is logged, not returned), or the
+// target is already the active model (nothing to flip: the durable row
+// is cleared and the upgrade counts as finished). Returns a *HaltError
+// on TEI-side failure and any other error on storage or state issues;
+// every error return means the flip has not committed, so the active
+// model is unchanged. The caller (cmd/recall/serve.go) inspects the
+// return via errors.As(*HaltError) to decide the operator-facing
 // diagnostic and the exit posture (non-zero on halt to satisfy the
 // SR-4.2 never-wedge contract).
 //
@@ -280,14 +283,20 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 		p.OldModelID, p.NewModelID)
 
 	// Stage 5: deferred idempotent deletion of the superseded model's
-	// vector rows. A crash between Flip and this pass is safe — the
-	// next process boot's OrphanCleanup finishes the job.
+	// vector rows. The upgrade is complete once Flip commits, so a
+	// deletion failure is logged, not returned, like the nothing-to-flip
+	// cleanup above: those rows are unreachable, Flip has cleared the
+	// durable row so the next boot on the new model routes to normal
+	// startup, and that boot's OrphanCleanup removes them. A crash
+	// between Flip and this pass ends the same way.
 	if p.OldModelID != "" {
 		if err := DeleteSupersededVectors(ctx, deps.Store, p.OldModelID); err != nil {
-			return fmt.Errorf("upgrade.Run: delete superseded vectors: %w", err)
+			fmt.Fprintf(log, "recall serve: upgrade engine: delete superseded-model vectors (model=%q): %v; the upgrade is complete and the leftover vectors are never queried; the next start on model %q deletes them\n",
+				p.OldModelID, err, p.NewModelID)
+		} else {
+			fmt.Fprintf(log, "recall serve: upgrade engine: deleted superseded-model vectors (model=%q)\n",
+				p.OldModelID)
 		}
-		fmt.Fprintf(log, "recall serve: upgrade engine: deleted superseded-model vectors (model=%q)\n",
-			p.OldModelID)
 	}
 
 	return nil
