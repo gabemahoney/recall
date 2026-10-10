@@ -214,6 +214,20 @@ binds or dials port 8080 or 8081.
   both surfaces are asserted equivalent, not through one surface only
   (see
   [engineering-best-practices.md — Surface parity](../architecture/engineering-best-practices.md)).
+- **Ranked pages compared across reads come from a settled serve.** A
+  test that compares lexical, semantic or hybrid query pages read at
+  different moments from running serves (two transports, two surfaces,
+  two callers, or serves started in turn on one state dir) starts serve
+  on a state dir with no queued work: `prepareSettledStateDir`, or
+  `loadSettled` when it also looks up loaded items
+  (`test/acceptance/serve_lifecycle_test.go`). `testkit.Load` leaves
+  chunk work pending even with `DrainFull`, which drains embed rows only
+  (with no `Drain` option, embed work stays pending too), so serve's
+  workers write while the test reads. A chunk row written into the
+  shared `search_fts` shifts BM25's whole-index statistics: the same
+  item's lexical score differs between reads, and a hybrid page can
+  reorder. `loadSettled` drains every queue and fails unless no work of
+  a kind serve's workers drain is left (`requireNoServeWork`).
 - **MCP wire shape is read off the wire.** The go-sdk client fills in what a
   result lacks (it reads a missing `resultType` as `"complete"`), so a test
   of which fields an MCP result carries reads the raw JSON-RPC response:

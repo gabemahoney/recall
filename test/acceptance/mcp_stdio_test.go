@@ -465,9 +465,14 @@ func TestMCPStdio_BackendUnavailableParity(t *testing.T) {
 // tier default) and returns an HTTP session and a stdio-bridge session,
 // both attached to the SAME resolved MCP port. The PM guard lives in
 // spawnBridge; here we thread the harness's resolved MCPPort — never 0.
+//
+// The state dir is settled (prepareSettledStateDir): serve starts with no
+// queued work, so its chunk worker writes no chunk row into search_fts
+// between the HTTP and the bridge call and the two lexical scores compare
+// exactly (b.8f6).
 func startParityHarness(t *testing.T) (*sdk.ClientSession, *sdk.ClientSession) {
 	t.Helper()
-	h := prepareStateDir(t)
+	h := prepareSettledStateDir(t)
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: h})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)

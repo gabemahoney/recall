@@ -101,30 +101,16 @@ const equivEpsilon = 1e-9
 // silent pass.
 const equivFilterTag = "e10-equiv-filter-tag"
 
-// startEquivalenceHarness prepares a state dir with the fake embedder
-// (drained to completion so semantic KNN has vectors on disk) and starts
-// one `recall serve` subprocess wired to the same fake tier via env
-// pass-through. Callers reuse ONE harness across every equivalence
-// subtest — build cost is real (a full `go build` on the first call).
+// startEquivalenceHarness prepares a settled state dir
+// (prepareSettledStateDir: every queue drained, so semantic KNN has
+// vectors on disk and serve writes no chunk row into search_fts while the
+// two surfaces read, b.8f6) and starts one `recall serve` subprocess
+// wired to the same fake tier via env pass-through. Callers reuse ONE
+// harness across every equivalence subtest — build cost is real (a full
+// `go build` on the first call).
 func startEquivalenceHarness(t *testing.T) *testkit.ServeHarness {
 	t.Helper()
-	ct, err := testkit.NewFakeConceptTable()
-	if err != nil {
-		t.Fatalf("testkit.NewFakeConceptTable: %v", err)
-	}
-	h := testkit.Load(t, testkit.Options{
-		Embedder: &testkit.EmbedderOptions{
-			Kind:         testkit.EmbedderFake,
-			ConceptTable: ct,
-		},
-		Drain: &testkit.DrainOptions{Mode: testkit.DrainFull},
-	})
-	// Close the store BEFORE the subprocess opens the SQLite file — same
-	// discipline as prepareStateDir in serve_lifecycle_test.go.
-	if err := h.Close(); err != nil {
-		t.Fatalf("testkit.Handle.Close: %v", err)
-	}
-	stateDir := h.StateDir
+	stateDir := prepareSettledStateDir(t)
 
 	// Concept table file the CLI's fake.LoadConceptTable will pick up
 	// when the serve subprocess resolves its embedder.

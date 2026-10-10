@@ -74,6 +74,8 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -130,6 +132,73 @@ func prepareStateDir(t *testing.T) string {
 		t.Fatalf("testkit.Handle.Close: %v", err)
 	}
 	return h.StateDir
+}
+
+// prepareSettledStateDir is prepareStateDir for a test that compares
+// query pages read at different moments from one serve (two transports,
+// two surfaces, two callers or two serves in turn). prepareStateDir leaves
+// the corpus's embed and chunk work pending, so serve's workers embed
+// items and write chunk rows into the shared search_fts while the test
+// reads. A chunk row committed between two reads changes BM25's
+// whole-index statistics, and with them the lexical score of the same
+// item (b.8f6). Here every queue is drained before serve starts, so serve
+// has nothing to write and every read sees one store state.
+func prepareSettledStateDir(t *testing.T) string {
+	t.Helper()
+	return loadSettled(t).StateDir
+}
+
+// loadSettled is prepareSettledStateDir returning the closed Handle, for
+// a test that also looks up loaded items (Handle.Item). It loads the
+// testkit corpus, drains the embed queue with the fake embedder (the
+// concept table serve's fake tier reads), then the chunk and summary
+// queues with the fake chunker, and fails unless no work of any kind is
+// left pending or claimed.
+func loadSettled(t *testing.T) *testkit.Handle {
+	t.Helper()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("testkit.NewFakeConceptTable: %v", err)
+	}
+	h := testkit.Load(t, testkit.Options{
+		Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct},
+		Drain:    &testkit.DrainOptions{Mode: testkit.DrainFull},
+		Chunker:  &testkit.ChunkerOptions{Kind: testkit.LLMFake},
+	})
+	testkit.DrainChunkQueue(t, h)
+	testkit.DrainSummaryQueue(t, h)
+	requireNoServeWork(t, h.Store)
+	if err := h.Close(); err != nil {
+		t.Fatalf("testkit.Handle.Close: %v", err)
+	}
+	return h
+}
+
+// serveWorkKinds is every kind of pending work one of serve's background
+// workers drains (internal/serve/runtime.go).
+var serveWorkKinds = []coretype.PendingKind{
+	coretype.PendingEmbed,
+	coretype.PendingChunk,
+	coretype.PendingSummary,
+	coretype.PendingEditPropagate,
+	coretype.PendingDeletePropagate,
+}
+
+// requireNoServeWork fails t if s holds a pending or claimed row of any
+// serveWorkKinds kind: serve would work through it, writing while the
+// test reads.
+func requireNoServeWork(t *testing.T, s *store.Store) {
+	t.Helper()
+	for _, kind := range serveWorkKinds {
+		c, err := s.CountPending(context.Background(), kind)
+		if err != nil {
+			t.Fatalf("count %s work: %v", kind, err)
+		}
+		if c.Pending != 0 || c.InProgress != 0 {
+			t.Fatalf("settled state dir holds %d pending and %d claimed %s row(s); want none, or serve's worker writes while the test reads",
+				c.Pending, c.InProgress, kind)
+		}
+	}
 }
 
 // serveEnv is the base environment of every recall child this package

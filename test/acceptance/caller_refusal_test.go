@@ -145,16 +145,15 @@ type callerDeployment struct {
 	target, extTarget coretype.Item
 }
 
-// startCallerDeployment loads the testkit corpus and starts serve on it
-// as a connector deployment (one instance over a source path that need
-// not exist, as in connector_deployment_refusal_test.go) with secrets.
+// startCallerDeployment loads the testkit corpus settled (loadSettled:
+// serve starts with no queued work, so admin's ranked pages read on the
+// two surfaces see one store state, b.8f6) and starts serve on it as a
+// connector deployment (one instance over a source path that need not
+// exist, as in connector_deployment_refusal_test.go) with secrets.
 func startCallerDeployment(t *testing.T, env []string, secrets testkit.SecretsFixture) *callerDeployment {
 	t.Helper()
-	h := testkit.Load(t)
+	h := loadSettled(t)
 	target, extTarget := h.Item(testkit.ItemInfraOncallBoot), h.Item(testkit.ItemInfraTerraDrift)
-	if err := h.Close(); err != nil {
-		t.Fatalf("testkit.Handle.Close: %v", err)
-	}
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:   h.StateDir,
 		Env:        env,
@@ -788,11 +787,10 @@ func TestCallerRefusal_OpenModeIgnoresDeclaration(t *testing.T) {
 	env := callerRefusalEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()
-	h := testkit.Load(t)
-	if err := h.Close(); err != nil {
-		t.Fatalf("testkit.Handle.Close: %v", err)
-	}
-	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: h.StateDir, Env: env, Secrets: &testkit.SecretsFixture{}})
+	// Settled: the lexical pages of every declaration on both surfaces
+	// are compared exactly, so serve must write nothing meanwhile (b.8f6).
+	stateDir := prepareSettledStateDir(t)
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir, Env: env, Secrets: &testkit.SecretsFixture{}})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
 	}
