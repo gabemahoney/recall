@@ -112,9 +112,12 @@ meaningful. Coverage comes from cases, not test count.
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Per-attempt effects are counted against attempts that reach
       them.** A supervisor test that asserts a log line, resolver call or
-      listing once per launch attempt does not wait on
-      `ConsecutiveFailures` alone, which also counts launches refused for
-      a held port; see
+      listing once per launch attempt, or an exact sidecar
+      `ConsecutiveFailures`, does not rely on `ConsecutiveFailures`
+      alone, which also counts launches refused for a held port. It
+      counts the effect itself or subtracts the refusals
+      (`waitNotStarted`, `supWaitSidecarFailures`), and an expected
+      backoff delay comes from the whole count; see
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Hand-built database DSNs set `busy_timeout` first.** Test code
       that opens recall's database without `store.Open` puts the
