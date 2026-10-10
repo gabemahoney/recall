@@ -17,6 +17,11 @@ package upgrade
 //     yet re-embedded; the coverage check re-embeds an entry whose
 //     target vector an edit deleted, or that the positional seek of an
 //     unkeyed row skipped, and logs how many.
+//   - An item edited and an item deleted while the re-embed loop embeds
+//     them (b.kvg): after the flip every surviving entry's only vector
+//     is of its current text, and neither the deleted item nor a chunk
+//     the edit dissolved keeps one. The loop logs its skips; the
+//     coverage check re-embeds the edited item and logs it.
 //   - Stage 0, whether the durable progress is this run's own. A row
 //     that recorded its target at entry (b.uei) decides it, whatever
 //     vectors exist: a recorded target equal to the configured model
@@ -551,6 +556,66 @@ func TestRun_ResumeAfterChangesBelowSavedProgress_CoversEverySurvivor(t *testing
 				t.Errorf("second run embedded %q; want %q, each once\n%s", got, want, logs)
 			}
 		})
+	}
+}
+
+// TestRun_EntryEditedOrDeletedDuringReembed_OnlyCurrentVectorsSurviveFlip
+// pins b.kvg through the whole upgrade: after the flip every surviving
+// entry's only vector is of its current text, and no vector survives
+// for a deleted entry. The race embedder's first call, the re-embed
+// loop's one batch (the default batch size holds the pass), edits the
+// second item and deletes the fourth after the loop has read their
+// text. The loop's write skips both, and the chunks the edit dissolves,
+// and the loop logs the four skips; the coverage check then re-embeds
+// the edited item from its current text, logs count=1 and skips
+// nothing. Without the write's check the edited item kept a vector of
+// its old text, which the coverage check took as covered and the flip
+// left as its only vector, and the deleted item and the dissolved
+// chunks kept orphan vectors under the new active model.
+func TestRun_EntryEditedOrDeletedDuringReembed_OnlyCurrentVectorsSurviveFlip(t *testing.T) {
+	const edit, del = 1, 3   // indexes of the items the race edits and deletes
+	s := openReembedStore(t) // active Alpha
+	c := seedEngineCorpus(t, s, 5, 2)
+	passTexts := slices.Concat(c.itemTexts, c.chunkTexts) // in enumeration order, before the race
+	emb := &raceEmbedder{race: editAndDeleteRace(t, s, c, edit, del)}
+	var log bytes.Buffer
+
+	if err := Run(context.Background(), engineDeps(s, emb, &log), Params{
+		OldModelID: testkit.UpgradeFakeModelIDAlpha,
+		NewModelID: tTarget,
+	}); err != nil {
+		t.Fatalf("Run: %v\n--- engine log ---\n%s", err, log.String())
+	}
+	if want := [][]string{passTexts, {raceEditedText}}; !slices.EqualFunc(emb.calls, want, slices.Equal[[]string]) {
+		t.Errorf("Embed calls = %q; want %q: the pass in one batch, then the edited item's current text\n--- engine log ---\n%s",
+			emb.calls, want, log.String())
+	}
+	gotItems, gotChunks := vectorIDsByModel(t, s, tTarget)
+	if want := c.liveItems(); !slices.Equal(gotItems, want) || len(gotChunks) > 0 {
+		t.Errorf("target vectors = items %v chunks %v; want every surviving item %v and no chunk (the edit dissolved them)\n--- engine log ---\n%s",
+			gotItems, gotChunks, want, log.String())
+	}
+	if got := storedItemVector(t, s, c.items[edit], tTarget); !slices.Equal(got, textVector(raceEditedText)) {
+		t.Errorf("edited item's vector has its 1 at %d (-1: none); want at %d, the vector of its current text",
+			slices.Index(got, 1), slices.Index(textVector(raceEditedText), 1))
+	}
+	if n := countEmbeddingsByModel(t, s, testkit.UpgradeFakeModelIDAlpha); n != 0 {
+		t.Errorf("old-model rows = %d; want 0 after the flip", n)
+	}
+	if got := activeModel(t, s); got != tTarget {
+		t.Errorf("active = %q; want %q (flipped)", got, tTarget)
+	}
+	for _, line := range []string{
+		raceSkipLine("re-embed", 4),
+		fmt.Sprintf("coverage check re-embedded entries that had no vector under %q (count=1)", tTarget),
+		"flipped",
+	} {
+		if !strings.Contains(log.String(), line) {
+			t.Errorf("engine log lacks %q\n--- engine log ---\n%s", line, log.String())
+		}
+	}
+	if strings.Contains(log.String(), "coverage check skipped") {
+		t.Errorf("engine log has the coverage check skipping; it skipped nothing\n--- engine log ---\n%s", log.String())
 	}
 }
 

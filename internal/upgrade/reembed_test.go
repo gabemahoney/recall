@@ -26,6 +26,12 @@ package upgrade
 //   - old-model rows in vec0 are byte-identical before and after the
 //     upgrade pass (SR-1.4 coexistence guarantee — the flip is a
 //     separate transaction, Task 3)
+//   - an item edited and an item deleted after the loop read their text
+//     and before their batch's write (b.kvg), in the batch being
+//     embedded or a later one read with the same page, get no target
+//     vector, nor do the chunks the edit dissolves; the skips count
+//     toward Done and the resume key, and the loop logs one line with
+//     their count
 //   - IsHalt classifies HaltError under wrap
 //
 // The two-model fake embedder from testkit/upgrade_embedder.go feeds
@@ -34,15 +40,23 @@ package upgrade
 // the fake so failure timing is deterministic without touching
 // testkit's fault-injection surface (which is scoped to Probe /
 // slow-embed / pause-after / fail-after-probe patterns, none of
-// which are the fail-after-K-batches shape this ticket needs).
+// which are the fail-after-K-batches shape this ticket needs). The b.kvg
+// tests here, in coverage_test.go and in engine_test.go use raceEmbedder,
+// which embeds each text as a vector that names it (textVector) and runs
+// an edit and a delete at its first call, after the texts were read.
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"math"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/availability"
@@ -226,12 +240,98 @@ type failingWriter struct {
 	err      error
 }
 
-func (f *failingWriter) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) error {
+func (f *failingWriter) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) (int, error) {
 	f.calls++
 	if f.calls > f.passes {
-		return f.err
+		return 0, f.err
 	}
 	return f.delegate.WriteUpgradeEmbeddings(ctx, modelID, entries)
+}
+
+// raceEditedText is the text editAndDeleteRace edits an item to.
+const raceEditedText = "upgrade-race-item-edited"
+
+// textVector is the vector raceEmbedder embeds text as: one-hot at an
+// FNV-1a hash of the text, so a stored vector tells which text it was
+// embedded from.
+func textVector(text string) []float32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(text))
+	v := make([]float32, store.EmbeddingDim)
+	v[h.Sum32()%store.EmbeddingDim] = 1
+	return v
+}
+
+// raceEmbedder embeds each text as textVector and records the texts of
+// each call. At its first call, before it embeds, it runs race once:
+// the edit or delete that lands between the upgrade's read of a batch's
+// text and the batch's write (b.kvg).
+type raceEmbedder struct {
+	race  func()
+	calls [][]string
+}
+
+func (r *raceEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	if race := r.race; race != nil {
+		r.race = nil
+		race()
+	}
+	r.calls = append(r.calls, slices.Clone(texts))
+	out := make([][]float32, len(texts))
+	for i, text := range texts {
+		out[i] = textVector(text)
+	}
+	return out, nil
+}
+
+// editAndDeleteRace returns a race for raceEmbedder that edits item edit
+// of c to raceEditedText and deletes item del, as the propagate workers
+// do: each deletes the item's vectors under every model and dissolves
+// every chunk holding it (each seeded chunk holds the first two items).
+// It fails the test unless the edit changes the item's textVector, so
+// a vector of the old text cannot pass for one of the new.
+func editAndDeleteRace(t *testing.T, s *store.Store, c *engineCorpus, edit, del int) func() {
+	t.Helper()
+	if slices.Equal(textVector(c.itemTexts[edit]), textVector(raceEditedText)) {
+		t.Fatalf("premise: %q and %q embed alike", c.itemTexts[edit], raceEditedText)
+	}
+	return func() {
+		c.editItem(t, s, edit, raceEditedText)
+		c.deleteItem(t, s, del)
+	}
+}
+
+// storedItemVector returns the vector vec0 holds for item id under
+// modelID, decoded from its little-endian float32 blob, or nil when
+// there is none.
+func storedItemVector(t *testing.T, s *store.Store, id int64, modelID string) []float32 {
+	t.Helper()
+	rowKey := fmt.Sprintf("%s:%d:%s", store.EmbeddingKindItem, id, modelID)
+	var blob []byte
+	err := s.DB().QueryRowContext(context.Background(),
+		`SELECT embedding FROM embeddings WHERE row_key = ?`, rowKey).Scan(&blob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read vector %q: %v", rowKey, err)
+	}
+	if len(blob) != 4*store.EmbeddingDim {
+		t.Fatalf("vector %q is %d bytes; want %d", rowKey, len(blob), 4*store.EmbeddingDim)
+	}
+	v := make([]float32, store.EmbeddingDim)
+	for i := range v {
+		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(blob[4*i:]))
+	}
+	return v
+}
+
+// raceSkipLine is the operator line a stage logs, once at its end, when
+// its writes skipped count entries edited or deleted between the read of
+// their text and the write (b.kvg). stage is "re-embed" or "coverage
+// check".
+func raceSkipLine(stage string, count int) string {
+	return fmt.Sprintf("%s skipped entries edited or deleted while they were re-embedded (count=%d)", stage, count)
 }
 
 // -----------------------------------------------------------------------------
@@ -978,6 +1078,91 @@ func TestReEmbed_ResumeFromExactBoundary_NoDoubleEmbed(t *testing.T) {
 		if len(tx) < 2 || tx[:1] != tailPrefix {
 			continue
 		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// An entry edited or deleted between the read of its text and its write (b.kvg)
+// -----------------------------------------------------------------------------
+
+// TestReEmbed_EntryEditedOrDeletedBeforeItsWrite_Skipped pins b.kvg in
+// the re-embed loop. The race embedder's first call edits the second
+// item and deletes the third after the loop has read their text: the
+// write skips both, and the chunks the edit dissolves, so none has a
+// target vector. Without that check the edited item would keep a vector
+// of its old text, which the coverage check takes as covered, and the
+// deleted entries would keep orphan vectors under the model about to
+// become active. The window is wider than the batch being embedded: the
+// enumerator's page holds entries of later batches, read before the
+// race too. The skipped entries count toward done and the resume key
+// like any other, and the loop logs one line with how many it skipped.
+func TestReEmbed_EntryEditedOrDeletedBeforeItsWrite_Skipped(t *testing.T) {
+	const edit, del = 1, 2 // indexes of the items the race edits and deletes
+	type wantTick struct {
+		done        int
+		item, chunk int // indexes into the seeded IDs; -1 = none yet
+	}
+	for _, tc := range []struct {
+		name        string
+		nChunks     int
+		batchSize   int
+		wantSkipped int
+		ticks       []wantTick
+	}{
+		{
+			// One batch holds the pass. The edit dissolves both chunks
+			// (each holds the first two items).
+			name:    "both items and the chunks the edit dissolves in the batch being embedded",
+			nChunks: 2, batchSize: MaxBatchSize,
+			wantSkipped: 4, ticks: []wantTick{{6, 3, 1}},
+		},
+		{
+			// Batches of 2 from pages of 3 (tPageSize): the deleted item
+			// was read with the first batch's page and is written in the
+			// second batch.
+			name:        "the deleted item read with the batch being embedded and written in the next",
+			batchSize:   2,
+			wantSkipped: 2, ticks: []wantTick{{2, 1, -1}, {4, 3, -1}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t)
+			c := seedEngineCorpus(t, s, 4, tc.nChunks)
+			preEdit := c.itemTexts[edit]
+			res, e := enterAndBuildEnumerator(t, s, 0)
+			emb := &raceEmbedder{race: editAndDeleteRace(t, s, c, edit, del)}
+			prog := &recordingProgress{failAt: -1}
+			var log bytes.Buffer
+
+			if err := ReEmbed(context.Background(), ReEmbedConfig{
+				Enumerator: e, Embedder: emb, Writer: s, Progress: prog,
+				NewModelID: tTarget, Total: res.Total, BatchSize: tc.batchSize, Log: &log,
+			}); err != nil {
+				t.Fatalf("ReEmbed: %v", err)
+			}
+			if len(emb.calls) == 0 || !slices.Contains(emb.calls[0], preEdit) {
+				t.Fatalf("premise: the first Embed call got %q; want the edited item's text from before the edit, %q", emb.calls, preEdit)
+			}
+			gotItems, gotChunks := vectorIDsByModel(t, s, tTarget)
+			if want := []int64{c.items[0], c.items[3]}; !slices.Equal(gotItems, want) || len(gotChunks) > 0 {
+				t.Errorf("target vectors = items %v chunks %v; want items %v and no chunk (none for the edited item, the deleted one or a dissolved chunk)",
+					gotItems, gotChunks, want)
+			}
+			var want []progressTick
+			for _, w := range tc.ticks {
+				key := availability.UpgradeResumeKey{ItemID: c.items[w.item]}
+				if w.chunk >= 0 {
+					key.ChunkID = c.chunks[w.chunk]
+				}
+				want = append(want, progressTick{target: tTarget, done: w.done, total: res.Total, key: key})
+			}
+			if !slices.Equal(prog.calls, want) {
+				t.Errorf("progress writes = %+v;\nwant %+v (skipped entries counted in done and the key)", prog.calls, want)
+			}
+			if line := raceSkipLine("re-embed", tc.wantSkipped); !strings.Contains(log.String(), line) || strings.Count(log.String(), "skipped") != 1 {
+				t.Errorf("log = %q; want the one line %q", log.String(), line)
+			}
+		})
 	}
 }
 

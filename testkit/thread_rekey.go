@@ -75,10 +75,11 @@ func SeedChunk(tb testing.TB, s *store.Store, items ...coretype.Item) coretype.C
 	if err != nil {
 		tb.Fatalf("testkit.SeedChunk: WriteChunk: %v", err)
 	}
-	if err := s.WriteUpgradeEmbeddings(context.Background(), other, []store.UpgradeEmbedding{{
-		Kind: store.EmbeddingKindChunk, ID: ch.ID, Source: string(first.Source), Scope: first.Scope, Vector: seedVector(),
-	}}); err != nil {
-		tb.Fatalf("testkit.SeedChunk: second-model chunk vector: %v", err)
+	if skipped, err := s.WriteUpgradeEmbeddings(context.Background(), other, []store.UpgradeEmbedding{{
+		Kind: store.EmbeddingKindChunk, ID: ch.ID, Source: string(first.Source), Scope: first.Scope,
+		Text: ch.ChunkText, Vector: seedVector(),
+	}}); err != nil || skipped != 0 {
+		tb.Fatalf("testkit.SeedChunk: second-model chunk vector: skipped=%d err=%v", skipped, err)
 	}
 	return ch
 }
