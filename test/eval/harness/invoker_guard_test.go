@@ -34,6 +34,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gabemahoney/recall/testkit"
 )
 
 const (
@@ -540,9 +542,8 @@ func leftoverChild(t *testing.T) string {
 // fresh temp dir. It records its argv one per line in the returned
 // argvFile, prints stdout and stderr verbatim, runs the script line
 // extra when it is not empty, and exits with code. The script is
-// written holding syscall.ForkLock for reading, so no concurrent fork
-// can inherit its write descriptor and make the exec fail with ETXTBSY
-// (golang/go#22315).
+// written with testkit.WriteExecutable, so running it at once never
+// fails with ETXTBSY.
 func stubClaude(t *testing.T, stdout, stderr string, code int, extra string) (bin, argvFile string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -556,10 +557,7 @@ func stubClaude(t *testing.T, stdout, stderr string, code int, extra string) (bi
 	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\ncat '%s'\ncat '%s' >&2\n%s\nexit %d\n",
 		argvFile, outFile, errFile, extra, code)
 	bin = filepath.Join(dir, "claude")
-	syscall.ForkLock.RLock()
-	err := os.WriteFile(bin, []byte(script), 0o700)
-	syscall.ForkLock.RUnlock()
-	if err != nil {
+	if err := testkit.WriteExecutable(bin, []byte(script), 0o700); err != nil {
 		t.Fatalf("write stand-in claude: %v", err)
 	}
 	return bin, argvFile

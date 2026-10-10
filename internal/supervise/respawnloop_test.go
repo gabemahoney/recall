@@ -1139,7 +1139,7 @@ func TestRespawnLoopLogCap(t *testing.T) {
 		pad := strings.Repeat("x", 80)
 		writer := "#!/bin/sh\n# test-owned stand-in for recall supervise run: writes numbered lines until killed\n" +
 			"while [ ! -e '" + goFile + "' ]; do sleep 0.05; done\ni=0\nwhile :; do\n\ti=$((i + 1))\n\tprintf 'writer output seq %d " + pad + "\\n' \"$i\"\n\tsleep 0.02\ndone\n"
-		if err := os.WriteFile(bin, []byte(writer), 0o755); err != nil {
+		if err := testkit.WriteExecutable(bin, []byte(writer), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		h := testkit.NewSupervisorHarness(t)
@@ -1243,7 +1243,7 @@ func TestRespawnLoopNoticesSupervisorKilledDuringLogRotation(t *testing.T) {
 			"\twhile [ ! -e \"$d/release.$r\" ]; do kill -0 \"$PPID\" 2> /dev/null || exit 1; sleep 0.01; done\nfi\nexec '" + realTail + "' \"$@\"\n",
 	}
 	for path, content := range scripts {
-		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		if err := testkit.WriteExecutable(path, []byte(content), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1334,7 +1334,7 @@ func TestRespawnLoopStartCommandReportsLoopNotTakingLock(t *testing.T) {
 		// HOME is carried, so the stand-in can leave proof it ran.
 		deploy.RespawnLoopFile: "#!/bin/sh\n# test-owned stand-in for the respawn loop: exits at once, never taking the lock\n: > \"$HOME/stand-in-loop-ran\"\nexit 1\n",
 	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+		if err := testkit.WriteExecutable(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}

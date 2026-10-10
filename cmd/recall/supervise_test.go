@@ -86,7 +86,7 @@ func guardNvidiaSMI(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "called")
 	script := "#!/bin/sh\necho \"$@\" >> '" + marker + "'\nexit 97\n"
-	if err := os.WriteFile(filepath.Join(dir, supervise.NvidiaSMIName), []byte(script), 0o755); err != nil {
+	if err := testkit.WriteExecutable(filepath.Join(dir, supervise.NvidiaSMIName), []byte(script), 0o755); err != nil {
 		t.Fatalf("write nvidia-smi tripwire: %v", err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

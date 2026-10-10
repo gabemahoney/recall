@@ -70,6 +70,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/testkit/sidecarpin"
@@ -168,7 +169,7 @@ func MaterializeWrapper(spec WrapperSpec) (wrapperPath, pathEnv string, err erro
 
 	script := generateWrapperScript(spec)
 	wrapperPath = filepath.Join(spec.Dir, "recall")
-	if err := os.WriteFile(wrapperPath, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(wrapperPath, []byte(script), 0o755); err != nil {
 		return "", "", fmt.Errorf("harness: MaterializeWrapper: write %s: %w", wrapperPath, err)
 	}
 
@@ -177,6 +178,20 @@ func MaterializeWrapper(spec WrapperSpec) (wrapperPath, pathEnv string, err erro
 		pathEnv = spec.Dir + string(os.PathListSeparator) + inherited
 	}
 	return wrapperPath, pathEnv, nil
+}
+
+// writeExecutable writes content to path with mode perm, as os.WriteFile
+// does, while holding syscall.ForkLock for reading, so the file can be run
+// at once. A process this one forks while the write descriptor is open
+// holds a copy of it until it execs, and exec of the file fails with
+// ETXTBSY ("text file busy", golang/go#22315) until then. It mirrors
+// testkit.WriteExecutable, which this package cannot import: the eval
+// programs (test/eval/cmd/eval, test/eval/cmd/loadstate) link it, and no
+// program may link testkit (TestProctmp_LinkedOnlyIntoTests).
+func writeExecutable(path string, content []byte, perm os.FileMode) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	return os.WriteFile(path, content, perm)
 }
 
 // checkShellSafe rejects strings whose embedding in single quotes would

@@ -135,7 +135,7 @@ func TestFmtCheckMakeTarget(t *testing.T) {
 		t.Fatalf("symlink sed: %v", err)
 	}
 	stub := "#!/bin/sh\necho \"stub: warning\" >&2\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(stderrGofmt, "gofmt"), []byte(stub), 0o755); err != nil {
+	if err := WriteExecutable(filepath.Join(stderrGofmt, "gofmt"), []byte(stub), 0o755); err != nil {
 		t.Fatalf("writing stub gofmt: %v", err)
 	}
 

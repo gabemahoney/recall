@@ -667,7 +667,7 @@ func stubWrapperSpec(t *testing.T) WrapperSpec {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(binDir, "recall")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec env -0\n"), 0o755); err != nil {
+	if err := testkit.WriteExecutable(bin, []byte("#!/bin/sh\nexec env -0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return WrapperSpec{

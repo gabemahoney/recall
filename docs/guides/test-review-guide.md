@@ -118,6 +118,16 @@ meaningful. Coverage comes from cases, not test count.
       that opens recall's database without `store.Open` puts the
       `busy_timeout` `_pragma` before every other pragma; see
       [test-writing-guide.md](test-writing-guide.md).
+- [ ] **Files a test runs are written with `testkit.WriteExecutable`.**
+      A stand-in binary or script that a test or test helper writes and
+      then runs is written with `testkit.WriteExecutable`, never a plain
+      `os.WriteFile`, which lets a parallel test's fork make the exec
+      fail with ETXTBSY. Code that cannot import `testkit` writes under
+      `syscall.ForkLock.RLock` instead (`writeExecutable` in
+      `test/eval/harness/wrapper.go`): non-test code a program links (no
+      program may link `testkit`), or in-package tests of a package
+      `testkit` imports (an import cycle); see
+      [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Temp dirs have an owner, and the package links `proctmp`.** Every
       `os.MkdirTemp` has a remover (`t.Cleanup`, `defer`, or `TestMain`
       after `m.Run()`); process-lifetime build artifacts use the testkit

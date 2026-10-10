@@ -326,7 +326,7 @@ func NewRespawnLoopKit(h *SupervisorHarness) *RespawnLoopKit {
 		k.LoopScript:   deploy.RespawnLoopScript(),
 		k.StartCommand: deploy.StartCommandScript(),
 	} {
-		if err := os.WriteFile(path, content, 0o755); err != nil {
+		if err := WriteExecutable(path, content, 0o755); err != nil {
 			tb.Fatalf("testkit.NewRespawnLoopKit: %v", err)
 		}
 	}
@@ -987,9 +987,10 @@ func (k *RespawnLoopKit) reap() {
 }
 
 // startRetryingTextBusy starts cmd, retrying while exec fails with
-// ETXTBSY. A script written just before (NewRespawnLoopKit) can be
-// briefly "busy": a process forked concurrently by a parallel test
-// inherits the write descriptor until that child execs, which closes it.
+// ETXTBSY. A script a test wrote just before with a plain os.WriteFile,
+// not WriteExecutable (which NewRespawnLoopKit uses), can be briefly
+// "busy": a process forked concurrently by a parallel test inherits the
+// write descriptor until that child execs, which closes it.
 func startRetryingTextBusy(cmd *exec.Cmd) error {
 	deadline := time.Now().Add(respawnLoopTextBusyWait)
 	for {
