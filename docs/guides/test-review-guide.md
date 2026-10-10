@@ -89,7 +89,9 @@ meaningful. Coverage comes from cases, not test count.
       deadline; no fixed sleep, yield count or retry count stands in for
       it. A window set by the code's own schedule (a logged backoff) is
       counted from the observed event that opens it, and "B follows A" is
-      checked by log order, not a latency bound; see
+      checked by log order, not a latency bound. A harness that builds
+      production code in process replaces the code's own deadline (such
+      as serve's per-probe deadline) with a backstop; see
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Parallel subtests create their own deadlines.** A context
       deadline is created where its work runs (right after `t.Parallel()`
