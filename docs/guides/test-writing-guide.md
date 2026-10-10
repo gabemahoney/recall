@@ -322,16 +322,24 @@ binds or dials port 8080 or 8081.
   form), never `CallerLiteral`, so it never reaches argv.
   `CallerLiteral` is for non-secret values such as placeholder poster
   IDs and run-time wrong secrets.
-- **A leak scan masks chance matches first.** A test that scans output
-  for a forbidden value as a plain substring (such as an upgrade count
-  redacted for a non-admin tier) first masks the random or growing
-  values that can contain it by chance: a refusal's `request_id` UUID,
-  and any number with more digits than the forbidden one (a snapshot's
-  `age_seconds`). A more distinctive seed does not fix this; any digit
-  string can turn up inside a UUID or a long number. The mask covers
-  only values that can never be the forbidden form itself, so it hides
-  no leak (`redactionUnrelated` and `assertNoRedactedLeak` in
-  `test/acceptance/status_upgrade_redaction_test.go`).
+- **A leak scan masks chance matches first.** Check the field that may
+  carry the value itself (on the value or its decoded form) first; the
+  masked scan proves the value appears nowhere else. A test that
+  scans output for a forbidden value as a plain substring (such as an
+  upgrade count redacted for a non-admin tier) first masks the random or
+  growing values that can contain it by chance: a refusal's `request_id`
+  UUID, any number with more digits than the forbidden one (a snapshot's
+  `age_seconds`), and any file path under the per-process temp dir
+  (`recall-tmp/proc-<random>/`, so every `t.TempDir` path), in each form
+  the output holds it (bare, and quoted inside a message). A more
+  distinctive seed does not fix this; any digit string can turn up
+  inside a UUID, a long number or a temp path. The mask covers only
+  values that can never be the forbidden form itself, so it hides no
+  leak (`redactionUnrelated` and `assertNoRedactedLeak` in
+  `test/acceptance/status_upgrade_redaction_test.go`; in
+  `internal/core/visibility_test.go`, `assertStatusV` checks the fields
+  and `assertUpgradeCountsV` with `visStatusPathsV` runs the masked
+  scan).
 
 ## Repo-specific contracts
 
