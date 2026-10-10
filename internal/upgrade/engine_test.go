@@ -4,9 +4,19 @@ package upgrade
 // model_config.yaml takes into the engine (b.8cm):
 //
 //   - The target is already the active model (old == new): nothing to
-//     re-embed and nothing to flip. Run succeeds without an Embed call,
-//     clears the durable row, keeps the active model and its vectors,
-//     and deletes vectors under any other model.
+//     re-embed and nothing to flip. Run succeeds without an Embed call
+//     (the pre-flip coverage check is skipped too, even beside an entry
+//     with no vector), clears the durable row, keeps the active model
+//     and its vectors, and deletes vectors under any other model.
+//   - A resumed upgrade covers every surviving entry at the flip
+//     (b.7qq), whatever changed below the saved progress between the
+//     halted run and the resume: items deleted below it (in the item
+//     and in the chunk part of the pass), an item edited below it, and
+//     items deleted below the position a row saved without a resume
+//     key records. The keyed resume re-embeds exactly the entries not
+//     yet re-embedded; the coverage check re-embeds an entry whose
+//     target vector an edit deleted, or that the positional seek of an
+//     unkeyed row skipped, and logs how many.
 //   - Stage 0, whether the durable progress is this run's own. A row
 //     that recorded its target at entry (b.uei) decides it, whatever
 //     vectors exist: a recorded target equal to the configured model
@@ -27,7 +37,8 @@ package upgrade
 //     durable row and the active model unchanged.
 //
 // Each stage is unit-tested on its own in enter_test.go,
-// reembed_test.go and flip_test.go, whose fixtures this file reuses;
+// reembed_test.go, coverage_test.go and flip_test.go, which share
+// fixtures with this file;
 // the served upgrade lifecycle is covered by test/acceptance.
 
 import (
@@ -37,6 +48,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -68,20 +80,54 @@ func activeModel(t *testing.T, s *store.Store) string {
 	return id
 }
 
+// vectorIDsByModel returns the IDs of the items and of the chunks that
+// have a vec0 row under modelID, each ascending. It decodes the row_keys
+// (kind:id:model) rowKeysByModel reads from vec0's model_id column,
+// rather than going through store.EmbeddingIDsByModel, which the
+// coverage check under test uses.
+func vectorIDsByModel(t *testing.T, s *store.Store, modelID string) (items, chunks []int64) {
+	t.Helper()
+	for _, k := range rowKeysByModel(t, s, modelID) {
+		parts := strings.SplitN(k, ":", 3)
+		if len(parts) != 3 || parts[2] != modelID {
+			t.Fatalf("row_key %q under model %q is not kind:id:model", k, modelID)
+		}
+		id, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			t.Fatalf("row_key %q: id: %v", k, err)
+		}
+		switch store.EmbeddingKind(parts[0]) {
+		case store.EmbeddingKindItem:
+			items = append(items, id)
+		case store.EmbeddingKindChunk:
+			chunks = append(chunks, id)
+		default:
+			t.Fatalf("row_key %q: unknown kind", k)
+		}
+	}
+	slices.Sort(items)
+	slices.Sort(chunks)
+	return items, chunks
+}
+
 // TestRun_TargetAlreadyActive_FinishesWithoutReembed pins the engine's
 // old == new path: the upgrade's target is the model already active, so
 // there is nothing to re-embed (the store refuses upgrade writes under
 // the active model) and nothing to flip. Run treats that as a finished
 // upgrade: nil error, no Embed call, the durable row cleared, the active
 // model and its vectors untouched, and an abandoned target's vectors
-// deleted.
+// deleted. The pre-flip coverage check does not run either: beside an
+// entry with no vector under the active model it would embed it and
+// have the write refused.
 func TestRun_TargetAlreadyActive_FinishesWithoutReembed(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		partial bool // the abandoned Beta target's vectors sit beside the progress
+		bare    bool // an item with no vector under any model sits beside the others
 	}{
-		{"no partial vectors", false},
-		{"abandoned target's partial vectors", true},
+		{"no partial vectors", false, false},
+		{"abandoned target's partial vectors", true, false},
+		{"an entry with no vector under the active model", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openReembedStore(t) // active Alpha
@@ -91,6 +137,9 @@ func TestRun_TargetAlreadyActive_FinishesWithoutReembed(t *testing.T) {
 			seedOldModelEmbedding(t, s, store.EmbeddingKindItem, itemB)
 			if tc.partial {
 				seedVecUnderModel(t, s, testkit.UpgradeFakeModelIDBeta, itemA, 1)
+			}
+			if tc.bare {
+				seedItemDB(t, s.DB(), "it-c", "c")
 			}
 			if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgress(1, 2); err != nil {
 				t.Fatalf("seed upgrade_state: %v", err)
@@ -277,6 +326,225 @@ func TestRun_PriorProgress_ResumesOrRestarts(t *testing.T) {
 			}
 			if row := readStateRow(t, s.DB()); row != (availability.UpgradeStateRow{}) {
 				t.Errorf("upgrade_state = %+v; want cleared by the flip", row)
+			}
+		})
+	}
+}
+
+// engineCorpus is the corpus a resume test seeded: the IDs and texts
+// of its items and chunks, in seeding (ascending ID) order, and which
+// of them still exist.
+type engineCorpus struct {
+	items, chunks         []int64
+	itemTexts, chunkTexts []string
+	itemGone              map[int]bool // by index into items
+}
+
+// seedEngineCorpus seeds nItems items and nChunks chunks, each with a
+// vector under the active (old) model.
+func seedEngineCorpus(t *testing.T, s *store.Store, nItems, nChunks int) *engineCorpus {
+	t.Helper()
+	c := &engineCorpus{itemGone: map[int]bool{}}
+	for i := 0; i < nItems; i++ {
+		txt := fmt.Sprintf("engine-resume-item-%d", i)
+		id := seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), txt)
+		seedOldModelEmbedding(t, s, store.EmbeddingKindItem, id)
+		c.items, c.itemTexts = append(c.items, id), append(c.itemTexts, txt)
+	}
+	for i := 0; i < nChunks; i++ {
+		txt := fmt.Sprintf("engine-resume-chunk-%d", i)
+		id := seedChunkDB(t, s.DB(), txt)
+		seedOldModelEmbedding(t, s, store.EmbeddingKindChunk, id)
+		c.chunks, c.chunkTexts = append(c.chunks, id), append(c.chunkTexts, txt)
+	}
+	return c
+}
+
+// deleteItem deletes item i as the delete-propagate worker does during
+// the upgrade window: the item and its vectors under every model.
+func (c *engineCorpus) deleteItem(t *testing.T, s *store.Store, i int) {
+	t.Helper()
+	if err := s.PropagateDelete(context.Background(), store.DeletePropagation{ItemID: c.items[i]}); err != nil {
+		t.Fatalf("PropagateDelete(item %d): %v", c.items[i], err)
+	}
+	c.itemGone[i] = true
+}
+
+// editItem edits item i as the edit-propagate worker does: new text,
+// same ID, its vectors under every model deleted.
+func (c *engineCorpus) editItem(t *testing.T, s *store.Store, i int, text string) {
+	t.Helper()
+	if err := s.PropagateEdit(context.Background(), store.EditPropagation{ItemID: c.items[i], NewText: text}); err != nil {
+		t.Fatalf("PropagateEdit(item %d): %v", c.items[i], err)
+	}
+	c.itemTexts[i] = text
+}
+
+// liveItems returns the IDs of the items that still exist.
+func (c *engineCorpus) liveItems() []int64 {
+	var out []int64
+	for i, id := range c.items {
+		if !c.itemGone[i] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// texts returns the current texts of the items and chunks at the given
+// indexes, sorted.
+func (c *engineCorpus) texts(items, chunks []int) []string {
+	var out []string
+	for _, i := range items {
+		out = append(out, c.itemTexts[i])
+	}
+	for _, i := range chunks {
+		out = append(out, c.chunkTexts[i])
+	}
+	slices.Sort(out)
+	return out
+}
+
+// TestRun_ResumeAfterChangesBelowSavedProgress_CoversEverySurvivor pins
+// b.7qq: a resumed upgrade leaves every entry of the pass that still
+// exists with a vector under the target when the flip deletes the old
+// model's, whatever changed below the saved progress between the runs.
+//
+// The first run halts after a few batches of 2 (or, for the legacy
+// case, a row saved without a resume key stands in for it); entries
+// below the saved progress change; a healthy second run finishes the
+// upgrade. Afterwards the target's vectors are exactly the surviving
+// entries, no old-model vector is left and the target is active.
+//
+//   - Deletes below the saved progress, in the item part of the pass
+//     and in the chunk part: the resume continues after the saved key,
+//     re-embeds exactly the entries not yet re-embedded, and recounts
+//     done from the survivors (a resume by position skipped the entry
+//     after the saved position: item 5, chunk 3). The coverage check
+//     finds nothing missing and logs nothing.
+//   - An edit below the saved progress deletes the item's vectors and
+//     keeps its ID, below the key: the coverage check re-embeds its new
+//     text and logs count=1.
+//   - A row saved before the resume key existed resumes by position;
+//     a delete below that position makes the seek skip one item, which
+//     the coverage check re-embeds and logs (count=1).
+func TestRun_ResumeAfterChangesBelowSavedProgress_CoversEverySurvivor(t *testing.T) {
+	const editedText = "engine-resume-item-edited"
+	for _, tc := range []struct {
+		name            string
+		nItems, nChunks int
+		// haltAt is the number of batches the first run commits
+		// before its embedder fails; 0 = no first run: the legacy
+		// progress below stands in for it.
+		haltAt int
+		// legacyDone, with haltAt 0: a row recorded toward the target
+		// without a resume key, Done = legacyDone, beside the target's
+		// vectors for the first legacyDone items.
+		legacyDone int
+		change     func(t *testing.T, s *store.Store, c *engineCorpus)
+		wantResume string // fragment of the second run's resuming line
+		// wantItems / wantChunks index the entries the second run
+		// embeds; wantCovered is the coverage line's count (0 = none).
+		wantItems, wantChunks []int
+		wantCovered           int
+	}{
+		{
+			name:   "items deleted below the saved progress",
+			nItems: 10, haltAt: 2,
+			change:     func(t *testing.T, s *store.Store, c *engineCorpus) { c.deleteItem(t, s, 1) },
+			wantResume: "resuming (done=3/9",
+			wantItems:  []int{4, 5, 6, 7, 8, 9},
+		},
+		{
+			name:   "an item deleted below the saved progress in the chunk part",
+			nItems: 4, nChunks: 6, haltAt: 3,
+			// Item 3 is in no seeded chunk (their constituents are
+			// [1,2]), so its delete dissolves none.
+			change:     func(t *testing.T, s *store.Store, c *engineCorpus) { c.deleteItem(t, s, 3) },
+			wantResume: "resuming (done=5/9",
+			wantChunks: []int{2, 3, 4, 5},
+		},
+		{
+			name:   "an item edited below the saved progress",
+			nItems: 6, haltAt: 2,
+			change:     func(t *testing.T, s *store.Store, c *engineCorpus) { c.editItem(t, s, 1, editedText) },
+			wantResume: "resuming (done=4/6",
+			wantItems:  []int{1, 4, 5}, wantCovered: 1,
+		},
+		{
+			name:   "a row saved without a resume key, an item deleted below its position",
+			nItems: 8, legacyDone: 5,
+			change:     func(t *testing.T, s *store.Store, c *engineCorpus) { c.deleteItem(t, s, 1) },
+			wantResume: "resuming (done=5/7",
+			wantItems:  []int{5, 6, 7}, wantCovered: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := openReembedStore(t) // active Alpha
+			c := seedEngineCorpus(t, s, tc.nItems, tc.nChunks)
+			params := Params{
+				OldModelID: testkit.UpgradeFakeModelIDAlpha,
+				NewModelID: testkit.UpgradeFakeModelIDBeta,
+				BatchSize:  2,
+			}
+			var log1, log2 bytes.Buffer
+			if tc.haltAt > 0 {
+				halting := &controlledEmbedder{delegate: newBetaEmbedder(t), failAt: tc.haltAt}
+				if err := Run(ctx, engineDeps(s, halting, &log1), params); !IsHalt(err) {
+					t.Fatalf("first run: err = %v; want a HaltError\n--- engine log ---\n%s", err, log1.String())
+				}
+			} else {
+				for i := 0; i < tc.legacyDone; i++ {
+					seedVecUnderModel(t, s, testkit.UpgradeFakeModelIDBeta, c.items[i], i)
+				}
+				if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgressFor(
+					testkit.UpgradeFakeModelIDBeta, tc.legacyDone, tc.nItems+tc.nChunks); err != nil {
+					t.Fatalf("seed legacy upgrade_state: %v", err)
+				}
+			}
+			tc.change(t, s, c)
+
+			emb := newBetaEmbedder(t)
+			if err := Run(ctx, engineDeps(s, emb, &log2), params); err != nil {
+				t.Fatalf("second run: %v\n--- engine log ---\n%s", err, log2.String())
+			}
+			logs := fmt.Sprintf("--- first run ---\n%s--- second run ---\n%s", log1.String(), log2.String())
+
+			gotItems, gotChunks := vectorIDsByModel(t, s, testkit.UpgradeFakeModelIDBeta)
+			if want := c.liveItems(); !slices.Equal(gotItems, want) {
+				t.Errorf("items with a target vector = %v; want every surviving item %v\n%s", gotItems, want, logs)
+			}
+			if !slices.Equal(gotChunks, c.chunks) {
+				t.Errorf("chunks with a target vector = %v; want every chunk %v\n%s", gotChunks, c.chunks, logs)
+			}
+			if n := countEmbeddingsByModel(t, s, testkit.UpgradeFakeModelIDAlpha); n != 0 {
+				t.Errorf("old-model rows = %d; want 0 after the flip", n)
+			}
+			if got := activeModel(t, s); got != testkit.UpgradeFakeModelIDBeta {
+				t.Errorf("active = %q; want %q (flipped)", got, testkit.UpgradeFakeModelIDBeta)
+			}
+			if row := readStateRow(t, s.DB()); row != (availability.UpgradeStateRow{}) {
+				t.Errorf("upgrade_state = %+v; want cleared by the flip", row)
+			}
+
+			if !strings.Contains(log2.String(), tc.wantResume) {
+				t.Errorf("second run's log lacks %q\n%s", tc.wantResume, logs)
+			}
+			if tc.wantCovered == 0 {
+				if strings.Contains(log2.String(), "coverage check re-embedded") {
+					t.Errorf("second run logs a coverage repair; want the resume alone to cover the pass\n%s", logs)
+				}
+			} else {
+				line := fmt.Sprintf("coverage check re-embedded entries that had no vector under %q (count=%d)",
+					testkit.UpgradeFakeModelIDBeta, tc.wantCovered)
+				if !strings.Contains(log2.String(), line) {
+					t.Errorf("second run's log lacks %q\n%s", line, logs)
+				}
+			}
+			want := c.texts(tc.wantItems, tc.wantChunks)
+			if got := slices.Sorted(slices.Values(emb.CallLog())); !slices.Equal(got, want) {
+				t.Errorf("second run embedded %q; want %q, each once\n%s", got, want, logs)
 			}
 		})
 	}

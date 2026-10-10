@@ -1,7 +1,7 @@
 package upgrade
 
-// Engine wrapper: ties EnterUpgradeMode → ReEmbed → pause gate →
-// Flip → DeleteSupersededVectors into ONE entry point cmd/recall's
+// Engine wrapper: ties EnterUpgradeMode → ReEmbed → CoverMissing →
+// pause gate → Flip → DeleteSupersededVectors into ONE entry point cmd/recall's
 // serve wiring calls for the KindUpgrade / KindResumeUpgrade
 // branches. Kept as a separate file so the compositional shape is
 // grep-visible from a serve.go reader without spelunking three files.
@@ -48,11 +48,13 @@ type EngineDeps struct {
 
 	// StateReader / StateWriter are the canonical durable
 	// upgrade-state accessors (E14 D3). The StateWriter also acts as
-	// the ReEmbed loop's progress publisher (SetInProgress).
+	// the ReEmbed loop's progress publisher (SetInProgressAt), and
+	// resets the progress of a cancelled upgrade (SetInProgress).
 	StateReader StateReader
 	StateWriter interface {
 		StateWriter
 		ProgressWriter
+		SetInProgress(done, total int) error
 	}
 
 	Log io.Writer
@@ -199,33 +201,53 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 	// is already complete (Done >= Total). Empty-corpus fast-path per
 	// subtask 3b acceptance: "Empty-corpus upgrade completes trivially
 	// (total=0 → straight to flip)."
+	//
+	// A resume continues after the saved resume key (b.7qq), so
+	// entries deleted or created between runs cannot shift it; a row
+	// saved before the key existed falls back to the positional seek,
+	// whose skips stage 2b repairs.
 	if p.OldModelID == p.NewModelID {
 		fmt.Fprintf(log, "recall serve: upgrade engine: target %q is already the active model; nothing to re-embed\n", p.NewModelID)
-	} else if entry.Done < entry.Total {
-		enum := NewEnumerator(deps.DB, entry.MaxItemID, entry.MaxChunkID, DefaultPageSize)
-		if err := enum.SeekTo(ctx, entry.Done); err != nil {
-			return fmt.Errorf("upgrade.Run: seek: %w", err)
-		}
-		if err := ReEmbed(ctx, ReEmbedConfig{
-			Enumerator:  enum,
-			Embedder:    deps.Embedder,
-			Writer:      deps.Store,
-			Progress:    deps.StateWriter,
-			NewModelID:  p.NewModelID,
-			InitialDone: entry.Done,
-			Total:       entry.Total,
-			BatchSize:   p.BatchSize,
-		}); err != nil {
-			// A HaltError flows out verbatim so the caller can
-			// classify. Other errors get context.
-			if IsHalt(err) {
-				return err
-			}
-			return fmt.Errorf("upgrade.Run: re-embed: %w", err)
-		}
-		fmt.Fprintf(log, "recall serve: upgrade engine: re-embed complete (done=%d)\n", entry.Total)
 	} else {
-		fmt.Fprintf(log, "recall serve: upgrade engine: nothing to re-embed (done=%d/%d)\n", entry.Done, entry.Total)
+		if entry.Done < entry.Total {
+			enum := NewEnumerator(deps.DB, entry.MaxItemID, entry.MaxChunkID, DefaultPageSize)
+			if entry.HasResumeKey {
+				err = enum.ResumeAfter(entry.ResumeKey)
+			} else {
+				err = enum.SeekTo(ctx, entry.Done)
+			}
+			if err != nil {
+				return fmt.Errorf("upgrade.Run: seek: %w", err)
+			}
+			if err := ReEmbed(ctx, ReEmbedConfig{
+				Enumerator:  enum,
+				Embedder:    deps.Embedder,
+				Writer:      deps.Store,
+				Progress:    deps.StateWriter,
+				NewModelID:  p.NewModelID,
+				InitialDone: entry.Done,
+				Total:       entry.Total,
+				BatchSize:   p.BatchSize,
+			}); err != nil {
+				// A HaltError flows out verbatim so the caller can
+				// classify. Other errors get context.
+				if IsHalt(err) {
+					return err
+				}
+				return fmt.Errorf("upgrade.Run: re-embed: %w", err)
+			}
+			fmt.Fprintf(log, "recall serve: upgrade engine: re-embed complete (done=%d)\n", entry.Total)
+		} else {
+			fmt.Fprintf(log, "recall serve: upgrade engine: nothing to re-embed (done=%d/%d)\n", entry.Done, entry.Total)
+		}
+
+		// Stage 2b: pre-flip coverage check (b.7qq). The flip's
+		// deferred deletion removes every old-model vector, so first
+		// re-embed any entry of the pass that still exists with no
+		// vector under the target. Writes vectors only, no progress.
+		if err := coverBeforeFlip(ctx, deps, p, entry, log); err != nil {
+			return err
+		}
 	}
 
 	// Stage 3: pause seam for acceptance tests that need to observe
@@ -268,6 +290,39 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 			p.OldModelID)
 	}
 
+	return nil
+}
+
+// coverBeforeFlip runs stage 2b: CoverMissing over this run's pass,
+// with the durable progress (re-read, as the re-embed loop advanced it)
+// for a HaltError's report, and one log line when it re-embedded
+// anything. A HaltError flows out verbatim, as from stage 2.
+func coverBeforeFlip(ctx context.Context, deps EngineDeps, p Params, entry EntryResult, log io.Writer) error {
+	progress, err := deps.StateReader.Read(ctx)
+	if err != nil {
+		return fmt.Errorf("upgrade.Run: coverage check: read upgrade state: %w", err)
+	}
+	n, err := CoverMissing(ctx, CoverageConfig{
+		DB:         deps.DB,
+		Store:      deps.Store,
+		Embedder:   deps.Embedder,
+		NewModelID: p.NewModelID,
+		MaxItemID:  entry.MaxItemID,
+		MaxChunkID: entry.MaxChunkID,
+		Done:       progress.Done,
+		Total:      progress.Total,
+		BatchSize:  p.BatchSize,
+	})
+	if err != nil {
+		if IsHalt(err) {
+			return err
+		}
+		return fmt.Errorf("upgrade.Run: coverage check: %w", err)
+	}
+	if n > 0 {
+		fmt.Fprintf(log, "recall serve: upgrade engine: coverage check re-embedded entries that had no vector under %q (count=%d)\n",
+			p.NewModelID, n)
+	}
 	return nil
 }
 

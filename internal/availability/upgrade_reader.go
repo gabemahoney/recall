@@ -41,18 +41,21 @@ func NewUpgradeStateReader(db *sql.DB) *UpgradeStateReader {
 //
 // # Legacy table
 //
-// A table created before target_model existed (b.uei) and not yet
-// migrated — the reader never migrates, and `recall status` opens the
-// database read-only — is read without the column: the row's
-// TargetModelID is empty, exactly as for a legacy row whose
-// target_model is NULL.
+// A table created before target_model (b.uei) or the resume key
+// (b.7qq) existed and not yet migrated — the reader never migrates, and
+// `recall status` opens the database read-only — is read without the
+// missing columns: the row's TargetModelID is empty and it has no
+// resume key, exactly as for a row whose columns are NULL.
 func (r *UpgradeStateReader) Read(ctx context.Context) (UpgradeStateRow, error) {
 	if r == nil || r.db == nil {
 		return UpgradeStateRow{}, nil
 	}
-	row, err := r.readRow(ctx, true)
+	row, err := r.readRow(ctx, upgradeStateColsResumeKey)
 	if isMissingColumnErr(err) {
-		row, err = r.readRow(ctx, false)
+		row, err = r.readRow(ctx, upgradeStateColsTarget)
+	}
+	if isMissingColumnErr(err) {
+		row, err = r.readRow(ctx, upgradeStateColsBase)
 	}
 	switch {
 	case err == nil:
@@ -70,32 +73,60 @@ func (r *UpgradeStateReader) Read(ctx context.Context) (UpgradeStateRow, error) 
 	}
 }
 
-// readRow reads the singleton row, with its target_model column when
-// withTarget is set (a NULL target reads as empty).
-func (r *UpgradeStateReader) readRow(ctx context.Context, withTarget bool) (UpgradeStateRow, error) {
-	cols := fmt.Sprintf("%s, %s, %s", UpgradeStateColInProgress, UpgradeStateColDone, UpgradeStateColTotal)
-	if withTarget {
-		cols += ", " + UpgradeStateColTargetModel
+// upgradeStateCols names the column generations of the table that
+// readRow can read, oldest first: each later one adds columns to the
+// one before it.
+type upgradeStateCols int
+
+const (
+	// upgradeStateColsBase: in_progress, done, total (before b.uei).
+	upgradeStateColsBase upgradeStateCols = iota
+	// upgradeStateColsTarget adds target_model (b.uei).
+	upgradeStateColsTarget
+	// upgradeStateColsResumeKey adds resume_item_id and
+	// resume_chunk_id (b.7qq).
+	upgradeStateColsResumeKey
+)
+
+// readRow reads the singleton row's columns of generation cols. A NULL
+// target reads as empty; the row has a resume key only when both key
+// columns are non-NULL.
+func (r *UpgradeStateReader) readRow(ctx context.Context, cols upgradeStateCols) (UpgradeStateRow, error) {
+	names := []string{UpgradeStateColInProgress, UpgradeStateColDone, UpgradeStateColTotal}
+	if cols >= upgradeStateColsTarget {
+		names = append(names, UpgradeStateColTargetModel)
 	}
-	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s = 1", cols, UpgradeStateTableName, UpgradeStateColID)
+	if cols >= upgradeStateColsResumeKey {
+		names = append(names, UpgradeStateColResumeItemID, UpgradeStateColResumeChunkID)
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s = 1",
+		strings.Join(names, ", "), UpgradeStateTableName, UpgradeStateColID)
 	var row UpgradeStateRow
 	var inProgressInt int
 	var target sql.NullString
+	var resumeItem, resumeChunk sql.NullInt64
 	dest := []any{&inProgressInt, &row.Done, &row.Total}
-	if withTarget {
+	if cols >= upgradeStateColsTarget {
 		dest = append(dest, &target)
+	}
+	if cols >= upgradeStateColsResumeKey {
+		dest = append(dest, &resumeItem, &resumeChunk)
 	}
 	if err := r.db.QueryRowContext(ctx, query).Scan(dest...); err != nil {
 		return UpgradeStateRow{}, err
 	}
 	row.InProgress = inProgressInt != 0
 	row.TargetModelID = target.String
+	if resumeItem.Valid && resumeChunk.Valid {
+		row.HasResumeKey = true
+		row.ResumeKey = UpgradeResumeKey{ItemID: resumeItem.Int64, ChunkID: resumeChunk.Int64}
+	}
 	return row, nil
 }
 
 // isMissingColumnErr checks whether err is SQLite's "no such column"
-// signal — here, a table created before target_model existed. Matched
-// by text for the reason isMissingTableErr gives.
+// signal — here, a table created before target_model or the resume key
+// existed. Matched by text for the reason isMissingTableErr gives.
 func isMissingColumnErr(err error) bool {
 	if err == nil {
 		return false

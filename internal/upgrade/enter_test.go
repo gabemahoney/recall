@@ -5,16 +5,28 @@ package upgrade
 //
 //   - fresh entry: total = items + chunks (D8), done = 0, and the
 //     entry's target model recorded on the durable row (b.uei)
-//   - resume: done preserved (capped at total), total recomputed
+//   - resume of a row without a resume key: done preserved (capped at
+//     total), total recomputed
+//   - resume of a row with a resume key (b.7qq): done recounted as the
+//     surviving entries at or below the key, total recomputed, the key
+//     kept on the row and returned
 //   - which prior progress resumes (b.uei): progress recorded toward
 //     the entry's own target, or by a legacy row that records no
 //     target, resumes; progress recorded toward another model starts
-//     fresh; either way the row then records the entry's target
+//     fresh, its resume key dropped; either way the row then records
+//     the entry's target
 //   - empty corpus: total = 0
 //   - argument guards: nil handles and an empty target, nothing written
 //   - enumerator paging correctness across multiple pages
 //   - stable ID-ASC order across runs / across resumes
 //   - skip-first-done: SeekTo(N) → first Next() emits entry N
+//   - keyed resume (b.7qq): ResumeAfter(key) → first Next() emits the
+//     first item above key.ItemID, then the chunks above key.ChunkID,
+//     however many entries below the key were deleted; a key at or
+//     above a cap leaves that phase empty; a negative key is refused
+//   - ResumeKey: the key covering exactly the entries emitted so far
+//     (or skipped by ResumeAfter / SeekTo), never the end of the loaded
+//     page
 //   - concurrent write during iteration is NOT blocked and mid-upgrade
 //     arrivals are excluded by the entry snapshot caps
 //
@@ -26,6 +38,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -300,6 +313,104 @@ func TestEnter_Resume_CapsDoneAtTotalWhenCorpusShrinks(t *testing.T) {
 	}
 }
 
+// TestEnter_KeyedResume_RecountsDoneAndKeepsKey pins the entry of a
+// resume whose row saved a resume key (b.7qq). Done is not the saved
+// count but the entries within the caps at or below the key that still
+// exist — the ones already re-embedded — so Total - Done is exactly what
+// the enumerator emits after ResumeAfter(key), however many entries
+// were deleted on either side of the key or created since. The key is
+// kept, on the durable row and in the result, with the entry's target.
+func TestEnter_KeyedResume_RecountsDoneAndKeepsKey(t *testing.T) {
+	type idx struct{ item, chunk int } // indexes into the seeded IDs; -1 = 0
+	for _, tc := range []struct {
+		name         string
+		key          idx
+		deleteItems  []int // seeded items deleted between runs
+		deleteChunks []int
+		newItems     int // items created between runs
+		wantDone     int
+		wantTotal    int
+	}{
+		{"key in the item part, nothing changed",
+			idx{3, -1}, nil, nil, 0, 4, 9},
+		{"key in the item part, deletes on both sides of it and a new item",
+			idx{3, -1}, []int{1, 3, 5}, nil, 1, 2, 7},
+		{"key in the chunk part, an item and a chunk deleted below it",
+			idx{5, 1}, []int{0}, []int{0}, 0, 6, 7},
+		// The previous run's item cap was items[5]; the new item is
+		// above it, inside this entry's caps, so the resume emits it
+		// before the chunks above the key.
+		{"key in the chunk part, a new item created since",
+			idx{5, 1}, nil, nil, 1, 8, 10},
+		{"key above the item cap: the last items were deleted",
+			idx{5, -1}, []int{4, 5}, nil, 0, 4, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openUpgradeDB(t)
+			var items, chunks []int64
+			for i := 0; i < 6; i++ {
+				items = append(items, seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
+			}
+			for i := 0; i < 3; i++ {
+				chunks = append(chunks, seedChunk(t, db, fmt.Sprintf("c%d", i)))
+			}
+			var key availability.UpgradeResumeKey
+			if tc.key.item >= 0 {
+				key.ItemID = items[tc.key.item]
+			}
+			if tc.key.chunk >= 0 {
+				key.ChunkID = chunks[tc.key.chunk]
+			}
+			// The saved Done is deliberately no case's recount: the entry
+			// must not take it.
+			if err := availability.NewUpgradeStateWriter(db).SetInProgressAt(tTarget, 1, 9, key); err != nil {
+				t.Fatalf("seed keyed upgrade_state: %v", err)
+			}
+			for _, i := range tc.deleteItems {
+				if _, err := db.Exec(`DELETE FROM items WHERE id = ?`, items[i]); err != nil {
+					t.Fatalf("delete item: %v", err)
+				}
+			}
+			for _, i := range tc.deleteChunks {
+				if _, err := db.Exec(`DELETE FROM chunks WHERE id = ?`, chunks[i]); err != nil {
+					t.Fatalf("delete chunk: %v", err)
+				}
+			}
+			for i := 0; i < tc.newItems; i++ {
+				seedItem(t, db, fmt.Sprintf("it-new-%d", i), fmt.Sprintf("new%d", i))
+			}
+
+			r, w := stateIO(db)
+			res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
+			if err != nil {
+				t.Fatalf("EnterUpgradeMode: %v", err)
+			}
+			if res.Done != tc.wantDone || res.Total != tc.wantTotal || !res.Resumed {
+				t.Errorf("res = (Done=%d, Total=%d, Resumed=%v); want (Done=%d, Total=%d, Resumed=true)",
+					res.Done, res.Total, res.Resumed, tc.wantDone, tc.wantTotal)
+			}
+			if !res.HasResumeKey || res.ResumeKey != key {
+				t.Errorf("result key = (%v, %+v); want (true, %+v)", res.HasResumeKey, res.ResumeKey, key)
+			}
+			want := availability.UpgradeStateRow{
+				InProgress: true, Done: tc.wantDone, Total: tc.wantTotal, TargetModelID: tTarget,
+				HasResumeKey: true, ResumeKey: key,
+			}
+			if row := readStateRow(t, db); row != want {
+				t.Errorf("state row = %+v; want %+v", row, want)
+			}
+			// Done + what the enumerator emits after the key = Total.
+			e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+			if err := e.ResumeAfter(res.ResumeKey); err != nil {
+				t.Fatalf("ResumeAfter: %v", err)
+			}
+			if rest := len(drainEnumerator(t, e)); res.Done+rest != res.Total {
+				t.Errorf("Done %d + %d entries after the key = %d; want Total %d", res.Done, rest, res.Done+rest, res.Total)
+			}
+		})
+	}
+}
+
 // TestEnter_PriorInProgressWithZeroDone_IsFresh pins the exact
 // condition guarding the Resumed flag in enter.go: an in_progress row
 // with done==0 is treated as a fresh start (Resumed=false, Done=0). The
@@ -339,7 +450,9 @@ func TestEnter_PriorInProgressWithZeroDone_IsFresh(t *testing.T) {
 // was recorded (an upgrade in flight across the version that added it),
 // resumes as before; the engine's stage 0 has already reset it when the
 // partial vectors say it belongs to another model. Every entry leaves
-// the row recording its own target.
+// the row recording its own target. Progress toward another model that
+// saved a resume key (b.7qq) starts fresh the same way, and the key,
+// made toward that model, is neither kept nor returned.
 func TestEnter_PriorProgress_ResumesOnlyTowardItsOwnTarget(t *testing.T) {
 	const priorDone, nItems = 2, 4
 	for _, tc := range []struct {
@@ -351,6 +464,10 @@ func TestEnter_PriorProgress_ResumesOnlyTowardItsOwnTarget(t *testing.T) {
 		{"progress recorded toward another model starts fresh",
 			func(w *availability.UpgradeStateSQLWriter) error {
 				return w.SetInProgressFor(tModelGamma, priorDone, nItems)
+			}, 0, false},
+		{"keyed progress recorded toward another model starts fresh, without its key",
+			func(w *availability.UpgradeStateSQLWriter) error {
+				return w.SetInProgressAt(tModelGamma, priorDone, nItems, availability.UpgradeResumeKey{ItemID: priorDone})
 			}, 0, false},
 		{"legacy row recording no target resumes",
 			func(w *availability.UpgradeStateSQLWriter) error {
@@ -371,9 +488,9 @@ func TestEnter_PriorProgress_ResumesOnlyTowardItsOwnTarget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EnterUpgradeMode: %v", err)
 			}
-			if res.Done != tc.wantDone || res.Resumed != tc.wantResumed || res.Total != nItems {
-				t.Fatalf("res = (Done=%d, Resumed=%v, Total=%d); want (Done=%d, Resumed=%v, Total=%d)",
-					res.Done, res.Resumed, res.Total, tc.wantDone, tc.wantResumed, nItems)
+			if res.Done != tc.wantDone || res.Resumed != tc.wantResumed || res.Total != nItems || res.HasResumeKey {
+				t.Fatalf("res = (Done=%d, Resumed=%v, Total=%d, HasResumeKey=%v); want (Done=%d, Resumed=%v, Total=%d, HasResumeKey=false)",
+					res.Done, res.Resumed, res.Total, res.HasResumeKey, tc.wantDone, tc.wantResumed, nItems)
 			}
 			want := availability.UpgradeStateRow{
 				InProgress: true, Done: tc.wantDone, Total: nItems, TargetModelID: tTarget,
@@ -750,6 +867,209 @@ func TestEnumerator_SeekTo_NegativeSkip(t *testing.T) {
 	if err := e.SeekTo(context.Background(), -1); err == nil {
 		t.Fatalf("SeekTo(-1) accepted")
 	}
+}
+
+// -----------------------------------------------------------------------------
+// ResumeAfter / ResumeKey — keyed resume (b.7qq)
+// -----------------------------------------------------------------------------
+
+// TestEnumerator_ResumeAfter_ContinuesAfterKey pins the keyed seek: the
+// stream continues with the items above key.ItemID, then the chunks
+// above key.ChunkID, within the caps. The corpus has had an item and a
+// chunk deleted below every non-zero key, and one key names an item
+// that no longer exists: deletions cannot shift a keyed seek, which is
+// what the positional SeekTo got wrong. The zero key is the start of
+// the stream; a key at or above a cap leaves that phase empty; a key in
+// the chunk part whose item ID is below the item cap (items created
+// since the run that saved it) emits those items before the chunks.
+// After the drain, ResumeKey covers everything emitted.
+func TestEnumerator_ResumeAfter_ContinuesAfterKey(t *testing.T) {
+	db := openUpgradeDB(t)
+	var items, chunks []int64
+	for i := 0; i < 5; i++ {
+		items = append(items, seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
+	}
+	for i := 0; i < 3; i++ {
+		chunks = append(chunks, seedChunk(t, db, fmt.Sprintf("c%d", i)))
+	}
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM items WHERE id = ?`, items[1]); err != nil {
+		t.Fatalf("delete item: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM chunks WHERE id = ?`, chunks[0]); err != nil {
+		t.Fatalf("delete chunk: %v", err)
+	}
+	// An entry created after the caps is outside the pass whatever the key.
+	seedItem(t, db, "it-after-caps", "after")
+	seedChunk(t, db, "c-after-caps")
+
+	type entry struct {
+		kind EntryKind
+		id   int64
+	}
+	it := func(i int) entry { return entry{EntryKindItem, items[i]} }
+	ch := func(i int) entry { return entry{EntryKindChunk, chunks[i]} }
+	key := func(item, chunk int64) availability.UpgradeResumeKey {
+		return availability.UpgradeResumeKey{ItemID: item, ChunkID: chunk}
+	}
+	for _, tc := range []struct {
+		name    string
+		key     availability.UpgradeResumeKey
+		want    []entry
+		wantKey availability.UpgradeResumeKey // ResumeKey after the drain
+	}{
+		{"zero key: the whole surviving pass",
+			key(0, 0), []entry{it(0), it(2), it(3), it(4), ch(1), ch(2)}, key(items[4], chunks[2])},
+		{"key mid items",
+			key(items[2], 0), []entry{it(3), it(4), ch(1), ch(2)}, key(items[4], chunks[2])},
+		{"key on a deleted item",
+			key(items[1], 0), []entry{it(2), it(3), it(4), ch(1), ch(2)}, key(items[4], chunks[2])},
+		{"item key at the cap, chunk key mid chunks",
+			key(res.MaxItemID, chunks[1]), []entry{ch(2)}, key(res.MaxItemID, chunks[2])},
+		// A key saved in the chunk part by a run whose item cap was
+		// items[2]: the items created since, above it, come first.
+		{"chunk key mid chunks, item key below the cap",
+			key(items[2], chunks[1]), []entry{it(3), it(4), ch(2)}, key(items[4], chunks[2])},
+		{"item key above the cap, zero chunk key",
+			key(res.MaxItemID+10, 0), []entry{ch(1), ch(2)}, key(res.MaxItemID+10, chunks[2])},
+		{"both keys at the caps: EOF",
+			key(res.MaxItemID, res.MaxChunkID), nil, key(res.MaxItemID, res.MaxChunkID)},
+		{"both keys above the caps: EOF",
+			key(res.MaxItemID+10, res.MaxChunkID+10), nil, key(res.MaxItemID+10, res.MaxChunkID+10)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+			if err := e.ResumeAfter(tc.key); err != nil {
+				t.Fatalf("ResumeAfter(%+v): %v", tc.key, err)
+			}
+			if got := e.ResumeKey(); got != tc.key {
+				t.Errorf("ResumeKey before any Next = %+v; want the resume key %+v", got, tc.key)
+			}
+			var got []entry
+			for _, ce := range drainEnumerator(t, e) {
+				got = append(got, entry{ce.Kind, ce.ID})
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("emitted %v; want %v", got, tc.want)
+			}
+			if k := e.ResumeKey(); k != tc.wantKey {
+				t.Errorf("ResumeKey after the drain = %+v; want %+v", k, tc.wantKey)
+			}
+		})
+	}
+}
+
+// TestEnumerator_ResumeAfter_RejectsNegativeKey pins the argument
+// guards: a negative key ID, and a nil enumerator.
+func TestEnumerator_ResumeAfter_RejectsNegativeKey(t *testing.T) {
+	db := openUpgradeDB(t)
+	for _, k := range []availability.UpgradeResumeKey{{ItemID: -1}, {ChunkID: -1}} {
+		if err := NewEnumerator(db, 0, 0, tPageSize).ResumeAfter(k); err == nil {
+			t.Errorf("ResumeAfter(%+v) accepted", k)
+		}
+	}
+	var e *Enumerator
+	if err := e.ResumeAfter(availability.UpgradeResumeKey{}); err == nil {
+		t.Errorf("nil enumerator's ResumeAfter accepted")
+	}
+}
+
+// TestEnumerator_ResumeKey_TracksEmittedEntries pins ResumeKey: the key
+// covering exactly the entries handed out so far, the one the re-embed
+// loop saves after a batch commits. It starts at zero, moves with each
+// Next and NextBatch to the last item and the last chunk emitted, and
+// never runs ahead to the end of the loaded page (tPageSize = 3, so the
+// first Next loads three items and emits one). After SeekTo it starts
+// below the first entry the seek left to emit.
+func TestEnumerator_ResumeKey_TracksEmittedEntries(t *testing.T) {
+	db := openUpgradeDB(t)
+	var items, chunks []int64
+	for i := 0; i < 5; i++ {
+		items = append(items, seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
+	}
+	for i := 0; i < 3; i++ {
+		chunks = append(chunks, seedChunk(t, db, fmt.Sprintf("c%d", i)))
+	}
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	ctx := context.Background()
+	key := func(item, chunk int64) availability.UpgradeResumeKey {
+		return availability.UpgradeResumeKey{ItemID: item, ChunkID: chunk}
+	}
+
+	t.Run("Next and NextBatch", func(t *testing.T) {
+		e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+		if k := e.ResumeKey(); k != key(0, 0) {
+			t.Fatalf("fresh ResumeKey = %+v; want zero", k)
+		}
+		steps := []struct {
+			name string
+			n    int // entries taken: 1 = Next, more = NextBatch(n)
+			want availability.UpgradeResumeKey
+		}{
+			{"Next on a fresh page of 3", 1, key(items[0], 0)},
+			{"NextBatch(2) to the page's end", 2, key(items[2], 0)},
+			{"NextBatch(3) into the chunks", 3, key(items[4], chunks[0])},
+			{"NextBatch(5) to EOF", 5, key(items[4], chunks[2])},
+			{"Next past EOF", 1, key(items[4], chunks[2])},
+		}
+		for _, st := range steps {
+			if st.n == 1 {
+				if _, _, err := e.Next(ctx); err != nil {
+					t.Fatalf("%s: %v", st.name, err)
+				}
+			} else if _, err := e.NextBatch(ctx, st.n); err != nil {
+				t.Fatalf("%s: %v", st.name, err)
+			}
+			if k := e.ResumeKey(); k != st.want {
+				t.Errorf("%s: ResumeKey = %+v; want %+v", st.name, k, st.want)
+			}
+		}
+	})
+
+	t.Run("SeekTo", func(t *testing.T) {
+		for _, tc := range []struct {
+			skip int
+			want availability.UpgradeResumeKey
+		}{
+			{0, key(0, 0)},
+			{2, key(items[1], 0)},
+			{5, key(res.MaxItemID, 0)},
+			{6, key(res.MaxItemID, chunks[0])},
+			{res.Total + 3, key(res.MaxItemID, res.MaxChunkID)},
+		} {
+			e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+			if err := e.SeekTo(ctx, tc.skip); err != nil {
+				t.Fatalf("SeekTo(%d): %v", tc.skip, err)
+			}
+			if k := e.ResumeKey(); k != tc.want {
+				t.Errorf("ResumeKey after SeekTo(%d) = %+v; want %+v", tc.skip, k, tc.want)
+			}
+			// The key and the seek agree: a fresh enumerator resumed
+			// after the key emits what the seeked one does.
+			resumed := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+			if err := resumed.ResumeAfter(e.ResumeKey()); err != nil {
+				t.Fatalf("ResumeAfter: %v", err)
+			}
+			if a, b := drainEnumerator(t, e), drainEnumerator(t, resumed); !slices.Equal(a, b) {
+				t.Errorf("SeekTo(%d) emits %+v; ResumeAfter its key emits %+v", tc.skip, a, b)
+			}
+		}
+	})
+
+	t.Run("nil enumerator", func(t *testing.T) {
+		var e *Enumerator
+		if k := e.ResumeKey(); k != key(0, 0) {
+			t.Errorf("nil enumerator's ResumeKey = %+v; want zero", k)
+		}
+	})
 }
 
 // TestEnumerator_NextBatch_NonPositive pins the argument guard.

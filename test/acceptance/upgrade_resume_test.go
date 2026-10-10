@@ -10,12 +10,13 @@ package acceptance
 // an entry:
 //
 //   - Kill the resident subprocess after the first batch commits its
-//     durable SetInProgress(K, Total). The upgrade_state row visible
-//     via WAL to a second opener carries (InProgress=true, Done=K,
-//     Total=N).
+//     durable progress (K, Total) with its resume key. The
+//     upgrade_state row visible via WAL to a second opener carries
+//     (InProgress=true, Done=K, Total=N).
 //   - Restart. The engine's DecideStartup routes to
 //     KindResumeUpgrade (durable in_progress flag wins per priority
-//     1). EnterUpgradeMode reads the preserved Done=K.
+//     1). EnterUpgradeMode resumes after the saved key, Done recounted
+//     as the entries at or below it (K: nothing was deleted).
 //   - The first durable observation on the resume run shows
 //     Done >= K — progress never regresses.
 //   - Completion: upgrade_state row absent, active model = new,
@@ -23,7 +24,7 @@ package acceptance
 //     NEW model and zero rows tagged with the OLD model. The
 //     WriteUpgradeEmbeddings DELETE+INSERT keyed by the full row_key
 //     is what makes double-embedding structurally impossible even
-//     if the enumerator's SeekTo re-emitted an already-embedded row
+//     if the resumed enumerator re-emitted an already-embedded row
 //     — the exact-row-count assertion pins the union-of-call-logs
 //     property indirectly through the durable side of the contract.
 //

@@ -20,11 +20,15 @@ package upgrade
 //     invariant is enforced by the enumerator (it hands the caller
 //     chunk_text verbatim) and preserved here (we forward CorpusEntry.Text
 //     as-is to Embedder.Embed).
-//   - Durable done advances ONLY after a batch's vec0 rows commit
-//     via store.WriteUpgradeEmbeddings. A crash between the vec0
-//     commit and the SetInProgress call redoes at most one batch on
-//     resume — the writes are idempotent per (kind, id, model_id)
-//     row_key (see store/upgrade.go).
+//   - Durable progress (done and the resume key, b.7qq) advances ONLY
+//     after a batch's vec0 rows commit via store.WriteUpgradeEmbeddings,
+//     and the key is the enumerator's ResumeKey: it covers exactly the
+//     entries emitted so far, whose vectors have all committed by then
+//     (an edit can delete one later; the pre-flip coverage check,
+//     coverage.go, repairs that). A crash between the vec0 commit and
+//     the SetInProgressAt call redoes at most one batch on resume — the
+//     writes are idempotent per (kind, id, model_id) row_key (see
+//     store/upgrade.go).
 //
 // # Halt on TEI failure
 //
@@ -50,6 +54,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
 )
@@ -84,10 +89,11 @@ type UpgradeEmbeddingsWriter interface {
 }
 
 // ProgressWriter is the durable-progress publisher. Satisfied by
-// *availability.UpgradeStateSQLWriter (SetInProgress is the same
-// method Task 1's EnterUpgradeMode uses to publish the initial row).
+// *availability.UpgradeStateSQLWriter. SetInProgressAt writes the
+// target, the counters and the resume key in one statement (b.7qq), so
+// the key is never saved apart from the progress it belongs to.
 type ProgressWriter interface {
-	SetInProgress(done, total int) error
+	SetInProgressAt(targetModelID string, done, total int, resume availability.UpgradeResumeKey) error
 }
 
 // ReEmbedConfig bundles the inputs to ReEmbed. Every field is
@@ -95,8 +101,10 @@ type ProgressWriter interface {
 type ReEmbedConfig struct {
 	// Enumerator emits the corpus in stable order (items then chunks).
 	// Constructed by the caller from EntryResult.MaxItemID /
-	// MaxChunkID (Task 1) and pre-seeked to InitialDone so mid-loop
-	// resume math stays out of this file.
+	// MaxChunkID (Task 1) and already positioned — ResumeAfter the
+	// saved resume key, or SeekTo(InitialDone) for a row without one —
+	// so mid-loop resume math stays out of this file. Its ResumeKey is
+	// saved with each batch's progress.
 	Enumerator *Enumerator
 
 	// Embedder is the TEI (or fake) client bound to the INCOMING
@@ -110,25 +118,27 @@ type ReEmbedConfig struct {
 	// once per batch inside its own transaction.
 	Writer UpgradeEmbeddingsWriter
 
-	// Progress publishes the durable Done counter after each
-	// committed batch. Satisfied by the same availability writer
+	// Progress publishes the durable Done counter and resume key after
+	// each committed batch. Satisfied by the same availability writer
 	// EnterUpgradeMode used.
 	Progress ProgressWriter
 
 	// NewModelID is the model the incoming Embedder serves. Threaded
 	// through Writer so every vec0 row is tagged consistently and
 	// the row_key encoding embeds the same identity the KNN filter
-	// will eventually flip to.
+	// will eventually flip to. Also the target recorded with each
+	// progress write.
 	NewModelID string
 
-	// InitialDone is the durable Done value at loop entry. The
-	// enumerator is expected to have been SeekTo'd to this offset by
-	// the caller so the first NextBatch call yields the resume
-	// entry.
+	// InitialDone is the durable Done value at loop entry: the number
+	// of entries in the pass already re-embedded, which the loop
+	// counts on from. It is a progress count, not a position — the
+	// caller has already positioned the enumerator — so the first
+	// NextBatch call yields the resume entry.
 	InitialDone int
 
 	// Total is the durable Total that will be re-published as the
-	// denominator on each SetInProgress call. Value is D8 (items +
+	// denominator on each SetInProgressAt call. Value is D8 (items +
 	// chunks within the entry snapshot) captured by EnterUpgradeMode.
 	Total int
 
@@ -176,10 +186,10 @@ func (e *HaltError) Unwrap() error { return e.Cause }
 //  3. Marshal into []store.UpgradeEmbedding and call
 //     Writer.WriteUpgradeEmbeddings. On error the batch has NOT
 //     committed (single-tx per D2); Done is unchanged.
-//  4. done += len(batch); Progress.SetInProgress(done, Total). A
-//     failure here means the vec0 rows landed but Done did not
-//     advance — the resume path redoes this batch (idempotent) so
-//     the counter catches up.
+//  4. done += len(batch); Progress.SetInProgressAt(NewModelID, done,
+//     Total, Enumerator.ResumeKey()). A failure here means the vec0
+//     rows landed but neither Done nor the key advanced — the resume
+//     path redoes this batch (idempotent) so they catch up.
 func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 	if cfg.Enumerator == nil {
 		return fmt.Errorf("upgrade.ReEmbed: nil Enumerator")
@@ -206,13 +216,7 @@ func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 		return fmt.Errorf("upgrade.ReEmbed: InitialDone %d > Total %d", cfg.InitialDone, cfg.Total)
 	}
 
-	batchSize := cfg.BatchSize
-	if batchSize <= 0 {
-		batchSize = DefaultBatchSize
-	}
-	if batchSize > MaxBatchSize {
-		batchSize = MaxBatchSize
-	}
+	batchSize := clampBatchSize(cfg.BatchSize)
 
 	done := cfg.InitialDone
 	// Empty corpus / already-complete resume: nothing to do.
@@ -232,42 +236,11 @@ func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 			return nil
 		}
 
-		texts := make([]string, len(batch))
-		for i, b := range batch {
-			texts[i] = b.Text
-		}
-		vectors, err := cfg.Embedder.Embed(ctx, texts)
-		if err != nil {
-			// TEI failure — halt with preserved Done. The caller
-			// (Task 3's serve wiring) inspects HaltError, prints the
-			// operator diagnostic, and exits non-zero.
-			return &HaltError{Done: done, Total: cfg.Total, Cause: err}
-		}
-		if len(vectors) != len(batch) {
-			return &HaltError{
-				Done:  done,
-				Total: cfg.Total,
-				Cause: fmt.Errorf("embedder returned %d vectors for %d texts", len(vectors), len(batch)),
+		if err := embedAndWrite(ctx, cfg.Embedder, cfg.Writer, cfg.NewModelID, batch, done, cfg.Total); err != nil {
+			if IsHalt(err) {
+				return err
 			}
-		}
-
-		entries := make([]store.UpgradeEmbedding, len(batch))
-		for i, b := range batch {
-			entries[i] = store.UpgradeEmbedding{
-				Kind:   store.EmbeddingKind(b.Kind),
-				ID:     b.ID,
-				Source: b.Source,
-				Scope:  b.Scope,
-				Vector: vectors[i],
-			}
-		}
-		if err := cfg.Writer.WriteUpgradeEmbeddings(ctx, cfg.NewModelID, entries); err != nil {
-			// A store-side write error is NOT a HaltError — the
-			// contract distinguishes "embed backend failed" (halt
-			// non-zero exit) from "storage layer bug" (surfaces the
-			// error verbatim). Both are terminal; the caller
-			// diagnostic uses errors.As to distinguish.
-			return fmt.Errorf("upgrade.ReEmbed: write batch at done=%d: %w", done, err)
+			return fmt.Errorf("upgrade.ReEmbed: %w", err)
 		}
 		done += len(batch)
 		if done > cfg.Total {
@@ -276,10 +249,69 @@ func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 			// letting the counter overshoot the SR-8 renderer.
 			done = cfg.Total
 		}
-		if err := cfg.Progress.SetInProgress(done, cfg.Total); err != nil {
+		if err := cfg.Progress.SetInProgressAt(cfg.NewModelID, done, cfg.Total, cfg.Enumerator.ResumeKey()); err != nil {
 			return fmt.Errorf("upgrade.ReEmbed: publish progress at done=%d: %w", done, err)
 		}
 	}
+}
+
+// clampBatchSize applies the D1 ceiling to a configured batch size:
+// zero or less means DefaultBatchSize, more than MaxBatchSize is
+// clamped to MaxBatchSize.
+func clampBatchSize(n int) int {
+	if n <= 0 {
+		return DefaultBatchSize
+	}
+	return min(n, MaxBatchSize)
+}
+
+// embedAndWrite embeds batch under modelID and commits its vectors in
+// one store transaction (steps 2 and 3 of ReEmbed's trip through a
+// batch; the pre-flip coverage check uses the same steps). done and
+// total are the durable progress at the call, reported by a HaltError.
+//
+// An Embed failure, or a vector count that does not match, returns a
+// *HaltError and writes nothing. A store write failure returns a plain
+// error (not a halt): the batch rolled back.
+func embedAndWrite(ctx context.Context, emb Embedder, w UpgradeEmbeddingsWriter, modelID string, batch []CorpusEntry, done, total int) error {
+	texts := make([]string, len(batch))
+	for i, b := range batch {
+		texts[i] = b.Text
+	}
+	vectors, err := emb.Embed(ctx, texts)
+	if err != nil {
+		// TEI failure — halt with preserved Done. The caller
+		// (Task 3's serve wiring) inspects HaltError, prints the
+		// operator diagnostic, and exits non-zero.
+		return &HaltError{Done: done, Total: total, Cause: err}
+	}
+	if len(vectors) != len(batch) {
+		return &HaltError{
+			Done:  done,
+			Total: total,
+			Cause: fmt.Errorf("embedder returned %d vectors for %d texts", len(vectors), len(batch)),
+		}
+	}
+
+	entries := make([]store.UpgradeEmbedding, len(batch))
+	for i, b := range batch {
+		entries[i] = store.UpgradeEmbedding{
+			Kind:   store.EmbeddingKind(b.Kind),
+			ID:     b.ID,
+			Source: b.Source,
+			Scope:  b.Scope,
+			Vector: vectors[i],
+		}
+	}
+	if err := w.WriteUpgradeEmbeddings(ctx, modelID, entries); err != nil {
+		// A store-side write error is NOT a HaltError — the
+		// contract distinguishes "embed backend failed" (halt
+		// non-zero exit) from "storage layer bug" (surfaces the
+		// error verbatim). Both are terminal; the caller
+		// diagnostic uses errors.As to distinguish.
+		return fmt.Errorf("write batch at done=%d: %w", done, err)
+	}
+	return nil
 }
 
 // IsHalt reports whether err is (or wraps) a *HaltError. Convenience

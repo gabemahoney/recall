@@ -21,15 +21,31 @@ package upgrade
 //
 // # Resume
 //
-// SeekTo(done) is called once after construction. It computes item
-// and chunk cursors so the next Next() call yields the entry at
-// stream position `done` (0-based). Called with done=0 it is a no-op.
-// Called with done >= total it lands the enumerator at EOF.
+// ResumeAfter(key) is called once after construction, before any
+// Next() call, with the resume key saved in upgrade_state (b.7qq). It
+// sets the item and chunk cursors to the key's IDs, so the stream
+// continues with the items above key.ItemID, then the chunks above
+// key.ChunkID. A keyset seek: entries deleted below the key, or created
+// above the previous run's caps, between runs cannot shift it.
+//
+// SeekTo(done) is the positional fallback for a row saved before the
+// key existed (Done > 0, no key). It skips the first `done` entries of
+// the stream as it stands now, so it lands on the first entry not yet
+// re-embedded only if nothing below that position changed since the
+// count was saved; the engine's pre-flip coverage check (coverage.go)
+// re-embeds whatever such a seek skipped. Called with done=0 it is a
+// no-op. Called with done >= total it lands the enumerator at EOF.
+//
+// ResumeKey() reports the key covering every entry emitted so far
+// (and everything below the position the enumerator was resumed or
+// seeked to). The re-embed loop saves it with each batch's progress.
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
+
+	"github.com/gabemahoney/recall/internal/availability"
 )
 
 // EntryKind discriminates the two corpus row families the enumerator
@@ -90,6 +106,14 @@ type Enumerator struct {
 	// call loads a new page.
 	batch    []CorpusEntry
 	batchPos int
+
+	// emitted is the resume key covering every entry Next has returned
+	// and everything below the position ResumeAfter or SeekTo set:
+	// ItemID is the last item emitted (or the start position), ChunkID
+	// likewise. Unlike itemCursor / chunkCursor it never runs ahead to
+	// the end of a loaded page, so it is safe to save once the entries
+	// emitted so far have their vectors.
+	emitted availability.UpgradeResumeKey
 }
 
 // NewEnumerator builds an Enumerator over the snapshot bounded by
@@ -114,10 +138,52 @@ func NewEnumerator(db *sql.DB, maxItemID, maxChunkID int64, pageSize int) *Enume
 	}
 }
 
+// ResumeAfter positions the enumerator at a saved resume key (b.7qq):
+// the next Next() call emits the first item with ID > key.ItemID
+// (within the cap) or, past the items, the first chunk with
+// ID > key.ChunkID. Called once, before any Next() call, in place of
+// SeekTo. A key at or above a cap leaves that phase empty; the zero key
+// is the start of the stream.
+//
+// Item and chunk IDs are AUTOINCREMENT and never reused, so no entry
+// can appear at or below a key after it was saved: deletions below it
+// remove only entries already re-embedded, and entries created since
+// the previous run's caps were captured lie above it.
+func (e *Enumerator) ResumeAfter(key availability.UpgradeResumeKey) error {
+	if e == nil {
+		return fmt.Errorf("upgrade.Enumerator.ResumeAfter: nil enumerator")
+	}
+	if key.ItemID < 0 || key.ChunkID < 0 {
+		return fmt.Errorf("upgrade.Enumerator.ResumeAfter: key item=%d chunk=%d must be >= 0", key.ItemID, key.ChunkID)
+	}
+	e.itemCursor = key.ItemID
+	e.chunkCursor = key.ChunkID
+	e.emitted = key
+	return nil
+}
+
+// ResumeKey returns the resume key covering every entry Next has
+// emitted so far, and everything below the position ResumeAfter or
+// SeekTo set. Once the emitted entries' vectors have committed, saving
+// it lets a later run continue with exactly the entries not yet
+// emitted.
+func (e *Enumerator) ResumeKey() availability.UpgradeResumeKey {
+	if e == nil {
+		return availability.UpgradeResumeKey{}
+	}
+	return e.emitted
+}
+
 // SeekTo advances the enumerator past the first `skip` entries so the
 // next Next() call emits the entry at stream position `skip` (0-based).
 // Called once, before any Next() call — the enumerator holds no
 // buffered page yet so no in-flight batch state is discarded.
+//
+// SeekTo is the positional fallback for a saved row without a resume
+// key (see the file comment): it lands on the first entry not yet
+// re-embedded only if no entry below position `skip` was deleted, and
+// no item created, since the count was saved. ResumeAfter is the
+// keyed seek.
 //
 // SeekTo(0) is an explicit no-op (fresh entry). SeekTo(N) with N
 // larger than the corpus size lands the enumerator at EOF without
@@ -147,6 +213,12 @@ func (e *Enumerator) SeekTo(ctx context.Context, skip int) error {
 	if skip == 0 {
 		return nil
 	}
+
+	// Whatever the outcome, the skipped entries are the ones below the
+	// cursors, so the resume key starts there.
+	defer func() {
+		e.emitted = availability.UpgradeResumeKey{ItemID: e.itemCursor, ChunkID: e.chunkCursor}
+	}()
 
 	itemCount, err := countIDsLE(ctx, e.db, "items", e.maxItemID)
 	if err != nil {
@@ -215,9 +287,7 @@ func (e *Enumerator) Next(ctx context.Context) (CorpusEntry, bool, error) {
 		return CorpusEntry{}, false, fmt.Errorf("upgrade.Enumerator.Next: nil enumerator")
 	}
 	if e.batchPos < len(e.batch) {
-		ce := e.batch[e.batchPos]
-		e.batchPos++
-		return ce, true, nil
+		return e.emitNext(), true, nil
 	}
 
 	// Items phase: load next items page.
@@ -232,9 +302,7 @@ func (e *Enumerator) Next(ctx context.Context) (CorpusEntry, bool, error) {
 			e.batch = page
 			e.batchPos = 0
 			e.itemCursor = page[len(page)-1].ID
-			ce := e.batch[e.batchPos]
-			e.batchPos++
-			return ce, true, nil
+			return e.emitNext(), true, nil
 		}
 	}
 
@@ -253,9 +321,22 @@ func (e *Enumerator) Next(ctx context.Context) (CorpusEntry, bool, error) {
 	e.batch = page
 	e.batchPos = 0
 	e.chunkCursor = page[len(page)-1].ID
+	return e.emitNext(), true, nil
+}
+
+// emitNext returns the next entry of the loaded page and advances the
+// resume key past it. Entries come in ascending ID within each kind, so
+// the entry's ID is the key's new bound for its kind.
+func (e *Enumerator) emitNext() CorpusEntry {
 	ce := e.batch[e.batchPos]
 	e.batchPos++
-	return ce, true, nil
+	switch ce.Kind {
+	case EntryKindItem:
+		e.emitted.ItemID = ce.ID
+	case EntryKindChunk:
+		e.emitted.ChunkID = ce.ID
+	}
+	return ce
 }
 
 // NextBatch collects up to n consecutive entries. Returns an empty
@@ -296,30 +377,7 @@ func (e *Enumerator) loadItemsPage(ctx context.Context) ([]CorpusEntry, error) {
 		return nil, fmt.Errorf("upgrade: items page: %w", err)
 	}
 	defer rows.Close()
-
-	out := make([]CorpusEntry, 0, e.pageSize)
-	for rows.Next() {
-		var (
-			id     int64
-			text   string
-			source string
-			scope  sql.NullString
-		)
-		if err := rows.Scan(&id, &text, &source, &scope); err != nil {
-			return nil, fmt.Errorf("upgrade: items scan: %w", err)
-		}
-		s := ""
-		if scope.Valid {
-			s = scope.String
-		}
-		out = append(out, CorpusEntry{
-			Kind: EntryKindItem, ID: id, Text: text, Source: source, Scope: s,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("upgrade: items rows: %w", err)
-	}
-	return out, nil
+	return scanCorpusEntries(rows, EntryKindItem, e.pageSize)
 }
 
 func (e *Enumerator) loadChunksPage(ctx context.Context) ([]CorpusEntry, error) {
@@ -332,8 +390,17 @@ func (e *Enumerator) loadChunksPage(ctx context.Context) ([]CorpusEntry, error) 
 		return nil, fmt.Errorf("upgrade: chunks page: %w", err)
 	}
 	defer rows.Close()
+	return scanCorpusEntries(rows, EntryKindChunk, e.pageSize)
+}
 
-	out := make([]CorpusEntry, 0, e.pageSize)
+// scanCorpusEntries reads rows of (id, text, source, scope) as entries
+// of kind, in row order; a NULL scope reads as empty. sizeHint is the
+// expected row count. The enumerator's page loads and the coverage
+// check's loads of the entries it found missing (coverage.go) share it,
+// so both hand the re-embed the same text: an item's text, a chunk's
+// stored chunk_text (D3).
+func scanCorpusEntries(rows *sql.Rows, kind EntryKind, sizeHint int) ([]CorpusEntry, error) {
+	out := make([]CorpusEntry, 0, sizeHint)
 	for rows.Next() {
 		var (
 			id     int64
@@ -342,18 +409,14 @@ func (e *Enumerator) loadChunksPage(ctx context.Context) ([]CorpusEntry, error) 
 			scope  sql.NullString
 		)
 		if err := rows.Scan(&id, &text, &source, &scope); err != nil {
-			return nil, fmt.Errorf("upgrade: chunks scan: %w", err)
-		}
-		s := ""
-		if scope.Valid {
-			s = scope.String
+			return nil, fmt.Errorf("upgrade: %ss scan: %w", kind, err)
 		}
 		out = append(out, CorpusEntry{
-			Kind: EntryKindChunk, ID: id, Text: text, Source: source, Scope: s,
+			Kind: kind, ID: id, Text: text, Source: source, Scope: scope.String,
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("upgrade: chunks rows: %w", err)
+		return nil, fmt.Errorf("upgrade: %ss rows: %w", kind, err)
 	}
 	return out, nil
 }

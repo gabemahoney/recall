@@ -4,18 +4,25 @@ package upgrade
 // Covers the spec's acceptance criteria:
 //
 //   - argument-guard rejection (nil / empty / malformed config)
-//   - happy-path completion: every enumerated entry gets a new-model
-//     vec0 row; durable Done ends exactly at Total; each Progress
-//     tick is monotonic and bounded by Total
+//   - happy-path completion, fresh and resumed after a saved key: every
+//     enumerated entry is embedded once, in order, and gets a
+//     new-model vec0 row; each batch is followed by exactly one
+//     progress write recording the target model, the running Done
+//     (ending at Total) and the resume key of the batch (b.7qq): the
+//     last item and chunk the batch held, never the end of the
+//     enumerator's loaded page
 //   - D1 batch-size ceiling: BatchSize > MaxBatchSize is clamped
 //     silently, so no Embed call ever carries > 32 texts
 //   - TEI failure at the first batch halts with HaltError, preserves
 //     Done, and writes no vec0 rows
-//   - TEI failure at batch K halts with HaltError.Done = K*batchSize;
-//     resume with a healthy embedder completes the pass; combined
-//     vec0 population is exactly the corpus under the new model
-//   - store-write failure surfaces as a non-HaltError with Done
-//     preserved (idempotence backstop)
+//   - TEI failure at batch K halts with HaltError.Done = K*batchSize
+//     and the durable resume key at the K-th batch's last entry;
+//     resume from that key with a healthy embedder completes the pass;
+//     combined vec0 population is exactly the corpus under the new
+//     model
+//   - store-write failure surfaces as a non-HaltError with Done and
+//     the resume key left at the last committed batch: no progress
+//     write follows the failed batch (idempotence backstop)
 //   - old-model rows in vec0 are byte-identical before and after the
 //     upgrade pass (SR-1.4 coexistence guarantee — the flip is a
 //     separate transaction, Task 3)
@@ -34,6 +41,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"testing"
 
@@ -148,15 +156,18 @@ func enterAndBuildEnumerator(t *testing.T, s *store.Store, initialDone int) (Ent
 // Recording ProgressWriter and controlled Embedder — deterministic fault seams
 // -----------------------------------------------------------------------------
 
-// progressTick records one SetInProgress call; tests assert on the
-// full sequence to prove monotonicity and per-batch cadence.
+// progressTick records one SetInProgressAt call; tests assert on the
+// full sequence to prove monotonicity, per-batch cadence and the
+// resume key each write saves.
 type progressTick struct {
-	done  int
-	total int
+	target string
+	done   int
+	total  int
+	key    availability.UpgradeResumeKey
 }
 
 // recordingProgress is a ProgressWriter that appends every
-// SetInProgress into calls. failAt = -1 disables failure; otherwise
+// SetInProgressAt into calls. failAt = -1 disables failure; otherwise
 // the (failAt+1)th call returns errProgressPublish so the caller can
 // prove ReEmbed surfaces publisher errors without a HaltError wrap.
 //
@@ -172,13 +183,13 @@ type recordingProgress struct {
 
 var errProgressPublish = errors.New("recordingProgress: injected publish failure")
 
-func (r *recordingProgress) SetInProgress(done, total int) error {
-	r.calls = append(r.calls, progressTick{done: done, total: total})
+func (r *recordingProgress) SetInProgressAt(target string, done, total int, key availability.UpgradeResumeKey) error {
+	r.calls = append(r.calls, progressTick{target: target, done: done, total: total, key: key})
 	if r.failAt >= 0 && len(r.calls) > r.failAt {
 		return errProgressPublish
 	}
 	if r.tee != nil {
-		return r.tee.SetInProgress(done, total)
+		return r.tee.SetInProgressAt(target, done, total, key)
 	}
 	return nil
 }
@@ -204,12 +215,23 @@ func (c *controlledEmbedder) Embed(ctx context.Context, texts []string) ([][]flo
 	return c.delegate.Embed(ctx, texts)
 }
 
-// failingWriter is a UpgradeEmbeddingsWriter that always errors. Used
-// to prove Done never advances when the vec0 commit fails.
-type failingWriter struct{ err error }
+// failingWriter is a UpgradeEmbeddingsWriter that passes its first
+// `passes` batches to delegate and fails every later one with err (the
+// zero passes fails from the first). Used to prove neither Done nor the
+// resume key advances past a batch whose vec0 commit failed.
+type failingWriter struct {
+	delegate UpgradeEmbeddingsWriter
+	passes   int
+	calls    int
+	err      error
+}
 
 func (f *failingWriter) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) error {
-	return f.err
+	f.calls++
+	if f.calls > f.passes {
+		return f.err
+	}
+	return f.delegate.WriteUpgradeEmbeddings(ctx, modelID, entries)
 }
 
 // -----------------------------------------------------------------------------
@@ -234,25 +256,26 @@ func countEmbeddingsByModel(t *testing.T, s *store.Store, modelID string) int {
 // (target) model, sorted for stable comparison across runs.
 func betaRowKeys(t *testing.T, s *store.Store) []string {
 	t.Helper()
-	rows, err := s.DB().QueryContext(context.Background(),
-		`SELECT row_key FROM embeddings WHERE model_id = ? ORDER BY row_key ASC`,
-		testkit.UpgradeFakeModelIDBeta)
-	if err != nil {
-		t.Fatalf("query beta rows: %v", err)
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err != nil {
-			t.Fatalf("scan row_key: %v", err)
+	return rowKeysByModel(t, s, testkit.UpgradeFakeModelIDBeta)
+}
+
+// idsIn returns the ids in (after, upTo], in their order.
+func idsIn(ids []int64, after, upTo int64) []int64 {
+	var out []int64
+	for _, id := range ids {
+		if id > after && id <= upTo {
+			out = append(out, id)
 		}
-		out = append(out, k)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("rows.Err: %v", err)
 	}
 	return out
+}
+
+// progressFunc adapts a function to ProgressWriter, as a tee that
+// observes the store at each progress write.
+type progressFunc func(target string, done, total int, key availability.UpgradeResumeKey) error
+
+func (f progressFunc) SetInProgressAt(target string, done, total int, key availability.UpgradeResumeKey) error {
+	return f(target, done, total, key)
 }
 
 // seedOldModelEmbedding writes one Embedding under the currently-active
@@ -390,98 +413,128 @@ func TestReEmbed_AlreadyComplete_NoOp(t *testing.T) {
 func res_or_zero() int { return 0 }
 
 // -----------------------------------------------------------------------------
-// Happy path — full corpus, monotonic progress, all Beta rows written
+// Happy path — full corpus, per-batch progress and resume key, all Beta rows written
 // -----------------------------------------------------------------------------
 
-// TestReEmbed_HappyPath_CoversEveryEntry pins the load-bearing
-// success shape: every enumerated entry gets a vec0 row tagged with
-// the new model; durable Done ends exactly at Total; progress ticks
-// are monotonically non-decreasing and bounded by Total; each entry's
-// text appears exactly once in the fake's CallLog.
+// TestReEmbed_HappyPath_CoversEveryEntry pins the load-bearing success
+// shape, for a fresh pass and for one resumed after a saved key: every
+// entry the pass emits is embedded exactly once, in enumeration order
+// (items, then chunks, each ascending), and gets a vec0 row under the
+// target. Each batch is followed by exactly one progress write (b.7qq)
+// saving the target, the running Done (ending at Total) and the resume
+// key of that batch: the last item and the last chunk the pass has
+// embedded. The batch (2) is smaller than the enumerator's page
+// (tPageSize = 3), so a key taken from the page instead would run ahead
+// of the committed batch and a resume from it would skip the entries
+// between. Each write follows its batch's commit, so in this setup,
+// where nothing edits or deletes an entry during the pass, every entry
+// the pass emitted at or below the key has a target vector when the
+// write is saved. The durable row ends at Total with the last key.
 func TestReEmbed_HappyPath_CoversEveryEntry(t *testing.T) {
-	s := openReembedStore(t)
 	const nItems, nChunks = 5, 3
-	var itemTexts []string
-	for i := 0; i < nItems; i++ {
-		txt := fmt.Sprintf("item-text-%d", i)
-		itemTexts = append(itemTexts, txt)
-		seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), txt)
+	type wantTick struct {
+		done        int
+		item, chunk int // indexes into the seeded IDs; -1 = the start key's
 	}
-	var chunkTexts []string
-	for i := 0; i < nChunks; i++ {
-		txt := fmt.Sprintf("chunk-text-%d", i)
-		chunkTexts = append(chunkTexts, txt)
-		seedChunkDB(t, s.DB(), txt)
-	}
+	for _, tc := range []struct {
+		name  string
+		start int // seeded items already done; the pass resumes after the start-th item (0 = fresh)
+		ticks []wantTick
+	}{
+		{"fresh pass", 0, []wantTick{
+			{2, 1, -1}, {4, 3, -1}, {6, 4, 0}, {8, 4, 2},
+		}},
+		{"pass resumed after a saved key", 3, []wantTick{
+			{5, 4, -1}, {7, 4, 1}, {8, 4, 2},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t)
+			var items, chunks []int64
+			var texts []string // in enumeration order
+			for i := 0; i < nItems; i++ {
+				txt := fmt.Sprintf("item-text-%d", i)
+				items, texts = append(items, seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), txt)), append(texts, txt)
+			}
+			for i := 0; i < nChunks; i++ {
+				txt := fmt.Sprintf("chunk-text-%d", i)
+				chunks, texts = append(chunks, seedChunkDB(t, s.DB(), txt)), append(texts, txt)
+			}
+			res, e := enterAndBuildEnumerator(t, s, 0)
+			var start availability.UpgradeResumeKey
+			if tc.start > 0 {
+				start = availability.UpgradeResumeKey{ItemID: items[tc.start-1]}
+				if err := e.ResumeAfter(start); err != nil {
+					t.Fatalf("ResumeAfter(%+v): %v", start, err)
+				}
+			}
+			// At each write, the entries this pass covered up to the
+			// key must already have their target vectors; the write
+			// then goes on to the durable row.
+			var uncovered []string
+			durable := availability.NewUpgradeStateWriter(s.DB())
+			prog := &recordingProgress{failAt: -1, tee: progressFunc(
+				func(target string, done, total int, key availability.UpgradeResumeKey) error {
+					gotItems, gotChunks := vectorIDsByModel(t, s, testkit.UpgradeFakeModelIDBeta)
+					for _, id := range idsIn(items, start.ItemID, key.ItemID) {
+						if !slices.Contains(gotItems, id) {
+							uncovered = append(uncovered, fmt.Sprintf("item %d at done=%d", id, done))
+						}
+					}
+					for _, id := range idsIn(chunks, start.ChunkID, key.ChunkID) {
+						if !slices.Contains(gotChunks, id) {
+							uncovered = append(uncovered, fmt.Sprintf("chunk %d at done=%d", id, done))
+						}
+					}
+					return durable.SetInProgressAt(target, done, total, key)
+				})}
+			emb := newBetaEmbedder(t)
 
-	res, e := enterAndBuildEnumerator(t, s, 0)
-	emb := newBetaEmbedder(t)
-	prog := &recordingProgress{failAt: -1, tee: availability.NewUpgradeStateWriter(s.DB())}
-
-	err := ReEmbed(context.Background(), ReEmbedConfig{
-		Enumerator: e, Embedder: emb, Writer: s, Progress: prog,
-		NewModelID: testkit.UpgradeFakeModelIDBeta,
-		Total:      res.Total,
-		BatchSize:  3, // multiple batches
-	})
-	if err != nil {
-		t.Fatalf("ReEmbed: %v", err)
-	}
-
-	// Progress ticks: monotone non-decreasing, each ≤ Total, final == Total.
-	if len(prog.calls) == 0 {
-		t.Fatalf("no progress ticks — happy path must publish at least once")
-	}
-	prev := 0
-	for i, tk := range prog.calls {
-		if tk.total != res.Total {
-			t.Fatalf("tick %d Total = %d, want %d (stable across ticks)", i, tk.total, res.Total)
-		}
-		if tk.done < prev {
-			t.Fatalf("tick %d Done regressed: %d after %d", i, tk.done, prev)
-		}
-		if tk.done > res.Total {
-			t.Fatalf("tick %d Done = %d > Total = %d", i, tk.done, res.Total)
-		}
-		prev = tk.done
-	}
-	if prog.calls[len(prog.calls)-1].done != res.Total {
-		t.Fatalf("final tick Done = %d, want Total = %d",
-			prog.calls[len(prog.calls)-1].done, res.Total)
-	}
-
-	// CallLog: each item text and each chunk text once.
-	log := emb.CallLog()
-	if len(log) != len(itemTexts)+len(chunkTexts) {
-		t.Fatalf("CallLog len = %d, want %d", len(log), len(itemTexts)+len(chunkTexts))
-	}
-	counts := map[string]int{}
-	for _, tx := range log {
-		counts[tx]++
-	}
-	for _, tx := range itemTexts {
-		if counts[tx] != 1 {
-			t.Fatalf("item text %q appeared %d times, want 1", tx, counts[tx])
-		}
-	}
-	for _, tx := range chunkTexts {
-		if counts[tx] != 1 {
-			t.Fatalf("chunk text %q appeared %d times, want 1", tx, counts[tx])
-		}
-	}
-
-	// vec0 population: one Beta row per enumerated entry.
-	if got := countEmbeddingsByModel(t, s, testkit.UpgradeFakeModelIDBeta); got != res.Total {
-		t.Fatalf("beta row count = %d, want %d", got, res.Total)
-	}
-
-	// Durable upgrade_state row published at Total.
-	row, err := availability.NewUpgradeStateReader(s.DB()).Read(context.Background())
-	if err != nil {
-		t.Fatalf("read upgrade_state: %v", err)
-	}
-	if row.Done != res.Total || row.Total != res.Total {
-		t.Fatalf("durable row = %+v, want Done=Total=%d", row, res.Total)
+			err := ReEmbed(context.Background(), ReEmbedConfig{
+				Enumerator: e, Embedder: emb, Writer: s, Progress: prog,
+				NewModelID:  testkit.UpgradeFakeModelIDBeta,
+				InitialDone: tc.start,
+				Total:       res.Total,
+				BatchSize:   2,
+			})
+			if err != nil {
+				t.Fatalf("ReEmbed: %v", err)
+			}
+			var want []progressTick
+			for _, w := range tc.ticks {
+				key := start
+				if w.item >= 0 {
+					key.ItemID = items[w.item]
+				}
+				if w.chunk >= 0 {
+					key.ChunkID = chunks[w.chunk]
+				}
+				want = append(want, progressTick{
+					target: testkit.UpgradeFakeModelIDBeta, done: w.done, total: res.Total, key: key,
+				})
+			}
+			if !slices.Equal(prog.calls, want) {
+				t.Errorf("progress writes = %+v;\nwant %+v", prog.calls, want)
+			}
+			if len(uncovered) > 0 {
+				t.Errorf("resume key saved over entries with no target vector yet: %q", uncovered)
+			}
+			if got := emb.CallLog(); !slices.Equal(got, texts[tc.start:]) {
+				t.Errorf("embedded %q; want %q, each once, in enumeration order", got, texts[tc.start:])
+			}
+			gotItems, gotChunks := vectorIDsByModel(t, s, testkit.UpgradeFakeModelIDBeta)
+			if !slices.Equal(gotItems, items[tc.start:]) || !slices.Equal(gotChunks, chunks) {
+				t.Errorf("target vectors = items %v chunks %v; want items %v chunks %v",
+					gotItems, gotChunks, items[tc.start:], chunks)
+			}
+			wantRow := availability.UpgradeStateRow{
+				InProgress: true, Done: res.Total, Total: res.Total, TargetModelID: testkit.UpgradeFakeModelIDBeta,
+				HasResumeKey: true, ResumeKey: want[len(want)-1].key,
+			}
+			if row := readStateRow(t, s.DB()); row != wantRow {
+				t.Errorf("durable row = %+v; want %+v", row, wantRow)
+			}
+		})
 	}
 }
 
@@ -518,15 +571,17 @@ func TestReEmbed_BatchSizeClampedToMax(t *testing.T) {
 	}
 }
 
-// sizeSniffer records the largest texts-slice length any Embed call
-// carries, so a caller that busts the D1 ceiling is caught here rather
-// than in a slow TEI backpressure symptom.
+// sizeSniffer records the texts-slice length of each Embed call, in
+// call order, and the largest, so a caller that busts the D1 ceiling is
+// caught here rather than in a slow TEI backpressure symptom.
 type sizeSniffer struct {
 	delegate Embedder
 	maxSeen  int
+	sizes    []int
 }
 
 func (s *sizeSniffer) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	s.sizes = append(s.sizes, len(texts))
 	if len(texts) > s.maxSeen {
 		s.maxSeen = len(texts)
 	}
@@ -587,15 +642,17 @@ func TestReEmbed_TEIFailureFirstBatch_HaltDonePreserved(t *testing.T) {
 
 // TestReEmbed_TEIFailsAtBatchK_ResumeCompletes pins the load-bearing
 // resume acceptance: after N successful batches the embedder halts;
-// durable Done = N*batchSize; a resume with a healthy embedder and a
-// SeekTo(done) enumerator completes the pass; the combined vec0
-// population under the new model equals Total exactly (no
-// double-embed / no missing entry).
+// durable Done = N*batchSize and the durable resume key is the last
+// entry of batch N; a resume with a healthy embedder and an enumerator
+// resumed after that key (as the engine resumes) completes the pass;
+// the combined vec0 population under the new model equals Total
+// exactly (no double-embed / no missing entry).
 func TestReEmbed_TEIFailsAtBatchK_ResumeCompletes(t *testing.T) {
 	s := openReembedStore(t)
 	const nItems = 8
+	var ids []int64
 	for i := 0; i < nItems; i++ {
-		seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
+		ids = append(ids, seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
 	}
 	res, e := enterAndBuildEnumerator(t, s, 0)
 	const batch = 2
@@ -629,11 +686,17 @@ func TestReEmbed_TEIFailsAtBatchK_ResumeCompletes(t *testing.T) {
 	if row.Done != successBatches*batch {
 		t.Fatalf("durable Done after phase1 = %d, want %d", row.Done, successBatches*batch)
 	}
+	wantKey := availability.UpgradeResumeKey{ItemID: ids[successBatches*batch-1]}
+	if !row.HasResumeKey || row.ResumeKey != wantKey || row.TargetModelID != testkit.UpgradeFakeModelIDBeta {
+		t.Fatalf("durable row after phase1 = %+v; want target %q and resume key %+v",
+			row, testkit.UpgradeFakeModelIDBeta, wantKey)
+	}
 
-	// Phase 2 — fresh healthy embedder, enumerator SeekTo(durable done).
+	// Phase 2 — fresh healthy embedder, enumerator resumed after the
+	// durable key.
 	e2 := NewEnumerator(s.DB(), res.MaxItemID, res.MaxChunkID, tPageSize)
-	if err := e2.SeekTo(context.Background(), row.Done); err != nil {
-		t.Fatalf("SeekTo(%d): %v", row.Done, err)
+	if err := e2.ResumeAfter(row.ResumeKey); err != nil {
+		t.Fatalf("ResumeAfter(%+v): %v", row.ResumeKey, err)
 	}
 	phase2 := newBetaEmbedder(t)
 	err = ReEmbed(context.Background(), ReEmbedConfig{
@@ -686,32 +749,61 @@ func TestReEmbed_TEIFailsAtBatchK_ResumeCompletes(t *testing.T) {
 // TestReEmbed_WriterFailure_NotHaltDonePreserved covers the discipline
 // note in reembed.go: a store-side write error is NOT wrapped in
 // HaltError — the two failure classes are distinguishable via IsHalt.
-// Done must not advance because the vec0 rows did not land.
+// Neither Done nor the resume key may advance past the batch whose vec0
+// rows did not land: the progress writes are exactly those of the
+// batches committed before it (none when the first batch fails), and
+// the durable row keeps the last one's.
 func TestReEmbed_WriterFailure_NotHaltDonePreserved(t *testing.T) {
-	s := openReembedStore(t)
-	seedItemDB(t, s.DB(), "it-a", "a")
-	seedItemDB(t, s.DB(), "it-b", "b")
-	res, e := enterAndBuildEnumerator(t, s, 0)
+	for _, tc := range []struct {
+		name   string
+		passes int // batches committed before the failing one
+	}{
+		{"first batch fails", 0},
+		{"second batch fails", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t)
+			var ids []int64
+			for i := 0; i < 4; i++ {
+				ids = append(ids, seedItemDB(t, s.DB(), fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
+			}
+			res, e := enterAndBuildEnumerator(t, s, 0)
 
-	prog := &recordingProgress{failAt: -1}
-	err := ReEmbed(context.Background(), ReEmbedConfig{
-		Enumerator: e, Embedder: newBetaEmbedder(t),
-		Writer:     &failingWriter{err: errors.New("simulated commit error")},
-		Progress:   prog,
-		NewModelID: testkit.UpgradeFakeModelIDBeta,
-		Total:      res.Total, BatchSize: 2,
-	})
-	if err == nil {
-		t.Fatalf("writer failure not surfaced")
-	}
-	if IsHalt(err) {
-		t.Fatalf("writer failure classified as HaltError: %v", err)
-	}
-	if len(prog.calls) != 0 {
-		t.Fatalf("progress advanced despite writer failure: %+v", prog.calls)
-	}
-	if got := countEmbeddingsByModel(t, s, testkit.UpgradeFakeModelIDBeta); got != 0 {
-		t.Fatalf("beta rows landed via failing writer: %d", got)
+			prog := &recordingProgress{failAt: -1, tee: availability.NewUpgradeStateWriter(s.DB())}
+			err := ReEmbed(context.Background(), ReEmbedConfig{
+				Enumerator: e, Embedder: newBetaEmbedder(t),
+				Writer:     &failingWriter{delegate: s, passes: tc.passes, err: errors.New("simulated commit error")},
+				Progress:   prog,
+				NewModelID: testkit.UpgradeFakeModelIDBeta,
+				Total:      res.Total, BatchSize: 2,
+			})
+			if err == nil {
+				t.Fatalf("writer failure not surfaced")
+			}
+			if IsHalt(err) {
+				t.Fatalf("writer failure classified as HaltError: %v", err)
+			}
+			wantRow := availability.UpgradeStateRow{
+				InProgress: true, Total: res.Total, TargetModelID: testkit.UpgradeFakeModelIDBeta,
+			}
+			var want []progressTick
+			if tc.passes > 0 {
+				key := availability.UpgradeResumeKey{ItemID: ids[2*tc.passes-1]}
+				want = []progressTick{{
+					target: testkit.UpgradeFakeModelIDBeta, done: 2 * tc.passes, total: res.Total, key: key,
+				}}
+				wantRow.Done, wantRow.HasResumeKey, wantRow.ResumeKey = 2*tc.passes, true, key
+			}
+			if !slices.Equal(prog.calls, want) {
+				t.Errorf("progress writes = %+v; want %+v (none after the failed batch)", prog.calls, want)
+			}
+			if row := readStateRow(t, s.DB()); row != wantRow {
+				t.Errorf("durable row = %+v; want %+v", row, wantRow)
+			}
+			if got := countEmbeddingsByModel(t, s, testkit.UpgradeFakeModelIDBeta); got != 2*tc.passes {
+				t.Errorf("beta rows = %d; want %d (the committed batches only)", got, 2*tc.passes)
+			}
+		})
 	}
 }
 
