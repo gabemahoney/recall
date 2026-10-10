@@ -26,6 +26,12 @@ package main
 //   - A legacy client initializes, asking 2025-11-25 or 2026-07-28. The
 //     bridge negotiates 2025-11-25 either way, and no result carries
 //     resultType: what a legacy client gets is relayed untouched.
+//   - The bridge's oversized-call refusal (b.f43), with serve down so it
+//     can be neither serve's answer nor the unavailable error: a
+//     2026-07-28 client gets a valid CallToolResult with resultType
+//     "complete" and the bridge's serverInfo in _meta; both legacy
+//     clients get it with no resultType. Whether a call is refused, and
+//     that it is not forwarded, is mcpstdio_test.go's.
 //   - withCompleteResultType: resultType "complete" is the only change to
 //     a result, and a resultType already there is kept.
 //   - serve's own Streamable HTTP surface, asked by a 2026-07-28 client:
@@ -457,6 +463,116 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMCPStdio_OversizedCallRefusalPerProtocolRevision pins the labelling
+// of the bridge's oversized-call refusal (b.f43), like every other result
+// (b.tzh). A tools/call whose upstream request would exceed
+// mcp.MaxRequestBytes (sizedArgs) is sent through the bridge with serve
+// down, so the mcp.RequestTooLargeText tool error it gets is the bridge's
+// own, neither serve's answer nor the unavailable error, and no dial
+// starts.
+//
+//   - A 2026-07-28 client gets a valid CallToolResult of the revision,
+//     resultType "complete", whose _meta carries the bridge's serverInfo,
+//     the one its server declares (bridgeServerInfo).
+//   - A legacy client asking 2025-11-25, and one asking 2026-07-28 that
+//     negotiates 2025-11-25, get it with no resultType.
+func TestMCPStdio_OversizedCallRefusalPerProtocolRevision(t *testing.T) {
+	isolate(t)
+	schemas := loadSpecSchemas(t)
+	downPort := pickClosedLoopbackPort(t)
+	want := bridgeServerInfo(t)
+	tool := mcp.StatusToolName
+	args, _ := sizedArgs(t, tool, sizedASCII, mcp.MaxRequestBytes+1)
+
+	cases := []struct {
+		name string
+		// asks is the revision a legacy client asks for in initialize; ""
+		// is a 2026-07-28 client, which never initializes.
+		asks string
+	}{
+		{"2026-07-28 client", ""},
+		{"legacy client asking 2025-11-25", legacyProtocolVersion},
+		{"legacy client asking 2026-07-28", specRevision},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := launchStdioBridge(t, downPort, "")
+			c := dialRawStdio(t, b, tc.asks == "", schemas)
+			c.open(t, tc.asks)
+
+			what := "oversized tools/call " + tool
+			raw := c.result(t, what, "tools/call", specCallToolResult, map[string]any{"name": tool, "arguments": args})
+			var res toolResult
+			decodeResult(t, what, raw, &res)
+			if !res.IsError || res.text() != mcp.RequestTooLargeText {
+				t.Fatalf("%s: result (is_error %v) %q; want the bridge's %q tool error", what, res.IsError, res.text(), mcp.RequestTooLargeText)
+			}
+			if tc.asks == "" {
+				got := resultServerInfo(t, raw)
+				if got == nil || got.Name != want.Name || got.Version != want.Version {
+					t.Errorf("%s: _meta %s = %+v; want the bridge's %+v\n%s", what, sdk.MetaKeyServerInfo, got, want, raw)
+				}
+			}
+
+			if err := b.closeStdin(t); err != nil {
+				t.Errorf("runMCPStdio returned %v after its stdin closed; want nil (exit 0)", err)
+			}
+			if got := b.transitions(); !slices.Equal(got, []string{bridgeStartupText}) {
+				t.Errorf("stderr transitions = %q; want only the startup line (the refusal dials nothing)", got)
+			}
+		})
+	}
+}
+
+// bridgeServerInfo returns the implementation the bridge's own server
+// declares (newBridgeServer), read through an in-memory client session,
+// so no name or version is retyped here. The upstream it is built on is
+// never asked to dial.
+func bridgeServerInfo(t *testing.T) *sdk.Implementation {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), bridgeWaitDeadline)
+	defer cancel()
+	upCtx, stop := context.WithCancel(ctx)
+	up := newUpstream(upCtx, loopbackMCPEndpoint(pickClosedLoopbackPort(t)), "", io.Discard)
+	defer func() {
+		stop()
+		up.stop()
+	}()
+	ct, st := sdk.NewInMemoryTransports()
+	ss, err := newBridgeServer(up).Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("connect the bridge's server in memory: %v", err)
+	}
+	defer ss.Close()
+	cs, err := sdk.NewClient(&sdk.Implementation{Name: "b-f43-probe", Version: "1"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("connect to the bridge's server in memory: %v", err)
+	}
+	defer cs.Close()
+	info := cs.InitializeResult().ServerInfo
+	if info == nil || info.Name == "" {
+		t.Fatalf("the bridge's server declares no serverInfo")
+	}
+	return info
+}
+
+// resultServerInfo returns the serverInfo in result's _meta, or nil when
+// there is none.
+func resultServerInfo(t *testing.T, result json.RawMessage) *sdk.Implementation {
+	t.Helper()
+	var fields struct {
+		Meta map[string]json.RawMessage `json:"_meta"`
+	}
+	decodeResult(t, "result _meta", result, &fields)
+	raw, ok := fields.Meta[sdk.MetaKeyServerInfo]
+	if !ok {
+		return nil
+	}
+	info := new(sdk.Implementation)
+	decodeResult(t, "result _meta "+sdk.MetaKeyServerInfo, raw, info)
+	return info
 }
 
 // TestMCPStdio_CompleteResultTypeChangesNothingElse pins

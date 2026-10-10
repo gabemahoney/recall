@@ -950,11 +950,16 @@ func DialMCPHTTP(ctx context.Context, baseURL string) (*sdk.ClientSession, error
 }
 
 // dialMCP is DialMCPHTTP with the transport's HTTP client; nil keeps the
-// SDK default client.
+// SDK default client. Its session accepts response events up to
+// mcp.MaxResponseEventBytes, the explicit bound the recall mcp-stdio
+// bridge's upstream client also pins, so a test reads the largest Topic
+// page through DialMCPHTTP and DialMCPHTTPCaller under the bridge's limit
+// rather than whatever the SDK does with a zero MaxEventSize.
 func dialMCP(ctx context.Context, baseURL string, httpClient *http.Client) (*sdk.ClientSession, error) {
 	transport := &sdk.StreamableClientTransport{
-		Endpoint:   baseURL,
-		HTTPClient: httpClient,
+		Endpoint:     baseURL,
+		HTTPClient:   httpClient,
+		MaxEventSize: mcp.MaxResponseEventBytes,
 	}
 	client := sdk.NewClient(&sdk.Implementation{
 		Name:    "recall-testkit-surface",

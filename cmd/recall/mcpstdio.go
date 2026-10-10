@@ -27,8 +27,9 @@ package main
 // needs, see "Protocol revisions"). Consequently a hallucinated tool name is
 // forwarded to the resident process (which owns the authoritative
 // unknown-tool error, SR-4.4) rather than being rejected bridge-local,
-// and no local schema validation runs for tools/call. The shapes the
-// bridge still rejects locally without forwarding are exactly the
+// and no local schema validation runs for tools/call. Apart from an
+// oversized call, which the middleware refuses itself (see "Sizes"), the
+// shapes the bridge rejects locally without forwarding are exactly the
 // pre-dispatch shapes the SDK screens before the middleware runs:
 // malformed frames, unknown JSON-RPC methods, tools/call params that
 // fail to unmarshal, and, from a legacy client, calls before
@@ -43,9 +44,11 @@ package main
 //
 //   - tools/list is this binary's own list (mcp.Tools), never asked of
 //     the resident process, and is static (SR-5.2). A resident process
-//     running a different build may accept a different set; calls are
-//     forwarded by name either way, so the resident process stays the
-//     authority on what it accepts.
+//     running a different build may accept a different set. The bridge
+//     never rejects a tool by name, so the resident process stays the
+//     authority on tool names and arguments; the bridge answers a call
+//     itself only for reasons unrelated to the tool it names (serve
+//     unreachable, or the request over serve's size limit).
 //   - the stdio client's initialize handshake is answered by the
 //     local server, so serverInfo/capabilities are the bridge's, not
 //     upstream's (SR-5.1). Parity binds tool results only.
@@ -59,6 +62,9 @@ package main
 //     client's handshake. Tool arguments and results are unaffected.
 //   - while no resident process answers, tools/call gets a bridge-local
 //     result (see "Availability posture"), not a forwarded one.
+//   - a tools/call whose upstream request would exceed serve's request
+//     limit gets a bridge-local result, the mcp.RequestTooLargeText tool
+//     error, and is not forwarded (see "Sizes").
 //   - a tools/call made under protocol revision 2026-07-28 or later gets
 //     the forwarded (or bridge-local) result with resultType "complete"
 //     added (see "Protocol revisions"). That is the only change the
@@ -90,8 +96,11 @@ package main
 // result itself: a tools/call whose _meta names revision
 // modernProtocolVersion or later — the rule the SDK uses to serve a request
 // under that revision — gets resultType "complete", which every recall tool
-// result is (no recall tool asks the client for input). A legacy request's
-// result is relayed untouched, so it stays byte-identical to serve's.
+// result is (no recall tool asks the client for input). The labelled
+// results are the forwarded result and the bridge's own two: the
+// unavailable result and the oversized-call refusal. A legacy request's
+// result is relayed untouched, so it stays byte-identical to serve's, and
+// the bridge's own results carry no resultType.
 //
 // # Availability posture
 //
@@ -105,7 +114,8 @@ package main
 //
 // Stdio serving starts at once: initialize and tools/list are answered
 // locally whatever the resident process's state. The upstream is dialled
-// lazily: the first tools/call starts a background dial loop
+// lazily: the first tools/call within serve's request limit (an oversized
+// one starts no dial, see below) starts a background dial loop
 // (upstream.run), which then runs until the bridge stops. It attaches to
 // the resident process, each attempt bounded by
 // DefaultUpstreamConnectTimeout, retrying with capped exponential
@@ -148,6 +158,37 @@ package main
 // budget for a session's event streams applies, never a negative
 // disable); the dial loop above is what outlives that budget.
 //
+// An oversized tools/call (see "Sizes") starts no dial: it is refused
+// before any session is acquired, so it neither starts the dial loop nor
+// waits for an attempt, even as the bridge's first call.
+//
+// # Sizes
+//
+// Serve accepts MCP request bodies up to mcp.MaxRequestBytes and refuses a
+// larger one with an HTTP 413 whose JSON-RPC error echoes the request's id,
+// so the bridge's SDK client would surface it as a call error naming the
+// limit and keep the session. The bridge still refuses such a call itself:
+// no body over the limit (16 MiB or more) is sent upstream, an oversized
+// first call never dials serve, and the refusal is an ordinary tool result,
+// labelled per protocol revision like any other. So:
+//
+//   - stdin frames are read with no size cap (the go-sdk stdio
+//     transport's negative MaxLineLength): a request at serve's limit plus
+//     its stdio framing must fit, and a larger one must still reach the
+//     forwarding middleware to be refused clearly rather than end the
+//     stdio connection;
+//   - before forwarding, callTool measures the upstream request the call
+//     would send (upstreamRequestSize, never less than the body sent) and
+//     refuses one over the limit itself with an IsError tool result
+//     carrying exactly mcp.RequestTooLargeText, the message serve's 413
+//     carries. It writes no stderr line, and since nothing reaches the
+//     resident process, no log row. Serve therefore accepts every body
+//     the bridge forwards;
+//   - the upstream client accepts response events up to
+//     mcp.MaxResponseEventBytes, set explicitly on every dial and redial
+//     rather than left to the SDK default, so the largest Topic page is
+//     delivered intact.
+//
 // # Caller declaration (SR-11.1, SR-11.5)
 //
 // The global --principal / --principal-env declaration is resolved once,
@@ -175,18 +216,21 @@ package main
 // # Dependency charter (SR-2.5)
 //
 // Bridge code lives under cmd/recall only. Imports are limited to the
-// go-sdk client/stdio transport API, internal/mcp (loopback and header
-// constants, and the tool list), cobra, and the standard library. All
+// go-sdk client/stdio transport API, internal/mcp (loopback, header and
+// size constants, the oversized-request text, and the tool list), cobra,
+// and the standard library. All
 // diagnostics go to stderr — stdout belongs exclusively to the stdio
 // MCP transport — and they are state transitions only (attached, lost,
 // unavailable, reattached), never one line per backoff attempt.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -235,11 +279,12 @@ func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Long: "Re-serve the MCP surface of a `recall serve` at 127.0.0.1:<--mcp-port> over this process's stdin/stdout, " +
 			"so a standard stdio MCP client (e.g. a `claude -p --mcp-config` command entry) drives the recall tools against live resident state. " +
 			"The bridge carries no tool logic of its own: it advertises the recall tool set built into this binary (the same list recall serve advertises) " +
-			"and forwards every tool call to the resident process. " +
+			"and forwards tool calls to the resident process by name, unchanged. " +
 			"Both processes must be given the same explicit --mcp-port (env: RECALL_STATE_DIR selects the shared state directory the resident process serves). " +
 			"The bridge starts serving on stdin/stdout at once, whether or not recall serve is running, and never exits because recall serve is unreachable: " +
-			"from the first tool call on it attaches in the background, retrying with backoff, and reattaches by itself when recall serve restarts, so the stdio client never has to reconnect. " +
-			"While recall serve is unreachable, a tool call returns a tool error saying recall serve is unavailable and the bridge is retrying. " +
+			"from the first forwarded tool call on it attaches in the background, retrying with backoff, and reattaches by itself when recall serve restarts, so the stdio client never has to reconnect. " +
+			"The bridge answers two kinds of tool call itself, without forwarding them: while recall serve is unreachable, a tool call returns a tool error saying recall serve is unavailable and the bridge is retrying; " +
+			"a tool call whose request would exceed recall serve's request size limit is refused with a tool error naming the limit, and never contacts recall serve. " +
 			"The bridge exits when its stdio client disconnects.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
@@ -265,7 +310,8 @@ func loopbackMCPEndpoint(port int) string {
 }
 
 // runMCPStdio serves the recall tool set over stdin/stdout at once and
-// attaches to the resident MCP surface from the first tools/call on,
+// attaches to the resident MCP surface from the first tools/call within
+// serve's request limit on (an oversized call is refused without dialling),
 // until the stdio client disconnects or ctx ends. An unreachable
 // resident process never ends it (see the file comment's "Availability
 // posture").
@@ -305,7 +351,12 @@ func runMCPStdio(ctx context.Context, mcpPort int, principal string, stderr io.W
 	// a dial the loop abandoned because nothing can cancel it (see the
 	// file comment's "Availability posture"); it holds nothing the exit
 	// needs.
-	err := local.Run(runCtx, &sdk.StdioTransport{})
+	// No frame-size cap on stdin (a negative MaxLineLength): a request at
+	// serve's limit plus its stdio framing must fit, and an oversized
+	// call must reach the forwarding middleware to get its clear refusal
+	// rather than end the stdio connection (see the file comment's
+	// "Sizes").
+	err := local.Run(runCtx, &sdk.StdioTransport{MaxLineLength: -1})
 	cancel()
 	up.stop()
 	return err
@@ -369,11 +420,13 @@ const (
 // non-empty principal is sent as the mcp.PrincipalHeader on every
 // request of the session.
 func connectUpstream(ctx context.Context, endpoint, principal string) (*sdk.ClientSession, error) {
-	client := sdk.NewClient(&sdk.Implementation{Name: "recall-mcp-stdio", Version: "1"}, nil)
+	client := sdk.NewClient(upstreamClientInfo(), nil)
 	// MaxRetries deliberately left at its zero value: the SDK's default
 	// per-session retry budget applies, and the dial loop outlives it
 	// (see the file comment's "Availability posture"). Do not set it.
-	transport := &sdk.StreamableClientTransport{Endpoint: endpoint}
+	// Response events up to the shared headroom, on every dial: the
+	// largest Topic page exceeds the SDK's default event size.
+	transport := &sdk.StreamableClientTransport{Endpoint: endpoint, MaxEventSize: mcp.MaxResponseEventBytes}
 	if principal != "" {
 		// Every session request goes through this client. No Timeout:
 		// like the SDK's default client, it must not sever the
@@ -393,11 +446,20 @@ func connectUpstream(ctx context.Context, endpoint, principal string) (*sdk.Clie
 	return client.Connect(connectCtx, transport, nil)
 }
 
+// upstreamClientInfo is the implementation the bridge's upstream client
+// declares: in its initialize handshake, and in the _meta a session on
+// revision modernProtocolVersion would add to every request (counted by
+// upstreamRequestSize).
+func upstreamClientInfo() *sdk.Implementation {
+	return &sdk.Implementation{Name: "recall-mcp-stdio", Version: "1"}
+}
+
 // upstream owns the bridge's session with the resident process: the
 // dial loop (run) that attaches and reattaches it, and the forwarding of
 // tool calls over it (callTool). The loop starts with the first
-// tools/call and then runs until the bridge stops. It is safe for
-// concurrent tool calls.
+// tools/call within serve's request limit (callTool refuses an oversized
+// one before acquiring a session) and then runs until the bridge stops.
+// It is safe for concurrent tool calls.
 type upstream struct {
 	// ctx is the bridge's run context: the dial loop stops when it ends.
 	// Held here because the loop starts lazily, from a tool call whose
@@ -752,12 +814,21 @@ func (u *upstream) acquire(ctx context.Context) *upstreamConn {
 
 // callTool forwards one tools/call (only name and the verbatim raw
 // arguments) to the resident process and returns its answer unchanged:
-// its result, or the JSON-RPC error object it answered with. A call that
-// fails at the connection level drops the session and is retried once on
-// a fresh one. With no session to be had it returns the
+// its result, or the JSON-RPC error object it answered with. A call whose
+// upstream request would exceed mcp.MaxRequestBytes (upstreamRequestSize)
+// returns early with the requestTooLarge tool error instead: it is never
+// forwarded, and the check runs before any session is acquired, so it
+// starts no dial, waits for none and never reaches the resident process.
+// A call that fails at the connection level drops the session and is
+// retried once on a fresh one. With no session to be had it returns the
 // upstreamUnavailableText tool error. Only the caller's own cancellation
 // returns any other error.
 func (u *upstream) callTool(ctx context.Context, name string, args json.RawMessage) (*sdk.CallToolResult, error) {
+	// A measure that cannot be taken (arguments the SDK cannot encode)
+	// leaves the call to fail in the forward exactly as it did before.
+	if size, err := upstreamRequestSize(name, args); err == nil && size > mcp.MaxRequestBytes {
+		return requestTooLarge(), nil
+	}
 	var cause error
 	for range 2 {
 		conn := u.acquire(ctx)
@@ -786,6 +857,85 @@ func (u *upstream) callTool(ctx context.Context, name string, args json.RawMessa
 		return nil, err
 	}
 	return u.unavailable(cause), nil
+}
+
+// requestTooLarge is the bridge-local tool error an oversized tools/call
+// gets: IsError set and one text content holding exactly
+// mcp.RequestTooLargeText, the message serve's own 413 carries. Like the
+// unavailable result it is a tool error, so the model sees it; it echoes
+// no argument, tool name, size or caller value.
+func requestTooLarge() *sdk.CallToolResult {
+	return &sdk.CallToolResult{
+		IsError: true,
+		Content: []sdk.Content{&sdk.TextContent{Text: mcp.RequestTooLargeText}},
+	}
+}
+
+// widestRequestID stands in, in upstreamRequestSize, for the request id
+// the client session assigns at send time: a positive int64 counter, so
+// at most 19 digits on the wire. As a JSON string of 19 digits it encodes
+// to 21 bytes, never fewer than the real id and at most 20 more.
+var widestRequestID = func() jsonrpc.ID {
+	id, err := jsonrpc.MakeID(strconv.FormatInt(math.MaxInt64, 10))
+	if err != nil {
+		// A string is always a valid id.
+		panic("mcp-stdio: make the widest request id: " + err.Error())
+	}
+	return id
+}()
+
+// upstreamRequestSize measures, in bytes, the upstream POST body the
+// bridge's client session would send for a tools/call of name with the
+// raw arguments args. That body is the JSON-RPC request the go-sdk
+// (v1.8.0) writes for the call, encoded the way it encodes one
+// (jsonrpc.EncodeMessage over params marshalled without HTML escaping, so
+// the raw arguments cross compacted). The params are the ones callTool
+// forwards — name and the verbatim arguments, no inbound _meta — plus the
+// _meta a session on revision modernProtocolVersion adds to every request
+// (protocol version, client info and client capabilities).
+//
+// The measure is never smaller than the body actually sent, and exceeds
+// it by at most a small allowance:
+//
+//   - the request id is assigned at send time, so the widest one is
+//     counted (widestRequestID): at most 20 bytes more;
+//   - the session's _meta is counted whatever revision the session
+//     negotiated; serve's handler negotiates an older one, whose session
+//     adds no _meta, so against serve the count is about 240 bytes more
+//     in all.
+//
+// So every call the bridge forwards fits serve's limit, and only a call
+// within that allowance of the limit is refused though it would have fit.
+func upstreamRequestSize(name string, args json.RawMessage) (int, error) {
+	caps := &sdk.ClientCapabilities{RootsV2: &sdk.RootCapabilities{ListChanged: true}}
+	// The go-sdk's default client capabilities (a client given no
+	// options, as connectUpstream's is) and their wire form: roots with
+	// listChanged. The deprecated field is the one that encodes.
+	caps.Roots.ListChanged = true
+	params := &sdk.CallToolParams{
+		Meta: sdk.Meta{
+			sdk.MetaKeyProtocolVersion:    modernProtocolVersion,
+			sdk.MetaKeyClientInfo:         upstreamClientInfo(),
+			sdk.MetaKeyClientCapabilities: caps,
+		},
+		Name:      name,
+		Arguments: args,
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(params); err != nil {
+		return 0, err
+	}
+	body, err := jsonrpc.EncodeMessage(&jsonrpc.Request{
+		ID:     widestRequestID,
+		Method: "tools/call",
+		Params: bytes.TrimRight(buf.Bytes(), "\n"),
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(body), nil
 }
 
 // servedError returns the JSON-RPC error object the resident process
@@ -870,9 +1020,11 @@ func newBridgeServer(up *upstream) *sdk.Server {
 }
 
 // forwardCallToolMiddleware returns a receiving middleware for the local
-// bridge server that forwards every tools/call upstream and lets all
-// other methods (initialize, tools/list, …) fall through to the local
-// handler chain untouched.
+// bridge server that hands every tools/call to upstream.callTool, which
+// forwards it upstream unless its upstream request would exceed serve's
+// request limit (then it refuses the call itself, see the file comment's
+// "Sizes"), and lets all other methods (initialize, tools/list, …) fall
+// through to the local handler chain untouched.
 //
 // It runs OUTERMOST in the receiving chain (registered after the SDK's
 // own middleware), so tools/call is intercepted before the SDK dispatches
@@ -888,7 +1040,9 @@ func newBridgeServer(up *upstream) *sdk.Server {
 // dropped per this file's "Accepted deviations" header; it is read only to
 // tell which protocol revision the call was made under, and a call made
 // under modernProtocolVersion or later gets its result labelled with
-// resultType "complete" (see the file comment's "Protocol revisions").
+// resultType "complete" (see the file comment's "Protocol revisions"). The
+// bridge's own results — the unavailable result and the oversized-call
+// refusal, both returned by upstream.callTool — are labelled the same way.
 func forwardCallToolMiddleware(up *upstream) sdk.Middleware {
 	return func(next sdk.MethodHandler) sdk.MethodHandler {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {

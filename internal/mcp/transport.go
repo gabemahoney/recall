@@ -8,7 +8,8 @@
 //     host is hard-coded to 127.0.0.1, so no operator flag, config
 //     file, or environment variable can move the listener off-host;
 //   - mount go-sdk's NewStreamableHTTPHandler (returning the shared
-//     newSDKServer handle) on an http.Server so every HTTP session
+//     newSDKServer handle), behind serve's own request-size check (see
+//     "Request size"), on an http.Server so every HTTP session
 //     is multiplexed by the SDK's own Streamable HTTP machinery —
 //     no per-connection accept loop, no local listener file;
 //   - close readyCh once the listener is bound (SR-7.2 readiness
@@ -17,6 +18,54 @@
 //   - serve until the caller's ctx is cancelled or Shutdown is
 //     called; on shutdown drain in-flight sessions cleanly, honoring
 //     ctx as the drain deadline.
+//
+// # Request size
+//
+// Serve accepts MCP request bodies of up to MaxRequestBytes. It reads
+// and size-checks each body itself (CheckRequestSize), at most the
+// limit plus one byte, before the SDK handler sees it, and a body over
+// the limit gets HTTP 413 with a JSON-RPC 2.0 error whose message is
+// RequestTooLargeText. Serve does the check itself so that the refusal
+// is an error a client can read and that names the limit; the SDK's own
+// check answers with a plain-text 413 ("request body exceeds <n>
+// bytes") that an MCP client surfaces as a bare transport failure. The
+// SDK's limit is therefore disabled on purpose (a negative
+// StreamableHTTPOptions.MaxRequestBodyBytes), so its plain-text 413 can
+// never be sent: every body reaching the SDK has already passed this
+// check.
+//
+// The error is code -32600 (Invalid Request). Its id is the request's
+// own JSON-RPC id when one can be read unambiguously from the bytes
+// already read, and null otherwise (JSON-RPC 2.0 answers a request whose
+// id cannot be determined with a null id). The bytes already read are the
+// limit plus one byte, except for a body whose declared length is already
+// over the limit:
+//
+//   - if the request carries Expect: 100-continue, none of it is read and
+//     the id is null. The client is still waiting for leave to send the
+//     body, and the first read of it is that leave: Go's server answers
+//     100 Continue, the client uploads the whole body, and the server
+//     closes the connection after the refusal, so the client gets a
+//     connection reset instead of the 413. Refusing before any read means
+//     the client never sends the body and does get the 413. go-sdk never
+//     sends Expect, so its clients take the next branch;
+//   - otherwise only the first idPrefixBytes are read, to look for the id,
+//     and the rest is never asked for.
+//
+// The id matters: an MCP client matches the error to its call by id, so
+// it surfaces the message and keeps the session, whereas go-sdk clients
+// treat a null-id 413 as a bare transport failure and close the session.
+// To find the id, a streaming token walk over the buffered bytes (run
+// only on the refusal path) reads the top-level members of a single JSON
+// object, skipping each value, until the first "id" member (see
+// requestID for the exact rules). The id is protocol metadata, not
+// caller content. The refusal writes no invocation-log row and no log
+// line: the SDK handler, and with it every tool handler, never runs, and
+// nothing in a body that was not read in full safely identifies a tool;
+// the body may also carry values. Apart from the id, the refusal echoes
+// no header, body byte or caller declaration.
+// Requests without a body (the standalone stream GET and the closing
+// DELETE) and every response pass through unchanged.
 //
 // # One shared SDK server, session-multiplexed by the handler
 //
@@ -50,15 +99,20 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/serve"
@@ -87,6 +141,17 @@ const PrincipalHeader = "X-Recall-Principal"
 const UnrepresentablePrincipalText = "mcp-stdio: the declared caller cannot be sent in the " + PrincipalHeader +
 	" header: it must not contain control characters or begin or end with whitespace; nothing was started"
 
+// MaxResponseEventBytes is the largest server-sent event, in bytes, that
+// recall's MCP clients accept from serve (128 MiB): the `recall mcp-stdio`
+// bridge's upstream client and testkit's MCP dial helpers set it as
+// StreamableClientTransport.MaxEventSize. They pin it so the bound is
+// explicit and documented rather than an SDK default: go-sdk v1.8.0's
+// streamable client applies no cap at all when that field is zero. It is
+// the response-side headroom beside the request limit MaxRequestBytes,
+// and covers the largest Topic page (1,000 values within their caps,
+// JSON-escaped, carried in both structuredContent and the text content).
+const MaxResponseEventBytes = 128 << 20
+
 // DefaultReadHeaderTimeout bounds the header-read phase of an
 // incoming request. An http.Server that never times out a slow
 // client is a resource leak waiting for its first probe; a small
@@ -100,6 +165,280 @@ const DefaultReadHeaderTimeout = 10 * time.Second
 // the value currently coincides; naming it separately lets the drain
 // budget be tuned without perturbing the header-read guard.
 const DefaultShutdownDrainTimeout = 10 * time.Second
+
+// MaxRequestBytes is the largest MCP request body, in bytes, that serve's
+// Streamable HTTP transport accepts (16 MiB). It covers the worst-case
+// JSON encoding of a call carrying 1 MiB of value or alias text (at most
+// 9 MiB) with room to spare for the call's other arguments. It is the one
+// spelling of the limit: serve enforces it (CheckRequestSize), the
+// `recall mcp-stdio` bridge refuses a call whose upstream request would
+// exceed it, and testkit reads it from here.
+const MaxRequestBytes = 16 << 20
+
+// RequestTooLargeText is the refusal a request over MaxRequestBytes gets:
+// the message of serve's JSON-RPC error and the text of the bridge's
+// oversized-call tool error. It names the limit and echoes nothing of the
+// request. Derived from MaxRequestBytes, so the two cannot drift; treat
+// it as a constant.
+var RequestTooLargeText = "MCP request too large: the limit is " + strconv.Itoa(MaxRequestBytes) + " bytes"
+
+// idPrefixBytes is how much of a body whose declared length is already
+// over MaxRequestBytes CheckRequestSize reads before refusing it (64 KiB),
+// when the request did not send Expect: 100-continue: only enough to find
+// the JSON-RPC id. go-sdk writes "jsonrpc" and "id" first, so the id is in
+// the first few dozen bytes. A request that sent Expect: 100-continue has
+// none of its body read (see expectsContinue).
+const idPrefixBytes = 64 << 10
+
+// requestTooLargeHead and requestTooLargeTail frame the id in serve's
+// request-too-large error response (see requestTooLargeBody).
+const requestTooLargeHead = `{"jsonrpc":"2.0","id":`
+
+var requestTooLargeTail = func() []byte {
+	errObj, err := json.Marshal(struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}{Code: jsonrpc.CodeInvalidRequest, Message: RequestTooLargeText})
+	if err != nil {
+		// A fixed struct of a string and an int always encodes.
+		panic("mcp: encode the request-too-large error: " + err.Error())
+	}
+	return append(append([]byte(`,"error":`), errObj...), '}')
+}()
+
+// requestTooLargeBody is the JSON-RPC 2.0 error response serve answers an
+// oversized request with: code -32600 (Invalid Request),
+// RequestTooLargeText as the message, and id as the id. id is the
+// request's own id exactly as requestID read it (a JSON number or string,
+// re-encoded verbatim), or nil for a null id.
+func requestTooLargeBody(id json.RawMessage) []byte {
+	if id == nil {
+		id = json.RawMessage("null")
+	}
+	body := make([]byte, 0, len(requestTooLargeHead)+len(id)+len(requestTooLargeTail))
+	body = append(body, requestTooLargeHead...)
+	body = append(body, id...)
+	return append(body, requestTooLargeTail...)
+}
+
+// requestID returns the JSON-RPC id of an oversized request, read from
+// body, the bytes CheckRequestSize already read (at most MaxRequestBytes
+// plus one, or idPrefixBytes for a body declared over the limit, so
+// possibly truncated; CheckRequestSize does not call it for a body declared
+// over the limit with Expect: 100-continue, of which nothing was read). It
+// returns nil, for a null id, unless the id can be
+// read unambiguously:
+//
+//   - body must begin (after whitespace) with a JSON object; a batch
+//     array or any other value has no single id;
+//   - the walk reads that object's top-level member names in order and
+//     skips each other member's value token by token, so it never builds
+//     a value; any syntax error or the end of body before an "id" member
+//     (including a value cut off by the truncation) gives nil;
+//   - the first member named exactly "id" (after unescaping, compared
+//     case-sensitively, as the SDK decodes it) ends the walk. Its value
+//     must be a JSON string or number, else nil (null, true, false, an
+//     object or an array is not a usable id);
+//   - a number must be followed by at least one more byte of body: a
+//     number that reaches the end of body may have been cut off by the
+//     truncation (a string's closing quote already proves it whole).
+//
+// The walk stops at that first "id", so a duplicate "id" member later in
+// the body is not detected (the SDK would take the last one); detecting it
+// would mean walking the whole body.
+func requestID(body []byte) json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	// Numbers stay json.Number, so a skipped number out of float64 range
+	// is not an error.
+	dec.UseNumber()
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		if key != "id" {
+			if !skipJSONValue(dec) {
+				return nil
+			}
+			continue
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil
+		}
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 {
+			return nil
+		}
+		switch c := raw[0]; {
+		case c == '"':
+			// The closing quote proves the string is whole.
+			return raw
+		case c == '-', c >= '0' && c <= '9':
+			// A number is whole only if a byte follows it in body.
+			if dec.InputOffset() >= int64(len(body)) {
+				return nil
+			}
+			return raw
+		}
+		return nil
+	}
+	return nil
+}
+
+// skipJSONValue consumes the next value from dec one token at a time, so
+// an object or array is skipped without being built. It reports whether
+// the whole value was read.
+func skipJSONValue(dec *json.Decoder) bool {
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch tok {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+		if depth == 0 {
+			return true
+		}
+	}
+}
+
+// CheckRequestSize wraps next with serve's request-size check (see the
+// file comment's "Request size"). For a request with a body it reads at
+// most MaxRequestBytes plus one byte before next runs:
+//
+//   - when the declared length already exceeds MaxRequestBytes and the
+//     request carries Expect: 100-continue, it refuses at once with a null
+//     id and reads none of the body: reading would make Go's server send
+//     100 Continue, the client would upload the whole body, and the
+//     connection close after the refusal would reach the client as a
+//     reset instead of the 413;
+//   - when the declared length already exceeds MaxRequestBytes without
+//     that Expect, it reads only the first idPrefixBytes of the body, to
+//     look for the id, and refuses;
+//   - when more than MaxRequestBytes arrived, it refuses;
+//   - a refusal is HTTP 413 with a JSON content type and the JSON-RPC
+//     error carrying RequestTooLargeText and the request's id when
+//     requestID can read it from the bytes read (null otherwise); next is
+//     never invoked and nothing is recorded;
+//   - otherwise next gets a shallow copy of the request whose body yields
+//     exactly the bytes read and whose declared length matches them.
+//
+// A body that fails to read for any other reason (the client went away
+// mid-body) is handed to next as the bytes read followed by that error,
+// so next answers it as it would have without the check. A request with
+// no body passes through untouched, as does every response.
+//
+// Exported so that a test's fake upstream can apply serve's exact check.
+func CheckRequestSize(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil || r.Body == http.NoBody {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.ContentLength > MaxRequestBytes {
+			if expectsContinue(r) {
+				// The client has sent nothing yet; any read would invite
+				// the whole body. Refuse with a null id.
+				refuseTooLarge(w, nil)
+				return
+			}
+			// Already over the limit: read just enough to find the id. A
+			// short or failed read still refuses, with whatever arrived.
+			prefix := make([]byte, idPrefixBytes)
+			n, _ := io.ReadFull(r.Body, prefix)
+			refuseTooLarge(w, requestID(prefix[:n]))
+			return
+		}
+		body, err := readRequestBody(r.Body, r.ContentLength)
+		if len(body) > MaxRequestBytes {
+			refuseTooLarge(w, requestID(body))
+			return
+		}
+		r2 := new(http.Request)
+		*r2 = *r
+		r2.TransferEncoding = nil
+		if err != nil {
+			r2.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), errReader{err}))
+			r2.ContentLength = -1
+		} else {
+			r2.Body = io.NopCloser(bytes.NewReader(body))
+			r2.ContentLength = int64(len(body))
+		}
+		next.ServeHTTP(w, r2)
+	})
+}
+
+// expectsContinue reports whether r asks for 100 Continue before sending
+// its body, by the rule Go's server uses to decide whether to send one:
+// the first Expect header value contains the token "100-continue",
+// compared case-insensitively, among tokens separated by spaces, tabs or
+// commas.
+func expectsContinue(r *http.Request) bool {
+	for _, tok := range strings.FieldsFunc(r.Header.Get("Expect"), func(c rune) bool {
+		return c == ' ' || c == '\t' || c == ','
+	}) {
+		if strings.EqualFold(tok, "100-continue") {
+			return true
+		}
+	}
+	return false
+}
+
+// readRequestBody reads body up to MaxRequestBytes plus one byte, the one
+// byte that tells a body over the limit from one at it. declared is the
+// request's declared length (-1 when unknown, as for a chunked body);
+// when it is known and within the limit the buffer is allocated once, at
+// the declared length plus that byte, and otherwise it grows as bytes
+// arrive. CheckRequestSize never calls it for a declared length over the
+// limit. It returns the bytes read and any read error other than the end
+// of the body.
+func readRequestBody(body io.Reader, declared int64) ([]byte, error) {
+	lr := io.LimitReader(body, MaxRequestBytes+1)
+	size := 512
+	if declared > 0 && declared <= MaxRequestBytes {
+		size = int(declared) + 1
+	}
+	buf := make([]byte, 0, size)
+	for {
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		n, err := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return buf, err
+		}
+	}
+}
+
+// refuseTooLarge writes serve's HTTP 413 refusal of an oversized request
+// whose JSON-RPC id is id (nil for null).
+func refuseTooLarge(w http.ResponseWriter, id json.RawMessage) {
+	body := requestTooLargeBody(id)
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusRequestEntityTooLarge)
+	// The client may already be gone; there is nobody to tell.
+	_, _ = w.Write(body)
+}
+
+// errReader is a body remainder that fails with err.
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 // Server is the MCP transport's lifecycle handle. Construct via
 // [New]; the zero value is not usable. Server satisfies
@@ -179,10 +518,13 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	// same handle for every request; the SDK handler multiplexes MCP
 	// sessions internally. Mounted at the root path — the sole route,
 	// so a testkit client points its Streamable transport Endpoint at
-	// the bare base URL.
-	handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server {
+	// the bare base URL. The SDK's own body limit is disabled (negative)
+	// and CheckRequestSize enforces MaxRequestBytes in front of it, so an
+	// oversized body gets the JSON-RPC 413, never the SDK's plain-text
+	// one (see the file comment's "Request size").
+	handler := CheckRequestSize(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server {
 		return s.sdk
-	}, nil)
+	}, &sdk.StreamableHTTPOptions{MaxRequestBodyBytes: -1}))
 	hs := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: DefaultReadHeaderTimeout,
