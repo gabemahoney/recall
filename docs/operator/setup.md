@@ -4506,6 +4506,23 @@ the ingest and background workers, the cold-start backfill, the Slack tail and
 gap repair, the upgrade engine — deliberately crashes the process with Go's
 panic trace on stderr and a non-zero exit.
 
+### Test seams
+
+The variables below, like `RECALL_CONNECTOR_BASE_URL` above, exist for tests
+only: operators leave them unset. Each one is unset by default, and unset
+changes nothing. Each takes effect only with the setting its row names.
+
+| Variable | Applies with | Value | Purpose |
+|----------|--------------|-------|---------|
+| `RECALL_FAKE_INPUT_BYTE_LIMIT` | `RECALL_EMBEDDER=fake` | Positive integer, in bytes; a malformed or non-positive value counts as unset | Refuses whole any embed call that forbids truncation and holds an input longer than this, as TEI refuses an over-limit input. Calls that allow truncation are never refused. |
+| `RECALL_FAKE_REFUSE_MARKER` | `RECALL_EMBEDDER=fake` | Non-empty substring | Refuses whole any embed call holding an input that contains it. |
+| `RECALL_FAKE_CHARGED_FAILURE_MARKER` | `RECALL_EMBEDDER=fake` | Non-empty substring | Fails any embed call holding an input that contains it, as a malformed embedder answer. |
+| `RECALL_FAKE_INJECTION_RELEASE_FILE` | `RECALL_EMBEDDER=fake` | File path | Once a file exists at this path, both markers stop for good and marked inputs embed normally. |
+
+The fake tier is described in
+[Embedder tier selection](#embedder-tier-selection); the full rules for these
+variables are in the `internal/embed/fake` package comment.
+
 ---
 
 ## 7. Release validation

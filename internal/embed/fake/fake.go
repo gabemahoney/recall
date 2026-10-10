@@ -78,10 +78,88 @@
 //	                            ignored. Unset (default): no file. No
 //	                            effect without PAUSE_AFTER_N and
 //	                            UNBLOCK_FILE.
+//	RECALL_FAKE_CALL_LOG_FILE   path of an append-only text file that
+//	                            receives one line per input of every
+//	                            call that returns vectors (see
+//	                            EnvFakeCallLogFile). A line from a
+//	                            call that allows truncation is the
+//	                            raw input text, exactly as before the
+//	                            no-truncation choice existed. Every
+//	                            line from a no-truncation call (one
+//	                            whose context carries
+//	                            core.WithNoTruncation) starts with
+//	                            CallLogNoTruncationPrefix; an input
+//	                            holding newlines spans several lines,
+//	                            and each carries the prefix. Read
+//	                            lines with ParseCallLogLine rather
+//	                            than spelling the prefix. Unset
+//	                            (default): no log.
+//	RECALL_FAKE_INPUT_BYTE_LIMIT positive integer, the per-input limit
+//	                            a no-truncation call is held to,
+//	                            counting one token per byte as
+//	                            testkit's fake TEI does. A
+//	                            no-truncation call holding any input
+//	                            longer than the limit is refused
+//	                            whole, as TEI refuses it: a
+//	                            core.BackendRejectedInputError with
+//	                            status 422 whose message names the
+//	                            limit and never quotes input text, no
+//	                            vectors and no call-log line. A
+//	                            no-truncation call at or under the
+//	                            limit, and every call that allows
+//	                            truncation whatever its length, gets
+//	                            the usual vectors; the fake never
+//	                            truncates. Unset, malformed or
+//	                            non-positive (default): no limit. In
+//	                            process: SetInputByteLimit.
+//	RECALL_FAKE_REFUSE_MARKER   non-empty substring. Any Embed or
+//	                            EmbedOne call holding an input that
+//	                            contains it fails whole with a
+//	                            core.BackendRejectedInputError with
+//	                            status 422 and no vectors, whatever
+//	                            the call's no-truncation choice. On a
+//	                            single-input no-truncation call this
+//	                            is SR-10.7's "refused whole" (and
+//	                            SR-6.6's refused query text). Unset
+//	                            or empty (default): unarmed. In
+//	                            process: ArmRefusal.
+//	RECALL_FAKE_CHARGED_FAILURE_MARKER non-empty substring. Any Embed
+//	                            or EmbedOne call holding an input
+//	                            that contains it fails whole with a
+//	                            core.BackendRejectedInputError with
+//	                            status 0 and no vectors: exactly the
+//	                            TEI client's form for a malformed 2xx
+//	                            answer. That is SR-10.7's "charged
+//	                            failure" for a value, and SR-6.6's
+//	                            "embedding backend unavailable" for a
+//	                            query; never "refused whole". Unset
+//	                            or empty (default): unarmed. In
+//	                            process: ArmChargedFailure.
+//	RECALL_FAKE_INJECTION_RELEASE_FILE path checked on each call while
+//	                            a marker is armed, with no background
+//	                            polling. Once the file exists, both
+//	                            injection kinds stop for good (as
+//	                            ReleaseInjection does) and marked
+//	                            inputs get their usual vectors. Unset
+//	                            (default): only ReleaseInjection
+//	                            stops injection.
+//
+// A call that injection or the input limit fails writes no call-log
+// line. Order of the checks on Embed and EmbedOne: the context and
+// argument checks, then the existing fault gates (fail-after-probe,
+// slow, pause; see beforeEmbed), then the input limit, then failure
+// injection (the refusal marker before the charged-failure marker),
+// then the call log, then vector construction. The limit is checked
+// before injection because TEI validates a request's inputs before
+// it computes an answer, so an over-limit no-truncation call is
+// refused whole even when it also holds a marked input.
 //
 // The env vars are read once at New() time so a mutation after
 // construction has no effect — matches the "backend identity is
-// fixed at boot" contract every real embedder honours.
+// fixed at boot" contract every real embedder honours. The in-process
+// controls (SetInputByteLimit, ArmRefusal, ArmChargedFailure,
+// ReleaseInjection) replace the env-derived settings and are safe to
+// call while other goroutines embed.
 //
 // Design (per t3.o7w.cc.v8.n9):
 //
@@ -120,6 +198,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -173,7 +252,32 @@ const (
 	// multiple lines, but the acceptance corpora used with this seam
 	// live under testkit's control (see UpgradeCorpusItem.Text) and
 	// are single-line by construction.
+	//
+	// Calls whose context carries core.WithNoTruncation write every
+	// line with CallLogNoTruncationPrefix in front; lines from other
+	// calls are unchanged. ParseCallLogLine splits a line back into
+	// its text and flag. A call refused by the input limit or by
+	// failure injection writes nothing.
 	EnvFakeCallLogFile = "RECALL_FAKE_CALL_LOG_FILE"
+	// EnvFakeInputByteLimit — positive integer per-input byte limit for
+	// no-truncation calls. A no-truncation call holding any longer
+	// input is refused whole with a 422 core.BackendRejectedInputError.
+	// Calls that allow truncation are never refused. Malformed or
+	// non-positive values are treated as unset (no limit).
+	EnvFakeInputByteLimit = "RECALL_FAKE_INPUT_BYTE_LIMIT"
+	// EnvFakeRefuseMarker — substring; any call holding an input that
+	// contains it fails whole with a 422
+	// core.BackendRejectedInputError ("refused whole"). Empty is unset.
+	EnvFakeRefuseMarker = "RECALL_FAKE_REFUSE_MARKER"
+	// EnvFakeChargedFailureMarker — substring; any call holding an input
+	// that contains it fails whole with a status-0
+	// core.BackendRejectedInputError, the TEI client's malformed-2xx
+	// form ("charged failure"). Empty is unset.
+	EnvFakeChargedFailureMarker = "RECALL_FAKE_CHARGED_FAILURE_MARKER"
+	// EnvFakeInjectionReleaseFile — path checked on each call while a
+	// marker is armed; once it exists, both injection kinds stop for
+	// good. Empty is unset.
+	EnvFakeInjectionReleaseFile = "RECALL_FAKE_INJECTION_RELEASE_FILE"
 	// EnvFakeBasisSeed — uint64 seed override for the concept-basis
 	// PRNG. Accepts a plain base-10 integer or a "0x"-prefixed hex
 	// literal. Malformed values are treated as unset. Default-off:
@@ -194,6 +298,25 @@ const (
 // active-model-ID plumbing (SR-1.4) as production without depending
 // on the real Qwen3 identifier.
 const ModelID = "recall-fake-embedder-v1"
+
+// CallLogNoTruncationPrefix starts every call-log line
+// (EnvFakeCallLogFile) written for a no-truncation call. It begins
+// with a NUL byte, which no test corpus or fixture text starts a line
+// with, so a reader can tell a flagged line from a plain one without
+// ambiguity; lines from
+// calls that allow truncation are the raw text, unchanged. Readers
+// use ParseCallLogLine rather than spelling the prefix.
+const CallLogNoTruncationPrefix = "\x00no-truncation\t"
+
+// ParseCallLogLine splits one call-log line (without its trailing
+// newline) into the logged text and whether the call that wrote it
+// forbade truncation.
+func ParseCallLogLine(line string) (text string, noTruncation bool) {
+	if rest, ok := strings.CutPrefix(line, CallLogNoTruncationPrefix); ok {
+		return rest, true
+	}
+	return line, false
+}
 
 // Dim is the vector dimension the fake produces. Aliased from the
 // store's constant so a future change lands in one place.
@@ -342,6 +465,21 @@ type Embedder struct {
 	probeCalls         atomic.Int64
 	embedCalls         atomic.Int64
 	pausedSignalled    atomic.Bool // set by the first call to enter the pause; see signalPaused
+
+	// inputByteLimit is the per-input byte limit for no-truncation
+	// calls; zero or less means no limit. Seeded from
+	// EnvFakeInputByteLimit in New, replaced by SetInputByteLimit.
+	inputByteLimit atomic.Int64
+
+	// Failure injection. refuseMarker and chargedMarker are seeded from
+	// EnvFakeRefuseMarker and EnvFakeChargedFailureMarker in New and
+	// replaced by ArmRefusal / ArmChargedFailure; ReleaseInjection, or
+	// the release file's appearance, clears both. Empty is unarmed.
+	// releaseFile is fixed at New. injectMu guards the two markers.
+	injectMu      sync.Mutex
+	refuseMarker  string
+	chargedMarker string
+	releaseFile   string
 }
 
 // New builds a fake Embedder. Returns an error only for a nil or
@@ -439,14 +577,159 @@ func applyEnvSeams(e *Embedder) {
 	if v := os.Getenv(EnvFakeCallLogFile); v != "" {
 		e.callLogFile = v
 	}
+	if v := os.Getenv(EnvFakeInputByteLimit); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			e.inputByteLimit.Store(n)
+		}
+	}
+	// No other goroutine can see e yet, but take the lock anyway so
+	// every access to the markers is under injectMu.
+	e.injectMu.Lock()
+	e.refuseMarker = os.Getenv(EnvFakeRefuseMarker)
+	e.chargedMarker = os.Getenv(EnvFakeChargedFailureMarker)
+	e.injectMu.Unlock()
+	e.releaseFile = os.Getenv(EnvFakeInjectionReleaseFile)
+}
+
+// SetInputByteLimit sets the per-input byte limit that no-truncation
+// calls are held to (see EnvFakeInputByteLimit), replacing any value
+// from the env seam. n <= 0 removes the limit. Safe to call while
+// other goroutines embed; a call already past its limit check is
+// unaffected.
+func (e *Embedder) SetInputByteLimit(n int) {
+	if n < 0 {
+		n = 0
+	}
+	e.inputByteLimit.Store(int64(n))
+}
+
+// ArmRefusal arms the "refused whole" injection (see
+// EnvFakeRefuseMarker): every later call holding an input that
+// contains marker fails whole with a 422
+// core.BackendRejectedInputError. It replaces any refusal marker from
+// the env seam; an empty marker disarms this kind only. Arming again
+// after a release re-arms it, unless the configured release file
+// exists (the next call then releases it again). Safe under
+// concurrent calls.
+func (e *Embedder) ArmRefusal(marker string) {
+	e.injectMu.Lock()
+	e.refuseMarker = marker
+	e.injectMu.Unlock()
+}
+
+// ArmChargedFailure arms the "charged failure" injection (see
+// EnvFakeChargedFailureMarker): every later call holding an input that
+// contains marker fails whole with a status-0
+// core.BackendRejectedInputError, the TEI client's malformed-2xx
+// form. It replaces any charged-failure marker from the env seam; an
+// empty marker disarms this kind only. Arming again after a release
+// re-arms it, unless the configured release file exists (the next
+// call then releases it again). Safe under concurrent calls.
+func (e *Embedder) ArmChargedFailure(marker string) {
+	e.injectMu.Lock()
+	e.chargedMarker = marker
+	e.injectMu.Unlock()
+}
+
+// ReleaseInjection stops both injection kinds at once, however they
+// were armed (env seam or method), so marked inputs get their usual
+// vectors from the next call on. To stop one kind only, arm it with
+// an empty marker. Safe under concurrent calls.
+func (e *Embedder) ReleaseInjection() {
+	e.injectMu.Lock()
+	e.refuseMarker = ""
+	e.chargedMarker = ""
+	e.injectMu.Unlock()
+}
+
+// checkInputLimit refuses a no-truncation call whole, as TEI does,
+// when any input is longer than the configured byte limit. Calls that
+// allow truncation, and every call while no limit is set, pass. The
+// error names the limit and the input's position and length, never
+// its text.
+func (e *Embedder) checkInputLimit(ctx context.Context, texts []string) error {
+	limit := e.inputByteLimit.Load()
+	if limit <= 0 || !core.NoTruncation(ctx) {
+		return nil
+	}
+	for i, t := range texts {
+		if int64(len(t)) > limit {
+			return &core.BackendRejectedInputError{
+				Op:         "embed",
+				StatusCode: 422,
+				Err: fmt.Errorf(
+					"HTTP 422: Validation: input %d of %d is %d bytes, over the input limit of %d bytes, and truncation is forbidden",
+					i+1, len(texts), len(t), limit,
+				),
+			}
+		}
+	}
+	return nil
+}
+
+// checkInjection fails the call whole when any input holds an armed
+// marker: the refusal marker first (a 422
+// core.BackendRejectedInputError), then the charged-failure marker (a
+// status-0 core.BackendRejectedInputError, the TEI client's
+// malformed-2xx form). While a marker is armed and a release file is
+// configured, the file is checked on every call; once it exists both
+// kinds are released for good. With nothing armed the call does no
+// file system work. Errors name the input's position, never its text
+// or the marker.
+func (e *Embedder) checkInjection(texts []string) error {
+	e.injectMu.Lock()
+	refuse, charged := e.refuseMarker, e.chargedMarker
+	e.injectMu.Unlock()
+	if refuse == "" && charged == "" {
+		return nil
+	}
+	if e.releaseFile != "" {
+		if _, err := os.Stat(e.releaseFile); err == nil {
+			e.ReleaseInjection()
+			return nil
+		}
+	}
+	if refuse != "" {
+		for i, t := range texts {
+			if strings.Contains(t, refuse) {
+				return &core.BackendRejectedInputError{
+					Op:         "embed",
+					StatusCode: 422,
+					Err: fmt.Errorf(
+						"HTTP 422: Validation: input %d of %d refused by the injected refusal marker (test-tier fault fixture)",
+						i+1, len(texts),
+					),
+				}
+			}
+		}
+	}
+	if charged != "" {
+		for i, t := range texts {
+			if strings.Contains(t, charged) {
+				return &core.BackendRejectedInputError{
+					Op: "embed",
+					Err: fmt.Errorf(
+						"decode response: injected malformed answer for input %d of %d (test-tier fault fixture)",
+						i+1, len(texts),
+					),
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // appendCallLog writes one line per text to callLogFile in O_APPEND
 // mode. Errors are swallowed (test-tier seam; the file may live on a
-// tmpfs that races the caller). Called AFTER the fault gates so a
-// call that faulted (e.g. FailAfterProbe) is NOT logged as a
-// completed embed.
-func (e *Embedder) appendCallLog(texts []string) {
+// tmpfs that races the caller). Called AFTER the fault gates, the
+// input limit and failure injection, so a call that faulted (e.g.
+// FailAfterProbe) or was refused is NOT logged as a completed embed.
+//
+// With noTruncation false the bytes written are exactly the pre-flag
+// form: each text followed by "\n". With noTruncation true every
+// physical line of every text starts with CallLogNoTruncationPrefix,
+// so a text holding newlines is flagged on each of its lines.
+func (e *Embedder) appendCallLog(texts []string, noTruncation bool) {
 	if e.callLogFile == "" {
 		return
 	}
@@ -456,7 +739,17 @@ func (e *Embedder) appendCallLog(texts []string) {
 	}
 	defer func() { _ = f.Close() }()
 	for _, t := range texts {
-		if _, err := f.WriteString(t + "\n"); err != nil {
+		line := t + "\n"
+		if noTruncation {
+			var b strings.Builder
+			for _, part := range strings.Split(t, "\n") {
+				b.WriteString(CallLogNoTruncationPrefix)
+				b.WriteString(part)
+				b.WriteString("\n")
+			}
+			line = b.String()
+		}
+		if _, err := f.WriteString(line); err != nil {
 			return
 		}
 	}
@@ -469,7 +762,8 @@ func (e *Embedder) appendCallLog(texts []string) {
 const unblockPollInterval = 25 * time.Millisecond
 
 // Embed applies embedOne to each input. Preserves order; no
-// deduplication.
+// deduplication. The checks run in the order the package comment
+// states: fault gates, input limit, failure injection, call log.
 func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, errors.New("fake.Embedder.Embed: texts must be non-empty")
@@ -480,7 +774,9 @@ func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, erro
 	if err := e.beforeEmbed(ctx); err != nil {
 		return nil, err
 	}
-	e.appendCallLog(texts)
+	if err := e.afterGates(ctx, texts); err != nil {
+		return nil, err
+	}
 	out := make([][]float32, len(texts))
 	for i, t := range texts {
 		out[i] = e.embedOne(t)
@@ -488,7 +784,7 @@ func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, erro
 	return out, nil
 }
 
-// EmbedOne is the query-path shape.
+// EmbedOne is the query-path shape. It runs the same checks as Embed.
 func (e *Embedder) EmbedOne(ctx context.Context, text string) ([]float32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -496,8 +792,24 @@ func (e *Embedder) EmbedOne(ctx context.Context, text string) ([]float32, error)
 	if err := e.beforeEmbed(ctx); err != nil {
 		return nil, err
 	}
-	e.appendCallLog([]string{text})
+	if err := e.afterGates(ctx, []string{text}); err != nil {
+		return nil, err
+	}
 	return e.embedOne(text), nil
+}
+
+// afterGates runs, after the fault gates pass, the input limit and
+// then failure injection, and logs the call only when both pass, so
+// a refused call writes no call-log line.
+func (e *Embedder) afterGates(ctx context.Context, texts []string) error {
+	if err := e.checkInputLimit(ctx, texts); err != nil {
+		return err
+	}
+	if err := e.checkInjection(texts); err != nil {
+		return err
+	}
+	e.appendCallLog(texts, core.NoTruncation(ctx))
+	return nil
 }
 
 // Probe returns the fake's identity — the ModelID and Dim overrides

@@ -22,8 +22,9 @@ package testkit
 //     hand-written HealthChecker would elide the transport layer that
 //     SR-9's "hung dependency uses the 500ms budget" acceptance
 //     criterion is written against.
-//   - Non-health endpoints keep working unless the embed-outage control
-//     is set. SetHealthy and SetHang act on the health endpoint ONLY;
+//   - Non-health endpoints keep working unless an /embed control (embed
+//     outage, overload, input limit) is set. SetHealthy and SetHang act
+//     on the health endpoint ONLY;
 //     /embed on TEI and the other endpoints on llama-server stay
 //     responsive so a health-fault test does not accidentally wedge the
 //     query/ingest paths on top of what it wanted to fault. A test that
@@ -49,6 +50,7 @@ package testkit
 // (health probes fire once per Status call, well under contention).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -148,11 +150,40 @@ func (s *fakeHealthState) waitHang(ctx context.Context, release chan struct{}) {
 }
 
 // FakeTEIServer is an httptest-backed TEI fake with SetHealthy / SetHang
-// fault controls on its health endpoint and an opt-in SetEmbedOutage
-// control on /embed. /info is the health endpoint availability probes
-// via tei.Client.Probe; /embed is a happy-path stub, unless the outage
-// control is set, so a caller wiring the fake as the actual query
-// embedder does not crash when a query runs alongside a status probe.
+// fault controls on its health endpoint and opt-in SetEmbedOutage,
+// SetOverloaded and SetInputLimit controls on /embed. /info is the
+// health endpoint availability probes via tei.Client.Probe; /embed is a
+// happy-path stub, unless an /embed control is set, so a caller wiring
+// the fake as the actual query embedder does not crash when a query runs
+// alongside a status probe.
+//
+// # /embed answers and their precedence
+//
+// Every /embed request is counted (EmbedRequests) and recorded
+// (EmbedRequestLog) before it is answered, whatever the answer. The
+// answer is the first of these that applies:
+//
+//  1. SetEmbedOutage(true): 503, TEI's envelope (error_type "unhealthy",
+//     the bytes this control has always sent).
+//  2. SetOverloaded(true): 429, TEI's envelope, error_type "Overloaded".
+//  3. Not a POST: 405. A body that does not decode: 400.
+//  4. SetInputLimit(n > 0), the request carries "truncate": false and at
+//     least one input is longer than n bytes: 422, TEI's envelope,
+//     error_type "Validation", and no input gets a vector.
+//  5. Otherwise: 200 with one zero vector per input.
+//
+// Outage and overload therefore answer every request, including a
+// non-POST or an undecodable one, and an over-limit request sent while
+// either is on gets that answer, not the 422. With no /embed control set
+// only 3 and 5 apply, exactly as before the controls existed.
+//
+// TEI's error envelope is the JSON object {"error": <message>,
+// "error_type": <type>}, which tei.Client decodes (its errorResponse);
+// the type names are TEI's ErrorType variants as it serialises them.
+//
+// All controls are safe to flip from any goroutine while requests are
+// in flight; a request reads each control once, so a flip takes effect
+// from the next request on.
 type FakeTEIServer struct {
 	// URL is the loopback base URL callers pass to tei.NewClient or set
 	// as RECALL_TEI_ENDPOINT on a subprocess.
@@ -164,6 +195,56 @@ type FakeTEIServer struct {
 	embeds atomic.Int64
 	// embedOutage fails every /embed request while set (SetEmbedOutage).
 	embedOutage atomic.Bool
+	// overloaded answers every /embed request 429 while set (SetOverloaded).
+	overloaded atomic.Bool
+	// inputLimit is the per-input byte limit for no-truncation requests
+	// (SetInputLimit); 0 means no limit.
+	inputLimit atomic.Int64
+
+	// logMu guards embedLog, the per-request record (EmbedRequestLog).
+	logMu    sync.Mutex
+	embedLog []TEIEmbedRequest
+}
+
+// TEITruncate is the state of the "truncate" field of an /embed request
+// body, as FakeTEIServer recorded it.
+type TEITruncate int
+
+const (
+	// TEITruncateAbsent: the body had no "truncate" field, or it was
+	// null or not a JSON boolean. TEI then applies its server-side
+	// default (automatic truncation on the deployment recall targets).
+	TEITruncateAbsent TEITruncate = iota
+	// TEITruncateTrue: the body carried "truncate": true.
+	TEITruncateTrue
+	// TEITruncateFalse: the body carried "truncate": false, the
+	// no-truncation choice that SetInputLimit acts on.
+	TEITruncateFalse
+)
+
+// String returns "absent", "true" or "false".
+func (t TEITruncate) String() string {
+	switch t {
+	case TEITruncateTrue:
+		return "true"
+	case TEITruncateFalse:
+		return "false"
+	default:
+		return "absent"
+	}
+}
+
+// TEIEmbedRequest is one entry of FakeTEIServer's /embed request record.
+type TEIEmbedRequest struct {
+	// Decoded is false when the request was not a POST or its body did
+	// not decode as an /embed request; Inputs and Truncate are then zero.
+	Decoded bool
+	// Inputs is the number of entries in the body's "inputs" array.
+	Inputs int
+	// Truncate is the state of the body's "truncate" field.
+	Truncate TEITruncate
+	// Status is the HTTP status the fake answered with.
+	Status int
 }
 
 // modelIDFakeTEI is the deterministic model identity /info returns on
@@ -208,8 +289,54 @@ func (f *FakeTEIServer) SetHang(hang bool) { f.state.setHang(hang) }
 // semantics are unchanged: a real embedder outage fails both endpoints,
 // so a test modelling one sets SetHealthy(false) and SetEmbedOutage(true),
 // and undoes both for recovery. Requests refused by the outage still
-// count in EmbedRequests.
+// count in EmbedRequests and are recorded in EmbedRequestLog. The outage
+// takes precedence over SetOverloaded and SetInputLimit (see
+// FakeTEIServer).
 func (f *FakeTEIServer) SetEmbedOutage(on bool) { f.embedOutage.Store(on) }
+
+// SetOverloaded switches TEI's overload answer on or off. While it is on,
+// every /embed request answers 429 with TEI's error envelope,
+//
+//	{"error":"Model is overloaded","error_type":"Overloaded"}
+//
+// which is what TEI sends when its request queue is full. Off (the
+// default) answers vectors again. SetEmbedOutage takes precedence over
+// it, and it takes precedence over SetInputLimit. Overloaded requests
+// still count in EmbedRequests and are recorded in EmbedRequestLog.
+func (f *FakeTEIServer) SetOverloaded(on bool) { f.overloaded.Store(on) }
+
+// SetInputLimit sets the per-input limit, in tokens, that /embed applies
+// to requests forbidding truncation; the fake counts one token per byte.
+// A request whose body carries "truncate": false and holds any input
+// longer than n bytes is refused whole: HTTP 422 with TEI's error
+// envelope, error_type "Validation" and a message in TEI's words naming
+// the limit and the offending length (never the input text), and no
+// input of the request gets a vector. A request whose "truncate" field
+// is absent or true gets one vector per input whatever its lengths, as a
+// TEI with automatic truncation answers. An input of exactly n bytes is
+// within the limit.
+//
+// A non-positive n clears the limit (the default), so no request is
+// refused for its length. SetEmbedOutage and SetOverloaded take
+// precedence over the limit. Refused requests still count in
+// EmbedRequests and are recorded in EmbedRequestLog.
+func (f *FakeTEIServer) SetInputLimit(n int) {
+	if n < 0 {
+		n = 0
+	}
+	f.inputLimit.Store(int64(n))
+}
+
+// EmbedRequestLog returns a copy of the /embed request record: one entry
+// per request in the order the fake took them, including requests
+// refused by the outage, the overload, the input limit, a wrong method
+// or an undecodable body. Its length equals EmbedRequests once every
+// request in flight has been answered. /info probes are not recorded.
+func (f *FakeTEIServer) EmbedRequestLog() []TEIEmbedRequest {
+	f.logMu.Lock()
+	defer f.logMu.Unlock()
+	return append([]TEIEmbedRequest(nil), f.embedLog...)
+}
 
 // Close shuts down the underlying httptest.Server. Registered via
 // t.Cleanup by StartFakeTEIServer, so ordinary callers never need to
@@ -267,38 +394,132 @@ func (f *FakeTEIServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleEmbed is a minimal /embed responder returning zero vectors of
-// the store's canonical dimension per input. Only SetEmbedOutage faults
-// it — a down or hung /info must not wedge /embed.
+// the store's canonical dimension per input. Only the /embed controls
+// (SetEmbedOutage, SetOverloaded, SetInputLimit) fault it, in the
+// precedence documented on FakeTEIServer — a down or hung /info must not
+// wedge /embed. Every request is counted and recorded before its answer
+// is written.
 func (f *FakeTEIServer) handleEmbed(w http.ResponseWriter, r *http.Request) {
 	f.embeds.Add(1)
-	if f.embedOutage.Load() {
+	var (
+		rec       TEIEmbedRequest
+		inputs    []string
+		decodeErr error
+	)
+	if r.Method == http.MethodPost {
+		inputs, rec.Truncate, decodeErr = decodeTEIEmbedBody(r.Body)
+		if decodeErr == nil {
+			rec.Decoded = true
+			rec.Inputs = len(inputs)
+		}
+	}
+
+	switch {
+	case f.embedOutage.Load():
+		f.recordEmbed(rec, http.StatusServiceUnavailable)
 		http.Error(w, `{"error":"fake TEI embed outage","error_type":"unhealthy"}`, http.StatusServiceUnavailable)
 		return
-	}
-	if r.Method != http.MethodPost {
+	case f.overloaded.Load():
+		f.recordEmbed(rec, http.StatusTooManyRequests)
+		writeTEIError(w, http.StatusTooManyRequests, teiOverloadedMessage, teiErrorTypeOverloaded)
+		return
+	case r.Method != http.MethodPost:
+		f.recordEmbed(rec, http.StatusMethodNotAllowed)
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
-	}
-	var req struct {
-		Inputs []string `json:"inputs"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	case decodeErr != nil:
+		f.recordEmbed(rec, http.StatusBadRequest)
+		http.Error(w, decodeErr.Error(), http.StatusBadRequest)
 		return
 	}
-	vecs := make([][]float32, len(req.Inputs))
+
+	if limit := f.inputLimit.Load(); limit > 0 && rec.Truncate == TEITruncateFalse {
+		for _, in := range inputs {
+			if int64(len(in)) > limit {
+				f.recordEmbed(rec, http.StatusUnprocessableEntity)
+				writeTEIError(w, http.StatusUnprocessableEntity,
+					teiInputTooLongMessage(limit, len(in)), teiErrorTypeValidation)
+				return
+			}
+		}
+	}
+
+	vecs := make([][]float32, len(inputs))
 	for i := range vecs {
 		vecs[i] = make([]float32, 1024) // store.EmbeddingDim; not imported to keep testkit's dep set tight.
 	}
+	f.recordEmbed(rec, http.StatusOK)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(vecs)
 }
 
+// recordEmbed appends one entry, with the status about to be answered,
+// to the /embed request record.
+func (f *FakeTEIServer) recordEmbed(rec TEIEmbedRequest, status int) {
+	rec.Status = status
+	f.logMu.Lock()
+	f.embedLog = append(f.embedLog, rec)
+	f.logMu.Unlock()
+}
+
+// decodeTEIEmbedBody decodes an /embed request body: the "inputs" array
+// and the state of the "truncate" field. It decodes the first JSON value
+// of the body and ignores any trailing bytes and unknown fields, as the
+// fake always has, and a "truncate" value that is not a JSON boolean
+// reads as absent rather than failing the request.
+func decodeTEIEmbedBody(body io.Reader) ([]string, TEITruncate, error) {
+	var req struct {
+		Inputs   []string        `json:"inputs"`
+		Truncate json.RawMessage `json:"truncate"`
+	}
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		return nil, TEITruncateAbsent, err
+	}
+	switch string(bytes.TrimSpace(req.Truncate)) {
+	case "true":
+		return req.Inputs, TEITruncateTrue, nil
+	case "false":
+		return req.Inputs, TEITruncateFalse, nil
+	default:
+		return req.Inputs, TEITruncateAbsent, nil
+	}
+}
+
+// TEI's ErrorType names as its router serialises them in the error
+// envelope, and its overload message (text-embeddings-inference:
+// router/src/lib.rs ErrorType, core/src/lib.rs TextEmbeddingsError).
+const (
+	teiErrorTypeValidation = "Validation"
+	teiErrorTypeOverloaded = "Overloaded"
+	teiOverloadedMessage   = "Model is overloaded"
+)
+
+// teiInputTooLongMessage is TEI's message for an input over its limit
+// when truncation is forbidden (core/src/tokenization.rs, prefixed by
+// the Validation error's "Input validation error: "). It names the limit
+// and the offending input's length, never the input.
+func teiInputTooLongMessage(limit int64, given int) string {
+	return fmt.Sprintf("Input validation error: `inputs` must have less than %d tokens. Given: %d", limit, given)
+}
+
+// writeTEIError writes TEI's error envelope, {"error":...,"error_type":...},
+// with the given status, in the form tei.Client's errorResponse decodes.
+func writeTEIError(w http.ResponseWriter, status int, msg, errorType string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error     string `json:"error"`
+		ErrorType string `json:"error_type"`
+	}{Error: msg, ErrorType: errorType})
+}
+
 // EmbedRequests returns the number of requests /embed has received,
-// whatever their method or body and whether or not SetEmbedOutage
-// refused them, so a test can prove an operation sends the embedder
-// nothing by reading it before and after. /info probes are not counted.
+// whatever their method or body and whether or not SetEmbedOutage,
+// SetOverloaded or SetInputLimit refused them, so a test can prove an
+// operation sends the embedder nothing by reading it before and after.
+// /info probes are not counted. EmbedRequestLog holds the per-request
+// detail.
 func (f *FakeTEIServer) EmbedRequests() int64 { return f.embeds.Load() }
 
 // ModelID returns the model identity /info reports on the happy path.
