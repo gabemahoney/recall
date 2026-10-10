@@ -45,6 +45,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -489,7 +490,8 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				}
 				fmt.Fprintf(stderr,
 					"recall serve: startup routing: cancelled pending upgrade %s because model_config.yaml now names the active model %q; continuing on the active model\n",
-					cancelledUpgradeSummary(deleted, decision.UpgradeState.Done, decision.UpgradeState.Total, cleanupFailed),
+					cancelledUpgradeSummary(decision.UpgradeState.TargetModelID, deleted,
+						decision.UpgradeState.Done, decision.UpgradeState.Total, cleanupFailed),
 					decision.ConfigModelID)
 				if cleanupFailed {
 					fmt.Fprintf(stderr,
@@ -823,26 +825,44 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 }
 
 // cancelledUpgradeSummary describes a cancelled upgrade for the
-// startup-routing log line: its target, named from the model IDs whose
-// partial vectors upgrade.CancelPendingUpgrade deleted, and its
-// progress. The durable upgrade-state row does not record the target,
-// so with no partial vectors (no re-embed batch had committed) the
-// target is reported as not recorded. cleanupFailed means deleting the
-// partial vectors failed after the cancellation took effect (the caller
-// logs the cause on its own line): deleted may then be incomplete, so
-// the summary names no target and claims no deletion.
-func cancelledUpgradeSummary(deleted []string, done, total int, cleanupFailed bool) string {
+// startup-routing log line: its target, its progress, and what became
+// of its partial vectors. deleted is the model IDs whose vectors
+// upgrade.CancelPendingUpgrade deleted; cleanupFailed means deleting
+// them failed after the cancellation took effect (the caller logs the
+// cause on its own line), so deleted may be incomplete.
+//
+// target is the target model the upgrade-state row recorded at entry
+// (b.uei). The summary always names it, and says whether its partial
+// vectors were deleted, there were none (no re-embed batch had
+// committed), or not all were deleted.
+//
+// An empty target is a legacy row, written before the target was
+// recorded (an upgrade in flight across the version that added it).
+// The summary then names the target from deleted, reports it as not
+// recorded when deleted is empty, and names none when cleanupFailed.
+func cancelledUpgradeSummary(target string, deleted []string, done, total int, cleanupFailed bool) string {
+	progress := fmt.Sprintf("re-embedded %d of %d", done, total)
+	if target != "" {
+		vectors := "no partial vectors"
+		switch {
+		case cleanupFailed:
+			vectors = "partial vectors not all deleted"
+		case slices.Contains(deleted, target):
+			vectors = "partial vectors deleted"
+		}
+		return fmt.Sprintf("to %q (%s; %s)", target, progress, vectors)
+	}
 	if cleanupFailed {
-		return fmt.Sprintf("(re-embedded %d of %d; partial vectors not all deleted)", done, total)
+		return fmt.Sprintf("(%s; partial vectors not all deleted)", progress)
 	}
 	if len(deleted) == 0 {
-		return fmt.Sprintf("(target not recorded; re-embedded %d of %d; no partial vectors)", done, total)
+		return fmt.Sprintf("(target not recorded; %s; no partial vectors)", progress)
 	}
 	quoted := make([]string, len(deleted))
 	for i, id := range deleted {
 		quoted[i] = fmt.Sprintf("%q", id)
 	}
-	return fmt.Sprintf("to %s (re-embedded %d of %d; partial vectors deleted)", strings.Join(quoted, ", "), done, total)
+	return fmt.Sprintf("to %s (%s; partial vectors deleted)", strings.Join(quoted, ", "), progress)
 }
 
 // buildQueryClosure binds the Runtime's store handle + resolved

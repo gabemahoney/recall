@@ -89,9 +89,11 @@ type Params struct {
 // (OldModelID == NewModelID == active is allowed; it finishes as
 // nothing to flip). See the precondition below.
 //
-// A resumed upgrade whose partial vectors belong to a model other
-// than NewModelID (config changed to a third model mid-upgrade) is
-// cancelled and restarted from 0 toward NewModelID; see stage 0.
+// A resumed upgrade whose recorded target is a model other than
+// NewModelID (config changed to a third model mid-upgrade) is
+// cancelled and restarted from 0 toward NewModelID; a legacy row that
+// records no target is judged by its partial vectors' model IDs
+// instead. See stage 0.
 func Run(ctx context.Context, deps EngineDeps, p Params) error {
 	if deps.DB == nil || deps.Store == nil {
 		return fmt.Errorf("upgrade.Run: nil DB or Store")
@@ -132,40 +134,38 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 			active, p.OldModelID, p.NewModelID)
 	}
 
-	// Stage 0: vectors under a FOREIGN model — neither the active
-	// (old) model nor this run's target. No flip can ever make them
-	// visible. While an upgrade is in progress the only writer of
-	// non-active vectors is this engine, under its target, and every
-	// entry deletes foreign rows (below), so foreign rows next to
-	// durable progress mean that progress was made toward a DIFFERENT
-	// target: model_config.yaml was changed to a third model mid-upgrade
-	// (b.8cm). Done then counts entries re-embedded under that other
-	// model; resuming from it would leave the first Done entries with
-	// no NewModelID vector after the flip. Cancel that upgrade's
-	// progress (reset Done to 0, so this run is a fresh upgrade to
-	// NewModelID) BEFORE deleting its vectors: a crash in between
-	// still finds Done=0, never a stale Done with the evidence gone.
+	// Stage 0: is the durable progress this run's own? When
+	// model_config.yaml was changed to a third model mid-upgrade
+	// (b.8cm), the saved progress was made toward a DIFFERENT target:
+	// Done counts entries re-embedded under that other model, and
+	// resuming from it would leave the first Done entries with no
+	// NewModelID vector after the flip. abandonedTargets decides from
+	// the target the row recorded at entry, or, for a legacy row that
+	// records none, from vectors under a FOREIGN model (neither the
+	// active nor this run's target). Cancel that upgrade's progress
+	// (reset Done to 0, so this run is a fresh upgrade to NewModelID)
+	// BEFORE deleting its vectors: a crash in between still finds
+	// Done=0, never a stale Done with the evidence gone.
+	row, err := deps.StateReader.Read(ctx)
+	if err != nil {
+		return fmt.Errorf("upgrade.Run: read upgrade state: %w", err)
+	}
 	foreign, err := foreignModelIDs(ctx, deps.Store, p)
 	if err != nil {
 		return fmt.Errorf("upgrade.Run: %w", err)
 	}
-	if len(foreign) > 0 {
-		row, err := deps.StateReader.Read(ctx)
-		if err != nil {
-			return fmt.Errorf("upgrade.Run: read upgrade state: %w", err)
-		}
-		if row.InProgress && row.Done > 0 {
-			fmt.Fprintf(log,
-				"recall serve: upgrade engine: cancelled pending upgrade to %s (re-embedded %d of %d) because model_config.yaml now names %q; restarting the re-embed from 0\n",
-				quoteModelIDs(foreign), row.Done, row.Total, p.NewModelID)
-			if err := deps.StateWriter.SetInProgress(0, row.Total); err != nil {
-				return fmt.Errorf("upgrade.Run: reset progress of cancelled upgrade: %w", err)
-			}
+	if abandoned := abandonedTargets(row, foreign, p.NewModelID); len(abandoned) > 0 && row.Done > 0 {
+		fmt.Fprintf(log,
+			"recall serve: upgrade engine: cancelled pending upgrade to %s (re-embedded %d of %d) because model_config.yaml now names %q; restarting the re-embed from 0\n",
+			quoteModelIDs(abandoned), row.Done, row.Total, p.NewModelID)
+		if err := deps.StateWriter.SetInProgress(0, row.Total); err != nil {
+			return fmt.Errorf("upgrade.Run: reset progress of cancelled upgrade: %w", err)
 		}
 	}
 
-	// Stage 1: durable entry / resume.
-	entry, err := EnterUpgradeMode(ctx, deps.DB, deps.StateReader, deps.StateWriter)
+	// Stage 1: durable entry / resume. The entry records NewModelID as
+	// the upgrade's target in the same statement that sets in_progress.
+	entry, err := EnterUpgradeMode(ctx, deps.DB, deps.StateReader, deps.StateWriter, p.NewModelID)
 	if err != nil {
 		return fmt.Errorf("upgrade.Run: enter: %w", err)
 	}
@@ -179,7 +179,9 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 
 	// Stage 1b: delete the foreign vectors found in stage 0 (the
 	// cancelled upgrade's partial re-embed, or orphans of an earlier
-	// crash). After entry, so the durable upgrade gate is already up.
+	// crash — which, beside progress recorded toward NewModelID, no
+	// longer cost that progress). After entry, so the durable upgrade
+	// gate is already up.
 	for _, mid := range foreign {
 		if err := deps.Store.DeleteEmbeddingsByModel(ctx, mid); err != nil {
 			return fmt.Errorf("upgrade.Run: delete foreign-model vectors (model=%q): %w", mid, err)
@@ -284,6 +286,32 @@ func foreignModelIDs(ctx context.Context, s *store.Store, p Params) ([]string, e
 		}
 	}
 	return foreign, nil
+}
+
+// abandonedTargets names the target of the in-progress upgrade in row
+// when its saved progress was made toward a model other than
+// newModelID, and returns nil when there is no upgrade in progress or
+// the progress is newModelID's own.
+//
+// A row that recorded its target at entry (b.uei) is compared
+// directly; vectors play no part. A legacy row, written before the
+// target was recorded (an upgrade in flight across the version that
+// added it), falls back to the vector evidence: while an upgrade is in
+// progress the only writer of non-active vectors is this engine, under
+// its target, and every entry deletes foreign rows, so vectors under a
+// foreign model (foreign) next to the progress mean it was made toward
+// that model.
+func abandonedTargets(row availability.UpgradeStateRow, foreign []string, newModelID string) []string {
+	switch {
+	case !row.InProgress:
+		return nil
+	case row.TargetModelID == "":
+		return foreign
+	case row.TargetModelID == newModelID:
+		return nil
+	default:
+		return []string{row.TargetModelID}
+	}
 }
 
 // quoteModelIDs renders model IDs for an operator log line: each

@@ -411,6 +411,10 @@ const embeddingsTableName = "embeddings"
 // tests can assert "no upgrade recorded" without knowing whether the
 // migration has installed the table yet.
 //
+// TargetModelID is the row's recorded target (b.uei); it is empty for
+// a row that records none (target_model NULL) and for a pre-b.uei table
+// without the column, which is read without migrating it.
+//
 // Uses only the exported UpgradeStateTableName / UpgradeStateCol*
 // constants — the same source of truth E15's writer will use. A
 // rename in availability lands in one commit and this helper follows.
@@ -421,18 +425,33 @@ func ReadUpgradeStateRow(tb testing.TB, db *sql.DB) availability.UpgradeStateRow
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stmt := fmt.Sprintf(
-		"SELECT %s, %s, %s FROM %s WHERE %s = 1",
+	withTarget, err := upgradeStateHasTargetModel(ctx, db)
+	if err != nil {
+		tb.Fatalf("testkit.ReadUpgradeStateRow: %v", err)
+	}
+	cols := fmt.Sprintf("%s, %s, %s",
 		availability.UpgradeStateColInProgress,
 		availability.UpgradeStateColDone,
 		availability.UpgradeStateColTotal,
+	)
+	if withTarget {
+		cols += ", " + availability.UpgradeStateColTargetModel
+	}
+	stmt := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE %s = 1",
+		cols,
 		availability.UpgradeStateTableName,
 		availability.UpgradeStateColID,
 	)
 	row := db.QueryRowContext(ctx, stmt)
 	var inProgress int
 	var done, total int
-	err := row.Scan(&inProgress, &done, &total)
+	var target sql.NullString
+	dest := []any{&inProgress, &done, &total}
+	if withTarget {
+		dest = append(dest, &target)
+	}
+	err = row.Scan(dest...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return availability.UpgradeStateRow{}
 	}
@@ -446,9 +465,10 @@ func ReadUpgradeStateRow(tb testing.TB, db *sql.DB) availability.UpgradeStateRow
 		tb.Fatalf("testkit.ReadUpgradeStateRow: scan: %v", err)
 	}
 	return availability.UpgradeStateRow{
-		InProgress: inProgress != 0,
-		Done:       done,
-		Total:      total,
+		InProgress:    inProgress != 0,
+		Done:          done,
+		Total:         total,
+		TargetModelID: target.String,
 	}
 }
 

@@ -22,6 +22,9 @@ package acceptance
 //     instead (the pre-fix routing) drove an upgrade to the model
 //     already active, which can never finish, so serve exited on every
 //     restart.
+//   - Config reverted before the first re-embed batch (b.uei): the
+//     upgrade-state row records the target and no target vectors
+//     exist. The cancel line still names the target, from the row.
 //   - Never-wedge: mismatch + RECALL_FAKE_FAIL_AFTER_PROBE=1 arms a
 //     backend that responds to the loader's probe but subsequently
 //     refuses embed calls. Expected: the resident process either
@@ -386,6 +389,71 @@ func TestUpgrade_StartupRouting_ConfigRevertedMidUpgrade_CancelsAndServes(t *tes
 	out := h.Output.String()
 	if !strings.Contains(out, "cancelled pending upgrade") || !strings.Contains(out, strconv.Quote(abandonedModel)) {
 		t.Errorf("serve output does not report the cancelled upgrade to %q", abandonedModel)
+	}
+	if t.Failed() {
+		t.Logf("--- serve output ---\n%s", out)
+	}
+}
+
+// TestUpgrade_StartupRouting_ConfigRevertedBeforeFirstBatch_NamesRecordedTarget
+// is the b.uei regression on the cancel route: an upgrade whose entry
+// recorded its target but whose re-embed wrote nothing yet (no target
+// vectors to name it by), then the config set back to the active model.
+// Serve's cancel line names the target from the upgrade-state row, not
+// "target not recorded", and serve comes up on the active model with the
+// row cleared and the active model's vectors intact.
+func TestUpgrade_StartupRouting_ConfigRevertedBeforeFirstBatch_NamesRecordedTarget(t *testing.T) {
+	t.Parallel()
+	const activeModel = testkit.UpgradeFakeModelIDAlpha
+	const abandonedModel = testkit.UpgradeFakeModelIDBeta
+
+	dir := t.TempDir()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	testkit.WithActiveModelInDB(t, dir, activeModel)
+	seed := testkit.SeedUpgradeCorpus(t, dir, ct, activeModel, testkit.DefaultUpgradeCorpusItems())
+	total := seed.EmbeddingCount
+
+	// The upgrade to abandonedModel has entered (its target recorded)
+	// and committed no re-embed batch: no abandonedModel vectors.
+	insp := testkit.OpenStateForInspection(t, dir)
+	testkit.SeedUpgradeStateFor(t, insp.DB(), abandonedModel, 0, total)
+	if n := testkit.CountEmbeddingsByModel(t, insp.DB())[abandonedModel]; n != 0 {
+		t.Fatalf("%d %q vectors seeded; want none, so only the recorded target can name it", n, abandonedModel)
+	}
+
+	// The operator reverts the config; serve restarts.
+	testkit.WithConfigModel(t, dir, activeModel)
+	h, err := testkit.StartServe(t, testkit.ServeOptions{
+		StateDir:         dir,
+		ReadinessTimeout: resumePhaseBudget,
+		Env: []string{
+			fake.EnvFakeModelID + "=" + activeModel,
+			fake.EnvFakeBasisSeed + "=" + fmt.Sprintf("0x%016x", testkit.UpgradeFakeSeedAlpha),
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartServe after the config revert: %v", err)
+	}
+
+	out := h.Output.String()
+	want := fmt.Sprintf("cancelled pending upgrade to %q (re-embedded 0 of %d; no partial vectors)", abandonedModel, total)
+	if !strings.Contains(out, want) {
+		t.Errorf("serve output lacks %q", want)
+	}
+	if strings.Contains(out, "target not recorded") {
+		t.Errorf("serve output reports the target as not recorded; want the recorded %q named", abandonedModel)
+	}
+	if row := testkit.ReadUpgradeStateRow(t, insp.DB()); row != (availability.UpgradeStateRow{}) {
+		t.Errorf("upgrade_state after the restart = %+v; want cleared", row)
+	}
+	if got, ok := testkit.ReadActiveModelIDFromDB(t, insp); !ok || got != activeModel {
+		t.Errorf("active model = (%q, %v); want (%q, true)", got, ok, activeModel)
+	}
+	if counts := testkit.CountEmbeddingsByModel(t, insp.DB()); counts[activeModel] != total || len(counts) != 1 {
+		t.Errorf("vector counts by model = %v; want only {%q: %d}", counts, activeModel, total)
 	}
 	if t.Failed() {
 		t.Logf("--- serve output ---\n%s", out)

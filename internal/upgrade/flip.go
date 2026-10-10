@@ -193,16 +193,15 @@ func Flip(ctx context.Context, db *sql.DB, expectedOldModelID, newModelID string
 	return nil
 }
 
-// clearUpgradeStateTx ensures the upgrade_state table exists
-// (idempotent), then deletes the singleton row, inside tx. Table
-// creation matches the write path's discipline
-// (availability.UpgradeStateSQLWriter bundles the CREATE TABLE IF NOT
-// EXISTS with its writes so no dedicated migration exists) —
-// replicating it here keeps Flip robust when called against a fresh
-// DB.
+// clearUpgradeStateTx ensures the upgrade_state schema (idempotent),
+// then deletes the singleton row, inside tx. The schema step matches
+// the write path's discipline (availability.UpgradeStateSQLWriter runs
+// availability.EnsureUpgradeStateSchema inside each write's
+// transaction, so no dedicated migration exists) — replicating it here
+// keeps Flip robust when called against a fresh DB.
 func clearUpgradeStateTx(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, availability.UpgradeStateCreateTableSQL); err != nil {
-		return fmt.Errorf("upgrade.Flip: install upgrade_state schema: %w", err)
+	if err := availability.EnsureUpgradeStateSchema(ctx, tx); err != nil {
+		return fmt.Errorf("upgrade.Flip: %w", err)
 	}
 	stmt := fmt.Sprintf(
 		"DELETE FROM %s WHERE %s = 1",
@@ -349,9 +348,11 @@ var ErrAbandonedVectorsNotDeleted = errors.New("upgrade cancelled, but its parti
 //     deletion OrphanCleanup runs on a normal boot).
 //
 // It returns the model IDs whose vectors step 2 deleted, so the caller
-// can name the abandoned target in its log line. The upgrade_state row
-// does not record the target, so the list is empty when the upgrade had
-// committed no re-embed batch yet.
+// can say in its log line whether the abandoned target's partial
+// vectors were deleted. The caller names the target from the one the
+// upgrade_state row recorded at entry (b.uei); for a legacy row that
+// records none, it falls back to naming it from this list, which is
+// empty when the upgrade had committed no re-embed batch yet.
 //
 // The order is crash-safe: a crash after step 1 leaves no row, so the
 // next boot routes to normal startup and its OrphanCleanup finishes

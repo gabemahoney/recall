@@ -7,11 +7,19 @@ package upgrade
 //     re-embed and nothing to flip. Run succeeds without an Embed call,
 //     clears the durable row, keeps the active model and its vectors,
 //     and deletes vectors under any other model.
-//   - Vectors under a third model, neither active nor the target,
-//     beside durable progress (the config was changed to another model
-//     mid-upgrade) or with no upgrade row (orphans of an earlier
-//     crash): Run deletes them and re-embeds the whole corpus under the
-//     target from 0, then flips.
+//   - Stage 0, whether the durable progress is this run's own. A row
+//     that recorded its target at entry (b.uei) decides it, whatever
+//     vectors exist: a recorded target equal to the configured model
+//     resumes from Done (another model's leftover vectors are deleted
+//     but cost no progress); a recorded third model is cancelled with a
+//     log line naming it and the re-embed restarts from 0, with or
+//     without its partial vectors. A legacy row that records no target
+//     is judged by its vectors: beside a third model's (the config was
+//     changed to another model mid-upgrade) it is cancelled the same
+//     way, and in a table created before the target was recorded it
+//     resumes. With no upgrade row, a third model's vectors (orphans of
+//     an earlier crash) are deleted and the corpus re-embedded from 0.
+//     Every case flips to the target.
 //   - Run refuses, before writing or deleting anything, a run whose old
 //     model is not the recorded active one (a wrong-direction routing
 //     bug) or that finds no active model recorded: a fatal error, no
@@ -122,25 +130,91 @@ func TestRun_TargetAlreadyActive_FinishesWithoutReembed(t *testing.T) {
 	}
 }
 
-// TestRun_ForeignModelVectors_DeletedAndReembeddedFromZero pins stage 0:
-// vectors under a model that is neither active (Alpha) nor this run's
-// target (Beta) can never become visible. Beside durable progress they
-// mean that progress was made toward another target (the config was
-// changed to a third model mid-upgrade), so resuming from it would leave
-// the first Done entries without a Beta vector after the flip. Run
-// cancels that progress and re-embeds every entry under Beta from 0;
-// with no upgrade row (orphans of an earlier crash) it just deletes
-// them. Either way the flip leaves exactly one Beta row per entry and
-// none under Alpha or the third model.
-func TestRun_ForeignModelVectors_DeletedAndReembeddedFromZero(t *testing.T) {
-	const nItems = 4
+// TestRun_PriorProgress_ResumesOrRestarts pins stage 0: whether the
+// durable progress is this run's own, so Run resumes from Done, or was
+// made toward another target, so resuming would leave the first Done
+// entries without a vector under the configured model (Beta) after the
+// flip.
+//
+// A row that recorded its target at entry (b.uei) is compared with Beta
+// directly, not judged by vectors. Progress recorded toward Beta resumes,
+// even beside a third model's leftover vector, which is still deleted.
+// Progress recorded toward a third model is cancelled with a log line
+// naming that model and the re-embed restarts from 0, whether or not
+// that model's partial vectors exist (a crash can save progress whose
+// batch's vectors are missing).
+//
+// A legacy row that records no target (written by SetInProgress, or in
+// a table created before the target was recorded: an upgrade in flight
+// across the version bump) is judged by its vectors, as before b.uei:
+// beside a third model's partial vectors (the config was changed to
+// that model mid-upgrade) it is cancelled the same way, naming that
+// model; beside Beta's own it resumes. With no upgrade row, a third
+// model's vectors are orphans of an earlier crash: deleted, with no
+// cancel line, and every entry re-embedded.
+//
+// Every case ends flipped to Beta with exactly one Beta row per entry
+// and none under any other model.
+func TestRun_PriorProgress_ResumesOrRestarts(t *testing.T) {
+	const nItems, priorDone = 4, 2
+	recorded := func(target string) func(*testing.T, *store.Store) {
+		return func(t *testing.T, s *store.Store) {
+			t.Helper()
+			if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgressFor(target, priorDone, nItems); err != nil {
+				t.Fatalf("seed upgrade_state toward %q: %v", target, err)
+			}
+		}
+	}
+	legacyRow := func(t *testing.T, s *store.Store) {
+		t.Helper()
+		if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgress(priorDone, nItems); err != nil {
+			t.Fatalf("seed legacy upgrade_state: %v", err)
+		}
+	}
+	preTargetTable := func(t *testing.T, s *store.Store) {
+		testkit.SeedLegacyUpgradeState(t, s.DB(), priorDone, nItems)
+	}
 	for _, tc := range []struct {
-		name          string
-		priorDone     int // durable progress beside the foreign vectors; 0 = no upgrade row
-		wantCancelLog bool
+		name     string
+		seedRow  func(*testing.T, *store.Store) // nil = no upgrade row
+		partial  string                         // model holding vectors for the first priorDone entries; "" = none
+		leftover string                         // model holding a stray vector for the last entry; "" = none
+		resumeAt int                            // index of the first entry re-embedded: priorDone resumes, 0 restarts
+		cancelOf string                         // model the cancel line must name; "" = no cancel line
 	}{
-		{"config changed to a third model mid-upgrade", 2, true},
-		{"orphans of an earlier crash, no upgrade row", 0, false},
+		{
+			name:    "recorded target is the configured model, beside a third model's leftover: resumes",
+			seedRow: recorded(testkit.UpgradeFakeModelIDBeta),
+			partial: testkit.UpgradeFakeModelIDBeta, leftover: tModelGamma,
+			resumeAt: priorDone,
+		},
+		{
+			name:     "recorded target is a third model with no vectors: restarts from 0",
+			seedRow:  recorded(tModelGamma),
+			cancelOf: tModelGamma,
+		},
+		{
+			name:     "recorded target is a third model with its partial vectors: restarts from 0",
+			seedRow:  recorded(tModelGamma),
+			partial:  tModelGamma,
+			cancelOf: tModelGamma,
+		},
+		{
+			name:     "legacy row beside a third model's partial vectors: restarts from 0",
+			seedRow:  legacyRow,
+			partial:  tModelGamma,
+			cancelOf: tModelGamma,
+		},
+		{
+			name:     "legacy row in a table created before the target was recorded: resumes",
+			seedRow:  preTargetTable,
+			partial:  testkit.UpgradeFakeModelIDBeta,
+			resumeAt: priorDone,
+		},
+		{
+			name:    "no upgrade row, a third model's orphan vectors: deleted, every entry re-embedded",
+			partial: tModelGamma,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openReembedStore(t) // active Alpha
@@ -153,14 +227,16 @@ func TestRun_ForeignModelVectors_DeletedAndReembeddedFromZero(t *testing.T) {
 				texts = append(texts, txt)
 				ids = append(ids, id)
 			}
-			// The first two entries carry a vector under the third model.
-			for i := 0; i < 2; i++ {
-				seedVecUnderModel(t, s, tModelGamma, ids[i], i)
-			}
-			if tc.priorDone > 0 {
-				if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgress(tc.priorDone, nItems); err != nil {
-					t.Fatalf("seed upgrade_state: %v", err)
+			if tc.partial != "" {
+				for i := 0; i < priorDone; i++ {
+					seedVecUnderModel(t, s, tc.partial, ids[i], i)
 				}
+			}
+			if tc.leftover != "" {
+				seedVecUnderModel(t, s, tc.leftover, ids[nItems-1], nItems-1)
+			}
+			if tc.seedRow != nil {
+				tc.seedRow(t, s)
 			}
 			emb := newBetaEmbedder(t)
 			var log bytes.Buffer
@@ -172,16 +248,28 @@ func TestRun_ForeignModelVectors_DeletedAndReembeddedFromZero(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Run: %v\n--- engine log ---\n%s", err, log.String())
 			}
-			if got := slices.Sorted(slices.Values(emb.CallLog())); !slices.Equal(got, texts) {
-				t.Errorf("embedded texts = %q; want every entry exactly once %q (re-embed restarted from 0)", got, texts)
+			want := texts[tc.resumeAt:]
+			if got := slices.Sorted(slices.Values(emb.CallLog())); !slices.Equal(got, want) {
+				t.Errorf("embedded texts = %q; want the entries from index %d on, each once: %q\n--- engine log ---\n%s",
+					got, tc.resumeAt, want, log.String())
 			}
-			for model, want := range map[string]int{
+			if tc.cancelOf == "" {
+				if strings.Contains(log.String(), "cancelled pending upgrade") {
+					t.Errorf("engine log cancels an upgrade; want none cancelled\n--- engine log ---\n%s", log.String())
+				}
+			} else {
+				line := fmt.Sprintf("cancelled pending upgrade to %q (re-embedded %d of %d)", tc.cancelOf, priorDone, nItems)
+				if !strings.Contains(log.String(), line) {
+					t.Errorf("engine log lacks %q\n--- engine log ---\n%s", line, log.String())
+				}
+			}
+			for model, n := range map[string]int{
 				testkit.UpgradeFakeModelIDBeta:  nItems,
 				testkit.UpgradeFakeModelIDAlpha: 0,
 				tModelGamma:                     0,
 			} {
-				if n := countEmbeddingsByModel(t, s, model); n != want {
-					t.Errorf("%q rows = %d; want %d", model, n, want)
+				if got := countEmbeddingsByModel(t, s, model); got != n {
+					t.Errorf("%q rows = %d; want %d", model, got, n)
 				}
 			}
 			if got := activeModel(t, s); got != testkit.UpgradeFakeModelIDBeta {
@@ -189,10 +277,6 @@ func TestRun_ForeignModelVectors_DeletedAndReembeddedFromZero(t *testing.T) {
 			}
 			if row := readStateRow(t, s.DB()); row != (availability.UpgradeStateRow{}) {
 				t.Errorf("upgrade_state = %+v; want cleared by the flip", row)
-			}
-			if got := strings.Contains(log.String(), "cancelled pending upgrade"); got != tc.wantCancelLog {
-				t.Errorf("engine log names a cancelled upgrade = %v; want %v\n--- engine log ---\n%s",
-					got, tc.wantCancelLog, log.String())
 			}
 		})
 	}

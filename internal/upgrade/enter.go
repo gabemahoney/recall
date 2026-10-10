@@ -49,12 +49,11 @@ type StateReader interface {
 }
 
 // StateWriter is the write surface EnterUpgradeMode uses to publish the
-// durable entry record (in_progress=true, done, total). Satisfied by
-// *availability.UpgradeStateSQLWriter. Only SetInProgress is required
-// at entry time; the flip transaction (Task 3) will use Clear() through
-// a distinct code path.
+// durable entry record (in_progress=true, target model, done, total)
+// in one statement. Satisfied by *availability.UpgradeStateSQLWriter.
+// The flip transaction clears the row through a distinct code path.
 type StateWriter interface {
-	SetInProgress(done, total int) error
+	SetInProgressFor(targetModelID string, done, total int) error
 }
 
 // EntryResult is the observable state after EnterUpgradeMode returns.
@@ -80,8 +79,9 @@ type EntryResult struct {
 	Total int
 
 	// Resumed is true when the durable row was already in_progress with
-	// Done > 0 — an interrupted prior upgrade. Callers may log the
-	// difference; behaviourally it is the same start-from-Done path.
+	// Done > 0 toward this entry's target — an interrupted prior
+	// upgrade. Callers may log the difference; behaviourally it is the
+	// same start-from-Done path.
 	Resumed bool
 
 	// MaxItemID / MaxChunkID bound the enumerator. Zero means the
@@ -90,22 +90,30 @@ type EntryResult struct {
 	MaxChunkID int64
 }
 
-// EnterUpgradeMode records durable entry into upgrade mode and returns
-// the snapshot state the re-embed loop consumes.
+// EnterUpgradeMode records durable entry into upgrade mode toward
+// targetModelID and returns the snapshot state the re-embed loop
+// consumes.
 //
 // Semantics per subtask 3b acceptance:
 //
 //   - Fresh entry (no prior in-progress row, OR in-progress with
-//     Done==0): total = count(items) + count(chunks) within the
-//     snapshot caps; done = 0; the durable row is written via
-//     writer.SetInProgress.
-//   - Resume (in-progress row with Done > 0): total is recomputed
-//     against the current corpus; done is preserved (capped at total);
-//     the durable row is re-written with the recomputed total so the
-//     status surface reflects new arrivals immediately.
+//     Done==0, OR in-progress with progress recorded toward a target
+//     other than targetModelID): total = count(items) + count(chunks)
+//     within the snapshot caps; done = 0.
+//   - Resume (in-progress row with Done > 0 whose recorded target is
+//     targetModelID, or a legacy row that records no target): total is
+//     recomputed against the current corpus, so the status surface
+//     reflects new arrivals immediately; done is preserved (capped at
+//     total). A legacy row's progress is taken to be toward
+//     targetModelID; the caller (Run, stage 0) has already reset it
+//     when the partial vectors say otherwise.
 //   - Empty corpus: total = 0 is written verbatim and the caller
 //     proceeds straight to the flip — no enumeration, no re-embed
 //     work.
+//
+// Every entry writes the row through writer.SetInProgressFor, so the
+// target is recorded in the same statement that sets in_progress
+// (b.uei) — a legacy row becomes a recorded one at its first entry.
 //
 // The snapshot caps are captured as SELECT MAX(id) values BEFORE the
 // counts, and the counts constrain to id <= cap. Both queries hit
@@ -120,6 +128,7 @@ func EnterUpgradeMode(
 	db *sql.DB,
 	reader StateReader,
 	writer StateWriter,
+	targetModelID string,
 ) (EntryResult, error) {
 	if db == nil {
 		return EntryResult{}, fmt.Errorf("upgrade.EnterUpgradeMode: nil db")
@@ -129,6 +138,9 @@ func EnterUpgradeMode(
 	}
 	if writer == nil {
 		return EntryResult{}, fmt.Errorf("upgrade.EnterUpgradeMode: nil state writer")
+	}
+	if targetModelID == "" {
+		return EntryResult{}, fmt.Errorf("upgrade.EnterUpgradeMode: empty target model ID")
 	}
 
 	row, err := reader.Read(ctx)
@@ -156,7 +168,8 @@ func EnterUpgradeMode(
 
 	done := 0
 	resumed := false
-	if row.InProgress && row.Done > 0 {
+	ownProgress := row.TargetModelID == "" || row.TargetModelID == targetModelID
+	if row.InProgress && row.Done > 0 && ownProgress {
 		done = row.Done
 		resumed = true
 		if done > total {
@@ -169,7 +182,7 @@ func EnterUpgradeMode(
 		}
 	}
 
-	if err := writer.SetInProgress(done, total); err != nil {
+	if err := writer.SetInProgressFor(targetModelID, done, total); err != nil {
 		return EntryResult{}, fmt.Errorf("upgrade.EnterUpgradeMode: write state: %w", err)
 	}
 	return EntryResult{

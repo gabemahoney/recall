@@ -216,19 +216,25 @@ shows:
 recall serve: startup routing: cancelled pending upgrade to "<new>" (re-embedded X of Y; partial vectors deleted) because model_config.yaml now names the active model "<old>"; continuing on the active model
 ```
 
-If the upgrade was stopped before it saved its first batch of vectors, the
-line reads
-`cancelled pending upgrade (target not recorded; re-embedded X of Y; no partial vectors)`
+The line names the target the upgrade recorded when it started. If the upgrade
+was stopped before it saved its first batch of vectors, the line reads
+`cancelled pending upgrade to "<new>" (re-embedded X of Y; no partial vectors)`
 instead, followed by the same `because ...` text.
 
 If serve cannot delete the partial vectors, the cancellation still stands and
 serve keeps running on the old model. The line then reads
-`cancelled pending upgrade (re-embedded X of Y; partial vectors not all deleted)`,
+`cancelled pending upgrade to "<new>" (re-embedded X of Y; partial vectors not all deleted)`,
 and a second line starting `recall serve: cancel pending upgrade:` gives the
 cause. The leftover vectors are never queried, and serve deletes them at its
 next start. If serve cannot clear the upgrade state, it exits with an error
 containing `recall serve: cancel pending upgrade:`, and its next start tries
 the cancellation again.
+
+An upgrade begun by an older recall version records no target, so serve names
+it from the partial vectors it deletes. With none, the line reads
+`cancelled pending upgrade (target not recorded; re-embedded X of Y; no partial vectors)`,
+and when the delete fails it names no target:
+`cancelled pending upgrade (re-embedded X of Y; partial vectors not all deleted)`.
 
 The cancellation:
 
@@ -250,15 +256,17 @@ To move to a third model, neither the active model nor the upgrade's target,
 prepare it as under [Preconditions](#preconditions) and follow
 [Step 1](#step-1--edit-model_configyaml) to
 [Step 3](#step-3--restart-the-supervisor) with its hub ID. Serve resumes the
-upgrade toward the third model, and the upgrade engine finds that the saved
-progress was made toward another model, so it cannot be reused:
+upgrade toward the third model. The upgrade engine compares the third model
+with the target the upgrade recorded when it started, finds that the saved
+progress was made toward another model, so it cannot be reused, and cancels
+it, whether or not the abandoned upgrade wrote any vectors:
 
 ```
 recall serve: startup routing: resume interrupted upgrade (in-progress, done=X, total=Y, old="<old>", new="<third>")
 recall serve: upgrade engine: cancelled pending upgrade to "<abandoned>" (re-embedded X of Y) because model_config.yaml now names "<third>"; restarting the re-embed from 0
 ```
 
-The engine deletes the abandoned target's vectors, logging
+The engine deletes any vectors the abandoned upgrade wrote, logging
 `recall serve: upgrade engine: deleted vectors of models that are neither active nor the target (models="<abandoned>")`,
 and upgrades from the old model to the third one, starting from zero. When the
 routing line shows `done=0`, the `cancelled pending upgrade` line is absent,

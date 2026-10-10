@@ -130,6 +130,7 @@ func enterAndBuildEnumerator(t *testing.T, s *store.Store, initialDone int) (Ent
 		context.Background(), db,
 		availability.NewUpgradeStateReader(db),
 		availability.NewUpgradeStateWriter(db),
+		tTarget,
 	)
 	if err != nil {
 		t.Fatalf("EnterUpgradeMode: %v", err)
