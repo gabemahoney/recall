@@ -35,7 +35,7 @@ import (
 // Timing: the delay is the stimulus, not a wait. Any delay past
 // DefaultProbeTimeout misses serve's deadline whatever the host load,
 // since load only lengthens the read; the harness's own deadline,
-// slackStatusProbeTimeout, is a one-minute backstop. Parallel: the test
+// ProbeBackstopTimeout, is a one-minute backstop. Parallel: the test
 // has its own state directory, fake and secrets file, and sets no
 // environment.
 func TestSlackHarnessStatus_SlowConnectorHealthReadKeepsTheBlock(t *testing.T) {

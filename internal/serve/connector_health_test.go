@@ -18,7 +18,7 @@ package serve_test
 // surfaces read the same durable rows the same way. Only the connector
 // seam and the ingest-source signal are read: the other probes would
 // dial sidecars.
-// The connector read runs under healthProbeTimeout, not serve's
+// The connector read runs under testkit.ProbeBackstopTimeout, not serve's
 // per-probe deadline, so a read slower than serve's deadline on a loaded
 // host still hands over its records (b.eft).
 //
@@ -117,25 +117,16 @@ func healthBaseStatus() availability.Status {
 	return availability.Aggregate(up, up, up, up, availability.UpgradeProbeResult{})
 }
 
-// healthProbeTimeout is the per-probe deadline of readHealth, and the
-// context bound of each probe here. Serve's own deadline
-// (availability.DefaultProbeTimeout, 500ms) is product behaviour for a
-// live process; under full-suite load an in-process store read can miss
-// it, and the tests would fail on host speed rather than on what the
-// records say (b.eft). A minute is a backstop far beyond what a read
-// needs (docs/guides/test-writing-guide.md).
-const healthProbeTimeout = time.Minute
-
 // readHealth runs the provider's connector probe on a clock one minute
-// after healthLastOK, under healthProbeTimeout.
+// after healthLastOK, under testkit.ProbeBackstopTimeout.
 func readHealth(t *testing.T, p *availability.Probes) availability.ConnectorProbeResult {
 	t.Helper()
 	probe := availability.Probes{
 		Connectors: p.Connectors,
 		Now:        func() time.Time { return healthLastOK.Add(time.Minute) },
-		Timeout:    healthProbeTimeout,
+		Timeout:    testkit.ProbeBackstopTimeout,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), healthProbeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 	return probe.ProbeConnectors(ctx)
 }
@@ -375,7 +366,7 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 // Timing: the delay is the stimulus, not a wait. Any delay past
 // DefaultProbeTimeout misses serve's deadline whatever the host load,
 // since load only lengthens the read; readHealth's own deadline,
-// healthProbeTimeout, is a one-minute backstop.
+// testkit.ProbeBackstopTimeout, is a one-minute backstop.
 func TestConnectorHealthSource_SlowReadKeepsTheRecords(t *testing.T) {
 	const work = testkit.ConnectorsInstanceWork
 	for surface, provider := range healthProviders {

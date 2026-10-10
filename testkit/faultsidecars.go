@@ -40,14 +40,21 @@ package testkit
 // per-probe deadline firing) OR SetHang(false) is called (whichever
 // happens first). A safety upper bound of 3× DefaultProbeTimeout
 // keeps a leaked hang from wedging the httptest.Server itself.
+// HangWaits counts the health requests that began waiting on the hang,
+// so a test checks whether a request hit the hang by that count, not by
+// how long the request took (see FakeLlamaServer.HangWaits).
 //
 // # Goroutine safety
 //
-// All setters and handler reads go through a single mutex per fake
-// server. atomic booleans would suffice for the healthy/hang flags but
-// the hang-release channel needs coordinated swap-and-close under the
-// same lock — one mutex is simpler and no faster path is needed
-// (health probes fire once per Status call, well under contention).
+// All setters and handler reads of the health state (healthy, hang and
+// the release channel) go through a single mutex per fake server.
+// atomic booleans would suffice for the healthy/hang flags but the
+// hang-release channel needs coordinated swap-and-close under the same
+// lock — one mutex is simpler and no faster path is needed (health
+// probes fire once per Status call, well under contention). The one
+// exception is the HangWaits count: an atomic outside that mutex, which
+// the handler bumps without taking the lock and HangWaits reads the same
+// way.
 
 import (
 	"bytes"
@@ -82,6 +89,11 @@ type fakeHealthState struct {
 	healthy bool
 	hang    bool
 	release chan struct{}
+
+	// hangWaits counts the health requests that began waiting on the
+	// hang (FakeLlamaServer.HangWaits). Atomic, so the handler bumps it
+	// without the lock.
+	hangWaits atomic.Int64
 }
 
 // newFakeHealthState returns a state that starts HEALTHY (matching
@@ -130,7 +142,8 @@ func (s *fakeHealthState) snapshot() (healthy, hang bool, release chan struct{})
 // waitHang blocks the health handler while hang mode is on. Returns when
 // any of these fire: SetHang(false) closes the release channel; the
 // request context is cancelled (client-side probe timeout); the safety
-// upper bound elapses.
+// upper bound elapses. Each call made with hang mode on counts once in
+// hangWaits before it blocks.
 //
 // After waking on release, the caller re-reads healthy so a test that
 // flipped healthy=false WHILE hanging then flipped hang=false sees the
@@ -139,6 +152,7 @@ func (s *fakeHealthState) waitHang(ctx context.Context, release chan struct{}) {
 	if release == nil {
 		return
 	}
+	s.hangWaits.Add(1)
 	safety := time.Duration(hangSafetyMultiplier) * availability.DefaultProbeTimeout
 	timer := time.NewTimer(safety)
 	defer timer.Stop()
@@ -577,6 +591,23 @@ func (f *FakeLlamaServer) SetHealthy(healthy bool) { f.state.setHealthy(healthy)
 // SetHang causes /health to block per the semantics documented on
 // FakeTEIServer.SetHang.
 func (f *FakeLlamaServer) SetHang(hang bool) { f.state.setHang(hang) }
+
+// HangWaits returns how many /health requests have begun waiting on the
+// hang since the fake started: requests that arrived while SetHang(true)
+// was in force. A request taken with hang mode off is not counted, and
+// /completion never is. Tests use it to check whether a request hit the
+// hang without timing the request.
+//
+// A request is counted when its handler starts waiting. When a client
+// gives up on a request (a probe past a short deadline), the handler may
+// not have run yet, so reading the count once then can miss it; and if
+// the client gave up before the request reached the server, the handler
+// never runs, so waiting for the count never succeeds. Instead, probe
+// with Timeout: ProbeBackstopTimeout in a goroutine, poll HangWaits until
+// it moves or the probe returns, then SetHang(false) to release the probe
+// and read the count, as TestFakeLlamaServer_Completion_IgnoresHealthFaults
+// does.
+func (f *FakeLlamaServer) HangWaits() int { return int(f.state.hangWaits.Load()) }
 
 // Close shuts down the underlying httptest.Server.
 func (f *FakeLlamaServer) Close() {

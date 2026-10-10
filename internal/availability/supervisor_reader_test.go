@@ -672,7 +672,7 @@ func supProbes(t *testing.T, embedderErr error, upgrading bool) availability.Pro
 		Embedder:               hcFunc(func(context.Context) error { return embedderErr }),
 		Chunker:                hcFunc(func(context.Context) error { return nil }),
 		IngestSourceConfigured: true,
-		Timeout:                probeDeadline,
+		Timeout:                testkit.ProbeBackstopTimeout,
 	}
 	if upgrading {
 		installUpgradeSchema(t, db)
@@ -725,7 +725,7 @@ func TestProbesStatus_SupervisorBlockAttachment(t *testing.T) {
 			t.Parallel()
 			p := supProbes(t, nil, false)
 			p.Supervisor = tc.reader(t)
-			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 			defer cancel()
 
 			got := p.Status(ctx)
@@ -799,7 +799,7 @@ func TestProbesRefusalGates_UnaffectedBySupervisor(t *testing.T) {
 			// on copies of the same Probes so the baseline and every
 			// variant read identical availability dependencies.
 			base := supProbes(t, pc.embedderErr, pc.upgrading)
-			ctx, cancel := context.WithTimeout(context.Background(), 4*probeDeadline)
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 			defer cancel()
 
 			baseStatus := base.Status(ctx)
@@ -814,7 +814,7 @@ func TestProbesRefusalGates_UnaffectedBySupervisor(t *testing.T) {
 				t.Run("supervisor "+sc.name, func(t *testing.T) {
 					withSup := base
 					withSup.Supervisor = sc.reader(t)
-					ctx, cancel := context.WithTimeout(context.Background(), 4*probeDeadline)
+					ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 					defer cancel()
 
 					got := withSup.Status(ctx)

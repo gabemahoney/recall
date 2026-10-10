@@ -29,7 +29,6 @@ package testkit
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -59,25 +58,20 @@ import (
 // connection is a read-only reader opened for query purposes only; the
 // running serve subprocess's DB connection is the canonical write path.
 //
-// The TEI health check runs under releaseQueryProbeTimeout, not serve's
-// deadline, so a query's verdict never depends on host speed.
+// The TEI health check runs under ProbeBackstopTimeout, not serve's
+// deadline (availability.DefaultProbeTimeout, 500ms), so a query's
+// verdict never depends on host speed. Serve's deadline is product
+// behaviour for a live process; the check here is the test's own, an
+// /info and an /embed round trip to a real TEI, and on a loaded host a
+// slow but healthy TEI can miss 500ms, so a query would be refused as
+// embedder down on host speed (b.eft). The TEI client's own per-request
+// timeout still ends a hung round trip sooner than the backstop. The
+// embedder_down fault does not wait on it: the blocked TCPFaultProxy
+// closes each connection at once, so the check fails at once.
 type releaseQueryAvailability struct {
 	upgradeReader *availability.UpgradeStateReader
 	teiHealth     availability.HealthChecker
 }
-
-// releaseQueryProbeTimeout is the deadline of QueryVerdict's TEI health
-// check. Serve's own deadline (availability.DefaultProbeTimeout, 500ms)
-// is product behaviour for a live process; the check here is the test's
-// own, an /info and an /embed round trip to a real TEI, and on a loaded
-// host a slow but healthy TEI can miss 500ms, so a query would be
-// refused as embedder down on host speed (b.eft). A minute is a backstop
-// far beyond what the check needs (docs/guides/test-writing-guide.md);
-// the TEI client's own per-request timeout still ends a hung round trip
-// sooner. The embedder_down fault does not wait on it: the blocked
-// TCPFaultProxy closes each connection at once, so the check fails at
-// once.
-const releaseQueryProbeTimeout = time.Minute
 
 // QueryVerdict implements core.AvailabilityChecker following SR-8
 // precedence (upgrade > embedder) for the signals this checker covers.
@@ -91,7 +85,7 @@ func (c *releaseQueryAvailability) QueryVerdict(ctx context.Context) availabilit
 	}
 	// 2. Embedder down — next precedence for the query path.
 	if c.teiHealth != nil {
-		probeCtx, cancel := context.WithTimeout(ctx, releaseQueryProbeTimeout)
+		probeCtx, cancel := context.WithTimeout(ctx, ProbeBackstopTimeout)
 		defer cancel()
 		if err := c.teiHealth.Health(probeCtx); err != nil {
 			return availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true, EmbedderOnlyOutage: true}

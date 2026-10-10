@@ -69,8 +69,9 @@ import (
 	_ "github.com/ncruces/go-sqlite3/embed"
 )
 
-// probeDeadline caps every individual probe call at a value FAR above
-// the per-probe timeout used in-test. If a probe misbehaves, the test's
+// probeDeadline caps each probe call that testkit.ProbeBackstopTimeout
+// does not bound at a value FAR above shortProbeTimeout, the per-probe
+// timeout of the hang / timeout tests. If a probe misbehaves, the test's
 // context.WithTimeout fires here (not the test wall clock) and the
 // failure is captured rather than the suite hanging.
 const probeDeadline = 2 * time.Second
@@ -174,9 +175,9 @@ func setUpgradeRow(t *testing.T, db *sql.DB, inProgress bool, done, total int) {
 func TestProbeDB_HealthyRealHandle(t *testing.T) {
 	t.Parallel()
 	db := openMemDB(t)
-	p := availability.Probes{DB: db}
+	p := availability.Probes{DB: db, Timeout: testkit.ProbeBackstopTimeout}
 
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeDB(ctx)
@@ -211,9 +212,9 @@ func TestProbeDB_ClosedHandleDown(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close DB: %v", err)
 	}
-	p := availability.Probes{DB: db}
+	p := availability.Probes{DB: db, Timeout: testkit.ProbeBackstopTimeout}
 
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeDB(ctx)
@@ -233,8 +234,9 @@ func TestProbeEmbedder_Healthy(t *testing.T) {
 	t.Parallel()
 	p := availability.Probes{
 		Embedder: hcFunc(func(context.Context) error { return nil }),
+		Timeout:  testkit.ProbeBackstopTimeout,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeEmbedder(ctx)
@@ -266,8 +268,9 @@ func TestProbeEmbedder_ErrorDown(t *testing.T) {
 	sentinel := errors.New("upstream fake failure")
 	p := availability.Probes{
 		Embedder: hcFunc(func(context.Context) error { return sentinel }),
+		Timeout:  testkit.ProbeBackstopTimeout,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeEmbedder(ctx)
@@ -312,8 +315,9 @@ func TestProbeChunker_Healthy(t *testing.T) {
 	t.Parallel()
 	p := availability.Probes{
 		Chunker: hcFunc(func(context.Context) error { return nil }),
+		Timeout: testkit.ProbeBackstopTimeout,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeChunker(ctx)
@@ -344,8 +348,9 @@ func TestProbeChunker_ErrorDown(t *testing.T) {
 	t.Parallel()
 	p := availability.Probes{
 		Chunker: hcFunc(func(context.Context) error { return errors.New("chunker unreachable") }),
+		Timeout: testkit.ProbeBackstopTimeout,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeChunker(ctx)
@@ -442,9 +447,9 @@ func TestProbesStatus_IngestSource(t *testing.T) {
 				Embedder:               ok,
 				Chunker:                tc.chunker,
 				IngestSourceConfigured: tc.configured,
-				Timeout:                time.Minute, // a backstop, not serve's 500 ms
+				Timeout:                testkit.ProbeBackstopTimeout,
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 			defer cancel()
 			got := p.Status(ctx)
 			if got.Ingest != tc.wantIngest {
@@ -487,8 +492,8 @@ func TestProbeUpgrade_TableMissingReadsAsAbsent(t *testing.T) {
 	// Reader over a DB with NO upgrade_state table — read must succeed
 	// and materialize as "not in progress" (absent-record semantics).
 	db := openMemDB(t)
-	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(db)}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(db), Timeout: testkit.ProbeBackstopTimeout}
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeUpgrade(ctx)
@@ -506,8 +511,8 @@ func TestProbeUpgrade_InProgressRowReadCorrectly(t *testing.T) {
 	installUpgradeSchema(t, db)
 	setUpgradeRow(t, db, true, 42, 100)
 
-	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(db)}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(db), Timeout: testkit.ProbeBackstopTimeout}
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeUpgrade(ctx)
@@ -540,13 +545,16 @@ func TestProbeUpgrade_ReadErrorSurfacedNoRow(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("install bogus table: %v", err)
 	}
-	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(db)}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(db), Timeout: testkit.ProbeBackstopTimeout}
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeUpgrade(ctx)
 	if got.Err == nil {
 		t.Fatal("bad schema: expected err, got nil")
+	}
+	if !strings.Contains(got.Err.Error(), "read upgrade state") {
+		t.Errorf("bad schema: Err = %v, want the reader's read error, not a timeout", got.Err)
 	}
 	if got.Row.InProgress {
 		t.Fatal("bad schema: row should be zero on error")
@@ -619,8 +627,8 @@ func TestProbeConnectors_ReadOutcome(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			p := availability.Probes{Connectors: tc.source, Now: fixedClock(probeNow)}
-			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			p := availability.Probes{Connectors: tc.source, Now: fixedClock(probeNow), Timeout: testkit.ProbeBackstopTimeout}
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 			defer cancel()
 			got := p.ProbeConnectors(ctx)
 			if !slices.Equal(got.Records, tc.want.Records) || !got.Now.Equal(tc.want.Now) || !errors.Is(got.Err, tc.want.Err) {
@@ -674,8 +682,8 @@ func TestProbeConnectors_TimeDependentSourceReadAtTheProbesClock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			src := &fakeConnectorHealthAt{fakeConnectorHealth: fakeConnectorHealth{records: plain, err: tc.err}, atRecords: atRecords}
-			p := availability.Probes{Connectors: src, Now: fixedClock(probeNow)}
-			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			p := availability.Probes{Connectors: src, Now: fixedClock(probeNow), Timeout: testkit.ProbeBackstopTimeout}
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 			defer cancel()
 			got := p.ProbeConnectors(ctx)
 			src.mu.Lock()
@@ -771,8 +779,9 @@ func TestStatus_AppliesConnectorRules(t *testing.T) {
 				IngestSourceConfigured: true,
 				Connectors:             &fakeConnectorHealth{records: tc.records},
 				Now:                    fixedClock(probeNow),
+				Timeout:                testkit.ProbeBackstopTimeout,
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 			defer cancel()
 			got := p.Status(ctx)
 			if got.Ingest != tc.wantIngest {
@@ -805,8 +814,9 @@ func TestRefusalGates_SkipConnectorHealthRead(t *testing.T) {
 		IngestSourceConfigured: true,
 		Connectors:             src,
 		Now:                    fixedClock(probeNow),
+		Timeout:                testkit.ProbeBackstopTimeout,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	if reason, refuse := p.QueryRefusalReason(ctx); refuse {
@@ -840,8 +850,8 @@ func TestProbes_QueryVerdict(t *testing.T) {
 	t.Parallel()
 	ok := hcFunc(func(context.Context) error { return nil })
 	down := hcFunc(func(context.Context) error { return errors.New("upstream fake failure") })
-	p := availability.Probes{DB: openMemDB(t), Embedder: down, Chunker: ok, IngestSourceConfigured: true}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	p := availability.Probes{DB: openMemDB(t), Embedder: down, Chunker: ok, IngestSourceConfigured: true, Timeout: testkit.ProbeBackstopTimeout}
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 	want := availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true, EmbedderOnlyOutage: true}
 	if got := p.QueryVerdict(ctx); got != want {
@@ -978,10 +988,11 @@ func TestProbes_PanicReportsDownWithUsualReason(t *testing.T) {
 			t.Parallel()
 			log := &probeLog{}
 			p := tc.probes(t)
+			p.Timeout = testkit.ProbeBackstopTimeout
 			if !tc.nilLog {
 				p.Log = log
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 			defer cancel()
 
 			got := tc.run(p, ctx)
@@ -1010,8 +1021,8 @@ func TestProbes_PanicReportsDownWithUsualReason(t *testing.T) {
 func TestProbeUpgrade_PanicReportsErr(t *testing.T) {
 	t.Parallel()
 	log := &probeLog{}
-	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(openPanicDB(t)), Log: log}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(openPanicDB(t)), Log: log, Timeout: testkit.ProbeBackstopTimeout}
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeUpgrade(ctx)
@@ -1045,8 +1056,8 @@ func (panicConnectorHealth) ConnectorHealth(context.Context) ([]availability.Con
 func TestProbeConnectors_PanicReportsErr(t *testing.T) {
 	t.Parallel()
 	log := &probeLog{}
-	p := availability.Probes{Connectors: panicConnectorHealth{}, Log: log}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	p := availability.Probes{Connectors: panicConnectorHealth{}, Log: log, Timeout: testkit.ProbeBackstopTimeout}
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.ProbeConnectors(ctx)
@@ -1082,8 +1093,9 @@ func TestStatus_EveryProbePanickingIsContained(t *testing.T) {
 		Upgrade:                availability.NewUpgradeStateReader(db),
 		Connectors:             panicConnectorHealth{},
 		Log:                    log,
+		Timeout:                testkit.ProbeBackstopTimeout,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	got := p.Status(ctx)

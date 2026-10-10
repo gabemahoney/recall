@@ -177,11 +177,38 @@ binds or dials port 8080 or 8081.
   process and keeps the code's own deadline (serve's 500 ms per
   availability probe, which an `availability.Probes` with `Timeout` left
   zero uses), or borrows that deadline for a check of its own, makes the
-  test's outcome depend on host speed, so it sets a backstop instead
-  (`slackStatusProbeTimeout` in `testkit/slack_harness.go`). A test of a
-  real serve process meets serve's own deadline, which is product
-  behaviour; a check the test makes itself, even against a real sidecar,
-  does not. A window the code's
+  test's outcome depend on host speed, so it sets a backstop instead.
+  Probes that must answer (up, a bare reason, or a read's records or
+  error) use `testkit.ProbeBackstopTimeout` (`testkit/probe_backstop.go`)
+  as their `Probes.Timeout` and as the bound of the context they run
+  under. The context a probe runs under is bounded no sooner than its
+  `Probes.Timeout`: a probe stops at the earlier of the two and reports
+  its timeout result, so a shorter context is the limit load meets. Only
+  a test of the deadline itself keeps serve's deadline or a short
+  `Probes.Timeout`, and it asserts the timeout result (down, or the
+  reason's `availability.FormatTimeoutReason` form), never up or the bare
+  reason (`TestFakeTEIServer_SetHang_ExceedsProbeTimeout_ButEmbedStillWorks`
+  and `TestFakeLlamaServer_SetHang_ExceedsProbeTimeout` in
+  `testkit/faultsidecars_test.go`). To tell whether a request waited on a
+  fake sidecar's hang, a test reads the fake's `HangWaits()`, not how long
+  the request took (`TestFakeLlamaServer_Completion_IgnoresHealthFaults`).
+  Only a test of a real serve process meets serve's own deadline, which is
+  product behaviour: it accepts a probe's bare reason or its
+  `FormatTimeoutReason` form (a prefix check on the reason constant
+  matches both). Status reports one reason per path, picked by
+  precedence (upgrade, then database, embedder and chunker; `Aggregate`
+  in `internal/availability/aggregator.go`), so a slow database or
+  embedder probe's timeout form can show in place of the reason under
+  test. When a higher-precedence probe's timeout form shows instead, the
+  test queries status again under a wall-clock deadline until the reason
+  under test shows, then checks its prefix. A check the test makes
+  itself, even against a real sidecar, uses the backstop. Code run in
+  process with no seam to set its probe timeout
+  (in-process `recall status`) needs one added. Until it has one, the
+  test re-runs the code while any probe reports a timeout form, under a
+  wall-clock deadline, then asserts the bare reason
+  (`TestPackageEnv_SidecarEndpointsClosed` in
+  `cmd/recall/testmain_test.go`). A window the code's
   own schedule sets is counted from the observed event that opens it, not
   from the test's action: a relaunch is
   awaited for the logged backoff plus slack from the logged exit, not

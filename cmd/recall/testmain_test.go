@@ -36,8 +36,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
@@ -115,6 +117,18 @@ func TestPackageEnv_DefaultStateDirIsTestOwned(t *testing.T) {
 // in-process `recall status` reports the chunker down. On a host whose
 // live chunker answers on the default, a status that fell back to it
 // reports the chunker up.
+//
+// The in-process status keeps serve's per-probe deadline
+// (availability.DefaultProbeTimeout), which is product behaviour with no
+// test seam, so on a loaded host a probe can miss it (b.vya). A probe
+// that times out reports its reason's FormatTimeoutReason form: from the
+// DB or embedder it outranks the chunker (D5 precedence) and hides it,
+// and from the chunker it cannot tell a refused connection from a slow
+// live chunker. ClosedSidecarEndpoint refuses a connection at once, so a
+// timed-out chunker probe comes from load alone. On any of those forms
+// status runs again until no probe times out, under a one-minute
+// wall-clock deadline, and the test then requires the bare
+// ReasonChunkerDown.
 func TestPackageEnv_SidecarEndpointsClosed(t *testing.T) {
 	resolvers := []struct {
 		name    string
@@ -129,9 +143,21 @@ func TestPackageEnv_SidecarEndpointsClosed(t *testing.T) {
 		}
 	}
 	// isolate primes the fake embedder, which is always up, so the
-	// chunker decides the ingest reason.
+	// chunker decides the ingest reason unless a probe times out.
 	isolate(t)
-	st, _ := statusJSON(t, t.TempDir(), nil)
+	var timedOut []string
+	for _, reason := range []string{availability.ReasonDatabaseUnavailable, availability.ReasonEmbedderDown, availability.ReasonChunkerDown} {
+		timedOut = append(timedOut, availability.FormatTimeoutReason(reason, availability.DefaultProbeTimeout))
+	}
+	stateDir := t.TempDir()
+	deadline := time.Now().Add(time.Minute)
+	st, _ := statusJSON(t, stateDir, nil)
+	for slices.Contains(timedOut, st.Ingest.Reason) && time.Now().Before(deadline) {
+		st, _ = statusJSON(t, stateDir, nil)
+	}
+	if slices.Contains(timedOut, st.Ingest.Reason) {
+		t.Fatalf("status ingest = %+v on every run for a minute: a probe timed out each time, so the chunker never answered", st.Ingest)
+	}
 	if st.Ingest.Reason != availability.ReasonChunkerDown {
 		t.Errorf("status ingest = %+v, want reason %q", st.Ingest, availability.ReasonChunkerDown)
 	}
