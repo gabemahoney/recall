@@ -123,6 +123,15 @@ package worker
 // row goes back in place, unlogged, with the verdicts carried over, like
 // a held write, so the next attempt derives the conversation again from
 // its stored items. An edit's own re-chunk row then finds them covered.
+// A thread regrouped during an attempt is handled the same way (b.4xb):
+// the store also skips a chunk when an item of its span no longer holds
+// the metadata it was read with (a late root re-keyed by its first
+// reply), or when the conversation's thread grouping generation, which
+// processRow reads before the items, has moved on (a root stored after
+// its replies). Either way the span's thread walls were decided on a
+// grouping that no longer holds, and the re-chunk the regroup enqueued
+// would take the stale chunk as covered. See "A chunk in flight" in
+// store/thread_keys.go.
 //
 // # The embedder gate
 //
@@ -831,10 +840,16 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 		// row; their items are covered, so the next attempt skips them.
 		// The verdicts it carries over cannot steer an edited item: they
 		// are keyed by their items' texts (runKey), so its boundaries are
-		// asked about again. And it remembers no split and no given-up
+		// asked about again. Nor a re-keyed root: its new key walls it
+		// from every item read beside it before the re-key, and a wall is
+		// never sent to the Resolver. A root
+		// stored after its replies is a new item, so no carried verdict
+		// names it. And it remembers no split and no given-up
 		// piece: only a completed row does. An attempt is sent back only
-		// when an edit or delete lands inside it, so the row does not
-		// spin.
+		// when an edit or delete lands inside it, or a thread regroup
+		// (a late-root re-key, a root stored after its replies, b.4xb),
+		// each a one-time event (a regroup runs once per thread), so the
+		// row does not spin; a new reply regroups nothing.
 		if err := w.store.RetryPending(ctx, row.ID); err != nil {
 			return Stats{}, true, err
 		}
@@ -880,11 +895,12 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 var errChunkMalformedPayload = errors.New("worker: malformed chunk payload")
 
 // errSpanChanged is writeChunkSpan's report that the store skipped its
-// chunk because an item of the span was edited or deleted after
-// processRow read the conversation (store.WriteChunk, b.ug1). The
-// attempt stops there, and processOne sends the row back in place so
-// the next attempt derives the conversation again from what is stored
-// then. It is not a rejection, so writeSpan does not halve the span.
+// chunk because an item of the span was edited, deleted or re-keyed, or
+// a thread of the conversation regrouped, after processRow read the
+// conversation (store.WriteChunk, b.ug1, b.4xb). The attempt stops
+// there, and processOne sends the row back in place so the next attempt
+// derives the conversation again from what is stored then. It is not a
+// rejection, so writeSpan does not halve the span.
 var errSpanChanged = errors.New("worker: an item of the span changed before its chunk was written")
 
 // chunkRowInfo is what processRow learned about its row, for
@@ -1214,6 +1230,15 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, mode
 	}
 	info.scope = trigger.Scope
 
+	// The conversation's thread grouping generation, read BEFORE its
+	// items: a root stored after its replies once the items are read
+	// advances it, so the store skips every chunk this attempt writes
+	// after that (store.WriteChunk, b.4xb). Read after the items, such a
+	// regroup could fall between the two reads and go unseen.
+	gen, err := w.store.ThreadGroupingGeneration(ctx, trigger.Source, trigger.Scope)
+	if err != nil {
+		return info, err
+	}
 	batch, err := w.store.ListItemsChronological(ctx, trigger.Source, trigger.Scope)
 	if err != nil {
 		return info, err
@@ -1309,7 +1334,7 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, mode
 		if len(sp.items) < 2 {
 			continue
 		}
-		if err := w.writeSpan(ctx, sp.items, model, &info.embed); err != nil {
+		if err := w.writeSpan(ctx, sp.items, model, gen, &info.embed); err != nil {
 			return info, err
 		}
 	}
@@ -1594,9 +1619,10 @@ func applyBoundaryVerdicts(spans []span, verdicts []BoundaryVerdict, boundaryAft
 }
 
 // writeSpan writes items, a span of two or more of a conversation's
-// uncovered items in chronological order, as one chunk under model. It
-// never holds an item of a piece an earlier row gave up on: processRow
-// leaves those out of every span.
+// uncovered items in chronological order, as one chunk under model. gen
+// is the conversation's thread grouping generation processRow read
+// before its items (b.4xb). It never holds an item of a piece an earlier
+// row gave up on: processRow leaves those out of every span.
 //
 // When the embedder rejects the span's chunk text (isRejection: over
 // its token limit, say), the same text would be rejected on every
@@ -1613,8 +1639,8 @@ func applyBoundaryVerdicts(spans []span, verdicts []BoundaryVerdict, boundaryAft
 // breaker stops the attempt instead (the embedder appears to refuse
 // every request), writeSpan returns ef.stop, writing nothing more. Any
 // other error returns as is.
-func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, model string, ef *embedFallback) error {
-	err := w.writeChunkSpan(ctx, items, model, ef)
+func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, model string, gen int64, ef *embedFallback) error {
+	err := w.writeChunkSpan(ctx, items, model, gen, ef)
 	if err == nil || !isRejection(err) {
 		return err
 	}
@@ -1633,10 +1659,10 @@ func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, mode
 		return nil
 	}
 	mid := len(items) / 2
-	if err := w.writeSpan(ctx, items[:mid], model, ef); err != nil {
+	if err := w.writeSpan(ctx, items[:mid], model, gen, ef); err != nil {
 		return err
 	}
-	return w.writeSpan(ctx, items[mid:], model, ef)
+	return w.writeSpan(ctx, items[mid:], model, gen, ef)
 }
 
 // writeChunkSpan builds the derived chunk text, embeds it, and
@@ -1648,13 +1674,13 @@ func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, mode
 //
 // It is the span's embedding stretch at the embedder gate: opened once
 // the chunk text is built, ended when it returns (the write committed,
-// refused, or skipped by the store's re-check of the span's texts, or
-// the span abandoned), so each halved piece of a rejected span gets its
-// own. The embed call is one message batch, completed as soon as the
-// call returns, before that re-check and the write. A gate wait the context
-// ends returns an error wrapping the context's, as a cancelled embed
-// call does.
-func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item, model string, ef *embedFallback) error {
+// refused, or skipped by the store's re-check of the span's items and
+// the conversation's thread grouping, or the span abandoned), so each
+// halved piece of a rejected span gets its own. The embed call is one
+// message batch, completed as soon as the call returns, before that
+// re-check and the write. A gate wait the context ends returns an error
+// wrapping the context's, as a cancelled embed call does.
+func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item, model string, gen int64, ef *embedFallback) error {
 	if len(items) < 2 {
 		// Defensive: partitionSpans + processRow already gate this,
 		// but the assertion keeps the invariant visible.
@@ -1663,9 +1689,11 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 
 	ids := make([]int64, len(items))
 	texts := make([]string, len(items))
+	metadata := make([]string, len(items))
 	for i, it := range items {
 		ids[i] = it.ID
 		texts[i] = it.Text
+		metadata[i] = it.MetadataJSON
 	}
 	// Derived chunk text: constituent bodies joined with newlines.
 	// This is the tier-1 default; later tiers may reshape (SR-3.1
@@ -1687,16 +1715,23 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 	// are the extremes. ConstituentTexts are the texts the chunk text
 	// was built from, so the store skips the write if an item has been
 	// edited or deleted since processRow read the batch (b.ug1).
+	// ConstituentMetadata and ThreadGroupingGeneration are what the
+	// span's thread walls were decided on, so it also skips the write if
+	// a late root of the span has been re-keyed, or a root stored after
+	// its replies has regrouped a thread of the conversation, since then
+	// (b.4xb).
 	_, skipped, err := w.store.WriteChunk(ctx, store.ChunkWrite{
-		Source:             items[0].Source,
-		Scope:              items[0].Scope,
-		ConstituentItemIDs: ids,
-		ConstituentTexts:   texts,
-		ChunkText:          chunkText,
-		TSStart:            items[0].Timestamp,
-		TSEnd:              items[len(items)-1].Timestamp,
-		ModelID:            model,
-		Vector:             vec,
+		Source:                   items[0].Source,
+		Scope:                    items[0].Scope,
+		ConstituentItemIDs:       ids,
+		ConstituentTexts:         texts,
+		ConstituentMetadata:      metadata,
+		ThreadGroupingGeneration: gen,
+		ChunkText:                chunkText,
+		TSStart:                  items[0].Timestamp,
+		TSEnd:                    items[len(items)-1].Timestamp,
+		ModelID:                  model,
+		Vector:                   vec,
 	})
 	if err != nil {
 		return err

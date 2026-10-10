@@ -26,7 +26,7 @@ here.
 | `internal/availability/upgrade_schema.go` | The `upgrade_state` schema, its migration, the row type, the resume key type |
 | `internal/availability/upgrade_writer.go`, `upgrade_reader.go` | The row's only writer and readers: `UpgradeStateReader`, and `UpgradeInProgressTx` for a read inside a write transaction |
 | `internal/store/upgrade.go` | Upgrade-side vector writes, `EmbeddingIDsByModel`, deletion by model |
-| `internal/store/embeddings.go`, `chunks.go` | The ordinary vector writes (`WriteEmbedding`, `WriteChunk`) and their upgrade gate, `ErrUpgradeInProgress`; `entryHoldsText`, the write-time text check of `WriteEmbedding` and `WriteUpgradeEmbeddings` |
+| `internal/store/embeddings.go`, `chunks.go` | The ordinary vector writes (`WriteEmbedding`, `WriteChunk`) and their upgrade gate, `ErrUpgradeInProgress`; `entryHoldsText`, the write-time text check of `WriteEmbedding` and `WriteUpgradeEmbeddings`; `WriteChunk`'s constituent text and metadata check (`verifyChunkConstituents`) and its thread grouping generation check, both after the gate |
 | `internal/worker/embed.go`, `chunk.go` | The embed and chunk workers: `writeModel` (hold, or the active model, before each claim) and `heldWrite` |
 
 ---
@@ -539,11 +539,13 @@ therefore lands while the row is in progress:
 - **The gates come before the text check.** After the upgrade and
   active-model checks, in the same transaction, `WriteEmbedding` writes
   only while the item still holds the text it was embedded from, and
-  `WriteChunk` only while every constituent does; otherwise each writes
-  nothing and reports a skip, with no error. A write the gates refuse
-  returns their error whatever the text holds, so the worker retries it
-  and reads the items again then. What the workers do with a skip is in
-  [ingester.md](ingester.md#failures-and-retries).
+  `WriteChunk` only while every constituent does and still holds the
+  metadata it was read with, and its (source, scope)'s thread grouping
+  generation has not moved; otherwise each writes nothing and reports a
+  skip, with no error. A write the gates refuse returns their error
+  whatever the items hold or the generation says, so the worker retries
+  it and reads the items again then. What the workers do with a skip is
+  in [ingester.md](ingester.md#failures-and-retries).
 - **The backlog drains when the window closes.** Embed and chunk rows wait
   through the window. After the flip, the workers' next check reads the new
   active model, so they write under it with no restart. After a cancel (§5)
@@ -758,6 +760,8 @@ ordinary vector writes or the embed and chunk workers must preserve these:
     holds another text than the embedded one, and `WriteChunk` skips the
     whole chunk when any constituent does, so no ordinary write adds an
     orphan vector or a vector of an old text under the active model.
+    `WriteChunk`'s thread grouping checks (metadata and generation)
+    also come after the gates.
 
 ---
 
@@ -778,10 +782,11 @@ ordinary vector writes or the embed and chunk workers must preserve these:
 - `EmbeddingIDsByModel`: `internal/store/vec_test.go`.
 - The store's refusal of ordinary vector writes during an upgrade:
   `internal/store/upgrade_gate_test.go`.
-- An item edited or deleted between a worker's read and its ordinary
-  vector write, and the gates winning over the skip:
-  `internal/store/write_text_check_test.go` and
-  `internal/worker/text_race_test.go`.
+- An item edited or deleted, or a thread re-keyed or regrouped, between
+  a worker's read and its ordinary vector write, and the gates winning
+  over the skip: `internal/store/write_text_check_test.go` and
+  `internal/worker/text_race_test.go`; the thread grouping generation
+  itself: `internal/store/thread_keys_test.go`.
 - The embed and chunk workers through the window (holding, a refusal
   mid-attempt, and an upgrade run with the workers draining through it):
   `internal/worker/upgrade_window_test.go`.

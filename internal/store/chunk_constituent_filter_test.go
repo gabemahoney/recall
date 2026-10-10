@@ -114,8 +114,9 @@ func writeChunkCF(t *testing.T, s *Store, prefix string) (int64, []int64) {
 	t.Helper()
 	ctx := context.Background()
 	var (
-		ids   []int64
-		texts []string
+		ids      []int64
+		texts    []string
+		metadata []string
 	)
 	for _, suffix := range []string{"-1", "-2"} {
 		text := "constituent " + prefix + suffix
@@ -125,20 +126,22 @@ func writeChunkCF(t *testing.T, s *Store, prefix string) (int64, []int64) {
 		}
 		ids = append(ids, it.ID)
 		texts = append(texts, text)
+		metadata = append(metadata, it.MetadataJSON)
 	}
 	start := time.Unix(1_700_000_000, 0).UTC()
 	vec := make([]float32, EmbeddingDim)
 	vec[0] = 1
 	ch, skipped, err := s.WriteChunk(ctx, ChunkWrite{
-		Source:             "unit-test",
-		Scope:              "chan-a",
-		ConstituentItemIDs: ids,
-		ConstituentTexts:   texts,
-		ChunkText:          "constituent " + prefix,
-		TSStart:            start,
-		TSEnd:              start.Add(time.Second),
-		ModelID:            modelIDCF,
-		Vector:             vec,
+		Source:              "unit-test",
+		Scope:               "chan-a",
+		ConstituentItemIDs:  ids,
+		ConstituentTexts:    texts,
+		ConstituentMetadata: metadata,
+		ChunkText:           "constituent " + prefix,
+		TSStart:             start,
+		TSEnd:               start.Add(time.Second),
+		ModelID:             modelIDCF,
+		Vector:              vec,
 	})
 	if err != nil || skipped {
 		t.Fatalf("WriteChunk %s: skipped=%v err=%v", prefix, skipped, err)

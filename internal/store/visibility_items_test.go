@@ -223,15 +223,16 @@ func seedVisStore(t *testing.T) *visFixture {
 		vec := visChunkQuery()
 		vec[1] = c.distance
 		ch, skipped, err := s.WriteChunk(ctx, ChunkWrite{
-			Source:             c.key.Source,
-			Scope:              c.key.Scope,
-			ConstituentItemIDs: []int64{first.ID, second.ID},
-			ConstituentTexts:   []string{first.Text, second.Text},
-			ChunkText:          c.text,
-			TSStart:            first.Timestamp,
-			TSEnd:              second.Timestamp,
-			ModelID:            visModel,
-			Vector:             vec,
+			Source:              c.key.Source,
+			Scope:               c.key.Scope,
+			ConstituentItemIDs:  []int64{first.ID, second.ID},
+			ConstituentTexts:    []string{first.Text, second.Text},
+			ConstituentMetadata: []string{first.MetadataJSON, second.MetadataJSON},
+			ChunkText:           c.text,
+			TSStart:             first.Timestamp,
+			TSEnd:               second.Timestamp,
+			ModelID:             visModel,
+			Vector:              vec,
 		})
 		if err != nil || skipped {
 			t.Fatalf("WriteChunk(%s): skipped=%v err=%v", c.name, skipped, err)
@@ -572,15 +573,16 @@ func TestVisibilityItems_KNNEmptyCandidatesNeverUnconstrained(t *testing.T) {
 	vec := make([]float32, EmbeddingDim)
 	vec[0] = 1
 	ch, skipped, err := fx.S.WriteChunk(fx.Ctx, ChunkWrite{
-		Source:             visSourceA,
-		Scope:              visScope1,
-		ConstituentItemIDs: []int64{a1[0].ID, a1[1].ID},
-		ConstituentTexts:   []string{a1[0].Text, a1[1].Text},
-		ChunkText:          a1[0].Text + "\n" + a1[1].Text,
-		TSStart:            a1[0].Timestamp,
-		TSEnd:              a1[1].Timestamp,
-		ModelID:            visModel,
-		Vector:             vec,
+		Source:              visSourceA,
+		Scope:               visScope1,
+		ConstituentItemIDs:  []int64{a1[0].ID, a1[1].ID},
+		ConstituentTexts:    []string{a1[0].Text, a1[1].Text},
+		ConstituentMetadata: []string{a1[0].MetadataJSON, a1[1].MetadataJSON},
+		ChunkText:           a1[0].Text + "\n" + a1[1].Text,
+		TSStart:             a1[0].Timestamp,
+		TSEnd:               a1[1].Timestamp,
+		ModelID:             visModel,
+		Vector:              vec,
 	})
 	if err != nil || skipped {
 		t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)

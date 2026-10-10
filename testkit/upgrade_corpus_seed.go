@@ -170,6 +170,7 @@ func SeedUpgradeCorpus(
 		ItemIDs: make([]int64, 0, len(items)),
 	}
 	scope := items[0].Scope
+	metadata := make([]string, 0, len(items))
 
 	for i, corpItem := range items {
 		if corpItem.ExternalID == "" {
@@ -199,6 +200,7 @@ func SeedUpgradeCorpus(
 			tb.Fatalf("testkit.SeedUpgradeCorpus: InsertItem[%d] %q: %v", i, corpItem.ExternalID, iErr)
 		}
 		res.ItemIDs = append(res.ItemIDs, inserted.ID)
+		metadata = append(metadata, string(metadataJSON))
 
 		if skipped, wErr := s.WriteEmbedding(ctx, store.Embedding{
 			ID:      inserted.ID,
@@ -227,16 +229,22 @@ func SeedUpgradeCorpus(
 	if err != nil {
 		tb.Fatalf("testkit.SeedUpgradeCorpus: embed chunk text: %v", err)
 	}
+	gen, err := s.ThreadGroupingGeneration(ctx, UpgradeCorpusSource, scope)
+	if err != nil {
+		tb.Fatalf("testkit.SeedUpgradeCorpus: %v", err)
+	}
 	chunk, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
-		Source:             UpgradeCorpusSource,
-		Scope:              scope,
-		ConstituentItemIDs: res.ItemIDs,
-		ConstituentTexts:   texts,
-		ChunkText:          joined,
-		TSStart:            tsBase,
-		TSEnd:              tsBase.Add(time.Duration(len(items)-1) * time.Second),
-		ModelID:            modelID,
-		Vector:             chunkVector,
+		Source:                   UpgradeCorpusSource,
+		Scope:                    scope,
+		ConstituentItemIDs:       res.ItemIDs,
+		ConstituentTexts:         texts,
+		ConstituentMetadata:      metadata,
+		ThreadGroupingGeneration: gen,
+		ChunkText:                joined,
+		TSStart:                  tsBase,
+		TSEnd:                    tsBase.Add(time.Duration(len(items)-1) * time.Second),
+		ModelID:                  modelID,
+		Vector:                   chunkVector,
 	})
 	if err != nil || skipped {
 		tb.Fatalf("testkit.SeedUpgradeCorpus: WriteChunk: skipped=%v err=%v", skipped, err)

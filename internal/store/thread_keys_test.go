@@ -20,7 +20,11 @@ package store_test
 //     of another thread, another scope or another source are kept; the
 //     replies' metadata, FTS rows and item vectors are kept; no pending
 //     row is written; a failure while dissolving rolls back the root's
-//     insert and every chunk already dissolved;
+//     insert, every chunk already dissolved and the generation's advance;
+//   - the thread grouping generation (b.4xb): per (source, scope), it
+//     counts the regroups that found a stored reply, and a root with no
+//     reply or a late-root re-key leaves it alone. WriteChunk's use of it
+//     is internal/store/write_text_check_test.go's;
 //   - ThreadKeyHasReply tolerating stored metadata that is not JSON;
 //   - migration 011's thread-key index (items_by_thread_key): both
 //     thread-key lookups, read from thread_keys.go itself, are one
@@ -131,14 +135,24 @@ func insertReply(s *store.Store, n int, root store.ThreadRootRekey) error {
 // (RegroupThreadKey set), with no pending rows of its own, so any
 // pending row would come from the regroup.
 func insertRoot(t *testing.T, s *store.Store, n int) error {
+	return insertRootIn(t, s, testkit.ContractInstance, testkit.ContractConversationNative, n)
+}
+
+// insertRootIn is insertRoot for message n of conversation scope under
+// source, which it stores first (an upsert).
+func insertRootIn(t *testing.T, s *store.Store, source, scope string, n int) error {
+	ctx := context.Background()
+	must(t, s.UpsertConversation(ctx, store.ConversationDescriptor{
+		Instance: source, NativeID: scope, Kind: string(ingest.ConversationPublicChannel),
+	}), "UpsertConversation")
 	key := testkit.ContractMessageID(n)
-	_, err := s.InsertConnectorItem(context.Background(), store.ConnectorItemInsert{
+	_, err := s.InsertConnectorItem(ctx, store.ConnectorItemInsert{
 		Item: coretype.Item{
-			Source: testkit.ContractInstance, ExternalID: rkExt(n), Scope: testkit.ContractConversationNative,
+			Source: source, ExternalID: testkit.FakeExternalID(scope, key), Scope: scope,
 			Timestamp: rkAt(n), Author: testkit.ContractPosterID, Text: testkit.ContractMessageTextOther,
 			MetadataJSON: keyedMeta(t, key),
 		},
-		ConversationRef:  testkit.ContractConversationRef,
+		ConversationRef:  source + ":" + scope,
 		RawTextHash:      core.RawTextHash(testkit.ContractMessageTextOther),
 		Posters:          []string{testkit.ContractPosterID},
 		RegroupThreadKey: key,
@@ -398,8 +412,9 @@ func TestInsertConnectorItem_RootAfterRepliesDissolvesOnlyTheirChunks(t *testing
 // TestInsertConnectorItem_RegroupFailureRollsBackTheInsert: a trigger
 // refuses to delete the second chunk holding a reply, after its FTS
 // row and vectors are deleted in the transaction. The root's insert
-// fails with the regroup's error, the root is not stored, and both
-// chunks are whole again, whichever the regroup reached first.
+// fails with the regroup's error, the root is not stored, both chunks
+// are whole again, whichever the regroup reached first, and the
+// conversation's thread grouping generation is still 0.
 func TestInsertConnectorItem_RegroupFailureRollsBackTheInsert(t *testing.T) {
 	ctx := context.Background()
 	s := testkit.OpenEmptyStore(t).Store
@@ -422,6 +437,74 @@ func TestInsertConnectorItem_RegroupFailureRollsBackTheInsert(t *testing.T) {
 		if row, fts, vec := chunkLeft(t, s, ch.ID); !row || fts != 1 || !vec {
 			t.Errorf("chunk %d: row %v, FTS rows %d, a vector %v; want it whole again after the rollback", ch.ID, row, fts, vec)
 		}
+	}
+	if gen, err := s.ThreadGroupingGeneration(ctx, testkit.ContractInstance, testkit.ContractConversationNative); err != nil || gen != 0 {
+		t.Errorf("thread grouping generation = %d, %v; want 0, the regroup's advance rolled back", gen, err)
+	}
+}
+
+// TestThreadGroupingGeneration_CountsRegroupsThatFindReplies steps one
+// store through the inserts that touch thread keys. A (source, scope)'s
+// thread grouping generation is 0 until a root stored after its replies
+// regroups a thread there, and each such regroup raises it by one.
+// Nothing else moves it: a root with no stored reply, a late-root
+// re-key, or a regroup in another conversation or under another
+// instance, each of which has a generation of its own.
+func TestThreadGroupingGeneration_CountsRegroupsThatFindReplies(t *testing.T) {
+	ctx := context.Background()
+	s := testkit.OpenEmptyStore(t).Store
+	seedConversation(t, s)
+	inst, conv := testkit.ContractInstance, testkit.ContractConversationNative
+	instOther, convOther := testkit.ContractInstanceOther, testkit.ContractConversationNativeOther
+	key := testkit.ContractMessageID
+	other := testkit.ContractMessageTextOther
+	rkItem(t, s, 2, keyedMeta(t, key(1)), other) // a reply of root 1
+	rkItem(t, s, 4, keyedMeta(t, key(3)), other) // a reply of root 3
+	late := rkItem(t, s, 5, connectorMeta(t), other)
+	rkItemIn(t, s, inst, convOther, 2, keyedMeta(t, key(1)), other)
+	rkItemIn(t, s, instOther, conv, 2, keyedMeta(t, key(1)), other)
+
+	steps := []struct {
+		name string
+		do   func(t *testing.T)
+		want [3]int64 // the primary conversation's, the other conversation's, the other instance's
+	}{
+		{"no regroup yet", func(*testing.T) {}, [3]int64{0, 0, 0}},
+		{"a root stored after its reply", func(t *testing.T) {
+			must(t, insertRoot(t, s, 1), "insert root 1")
+		}, [3]int64{1, 0, 0}},
+		{"a late root re-keyed by its first reply", func(t *testing.T) {
+			must(t, insertReply(s, 6, store.ThreadRootRekey{ExternalID: late.ExternalID, ThreadKey: key(5)}), "insert the late root's reply")
+			if got := rkMetadata(t, s, late.ExternalID); got == late.MetadataJSON {
+				t.Fatalf("premise: the late root's metadata %q is unchanged; want it re-keyed", got)
+			}
+		}, [3]int64{1, 0, 0}},
+		{"a root with no stored reply", func(t *testing.T) {
+			must(t, insertRoot(t, s, 7), "insert root 7")
+		}, [3]int64{1, 0, 0}},
+		{"the root of another thread stored after its reply", func(t *testing.T) {
+			must(t, insertRoot(t, s, 3), "insert root 3")
+		}, [3]int64{2, 0, 0}},
+		{"a root stored after its reply in another conversation", func(t *testing.T) {
+			must(t, insertRootIn(t, s, inst, convOther, 1), "insert root 1 in the other conversation")
+		}, [3]int64{2, 1, 0}},
+		{"a root stored after its reply under another instance", func(t *testing.T) {
+			must(t, insertRootIn(t, s, instOther, conv, 1), "insert root 1 under the other instance")
+		}, [3]int64{2, 1, 1}},
+	}
+	for _, st := range steps {
+		t.Run(st.name, func(t *testing.T) {
+			st.do(t)
+			var got [3]int64
+			for i, at := range [][2]string{{inst, conv}, {inst, convOther}, {instOther, conv}} {
+				gen, err := s.ThreadGroupingGeneration(ctx, at[0], at[1])
+				must(t, err, "ThreadGroupingGeneration")
+				got[i] = gen
+			}
+			if got != st.want {
+				t.Fatalf("generations (this conversation, another conversation, another instance) = %v; want %v", got, st.want)
+			}
+		})
 	}
 }
 

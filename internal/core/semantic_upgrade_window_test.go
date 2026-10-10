@@ -114,8 +114,10 @@ func seedUP(t *testing.T, kind store.EmbeddingKind, withSuperseded bool) (*store
 			_, skipped, err = s.WriteChunk(ctx, store.ChunkWrite{
 				Source: sourceUP, Scope: scopeUP, ConstituentItemIDs: ids,
 				ConstituentTexts: []string{u.text, u.text},
-				ChunkText:        u.text + "\n" + u.text,
-				TSStart:          start, TSEnd: start.Add(time.Minute),
+				// The items were stored with no metadata ("" stands for it).
+				ConstituentMetadata: []string{"", ""},
+				ChunkText:           u.text + "\n" + u.text,
+				TSStart:             start, TSEnd: start.Add(time.Minute),
 				ModelID: u.model, Vector: u.vec,
 			})
 		}

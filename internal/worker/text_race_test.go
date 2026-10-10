@@ -18,6 +18,14 @@
 //     unchanged boundaries, while a boundary of the edited item is asked
 //     about again.
 //
+// The chunk worker meets a thread regroup the same way (b.4xb): a late
+// root re-keyed by its first reply, or a root stored after its replies,
+// while it waits on its embedder, or (the root) just after it read the
+// conversation's items. The store skips the chunk (pinned in
+// write_text_check_test.go), the row goes back in place as above, and the
+// conversation is chunked by its threads as they are now: the root with
+// its replies, the items outside the thread apart.
+//
 // Every test drives the worker synchronously with Drain, under a
 // one-minute context as the backstop against a drain that never ends,
 // on a fake clock that never moves, so a row put in backoff would stay
@@ -30,11 +38,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ncruces/go-sqlite3"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -346,55 +357,67 @@ func TestChunkWorker_ItemChangedDuringEmbed_SpanDerivedAgain(t *testing.T) {
 
 			stats := drainToEnd(t, w)
 
-			texts, fired := emb.embedded()
-			if !fired {
+			if texts, fired := emb.embedded(); !fired {
 				t.Fatalf("premise: the change never landed during a span's embed; embedded %q", texts)
 			}
-			if stats.Failed != 0 {
-				t.Errorf("drain = %+v; want nothing failed", stats)
-			}
-			if got := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk); got != (store.PendingCounts{Done: tc.rows}) {
-				t.Errorf("chunk queue = %+v; want all %d rows done, none failed", got, tc.rows)
-			}
-			var wantIDs [][]int64
-			var wantTexts []string
-			for _, ch := range tc.want {
-				var ids []int64
-				for _, i := range ch.items {
-					ids = append(ids, items[i].ID)
-				}
-				wantIDs = append(wantIDs, ids)
-				wantTexts = append(wantTexts, strings.Join(ch.texts, "\n"))
-			}
-			assertScopeChunks(t, h, testkit.ChunkFixtureScope, wantIDs)
-			chunks := h.listChunks()
-			vectors := emb.vectorTexts(t, h.store)
-			for i, ch := range chunks {
-				if ch.ChunkText != wantTexts[i] {
-					t.Errorf("chunk %d text = %q; want %q, of the items as they are now", ch.ID, ch.ChunkText, wantTexts[i])
-				}
-				if got := vectors[entryKey(store.EmbeddingKindChunk, ch.ID)]; !slices.Equal(got, []string{ch.ChunkText}) {
-					t.Errorf("chunk %d has vectors of %q; want one, of its chunk text", ch.ID, got)
-				}
-			}
-			chunkVectors := 0
-			for key := range vectors {
-				if strings.HasPrefix(key, string(store.EmbeddingKindChunk)+":") {
-					chunkVectors++
-				}
-			}
-			summaries := pendingCounts(t, h.ctx, h.store, coretype.PendingSummary)
-			if chunkVectors != len(chunks) || summaries.Pending != len(chunks) {
-				t.Errorf("chunk vectors = %d, summary jobs = %+v; want %d each (nothing written twice, no vector of a skipped chunk)",
-					chunkVectors, summaries, len(chunks))
-			}
-			if want := len(chunks) + 1; len(texts) != want {
-				t.Errorf("embedder calls = %d (%q); want %d: each chunk once, and the skipped span's text once", len(texts), texts, want)
-			}
-			if log.Len() != 0 {
-				t.Errorf("worker log:\n%s\nwant nothing logged (a skipped chunk is not a failure)", log.String())
-			}
+			assertDerivedAgain(t, h, emb, stats, &log, items, tc.want, tc.rows)
 		})
+	}
+}
+
+// assertDerivedAgain checks the end of a drain in which the store
+// skipped one chunk and its attempt was sent back: nothing failed or
+// was logged; every one of the rows chunk rows is done; the chunks of
+// the fixture conversation are want, of items by index, each holding
+// its texts as they are now, with one vector, of its chunk text, and
+// one summary job, so nothing was written twice; and the embedder got
+// one text more than the chunks written, the skipped span's.
+func assertDerivedAgain(t *testing.T, h *chunkHarness, emb *raceEmbedder, stats worker.Stats, log *bytes.Buffer, items []coretype.Item, want []raceChunk, rows int) {
+	t.Helper()
+	if stats.Failed != 0 {
+		t.Errorf("drain = %+v; want nothing failed", stats)
+	}
+	if got := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk); got != (store.PendingCounts{Done: rows}) {
+		t.Errorf("chunk queue = %+v; want all %d rows done, none failed", got, rows)
+	}
+	var wantIDs [][]int64
+	var wantTexts []string
+	for _, ch := range want {
+		var ids []int64
+		for _, i := range ch.items {
+			ids = append(ids, items[i].ID)
+		}
+		wantIDs = append(wantIDs, ids)
+		wantTexts = append(wantTexts, strings.Join(ch.texts, "\n"))
+	}
+	assertScopeChunks(t, h, testkit.ChunkFixtureScope, wantIDs)
+	chunks := h.listChunks()
+	vectors := emb.vectorTexts(t, h.store)
+	for i, ch := range chunks {
+		if ch.ChunkText != wantTexts[i] {
+			t.Errorf("chunk %d text = %q; want %q, of the items as they are now", ch.ID, ch.ChunkText, wantTexts[i])
+		}
+		if got := vectors[entryKey(store.EmbeddingKindChunk, ch.ID)]; !slices.Equal(got, []string{ch.ChunkText}) {
+			t.Errorf("chunk %d has vectors of %q; want one, of its chunk text", ch.ID, got)
+		}
+	}
+	chunkVectors := 0
+	for key := range vectors {
+		if strings.HasPrefix(key, string(store.EmbeddingKindChunk)+":") {
+			chunkVectors++
+		}
+	}
+	summaries := pendingCounts(t, h.ctx, h.store, coretype.PendingSummary)
+	if chunkVectors != len(chunks) || summaries.Pending != len(chunks) {
+		t.Errorf("chunk vectors = %d, summary jobs = %+v; want %d each (nothing written twice, no vector of a skipped chunk)",
+			chunkVectors, summaries, len(chunks))
+	}
+	texts, _ := emb.embedded()
+	if want := len(chunks) + 1; len(texts) != want {
+		t.Errorf("embedder calls = %d (%q); want %d: each chunk once, and the skipped span's text once", len(texts), texts, want)
+	}
+	if log.Len() != 0 {
+		t.Errorf("worker log:\n%s\nwant nothing logged (a skipped chunk is not a failure)", log.String())
 	}
 }
 
@@ -479,6 +502,232 @@ func TestChunkWorker_ItemChangedDuringEmbed_VerdictsServeUnchangedBoundaries(t *
 			}
 			if log.Len() != 0 {
 				t.Errorf("worker log:\n%s\nwant nothing logged", log.String())
+			}
+		})
+	}
+}
+
+// threadSpecs is sameAuthorSpecs as connector messages with thread key
+// key ("" for none).
+func threadSpecs(at time.Duration, key string, texts ...string) []testkit.ChunkMsgSpec {
+	out := sameAuthorSpecs(at, texts...)
+	for i := range out {
+		out[i].Connector, out[i].ThreadKey = true, key
+	}
+	return out
+}
+
+// storeThreadItem stores spec, a connector message of the fixture
+// conversation, through the store call of the connector message path:
+// root, when set, names the late root it is the first reply of, which
+// the insert re-keys; regroup, when not "", is its own key as the root of
+// stored replies, which the insert regroups. withRow enqueues its own
+// chunk row, as ingest does.
+func storeThreadItem(t *testing.T, h *chunkHarness, spec testkit.ChunkMsgSpec, root *store.ThreadRootRekey, regroup string, withRow bool) coretype.Item {
+	t.Helper()
+	it := testkit.BuildChunkSequence([]testkit.ChunkMsgSpec{spec})[0]
+	it.ID = 0
+	var pending []store.PendingWork
+	if withRow {
+		payload, err := json.Marshal(map[string]string{"source": it.Source, "external_id": it.ExternalID})
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		pending = append(pending, store.PendingWork{Kind: coretype.PendingChunk, PayloadJSON: string(payload), EnqueuedAt: it.Timestamp})
+	}
+	out, err := h.store.InsertConnectorItem(h.ctx, store.ConnectorItemInsert{
+		Item: it, ConversationRef: testkit.ChunkFixtureSource + ":" + testkit.ChunkFixtureScope,
+		RawTextHash: core.RawTextHash(it.Text), Pending: pending,
+		ThreadRoot: root, RegroupThreadKey: regroup,
+	})
+	if err != nil {
+		t.Errorf("InsertConnectorItem(%s): %v", it.ExternalID, err)
+	}
+	return out
+}
+
+var (
+	stmtTraceOnce sync.Once
+	stmtHooks     sync.Map // database file path -> func(sql string)
+)
+
+// traceStatements makes every database connection opened from now on
+// run the hook registered in stmtHooks for its file before each
+// statement it starts, with the statement's SQL. A test calls it before
+// it opens the store. (The SQL is read with ExpandedSQL: the driver
+// version in go.mod leaves the trace's own SQL argument empty.)
+func traceStatements() {
+	stmtTraceOnce.Do(func() {
+		sqlite3.AutoExtension(func(c *sqlite3.Conn) error {
+			path := c.Filename("main").String()
+			return c.Trace(sqlite3.TRACE_STMT, func(_ sqlite3.TraceEvent, stmt, _ any) error {
+				hook, ok := stmtHooks.Load(path)
+				if s, isStmt := stmt.(*sqlite3.Stmt); ok && isStmt {
+					hook.(func(string))(s.ExpandedSQL())
+				}
+				return nil
+			})
+		})
+	})
+}
+
+// afterItemsRead runs land once, on the goroutine of the code under
+// test, just after the first read of a conversation's items in time
+// order (store.ListItemsChronological) from h's database, before the
+// next statement on it starts. That moment, between two reads of
+// ChunkWorker.processRow, has no seam of its own: this hook is SQLite's
+// statement trace (traceStatements, called before h's store was
+// opened). The returned func reports whether land ran.
+func afterItemsRead(t *testing.T, h *chunkHarness, land func()) (ran func() bool) {
+	t.Helper()
+	path, err := filepath.Abs(h.store.Path())
+	if err != nil {
+		t.Fatalf("database path: %v", err)
+	}
+	var mu sync.Mutex
+	read, landed := false, false
+	stmtHooks.Store(path, func(sql string) {
+		mu.Lock()
+		fire := read && !landed
+		landed = landed || fire
+		read = read || (strings.Contains(sql, "FROM items") && strings.Contains(sql, "ORDER BY timestamp"))
+		mu.Unlock()
+		if fire {
+			land()
+		}
+	})
+	t.Cleanup(func() { stmtHooks.Delete(path) })
+	return func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return landed
+	}
+}
+
+// TestChunkWorker_ThreadRegroupedDuringAttempt_ChunkedByItsThreads
+// covers a thread regroup landing while the chunk worker derives a
+// conversation: after it read the items and before it writes their
+// chunk. The store skips the chunk, and the worker sends the row back in
+// place; the same drain derives the conversation again and chunks it by
+// its threads as they are now. Every row is done and nothing failed or
+// was logged; each chunk has one vector, of its own chunk text, and one
+// summary job; and the embedder got the skipped span's text once more
+// than the chunks written.
+//
+//   - a root stored after its replies (its insert regroups them), while
+//     the replies' chunk text is embedded: one chunk, the root with its
+//     replies. The replies are unchanged, so only the conversation's
+//     thread grouping generation tells the store.
+//   - the same root stored just after the attempt read the items, before
+//     its next read: the generation the attempt passes is the one it
+//     read before the items, so the store skips the chunk too.
+//   - the same, the conversation's only row (the root stored with none of
+//     its own): the attempt sent back chunks the thread itself.
+//     Completing the row instead would leave the replies unchunked.
+//   - a late root re-keyed by its first reply, while the chunk text of a
+//     span holding the root is embedded: the root with its reply, and
+//     the items outside the thread apart.
+//   - with a chunker (Resolver), the root of three alternating replies:
+//     the next attempt uses the verdicts the first was given for the
+//     replies' boundaries without asking again (the root's own boundary
+//     is a confident one), and nothing is left carried.
+func TestChunkWorker_ThreadRegroupedDuringAttempt_ChunkedByItsThreads(t *testing.T) {
+	a, b, c, d := testkit.ChunkTextA, testkit.ChunkTextB, testkit.ChunkTextC, testkit.ChunkTextD
+	rootA, rootB := testkit.ChunkConnectorRootA, testkit.ChunkConnectorRootB
+	// lateMsg is the message a case stores during the attempt.
+	lateMsg := func(at time.Duration, author, text, key string) testkit.ChunkMsgSpec {
+		return testkit.ChunkMsgSpec{ID: 100, Author: author, Text: text, OffsetFromBase: at, ThreadKey: key}
+	}
+	gamma, alpha := testkit.ChunkAuthorGamma, testkit.ChunkAuthorAlpha
+	alternatingReplies := alternatingConv("", "", borderlineStep, 0, 3)
+	for i := range alternatingReplies {
+		alternatingReplies[i].ThreadKey = rootA
+	}
+	cases := []struct {
+		name   string
+		stored []testkit.ChunkMsgSpec
+		late   testkit.ChunkMsgSpec
+		// rekeys: late is the first reply of the late root stored[0], and
+		// re-keys it with late.ThreadKey; otherwise late is the root of
+		// the stored replies of its key, and regroups them.
+		rekeys    bool
+		afterRead bool        // late lands just after the items are read, not during the first embed
+		oneRow    bool        // only the last stored message has a chunk row, and late has none
+		resolver  bool        // a chunker merging every boundary
+		want      []raceChunk // items by index: stored, then late
+		rows      int         // chunk rows in all
+		calls     [][]int     // with resolver: the requests, by boundary of stored
+	}{
+		{name: "root stored after its replies, during their span's embed",
+			stored: threadSpecs(2*time.Minute, rootA, b, c), late: lateMsg(0, gamma, a, rootA),
+			want: []raceChunk{{[]int{2, 0, 1}, []string{a, b, c}}}, rows: 3},
+		{name: "root stored after its replies, just after the items were read",
+			stored: threadSpecs(2*time.Minute, rootA, b, c), late: lateMsg(0, gamma, a, rootA), afterRead: true,
+			want: []raceChunk{{[]int{2, 0, 1}, []string{a, b, c}}}, rows: 3},
+		{name: "root stored after its replies, the conversation's only row",
+			stored: threadSpecs(2*time.Minute, rootA, b, c), late: lateMsg(0, gamma, a, rootA), oneRow: true,
+			want: []raceChunk{{[]int{2, 0, 1}, []string{a, b, c}}}, rows: 1},
+		{name: "late root re-keyed by its first reply, during its span's embed",
+			stored: append(threadSpecs(0, "", a), threadSpecs(4*time.Minute, "", c, d)...),
+			late:   lateMsg(2*time.Minute, gamma, b, rootB), rekeys: true,
+			want: []raceChunk{{[]int{0, 3}, []string{a, b}}, {[]int{1, 2}, []string{c, d}}}, rows: 5},
+		{name: "root stored after its alternating replies, with a chunker",
+			stored: alternatingReplies, late: lateMsg(0, alpha, d, rootA), resolver: true,
+			want: []raceChunk{{[]int{3, 0, 1, 2}, []string{d, a, b, c}}}, rows: 4, calls: [][]int{{0, 1}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			traceStatements()
+			h := newChunkHarness(t)
+			if err := h.store.UpsertConversation(h.ctx, store.ConversationDescriptor{
+				Instance: testkit.ChunkFixtureSource, NativeID: testkit.ChunkFixtureScope, Kind: testkit.ChunkConnectorKind,
+			}); err != nil {
+				t.Fatalf("UpsertConversation: %v", err)
+			}
+			items := h.seedChunkSequence(tc.stored)
+			if tc.oneRow {
+				if _, err := h.store.DB().ExecContext(h.ctx,
+					`DELETE FROM pending_work WHERE kind = 'chunk' AND id <> (SELECT MAX(id) FROM pending_work WHERE kind = 'chunk')`); err != nil {
+					t.Fatalf("delete the older pending rows: %v", err)
+				}
+			}
+			land := func() {
+				if tc.rekeys {
+					root := &store.ThreadRootRekey{ExternalID: items[0].ExternalID, ThreadKey: tc.late.ThreadKey}
+					items = append(items, storeThreadItem(t, h, tc.late, root, "", true))
+					return
+				}
+				items = append(items, storeThreadItem(t, h, tc.late, nil, tc.late.ThreadKey, !tc.oneRow))
+			}
+			// The first span embedded ends with the last stored message.
+			emb := &raceEmbedder{Embedder: h.emb, on: items[len(items)-1].Text, during: land}
+			landed := func() bool { _, fired := emb.embedded(); return fired }
+			if tc.afterRead {
+				emb.on = "\x00" // never embedded
+				landed = afterItemsRead(t, h, land)
+			}
+			opts := worker.ChunkOptions{Embedder: emb, Clock: newFakeClock()}
+			var res *scriptedResolver
+			if tc.resolver {
+				res = &scriptedResolver{answer: mergeAll}
+				opts.Resolver = res
+			}
+			var log bytes.Buffer
+			opts.Log = &log
+			w := newPolicyChunkWorker(t, h, opts)
+			boundaries, _ := itemBoundaries(items)
+
+			stats := drainToEnd(t, w)
+
+			if !landed() || len(items) != len(tc.stored)+1 {
+				t.Fatalf("premise: the late message never landed during the first attempt")
+			}
+			assertDerivedAgain(t, h, emb, stats, &log, items, tc.want, tc.rows)
+			if tc.resolver {
+				assertCallBoundaries(t, res.Calls(), boundaries, tc.calls)
+			}
+			if got := worker.CarriedLenForTest(w); got != 0 {
+				t.Errorf("verdicts left carried = %d; want 0", got)
 			}
 		})
 	}

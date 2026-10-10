@@ -124,15 +124,16 @@ func TestChunkLexicalFallback_BoundarySpanningPhrase(t *testing.T) {
 	vec := make([]float32, store.EmbeddingDim)
 
 	_, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
-		Source:             "slackfake",
-		Scope:              "fallback-scope",
-		ConstituentItemIDs: []int64{c1.ID, c2.ID},
-		ConstituentTexts:   []string{c1.Text, c2.Text},
-		ChunkText:          chunkText,
-		TSStart:            c1.Timestamp,
-		TSEnd:              c2.Timestamp,
-		ModelID:            modelID,
-		Vector:             vec,
+		Source:              "slackfake",
+		Scope:               "fallback-scope",
+		ConstituentItemIDs:  []int64{c1.ID, c2.ID},
+		ConstituentTexts:    []string{c1.Text, c2.Text},
+		ConstituentMetadata: []string{c1.MetadataJSON, c2.MetadataJSON},
+		ChunkText:           chunkText,
+		TSStart:             c1.Timestamp,
+		TSEnd:               c2.Timestamp,
+		ModelID:             modelID,
+		Vector:              vec,
 	})
 	if err != nil || skipped {
 		t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)

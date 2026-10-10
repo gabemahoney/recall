@@ -28,7 +28,8 @@
 //   - A span whose chunk text the embedder rejects is halved into pieces
 //     of two or more items, recursively; a piece of two or three items
 //     still rejected is given up, logged by item range and skipped by
-//     later rows; the row completes.
+//     later rows; the row completes, also in a conversation a thread
+//     regroup gave a thread grouping generation (b.4xb).
 //   - What the worker remembers holds only while the items are as they
 //     were: after an edit (store.PropagateEdit, the same item ID with a
 //     new text) a remembered split or a carried verdict of the edited
@@ -1485,7 +1486,11 @@ func TestChunkWorker_ProbeUnreachable_ChangesNothing(t *testing.T) {
 // embedder's calls are exactly those of the first row. That holds for
 // two pieces given up apart too: left in, their items would form one
 // new span around the chunks written between them, which the embedder
-// rejects again. The rows' other spans are written either way. Any
+// rejects again. The rows' other spans are written either way, and so
+// are the pieces in a conversation whose thread grouping generation is
+// not 0 (a root stored after its replies before the drain): each piece
+// is written under the generation the attempt read, which the store
+// still holds, so it is not skipped and the row is not sent back. Any
 // other failure stops the row at once: no other span is tried, nothing
 // is halved, and every row stays pending.
 func TestChunkWorker_RejectedSpan_SplitAndGiveUp(t *testing.T) {
@@ -1494,6 +1499,7 @@ func TestChunkWorker_RejectedSpan_SplitAndGiveUp(t *testing.T) {
 	cases := []struct {
 		name       string
 		spans      [][]string // each span's texts; spans lie more than ChunkTimeGapThreshold apart
+		regrouped  bool       // one span, a thread whose first item is the root of the others, stored after them
 		reject     []string   // the embedder fails every chunk text holding one of these
 		err        error      // its answer to those
 		outage     bool       // err is not a rejection
@@ -1514,6 +1520,14 @@ func TestChunkWorker_RejectedSpan_SplitAndGiveUp(t *testing.T) {
 		{
 			name:  "span_halved_recursively",
 			spans: [][]string{{a, b, cc, d, e, f, g, hh}}, reject: []string{cc}, err: embedUndecodable(),
+			wantChunks: [][]int{{0, 1}, {4, 5, 6, 7}}, wantGaveUp: [][2]int{{2, 3}}, wantCalls: 5,
+		},
+		{
+			// Each half reaches the store through one of writeSpan's two
+			// recursive calls: [0 1] through the first twice, [4 5 6 7]
+			// through the second.
+			name:  "span_halved_recursively_after_a_thread_regroup",
+			spans: [][]string{{a, b, cc, d, e, f, g, hh}}, regrouped: true, reject: []string{cc}, err: embedUndecodable(),
 			wantChunks: [][]int{{0, 1}, {4, 5, 6, 7}}, wantGaveUp: [][2]int{{2, 3}}, wantCalls: 5,
 		},
 		{
@@ -1550,7 +1564,12 @@ func TestChunkWorker_RejectedSpan_SplitAndGiveUp(t *testing.T) {
 					})
 				}
 			}
-			items := h.seedChunkSequence(specs)
+			var items []coretype.Item
+			if c.regrouped {
+				items = seedRegroupedThread(t, h, specs)
+			} else {
+				items = h.seedChunkSequence(specs)
+			}
 
 			drainClaims(t, h.ctx, w, 10*len(items))
 
@@ -1594,6 +1613,29 @@ func TestChunkWorker_RejectedSpan_SplitAndGiveUp(t *testing.T) {
 			assertOnlyLine(t, log.String(), subs...)
 		})
 	}
+}
+
+// seedRegroupedThread stores specs, in time order, as one thread
+// (ChunkConnectorRootA) of the fixture conversation, each with its chunk
+// row: the replies first, then the root, specs[0], whose insert
+// regroups them, so the conversation's thread grouping generation is 1.
+// It returns the items in time order.
+func seedRegroupedThread(t *testing.T, h *chunkHarness, specs []testkit.ChunkMsgSpec) []coretype.Item {
+	t.Helper()
+	if err := h.store.UpsertConversation(h.ctx, store.ConversationDescriptor{
+		Instance: testkit.ChunkFixtureSource, NativeID: testkit.ChunkFixtureScope, Kind: testkit.ChunkConnectorKind,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	for i := range specs {
+		specs[i].ID, specs[i].ThreadKey = int64(i+1), testkit.ChunkConnectorRootA
+	}
+	replies := h.seedChunkSequence(specs[1:])
+	root := storeThreadItem(t, h, specs[0], nil, testkit.ChunkConnectorRootA, true)
+	if gen, err := h.store.ThreadGroupingGeneration(h.ctx, testkit.ChunkFixtureSource, testkit.ChunkFixtureScope); err != nil || gen != 1 {
+		t.Fatalf("premise: thread grouping generation = %d, %v; want 1, from the root's regroup", gen, err)
+	}
+	return append([]coretype.Item{root}, replies...)
 }
 
 // givenUpUntil is the stable part of the line for a completed row that

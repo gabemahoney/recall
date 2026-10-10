@@ -86,18 +86,19 @@ func seedItemVec(t *testing.T, s *Store, ctx context.Context, extID, text string
 
 // writeChunkVec writes a chunk with chunkText over items (seeded by
 // seedItemVec, so one source and scope), under testModelVec, with each
-// item's stored text as its constituent text, and fails the test unless
-// it is written.
+// item's stored text and metadata as its constituent text and metadata,
+// and fails the test unless it is written.
 func writeChunkVec(t *testing.T, s *Store, ctx context.Context, chunkText string, items ...coretype.Item) coretype.Chunk {
 	t.Helper()
 	ids := make([]int64, len(items))
 	texts := make([]string, len(items))
+	metadata := make([]string, len(items))
 	for i, it := range items {
-		ids[i], texts[i] = it.ID, it.Text
+		ids[i], texts[i], metadata[i] = it.ID, it.Text, it.MetadataJSON
 	}
 	ch, skipped, err := s.WriteChunk(ctx, ChunkWrite{
 		Source: testEmbeddingSource, Scope: testEmbeddingScope,
-		ConstituentItemIDs: ids, ConstituentTexts: texts, ChunkText: chunkText,
+		ConstituentItemIDs: ids, ConstituentTexts: texts, ConstituentMetadata: metadata, ChunkText: chunkText,
 		TSStart: items[0].Timestamp, TSEnd: items[len(items)-1].Timestamp,
 		ModelID: testModelVec, Vector: mkVec(0, 1),
 	})

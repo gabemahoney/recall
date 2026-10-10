@@ -88,10 +88,11 @@ func TestVectorWrites_UpgradeGate(t *testing.T) {
 			})
 			_, chunkSkipped, chunkErr := s.WriteChunk(ctx, store.ChunkWrite{
 				Source: gateSource, Scope: gateScope,
-				ConstituentItemIDs: []int64{a.ID, b.ID},
-				ConstituentTexts:   []string{a.Text, b.Text},
-				ChunkText:          a.Text + "\n" + b.Text,
-				TSStart:            a.Timestamp, TSEnd: b.Timestamp,
+				ConstituentItemIDs:  []int64{a.ID, b.ID},
+				ConstituentTexts:    []string{a.Text, b.Text},
+				ConstituentMetadata: []string{a.MetadataJSON, b.MetadataJSON},
+				ChunkText:           a.Text + "\n" + b.Text,
+				TSStart:             a.Timestamp, TSEnd: b.Timestamp,
 				ModelID: gateOldModel, Vector: gateVector(),
 			})
 			upgradeSkipped, upgradeErr := s.WriteUpgradeEmbeddings(ctx, gateNewModel, []store.UpgradeEmbedding{{

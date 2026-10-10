@@ -62,6 +62,36 @@ package store
 // stored, so the reply re-keying it is the thread's only stored reply;
 // that reply is new and so uncovered, and dissolving the root's chunks
 // leaves no item of the thread covered for the re-chunk.
+//
+// # A chunk in flight (b.4xb)
+//
+// Dissolving reaches only chunks already written. The chunk worker reads
+// a (source, scope)'s items, builds its spans, embeds them, and only
+// then writes them (WriteChunk), so either insert can land in between,
+// and the chunk it writes then would keep the thread grouping of its
+// read, which the re-chunk then takes as covered. WriteChunk therefore
+// skips a chunk whose read predates either insert:
+//
+//   - a late-root re-key rewrites the root's metadata_json, so a chunk
+//     holding the root fails WriteChunk's check that each constituent
+//     still holds the metadata it was read with
+//     (ChunkWrite.ConstituentMetadata). Only a chunk holding the root
+//     can be wrong: the root's key changes only the boundaries on its
+//     two sides, and no item the worker read beside it carries that key
+//     (the reply that re-keys it is the thread's only stored reply, and
+//     is stored by the same transaction);
+//   - a root stored after its replies changes no stored item: the
+//     chunk at risk holds replies only, all as they were read. So the
+//     regroup also advances the (source, scope)'s thread grouping
+//     generation (ThreadGroupingGeneration), a counter in
+//     service_metadata under a key per (source, scope) (no row means
+//     0). The worker reads it before the items, and WriteChunk skips a
+//     chunk whose generation (ChunkWrite.ThreadGroupingGeneration) is no
+//     longer the stored one.
+//
+// Each skip is caused by one re-key or one regroup, and each runs once
+// per thread (above), so a new reply, the bulk of ordinary ingest,
+// causes none, and nothing makes a conversation skip without end.
 
 import (
 	"context"
@@ -69,6 +99,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -124,13 +155,83 @@ func (s *Store) ThreadKeyHasReply(ctx context.Context, source, scope, threadKey 
 	return true, nil
 }
 
+// threadGroupingKeyPrefix starts the service_metadata key of a (source,
+// scope)'s thread grouping generation (threadGroupingKey).
+const threadGroupingKeyPrefix = "thread_grouping_generation:"
+
+// threadGroupingKey is the service_metadata key of the thread grouping
+// generation of (source, scope): the prefix, then both values quoted, so
+// no two pairs share a key whatever characters they hold.
+func threadGroupingKey(source, scope string) string {
+	return threadGroupingKeyPrefix + strconv.Quote(source) + " " + strconv.Quote(scope)
+}
+
+// ThreadGroupingGeneration returns the thread grouping generation of
+// (source, scope): how many regroups of a root stored after its replies
+// (regroupThreadTx) it has seen, 0 when none. scope is "" for an
+// unscoped item, as in ListItemsChronological. The chunk worker reads it
+// before it reads the items it chunks and passes it to WriteChunk
+// (ChunkWrite.ThreadGroupingGeneration), which skips the chunk if a
+// regroup has advanced it since (see "A chunk in flight" in the file
+// comment).
+func (s *Store) ThreadGroupingGeneration(ctx context.Context, source, scope string) (int64, error) {
+	gen, err := threadGroupingGenerationOn(ctx, s.db, source, scope)
+	if err != nil {
+		return 0, fmt.Errorf("store.ThreadGroupingGeneration: %w", err)
+	}
+	return gen, nil
+}
+
+// threadGroupingGenerationOn reads the thread grouping generation of
+// (source, scope) over q; 0 when it has no row. A value that is not an
+// integer is an error naming the key: only bumpThreadGroupingTx writes
+// the row.
+func threadGroupingGenerationOn(ctx context.Context, q rowQueryer, source, scope string) (int64, error) {
+	key := threadGroupingKey(source, scope)
+	var v sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT value FROM service_metadata WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read thread grouping generation: %w", err)
+	}
+	gen, err := strconv.ParseInt(v.String, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("service_metadata row %q holds %q, not a thread grouping generation: %w", key, v.String, err)
+	}
+	return gen, nil
+}
+
+// bumpThreadGroupingTx advances the thread grouping generation of
+// (source, scope) by one inside the caller's transaction, which holds
+// the write lock (store transactions begin IMMEDIATE), so the read and
+// the write cannot interleave with another bump.
+func bumpThreadGroupingTx(ctx context.Context, tx *sql.Tx, source, scope string) error {
+	gen, err := threadGroupingGenerationOn(ctx, tx, source, scope)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO service_metadata(key, value) VALUES(?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		threadGroupingKey(source, scope), strconv.FormatInt(gen+1, 10),
+	); err != nil {
+		return fmt.Errorf("advance thread grouping generation: %w", err)
+	}
+	return nil
+}
+
 // regroupThreadTx dissolves, inside the caller's transaction, every
 // chunk containing an item of (source, scope) other than rootID whose
 // thread key is threadKey (see "Root stored after its replies" in the
-// file comment). It writes no pending row: the caller's insert enqueues
-// the root's PendingChunk. It reports how many chunks were dissolved.
-// The replies are found with one search of items_by_thread_key, as in
-// ThreadKeyHasReply.
+// file comment). When it finds such an item it also advances the
+// (source, scope)'s thread grouping generation, so a chunk the worker
+// read before this insert and writes after it is skipped (see "A chunk
+// in flight" in the file comment). It writes no pending row: the
+// caller's insert enqueues the root's PendingChunk. It reports how many
+// chunks were dissolved. The replies are found with one search of
+// items_by_thread_key, as in ThreadKeyHasReply.
 func regroupThreadTx(ctx context.Context, tx *sql.Tx, source, scope, threadKey string, rootID int64) (int, error) {
 	const op = "store.regroupThread"
 	if threadKey == "" {
@@ -160,6 +261,13 @@ func regroupThreadTx(ctx context.Context, tx *sql.Tx, source, scope, threadKey s
 	}
 	rows.Close()
 
+	// The replies may be uncovered yet, in a chunk the worker has still
+	// to write: the generation reaches it, dissolving cannot.
+	if len(replies) > 0 {
+		if err := bumpThreadGroupingTx(ctx, tx, source, scope); err != nil {
+			return 0, fmt.Errorf("%s: %w", op, err)
+		}
+	}
 	dissolved := 0
 	for _, id := range replies {
 		chunkIDs, err := dissolveChunksContainingItemTx(ctx, tx, id, op)
