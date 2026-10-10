@@ -135,6 +135,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2795,7 +2796,8 @@ func annotateCheckOrderRowsV(fx *visAnnotFixtureV) []visRowV {
 
 const (
 	// visUpgradeDoneV and visUpgradeTotalV are the provider's upgrade
-	// counts: numbers no other field of its status carries.
+	// counts: numbers no other field of its status carries, save by
+	// chance inside a temp path (assertUpgradeCountsV masks those).
 	visUpgradeDoneV  = 7341
 	visUpgradeTotalV = 98213
 )
@@ -2955,6 +2957,49 @@ func assertStatusV(t *testing.T, a visStatusAudienceV, got, want availability.St
 	}
 }
 
+// assertUpgradeCountsV checks that js, the status under a as the surfaces
+// encode it, carries an upgrade count's digits exactly when a may see the
+// counts. assertStatusV pins the fields meant to carry them (the upgrade
+// block and both path reasons); this scan covers every other field. It
+// first masks each path the expected status want names (visStatusPathsV),
+// since a path lies under the per-process temp dir, whose random digits
+// can hold a count by chance. A path is fixed before Status runs and is
+// never a count, so the mask hides no leak.
+func assertUpgradeCountsV(t *testing.T, a visStatusAudienceV, js string, want availability.Status) {
+	t.Helper()
+	scanned := js
+	for _, p := range visStatusPathsV(want) {
+		// The path quoted, as a config problem's message names it, then
+		// bare, as its file fields hold it; each as JSON encodes it. The
+		// bare form is not inside the quoted one when the path holds a
+		// backslash, a quote or a non-printable (a TMPDIR may).
+		for _, form := range []string{strconv.Quote(p), p} {
+			b, _ := json.Marshal(form) // a string always encodes
+			scanned = strings.ReplaceAll(scanned, string(b[1:len(b)-1]), "#")
+		}
+	}
+	for _, n := range []int{visUpgradeDoneV, visUpgradeTotalV} {
+		if carries := strings.Contains(scanned, fmt.Sprint(n)); carries != a.counts {
+			t.Errorf("status under %q carries the upgrade count %d outside its paths: %v, want %v: %s", a.name, n, carries, a.counts, js)
+		}
+	}
+}
+
+// visStatusPathsV are the file paths st names: its config problem's file
+// and pair file. Status names no other path; a field that comes to name
+// one adds it here.
+func visStatusPathsV(st availability.Status) []string {
+	var out []string
+	if p := st.ConfigProblem; p != nil {
+		for _, f := range []string{p.File, p.PairFile} {
+			if f != "" {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
+}
+
 // statusGroupsV are TestVisibility_StatusTable's row groups.
 var statusGroupsV = []visGroupV[*visStatusFixtureV]{
 	{"upgrade in progress", statusUpgradeRowsV},
@@ -2978,9 +3023,10 @@ func TestVisibility_StatusTable(t *testing.T) {
 // upgrade block and both path reasons. Every other audience, the zero one
 // included, gets the upgrade block with in_progress alone and the bare
 // "upgrade in progress" reason on both paths, with no count anywhere in
-// its JSON. Every audience but the zero one and open mode adds the
-// deployment's elements and its caller block, and nothing else changes.
-// The provider's status is never mutated.
+// its JSON outside the paths it names (assertUpgradeCountsV). Every
+// audience but the zero one and open mode adds the deployment's elements
+// and its caller block, and nothing else changes. The provider's status
+// is never mutated.
 func statusUpgradeRowsV(fx *visStatusFixtureV) []visRowV {
 	var rows []visRowV
 	for _, a := range fx.audiences {
@@ -3000,11 +3046,7 @@ func statusUpgradeRowsV(fx *visStatusFixtureV) []visRowV {
 			if a.dep != nil && a.dep.Kind == core.DeploymentOpen && js != snapshot {
 				t.Errorf("open-mode status is not byte-identical to the provider's\n got: %s\nwant: %s", js, snapshot)
 			}
-			for _, n := range []int{visUpgradeDoneV, visUpgradeTotalV} {
-				if carries := strings.Contains(js, fmt.Sprint(n)); carries != a.counts {
-					t.Errorf("status under %q carries the upgrade count %d: %v, want %v: %s", a.name, n, carries, a.counts, js)
-				}
-			}
+			assertUpgradeCountsV(t, a, js, want)
 			return nil
 		}})
 	}
