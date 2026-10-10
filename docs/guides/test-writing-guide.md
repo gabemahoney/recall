@@ -764,7 +764,8 @@ binds or dials port 8080 or 8081.
   never a bare kill, and only then judges from its output whether the
   port was lost (`testkit.ServePortLost`). `PickFreePort` is for a port
   nothing must answer on. A test that needs a port occupied binds
-  `127.0.0.1:0` itself and holds the listener. The headers of
+  `127.0.0.1:0` itself and holds the listener (for a running sidecar's
+  own port, see the next rule). The headers of
   `testkit/port_ownership.go` and `testkit/port_bands.go` explain the
   race and the band layout. The supervisor applies the same ownership
   rule to its own children
@@ -776,15 +777,37 @@ binds or dials port 8080 or 8081.
   line, asks no device resolver and takes no listing
   ([supervisor.md — Sidecar children](../architecture/supervisor.md#16-sidecar-children)).
   A picked supervisor port can be taken by a parallel test process (see
-  above), so any supervisor test can meet such a refusal. A test that
-  asserts a per-attempt effect (a log line, a resolver call, a listing)
-  n times therefore never waits on `ConsecutiveFailures >= n` alone. It
-  waits on the effect's own count (`SupervisorHarness.WaitNvidiaSMICalls`),
-  or on `ConsecutiveFailures` less the refusals the supervisor log
-  records (`waitNotStarted` in `internal/supervise/device_test.go`). A
-  case that holds the sidecar's port for the first attempts, with a
-  listener the test binds on `127.0.0.1:0`, shows the count skips the
-  refusals (`TestSupervisorRun_ChunkerNeverLaunchedWithoutDevice`).
+  above), and a sidecar's port is free whenever the sidecar is down, so
+  any supervisor test can meet such a refusal. A test that asserts a
+  per-attempt effect (a log line, a resolver call, a listing) n times
+  therefore never waits on `ConsecutiveFailures >= n` alone. It waits on
+  the effect's own count (`SupervisorHarness.WaitNvidiaSMICalls`), or on
+  `ConsecutiveFailures` less the refusals the supervisor log records:
+  `waitNotStarted` (`internal/supervise/device_test.go`) for an
+  in-process supervisor, `supWaitSidecarFailures`
+  (`internal/supervise/supervisor_test.go`) for a `SupervisorHarness`.
+  Both count refusals with `supPortRefusals`, read the state before the
+  log, and never accept a `port_conflict` record, whose refusal may not
+  be logged yet. An exact assertion on a sidecar's failures counts the
+  same way: `ConsecutiveFailures` less the refusals equals the failures
+  the test caused, and the expected backoff delay is
+  `DefaultRestartPolicy.Delay` of the whole `ConsecutiveFailures`, since
+  a refusal lengthens the delay like any failure
+  (`TestSupervisorRelaunchesKilledSidecarLeavingServe`). A case that
+  holds the port shows the count skips the refusals. To have the first
+  launches refused, the test binds `127.0.0.1:0` and configures that
+  port (`TestSupervisorRun_ChunkerNeverLaunchedWithoutDevice`). To have
+  the relaunch after a kill refused, the test holds the port from before
+  the kill, while the sidecar still runs, by listening on
+  `127.0.0.2:<port>` beside the sidecar's `127.0.0.1` listener
+  (`restartHoldPort` in `internal/supervise/sidecar_restart_test.go`).
+  The `127.0.0.1:0` advice cannot serve here: the port is fixed and the
+  sidecar holds it on `127.0.0.1`. The bind succeeds because every
+  `127.x` address is loopback on Linux and the fake listens on
+  `127.0.0.1`, not a wildcard. The check before a launch counts a
+  listener on any address (`supervise.PortListening`), while readiness
+  counts only one `127.0.0.1` reaches, so the relaunch is refused and
+  the running sidecar stays ready until the kill.
 - **A database opened by hand sets `busy_timeout` first.** Test code
   that opens recall's database with its own DSN rather than `store.Open`
   (such as `rawOpenMigratedTo` in `internal/store/schema_test.go` or

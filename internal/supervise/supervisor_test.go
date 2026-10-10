@@ -205,6 +205,40 @@ func supRequireFirstRelaunchLogged(t *testing.T, h *testkit.SupervisorHarness, c
 	return supWaitRelaunchLogged(t, h, exit)
 }
 
+// supSidecarPort is sidecar child's port in h's config.
+func supSidecarPort(h *testkit.SupervisorHarness, child string) int {
+	if child == supervise.ChildChunker {
+		return h.ChunkerPort
+	}
+	return h.EmbedderPort
+}
+
+// supPortRefusals counts the launches of sidecar child that supLog, the
+// supervisor log's content, records as refused because another process
+// held its port: such a launch counts toward ConsecutiveFailures, yet
+// launches nothing and reaches no device step.
+func supPortRefusals(supLog, child string, port int) int {
+	return strings.Count(supLog, child+" not launched ("+supervise.PortConflictReason(port)+")")
+}
+
+// supWaitSidecarFailures waits until sidecar child's record satisfies pred,
+// is not port_conflict and has at least n consecutive failures besides the
+// launches refused for a held port, and returns it with the refusals.
+// Picked ports are released before use, and a sidecar's port is free
+// whenever it is down, so a parallel test process can take it and have a
+// launch refused (see waitNotStarted in device_test.go). The log is read
+// after the state: every refusal the record counts is logged by then,
+// unless it is the latest launch, and then the record is port_conflict.
+func supWaitSidecarFailures(t *testing.T, h *testkit.SupervisorHarness, child, want string, timeout time.Duration, n int, pred func(supervise.ChildState) bool) (supervise.ChildState, int) {
+	t.Helper()
+	var refused int
+	cs := h.WaitChild(child, want, timeout, func(cs supervise.ChildState) bool {
+		refused = supPortRefusals(h.SupervisorLog(), child, supSidecarPort(h, child))
+		return cs.State != supervise.ChildPortConflict && pred(cs) && cs.ConsecutiveFailures-refused >= n
+	})
+	return cs, refused
+}
+
 // supStartRunning starts a supervisor and waits until serve is running.
 func supStartRunning(t *testing.T, h *testkit.SupervisorHarness) (*testkit.SupervisorProcess, supervise.ChildState) {
 	t.Helper()

@@ -624,13 +624,12 @@ func (r *devInProcess) waitNotStarted(t *testing.T, child, reason string, n int)
 	if child == supervise.ChildChunker {
 		port = r.cfg.Chunker.Port
 	}
-	refusal := child + " not launched (" + supervise.PortConflictReason(port) + ")"
 	supLog := filepath.Join(r.cfg.LogDir, supervise.LogFileName(supervise.LogWriterSupervisor))
 	return r.waitChild(t, child, func(cs supervise.ChildState) bool {
 		// The log is read after the state: every refusal cs counts is
 		// logged by then, unless it is the latest launch, and then cs is
 		// port_conflict.
-		refused := strings.Count(string(readOrNil(t, supLog)), refusal)
+		refused := supPortRefusals(string(readOrNil(t, supLog)), child, port)
 		return cs.State == supervise.ChildNotStarted && cs.Reason == reason && cs.ConsecutiveFailures-refused >= n
 	})
 }

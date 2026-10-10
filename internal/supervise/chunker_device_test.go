@@ -592,9 +592,10 @@ func TestSupervisorChunkerNotStartedWithoutUsableDevice(t *testing.T) {
 				t.Errorf("serve started_degraded %v missing_sidecars %v; want a degraded start naming %v", serve.StartedDegraded, serve.MissingSidecars, wantMissing)
 			}
 			// The listing is taken again at the chunker's next attempt
-			// under backoff and still launches nothing.
-			ch := h.WaitChild(supervise.ChildChunker, "not started with "+tc.reason, supRelaunchBound, func(cs supervise.ChildState) bool {
-				return cs.State == supervise.ChildNotStarted && cs.Reason == tc.reason && cs.ConsecutiveFailures >= 2
+			// under backoff and still launches nothing. A launch refused
+			// for a held port takes no listing, so it is not counted.
+			ch, _ := supWaitSidecarFailures(t, h, supervise.ChildChunker, "not started with "+tc.reason+" after two attempts", supRelaunchBound, 2, func(cs supervise.ChildState) bool {
+				return cs.State == supervise.ChildNotStarted && cs.Reason == tc.reason
 			})
 			if ch.PID != 0 || ch.DeviceMode != "" || ch.Device != nil {
 				t.Errorf("not-started chunker records pid %d mode %q device %+v; want none", ch.PID, ch.DeviceMode, ch.Device)
