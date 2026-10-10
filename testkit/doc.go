@@ -124,8 +124,9 @@
 // Cycles, Restart (re-authenticates), RotateToken, DrainQueues, and the
 // reads Health, Conversations, IngestState, StoredCount, Items,
 // Lexical (under OpenVisibility), Status(tb, caller) (core's status
-// scoping over serve's own availability probes, on the harness clock,
-// for any caller declaration), AdminStatus (Status for the run-time
+// scoping over serve's own availability probes, on the harness clock
+// and under a one-minute per-probe deadline rather than serve's, for
+// any caller declaration), AdminStatus (Status for the run-time
 // admin secret) and RequestCounts (the instance's recorded per-method
 // request figures over the last 60 minutes, as admin status reads
 // them); Fake, Connector (its Client's counts and Owner) and Clock are
