@@ -959,10 +959,17 @@ var loopCapEnv = testkit.RespawnLoopLogCapEnvVar + "=" + strconv.Itoa(loopTestLo
 
 // loopLogFiles reads the loop log and every rotated generation in the
 // control directory, by name. A file rotated away between the listing and
-// the read is left out.
+// the read is left out. Before the loop has created the control directory
+// (StartLoop returns before the loop runs) there are no files yet: the
+// sample is empty and a bounded poll samples again. Waiting for the start
+// line instead would race the rotation: a refusing supervisor's output
+// rotates that line out of the live loop.log within a fraction of a second.
 func loopLogFiles(t *testing.T, k *testkit.RespawnLoopKit) map[string][]byte {
 	t.Helper()
 	entries, err := os.ReadDir(k.ControlDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string][]byte{}
+	}
 	if err != nil {
 		t.Fatalf("list control dir: %v", err)
 	}
@@ -1064,6 +1071,8 @@ func TestRespawnLoopLogCap(t *testing.T) {
 		h := testkit.NewSupervisorHarness(t)
 		h.BreakConfig(testkit.SupervisorVariantMissing)
 		k := testkit.NewRespawnLoopKit(h)
+		// No WaitStarted: the start line leaves the live loop.log too soon
+		// for it (see loopLogFiles), and the poll below waits for the loop.
 		loop := k.StartLoop(timing, loopCapEnv)
 
 		// While a supervisor runs its output may take the live file past
