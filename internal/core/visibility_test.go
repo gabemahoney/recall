@@ -2209,7 +2209,7 @@ func loadVisBulkChunkFixtureV(t *testing.T) *visFixtureV {
 	write := func(conv core.ConversationKey, vec []float32, embedded bool) {
 		t.Helper()
 		var ids []int64
-		var texts []string
+		var texts, metadata []string
 		var first, last time.Time
 		for range 2 {
 			n++
@@ -2229,12 +2229,13 @@ func loadVisBulkChunkFixtureV(t *testing.T) *visFixtureV {
 				first = it.Timestamp
 			}
 			last = it.Timestamp
-			ids, texts = append(ids, it.ID), append(texts, it.Text)
+			ids, texts, metadata = append(ids, it.ID), append(texts, it.Text), append(metadata, it.MetadataJSON)
 		}
 		ch, skipped, err := h.Store.WriteChunk(ctx, store.ChunkWrite{
 			Source: conv.Source, Scope: conv.Scope, ConstituentItemIDs: ids, ConstituentTexts: texts,
-			ChunkText: strings.Join(texts, "\n"),
-			TSStart:   first, TSEnd: last, ModelID: model, Vector: vec,
+			ConstituentMetadata: metadata,
+			ChunkText:           strings.Join(texts, "\n"),
+			TSStart:             first, TSEnd: last, ModelID: model, Vector: vec,
 		})
 		if err != nil || skipped {
 			t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)

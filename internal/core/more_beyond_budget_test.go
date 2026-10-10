@@ -706,22 +706,25 @@ func TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary(t *testing.T) {
 	insert(10, token+" and a long tail of other words that lowers this singleton's score", vector(0, 10, 1))
 	ids := make([]int64, 0, len(constituents))
 	texts := make([]string, 0, len(constituents))
+	metadata := make([]string, 0, len(constituents))
 	for _, it := range constituents {
 		ids = append(ids, it.ID)
 		texts = append(texts, it.Text)
+		metadata = append(metadata, it.MetadataJSON)
 	}
 	// The chunk's own vector does not matter: every read folds the chunk
 	// in from a constituent hit before the chunk legs run.
 	if _, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
-		Source:             source,
-		Scope:              scope,
-		ConstituentItemIDs: ids,
-		ConstituentTexts:   texts,
-		ChunkText:          strings.Join(texts, "\n"),
-		TSStart:            constituents[0].Timestamp,
-		TSEnd:              constituents[len(constituents)-1].Timestamp,
-		ModelID:            modelID,
-		Vector:             make([]float32, store.EmbeddingDim),
+		Source:              source,
+		Scope:               scope,
+		ConstituentItemIDs:  ids,
+		ConstituentTexts:    texts,
+		ConstituentMetadata: metadata,
+		ChunkText:           strings.Join(texts, "\n"),
+		TSStart:             constituents[0].Timestamp,
+		TSEnd:               constituents[len(constituents)-1].Timestamp,
+		ModelID:             modelID,
+		Vector:              make([]float32, store.EmbeddingDim),
 	}); err != nil || skipped {
 		t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)
 	}

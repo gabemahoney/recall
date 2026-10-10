@@ -42,10 +42,13 @@ func ensureActiveModel(tb testing.TB, s *store.Store) string {
 }
 
 // SeedChunk writes one chunk over items (two or more, one source and
-// scope, in order, each stored with its Text) with its FTS row and a
-// chunk-kind vector under the active model (UpgradeFakeModelIDAlpha
-// when none is set), plus a second chunk-kind vector under another
-// model, as an upgrade window leaves it. It returns the chunk.
+// scope, in order, each stored with its Text and MetadataJSON) with its
+// FTS row and a chunk-kind vector under the active model
+// (UpgradeFakeModelIDAlpha when none is set), plus a second chunk-kind
+// vector under another model, as an upgrade window leaves it. It
+// returns the chunk. It writes under the (source, scope)'s current
+// thread grouping generation: nothing changes between its read and its
+// write.
 func SeedChunk(tb testing.TB, s *store.Store, items ...coretype.Item) coretype.Chunk {
 	tb.Helper()
 	if len(items) < 2 {
@@ -58,23 +61,30 @@ func SeedChunk(tb testing.TB, s *store.Store, items ...coretype.Item) coretype.C
 	}
 	ids := make([]int64, len(items))
 	texts := make([]string, len(items))
+	metadata := make([]string, len(items))
 	for i, it := range items {
-		ids[i], texts[i] = it.ID, it.Text
+		ids[i], texts[i], metadata[i] = it.ID, it.Text, it.MetadataJSON
 	}
 	first := items[0]
+	gen, err := s.ThreadGroupingGeneration(context.Background(), string(first.Source), first.Scope)
+	if err != nil {
+		tb.Fatalf("testkit.SeedChunk: %v", err)
+	}
 	ch, skipped, err := s.WriteChunk(context.Background(), store.ChunkWrite{
-		Source:             string(first.Source),
-		Scope:              first.Scope,
-		ConstituentItemIDs: ids,
-		ConstituentTexts:   texts,
-		ChunkText:          strings.Join(texts, "\n"),
-		TSStart:            first.Timestamp,
-		TSEnd:              items[len(items)-1].Timestamp,
-		ModelID:            active,
-		Vector:             seedVector(),
+		Source:                   string(first.Source),
+		Scope:                    first.Scope,
+		ConstituentItemIDs:       ids,
+		ConstituentTexts:         texts,
+		ConstituentMetadata:      metadata,
+		ThreadGroupingGeneration: gen,
+		ChunkText:                strings.Join(texts, "\n"),
+		TSStart:                  first.Timestamp,
+		TSEnd:                    items[len(items)-1].Timestamp,
+		ModelID:                  active,
+		Vector:                   seedVector(),
 	})
 	if err != nil || skipped {
-		tb.Fatalf("testkit.SeedChunk: WriteChunk: skipped=%v (an item is not stored with its given text) err=%v", skipped, err)
+		tb.Fatalf("testkit.SeedChunk: WriteChunk: skipped=%v (an item is not stored with its given text and metadata) err=%v", skipped, err)
 	}
 	if skipped, err := s.WriteUpgradeEmbeddings(context.Background(), other, []store.UpgradeEmbedding{{
 		Kind: store.EmbeddingKindChunk, ID: ch.ID, Source: string(first.Source), Scope: first.Scope,

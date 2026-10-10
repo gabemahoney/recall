@@ -23,8 +23,10 @@ package store
 // without its chunk row.
 //
 // A chunk is written only while every constituent item still exists
-// and holds the text the chunk was built from (b.ug1); otherwise the
-// whole write is skipped, with no error. See WriteChunk.
+// and holds the text the chunk was built from (b.ug1) and the metadata
+// its grouping was decided on, and no thread of its (source, scope) has
+// been regrouped since its items were read (b.4xb); otherwise the whole
+// write is skipped, with no error. See WriteChunk.
 //
 // One-source / one-scope enforcement lives HERE, not in callers:
 // WriteChunk selects the (source, scope) tuple for every constituent
@@ -115,6 +117,21 @@ type ChunkWrite struct {
 	// still holds exactly its text, and skips the write otherwise.
 	ConstituentTexts []string
 
+	// ConstituentMetadata holds, in the order of ConstituentItemIDs,
+	// each constituent's metadata_json as read before the chunk was
+	// built: what its thread grouping was decided on. It is required,
+	// one per ID: WriteChunk writes the chunk only while every
+	// constituent still holds exactly its metadata (b.4xb), and skips the
+	// write otherwise. "" stands for "{}", as an insert stores it.
+	ConstituentMetadata []string
+
+	// ThreadGroupingGeneration is the (source, scope)'s thread grouping
+	// generation (Store.ThreadGroupingGeneration) read before the
+	// constituents were read; 0 for a (source, scope) whose threads were
+	// never regrouped. WriteChunk writes the chunk only while it is still
+	// the stored generation (b.4xb), and skips the write otherwise.
+	ThreadGroupingGeneration int64
+
 	// ChunkText is the derived aggregate — the tier-1 chunker joins
 	// constituent text with newlines. WriteChunk treats it as an
 	// opaque blob and writes it verbatim into chunks.chunk_text and
@@ -176,6 +193,20 @@ type ChunkWrite struct {
 // edit or delete left it. The caller decides what to do about the span's
 // other items, which stay uncovered.
 //
+// # Only current thread groupings are chunked (b.4xb)
+//
+// The two thread regroupings of an item insert (thread_keys.go) can also
+// land between the worker's read and this write, and they dissolve only
+// chunks already written. So the chunk is also skipped when a
+// constituent no longer holds exactly its
+// w.ConstituentMetadata entry (a late root re-keyed since the read, or a
+// metadata edit), or when the (source, scope)'s thread grouping
+// generation is no longer w.ThreadGroupingGeneration (a root stored
+// after its replies since the read; the replies themselves are
+// unchanged). Both are read in the same transaction, after the text
+// check, so the same serialization holds. See "A chunk in flight" in
+// thread_keys.go.
+//
 // The upgrade and active-model checks come first, so a write they
 // refuse returns their error whatever the constituents hold: the caller
 // retries it, and reads the items again then.
@@ -192,6 +223,10 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk
 	if len(w.ConstituentTexts) != len(w.ConstituentItemIDs) {
 		return coretype.Chunk{}, false, fmt.Errorf("store.WriteChunk: %d constituent texts for %d constituent items, want one each",
 			len(w.ConstituentTexts), len(w.ConstituentItemIDs))
+	}
+	if len(w.ConstituentMetadata) != len(w.ConstituentItemIDs) {
+		return coretype.Chunk{}, false, fmt.Errorf("store.WriteChunk: %d constituent metadata values for %d constituent items, want one each",
+			len(w.ConstituentMetadata), len(w.ConstituentItemIDs))
 	}
 	if w.ChunkText == "" {
 		return coretype.Chunk{}, false, fmt.Errorf("store.WriteChunk: empty chunk text")
@@ -260,18 +295,26 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk
 	}
 
 	// One-source / one-scope enforcement (see file header), and the
-	// text check (b.ug1, see above). Pull every referenced item's
-	// (source, scope, text): refuse if any source or scope disagrees
-	// with the caller-supplied values, and skip the write if any
-	// constituent is gone or holds another text. NULL scope on the
-	// items row is treated as "" so an unscoped item matches an empty
-	// w.Scope exactly.
+	// text and metadata checks (b.ug1, b.4xb, see above). Pull every
+	// referenced item's (source, scope, text, metadata): refuse if any
+	// source or scope disagrees with the caller-supplied values, and skip
+	// the write if any constituent is gone or holds another text or
+	// metadata. NULL scope on the items row is treated as "" so an
+	// unscoped item matches an empty w.Scope exactly.
 	current, err := verifyChunkConstituents(ctx, tx, w)
 	if err != nil {
 		return coretype.Chunk{}, false, err
 	}
 	if !current {
-		return coretype.Chunk{}, true, nil // a constituent was deleted or edited since its text was read
+		return coretype.Chunk{}, true, nil // a constituent was deleted, edited or re-keyed since it was read
+	}
+	// The regroup check (b.4xb, see above).
+	gen, err := threadGroupingGenerationOn(ctx, tx, w.Source, w.Scope)
+	if err != nil {
+		return coretype.Chunk{}, false, fmt.Errorf("store.WriteChunk: %w", err)
+	}
+	if gen != w.ThreadGroupingGeneration {
+		return coretype.Chunk{}, true, nil // a thread of the (source, scope) was regrouped since its items were read
 	}
 
 	// 1) canonical chunks row.
@@ -940,18 +983,21 @@ func (s *Store) UpdateChunkTopicSummary(ctx context.Context, chunkID int64, summ
 // verifyChunkConstituents runs the one-source / one-scope check for a
 // chunk's constituent item set inside the caller's transaction, and
 // reports whether every constituent still exists and holds exactly the
-// text the chunk was built from (w.ConstituentTexts, b.ug1). Returns
-// typed errors (ErrChunkSourceMismatch, ErrChunkScopeMismatch) so the
-// write path can surface the specific violation. A constituent that is
-// gone or holds another text is no error: current is false, and
-// WriteChunk skips the write. A source or scope violation is reported
-// even when another constituent changed, so a caller bug is never
-// hidden behind a skip.
+// text the chunk was built from (w.ConstituentTexts, b.ug1) and the
+// metadata its grouping was decided on (w.ConstituentMetadata, b.4xb).
+// Returns typed errors (ErrChunkSourceMismatch, ErrChunkScopeMismatch)
+// so the write path can surface the specific violation. A constituent
+// that is gone or holds another text or metadata is no error: current
+// is false, and WriteChunk skips the write. A source or scope violation
+// is reported even when another constituent changed, so a caller bug is
+// never hidden behind a skip.
 //
 // The verification is a single SELECT with an IN-list rather than N
 // point lookups — a chunker span is typically tens of items and the
-// IN-list keeps the tx's read-lock time small. The texts are compared
-// in Go, as entryHoldsText compares them.
+// IN-list keeps the tx's read-lock time small. The texts and metadata
+// are compared in Go, as entryHoldsText compares texts; a metadata of ""
+// on either side, expected or stored, is compared as "{}", the value an
+// insert stores for it.
 func verifyChunkConstituents(ctx context.Context, tx *sql.Tx, w ChunkWrite) (current bool, err error) {
 	ph := make([]string, len(w.ConstituentItemIDs))
 	args := make([]any, len(w.ConstituentItemIDs))
@@ -959,22 +1005,24 @@ func verifyChunkConstituents(ctx context.Context, tx *sql.Tx, w ChunkWrite) (cur
 		ph[i] = "?"
 		args[i] = id
 	}
-	q := `SELECT id, source, scope, text FROM items WHERE id IN (` + strings.Join(ph, ",") + `)`
+	q := `SELECT id, source, scope, text, metadata_json FROM items WHERE id IN (` + strings.Join(ph, ",") + `)`
 	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return false, fmt.Errorf("store.WriteChunk: verify constituents: %w", err)
 	}
 	defer rows.Close()
 
-	texts := make(map[int64]string, len(w.ConstituentItemIDs))
+	type held struct{ text, metadata string }
+	stored := make(map[int64]held, len(w.ConstituentItemIDs))
 	for rows.Next() {
 		var (
-			id     int64
-			src    string
-			scopeN sql.NullString
-			text   string
+			id       int64
+			src      string
+			scopeN   sql.NullString
+			text     string
+			metadata string
 		)
-		if err := rows.Scan(&id, &src, &scopeN, &text); err != nil {
+		if err := rows.Scan(&id, &src, &scopeN, &text, &metadata); err != nil {
 			return false, fmt.Errorf("store.WriteChunk: verify constituents scan: %w", err)
 		}
 		if src != w.Source {
@@ -989,15 +1037,27 @@ func verifyChunkConstituents(ctx context.Context, tx *sql.Tx, w ChunkWrite) (cur
 			return false, fmt.Errorf("store.WriteChunk: item %d scope=%q, chunk scope=%q: %w",
 				id, itemScope, w.Scope, ErrChunkScopeMismatch)
 		}
-		texts[id] = text
+		stored[id] = held{text: text, metadata: metadata}
 	}
 	if err := rows.Err(); err != nil {
 		return false, fmt.Errorf("store.WriteChunk: verify constituents rows: %w", err)
 	}
 	for i, id := range w.ConstituentItemIDs {
-		if text, ok := texts[id]; !ok || text != w.ConstituentTexts[i] {
-			return false, nil // deleted, or edited, since its text was read
+		h, ok := stored[id]
+		if !ok || h.text != w.ConstituentTexts[i] ||
+			normaliseMetadata(h.metadata) != normaliseMetadata(w.ConstituentMetadata[i]) {
+			return false, nil // deleted, edited or re-keyed since it was read
 		}
 	}
 	return true, nil
+}
+
+// normaliseMetadata maps a metadata_json of "" to "{}", the value an
+// insert stores for it, so verifyChunkConstituents treats the two as
+// equal on both the expected and the stored side.
+func normaliseMetadata(m string) string {
+	if m == "" {
+		return "{}"
+	}
+	return m
 }

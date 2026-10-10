@@ -735,6 +735,12 @@ func applyConnectorRecords(ctx context.Context, ci *core.ConnectorInstance, pl *
 // which is also the store's chronological order (timestamps strictly
 // increase within a conversation).
 func writeConversationChunks(ctx context.Context, s *store.Store, seed uint64, instance, convID, modelID string, ext []string, spans []int) (int, error) {
+	// Read before the items, as the chunk worker does (WriteChunk skips a
+	// chunk whose read predates a thread regroup).
+	gen, err := s.ThreadGroupingGeneration(ctx, instance, convID)
+	if err != nil {
+		return 0, fmt.Errorf("backlog: thread grouping generation of %s: %w", convID, err)
+	}
 	items, err := s.ListItemsChronological(ctx, instance, convID)
 	if err != nil {
 		return 0, fmt.Errorf("backlog: list items of %s: %w", convID, err)
@@ -757,20 +763,24 @@ func writeConversationChunks(ctx context.Context, s *store.Store, seed uint64, i
 			span := items[start:end]
 			ids := make([]int64, len(span))
 			texts := make([]string, len(span))
+			metadata := make([]string, len(span))
 			for i, it := range span {
 				ids[i] = it.ID
 				texts[i] = it.Text
+				metadata[i] = it.MetadataJSON
 			}
 			_, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
-				Source:             instance,
-				Scope:              convID,
-				ConstituentItemIDs: ids,
-				ConstituentTexts:   texts,
-				ChunkText:          strings.Join(texts, "\n"),
-				TSStart:            span[0].Timestamp,
-				TSEnd:              span[len(span)-1].Timestamp,
-				ModelID:            modelID,
-				Vector:             SyntheticVector(seed, "chunk", convID+"#"+strconv.Itoa(spans[start])),
+				Source:                   instance,
+				Scope:                    convID,
+				ConstituentItemIDs:       ids,
+				ConstituentTexts:         texts,
+				ConstituentMetadata:      metadata,
+				ThreadGroupingGeneration: gen,
+				ChunkText:                strings.Join(texts, "\n"),
+				TSStart:                  span[0].Timestamp,
+				TSEnd:                    span[len(span)-1].Timestamp,
+				ModelID:                  modelID,
+				Vector:                   SyntheticVector(seed, "chunk", convID+"#"+strconv.Itoa(spans[start])),
 			})
 			if err != nil {
 				return 0, fmt.Errorf("backlog: write chunk %d of %s: %w", spans[start], convID, err)

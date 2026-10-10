@@ -517,8 +517,9 @@ lock is shared by the `Start` pool and any concurrent `Drain` / `DrainN` /
 `ProcessOne` caller. Two rows that share a source+scope can't both see the
 same items as uncovered. As a consequence, a pool size above one doesn't
 parallelize chunk derivation (the default pool is one goroutine). Edit
-and delete propagation do not take the lock; `WriteChunk`'s text check
-keeps them from leaving a chunk of an old text
+and delete propagation and the thread regroups of an item insert do not
+take the lock; `WriteChunk`'s write-time checks keep them from leaving
+a chunk of an old text or an old thread grouping
 ([Failures and retries](#failures-and-retries)). The lock
 is held for a whole attempt, Resolver requests included, so a long
 uncovered backlog holds up every other conversation's derivation: on a
@@ -692,23 +693,44 @@ progress, or writes the row under the model a flip committed. The embed
 worker does the same. Why, and what the store refuses, is in
 [model-upgrade.md](model-upgrade.md#ordinary-vector-writes-during-the-window).
 
-**An edit or delete during an attempt is not a failure.** `store.WriteChunk`
-writes a chunk only while every constituent still exists and holds the
-text the chunk was built from (`ChunkWrite.ConstituentTexts`, one per
-item). It checks inside its write transaction, after the upgrade and
-active-model checks, which still win. Otherwise it writes nothing (no
-chunk row, FTS row, vector or summary job) and reports a skip, with no
-error; a constituent that does not exist is a skip too. The ChunkWorker
-then stops the attempt (`errSpanChanged`) and sends the row back as it
-does a held write: in place, with no backoff, no failure counted and no
+**An edit, delete or thread regroup during an attempt is not a
+failure.** `store.WriteChunk` writes a chunk only while three things
+still hold:
+
+- every constituent exists and holds the text the chunk was built from
+  (`ChunkWrite.ConstituentTexts`, one per item);
+- every constituent holds the `metadata_json` its thread walls were
+  decided on (`ChunkWrite.ConstituentMetadata`, one per item, a `""`
+  on either side, read or stored, compared as `{}`). This catches a
+  late root re-keyed since the read, and an edit that changes only
+  metadata;
+- the (source, scope)'s thread grouping generation is still the one the
+  worker read before its items (`ChunkWrite.ThreadGroupingGeneration`).
+  This catches a root stored after its replies, which changes no stored
+  item ([Thread keys](#thread-keys)).
+
+It checks inside its write transaction: the upgrade and active-model
+checks first, which still win, then the source and scope checks (a
+mismatch is an error, `ErrChunkSourceMismatch` or
+`ErrChunkScopeMismatch`, even when another constituent changed), then
+text and metadata, then the generation. When any of the last three
+fails it writes nothing (no chunk row, FTS row, vector or summary job)
+and reports a skip, with no error; a constituent that does not exist
+is a skip too. The ChunkWorker then stops the attempt (`errSpanChanged`)
+and sends the row back as it does a held write: in place, with no backoff, no failure counted and no
 log line. Chunks the attempt wrote before the skip stay. Carried verdicts
-are keyed by item text, so an edited item's boundaries are asked again,
-and splits and given-up pieces are remembered only when a row completes.
-The next attempt derives the conversation again from its stored items.
-Completing the row instead could leave the span's other items unchunked
-for good: a delete enqueues a re-chunk only for the chunks it dissolves,
-and the skipped span had none. A row is sent back only when an edit or
-delete lands inside its attempt, so it does not spin. The embed worker's
+are keyed by item text, so an edited item's boundaries are asked again;
+a re-keyed root is walled from every item read beside it, and a root
+stored after its replies is a new item, so no carried verdict steers
+either. Splits and given-up pieces are remembered only when a row
+completes. The next attempt derives the conversation again from its
+stored items. Completing the row instead could leave the span's other
+items unchunked for good: a delete enqueues a re-chunk only for the
+chunks it dissolves, and the skipped span had none. A row is sent back only
+when an edit, delete or regroup lands inside its attempt. A regroup
+runs once per thread and a new reply regroups nothing, so the row does
+not spin; a root stored after its replies sends back whatever chunk of
+that conversation is in flight, one extra requeue. The embed worker's
 `store.WriteEmbedding` makes the same check on the item's text
 (`Embedding.Text`) and completes the row on a skip: a deleted item needs
 no vector, and an edit enqueued its own re-embed in the transaction that
@@ -1977,6 +1999,30 @@ which depends on the key, is recomputed.
 insert, so they run only for a message the ingest gate admitted and
 only when an item is created. A re-delivered reply creates nothing and
 re-keys nothing, and a root that already has a key is never re-keyed.
+
+**A chunk in flight is skipped, not written.** Dissolving reaches only
+chunks already written, and the chunk worker reads a conversation's
+items well before it writes their chunks, so either regroup can land
+in between, and the regroup's re-chunk would take a chunk written on
+the old grouping as covered. `WriteChunk` therefore skips a chunk whose
+read predates one ([Failures and retries](#failures-and-retries)). A late-root re-key
+rewrites the root's `metadata_json`, so a chunk holding the root fails
+the per-constituent metadata check; only such a chunk can be wrong,
+because no other item the worker read carries the root's key. A root
+stored after its replies changes no stored item, so `regroupThreadTx`
+raises the (source, scope)'s thread grouping generation when it finds
+replies; the worker reads it (`Store.ThreadGroupingGeneration`) before
+the items, and a chunk written under an older value is skipped. A
+re-key does not raise it: a new thread's first reply would otherwise
+skip every in-flight chunk of the conversation. The generation is a
+row of `service_metadata` keyed
+`thread_grouping_generation:"<source>" "<scope>"` (both values quoted),
+written only by the regroup; no row means 0. The table thus holds one
+such row per (source, scope) that has seen a regroup, beside the active
+model row ([model-upgrade.md](model-upgrade.md#1-durable-state));
+migration 002's header describes only the latter. The full argument is
+"A chunk in flight" in
+[`thread_keys.go`](../../internal/store/thread_keys.go).
 
 **A written chunk is not reopened by a later reply.** As for legacy
 items, the chunker skips items already covered by a chunk
@@ -3409,7 +3455,7 @@ Connector instances meet the window as follows:
 | D21  | A malformed JSONL record is a part-way failure: records before it are applied, nothing at or after it is, snapshots are recorded as errors and health carries the 1-based line; a conversation listed before a re-read from the start that the failed read did not reach is carried (still included, no membership report, `Fetch` fails) until a successful read; header problems fail `StartCycle` and apply nothing (§1f). | Valid history is not held hostage to one bad line, a bad line never by itself drops a conversation the connector already includes, the failure stays visible until the file is fixed, and an unknown format is never half-read. |
 | D22  | Connector items carry a fixed set of source-neutral metadata keys, written at creation with absent values omitted (a late-root re-key later adds only the thread key); the canonical list is in `surfaces.md`, and `mentions` is the only key `--filter` matches element by element (§1g). | Later surfaces filter and display by conversation, thread and mention without knowing the source; legacy items keep their own keys and matching. |
 | D23  | A thread key is the root's native message ID: a reply gets its root's ID, a root its own, anything else none; a message becomes a root when stored items already carry its ID, whatever the timestamps (§1g). | Keys are the same whatever order a root and its replies arrive in. |
-| D24  | Whichever of a root and its first stored reply arrives second dissolves the other's chunks in its own insert transaction; a late root's key is recorded without touching its text, FTS row, annotations or item embedding, and is not an edit; the re-chunk applies the normal boundary signals, so root and replies share a chunk only when no uncovered item outside the thread sits between them and no time gap separates them (§1a, §1g). | Threads regroup without re-embedding unchanged text or writing a false edit; a re-delivered reply re-keys nothing. |
+| D24  | Whichever of a root and its first stored reply arrives second dissolves the other's chunks in its own insert transaction, and `WriteChunk` skips a chunk read before that insert (constituent metadata for a re-key, a per-(source, scope) generation for a root stored after its replies); a late root's key is recorded without touching its text, FTS row, annotations or item embedding, and is not an edit; the re-chunk applies the normal boundary signals, so root and replies share a chunk only when no uncovered item outside the thread sits between them and no time gap separates them (§1a, §1g). | Threads regroup without re-embedding unchanged text or writing a false edit; a re-delivered reply re-keys nothing; a chunk in flight cannot keep the old grouping, and a new reply skips none. |
 | D25  | A chunk already written is never reopened by a later reply (§1a, §1g). | Same covered-items rule as every chunk; a thread's late replies chunk after it rather than rewriting settled chunks. |
 | D26  | The chunker's thread wall compares thread keys for connector items (marked by `conversation_kind`) and `thread_ts` for legacy items; a mixed pair always walls (§1a). | Connector threads chunk the way Slack threads do; legacy items keep their `thread_ts` grouping. |
 | D27  | `connectors.yaml` is read at start by serve and on each invocation by a one-shot CLI command, through one loader and one path helper in `internal/config`; nothing watches it (§1h). | Serve and the CLI apply the same rules; a running serve never changes its instances under itself. |

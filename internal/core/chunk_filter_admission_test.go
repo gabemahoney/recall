@@ -227,7 +227,7 @@ func seedCA(t *testing.T, pairSide string) (*store.Store, map[int64]string) {
 
 	names := make(map[int64]string, len(fixtureCA))
 	var chunkIDs []int64
-	var chunkTexts []string
+	var chunkTexts, chunkMetadata []string
 	var tsStart, tsEnd time.Time
 	for _, spec := range fixtureCA {
 		it := coretype.Item{
@@ -267,19 +267,21 @@ func seedCA(t *testing.T, pairSide string) (*store.Store, map[int64]string) {
 			tsEnd = got.Timestamp
 			chunkIDs = append(chunkIDs, got.ID)
 			chunkTexts = append(chunkTexts, spec.text)
+			chunkMetadata = append(chunkMetadata, got.MetadataJSON)
 		}
 	}
 
 	if _, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
-		Source:             sourceCA,
-		Scope:              scopeCA,
-		ConstituentItemIDs: chunkIDs,
-		ConstituentTexts:   chunkTexts,
-		ChunkText:          strings.Join(chunkTexts, "\n"),
-		TSStart:            tsStart,
-		TSEnd:              tsEnd,
-		ModelID:            modelIDCA,
-		Vector:             unitVecCA(),
+		Source:              sourceCA,
+		Scope:               scopeCA,
+		ConstituentItemIDs:  chunkIDs,
+		ConstituentTexts:    chunkTexts,
+		ConstituentMetadata: chunkMetadata,
+		ChunkText:           strings.Join(chunkTexts, "\n"),
+		TSStart:             tsStart,
+		TSEnd:               tsEnd,
+		ModelID:             modelIDCA,
+		Vector:              unitVecCA(),
 	}); err != nil || skipped {
 		t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)
 	}
@@ -513,7 +515,7 @@ func seedFF(t *testing.T, groups ...groupFF) (*store.Store, map[int64]string) {
 	for ci, ch := range all {
 		start := t0CA.Add(time.Duration(ci) * time.Hour)
 		var ids []int64
-		var texts []string
+		var texts, metadata []string
 		for mi, m := range ch.msgs {
 			it, err := s.InsertItem(ctx, coretype.Item{
 				Source:     sourceCA,
@@ -538,17 +540,19 @@ func seedFF(t *testing.T, groups ...groupFF) (*store.Store, map[int64]string) {
 			labels[it.ID] = ch.label + "/" + m.author
 			ids = append(ids, it.ID)
 			texts = append(texts, m.text)
+			metadata = append(metadata, it.MetadataJSON)
 		}
 		if _, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
-			Source:             sourceCA,
-			Scope:              scopeCA,
-			ConstituentItemIDs: ids,
-			ConstituentTexts:   texts,
-			ChunkText:          strings.Join(texts, "\n"),
-			TSStart:            start,
-			TSEnd:              start.Add(time.Duration(len(ids)-1) * time.Minute),
-			ModelID:            modelIDCA,
-			Vector:             ch.vec,
+			Source:              sourceCA,
+			Scope:               scopeCA,
+			ConstituentItemIDs:  ids,
+			ConstituentTexts:    texts,
+			ConstituentMetadata: metadata,
+			ChunkText:           strings.Join(texts, "\n"),
+			TSStart:             start,
+			TSEnd:               start.Add(time.Duration(len(ids)-1) * time.Minute),
+			ModelID:             modelIDCA,
+			Vector:              ch.vec,
 		}); err != nil || skipped {
 			t.Fatalf("WriteChunk %s: skipped=%v err=%v", ch.label, skipped, err)
 		}

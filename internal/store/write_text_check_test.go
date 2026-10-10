@@ -20,13 +20,26 @@ package store
 // skip, and WriteChunk's argument and one-source / one-scope errors stay
 // errors.
 //
+// The same transaction holds WriteChunk's thread grouping check (b.4xb):
+// a chunk is written only while every constituent holds exactly its
+// ConstituentMetadata entry ("" standing for "{}", read or stored), so a
+// late root re-keyed by its first reply since the read is skipped, and
+// only while the (source, scope)'s thread grouping generation is still
+// ThreadGroupingGeneration, so a chunk read before a root stored after
+// its replies is skipped although no constituent changed. The skip
+// shares the text check's rules: the argument, source and scope errors
+// and the gates win over it.
+//
 // Out of scope: the same check on the upgrade's write
 // (WriteUpgradeEmbeddings, vec_test.go), the gates with every entry
-// current (upgrade_gate_test.go, vec_test.go), and what the workers do
-// with a skip (internal/worker/text_race_test.go).
+// current (upgrade_gate_test.go, vec_test.go), what the workers do
+// with a skip (internal/worker/text_race_test.go), and
+// ThreadGroupingGeneration's own counting: which inserts move which
+// (source, scope)'s generation (thread_keys_test.go).
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -36,6 +49,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ident"
 )
 
 // tcWrites is what the writes leave in the store: vectors by kind,
@@ -232,16 +246,6 @@ func TestWriteEmbedding_WritesOnlyWhileTheEntryHoldsItsText(t *testing.T) {
 // another constituent is gone or edited, so a caller's bug is never
 // hidden behind a skip. Nothing is written on an error either.
 func TestWriteChunk_WritesOnlyWhileEveryConstituentHoldsItsText(t *testing.T) {
-	const (
-		otherSource = "vec-src-other"
-		otherScope  = "vec-scope-other"
-	)
-	type outcome int
-	const (
-		written outcome = iota
-		skipped
-		refused // an error
-	)
 	cases := []struct {
 		name string
 		// build returns the write as built from the texts read, then
@@ -249,8 +253,8 @@ func TestWriteChunk_WritesOnlyWhileEveryConstituentHoldsItsText(t *testing.T) {
 		// holds a, b and c of the conversation, then an item of
 		// another source and one of another scope.
 		build   func(t *testing.T, s *Store, items []coretype.Item) ChunkWrite
-		want    outcome
-		wantErr error // with refused: the error it wraps, or nil for errText
+		want    tcOutcome
+		wantErr error // with refused: the error it wraps, or nil for the count error naming the texts
 	}{
 		{"every constituent holding its text: written", func(t *testing.T, s *Store, items []coretype.Item) ChunkWrite {
 			return chunkWriteTC(items[:3]...)
@@ -324,8 +328,8 @@ func TestWriteChunk_WritesOnlyWhileEveryConstituentHoldsItsText(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, ctx, items := openTC(t)
 			for _, o := range []struct{ ext, source, scope string }{
-				{"ug1-other-source", otherSource, testEmbeddingScope},
-				{"ug1-other-scope", testEmbeddingSource, otherScope},
+				{"ug1-other-source", tcOtherSource, testEmbeddingScope},
+				{"ug1-other-scope", testEmbeddingSource, tcOtherScope},
 			} {
 				it, err := s.InsertItem(ctx, coretype.Item{
 					Source: o.source, ExternalID: o.ext, Scope: o.scope,
@@ -336,59 +340,84 @@ func TestWriteChunk_WritesOnlyWhileEveryConstituentHoldsItsText(t *testing.T) {
 				}
 				items = append(items, it)
 			}
-			w := tc.build(t, s, items)
-			before := readTCWrites(t, s)
-
-			ch, skip, err := s.WriteChunk(ctx, w)
-
-			after := readTCWrites(t, s)
-			switch tc.want {
-			case written:
-				if err != nil || skip {
-					t.Fatalf("WriteChunk = (skipped %v, %v); want written", skip, err)
-				}
-				if ch.ID <= 0 || !slices.Equal(ch.ConstituentItemIDs, w.ConstituentItemIDs) || ch.ChunkText != w.ChunkText {
-					t.Errorf("WriteChunk returned %+v; want the chunk written, with its ID", ch)
-				}
-				want := before
-				want.chunks++
-				want.chunkFTS++
-				want.chunkVectors++
-				want.summaryJobs++
-				if after != want {
-					t.Errorf("store holds %+v; want %+v (the chunk row, its FTS row, its vector and its summary job)", after, want)
-				}
-				if !hasRowKeyTC(t, s, embeddingRowKey(EmbeddingKindChunk, ch.ID, testModelVec)) {
-					t.Errorf("no vector for chunk %d under the active model", ch.ID)
-				}
-				return
-			case skipped:
-				if err != nil || !skip {
-					t.Fatalf("WriteChunk = (skipped %v, %v); want (skipped true, nil)", skip, err)
-				}
-			case refused:
-				// An error with no sentinel is the count check's, which
-				// names the constituent texts.
-				const errText = "constituent texts"
-				if err == nil || skip ||
-					(tc.wantErr != nil && !errors.Is(err, tc.wantErr)) ||
-					(tc.wantErr == nil && !strings.Contains(err.Error(), errText)) {
-					t.Fatalf("WriteChunk = (skipped %v, %v); want (skipped false, an error wrapping %v, or naming %q)", skip, err, tc.wantErr, errText)
-				}
-			}
-			if !reflect.DeepEqual(ch, coretype.Chunk{}) {
-				t.Errorf("WriteChunk returned %+v; want the zero Chunk", ch)
-			}
-			if after != before {
-				t.Errorf("store holds %+v; want %+v (nothing written: no chunk row, FTS row, vector or summary job)", after, before)
-			}
+			// An error with no sentinel is the count check's, which names
+			// the constituent texts.
+			checkChunkWriteTC(t, s, tc.build(t, s, items), tc.want, tc.wantErr, "constituent texts")
 		})
 	}
 }
 
+// tcOutcome is what a WriteChunk case expects.
+type tcOutcome int
+
+const (
+	written tcOutcome = iota
+	skipped
+	refused // an error
+)
+
+// The other source and scope of the WriteChunk cases.
+const (
+	tcOtherSource = "vec-src-other"
+	tcOtherScope  = "vec-scope-other"
+)
+
+// checkChunkWriteTC calls WriteChunk with w and checks its outcome:
+// written (the chunk returned with its ID, and its row, FTS row, vector
+// under the active model and summary job added), skipped (skipped true,
+// no error) or refused (an error wrapping wantErr, or, with wantErr nil,
+// one naming errText). A skipped or refused write returns the zero Chunk
+// and writes nothing.
+func checkChunkWriteTC(t *testing.T, s *Store, w ChunkWrite, want tcOutcome, wantErr error, errText string) {
+	t.Helper()
+	before := readTCWrites(t, s)
+
+	ch, skip, err := s.WriteChunk(context.Background(), w)
+
+	after := readTCWrites(t, s)
+	switch want {
+	case written:
+		if err != nil || skip {
+			t.Fatalf("WriteChunk = (skipped %v, %v); want written", skip, err)
+		}
+		if ch.ID <= 0 || !slices.Equal(ch.ConstituentItemIDs, w.ConstituentItemIDs) || ch.ChunkText != w.ChunkText {
+			t.Errorf("WriteChunk returned %+v; want the chunk written, with its ID", ch)
+		}
+		want := before
+		want.chunks++
+		want.chunkFTS++
+		want.chunkVectors++
+		want.summaryJobs++
+		if after != want {
+			t.Errorf("store holds %+v; want %+v (the chunk row, its FTS row, its vector and its summary job)", after, want)
+		}
+		if !hasRowKeyTC(t, s, embeddingRowKey(EmbeddingKindChunk, ch.ID, testModelVec)) {
+			t.Errorf("no vector for chunk %d under the active model", ch.ID)
+		}
+		return
+	case skipped:
+		if err != nil || !skip {
+			t.Fatalf("WriteChunk = (skipped %v, %v); want (skipped true, nil)", skip, err)
+		}
+	case refused:
+		if err == nil || skip ||
+			(wantErr != nil && !errors.Is(err, wantErr)) ||
+			(wantErr == nil && !strings.Contains(err.Error(), errText)) {
+			t.Fatalf("WriteChunk = (skipped %v, %v); want (skipped false, an error wrapping %v, or naming %q)", skip, err, wantErr, errText)
+		}
+	}
+	if !reflect.DeepEqual(ch, coretype.Chunk{}) {
+		t.Errorf("WriteChunk returned %+v; want the zero Chunk", ch)
+	}
+	if after != before {
+		t.Errorf("store holds %+v; want %+v (nothing written: no chunk row, FTS row, vector or summary job)", after, before)
+	}
+}
+
 // chunkWriteTC is the write of a chunk over items under testModelVec,
-// built from their texts as read: the IDs and texts in order, the
-// chunk text their join.
+// built from them as read: the IDs, texts and metadata in order, the
+// chunk text the texts' join, and generation 0 (no thread of the
+// conversation regrouped yet; readTC reads it).
 func chunkWriteTC(items ...coretype.Item) ChunkWrite {
 	w := ChunkWrite{
 		Source: string(items[0].Source), Scope: items[0].Scope,
@@ -398,9 +427,269 @@ func chunkWriteTC(items ...coretype.Item) ChunkWrite {
 	for _, it := range items {
 		w.ConstituentItemIDs = append(w.ConstituentItemIDs, it.ID)
 		w.ConstituentTexts = append(w.ConstituentTexts, it.Text)
+		w.ConstituentMetadata = append(w.ConstituentMetadata, it.MetadataJSON)
 	}
 	w.ChunkText = strings.Join(w.ConstituentTexts, "\n")
 	return w
+}
+
+// readTC is chunkWriteTC under the conversation's thread grouping
+// generation as stored now, read before the items as the chunk worker
+// reads it.
+func readTC(t *testing.T, s *Store, items ...coretype.Item) ChunkWrite {
+	t.Helper()
+	gen, err := s.ThreadGroupingGeneration(context.Background(), items[0].Source, items[0].Scope)
+	if err != nil {
+		t.Fatalf("ThreadGroupingGeneration: %v", err)
+	}
+	w := chunkWriteTC(items...)
+	w.ThreadGroupingGeneration = gen
+	return w
+}
+
+// tcThreadKey is the thread key of the replies in threadTC, whose root
+// is not stored.
+const tcThreadKey = "b4xb-thread"
+
+// tcMeta is a connector item's metadata: the conversation kind, whose
+// presence marks a connector item, and the thread key key unless it is "".
+func tcMeta(t *testing.T, key string) string {
+	t.Helper()
+	m := map[string]string{coretype.MetaConversationKind: "public_channel"}
+	if key != "" {
+		m[coretype.MetaThreadKey] = key
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal metadata: %v", err)
+	}
+	return string(raw)
+}
+
+// threadTCItems are the items threadTC stores.
+type threadTCItems struct {
+	plain       coretype.Item // a connector item outside any thread
+	root        coretype.Item // a connector item with no thread key yet: a late root
+	r1, r2      coretype.Item // replies of tcThreadKey
+	bare        coretype.Item // an item stored with no metadata ("{}")
+	otherSource coretype.Item // a reply of tcThreadKey under tcOtherSource
+	otherScope  coretype.Item // a reply of tcThreadKey in tcOtherScope
+}
+
+// threadTC opens a store with testModelVec active and threadTCItems
+// stored, the first five in the conversation (testEmbeddingSource,
+// testEmbeddingScope).
+func threadTC(t *testing.T) (*Store, threadTCItems) {
+	t.Helper()
+	s, ctx := openVecStore(t)
+	n := 0
+	item := func(source, scope, metadata string) coretype.Item {
+		n++
+		ext := "b4xb-item-" + string(rune('a'-1+n))
+		it, err := s.InsertItem(ctx, coretype.Item{
+			Source: source, ExternalID: ext, Scope: scope,
+			Timestamp: time.Unix(1_700_000_000, 0).UTC(), Text: "b4xb " + ext, MetadataJSON: metadata,
+		})
+		if err != nil {
+			t.Fatalf("InsertItem(%q): %v", ext, err)
+		}
+		return it
+	}
+	var x threadTCItems
+	x.plain = item(testEmbeddingSource, testEmbeddingScope, tcMeta(t, ""))
+	x.root = item(testEmbeddingSource, testEmbeddingScope, tcMeta(t, ""))
+	x.r1 = item(testEmbeddingSource, testEmbeddingScope, tcMeta(t, tcThreadKey))
+	x.r2 = item(testEmbeddingSource, testEmbeddingScope, tcMeta(t, tcThreadKey))
+	x.bare = item(testEmbeddingSource, testEmbeddingScope, "")
+	x.otherSource = item(tcOtherSource, testEmbeddingScope, tcMeta(t, tcThreadKey))
+	x.otherScope = item(testEmbeddingSource, tcOtherScope, tcMeta(t, tcThreadKey))
+	return s, x
+}
+
+// connectorInsertTC stores a new connector item of the conversation
+// carrying metadata through the store call of the connector message
+// path, with root (a late-root re-key) or regroup (the regroup of a
+// root stored after its replies) set.
+func connectorInsertTC(t *testing.T, s *Store, ext, metadata string, root *ThreadRootRekey, regroup string) {
+	t.Helper()
+	ctx := context.Background()
+	source, scope := testEmbeddingSource, testEmbeddingScope
+	if err := s.UpsertConversation(ctx, ConversationDescriptor{Instance: source, NativeID: scope, Kind: "public_channel"}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	ref, err := ident.ConversationRef(source, scope)
+	if err != nil {
+		t.Fatalf("ConversationRef: %v", err)
+	}
+	if _, err := s.InsertConnectorItem(ctx, ConnectorItemInsert{
+		Item: coretype.Item{
+			Source: source, ExternalID: ext, Scope: scope,
+			Timestamp: time.Unix(1_700_000_100, 0).UTC(), Text: "b4xb " + ext, MetadataJSON: metadata,
+		},
+		ConversationRef: ref, RawTextHash: "b4xb-hash-" + ext,
+		ThreadRoot: root, RegroupThreadKey: regroup,
+	}); err != nil {
+		t.Fatalf("InsertConnectorItem(%q): %v", ext, err)
+	}
+}
+
+// rekeyTC stores the first reply of the late root root, an item of the
+// conversation, which re-keys it, and fails the test unless root's
+// metadata changed.
+func rekeyTC(t *testing.T, s *Store, root coretype.Item) {
+	t.Helper()
+	key := root.ExternalID
+	connectorInsertTC(t, s, root.ExternalID+"-reply", tcMeta(t, key),
+		&ThreadRootRekey{ExternalID: root.ExternalID, ThreadKey: key}, "")
+	var got string
+	if err := s.DB().QueryRowContext(context.Background(), `SELECT metadata_json FROM items WHERE id = ?`, root.ID).Scan(&got); err != nil {
+		t.Fatalf("read root metadata: %v", err)
+	}
+	if got == root.MetadataJSON {
+		t.Fatalf("premise: the re-key left root %d's metadata %q unchanged", root.ID, got)
+	}
+}
+
+// regroupTC stores the root of tcThreadKey in the conversation, whose
+// insert regroups its stored replies, the conversation's first regroup,
+// and fails the test unless the conversation's thread grouping
+// generation is then 1.
+func regroupTC(t *testing.T, s *Store) {
+	t.Helper()
+	connectorInsertTC(t, s, tcThreadKey+"-root", tcMeta(t, tcThreadKey), nil, tcThreadKey)
+	if gen, err := s.ThreadGroupingGeneration(context.Background(), testEmbeddingSource, testEmbeddingScope); err != nil || gen != 1 {
+		t.Fatalf("premise: the conversation's thread grouping generation after the regroup = %d, %v; want 1", gen, err)
+	}
+}
+
+// storeBlankMetadataTC sets item id's stored metadata_json to "": no
+// insert stores it (an insert stores "{}" for none), but the column
+// admits it.
+func storeBlankMetadataTC(t *testing.T, s *Store, id int64) {
+	t.Helper()
+	if _, err := s.DB().ExecContext(context.Background(), `UPDATE items SET metadata_json = '' WHERE id = ?`, id); err != nil {
+		t.Fatalf("store item %d's metadata as \"\": %v", id, err)
+	}
+}
+
+// TestWriteChunk_WritesOnlyWhileItsThreadGroupingHolds writes, for each
+// case, one chunk built from its items as read (texts, metadata and the
+// conversation's thread grouping generation) before a thread regroup
+// landed (or nothing did). The chunk is written only while every
+// constituent holds exactly its ConstituentMetadata entry and the
+// generation is still ThreadGroupingGeneration; otherwise the write is
+// skipped with no error and nothing written:
+//
+//   - a late root re-keyed by its first reply: a chunk holding it is
+//     skipped;
+//   - a root stored after its replies: a chunk of the replies read
+//     before it is skipped, although none of them changed; one read
+//     after it is written;
+//   - a metadata of "", read or stored, stands for "{}", what an insert
+//     with none stores, and for nothing else; metadata is paired by
+//     position with ConstituentItemIDs.
+//
+// ConstituentMetadata not one per ID is an error, and so is a
+// constituent of another source or scope beside a re-keyed root or
+// after a regroup.
+func TestWriteChunk_WritesOnlyWhileItsThreadGroupingHolds(t *testing.T) {
+	cases := []struct {
+		name string
+		// build returns the write as built from what was read, then lands
+		// what happens between that read and the write.
+		build   func(t *testing.T, s *Store, x threadTCItems) ChunkWrite
+		want    tcOutcome
+		wantErr error // with refused: the error it wraps, or nil for the count error naming the metadata
+	}{
+		{"nothing regrouped since the read: written", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			return readTC(t, s, x.plain, x.root, x.r1, x.r2)
+		}, written, nil},
+		{"the late root of the chunk re-keyed since the read: skipped", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.plain, x.root)
+			rekeyTC(t, s, x.root)
+			return w
+		}, skipped, nil},
+		{"the root of the chunk's replies stored since the generation was read: skipped", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.r1, x.r2)
+			regroupTC(t, s)
+			return w
+		}, skipped, nil},
+		{"the generation read after the root was stored: written", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			regroupTC(t, s)
+			return readTC(t, s, x.r1, x.r2)
+		}, written, nil},
+		{"\"\" read as the metadata of an item stored with none: written", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.bare, x.plain)
+			if w.ConstituentMetadata[0] != "" {
+				t.Fatalf("premise: the bare item reads metadata %q; want \"\"", w.ConstituentMetadata[0])
+			}
+			return w
+		}, written, nil},
+		{"\"{}\" read as the metadata of an item stored with none: written", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.bare, x.plain)
+			w.ConstituentMetadata[0] = "{}"
+			return w
+		}, written, nil},
+		{"\"\" read as the metadata of an item stored with some: skipped", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.bare, x.plain)
+			w.ConstituentMetadata[1] = ""
+			return w
+		}, skipped, nil},
+		{"\"\" read as the metadata of an item stored as \"\": written", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			storeBlankMetadataTC(t, s, x.bare.ID)
+			return readTC(t, s, x.bare, x.plain)
+		}, written, nil},
+		{"\"{}\" read as the metadata of an item stored as \"\": written", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			storeBlankMetadataTC(t, s, x.bare.ID)
+			w := readTC(t, s, x.bare, x.plain)
+			w.ConstituentMetadata[0] = "{}"
+			return w
+		}, written, nil},
+		{"an item read with metadata, stored as \"\" since the read: skipped", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.bare, x.plain)
+			storeBlankMetadataTC(t, s, x.plain.ID)
+			return w
+		}, skipped, nil},
+		{"constituent metadata out of the IDs' order: skipped", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.plain, x.r1)
+			w.ConstituentMetadata[0], w.ConstituentMetadata[1] = w.ConstituentMetadata[1], w.ConstituentMetadata[0]
+			return w
+		}, skipped, nil},
+		{"a constituent metadata value missing: an error", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.plain, x.root, x.r1)
+			w.ConstituentMetadata = w.ConstituentMetadata[:2]
+			return w
+		}, refused, nil},
+		{"a constituent metadata value too many: an error", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.plain, x.root)
+			w.ConstituentMetadata = append(w.ConstituentMetadata, x.r1.MetadataJSON)
+			return w
+		}, refused, nil},
+		{"no constituent metadata: an error", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.plain, x.root)
+			w.ConstituentMetadata = nil
+			return w
+		}, refused, nil},
+		// The re-keyed root's ID is below the mismatched constituent's, so
+		// a check that skips on its metadata before the later
+		// constituent's source is read hides the error.
+		{"a constituent of another source beside a re-keyed root: still ErrChunkSourceMismatch", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.plain, x.root, x.otherSource)
+			rekeyTC(t, s, x.root)
+			return w
+		}, refused, ErrChunkSourceMismatch},
+		{"a constituent of another scope after a regroup: still ErrChunkScopeMismatch", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.r1, x.r2, x.otherScope)
+			regroupTC(t, s)
+			return w
+		}, refused, ErrChunkScopeMismatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, x := threadTC(t)
+			checkChunkWriteTC(t, s, tc.build(t, s, x), tc.want, tc.wantErr, "constituent metadata")
+		})
+	}
 }
 
 // TestVectorWrites_GateRefusalWinsOverSkip writes, with an entry gone
@@ -411,24 +700,7 @@ func chunkWriteTC(items ...coretype.Item) ChunkWrite {
 // skip, so the caller holds or retries the row and reads the entry again
 // then; nothing is written.
 func TestVectorWrites_GateRefusalWinsOverSkip(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		gate  func(t *testing.T, s *Store)
-		model string // the model the writes are made under
-		want  error
-	}{
-		{"an upgrade in progress", func(t *testing.T, s *Store) {
-			if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgressFor(testModelVecAlt, 0, 2); err != nil {
-				t.Fatalf("SetInProgressFor: %v", err)
-			}
-		}, testModelVec, ErrUpgradeInProgress},
-		{"a model not active", func(*testing.T, *Store) {}, testModelVecAlt, ErrModelInactive},
-		{"no active model", func(t *testing.T, s *Store) {
-			if err := s.SetActiveModelID(context.Background(), ""); err != nil {
-				t.Fatalf("clear the active model: %v", err)
-			}
-		}, testModelVec, ErrActiveModelUnset},
-	} {
+	for _, tc := range tcGates() {
 		t.Run(tc.name, func(t *testing.T) {
 			s, ctx, items := openTC(t)
 			chunk := chunkWriteTC(items...)
@@ -454,4 +726,83 @@ func TestVectorWrites_GateRefusalWinsOverSkip(t *testing.T) {
 			}
 		})
 	}
+}
+
+// tcGate is one refusal of the vector writes' gates: gate sets it up,
+// and a write under model gets want.
+type tcGate struct {
+	name  string
+	gate  func(t *testing.T, s *Store)
+	model string // the model the writes are made under
+	want  error
+}
+
+// tcGates are the gates' refusals: an upgrade in progress, a model that
+// is not the active one, no active model.
+func tcGates() []tcGate {
+	return []tcGate{
+		{"an upgrade in progress", func(t *testing.T, s *Store) {
+			if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgressFor(testModelVecAlt, 0, 2); err != nil {
+				t.Fatalf("SetInProgressFor: %v", err)
+			}
+		}, testModelVec, ErrUpgradeInProgress},
+		{"a model not active", func(*testing.T, *Store) {}, testModelVecAlt, ErrModelInactive},
+		{"no active model", func(t *testing.T, s *Store) {
+			if err := s.SetActiveModelID(context.Background(), ""); err != nil {
+				t.Fatalf("clear the active model: %v", err)
+			}
+		}, testModelVec, ErrActiveModelUnset},
+	}
+}
+
+// TestWriteChunk_GateRefusalWinsOverAThreadRegroupSkip writes a chunk
+// read before a thread regroup (its late root re-keyed, or the root of
+// its replies stored) while a gate refuses the write. WriteChunk returns
+// the gate's error, not the regroup's skip, and writes nothing.
+func TestWriteChunk_GateRefusalWinsOverAThreadRegroupSkip(t *testing.T) {
+	regroups := []struct {
+		name  string
+		build func(t *testing.T, s *Store, x threadTCItems) ChunkWrite
+	}{
+		{"the late root of the chunk re-keyed", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.plain, x.root)
+			rekeyTC(t, s, x.root)
+			return w
+		}},
+		{"the root of the chunk's replies stored", func(t *testing.T, s *Store, x threadTCItems) ChunkWrite {
+			w := readTC(t, s, x.r1, x.r2)
+			regroupTC(t, s)
+			return w
+		}},
+	}
+	for _, g := range tcGates() {
+		for _, r := range regroups {
+			t.Run(g.name+", "+r.name, func(t *testing.T) {
+				s, x := threadTC(t)
+				w := r.build(t, s, x)
+				w.ModelID = g.model
+				g.gate(t, s)
+				checkChunkWriteTC(t, s, w, refused, g.want, "")
+			})
+		}
+	}
+}
+
+// TestWriteChunk_GenerationNotAnIntegerIsAnError: a stored thread
+// grouping generation that is not an integer (only a regroup writes the
+// row) fails ThreadGroupingGeneration and WriteChunk with an error that
+// says so, rather than reading as a generation and writing or skipping
+// the chunk; WriteChunk writes nothing.
+func TestWriteChunk_GenerationNotAnIntegerIsAnError(t *testing.T) {
+	const errText = "thread grouping generation"
+	s, x := threadTC(t)
+	w := readTC(t, s, x.r1, x.r2)
+	if _, err := s.DB().ExecContext(context.Background(), `INSERT INTO service_metadata(key, value) VALUES(?, 'not a number')`,
+		threadGroupingKey(testEmbeddingSource, testEmbeddingScope)); err != nil {
+		t.Fatalf("store the generation: %v", err)
+	}
+	if gen, err := s.ThreadGroupingGeneration(context.Background(), testEmbeddingSource, testEmbeddingScope); err == nil || !strings.Contains(err.Error(), errText) {
+		t.Errorf("ThreadGroupingGeneration = %d, %v; want an error naming the %s", gen, err, errText)
+	}
+	checkChunkWriteTC(t, s, w, refused, nil, errText)
 }

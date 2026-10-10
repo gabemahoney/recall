@@ -64,15 +64,16 @@ func setupChunkForSummaryTest(t *testing.T, s *Store) (int64, []int64) {
 	}
 
 	ch, skipped, err := s.WriteChunk(ctx, ChunkWrite{
-		Source:             it1.Source,
-		Scope:              it1.Scope,
-		ConstituentItemIDs: []int64{it1.ID, it2.ID},
-		ConstituentTexts:   []string{it1.Text, it2.Text},
-		ChunkText:          "hello alpha\nhello beta",
-		TSStart:            tsStart,
-		TSEnd:              tsEnd,
-		ModelID:            modelIDChunkSummary,
-		Vector:             vec,
+		Source:              it1.Source,
+		Scope:               it1.Scope,
+		ConstituentItemIDs:  []int64{it1.ID, it2.ID},
+		ConstituentTexts:    []string{it1.Text, it2.Text},
+		ConstituentMetadata: []string{it1.MetadataJSON, it2.MetadataJSON},
+		ChunkText:           "hello alpha\nhello beta",
+		TSStart:             tsStart,
+		TSEnd:               tsEnd,
+		ModelID:             modelIDChunkSummary,
+		Vector:              vec,
 	})
 	if err != nil || skipped {
 		t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)
