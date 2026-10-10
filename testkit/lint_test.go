@@ -195,6 +195,13 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllVisibilityFixtureLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-17.6: topics.yaml fixture planted values
+	// (topics_config_fixture.go): the stem every planted name carries and
+	// the distinctive planted numbers; never a key name, a default or a
+	// 4-digit byte cap.
+	for _, s := range AllTopicsConfigFixtureLiterals {
+		set[s] = struct{}{}
+	}
 	// SR-12.3: the admin-only populations (jsonl_admin_only.go): the
 	// never-snapshotted conversation's ID and each population's token.
 	for _, s := range AllAdminOnlyLiterals {
