@@ -119,7 +119,12 @@ meaningful. Coverage comes from cases, not test count.
       alone, which also counts launches refused for a held port. It
       counts the effect itself or subtracts the refusals
       (`waitNotStarted`, `supWaitSidecarFailures`), and an expected
-      backoff delay comes from the whole count; see
+      backoff delay comes from the whole count. Flag an absolute sidecar
+      `RestartsLastHour` or first-relaunch delay checked after
+      `WaitAllRunning`: a refused first launch makes the next launch a
+      counted relaunch and keeps its failure, so both are measured from
+      the `WaitAllRunning` record (deltas,
+      `supRequireFirstRelaunchLogged`); see
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Hand-built database DSNs set `busy_timeout` first.** Test code
       that opens recall's database without `store.Open` puts the

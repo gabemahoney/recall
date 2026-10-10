@@ -130,13 +130,14 @@ counted as owned.
 ## 6. Restart policy and child states
 
 - An exit the supervisor did not request enters backoff. The delay is
-  `min(2 s × 2^(n−1), 2 min)`, where `n` counts consecutive quick exits; a
-  child that ran at least 5 minutes before exiting resets `n`.
+  `min(2 s × 2^(n−1), 2 min)`, where `n` (`consecutive_failures`) counts
+  consecutive quick exits. Only an exit after the child ran at least
+  5 minutes and an operator `restart` reset `n`; becoming ready does not, and
+  a supervisor restart carries `n` over.
 - Every relaunch is counted, including adoption finding a recorded child gone
   and an operator `restart`. `restarts_last_hour` is the number of relaunches
   in the trailing hour, computed by the supervisor on every change and every
-  heartbeat, never by readers. An operator restart also resets the
-  consecutive-failure count.
+  heartbeat, never by readers.
 - Each backoff decision is one supervisor log line with a stable shape:
   `<child> exited (<description>); backoff <delay>, next attempt at <time>`.
 - **Held-back launches.** A sidecar launch the supervisor holds back (its
@@ -146,6 +147,9 @@ counted as owned.
   quick failure for the delay but not as a relaunch, and leaves the last exit
   as it was; its log line is
   `<child> not launched (<reason>); backoff <delay>, next attempt at <time>`.
+  The launch that follows a held-back attempt is a relaunch, even when no
+  launch came before it, and the failure stays in `n` once that launch is
+  ready.
 - Child state values: `waiting` (launched or adopted, not yet ready),
   `running` (ready), `backoff` (exited, relaunch pending), `not_started`
   (not launched; a fixed reason is recorded), `stopped` (stopped on
