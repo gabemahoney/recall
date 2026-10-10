@@ -108,6 +108,14 @@ package worker
 // Every retry moves the row behind the rest of the queue; failures and
 // workarounds are logged to ChunkOptions.Log.
 //
+// A model upgrade is not a failure. While one is in progress the worker
+// claims nothing (writeModel, embed.go), so no chunker call is spent on
+// chunks the store would refuse; a write refused because an upgrade
+// entered or a flip committed during the attempt (heldWrite) returns
+// the row in place, unlogged, with the chunker's verdicts carried over,
+// and the worker goes straight to its next check, which holds the queue
+// or writes the row under the new model.
+//
 // # Threshold constants
 //
 // Threshold values are PM-locked (t3.o7w.23.ca.93): no operator-
@@ -138,6 +146,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
@@ -493,9 +502,9 @@ type ChunkWorker struct {
 	resolverHealth *backendHealth
 	embedderHealth *backendHealth
 
-	bootstrapMu   sync.Mutex
-	bootstrapped  bool
-	activeModelID string
+	// upgradeState reads the upgrade_state row, the upgrade gate,
+	// before each claim (writeModel).
+	upgradeState *availability.UpgradeStateReader
 
 	backoffMu sync.Mutex
 	backoff   map[int64]backoffEntry
@@ -566,6 +575,7 @@ func NewChunkWorker(opts ChunkOptions) (*ChunkWorker, error) {
 		store:        opts.Store,
 		emb:          opts.Embedder,
 		resolver:     opts.Resolver, // nil is a first-class value here
+		upgradeState: availability.NewUpgradeStateReader(opts.Store.DB()),
 		poolSize:     opts.PoolSize,
 		baseBackoff:  opts.BaseBackoff,
 		maxBackoff:   opts.MaxBackoff,
@@ -683,8 +693,11 @@ func (w *ChunkWorker) runLoop(ctx context.Context) {
 	}
 }
 
-// Drain mirrors Worker.Drain. Retryable failures are absorbed as
-// Failed counts; returned rows are left pending for the next Drain.
+// Drain mirrors Worker.Drain: it stops when no claimable chunk row
+// remains or a model upgrade in progress holds the queue, and goes
+// round again after a write a model upgrade held back. Retryable
+// failures are absorbed as Failed counts; returned rows are left
+// pending for the next Drain.
 func (w *ChunkWorker) Drain(ctx context.Context) (Stats, error) {
 	var stats Stats
 	for {
@@ -703,7 +716,8 @@ func (w *ChunkWorker) Drain(ctx context.Context) (Stats, error) {
 	}
 }
 
-// DrainN processes at most n chunk rows.
+// DrainN processes at most n chunk rows, counting attempts as
+// Worker.DrainN does.
 func (w *ChunkWorker) DrainN(ctx context.Context, n int) (Stats, error) {
 	var stats Stats
 	for i := 0; i < n; i++ {
@@ -723,14 +737,19 @@ func (w *ChunkWorker) DrainN(ctx context.Context, n int) (Stats, error) {
 	return stats, nil
 }
 
-// ProcessOne claims and processes at most one chunk row.
+// ProcessOne claims and processes at most one chunk row. worked means
+// what it does for Worker.ProcessOne: an attempt whose write a model
+// upgrade held back counts as work.
 func (w *ChunkWorker) ProcessOne(ctx context.Context) (bool, error) {
 	_, worked, err := w.processOne(ctx)
 	return worked, err
 }
 
 func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
-	if err := w.ensureBootstrap(ctx); err != nil {
+	// Checked before the claim, so a row held for an upgrade costs no
+	// chunker or embedder call (writeModel).
+	model, held, err := writeModel(ctx, w.store, w.upgradeState)
+	if err != nil || held {
 		return Stats{}, false, err
 	}
 	exclude := w.backoffExclusions()
@@ -744,7 +763,19 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 	w.markInFlight(row.ID, true)
 	defer w.markInFlight(row.ID, false)
 
-	info, attemptErr := w.processRow(ctx, row)
+	info, attemptErr := w.processRow(ctx, row, model)
+	if heldWrite(attemptErr) {
+		// As in Worker.processOne: not a failure, so no backoff, no
+		// retry line, and RetryPending rather than RetryPendingLast, so
+		// the row keeps its place; it counts as work with empty Stats,
+		// so the caller goes straight to its next writeModel check
+		// (heldWrite). The verdicts the chunker gave the attempt are
+		// carried over (processRow) for the next attempt.
+		if err := w.store.RetryPending(ctx, row.ID); err != nil {
+			return Stats{}, true, err
+		}
+		return Stats{}, true, nil
+	}
 	if errors.Is(attemptErr, errChunkMalformedPayload) {
 		w.clearBackoff(row.ID)
 		w.log.printf("row %d: malformed payload, marked failed", row.ID)
@@ -1076,8 +1107,8 @@ func (s *runSet) remove(k runKey) {
 // chunker gave it over to the next attempt (carryVerdicts); one that
 // completes remembers its splits between two uncovered items
 // (rememberSplits) and drops what is still carried for its
-// conversation.
-func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) (info chunkRowInfo, err error) {
+// conversation. Chunks are written under model (writeModel).
+func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, model string) (info chunkRowInfo, err error) {
 	w.deriveMu.Lock()
 	defer w.deriveMu.Unlock()
 	defer func() {
@@ -1204,7 +1235,7 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) (inf
 		if len(sp.items) < 2 {
 			continue
 		}
-		if err := w.writeSpan(ctx, sp.items, &info.embed); err != nil {
+		if err := w.writeSpan(ctx, sp.items, model, &info.embed); err != nil {
 			return info, err
 		}
 	}
@@ -1489,9 +1520,9 @@ func applyBoundaryVerdicts(spans []span, verdicts []BoundaryVerdict, boundaryAft
 }
 
 // writeSpan writes items, a span of two or more of a conversation's
-// uncovered items in chronological order, as one chunk. It never holds
-// an item of a piece an earlier row gave up on: processRow leaves those
-// out of every span.
+// uncovered items in chronological order, as one chunk under model. It
+// never holds an item of a piece an earlier row gave up on: processRow
+// leaves those out of every span.
 //
 // When the embedder rejects the span's chunk text (isRejection: over
 // its token limit, say), the same text would be rejected on every
@@ -1508,8 +1539,8 @@ func applyBoundaryVerdicts(spans []span, verdicts []BoundaryVerdict, boundaryAft
 // breaker stops the attempt instead (the embedder appears to refuse
 // every request), writeSpan returns ef.stop, writing nothing more. Any
 // other error returns as is.
-func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, ef *embedFallback) error {
-	err := w.writeChunkSpan(ctx, items, ef)
+func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, model string, ef *embedFallback) error {
+	err := w.writeChunkSpan(ctx, items, model, ef)
 	if err == nil || !isRejection(err) {
 		return err
 	}
@@ -1528,19 +1559,19 @@ func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, ef *
 		return nil
 	}
 	mid := len(items) / 2
-	if err := w.writeSpan(ctx, items[:mid], ef); err != nil {
+	if err := w.writeSpan(ctx, items[:mid], model, ef); err != nil {
 		return err
 	}
-	return w.writeSpan(ctx, items[mid:], ef)
+	return w.writeSpan(ctx, items[mid:], model, ef)
 }
 
 // writeChunkSpan builds the derived chunk text, embeds it, and
-// commits the transactional chunk write, recording the embedder's
-// answer in ef and its health breaker. Any error from embedding or
-// writing is returned (writeSpan works around an embedder rejection);
-// the write is fully rolled back on failure, so a retry sees a clean
-// slate.
-func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item, ef *embedFallback) error {
+// commits the transactional chunk write under model, recording the
+// embedder's answer in ef and its health breaker. Any error from
+// embedding or writing is returned (writeSpan works around an embedder
+// rejection); the write is fully rolled back on failure, so a retry
+// sees a clean slate.
+func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item, model string, ef *embedFallback) error {
 	if len(items) < 2 {
 		// Defensive: partitionSpans + processRow already gate this,
 		// but the assertion keeps the invariant visible.
@@ -1577,33 +1608,10 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 		ChunkText:          chunkText,
 		TSStart:            items[0].Timestamp,
 		TSEnd:              items[len(items)-1].Timestamp,
-		ModelID:            w.activeModelID,
+		ModelID:            model,
 		Vector:             vec,
 	})
 	return err
-}
-
-// ensureBootstrap mirrors Worker.ensureBootstrap. Per E15
-// t3.o7w.zn.3b.9m the worker itself no longer sets the active model
-// ID — startup's config-driven routing owns the lifecycle. Bootstrap
-// reads and caches the DB's recorded active model ID; if unset,
-// startup routing has not yet run and the worker refuses to run.
-func (w *ChunkWorker) ensureBootstrap(ctx context.Context) error {
-	w.bootstrapMu.Lock()
-	defer w.bootstrapMu.Unlock()
-	if w.bootstrapped {
-		return nil
-	}
-	active, ok, err := w.store.GetActiveModelID(ctx)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return store.ErrActiveModelUnset
-	}
-	w.activeModelID = active
-	w.bootstrapped = true
-	return nil
 }
 
 // backoffExclusions returns at most maxBackoffExclusions of the IDs

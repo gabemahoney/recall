@@ -685,6 +685,17 @@ skips at most 256 rows still in backoff (the list becomes one SQL
 variable per ID); a row left off the list sits behind every other
 pending row anyway.
 
+**A model upgrade is not a failure.** While one is in progress the
+ChunkWorker claims nothing, so no chunker or embedder call is spent on
+chunks the store would refuse. A write refused because an upgrade
+entered or a flip committed during the attempt sends the row back
+through `store.RetryPending`, keeping its place, with no backoff and no
+log line, and the chunker's verdicts are carried to the next attempt.
+The worker checks again at once: it holds while the upgrade is in
+progress, or writes the row under the model a flip committed. The embed
+worker does the same. Why, and what the store refuses, is in
+[model-upgrade.md](model-upgrade.md#ordinary-vector-writes-during-the-window).
+
 **Logging.** Both workers write lines to `recall serve`'s stderr,
 prefixed `recall chunk worker: ` or `recall summary worker: `: each row
 marked `failed`, each completed chunk row that worked around a
@@ -3895,6 +3906,12 @@ During a model-upgrade window (E15) the ingest gate refuses message
 ingestion. Connector instances and the legacy Slack tail meet it
 differently. What opens and closes the window (startup routing and the
 upgrade engine) is in [model-upgrade.md](model-upgrade.md).
+
+Pending chunk and embed work waits through the window too: the chunk and
+embed workers claim nothing while it is open. Rows queued before it, or
+by an item stored during it, drain after the flip under the new model,
+or after a cancel under the unchanged one, with no restart
+([Ordinary vector writes during the window](model-upgrade.md#ordinary-vector-writes-during-the-window)).
 
 ### 7.1 Connector instances
 

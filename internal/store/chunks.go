@@ -13,7 +13,8 @@ package store
 //      the DB's active model ID (SR-1.4 model-ID discipline; a
 //      concurrent operator clearing the active ID out from under this
 //      writer surfaces ErrActiveModelUnset / ErrModelInactive and
-//      rolls the whole write back).
+//      rolls the whole write back). While a model upgrade is in
+//      progress the whole write is refused (ErrUpgradeInProgress).
 //
 // Partial failure — a broken FTS insert, an embeddings insert against
 // an inactive model, an FK / trigger violation — rolls the whole
@@ -142,8 +143,8 @@ type ChunkWrite struct {
 // canonical record without a re-read.
 //
 // See the file header for the invariants this function upholds
-// (one-source/one-scope, min-two-items, model-ID gate, negative-rowid
-// FTS encoding, SR-9 isolation).
+// (one-source/one-scope, min-two-items, model-ID gate, upgrade gate,
+// negative-rowid FTS encoding, SR-9 isolation).
 func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (coretype.Chunk, error) {
 	// Fast-path validations — argument shape before opening a tx so a
 	// malformed call never touches the write lock.
@@ -217,6 +218,13 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (coretype.Chunk, e
 	}
 	if !activeNS.Valid || activeNS.String == "" {
 		return coretype.Chunk{}, ErrActiveModelUnset
+	}
+	// Upgrade gate (b.i64), in the same transaction: no chunk is created
+	// while an upgrade is in progress, since it would lie past the
+	// re-embed's snapshot and its old-model vector would be deleted
+	// after the flip (see ErrUpgradeInProgress).
+	if err := refuseDuringUpgrade(ctx, tx, "store.WriteChunk"); err != nil {
+		return coretype.Chunk{}, err
 	}
 	if activeNS.String != w.ModelID {
 		return coretype.Chunk{}, ErrModelInactive

@@ -8,7 +8,8 @@ package store
 //     write is refused rather than silently bootstrapping. Per E15
 //     t3.o7w.zn.3b.9m the active model ID is set ONLY by startup's
 //     first-run initialization and the upgrade flip; no worker or
-//     write path may set it implicitly.
+//     write path may set it implicitly. While a model upgrade is in
+//     progress every write is refused (ErrUpgradeInProgress, b.i64).
 //
 //   • DeleteEmbedding / HasEmbedding — pure vec0 operations. They do
 //     NOT touch canonical rows (SR-1.2 separation): an embedding is
@@ -34,6 +35,8 @@ import (
 	"strings"
 
 	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
+
+	"github.com/gabemahoney/recall/internal/availability"
 )
 
 // EmbeddingDim is the vector length that recall's SR-4.1 embedding
@@ -75,6 +78,19 @@ var ErrModelInactive = errors.New("store: embedding model ID is not the active m
 // worker runs, so an unset ID reaching this path is a startup-order
 // bug (workers running before startup routing).
 var ErrActiveModelUnset = errors.New("store: active embedding model ID is unset")
+
+// ErrUpgradeInProgress is returned by WriteEmbedding and WriteChunk while
+// the upgrade_state row marks a model upgrade in progress (b.i64). Until
+// the flip the active model is the old one, and the flip's superseded
+// deletion removes every vector under it: an item's comes back only from
+// the re-embed, and a chunk created during the window lies past the
+// snapshot the re-embed covers, so it would be left with no vector under
+// the new model. So no ordinary vector write lands during the window; the
+// upgrade engine's own writes go through WriteUpgradeEmbeddings, which
+// this does not gate. It is not a failure of the write's content: the
+// embed and chunk workers return the row to their queue and write it
+// after the flip (or a cancel), under the active model of that moment.
+var ErrUpgradeInProgress = errors.New("store: a model upgrade is in progress; ordinary vector writes wait for it to finish")
 
 // Embedding is one row of the embeddings vec0 table. Scope may be
 // empty when the item has no scope — vec0 partition-key equality
@@ -140,7 +156,9 @@ func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
 // WriteEmbedding upserts one embedding row. Idempotent on the vec0
 // primary key: a rewrite REPLACES rather than duplicating. Rejects
 // any ModelID that is not the current active model ID (SR-1.4);
-// startup routing keeps the DB's active ID authoritative.
+// startup routing keeps the DB's active ID authoritative. Refuses
+// every write while a model upgrade is in progress
+// (ErrUpgradeInProgress).
 //
 // SR-1.2 separation is preserved: no row in items/chunks/annotations
 // is read or written here. An embedding is data ABOUT an item, not
@@ -186,7 +204,8 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
 	// writers with `_txlock=immediate`, so BeginTx acquires the
 	// SQLite write lock up front — the SELECT below sees the
 	// serialized value that no other writer can mutate until we
-	// commit or roll back.
+	// commit or roll back. The upgrade gate is read the same way, so
+	// neither an upgrade's entry nor its flip can slip in either.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("store.WriteEmbedding: begin: %w", err)
@@ -204,6 +223,9 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
 	}
 	if !activeNS.Valid || activeNS.String == "" {
 		return ErrActiveModelUnset
+	}
+	if err := refuseDuringUpgrade(ctx, tx, "store.WriteEmbedding"); err != nil {
+		return err
 	}
 	if activeNS.String != e.ModelID {
 		return ErrModelInactive
@@ -223,6 +245,23 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store.WriteEmbedding: commit: %w", err)
+	}
+	return nil
+}
+
+// refuseDuringUpgrade returns ErrUpgradeInProgress while the
+// upgrade_state row marks an upgrade in progress, read inside tx, the
+// write's own transaction (b.i64). The upgrade's entry writes the row
+// under the same write lock, so a write either commits before it, inside
+// the snapshot the entry takes once the row is up, or sees it and is
+// refused. op names the caller in a read error.
+func refuseDuringUpgrade(ctx context.Context, tx *sql.Tx, op string) error {
+	inProgress, err := availability.UpgradeInProgressTx(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	if inProgress {
+		return ErrUpgradeInProgress
 	}
 	return nil
 }

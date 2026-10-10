@@ -9,7 +9,9 @@ package upgrade
 //     total), total recomputed
 //   - resume of a row with a resume key (b.7qq): done recounted as the
 //     surviving entries at or below the key, total recomputed, the key
-//     kept on the row and returned
+//     kept on the row and returned, also when entries are deleted or
+//     committed between the entry's count and its gate (b.i64), which
+//     rewrites the row when done alone changed
 //   - which prior progress resumes (b.uei): progress recorded toward
 //     the entry's own target, or by a legacy row that records no
 //     target, resumes; progress recorded toward another model starts
@@ -29,6 +31,9 @@ package upgrade
 //     page
 //   - concurrent write during iteration is NOT blocked and mid-upgrade
 //     arrivals are excluded by the entry snapshot caps
+//   - an item or chunk committed after the entry counted the corpus but
+//     before it wrote the row (the upgrade gate) is inside the snapshot
+//     (b.i64)
 //
 // Whitebox package to keep helper table access one import short. All
 // literals are test-local — no corpus fixtures reach this file (SR-10.1
@@ -143,6 +148,17 @@ func readStateRow(t *testing.T, db *sql.DB) availability.UpgradeStateRow {
 		t.Fatalf("read upgrade_state: %v", err)
 	}
 	return row
+}
+
+// tableMaxID returns MAX(id) of table (items or chunks), 0 when it is
+// empty: the cap an entry made now would take.
+func tableMaxID(t *testing.T, db *sql.DB, table string) int64 {
+	t.Helper()
+	var n int64
+	if err := db.QueryRow(fmt.Sprintf("SELECT COALESCE(MAX(id), 0) FROM %s", table)).Scan(&n); err != nil {
+		t.Fatalf("max(%s.id): %v", table, err)
+	}
+	return n
 }
 
 // drainEnumerator collects everything Next() emits until EOF.
@@ -319,31 +335,46 @@ func TestEnter_Resume_CapsDoneAtTotalWhenCorpusShrinks(t *testing.T) {
 // exist — the ones already re-embedded — so Total - Done is exactly what
 // the enumerator emits after ResumeAfter(key), however many entries
 // were deleted on either side of the key or created since. The key is
-// kept, on the durable row and in the result, with the entry's target.
+// kept, on the durable row and in the result, with the entry's target,
+// and the caps take in every entry there is.
+//
+// The atGate cases make their change between the entry's first count
+// and the row it writes, the upgrade gate (b.i64): gateLateWriter makes
+// it just before that write, which a keyed resume makes through
+// SetInProgressAt. The entry counts again behind the gate, so the
+// result and the row still meet every claim above: the row, rewritten
+// when done or the total changed, keeps the key. A delete below the key
+// with an insert changes done alone, the total staying as it was.
 func TestEnter_KeyedResume_RecountsDoneAndKeepsKey(t *testing.T) {
 	type idx struct{ item, chunk int } // indexes into the seeded IDs; -1 = 0
 	for _, tc := range []struct {
-		name         string
-		key          idx
-		deleteItems  []int // seeded items deleted between runs
-		deleteChunks []int
-		newItems     int // items created between runs
-		wantDone     int
-		wantTotal    int
+		name                string
+		key                 idx
+		deleteItems         []int // seeded items deleted
+		deleteChunks        []int
+		newItems, newChunks int  // entries created
+		atGate              bool // the change lands before the gate, not between runs
+		wantDone, wantTotal int
 	}{
 		{"key in the item part, nothing changed",
-			idx{3, -1}, nil, nil, 0, 4, 9},
+			idx{3, -1}, nil, nil, 0, 0, false, 4, 9},
 		{"key in the item part, deletes on both sides of it and a new item",
-			idx{3, -1}, []int{1, 3, 5}, nil, 1, 2, 7},
+			idx{3, -1}, []int{1, 3, 5}, nil, 1, 0, false, 2, 7},
 		{"key in the chunk part, an item and a chunk deleted below it",
-			idx{5, 1}, []int{0}, []int{0}, 0, 6, 7},
+			idx{5, 1}, []int{0}, []int{0}, 0, 0, false, 6, 7},
 		// The previous run's item cap was items[5]; the new item is
 		// above it, inside this entry's caps, so the resume emits it
 		// before the chunks above the key.
 		{"key in the chunk part, a new item created since",
-			idx{5, 1}, nil, nil, 1, 8, 10},
+			idx{5, 1}, nil, nil, 1, 0, false, 8, 10},
 		{"key above the item cap: the last items were deleted",
-			idx{5, -1}, []int{4, 5}, nil, 0, 4, 7},
+			idx{5, -1}, []int{4, 5}, nil, 0, 0, false, 4, 7},
+		{"key in the chunk part, an item and a chunk committed before the gate",
+			idx{5, 1}, nil, nil, 1, 1, true, 8, 11},
+		{"before the gate, an item below the key deleted and an item committed: done drops, total does not",
+			idx{3, -1}, []int{1}, nil, 1, 0, true, 3, 9},
+		{"before the gate, a chunk below the key deleted and a chunk committed: done drops, total does not",
+			idx{5, 1}, nil, []int{0}, 0, 1, true, 7, 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openUpgradeDB(t)
@@ -366,28 +397,46 @@ func TestEnter_KeyedResume_RecountsDoneAndKeepsKey(t *testing.T) {
 			if err := availability.NewUpgradeStateWriter(db).SetInProgressAt(tTarget, 1, 9, key); err != nil {
 				t.Fatalf("seed keyed upgrade_state: %v", err)
 			}
-			for _, i := range tc.deleteItems {
-				if _, err := db.Exec(`DELETE FROM items WHERE id = ?`, items[i]); err != nil {
-					t.Fatalf("delete item: %v", err)
+			changed := false
+			change := func() {
+				changed = true
+				for _, i := range tc.deleteItems {
+					if _, err := db.Exec(`DELETE FROM items WHERE id = ?`, items[i]); err != nil {
+						t.Fatalf("delete item: %v", err)
+					}
 				}
-			}
-			for _, i := range tc.deleteChunks {
-				if _, err := db.Exec(`DELETE FROM chunks WHERE id = ?`, chunks[i]); err != nil {
-					t.Fatalf("delete chunk: %v", err)
+				for _, i := range tc.deleteChunks {
+					if _, err := db.Exec(`DELETE FROM chunks WHERE id = ?`, chunks[i]); err != nil {
+						t.Fatalf("delete chunk: %v", err)
+					}
 				}
-			}
-			for i := 0; i < tc.newItems; i++ {
-				seedItem(t, db, fmt.Sprintf("it-new-%d", i), fmt.Sprintf("new%d", i))
+				for i := 0; i < tc.newItems; i++ {
+					seedItem(t, db, fmt.Sprintf("it-new-%d", i), fmt.Sprintf("new%d", i))
+				}
+				for i := 0; i < tc.newChunks; i++ {
+					seedChunk(t, db, fmt.Sprintf("c-new-%d", i))
+				}
 			}
 
 			r, w := stateIO(db)
+			if tc.atGate {
+				w = &gateLateWriter{StateWriter: w, commit: change}
+			} else {
+				change()
+			}
 			res, err := EnterUpgradeMode(context.Background(), db, r, w, tTarget)
 			if err != nil {
 				t.Fatalf("EnterUpgradeMode: %v", err)
 			}
+			if !changed {
+				t.Fatal("the entry never wrote its row; nothing changed before the gate")
+			}
 			if res.Done != tc.wantDone || res.Total != tc.wantTotal || !res.Resumed {
 				t.Errorf("res = (Done=%d, Total=%d, Resumed=%v); want (Done=%d, Total=%d, Resumed=true)",
 					res.Done, res.Total, res.Resumed, tc.wantDone, tc.wantTotal)
+			}
+			if mi, mc := tableMaxID(t, db, "items"), tableMaxID(t, db, "chunks"); res.MaxItemID != mi || res.MaxChunkID != mc {
+				t.Errorf("caps = (item=%d, chunk=%d); want every entry there is (%d, %d)", res.MaxItemID, res.MaxChunkID, mi, mc)
 			}
 			if !res.HasResumeKey || res.ResumeKey != key {
 				t.Errorf("result key = (%v, %+v); want (true, %+v)", res.HasResumeKey, res.ResumeKey, key)
@@ -1142,6 +1191,81 @@ func TestEnter_SnapshotCapsExcludeMidUpgradeArrivals(t *testing.T) {
 	if _, ok := seen[key{EntryKindChunk, postChunk}]; ok {
 		t.Fatalf("post-entry chunk id=%d leaked into enumeration", postChunk)
 	}
+}
+
+// TestEnter_RowsCommittedBeforeTheGate_InSnapshot pins the b.i64 entry
+// race. The row the entry writes is the upgrade gate: from its commit on
+// the store gives no item or chunk a vector, so the embed and chunk
+// workers write the rows created after it once the upgrade ends. A row
+// committed before the gate may already have its vector, under the old
+// model, which the flip deletes: unless the re-embed covers it, it ends
+// with no vector under the new model. gateLateWriter commits one item and
+// one chunk after the entry has counted the corpus, just before it
+// writes the row; the returned caps and total, the row's total and the
+// enumeration all take them in. The same race on a keyed resume is in
+// TestEnter_KeyedResume_RecountsDoneAndKeepsKey.
+func TestEnter_RowsCommittedBeforeTheGate_InSnapshot(t *testing.T) {
+	db := openUpgradeDB(t)
+	earlyItem := seedItem(t, db, "it-early", "early")
+	earlyChunk := seedChunk(t, db, "c-early")
+	r, w := stateIO(db)
+	var lateItem, lateChunk int64
+	late := &gateLateWriter{StateWriter: w, commit: func() {
+		lateItem = seedItem(t, db, "it-late", "late")
+		lateChunk = seedChunk(t, db, "c-late")
+	}}
+
+	res, err := EnterUpgradeMode(context.Background(), db, r, late, tTarget)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	if lateItem == 0 {
+		t.Fatal("the entry never wrote its row; nothing was committed before the gate")
+	}
+	if res.MaxItemID != lateItem || res.MaxChunkID != lateChunk || res.Total != 4 {
+		t.Fatalf("entry = (MaxItemID=%d, MaxChunkID=%d, Total=%d); want (%d, %d, 4): the item and chunk committed before the gate are in the snapshot",
+			res.MaxItemID, res.MaxChunkID, res.Total, lateItem, lateChunk)
+	}
+	want := availability.UpgradeStateRow{InProgress: true, Done: 0, Total: 4, TargetModelID: tTarget}
+	if row := readStateRow(t, db); row != want {
+		t.Fatalf("state row = %+v; want %+v", row, want)
+	}
+
+	type key struct {
+		kind EntryKind
+		id   int64
+	}
+	var got []key
+	for _, ce := range drainEnumerator(t, NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)) {
+		got = append(got, key{ce.Kind, ce.ID})
+	}
+	wantEntries := []key{
+		{EntryKindItem, earlyItem}, {EntryKindItem, lateItem},
+		{EntryKindChunk, earlyChunk}, {EntryKindChunk, lateChunk},
+	}
+	if !slices.Equal(got, wantEntries) {
+		t.Fatalf("enumerated %v; want %v", got, wantEntries)
+	}
+}
+
+// gateLateWriter is a StateWriter that runs commit once, just before its
+// first write of the row (SetInProgressFor, or SetInProgressAt on a keyed
+// resume): a change committed by another writer between the entry's
+// count and its gate.
+type gateLateWriter struct {
+	StateWriter
+	commit func()
+	once   sync.Once
+}
+
+func (g *gateLateWriter) SetInProgressFor(targetModelID string, done, total int) error {
+	g.once.Do(g.commit)
+	return g.StateWriter.SetInProgressFor(targetModelID, done, total)
+}
+
+func (g *gateLateWriter) SetInProgressAt(targetModelID string, done, total int, resume availability.UpgradeResumeKey) error {
+	g.once.Do(g.commit)
+	return g.StateWriter.SetInProgressAt(targetModelID, done, total, resume)
 }
 
 // TestEnumerator_ConcurrentWriteNotBlocked pins the acceptance

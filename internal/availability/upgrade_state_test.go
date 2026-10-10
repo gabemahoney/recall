@@ -30,6 +30,12 @@ package availability_test
 //     row's values where it does not set them.
 //   - EnsureUpgradeStateSchema refuses a nil transaction and is
 //     idempotent on a fresh database and on both older tables.
+//   - UpgradeInProgressTx, the upgrade gate the store's ordinary vector
+//     writes read in their own transaction (b.i64): true only for a row
+//     marked in progress, keyed or not, on the current table and on both
+//     older ones; false with no table, no row, a cleared row or a row
+//     not marked in progress; an error, never "no upgrade", for any
+//     other read failure, and for a nil transaction.
 //
 // # Out of scope
 //
@@ -393,6 +399,87 @@ func TestUpgradeStateWriter_MigratesOlderTables(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestUpgradeInProgressTx_ReadsTheGate pins the upgrade gate's read
+// (b.i64). WriteEmbedding and WriteChunk refuse while it reports true, so
+// it must report true for exactly the rows Read reports InProgress for,
+// on the current table, keyed or not, and on each older table an upgrade
+// in flight across a version bump left, and read absence as no upgrade
+// as Read does. Any other failure is an error, never "no upgrade": the
+// gate must not open on a table it cannot read.
+func TestUpgradeInProgressTx_ReadsTheGate(t *testing.T) {
+	beta := testkit.UpgradeFakeModelIDBeta
+	exec := func(stmts ...string) func(*testing.T, *sql.DB) {
+		return func(t *testing.T, db *sql.DB) {
+			t.Helper()
+			for _, stmt := range stmts {
+				if _, err := db.Exec(stmt); err != nil {
+					t.Fatalf("seed upgrade_state: %v", err)
+				}
+			}
+		}
+	}
+	write := func(steps ...writeStep) func(*testing.T, *sql.DB) {
+		return func(t *testing.T, db *sql.DB) {
+			t.Helper()
+			for i, step := range steps {
+				if err := step(availability.NewUpgradeStateWriter(db)); err != nil {
+					t.Fatalf("write step %d: %v", i, err)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		seed    func(*testing.T, *sql.DB) // nil = no upgrade_state table
+		want    bool
+		wantErr bool
+	}{
+		{"no upgrade_state table", nil, false, false},
+		{"table with no row", func(t *testing.T, db *sql.DB) { testkit.ClearUpgradeState(t, db) }, false, false},
+		{"entry's row", write(setFor(beta, 0, 5)), true, false},
+		{"batch write's keyed row", write(setAt(beta, 2, 5, availability.UpgradeResumeKey{ItemID: 2})), true, false},
+		{"row recording no target", write(setProgress(2, 5)), true, false},
+		{"pre-b.uei table's row", func(t *testing.T, db *sql.DB) { testkit.SeedLegacyUpgradeState(t, db, 2, 5) }, true, false},
+		{"pre-b.7qq table's row", func(t *testing.T, db *sql.DB) { seedTargetOnlyUpgradeState(t, db, beta, 2, 5) }, true, false},
+		{"row cleared", write(setFor(beta, 2, 5), clearRow), false, false},
+		{"row not marked in progress", exec(availability.UpgradeStateCreateTableSQL,
+			fmt.Sprintf("INSERT INTO %s (%s, %s) VALUES (1, 0)", availability.UpgradeStateTableName,
+				availability.UpgradeStateColID, availability.UpgradeStateColInProgress)), false, false},
+		{"table without the in_progress column", exec(fmt.Sprintf("CREATE TABLE %s (%s INTEGER PRIMARY KEY)",
+			availability.UpgradeStateTableName, availability.UpgradeStateColID)), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := openUpgradeStateDB(t)
+			if tc.seed != nil {
+				tc.seed(t, db)
+			}
+			ctx := context.Background()
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			got, err := availability.UpgradeInProgressTx(ctx, tx)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("UpgradeInProgressTx = (%v, nil); want an error", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("UpgradeInProgressTx = (%v, %v); want (%v, nil)", got, err, tc.want)
+			}
+			if got != readUpgradeRow(t, db).InProgress {
+				t.Fatalf("UpgradeInProgressTx = %v; Read's InProgress disagrees", got)
+			}
+		})
+	}
+
+	if _, err := availability.UpgradeInProgressTx(context.Background(), nil); err == nil {
+		t.Fatal("UpgradeInProgressTx(nil tx) accepted")
 	}
 }
 

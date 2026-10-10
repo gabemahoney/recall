@@ -24,19 +24,26 @@
 // re-processing produces no duplicate rows and no corrupt state
 // (SR-1.4).
 //
-// # Active-model bootstrap
+// # Active model and the upgrade window
 //
 // The store write path deliberately does NOT auto-bootstrap the
 // active model ID (see internal/store/embeddings.go's DESIGN NOTE).
 // Per E15 t3.o7w.zn.3b.9m, the worker itself no longer sets the
 // active model ID. Startup's config-driven routing owns the lifecycle
 // (config loader validates + first-run initialization writes; the
-// upgrade flip is E15's Epic Task 2). ensureBootstrap in this file
-// therefore reads-and-caches only: if no active ID is recorded, the
-// worker refuses to run (startup must run first).
+// upgrade flip is E15's Epic Task 2). Before each claim, writeModel in
+// this file reads the upgrade gate and the active model afresh, never
+// caching either (b.i64): while an upgrade is in progress the worker
+// claims nothing, so its rows wait for the flip (or a cancel); then
+// it writes under the active model of that moment, the new one after a
+// flip in this process. If no active ID is recorded, the worker
+// refuses to run (startup must run first).
 //
-// WriteEmbedding's ErrActiveModelUnset / ErrModelInactive remain the
-// store's structural gate under SR-1.4.
+// WriteEmbedding's ErrActiveModelUnset / ErrModelInactive /
+// ErrUpgradeInProgress remain the store's structural gate under SR-1.4,
+// read in the write's own transaction. A refusal that only says the
+// model the attempt read is no longer the one to write under
+// (heldWrite) returns the row unchanged, as no failure.
 //
 // # Concurrency
 //
@@ -67,6 +74,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
@@ -158,7 +166,9 @@ type Stats struct {
 	// error (or another retryable error) and were returned to
 	// 'pending'. A single row can contribute multiple Failed
 	// increments across successive drains if the embedder stays
-	// unreachable — Failed is per-attempt, not per-row.
+	// unreachable — Failed is per-attempt, not per-row. An attempt
+	// whose write was held back by a model upgrade (heldWrite) counts
+	// in neither field.
 	Failed int
 }
 
@@ -175,12 +185,9 @@ type Worker struct {
 	pollInterval time.Duration
 	clock        Clock
 
-	// bootstrapMu guards the first-drain probe. Once bootstrapped
-	// successfully, activeModelID is set and subsequent drains skip
-	// the probe.
-	bootstrapMu   sync.Mutex
-	bootstrapped  bool
-	activeModelID string
+	// upgradeState reads the upgrade_state row, the upgrade gate,
+	// before each claim (writeModel).
+	upgradeState *availability.UpgradeStateReader
 
 	// backoffMu guards the row-id → next-attempt-time map used to
 	// implement retry backoff without touching the schema.
@@ -219,6 +226,7 @@ func New(opts Options) (*Worker, error) {
 	w := &Worker{
 		store:        opts.Store,
 		emb:          opts.Embedder,
+		upgradeState: availability.NewUpgradeStateReader(opts.Store.DB()),
 		batchSize:    opts.BatchSize,
 		poolSize:     opts.PoolSize,
 		baseBackoff:  opts.BaseBackoff,
@@ -327,13 +335,16 @@ func (w *Worker) Stop(ctx context.Context) error {
 }
 
 // runLoop is one pool goroutine's body. It repeatedly calls
-// ProcessOne; when the queue is empty it sleeps for pollInterval or
-// until Stop / ctx cancellation. Typed-unreachable errors from
-// ProcessOne are absorbed as retries; only genuinely fatal errors
-// (context cancelled, store.ErrActiveModelUnset from a bootstrap that
-// ran before startup routing) unwind the loop, and even those never
-// crash the process — the goroutine returns and its sibling goroutines
-// continue.
+// ProcessOne; when the queue is empty, or held while a model upgrade
+// is in progress, it sleeps for pollInterval or until Stop / ctx
+// cancellation. An attempt whose write a model upgrade held back
+// counts as work (see ProcessOne), so the loop checks again at once:
+// it then idles while the upgrade is in progress, or writes under the
+// model a flip committed. Typed-unreachable errors from ProcessOne are
+// absorbed as retries; only genuinely fatal errors (context cancelled,
+// store.ErrActiveModelUnset read before startup routing recorded a
+// model) unwind the loop, and even those never crash the process — the
+// goroutine returns and its sibling goroutines continue.
 func (w *Worker) runLoop(ctx context.Context) {
 	for {
 		select {
@@ -347,25 +358,33 @@ func (w *Worker) runLoop(ctx context.Context) {
 		if err != nil {
 			// Fatal-to-caller errors reach here (Drain-style callers
 			// get them; the background loop swallows and idles until
-			// Stop). Sleep before the next attempt so a wedged
-			// bootstrap does not busy-loop.
+			// Stop). Sleep before the next attempt so an unset active
+			// model or a failing store does not busy-loop.
 			w.clock.Sleep(ctx, w.pollInterval)
 			continue
 		}
 		if worked {
 			continue
 		}
-		// Queue empty (or only backed-off rows remain). Idle.
+		// Queue empty (or only backed-off rows remain), or held for a
+		// model upgrade in progress. Idle.
 		w.clock.Sleep(ctx, w.pollInterval)
 	}
 }
 
 // Drain synchronously processes embed rows until no claimable embed
-// row remains and returns the (processed, failed) counts. Terminates
-// (no spin) when only non-embed kinds remain in pending_work —
-// ClaimPending filters by kind, so a queue of chunk / propagate rows
-// looks empty here. Backed-off rows also count as "not claimable"
-// until the injected Clock advances past their not-before.
+// row remains, or a model upgrade in progress holds the queue, and
+// returns the (processed, failed) counts. Terminates (no spin) when
+// only non-embed kinds remain in pending_work — ClaimPending filters
+// by kind, so a queue of chunk / propagate rows looks empty here.
+// Backed-off rows also count as "not claimable" until the injected
+// Clock advances past their not-before.
+//
+// A row whose write a model upgrade held back mid-attempt (heldWrite)
+// does not end the drain: Drain goes round again, and the next
+// writeModel check either holds the queue, ending the drain with the
+// row pending, or reads the model a flip committed, and this Drain
+// writes the row under it.
 //
 // Drain does not sleep. Retryable failures are absorbed as Failed
 // counts and returned rows are left pending for the next Drain.
@@ -389,7 +408,9 @@ func (w *Worker) Drain(ctx context.Context) (Stats, error) {
 
 // DrainN processes at most n embed rows and returns the counts. Used
 // by testkit to produce a partially-drained state deterministically.
-// n <= 0 returns zeroed stats without touching the queue.
+// n <= 0 returns zeroed stats without touching the queue. An attempt
+// counts toward n whether it completed, was retried or had its write
+// held back by a model upgrade; DrainN stops early when Drain would.
 func (w *Worker) DrainN(ctx context.Context, n int) (Stats, error) {
 	var stats Stats
 	for i := 0; i < n; i++ {
@@ -410,12 +431,15 @@ func (w *Worker) DrainN(ctx context.Context, n int) (Stats, error) {
 }
 
 // ProcessOne claims and processes at most one embed row. Returns
-// (worked=true) when a row was claimed and its attempt finished
-// (whether the attempt completed or was retried). Returns
-// (worked=false) when no claimable row remained. Errors returned
-// here are fatal-to-the-caller conditions (bootstrap unset active ID,
-// store IO failure); typed-unreachable embedder errors are absorbed as
-// retries and do not surface.
+// (worked=true) when a row was claimed and its attempt finished:
+// completed, retried, or held back because a model upgrade entered or
+// a flip committed during the attempt, so the row went back unchanged
+// (heldWrite) and the caller should call again; that call holds or
+// writes under the new model. Returns (worked=false) when no claimable
+// row remained, or when a model upgrade in progress holds the queue,
+// so nothing was claimed. Errors returned here are fatal-to-the-caller
+// conditions (unset active ID, store IO failure); typed-unreachable
+// embedder errors are absorbed as retries and do not surface.
 func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 	_, worked, err := w.processOne(ctx)
 	return worked, err
@@ -425,7 +449,8 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 // Stats delta (0/1 in each field) so Drain / DrainN can accumulate
 // without re-implementing the branching.
 func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
-	if err := w.ensureBootstrap(ctx); err != nil {
+	model, held, err := writeModel(ctx, w.store, w.upgradeState)
+	if err != nil || held {
 		return Stats{}, false, err
 	}
 	exclude := w.backoffExclusions()
@@ -439,7 +464,17 @@ func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
 	w.markInFlight(row.ID, true)
 	defer w.markInFlight(row.ID, false)
 
-	attemptErr := w.processRow(ctx, row)
+	attemptErr := w.processRow(ctx, row, model)
+	if heldWrite(attemptErr) {
+		// Not a failure of the row: the model the attempt read is no
+		// longer the one to write under. It goes back in place, with no
+		// backoff, and counts as work with empty Stats, so the caller
+		// goes straight to its next writeModel check (heldWrite).
+		if err := w.store.RetryPending(ctx, row.ID); err != nil {
+			return Stats{}, true, err
+		}
+		return Stats{}, true, nil
+	}
 	if errors.Is(attemptErr, errMalformedPayload) {
 		// Dead-letter: malformed payload cannot succeed on retry.
 		// Terminal 'failed' status keeps it grep-visibly distinct
@@ -486,12 +521,13 @@ func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
 var errMalformedPayload = errors.New("worker: malformed embed payload")
 
 // processRow is the pure per-row work: resolve the item, embed its
-// text, write the vector, mark done. The deleted-item no-op path is
-// handled here — a missing item is not an error, it is a completed
-// row with no side effect. Retryable errors (typed-unreachable) are
-// returned so processOne can drive the retry transition;
-// errMalformedPayload signals the terminal-failure transition.
-func (w *Worker) processRow(ctx context.Context, row store.PendingRow) error {
+// text, write the vector under model (writeModel), mark done. The
+// deleted-item no-op path is handled here — a missing item is not an
+// error, it is a completed row with no side effect. Retryable errors
+// (typed-unreachable) are returned so processOne can drive the retry
+// transition; errMalformedPayload signals the terminal-failure
+// transition.
+func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model string) error {
 	var payload struct {
 		Source     string `json:"source"`
 		ExternalID string `json:"external_id"`
@@ -542,42 +578,78 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow) error {
 		Kind:    store.EmbeddingKindItem,
 		Source:  it.Source,
 		Scope:   it.Scope,
-		ModelID: w.activeModelID,
+		ModelID: model,
 		Vector:  vectors[0],
 	}); err != nil {
-		// All write errors — including a late ErrActiveModelUnset
-		// / ErrModelInactive from an operator racing us clearing
-		// the row — are treated as retryable. The row stays
-		// pending; the next bootstrap re-establishes.
+		// A heldWrite refusal (an upgrade entered, or a flip
+		// committed, since processOne read model) sends the row back
+		// unchanged; every other write error, a late
+		// ErrActiveModelUnset from an operator clearing the row
+		// included, is retried. Either way the row stays pending.
 		return err
 	}
 	return nil
 }
 
-// ensureBootstrap is idempotent. First success caches the DB's
-// recorded active model ID on the Worker; subsequent calls are a
-// lock-check-return. Per E15 t3.o7w.zn.3b.9m the worker NEVER sets
+// writeModel is the embed and chunk workers' check before they claim a
+// row (b.i64): may they write vectors now, and under which model? It
+// reports held while the upgrade_state row marks an upgrade in
+// progress, read through the reader the query and ingest gates use, so
+// the worker claims nothing: its pending rows wait for the flip (or a
+// cancel), and the chunk worker sends the chunker nothing for chunks it
+// could not write. Otherwise it reads the active model afresh, never
+// caching it, so the first attempt after a flip in this process writes
+// under the new model. Per E15 t3.o7w.zn.3b.9m the worker NEVER sets
 // the active model ID — startup's config-driven routing (first-run
-// initialization + upgrade flip) is the sole owner of that row.
-// A DB with no active ID recorded is a programmer / startup error
-// (workers should never start before startup routing has run), so
-// this method returns store.ErrActiveModelUnset unchanged.
-func (w *Worker) ensureBootstrap(ctx context.Context) error {
-	w.bootstrapMu.Lock()
-	defer w.bootstrapMu.Unlock()
-	if w.bootstrapped {
-		return nil
-	}
-	active, ok, err := w.store.GetActiveModelID(ctx)
+// initialization + upgrade flip) is the sole owner of that row. A DB
+// with no active ID recorded means startup routing has not run yet, so
+// this returns store.ErrActiveModelUnset unchanged.
+//
+// Why wait rather than write under the old model through the window:
+// queries are refused until the flip, and the flip's superseded
+// deletion removes every vector under the old model. An item's comes
+// back from the re-embed, but a chunk created during the window lies
+// past the snapshot the re-embed covers (upgrade.EnterUpgradeMode), so
+// it would be left with no vector under the new model.
+func writeModel(ctx context.Context, s *store.Store, gate *availability.UpgradeStateReader) (model string, held bool, err error) {
+	row, err := gate.Read(ctx)
 	if err != nil {
-		return err
+		return "", false, err
+	}
+	if row.InProgress {
+		return "", true, nil
+	}
+	active, ok, err := s.GetActiveModelID(ctx)
+	if err != nil {
+		return "", false, err
 	}
 	if !ok {
-		return store.ErrActiveModelUnset
+		return "", false, store.ErrActiveModelUnset
 	}
-	w.activeModelID = active
-	w.bootstrapped = true
-	return nil
+	return active, false, nil
+}
+
+// heldWrite reports whether err is the store refusing an attempt's
+// vector write because the model the attempt read in writeModel is no
+// longer the one to write under: an upgrade entered since
+// (store.ErrUpgradeInProgress) or a flip committed since
+// (store.ErrModelInactive). The store reads both in the write's own
+// transaction, so the check before the claim needs no lock across the
+// attempt. Neither says anything about the row: the worker returns it
+// to the queue in place, with no backoff, no failure counted and no
+// log line, and reports the attempt as work, so Drain and runLoop go
+// straight to the next writeModel check.
+//
+// That check cannot spin: it reads the same two rows the store's
+// refusal read (upgrade_state's in_progress and service_metadata's
+// active model), and the refusal saw them committed. After
+// ErrUpgradeInProgress it holds (worked=false) unless the upgrade has
+// since finished; after ErrModelInactive it reads the model the flip
+// committed, which the next write passes. Only another upgrade
+// transition committed between that check and the write can refuse the
+// row again.
+func heldWrite(err error) bool {
+	return errors.Is(err, store.ErrUpgradeInProgress) || errors.Is(err, store.ErrModelInactive)
 }
 
 // backoffExclusions returns the IDs whose backoff has not yet

@@ -82,10 +82,14 @@ func openFlipStore(t *testing.T) *store.Store {
 	return s
 }
 
-// seedVecUnderModel writes one embedding row under modelID by
-// temporarily flipping the DB's active-model gate so SR-1.4's write
-// refusal does not fire. Mirrors internal/store/modelid_test.go's
-// seedUnderModel pattern.
+// seedVecUnderModel writes one item embedding row under modelID, the
+// active model or any other, with or without an upgrade in progress.
+// openFlipStore's in-progress row makes WriteEmbedding refuse every
+// write (store.ErrUpgradeInProgress, b.i64), so the row goes through the
+// upgrade engine's write path, WriteUpgradeEmbeddings, which the upgrade
+// does not gate and which writes the same row. That path refuses the
+// active model, so the active model is pointed at seedPlaceholderModel
+// for the write and restored after.
 func seedVecUnderModel(t *testing.T, s *store.Store, modelID string, id int64, coord int) {
 	t.Helper()
 	ctx := context.Background()
@@ -93,17 +97,16 @@ func seedVecUnderModel(t *testing.T, s *store.Store, modelID string, id int64, c
 	if err != nil {
 		t.Fatalf("GetActiveModelID: %v", err)
 	}
-	if err := s.SetActiveModelID(ctx, modelID); err != nil {
-		t.Fatalf("SetActiveModelID(%q): %v", modelID, err)
+	if err := s.SetActiveModelID(ctx, seedPlaceholderModel); err != nil {
+		t.Fatalf("SetActiveModelID(%q): %v", seedPlaceholderModel, err)
 	}
 	vec := make([]float32, store.EmbeddingDim)
 	vec[coord] = 1.0
-	if err := s.WriteEmbedding(ctx, store.Embedding{
+	if err := s.WriteUpgradeEmbeddings(ctx, modelID, []store.UpgradeEmbedding{{
 		ID: id, Kind: store.EmbeddingKindItem,
-		Source: tSource, Scope: tScope,
-		ModelID: modelID, Vector: vec,
-	}); err != nil {
-		t.Fatalf("WriteEmbedding under %q: %v", modelID, err)
+		Source: tSource, Scope: tScope, Vector: vec,
+	}}); err != nil {
+		t.Fatalf("WriteUpgradeEmbeddings under %q: %v", modelID, err)
 	}
 	restore := ""
 	if hadPrev {
@@ -113,6 +116,10 @@ func seedVecUnderModel(t *testing.T, s *store.Store, modelID string, id int64, c
 		t.Fatalf("restore SetActiveModelID: %v", err)
 	}
 }
+
+// seedPlaceholderModel is the active model while seedVecUnderModel
+// writes: a model no test seeds vectors under.
+const seedPlaceholderModel = "upgrade-unit-seed-placeholder"
 
 // countRowsByModel returns the vec0 row count filtered to modelID.
 func countRowsByModel(t *testing.T, s *store.Store, modelID string) int {

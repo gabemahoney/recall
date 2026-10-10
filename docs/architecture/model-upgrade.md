@@ -1,9 +1,10 @@
 # Model upgrade: startup routing and the upgrade engine
 
 Scope: how `recall serve` decides at startup what to do about the embedding
-model, how it acts on that decision, and how the upgrade engine moves the
-corpus from the active model to the configured one, with the crash safety of
-each step and the invariants that hold it together. Operator steps, the log
+model, how it acts on that decision, how the upgrade engine moves the
+corpus from the active model to the configured one, and how the ordinary
+vector writes wait out the window, with the crash safety of each step and the
+invariants that hold it together. Operator steps, the log
 lines an operator sees and the rollback procedure are in the
 [upgrade runbook](../operator/upgrade-and-availability.md#part-1-upgrade-runbook);
 what status, queries and ingest report during the window is in its
@@ -23,8 +24,10 @@ here.
 | `internal/upgrade/coverage.go` | `CoverMissing`: the pre-flip coverage check |
 | `internal/upgrade/flip.go` | `Flip`, `ErrNothingToFlip`, deferred deletion, `OrphanCleanup`, `CancelPendingUpgrade` |
 | `internal/availability/upgrade_schema.go` | The `upgrade_state` schema, its migration, the row type, the resume key type |
-| `internal/availability/upgrade_writer.go`, `upgrade_reader.go` | The row's only writer and reader |
+| `internal/availability/upgrade_writer.go`, `upgrade_reader.go` | The row's only writer and readers: `UpgradeStateReader`, and `UpgradeInProgressTx` for a read inside a write transaction |
 | `internal/store/upgrade.go` | Upgrade-side vector writes, `EmbeddingIDsByModel`, deletion by model |
+| `internal/store/embeddings.go`, `chunks.go` | The ordinary vector writes (`WriteEmbedding`, `WriteChunk`) and their upgrade gate, `ErrUpgradeInProgress` |
+| `internal/worker/embed.go`, `chunk.go` | The embed and chunk workers: `writeModel` (hold, or the active model, before each claim) and `heldWrite` |
 
 ---
 
@@ -43,7 +46,10 @@ Three pieces of database state drive everything below.
   (`id = 1`). Its presence with `in_progress = 1` means an upgrade is in
   progress. It is the upgrade gate: status, the query gate and the ingest
   gate all read it, in serve and in one-shot CLI commands alike, so the gate
-  holds across processes and across restarts.
+  holds across processes and across restarts. The ordinary vector writes
+  read it inside their own transaction and refuse while it is in progress,
+  and the embed and chunk workers read it before each claim
+  ([Ordinary vector writes during the window](#ordinary-vector-writes-during-the-window)).
 - **Vectors**: rows of the `embeddings` vec0 table, keyed
   `kind:id:model_id`. Vectors of two models for the same item or chunk sit
   at different keys and coexist; that is what lets the engine build the new
@@ -56,7 +62,7 @@ Three pieces of database state drive everything below.
 | `id` | Always 1 (`CHECK (id = 1)`); the row is a singleton |
 | `in_progress` | 1 while an upgrade is in progress |
 | `done` | Entries of the pass re-embedded and saved: a count, not a position. A resume with a resume key recounts it at entry as the surviving entries at or below the key (§4), so it can come out lower than the saved value. Only a row with no key is resumed by treating `done` as a position |
-| `total` | Items plus chunks within the entry snapshot |
+| `total` | Items plus chunks within the entry snapshot, the one taken once the gate is up (§4) |
 | `target_model` | The model the upgrade is heading to, recorded at entry; NULL when the row was written before the column existed |
 | `resume_item_id` | The resume key's item half: the ID of the last item the pass re-embedded, 0 if none. NULL on a row with no key |
 | `resume_chunk_id` | The resume key's chunk half: the ID of the last chunk the pass re-embedded, 0 if none (the pass has not reached the chunks). NULL on a row with no key |
@@ -116,10 +122,13 @@ Routing does not hold back the runtime's background workers.
 `serve.OpenRuntime`, which opens the store, also starts them (embed, chunk,
 summary, edit-propagate and delete-propagate, each when its dependencies
 resolve), so they are running before `DecideStartup` and keep running on
-every route, through the whole upgrade window. The embed and chunk workers
-write ordinary vectors (`WriteEmbedding` for an item, `WriteChunk` for a new
-chunk), and the propagate workers delete items and chunks, and an edited
-item's vectors under every model (see [The coverage check](#the-coverage-check)).
+every route, through the whole upgrade window. The propagate workers delete
+items and chunks throughout, and an edited item's vectors under every model
+(see [The coverage check](#the-coverage-check)). The embed and chunk
+workers, which write ordinary vectors (`WriteEmbedding` for an item,
+`WriteChunk` for a new chunk), hold while the row is in progress: they claim
+nothing until the flip or a cancel removes it
+([Ordinary vector writes during the window](#ordinary-vector-writes-during-the-window)).
 
 | `upgrade_state` row | Recorded active model | Route (`startup.Kind…`) | Reason |
 |---------------------|-----------------------|-------------------------|--------|
@@ -225,7 +234,7 @@ configured model as `NewModelID`. Its stages run in this order:
 |-------|--------------|----------------|
 | Precondition | Reads the active model. Refuses with an error unless one is recorded and it equals `OldModelID` | None |
 | 0. Progress ownership | Reads the row and lists foreign model IDs (vectors under neither `OldModelID` nor `NewModelID`). When `abandonedTargets` names an abandoned target and `done > 0`, resets `done` to 0 and clears the key | `SetInProgress(0, total)` |
-| 1. Entry | `EnterUpgradeMode`: captures the snapshot, counts the corpus, decides fresh or resume | `SetInProgressAt(NewModelID, done, total, key)` on a resume with a saved key, else `SetInProgressFor(NewModelID, done, total)` |
+| 1. Entry | `EnterUpgradeMode`: captures the snapshot, counts the corpus, decides fresh or resume, writes the row (the gate), then captures, counts and takes `done` again | `SetInProgressAt(NewModelID, done, total, key)` on a resume with a saved key, else `SetInProgressFor(NewModelID, done, total)`; written again, the same way, only when the second snapshot changes `done` or `total` |
 | 1b. Foreign deletion | Deletes every foreign model's vectors | Vector deletes |
 | 2. Re-embed | `ReEmbed` over the entries after the resume position, counting `done` up to `total` | Vector batches, then `SetInProgressAt(NewModelID, done, total, key)` per batch |
 | 2b. Coverage check | `CoverMissing`: re-embeds every entry of the pass that has no vector under `NewModelID` | Vector batches only; no progress |
@@ -267,10 +276,36 @@ Either way it writes the whole row with `NewModelID` as the target
 (`SetInProgressAt` on a keyed resume, `SetInProgressFor` otherwise), so a row
 with no recorded target gains one at its first entry.
 
-Within one run, rows created after the caps were captured are outside the
-pass. A resume captures new caps, so rows created since the previous entry
-join the pass: items at the end of the item segment, which comes before
-every chunk, and chunks at the end of the chunk segment.
+That write raises the gate, and the entry then captures the caps and counts
+again. The pass uses the second snapshot's caps and `total`, and `done` is
+taken again against that snapshot by the same rule (`entryDone`): 0 on a
+fresh entry, the recount at or below the key on a keyed resume, the saved
+count on a resume with no key, capped at `total` each time. Only when `done`
+or `total` changed between the two snapshots is the row written again, by
+the same writer as the first write, so a keyed resume keeps its saved key.
+The second snapshot closes a race. A chunk the chunk worker created, or an
+item stored and given its vector by the embed worker, after the first
+snapshot but before the gate committed lies past the first caps with its
+only vector under the old model. Left out of the pass, it would lose that
+vector to the superseded deletion (§6) and have none under the new model,
+and the coverage check, which walks only the pass, would not repair it. Once
+the gate is up no ordinary vector write commits, so the second snapshot
+takes in every row that can hold an old-model vector, for the re-embed and
+the coverage check alike.
+
+Within one run, rows created after the second snapshot are outside the pass.
+None of them has a vector: no chunk is created while the gate is up, and
+an item's embed row waits for the embed worker, which writes its vector
+after the flip, under the new model
+([Ordinary vector writes during the window](#ordinary-vector-writes-during-the-window)).
+A resume captures new caps, so items created since the previous entry join
+the pass, at the end of the item segment, which comes before every chunk.
+The chunk segment does not grow between entries, since no chunk is created
+while the gate is up.
+
+An item inside the snapshot whose embed row is still pending is embedded
+twice: by the re-embed, and again by the embed worker after the flip, which
+rewrites the same row key. That costs extra work, not a wrong vector.
 
 ### Re-embed with saved progress
 
@@ -329,9 +364,9 @@ the coverage check are both skipped and the run goes straight to the flip.
 
 The flip makes `NewModelID` active and the superseded deletion then removes
 every `OldModelID` vector, so an entry of the pass with no `NewModelID`
-vector at the flip is left with no vector at all. `CoverMissing` (stage 2b)
-runs after stage 2, including when stage 2 had nothing to do, and before the
-pause seam:
+vector at the flip, and no queued work to write one after it, is left with
+no vector at all. `CoverMissing` (stage 2b) runs after stage 2, including
+when stage 2 had nothing to do, and before the pause seam:
 
 1. Lists the IDs of every item and chunk vector under `NewModelID`
    (`store.EmbeddingIDsByModel`): one pass, for both kinds, over vec0's
@@ -341,11 +376,13 @@ pause seam:
    each key decides, so another model whose ID ends in that suffix is not
    counted. The IDs are held in memory, one integer per vector.
 2. Walks only the IDs of the pass: items, then chunks, each ascending within
-   this run's caps, in keyset pages. For each page it loads the text of just
-   the entries with no `NewModelID` vector; an entry deleted between its ID
-   page and that load is skipped.
+   this run's caps (the entry's second snapshot, taken with the gate up), in
+   keyset pages. For each page it loads the text of just the entries with no
+   `NewModelID` vector; an entry deleted between its ID page and that load
+   is skipped.
 3. Re-embeds those entries in batches through the same steps 1 and 2 as the
-   re-embed loop.
+   re-embed loop, so it writes through `WriteUpgradeEmbeddings`, which the
+   upgrade gate does not refuse.
 
 It writes vectors only, never progress. An embed failure returns a
 `*HaltError` carrying the saved progress, another failure a plain error;
@@ -359,14 +396,28 @@ It repairs the two cases the keyed pass leaves behind:
 - **An item edited during the window.** Edit propagation
   (`store.PropagateEdit`) deletes the item's vectors under every model and
   the item keeps its ID, so an item edited after it was re-embedded sits
-  below the key with no `NewModelID` vector.
+  below the key with no `NewModelID` vector. The edit's queued re-embed
+  would restore it only after the flip, since the embed worker holds through
+  the window; the check has it in place at the flip.
 - **Entries a positional seek skipped** on a resume of a row with no key.
 
-Known gaps: an item edited after the check lists the `NewModelID` vectors
-and before the flip commits loses its `NewModelID` vector, which the check
-does not see, and can be left with no vector after the flip. Entries created
-during the window, after this run's entry, are outside the pass, and so
-outside the check.
+Known gaps, both closed after the flip by the embed and chunk workers, which
+claim nothing while the row is in progress, have their ordinary vector
+writes refused by the store in that window, and from the flip on write under
+the new active model
+([Ordinary vector writes during the window](#ordinary-vector-writes-during-the-window)):
+
+- **An item edited after the check lists the `NewModelID` vectors and before
+  the flip commits** loses its `NewModelID` vector after the check has
+  looked, so it has no vector at the flip. The edit's queued re-embed drains
+  after the flip and writes it under `NewModelID`, and the chunks the edit
+  dissolved are re-chunked then too: the item is without a vector only from
+  the edit until that re-embed, as after any edit.
+- **Entries created after this run's caps** are outside the pass, and so
+  outside the check. The caps are taken once the gate is up
+  ([Entry and resume](#entry-and-resume)), so these entries have no
+  `OldModelID` vector to lose, and the workers write theirs after the flip,
+  under `NewModelID`.
 
 ### A third model mid-upgrade
 
@@ -395,6 +446,47 @@ Ordering: the progress reset (stage 0) commits before the foreign vectors are
 deleted (stage 1b), and the deletion runs after the entry, with the gate
 already up. A crash in between finds `done = 0` and no key, never stale
 progress with the vectors it counted gone.
+
+### Ordinary vector writes during the window
+
+Until the flip the active model is the old one, and the superseded deletion
+(§6) removes every vector under it. Only rows inside the snapshot get a
+vector back from the re-embed or the coverage check; a chunk created during
+the window lies past it, so a vector written for it under the old model
+would leave it with none under the new model. No ordinary vector write
+therefore lands while the row is in progress:
+
+- **The store refuses them.** `WriteEmbedding` and `WriteChunk` read the row
+  inside their own write transaction (`availability.UpgradeInProgressTx`) and
+  refuse with `store.ErrUpgradeInProgress` while it is in progress.
+  `WriteChunk` refuses the whole write, so no chunk is created. Store
+  transactions begin `IMMEDIATE`, so neither the entry's row write nor the
+  flip can commit between the check and the write. `WriteUpgradeEmbeddings`
+  and every deletion are not gated. A missing table or row reads as no
+  upgrade; any other read failure fails the write.
+- **The workers hold.** The embed and chunk workers never cache the active
+  model. Before each claim, `writeModel` reads the row through the same
+  `UpgradeStateReader` the status, query and ingest gates use. While it is
+  in progress the worker claims nothing and idles one poll interval, so the
+  chunk worker spends no chunker or embedder call on chunks the store would
+  refuse. Otherwise it reads the active model afresh and writes under it. A
+  worker started on the resume or cancel route holds from its first attempt.
+- **A refusal mid-attempt is not a failure.** An attempt that passed the
+  check before an upgrade entered gets `ErrUpgradeInProgress`; one that read
+  the old model before a flip committed gets `ErrModelInactive`. Either way
+  (`heldWrite`) the row goes back to pending in place (`RetryPending`), with
+  no backoff, no failure counted and no log line, and the chunk worker keeps
+  the verdicts the chunker gave the attempt. Chunks the attempt wrote before
+  the refusal stay: they committed before the gate, so the entry's second
+  snapshot covers them. The attempt counts as work with empty `Stats` (and
+  toward `DrainN`'s `n`), so `runLoop` and `Drain` check again at once
+  instead of idling: after `ErrUpgradeInProgress` the check holds (the loop
+  idles, `Drain` ends with the row pending); after `ErrModelInactive` it
+  reads the new model and the row is written in the same drain.
+- **The backlog drains when the window closes.** Embed and chunk rows wait
+  through the window. After the flip, the workers' next check reads the new
+  active model, so they write under it with no restart. After a cancel (§5)
+  the row is gone and they write under the unchanged active model.
 
 ---
 
@@ -434,7 +526,8 @@ only non-active vectors; a failure there is logged, not returned.
 
 `CancelPendingUpgrade` abandons an in-flight upgrade on the cancel route:
 
-1. `Clear()` the row, which lifts the gate.
+1. `Clear()` the row, which lifts the gate and releases the embed and chunk
+   workers.
 2. Delete every vector whose model is not the active one: the abandoned
    target's partial re-embed. This is the same deletion `OrphanCleanup` runs.
 
@@ -494,6 +587,7 @@ upgrade.)
 | First-run init, after the active-model write | Active model set, no row | Normal | Nothing else to do |
 | Upgrade route, before the entry commits | No row; nothing written | Upgrade | Starts the upgrade afresh |
 | After stage 0's progress reset, before the entry | Row in progress, `done = 0`, no key, abandoned target | Resume | Fresh entry toward the configured model; the abandoned vectors are deleted as foreign |
+| Entry, between its first row write and the rewrite (the second snapshot changed `done` or `total`) | Row with the new target, the first snapshot's `done` and `total`, and on a keyed resume the saved key | Resume | The entry snapshots and counts again, with the gate already up, and the row takes that `done` and `total` |
 | After the entry, before foreign deletion | Row with the new target | Resume | Stage 0 finds the same foreign vectors; stage 1b deletes them |
 | Inside a batch's transaction | Batch rolled back; `done` and key as the last committed batch saved them | Resume | Resumes after the saved key and re-embeds from there |
 | After a batch committed, before its progress write | Batch written; `done` and key of the batch before it | Resume | Resumes after the saved key, redoing that one batch idempotently |
@@ -526,8 +620,8 @@ flip commits, apart from the gaps listed under
 
 ## 8. Invariants
 
-An engineer changing routing, serve's handling of a route or the engine must
-preserve these:
+An engineer changing routing, serve's handling of a route, the engine, the
+ordinary vector writes or the embed and chunk workers must preserve these:
 
 1. **Only first-run initialization and the flip set the active model.** No
    worker, write path or other step sets it.
@@ -564,8 +658,9 @@ preserve these:
     clear commits is fatal; one after it is logged.
 11. **Nothing to flip never runs the superseded deletion.**
 12. **The `upgrade_state` row is the only upgrade gate.** It is durable and
-    read by every process. Routing treats an unreadable row as an error;
-    only the availability probes read one as no upgrade.
+    read by every process. Routing, the ordinary vector writes and the
+    workers' check before a claim treat an unreadable row as an error; only
+    the availability probes read one as no upgrade.
 13. **The tail stays paused for the whole window**, across a failed run and
     the next start, and is released only after `Run` returns `nil`.
 14. **`DecideStartup` decides and does not act**, apart from first-run
@@ -579,6 +674,17 @@ preserve these:
     a process-level fault (see
     [Error handling](engineering-best-practices.md#error-handling)); the
     durable state above makes the next start safe.
+17. **No ordinary vector write lands while an upgrade is in progress.**
+    `WriteEmbedding` and `WriteChunk` read the row in their own write
+    transaction and refuse; during the window only `WriteUpgradeEmbeddings`
+    (the re-embed and the coverage check) writes vectors.
+18. **The pass's caps come from a snapshot taken with the gate up**, so
+    every row that can hold an old-model vector is inside the pass, and so
+    inside the coverage check.
+19. **The embed and chunk workers never cache the active model.** They read
+    the row, then the active model, before each claim, and a write refused
+    only because an upgrade entered or a flip committed is not a failure.
+    No restart is needed after a flip.
 
 ---
 
@@ -588,11 +694,17 @@ preserve these:
 - Serve's cancel route and its log line: `cmd/recall/serve_cancel_upgrade_test.go`.
 - The engine, entry, enumerator, re-embed, coverage check and flip,
   including the precondition, the keyed resume after deletes and edits below
-  the saved progress, a row with no key, third-model handling, nothing to
-  flip and cancel: `internal/upgrade/*_test.go`.
-- The row's schema, migration, writers and reader:
-  `internal/availability/upgrade_state_test.go`.
+  the saved progress, a row with no key, rows committed just before the
+  gate, third-model handling, nothing to flip and cancel:
+  `internal/upgrade/*_test.go`.
+- The row's schema, migration, writers and readers, including the
+  in-transaction read: `internal/availability/upgrade_state_test.go`.
 - `EmbeddingIDsByModel`: `internal/store/vec_test.go`.
+- The store's refusal of ordinary vector writes during an upgrade:
+  `internal/store/upgrade_gate_test.go`.
+- The embed and chunk workers through the window (holding, a refusal
+  mid-attempt, and an upgrade run with the workers draining through it):
+  `internal/worker/upgrade_window_test.go`.
 - End to end in a resident process (routing, resume, atomic flip, re-embed
   correctness, the window's refusals and tail behaviour):
   `test/acceptance/upgrade_*_test.go` and
