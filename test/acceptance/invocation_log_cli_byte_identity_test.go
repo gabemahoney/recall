@@ -42,8 +42,10 @@ package acceptance
 // function (no package-level table to import), so the shapes are restated here
 // as a documented constant table. The two tables must move together if a shape
 // changes; they exercise the SAME five cli_parse shapes plus the one
-// cli_validation conflict. None of the tokens name anything in the corpus
-// fixture, so the SR-10.1 no-literals lint does not apply.
+// cli_validation conflict. The unknown_command shape carries the
+// unknown-name fixture's argument texts after the name (testkit constants,
+// never typed here), which its row does not record (SR-13.3); no other
+// token names anything in the corpus fixture.
 
 import (
 	"bytes"
@@ -73,7 +75,7 @@ type cliRejectionCase struct {
 func cliRejectionCases() []cliRejectionCase {
 	return []cliRejectionCase{
 		// --- Five cli_parse shapes (rejected before/at cobra parse). ---
-		{name: "unknown_command", argv: []string{"this-command-does-not-exist"}},
+		{name: "unknown_command", argv: []string{cliUnknownCommand, testkit.UnknownNameKeyArg, testkit.UnknownNameValueArg}},
 		{name: "unknown_flag", argv: []string{"query", "--nope"}},
 		{name: "missing_flag_value", argv: []string{"query", "--k"}},
 		{name: "invalid_int_flag_value", argv: []string{"query", "--k", "abc"}},

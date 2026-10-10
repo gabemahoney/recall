@@ -15,9 +15,10 @@ package acceptance
 // invocation_log through testkit.ReadInvocationLogStateDir and asserts the
 // surface (core.SurfaceCLI), the rejection class (core.RejectionCLIParse /
 // core.RejectionCLIValidation), the raw_input (a JSON string array equal to
-// the verbatim post-binary argv), the error_text (the exact message printed
-// after the "recall: " prefix), and that tool_name is SQL NULL for every CLI
-// row.
+// the verbatim post-binary argv, with the two exceptions below: --principal
+// values are redacted, and argv stops at an unknown command name), the
+// error_text (the exact message printed after the "recall: " prefix), and
+// that tool_name is SQL NULL for every CLI row.
 //
 // It does NOT pin the operator-visible stderr BYTES — the exact "recall: <err>"
 // text, the usage-block augmentation split, and the exit code are the property
@@ -45,7 +46,7 @@ package acceptance
 //
 // # Caller declaration redaction (SR-11.4)
 //
-// TestInvocationLogCLI_PrincipalValuesRedacted covers the one exception to
+// TestInvocationLogCLI_PrincipalValuesRedacted covers the first exception to
 // the verbatim raw_input: every --principal value, in both the bare
 // (`--principal V`) and `--principal=V` forms, is recorded as
 // core.CallerPlaceholder, while --principal-env variable names are kept.
@@ -59,6 +60,24 @@ package acceptance
 // value of every variable --principal-env names, is generated at run time
 // and asserted absent from raw_input and error_text. The flags' own
 // acceptance and rejection texts are pinned in cmd/recall, not here.
+//
+// # Unknown names (SR-13.3)
+//
+// The other exception to the verbatim raw_input: a rejection naming an
+// unknown command records argv only up to and including that name, as the
+// parser read it, so nothing typed after the name (a key, a value, a
+// --principal or --state-dir flag) reaches the row. Tokens before the name
+// are kept, --principal values redacted as above. Every case here whose
+// argv names an unknown command expects that cut argv
+// (argvThroughUnknownName); the row still lands in the --state-dir
+// directory, even one named after the cut. These rejections are all root
+// unknown commands with no flag error, so error_text is still the printed
+// message. TestInvocationLogCLI_UnknownNameDemo is the Epic's demo witness:
+// a mistyped Topic group followed by a key and a value records only the
+// name, and with an owner placeholder declared first, the placeholder and
+// the name. The full case matrix (groups, flag errors and the fixed
+// error_text form, the no-row paths) is unit-tested in
+// cmd/recall/rejection_unknown_name_test.go.
 //
 // # Where the row lands (b.gqy)
 //
@@ -219,6 +238,27 @@ func expectedRawInputCLIRedacted(t *testing.T, stateDir string, argv []string, d
 	return expectedRawInputCLI(t, stateDir, redacted)
 }
 
+// cliUnknownCommand is the unknown root command the rejection tables use.
+// It is no recall command and lies far from every command name, so cobra
+// prints no suggestion and the printed message is one line. Shared with
+// invocation_log_cli_byte_identity_test.go.
+const cliUnknownCommand = "this-command-does-not-exist"
+
+// argvThroughUnknownName is a case's own argv cut after its first token
+// equal to name, the unknown command: the argv an SR-13.3 row records
+// before redaction. Callers pass the result to expectedRawInputCLI or
+// expectedRawInputCLIRedacted, or marshal it themselves. It fatals if argv
+// does not hold name, so a case whose argv changes cannot pass with an
+// uncut expectation.
+func argvThroughUnknownName(t *testing.T, argv []string, name string) []string {
+	t.Helper()
+	i := slices.Index(argv, name)
+	if i < 0 {
+		t.Fatalf("argv %q does not hold the unknown name %q", argv, name)
+	}
+	return slices.Clone(argv[:i+1])
+}
+
 // assertOneCLIRow reads the invocation_log for a single-row expectation and
 // asserts the full CLI row shape: surface cli, the given class, tool_name SQL
 // NULL, raw_input == the verbatim argv JSON array, and error_text == the
@@ -273,20 +313,26 @@ func assertOneCLIRowRaw(t *testing.T, stateDir, wantRaw string, res recallCLIRes
 // against its OWN fresh state dir (one prepareStateDir per case), so the
 // "exactly one row" claim reads the whole table without cumulative bookkeeping.
 // Every row is asserted for surface cli, class cli_parse, NULL tool_name,
-// verbatim raw_input, and stderr-derived error_text. Each run also exits
-// non-zero with non-empty stderr — a parse rejection is never silent.
+// verbatim raw_input (cut after the name for the unknown command), and
+// stderr-derived error_text. Each run also exits non-zero with non-empty
+// stderr — a parse rejection is never silent.
 func TestInvocationLogCLI_ParseShapesEachWriteOneRow(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name string
 		argv []string
+		// unknown is the unknown command argv names, if any: the row
+		// records argv only through it (SR-13.3).
+		unknown string
 	}{
 		{
 			// Unknown command: rejected in cobra's Find before any run phase.
 			// A usage block follows the "recall:" line on later lines, so the
-			// error_text derivation (first line only) must exclude it.
-			name: "unknown_command",
-			argv: []string{"this-command-does-not-exist"},
+			// error_text derivation (first line only) must exclude it. The
+			// argument texts after the name are not recorded.
+			name:    "unknown_command",
+			argv:    []string{cliUnknownCommand, testkit.UnknownNameKeyArg, testkit.UnknownNameValueArg},
+			unknown: cliUnknownCommand,
 		},
 		{
 			// Unknown flag: pflag ParseFlags failure via the flag-error hook.
@@ -325,7 +371,11 @@ func TestInvocationLogCLI_ParseShapesEachWriteOneRow(t *testing.T) {
 			if res.stderr == "" {
 				t.Fatalf("stderr empty; a parse rejection must print the recall: line")
 			}
-			assertOneCLIRow(t, stateDir, tc.argv, res, core.RejectionCLIParse)
+			recorded := tc.argv
+			if tc.unknown != "" {
+				recorded = argvThroughUnknownName(t, tc.argv, tc.unknown)
+			}
+			assertOneCLIRow(t, stateDir, recorded, res, core.RejectionCLIParse)
 		})
 	}
 }
@@ -407,6 +457,10 @@ const (
 // value or a positional after `--`, has no --state-dir: its row goes to the
 // fallback and X is never created.
 //
+// A row naming the unknown command records argv only through it (SR-13.3):
+// where --state-dir X follows the name, the row holds the name alone, yet
+// it is still in X.
+//
 // Every case runs under two environment legs: RECALL_STATE_DIR unset, so the
 // default resolves under the pinned XDG_DATA_HOME, and RECALL_STATE_DIR set
 // to a separate directory. HOME, the XDG homes and that directory all sit in
@@ -418,7 +472,7 @@ const (
 // root, so the empty root is a real check.
 func TestInvocationLogCLI_RowOnlyInFlagStateDir(t *testing.T) {
 	t.Parallel()
-	const unknown = "this-command-does-not-exist"
+	const unknown = cliUnknownCommand
 	const parse, validation = core.RejectionCLIParse, core.RejectionCLIValidation
 	// fileParent is a regular file, so no state dir can be created under it.
 	fileParent := filepath.Join(t.TempDir(), "state-parent-is-a-file")
@@ -472,7 +526,13 @@ func TestInvocationLogCLI_RowOnlyInFlagStateDir(t *testing.T) {
 				if res.exitCode == 0 {
 					t.Fatalf("exit code = 0; want non-zero for a rejection\n--- stderr ---\n%s", res.stderr)
 				}
-				raw, err := json.Marshal(argv)
+				// The only unknown name in this table is the unknown root
+				// command: a row naming it records argv through it.
+				recorded := argv
+				if slices.Contains(argv, unknown) {
+					recorded = argvThroughUnknownName(t, argv, unknown)
+				}
+				raw, err := json.Marshal(recorded)
 				if err != nil {
 					t.Fatalf("marshal argv: %v", err)
 				}
@@ -562,7 +622,8 @@ func newCallerDecl(t *testing.T, unsendable bool) callerDecl {
 // every --principal-env name kept, and no declared value (nor the value of
 // the named variable) appears in raw_input or error_text. Each case runs
 // against its own fresh state dir, with the named variable set in the
-// child env.
+// child env. A case naming the unknown command expects argv only through
+// the name (SR-13.3), redacted the same way.
 func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
 	t.Parallel()
 	const cursorToken = "not-a-real-cursor"
@@ -571,17 +632,23 @@ func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
 		argv       func(d callerDecl) []string
 		class      core.RejectionClass
 		unsendable bool
+		// unknown is the unknown command argv names, if any: the row
+		// records argv only through it (SR-13.3).
+		unknown string
 	}{
 		// Parse rejections.
 		{
-			name:  "bare_before_subcommand_unknown_command",
-			argv:  func(d callerDecl) []string { return []string{"--principal", d.p1, "this-command-does-not-exist"} },
-			class: core.RejectionCLIParse,
+			name:    "bare_before_subcommand_unknown_command",
+			argv:    func(d callerDecl) []string { return []string{"--principal", d.p1, cliUnknownCommand} },
+			class:   core.RejectionCLIParse,
+			unknown: cliUnknownCommand,
 		},
 		{
-			name:  "equals_after_unknown_command",
-			argv:  func(d callerDecl) []string { return []string{"this-command-does-not-exist", "--principal=" + d.p1} },
-			class: core.RejectionCLIParse,
+			// The declaration after the name is not recorded at all.
+			name:    "equals_after_unknown_command",
+			argv:    func(d callerDecl) []string { return []string{cliUnknownCommand, "--principal=" + d.p1} },
+			class:   core.RejectionCLIParse,
+			unknown: cliUnknownCommand,
 		},
 		{
 			name:  "bare_after_subcommand_unknown_flag",
@@ -703,7 +770,11 @@ func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
 			if res.exitCode == 0 {
 				t.Fatalf("exit code = 0; want non-zero for a rejection\n--- stderr ---\n%s", res.stderr)
 			}
-			wantRaw := expectedRawInputCLIRedacted(t, stateDir, argv, d.p1, d.p2)
+			recorded := argv
+			if tc.unknown != "" {
+				recorded = argvThroughUnknownName(t, argv, tc.unknown)
+			}
+			wantRaw := expectedRawInputCLIRedacted(t, stateDir, recorded, d.p1, d.p2)
 			row := assertOneCLIRowRaw(t, stateDir, wantRaw, res, tc.class)
 			for _, s := range d.secrets {
 				if strings.Contains(row.RawInput, s) {
@@ -711,6 +782,57 @@ func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
 				}
 				if strings.Contains(row.ErrorText, s) {
 					t.Errorf("error_text contains a declared value:\n%s", row.ErrorText)
+				}
+			}
+		})
+	}
+}
+
+// TestInvocationLogCLI_UnknownNameDemo is the Epic's demo witness (SR-13.3,
+// SR-15.2) over the real binary. A mistyped Topic group followed by a
+// subcommand, a key and a value writes exactly one cli_parse row whose
+// raw_input ends at the mistyped name. With an owner placeholder declared
+// first through --principal, the row holds --principal,
+// core.CallerPlaceholder and the name, and nothing after it. error_text is
+// the printed unknown-command message (assertOneCLIRowRaw), and neither
+// column holds an argument text or the owner value. Each case runs against
+// its own fresh state dir.
+func TestInvocationLogCLI_UnknownNameDemo(t *testing.T) {
+	t.Parallel()
+	group := testkit.UnknownNameMistypedGroup
+	typed := []string{group, "add", testkit.UnknownNameKeyArg, testkit.UnknownNameValueArg}
+	cases := []struct {
+		name string
+		argv []string
+		// want is the recorded argv after the harness's --state-dir pair.
+		want []string
+	}{
+		{
+			name: "mistyped_group_with_key_and_value",
+			argv: typed,
+			want: []string{group},
+		},
+		{
+			name: "owner_declared_first",
+			argv: append([]string{"--principal", testkit.ContractPosterID}, typed...),
+			want: []string{"--principal", core.CallerPlaceholder, group},
+		},
+	}
+	absent := append(slices.Clone(testkit.AllUnknownNameArgLiterals), testkit.ContractPosterID)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := prepareStateDir(t)
+			res := runRecallCLI(t, stateDir, tc.argv)
+			if res.exitCode == 0 {
+				t.Fatalf("exit code = 0; want non-zero for an unknown command\n--- stderr ---\n%s", res.stderr)
+			}
+			row := assertOneCLIRowRaw(t, stateDir, expectedRawInputCLI(t, stateDir, tc.want), res, core.RejectionCLIParse)
+			for _, s := range absent {
+				if strings.Contains(row.RawInput, s) {
+					t.Errorf("raw_input holds %q, typed after the unknown name or declared as the owner:\n%s", s, row.RawInput)
+				}
+				if strings.Contains(row.ErrorText, s) {
+					t.Errorf("error_text holds %q, typed after the unknown name or declared as the owner:\n%s", s, row.ErrorText)
 				}
 			}
 		})

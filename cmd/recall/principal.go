@@ -38,14 +38,17 @@ package main
 // # Redaction
 //
 // redactPrincipalArgs is applied to argv before the invocation-log
-// funnel serializes it (recordCLIRejection in main.go).
+// funnel serializes it (recordCLIRejection in main.go), through
+// rejectionRowInput, which also cuts argv after an unknown command name.
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/mcp"
@@ -172,4 +175,232 @@ func redactPrincipalArgs(args []string) []string {
 		return args
 	}
 	return out
+}
+
+// rejectionRowInput returns the argv and error text a CLI rejection row
+// records (recordCLIRejection, main.go), given the invocation's argv, the
+// command cobra's resolver settled on (ExecuteC's command), whether the
+// flag-error hook fired (invocationMarker.flagError) and the message
+// printed after "recall: ". It reads only parse data, never error text,
+// and holds no state, so repeated in-process invocations stay independent.
+//
+// Unknown name (SR-13.3): argv is replayed as cobra's resolver (Find) read
+// it, down the chain of commands it resolved. At each command a token is
+// read as a name when it is the first non-empty token not starting with
+// "-", before any `--`; a flag token without "=" (`--name`, or `-x` of
+// two characters) takes the next token as its value, so that token is
+// never read as a name, unless the command defines the flag with a
+// no-option default (a bool flag); a flag the command does not define
+// takes a value too, and so do the help and version flags, which cobra
+// adds only when a command runs, after resolving. A flag token with at
+// most one token after it ends the reading, as in the resolver. Each
+// matched command name is removed before the next command's reading.
+//
+// At the resolved command, the name is read one of two ways:
+//   - A runnable group (it has subcommands and runs, as `secrets` and
+//     `supervise` do) whose flag parse did not fail: cobra's argument
+//     check (NoArgs) rejects the first positional argument of that parse,
+//     so the unknown name is that argument, read by pflagFirstPositional
+//     as pflag reads the tokens left at that level. An empty token counts,
+//     and after `--` the next token is the name, so a `--` before it is
+//     kept: `recall supervise -- bogus more` records supervise, `--` and
+//     bogus, and `recall supervise "" bogus` records supervise and "".
+//     With no positional argument there is no unknown name. Should the
+//     reading meet a token the parse would have rejected, which a parse
+//     that succeeded cannot hold, the resolver's reading below is used.
+//   - Otherwise (the root, a group that does not run, or a flag error),
+//     the resolver's reading above continues at the resolved command.
+//
+// When the resolved command has subcommands (the root or a group) and
+// its reading finds a name, that name is unknown, and the row records:
+//   - argv up to and including the unknown name, exactly as given, and
+//     nothing after it; tokens before it are kept;
+//   - the printed message when the flag parse did not fail, as it is then
+//     cobra's own unknown-command message for that name; otherwise (a flag
+//     error, whose message may hold text from after the name) the fixed
+//     form `unknown command "<name>" for "<command path>"`.
+//
+// A known leaf given an extra argument (`recall status extra`) has no
+// unknown name, nor, outside a runnable group, does a token after `--`:
+// those rows, and every other rejection's, record the whole argv and the
+// printed message.
+//
+// --principal redaction (redactPrincipalArgs) is applied unchanged to
+// whatever argv is kept, so `recall --principal work:U0EXAMPLE01 topik x`
+// records --principal, the placeholder and topik.
+func rejectionRowInput(args []string, resolved *cobra.Command, flagError bool, printed string) ([]string, string) {
+	var chain []*cobra.Command
+	for c := resolved; c != nil; c = c.Parent() {
+		chain = append([]*cobra.Command{c}, chain...)
+	}
+	// rest holds the argv positions the resolver still reads: argv less
+	// the command names matched so far.
+	rest := make([]int, len(args))
+	for i := range rest {
+		rest[i] = i
+	}
+	for depth, c := range chain {
+		if depth == len(chain)-1 && c.HasSubCommands() && c.Runnable() && !flagError {
+			if pos, ok := pflagFirstPositional(args, rest, c); ok {
+				if pos < 0 {
+					break
+				}
+				return redactPrincipalArgs(args[:pos+1]), printed
+			}
+		}
+		fs := c.Flags()
+		name := -1
+	scan:
+		for j := 0; j < len(rest); j++ {
+			s := args[rest[j]]
+			takesValue := false
+			switch {
+			case s == "--":
+				break scan
+			case strings.HasPrefix(s, "--") && !strings.Contains(s, "="):
+				f := fs.Lookup(s[2:])
+				takesValue = f == nil || f.NoOptDefVal == "" || f.Annotations[cobra.FlagSetByCobraAnnotation] != nil
+			case strings.HasPrefix(s, "-") && !strings.Contains(s, "=") && len(s) == 2:
+				f := fs.ShorthandLookup(s[1:])
+				takesValue = f == nil || f.NoOptDefVal == "" || f.Annotations[cobra.FlagSetByCobraAnnotation] != nil
+			case s != "" && !strings.HasPrefix(s, "-"):
+				name = j
+				break scan
+			}
+			if takesValue {
+				if len(rest)-j-1 <= 1 {
+					break scan
+				}
+				j++
+			}
+		}
+		if name < 0 {
+			break
+		}
+		if depth < len(chain)-1 {
+			rest = append(rest[:name], rest[name+1:]...)
+			continue
+		}
+		if !c.HasSubCommands() {
+			break
+		}
+		unknown := args[rest[name]]
+		kept := redactPrincipalArgs(args[:rest[name]+1])
+		if flagError {
+			return kept, fmt.Sprintf("unknown command %q for %q", unknown, c.CommandPath())
+		}
+		return kept, printed
+	}
+	return redactPrincipalArgs(args), printed
+}
+
+// pflagFirstPositional returns the argv position of the first positional
+// argument c's flag parse yields from the argv positions in rest (argv
+// less the command names cobra's resolver removed), or -1 when the parse
+// yields none. It reads the tokens as pflag (v1.0.9) does:
+//   - an empty token, "-" or any token not starting with "-" is
+//     positional;
+//   - after `--` every token is positional, so the next one is the first;
+//   - `--name=value` takes no further token; `--name` takes the next one
+//     unless its flag has a no-option default (a bool flag);
+//   - a shorthand cluster `-abc` reads one flag per letter: `-a=value` or
+//     a letter followed by more letters ends the cluster with that value,
+//     unless the letter's flag has a no-option default; a last letter
+//     whose flag needs a value takes the next token; `-test.…` is skipped.
+//
+// With DisableFlagParsing every token is positional. ok is false when the
+// reading meets a token the parse rejects (an unknown flag, bad flag
+// syntax, or a missing value): a parse that succeeded holds none, so the
+// caller then falls back to the resolver's reading.
+func pflagFirstPositional(args []string, rest []int, c *cobra.Command) (pos int, ok bool) {
+	if c.DisableFlagParsing {
+		if len(rest) == 0 {
+			return -1, true
+		}
+		return rest[0], true
+	}
+	for j := 0; j < len(rest); j++ {
+		s := args[rest[j]]
+		switch {
+		case len(s) == 0 || s[0] != '-' || len(s) == 1:
+			return rest[j], true
+		case s == "--":
+			if j+1 < len(rest) {
+				return rest[j+1], true
+			}
+			return -1, true
+		case s[1] == '-':
+			if s[2] == '-' || s[2] == '=' {
+				return -1, false
+			}
+			name, _, hasValue := strings.Cut(s[2:], "=")
+			noOpt, found := parseFlag(c, name, false)
+			if !found {
+				return -1, false
+			}
+			if !hasValue && noOpt == "" {
+				if j+1 >= len(rest) {
+					return -1, false
+				}
+				j++
+			}
+		default:
+			takesNext := false
+			for shorthands := s[1:]; shorthands != "" && !strings.HasPrefix(shorthands, "test."); {
+				noOpt, found := parseFlag(c, shorthands[:1], true)
+				if !found {
+					return -1, false
+				}
+				takesNext = false
+				switch {
+				case len(shorthands) > 2 && shorthands[1] == '=':
+					shorthands = ""
+				case noOpt != "":
+					shorthands = shorthands[1:]
+				case len(shorthands) > 1:
+					shorthands = ""
+				default:
+					takesNext = true
+					shorthands = ""
+				}
+			}
+			if takesNext {
+				if j+1 >= len(rest) {
+					return -1, false
+				}
+				j++
+			}
+		}
+	}
+	return -1, true
+}
+
+// parseFlag reports whether the flag named name (a one-letter shorthand
+// when short is set) is in c's parse, and its no-option default (empty
+// for a flag that takes a value). It looks in c's own flag set, which
+// holds every inherited persistent flag once cobra has run c, then in the
+// persistent flags of c and its parents, so a command resolved but not
+// yet run reads the same. cobra adds its help flag (a bool, shorthand
+// "h" when free) to every command before the parse, so an absent help
+// flag reads as that one.
+func parseFlag(c *cobra.Command, name string, short bool) (noOptDefVal string, found bool) {
+	sets := []*pflag.FlagSet{c.Flags()}
+	for p := c; p != nil; p = p.Parent() {
+		sets = append(sets, p.PersistentFlags())
+	}
+	for _, set := range sets {
+		var f *pflag.Flag
+		if short {
+			f = set.ShorthandLookup(name)
+		} else {
+			f = set.Lookup(name)
+		}
+		if f != nil {
+			return f.NoOptDefVal, true
+		}
+	}
+	if (short && name == "h") || (!short && name == "help") {
+		return "true", true
+	}
+	return "", false
 }

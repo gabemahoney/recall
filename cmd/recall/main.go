@@ -84,10 +84,9 @@ func (e *reportedError) Unwrap() error { return e.err }
 
 // classification is the outcome the package-internal seam returns alongside
 // the exit code. When present is false there is no class (SR-2.2 default-deny:
-// nil error, or an unstamped error under a set marker). Epic t1.d9w.i8's
-// funnel write consumes this outcome (class + verbatim argv + printed error
-// text); its shape is designed so that later write can attach at the seam
-// without restructuring.
+// nil error, or an unstamped error under a set marker). The funnel write
+// (Execute) consumes this outcome together with the row rejectionRowInput
+// derives (redacted argv, cut after an unknown name, and the error text).
 type classification struct {
 	class   core.RejectionClass
 	present bool
@@ -122,6 +121,14 @@ type parsedStateDir struct {
 	complete bool
 }
 
+// rejectionRow is what a rejection's invocation-log row records, as
+// rejectionRowInput (principal.go) derives it from the parse: the argv,
+// --principal values redacted, and the error text.
+type rejectionRow struct {
+	args      []string
+	errorText string
+}
+
 // Execute builds the root command with the given I/O and runs it against
 // args. It returns a process exit code. Tests drive the CLI in-process
 // through this entry point; main() is a thin wrapper. Execute is the PUBLIC
@@ -130,14 +137,22 @@ type parsedStateDir struct {
 // it records a classified rejection through the core state-dir seam. The write
 // never changes the exit code, stdout, or stderr on any path.
 //
+// The row records argv with --principal values redacted, as before, and the
+// printed message, except when the invocation names an unknown command at
+// the root or an unknown subcommand of a group, whatever error cobra
+// reported (SR-13.3): argv is then cut after the unknown name, and a flag
+// error's message is replaced by a fixed unknown-command form
+// (rejectionRowInput). The state directory is still read from the whole
+// argv (rejectionStateDirFlag).
+//
 // Exception: a rejection of a command carrying invocationLogExemptAnnotation
 // (the hidden install group and its helper, installvisibility.go) is never
 // recorded, so no path of that command opens, creates or migrates the state
 // database. Its classification is unchanged; only the write is skipped.
 func Execute(args []string, stdout, stderr io.Writer) int {
-	code, cls, errText, stateDir, exempt := executeWithDetails(args, stdout, stderr)
+	code, cls, row, stateDir, exempt := executeWithDetails(args, stdout, stderr)
 	if !exempt {
-		recordCLIRejection(args, cls, errText, stateDir)
+		recordCLIRejection(args, cls, row, stateDir)
 	}
 	return code
 }
@@ -173,16 +188,17 @@ func execute(args []string, stdout, stderr io.Writer) (int, classification) {
 
 // executeWithDetails is the extended package-internal seam: it runs the REAL
 // ExecuteC path with the per-invocation marker and flag-error hook installed
-// and returns the exit code, the SR-3.2 classification outcome, the exact
-// printed error text (the message after the "recall: " prefix — the typed
-// stamp's Error() is byte-identical to the wrapped text), what the parse left
-// of --state-dir (parsedStateDirOf; the value is threaded out of
-// buildRootCmd's per-invocation rootFlags, never process-global), and whether
-// the command cobra resolved is exempt from the funnel write
-// (invocationLogExempt). It stays write-free; the funnel write lives in the
-// PUBLIC Execute wrapper. On the no-error path errText is "" and the
-// state-dir parse is still returned (unused when there is no class).
-func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classification, string, parsedStateDir, bool) {
+// and returns the exit code, the SR-3.2 classification outcome, the row a
+// rejection records (rejectionRowInput, from the printed error text — the
+// message after the "recall: " prefix, the typed stamp's Error() being
+// byte-identical to the wrapped text — the resolved command and the marker's
+// flag-error state), what the parse left of --state-dir (parsedStateDirOf;
+// the value is threaded out of buildRootCmd's per-invocation rootFlags, never
+// process-global), and whether the command cobra resolved is exempt from the
+// funnel write (invocationLogExempt). It stays write-free; the funnel write
+// lives in the PUBLIC Execute wrapper. On the no-error path the row is empty
+// and the state-dir parse is still returned (unused when there is no class).
+func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classification, rejectionRow, parsedStateDir, bool) {
 	root, marker, flags := buildRootCmd(stdout, stderr)
 	root.SetArgs(args)
 	root.SetOut(stdout)
@@ -191,14 +207,16 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 	exempt := invocationLogExempt(cmd)
 	stateDir := parsedStateDirOf(cmd, marker, flags)
 	if err == nil {
-		return 0, classification{}, "", stateDir, exempt
+		return 0, classification{}, rejectionRow{}, stateDir, exempt
 	}
+	var row rejectionRow
+	row.args, row.errorText = rejectionRowInput(args, cmd, marker.flagError, err.Error())
 	// A command that already wrote its own operator-facing line (the
 	// supervisor config refusal) exits 1 with nothing added: no
 	// "recall:" line, no usage block.
 	var reported *reportedError
 	if errors.As(err, &reported) {
-		return 1, classifyOutcome(marker, err), err.Error(), stateDir, exempt
+		return 1, classifyOutcome(marker, err), row, stateDir, exempt
 	}
 	fmt.Fprintln(stderr, "recall:", err)
 	// Cobra only prints usage automatically for RunE errors (and to stdout).
@@ -216,8 +234,9 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 	}
 	// err.Error() is exactly the text printed after the "recall: " prefix
 	// above (fmt.Fprintln adds only the prefix and trailing newline); the typed
-	// stamp's Error() returns the wrapped text byte-for-byte (SR-3.1).
-	return 1, classifyOutcome(marker, err), err.Error(), stateDir, exempt
+	// stamp's Error() returns the wrapped text byte-for-byte (SR-3.1). The row
+	// records it unless rejectionRowInput replaced it for an unknown name.
+	return 1, classifyOutcome(marker, err), row, stateDir, exempt
 }
 
 // parsedStateDirOf reads what cobra's parse left of --state-dir, given the
@@ -243,10 +262,16 @@ func parsedStateDirOf(cmd *cobra.Command, marker *invocationMarker, flags *rootF
 // output, no exit-code change. Only a present class is a candidate; SR-2.2
 // default-deny (no class) never records.
 //
-// argv is recorded with every --principal value replaced by
-// core.CallerPlaceholder (redactPrincipalArgs, SR-11.4); --principal-env
-// variable names are kept, and argv without --principal is recorded
-// verbatim.
+// The row's argv and error text are row, from rejectionRowInput: argv with
+// every --principal value replaced by core.CallerPlaceholder
+// (redactPrincipalArgs, SR-11.4, unchanged); --principal-env variable names
+// are kept, and argv without --principal is recorded verbatim. Its error
+// text is the printed message. When the invocation names an unknown command
+// at the root or an unknown subcommand of a group (SR-13.3), whatever error
+// cobra reported, argv is recorded only up to and including that name, and
+// a flag error's message is replaced by `unknown command "<name>" for
+// "<command path>"`, so no text typed after the name reaches the row. args
+// is the whole argv, read only for the state directory.
 //
 // The row goes to the caller's state dir (rejectionStateDirFlag): when the
 // invocation gave --state-dir, only ever the directory it names, never
@@ -260,7 +285,7 @@ func parsedStateDirOf(cmd *cobra.Command, marker *invocationMarker, flags *rootF
 // the query path, which also creates the state dir on a one-shot run. The one
 // command for which that is not acceptable, the install helper, never reaches
 // this function (Execute, invocationLogExemptAnnotation).
-func recordCLIRejection(args []string, cls classification, errText string, parsed parsedStateDir) {
+func recordCLIRejection(args []string, cls classification, row rejectionRow, parsed parsedStateDir) {
 	if !cls.present {
 		return // SR-2.2 default-deny: no class, no row.
 	}
@@ -293,18 +318,18 @@ func recordCLIRejection(args []string, cls classification, errText string, parse
 		return
 	}
 	// argv serialized to a JSON array AT THE FUNNEL: the core seam takes raw
-	// input as a string and its {} normalization is the MCP empty-arguments
-	// rule. Empty argv marshals to "[]" (non-empty), so the {} normalization
+	// input as a string and its {} normalization is an MCP rule (no
+	// arguments, and every mcp_dispatch row). Empty argv marshals to "[]" (non-empty), so the {} normalization
 	// can never fire on a CLI row. Marshaling a []string cannot error.
-	// SR-11.4: every --principal value is replaced with the placeholder
-	// before serialization; --principal-env names are kept.
-	rawInput, _ := json.Marshal(redactPrincipalArgs(args))
+	// row.args is already redacted (SR-11.4) and, for an unknown name, cut
+	// (SR-13.3) by rejectionRowInput.
+	rawInput, _ := json.Marshal(row.args)
 	core.RecordRejectionStateDir(context.Background(), stateDir, nil, core.InvocationLogInputs{
 		Surface:        core.SurfaceCLI,
 		RejectionClass: cls.class,
 		// ToolName stays empty ⇒ SQL NULL tool_name (CLI rows carry no tool).
 		RawInput:  string(rawInput),
-		ErrorText: errText,
+		ErrorText: row.errorText,
 		Timestamp: time.Now().Unix(),
 		Cap:       cap,
 	})
