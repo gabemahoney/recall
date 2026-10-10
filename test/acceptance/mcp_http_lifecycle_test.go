@@ -200,8 +200,10 @@ func TestMCPHTTPLifecycle_BeforeReady(t *testing.T) {
 // hard deadline. The successful baseline call between "up" and "down"
 // proves the after-shutdown failures are lifecycle-driven.
 //
-// Serial: a parallel test could bind the freed port before the
-// not-accepting check.
+// Serial: the freed port must stay unbound for the not-accepting check,
+// and in the band fallback the testkit/port_bands.go header describes the
+// kernel can hand it to a parallel test's :0 listener or outgoing
+// connection.
 func TestMCPHTTPLifecycle_AfterShutdown(t *testing.T) {
 	mt := startMCPServe(t)
 

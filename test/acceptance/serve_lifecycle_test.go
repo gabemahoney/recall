@@ -468,8 +468,10 @@ func exitCode(err error) int {
 // (which our startServe wires to SIGTERM). This is the smoke test —
 // if it fails, none of the other scenarios are meaningful.
 //
-// Serial: a parallel test could bind the freed port before the
-// not-accepting check.
+// Serial: the freed port must stay unbound for the not-accepting check,
+// and in the band fallback the testkit/port_bands.go header describes the
+// kernel can hand it to a parallel test's :0 listener or outgoing
+// connection.
 func TestServeLifecycle_Startup(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
@@ -495,8 +497,10 @@ func TestServeLifecycle_Startup(t *testing.T) {
 // TestServeLifecycle_GracefulSIGTERM pins scenario 2: first SIGTERM
 // yields exit 0 and no listener leak on either surface.
 //
-// Serial: a parallel test could bind the freed port before the
-// not-accepting check.
+// Serial: the freed port must stay unbound for the not-accepting check,
+// and in the band fallback the testkit/port_bands.go header describes the
+// kernel can hand it to a parallel test's :0 listener or outgoing
+// connection.
 func TestServeLifecycle_GracefulSIGTERM(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
@@ -542,8 +546,10 @@ func TestServeLifecycle_GracefulSIGTERM(t *testing.T) {
 // a mis-set operator environment cannot silently compress the
 // production drain budget.
 //
-// Serial: a parallel test could bind the freed port before the
-// not-accepting check.
+// Serial: the freed port must stay unbound for the not-accepting check,
+// and in the band fallback the testkit/port_bands.go header describes the
+// kernel can hand it to a parallel test's :0 listener or outgoing
+// connection.
 func TestServeLifecycle_ForcedExit(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
@@ -598,8 +604,10 @@ func TestServeLifecycle_ForcedExit(t *testing.T) {
 // leaves no serve-owned listener behind — the same never-wedge
 // guarantee, re-pointed to the MCP surface.
 //
-// Serial: a parallel test could bind the freed port before the
-// not-accepting check.
+// Serial: the freed port must stay unbound for the not-accepting check,
+// and in the band fallback the testkit/port_bands.go header describes the
+// kernel can hand it to a parallel test's :0 listener or outgoing
+// connection.
 func TestServeLifecycle_StartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
 

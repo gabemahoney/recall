@@ -197,8 +197,10 @@ func assertServerStillServes(ctx context.Context, t *testing.T, mt *mcpTest, whe
 // resolves it beside ResolveQueryLogging before OpenRuntime regardless of the
 // query-log posture — so no RECALL_QUERY_LOG value is set here.
 //
-// Serial: a parallel test could bind the picked port before the
-// not-accepting check.
+// Serial: the picked port must stay unbound for the not-accepting check,
+// and in the band fallback the testkit/port_bands.go header describes the
+// kernel can hand it to a parallel test's :0 listener or outgoing
+// connection.
 func TestInvocationLogCap_InvalidValueStartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
