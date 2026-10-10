@@ -289,6 +289,11 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range fakeslack.AllTextLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-13.3: the argument texts typed after an unknown name
+	// (unknown_name_fixture.go); never the short mistyped group name.
+	for _, s := range AllUnknownNameArgLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

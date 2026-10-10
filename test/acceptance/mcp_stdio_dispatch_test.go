@@ -94,7 +94,8 @@ func startLoggingOnBridgeLeg(t *testing.T) (httpSession, bridgeSession *sdk.Clie
 // BRIDGE session against a logging-on resident and asserts the RESIDENT's
 // invocation_log carries exactly one row: an mcp_dispatch rejection (the
 // receiving-middleware unknown-tool class), stamped with the attempted tool
-// name and the verbatim raw arguments. This is the forwarding-happened
+// name and {} in place of the arguments, with none of the sent text in
+// raw_input or error_text (SR-13.3). This is the forwarding-happened
 // proof — a bridge-local rejection would swallow the call and leave the
 // resident's log empty.
 func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
@@ -102,8 +103,8 @@ func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
 	_, bridge, stateDir := startLoggingOnBridgeLeg(t)
 	ctx := context.Background()
 
-	// Distinctive raw arguments so the row's verbatim raw_input is an
-	// unambiguous fingerprint of THIS call (not any incidental default).
+	// Distinctive raw arguments so any trace of THIS call's text in the row
+	// is unmistakable (the no-sent-text assertion below needs it).
 	// testkit corpus literals keep the SR-10.1 no-literals discipline; the
 	// value is opaque to the resident since the tool name is unknown and the
 	// call is rejected at dispatch before any handler decodes arguments.
@@ -134,22 +135,16 @@ func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
 	if !row.ToolName.Valid || row.ToolName.String != unknownToolName {
 		t.Errorf("row tool_name = %+v, want the attempted name %q", row.ToolName, unknownToolName)
 	}
-	// The verbatim raw arguments must round-trip byte-for-byte: the row's
-	// raw_input is the MCP call's argument object serialised by the SDK with
-	// encoding/json (which sorts map keys deterministically) and recorded
-	// untouched by the dispatch middleware, so json.Marshal of the same args
-	// map reproduces the exact recorded bytes. Building the expectation from
-	// the same map keeps the assertion honest if the args ever change; an
-	// empty, default, or reshaped raw_input fails here. Mirrors the
-	// byte-equality assertion in invocation_log_dispatch_test.go.
-	wantRawInput, err := json.Marshal(args)
-	if err != nil {
-		t.Fatalf("marshal args for expected raw_input: %v", err)
+	// SR-13.3 unknown-name rule: the row keeps the name and none of the
+	// arguments, so raw_input is exactly {} and no sent text reaches
+	// raw_input or error_text. The bridge forwards the call as sent; the
+	// resident's dispatch middleware drops the arguments, so this holds on
+	// the bridge leg exactly as on Streamable HTTP
+	// (TestInvocationLogDispatch_UnknownToolRecordsOneRow).
+	if row.RawInput != dispatchEmptyRawInput {
+		t.Errorf("row raw_input = %q, want exactly %q whatever arguments were sent", row.RawInput, dispatchEmptyRawInput)
 	}
-	if row.RawInput != string(wantRawInput) {
-		t.Errorf("row raw_input not verbatim-equal to the client's arguments\n--- got  ---\n%s\n--- want ---\n%s",
-			row.RawInput, wantRawInput)
-	}
+	assertDispatchRowHoldsNoSentText(t, "stdio bridge", args, row.RawInput, row.ErrorText)
 	if row.ErrorText == "" {
 		t.Errorf("row error_text is empty; a dispatch rejection must record its error text")
 	}
@@ -284,8 +279,8 @@ func TestMCPStdioDispatch_SchemaViolationRowInResidentLog(t *testing.T) {
 	// the MCP call's argument object serialised by the SDK with encoding/json
 	// (deterministic key sort) and recorded untouched by the schema
 	// validator, so json.Marshal of the same args map reproduces the exact
-	// recorded bytes. Mirrors the byte-equality assertion in the unknown-tool
-	// case above.
+	// recorded bytes. Schema rows keep their arguments verbatim; only the
+	// unknown-tool (mcp_dispatch) row above records {} instead (SR-13.3).
 	wantRawInput, err := json.Marshal(args)
 	if err != nil {
 		t.Fatalf("marshal args for expected raw_input: %v", err)

@@ -8,6 +8,16 @@ package main
 //   - cli_parse for pflag ParseFlags failures (unknown flag, missing flag
 //     value, invalid int value) AND for the unset-marker shapes (unknown
 //     command, positional-Args rejection);
+//   - cli_parse, too, for every unknown-name shape whose recorded row
+//     SR-13.3 cuts after the name: an unknown root command followed by
+//     positionals and flags, or after the root flags (--state-dir and
+//     --principal, bare and `=`, and --principal-env); `topic` with
+//     arguments (an unknown root command until Epic 5b); an unknown
+//     subcommand under `secrets` and `supervise` followed by more tokens;
+//     and an unknown subcommand with arguments and a flag error under a
+//     non-runnable group (`poster`). The cut changes only the row, so
+//     these rows pin that the class, the exit code and the bytes printed
+//     stay as they were;
 //   - cli_validation for run-phase, pre-core input-validation rejections
 //     stamped inside query.go, annotate.go, poster.go and membership.go;
 //   - NO classification (present==false) for an unstamped run-phase error
@@ -24,6 +34,9 @@ package main
 // same argv (classification must never perturb output).
 //
 // NOT in scope (owned elsewhere — do not duplicate here):
+//   - what an unknown-name rejection's row records (the cut argv and the
+//     error text), and the unknown-name shapes that write no row
+//     (rejection_unknown_name_test.go);
 //   - the cobra parse-shape probes (parse_shape_probe_test.go), which pin the
 //     empirical cobra ordering the marker rule depends on;
 //   - the root PersistentPreRun guard (persistentprerun_guard_test.go), which
@@ -34,6 +47,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -50,6 +64,11 @@ func runExecute(t *testing.T, args ...string) (int, string, string, classificati
 	code, cls := execute(args, &stdout, &stderr)
 	return code, stdout.String(), stderr.String(), cls
 }
+
+// classifyStateDirToken stands, in a classification row's argv, for a
+// state directory the row's subtest owns; the loop replaces it (alone or
+// after `--state-dir=`) before running the row.
+const classifyStateDirToken = "<state-dir>"
 
 // TestExecute_ClassificationTable pins the full SR-3.2 classification table at
 // the execute funnel: each error row names its expected class via a core
@@ -360,6 +379,70 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			want:        core.RejectionCLIValidation,
 			wantPresent: true,
 		},
+		// --- cli_parse: unknown-name shapes whose row SR-13.3 cuts after
+		// the name (rejection_unknown_name_test.go pins the row) ---
+		{
+			name:        "cli_parse/unknown_command_then_positionals_and_flags",
+			args:        []string{"nosuchcmd", "stray-one", "--stray-flag", "--", "stray-two"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/unknown_command_after_state_dir_bare",
+			args:        []string{"--state-dir", classifyStateDirToken, "nosuchcmd", "stray-one"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/unknown_command_after_state_dir_equals",
+			args:        []string{"--state-dir=" + classifyStateDirToken, "nosuchcmd", "stray-one"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/unknown_command_after_principal_bare",
+			args:        []string{"--principal", testkit.ContractPosterID, "nosuchcmd", "stray-one"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/unknown_command_after_principal_equals",
+			args:        []string{"--principal=" + testkit.ContractPosterID, "nosuchcmd", "stray-one"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/unknown_command_after_principal_env",
+			args:        []string{"--principal-env", "NO_SUCH_CALLER_VAR", "nosuchcmd", "stray-one"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			// EPIC-5B: `topic` is an unknown root command until Epic 5b adds
+			// the Topic group; replace this row then.
+			name:        "cli_parse/topic_with_arguments_before_epic_5b",
+			args:        []string{"topic", "add", "stray-one", "stray-two"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/secrets_unknown_subcommand_then_tokens",
+			args:        []string{"secrets", "nosuchsub", "stray-one", "stray-two"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/supervise_unknown_subcommand_then_tokens",
+			args:        []string{"supervise", "nosuchsub", "stray-one", "stray-two"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_unknown_subcommand_arguments_and_flag_error",
+			args:        []string{"poster", "nosuchsub", "stray-one", "--no-such-flag"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
 		// --- no classification: exit-0 path never classifies ---
 		{
 			name:        "no_class/help_flag_exit_zero",
@@ -372,6 +455,12 @@ func TestExecute_ClassificationTable(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			isolate(t)
+			stateDir := filepath.Join(t.TempDir(), "s")
+			args := make([]string, len(tc.args))
+			for i, a := range tc.args {
+				args[i] = strings.ReplaceAll(a, classifyStateDirToken, stateDir)
+			}
+			tc.args = args
 
 			code, stdout, stderr, cls := runExecute(t, tc.args...)
 

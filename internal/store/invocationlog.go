@@ -56,7 +56,7 @@ type InvocationLogRecord struct {
 	Surface        string         // cli | mcp (caller-stamped constant)
 	RejectionClass string         // closed five-value enum (SR-2.1)
 	ToolName       sql.NullString // nullable; NULL for CLI rows
-	RawInput       string         // CLI argv JSON array | MCP verbatim args
+	RawInput       string         // CLI argv JSON array | MCP args ({} for mcp_dispatch)
 	ErrorText      string         // rejection error text
 }
 

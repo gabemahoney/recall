@@ -20,6 +20,13 @@ package main
 // Where a message embeds a nondeterministic path (the invalid --state-dir
 // case), the deterministic prefix/suffix bytes around the substituted path are
 // pinned rather than the whole string.
+//
+// Two unknown-name shapes (SR-13.3) pin that cutting the recorded row after
+// the name changes no printed byte: an unknown root command followed by
+// argument tokens prints exactly what a lone unknown name prints, and an
+// unknown subcommand plus a flag error under a non-runnable group prints
+// pflag's own line, never the fixed `unknown command` form the row records
+// (rejection_unknown_name_test.go pins the row).
 
 import (
 	"os"
@@ -60,15 +67,40 @@ const rootUsageBlock = "Usage:\n" +
 	"\n" +
 	"Use \"recall [command] --help\" for more information about a command.\n"
 
-// TestRejectionByteIdentity_ParseAndValidation pins the exact stderr, empty
-// stdout, and exit code 1 for every parse-phase and validation-phase rejection
-// whose message is fully deterministic. Table-driven: each case's wantStderr is
-// the COMPLETE stderr, compared with full-string equality.
+// posterUsageBlock is the exact usage text cobra renders for the poster
+// group. On a flag error under the group, cobra itself prints it to stdout,
+// followed by a blank line (its Println).
+const posterUsageBlock = "Usage:\n" +
+	"  recall poster [command]\n" +
+	"\n" +
+	"Available Commands:\n" +
+	"  conversations List the conversations a poster is in, within the caller's visible conversations\n" +
+	"  get           Show one poster's record, including its name history\n" +
+	"  list          List poster records, sorted by poster ID\n" +
+	"  lookup        Look up posters by name, ranked by match score\n" +
+	"\n" +
+	"Flags:\n" +
+	"  -h, --help   help for poster\n" +
+	"\n" +
+	"Global Flags:\n" +
+	"      --principal string       declare the caller's poster ID (<instance>:<native-id>); exclusive with --principal-env\n" +
+	"      --principal-env string   declare the caller by naming an environment variable that holds its poster ID or the admin secret; exclusive with --principal\n" +
+	"      --state-dir string       path to the recall state directory (overrides RECALL_STATE_DIR)\n" +
+	"\n" +
+	"Use \"recall poster [command] --help\" for more information about a command.\n"
+
+// TestRejectionByteIdentity_ParseAndValidation pins the exact stderr, the
+// exact stdout (empty unless wantStdout says otherwise), and exit code 1 for
+// every parse-phase and validation-phase rejection whose message is fully
+// deterministic. Table-driven: each case's wantStderr is the COMPLETE
+// stderr, compared with full-string equality.
 func TestRejectionByteIdentity_ParseAndValidation(t *testing.T) {
 	cases := []struct {
 		name       string
 		args       []string
 		wantStderr string
+		// wantStdout is the complete stdout; "" means stdout is empty.
+		wantStdout string
 	}{
 		{
 			// Unknown command: the "recall:" line is FOLLOWED by the root usage
@@ -77,6 +109,24 @@ func TestRejectionByteIdentity_ParseAndValidation(t *testing.T) {
 			name:       "unknown_command_appends_root_usage",
 			args:       []string{"this-command-does-not-exist"},
 			wantStderr: "recall: unknown command \"this-command-does-not-exist\" for \"recall\"\n" + rootUsageBlock,
+		},
+		{
+			// Unknown command followed by positionals, a flag, `--` and more
+			// tokens: the row records the name only (SR-13.3), yet stderr is
+			// byte-identical to the lone name's above.
+			name:       "unknown_command_with_trailing_tokens_prints_as_lone_name",
+			args:       []string{"this-command-does-not-exist", "stray-one", "--stray-flag", "--", "stray-two"},
+			wantStderr: "recall: unknown command \"this-command-does-not-exist\" for \"recall\"\n" + rootUsageBlock,
+		},
+		{
+			// Unknown subcommand plus an argument plus a flag error under the
+			// non-runnable poster group: stderr is pflag's line alone, never
+			// the fixed `unknown command "nosuchsub" for "recall poster"`
+			// form the row records; the usage is cobra's own, on stdout.
+			name:       "group_unknown_subcommand_flag_error_prints_pflag_line",
+			args:       []string{"poster", "nosuchsub", "stray-one", "--no-such-flag"},
+			wantStderr: "recall: unknown flag: --no-such-flag\n",
+			wantStdout: posterUsageBlock + "\n",
 		},
 		{
 			// Positional-Args rejection (query is MaximumNArgs(1)). LOAD-BEARING:
@@ -137,8 +187,8 @@ func TestRejectionByteIdentity_ParseAndValidation(t *testing.T) {
 			if code != 1 {
 				t.Fatalf("exit code: got %d, want 1", code)
 			}
-			if stdout != "" {
-				t.Fatalf("stdout: got %q, want empty", stdout)
+			if stdout != tc.wantStdout {
+				t.Fatalf("stdout byte-identity drift:\n got %q\nwant %q", stdout, tc.wantStdout)
 			}
 			if stderr != tc.wantStderr {
 				t.Fatalf("stderr byte-identity drift:\n got %q\nwant %q", stderr, tc.wantStderr)

@@ -1,12 +1,13 @@
 package acceptance
 
 // Unknown-tool DISPATCH row acceptance over Streamable HTTP (SR-8.3 core
-// criterion; Epic t1.d9w.72 Task t2.d9w.72.ys subtask t3.d9w.72.ys.zq). This
-// file proves the row-producing half of the SR-8.3 transparency claim on the
-// resident MCP surface: a hallucinated (unregistered) tool name driven through
-// the REAL `recall serve` dispatch chain writes EXACTLY ONE mcp_dispatch
-// invocation_log row while presenting an unchanged client-visible JSON-RPC
-// error.
+// criterion; Epic t1.d9w.72 Task t2.d9w.72.ys subtask t3.d9w.72.ys.zq; the
+// SR-13.3 unknown-name rule, Task t2.f43.k2.rk). This file proves the
+// row-producing half of the SR-8.3 transparency claim on the resident MCP
+// surface: a hallucinated (unregistered) tool name driven through the REAL
+// `recall serve` dispatch chain writes EXACTLY ONE mcp_dispatch invocation_log
+// row, holding the name as given and {} in place of the arguments, while
+// presenting an unchanged client-visible JSON-RPC error.
 //
 // # Why two live production servers, and what each proves
 //
@@ -23,11 +24,15 @@ package acceptance
 //   - Logging-ON harness (TestInvocationLogDispatch_UnknownToolRecordsOneRow):
 //     an unknown tool with DISTINCTIVE raw arguments through callToolRaw yields
 //     exactly one invocation_log row whose class is mcp_dispatch, surface is
-//     mcp, tool name is the attempted (hallucinated) name, raw_input is
-//     byte-equal to the arguments the client sent, and error_text equals the
-//     exact wire error message the client saw (the jsonrpc.Error.Message — the
-//     resident stamps err.Error() of the SDK's *jsonrpc.Error, whose Error()
-//     is its bare Message with no wrapper prose).
+//     mcp, tool name is the attempted name as given, raw_input is exactly {}
+//     whatever arguments were sent (SR-13.3 unknown-name rule: the row keeps
+//     the name and no argument text), none of the sent argument text appears
+//     in raw_input or error_text, and error_text equals the exact wire error
+//     message the client saw (the jsonrpc.Error.Message — the resident stamps
+//     err.Error() of the SDK's *jsonrpc.Error, whose Error() is its bare
+//     Message with no wrapper prose). It runs twice: for unknownToolName and,
+//     as the Epic's demo witness, for mistypedTopicToolName (a mistyped Topic
+//     tool name called with arguments).
 //
 //   - Wire control comparison
 //     (TestInvocationLogDispatch_ErrorObjectUnchangedWithLoggingOff): the
@@ -47,12 +52,15 @@ package acceptance
 // mcp_stdio_transparency_test.go (errors.As unwrap to *jsonrpc.Error, Code /
 // Message / Data identity). unknownToolName is shared with
 // mcp_stdio_transparency_test.go — a name that is NOT a registered recall tool
-// and NOT a corpus literal.
+// and NOT a corpus literal. The stdio-bridge leg of the same {} row is
+// TestMCPStdioDispatch_UnknownToolRowInResidentLog (mcp_stdio_dispatch_test.go);
+// the recorder-level argument-shape table is in internal/mcp/middleware_test.go.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -62,48 +70,80 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
+// mistypedTopicToolName is the Epic's demo name: a one-letter typo of a Topic
+// tool name. No registered recall tool carries it, so a call lands as an
+// mcp_dispatch rejection, and the row must keep this name exactly as given
+// with {} for its arguments. It names nothing in the corpus fixture.
+const mistypedTopicToolName = "recall_topic_ad"
+
 // dispatchDistinctiveArgs is the raw argument map sent with the unknown-tool
 // call. It carries members no registered recall tool takes (a nonsense key and
-// a nested value) so the recorded raw_input is unmistakably THIS call's
-// arguments rather than a coincidental default — the verbatim byte-equality
-// assertion has teeth only if the bytes are distinctive. The keys are not
-// corpus literals; they name nothing in the fixture, so the SR-10.1 no-literals
-// lint does not apply.
+// a nested value) so any trace of THIS call's arguments in the row is
+// unmistakable — the "no sent text" assertion has teeth only if the text is
+// distinctive. The keys are not corpus literals; they name nothing in the
+// fixture, so the SR-10.1 no-literals lint does not apply.
 var dispatchDistinctiveArgs = map[string]any{
 	"halllucinated_key": "d9w-72-ys-zq",
 	"nested":            map[string]any{"n": float64(7)},
 }
 
-// dispatchExpectedRawInput is the JSON the resident records as raw_input for the
-// call above. The SDK marshals CallToolParams.Arguments with encoding/json, and
-// the dispatch middleware records those verbatim bytes untouched
-// (internal/mcp/middleware.go); encoding/json sorts map keys deterministically,
-// so json.Marshal of the same map reproduces the exact recorded bytes. Building
-// the expectation from the same map — rather than a hand-typed literal — keeps
-// the byte-equality assertion honest if the argument map ever changes.
-func dispatchExpectedRawInput(t *testing.T) string {
+// dispatchEmptyRawInput is the raw_input every unknown-tool row stores: the
+// middleware passes no argument bytes and core's invocation-log builder stores
+// the empty input as {} (SR-13.3).
+const dispatchEmptyRawInput = "{}"
+
+// assertDispatchRowHoldsNoSentText fails if any text of the sent arguments
+// appears in the row's raw_input or error_text. The fragments are the whole
+// marshaled argument object, each top-level key, each top-level value's JSON
+// encoding and each top-level string value as sent — taken from args itself,
+// so no fragment is typed here. Nested members are covered by their parent's
+// JSON encoding (a lone short key such as "n" would match unrelated prose).
+func assertDispatchRowHoldsNoSentText(t *testing.T, label string, args map[string]any, rawInput, errorText string) {
 	t.Helper()
-	b, err := json.Marshal(dispatchDistinctiveArgs)
-	if err != nil {
-		t.Fatalf("marshal distinctive args: %v", err)
+	if len(args) == 0 {
+		t.Fatalf("%s: no sent arguments to scan for; the no-sent-text check needs a populated argument object", label)
 	}
-	return string(b)
+	whole, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("%s: marshal sent args: %v", label, err)
+	}
+	fragments := []string{string(whole)}
+	for k, v := range args {
+		fragments = append(fragments, k)
+		enc, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("%s: marshal sent arg %q: %v", label, k, err)
+		}
+		fragments = append(fragments, string(enc))
+		if s, ok := v.(string); ok {
+			fragments = append(fragments, s)
+		}
+	}
+	for _, f := range fragments {
+		if strings.Contains(rawInput, f) {
+			t.Errorf("%s: row raw_input %q holds sent argument text %q", label, rawInput, f)
+		}
+		if strings.Contains(errorText, f) {
+			t.Errorf("%s: row error_text %q holds sent argument text %q", label, errorText, f)
+		}
+	}
 }
 
-// unknownToolWire drives one unknown-tool tools/call on the harness's Streamable
-// HTTP session via callToolRaw and returns the bare wire *jsonrpc.Error. It
+// unknownToolWire drives one tools/call of the unregistered name with
+// dispatchDistinctiveArgs on the harness's Streamable HTTP session via
+// callToolRaw and returns the bare wire *jsonrpc.Error. It
 // FATALS (loudly, not skip) if the call unexpectedly succeeded or if the
 // transport error does not unwrap to *jsonrpc.Error — the row/identity
 // assertions are meaningless without a real wire error. Unwrapping via
 // errors.As yields the bare jsonrpc error object, never the Go error prose that
 // might carry an SDK wrapper prefix. Mirrors unknownToolWireError in
 // mcp_stdio_transparency_test.go but takes an *mcpTest (Streamable HTTP only).
-func unknownToolWire(t *testing.T, label string, mt *mcpTest) *jsonrpc.Error {
+func unknownToolWire(t *testing.T, label string, mt *mcpTest, name string) *jsonrpc.Error {
 	t.Helper()
-	res, err := callToolRaw(t, mt.Session, unknownToolName, dispatchDistinctiveArgs)
+	res, err := callToolRaw(t, mt.Session, name, dispatchDistinctiveArgs)
 	if err == nil {
 		t.Fatalf("%s: tools/call for unknown tool %q unexpectedly succeeded (IsError=%v); expected a JSON-RPC error",
-			label, unknownToolName, res != nil && res.IsError)
+			label, name, res != nil && res.IsError)
 	}
 	var wire *jsonrpc.Error
 	if !errors.As(err, &wire) {
@@ -113,50 +153,65 @@ func unknownToolWire(t *testing.T, label string, mt *mcpTest) *jsonrpc.Error {
 }
 
 // TestInvocationLogDispatch_UnknownToolRecordsOneRow is the SR-8.3 core witness
-// over Streamable HTTP: a hallucinated tool name through the real serve
-// dispatch chain writes exactly ONE mcp_dispatch row whose every column matches
-// the call the client made and the error the client saw.
+// over Streamable HTTP, with the SR-13.3 unknown-name rule: an unregistered
+// tool name called with distinctive arguments through the real serve dispatch
+// chain writes exactly ONE mcp_dispatch row that keeps the name and none of
+// the arguments.
 //
-// The single row's assertions cover, via the testkit reader and core constants
-// (no SQL, no enum-label literals): class mcp_dispatch, surface mcp, the
-// attempted (hallucinated) tool name, verbatim byte-equal raw arguments, and
-// error_text equal to the exact wire error message the client received (the
-// unwrapped jsonrpc.Error.Message).
+// Each case runs against its own logging-on serve (a fresh state dir), so the
+// whole table is the one row the call produced. The row's assertions cover,
+// via the testkit reader and core constants (no SQL, no enum-label literals):
+// class mcp_dispatch, surface mcp, the attempted tool name as given, raw_input
+// exactly {}, no sent argument text in raw_input or error_text, and error_text
+// equal to the exact wire error message the client received (the unwrapped
+// jsonrpc.Error.Message). The mistyped_topic_tool case is the Epic's demo.
 func TestInvocationLogDispatch_UnknownToolRecordsOneRow(t *testing.T) {
 	t.Parallel()
-	mt := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOn})
-	ctx := context.Background()
+	cases := []struct {
+		name string
+		tool string
+	}{
+		{name: "hallucinated_tool", tool: unknownToolName},
+		{name: "mistyped_topic_tool", tool: mistypedTopicToolName},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mt := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOn})
+			ctx := context.Background()
 
-	wire := unknownToolWire(t, "logging-on", mt)
+			wire := unknownToolWire(t, "logging-on", mt, tc.tool)
 
-	rows, err := testkit.ReadInvocationLogStateDir(ctx, mt.StateDir)
-	if err != nil {
-		t.Fatalf("ReadInvocationLogStateDir: %v", err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("invocation_log has %d row(s), want exactly 1 for one unknown-tool dispatch", len(rows))
-	}
-	row := rows[0]
+			rows, err := testkit.ReadInvocationLogStateDir(ctx, mt.StateDir)
+			if err != nil {
+				t.Fatalf("ReadInvocationLogStateDir: %v", err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("invocation_log has %d row(s), want exactly 1 for one unknown-tool dispatch", len(rows))
+			}
+			row := rows[0]
 
-	if row.RejectionClass != core.RejectionMCPDispatch {
-		t.Errorf("row rejection_class = %q, want %q", row.RejectionClass, core.RejectionMCPDispatch)
-	}
-	if row.Surface != core.SurfaceMCP {
-		t.Errorf("row surface = %q, want %q", row.Surface, core.SurfaceMCP)
-	}
-	if !row.ToolName.Valid || row.ToolName.String != unknownToolName {
-		t.Errorf("row tool_name = %#v, want valid %q (the attempted hallucinated name)", row.ToolName, unknownToolName)
-	}
-	if want := dispatchExpectedRawInput(t); row.RawInput != want {
-		t.Errorf("row raw_input not verbatim-equal to the client's arguments\n--- got  ---\n%s\n--- want ---\n%s",
-			row.RawInput, want)
-	}
-	// error_text is the resident's err.Error() of the SDK's *jsonrpc.Error,
-	// whose Error() is its bare Message — so it equals the exact wire message
-	// the client saw, with no SDK wrapper prose.
-	if row.ErrorText != wire.Message {
-		t.Errorf("row error_text does not equal the exact wire error message\n--- error_text ---\n%q\n--- wire message ---\n%q",
-			row.ErrorText, wire.Message)
+			if row.RejectionClass != core.RejectionMCPDispatch {
+				t.Errorf("row rejection_class = %q, want %q", row.RejectionClass, core.RejectionMCPDispatch)
+			}
+			if row.Surface != core.SurfaceMCP {
+				t.Errorf("row surface = %q, want %q", row.Surface, core.SurfaceMCP)
+			}
+			if !row.ToolName.Valid || row.ToolName.String != tc.tool {
+				t.Errorf("row tool_name = %#v, want valid %q (the attempted name as given)", row.ToolName, tc.tool)
+			}
+			if row.RawInput != dispatchEmptyRawInput {
+				t.Errorf("row raw_input = %q, want exactly %q whatever arguments were sent", row.RawInput, dispatchEmptyRawInput)
+			}
+			assertDispatchRowHoldsNoSentText(t, tc.name, dispatchDistinctiveArgs, row.RawInput, row.ErrorText)
+			// error_text is the resident's err.Error() of the SDK's
+			// *jsonrpc.Error, whose Error() is its bare Message — so it equals
+			// the exact wire message the client saw, with no SDK wrapper prose.
+			if row.ErrorText != wire.Message {
+				t.Errorf("row error_text does not equal the exact wire error message\n--- error_text ---\n%q\n--- wire message ---\n%q",
+					row.ErrorText, wire.Message)
+			}
+		})
 	}
 }
 
@@ -179,8 +234,8 @@ func TestInvocationLogDispatch_ErrorObjectUnchangedWithLoggingOff(t *testing.T) 
 	offMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOff})
 	ctx := context.Background()
 
-	onWire := unknownToolWire(t, "logging-on", onMT)
-	offWire := unknownToolWire(t, "logging-off", offMT)
+	onWire := unknownToolWire(t, "logging-on", onMT, unknownToolName)
+	offWire := unknownToolWire(t, "logging-off", offMT, unknownToolName)
 
 	if onWire.Code != offWire.Code {
 		t.Errorf("unknown-tool error Code diverges with logging on vs off: on=%d off=%d",

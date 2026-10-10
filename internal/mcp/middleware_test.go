@@ -1,33 +1,41 @@
 package mcp
 
 // Dispatch-rejection middleware tests (SR-4.1 positive discrimination, SR-4.2
-// observer-only identity). This file pins two things about
-// dispatchRejectionMiddleware and its wiring:
+// observer-only identity, SR-13.3 name-only unknown-tool rows). This file pins
+// three things about dispatchRejectionMiddleware and its wiring:
 //
 //   - SR-4.2 identity: on EVERY path (recording, registered-name no-row,
 //     non-tools/call passthrough, nil-error success) the middleware returns the
 //     EXACT result and error values it received from the wrapped handler —
 //     asserted by pointer identity, not equality, so a future change that wraps
-//     or substitutes either value fails here. This is proven at the stub level
-//     by composing the middleware over a stub sdk.MethodHandler returning
-//     distinguished values; the stub composition is epic-sanctioned for the
-//     SR-4.2 identity test ONLY (the SR-8.3 no-mock rule applies to acceptance
-//     tests, not this unit).
+//     or substitutes either value fails here — and forwards the EXACT request,
+//     its distinctive argument bytes unchanged, to the wrapped handler. This is
+//     proven at the stub level by composing the middleware over a stub
+//     sdk.MethodHandler returning distinguished values; the stub composition is
+//     epic-sanctioned for the SR-4.2 identity test ONLY (the SR-8.3 no-mock rule
+//     applies to acceptance tests, not this unit).
 //
 //   - SR-4.1 positive discrimination: a row is produced IFF the wrapped handler
 //     returned a non-nil Go error AND the attempted name is NOT a member of the
 //     canonical toolNames collection. A registered name with a Go error records
 //     nothing (that registered-name-with-Go-error case cannot be produced
 //     through a real server — the SR-4.3 invariant — so it is covered at stub
-//     level); an unknown name records exactly one row carrying the attempted
-//     name, verbatim raw-argument bytes, and error_text == the Go error message.
+//     level).
+//
+//   - SR-13.3 name only: an unknown name records exactly one row carrying the
+//     attempted name as given, NO argument bytes (the recorder receives empty
+//     raw input; core's invocation-log builder stores that as {}, pinned end to
+//     end by the acceptance tests), and error_text == the Go error message. This
+//     holds for every argument shape (absent, null, {}, populated object, array,
+//     scalar, large object) and for unusual names (mixed case, a mistyped
+//     Topic-like name).
 //
 // The unknown-name row case ALSO runs through a real in-process server
-// (NewInProcess → identical newSDKServer dispatch) to prove the row is produced
-// end to end, and the nil-recorder control shape is pinned to record nothing
-// while surfacing the same Go error. Tool names come from the in-package
-// constants/toolNames collection and class constants from internal/core — no
-// string literals for either.
+// (NewInProcess → identical newSDKServer dispatch) to prove the name reaches the
+// row as given and no argument text does, and the nil-recorder control shape is
+// pinned to record nothing while surfacing the same Go error. Tool names come
+// from the in-package constants/toolNames collection (plus this file's
+// unknown-name constants) and class constants from internal/core.
 //
 // This file deliberately does NOT re-assert schema enforcement (enforcement_
 // test.go) or toolset consistency (its own file); it consumes enforcement_
@@ -37,6 +45,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -44,6 +53,46 @@ import (
 
 	"github.com/gabemahoney/recall/internal/core"
 )
+
+// Unknown tool names this file sends. None is a member of toolNames.
+// mistypedTopicToolName stands for a bot mistyping a Topic tool (no Topic tool
+// is registered yet); mixedCaseQueryToolName differs from a registered name
+// only in letter case, so the exact-match membership check treats it as
+// unknown and the row must keep the case as given.
+const (
+	hallucinatedToolName  = "recall_hallucinated"
+	mistypedTopicToolName = "recall_topic_ad"
+)
+
+var mixedCaseQueryToolName = strings.ToUpper(queryToolName[:1]) + queryToolName[1:]
+
+// dispatchArgSentinel is distinctive argument text this file sends on unknown
+// names; an unknown-tool row must never carry it (SR-13.3).
+const dispatchArgSentinel = "zq-dispatch-arg-sentinel-5a"
+
+// distinctiveArgs is a populated argument object carrying the sentinel in both
+// a key and a value.
+const distinctiveArgs = `{"` + dispatchArgSentinel + `-key":"` + dispatchArgSentinel + `-value","intent":"q"}`
+
+// assertNameOnlyDispatchRow checks one captured unknown-tool row: class
+// mcp_dispatch, the attempted name exactly as given, empty raw input (no
+// argument bytes at all, SR-13.3), and error text free of the sentinel.
+func assertNameOnlyDispatchRow(t *testing.T, row rejectionRecord, attempted string) {
+	t.Helper()
+	if row.class != core.RejectionMCPDispatch {
+		t.Errorf("row class = %q, want %q", row.class, core.RejectionMCPDispatch)
+	}
+	if row.attempted != attempted {
+		t.Errorf("row attempted name = %q, want %q exactly as given", row.attempted, attempted)
+	}
+	if len(row.rawArgs) != 0 {
+		t.Errorf("row rawArgs = %q (%d bytes), want empty: an unknown-tool row records no argument bytes",
+			row.rawArgs, len(row.rawArgs))
+	}
+	if strings.Contains(row.errText, dispatchArgSentinel) {
+		t.Errorf("row errText = %q carries submitted argument text", row.errText)
+	}
+}
 
 // stubResult is a distinguished, non-nil result the stub MethodHandler returns
 // so identity assertions can compare the pointer the middleware returns against
@@ -173,9 +222,34 @@ func TestMiddlewareObserverIdentity(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			wantRes := newStubResult()
-			req := rawArgsRequest(tc.toolName, json.RawMessage(`{}`))
+			req := rawArgsRequest(tc.toolName, json.RawMessage(distinctiveArgs))
 
-			rec, gotRes, gotErr := stubMiddlewareCall(tc.method, req, wantRes, tc.wantErr)
+			// The stub records the request it was handed, so the forwarded
+			// request can be checked against the one sent.
+			var seenReq sdk.Request
+			stub := func(_ context.Context, _ string, r sdk.Request) (sdk.Result, error) {
+				seenReq = r
+				return wantRes, tc.wantErr
+			}
+			rec := &captureRecorder{}
+			gotRes, gotErr := dispatchRejectionMiddleware(rec.record)(stub)(context.Background(), tc.method, req)
+
+			// Request identity: the wrapped handler gets the SAME request, and
+			// its arguments are byte-identical to the distinctive text sent
+			// (compared against a fresh copy, so an in-place edit fails too).
+			if seenReq != req {
+				t.Fatalf("forwarded request identity broken: wrapped handler got %p, want the sent %p", seenReq, req)
+			}
+			seenParams, ok := seenReq.GetParams().(*sdk.CallToolParamsRaw)
+			if !ok {
+				t.Fatalf("forwarded params type = %T, want *sdk.CallToolParamsRaw", seenReq.GetParams())
+			}
+			if !bytesEqual(seenParams.Arguments, json.RawMessage(distinctiveArgs)) {
+				t.Errorf("forwarded arguments = %s, want byte-identical %s", seenParams.Arguments, distinctiveArgs)
+			}
+			if seenParams.Name != tc.toolName {
+				t.Errorf("forwarded name = %q, want %q", seenParams.Name, tc.toolName)
+			}
 
 			// Result identity: the SAME pointer, on every path.
 			if gotRes != sdk.Result(wantRes) {
@@ -203,7 +277,7 @@ func TestMiddlewareObserverIdentity(t *testing.T) {
 //     Go-error case, which the SR-4.3 invariant prevents on a real server, so it
 //     is proven here).
 //   - non-nil Go error + unknown name => exactly one row carrying the attempted
-//     name, the verbatim raw-argument bytes, class == RejectionMCPDispatch, and
+//     name, no argument bytes (SR-13.3), class == RejectionMCPDispatch, and
 //     error_text == the Go error's message.
 func TestDispatchPositiveDiscrimination(t *testing.T) {
 	wrappedErr := errors.New("SDK-internal machinery error")
@@ -226,9 +300,7 @@ func TestDispatchPositiveDiscrimination(t *testing.T) {
 	})
 
 	t.Run("unknown-name-with-go-error/one-row", func(t *testing.T) {
-		const attempted = "recall_hallucinated"
-		rawArgs := json.RawMessage(`{"txet":"deploy rollback","intent":"q"}`)
-		req := rawArgsRequest(attempted, rawArgs)
+		req := rawArgsRequest(hallucinatedToolName, json.RawMessage(distinctiveArgs))
 
 		rec, _, gotErr := stubMiddlewareCall(methodCallTool, req, newStubResult(), wrappedErr)
 
@@ -239,85 +311,143 @@ func TestDispatchPositiveDiscrimination(t *testing.T) {
 			t.Fatalf("unknown name + Go error recorded %d rows; want exactly 1", len(rec.rows))
 		}
 		row := rec.rows[0]
-		if row.class != core.RejectionMCPDispatch {
-			t.Errorf("row class = %q, want %q", row.class, core.RejectionMCPDispatch)
-		}
-		if row.attempted != attempted {
-			t.Errorf("row attempted name = %q, want %q", row.attempted, attempted)
-		}
-		// Verbatim raw-argument bytes: the middleware passes params.Arguments
-		// UNTOUCHED, so the captured bytes must equal the exact input bytes.
-		if !bytesEqual(row.rawArgs, rawArgs) {
-			t.Errorf("row rawArgs = %s, want verbatim %s", row.rawArgs, rawArgs)
-		}
+		assertNameOnlyDispatchRow(t, row, hallucinatedToolName)
 		if row.errText != wrappedErr.Error() {
 			t.Errorf("row errText = %q, want the Go error message %q", row.errText, wrappedErr.Error())
 		}
 	})
 }
 
+// largeDistinctiveArgs builds an argument object of about 64 KiB whose every
+// key and value carries the sentinel, so a row that kept any slice of it is
+// caught.
+func largeDistinctiveArgs() json.RawMessage {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := 0; b.Len() < 64<<10; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"%s-k%d":"%s-v%d"`, dispatchArgSentinel, i, dispatchArgSentinel, i)
+	}
+	b.WriteByte('}')
+	return json.RawMessage(b.String())
+}
+
+// TestDispatchUnknownNameArgumentShapes pins SR-13.3 over every argument shape
+// a tools/call can carry on an unknown name: each records exactly one row with
+// the name and the same empty raw input, never any of the submitted bytes.
+// (Forwarding the arguments unchanged is pinned by
+// TestMiddlewareObserverIdentity.)
+func TestDispatchUnknownNameArgumentShapes(t *testing.T) {
+	wrappedErr := errors.New("unknown tool dispatch error")
+
+	cases := []struct {
+		name string
+		args json.RawMessage // nil = no arguments sent
+	}{
+		{name: "absent", args: nil},
+		{name: "null", args: json.RawMessage(`null`)},
+		{name: "empty-object", args: json.RawMessage(`{}`)},
+		{name: "populated-object", args: json.RawMessage(distinctiveArgs)},
+		{name: "array", args: json.RawMessage(`["` + dispatchArgSentinel + `",7,{"k":"` + dispatchArgSentinel + `"}]`)},
+		{name: "scalar-string", args: json.RawMessage(`"` + dispatchArgSentinel + `"`)},
+		{name: "scalar-number", args: json.RawMessage(`57005`)},
+		{name: "large-object", args: largeDistinctiveArgs()},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			req := rawArgsRequest(mistypedTopicToolName, tc.args)
+
+			rec, _, gotErr := stubMiddlewareCall(methodCallTool, req, newStubResult(), wrappedErr)
+
+			if gotErr != wrappedErr {
+				t.Fatalf("error identity broken: got %v, want %v", gotErr, wrappedErr)
+			}
+			if len(rec.rows) != 1 {
+				t.Fatalf("unknown name with %s arguments recorded %d rows; want exactly 1", tc.name, len(rec.rows))
+			}
+			row := rec.rows[0]
+			assertNameOnlyDispatchRow(t, row, mistypedTopicToolName)
+			if row.errText != wrappedErr.Error() {
+				t.Errorf("row errText = %q, want the Go error message %q", row.errText, wrappedErr.Error())
+			}
+		})
+	}
+}
+
 // TestDispatchUnknownToolThroughRealServer drives the row case through the REAL
 // in-process server (NewInProcess → identical newSDKServer dispatch), not a
-// direct middleware invocation. An unknown tool name via session.CallTool must
-// surface a Go error to the caller AND produce exactly one captured rejection
-// row (name, verbatim args, error text); a subsequent valid call must still
-// succeed, proving the middleware is a pure observer that did not poison the
-// session.
+// direct middleware invocation. For each unknown name — including unusual ones
+// (a registered name in mixed case, a mistyped Topic-like name) — a call with
+// distinctive arguments via session.CallTool must surface a Go error to the
+// caller AND produce exactly one captured rejection row carrying the name
+// exactly as given, no argument bytes (SR-13.3) and the server-side error
+// text; a subsequent valid call must still succeed, proving the middleware is
+// a pure observer that did not poison the session.
 func TestDispatchUnknownToolThroughRealServer(t *testing.T) {
-	session, rec := newEnforcementSessionRecording(t)
-
-	const attempted = "recall_hallucinated"
-	ctx := context.Background()
-	rawArgs := json.RawMessage(`{"intent":"q"}`)
-
-	_, err := session.CallTool(ctx, &sdk.CallToolParams{
-		Name:      attempted,
-		Arguments: json.RawMessage(rawArgs),
-	})
-	if err == nil {
-		t.Fatalf("unknown tool %q via CallTool: got nil error; want a Go error", attempted)
+	cases := []struct {
+		name      string
+		attempted string
+	}{
+		{name: "hallucinated", attempted: hallucinatedToolName},
+		{name: "mixed-case-registered-name", attempted: mixedCaseQueryToolName},
+		{name: "mistyped-topic-name", attempted: mistypedTopicToolName},
 	}
 
-	if rec.rejectionCalls != 1 {
-		t.Fatalf("unknown tool recorded %d rejection rows; want exactly 1", rec.rejectionCalls)
-	}
-	row := rec.rejections[0]
-	if row.class != core.RejectionMCPDispatch {
-		t.Errorf("row class = %q, want %q", row.class, core.RejectionMCPDispatch)
-	}
-	if row.attempted != attempted {
-		t.Errorf("row attempted name = %q, want %q", row.attempted, attempted)
-	}
-	if !bytesEqual(row.rawArgs, rawArgs) {
-		t.Errorf("row rawArgs = %s, want verbatim %s", row.rawArgs, rawArgs)
-	}
-	// The recorded error text is the SERVER-side Go error the middleware
-	// observed (err.Error() at the hook). The client surfaces that same error
-	// with an outer "calling \"tools/call\":" transport prefix, so the recorded
-	// text is the un-prefixed core of what the caller saw — assert it is
-	// non-empty and contained in the caller-surfaced text.
-	if row.errText == "" {
-		t.Errorf("row errText is empty; want the server-observed Go error message")
-	}
-	if !strings.Contains(err.Error(), row.errText) {
-		t.Errorf("row errText = %q; want it to be the core of the caller-surfaced error %q",
-			row.errText, err.Error())
-	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			if isRegisteredTool(tc.attempted) {
+				t.Fatalf("precondition: %q is a registered tool name; the case needs an unknown one", tc.attempted)
+			}
+			session, rec := newEnforcementSessionRecording(t)
+			ctx := context.Background()
 
-	// A subsequent valid call must still succeed: the observer did not corrupt
-	// the session. A no-text browse needs only intent (SR-5.2).
-	res, verr := session.CallTool(ctx, &sdk.CallToolParams{
-		Name:      queryToolName,
-		Arguments: json.RawMessage(`{"mode":"browse","intent":"list newest items"}`),
-	})
-	if verr != nil {
-		t.Fatalf("valid call after an unknown-tool rejection: transport error %v", verr)
-	}
-	if res.IsError {
-		t.Fatalf("valid call after an unknown-tool rejection: IsError=true payload=%s", textOfResult(res))
-	}
-	if rec.rejectionCalls != 1 {
-		t.Fatalf("valid call after rejection recorded an extra row: total=%d, want still 1", rec.rejectionCalls)
+			_, err := session.CallTool(ctx, &sdk.CallToolParams{
+				Name:      tc.attempted,
+				Arguments: json.RawMessage(distinctiveArgs),
+			})
+			if err == nil {
+				t.Fatalf("unknown tool %q via CallTool: got nil error; want a Go error", tc.attempted)
+			}
+
+			if rec.rejectionCalls != 1 {
+				t.Fatalf("unknown tool recorded %d rejection rows; want exactly 1", rec.rejectionCalls)
+			}
+			row := rec.rejections[0]
+			assertNameOnlyDispatchRow(t, row, tc.attempted)
+			// The recorded error text is the SERVER-side Go error the middleware
+			// observed (err.Error() at the hook). The client surfaces that same
+			// error with an outer "calling \"tools/call\":" transport prefix, so
+			// the recorded text is the un-prefixed core of what the caller saw —
+			// assert it is non-empty and contained in the caller-surfaced text.
+			if row.errText == "" {
+				t.Errorf("row errText is empty; want the server-observed Go error message")
+			}
+			if !strings.Contains(err.Error(), row.errText) {
+				t.Errorf("row errText = %q; want it to be the core of the caller-surfaced error %q",
+					row.errText, err.Error())
+			}
+
+			// A subsequent valid call must still succeed: the observer did not
+			// corrupt the session. A no-text browse needs only intent (SR-5.2).
+			res, verr := session.CallTool(ctx, &sdk.CallToolParams{
+				Name:      queryToolName,
+				Arguments: json.RawMessage(`{"mode":"browse","intent":"list newest items"}`),
+			})
+			if verr != nil {
+				t.Fatalf("valid call after an unknown-tool rejection: transport error %v", verr)
+			}
+			if res.IsError {
+				t.Fatalf("valid call after an unknown-tool rejection: IsError=true payload=%s", textOfResult(res))
+			}
+			if rec.rejectionCalls != 1 {
+				t.Fatalf("valid call after rejection recorded an extra row: total=%d, want still 1", rec.rejectionCalls)
+			}
+		})
 	}
 }
 
