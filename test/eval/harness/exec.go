@@ -168,9 +168,10 @@ func (e *Executor) Run(ctx context.Context, p Plan) ([]Envelope, []string, error
 	return pg.Results, args, nil
 }
 
-// closedSidecarEndpoint is the URL sanitizedEnv pins both sidecar
-// endpoints to: loopback port 1, where nothing listens by convention, no
-// recall stack's port, so a connection is refused at once. It is testkit's
+// closedSidecarEndpoint is the URL sanitizedEnv and the eval agent's
+// `recall` wrapper script (wrapper.go) pin both sidecar endpoints to:
+// loopback port 1, where nothing listens by convention, no recall
+// stack's port, so a connection is refused at once. It is testkit's
 // ClosedSidecarEndpoint, which this non-test file does not import.
 const closedSidecarEndpoint = "http://127.0.0.1:1"
 

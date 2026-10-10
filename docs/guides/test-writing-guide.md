@@ -38,8 +38,10 @@ refused at once:
 - testkit's serve environment (`sanitisedServeEnv`), the base of
   `testkit.StartServe`, `RunCLI` and the other serve and CLI runners, pins
   them. The acceptance suite's mirrors of it (`serveEnv`,
-  `hermeticCLIEnv`, `sanitisedCLIEnv`) and the eval harness's
-  `sanitizedEnv` (`test/eval/harness/exec.go`) pin them too.
+  `hermeticCLIEnv`, `sanitisedCLIEnv`), the eval harness's
+  `sanitizedEnv` (`test/eval/harness/exec.go`) and the eval planner's
+  `recall` wrapper script (`test/eval/harness/wrapper.go`, checked by
+  `TestWrapperPinsSidecarAndConfigEnv`) pin them too.
 - `cmd/recall`'s `TestMain` (`cmd/recall/testmain_test.go`) pins them for
   every test in the package and every re-exec'd child.
 - Any other test that runs recall code in process (such as

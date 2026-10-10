@@ -293,12 +293,22 @@ agent's **sole reachable** `recall` entry point:
   (last-flag-wins in `internal/config.pickStateDir`). It also
   unconditionally exports `RECALL_STATE_DIR`, `RECALL_EMBEDDER=fake`,
   and `RECALL_FAKE_CONCEPT_TABLE` as a fail-closed backstop.
+- It unconditionally exports the executor's sidecar and config pins
+  (`sanitizedEnv` in `harness/exec.go`), overriding any caller value:
+  `RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT` set to the closed
+  endpoint `http://127.0.0.1:1`, `XDG_CONFIG_HOME` set to a
+  `config-home` directory inside the wrapper's directory that nothing
+  creates, and `RECALL_SECRETS_FILE` set to empty. A one-shot
+  `recall query` probes the chunker whatever the embedder tier, and an
+  unset endpoint falls back to the host's live sidecar; a query never
+  needs the chunker, so the closed endpoint changes no result.
 - It then `exec`s the real binary by absolute path.
 
 This guarantees the agent's exploratory `recall query …` calls can
-never touch the user's real recall state. The harness's own
-`Executor.Run` path (which executes the graded plans) calls the real
-binary **directly** by absolute path and does not go through the
+never touch the user's real recall state, config or secrets file, or
+the host's live sidecars. The harness's own `Executor.Run` path (which
+executes the graded plans) calls the real binary **directly** by
+absolute path under `sanitizedEnv` and does not go through the
 wrapper.
 
 ### Permission model
@@ -923,9 +933,9 @@ Grader and report coverage:
   `category_rollup` in the report JSON and the per-category print
   lines.
 
-Storyline and `current-decision` coverage (the `TestIsolation*` tests
-in `isolation_test.go` are separate: they cover the `recall` wrapper's
-state-dir isolation, not storylines):
+Storyline and `current-decision` coverage (the tests in
+`isolation_test.go` are separate: they cover the `recall` wrapper's
+state-dir and environment isolation, not storylines):
 
 - `storyline_isolation_test.go` — `TestStorylineIsolation*`: static
   checks that `#zine` concept names sort after the legacy ones, every
