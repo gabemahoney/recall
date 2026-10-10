@@ -741,7 +741,12 @@ binds or dials port 8080 or 8081.
   `syscall.ForkLock.RLock` around its own write the same way
   (`writeExecutable` in `test/eval/harness/wrapper.go`, which the eval
   programs link). Retrying an exec on ETXTBSY is a fallback only, never
-  the fix.
+  the fix. An in-package test of a package `testkit` imports
+  (`internal/llm`, `internal/embed/tei`) that needs a closed port (next
+  rule) calls `closedport.Reserve` from `testkit/closedport`, a package
+  that imports only the standard library and that
+  `testkit.ReserveClosedPort` calls (`unreachableClient` in
+  `internal/llm/client_test.go`).
 - **A subprocess's port comes from its band, and the subprocess is ready
   only once it holds the port.** Start serve through `testkit.StartServe`
   (or `startReadyServe` in `test/acceptance/`): it picks the port, waits
@@ -754,24 +759,42 @@ binds or dials port 8080 or 8081.
   bind: a port in the kernel's ephemeral range can go to any `:0`
   listener or outgoing connection before the subprocess binds it. The
   two pickers draw from separate bands below that range, save in the
-  fallback the `testkit/port_bands.go` header describes. A banded port
-  can still be taken, rarely, so a harness probes the port only while
-  the subprocess holds its listener there (`testkit.WaitPortOwned`;
-  drainrun gates on the same socket-table read,
-  `supervise.LoopbackListeners` and `supervise.ListenersOwnedBy`), never
-  with a probe that accepts any answer. A socket bound to the port
+  fallback the `testkit/port_bands.go` header describes, and each pick
+  reserves its port for the life of the test process, so no other recall
+  test process's picker returns it. A pick whose reservation cannot be
+  made (unix sockets blocked, no free descriptor) fails and names the
+  cause. A process that does not reserve (one that is not a recall test
+  process, or a test binary built from a testkit without the
+  reservation) can still bind a banded port by number, so a harness
+  probes the port only while the subprocess holds its listener there
+  (`testkit.WaitPortOwned`; drainrun gates on the same socket-table
+  read, `supervise.LoopbackListeners` and `supervise.ListenersOwnedBy`),
+  never with a probe that accepts any answer. A socket bound to the port
   without listening shows in no socket-table read yet still refuses
   serve's bind, and serve reports the refusal only as it exits, which
   load can push past the readiness deadline. So a harness stops a serve
   whose readiness failed with `SIGTERM` and a bounded wait for its exit,
   never a bare kill, and only then judges from its output whether the
-  port was lost (`testkit.ServePortLost`). `PickFreePort` is for a port
-  nothing must answer on. A test that needs a port occupied binds
-  `127.0.0.1:0` itself and holds the listener (for a running sidecar's
-  own port, see the next rule). The headers of
+  port was lost (`testkit.ServePortLost`). A test that dials a port
+  nothing must answer on (a refused-dial check, a bridge whose upstream
+  is down) takes it from `testkit.ReserveClosedPort` (`closedport.Reserve`
+  where `testkit` cannot be imported; see the previous rule), never from
+  a bind-`:0`-then-close helper, whose port the next `:0` listener or
+  outgoing connection on the host can take before the dial. It holds a
+  socket bound on `127.0.0.1` without listening until the test ends, so
+  every dial is refused, and no other bind on `127.0.0.1` or a wildcard
+  address, by number or on `:0`, and no outgoing connection can take the
+  port. A bind on another loopback address (`127.0.0.2`, `::1`) can
+  share the port, but a dial to `127.0.0.1` never reaches it. Reserve it
+  before starting anything that dials it, so their cleanups run while it
+  is still held. `PickFreePort` is only for a port number a test must
+  supply that nothing binds or dials. A test that needs a port occupied
+  binds `127.0.0.1:0` itself and holds the listener (for a running
+  sidecar's own port, see the next rule). The headers of
   `testkit/port_ownership.go` and `testkit/port_bands.go` explain the
-  race and the band layout. The supervisor applies the same ownership
-  rule to its own children
+  race and the band layout with its reservation, and the
+  `testkit/closedport` package doc explains the closed port. The
+  supervisor applies the same ownership rule to its own children
   ([supervisor.md — Readiness and port ownership](../architecture/supervisor.md#5-readiness-and-port-ownership)).
 - **A supervisor test counts only the launch attempts that reached the
   step it checks.** A sidecar's `ConsecutiveFailures` also counts a
@@ -779,11 +802,12 @@ binds or dials port 8080 or 8081.
   that attempt ends before device placement: it logs no `device_mode`
   line, asks no device resolver and takes no listing
   ([supervisor.md — Sidecar children](../architecture/supervisor.md#16-sidecar-children)).
-  A picked supervisor port can be taken by a parallel test process (see
-  above), and a sidecar's port is free whenever the sidecar is down, so
-  any supervisor test can meet such a refusal. A test that asserts a
-  per-attempt effect (a log line, a resolver call, a listing) n times
-  therefore never waits on `ConsecutiveFailures >= n` alone. It waits on
+  A process that does not reserve band ports can still take a picked
+  supervisor port (see above), and a sidecar's port is free whenever the
+  sidecar is down, so any supervisor test can meet such a refusal. A
+  test that asserts a per-attempt effect (a log line, a resolver call, a
+  listing) n times therefore never waits on `ConsecutiveFailures >= n`
+  alone. It waits on
   the effect's own count (`SupervisorHarness.WaitNvidiaSMICalls`), or on
   `ConsecutiveFailures` less the refusals the supervisor log records:
   `waitNotStarted` (`internal/supervise/device_test.go`) for an
@@ -838,8 +862,17 @@ binds or dials port 8080 or 8081.
   serve, CLI children and state directory, so tests overlap safely. A test
   stays serial only for one of these reasons, stated in its doc comment:
   - it calls `t.Setenv`, which panics in a parallel test;
-  - a port it picked or freed must stay unbound or refuse connections, and
-    a parallel test could bind it;
+  - a port it handed a subprocess (picked for it, or freed when it
+    exited) must stay unbound or refuse connections. The pick keeps the
+    port reserved until the test process exits, neither picker returns it
+    again, and outside the fallback the `testkit/port_bands.go` header
+    describes it lies below the kernel's ephemeral range. What can still
+    take it is a process that does not reserve band ports, binding it by
+    number, or, in that fallback, where the bands can lie inside the
+    host's ephemeral range, a `:0` listener or outgoing connection the
+    kernel hands it. A port no subprocess binds is no reason: the test
+    reserves it with `testkit.ReserveClosedPort` (see above) and runs in
+    parallel;
   - it has a tight timing window (a latency bound, catching a snapshot
     inside a batch) that parallel load can miss;
   - it closes an in-process listener and then dials it: a parallel test's

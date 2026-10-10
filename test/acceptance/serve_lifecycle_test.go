@@ -113,26 +113,6 @@ func requireRecallBin(t *testing.T) string {
 	return bin
 }
 
-// pickFreePort binds :0 on loopback, reads the resolved port, closes
-// the listener, and returns the port: one nothing listens on at that
-// moment, for a test that dials a port nothing must answer on. Tests
-// that assert a port is NOT accepting stay serial, so no parallel test
-// of this package can bind it meanwhile; another test process, a :0
-// listener or an outgoing connection still can (b.zjo). Serve's port
-// never comes from here: startServe picks it with testkit.PickServePort.
-func pickFreePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen :0: %v", err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	if err := l.Close(); err != nil {
-		t.Fatalf("close probe listener: %v", err)
-	}
-	return port
-}
-
 // mcpBaseURL formats the loopback MCP Streamable HTTP base URL for a
 // port. The SDK handler is mounted at the root path, so there is no
 // path suffix — this matches testkit.ServeHarness.MCPURL.

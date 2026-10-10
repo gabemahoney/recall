@@ -206,7 +206,7 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 	st := testkit.PrepareConnectorInstanceData(t)
 	testkit.ConnectorsSingle(st.JSONLPath).Write(t, st.StateDir)
 	testkit.VisibilityEmpty().Write(t, st.StateDir)
-	port := pickClosedLoopbackPort(t)
+	port := testkit.ReserveClosedPort(t)
 
 	readers := []invocationSR{
 		{"query", []string{"query"}},
@@ -424,7 +424,7 @@ func TestSecretsReaders_OpenModeByteIdentical(t *testing.T) {
 	if _, err := os.Stat(config.ConnectorsConfigPath(h.StateDir)); !os.IsNotExist(err) {
 		t.Fatalf("test-setup: open-mode corpus has a connectors.yaml (stat err %v)", err)
 	}
-	port := pickClosedLoopbackPort(t)
+	port := testkit.ReserveClosedPort(t)
 
 	invs := []invocationSR{
 		{"query browse", []string{"query", "--k", "3"}},

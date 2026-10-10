@@ -192,7 +192,7 @@ func acceptingCommandsPF(port int) map[string][]string {
 func TestPrincipalFlags_AcceptedAndInertInOpenMode(t *testing.T) {
 	isolate(t)
 	d := newDeclarationPF(t)
-	port := pickClosedLoopbackPort(t)
+	port := testkit.ReserveClosedPort(t)
 	stateDir := filepath.Join(t.TempDir(), "s")
 
 	forms := d.declaringForms()
@@ -283,7 +283,7 @@ func TestPrincipalFlags_DeclaredQueryByteIdenticalOnCorpus(t *testing.T) {
 func TestPrincipalFlags_BothFlagsRejected(t *testing.T) {
 	isolate(t)
 	d := newDeclarationPF(t)
-	port := pickClosedLoopbackPort(t)
+	port := testkit.ReserveClosedPort(t)
 	stateDir := filepath.Join(t.TempDir(), "s")
 	wantStderr := "recall: " + errCallerFlagsExclusive.Error() + "\n"
 
@@ -318,7 +318,7 @@ func TestPrincipalFlags_ServeRefuses(t *testing.T) {
 	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
 		t.Fatalf("seed regular file: %v", err)
 	}
-	base := []string{"--state-dir", notADir, "serve", "--mcp-port", fmt.Sprint(pickClosedLoopbackPort(t))}
+	base := []string{"--state-dir", notADir, "serve", "--mcp-port", fmt.Sprint(testkit.ReserveClosedPort(t))}
 	want := outcomePF{code: 1, stderr: "recall: " + errCallerFlagsNotAccepted.Error() + "\n"}
 
 	for formName, form := range refusedFormsPF(d) {

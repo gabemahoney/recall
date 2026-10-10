@@ -9,12 +9,12 @@ package testkit
 // on :0, the local end of an outgoing connection, another harness's
 // subprocess. PickServePort and PickSupervisorPort draw from below that
 // range (port_bands.go), which the kernel hands to no :0 listener and no
-// outgoing connection, so only a process binding the port by number can
-// take one of theirs: rarely, another test process's harness that drew
-// the same port. Either way the subprocess then cannot bind and exits,
-// and whatever took the port answers there. A readiness probe that
-// accepts any answer passes against that process, and the test's
-// clients then talk to it.
+// outgoing connection, and reserve their port across test processes, so
+// no other test process's picker returns it: only a process that binds
+// the port by number without reserving it can take one of theirs.
+// Either way the subprocess then cannot bind and exits, and whatever
+// took the port answers there. A readiness probe that accepts any answer
+// passes against that process, and the test's clients then talk to it.
 //
 // So readiness reads ownership from the kernel with the read the
 // supervisor's own readiness makes (supervise.LoopbackListeners and

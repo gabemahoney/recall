@@ -116,23 +116,6 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// pickClosedLoopbackPort binds a loopback TCP port, records it, then
-// closes the listener — returning a port number that is (as of the
-// close) free on 127.0.0.1. The bridge never dials it in these tests
-// (no tool call is made), so it only has to name a port nothing serves.
-func pickClosedLoopbackPort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", net.JoinHostPort(mcp.LoopbackHost, "0"))
-	if err != nil {
-		t.Fatalf("pick loopback port: %v", err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	if err := l.Close(); err != nil {
-		t.Fatalf("close probe listener: %v", err)
-	}
-	return port
-}
-
 // TestMCPStdio_SubcommandRegistered proves the bridge is wired into
 // the root command: its own --help resolves (exit 0) and the usage
 // text is the bridge's, mentioning the --mcp-port flag. A registration
@@ -199,7 +182,7 @@ const bridgeNotAnsweredText = "it has not answered yet"
 // never reaches whatever listens on DefaultMCPPort (a developer's live
 // serve included), and needs that port neither free nor taken.
 func TestMCPStdio_StdinEOFExitsZero(t *testing.T) {
-	closed := pickClosedLoopbackPort(t)
+	closed := testkit.ReserveClosedPort(t)
 	cases := []struct {
 		name string
 		args []string

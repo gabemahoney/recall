@@ -185,7 +185,7 @@ func TestStateDirFlag_EmptyValueRefusedWritingNothing(t *testing.T) {
 		t.Fatalf("errStateDirFlagEmpty = %q, want it to start %q", errStateDirFlagEmpty, stable)
 	}
 	wantStderr := "recall: " + errStateDirFlagEmpty.Error() + "\n"
-	port := pickClosedLoopbackPort(t)
+	port := testkit.ReserveClosedPort(t)
 
 	for _, leg := range legsSDF {
 		for _, c := range commandsSDF(port) {

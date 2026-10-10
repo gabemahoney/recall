@@ -16,7 +16,7 @@ package acceptance
 // raw-TCP level as part of the four serve lifecycle scenarios. Here we
 // exercise the two client-facing edges directly:
 //
-//   1. Before-ready: pick a free port; BEFORE starting serve, prove
+//   1. Before-ready: reserve a closed port; BEFORE starting serve, prove
 //      that both a raw TCP dial and a full SDK MCP Connect against the
 //      not-yet-bound loopback URL fail cleanly inside an explicit hard
 //      deadline. A hang is a test failure (the deadline is enforced by
@@ -33,8 +33,9 @@ package acceptance
 // port that is simply unbound — the load-bearing assertions are
 // never-success, never-hang, never-partial-session.
 //
-// All URLs are composed from the shared helpers (pickFreePort +
-// mcpBaseURL); no host/port literals appear here. The harness
+// All URLs are composed from the shared helpers
+// (testkit.ReserveClosedPort or startMCPServe's port, + mcpBaseURL); no
+// host/port literals appear here. The harness
 // (startMCPServe / waitWithTimeout / mcpPortAccepting) is reused from
 // mcp_helpers_test.go and serve_lifecycle_test.go, and the SDK dial
 // goes through the canonical testkit.DialMCPHTTP helper.
@@ -177,39 +178,15 @@ func assertCleanEdge(t *testing.T, label string, outcome dialOutcome) {
 // is started, a client dialing the chosen loopback MCP URL — at both
 // the raw-TCP level and the full SDK-Connect level — fails cleanly
 // within the hard deadline. Never a hang, never a partial session,
-// never a spurious success against an unbound port.
-//
-// Serial: a parallel test could bind the picked port before the dials that
-// must fail.
+// never a spurious success against an unbound port. The port is held
+// closed for the whole test (testkit.ReserveClosedPort, b.zjo), so no
+// parallel test or other process can listen on it before the dials.
 func TestMCPHTTPLifecycle_BeforeReady(t *testing.T) {
-	// Pick a free port but do NOT start serve: the port is unbound, so
-	// every dial below targets a listener that does not yet exist.
-	//
-	// pickFreePort has an inherent TOCTOU race — it closes its probe
-	// listener before returning, so the OS could hand the port to
-	// another process before we dial. That race, not any code defect,
-	// is the only thing that could void this test's premise (an unbound
-	// port). Rather than skip on the first collision, we retry the pick
-	// a few times to find a port that is still unbound at dial time; a
-	// collision is already rare and hitting it on every one of several
-	// independently-picked ephemeral ports is vanishingly unlikely. The
-	// skip remains only as a genuine last-resort backstop so a wedged CI
-	// host with a saturated ephemeral range never blocks on a false
-	// enforcement failure.
-	var mcpPort int
-	var mcpURL string
-	picked := false
-	for attempt := 0; attempt < 8; attempt++ {
-		mcpPort = pickFreePort(t)
-		if !mcpPortAccepting(mcpPort) {
-			mcpURL = mcpBaseURL(mcpPort)
-			picked = true
-			break
-		}
-	}
-	if !picked {
-		t.Skipf("could not obtain an unbound MCP port across retries (free-port race under a saturated ephemeral range); skipping")
-	}
+	t.Parallel()
+	// Do NOT start serve: nothing listens on the port, so every dial
+	// below targets a listener that does not yet exist.
+	mcpPort := testkit.ReserveClosedPort(t)
+	mcpURL := mcpBaseURL(mcpPort)
 
 	assertCleanEdge(t, "before-ready raw dial",
 		rawDialRefused(t, mcpPort, mcpClientEdgeDeadline))

@@ -21,7 +21,15 @@ package testkit
 //   - the bind probe: portBindable refuses a port another socket holds
 //     now, listening or merely bound, on 127.0.0.1 or (for the wildcard
 //     bind) 127.0.0.2, and pickPortIn then picks nothing. Only ports
-//     this test holds are probed;
+//     this test holds are probed. The pickers' claim (claimBandPort)
+//     refuses such a port too and gives up the reservation it took;
+//   - the reservation across test processes (b.y35), for each picker: a
+//     port another live test process picked with PickServePort or
+//     PickSupervisorPort is never picked here, though nothing binds it,
+//     and is picked once that process has exited, the pick then holding
+//     its reservation; either picker's pick whose reservations fail for
+//     want of descriptors says so. The other process is this test
+//     binary, re-run as TestPortReservationHolder;
 //   - the used set: concurrent, interleaved PickServePort and
 //     PickSupervisorPort picks are distinct, each in its own band and
 //     never in the other, and a picked port is never returned again,
@@ -31,13 +39,20 @@ package testkit
 // What a lost port does to StartServe is port_ownership_test.go's.
 
 import (
+	"bufio"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -309,10 +324,13 @@ func listenOn127002Alone(t *testing.T) int {
 // portBindable, on ports this test holds (never a recall stack's): a
 // port another socket holds right now is not picked, whether the socket
 // listens on 127.0.0.1, is bound there and never listens or connects
-// (bindWithoutListening), or listens on 127.0.0.2 only, where
+// (ReserveClosedPort), or listens on 127.0.0.2 only, where
 // only the wildcard bind is refused. The probe is portBindable with a
 // record of the ports it was asked about, which shows the refusal came
-// from the probe and not from the used or avoided sets.
+// from the probe and not from the used or avoided sets. The pickers'
+// claim, claimBandPort, refuses the port as well, with no error, and
+// gives up the reservation it took before the probe: the port's
+// reservation name is free again.
 func TestPickPortIn_PortHeldNow(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -320,7 +338,7 @@ func TestPickPortIn_PortHeldNow(t *testing.T) {
 		hold func(t *testing.T) int
 	}{
 		{"listening on 127.0.0.1", func(t *testing.T) int { return listenLoopback(t, "tcp", "127.0.0.1:0") }},
-		{"bound on 127.0.0.1 without listening", bindWithoutListening},
+		{"bound on 127.0.0.1 without listening", func(t *testing.T) int { return ReserveClosedPort(t) }},
 		{"listening on 127.0.0.2 only", listenOn127002Alone},
 	}
 	for _, c := range cases {
@@ -338,6 +356,297 @@ func TestPickPortIn_PortHeldNow(t *testing.T) {
 			if distinct := distinctPorts(asked); !slices.Equal(distinct, []int{p}) {
 				t.Errorf("portBindable asked %d time(s), about ports %v; want about %d only", len(asked), distinct, p)
 			}
+			if claimed, err := claimBandPort(p); claimed || err != nil {
+				t.Errorf("claimBandPort(%d) = %t, %v while the test holds the port; want false, nil", p, claimed, err)
+			}
+			// A child a parallel test is forking can hold a copy of the
+			// given-up reservation until it execs, so the name may take
+			// a moment to come free.
+			deadline := time.Now().Add(longPortWait)
+			for {
+				fd, err := reservePort(p)
+				if err == nil {
+					_ = syscall.Close(fd)
+					break
+				}
+				if !time.Now().Before(deadline) {
+					t.Fatalf("reservePort(%d) after claimBandPort refused it: %v for %s; want the reservation given up", p, err, longPortWait)
+				}
+				time.Sleep(portOwnedPoll)
+			}
+		})
+	}
+}
+
+// Reservation holder (b.y35): TestPortReservationHolder, run in a child
+// process that startHolder starts by re-running this test binary with
+// holderModeEnv set, picks a port with the band picker its mode names and
+// reports the pick on stdout.
+const (
+	// holderModeEnv selects what TestPortReservationHolder does, a value
+	// holderMode builds; unset, it skips.
+	holderModeEnv = "TESTKIT_PORT_RESERVATION_HOLDER_MODE"
+	// holderHold: pick, report, then hold the pick, binding nothing on
+	// the port, until stdin closes.
+	holderHold = "hold"
+	// holderNoFDs: pick while no descriptor is free, report, exit.
+	holderNoFDs = "no-fds"
+	// holderMarker prefixes the holder's one report line on stdout.
+	holderMarker = "PORT_RESERVATION_HOLDER_REPORT "
+	// holderWait bounds every wait on a holder, for its report and for
+	// its exit; a backstop, as a holder needs milliseconds.
+	holderWait = time.Minute
+)
+
+// bandPicker is a band picker and the band it picks from.
+type bandPicker struct {
+	band portBand
+	pick func() (int, error)
+}
+
+// bandPickers are the two band pickers.
+var bandPickers = []bandPicker{{servePortBand, PickServePort}, {supervisorPortBand, PickSupervisorPort}}
+
+// holderMode is the holderModeEnv value that has the holder do action
+// (holderHold or holderNoFDs) with p's picker: "hold-serve",
+// "no-fds-supervisor" and so on.
+func holderMode(action string, p bandPicker) string {
+	return action + "-" + p.band.name
+}
+
+// holderReport is the holder's pick result.
+type holderReport struct {
+	Port int
+	Err  string
+	// NoFDs: the error wraps EMFILE.
+	NoFDs bool
+}
+
+// TestPortReservationHolder is the child process of the reservation tests
+// below (b.y35); it runs only when they set holderModeEnv.
+func TestPortReservationHolder(t *testing.T) {
+	mode := os.Getenv(holderModeEnv)
+	if mode == "" {
+		t.Skip("child process of the b.y35 reservation tests; runs only with " + holderModeEnv + " set")
+	}
+	var action string
+	var picker func() (int, error)
+	for _, a := range []string{holderHold, holderNoFDs} {
+		for _, p := range bandPickers {
+			if mode == holderMode(a, p) {
+				action, picker = a, p.pick
+			}
+		}
+	}
+	if picker == nil {
+		t.Fatalf("%s=%q names no holder action and band picker", holderModeEnv, mode)
+	}
+	var port int
+	var err error
+	pick := func() { port, err = picker() }
+	if action == holderNoFDs {
+		ephemeralLow() // read while a descriptor is still free
+		withNoFreeDescriptor(t, pick)
+	} else {
+		pick()
+	}
+	r := holderReport{Port: port, NoFDs: errors.Is(err, syscall.EMFILE)}
+	if err != nil {
+		r.Err = err.Error()
+	}
+	line, merr := json.Marshal(r)
+	if merr != nil {
+		t.Fatalf("encode report: %v", merr)
+	}
+	fmt.Printf("%s%s\n", holderMarker, line)
+	if action == holderHold {
+		eof := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			close(eof)
+		}()
+		select {
+		case <-eof:
+		case <-time.After(holderWait):
+		}
+	}
+}
+
+// withNoFreeDescriptor runs f with the soft descriptor limit at the
+// lowest free descriptor, so that no new one can be made, and then
+// restores the limit.
+func withNoFreeDescriptor(t *testing.T, f func()) {
+	t.Helper()
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+		t.Fatalf("getrlimit: %v", err)
+	}
+	free, err := syscall.Dup(0)
+	if err != nil {
+		t.Fatalf("dup: %v", err)
+	}
+	_ = syscall.Close(free)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: uint64(free), Max: lim.Max}); err != nil {
+		t.Fatalf("setrlimit: %v", err)
+	}
+	defer func() {
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+			t.Fatalf("restore the descriptor limit: %v", err)
+		}
+	}()
+	f()
+}
+
+// holder is a running TestPortReservationHolder process.
+type holder struct {
+	stdin  io.Closer
+	stderr *SafeBuffer
+	exited chan struct{} // closed once Wait has returned
+}
+
+// startHolder starts TestPortReservationHolder in mode and returns it
+// with its report. The holder dies with this process (Pdeathsig) and is
+// killed at the end of the test if still running.
+func startHolder(t *testing.T, mode string) (*holder, holderReport) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPortReservationHolder$", "-test.count=1")
+	cmd.Env = append(os.Environ(), holderModeEnv+"="+mode)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("holder stdin: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("holder stdout: %v", err)
+	}
+	h := &holder{stdin: stdin, stderr: &SafeBuffer{}, exited: make(chan struct{})}
+	cmd.Stderr = h.stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start holder: %v", err)
+	}
+	reports := make(chan holderReport, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			var r holderReport
+			if rest, ok := strings.CutPrefix(sc.Text(), holderMarker); ok && json.Unmarshal([]byte(rest), &r) == nil {
+				select {
+				case reports <- r:
+				default:
+				}
+			}
+		}
+		_, _ = io.Copy(io.Discard, stdout)
+		// Every read from the pipe is done; only now may Wait close it.
+		_ = cmd.Wait()
+		close(h.exited)
+	}()
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		select {
+		case <-h.exited:
+		case <-time.After(holderWait):
+			t.Errorf("holder pid %d still running %s after SIGKILL", cmd.Process.Pid, holderWait)
+		}
+	})
+	select {
+	case r := <-reports:
+		return h, r
+	case <-h.exited:
+		select {
+		case r := <-reports: // sent before the exit was seen
+			return h, r
+		default:
+		}
+		t.Fatalf("holder exited without a report; stderr:\n%s", h.stderr.String())
+	case <-time.After(holderWait):
+		t.Fatalf("holder sent no report within %s; stderr:\n%s", holderWait, h.stderr.String())
+	}
+	return nil, holderReport{}
+}
+
+// end closes the holder's stdin and waits for it to exit, which ends its
+// reservation.
+func (h *holder) end(t *testing.T) {
+	t.Helper()
+	_ = h.stdin.Close()
+	select {
+	case <-h.exited:
+	case <-time.After(holderWait):
+		t.Fatalf("holder still running %s after its stdin closed; stderr:\n%s", holderWait, h.stderr.String())
+	}
+}
+
+// TestPickPortIn_ReservedByAnotherProcess pins the reservation across
+// test processes (b.y35), once per band picker. Another test process
+// picks a port with the picker, from the picker's band, and holds it,
+// binding nothing on it, so the bind probe alone would accept it here.
+// While that process lives, a pick here over that port alone, with the
+// claim the pickers pass (claimBandPort), fails; once it has exited, the
+// pick returns the port, which shows the port was bindable all along, and
+// holds its reservation in turn. A picker that reserves nothing, such as
+// one whose claim is portBindable alone, fails the first pick. The port
+// is not probed here first: a child a parallel test is forking can hold a
+// copy of the probe's listener until it execs, which would fail the later
+// pick.
+func TestPickPortIn_ReservedByAnotherProcess(t *testing.T) {
+	t.Parallel()
+	for _, bp := range bandPickers {
+		t.Run(bp.band.name, func(t *testing.T) {
+			t.Parallel()
+			h, r := startHolder(t, holderMode(holderHold, bp))
+			if r.Err != "" {
+				t.Fatalf("the holder's %s pick: %s", bp.band.name, r.Err)
+			}
+			p := r.Port
+			if low, high := bp.band.bounds(ephemeralLow()); p < low || p >= high {
+				t.Fatalf("the holder's %s pick = %d; want a port in the %s band [%d, %d)", bp.band.name, p, bp.band.name, low, high)
+			}
+			var claimErr error
+			claim := func(port int) bool {
+				claimed, err := claimBandPort(port)
+				if err != nil {
+					claimErr = err
+				}
+				return claimed
+			}
+			if got, err := pickPortIn("reserved", p, p+1, claim); err == nil {
+				t.Errorf("pickPortIn over [%d, %d) = %d while another test process holds its %s pick; want an error, the pick holding the port's reservation", p, p+1, got, bp.band.name)
+			}
+			h.end(t)
+			if got, err := pickPortIn("reserved", p, p+1, claim); err != nil || got != p {
+				t.Fatalf("pickPortIn over [%d, %d) once the holder exited = %d, %v; want %d, nil", p, p+1, got, err, p)
+			}
+			if claimErr != nil {
+				t.Errorf("claimBandPort failed to reserve: %v; want only refusals of a port another process holds", claimErr)
+			}
+			fd, err := reservePort(p)
+			if err == nil {
+				_ = syscall.Close(fd)
+			}
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				t.Errorf("reservePort(%d) after this process picked it: %v; want EADDRINUSE, the pick holding the reservation", p, err)
+			}
+		})
+	}
+}
+
+// TestPortPickers_ReservationFailureNamed pins, for each band picker,
+// that a pick whose reservations fail for a reason other than another
+// process holding the port says why: in a process with no descriptor
+// free, the pick fails with an error that wraps EMFILE, not merely as a
+// band short of free ports.
+func TestPortPickers_ReservationFailureNamed(t *testing.T) {
+	t.Parallel()
+	for _, bp := range bandPickers {
+		t.Run(bp.band.name, func(t *testing.T) {
+			t.Parallel()
+			_, r := startHolder(t, holderMode(holderNoFDs, bp))
+			if r.Err == "" || !r.NoFDs {
+				t.Errorf("%s pick with no descriptor free = port %d, error %q (wraps EMFILE: %t); want an error wrapping EMFILE", bp.band.name, r.Port, r.Err, r.NoFDs)
+			}
 		})
 	}
 }
@@ -348,10 +657,6 @@ func TestPickPortIn_PortHeldNow(t *testing.T) {
 func TestPortPickers_DistinctInBandNeverReturnedAgain(t *testing.T) {
 	t.Parallel()
 	const workers, picksPerWorker = 8, 25
-	pickers := []struct {
-		band portBand
-		pick func() (int, error)
-	}{{servePortBand, PickServePort}, {supervisorPortBand, PickSupervisorPort}}
 	type pick struct {
 		band portBand
 		port int
@@ -362,7 +667,7 @@ func TestPortPickers_DistinctInBandNeverReturnedAgain(t *testing.T) {
 	for w := range workers {
 		wg.Go(func() {
 			for i := range picksPerWorker {
-				p := pickers[(w+i)%len(pickers)]
+				p := bandPickers[(w+i)%len(bandPickers)]
 				port, err := p.pick()
 				results[w] = append(results[w], pick{p.band, port, err})
 			}
@@ -377,7 +682,7 @@ func TestPortPickers_DistinctInBandNeverReturnedAgain(t *testing.T) {
 			t.Errorf("%s pick: %v", r.band.name, r.err)
 			continue
 		}
-		for _, p := range pickers {
+		for _, p := range bandPickers {
 			low, high := p.band.bounds(e)
 			if in := r.port >= low && r.port < high; in != (p.band == r.band) {
 				t.Errorf("%s pick %d: in the %s band [%d, %d): %t; want %t", r.band.name, r.port, p.band.name, low, high, in, !in)

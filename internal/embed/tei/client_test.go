@@ -14,11 +14,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/testkit/closedport"
 	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
 )
 
@@ -270,14 +272,10 @@ func TestEmbed_RowCountMismatch(t *testing.T) {
 // port surfaces as *core.BackendUnreachableError (dial failure) —
 // distinct from the JSON / status paths above.
 func TestEmbed_ConnectionRefused(t *testing.T) {
-	// Grab a port then close the listener; anything dialing that
-	// port on loopback will get ECONNREFUSED within milliseconds.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
+	// The port is held closed until the test ends (closedport.Reserve,
+	// b.zjo): a dial is refused at once, and no other test's listener
+	// can take the port first.
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedport.Reserve(t)))
 
 	c, err := New(Options{
 		BaseURL:        "http://" + addr,
@@ -436,14 +434,10 @@ func TestProbe_MissingModelID(t *testing.T) {
 }
 
 // TestProbe_InfoUnreachable asserts /info connection refused surfaces
-// as BackendUnreachableError with Op="probe".
+// as BackendUnreachableError with Op="probe". The port is held closed
+// until the test ends (closedport.Reserve, b.zjo).
 func TestProbe_InfoUnreachable(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedport.Reserve(t)))
 
 	c, err := New(Options{BaseURL: "http://" + addr, RequestTimeout: 2 * time.Second})
 	if err != nil {
