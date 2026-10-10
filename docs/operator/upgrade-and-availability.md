@@ -2,7 +2,8 @@
 
 This document covers two tightly coupled topics:
 
-1. **Upgrade runbook** — how to change the embedding model.
+1. **Upgrade runbook** — how to change the embedding model, and how to roll
+   a change back.
 2. **Availability semantics** — how to interpret `recall status` output
    and what each failure condition means.
 
@@ -165,7 +166,8 @@ the corpus-level quality requirements.
 
 ## Resume after interrupt
 
-If `recall serve` is stopped mid-upgrade:
+If `recall serve` is stopped mid-upgrade and started again with
+`model_config.yaml` still naming the new model:
 
 - The durable upgrade-state row persists in the database.
 - On the next `recall serve` startup, the routing decision is:
@@ -176,7 +178,104 @@ If `recall serve` is stopped mid-upgrade:
 - The service stays offline (`not_operational`) until the upgrade completes.
 
 This holds across any number of restarts. The operator does not need to take
-any additional action; just restart `recall serve`.
+any additional action; just restart `recall serve`. To abandon the upgrade
+instead, see [Rolling back a model upgrade](#rolling-back-a-model-upgrade).
+
+---
+
+## Rolling back a model upgrade
+
+How to roll back depends on whether the upgrade has completed: while it runs,
+`recall status` shows an `upgrade:` line, and once it completes `serve.log`
+shows `recall serve: upgrade complete; releasing Slack tail`. Until it
+completes, the old model stays the active model: the database switches to the
+new model only in the upgrade's last step, and the old model's vectors are
+kept until then. Serve reads `model_config.yaml` only when it starts, so every
+rollback below takes effect at a restart. There is no separate cancel command.
+
+### During the upgrade: return to the old model
+
+1. In `model_config.yaml`, set `embedding_model` back to the old model's hub
+   ID, the model the database still records as active.
+2. In `supervisor.yaml`, set `embedder.model_id` back to the same hub ID, and
+   `embedder.model` back too if you changed it in
+   [Step 2](#step-2--point-the-supervisor-at-the-new-model). The two files
+   must name the same model, as in
+   [Step 1](#step-1--edit-model_configyaml).
+3. Restart the supervisor:
+   ```
+   recall supervise stop
+   ~/.local/bin/recall-supervise-start
+   ```
+
+When serve starts, it finds the unfinished upgrade with the config naming the
+active model, and cancels the upgrade instead of resuming it. `serve.log`
+shows:
+
+```
+recall serve: startup routing: cancelled pending upgrade to "<new>" (re-embedded X of Y; partial vectors deleted) because model_config.yaml now names the active model "<old>"; continuing on the active model
+```
+
+If the upgrade was stopped before it saved its first batch of vectors, the
+line reads
+`cancelled pending upgrade (target not recorded; re-embedded X of Y; no partial vectors)`
+instead, followed by the same `because ...` text.
+
+If serve cannot delete the partial vectors, the cancellation still stands and
+serve keeps running on the old model. The line then reads
+`cancelled pending upgrade (re-embedded X of Y; partial vectors not all deleted)`,
+and a second line starting `recall serve: cancel pending upgrade:` gives the
+cause. The leftover vectors are never queried, and serve deletes them at its
+next start. If serve cannot clear the upgrade state, it exits with an error
+containing `recall serve: cancel pending upgrade:`, and its next start tries
+the cancellation again.
+
+The cancellation:
+
+- **Discards the upgrade's work.** The vectors it wrote under the new model
+  are deleted. Starting the same upgrade again later begins from zero.
+- **Clears the upgrade state.** `recall status` shows no upgrade: no
+  `upgrade:` line, no `upgrade` field in the JSON, and neither path carries
+  the `upgrade in progress` reason.
+- **Keeps the old model's data.** Its vectors were never touched, so queries
+  are answered at once, with no re-embed. Connector instances resume message
+  ingest at their next cycle, from their stored cursors.
+
+Then run the [post-provisioning check](setup.md#post-provisioning-check): the
+embedder must report the old hub ID.
+
+### During the upgrade: switch to a different model
+
+To move to a third model, neither the active model nor the upgrade's target,
+prepare it as under [Preconditions](#preconditions) and follow
+[Step 1](#step-1--edit-model_configyaml) to
+[Step 3](#step-3--restart-the-supervisor) with its hub ID. Serve resumes the
+upgrade toward the third model, and the upgrade engine finds that the saved
+progress was made toward another model, so it cannot be reused:
+
+```
+recall serve: startup routing: resume interrupted upgrade (in-progress, done=X, total=Y, old="<old>", new="<third>")
+recall serve: upgrade engine: cancelled pending upgrade to "<abandoned>" (re-embedded X of Y) because model_config.yaml now names "<third>"; restarting the re-embed from 0
+```
+
+The engine deletes the abandoned target's vectors, logging
+`recall serve: upgrade engine: deleted vectors of models that are neither active nor the target (models="<abandoned>")`,
+and upgrades from the old model to the third one, starting from zero. When the
+routing line shows `done=0`, the `cancelled pending upgrade` line is absent,
+as there is no progress to reset; any vectors the abandoned upgrade already
+wrote are still deleted, with the same `deleted vectors` line. Everything under
+[During the upgrade window](#during-the-upgrade-window) and
+[Completion](#completion) applies, then
+[Step 4](#step-4--run-release-validation).
+
+### After the upgrade completed
+
+Once the upgrade has [completed](#completion), the new model is the active
+model and the old model's vectors are deleted. Rolling back is then another
+upgrade, from the new model back to the old one: follow this runbook from
+[Preconditions](#preconditions) with the old model's hub ID. Serve logs
+`upgrade required (old="<new>", new="<old>")` and re-embeds the whole corpus
+under the old model, with the same downtime as the first upgrade.
 
 ---
 

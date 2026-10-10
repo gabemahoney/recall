@@ -1,7 +1,8 @@
 package upgrade
 
-// Atomic flip, deferred deletion, and startup orphan cleanup
-// (E15 t3.o7w.zn.r4.3p).
+// Atomic flip, deferred deletion, startup orphan cleanup
+// (E15 t3.o7w.zn.r4.3p), and cancellation of an upgrade whose config
+// was reverted mid-flight (b.8cm).
 //
 // # D2: one real-table transaction
 //
@@ -93,6 +94,15 @@ type FlipStore interface {
 	GetActiveModelID(ctx context.Context) (string, bool, error)
 }
 
+// ErrNothingToFlip is returned (wrapped) by Flip when the recorded
+// active model already equals the upgrade's target. That is a
+// finished (or cancelled) upgrade, not a failure: Flip has already
+// committed the upgrade_state clear when it returns this, so the
+// caller treats it as success. It is a sentinel rather than nil
+// because the caller must NOT run the superseded-model deletion
+// afterwards — the "old" model it would delete may be the active one.
+var ErrNothingToFlip = errors.New("upgrade.Flip: recorded active model already equals the upgrade target (nothing to flip)")
+
 // Flip performs the atomic D2 handoff: set active_embedding_model_id
 // to newModelID AND clear the upgrade_state singleton, in ONE
 // real-table transaction. The vec0 table is NOT read or written by
@@ -102,12 +112,19 @@ type FlipStore interface {
 // # Guardrails
 //
 //   - newModelID must be non-empty.
-//   - The DB's current active model must equal expectedOldModelID.
-//     A mismatch means the caller's routing decided the wrong flip
-//     direction (a bug); the tx rolls back with a descriptive
-//     error. This is defensive, not load-bearing — startup routing
-//     computes both IDs from the same source of truth (config +
-//     service_metadata) before invoking the upgrade engine.
+//   - The DB's current active model already equals newModelID: there
+//     is nothing to flip. The upgrade is finished (or was cancelled by
+//     a config revert), so Flip clears the upgrade_state singleton,
+//     commits, and returns ErrNothingToFlip — non-fatal; the active
+//     row is untouched. Checked before the expected-old guardrail so
+//     an already-reached target never reads as a wrong direction.
+//   - Otherwise the DB's current active model must equal
+//     expectedOldModelID. A mismatch (active is neither the expected
+//     old nor the new model) means the caller's routing decided the
+//     wrong flip direction (a bug); the tx rolls back with a
+//     descriptive error. This is defensive, not load-bearing —
+//     startup routing computes both IDs from the same source of truth
+//     (config + service_metadata) before invoking the upgrade engine.
 //
 // The upgrade_state row is deleted rather than zeroed so subsequent
 // availability.Reader queries see "no upgrade" without a value
@@ -138,13 +155,22 @@ func Flip(ctx context.Context, db *sql.DB, expectedOldModelID, newModelID string
 	if !active.Valid || active.String == "" {
 		return fmt.Errorf("upgrade.Flip: active model ID unset (startup ordering bug)")
 	}
+	if active.String == newModelID {
+		// Nothing to flip: the target is already active. Finish the
+		// upgrade by clearing its durable row so no later boot routes
+		// back into it.
+		if err := clearUpgradeStateTx(ctx, tx); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("upgrade.Flip: commit nothing-to-flip clear: %w", err)
+		}
+		return fmt.Errorf("%w (target %q)", ErrNothingToFlip, newModelID)
+	}
 	if expectedOldModelID != "" && active.String != expectedOldModelID {
 		return fmt.Errorf(
-			"upgrade.Flip: recorded active %q ≠ expected old %q (routing decided the wrong direction)",
-			active.String, expectedOldModelID)
-	}
-	if active.String == newModelID {
-		return fmt.Errorf("upgrade.Flip: recorded active already equals newModelID %q (nothing to flip)", newModelID)
+			"upgrade.Flip: recorded active %q is neither the expected old %q nor the new %q (routing decided the wrong direction)",
+			active.String, expectedOldModelID, newModelID)
 	}
 
 	// 1) Set active model → newModelID (real table).
@@ -156,12 +182,25 @@ func Flip(ctx context.Context, db *sql.DB, expectedOldModelID, newModelID string
 		return fmt.Errorf("upgrade.Flip: set active model: %w", err)
 	}
 
-	// 2) Ensure the upgrade_state table exists (idempotent), then
-	//    delete the singleton row. Table creation matches the write
-	//    path's discipline (availability.UpgradeStateSQLWriter bundles
-	//    the CREATE TABLE IF NOT EXISTS with its writes so no
-	//    dedicated migration exists) — replicating it here keeps
-	//    Flip robust when called against a fresh DB.
+	// 2) Clear the upgrade_state singleton in the same tx.
+	if err := clearUpgradeStateTx(ctx, tx); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("upgrade.Flip: commit: %w", err)
+	}
+	return nil
+}
+
+// clearUpgradeStateTx ensures the upgrade_state table exists
+// (idempotent), then deletes the singleton row, inside tx. Table
+// creation matches the write path's discipline
+// (availability.UpgradeStateSQLWriter bundles the CREATE TABLE IF NOT
+// EXISTS with its writes so no dedicated migration exists) —
+// replicating it here keeps Flip robust when called against a fresh
+// DB.
+func clearUpgradeStateTx(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, availability.UpgradeStateCreateTableSQL); err != nil {
 		return fmt.Errorf("upgrade.Flip: install upgrade_state schema: %w", err)
 	}
@@ -172,10 +211,6 @@ func Flip(ctx context.Context, db *sql.DB, expectedOldModelID, newModelID string
 	)
 	if _, err := tx.ExecContext(ctx, stmt); err != nil {
 		return fmt.Errorf("upgrade.Flip: clear upgrade_state: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("upgrade.Flip: commit: %w", err)
 	}
 	return nil
 }
@@ -245,24 +280,99 @@ func OrphanCleanup(ctx context.Context, del VectorDeleter) error {
 	if del == nil {
 		return fmt.Errorf("upgrade.OrphanCleanup: nil VectorDeleter")
 	}
+	if _, err := deleteNonActiveVectors(ctx, del); err != nil {
+		return fmt.Errorf("upgrade.OrphanCleanup: %w", err)
+	}
+	return nil
+}
+
+// deleteNonActiveVectors deletes every vec0 row whose model_id is not
+// the recorded active model and returns the model IDs it deleted, in
+// enumeration order. A DB with no recorded active model is a no-op
+// (see OrphanCleanup's absent-active semantics). Stops at the first
+// delete error, returning the IDs deleted before it.
+func deleteNonActiveVectors(ctx context.Context, del VectorDeleter) ([]string, error) {
 	active, ok, err := del.GetActiveModelID(ctx)
 	if err != nil {
-		return fmt.Errorf("upgrade.OrphanCleanup: read active model: %w", err)
+		return nil, fmt.Errorf("read active model: %w", err)
 	}
 	if !ok || active == "" {
-		return nil
+		return nil, nil
 	}
 	mids, err := del.DistinctEmbeddingModelIDs(ctx)
 	if err != nil {
-		return fmt.Errorf("upgrade.OrphanCleanup: enumerate model_ids: %w", err)
+		return nil, fmt.Errorf("enumerate model_ids: %w", err)
 	}
+	var deleted []string
 	for _, mid := range mids {
 		if mid == active {
 			continue
 		}
 		if err := del.DeleteEmbeddingsByModel(ctx, mid); err != nil {
-			return fmt.Errorf("upgrade.OrphanCleanup: delete model %q: %w", mid, err)
+			return deleted, fmt.Errorf("delete model %q: %w", mid, err)
 		}
+		deleted = append(deleted, mid)
 	}
-	return nil
+	return deleted, nil
+}
+
+// UpgradeStateClearer is the narrow durable-state surface
+// CancelPendingUpgrade needs. Satisfied by
+// *availability.UpgradeStateSQLWriter.
+type UpgradeStateClearer interface {
+	Clear() error
+}
+
+// Compile-time assertion.
+var _ UpgradeStateClearer = (*availability.UpgradeStateSQLWriter)(nil)
+
+// ErrAbandonedVectorsNotDeleted is wrapped by a CancelPendingUpgrade
+// error raised AFTER the upgrade_state clear committed: the
+// cancellation took effect (the upgrade gate is lifted, the active
+// model serves) and only deleting the abandoned target's partial
+// vectors failed. Those rows are unreachable (the SR-1.4 KNN filter
+// refuses non-active models) and the next normal boot's OrphanCleanup
+// deletes them, so the caller logs such an error and carries on. A
+// CancelPendingUpgrade error that does not wrap it means the
+// cancellation did not take effect.
+var ErrAbandonedVectorsNotDeleted = errors.New("upgrade cancelled, but its partial vectors were not deleted")
+
+// CancelPendingUpgrade abandons an in-flight upgrade (b.8cm). Startup
+// routing calls it when the durable upgrade_state row is set but
+// model_config.yaml names the recorded active model again — the
+// operator reverted the config mid-upgrade. The active model never
+// changed (only the flip changes it), so cancelling is:
+//
+//  1. clear the upgrade_state singleton, lifting the upgrade gate; then
+//  2. delete every vector whose model_id is not the active model —
+//     the abandoned target's partially re-embedded rows (the same
+//     deletion OrphanCleanup runs on a normal boot).
+//
+// It returns the model IDs whose vectors step 2 deleted, so the caller
+// can name the abandoned target in its log line. The upgrade_state row
+// does not record the target, so the list is empty when the upgrade had
+// committed no re-embed batch yet.
+//
+// The order is crash-safe: a crash after step 1 leaves no row, so the
+// next boot routes to normal startup and its OrphanCleanup finishes
+// step 2; a crash before step 1 routes back here. Both steps are
+// idempotent. Errors tell the two steps apart the same way: a step 2
+// failure wraps ErrAbandonedVectorsNotDeleted (the cancellation took
+// effect; non-fatal) and returns the model IDs deleted before it; any
+// other error (argument guards, step 1) means nothing changed.
+func CancelPendingUpgrade(ctx context.Context, del VectorDeleter, state UpgradeStateClearer) ([]string, error) {
+	if del == nil {
+		return nil, fmt.Errorf("upgrade.CancelPendingUpgrade: nil VectorDeleter")
+	}
+	if state == nil {
+		return nil, fmt.Errorf("upgrade.CancelPendingUpgrade: nil UpgradeStateClearer")
+	}
+	if err := state.Clear(); err != nil {
+		return nil, fmt.Errorf("upgrade.CancelPendingUpgrade: clear upgrade_state: %w", err)
+	}
+	deleted, err := deleteNonActiveVectors(ctx, del)
+	if err != nil {
+		return deleted, fmt.Errorf("upgrade.CancelPendingUpgrade: %w: %w", ErrAbandonedVectorsNotDeleted, err)
+	}
+	return deleted, nil
 }

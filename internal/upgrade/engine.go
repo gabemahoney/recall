@@ -18,8 +18,11 @@ package upgrade
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/store"
@@ -59,7 +62,8 @@ type EngineDeps struct {
 // startup.DecideStartup.
 type Params struct {
 	// OldModelID is the DB's recorded active model at the moment the
-	// engine starts. Used by the flip's guardrail and by
+	// engine starts. Run refuses to start unless it equals the recorded
+	// active model (see Run). Used by the flip's guardrail and by
 	// DeleteSupersededVectors after the flip.
 	OldModelID string
 
@@ -72,11 +76,22 @@ type Params struct {
 }
 
 // Run performs the full upgrade lifecycle. Returns nil on successful
-// completion; a *HaltError on TEI-side failure; any other error on
+// completion — including a target that is already the active model
+// (nothing to flip: the durable row is cleared and the upgrade counts
+// as finished); a *HaltError on TEI-side failure; any other error on
 // storage or state issues. The caller (cmd/recall/serve.go) inspects
 // the return via errors.As(*HaltError) to decide the operator-facing
 // diagnostic and the exit posture (non-zero on halt to satisfy the
 // SR-4.2 never-wedge contract).
+//
+// Run refuses to start — an error, with nothing written or deleted —
+// unless the DB records an active model and it equals p.OldModelID
+// (OldModelID == NewModelID == active is allowed; it finishes as
+// nothing to flip). See the precondition below.
+//
+// A resumed upgrade whose partial vectors belong to a model other
+// than NewModelID (config changed to a third model mid-upgrade) is
+// cancelled and restarted from 0 toward NewModelID; see stage 0.
 func Run(ctx context.Context, deps EngineDeps, p Params) error {
 	if deps.DB == nil || deps.Store == nil {
 		return fmt.Errorf("upgrade.Run: nil DB or Store")
@@ -95,6 +110,60 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 		log = io.Discard
 	}
 
+	// Precondition: the recorded active model is p.OldModelID. Stage 0
+	// treats every vector under neither OldModelID nor NewModelID as
+	// foreign and stage 1b deletes it, both before the flip's own
+	// wrong-direction guardrail runs. So a wrong-direction run (active
+	// A, Old=B, New=C) or a resume with no recorded active model
+	// (OldModelID "") would delete the live index. Refuse both here,
+	// before anything is written or deleted.
+	active, hasActive, err := deps.Store.GetActiveModelID(ctx)
+	if err != nil {
+		return fmt.Errorf("upgrade.Run: read active model: %w", err)
+	}
+	if !hasActive || active == "" {
+		return fmt.Errorf(
+			"upgrade.Run: the database records no active model (upgrade old=%q, new=%q); refusing to upgrade, nothing written or deleted",
+			p.OldModelID, p.NewModelID)
+	}
+	if active != p.OldModelID {
+		return fmt.Errorf(
+			"upgrade.Run: recorded active model %q is not the upgrade's old model %q (new=%q; routing decided the wrong direction); refusing to upgrade, nothing written or deleted",
+			active, p.OldModelID, p.NewModelID)
+	}
+
+	// Stage 0: vectors under a FOREIGN model — neither the active
+	// (old) model nor this run's target. No flip can ever make them
+	// visible. While an upgrade is in progress the only writer of
+	// non-active vectors is this engine, under its target, and every
+	// entry deletes foreign rows (below), so foreign rows next to
+	// durable progress mean that progress was made toward a DIFFERENT
+	// target: model_config.yaml was changed to a third model mid-upgrade
+	// (b.8cm). Done then counts entries re-embedded under that other
+	// model; resuming from it would leave the first Done entries with
+	// no NewModelID vector after the flip. Cancel that upgrade's
+	// progress (reset Done to 0, so this run is a fresh upgrade to
+	// NewModelID) BEFORE deleting its vectors: a crash in between
+	// still finds Done=0, never a stale Done with the evidence gone.
+	foreign, err := foreignModelIDs(ctx, deps.Store, p)
+	if err != nil {
+		return fmt.Errorf("upgrade.Run: %w", err)
+	}
+	if len(foreign) > 0 {
+		row, err := deps.StateReader.Read(ctx)
+		if err != nil {
+			return fmt.Errorf("upgrade.Run: read upgrade state: %w", err)
+		}
+		if row.InProgress && row.Done > 0 {
+			fmt.Fprintf(log,
+				"recall serve: upgrade engine: cancelled pending upgrade to %s (re-embedded %d of %d) because model_config.yaml now names %q; restarting the re-embed from 0\n",
+				quoteModelIDs(foreign), row.Done, row.Total, p.NewModelID)
+			if err := deps.StateWriter.SetInProgress(0, row.Total); err != nil {
+				return fmt.Errorf("upgrade.Run: reset progress of cancelled upgrade: %w", err)
+			}
+		}
+	}
+
 	// Stage 1: durable entry / resume.
 	entry, err := EnterUpgradeMode(ctx, deps.DB, deps.StateReader, deps.StateWriter)
 	if err != nil {
@@ -108,11 +177,29 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 			entry.Total, p.OldModelID, p.NewModelID)
 	}
 
-	// Stage 2: re-embed — skipped iff corpus is empty or resume is
-	// already complete (Done >= Total). Empty-corpus fast-path per
+	// Stage 1b: delete the foreign vectors found in stage 0 (the
+	// cancelled upgrade's partial re-embed, or orphans of an earlier
+	// crash). After entry, so the durable upgrade gate is already up.
+	for _, mid := range foreign {
+		if err := deps.Store.DeleteEmbeddingsByModel(ctx, mid); err != nil {
+			return fmt.Errorf("upgrade.Run: delete foreign-model vectors (model=%q): %w", mid, err)
+		}
+	}
+	if len(foreign) > 0 {
+		fmt.Fprintf(log, "recall serve: upgrade engine: deleted vectors of models that are neither active nor the target (models=%s)\n",
+			quoteModelIDs(foreign))
+	}
+
+	// Stage 2: re-embed — skipped iff the target is already the
+	// active model (nothing to upgrade; the store refuses upgrade
+	// writes under the active model, and the flip below finishes the
+	// upgrade as nothing-to-flip), or the corpus is empty, or resume
+	// is already complete (Done >= Total). Empty-corpus fast-path per
 	// subtask 3b acceptance: "Empty-corpus upgrade completes trivially
 	// (total=0 → straight to flip)."
-	if entry.Done < entry.Total {
+	if p.OldModelID == p.NewModelID {
+		fmt.Fprintf(log, "recall serve: upgrade engine: target %q is already the active model; nothing to re-embed\n", p.NewModelID)
+	} else if entry.Done < entry.Total {
 		enum := NewEnumerator(deps.DB, entry.MaxItemID, entry.MaxChunkID, DefaultPageSize)
 		if err := enum.SeekTo(ctx, entry.Done); err != nil {
 			return fmt.Errorf("upgrade.Run: seek: %w", err)
@@ -146,9 +233,24 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 		return fmt.Errorf("upgrade.Run: pause-before-flip: %w", err)
 	}
 
-	// Stage 4: atomic flip (D2 single real-table tx).
+	// Stage 4: atomic flip (D2 single real-table tx). Nothing to flip
+	// (the target is already active) is a finished upgrade, not a
+	// failure: Flip has cleared the durable row. The superseded-model
+	// deletion below must NOT run then — its "old" model may be the
+	// active one — so delete only non-active vectors (the orphan
+	// cleanup) and report success. A cleanup failure is logged, not
+	// fatal: those rows are unreachable and the next normal boot's
+	// OrphanCleanup removes them.
 	if err := Flip(ctx, deps.DB, p.OldModelID, p.NewModelID); err != nil {
-		return fmt.Errorf("upgrade.Run: flip: %w", err)
+		if !errors.Is(err, ErrNothingToFlip) {
+			return fmt.Errorf("upgrade.Run: flip: %w", err)
+		}
+		fmt.Fprintf(log, "recall serve: upgrade engine: %q is already the active model; nothing to flip — upgrade state cleared, upgrade finished\n",
+			p.NewModelID)
+		if err := OrphanCleanup(ctx, deps.Store); err != nil {
+			fmt.Fprintf(log, "recall serve: upgrade engine: orphan cleanup: %v\n", err)
+		}
+		return nil
 	}
 	fmt.Fprintf(log, "recall serve: upgrade engine: flipped active model %q → %q\n",
 		p.OldModelID, p.NewModelID)
@@ -165,6 +267,33 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 	}
 
 	return nil
+}
+
+// foreignModelIDs returns the model IDs present in vec0 that are
+// neither p.OldModelID (the recorded active model) nor p.NewModelID
+// (this run's target), in enumeration order.
+func foreignModelIDs(ctx context.Context, s *store.Store, p Params) ([]string, error) {
+	mids, err := s.DistinctEmbeddingModelIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate vector model IDs: %w", err)
+	}
+	var foreign []string
+	for _, mid := range mids {
+		if mid != p.OldModelID && mid != p.NewModelID {
+			foreign = append(foreign, mid)
+		}
+	}
+	return foreign, nil
+}
+
+// quoteModelIDs renders model IDs for an operator log line: each
+// quoted, comma-separated.
+func quoteModelIDs(ids []string) string {
+	quoted := make([]string, len(ids))
+	for i, id := range ids {
+		quoted[i] = strconv.Quote(id)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 // Compile-time assertions: the availability writer satisfies both

@@ -363,18 +363,20 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// is open, compare the operator-declared config model
 			// against the DB's recorded active model and the durable
 			// upgrade-state row (owned by E14's schema). Route to one
-			// of four outcomes:
+			// of five outcomes:
 			//
-			//   - normal        → proceed to Host.Run below.
+			//   - normal        → orphan cleanup, then Host.Run below.
 			//   - first-run     → SetActiveModelID(config.model) was
 			//                     performed by DecideStartup; proceed.
-			//   - upgrade       → placeholder hook point. The real
-			//                     upgrade engine is Epic Task 2 of E15;
-			//                     until it lands the process exits
-			//                     non-zero with a clear operator-facing
-			//                     message so a mismatched config never
-			//                     silently writes bad vectors.
-			//   - resume        → same placeholder posture as upgrade.
+			//   - upgrade       → run the upgrade engine concurrently
+			//                     with the host (see below).
+			//   - resume        → same as upgrade; the engine resumes
+			//                     from the durable progress.
+			//   - cancel        → the config was reverted to the active
+			//                     model mid-upgrade (b.8cm): clear the
+			//                     upgrade-state row, delete the abandoned
+			//                     target's partial vectors, and proceed
+			//                     as a normal startup.
 			decision, err := startup.DecideStartup(
 				runCtx,
 				mcResult.Config.EmbeddingModel,
@@ -442,6 +444,34 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			case startup.KindFirstRunInit:
 				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q, D6)\n",
 					decision.ConfigModelID)
+			case startup.KindCancelUpgrade:
+				// b.8cm rollback: resuming could never finish (the
+				// engine cannot re-embed under, or flip to, the model
+				// that is already active), so cancel the pending
+				// upgrade and serve on the active model. A failure to
+				// clear the upgrade-state row is fatal: exit non-zero;
+				// the row is still set, so the next boot routes back
+				// here. A failure to delete the abandoned target's
+				// partial vectors after the clear committed is logged,
+				// not fatal (like the normal route's orphan cleanup
+				// above and the engine's nothing-to-flip cleanup): the
+				// cancellation took effect, those rows are never
+				// queried, and the next boot routes to normal startup,
+				// whose orphan cleanup retries the deletion.
+				deleted, err := upgrade.CancelPendingUpgrade(runCtx, rt.Store, availability.NewUpgradeStateWriter(rt.Store.DB()))
+				cleanupFailed := errors.Is(err, upgrade.ErrAbandonedVectorsNotDeleted)
+				if err != nil && !cleanupFailed {
+					return fmt.Errorf("recall serve: cancel pending upgrade: %w", err)
+				}
+				fmt.Fprintf(stderr,
+					"recall serve: startup routing: cancelled pending upgrade %s because model_config.yaml now names the active model %q; continuing on the active model\n",
+					cancelledUpgradeSummary(deleted, decision.UpgradeState.Done, decision.UpgradeState.Total, cleanupFailed),
+					decision.ConfigModelID)
+				if cleanupFailed {
+					fmt.Fprintf(stderr,
+						"recall serve: cancel pending upgrade: %v; the leftover vectors are never queried, and the next start's orphan cleanup deletes them\n",
+						err)
+				}
 			case startup.KindUpgrade, startup.KindResumeUpgrade:
 				// Validate: rt.Embedder must be bound to the incoming
 				// (config-declared) model since the engine calls
@@ -654,7 +684,9 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					upgradeDone = nil // dead-branch subsequent iterations
 					if err == nil {
 						// Success: the flip has committed and the
-						// superseded-model vectors have been deleted.
+						// superseded-model vectors have been deleted
+						// (or the target was already active — nothing
+						// to flip — and the durable row was cleared).
 						// D5 "restart tail only after flip commits +
 						// deletion completes" — release the paused
 						// supervisor here; E13's OnConnect will fire
@@ -764,6 +796,29 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	f.StringVar(&logLevel, "log-level", "info",
 		"log verbosity (info, warn, error); reserved for the structured-logger wiring in a later task")
 	return cmd
+}
+
+// cancelledUpgradeSummary describes a cancelled upgrade for the
+// startup-routing log line: its target, named from the model IDs whose
+// partial vectors upgrade.CancelPendingUpgrade deleted, and its
+// progress. The durable upgrade-state row does not record the target,
+// so with no partial vectors (no re-embed batch had committed) the
+// target is reported as not recorded. cleanupFailed means deleting the
+// partial vectors failed after the cancellation took effect (the caller
+// logs the cause on its own line): deleted may then be incomplete, so
+// the summary names no target and claims no deletion.
+func cancelledUpgradeSummary(deleted []string, done, total int, cleanupFailed bool) string {
+	if cleanupFailed {
+		return fmt.Sprintf("(re-embedded %d of %d; partial vectors not all deleted)", done, total)
+	}
+	if len(deleted) == 0 {
+		return fmt.Sprintf("(target not recorded; re-embedded %d of %d; no partial vectors)", done, total)
+	}
+	quoted := make([]string, len(deleted))
+	for i, id := range deleted {
+		quoted[i] = fmt.Sprintf("%q", id)
+	}
+	return fmt.Sprintf("to %s (re-embedded %d of %d; partial vectors deleted)", strings.Join(quoted, ", "), done, total)
 }
 
 // buildQueryClosure binds the Runtime's store handle + resolved

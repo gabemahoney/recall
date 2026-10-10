@@ -1,18 +1,25 @@
 package upgrade
 
 // Unit tests for E15 t3.o7w.zn.r4.af — atomic flip, deferred old-vector
-// deletion, and startup orphan cleanup.
+// deletion, and startup orphan cleanup — and for the cancellation of an
+// upgrade whose config was reverted mid-flight (b.8cm).
 //
 // Coverage:
 //
 //   - Flip happy path: active model becomes newModelID; the durable
 //     upgrade_state singleton is cleared; the two writes land inside
 //     ONE real-table transaction (D2).
+//   - Nothing to flip (recorded active already equals newModelID,
+//     whatever the expected old): a finished upgrade, not a failure — Flip
+//     returns ErrNothingToFlip, clears upgrade_state and keeps the
+//     active model.
 //   - Flip guardrail failures never yield a mixed state — active
 //     model_id and upgrade_state row are BOTH byte-identical to their
-//     pre-Flip values on any error path.
+//     pre-Flip values on any error path. The wrong-direction guardrail
+//     (active is neither the expected old nor the new model) stays
+//     fatal: its error is never ErrNothingToFlip.
 //   - Argument guards: nil db, empty newModelID, expected-old
-//     mismatch, absent active, active-equals-new.
+//     mismatch, absent active.
 //   - Context cancellation before / during Flip is honoured; no
 //     partial state on cancel.
 //   - DeleteSupersededVectors removes exactly the target model's rows;
@@ -21,6 +28,12 @@ package upgrade
 //   - OrphanCleanup deletes every model_id != active on next startup;
 //     no-op when there are no stale rows OR the active model is unset;
 //     idempotent.
+//   - CancelPendingUpgrade clears upgrade_state, then deletes every
+//     vector not under the active model and names the models deleted;
+//     the active model and its vectors are untouched; idempotent. A
+//     failed clear deletes nothing and is not
+//     ErrAbandonedVectorsNotDeleted; a failed delete surfaces after the
+//     clear, wrapping both ErrAbandonedVectorsNotDeleted and its cause.
 //   - PauseBeforeFlipEnvVar gate: no-op when unset, releases when the
 //     file appears, ctx cancellation surfaces as an error.
 
@@ -29,6 +42,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -187,10 +201,11 @@ func TestFlip_ArgumentGuards(t *testing.T) {
 	}
 }
 
-// TestFlip_MismatchedExpectedOld_RollsBack pins the "recorded active
-// ≠ expected old" branch. Neither the active row nor the upgrade_state
-// singleton must change — that is the atomicity guarantee at the
-// guardrail level.
+// TestFlip_MismatchedExpectedOld_RollsBack pins the wrong-direction
+// guardrail: recorded active is neither the expected old nor the new
+// model. It stays fatal — the error is not the non-fatal
+// ErrNothingToFlip — and neither the active row nor the upgrade_state
+// singleton changes: the atomicity guarantee at the guardrail level.
 func TestFlip_MismatchedExpectedOld_RollsBack(t *testing.T) {
 	s := openFlipStore(t)
 	before := snapshotFlipState(t, s)
@@ -201,6 +216,9 @@ func TestFlip_MismatchedExpectedOld_RollsBack(t *testing.T) {
 	if err == nil {
 		t.Fatalf("mismatch accepted")
 	}
+	if errors.Is(err, ErrNothingToFlip) {
+		t.Fatalf("wrong-direction Flip returned ErrNothingToFlip (%v); want a fatal error", err)
+	}
 	after := snapshotFlipState(t, s)
 	if before != after {
 		t.Fatalf("state changed on rejected Flip: before=%+v after=%+v", before, after)
@@ -208,21 +226,37 @@ func TestFlip_MismatchedExpectedOld_RollsBack(t *testing.T) {
 }
 
 // TestFlip_ActiveEqualsNew_NothingToFlip pins the "recorded active
-// already equals newModelID" guardrail: nothing-to-flip is a bug
-// signal (caller routed wrong), not a silent no-op.
+// already equals newModelID" branch: nothing-to-flip is a finished
+// (or cancelled) upgrade — Flip returns the non-fatal ErrNothingToFlip
+// sentinel, clears the upgrade_state row, and leaves the active model
+// untouched. The branch is checked before the expected-old guardrail,
+// so a reached target never reads as a wrong direction whatever the
+// caller passes as the old model.
 func TestFlip_ActiveEqualsNew_NothingToFlip(t *testing.T) {
-	s := openFlipStore(t)
-	before := snapshotFlipState(t, s)
+	for _, tc := range []struct {
+		name        string
+		expectedOld string
+	}{
+		{"expected old is the active model", testkit.UpgradeFakeModelIDAlpha},
+		{"expected old is another model", "some-other-old"},
+		{"expected old left empty", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openFlipStore(t)
+			before := snapshotFlipState(t, s)
 
-	err := Flip(context.Background(), s.DB(),
-		testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDAlpha,
-	)
-	if err == nil {
-		t.Fatalf("Flip active==new accepted")
-	}
-	after := snapshotFlipState(t, s)
-	if before != after {
-		t.Fatalf("state changed on nothing-to-flip: before=%+v after=%+v", before, after)
+			err := Flip(context.Background(), s.DB(), tc.expectedOld, testkit.UpgradeFakeModelIDAlpha)
+			if !errors.Is(err, ErrNothingToFlip) {
+				t.Fatalf("Flip active==new: err = %v, want ErrNothingToFlip", err)
+			}
+			after := snapshotFlipState(t, s)
+			if after.active != before.active || after.ok != before.ok {
+				t.Fatalf("active changed on nothing-to-flip: before=%+v after=%+v", before, after)
+			}
+			if after.row != (availability.UpgradeStateRow{}) {
+				t.Fatalf("upgrade_state = %+v on nothing-to-flip; want cleared", after.row)
+			}
+		})
 	}
 }
 
@@ -555,6 +589,162 @@ func (f *failingVectorDeleter) DeleteEmbeddingsByModel(ctx context.Context, mode
 		return f.deleteFail
 	}
 	return nil
+}
+
+// -----------------------------------------------------------------------------
+// CancelPendingUpgrade — config reverted mid-upgrade (b.8cm)
+// -----------------------------------------------------------------------------
+
+// tModelGamma is a third model ID, neither the active (Alpha) model nor
+// the Beta upgrade target: an earlier abandoned upgrade's target, or a
+// config changed to a third model mid-upgrade.
+const tModelGamma = "upgrade-unit-model-gamma"
+
+// TestCancelPendingUpgrade_ClearsStateAndDeletesNonActiveVectors pins
+// the cancellation of an upgrade whose config was reverted to the
+// active model: the durable row is cleared, and the abandoned upgrade's
+// partial vectors (every model other than the active one) are deleted
+// and named, while the active model and its vectors stay byte-identical.
+// A second call finds nothing left to do.
+func TestCancelPendingUpgrade_ClearsStateAndDeletesNonActiveVectors(t *testing.T) {
+	cases := []struct {
+		name    string
+		partial []string // models holding partial, non-active vectors
+	}{
+		{"no re-embed batch committed", nil},
+		{"partial vectors under the abandoned target", []string{testkit.UpgradeFakeModelIDBeta}},
+		{"partial vectors under two abandoned targets", []string{testkit.UpgradeFakeModelIDBeta, tModelGamma}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := openFlipStore(t) // active Alpha, upgrade_state in progress
+			itemA := seedItemDB(t, s.DB(), "it-a", "a")
+			itemB := seedItemDB(t, s.DB(), "it-b", "b")
+			seedVecUnderModel(t, s, testkit.UpgradeFakeModelIDAlpha, itemA, 0)
+			seedVecUnderModel(t, s, testkit.UpgradeFakeModelIDAlpha, itemB, 1)
+			for i, mid := range tc.partial {
+				seedVecUnderModel(t, s, mid, itemA, 2+i)
+			}
+			alphaBefore := rowKeysByModel(t, s, testkit.UpgradeFakeModelIDAlpha)
+			state := availability.NewUpgradeStateWriter(s.DB())
+
+			deleted, err := CancelPendingUpgrade(ctx, s, state)
+			if err != nil {
+				t.Fatalf("CancelPendingUpgrade: %v", err)
+			}
+			want := slices.Sorted(slices.Values(tc.partial))
+			if got := slices.Sorted(slices.Values(deleted)); !slices.Equal(got, want) {
+				t.Errorf("deleted models = %q; want %q", got, want)
+			}
+			got := snapshotFlipState(t, s)
+			if !got.ok || got.active != testkit.UpgradeFakeModelIDAlpha {
+				t.Errorf("active = (%q, ok=%v); want (%q, true): cancelling never changes the active model",
+					got.active, got.ok, testkit.UpgradeFakeModelIDAlpha)
+			}
+			if got.row != (availability.UpgradeStateRow{}) {
+				t.Errorf("upgrade_state = %+v; want cleared", got.row)
+			}
+			for _, mid := range tc.partial {
+				if n := countRowsByModel(t, s, mid); n != 0 {
+					t.Errorf("%q rows = %d after cancel; want 0", mid, n)
+				}
+			}
+			if after := rowKeysByModel(t, s, testkit.UpgradeFakeModelIDAlpha); !slices.Equal(after, alphaBefore) {
+				t.Errorf("active-model rows changed: before=%q after=%q", alphaBefore, after)
+			}
+
+			again, err := CancelPendingUpgrade(ctx, s, state)
+			if err != nil || len(again) != 0 {
+				t.Errorf("second CancelPendingUpgrade = (%q, %v); want (none, nil)", again, err)
+			}
+		})
+	}
+}
+
+// TestCancelPendingUpgrade_Failures pins the argument guards and the
+// crash-safe order (clear the row, then delete), and how the error tells
+// the caller which step failed. A failed clear (or a guard) deletes
+// nothing and is not ErrAbandonedVectorsNotDeleted: the cancellation did
+// not take effect, so serve must stop and the next boot routes back to
+// cancel. A failed delete surfaces after the clear and wraps both
+// ErrAbandonedVectorsNotDeleted and its cause: the cancellation took
+// effect, serve logs it and carries on, and the next normal boot's
+// OrphanCleanup finishes the deletion.
+func TestCancelPendingUpgrade_Failures(t *testing.T) {
+	ctx := context.Background()
+	newDeleter := func(deleteFail error) *failingVectorDeleter {
+		return &failingVectorDeleter{
+			active:     testkit.UpgradeFakeModelIDAlpha,
+			activeOK:   true,
+			distinct:   []string{testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta},
+			deleteFail: deleteFail,
+		}
+	}
+
+	t.Run("nil arguments", func(t *testing.T) {
+		for name, call := range map[string]func() error{
+			"nil VectorDeleter": func() error {
+				_, err := CancelPendingUpgrade(ctx, nil, &recordingClearer{})
+				return err
+			},
+			"nil UpgradeStateClearer": func() error {
+				_, err := CancelPendingUpgrade(ctx, newDeleter(nil), nil)
+				return err
+			},
+		} {
+			if err := call(); err == nil || errors.Is(err, ErrAbandonedVectorsNotDeleted) {
+				t.Errorf("%s: err = %v; want a guard error that is not ErrAbandonedVectorsNotDeleted", name, err)
+			}
+		}
+	})
+
+	errClear := errors.New("injected clear failure")
+	errDelete := errors.New("injected delete failure")
+	for _, tc := range []struct {
+		name            string
+		clearErr        error
+		deleteErr       error
+		wantErr         error
+		wantAbandoned   bool // the error wraps ErrAbandonedVectorsNotDeleted
+		wantDeleteCalls int
+	}{
+		{"clear fails: nothing deleted", errClear, nil, errClear, false, 0},
+		{"delete fails: after the clear", nil, errDelete, errDelete, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			del := newDeleter(tc.deleteErr)
+			state := &recordingClearer{err: tc.clearErr}
+			deleted, err := CancelPendingUpgrade(ctx, del, state)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v; want it to wrap %v", err, tc.wantErr)
+			}
+			if got := errors.Is(err, ErrAbandonedVectorsNotDeleted); got != tc.wantAbandoned {
+				t.Errorf("errors.Is(%v, ErrAbandonedVectorsNotDeleted) = %v; want %v", err, got, tc.wantAbandoned)
+			}
+			if len(deleted) != 0 {
+				t.Errorf("deleted = %q; want none", deleted)
+			}
+			if state.calls != 1 {
+				t.Errorf("Clear calls = %d; want 1", state.calls)
+			}
+			if del.deleteCalls != tc.wantDeleteCalls {
+				t.Errorf("delete calls = %d; want %d", del.deleteCalls, tc.wantDeleteCalls)
+			}
+		})
+	}
+}
+
+// recordingClearer is a stub UpgradeStateClearer that counts Clear
+// calls and returns err.
+type recordingClearer struct {
+	err   error
+	calls int
+}
+
+func (c *recordingClearer) Clear() error {
+	c.calls++
+	return c.err
 }
 
 // -----------------------------------------------------------------------------

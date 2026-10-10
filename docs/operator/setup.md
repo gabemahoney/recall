@@ -4318,7 +4318,11 @@ On startup:
    [secrets file](#3c-secrets-file-and-admin) is read. A `rejected` or
    `insecure` admin secret writes one `recall serve:` line to stderr and
    serve runs on with admin disabled.
-4. The active model ID is initialized on a fresh state directory.
+4. The active model ID is initialized on a fresh state directory. Otherwise
+   `model_config.yaml` is compared with it: a changed model starts or resumes
+   an upgrade, and an unfinished upgrade whose `model_config.yaml` names the
+   active model again is cancelled (see the
+   [upgrade runbook](upgrade-and-availability.md#rolling-back-a-model-upgrade)).
 5. The legacy slackdump cold-start backfill is tried when the database holds
    no legacy Slack items (source `slack`; Slack connector items never have
    it). Without `slackdump`, as on every new install, serve logs one

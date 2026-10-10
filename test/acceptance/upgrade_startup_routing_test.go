@@ -13,6 +13,15 @@ package acceptance
 //     progress prefix. The Upgrade progress block is present with
 //     Done+Total accessible (Total=0 is legal — E15's upgrade engine
 //     has not counted yet; Task 2 lands the counting).
+//   - Config reverted mid-upgrade (b.8cm): an upgrade interrupted after
+//     its first re-embed batch, then model_config.yaml set back to the
+//     active model. The restart cancels the pending upgrade and serves
+//     on the active model: upgrade_state cleared, the abandoned
+//     target's partial vectors deleted, the active model's vectors
+//     intact, both surfaces answering with no upgrade signal. Resuming
+//     instead (the pre-fix routing) drove an upgrade to the model
+//     already active, which can never finish, so serve exited on every
+//     restart.
 //   - Never-wedge: mismatch + RECALL_FAKE_FAIL_AFTER_PROBE=1 arms a
 //     backend that responds to the loader's probe but subsequently
 //     refuses embed calls. Expected: the resident process either
@@ -38,6 +47,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -288,6 +298,97 @@ func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
 	id, ok := testkit.ReadActiveModelIDFromDB(t, store)
 	if !ok || id != modelID {
 		t.Errorf("post-init active-model ID = (%q, %v); want (%q, true)", id, ok, modelID)
+	}
+}
+
+// TestUpgrade_StartupRouting_ConfigRevertedMidUpgrade_CancelsAndServes
+// is the b.8cm regression: start an upgrade, set the config back to the
+// old model, restart serve. Serve must come up healthy on the old
+// (still active) model with no pending upgrade left. See the file
+// comment, "Config reverted mid-upgrade".
+func TestUpgrade_StartupRouting_ConfigRevertedMidUpgrade_CancelsAndServes(t *testing.T) {
+	t.Parallel()
+	const activeModel = testkit.UpgradeFakeModelIDAlpha
+	const abandonedModel = testkit.UpgradeFakeModelIDBeta
+
+	dir := t.TempDir()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	testkit.WithActiveModelInDB(t, dir, activeModel)
+	seed := testkit.SeedUpgradeCorpus(t, dir, ct, activeModel, buildDurableProgressCorpus(resumeCorpusSize))
+	wantTotal := seed.EmbeddingCount
+
+	// Start the upgrade to abandonedModel and hard-stop it after its
+	// first batch, leaving partial abandonedModel vectors behind.
+	testkit.WithConfigModel(t, dir, abandonedModel)
+	interruptUpgradeAfterFirstBatch(t, dir, abandonedModel, testkit.UpgradeFakeSeedBeta, wantTotal)
+	insp := testkit.OpenStateForInspection(t, dir)
+	if n := testkit.CountEmbeddingsByModel(t, insp.DB())[abandonedModel]; n == 0 {
+		t.Fatalf("no %q vectors after the interrupted first batch; the revert would have no partial vectors to delete",
+			abandonedModel)
+	}
+
+	// The operator reverts the config; serve restarts.
+	testkit.WithConfigModel(t, dir, activeModel)
+	h, err := testkit.StartServe(t, testkit.ServeOptions{
+		StateDir:         dir,
+		ReadinessTimeout: resumePhaseBudget,
+		Env: []string{
+			fake.EnvFakeModelID + "=" + activeModel,
+			fake.EnvFakeBasisSeed + "=" + fmt.Sprintf("0x%016x", testkit.UpgradeFakeSeedAlpha),
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartServe after the config revert: %v", err)
+	}
+
+	// No pending upgrade: the row is cleared, the active model never
+	// changed, and only its vectors remain.
+	if row := testkit.ReadUpgradeStateRow(t, insp.DB()); row.InProgress {
+		t.Errorf("upgrade_state after the restart = %+v; want cleared", row)
+	}
+	if got, ok := testkit.ReadActiveModelIDFromDB(t, insp); !ok || got != activeModel {
+		t.Errorf("active model = (%q, %v); want (%q, true)", got, ok, activeModel)
+	}
+	counts := testkit.CountEmbeddingsByModel(t, insp.DB())
+	if counts[activeModel] != wantTotal || len(counts) != 1 {
+		t.Errorf("vector counts by model = %v; want only {%q: %d} (partial %q vectors deleted, active vectors intact)",
+			counts, activeModel, wantTotal, abandonedModel)
+	}
+
+	// Healthy: serve answers status on both surfaces (MCP from the
+	// resident process), query operational, no upgrade signal.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	statuses, err := testkit.Status(ctx, h)
+	if err != nil {
+		t.Fatalf("status after the restart: %v\n--- serve output ---\n%s", err, h.Output.String())
+	}
+	for surface, s := range statuses {
+		if s.Query.State != availability.StateOperational {
+			t.Errorf("%s: Query.State = %q (reason %q); want %q",
+				surface, s.Query.State, s.Query.Reason, availability.StateOperational)
+		}
+		if strings.Contains(s.Query.Reason, availability.ReasonUpgradeInProgress) ||
+			strings.Contains(s.Ingest.Reason, availability.ReasonUpgradeInProgress) {
+			t.Errorf("%s: reasons (query %q, ingest %q) carry the upgrade signal; want none",
+				surface, s.Query.Reason, s.Ingest.Reason)
+		}
+		if s.Upgrade != nil && s.Upgrade.InProgress {
+			t.Errorf("%s: Upgrade = %+v; want no upgrade in progress", surface, *s.Upgrade)
+		}
+	}
+
+	// The operator is told the upgrade was cancelled and which target
+	// was abandoned.
+	out := h.Output.String()
+	if !strings.Contains(out, "cancelled pending upgrade") || !strings.Contains(out, strconv.Quote(abandonedModel)) {
+		t.Errorf("serve output does not report the cancelled upgrade to %q", abandonedModel)
+	}
+	if t.Failed() {
+		t.Logf("--- serve output ---\n%s", out)
 	}
 }
 

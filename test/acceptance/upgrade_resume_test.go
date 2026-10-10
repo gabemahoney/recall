@@ -150,11 +150,6 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	llmSrv := startFakeLlamaServer(t)
 	seedHex := fmt.Sprintf("0x%016x", newSeed)
 
-	// A path that will NEVER exist — the PauseAfter gate polls this
-	// path; a missing file means "stay parked". Living under
-	// t.TempDir() means no other test can accidentally create it.
-	neverUnblock := filepath.Join(dir, "does-not-exist-ever")
-
 	// Persistent call-log file, shared across both subprocess runs
 	// so the union assertion (each corpus entry embedded exactly
 	// once across the interrupt+resume boundary) has something to
@@ -162,48 +157,15 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	callLog := filepath.Join(dir, "embed-call-log.txt")
 
 	// -----------------------------------------------------------------
-	// Phase 1: launch → interrupt after the first batch commits.
+	// Phase 1: launch → interrupt after the first batch commits. The
+	// post-kill durable row (InProgress, Done=32, Total=41) is the
+	// "interrupt point" the resume run must respect.
 	// -----------------------------------------------------------------
-	phase1Ctx, phase1Cancel := context.WithTimeout(context.Background(), resumePhaseBudget)
-	defer phase1Cancel()
-
-	phase1Env := []string{
-		fake.EnvFakeModelID + "=" + newModel,
-		fake.EnvFakeBasisSeed + "=" + seedHex,
-		fake.EnvFakePauseAfterN + "=1",
-		fake.EnvFakeUnblockFile + "=" + neverUnblock,
-		fake.EnvFakeCallLogFile + "=" + callLog,
-		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
-	}
-	phase1Cmd, phase1Buf, _, _ := startServe(t, phase1Ctx, dir, phase1Env...)
-	phase1Done := make(chan error, 1)
-	go func() { phase1Done <- phase1Cmd.Wait() }()
-
+	interruptUpgradeAfterFirstBatch(t, dir, newModel, newSeed, wantTotal,
+		fake.EnvFakeCallLogFile+"="+callLog,
+		config.LLMEndpointEnvVar+"="+llmSrv.URL,
+	)
 	insp := testkit.OpenStateForInspection(t, dir)
-	waitForDurableDone(t, phase1Ctx, insp.DB(), resumeInterruptExpectedDone, wantTotal, phase1Done, phase1Buf)
-
-	// Kill the resident subprocess. SIGKILL not SIGTERM so we
-	// exercise "hard-stopped mid-upgrade" — a graceful drain would
-	// let the pause gate exit cleanly, which is not what the resume
-	// contract is testing.
-	if err := phase1Cmd.Process.Kill(); err != nil {
-		t.Fatalf("kill phase-1 subprocess: %v", err)
-	}
-	<-phase1Done
-
-	// Post-kill durable state: InProgress=true, Done=32, Total=41.
-	// This is the "interrupt point" the resume run must respect.
-	killRow := testkit.ReadUpgradeStateRow(t, insp.DB())
-	if !killRow.InProgress {
-		t.Fatalf("post-kill row: InProgress=false; want true (row must survive an interrupt)")
-	}
-	if killRow.Done != resumeInterruptExpectedDone {
-		t.Fatalf("post-kill row: Done=%d; want %d (durable progress must not regress on kill)",
-			killRow.Done, resumeInterruptExpectedDone)
-	}
-	if killRow.Total != wantTotal {
-		t.Fatalf("post-kill row: Total=%d; want %d", killRow.Total, wantTotal)
-	}
 
 	// -----------------------------------------------------------------
 	// Phase 2: restart → resume → complete. No pause, no slow.
@@ -484,6 +446,52 @@ func assertExactlyOnceCallLog(t *testing.T, path string, items []testkit.Upgrade
 		}
 	}
 	_ = wantTotal // wantTotal (items+chunk) is left in the signature for future assertions that key on it.
+}
+
+// interruptUpgradeAfterFirstBatch hard-stops an upgrade after its first
+// re-embed batch. dir's DB records the old model as active over a corpus
+// of wantTotal entries and its model_config.yaml names newModel. Serve
+// starts with the fake embedder serving newModel (basis seed newSeed)
+// and its second Embed call held on a pause gate that never opens (a
+// path under dir no test creates), so the first batch's progress is
+// durable and the second batch never lands. Once the durable row shows
+// Done == resumeInterruptExpectedDone, serve is SIGKILLed: a SIGTERM's
+// graceful drain would let the held call exit cleanly, which is not a
+// hard stop mid-upgrade. Fails the test unless the row survives the kill
+// as (InProgress, Done=resumeInterruptExpectedDone, Total=wantTotal).
+// extraEnv is appended to serve's environment.
+func interruptUpgradeAfterFirstBatch(t *testing.T, dir, newModel string, newSeed uint64, wantTotal int, extraEnv ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), resumePhaseBudget)
+	defer cancel()
+	env := append([]string{
+		fake.EnvFakeModelID + "=" + newModel,
+		fake.EnvFakeBasisSeed + "=" + fmt.Sprintf("0x%016x", newSeed),
+		fake.EnvFakePauseAfterN + "=1",
+		fake.EnvFakeUnblockFile + "=" + filepath.Join(dir, "does-not-exist-ever"),
+	}, extraEnv...)
+	cmd, buf, _, _ := startServe(t, ctx, dir, env...)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	insp := testkit.OpenStateForInspection(t, dir)
+	waitForDurableDone(t, ctx, insp.DB(), resumeInterruptExpectedDone, wantTotal, done, buf)
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill the interrupted upgrade's serve: %v", err)
+	}
+	<-done
+
+	row := testkit.ReadUpgradeStateRow(t, insp.DB())
+	if !row.InProgress {
+		t.Fatalf("post-kill row: InProgress=false; want true (row must survive an interrupt)")
+	}
+	if row.Done != resumeInterruptExpectedDone {
+		t.Fatalf("post-kill row: Done=%d; want %d (durable progress must not regress on kill)",
+			row.Done, resumeInterruptExpectedDone)
+	}
+	if row.Total != wantTotal {
+		t.Fatalf("post-kill row: Total=%d; want %d", row.Total, wantTotal)
+	}
 }
 
 // waitForDurableDone polls the upgrade_state row every

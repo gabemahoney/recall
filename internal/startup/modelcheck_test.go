@@ -11,14 +11,19 @@ package startup_test
 //   - the DB's recorded active model ID (via ActiveModelStore);
 //   - the durable upgrade-state row (via UpgradeStateReader).
 //
-// It classifies the boot into exactly one of four routes:
+// It classifies the boot into exactly one of five routes:
 //
-//   1. KindResumeUpgrade  — durable in_progress flag set. Priority
-//                            over every other signal; progress
-//                            (Done/Total) MUST be preserved in the
-//                            returned Decision so the caller does not
-//                            reset it. The routing decision itself
-//                            performs NO writes.
+//   1. Durable in_progress flag set — priority over every other
+//      signal; progress (Done/Total) MUST be preserved in the returned
+//      Decision so the caller does not reset it, and the routing
+//      decision itself performs NO writes:
+//      a. KindCancelUpgrade — config names the recorded active model:
+//                             the operator reverted the config
+//                             mid-upgrade (b.8cm); the caller cancels
+//                             the pending upgrade.
+//      b. KindResumeUpgrade — config names any other model (the
+//                             upgrade's target, or a third model; the
+//                             engine tells the two apart).
 //   2. KindFirstRunInit    — no recorded active model. DecideStartup
 //                            writes configModelID as the initial
 //                            active ID via ActiveModelStore.
@@ -43,9 +48,10 @@ package startup_test
 //   - Mismatch tests assert (Kind==KindUpgrade, PriorActiveModelID
 //     names the OLD id, ConfigModelID names the NEW id) so the caller
 //     has the exact evidence to write (in_progress=true, done=0).
-//   - Resume tests assert (Kind==KindResumeUpgrade,
-//     Decision.UpgradeState.Done preserves the fake reader's Done).
-//     A destructive rewrite by DecideStartup would zero this value.
+//   - In-progress tests assert (Kind==KindResumeUpgrade or
+//     KindCancelUpgrade, Decision.UpgradeState.Done preserves the fake
+//     reader's Done). A destructive rewrite by DecideStartup would zero
+//     this value.
 //
 // # In-memory fakes only
 //
@@ -279,91 +285,67 @@ func TestDecideStartup_FirstRun_ActiveIDWriteFailurePropagates(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// Route 4: durable in-progress flag → resume without progress reset.
+// Route 4: durable in-progress flag → cancel or resume, by config.
 //
-// The Decision.UpgradeState.Done value MUST equal the reader's Done —
-// a rewrite by DecideStartup (or a zeroing on the way out) would cost
-// the operator the progress they last saw on the status surface.
+// A config naming the recorded active model means the operator reverted
+// it mid-upgrade (b.8cm): routing to resume would drive an upgrade to
+// the model already active, which can never finish, so the route is
+// cancel. Any other config resumes. Either way the Decision carries the
+// reader's Done/Total unchanged — a rewrite by DecideStartup (or a
+// zeroing on the way out) would cost the operator the progress they
+// last saw on the status surface — and nothing is written.
 // -----------------------------------------------------------------------
 
-func TestDecideStartup_ResumeUpgrade_PreservesDoneProgress(t *testing.T) {
+func TestDecideStartup_InProgress_CancelsOnRevertedConfigElseResumes(t *testing.T) {
 	const (
 		priorDone  = 42
 		priorTotal = 100
+		// thirdModel stands for a config changed mid-upgrade to a model
+		// that is neither the active one nor the upgrade's target.
+		thirdModel = "startup-unit-third-model"
 	)
-	store := &fakeActiveStore{
-		id:    testkit.UpgradeFakeModelIDAlpha, // old (still recorded)
-		hasID: true,
+	cases := []struct {
+		name     string
+		active   string // "" = no recorded active model
+		config   string
+		wantKind startup.DecisionKind
+	}{
+		{"config reverted to the active model cancels",
+			testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDAlpha, startup.KindCancelUpgrade},
+		{"config names the upgrade's target resumes",
+			testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, startup.KindResumeUpgrade},
+		{"config names a third model resumes",
+			testkit.UpgradeFakeModelIDAlpha, thirdModel, startup.KindResumeUpgrade},
+		{"no recorded active model resumes, never cancels",
+			"", testkit.UpgradeFakeModelIDAlpha, startup.KindResumeUpgrade},
 	}
-	reader := &fakeUpgradeReader{
-		row: availability.UpgradeStateRow{
-			InProgress: true,
-			Done:       priorDone,
-			Total:      priorTotal,
-		},
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeActiveStore{id: tc.active, hasID: tc.active != ""}
+			reader := &fakeUpgradeReader{
+				row: availability.UpgradeStateRow{InProgress: true, Done: priorDone, Total: priorTotal},
+			}
 
-	// Config here happens to be the new model — the resume path is
-	// keyed on the durable flag, not on config comparison.
-	d, err := startup.DecideStartup(
-		context.Background(),
-		testkit.UpgradeFakeModelIDBeta,
-		store,
-		reader,
-	)
-	if err != nil {
-		t.Fatalf("DecideStartup: %v", err)
-	}
-	if d.Kind != startup.KindResumeUpgrade {
-		t.Fatalf("Kind = %v; want KindResumeUpgrade", d.Kind)
-	}
-	if d.UpgradeState.Done != priorDone {
-		t.Errorf("UpgradeState.Done = %d; want %d (progress must NOT be reset)",
-			d.UpgradeState.Done, priorDone)
-	}
-	if d.UpgradeState.Total != priorTotal {
-		t.Errorf("UpgradeState.Total = %d; want %d", d.UpgradeState.Total, priorTotal)
-	}
-	if !d.UpgradeState.InProgress {
-		t.Errorf("UpgradeState.InProgress = false; want true on resume")
-	}
-	if store.setCalls != 0 {
-		t.Errorf("SetActiveModelID calls = %d; want 0 on resume "+
-			"(active-ID flip is the upgrade engine's job at completion)",
-			store.setCalls)
-	}
-}
-
-// TestDecideStartup_ResumeUpgrade_TakesPrecedenceOverConfigMatch pins
-// the priority rule: even when the config happens to match the DB's
-// recorded active ID, a set durable in_progress flag still routes to
-// resume. Rationale: the operator may have flipped the config back
-// mid-upgrade, but the durable flag is the truth about "an upgrade is
-// in flight" — writes are still gated until the engine clears it.
-func TestDecideStartup_ResumeUpgrade_TakesPrecedenceOverConfigMatch(t *testing.T) {
-	store := &fakeActiveStore{
-		id:    testkit.UpgradeFakeModelIDAlpha,
-		hasID: true,
-	}
-	reader := &fakeUpgradeReader{
-		row: availability.UpgradeStateRow{InProgress: true, Done: 7, Total: 11},
-	}
-
-	d, err := startup.DecideStartup(
-		context.Background(),
-		testkit.UpgradeFakeModelIDAlpha, // config MATCHES DB
-		store,
-		reader,
-	)
-	if err != nil {
-		t.Fatalf("DecideStartup: %v", err)
-	}
-	if d.Kind != startup.KindResumeUpgrade {
-		t.Fatalf("Kind = %v; want KindResumeUpgrade (durable flag wins over match)", d.Kind)
-	}
-	if d.UpgradeState.Done != 7 || d.UpgradeState.Total != 11 {
-		t.Errorf("progress not preserved: got Done=%d Total=%d; want 7/11",
-			d.UpgradeState.Done, d.UpgradeState.Total)
+			d, err := startup.DecideStartup(context.Background(), tc.config, store, reader)
+			if err != nil {
+				t.Fatalf("DecideStartup: %v", err)
+			}
+			if d.Kind != tc.wantKind {
+				t.Fatalf("Kind = %v; want %v", d.Kind, tc.wantKind)
+			}
+			if d.ConfigModelID != tc.config || d.PriorActiveModelID != tc.active {
+				t.Errorf("IDs = (config %q, prior active %q); want (%q, %q)",
+					d.ConfigModelID, d.PriorActiveModelID, tc.config, tc.active)
+			}
+			want := availability.UpgradeStateRow{InProgress: true, Done: priorDone, Total: priorTotal}
+			if d.UpgradeState != want {
+				t.Errorf("UpgradeState = %+v; want %+v (progress must NOT be reset)", d.UpgradeState, want)
+			}
+			if store.setCalls != 0 {
+				t.Errorf("SetActiveModelID calls = %d; want 0 (routing an in-progress upgrade writes nothing)",
+					store.setCalls)
+			}
+		})
 	}
 }
 
@@ -427,6 +409,7 @@ func TestDecisionKind_String_CoversAllRoutes(t *testing.T) {
 		{startup.KindFirstRunInit, "first-run-init"},
 		{startup.KindUpgrade, "upgrade"},
 		{startup.KindResumeUpgrade, "resume-upgrade"},
+		{startup.KindCancelUpgrade, "cancel-upgrade"},
 	}
 	for _, c := range cases {
 		if got := c.k.String(); got != c.want {
