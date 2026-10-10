@@ -222,7 +222,7 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 
 Bridge a stdio MCP client to the `recall serve` MCP surface at
 `127.0.0.1:<--mcp-port>`. The bridge serves the MCP surface over its own
-stdin/stdout and forwards every tool call to the resident process, so a
+stdin/stdout and forwards tool calls to the resident process, so a
 standard stdio MCP client drives the same eight tools against live resident
 state. The bridge carries no tool logic of its own:
 
@@ -237,7 +237,10 @@ state. The bridge carries no tool logic of its own:
   `_meta` to the result (see **Protocol revisions** below). When the bridge
   and serve are different builds, the bridge still lists its own build's
   tools and serve decides what it accepts: a tool serve does not have gets
-  serve's unknown-tool error.
+  serve's unknown-tool error. Two `tools/call` results come from the bridge
+  itself, never by tool name: the unavailable tool error while serve cannot
+  be reached (see **Availability** below), and the oversized-call refusal
+  for a call too large to forward (see **Request size** below).
 
 | Flag | Default | Notes |
 |------|---------|-------|
@@ -275,8 +278,9 @@ recall: mcp-stdio: the declared caller cannot be sent in the X-Recall-Principal 
 `--mcp-port` given to `recall serve`. There is no ephemeral
 port support and no port file: an ephemeral serve port cannot be discovered, so
 both commands must be given the same explicit port. A bridge whose port no
-serve listens on never attaches: every tool call gets the unavailable tool
-error below.
+serve listens on never attaches: every forwarded tool call gets the
+unavailable tool error below. A call too large to forward gets the
+oversized-call refusal instead (see **Request size** below).
 
 **Availability.** The bridge never exits because `recall serve` is
 unreachable: not at start, not mid-session, not after any deadline. It can be
@@ -285,8 +289,8 @@ restarts, and its stdio client never has to reconnect.
 
 - **Start.** The bridge serves stdin/stdout at once, whether or not serve is
   running, and answers `initialize`, `server/discover` and `tools/list`
-  itself. It contacts serve only from the first `tools/call` on.
-- **Attaching.** The first `tools/call` starts a background loop that attaches
+  itself. It contacts serve only from the first forwarded `tools/call` on.
+- **Attaching.** The first forwarded `tools/call` starts a background loop that attaches
   to serve and keeps it attached until the bridge exits. A failed attempt is
   retried after 250 ms, the wait doubling up to 5 s, so a serve that comes up
   is attached within 5 s, or at once when a tool call asks. An attempt that
@@ -294,7 +298,7 @@ restarts, and its stdio client never has to reconnect.
   TCP on the port but never answers is reported like any other failure. Its
   connection is not dropped: the next attempt waits on that same connection
   rather than opening another, so at most one is ever under way.
-- **Serve down.** A `tools/call` made while no session is attached waits at
+- **Serve down.** A forwarded `tools/call` made while no session is attached waits at
   most about 3 s for an attempt, then returns a tool result with `isError`
   set (a tool error, not a JSON-RPC error, so the model sees it and can call
   again):
@@ -329,6 +333,26 @@ restarts, and its stdio client never has to reconnect.
   `--principal-env` (see [Caller declaration](#caller-declaration)), or a bad
   flag or argument.
 
+**Request size.** The bridge reads stdin frames of any size. Before it
+forwards a `tools/call`, it measures the request it would send to serve and
+checks it against the same 16 MiB (16777216-byte) limit serve enforces (the
+**Request size limit** of the Streamable HTTP transport, under
+[MCP tools](#mcp-tools)). The limit applies to that forwarded request, not to
+the stdin frame. The measure can exceed the request actually sent by a few
+hundred bytes, so a call within that margin of the limit is refused although
+serve would have accepted it. A call over the limit gets a tool result with
+`isError` set (a tool error, not a JSON-RPC error), as the unavailable error
+does:
+
+```
+MCP request too large: the limit is 16777216 bytes
+```
+
+Such a call is not forwarded: it starts no attach, never contacts serve (not
+even as the bridge's first call), writes no `query_log` or `invocation_log`
+row and writes no stderr line. The session continues, and the next call is
+handled as usual.
+
 **Protocol revisions.** Over stdio the bridge speaks MCP protocol revisions
 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, the five its
 `server/discover` lists:
@@ -336,7 +360,8 @@ restarts, and its stdio client never has to reconnect.
 - **2026-07-28.** The client names the revision in each request's `_meta`
   and sends no `initialize`. Every result carries `resultType: "complete"`,
   which this revision requires: `server/discover`, `tools/list`, serve's
-  tool results and tool errors, and the bridge's own unavailable tool error.
+  tool results and tool errors, and the bridge's own tool errors: the
+  unavailable error and the oversized-call refusal.
   Each of these results also names the bridge in its `_meta`, under the key
   `io.modelcontextprotocol/serverInfo`, as
   `{"name":"recall-mcp-stdio","version":"1"}`. Beyond these two fields,
@@ -345,7 +370,9 @@ restarts, and its stdio client never has to reconnect.
   error with no result.
 - **Older revisions.** A client that sends `initialize` gets the revision it
   asks for when it is one of the four older ones, and 2025-11-25 otherwise.
-  Tool results come back as serve returned them, with no `resultType`.
+  Tool results come back as serve returned them, with no `resultType`, and
+  the bridge's own tool errors (unavailable and oversized-call) carry no
+  `resultType` either.
 
 The Streamable HTTP surface of `recall serve` does not speak 2026-07-28 (see
 [MCP tools](#mcp-tools)); a client that needs it attaches through the bridge.
@@ -2325,9 +2352,38 @@ The MCP surface is served over two transports:
   ones its `server/discover` lists; any other request made under 2026-07-28
   gets the unsupported-protocol-version error (`-32022`) naming them, so the
   client falls back to `initialize`.
+
+  **Request size limit.** The listener accepts MCP request bodies of up to
+  16 MiB (16777216 bytes); a body of exactly that size is accepted. A larger
+  body gets HTTP 413 with a `Content-Type` of `application/json` and a
+  JSON-RPC error with code `-32600` (Invalid Request). For a request whose
+  `id` was `7`:
+
+  ```json
+  {"jsonrpc":"2.0","id":7,"error":{"code":-32600,"message":"MCP request too large: the limit is 16777216 bytes"}}
+  ```
+
+  The error carries the request's own `id`, verbatim, when serve can read it
+  unambiguously: the body is a single JSON object whose top-level `id` is a
+  string or number and appears within the bytes serve reads. Those are the
+  first 64 KiB of a body whose declared `Content-Length` is over the limit,
+  and up to the limit plus one byte of any other body (chunked or of unknown
+  length included). In every other case the `id` is `null`: a batch array,
+  an absent `id`, an `id` that is not a string or number, an `id` past the
+  bytes read, and any request that declares a length over the limit with
+  `Expect: 100-continue`, which is refused before any of its body is read.
+  With the `id` echoed, an MCP client such as one built on the go-sdk
+  matches the error to its call, shows the message and keeps the session;
+  with a `null` `id`, a go-sdk client reports a bare
+  `Request Entity Too Large` and closes the session.
+
+  A refused body is not dispatched to any tool, so it writes no `query_log`
+  or `invocation_log` row. Requests without a body (the standalone stream
+  `GET` and the closing `DELETE`) are not affected.
 - **The `recall mcp-stdio` bridge**, which serves the same tools over
   stdin/stdout for stdio MCP clients, revision 2026-07-28 included, and
-  forwards every tool call to that loopback listener (see
+  forwards tool calls to that loopback listener, except a call too large for
+  the request size limit above, which it answers itself (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
 Both transports carry the same eight tools via the official

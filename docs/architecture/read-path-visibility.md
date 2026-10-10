@@ -733,9 +733,12 @@ instead of a decision (below).
   visibility) and `score-probe` (an operator scoring tool over a
   corpus it seeds itself, with no caller and no connector deployment).
 
-The stdio MCP transport is a bridge that forwards every tool call to
-the serve process, so it reaches the same serve closures and holds no
-visibility logic. Both surfaces reach the same core entry points, as
+The stdio MCP transport is a bridge that forwards tool calls to the
+serve process, so it reaches the same serve closures and holds no
+visibility logic. The only calls it answers itself (serve unreachable,
+or a request over serve's size limit) never reach serve and return no
+message data, so they bypass no read gate. Both surfaces reach the
+same core entry points, as
 [Surface parity](engineering-best-practices.md#surface-parity)
 requires.
 

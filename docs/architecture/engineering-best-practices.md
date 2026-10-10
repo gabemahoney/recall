@@ -38,8 +38,33 @@ same core package. `mcp.Tools()` is the one source of the advertised tool
 descriptors: serve registers exactly those, and the `recall mcp-stdio` bridge
 advertises the same list from its own binary without asking serve, so the two
 `tools/list` answers are identical for one build and the bridge can answer
-while serve is down. The bridge forwards every `tools/call` by name and never
-rejects a tool name itself; serve stays the authority on what it accepts.
+while serve is down. The bridge forwards `tools/call` by name and never
+rejects a tool name itself; serve stays the authority on tool names and
+arguments. The bridge answers a call itself only for reasons that have
+nothing to do with which tool it names: serve is unreachable (the unavailable
+error), or the request it would forward exceeds serve's request size limit
+(the oversized-call refusal, with serve's limit and message). The bridge
+refuses before forwarding, although serve's own refusal would reach its SDK
+client as a call error: no body over the limit is sent upstream, an
+oversized first call never dials serve, and the caller gets an ordinary tool
+error, labelled per protocol revision like any other.
+
+Serve owns its request size check: it reads and checks each body before the
+go-sdk's Streamable HTTP handler sees it, and the SDK's own body limit stays
+disabled. The SDK's check answers with a plain-text 413 that an MCP client
+surfaces as a bare transport failure; serve's answers with a JSON-RPC error
+that names the limit. Do not re-enable the SDK limit. Serve's error echoes the
+request's JSON-RPC `id` when it can read one unambiguously from the bytes it
+has read, and is `null` otherwise (always for a body declared over the limit
+with `Expect: 100-continue`, which serve refuses unread so the client does
+get the 413). The echo matters: a go-sdk client drops an error with a `null`
+`id`, reports a bare `Request Entity Too Large` and closes the session, but
+matches an echoed one to its call, shows the message and keeps the session.
+Serve and the bridge read the limit and the message from `internal/mcp`, so
+they cannot drift. The caller-facing figure and message are in
+[docs/reference/surfaces.md](../reference/surfaces.md#mcp-tools) (the
+Streamable HTTP **Request size limit**).
+
 Under MCP revision 2026-07-28 the bridge labels each tool result
 `resultType: "complete"` itself, because go-sdk v1.8.0 sets `resultType` only
 inside its own tool dispatch, which the forwarding middleware bypasses (go-sdk

@@ -4705,13 +4705,16 @@ empty, whitespace-only or missing value writes no row anywhere.
 opens the state directory's database, creating and migrating it when
 absent, and `make install` runs this step before any database may exist.
 
-**Three pre-dispatch MCP cases produce no row.** A malformed JSON-RPC frame, a
+**Four pre-dispatch MCP cases produce no row.** A malformed JSON-RPC frame, a
 call to an unknown JSON-RPC method (a method name the server does not implement,
 e.g. `no/such/method` — the well-known methods `initialize`, `tools/list`, and
-`tools/call` are all served normally), and a `tools/call` whose params fail to
+`tools/call` are all served normally), a `tools/call` whose params fail to
 unmarshal (the SDK screens the request shape before the receiving middleware, and
-the stdio bridge rejects it locally without forwarding) are turned away before the
-dispatch hook observes them, so none writes an `invocation_log` row.
+the stdio bridge rejects it locally without forwarding), and a request over the
+MCP request size limit (refused by serve, or by the stdio bridge before
+forwarding; see [MCP tools](../reference/surfaces.md#mcp-tools)) are turned
+away before the dispatch hook observes them, so none writes an `invocation_log`
+row.
 
 **Absence is ambiguous.** A rejection that produced no row can mean any of five
 things and the table cannot distinguish them: logging was off (`RECALL_QUERY_LOG`
