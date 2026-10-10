@@ -161,7 +161,7 @@ func assertUnixDialFails(t *testing.T, label, path string) {
 // closed listener's descriptor until its child execs, so the dial
 // would connect.
 func TestMCPStaleSocket_UnixInode(t *testing.T) {
-	stateDir := prepareStateDir(t)
+	stateDir := prepareShortStateDir(t)
 	stalePath := filepath.Join(stateDir, legacySocketFileName)
 
 	placeStaleUnixSocket(t, stalePath)
@@ -172,6 +172,28 @@ func TestMCPStaleSocket_UnixInode(t *testing.T) {
 	assertUnixDialFails(t, "pre-start", stalePath)
 
 	runStaleSocketScenario(t, stateDir, stalePath, before)
+}
+
+// prepareShortStateDir is prepareStateDir in a dir with a short path, for
+// a test that binds a unix socket in the state dir. A socket path holds at
+// most 107 bytes, and t.TempDir's
+// <$TMPDIR>/recall-tmp/proc-<n>/TestMCPStaleSocket_UnixInode<n>/001
+// (testkit/proctmp, b.hwb) leaves only a few to spare under a long
+// $TMPDIR; this path is about 30 bytes shorter. The dir is in the
+// process's proctmp instance like any other temp dir and is removed when
+// the test ends.
+func prepareShortStateDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "s")
+	if err != nil {
+		t.Fatalf("make state dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	h := testkit.Load(t, testkit.Options{StateDir: dir})
+	if err := h.Close(); err != nil {
+		t.Fatalf("testkit.Handle.Close: %v", err)
+	}
+	return h.StateDir
 }
 
 // TestMCPStaleSocket_PlainFile is the hostile-case variant: instead of

@@ -454,6 +454,63 @@ such a host until the disk is full.
 - **Every `os.MkdirTemp` must have an owner that removes it** — `t.Cleanup`,
   a package `TestMain` that removes after `m.Run()`, or a `defer`. A
   per-invocation random dir with no remover is a leak, full stop.
+- **Every test process gets a private, reaped temp dir (`testkit/proctmp`).**
+  An owner runs only if the process lives to run it: a `go test -timeout`
+  panic exits without running `t.Cleanup`, `t.TempDir` removal, a `defer` or
+  `TestMain`'s removal, and a kill or a reboot ends the process outright. Its
+  `Test<Name><random>` and `os.MkdirTemp` dirs would stay in `$TMPDIR` for
+  good. So when `proctmp` initializes (before `TestMain` and any test), it
+  claims an instance `<base>/recall-tmp/proc-<random>/` for the process,
+  where `<base>` is the temp dir the process started with (`proctmp.Base()`).
+  The process owns it through `LOCK_EX` on the sibling
+  `proc-<random>.lock`, held until it exits, and `TMPDIR` (and `GOTMPDIR`,
+  only when already set) points at it, so `t.TempDir`,
+  `os.MkdirTemp("", ...)` and every child that inherits the environment
+  write inside it. `proctmp` then reaps every instance in
+  `<base>/recall-tmp` whose lock it can take without blocking (its owner has
+  exited): whatever a dead process left is removed by the next recall test
+  process to start. A process that exits normally has removed its own temp
+  dirs; its empty instance and lock file stay until that next process. A
+  test binary started with another process's instance as `TMPDIR` (a
+  re-executed child) claims a sibling instance in the same `recall-tmp`,
+  not a nested one. If the claim fails, the process prints one `proctmp:`
+  line to stderr and runs on with `TMPDIR` unchanged; its temp dirs are then
+  not reaped if it dies. Temp paths are up to 27 bytes longer than under
+  the bare `$TMPDIR`, which matters for a unix socket (at most 107 bytes of
+  path): a test that binds one in a temp dir keeps that dir's path short
+  (`prepareShortStateDir` in `test/acceptance/mcp_stale_socket_test.go`).
+- **Every test package links `proctmp`, and only test code does.** `testkit`
+  imports it, which covers every test package that imports `testkit`. A
+  test package that does not import `testkit` blank-imports
+  `github.com/gabemahoney/recall/testkit/proctmp` from an untagged
+  `_test.go` file. `TestProctmp_EveryTestPackageLinksIt`
+  (`testkit/proctmp_coverage_test.go`) fails on any test directory with no
+  untagged `_test.go` file importing `testkit` or `testkit/proctmp`
+  directly; a tagged file or a transitive import does not count.
+  `TestProctmp_LinkedOnlyIntoTests` (same file) fails if no untagged
+  non-test file of `testkit` imports `proctmp`, if a non-test package other
+  than `testkit` imports `proctmp`, or if a program (`package main`) links
+  `testkit` or `proctmp` through any chain of the module's packages; the
+  failure names the chain. It follows the imports of the module's non-test
+  files, tagged ones included, since a build with their tags links them. A
+  non-test package may import `testkit` only if no program links it, as with
+  a helper that only tests import. The check is transitive because a
+  direct-import rule misses chains: a `testkit` subpackage that `testkit`
+  does not import can import `testkit` without a cycle, and a program's
+  helper importing that subpackage would link `proctmp` into the program.
+  Linked into a program, `proctmp` would point that program's `TMPDIR` at a
+  dir the next recall test process reaps.
+- **Anything that must outlive the process goes under `proctmp.Base()`,
+  never `os.TempDir()`.** In a test process `os.TempDir()` is the process's
+  instance, removed once the process has exited.
+- **The go command's `go-build*` work dir is not reaped.** `go test`
+  creates it in the original `$TMPDIR` before any test binary starts and
+  removes it when it exits, so it leaks only when the go command itself is
+  killed. The go commands of other projects on the host keep their live
+  work dirs in the same `$TMPDIR`, and nothing tells a dead go command's
+  dir from a live one's, so no recall code sweeps them. Within `<base>` the
+  reaper touches only `recall-tmp`, and within that only `proc-*.lock` names
+  and the instance dirs they guard.
 - **For process-lifetime build artifacts** (a compiled `recall` binary built
   once behind `sync.Once`, where there is no single test to attach a cleanup
   to), do **not** mint a fresh random dir per run. Use the testkit
@@ -506,7 +563,7 @@ such a host until the disk is full.
   execs it.
 - **The stable-dir cache base is fixed at package init, not per call.**
   `StableBuildDir` resolves its `<cache base>` (`os.UserCacheDir()`, falling
-  back to `os.TempDir()`) once when the `testkit` package initializes — before
+  back to `proctmp.Base()`) once when the `testkit` package initializes — before
   any test body runs — and holds it for the process. A test that later swaps
   `$HOME` or `$XDG_CACHE_HOME` (e.g. `cmd/recall`'s `isolate()`, which does
   `t.Setenv("HOME", t.TempDir())`) does **not** redirect the stable dir, and
@@ -537,6 +594,12 @@ scope too, not just the Go suites' temp trees.
   prefixes, and the Go build cache (`~/.cache/go-build`) serves every Go
   project on the host — never sweep those. Match the specific prefix your
   own run created and nothing broader.
+- **Never sweep `$TMPDIR/recall-tmp`.** Its instances belong to recall
+  test processes that may still be running, in any worktree; the next
+  recall test process reaps the dead ones (see
+  [Temp dirs in test code](#temp-dirs-in-test-code)). A `recall-*` glob
+  matches it, so a sweep of your own `recall-*` scratch excludes it
+  explicitly.
 
 ### Eval-output retention rule
 
@@ -585,8 +648,9 @@ it is skipped whenever a run is killed or interrupted — so orphans persist.
 
 Before launching a long test suite (acceptance or eval), check free space —
 `df -h "$HOME"` (or equivalent). If free space is below a sensible floor
-(**~8 GB**), first clean your own stale `recall-*` scratch; if that doesn't
-clear it, **stop and escalate rather than running.** A full acceptance/eval
+(**~8 GB**), first clean your own stale `recall-*` scratch, never
+`$TMPDIR/recall-tmp` (see Requirement A); if that doesn't clear it, **stop
+and escalate rather than running.** A full acceptance/eval
 run can consume a meaningful fraction of the remaining headroom, and a
 disk-full failure mid-run cascades into unrelated bots' work.
 

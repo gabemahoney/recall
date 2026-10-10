@@ -14,6 +14,9 @@ alike; the companion self-review checklist is
 | Live llama-server probes | `internal/llm/`, `test/acceptance/` with `//go:build integration` | `go test -tags integration`, against the server `RECALL_LLM_INTEGRATION_URL` names (see below) |
 | Shared scaffolding | `testkit/` | imported by the above |
 
+Every test package links `testkit/proctmp`: a package whose tests do not
+import `testkit` blank-imports it (see "Temp dirs must not leak" below).
+
 Untagged `go test ./...` must NEVER dial real backends, require a GPU, or
 touch release state directories. Tests that need the real TEI or
 llama-server sidecars carry the `release` or `integration` build tag. The
@@ -678,10 +681,24 @@ binds or dials port 8080 or 8081.
   one artifact copy across processes behind a lock held for the process's
   lifetime. Note the stable dir's cache base is fixed at `testkit` package
   init, so a test that swaps `$HOME`/`$XDG_CACHE_HOME` does not redirect it.
-  The environment fact behind this (no `$TMPDIR` reaper), the mechanism
-  details, and the rest of the rules (eval-output retention, `/tmp` scratch
-  hygiene, and the pre-flight disk check before long suites) live in
-  [engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md).
+  An owner does not run when the process is killed or a `go test -timeout`
+  panic ends it, so every test process also runs in a private temp dir
+  from `testkit/proctmp` that the next recall test process reaps. A test
+  package whose tests do not import `testkit` adds
+  `_ "github.com/gabemahoney/recall/testkit/proctmp"` to the imports of one
+  `_test.go` file with no `//go:build` line. Only test code links
+  `proctmp`: a non-test package that imports `testkit` must not be linked,
+  directly or through another package, by any program (`package main`).
+  The guard tests in `testkit/proctmp_coverage_test.go` enforce both.
+  Anything that must outlive the process goes under `proctmp.Base()`,
+  never `os.TempDir()`. A test that binds a unix socket in a temp dir keeps
+  that dir's path short (`prepareShortStateDir` in
+  `test/acceptance/mcp_stale_socket_test.go`). Why (no `$TMPDIR` reaper),
+  how `proctmp` works, the full guard rules, and the rest of the rules
+  (eval-output retention, `/tmp` scratch hygiene, never sweeping
+  `$TMPDIR/recall-tmp`, and the pre-flight disk check before long suites)
+  live in
+  [engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md#test-artifact--disk-hygiene).
 - **A spawned long-lived process dies with the test process.** A helper
   that starts a `recall serve` or another process meant to outlive one call
   sets `SysProcAttr.Pdeathsig` to `SIGKILL` (as `testkit.StartServe` does).
@@ -772,8 +789,10 @@ standalone always-fresh gate. See
 for how the two mechanisms work and the test-cache caveat.
 
 Before a long suite (acceptance or eval), check free space first — `df -h
-"$HOME"`. Below ~8 GB free, clean your own stale `recall-*` scratch or
-stop and escalate rather than running; see
+"$HOME"`. Below ~8 GB free, clean your own stale `recall-*` scratch (never
+`$TMPDIR/recall-tmp`, whose instances belong to running test processes;
+dead ones are reaped automatically) or stop and escalate rather than
+running; see
 [engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md).
 
 ### On the job scheduler

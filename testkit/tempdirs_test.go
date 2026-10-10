@@ -45,18 +45,24 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/gabemahoney/recall/testkit/proctmp"
 )
 
 // recallTempNames returns the SET of names directly under os.TempDir() that
-// begin with "recall-". READ-ONLY: lists the temp root only, never mutates
-// it. A set (not a count) so callers can diff before/after and flag only
-// NEW names — a strict count comparison flakes when another bot on this
-// shared VM concurrently creates or deletes an unrelated recall-* entry.
+// begin with "recall-". READ-ONLY: lists the dir only, never mutates it.
+// os.TempDir() is this process's private proctmp instance (b.hwb), or, if
+// proctmp could not claim one, the temp dir the process started with, which
+// other processes share. A set (not a count) so callers can diff
+// before/after and flag only NEW names: in the shared fallback, a strict
+// count comparison flakes when another process concurrently creates or
+// deletes an unrelated recall-* entry.
 func recallTempNames(t *testing.T) map[string]struct{} {
 	t.Helper()
 	entries, err := os.ReadDir(os.TempDir())
@@ -75,8 +81,9 @@ func recallTempNames(t *testing.T) map[string]struct{} {
 // TestStableBuildDir_NoNewTempDir is the b.r1z fails-before/passes-after
 // guard: exercising the stable build mechanism must not add any recall-*
 // entry to os.TempDir(). It compares name SETS, not counts, and fails only
-// on a NEW name created during the test — concurrent creation/deletion of
-// unrelated recall-* entries by other bots on this shared temp root cannot
+// on a NEW name created during the test — should os.TempDir() be the shared
+// temp dir (proctmp could not claim an instance), concurrent
+// creation/deletion of unrelated recall-* entries by other processes cannot
 // flake it (a strict count could flake either direction).
 func TestStableBuildDir_NoNewTempDir(t *testing.T) {
 	// Hermetic: override the eagerly-resolved cache base so the stable root
@@ -171,14 +178,42 @@ func ensureWithin(t *testing.T, dir, content string) string {
 	}
 }
 
+// finalizeUnreachable returns once every object that was unreachable when it
+// was called has been finalized. An *os.File nobody references is closed by
+// its finalizer, releasing its flock, but only once a garbage collection has
+// found it; until then a lock its owner dropped still probes as held. One
+// goroutine runs all finalizers (runtime.SetFinalizer), and it finishes the
+// batch one collection queued before it takes the next, so once a sentinel
+// queued by a second collection has run, everything the first one found has
+// run too.
+func finalizeUnreachable(t *testing.T) {
+	t.Helper()
+	for range 2 {
+		done := make(chan struct{})
+		runtime.SetFinalizer(new([64]byte), func(*[64]byte) { close(done) })
+		runtime.GC()
+		select {
+		case <-done:
+		case <-time.After(processArtifactWait):
+			t.Fatalf("an unreachable object was not finalized within %s of a garbage collection", processArtifactWait)
+		}
+	}
+}
+
 // requireHeld fails unless inst's lock is still held, the property that keeps
-// reapers off a live instance. The probe opens the lock file afresh: flock
-// locks belong to an open file description, so a fresh one contends with the
-// holder exactly as another process would, and LOCK_EX|LOCK_NB on it must
-// get EWOULDBLOCK.
+// reapers off a live instance. It first has every unreferenced *os.File
+// finalized, so a lock that EnsureProcessArtifact failed to keep (via
+// proctmp.Hold) is closed before the probe rather than at some later
+// collection. The probe opens the lock file afresh: flock locks belong to an
+// open file description, so a fresh one contends with the holder exactly as
+// another process would, and LOCK_EX|LOCK_NB on it must get EWOULDBLOCK.
+// With proctmp.Hold(lock) removed from EnsureProcessArtifact (go -overlay),
+// TestEnsureProcessArtifact_SecondHolderNeitherWaitsNorEvicts fails here on
+// every run; without finalizeUnreachable it passed.
 func requireHeld(t *testing.T, inst string) {
 	t.Helper()
-	probe, err := os.Open(inst + instanceLockExt)
+	finalizeUnreachable(t)
+	probe, err := os.Open(inst + proctmp.InstanceLockExt)
 	if err != nil {
 		t.Fatalf("open instance lock: %v", err)
 	}
@@ -232,16 +267,16 @@ func TestEnsureProcessArtifact_ReapsOnlyDeadInstances(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(inst, "artifact"), []byte(name), 0o600); err != nil {
 			t.Fatalf("plant %s artifact: %v", name, err)
 		}
-		if err := os.WriteFile(inst+instanceLockExt, nil, 0o600); err != nil {
+		if err := os.WriteFile(inst+proctmp.InstanceLockExt, nil, 0o600); err != nil {
 			t.Fatalf("plant %s lock: %v", name, err)
 		}
 		return inst
 	}
-	dead := plant(instancePrefix + "dead")
-	live := plant(instancePrefix + "live")
+	dead := plant(proctmp.InstancePrefix + "dead")
+	live := plant(proctmp.InstancePrefix + "live")
 	// Stand-in for another live process: hold live's lock through an open
 	// file description of our own.
-	holder, err := os.Open(live + instanceLockExt)
+	holder, err := os.Open(live + proctmp.InstanceLockExt)
 	if err != nil {
 		t.Fatalf("open live lock: %v", err)
 	}
@@ -256,12 +291,12 @@ func TestEnsureProcessArtifact_ReapsOnlyDeadInstances(t *testing.T) {
 
 	ensureWithin(t, dir, "mine")
 
-	for _, gone := range []string{dead, dead + instanceLockExt} {
+	for _, gone := range []string{dead, dead + proctmp.InstanceLockExt} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {
 			t.Fatalf("%s survived (stat err %v); a dead process's instance must be reaped", gone, err)
 		}
 	}
-	for _, kept := range []string{filepath.Join(live, "artifact"), live + instanceLockExt, legacy} {
+	for _, kept := range []string{filepath.Join(live, "artifact"), live + proctmp.InstanceLockExt, legacy} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("%s is gone (%v); only instances whose owner has exited may be reaped", kept, err)
 		}
@@ -414,9 +449,12 @@ func TestStableBuildDir_ImmuneToPostInitEnvSwap(t *testing.T) {
 // contract directly (the init-time resolution logic seeded into
 // stableCacheBase). When os.UserCacheDir() cannot resolve a base — which it
 // signals by returning an empty string / error when neither $XDG_CACHE_HOME
-// nor $HOME is usable — resolveCacheBase must fall back to os.TempDir() rather
-// than return an empty base that would place the stable root at the
-// filesystem root.
+// nor $HOME is usable — resolveCacheBase must fall back to proctmp.Base(), the
+// temp dir the process started with, rather than return an empty base that
+// would place the stable root at the filesystem root. Not os.TempDir(): that
+// is now the process's proctmp instance (b.hwb), which the next recall test
+// process reaps once this one exits, and the stable dir must outlive the
+// process.
 func TestResolveCacheBase_FallsBackToTempDir(t *testing.T) {
 	// Make os.UserCacheDir() fail: on non-darwin unix it needs $XDG_CACHE_HOME
 	// or $HOME, and it rejects a relative $XDG_CACHE_HOME. Clear HOME and set a
@@ -424,14 +462,20 @@ func TestResolveCacheBase_FallsBackToTempDir(t *testing.T) {
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_CACHE_HOME", "relative-not-absolute")
 
-	if base := resolveCacheBase(); base != os.TempDir() {
-		t.Fatalf("resolveCacheBase() = %q, want os.TempDir() %q when os.UserCacheDir fails", base, os.TempDir())
+	// Premise: with an instance claimed, os.TempDir() is that instance, not
+	// proctmp.Base(), so the check below tells the right fallback from
+	// os.TempDir().
+	if proctmp.Dir() == "" {
+		t.Fatalf("premise: proctmp claimed no instance, so Base()==TempDir() and the fallback check cannot tell them apart")
+	}
+	if base := resolveCacheBase(); base != proctmp.Base() {
+		t.Fatalf("resolveCacheBase() = %q, want proctmp.Base() %q when os.UserCacheDir fails, not os.TempDir() %q (the process's proctmp instance, reaped once it exits)", base, proctmp.Base(), os.TempDir())
 	}
 }
 
 // TestResolveCacheBase_HonorsUserCacheDir pins resolveCacheBase's HAPPY path:
 // when os.UserCacheDir() resolves successfully, resolveCacheBase must return
-// exactly that base (not the os.TempDir() fallback). This is the branch that
+// exactly that base (not the proctmp.Base() fallback). This is the branch that
 // seeds stableCacheBase in production runs; the fallback test only covers the
 // error branch. Pinning XDG_CACHE_HOME to a fresh absolute dir makes
 // os.UserCacheDir() succeed deterministically.
@@ -443,7 +487,7 @@ func TestResolveCacheBase_HonorsUserCacheDir(t *testing.T) {
 		t.Fatalf("os.UserCacheDir() should succeed under a pinned absolute XDG_CACHE_HOME: %v", err)
 	}
 	if base := resolveCacheBase(); base != want {
-		t.Fatalf("resolveCacheBase() = %q, want os.UserCacheDir() %q (must honor the resolved cache home, not fall back to os.TempDir())", base, want)
+		t.Fatalf("resolveCacheBase() = %q, want os.UserCacheDir() %q (must honor the resolved cache home, not fall back to proctmp.Base())", base, want)
 	}
 }
 
