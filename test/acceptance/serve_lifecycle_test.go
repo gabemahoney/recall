@@ -152,96 +152,21 @@ func prepareStateDir(t *testing.T) string {
 	return h.StateDir
 }
 
-// serveEnv returns a sanitised env for the subprocess: parent env
-// with the recall-specific backend selectors stripped, the sidecar
-// endpoints pinned to testkit.ClosedSidecarEndpoint, the config,
-// secrets and default-state-dir locations pinned (RECALL_STATE_DIR
-// stripped, XDG_DATA_HOME on testkit.HarnessDataHome()), then a
-// fake-tier default appended (RECALL_EMBEDDER=fake +
-// RECALL_FAKE_CONCEPT_TABLE=<process-wide testkit path>).
-//
-// Stripping keeps a stray value on the developer's shell from
-// steering the subprocess into an unreachable backend. Pinning the
-// endpoints (testkit.ClosedSidecarEnv) keeps the subprocess off the
-// production defaults, the host's live sidecars on 127.0.0.1:8080 and
-// :8081; a scenario that wants a sidecar appends a fake's URL via
-// extraEnv. Mirrors testkit.sanitisedServeEnv. Priming the
-// fake tier by default satisfies the SR-8 status wiring (E14
-// t2.o7w.kh.33 Task 1): the tier-aware embedder health probe now
-// requires SOMETHING resolvable, and every acceptance harness that
-// used to be happy with the "resolver returns error" degradation
-// now runs the query-refusal gate that turns embedder-down into a
-// full-query refusal. Priming to the self-contained fake tier keeps
-// the fleet of MCP / cursor equivalence tests network-free
-// and green. A caller that WANTS a different tier appends its own
-// RECALL_EMBEDDER=... via extraEnv on startServe — the child
-// process's KEY=VALUE last-wins rule applies.
+// serveEnv is the base environment of every recall child this package
+// launches: testkit.HermeticRecallEnv over the test process's
+// environment, the one builder testkit's own launchers use too (b.u7o).
+// It strips the recall backend selectors, the query-log and
+// invocation-log-cap overrides and the connectors' base-URL override;
+// pins both sidecar endpoints to testkit.ClosedSidecarEndpoint, the
+// config home to testkit.HarnessConfigHome() with RECALL_SECRETS_FILE
+// empty, and the default state directory below the read-only
+// testkit.HarnessDataHome() (RECALL_STATE_DIR stripped); and primes the
+// fake embedder tier. A scenario appends its own entries after it
+// (os/exec's last entry wins): a fake's URL for a sidecar, another tier,
+// a query-log posture. Each launcher checks the child's final
+// environment with testkit.RequireSidecarEnv before starting it.
 func serveEnv() []string {
-	filtered := os.Environ()[:0:0]
-	strip := map[string]struct{}{
-		"RECALL_EMBEDDER":           {},
-		"RECALL_TEI_ENDPOINT":       {},
-		"RECALL_LLM_ENDPOINT":       {},
-		"RECALL_FAKE_CONCEPT_TABLE": {},
-		// A stray RECALL_QUERY_LOG (config.QueryLogEnvVar) on the developer's
-		// shell would flip the SR-3 capture posture — and by extension the
-		// SR-7 invocation-log recorder, which rides the same gate — out from
-		// under a subprocess, or hard-fail serve startup on an invalid value.
-		// Strip it so the child env is neutral; a scenario that WANTS a
-		// posture appends config.QueryLogEnvVar=... via startServe's extraEnv
-		// (os/exec KEY=VALUE last-wins). Mirrors testkit.sanitisedServeEnv.
-		config.QueryLogEnvVar: {},
-		// Likewise strip RECALL_INVOCATION_LOG_CAP (config.InvocationLogCapEnvVar):
-		// a bogus shell value would hard-fail serve startup (SR-6.1 resolver),
-		// and even a valid one would reshape the retention bound out from under
-		// a test. The malformed-cap startup case appends its own value via
-		// extraEnv.
-		config.InvocationLogCapEnvVar: {},
-		// XDG_CONFIG_HOME is re-pinned below to testkit.HarnessConfigHome()
-		// so no child resolves the developer's real supervisor config
-		// (SR-18.3). Mirrors testkit.sanitisedServeEnv.
-		config.ConfigHomeEnvVar: {},
-		// RECALL_SECRETS_FILE is re-pinned below to empty, so the secrets
-		// file resolves inside that harness config home, where none
-		// exists: no child reads a developer's secrets file. Mirrors
-		// testkit.sanitisedServeEnv.
-		config.SecretsFileEnvVar: {},
-		// RECALL_STATE_DIR is stripped and XDG_DATA_HOME re-pinned below to
-		// the read-only testkit.HarnessDataHome(), so a child that resolves
-		// the default state directory (one run without --state-dir, whose
-		// rejection row goes to the default) can never land on the
-		// developer's real ~/.local/share/recall. Mirrors
-		// testkit.sanitisedServeEnv.
-		config.StateDirEnvVar: {},
-		"XDG_DATA_HOME":       {},
-		// The connectors' base-URL override (config.ConnectorBaseURLEnvVar)
-		// is stripped so a developer's shell never points a test's serve at
-		// another source; a test that wants it appends it via extraEnv.
-		// Mirrors testkit.sanitisedServeEnv.
-		config.ConnectorBaseURLEnvVar: {},
-	}
-	for _, kv := range os.Environ() {
-		for k := range strip {
-			if len(kv) >= len(k)+1 && kv[:len(k)] == k && kv[len(k)] == '=' {
-				goto skip
-			}
-		}
-		filtered = append(filtered, kv)
-	skip:
-	}
-	filtered = append(filtered, testkit.ClosedSidecarEnv()...)
-	filtered = append(filtered,
-		config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome(),
-		config.SecretsFileEnvVar+"=",
-		"XDG_DATA_HOME="+testkit.HarnessDataHome(),
-	)
-	if path, err := testkit.EnsureFakeConceptTablePath(); err == nil && path != "" {
-		filtered = append(filtered,
-			"RECALL_EMBEDDER=fake",
-			"RECALL_FAKE_CONCEPT_TABLE="+path,
-		)
-	}
-	return filtered
+	return testkit.HermeticRecallEnv(os.Environ())
 }
 
 // hermeticCLIEnv returns serveEnv() with every default location recall can
@@ -655,6 +580,7 @@ func TestServeLifecycle_StartupFailure(t *testing.T) {
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
 	cmd.Env = serveEnv()
+	testkit.RequireSidecarEnv(t, cmd.Env)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	cmd.Cancel = func() error {

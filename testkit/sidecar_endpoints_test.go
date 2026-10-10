@@ -2,7 +2,7 @@ package testkit
 
 // Tests: the closed sidecar endpoint, the launch check that keeps a recall
 // child off the production sidecars, and the guard that a harness serve
-// and its CLI children reach no production sidecar (b.gbr, b.mzt).
+// and its CLI children reach no production sidecar (b.gbr, b.mzt, b.u7o).
 //
 // recall falls back to the production sidecar endpoints
 // (config.DefaultTEIEndpoint and config.DefaultLLMEndpoint, 127.0.0.1:8080
@@ -19,11 +19,17 @@ package testkit
 //     endpoint, and fails, naming each offending variable, when one is
 //     unset or empty. Its production-port cases differ by tier, so they
 //     are in sidecar_tier_untagged_test.go (refused) and
-//     sidecar_tier_release_test.go (let through);
+//     sidecar_tier_exempt_test.go (let through in the release and
+//     integration tiers);
+//   - checkSupervisedSidecarEnv's cases that hold in every tier: an
+//     environment naming no config home, no config file, or a config whose
+//     sidecar ports are no production port passes. Its production-port
+//     cases are in the tier files too;
 //   - the launchers refuse a child whose final environment undoes the pin
 //     (StartServe, SpawnStandaloneCLI, the CLI runners through the
-//     harness's env or a caller variable) and start nothing, and
-//     RequireSidecarEnv fails its test instead;
+//     harness's env or a caller variable, the supervisor harness's
+//     launches) and start nothing, and RequireSidecarEnv fails its test
+//     instead; the supervisor harness's own environment carries the pin;
 //   - the guard: a harness serve started with no sidecar override, and a
 //     CLI child the runners start against it, run with both endpoints on
 //     ClosedSidecarEndpoint (serve's read from its /proc/<pid>/environ);
@@ -127,29 +133,128 @@ func runSidecarEnvCases(t *testing.T, cases []sidecarEnvCase) {
 	t.Helper()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := CheckSidecarEnv(tc.env)
-			if len(tc.refused) == 0 {
-				if err != nil {
-					t.Fatalf("CheckSidecarEnv(%q) = %v, want nil", tc.env, err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatalf("CheckSidecarEnv(%q) = nil, want a refusal naming %v", tc.env, tc.refused)
-			}
-			lines := strings.Split(err.Error(), "\n")
-			for _, name := range sidecarEndpointVars {
-				named := slices.IndexFunc(lines, func(l string) bool { return strings.Contains(l, name) })
-				reason, refused := tc.refused[name]
-				switch {
-				case refused && (named < 0 || !strings.Contains(lines[named], reason)):
-					t.Errorf("refusal does not name %s with %q:\n%v", name, reason, err)
-				case !refused && named >= 0:
-					t.Errorf("refusal names %s, whose value passes:\n%v", name, err)
-				}
+			requireSidecarVerdict(t, fmt.Sprintf("CheckSidecarEnv(%q)", tc.env), CheckSidecarEnv(tc.env), tc.refused)
+		})
+	}
+}
+
+// requireSidecarVerdict fails t unless err, what's result, is nil when
+// refused is empty, and otherwise a refusal naming each refused variable
+// on a line with its reason, and no other endpoint variable.
+func requireSidecarVerdict(t *testing.T, what string, err error, refused map[string]string) {
+	t.Helper()
+	if len(refused) == 0 {
+		if err != nil {
+			t.Fatalf("%s = %v, want nil", what, err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("%s = nil, want a refusal naming %v", what, refused)
+	}
+	lines := strings.Split(err.Error(), "\n")
+	for _, name := range sidecarEndpointVars {
+		named := slices.IndexFunc(lines, func(l string) bool { return strings.Contains(l, name) })
+		reason, isRefused := refused[name]
+		switch {
+		case isRefused && (named < 0 || !strings.Contains(lines[named], reason)):
+			t.Errorf("refusal does not name %s with %q:\n%v", name, reason, err)
+		case !isRefused && named >= 0:
+			t.Errorf("refusal names %s, whose value passes:\n%v", name, err)
+		}
+	}
+}
+
+// supervisedEnvCase is a checkSupervisedSidecarEnv case: env returns the
+// environment a `recall supervise run` child would start with and the
+// supervisor config path it names, and refused is what the refusal names
+// (none: the environment passes).
+type supervisedEnvCase struct {
+	name    string
+	env     func(t *testing.T) (env []string, path string)
+	refused map[string]string
+}
+
+// runSupervisedEnvCases runs checkSupervisedSidecarEnv on each case's
+// environment, as runSidecarEnvCases does CheckSidecarEnv; a refusal also
+// names the config file.
+func runSupervisedEnvCases(t *testing.T, cases []supervisedEnvCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env, path := tc.env(t)
+			err := checkSupervisedSidecarEnv(env)
+			requireSidecarVerdict(t, fmt.Sprintf("checkSupervisedSidecarEnv(%q)", env), err, tc.refused)
+			if err != nil && !strings.Contains(err.Error(), path) {
+				t.Errorf("refusal does not name the supervisor config %s:\n%v", path, err)
 			}
 		})
 	}
+}
+
+// supervisorConfigEnv is a supervisor child's environment naming f's
+// config home, as the supervisor harness's does, and f's config path.
+func supervisorConfigEnv(f SupervisorConfigFixture) ([]string, string) {
+	return []string{f.Env()}, f.Path
+}
+
+// writeSupervisorConfigAt writes variant v with opts and returns a
+// supervisor child's environment naming it (supervisorConfigEnv).
+func writeSupervisorConfigAt(v SupervisorConfigVariant, opts ...SupervisorConfigOption) func(*testing.T) ([]string, string) {
+	return func(t *testing.T) ([]string, string) {
+		return supervisorConfigEnv(WriteSupervisorConfig(t, v, opts...))
+	}
+}
+
+// productionSidecarPortsOption puts embedder.port and chunker.port on the
+// production defaults (8080, 8081).
+func productionSidecarPortsOption() SupervisorConfigOption {
+	return WithSupervisorSidecarPorts(config.DefaultEmbedderPort, config.DefaultChunkerPort)
+}
+
+// TestCheckSupervisedSidecarEnv: the cases that hold in every tier. An
+// environment that names no config home (XDG_CONFIG_HOME and HOME unset
+// or empty) or a config home with no supervisor config passes, since the
+// supervisor starts nothing then; so does a config whose sidecar ports
+// are no production port (the fixture's).
+func TestCheckSupervisedSidecarEnv(t *testing.T) {
+	t.Parallel()
+	runSupervisedEnvCases(t, []supervisedEnvCase{
+		{name: "no environment", env: func(*testing.T) ([]string, string) { return nil, "" }},
+		{name: "the config home and HOME empty", env: func(*testing.T) ([]string, string) {
+			return []string{"LANG=C", config.ConfigHomeEnvVar + "=", "HOME="}, ""
+		}},
+		{name: "no supervisor config in the config home", env: writeSupervisorConfigAt(SupervisorVariantMissing)},
+		{name: "the fixture's sidecar ports", env: writeSupervisorConfigAt(SupervisorVariantFull)},
+		{name: "the minimal config's fixture sidecar ports", env: writeSupervisorConfigAt(SupervisorVariantMinimal)},
+	})
+}
+
+// runSupervisorLaunch builds a supervisor harness with opts on a recorder
+// of t, points its hook binary at a path that does not exist, and calls
+// launch on it, in a goroutine the recorder's Fatalf ends. It returns the
+// recorder: a launch the harness refuses is recorded there, and one it
+// let through fails on the exec, starting nothing, so a regression never
+// runs recall. A failure building the harness fails t.
+func runSupervisorLaunch(t *testing.T, launch func(*SupervisorHarness), opts ...SupervisorHarnessOption) *fatalTB {
+	t.Helper()
+	rec := &fatalTB{TB: t}
+	missing := filepath.Join(t.TempDir(), "recall-never-built")
+	built := false
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h := NewSupervisorHarness(rec, opts...)
+		h.Bins.RecallHook = missing
+		built = true
+		launch(h)
+	}()
+	<-done
+	if !built {
+		t.Fatalf("NewSupervisorHarness: %s", rec.msg)
+	}
+	return rec
 }
 
 // TestCheckSidecarEnv: the cases that hold in every tier. The last entry
@@ -200,6 +305,9 @@ func TestCheckSidecarEnv(t *testing.T) {
 // directory's database. SpawnStandaloneCLI returns exit code -1 and no
 // output. The CLI runners run against a harness whose binary does not
 // exist, so a child they tried to start would fail on the exec instead.
+// The supervisor harness pins both endpoints in its own environment, and
+// with one emptied through WithSupervisorHarnessEnv its launches fail the
+// test with the refusal (its hook binary does not exist either).
 // RequireSidecarEnv, for a launcher outside testkit, fails its test on
 // the same refusal and lets the pin through.
 func TestLaunchers_RefuseAChildOffThePin(t *testing.T) {
@@ -278,6 +386,32 @@ func TestLaunchers_RefuseAChildOffThePin(t *testing.T) {
 			wantRefusal(t, r.run(ctx, h), r.want)
 		})
 	}
+
+	t.Run("SupervisorHarness", func(t *testing.T) {
+		t.Parallel()
+		h := NewSupervisorHarness(t)
+		for _, name := range sidecarEndpointVars {
+			if got := pinnedChildValue(t, h.Env(), name); got != ClosedSidecarEndpoint {
+				t.Errorf("supervisor harness %s = %q, want ClosedSidecarEndpoint %q", name, got, ClosedSidecarEndpoint)
+			}
+		}
+		if err := errors.Join(CheckSidecarEnv(h.Env()), checkSupervisedSidecarEnv(h.Env())); err != nil {
+			t.Errorf("the supervisor harness's own environment and config are refused: %v", err)
+		}
+		launches := []struct {
+			name   string
+			launch func(*SupervisorHarness)
+		}{
+			{"RunCLI", func(h *SupervisorHarness) { h.RunCLI(time.Minute, "--help") }},
+			{"StartSupervisor", func(h *SupervisorHarness) { h.StartSupervisor() }},
+		}
+		for _, l := range launches {
+			rec := runSupervisorLaunch(t, l.launch, WithSupervisorHarnessEnv(emptied...))
+			if !rec.fatal || !strings.Contains(rec.msg, emptyRefusal.Error()) {
+				t.Errorf("%s with an emptied endpoint: failed %v with %q; want it failed with %q", l.name, rec.fatal, rec.msg, emptyRefusal)
+			}
+		}
+	})
 
 	t.Run("RequireSidecarEnv", func(t *testing.T) {
 		t.Parallel()

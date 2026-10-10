@@ -18,9 +18,18 @@ package testkit
 //   - test-owned HOME, TMPDIR, XDG_CONFIG_HOME (the fixture),
 //     XDG_STATE_HOME (so the control directory is test-owned),
 //     XDG_DATA_HOME, XDG_CACHE_HOME and RECALL_STATE_DIR (so nothing
-//     resolves the developer's real directories). Every subprocess gets
-//     exactly this environment (Env) plus WithSupervisorHarnessEnv
-//     entries; nothing is inherited from the test process except PATH;
+//     resolves the developer's real directories), and both sidecar
+//     endpoints on ClosedSidecarEndpoint (ClosedSidecarEnv), so a `recall`
+//     the hook binary runs never falls back to a production sidecar. Every
+//     subprocess gets exactly this environment (Env) plus
+//     WithSupervisorHarnessEnv entries; nothing is inherited from the test
+//     process except PATH;
+//   - a sidecar check at every launch of the hook binary: its final
+//     environment must pass CheckSidecarEnv, and the supervisor config it
+//     names must give serve endpoints that pass it too
+//     (checkSupervisedSidecarEnv: the supervisor builds serve's endpoints
+//     from embedder.port and chunker.port, which the harness picks free),
+//     or the launch fails the test before anything starts;
 //   - the `nvidia-smi -L` stand-in (supervisor_fakes.go) as the hook
 //     binary's device-listing program, with its control directory
 //     (NvidiaSMIDir, supervisorfake.NvidiaSMIDirEnvVar in Env) test-owned:
@@ -301,6 +310,7 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 		config.StateDirEnvVar + "=" + h.DefaultStateDir,
 		supervisorfake.NvidiaSMIDirEnvVar + "=" + h.NvidiaSMIDir,
 	}
+	h.env = append(h.env, ClosedSidecarEnv()...)
 	for _, kv := range o.env {
 		h.setEnv(kv)
 	}
@@ -498,11 +508,16 @@ func (p *SupervisorProcess) Kill(tb testing.TB) {
 	p.Wait(tb, supervisorReapWait)
 }
 
-// start launches the hook binary with args and records it.
+// start launches the hook binary with args and records it. It fails the
+// test, starting nothing, when the child's environment or the supervisor
+// config it names could reach a live sidecar (see the file comment).
 func (h *SupervisorHarness) start(args ...string) *SupervisorProcess {
 	h.tb.Helper()
 	cmd := exec.Command(h.Bins.RecallHook, args...)
 	cmd.Env = h.Env()
+	if err := errors.Join(CheckSidecarEnv(cmd.Env), checkSupervisedSidecarEnv(cmd.Env)); err != nil {
+		h.tb.Fatalf("start recall %s: %v", strings.Join(args, " "), err)
+	}
 	cmd.Dir = h.Root
 	p := &SupervisorProcess{Args: args, cmd: cmd, stdout: &SafeBuffer{}, stderr: &SafeBuffer{}, done: make(chan struct{})}
 	cmd.Stdout, cmd.Stderr = p.stdout, p.stderr

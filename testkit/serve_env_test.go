@@ -1,26 +1,31 @@
 package testkit
 
-// Tests: the harness subprocess environment's config-home and
-// secrets-file pins (SR-18.3), its default-state-directory pin and its
-// closed sidecar-endpoint pins (b.gbr, b.mzt).
+// Tests: the harness subprocess environment's builder, HermeticRecallEnv,
+// and its strips and pins over the base it is given, among them the
+// closed sidecar-endpoint pins (b.gbr, b.mzt, b.u7o); and, over the test
+// process's environment, the config-home and secrets-file pins (SR-18.3)
+// and the default-state-directory pin.
 //
-// sanitisedServeEnv is the env every harness subprocess (serve, CLI,
-// status, standalone CLI) starts from. This file covers only its
+// sanitisedServeEnv, HermeticRecallEnv over the test process's
+// environment, is the env every harness subprocess (serve, CLI, status,
+// standalone CLI) and every acceptance launcher starts from.
+// TestHermeticRecallEnv_BuildsOnBase covers every strip and pin, whatever
+// the base holds for each name (no entry, empty, the sidecars' production
+// defaults or another value), and that the base, not the process
+// environment, is read. The sanitisedServeEnv tests cover only what the
 // XDG_CONFIG_HOME, RECALL_SECRETS_FILE, RECALL_STATE_DIR and
-// XDG_DATA_HOME pins, its RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT
-// pins, and its strip of the connectors' base-URL override
-// (config.ConnectorBaseURLEnvVar). What a harness serve does with the
+// XDG_DATA_HOME pins point at. What a harness serve does with the
 // endpoint pins (it reaches no production sidecar) is
 // sidecar_endpoints_test.go's. Config and secrets: whatever the developer's
 // shell holds, the child sees HarnessConfigHome(), an empty read-only
 // directory with no supervisor config or secrets file in it, and an
-// empty secrets-file override. The backend-selector strip and fake-tier
-// priming are exercised by every harness test that starts serve; the
-// secrets fixture's own pins are in secrets_test.go.
+// empty secrets-file override. The secrets fixture's own pins are in
+// secrets_test.go.
 
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -164,67 +169,105 @@ func TestSanitisedServeEnv_PinsDefaultStateDir(t *testing.T) {
 	}
 }
 
-// TestSanitisedServeEnv_PinsClosedSidecars: whatever the parent holds
-// for RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT (unset, empty, the
-// production default, which is the live sidecar of a host running a
-// recall stack, or some other endpoint), the child sees exactly one entry
-// for each, on ClosedSidecarEndpoint. Left unset or empty, the child
-// would fall back to the production default.
-func TestSanitisedServeEnv_PinsClosedSidecars(t *testing.T) {
-	endpoints := []struct{ name, production string }{
-		{config.TEIEndpointEnvVar, config.DefaultTEIEndpoint},
-		{config.LLMEndpointEnvVar, config.DefaultLLMEndpoint},
+// TestHermeticRecallEnv_BuildsOnBase: HermeticRecallEnv reads the base it
+// is given, never the test process's environment, and leaves it
+// unmodified. The result is base's entries for every name it neither
+// strips nor pins, in order, followed by the pins, one entry per pinned
+// name; a stripped name has no entry. That holds whatever base holds for
+// the pinned and stripped names: no entry, an empty value, the
+// production default (for RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT,
+// the live sidecar of a host running a recall stack) or another value.
+// Left unset or empty, a sidecar endpoint would fall back to its
+// production default; pinned, it is ClosedSidecarEndpoint.
+func TestHermeticRecallEnv_BuildsOnBase(t *testing.T) {
+	t.Parallel()
+	conceptTable, err := EnsureFakeConceptTablePath()
+	if err != nil {
+		t.Fatalf("EnsureFakeConceptTablePath: %v", err)
 	}
+	// Every planted base value is a test-owned path no pin or default
+	// has; a name only base sets shows the process environment is not
+	// read.
+	planted := filepath.Join(t.TempDir(), "base-value")
+	kept := []string{"PATH=" + planted, "TESTKIT_HERMETIC_BASE_ONLY=" + planted, "HOME=" + planted}
+	// production is the pinned name's production default, set only for
+	// the sidecar endpoints.
+	pins := []struct{ name, want, production string }{
+		{config.TEIEndpointEnvVar, ClosedSidecarEndpoint, config.DefaultTEIEndpoint},
+		{config.LLMEndpointEnvVar, ClosedSidecarEndpoint, config.DefaultLLMEndpoint},
+		{config.ConfigHomeEnvVar, HarnessConfigHome(), ""},
+		{config.SecretsFileEnvVar, "", ""},
+		{xdgDataHomeEnvVar, HarnessDataHome(), ""},
+		{config.EmbedderEnvVar, config.EmbedderTierFake, ""},
+		{config.FakeConceptTablePathEnvVar, conceptTable, ""},
+	}
+	stripped := []string{config.QueryLogEnvVar, config.InvocationLogCapEnvVar, config.StateDirEnvVar, config.ConnectorBaseURLEnvVar}
 	cases := []struct {
-		name   string
-		parent func(t *testing.T, name, production string)
+		name string
+		// value is base's entry for a pinned or stripped name whose
+		// production default is production ("" for none); ok false
+		// leaves the name out of base.
+		value func(production string) (value string, ok bool)
 	}{
 		{
-			name: "unset in the parent",
-			parent: func(t *testing.T, name, _ string) {
-				t.Setenv(name, "")
-				if err := os.Unsetenv(name); err != nil {
-					t.Fatalf("unset %s: %v", name, err)
+			name:  "pinned and stripped names unset in base",
+			value: func(string) (string, bool) { return "", false },
+		},
+		{
+			name:  "pinned and stripped names empty in base",
+			value: func(string) (string, bool) { return "", true },
+		},
+		{
+			name: "sidecar endpoints on their production defaults in base",
+			value: func(production string) (string, bool) {
+				if production == "" {
+					return planted, true
 				}
+				return production, true
 			},
 		},
 		{
-			name:   "empty in the parent",
-			parent: func(t *testing.T, name, _ string) { t.Setenv(name, "") },
-		},
-		{
-			name:   "the production default in the parent",
-			parent: func(t *testing.T, name, production string) { t.Setenv(name, production) },
-		},
-		{
-			name:   "another endpoint in the parent",
-			parent: func(t *testing.T, name, _ string) { t.Setenv(name, "http://localhost:9") },
+			name:  "pinned and stripped names on another value in base",
+			value: func(string) (string, bool) { return planted, true },
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, e := range endpoints {
-				tc.parent(t, e.name, e.production)
+			t.Parallel()
+			// base interleaves the kept entries with its entry, if any,
+			// for every pinned and stripped name.
+			base := []string{kept[0]}
+			for _, p := range pins {
+				if v, ok := tc.value(p.production); ok {
+					base = append(base, p.name+"="+v)
+				}
 			}
-			child := sanitisedServeEnv()
-			for _, e := range endpoints {
-				if got := pinnedChildValue(t, child, e.name); got != ClosedSidecarEndpoint {
-					t.Errorf("child %s = %q, want ClosedSidecarEndpoint %q", e.name, got, ClosedSidecarEndpoint)
+			base = append(base, kept[1])
+			for _, name := range stripped {
+				if v, ok := tc.value(""); ok {
+					base = append(base, name+"="+v)
+				}
+			}
+			base = append(base, kept[2])
+			before := slices.Clone(base)
+
+			got := HermeticRecallEnv(base)
+			if !slices.Equal(base, before) {
+				t.Errorf("HermeticRecallEnv modified its base:\n got  %q\n want %q", base, before)
+			}
+			if len(got) != len(kept)+len(pins) || !slices.Equal(got[:len(kept)], kept) {
+				t.Fatalf("HermeticRecallEnv(%q) = %q; want base's kept entries %q, then one entry per pin", base, got, kept)
+			}
+			for _, p := range pins {
+				if v := pinnedChildValue(t, got, p.name); v != p.want {
+					t.Errorf("%s = %q, want %q", p.name, v, p.want)
+				}
+			}
+			for _, name := range stripped {
+				if v, ok := lastEnvValue(got, name); ok {
+					t.Errorf("%s = %q; want it stripped", name, v)
 				}
 			}
 		})
-	}
-}
-
-// TestSanitisedServeEnv_StripsConnectorBaseURL: a connector base-URL
-// override in the parent environment never reaches a harness child, so
-// a developer's shell cannot point a test's serve at another source;
-// StartServe sets it only from ServeOptions.ConnectorBaseURL.
-func TestSanitisedServeEnv_StripsConnectorBaseURL(t *testing.T) {
-	t.Setenv(config.ConnectorBaseURLEnvVar, "http://127.0.0.1:1/api/")
-	for _, kv := range sanitisedServeEnv() {
-		if strings.HasPrefix(kv, config.ConnectorBaseURLEnvVar+"=") {
-			t.Fatalf("child env carries %s; want it stripped", config.ConnectorBaseURLEnvVar)
-		}
 	}
 }

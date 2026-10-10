@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/testkit/sidecarpin"
 )
 
 // Envelope is the subset of the CLI's --json result shape the grader
@@ -168,13 +169,6 @@ func (e *Executor) Run(ctx context.Context, p Plan) ([]Envelope, []string, error
 	return pg.Results, args, nil
 }
 
-// closedSidecarEndpoint is the URL sanitizedEnv and the eval agent's
-// `recall` wrapper script (wrapper.go) pin both sidecar endpoints to:
-// loopback port 1, where nothing listens by convention, no recall
-// stack's port, so a connection is refused at once. It is testkit's
-// ClosedSidecarEndpoint, which this non-test file does not import.
-const closedSidecarEndpoint = "http://127.0.0.1:1"
-
 // sanitizedEnv strips recall tier knobs from the inherited env so the
 // executor's explicit fake-tier pins are authoritative, and replaces the
 // secrets-file locators with the config isolation pins: XDG_CONFIG_HOME
@@ -186,10 +180,18 @@ const closedSidecarEndpoint = "http://127.0.0.1:1"
 // --state-dir flag Args always passes would land inside configHome,
 // never the developer's real ~/.local/share/recall. The sidecar
 // endpoints (RECALL_TEI_ENDPOINT, RECALL_LLM_ENDPOINT) are pinned to
-// closedSidecarEndpoint: `recall query` probes the chunker whatever the
-// embedder tier, and unset it would probe the production default, the
-// host's live chunker. A query never needs the chunker, so the closed
-// endpoint changes no result.
+// sidecarpin.ClosedEndpoint, testkit.ClosedSidecarEndpoint's value
+// (this file is built into the eval binary, so it does not import
+// testkit; the eval agent's `recall` wrapper script, wrapper.go, pins the
+// same value): `recall query` probes the chunker whatever the embedder
+// tier, and unset it would probe the production default, the host's live
+// chunker. A query never needs the chunker, so the closed endpoint
+// changes no result.
+//
+// It is not testkit.HermeticRecallEnv: the eval pins its own per-run
+// config home and data home and its own concept table (Executor.Run),
+// and nothing appended after it touches a sidecar variable, so the pin
+// is the child's final value.
 func sanitizedEnv(configHome string) []string {
 	drop := map[string]struct{}{
 		"RECALL_EMBEDDER":           {},
@@ -209,8 +211,8 @@ func sanitizedEnv(configHome string) []string {
 		}
 	}
 	return append(out,
-		config.TEIEndpointEnvVar+"="+closedSidecarEndpoint,
-		config.LLMEndpointEnvVar+"="+closedSidecarEndpoint,
+		config.TEIEndpointEnvVar+"="+sidecarpin.ClosedEndpoint,
+		config.LLMEndpointEnvVar+"="+sidecarpin.ClosedEndpoint,
 		config.ConfigHomeEnvVar+"="+configHome,
 		config.SecretsFileEnvVar+"=",
 		"XDG_DATA_HOME="+filepath.Join(configHome, "data"),

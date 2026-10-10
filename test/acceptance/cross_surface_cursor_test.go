@@ -41,7 +41,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -49,7 +48,6 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -418,17 +416,18 @@ func TestCrossSurfaceCursor_PreFeatureNullAttribution(t *testing.T) {
 
 // rawCLIPageJSON runs `recall query --json --cursor <token>` and returns
 // the RAW stdout bytes (not decoded into core.Page) so the caller can
-// inspect key presence. The subprocess env MIRRORS what testkit.RunCLI
-// hands its child — the parent env with the RECALL_* backend selectors
-// stripped and the fake embedder tier primed — so the CLI's embedder
-// init succeeds identically to the resident serve process (an inherited
-// RECALL_EMBEDDER pointing at an unavailable backend would otherwise
-// fail init even though browse resume needs no vectors).
+// inspect key presence. The subprocess env is the one testkit.RunCLI
+// hands its child — testkit.HermeticRecallEnv (serveEnv) plus the
+// harness's own entries, checked with testkit.RequireSidecarEnv — so the
+// CLI's embedder init succeeds identically to the resident serve process
+// (an inherited RECALL_EMBEDDER pointing at an unavailable backend would
+// otherwise fail init even though browse resume needs no vectors).
 func rawCLIPageJSON(ctx context.Context, t *testing.T, h *testkit.ServeHarness, cursor string) ([]byte, error) {
 	t.Helper()
 	args := []string{"--state-dir", h.StateDir, "query", "--json", "--cursor", cursor}
 	cmd := exec.CommandContext(ctx, h.BinPath, args...)
-	cmd.Env = append(sanitisedCLIEnv(t), h.Env...)
+	cmd.Env = append(serveEnv(), h.Env...)
+	testkit.RequireSidecarEnv(t, cmd.Env)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -465,52 +464,6 @@ func rawMCPPageJSON(ctx context.Context, t *testing.T, h *testkit.ServeHarness, 
 		return nil, fmt.Errorf("recall_query: empty TextContent")
 	}
 	return []byte(body), nil
-}
-
-// sanitisedCLIEnv mirrors testkit's unexported sanitisedServeEnv: the
-// parent env minus the RECALL_* backend selectors, with the sidecar
-// endpoints pinned to testkit.ClosedSidecarEndpoint (so the CLI's
-// availability probes never reach the host's live sidecars),
-// XDG_CONFIG_HOME pinned to testkit.HarnessConfigHome(),
-// RECALL_SECRETS_FILE pinned to empty, RECALL_STATE_DIR stripped,
-// XDG_DATA_HOME pinned to the read-only testkit.HarnessDataHome() (so no
-// child resolves the real default state dir) and the fake embedder tier
-// primed. Re-derived here
-// (rather than exported from testkit) so the raw CLI subprocess sees the
-// same env RunCLI would hand it — browse resume needs no embedder, but the CLI
-// still initializes one, so a stray inherited selector must be scrubbed.
-func sanitisedCLIEnv(t *testing.T) []string {
-	t.Helper()
-	strip := map[string]struct{}{
-		"RECALL_EMBEDDER":           {},
-		"RECALL_TEI_ENDPOINT":       {},
-		"RECALL_LLM_ENDPOINT":       {},
-		"RECALL_FAKE_CONCEPT_TABLE": {},
-		config.ConfigHomeEnvVar:     {},
-		config.SecretsFileEnvVar:    {},
-		config.StateDirEnvVar:       {},
-		"XDG_DATA_HOME":             {},
-	}
-	out := make([]string, 0, len(os.Environ())+3)
-	for _, kv := range os.Environ() {
-		eq := strings.IndexByte(kv, '=')
-		if eq >= 0 {
-			if _, drop := strip[kv[:eq]]; drop {
-				continue
-			}
-		}
-		out = append(out, kv)
-	}
-	out = append(out, testkit.ClosedSidecarEnv()...)
-	out = append(out,
-		config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome(),
-		config.SecretsFileEnvVar+"=",
-		"XDG_DATA_HOME="+testkit.HarnessDataHome(),
-	)
-	if path, err := testkit.EnsureFakeConceptTablePath(); err == nil && path != "" {
-		out = append(out, "RECALL_EMBEDDER=fake", "RECALL_FAKE_CONCEPT_TABLE="+path)
-	}
-	return out
 }
 
 // cursorBindingSurface is what one surface returned for a cursor

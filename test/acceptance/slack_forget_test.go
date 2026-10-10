@@ -251,6 +251,7 @@ func TestAcceptance_ForgetChannel_EndToEnd(t *testing.T) {
 			"--state-dir", stateDir,
 			"ingest", "slack", "forget", forgetChannelA)
 		cmd.Env = serveEnv()
+		testkit.RequireSidecarEnv(t, cmd.Env)
 		out, runErr := cmd.CombinedOutput()
 		if runErr != nil {
 			t.Fatalf("recall ingest slack forget %s: %v\n--- output ---\n%s",
@@ -354,6 +355,7 @@ func TestAcceptance_ForgetChannel_UnknownChannel(t *testing.T) {
 		"--state-dir", stateDir,
 		"ingest", "slack", "forget", forgetUnknownChannel)
 	cmd.Env = serveEnv()
+	testkit.RequireSidecarEnv(t, cmd.Env)
 	out, runErr := cmd.CombinedOutput()
 	if runErr == nil {
 		t.Fatalf("expected non-zero exit for unknown channel %q; got exit 0\n--- output ---\n%s",

@@ -1275,14 +1275,24 @@ func sortStrings(s []string) {
 	}
 }
 
-// sanitisedServeEnv returns the parent process env with the recall
-// backend selectors stripped, RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT
-// pinned to ClosedSidecarEndpoint, XDG_CONFIG_HOME pinned to
-// HarnessConfigHome(), RECALL_SECRETS_FILE pinned to empty,
+// HermeticRecallEnv is the one builder of a test-launched recall child's
+// environment (b.u7o). It returns base (typically os.Environ()) with the
+// recall backend selectors stripped, RECALL_TEI_ENDPOINT and
+// RECALL_LLM_ENDPOINT pinned to ClosedSidecarEndpoint, XDG_CONFIG_HOME
+// pinned to HarnessConfigHome(), RECALL_SECRETS_FILE pinned to empty,
 // RECALL_STATE_DIR stripped, XDG_DATA_HOME pinned to HarnessDataHome(),
-// and a fake-tier default APPENDED:
-// RECALL_EMBEDDER=fake plus RECALL_FAKE_CONCEPT_TABLE pointing at the
-// process-wide testkit concept table file (EnsureFakeConceptTablePath).
+// and a fake-tier default APPENDED: RECALL_EMBEDDER=fake plus
+// RECALL_FAKE_CONCEPT_TABLE pointing at the process-wide testkit concept
+// table file (EnsureFakeConceptTablePath). base is not modified.
+//
+// Every testkit launcher that starts recall from the test process's
+// environment builds on it (sanitisedServeEnv), and a launcher outside
+// testkit does too: append the child's own entries after it (os/exec's
+// last entry wins), then check the final environment with
+// CheckSidecarEnv or RequireSidecarEnv before starting the child. A
+// launcher that needs more of the default locations pinned (HOME,
+// XDG_STATE_HOME, XDG_CACHE_HOME), which it leaves inherited, appends them
+// the same way.
 //
 // Three-part discipline:
 //
@@ -1342,7 +1352,7 @@ func sortStrings(s []string) {
 // Callers that WANT a different tier append their own env vars via
 // ServeOptions.Env — later Env entries override earlier ones per the
 // os/exec KEY=VALUE last-wins rule, so a caller supplying
-// RECALL_EMBEDDER=tei + a live RECALL_TEI_ENDPOINT still gets the TEI
+// RECALL_EMBEDDER=tei + a fake's RECALL_TEI_ENDPOINT still gets the TEI
 // tier without a helper.
 //
 // Errors from EnsureFakeConceptTablePath propagate as a warning-only
@@ -1351,7 +1361,7 @@ func sortStrings(s []string) {
 // (extremely unlikely) path the subprocess reverts to the default TEI
 // tier, whose endpoint is still ClosedSidecarEndpoint, so its embedder
 // reports down rather than reaching a live one.
-func sanitisedServeEnv() []string {
+func HermeticRecallEnv(base []string) []string {
 	strip := map[string]struct{}{
 		"RECALL_EMBEDDER":           {},
 		"RECALL_TEI_ENDPOINT":       {},
@@ -1389,9 +1399,8 @@ func sanitisedServeEnv() []string {
 		// test that hands serve a fake (ServeOptions.ConnectorBaseURL).
 		config.ConnectorBaseURLEnvVar: {},
 	}
-	parent := os.Environ()
-	out := make([]string, 0, len(parent)+7)
-	for _, kv := range parent {
+	out := make([]string, 0, len(base)+7)
+	for _, kv := range base {
 		eq := strings.IndexByte(kv, '=')
 		if eq < 0 {
 			out = append(out, kv)
@@ -1412,6 +1421,14 @@ func sanitisedServeEnv() []string {
 		)
 	}
 	return out
+}
+
+// sanitisedServeEnv is HermeticRecallEnv over the test process's own
+// environment: the base every testkit launcher (serve, the CLI runners,
+// the upgrade and visibility-matrix harnesses) appends a child's entries
+// to.
+func sanitisedServeEnv() []string {
+	return HermeticRecallEnv(os.Environ())
 }
 
 // waitServeReadiness waits until h's serve process holds its MCP port

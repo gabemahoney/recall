@@ -248,8 +248,9 @@ func mintBrowseCursor(t *testing.T, requestID string) string {
 // ("recall query: <err>\n--- stderr ---\n<stderr>"). We split on it to
 // recover the raw stderr bytes — RunCLI folds stderr into the error so
 // the placement assertions can inspect the dedicated request_id line
-// separately from cobra's "Error: <reason>" line, WITHOUT re-implementing
-// the (unexported) sanitisedServeEnv env-sanitisation RunCLI applies.
+// separately from cobra's "Error: <reason>" line, WITHOUT launching the
+// CLI by hand: RunCLI builds the child's environment
+// (testkit.HermeticRecallEnv plus the harness's entries) and checks it.
 const cliStderrMarker = "--- stderr ---\n"
 
 // rawCLIQueryStderr runs `recall query <text>` through testkit.RunCLI and

@@ -15,8 +15,9 @@ package main
 //   - Positive filter (--scope) composes with semantic;
 //   - Negative filter (--source) → `[]`, exit 0;
 //   - The fake-backend injection seam is pinned end-to-end: a config
-//     that points at an UNREACHABLE TEI endpoint but selects the fake
-//     tier still runs green (proves no hidden real-backend dependency).
+//     whose TEI endpoint is UNREACHABLE (TestMain's
+//     testkit.ClosedSidecarEndpoint pin) but selects the fake tier
+//     still runs green (proves no hidden real-backend dependency).
 //
 // Suffix S keeps helpers clear of the E1 (B) and E2 (L) suffixes in the
 // same package.
@@ -68,21 +69,6 @@ func primeFakeEmbedderEnvM(t *testing.T) {
 	t.Helper()
 	t.Setenv(config.EmbedderEnvVar, config.EmbedderTierFake)
 	t.Setenv(config.FakeConceptTablePathEnvVar, testkit.WriteFakeConceptTableJSON(t))
-}
-
-// primeUnreachableTEIEndpointS points RECALL_TEI_ENDPOINT at an
-// unroutable loopback port so that any accidental fall-through to the
-// real TEI backend surfaces as a connect error rather than passing on a
-// live TEI process happening to run on 127.0.0.1:8080. Combined with
-// primeFakeEmbedderEnvM, this pins "fake tier plus unreachable TEI ==
-// still green" — the k5 acceptance criterion for the injection seam.
-func primeUnreachableTEIEndpointS(t *testing.T) {
-	t.Helper()
-	// Port 1 on loopback is a reserved port with no listener under any
-	// normal system config; a real dial would fail immediately. If the
-	// fake seam is honored, this env var is never consulted for a
-	// query.
-	t.Setenv(config.TEIEndpointEnvVar, "http://127.0.0.1:1")
 }
 
 // paraphraseTargetForS names the corpus item every conceptual query
@@ -326,14 +312,17 @@ func TestQuerySemanticE2E_NegativeFilterEmptyList(t *testing.T) {
 
 // TestQuerySemanticE2E_FakeSeamHonoredWithUnreachableTEI pins the k5
 // injection-seam contract: with the fake tier selected via config, a
-// config that ALSO points RECALL_TEI_ENDPOINT at an unreachable host
-// runs green. If the CLI silently fell through to the TEI client, the
-// dial would fail and the test would flip red. This proves the unit-
+// config whose RECALL_TEI_ENDPOINT is unreachable (TestMain pins it to
+// testkit.ClosedSidecarEndpoint, where a connection is refused; checked
+// first) runs green. If the CLI silently fell through to the TEI client,
+// the dial would fail and the test would flip red. This proves the unit-
 // tier CLI e2e suite has no hidden real-backend dependency.
 func TestQuerySemanticE2E_FakeSeamHonoredWithUnreachableTEI(t *testing.T) {
 	isolate(t)
 	primeFakeEmbedderEnvM(t)
-	primeUnreachableTEIEndpointS(t)
+	if got, err := config.ResolveTEIEndpoint(""); err != nil || got != testkit.ClosedSidecarEndpoint {
+		t.Fatalf("TEI endpoint resolves to %q (err %v), want TestMain's unreachable pin %q", got, err, testkit.ClosedSidecarEndpoint)
+	}
 	h := loadFakeDrainedForCLI(t)
 
 	code, stdout, stderr := run(t,

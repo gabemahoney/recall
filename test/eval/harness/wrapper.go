@@ -41,7 +41,8 @@ package harness
 //         the whole "smuggled --help/-h" class regardless of how the
 //         help-intent heuristic classifies the argv.
 //   - Force-exports RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT set to
-//     closedSidecarEndpoint (exec.go), the executor's own pins, so the
+//     sidecarpin.ClosedEndpoint, the executor's own pins (sanitizedEnv in
+//     exec.go) and testkit.ClosedSidecarEndpoint's value, so the
 //     agent's `recall` never reaches a live sidecar even if the caller
 //     pre-set either variable. A one-shot `recall query` probes the
 //     chunker whatever the embedder tier, and with the variable unset it
@@ -71,6 +72,7 @@ import (
 	"strings"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/testkit/sidecarpin"
 )
 
 // wrapperConfigHomeName is the name, inside the wrapper dir, of the
@@ -202,7 +204,7 @@ func checkShellSafe(label, val string) error {
 
 // generateWrapperScript renders the POSIX shell script. The embedded
 // paths have been vetted by checkShellSafe (the config home is the
-// vetted Dir plus a safe name) and closedSidecarEndpoint is a constant,
+// vetted Dir plus a safe name) and sidecarpin.ClosedEndpoint is a constant,
 // so single-quoting is sufficient (none contains a single quote or
 // backslash).
 func generateWrapperScript(spec WrapperSpec) string {
@@ -217,7 +219,7 @@ func generateWrapperScript(spec WrapperSpec) string {
 	b.WriteString("__recall_bin='" + spec.BinPath + "'\n")
 	b.WriteString("__recall_eval_state='" + spec.EvalStateDir + "'\n")
 	b.WriteString("__recall_concepts='" + spec.ConceptsPath + "'\n")
-	b.WriteString("__recall_closed_sidecar='" + closedSidecarEndpoint + "'\n")
+	b.WriteString("__recall_closed_sidecar='" + sidecarpin.ClosedEndpoint + "'\n")
 	b.WriteString("__recall_config_home='" + wrapperConfigHome(spec.Dir) + "'\n")
 	b.WriteString("\n")
 	// Force fake-tier env — export AFTER reading caller values so we win.

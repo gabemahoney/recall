@@ -296,7 +296,9 @@ agent's **sole reachable** `recall` entry point:
 - It unconditionally exports the executor's sidecar and config pins
   (`sanitizedEnv` in `harness/exec.go`), overriding any caller value:
   `RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT` set to the closed
-  endpoint `http://127.0.0.1:1`, `XDG_CONFIG_HOME` set to a
+  endpoint `http://127.0.0.1:1` (`testkit/sidecarpin`'s
+  `ClosedEndpoint`, the value of `testkit.ClosedSidecarEndpoint`),
+  `XDG_CONFIG_HOME` set to a
   `config-home` directory inside the wrapper's directory that nothing
   creates, and `RECALL_SECRETS_FILE` set to empty. A one-shot
   `recall query` probes the chunker whatever the embedder tier, and an
