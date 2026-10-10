@@ -19,6 +19,28 @@ import (
 // BackendRejectedInputError) for anything that touches the backend;
 // programmer errors (empty input, invalid model, etc.) may return
 // plain errors.
+//
+// No truncation (SR-10.8): a caller forbids truncation for one call by
+// passing a context derived with WithNoTruncation to Embed or
+// EmbedOne. When NoTruncation reports true for the call's context, a
+// backend able to truncate input must refuse an over-limit input
+// rather than truncate it, and report the refusal as a typed error
+// (the TEI client's refusal is a BackendRejectedInputError). Wrappers
+// pass the caller's context through unchanged and forward nothing
+// else. A call whose context lacks the option is unaffected by it: the
+// backend applies its own default (TEI truncates). Probe ignores the
+// option: availability and dimension probes never carry it to the
+// backend.
+//
+// Backends that honour the option: the TEI client, which sends
+// "truncate": false and maps TEI's 422 refusal to a
+// BackendRejectedInputError; and both test fakes. The deterministic
+// fake (internal/embed/fake) refuses an over-limit no-truncation call
+// whole with a 422 BackendRejectedInputError once its optional input
+// byte limit is set; it never truncates. testkit.FakeTEIServer, reached
+// through the TEI client, refuses an over-limit "truncate": false
+// request whole with TEI's 422 once SetInputLimit is set. With no limit
+// set, neither fake refuses any input for its length.
 type Embedder interface {
 	// Embed vectorises a batch of texts and returns one vector per
 	// input in the same order. Implementations MUST NOT reorder or
@@ -38,6 +60,30 @@ type Embedder interface {
 	// BackendUnreachableError when the backend is not reachable so the
 	// bootstrap can distinguish that from a genuine identity report.
 	Probe(ctx context.Context) (ProbeResult, error)
+}
+
+// noTruncationKey is the context key WithNoTruncation sets. It is
+// unexported, so no other package can set, spoof or clear the mark.
+type noTruncationKey struct{}
+
+// WithNoTruncation returns a context derived from ctx whose embed
+// calls forbid truncation (see Embedder). The mark is inherited by
+// every context derived from the result (cancellation, deadlines,
+// further values, context.WithoutCancel) and never affects ctx
+// itself. ctx must be non-nil.
+func WithNoTruncation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noTruncationKey{}, true)
+}
+
+// NoTruncation reports whether ctx carries the WithNoTruncation mark.
+// It reports false for a nil context and for any context without the
+// mark.
+func NoTruncation(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(noTruncationKey{}).(bool)
+	return marked
 }
 
 // ProbeResult carries what the embed worker's bootstrap needs to
