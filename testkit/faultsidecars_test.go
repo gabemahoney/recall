@@ -34,7 +34,8 @@ package testkit_test
 //     llama-server's wire shape, deterministically; rejects a non-POST
 //     (405) and a bad body, empty prompt, missing or unknown schema
 //     (400) in llama-server's error envelope; ignores SetHealthy and
-//     SetHang; Completions counts only answered requests.
+//     SetHang (HangWaits counts a /health probe, never /completion);
+//     Completions counts only answered requests.
 //   - SeedUpgradeState round-trips through the availability reader.
 //   - DBFault.SetDown flips ProbeDB up/down while other probes still
 //     answer.
@@ -63,18 +64,19 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// probeCtx returns a context bounded well above DefaultProbeTimeout so
-// a hung probe surfaces via the per-probe budget, not the caller's
-// context deadline.
+// probeCtx returns a context bounded by testkit.ProbeBackstopTimeout, far
+// above serve's per-probe deadline, so a hung probe surfaces through its
+// per-probe budget, not the caller's context deadline. The SetHang tests
+// keep serve's per-probe deadline: it is what they test.
 func probeCtx(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
-	return context.WithTimeout(context.Background(), 5*time.Second)
+	return context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 }
 
 func TestFakeTEIServer_SetHealthy_FlipsProbeEmbedder(t *testing.T) {
 	t.Parallel()
 	f := testkit.StartFakeTEIServer(t)
-	p := &availability.Probes{Embedder: f.HealthChecker()}
+	p := &availability.Probes{Embedder: f.HealthChecker(), Timeout: testkit.ProbeBackstopTimeout}
 	ctx, cancel := probeCtx(t)
 	defer cancel()
 
@@ -189,7 +191,7 @@ func TestFakeTEIServer_SetEmbedOutage_FailsEmbedUntilCleared(t *testing.T) {
 		t.Fatalf("POST /embed during the outage: status %d; want a 5xx", resp.StatusCode)
 	}
 	// The outage leaves the health switch alone.
-	if got := (&availability.Probes{Embedder: f.HealthChecker()}).ProbeEmbedder(ctx); !got.Up {
+	if got := (&availability.Probes{Embedder: f.HealthChecker(), Timeout: testkit.ProbeBackstopTimeout}).ProbeEmbedder(ctx); !got.Up {
 		t.Fatalf("ProbeEmbedder during the embed outage alone = %+v; want up", got)
 	}
 
@@ -698,7 +700,7 @@ func TestFakeTEIServer_EmbedControls_LeaveInfoHealthy(t *testing.T) {
 func TestFakeLlamaServer_SetHealthy_FlipsProbeChunker(t *testing.T) {
 	t.Parallel()
 	f := testkit.StartFakeLlamaServer(t)
-	p := &availability.Probes{Chunker: f.HealthChecker()}
+	p := &availability.Probes{Chunker: f.HealthChecker(), Timeout: testkit.ProbeBackstopTimeout}
 	ctx, cancel := probeCtx(t)
 	defer cancel()
 
@@ -916,6 +918,11 @@ func TestFakeLlamaServer_Completion_RejectsBadRequests(t *testing.T) {
 	}
 }
 
+// TestFakeLlamaServer_Completion_IgnoresHealthFaults: with /health down
+// and hung, /completion answers without waiting on the hang, and both
+// faults still hold on /health. Whether a request waited on the hang is
+// read from HangWaits, not from how long it took, so host load cannot
+// flip the outcome (b.vya).
 func TestFakeLlamaServer_Completion_IgnoresHealthFaults(t *testing.T) {
 	t.Parallel()
 	f := testkit.StartFakeLlamaServer(t)
@@ -923,10 +930,9 @@ func TestFakeLlamaServer_Completion_IgnoresHealthFaults(t *testing.T) {
 	f.SetHang(true)
 	defer f.SetHang(false)
 	c := completionClient(t, f)
-
-	// Well under the hang's safety bound: a hung /completion would miss it.
-	ctx, cancel := context.WithTimeout(context.Background(), availability.DefaultProbeTimeout)
+	ctx, cancel := probeCtx(t)
 	defer cancel()
+
 	var s summaryAnswer
 	if err := c.Complete(ctx, llm.CompletionRequest{Prompt: "still answering", Schema: summarySchema()}, &s); err != nil {
 		t.Fatalf("Complete while /health is down and hung: %v", err)
@@ -934,11 +940,27 @@ func TestFakeLlamaServer_Completion_IgnoresHealthFaults(t *testing.T) {
 	if f.Completions() != 1 {
 		t.Fatalf("Completions() = %d; want 1", f.Completions())
 	}
-	// The faults still hold on /health.
-	hctx, hcancel := probeCtx(t)
-	defer hcancel()
-	if got := (&availability.Probes{Chunker: f.HealthChecker()}).ProbeChunker(hctx); got.Up {
-		t.Fatalf("ProbeChunker = %+v while down and hung; want down", got)
+	if n := f.HangWaits(); n != 0 {
+		t.Fatalf("HangWaits() = %d after a /completion request; want 0: /completion waited on the /health hang", n)
+	}
+
+	// The faults still hold on /health: a probe there waits on the hang,
+	// and once SetHang(false) releases it, reports the chunker down with
+	// the bare reason, from SetHealthy(false).
+	p := &availability.Probes{Chunker: f.HealthChecker(), Timeout: testkit.ProbeBackstopTimeout}
+	probed := make(chan availability.ProbeResult, 1)
+	go func() { probed <- p.ProbeChunker(ctx) }()
+	deadline := time.Now().Add(testkit.ProbeBackstopTimeout)
+	for f.HangWaits() == 0 && len(probed) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	f.SetHang(false)
+	got := <-probed
+	if n := f.HangWaits(); n != 1 {
+		t.Fatalf("HangWaits() = %d after a /health probe while hung (probe result %+v); want 1: /health did not wait on the hang", n, got)
+	}
+	if got.Up || got.Reason != availability.ReasonChunkerDown {
+		t.Fatalf("ProbeChunker = %+v while down and hung; want down/%q", got, availability.ReasonChunkerDown)
 	}
 }
 
@@ -1011,6 +1033,7 @@ func TestDBFault_FlipsProbeDB_StatusStillAnswers(t *testing.T) {
 			Embedder:               tei.HealthChecker(),
 			Chunker:                llama.HealthChecker(),
 			IngestSourceConfigured: true,
+			Timeout:                testkit.ProbeBackstopTimeout,
 		}
 	}
 

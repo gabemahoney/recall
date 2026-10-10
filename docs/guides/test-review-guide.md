@@ -98,7 +98,20 @@ meaningful. Coverage comes from cases, not test count.
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
       deadline, including the default a zero `Probes.Timeout` selects)
-      with a backstop; see
+      with a backstop (`testkit.ProbeBackstopTimeout` for probes that
+      must answer), under a context bounded no sooner than it. Only a
+      test of the deadline itself keeps a short probe deadline, and it
+      asserts the timeout result, never up or the bare reason. Whether a
+      request waited on a fake's hang is read from its `HangWaits()`, not
+      timed. Only a test of a real serve process meets serve's own
+      deadline, and it accepts a probe's bare reason or its
+      `FormatTimeoutReason` form. Status reports one reason per path by
+      precedence (upgrade, database, embedder, chunker), so when a
+      higher-precedence probe's timeout form shows instead, the test
+      queries status again under a wall-clock deadline. In-process code
+      with no timeout seam needs one; until then the test re-runs the
+      code while any probe reports a timeout form, under a wall-clock
+      deadline, then asserts the bare reason; see
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Parallel subtests create their own deadlines.** A context
       deadline is created where its work runs (right after `t.Parallel()`

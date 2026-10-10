@@ -637,7 +637,7 @@ func (s *SlackHarness) AdminStatus(tb testing.TB) availability.Status {
 // stand-ins, so the query path is operational and the ingest path's
 // state and reason are the connector rules' alone. Row ages, the
 // connector rules and the request-count window are judged on the
-// harness clock. Each probe runs under slackStatusProbeTimeout, not
+// harness clock. Each probe runs under ProbeBackstopTimeout, not
 // serve's deadline, so what status says never depends on host speed.
 func (s *SlackHarness) Status(tb testing.TB, caller core.CallerDeclaration) availability.Status {
 	tb.Helper()
@@ -646,27 +646,24 @@ func (s *SlackHarness) Status(tb testing.TB, caller core.CallerDeclaration) avai
 	return core.Status(ctx, s.statusProbes(d), d.StatusAudience(ctx, s.h.Store, caller))
 }
 
-// slackStatusProbeTimeout is the per-probe deadline of Status. Serve's
-// own deadline (availability.DefaultProbeTimeout, 500ms) is product
-// behaviour for a live process; on a test host under full-suite load an
-// in-process store read can miss it, and a missed connector-health read
-// drops the connector block, so a test would fail on host speed rather
-// than on what status says (b.r4f). A minute is a backstop far beyond
-// what a read needs (docs/guides/test-writing-guide.md): a hung read
-// still fails its probe, only later. No test of this harness exercises a
-// probe timeout; internal/availability's tests pin that behaviour.
-const slackStatusProbeTimeout = time.Minute
-
 // statusProbes returns Status's availability probes over the harness's
 // store and deployment d: serve's own (BuildAvailabilityProbes) with
 // healthy embedder and chunker stand-ins, no supervisor block, the
-// harness clock and slackStatusProbeTimeout as the per-probe deadline.
+// harness clock and ProbeBackstopTimeout as the per-probe deadline.
+//
+// Serve's own deadline (availability.DefaultProbeTimeout, 500ms) is
+// product behaviour for a live process; on a test host under full-suite
+// load an in-process store read can miss it, and a missed
+// connector-health read drops the connector block, so a test would fail
+// on host speed rather than on what status says (b.r4f). No test of this
+// harness exercises a probe timeout; internal/availability's tests pin
+// that behaviour.
 func (s *SlackHarness) statusProbes(d core.Deployment) *availability.Probes {
 	probes := (&serve.Runtime{Store: s.h.Store, Deployment: d}).BuildAvailabilityProbes(io.Discard)
 	healthy := availability.HealthCheckFunc(func(context.Context) error { return nil })
 	probes.Embedder, probes.Chunker, probes.Supervisor = healthy, healthy, nil
 	probes.Now = s.Clock.Now
-	probes.Timeout = slackStatusProbeTimeout
+	probes.Timeout = ProbeBackstopTimeout
 	return probes
 }
 

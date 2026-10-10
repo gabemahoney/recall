@@ -110,8 +110,9 @@ func setupCrossProcGate(t *testing.T) *crossProcGateFixture {
 			// those "down" reasons — asserting the reason IS the
 			// upgrade reason (not ReasonEmbedderDown /
 			// ReasonNoIngestSource / etc.) proves the precedence in
-			// play.
-			Timeout: 500 * time.Millisecond,
+			// play. A lock still fails a read at store.BusyTimeout (5s),
+			// well inside the backstop.
+			Timeout: testkit.ProbeBackstopTimeout,
 		},
 	}
 }
@@ -239,7 +240,7 @@ func assertIngestEmitRefusedWithUpgradeReason(t *testing.T, ctx context.Context,
 // emit — all with the byte-identical FormatUpgradeReason(3, 10) text.
 func TestCrossProcess_DurableGate_RefusesSecondHandleWhenInProgress(t *testing.T) {
 	f := setupCrossProcGate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	const wantDone, wantTotal = 3, 10
@@ -276,7 +277,7 @@ func TestCrossProcess_DurableGate_RefusesSecondHandleWhenInProgress(t *testing.T
 // NEVER a lock error, timeout, or crash.
 func TestCrossProcess_DurableGate_RefusalStandsWhileWriterChurns(t *testing.T) {
 	f := setupCrossProcGate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	const total = 40
@@ -370,7 +371,7 @@ func TestCrossProcess_DurableGate_RefusalStandsWhileWriterChurns(t *testing.T) {
 // "upgrade in progress".
 func TestCrossProcess_DurableGate_ClearAllowsSecondHandleAgain(t *testing.T) {
 	f := setupCrossProcGate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 	defer cancel()
 
 	if err := f.writer.SetInProgress(1, 4); err != nil {

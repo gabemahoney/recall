@@ -232,6 +232,10 @@
 // first, then reads through Next on the probes' clock; for tests that pin
 // a read slower than serve's per-probe deadline.
 //
+// ProbeBackstopTimeout (probe_backstop.go) is the per-probe deadline and
+// context bound for the opposite case: a test whose probes must answer,
+// so host load never turns the answer into serve's timeout result.
+//
 // # The visibility.yaml fixture family
 //
 // visibility_config_fixture.go builds every visibility.yaml state a
