@@ -18,7 +18,7 @@ package core
 // resolution (deployment.go), no availability gate, no connectors.yaml
 // load. They write no query_log row and mint no request_id (SR-8.1), so
 // they are served whenever the database is readable, whatever the state
-// of the embedder, chunker, tail, connectors or an upgrade. The record
+// of the embedder, chunker, connectors or an upgrade. The record
 // carries no message-derived data (SR-8.2).
 //
 // # Validation

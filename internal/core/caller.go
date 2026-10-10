@@ -29,7 +29,7 @@ package core
 // log or any other stored structure, so a cursor minted with and without
 // a declaration is byte-identical. Status takes it through
 // Deployment.StatusAudience, which classifies it with the same code the
-// gate uses. Operator commands (`recall ingest …`) and annotate, before
+// gate uses. Operator commands (the CLI admin gate) and annotate, before
 // its gate, take it through Deployment.AuthorizeOperator (operator.go),
 // which only compares it with the admin secret; the poster reads take no
 // declaration.

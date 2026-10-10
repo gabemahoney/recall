@@ -162,8 +162,8 @@ func SeedUpgradeCorpus(
 	}
 
 	// Fixed timestamp base — deterministic across runs, distinct from
-	// the E14 SlackDump fixture timestamps so a stray cross-suite
-	// lookup surfaces obviously.
+	// the other fixtures' timestamps so a stray cross-suite lookup
+	// surfaces obviously.
 	tsBase := time.Unix(1_800_000_000, 0).UTC()
 
 	res := UpgradeCorpusResult{

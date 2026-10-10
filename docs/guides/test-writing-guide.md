@@ -198,12 +198,14 @@ binds or dials port 8080 or 8081.
   deadline, rather than assert a result load can flip (`startDegradedRun`
   in `internal/supervise/sidecar_start_test.go`).
   When the order of goroutines is what is under test and the code
-  exposes no signal to wait on (a pass that returns without telling
-  anyone, a drain cut short that leaves no trace), run the test in a
-  `testing/synctest` bubble and step with `synctest.Wait`, which
-  returns once every other goroutine in the bubble is blocked or has
-  exited, so no step depends on time or host load
-  (`internal/ingest/slack/gaprepair_test.go` does this).
+  exposes no signal to wait on (a writer that unwinds after a cancel, a
+  call held in a pause), run the test in a `testing/synctest` bubble.
+  Step with `synctest.Wait`, which returns once every other goroutine in
+  the bubble is blocked or has exited, or let bubble time pass, which
+  advances only while every goroutine in the bubble is blocked, so no
+  step depends on the wall clock or host load
+  (`cmd/recall/serve_teardown_test.go` and
+  `internal/embed/fake/fake_test.go` do this).
   A tool call through the `recall mcp-stdio` bridge can come back as the
   bridge's own `recall serve unavailable, retrying` tool error while the
   bridge dials serve, even with serve up on a loaded host. Acceptance tests
@@ -309,7 +311,7 @@ binds or dials port 8080 or 8081.
   outcome, accepted or refused, use the raw-outcome runners
   (`RunCLIQueryOutcome`, `RunCLIAnnotateOutcome`, `RunMCPQueryResult`,
   `RunMCPAnnotateResult`, and `RunCLICommandOutcome` for a CLI command
-  with no dedicated runner, such as `ingest slack forget`); a session whose header changes between
+  with no dedicated runner, such as `poster get`); a session whose header changes between
   calls uses `DialMCPHTTPCaller` and `MCPCallerSession.SetCaller`. The
   mapping per surface and the redaction contract (runner errors show
   `CallerRedactionMarker`; raw outcomes are unredacted) are in the
@@ -606,9 +608,8 @@ binds or dials port 8080 or 8081.
   a new one.
 - **Core reads pass `testkit.OpenVisibility` (SR-18.2).** An in-process
   test that calls `core.Query`, `core.QueryPage`,
-  `core.QueryPageStateDir`, `core.Annotate`, `core.AnnotateStateDir`
-  or `serve.ForgetSlackChannel` with the open
-  decision passes `testkit.OpenVisibility`, never its own
+  `core.QueryPageStateDir`, `core.Annotate` or `core.AnnotateStateDir`
+  with the open decision passes `testkit.OpenVisibility`, never its own
   `core.OpenVisibility()`. Visibility tests build restricted and empty
   decisions only through `core.RestrictedVisibility`, with conversation
   keys from testkit constants (`testkit.NonexistentConversation` for a

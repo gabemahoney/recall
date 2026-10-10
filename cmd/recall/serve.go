@@ -29,8 +29,7 @@ package main
 //
 // First SIGINT or SIGTERM: cancel the run context, let the
 // coordinator drive ordered shutdown (accept-stop → drain →
-// Slack tail and upgrade engine stop → workers stop → store
-// close), exit 0.
+// upgrade engine stop → workers stop → store close), exit 0.
 //
 // Second SIGINT or SIGTERM, OR the bounded shutdown-grace timer:
 // abandon the drain, exit non-zero. The "second signal or bounded
@@ -55,9 +54,6 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/ingest"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
-	"github.com/gabemahoney/recall/internal/ingest/slack/backfill"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/startup"
@@ -220,7 +216,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// SR-3.4 config gate (connectors.yaml, visibility.yaml and
 			// the cross-file rule between them), BEFORE the store is
 			// opened or migrated, before startup routing and before any
-			// worker, tail or listener starts. The load is read-only:
+			// worker or listener starts. The load is read-only:
 			// the instance-data probe opens an existing database
 			// read-only and never migrates or creates it. An invalid
 			// file, an invalid pair, or a missing connectors.yaml while
@@ -309,10 +305,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// teardown is the one place the runtime closes
 			// (runtimeTeardown): it cancels runCtx, waits for the
 			// goroutines outside the runtime that write into the
-			// store (the Slack tail and the upgrade engine, tracked
-			// below as they start), and only then closes the
-			// runtime. Every Phase 1 / Phase 2 exit runs it within
-			// the shutdown grace. This deferred call covers every
+			// store (the upgrade engine, tracked below when it
+			// starts), and only then closes the runtime. Every Phase
+			// 1 / Phase 2 exit runs it within the shutdown grace.
+			// This deferred call covers every
 			// early return (a startup error below) and a panic, and
 			// is a no-op once an exit has run it. Cancelling runCtx
 			// first cuts in-flight worker attempts short instead of
@@ -411,47 +407,30 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// E15 Task 3 (t3.o7w.zn.yg.e1) concurrent-host restructure.
-			//
-			// The pre-Task-3 shape ran upgrade.Run() synchronously
-			// BEFORE host.Run, so the MCP surface was not responsive
-			// during the upgrade window. SR-4.2 + this task's acceptance
-			// criteria require the OPPOSITE: the surfaces MUST be up
-			// during the window so a caller (operator, dashboard, MCP
-			// client) receives the SR-8 status (live done/total) and
-			// the byte-identical "upgrade in progress" refusal on
-			// every query / annotate hit.
-			//
-			// New shape:
+			// E15 Task 3 (t3.o7w.zn.yg.e1): the upgrade engine runs
+			// concurrently with the host. SR-4.2 requires the surfaces
+			// to be up during the upgrade window so a caller
+			// (operator, dashboard, MCP client) receives the SR-8
+			// status (live done/total) and the byte-identical
+			// "upgrade in progress" refusal on every query / annotate
+			// hit. The sequence:
 			//
 			//   1. Route + validate (log lines, ensure embedder is
 			//      available for upgrade paths).
-			//   2. Prepare Slack tail construction WITH startPaused =
-			//      isUpgradePath, so E13's Tail.Disconnect() fires
-			//      before Tail.Run enters the connect loop (D5 "stop
-			//      the tail after durable state"). EnterUpgradeMode is
-			//      the durable-state write; it happens INSIDE the
-			//      upgrade goroutine launched below, but the tail is
-			//      constructed paused before that goroutine starts so
-			//      it never dials Slack during the window.
-			//   3. Build availability probes, bind rt.Availability +
+			//   2. Build availability probes, bind rt.Availability +
 			//      rt.SetSinkAvailability. This yields byte-identical
 			//      refusal reasons on both surfaces (SR-4.2 D4)
 			//      including on the durable canonical record (live
 			//      done/total via UpgradeStateReader on every Status()).
-			//   4. Launch host.Run in a goroutine (MCP surface up).
-			//   5. If upgrade path: launch upgrade.Run in a goroutine.
-			//      On a nil return, call tail.Reconnect() so E13's
-			//      OnConnect gap-repair pass fires (D5 restarts the
-			//      tail only after the flip commits and the deletion
-			//      pass has run, whether or not the deletion
-			//      succeeded). On failure, do NOT Reconnect and drive
+			//   3. Start the connector scheduler and launch host.Run in
+			//      a goroutine (MCP surface up).
+			//   4. If upgrade path: launch upgrade.Run in a goroutine.
+			//      On a nil return, keep serving. On failure, drive
 			//      teardown with the causal error. Aborted upgrade →
 			//      the flip has not committed → with model_config.yaml
 			//      unchanged, the next boot routes back into the
 			//      upgrade (KindResumeUpgrade once the in-progress row
-			//      is written) and inherits the same
-			//      tail-paused-until-completion invariant.
+			//      is written).
 			isUpgradePath := decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade
 			var upgradeDeps upgrade.EngineDeps
 			var upgradeParams upgrade.Params
@@ -538,62 +517,13 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return fmt.Errorf("unrecognized startup decision: %s", decision.Kind)
 			}
 
-			// Cold-start Slack backfill (t3.o7w.ve.cf.2m) — skipped
-			// during upgrade windows: cold-start only fires when the
-			// store holds zero source=slack items, which by definition
-			// is not the case for KindUpgrade/KindResumeUpgrade (both
-			// require a pre-existing corpus to re-embed). The
-			// MaybeColdStartBackfill probe short-circuits internally,
-			// but skipping the call entirely during upgrade paths
-			// makes the D5 tail-window boundary crisp — no ingest
-			// side-effects run during the window.
-			if !isUpgradePath {
-				if err := rt.MaybeColdStartBackfill(runCtx, slack.Source, buildSlackBackfill(stateDir, stderr)); err != nil {
-					fmt.Fprintf(stderr, "recall serve: slack cold-start backfill skipped: %v\n", err)
-				}
-			}
-
-			// Slack Socket Mode tail (E13 t3.o7w.jy.qa.4a). Wiring
-			// policy: if neither Slack credential is configured the
-			// tail is silently skipped so non-Slack deployments keep
-			// working (E12 shipped backfill as CLI-only; serve must
-			// still come up without the tail). If EITHER credential
-			// is configured we treat the tail as intentional and
-			// fail fast on validation errors — a partially configured
-			// tail is almost always an operator mistake and silently
-			// dropping it would hide the misconfiguration until the
-			// next Slack message went missing.
-			//
-			// E15 Task 3 D5: when the process boots into an upgrade
-			// window (KindUpgrade/KindResumeUpgrade), the tail is
-			// constructed with startPaused=true so slack.Tail.Disconnect()
-			// fires BEFORE the supervisor's connect loop begins. The
-			// tail never dials Slack until the upgrade goroutine below
-			// completes and calls tail.Reconnect() — E13's OnConnect
-			// then triggers gap-repair, which catches Slack up on
-			// anything posted during the window.
-			tail, tailStopped, tailFatal, tailHealth, err := startSlackTail(runCtx, rt, stateDir, stderr, isUpgradePath)
-			if err != nil {
-				return err
-			}
-			// The tail writes into the store, so every teardown from
-			// here on (the early return below when StartConnectors
-			// fails, and every Phase 1 / Phase 2 exit) waits for it
-			// to stop before the runtime closes. Tail.Run returns only
-			// when runCtx is cancelled (or on a terminal error), which
-			// the teardown does first. No-op without a tail.
-			teardown.trackNamed("Slack tail", tailStopped)
-
 			// SR-8 availability provider for the resident-process
-			// surfaces. Built AFTER the tail so its live composite is
-			// available; a nil tailHealth (no Slack credentials
-			// configured) probes down with ReasonTailDown, which is
-			// the correct "ingest not running" answer — except in a
-			// connector deployment, where the tail signal does not
-			// apply without a configured tail (SR-14.3) and the
-			// enabled instances' durable health drives the ingest
-			// path instead.
-			availProbes := rt.BuildAvailabilityProbes(tailHealth, stderr)
+			// surfaces. In a connector deployment the enabled
+			// instances' durable health drives the ingest path
+			// (SR-14.3); with no instance configured (open mode)
+			// nothing ingests, and the ingest path reports
+			// ReasonNoIngestSource.
+			availProbes := rt.BuildAvailabilityProbes(stderr)
 
 			// Query gate wiring (SR-4.2): the serve path's query
 			// closure passes the same provider through
@@ -601,15 +531,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// inherits the pre-dispatch refusal gate.
 			rt.Availability = availProbes
 
-			// SR-8 ingest-refusal gate wiring (E15 D4): late-bind the
-			// SAME provider onto the runtime's canonical ingest sink
-			// so the tail dispatcher's Emit path (and cold-start
-			// backfill / gap repair, which pull the same cached sink)
-			// refuses ingest events during the upgrade window with
-			// the SAME reason string every query mode returns. The
-			// tail is stopped for the duration of the window by the
-			// D5 ordering below; this gate is the belt-and-braces
-			// backstop for any Emit that races the durable state.
+			// SR-8 ingest-refusal gate wiring (E15 D4): bind the SAME
+			// provider onto the runtime's canonical ingest sink, which
+			// the connector scheduler emits through, so ingest events
+			// are refused during the upgrade window with the SAME
+			// reason string every query mode returns.
 			rt.SetSinkAvailability(availProbes)
 
 			// SR-4.2 connector scheduler: one cycle loop per enabled
@@ -639,11 +565,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// non-upgrade paths so we never spuriously observe
 			// upgradeDone. The engine's first stage EnterUpgradeMode
 			// installs (fresh) or preserves (resume) the durable
-			// upgrade-state row BEFORE any re-embed batch runs, which
-			// is exactly the D5 "durable state written first" ordering
-			// — the tail was already Disconnected at construction time
-			// above, so the "then stop the tail" side of D5 is
-			// satisfied by the time this goroutine begins its work.
+			// upgrade-state row BEFORE any re-embed batch runs.
 			//
 			// upgradeDone carries the engine's result to the Phase-1
 			// select, which reads it at most once. upgradeStopped
@@ -661,24 +583,19 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				teardown.trackNamed("upgrade engine", upgradeStopped)
 			}
 
-			// tailErr / upgradeErr capture terminal errors from the
-			// two long-running subsystems so a Phase 2 exit through
-			// the runDone / timer / second-signal paths still surfaces
-			// the causal error rather than a bland "context canceled":
-			//
-			//   - tailErr: Slack tail rejected the app-level token
-			//     (slack.TerminalAuthError). Same handling as pre-Task-3.
-			//   - upgradeErr: upgrade engine returned a HaltError (SR-4.2
-			//     never-wedge exit — TEI failure post-probe) or any
-			//     other failure. Run returns an error only while the
-			//     flip has not committed, so the active model is
-			//     unchanged and, with model_config.yaml unchanged, the
-			//     next boot routes back into the upgrade:
-			//     KindResumeUpgrade once the in-progress row has been
-			//     written, KindUpgrade before that. A failed
-			//     superseded-model deletion after the flip is not an
-			//     error: Run logs it and returns nil.
-			var tailErr error
+			// upgradeErr captures a terminal error from the upgrade
+			// engine so a Phase 2 exit through the runDone / timer /
+			// second-signal paths still surfaces the causal error
+			// rather than a bland "context canceled": the engine
+			// returned a HaltError (SR-4.2 never-wedge exit — TEI
+			// failure post-probe) or any other failure. Run returns an
+			// error only while the flip has not committed, so the
+			// active model is unchanged and, with model_config.yaml
+			// unchanged, the next boot routes back into the upgrade:
+			// KindResumeUpgrade once the in-progress row has been
+			// written, KindUpgrade before that. A failed
+			// superseded-model deletion after the flip is not an
+			// error: Run logs it and returns nil.
 			var upgradeErr error
 
 			// hostErr is host.Run's return value, set once the host
@@ -688,13 +605,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			hostReturned := false
 
 			// Phase 1: wait for the first signal, an early host exit
-			// (startup failure or steady-state surface error), a
-			// terminal Slack-tail error, or (upgrade path only) the
-			// upgrade engine returning. Upgrade success is a state
-			// TRANSITION not a shutdown — we release the tail via
-			// Reconnect and re-enter the select to keep serving.
-			// Upgrade failure is a shutdown trigger analogous to
-			// tailFatal.
+			// (startup failure or steady-state surface error), or
+			// (upgrade path only) the upgrade engine returning.
+			// Upgrade success is a state TRANSITION not a shutdown —
+			// serve logs it and re-enters the select to keep serving.
+			// Upgrade failure is a shutdown trigger.
 			for {
 				select {
 				case hostErr = <-runDone:
@@ -702,19 +617,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					// as a refused MCP bind, or a steady-state surface
 					// error). Nothing is left to drain, so Phase 2's
 					// drain is skipped; the teardown after it cancels
-					// runCtx, so the workers, connector scheduler, tail
-					// and upgrade engine stop their in-flight work, and
-					// the error (if any) surfaces after it.
+					// runCtx, so the workers, connector scheduler and
+					// upgrade engine stop their in-flight work, and the
+					// error (if any) surfaces after it.
 					hostReturned = true
-				case err := <-tailFatal:
-					// Slack tail rejected: drive the same graceful
-					// shutdown path as SIGTERM (cancel runCtx, drain
-					// host in Phase 2), then return the tail error so
-					// the process exits non-zero with the credential
-					// named in the error message.
-					fmt.Fprintf(stderr, "recall serve: slack tail terminal error: %v; shutting down\n", err)
-					tailErr = err
-					cancelRun()
 				case err := <-upgradeDone:
 					// Upgrade engine goroutine returned.
 					upgradeDone = nil // dead-branch subsequent iterations
@@ -724,33 +630,18 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 						// failure there is logged by the engine and
 						// left to the next start on the new model), or
 						// the target was already active — nothing to
-						// flip — and the durable row was cleared. D5
-						// restarts the tail only after the flip
-						// commits and the deletion pass has run —
-						// release the paused supervisor here; E13's
-						// OnConnect will fire the gap-repair pass on
-						// the first successful Socket Mode connect,
-						// catching Slack up on anything posted during
-						// the window.
-						fmt.Fprintln(stderr, "recall serve: upgrade complete; releasing Slack tail")
-						if tail != nil {
-							tail.Reconnect()
-						}
+						// flip — and the durable row was cleared.
+						// Serving continues.
+						fmt.Fprintln(stderr, "recall serve: upgrade complete")
 						continue
 					}
 					// Upgrade failure: log, capture as the exit cause,
 					// drive graceful shutdown. HaltError gets the
 					// SR-4.2 never-wedge log line; every other error
-					// surfaces verbatim through Phase 2. The tail stays
-					// paused (we never call Reconnect on the failure
-					// branch) so an operator-visible re-boot into the
-					// upgrade inherits the same tail-disconnected
-					// posture — D5's "aborted upgrade leaves the tail
-					// stopped across the next startup" invariant is
-					// upheld structurally: the flip has not committed
-					// (see upgradeErr above), so with model_config.yaml
-					// unchanged DecideStartup on the next boot routes
-					// back into this same code path.
+					// surfaces verbatim through Phase 2. The flip has
+					// not committed (see upgradeErr above), so with
+					// model_config.yaml unchanged DecideStartup on the
+					// next boot routes back into this same code path.
 					if upgrade.IsHalt(err) {
 						fmt.Fprintf(stderr, "recall serve: upgrade halted: %v\n", err)
 					} else {
@@ -785,36 +676,31 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			// Teardown, the same on every exit (runtimeTeardown):
 			// cancel runCtx (already done unless the host returned in
-			// Phase 1), give the Slack tail and the upgrade engine
-			// what is left of the grace to return, and only then stop
-			// the workers and close the store, so neither writes into
-			// a closed store. On a drained exit it runs after the
+			// Phase 1), give the upgrade engine what is left of the
+			// grace to return, and only then stop the workers and
+			// close the store, so the engine never writes into a
+			// closed store. On a drained exit it runs after the
 			// coordinator returned, so the workers' Stop does not race
-			// the host's shutdown. A tail or engine still running when
-			// the grace runs out is left behind: the teardown writes
-			// one stderr line naming it (leftBehindLine), the store
-			// closes anyway, and the exit is forced. The line is the
-			// only report of it when an upgrade, tail or host error
-			// takes precedence below.
+			// the host's shutdown. An engine still running when the
+			// grace runs out is left behind: the teardown writes one
+			// stderr line naming it (leftBehindLine), the store closes
+			// anyway, and the exit is forced. The line is the only
+			// report of it when an upgrade or host error takes
+			// precedence below.
 			stopped, closeErr := teardown.run(bound)
 			if !stopped && forced == nil {
 				forced = fmt.Errorf("graceful shutdown exceeded %s; forcing exit", grace)
 			}
 
-			// Causality precedence for the exit: an upgrade failure or
-			// tail-terminal error is the real reason the host is
-			// unwinding; a benign ctx-cancel return from the host
-			// itself masks that. Upgrade wins over tail (upgrade
-			// failure cancels runCtx which then cancels the tail on
-			// the way out), but both trump the host's return value. A
-			// host error other than ctx-cancel comes next, then a
-			// forced exit; Close's error surfaces only when the host
-			// returned nil and the exit was not forced.
+			// Causality precedence for the exit: an upgrade failure is
+			// the real reason the host is unwinding; a benign
+			// ctx-cancel return from the host itself masks that, so it
+			// trumps the host's return value. A host error other than
+			// ctx-cancel comes next, then a forced exit; Close's error
+			// surfaces only when the host returned nil and the exit
+			// was not forced.
 			if upgradeErr != nil {
 				return upgradeErr
-			}
-			if tailErr != nil {
-				return tailErr
 			}
 			if hostErr != nil && !errors.Is(hostErr, context.Canceled) {
 				return hostErr
@@ -1078,346 +964,6 @@ func buildStatusClosure(rt *serve.Runtime, prov core.StatusProvider) func(ctx co
 	}
 }
 
-// SlackBackfillBinaryEnvVar is the override for the slackdump binary
-// path. When set, ExecRunner uses the value as-is; when empty it falls
-// back to PATH lookup for "slackdump". Kept a package-level constant so
-// the env-var name lives in exactly one place (serve.go, alongside the
-// other operator knobs).
-const SlackBackfillBinaryEnvVar = "RECALL_SLACKDUMP_BIN"
-
-// SlackTokenEnvVar names the env var that carries the bot token
-// slackdump authenticates with (slack.BackfillTokenEnvVar, defined
-// beside the tail's token env vars). Injected into the child environment
-// as SLACK_TOKEN inside ExecRunner so the token never appears on the
-// argv.
-const SlackTokenEnvVar = slack.BackfillTokenEnvVar
-
-// SlackDisallowPathEnvVar names the env var that points at the
-// operator disallow-list file (see internal/ingest/slack/disallow.go).
-// Empty means "no file configured" — every listed channel is admitted.
-const SlackDisallowPathEnvVar = "RECALL_SLACK_DISALLOW"
-
-// SlackWorkspaceProbeTimeout bounds the auth.test probe used at
-// startup to derive the workspace base URL for permalink construction
-// (D1). A hung Slack Web API must never stall the tail's readiness
-// path — on timeout the tail comes up with an empty-URL permalinker
-// so ingestion proceeds without SourceRef values, and the operator
-// sees the warning line.
-const SlackWorkspaceProbeTimeout = 10 * time.Second
-
-// buildSlackBackfill returns the closure Runtime.MaybeColdStartBackfill
-// will call when the store holds zero source="slack" items. Every
-// dependency the coordinator needs is resolved inside the closure so
-// wiring errors surface AT COLD-START MOMENT — the operator sees them
-// only when backfill would have actually run, not on every serve start.
-//
-// A missing slackdump binary is surfaced through the returned closure's
-// error; MaybeColdStartBackfill's caller in serve's RunE logs it via
-// the standard warn path and continues to bring the query surfaces up.
-// This matches the Runtime's degradation posture: a missing backend at
-// start-up is intentional operator flexibility, not a hard failure.
-//
-// The ChannelLister is an ExecChannelLister sharing the same
-// slackdump binary path and token env the exporter uses. This keeps
-// AGPL containment (subprocess only, no library import) while giving
-// the coordinator a real per-workspace channel list on the first
-// serve — the Epic DONE criterion requires "first recall serve ingests
-// all visible non-DM channels", which an empty stub would trivially
-// violate. Tests continue to use StubChannelLister via the
-// ChannelLister interface seam.
-func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Context, sink ingest.Sink) error {
-	return func(ctx context.Context, sink ingest.Sink) error {
-		execCfg := backfill.ExecRunnerConfig{
-			BinaryPath: os.Getenv(SlackBackfillBinaryEnvVar),
-			StateDir:   stateDir,
-			Token:      os.Getenv(SlackTokenEnvVar),
-		}
-		runner, err := backfill.NewExecRunner(execCfg)
-		if err != nil {
-			return fmt.Errorf("slack backfill runner: %w", err)
-		}
-		lister, err := backfill.NewExecChannelLister(execCfg)
-		if err != nil {
-			return fmt.Errorf("slack backfill lister: %w", err)
-		}
-		marks, err := backfill.LoadMarks(runner.StagingRoot())
-		if err != nil {
-			return fmt.Errorf("slack backfill marks: %w", err)
-		}
-		disallow := &slack.DisallowSource{Path: os.Getenv(SlackDisallowPathEnvVar)}
-		coord, err := backfill.NewCoordinator(backfill.Config{
-			Runner:   runner,
-			Lister:   lister,
-			Disallow: disallow,
-			Marks:    marks,
-			Sink:     sink,
-		})
-		if err != nil {
-			return fmt.Errorf("slack backfill coordinator: %w", err)
-		}
-		res, err := coord.Run(ctx)
-		if err != nil {
-			return fmt.Errorf("slack backfill run: %w", err)
-		}
-		// Operator-facing summary. Individual per-channel errors do
-		// not abort the pass by design (see coordinator.go); a
-		// summary at the end lets a curious operator grep the log
-		// without spelunking through the internal Result shape.
-		fmt.Fprintf(stderr, "recall serve: slack cold-start backfill: listed=%d skipped=%d walked=%d\n",
-			res.ChannelsListed, res.ChannelsSkipped, res.ChannelsWalked)
-		for _, o := range res.Outcomes {
-			if o.Err != nil {
-				fmt.Fprintf(stderr, "recall serve: slack backfill channel %s: %v\n", o.ChannelID, o.Err)
-			}
-		}
-		return nil
-	}
-}
-
-// startSlackTail resolves Slack Socket Mode credentials from the
-// environment and, when configured, launches the supervised tail
-// (internal/ingest/slack.Tail) as a goroutine tied to runCtx. Returns
-// a done channel that closes once the tail goroutine, its dispatch
-// consumer and any gap-repair pass have all returned (wait on it
-// before closing the store, since all three write into it, and so the
-// process does not leak them on shutdown).
-//
-// Return value semantics:
-//
-//   - (nil, nil, nil): no Slack credentials configured; tail is
-//     disabled and the process is expected to run without it. This
-//     preserves the existing "serve up without Slack" contract E12
-//     established for backfill-only deployments.
-//   - (done, fatal, nil): tail wired and running. Wait on done at
-//     shutdown, before the store closes, so the goroutines are joined
-//     (no leak, no write into a closed store). Read fatal in
-//     the main select loop — a receive means the tail hit a terminal
-//     handshake failure (Slack rejected the credential) and the
-//     process must shut down and exit non-zero with the tail's error.
-//   - (nil, nil, err): credentials configured but structurally
-//     invalid — startup MUST fail non-zero so the operator sees
-//     which credential is wrong.
-//
-// The tail's Events() channel is consumed by a slack.Dispatcher wired
-// with the runtime's ingest.Sink, the operator disallow list, a cached
-// conversations.info resolver, and a lazily-initialised permalinker
-// backed by auth.test. Tail.Run closes the events channel on return so
-// the dispatch consumer goroutine exits cleanly on shutdown.
-func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, stderr io.Writer, startPaused bool) (*slack.Tail, chan struct{}, <-chan error, availability.TailSignals, error) {
-	cfg := slack.LoadTokenConfigFromEnv()
-	if !cfg.Configured() {
-		return nil, nil, nil, nil, nil
-	}
-	client, err := slack.NewClient(cfg, slack.Options{})
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack tail: %w", err)
-	}
-	// Tail is constructed with a deferred OnConnect that fires the
-	// gap repairer's OnConnect once the repairer is wired below. A
-	// closure over a pointer keeps the wiring linear: NewTail needs
-	// the OnConnect ahead of the repairer's construction (options
-	// are consumed at construction time), and we cannot construct
-	// the repairer without the tail's Events channel. The pointer
-	// is set once, then read on every Socket Mode connect.
-	var repairerOnConnect func(ctx context.Context)
-	tail, err := slack.NewTail(client.Factory(), slack.TailOptions{
-		OnConnect: func(ctx context.Context) {
-			if repairerOnConnect != nil {
-				repairerOnConnect(ctx)
-			}
-		},
-	})
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack tail: %w", err)
-	}
-
-	// Permalinker: probe auth.test once at startup for the workspace
-	// URL, then build a Permalinker over it. A probe failure logs a
-	// warning and installs a permalinker that returns "" — the tail
-	// still ingests, just without SourceRef values, matching the
-	// mapping layer's graceful-absence contract for optional fields.
-	// This is the least-ceremony D1 satisfier: no operator env-var,
-	// no per-message API call, one probe per process.
-	//
-	// The probe is bounded by SlackWorkspaceProbeTimeout so a hung
-	// Slack Web API (network partition, Slack outage) cannot stall
-	// tail startup indefinitely. On timeout the tail comes up with
-	// empty permalinks and the operator sees the warning.
-	probeCtx, cancelProbe := context.WithTimeout(ctx, SlackWorkspaceProbeTimeout)
-	workspaceURL, wsErr := client.WorkspaceURL(probeCtx)
-	cancelProbe()
-	if wsErr != nil {
-		fmt.Fprintf(stderr, "recall serve: slack workspace URL probe failed: %v (permalinks will be empty)\n", wsErr)
-	}
-	permalink := slack.NewPermalinker(workspaceURL)
-
-	// Disallow source: hot-reloading per-event lookup.
-	disallow := (&slack.DisallowSource{Path: os.Getenv(SlackDisallowPathEnvVar)}).DisallowFunc()
-
-	// Channel-name cache backed by the shared bot-token Web API client.
-	resolver := slack.NewCachedChannelResolver(client.API())
-
-	dispatcher, err := slack.NewDispatcher(slack.DispatcherConfig{
-		Sink:      rt.NewIngestSink(),
-		Disallow:  disallow,
-		Resolver:  resolver,
-		Permalink: permalink,
-		LogSink:   stderr,
-	})
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack tail: %w", err)
-	}
-
-	// Gap repair (E13 t3.o7w.jy.it.8x): on every (re)connect, catch
-	// each channel up to Slack's post-downtime truth before dispatching
-	// live events. Shares the Marks store and the ExecChannelLister
-	// with the cold-start backfill wiring so an operator sees ONE
-	// slackdump binary, ONE HWM file, ONE token env — no divergent
-	// configuration surfaces.
-	//
-	// Fail-fast posture (PM must-fix): any wiring failure below returns
-	// an error and `recall serve` exits non-zero. Rationale: a serve
-	// that comes up with the tail ingesting live events but WITHOUT
-	// gap repair silently loses every message posted while the process
-	// was down — the exact failure mode this whole subtree was built
-	// to fix. Matching the token-validation posture (invalid credential
-	// → fail fast, name the problem) means the operator sees a
-	// specific missing dependency at startup instead of discovering
-	// weeks-later gaps in the store.
-	execCfg := backfill.ExecRunnerConfig{
-		BinaryPath: os.Getenv(SlackBackfillBinaryEnvVar),
-		StateDir:   stateDir,
-		Token:      os.Getenv(SlackTokenEnvVar),
-	}
-	runner, err := backfill.NewExecRunner(execCfg)
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: runner: %w", err)
-	}
-	marks, err := backfill.LoadMarks(runner.StagingRoot())
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: marks: %w", err)
-	}
-	lister, err := backfill.NewExecChannelLister(execCfg)
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: lister: %w", err)
-	}
-	storedItems := rt.NewSlackStoredItemsLister()
-	if storedItems == nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: stored-items lister nil (runtime not initialised)")
-	}
-	fetcher, err := slack.NewGapFetcher(slack.GapFetcherConfig{
-		API:     client.API(),
-		LogSink: stderr,
-	})
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: fetcher: %w", err)
-	}
-	reconciler, err := slack.NewReconciler(slack.ReconcilerConfig{
-		Dispatcher: dispatcher,
-		Lister:     storedItems,
-		// Share the SAME Permalinker instance the Dispatcher uses so
-		// a gap-repair-recovered ClassNew item stores a SourceRef
-		// byte-identical to a live-tail ingest of the same message.
-		Permalink: permalink,
-		LogSink:   stderr,
-	})
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: reconciler: %w", err)
-	}
-	repairer, err := slack.NewGapRepairer(slack.GapRepairerConfig{
-		Fetcher:    fetcher,
-		Reconciler: reconciler,
-		Marks:      marks,
-		Lister:     lister,
-		Dispatcher: dispatcher,
-		LogSink:    stderr,
-	})
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: orchestrator: %w", err)
-	}
-	repairerOnConnect = repairer.OnConnect
-
-	// E14 SR-8 tail composite: TailConnected && GapRepairComplete.
-	// Passed to the availability provider so a live re-connect
-	// (TailConnected=false) or an in-progress gap repair
-	// (GapRepairComplete=false) is reported as the ingest path down
-	// with the ingest tail reason. The composite ITSELF never sees a
-	// nil source here — both `tail` and `repairer` are constructed
-	// above under the fail-fast wiring posture.
-	health := slack.NewHealth(tail, repairer)
-
-	done := make(chan struct{})
-	// Buffered so the tail goroutine can post its terminal error and
-	// return even if the main loop is not yet in a select — the
-	// serve teardown will read the buffered value once it reaches
-	// Phase 1. Buffer of 1 is sufficient: the tail sends at most one
-	// fatal per Run.
-	fatal := make(chan error, 1)
-	// E15 Task 3 D5 tail-window control (t3.o7w.zn.yg.e1): when the
-	// caller starts under an upgrade window, call Disconnect BEFORE
-	// launching Tail.Run so the supervisor's first iteration observes
-	// the paused state (see slack.Tail.awaitResumeIfPaused) and blocks
-	// on resumeCh without ever dialing Slack Socket Mode. E13's tail
-	// exposes IsPaused so tests / the availability aggregator can
-	// distinguish paused-during-upgrade from transient reconnect. A
-	// matching Reconnect from the caller after the flip + deletion
-	// completes releases the supervisor into its normal connect loop
-	// and E13's OnConnect fires the gap repairer (see repairerOnConnect
-	// above), which catches Slack up on anything posted during the
-	// window.
-	if startPaused {
-		tail.Disconnect()
-	}
-	// Dispatch consumer: GapRepairer.Run owns event routing so it can
-	// buffer live events during a repair pass (D4). Wiring is fail-fast
-	// (returned above) so `repairer` is always non-nil here — no
-	// fallback path exists by design.
-	dispatchStopped := make(chan struct{})
-	go func() {
-		defer close(dispatchStopped)
-		repairer.Run(ctx, tail.Events())
-	}()
-	go func() {
-		// done closes only once everything the tail drives into the
-		// store has returned, because serve closes the store after
-		// done (runtimeTeardown): Tail.Run, then the dispatch consumer
-		// (Tail.Run closes the events channel on return, so the
-		// consumer finishes the event in hand and stops), then any
-		// gap-repair pass (OnConnect fires only inside Tail.Run, so no
-		// repair goroutine starts after it returns; a pass handed over
-		// to a reconnect runs on a goroutine Wait already covers; a
-		// pass draining its buffer first finishes the event in hand,
-		// within 10 s, inside the shutdown grace). A terminal error is
-		// posted to fatal below before this wait, so the main select
-		// still sees it promptly.
-		defer close(done)
-		defer func() {
-			<-dispatchStopped
-			repairer.Wait()
-		}()
-		err := tail.Run(ctx)
-		if err == nil || errors.Is(err, context.Canceled) {
-			return
-		}
-		// Non-canceled error is treated as terminal per the tail's
-		// contract (exitFatal). Post to the fatal channel so the
-		// main select drives graceful shutdown; log immediately so
-		// the operator sees the cause even if the process is torn
-		// down before the main loop returns.
-		fmt.Fprintf(stderr, "recall serve: slack tail exited: %v\n", err)
-		select {
-		case fatal <- err:
-		default:
-		}
-	}()
-	if startPaused {
-		fmt.Fprintln(stderr, "recall serve: slack Socket Mode tail started (paused for upgrade window)")
-	} else {
-		fmt.Fprintln(stderr, "recall serve: slack Socket Mode tail started")
-	}
-	return tail, done, fatal, health, nil
-}
-
 // resolveShutdownGrace reads the ShutdownGraceEnvVar test seam and
 // returns the effective Phase 2 drain budget. Any absent or
 // invalid value falls back to DefaultShutdownGrace — a mis-set
@@ -1436,10 +982,10 @@ func resolveShutdownGrace() time.Duration {
 
 // runtimeTeardown is serve's one ordered teardown of the runtime.
 // rt.Close stops the runtime's own workers before it closes the
-// store, but the Slack tail and the upgrade engine run outside the
-// runtime and write into the same store, so serve stops them first:
-// run cancels the run context, waits for every tracked writer to
-// return, and only then closes the runtime. Serve runs it on every
+// store, but the upgrade engine runs outside the runtime and writes
+// into the same store, so serve stops it first: run cancels the run
+// context, waits for every tracked writer to return, and only then
+// closes the runtime. Serve runs it on every
 // exit path, each Phase 1 / Phase 2 exit explicitly and every early
 // return through its deferred call.
 type runtimeTeardown struct {
@@ -1485,9 +1031,9 @@ func (t *runtimeTeardown) track(stopped <-chan struct{}) {
 
 // leftBehindLine is the stderr line run writes when writers are still
 // running at the bound; %s is their names joined with " and ". The
-// exit's error is unchanged by it: an upgrade, tail or host error
-// still takes precedence over the forced exit, so this line is the
-// one place a left-behind writer is always named.
+// exit's error is unchanged by it: an upgrade or host error still
+// takes precedence over the forced exit, so this line is the one
+// place a left-behind writer is always named.
 const leftBehindLine = "recall serve: %s still running at shutdown grace; closing store anyway\n"
 
 // run cancels the run context, waits for every tracked writer until

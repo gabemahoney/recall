@@ -195,9 +195,9 @@ func prepareUpgradeSeededHarness(t *testing.T, done, total int) *testkit.ServeHa
 	// seam as always-up, so the upgrade signal (once we seed it
 	// below) is the ONLY thing pinning both paths down. The chunker
 	// stays on sanitisedServeEnv's closed endpoint (down): the D5
-	// aggregator returns UPGRADE precedence BEFORE evaluating
-	// chunker/tail, so a chunker-down or tail-down signal cannot affect
-	// the reason.
+	// aggregator returns UPGRADE precedence BEFORE evaluating the
+	// chunker and the ingest source, so a chunker-down signal or open
+	// mode's missing ingest source cannot affect the reason.
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir: stateDir,
 	})

@@ -1,6 +1,7 @@
 package availability_test
 
-// Tests: five timeout-bounded health probes (t3.o7w.kh.r3.dk / SR-8 D1).
+// Tests: the timeout-bounded health probes (t3.o7w.kh.r3.dk / SR-8 D1)
+// and the ingest-source signal (b.u26).
 //
 // Coverage:
 //
@@ -10,10 +11,10 @@ package availability_test
 //                        timeout with FormatTimeoutReason suffix.
 //   - ProbeChunker     — healthy, nil seam, error, hanging seam →
 //                        timeout.
-//   - ProbeTail        — healthy, nil signals, TailConnected=false,
-//                        GapRepairComplete=false, hanging signals; with
-//                        TailNotApplicable (SR-14.3), up without reading
-//                        the signals.
+//   - ProbeIngestSource — up with IngestSourceConfigured, down with
+//                        ReasonNoIngestSource without it (the zero
+//                        value); Status carries it into the ingest path
+//                        only, behind the chunker.
 //   - ProbeUpgrade     — no-record (zero row), in-progress row read
 //                        correctly, read error (bad handle), hanging
 //                        reader → timeout Err.
@@ -23,10 +24,11 @@ package availability_test
 //                        Err, panicking source → Err and a log entry; a
 //                        time-dependent source (ConnectorHealthAtSource)
 //                        read at the injected clock's time.
-//   - Connector fan-out — Status applies the connector rules (and the
-//                        tail rule with no tail wired); the query and
-//                        ingest refusal gates (and QueryVerdict) never
-//                        read connector health.
+//   - Connector fan-out — Status applies the connector rules (with an
+//                        ingest source configured, as in every
+//                        connector deployment); the query and ingest
+//                        refusal gates (and QueryVerdict) never read
+//                        connector health.
 //   - Panic recovery   — (b.f74) a dependency call that panics inside
 //                        each probe's supervised goroutine. A bool probe
 //                        reports down with its usual reason, and the
@@ -34,9 +36,9 @@ package availability_test
 //                        entry, with a stack, to Probes.Log, and a nil Log
 //                        is safe. With every dependency panicking at once,
 //                        Status still returns: the upgrade signal is not
-//                        read as in progress, and the six concurrent
+//                        read as in progress, and the five concurrent
 //                        entries (connector health included) arrive as
-//                        six whole Writes.
+//                        five whole Writes.
 //
 // Deadline-based hang verification: every timeout case configures a
 // small per-probe deadline and runs the probe under a bounded
@@ -97,25 +99,6 @@ func blockingHC(t *testing.T) availability.HealthChecker {
 		return ctx.Err()
 	})
 }
-
-// fakeTail implements availability.TailSignals for the tail probe.
-// Blocking, when true, causes TailConnected to block until unblock is
-// closed — used to prove the tail probe honors its own deadline.
-type fakeTail struct {
-	tailConnected     bool
-	gapRepairComplete bool
-	blockOnTail       bool
-	unblock           chan struct{}
-}
-
-func (f *fakeTail) TailConnected() bool {
-	if f.blockOnTail {
-		<-f.unblock
-	}
-	return f.tailConnected
-}
-
-func (f *fakeTail) GapRepairComplete() bool { return f.gapRepairComplete }
 
 // fakeConnectorHealth implements availability.ConnectorHealthSource. It
 // counts its reads and returns records and err; when block is set it
@@ -400,127 +383,81 @@ func TestProbeChunker_HangingTimeout(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// ProbeTail
+// ProbeIngestSource (b.u26)
 // -----------------------------------------------------------------------
 
-func TestProbeTail_Healthy(t *testing.T) {
-	t.Parallel()
-	p := availability.Probes{
-		Tail: &fakeTail{tailConnected: true, gapRepairComplete: true},
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
-	defer cancel()
-
-	got := p.ProbeTail(ctx)
-	if !got.Up {
-		t.Fatalf("healthy tail: down; reason=%q", got.Reason)
-	}
-	if got.Reason != "" {
-		t.Fatalf("healthy tail: reason must be empty; got %q", got.Reason)
-	}
-}
-
-func TestProbeTail_NilSignalsDown(t *testing.T) {
-	t.Parallel()
-	var p availability.Probes
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
-	defer cancel()
-
-	got := p.ProbeTail(ctx)
-	if got.Up {
-		t.Fatal("nil tail signals: probe reported up")
-	}
-	if got.Reason != availability.ReasonTailDown {
-		t.Fatalf("nil tail: reason = %q, want %q", got.Reason, availability.ReasonTailDown)
-	}
-}
-
-// Table-driven proof that EITHER constituent boolean being false takes
-// the tail path down with the tail reason — pinning the acceptance rule
-// "Tail probe reports down when either constituent boolean is false".
-func TestProbeTail_DownWhenEitherBooleanFalse(t *testing.T) {
+// TestProbeIngestSource pins the signal: up with no reason when the
+// deployment has an ingest source, down with ReasonNoIngestSource when
+// it has none. The zero value has none, as open mode, a config error
+// and a provider built without a deployment do.
+func TestProbeIngestSource(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name     string
-		conn     bool
-		repaired bool
+		name  string
+		probe availability.Probes
+		want  availability.ProbeResult
 	}{
-		{"tail_disconnected", false, true},
-		{"gap_repair_incomplete", true, false},
-		{"both_false", false, false},
+		{"configured_up", availability.Probes{IngestSourceConfigured: true}, availability.ProbeResult{Up: true}},
+		{"zero_value_down", availability.Probes{}, availability.ProbeResult{Reason: availability.ReasonNoIngestSource}},
 	}
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			p := availability.Probes{
-				Tail: &fakeTail{tailConnected: tc.conn, gapRepairComplete: tc.repaired},
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
-			defer cancel()
-			got := p.ProbeTail(ctx)
-			if got.Up {
-				t.Fatalf("%s: probe reported up", tc.name)
-			}
-			if got.Reason != availability.ReasonTailDown {
-				t.Fatalf("%s: reason = %q, want %q", tc.name, got.Reason, availability.ReasonTailDown)
+			if got := tc.probe.ProbeIngestSource(); got != tc.want {
+				t.Fatalf("ProbeIngestSource = %+v, want %+v", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestProbeTail_HangingTimeout(t *testing.T) {
+// TestProbesStatus_IngestSource runs the full fan-out with every I/O
+// dependency healthy apart from the chunker where a row says so. With
+// no ingest source the ingest path reads ReasonNoIngestSource and the
+// query path stays operational, a down chunker names the ingest path
+// ahead of it, and an ingest source leaves both operational. Neither
+// refusal gate fires on it: a query is served, and an ingest write (an
+// annotate in open mode) is not refused.
+func TestProbesStatus_IngestSource(t *testing.T) {
 	t.Parallel()
-	ft := &fakeTail{blockOnTail: true, unblock: make(chan struct{})}
-	t.Cleanup(func() { close(ft.unblock) })
-
-	p := availability.Probes{Tail: ft, Timeout: shortProbeTimeout}
-	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
-	defer cancel()
-
-	start := time.Now()
-	got := p.ProbeTail(ctx)
-	elapsed := time.Since(start)
-
-	if got.Up {
-		t.Fatal("hanging tail signals: probe reported up")
-	}
-	want := availability.FormatTimeoutReason(availability.ReasonTailDown, shortProbeTimeout)
-	if got.Reason != want {
-		t.Fatalf("hanging tail: reason = %q, want %q", got.Reason, want)
-	}
-	if elapsed >= probeDeadline {
-		t.Fatalf("hanging tail: probe did not honor its own deadline (elapsed=%v)", elapsed)
-	}
-}
-
-// TestProbeTail_NotApplicableReportsUpWithoutReadingTail pins SR-14.3's
-// tail rule at the probe: with TailNotApplicable set (no legacy tail
-// configured, a connector instance configured) the probe reports up
-// whatever Tail holds, and never reads it, so even a panicking source
-// logs nothing.
-func TestProbeTail_NotApplicableReportsUpWithoutReadingTail(t *testing.T) {
-	t.Parallel()
+	ok := hcFunc(func(context.Context) error { return nil })
+	down := hcFunc(func(context.Context) error { return errors.New("upstream fake failure") })
+	operational := availability.PathStatus{State: availability.StateOperational}
 	cases := []struct {
-		name string
-		tail availability.TailSignals
+		name       string
+		configured bool
+		chunker    availability.HealthChecker
+		wantIngest availability.PathStatus
 	}{
-		{"nil_signals", nil},
-		{"disconnected_signals", &fakeTail{}},
-		{"panicking_signals", panicTail{}},
+		{"configured_all_up", true, ok, operational},
+		{"no_ingest_source", false, ok,
+			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource}},
+		{"chunker_down_beats_no_ingest_source", false, down,
+			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonChunkerDown}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			log := &probeLog{}
-			p := availability.Probes{Tail: tc.tail, TailNotApplicable: true, Log: log}
-			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
-			defer cancel()
-			if got := p.ProbeTail(ctx); got != (availability.ProbeResult{Up: true}) {
-				t.Fatalf("ProbeTail = %+v, want up with no reason", got)
+			p := availability.Probes{
+				DB:                     openMemDB(t),
+				Embedder:               ok,
+				Chunker:                tc.chunker,
+				IngestSourceConfigured: tc.configured,
+				Timeout:                time.Minute, // a backstop, not serve's 500 ms
 			}
-			if entries := log.entries(); len(entries) != 0 {
-				t.Fatalf("the tail signals were read: Log got %q", entries)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			got := p.Status(ctx)
+			if got.Ingest != tc.wantIngest {
+				t.Errorf("Ingest = %+v, want %+v", got.Ingest, tc.wantIngest)
+			}
+			if got.Query != operational {
+				t.Errorf("Query = %+v, want operational: the ingest source never gates the query path", got.Query)
+			}
+			if reason, refuse := p.QueryRefusalReason(ctx); refuse {
+				t.Errorf("QueryRefusalReason refused (%q), want no refusal", reason)
+			}
+			if reason, refuse := p.IngestRefusalReason(ctx); refuse {
+				t.Errorf("IngestRefusalReason refused (%q), want no refusal", reason)
 			}
 		})
 	}
@@ -805,9 +742,9 @@ func TestProbeConnectors_HangingTimeout(t *testing.T) {
 }
 
 // TestStatus_AppliesConnectorRules runs the full fan-out with the
-// connector seam wired and the tail rule set (no tail wired, as in a
-// connector deployment without the legacy tail): the health block is
-// attached and the connector records alone decide the ingest path.
+// connector seam wired and an ingest source configured, as in every
+// connector deployment: the health block is attached and the connector
+// records alone decide the ingest path.
 func TestStatus_AppliesConnectorRules(t *testing.T) {
 	t.Parallel()
 	recent := probeNow.Add(-time.Minute)
@@ -816,7 +753,7 @@ func TestStatus_AppliesConnectorRules(t *testing.T) {
 		records    []availability.ConnectorHealthRecord
 		wantIngest availability.PathStatus
 	}{
-		{"healthy_instance_operational_without_a_tail",
+		{"healthy_instance_operational",
 			[]availability.ConnectorHealthRecord{{Name: testkit.ConnectorsInstanceWork, Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: recent}},
 			availability.PathStatus{State: availability.StateOperational}},
 		{"auth_instance_not_operational",
@@ -828,12 +765,12 @@ func TestStatus_AppliesConnectorRules(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			p := availability.Probes{
-				DB:                openMemDB(t),
-				Embedder:          ok,
-				Chunker:           ok,
-				TailNotApplicable: true,
-				Connectors:        &fakeConnectorHealth{records: tc.records},
-				Now:               fixedClock(probeNow),
+				DB:                     openMemDB(t),
+				Embedder:               ok,
+				Chunker:                ok,
+				IngestSourceConfigured: true,
+				Connectors:             &fakeConnectorHealth{records: tc.records},
+				Now:                    fixedClock(probeNow),
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
 			defer cancel()
@@ -862,12 +799,12 @@ func TestRefusalGates_SkipConnectorHealthRead(t *testing.T) {
 		{Name: testkit.ConnectorsInstanceWork, Recorded: true, State: availability.ConnectorStateAuth, LastSuccessfulCycleAt: probeNow},
 	}}
 	p := availability.Probes{
-		DB:                openMemDB(t),
-		Embedder:          ok,
-		Chunker:           ok,
-		TailNotApplicable: true,
-		Connectors:        src,
-		Now:               fixedClock(probeNow),
+		DB:                     openMemDB(t),
+		Embedder:               ok,
+		Chunker:                ok,
+		IngestSourceConfigured: true,
+		Connectors:             src,
+		Now:                    fixedClock(probeNow),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
 	defer cancel()
@@ -903,7 +840,7 @@ func TestProbes_QueryVerdict(t *testing.T) {
 	t.Parallel()
 	ok := hcFunc(func(context.Context) error { return nil })
 	down := hcFunc(func(context.Context) error { return errors.New("upstream fake failure") })
-	p := availability.Probes{DB: openMemDB(t), Embedder: down, Chunker: ok, TailNotApplicable: true}
+	p := availability.Probes{DB: openMemDB(t), Embedder: down, Chunker: ok, IngestSourceConfigured: true}
 	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
 	defer cancel()
 	want := availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true, EmbedderOnlyOutage: true}
@@ -931,12 +868,6 @@ func raiseProbePanic() { panic(injectedProbePanic) }
 
 // panicHC is a health seam whose check panics.
 var panicHC = hcFunc(func(context.Context) error { raiseProbePanic(); return nil })
-
-// panicTail is a tail signal source whose reads panic.
-type panicTail struct{}
-
-func (panicTail) TailConnected() bool     { raiseProbePanic(); return false }
-func (panicTail) GapRepairComplete() bool { raiseProbePanic(); return false }
 
 // panicConnector is a database driver whose every connection attempt
 // panics. It stands in for a driver that panics mid-call, which ProbeDB
@@ -997,7 +928,7 @@ func assertProbePanicEntry(t *testing.T, entry, probe string) {
 	}
 }
 
-// TestProbes_PanicReportsDownWithUsualReason pins recovery in the four
+// TestProbes_PanicReportsDownWithUsualReason pins recovery in the three
 // bool probes. A panicking dependency reports the probe down with the same
 // reason a failed check gives (not a timeout-suffixed one, so the result
 // comes from the recovery, not the deadline), and logs one entry with a
@@ -1032,13 +963,6 @@ func TestProbes_PanicReportsDownWithUsualReason(t *testing.T) {
 			probes:     func(*testing.T) availability.Probes { return availability.Probes{Chunker: panicHC} },
 			run:        availability.Probes.ProbeChunker,
 			wantReason: availability.ReasonChunkerDown,
-		},
-		{
-			name:       "tail",
-			probe:      "tail",
-			probes:     func(*testing.T) availability.Probes { return availability.Probes{Tail: panicTail{}} },
-			run:        availability.Probes.ProbeTail,
-			wantReason: availability.ReasonTailDown,
 		},
 		{
 			name:       "embedder with nil Log",
@@ -1144,20 +1068,20 @@ func TestProbeConnectors_PanicReportsErr(t *testing.T) {
 // the query and ingest paths down for the database. That reason also shows
 // the upgrade probe's panic was not read as an upgrade in progress, which
 // would outrank it, and that the connector health probe's panic did not
-// replace it. The six concurrent entries must arrive as six whole Writes,
-// one per probe.
+// replace it. The five concurrent entries must arrive as five whole
+// Writes, one per probe (the ingest-source signal reads no dependency).
 func TestStatus_EveryProbePanickingIsContained(t *testing.T) {
 	t.Parallel()
 	log := &probeLog{}
 	db := openPanicDB(t)
 	p := availability.Probes{
-		DB:         db,
-		Embedder:   panicHC,
-		Chunker:    panicHC,
-		Tail:       panicTail{},
-		Upgrade:    availability.NewUpgradeStateReader(db),
-		Connectors: panicConnectorHealth{},
-		Log:        log,
+		DB:                     db,
+		Embedder:               panicHC,
+		Chunker:                panicHC,
+		IngestSourceConfigured: true,
+		Upgrade:                availability.NewUpgradeStateReader(db),
+		Connectors:             panicConnectorHealth{},
+		Log:                    log,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
 	defer cancel()
@@ -1175,7 +1099,7 @@ func TestStatus_EveryProbePanickingIsContained(t *testing.T) {
 	}
 
 	entries := log.entries()
-	probes := []string{"chunker", "connector health", "database", "embedder", "tail", "upgrade"} // sorted
+	probes := []string{"chunker", "connector health", "database", "embedder", "upgrade"} // sorted
 	if len(entries) != len(probes) {
 		t.Fatalf("Log got %d writes, want %d whole entries (one per probe): %q", len(entries), len(probes), entries)
 	}

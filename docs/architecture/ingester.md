@@ -4,7 +4,8 @@ Scope: how a data source plugs into `recall`. Two kinds of source
 exist:
 
 - **Connector instances.** Every operator-configured source is a
-  connector instance. This document covers the source-agnostic
+  connector instance, and it is the only operator surface for ingest.
+  This document covers the source-agnostic
   connector contract (§1.1 to §1.4), the identifiers and persisted
   state instances use (§1b, §1c), the generic core cycle that drives
   every connector the same way (§1d), how posters, names and
@@ -22,14 +23,10 @@ exist:
   posters, attribution, membership and mention rendering, and the
   connectors'
   base-URL override (§1k), and connector ingest
-  during an upgrade window (§7.1).
-- **The legacy Slack paths.** The Slack Socket Mode tail, its
-  gap-repair companion and the slackdump cold-start backfill keep the
-  store in sync with a Slack workspace across process restarts,
-  network drops, and edits and deletes that land while the tail is
-  offline (§1.5, §2 to §6, §7.2). They are not connectors, do not use
-  the connector core, and are unchanged by it. Their sections are
-  labelled legacy.
+  during an upgrade window (§2).
+- **The test source.** The `testingester` source loads a test or eval
+  corpus by pushing events into the ingest sink (§1.5). It is not an
+  operator surface.
 
 Audience: a reader who has NOT read the SRD and needs to explain, out
 loud:
@@ -72,26 +69,17 @@ loud:
   poster refresh costs, who authors a bot's message or one with no
   author, how membership is read, how a mention is rendered and when
   it is rendered again, and how a test points a served instance at a
-  fake;
-- for the legacy tail: (a) when gap repair fires, (b) how a downtime
-  edit is detected, and (c) how a downtime delete is detected.
+  fake.
 
 If you cannot answer those after reading this document, the document
 has failed.
 
 Operator setup (env vars, tokens, app manifests) is not repeated here.
-Two Slack apps exist, each with its own manifest:
-
-- the legacy Socket Mode tail's app,
-  [slack-app-manifest.yml](../../slack-app-manifest.yml), set up in
-  the operator setup guide's
-  [legacy appendix](../operator/setup.md#appendix-legacy-socket-mode-tail-not-needed-for-new-installs)
-  (not needed for new installs);
-- the Slack connector's recall-owned internal app,
-  [slack-connector-app-manifest.yml](../../slack-connector-app-manifest.yml),
-  set up in
-  [Operator setup §3f](../operator/setup.md#3f-the-slack-connector)
-  ([The connector app](#the-connector-app)).
+The one Slack app is the Slack connector's recall-owned internal app,
+[slack-connector-app-manifest.yml](../../slack-connector-app-manifest.yml),
+set up in
+[Operator setup §3f](../operator/setup.md#3f-the-slack-connector)
+([The connector app](#the-connector-app)).
 
 ---
 
@@ -101,10 +89,10 @@ Two Slack apps exist, each with its own manifest:
 [`internal/ingest`](../../internal/ingest/ingest.go). Sources enter it
 in one of two shapes. Connectors are **pulled**: they implement the
 `ingest.Connector` interface and the generic cycle runner calls them
-(§1.1 to §1.4). The legacy Slack paths **push**: they implement
-`ingest.Ingester` and emit events into a sink (§1.5). Both shapes end
-at the same `core.IngestSink`, and neither knows the store exists
-(§1.6).
+(§1.1 to §1.4). The `testingester` test source **pushes**: it
+implements `ingest.Ingester` and emits events into a sink (§1.5). Both
+shapes end at the same `core.IngestSink`, and neither knows the store
+exists (§1.6).
 
 ### 1.1 The connector contract
 
@@ -393,16 +381,20 @@ never used as a detail, because it may carry source data.
 How far each failure reaches is in
 [Errors and isolation](#errors-and-isolation).
 
-### 1.5 The push seam (legacy Slack paths)
+### 1.5 The push seam (test corpus loading)
 
-The legacy Slack ingester and the `testingester` test source
-implement `ingest.Ingester` in
+The `testingester` test source
+([`internal/ingest/testingester`](../../internal/ingest/testingester/testingester.go))
+implements `ingest.Ingester` in
 [`ingest.go`](../../internal/ingest/ingest.go). Its single `Run`
 method receives an `ingest.Sink`. The ingester produces `ingest.Event`
-values and calls `Sink.Emit` once per event. Legacy gap repair and
-cold-start backfill emit into the same `Sink`. The sink, `core.IngestSink`
-in `internal/core`, performs all store effects: the canonical item
-write, the FTS write, and the pending-work enqueue for propagation.
+values and calls `Sink.Emit` once per event. The test and eval
+harnesses load their corpora this way, some through the Slack mapping
+helper `slack.MapNewMessage`
+([`internal/ingest/slack`](../../internal/ingest/slack/mapping.go)).
+No operator surface pushes. The sink, `core.IngestSink` in
+`internal/core`, performs all store effects: the canonical item write,
+the FTS write, and the pending-work enqueue for propagation.
 
 An `Event` is one of three kinds, and exactly one of the three inner
 pointers is populated:
@@ -419,8 +411,8 @@ input contract is that queue. Ingestion ends at the sink.
 
 ### 1.6 Why no connector code imports the store
 
-`internal/ingest`, every package beneath it (every connector package,
-the legacy Slack packages included), and the cycle runner
+`internal/ingest`, every package beneath it (every connector package
+and the shared Slack mapping package included), and the cycle runner
 `internal/connector` and every package beneath it import nothing from
 `internal/store`. `TestIngester_StructuralNoStoreImport` in
 [`internal/ingest/ingester_test.go`](../../internal/ingest/ingester_test.go)
@@ -433,11 +425,7 @@ than it should, so it cannot pass vacuously.
 Why: all persistence lives behind core. Adding a source means
 implementing `ingest.Connector` and configuring an instance. Query,
 filter, propagation and index-maintenance code never change when a
-new source lands, because they all live behind core. The legacy Slack
-tail obeys the same rule by taking a `StoredItemsLister` interface for
-its reconciler (see §4). The store-touching adapter that satisfies it
-lives in [`internal/serve/slackgap.go`](../../internal/serve/slackgap.go),
-where importing `internal/store` is allowed.
+new source lands, because they all live behind core.
 
 The runner has two more structural rules:
 
@@ -748,8 +736,9 @@ and config loading never does.
 A connector instance is named by the operator. A valid name is 1 to
 32 characters, each a lowercase ASCII letter, a digit, `-` or `_`. So
 a name never contains `:`, which makes the split rule below
-unambiguous. The name `slack` is reserved for the legacy Slack source
-(§2 onward) and is never a valid instance name. Two workspaces of the
+unambiguous. The name `slack` is reserved (it is the source of legacy
+Slack items, which an older database may still hold) and is never a
+valid instance name. Two workspaces of the
 same kind are two instances, each with its own name.
 
 ### Poster IDs and conversation references
@@ -776,8 +765,9 @@ A connector item's external ID is stable and unique within its
 instance. JSONL items use `<conversation-id>:<message-id>`. That
 composition is unambiguous because JSONL conversation and message IDs
 must not contain `:`, which is stricter than the native-part rule
-above. Slack-sourced items keep the `channelID:ts` composition
-described in [External IDs](#external-ids) under §3.
+above. Slack connector items use the `channelID:ts` composition of
+`slack.ExternalID`
+([Messages: mapping and the fetched count](#messages-mapping-and-the-fetched-count)).
 
 ### Item mapping
 
@@ -1016,8 +1006,8 @@ Connectors reach thread state only through the contract
 ### Lifetimes
 
 - Posters, names and memberships are never deleted. Item deletion,
-  `recall ingest slack forget`, connector reconfiguration and a poster
-  going gone all leave them in place. Conversations are kept too,
+  connector reconfiguration and a poster going gone all leave them in
+  place. Conversations are kept too,
   because memberships and per-conversation state reference them.
 - A name entry is never removed or rewritten. "Never rewritten" covers
   the name, its poster, and its first-seen time and sequence number; a
@@ -1223,9 +1213,9 @@ budget applies.
 ### The message path
 
 Every connector message goes through `ConnectorInstance.ApplyMessage`,
-which emits it through `core.IngestSink`, the sink the legacy push
-seam uses. The sink's ingest gate is checked before any store read or
-write (§7.1). An item is identified by (source, external ID), where
+which emits it through `core.IngestSink`, the sink the push seam
+(§1.5) uses too. The sink's ingest gate is checked before any store
+read or write (§2). An item is identified by (source, external ID), where
 the source is the instance name and the external ID comes from the
 connector's `ExternalID`. The outcomes (`core.MessageOutcome`):
 
@@ -1280,9 +1270,7 @@ with the source's state at that time.
 
 Why the hash is persisted: the comparison runs on every re-delivery,
 and `recall` stores only the searchable text, not the raw text, so the
-raw text's hash must be kept. The legacy gap-repair path compares
-hashes computed on the fly instead; see
-[§4.5](#45-edit-detection--hash-based-reconciliation-legacy-gap-repair-no-persisted-hash).
+raw text's hash must be kept.
 
 ### Presence-derived deletes
 
@@ -1317,7 +1305,7 @@ composition, and has no source-specific code.
   the cycle report (`PresenceDeleted`).
 - **Gated like a message.** A report is a message emission: core
   checks the ingest gate before it reads anything and again before
-  each delete (§7.1). A refused report deletes nothing more; each
+  each delete (§2). A refused report deletes nothing more; each
   delete already recorded is complete, and the connector reports the
   range again later.
 - **Refused like a message.** A report with an invalid conversation,
@@ -1378,7 +1366,7 @@ the state, clearing it when nothing is left out; every other cycle
 keeps it. A cycle with no instance-wide failure, a condition
 included, is a successful cycle and stamps the last successful cycle; a
 successful full poster refresh stamps its own time. An ingest-gate
-refusal is not an error class and does not change health (§7.1). How
+refusal is not an error class and does not change health (§2). How
 status reads health, and when it makes the ingest path not
 operational, is in §1j.
 
@@ -1502,7 +1490,7 @@ The recorder is in
 [`internal/core/connector_posters.go`](../../internal/core/connector_posters.go)
 and the message path; name writes are in
 [`internal/store/posters.go`](../../internal/store/posters.go). None
-of it is gated by the ingest gate (§7.1). The schema and lifetimes are
+of it is gated by the ingest gate (§2). The schema and lifetimes are
 in §1c.
 
 ### Creation
@@ -2067,9 +2055,10 @@ A caller can therefore decide before anything is written. A missing
 database, or one older than the connector tables, holds no instance
 data.
 
-**`slack` is reserved.** It is the `source` of legacy Slack items
-(§2 onward). An instance named `slack` would share that source with
-the legacy tail. The reserved-name rule is in `internal/ident` (§1b).
+**`slack` is reserved.** It is the `source` of legacy Slack items,
+which an older database may still hold. An instance named `slack`
+would share that source with them. The reserved-name rule is in
+`internal/ident` (§1b).
 The kind `slack` (§1k) is a different thing: a `kind: slack` instance
 still takes another name, such as `work`.
 
@@ -2120,18 +2109,15 @@ and the ingest-path rules are in
   `connectors.yaml` reaches serve only after a restart.
 - **Disabled instances** are configured: they count toward the mode
   ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)) but are never run and never shown in health.
-- **Connectors coexist with the legacy tail.** A directory may have
-  both; the tail starts as before, independently of the instances.
 - **Messages pass the ingest gate.** Every loop emits through serve's
-  one ingest sink, so the upgrade-window gate applies (§7.1).
-- **Start and stop order.** Serve resolves the deployment, decides the
-  tail, builds the status probes and binds the ingest gate; only then
+  one ingest sink, so the upgrade-window gate applies (§2).
+- **Start and stop order.** Serve resolves the deployment, builds the
+  status probes and binds the ingest gate; only then
   does the scheduler start, so no cycle can emit before the gate
   exists. This holds on the normal and the upgrade startup paths. Each
   started instance logs one line,
   `recall serve: connector instance "<name>" (<kind>) started: cycle interval <d>`.
-  On shutdown serve first waits for the legacy tail and the upgrade
-  engine
+  On shutdown serve first waits for the upgrade engine
   ([The store closes after its writers stop](#serve-posture-the-store-closes-after-its-writers-stop));
   then the scheduler is the first of the runtime's workers stopped,
   before the chunk and embed workers, within the per-worker stop
@@ -2287,8 +2273,8 @@ counts only if waiting it out keeps every cycle from succeeding within
 5 minutes. Disabled instances are ignored.
 
 - **Choosing the reason.** The existing conditions (upgrade window,
-  database, embedder, chunker, tail) keep their reasons and take
-  precedence. Among instances the first by name that breaks a rule
+  database, embedder, chunker, no ingest source) keep their reasons and
+  take precedence. Among instances the first by name that breaks a rule
   gives the reason, and within one instance `auth` is named before
   staleness.
 - **The health read fails.** If reading the rows fails, times out or
@@ -2302,19 +2288,27 @@ counts only if waiting it out keeps every cycle from succeeding within
   failing instance never refuses a query, an annotate or another
   instance's messages.
 
-### The tail signal
+### The ingest-source signal
 
-The legacy tail's signal (§5) applies unless at least one instance is
-configured, enabled or not, and the legacy tail is not configured.
-Then status does not report `ingest tail unavailable`. Serve and
-one-shot status apply the same check that decides whether serve starts
-the tail. Two consequences of this literal rule:
+The deployment has an ingest source when at least one instance is
+configured, enabled or not (`availability.Probes.IngestSourceConfigured`,
+set from `connectors.yaml` when the provider is built). Without one,
+nothing ingests, and status reports the ingest path not operational
+with `no ingest source configured`. The signal does no I/O, so it
+needs no deadline and no goroutine. It takes the last slot of the
+aggregator's precedence, after the upgrade window, the database, the
+embedder and the chunker; the connector rules above never replace it.
+Serve and one-shot status apply the same rule. Three cases report it:
 
+- open mode, where no instance is configured;
 - a directory that is a connector deployment only through the latch
-  ([read-path-visibility.md §2a](read-path-visibility.md#the-latch)), with no instance configured and no legacy tail, still
-  reports `ingest tail unavailable`;
-- under a config error the instances are unknown, so the tail signal
-  keeps applying.
+  ([read-path-visibility.md §2a](read-path-visibility.md#the-latch)),
+  with no instance configured;
+- a config error, whose instances are unknown.
+
+A deployment with an instance configured never reports it: the rules
+above judge its ingest path. The reason strings and their order are in
+[Reason strings](../operator/upgrade-and-availability.md#reason-strings).
 
 ### Malformed-source recovery
 
@@ -2322,6 +2316,46 @@ A malformed JSONL source shows as `malformed_source` with its line
 until the file is fixed; the next cycle then resumes and, once it
 succeeds, the instance is healthy again. What each error stops and
 applies is in [JSONL errors](#jsonl-errors).
+
+### Serve posture: the store closes after its writers stop
+
+On the upgrade path the upgrade engine (`upgrade.Run`) writes into the
+store. It is not a runtime worker, so `Runtime.Close` does not stop
+it. Serve stops it first, with one teardown (`runtimeTeardown` in
+[`serve.go`](../../cmd/recall/serve.go)) that is the same on every
+exit: a signal, a failed upgrade, the host returning on its own, or a
+startup error.
+
+1. Cancel the run context.
+2. Wait for every tracked writer to return: on the upgrade path, the
+   upgrade engine.
+3. Close the runtime: its workers stop (the connector scheduler
+   first), then the store closes.
+
+The wait is bounded by the shutdown grace (30 s). After a signal the
+drain and the wait share one grace; a second signal ends the drain
+but not the wait. A writer still running when the grace runs out is
+left behind and the store closes anyway, so a wedged writer cannot
+hold the process. Serve names the writers left behind in one stderr
+line, in the order they were tracked:
+
+```
+recall serve: <names> still running at shutdown grace; closing store anyway
+```
+
+`<names>` joins the writers' names with ` and `; the upgrade engine,
+`upgrade engine`, is the one writer serve tracks. The line is written
+on every exit that leaves a writer behind, so it is the one report of
+it when another error decides the exit. Serve then exits non-zero,
+with `graceful shutdown exceeded <grace>; forcing exit` unless
+something else already explains the exit (an upgrade failure, a host
+error, a second signal or a startup error). An upgrade cut short this
+way resumes at the next start
+([Resume after interrupt](../operator/upgrade-and-availability.md#resume-after-interrupt)).
+
+Rationale: a store write that races the close fails with a
+closed-database error instead of ending on the cancellation, and a
+writer left running past the close breaks the shutdown contract.
 
 ---
 
@@ -2332,12 +2366,13 @@ with a user token. The connector is
 [`internal/ingest/slack/slackconn`](../../internal/ingest/slack/slackconn/doc.go);
 serve builds it in
 [`internal/serve`](../../internal/serve/connectors.go). It is a
-connector like any other (§1.1, §1d) and is separate from the legacy
-Slack tail (§1.5, §2 onward): the two share no code path, token or
-environment variable, both may run in one serve, and neither depends
-on the other. The legacy tail's token variables
-(`RECALL_SLACK_APP_TOKEN`, `RECALL_SLACK_BOT_TOKEN`,
-`RECALL_SLACK_TOKEN`) play no part in the connector.
+connector like any other (§1.1, §1d). It maps messages with the
+helpers of its parent package
+[`internal/ingest/slack`](../../internal/ingest/slack/mapping.go): the
+closed skip list (`slack.IsSkippedMessage`), the external ID
+(`slack.ExternalID`) and ts parsing (`slack.ParseTS`). It reads no
+environment variable; its one credential is the user token in the
+secrets file ([Access](#access-the-token-and-its-owner)).
 
 The connector lists the allowlisted channels and the token owner's
 1:1 DMs with qualifying bots
@@ -2410,9 +2445,7 @@ string is `wrong_type`. The DM keys and the rescan keys in a `jsonl` entry are
 The connector reads through its own recall-owned internal Slack app,
 defined by
 [`slack-connector-app-manifest.yml`](../../slack-connector-app-manifest.yml)
-in the repo root. It is not the legacy tail's app
-([`slack-app-manifest.yml`](../../slack-app-manifest.yml)), which it
-neither replaces nor changes. The manifest's invariants:
+in the repo root. The manifest's invariants:
 
 - **Exactly the pinned user scopes:** `channels:history`,
   `groups:history`, `channels:read`, `groups:read`, `users:read`,
@@ -2690,8 +2723,8 @@ Each Slack message maps to one contract message
 
 - **IDs.** The message ID is the message's `ts`; the conversation is
   the channel's native ID. The external ID is `channelID:ts`, composed
-  by the legacy mapping's own helper (`slack.ExternalID`), so both
-  paths spell it the same way ([Connector external IDs](#connector-external-ids)).
+  by the shared Slack mapping's helper (`slack.ExternalID`), so it is
+  spelled one way everywhere ([Connector external IDs](#connector-external-ids)).
 - **Thread root.** A reply's root is its `thread_ts`. A message whose
   `thread_ts` equals its own `ts` is a root keyed by its own `ts`.
   Slack gives a parent a `thread_ts` only once it has its first reply,
@@ -2706,10 +2739,10 @@ Each Slack message maps to one contract message
 
 **One definition of "skipped".** The closed skip list of subtypes and
 the no-content rule (a message with no text, such as a file-only post)
-are one exported predicate in the legacy mapping
+are one exported predicate in the shared Slack mapping
 ([`mapping.go`](../../internal/ingest/slack/mapping.go),
-`slack.IsSkippedMessage`), which the legacy mappers and gap repair
-also use. A skipped message is never emitted, so it is never stored
+`slack.IsSkippedMessage`), which `slack.MapNewMessage`, the test and
+eval corpora's mapper, also uses. A skipped message is never emitted, so it is never stored
 and never counted. It is the only exclusion from the fetched count
 (§1c): every other message the connector fetches is emitted, so
 fetched equals stored when nothing is lost.
@@ -2956,17 +2989,14 @@ thread replies posted inside `rescan_window`
   through the counted, paced client and appears in the per-method
   counts ([One client, counted and paced](#one-client-counted-and-paced),
   [Request accounting](#request-accounting)). Its messages and
-  presence reports pass the ingest gate like any other (§7.1).
+  presence reports pass the ingest gate like any other (§2).
 - **Its timing is proven hermetically.** The schedule and the ranges
   are read on the connector's injected clock, so tests drive them with
   the fake Slack and a test clock, never by waiting.
 
-Unlike the legacy tail's gap repair
-([§4.6](#46-delete-detection--external-id--window-discipline)), which
-runs at every reconnect over the gap since its high-water mark and
-decides deletes itself from a store lister, the rescan runs on a
-schedule over a fixed trailing window, and core decides its deletes
-from presence reports, so the connector never sees the store.
+The rescan runs on a schedule over a fixed trailing window, and core
+decides its deletes from presence reports, so the connector never sees
+the store.
 
 **Gaps, accepted.**
 
@@ -3269,643 +3299,12 @@ redirect a deployed token.
 
 ---
 
-## 2. Why Socket Mode (legacy Slack tail)
-
-Slack offers two ways to receive events: an HTTP webhook the app
-publishes at a public URL, and Socket Mode — an **outbound-only
-WebSocket** the app dials from wherever it happens to run. `recall`
-picks Socket Mode. The manifest ([`slack-app-manifest.yml`](../../slack-app-manifest.yml))
-pins `socket_mode_enabled: true` and declares only bot scopes.
-
-The reasons, in order of weight:
-
-1. **No public inbound endpoint.** `recall serve`'s only listener is the
-   MCP Streamable HTTP transport, which binds `127.0.0.1` only
-   ([`internal/mcp`](../../internal/mcp/transport.go) hard-codes the bind
-   to the `LoopbackHost` constant). A webhook mode would force us to open
-   an inbound HTTPS surface for Slack to reach; Socket Mode lets a
-   fully-loopback deployment stay fully loopback.
-2. **Runs behind NAT / on a laptop.** Development boxes and on-box
-   deployments have no reachable public URL. Socket Mode dials out
-   and needs nothing but egress 443.
-3. **Read-only by construction.** The legacy app carries no
-   interactivity block, no user scopes, no DM/MPDM scopes (see the
-   header comments of `slack-app-manifest.yml`), so the legacy tail
-   never sees a DM; the connector's DMs follow their own rule
-   ([Which DMs are included](#which-dms-are-included)). Coupled with the outbound-only transport, there is no
-   surface Slack can reach to make `recall` write anything back.
-
-The Socket Mode session is driven by [`slack-go/slack`'s
-`socketmode.Client`](https://github.com/slack-go/slack) via a small
-seam defined in [`client.go`](../../internal/ingest/slack/client.go):
-`SocketConnection` is the interface the supervised tail runs against,
-and `SocketFactory` is how the supervisor gets a fresh connection for
-the first connect and each supervisor reconnect; slack-go's own
-redials stay inside one connection (§4.1). Production wires the real
-`socketmode.Client`; tests
-substitute a five-line fake. The seam exists so `tail_test.go` can
-exercise connect / graceful disconnect / dropped-connection reconnect
-scenarios without a live WebSocket.
-
-`NewClient` validates the two tokens **structurally** at construction
-time (must be present, must carry `xapp-` / `xoxb-` prefixes) and
-returns a typed `CredentialError` naming the offending env var if
-anything is wrong. Rejected-but-well-formed tokens — Slack replies
-`invalid_auth` at handshake time — surface later as
-`TerminalAuthError` from the supervised run loop. Both paths take
-`recall serve` down non-zero with the operator seeing which
-credential Slack rejected.
-
----
-
-## 3. Event classification and permalink construction (legacy Slack tail)
-
-The tail receives raw `socketmode.Event` envelopes. `Classify` in
-[`event.go`](../../internal/ingest/slack/event.go) is a pure function
-of `(socketmode.Event, Permalinker)` that returns one of four
-outcomes. The DM/MPDM drop below is the legacy tail's; the connector's
-DMs follow [Which DMs are included](#which-dms-are-included).
-
-| Class          | Meaning                                                  | Dispatch                                          |
-| -------------- | -------------------------------------------------------- | ------------------------------------------------- |
-| `ClassIgnore`  | Not a message; skipped subtype; DM/MPDM (legacy tail); empty content. | Drop silently.                                    |
-| `ClassNew`     | Fresh user or bot message.                               | `MapNewMessage` → `ingest.KindNewItem`.           |
-| `ClassEdit`    | `message_changed` envelope.                              | `MapEditedMessage` → `ingest.KindEdit`.           |
-| `ClassDelete`  | `message_deleted` envelope.                              | `MapDeletedMessage` → `ingest.KindDelete`.        |
-
-The subtle bits:
-
-### message_changed → ClassEdit
-
-Slack's `message_changed` envelope carries the NEW body under an inner
-`.message` field and the ORIGINAL ts under `.message.ts`. Recall's
-external ID pins to the original ts (see below), so the classifier
-unwraps that: `Message.Ts = inner.Timestamp`, `Message.Text =
-inner.Text`. The mapping layer then computes `ExternalID(channel, ts)`
-which matches whatever the tail already stored on the original
-new-message event, and `Sink.Emit` enqueues an edit-propagate row
-against that item.
-
-### message_deleted → ClassDelete
-
-Slack carries the tombstoned ts on `.deleted_ts`. The classifier
-returns `Classified{Class: ClassDelete, DeletedTs: msg.DeletedTimeStamp}`;
-`MapDeletedMessage(ch, deletedTs)` composes `ExternalID(channel, ts)`
-and emits `ingest.KindDelete`. There is no text and no permalink slot
-on a delete.
-
-### External IDs
-
-`ExternalID(channelID, ts)` is `channelID + ":" + ts`. The channel ID
-is part of the key because a Slack ts is only per-channel unique — a
-naive "just ts" key would collide across channels. This composition is
-the single source of truth (`mapping.go` defines it; the tail,
-backfill, reconciler, and delete-lookup path all call it) so an item's
-history cannot silently split in two.
-
-### D1 — permalink construction (no chat.getPermalink)
-
-**Design decision D1.** Permalinks are BUILT, not fetched:
-
-```
-<workspace-base-URL>/archives/<CHANNEL>/p<ts-with-dot-removed>
-```
-
-The workspace base URL (e.g. `https://acme.slack.com`) is the one
-piece the classifier cannot invent. It is discovered once per process
-via a bounded `auth.test` probe on the shared bot-token
-`*slack.Client` (see `Client.WorkspaceURL` in
-[`client.go`](../../internal/ingest/slack/client.go)), cached inside
-the `Client` via `sync.Once`, and closed over by a
-`Permalinker` closure that `serve.go` hands to the dispatcher and,
-transitively, to the classifier (`NewPermalinker` /
-`BuildPermalink` in [`event.go`](../../internal/ingest/slack/event.go)).
-
-Rationale:
-
-- `chat.getPermalink` would cost a Web API round trip per new message.
-  That is a rate-limit and latency risk on chatty workspaces for a
-  URL whose format has been stable for years.
-- The URL is deterministic given a `(workspaceBaseURL, channelID, ts)`
-  triple. `BuildPermalink` is a pure string operation.
-- The `auth.test` probe is bounded by
-  `SlackWorkspaceProbeTimeout` (10 s in [`cmd/recall/serve.go`](../../cmd/recall/serve.go)).
-  A hung probe (network partition, Slack outage) MUST NOT stall the
-  tail: on timeout the tail comes up with an empty-URL permalinker,
-  `SourceRef` on new items is empty, and the operator sees the
-  warning line. This matches the mapping layer's general
-  "graceful-absence for optional fields" rule.
-- Slack does not rename workspaces without operator intervention, and
-  a `recall serve` restart is an acceptable moment to re-probe.
-
----
-
-## 4. Gap repair — the full sequence (legacy Slack tail)
-
-The tail is not enough on its own: any downtime (process restart,
-network drop, planned upgrade window) creates a gap during which new
-messages, edits, and deletes happen on the workspace that the tail
-never observed. Gap repair is the piece that catches the store up.
-
-### 4.1 When it fires
-
-Every Socket Mode **(re)connect**, without exception. The wiring is
-one line: `tail.OnConnect = repairer.OnConnect` (installed via a
-closure in [`cmd/recall/serve.go`](../../cmd/recall/serve.go) so the
-tail's construction does not depend on the repairer's).
-
-`Tail.observeEvent` in [`tail.go`](../../internal/ingest/slack/tail.go)
-flips `TailConnected` to true on `EventTypeConnected` and invokes the
-OnConnect hook on that false→true transition only, so once per
-successful connect. It resets the flag to false on
-`EventTypeConnecting`, which slack-go emits before every dial, and on
-the disconnect and error events. The tail reconnects in two ways, and
-the `Connecting` reset is what makes the second fire the hook:
-
-- **Supervisor reconnect.** The connection's `RunContext` returns, or
-  an upgrade-window pause (§7.2) ends it; the supervisor clears the
-  flag and dials a new `SocketConnection`, which gets a new connection
-  context.
-- **slack-go redial.** slack-go (v0.29.0) reconnects on its own inside
-  one `RunContext`, on the same connection context, after a Slack
-  `disconnect` request (Slack refreshes Socket Mode connections every
-  few hours), a ping timeout or an unexpected close, and retries a
-  failed dial with its own backoff. For such a redial it emits only
-  `Connecting` and then `Connected`: it consumes Slack's `disconnect`
-  request itself, so `EventTypeDisconnect` never reaches the tail, and
-  only the `Connecting` reset clears the flag before the `Connected`.
-
-A failed dial emits `Connecting` and then `ConnectionError`, never
-`Connected`, so it fires nothing, and the retry that connects fires
-the hook once. What `TailConnected` reads while slack-go redials is in
-§5. So every successful connect fires repair:
-
-- First `recall serve` start after downtime → connect → repair fires.
-- Slack connection refresh, ping timeout or network drop → slack-go
-  redials, after its backoff if a dial fails → repair fires again.
-- E15 upgrade window: `Tail.Disconnect()` pauses the tail without
-  process exit; `Tail.Reconnect()` (or the natural end of the window)
-  resumes it; the following connect fires repair again. (See §7.)
-
-### 4.2 High-water marks
-
-Progress is tracked per-channel in a `MarkStore` (production wires
-`*backfill.Marks`, shared with the E12 cold-start backfill so there
-is ONE HWM file, ONE staging directory, and one operator surface).
-The repairer needs three operations from it (the `MarkStore`
-interface in [`gaprepair.go`](../../internal/ingest/slack/gaprepair.go)):
-`Get` a channel's mark, `Set` a channel's mark, and `Snapshot` every
-channel's mark.
-
-Invariants:
-
-- **Strictly-greater fetch semantics.** `GapFetcher` passes the
-  channel's HWM as `oldest` with `Inclusive: false`. A message
-  exactly at the HWM is by definition already reconciled and will
-  never re-emit. See `Fetch` in
-  [`gapfetch.go`](../../internal/ingest/slack/gapfetch.go).
-- **Atomic advance only on success.** `repairChannel` in
-  [`gaprepair.go`](../../internal/ingest/slack/gaprepair.go)
-  advances the HWM only after BOTH `Fetcher.Fetch` AND
-  `Reconciler.Reconcile` return nil. A failure — network error,
-  reconcile error, ctx cancel mid-pass — leaves the HWM at its prior
-  value so the next reconnect's repair re-attempts the same window.
-- **Never moves backwards.** `backfill.Marks.Set` rejects a ts that
-  would advance the mark backwards. That is the invariant the
-  "advance only on success" rule relies on to be safe under retries.
-- **Empty initial fetch advances the HWM to the fetch-start wall
-  clock (must-note).** When a no-HWM channel's bounded initial fetch
-  returns zero messages, `repairChannel` in
-  [`gaprepair.go`](../../internal/ingest/slack/gaprepair.go) sets
-  the channel's new HWM to `fetchStart = clock().UTC()` — the
-  moment the pass began — NOT to any value derived from the fetched
-  window (there are no messages to derive from). This is what
-  prevents subsequent reconnects from repeatedly re-scanning the
-  same `now − 30d` fallback window on a permanently quiet channel.
-  The `Marks.Set` backward-move rejection means this synthetic HWM
-  is also safe under retries: a later fetch that returned messages
-  strictly older than `fetchStart` (only possible if the wall clock
-  moved backwards) would be rejected, not silently rolled back.
-
-### 4.3 Eligible-channel enumeration (amended D3)
-
-Repair enumerates:
-
-- Every channel with a **stored HWM** (`Marks.Snapshot()` keys) —
-  even ones the bot is no longer a member of, so a store row that
-  outlived membership is not silently orphaned.
-- **UNION** every bot-visible channel that lacks an HWM
-  (`EligibleChannelLister.List`, production = `ExecChannelLister`
-  shared with cold-start backfill).
-
-The union is deduplicated by channel ID and sorted, so the pass is
-deterministic per snapshot. See `buildEligible` in
-[`gaprepair.go`](../../internal/ingest/slack/gaprepair.go).
-
-Per channel:
-
-- **Has an HWM** → fetch strictly-after HWM to now, paginated.
-- **No HWM** → **bounded initial fetch.** Amended D3 says: Slack does
-  NOT expose bot-join time, so the pluggable `ChannelJoinResolver`
-  seam has `UnknownJoinResolver` as its **production default** and
-  the fetcher falls back to `now − 30d`
-  (`DefaultInitialFetchWindow` in
-  [`gapfetch.go`](../../internal/ingest/slack/gapfetch.go)). The
-  seam is pluggable so a deployment that tracks join times via
-  `member_joined_channel` events (or any other defensible source)
-  can inject a smarter resolver without touching gap-repair internals.
-
-  **Operator implication (must-note):** for a channel the bot joined
-  more than 30 days ago that has never accumulated an HWM,
-  gap-repair's initial fetch covers only the last 30 days. Any
-  messages older than that window remain **unreachable via gap
-  repair** until the slackdump-driven **cold-start backfill** (E12)
-  covers them. Gap repair is a downtime-catch-up mechanism, not a
-  cold-load path — the two are complementary and share the HWM store
-  precisely so one hand-off is coherent.
-
-### 4.4 D2 — retention truncation
-
-If a stored HWM predates the workspace's history-retention horizon,
-Slack silently returns only what its retention rules allow. **Design
-decision D2**: the fetcher accepts the truncated slice as-is and logs
-a warning line naming the channel and the oldest ts returned. Rationale:
-
-- We cannot recover what Slack has expired. Failing the pass would
-  strand the composite health signal red permanently on a channel
-  whose data is simply gone.
-- The operator needs to see the anomaly — hence the warning line.
-- The reconciler's window discipline (§4.6) is what keeps a truncated
-  fetch from mis-tombstoning half the channel.
-
-### 4.5 Edit detection — hash-based reconciliation (legacy gap repair: no persisted hash)
-
-This section covers the legacy Slack gap-repair path only. Connector
-instances compare against a persisted raw-text hash instead (see
-[Connector edit detection](#connector-edit-detection) in §1d).
-
-For every fetched message whose external ID matches a stored item,
-the reconciler compares the STORED verbatim text's SHA-256 against
-the FETCHED text's SHA-256. Different hash → dispatch `ClassEdit`
-through `DispatchClassified` (the same disallow → resolve →
-permalinker → sink pipeline live events use). Same hash → no event.
-
-On this path the hashes are computed **on the fly at reconciliation
-time**. Legacy Slack items carry no stored hash: they have no
-`connector_items` row, and the `MetadataJSON` blob holds no hash.
-Rationale (recorded in the file header of
-[`reconcile.go`](../../internal/ingest/slack/reconcile.go)):
-
-- No schema migration coupled to gap-repair rollout / rollback.
-- Cost is trivial — a few dozen bytes hashed per stored item per
-  repair pass, against network round trips gapfetch is already paying.
-- SHA-256 is overkill for the collision requirement (an FNV-64 would
-  suffice) but it lives in the standard library, is hardware
-  accelerated, and makes the "content changed" comparison
-  unambiguously unforgeable.
-
-This is how a **downtime edit** is detected. Ask yourself: message
-`M` in channel `C` was posted at ts `T` before downtime, and edited
-during downtime. On the next connect, the fetcher's window includes
-ts `T` (assuming `T > HWM` — otherwise nothing changed to notice),
-the reconciler sees `stored[C:T].Text` and `fetched[T].Text`, their
-hashes differ, and an `Edit` event flows to the sink.
-
-### 4.6 Delete detection — external-ID + window discipline
-
-For every stored item WITHIN the fetched window `[windowStart,
-windowEnd]` whose external ID is NOT in the fetched set, the
-reconciler dispatches `ClassDelete`. Window discipline is
-non-negotiable: stored items OUTSIDE the window are NOT deletion
-candidates. Their absence from the fetched slice is a property of the
-paginator's bounds, not of a Slack deletion. Getting this wrong would
-nuke half the channel on every repair, which is exactly the mistake
-the discipline prevents.
-
-Window bounds are set by `repairChannel`:
-
-- `windowStart` = `hwm` (when there was one) or `LowerBound` (bounded
-  initial fetch) or the fetch's start time as a last resort.
-- `windowEnd` = the newest fetched ts (or the fetch start time when
-  no messages landed in the window).
-
-`StoredItemsLister.List` is expected to apply the window; the
-reconciler re-checks via `inWindow` in
-[`reconcile.go`](../../internal/ingest/slack/reconcile.go) so a
-slack-loose lister implementation cannot introduce spurious deletes.
-
-This is how a **downtime delete** is detected. Message `M` in channel
-`C` at ts `T` existed in the store; during downtime a user deleted
-it. On the next connect, the fetcher's window covers `T`, `T` is not
-in the returned messages, the reconciler notices `stored[C:T]` is
-missing from `fetchedExtIDs`, dispatches `ClassDelete` with
-`DeletedTs = T`, and an `ingest.KindDelete` event flows to the sink.
-
-### 4.7 D4 — live-event buffering during repair
-
-**Design decision D4.** Live events that arrive during a repair pass
-MUST NOT interleave with the reconciler's dispatch. If they did, a
-reconciler emitting a `ClassNew` for message `M` could race a live
-`ClassEdit` for `M` and land the edit before the new item, breaking
-the "external ID exists before edit" ordering the sink relies on.
-
-`GapRepairer.Run` in
-[`gaprepair.go`](../../internal/ingest/slack/gaprepair.go) replaces
-the plain `Dispatcher.Run(ctx, tail.Events())` wiring:
-
-1. `OnConnect` clears `gapComplete`, since the gap before this
-   connect is not repaired yet. With no pass running it sets
-   `repairing = true` and starts the repair goroutine on the
-   connection context it received (§4.1); with a pass running it
-   records a pending reconnect instead (see *A pass across reconnects*
-   below).
-2. `Run` drains `tail.Events()`: while a pass is running, or while
-   earlier events are still buffered, events are appended to an
-   in-memory slice under `mu`; otherwise they are dispatched
-   immediately via `Dispatcher.DispatchEvent`.
-3. Once a pass's repair step has ended, whether or not it repaired
-   every channel, and even when the eligible channels could not be
-   listed, `finishRepair` drains the buffered slice **in arrival
-   order**, one event at a time, through `DispatchEvent` (events
-   buffered meanwhile join the drain), then, with the buffer empty,
-   clears `repairing` — under the SAME mutex the `Run` append side
-   uses. That interlock is what keeps a late-arriving live event from
-   being dispatched before an earlier-arriving buffered event. The repair
-   step's outcome decides only `gapComplete` (step 4). Each drained
-   event is dispatched detached from the connection context's
-   cancellation and bounded by `drainDispatchTimeout` (10 s), on a
-   live connection as on a closing one; a dispatch that runs out the
-   10 s fails like any dispatch error: it is logged and not retried
-   (§4.8 lists what that loses).
-4. `gapComplete` flips true iff every eligible channel repaired
-   successfully (or no channel was eligible) AND the buffered live
-   events have all been dispatched AND the pass's connection context
-   is still live with no reconnect pending. `finishRepair` sets it in
-   the same locked step that clears `repairing`, once the buffer is
-   empty, so `GapRepairComplete` never reads true while a buffered
-   event is still on its way to the sink, and a following
-   `OnConnect` (which takes the same lock) cannot be overwritten by
-   a late success. So it reads true only after a pass that started
-   after the latest connect has repaired every channel and drained
-   the buffer. A single per-channel failure leaves it false so the
-   composite health signal (§5) stays red until a later reconnect's
-   repair succeeds cleanly.
-
-Per-channel failures do NOT abort the pass: the failing channel is
-logged, its HWM is left untouched, and the pass proceeds to the next
-channel. This matches the "GapRepairComplete stays false while any
-channel remains failed" rule.
-
-**A pass across reconnects.** A pass runs on the context `OnConnect`
-received: the context of the tail's current `SocketConnection`.
-Shutdown and a supervisor reconnect cancel it; a slack-go redial does
-not, and fires `OnConnect` again with the same, still-live context
-(§4.1). So a pass learns of a reconnect from the pending reconnect
-below, never from its context alone. One repair goroutine runs at a
-time, and a pass ends in one of three ways, decided under `mu` once
-its repair step has ended and before each drained event, never during
-a dispatch. So a reconnect or close during the drain does not cut
-short the event in flight: it finishes, or runs out the 10 s and fails
-(step 3), and then the pass ends as below.
-
-- **A reconnect arrives during the pass**, in its repair or its
-  drain. `OnConnect` records the context it received as the pending
-  reconnect (after a slack-go redial, the context the pass already
-  runs on); a later one replaces it. The running pass never marks
-  success while a reconnect is pending: on finding one at
-  either check, it hands over to a fresh pass on that context, run by
-  the same goroutine. `repairing` stays set and the undrained buffer
-  stays in place, so the fresh pass drains it, in arrival order, once
-  its repair step for the new gap has ended. One fresh pass covers
-  every reconnect recorded meanwhile, since every pass fetches every
-  channel from its stored HWM.
-- **The connection is gone and no reconnect is pending**: its
-  context is cancelled, by a supervisor reconnect that has not
-  connected yet or by shutdown. The pass clears `repairing`, so the
-  next `OnConnect` starts a fresh pass, and does
-  not mark success, even when the event in dispatch as the
-  connection closed was the last one buffered: the closed connection
-  opened a gap no pass has fetched yet. It keeps the rest of the
-  buffer: `Run` queues later events behind it, and the next pass
-  drains all of it once its repair step has ended. On shutdown no
-  next pass comes, so the events not yet popped are discarded with
-  the process; the next serve start's first pass refetches the new
-  messages among them from the stored HWMs, which live dispatch
-  never advances.
-- **The pass is done**: its connection context is live, no reconnect
-  is pending and the buffer is empty. A pass can end this way while
-  slack-go redials, since a redial leaves the context live:
-  `TailConnected` reads false until the redial connects, and the
-  redial's `OnConnect` then clears `gapComplete` and starts the pass
-  that covers the new gap.
-
-Rationale: a pass that ignored a reconnect could report the gap
-repaired although the reconnect's gap was never fetched, and a pass
-that left `repairing` set when its connection closed would buffer
-every later live event and never let another pass start. The buffer
-is kept rather than dropped because gap repair cannot recover an
-edit or delete of a message older than the HWM (§4.8); what the
-buffer still loses is listed there. A drained dispatch is detached
-from the connection's cancellation because on a cancelled context
-its channel lookup or store write fails, losing the event all the
-same. Its 10 s bound, the one serve puts on a single Slack Web API
-call (`SlackWorkspaceProbeTimeout`, D1 in §3), keeps a hung call from
-holding up the drain, a hand-over or the shutdown wait (§5) for
-longer.
-
-### 4.8 Known limitations
-
-**Downtime edits/deletes on pre-HWM messages are NOT reconciled by
-gap repair.** `conversations.history` is keyed on the message's
-creation ts and gap repair fetches strictly-greater than the stored
-HWM; Socket Mode has no event replay. So if a user edits or deletes
-a message whose creation ts predates the channel's HWM while the
-tail is offline, the fetcher's window does not include that ts and
-the reconciler never sees the change. The recovery path for that
-case is the E12 slackdump-driven **cold-start backfill**, which
-walks channel history from the beginning and can rebuild the
-canonical state; gap repair is deliberately scoped to the
-post-HWM window because that is the only region where a bounded,
-frequent, per-reconnect pass can stay cheap. This is an honest
-boundary, not a bug — operators who need edit/delete recovery
-older than the HWM should run cold backfill.
-
-The same holds for a live edit or delete of such a message that was
-buffered during a pass (§4.7) and never applied: one whose drained
-dispatch ran out the 10 s bound, or one still buffered at shutdown.
-A new message in either case is refetched by a later pass.
-
-**A buffered event can undo a change made during a reconnect gap.**
-Events buffered before a reconnect are dispatched only after the
-next pass has fetched the newer history of that reconnect's gap. An
-edit carries only the new text, with no version to compare, so a
-buffered edit overwrites a later edit made during the gap, and a
-buffered new message is stored although it was deleted during the
-gap. Once that pass has repaired the channel, its HWM is past the
-message, and gap repair never fetches below the HWM, so no later
-pass corrects it.
-
-**The live-event buffer has no bound.** Live events stay in memory
-from the start of a pass until a pass whose repair step has ended
-drains them, which it does only while its connection is live and no
-reconnect is pending. A long pass grows the buffer with the live
-event rate, and a connection that keeps reconnecting before any pass
-has emptied it grows it without limit.
-
----
-
-## 5. Health signals of the legacy Slack tail (D5)
-
-This section is about the legacy tail: its health signals and, last,
-how serve stops it and the other store writers outside the runtime
-before the store closes. Connector health and when the tail signal
-applies are in §1j.
-
-**Design decision D5.** The ingester package exposes exactly two
-independent booleans plus their composite, and NOTHING else. See
-[`health.go`](../../internal/ingest/slack/health.go): the
-`HealthSignals` interface has `TailConnected`, `GapRepairComplete`,
-and `IngestHealthy`, which is true exactly when both are.
-
-`Tail.TailConnected` is backed by an `atomic.Bool` flipped in
-`observeEvent`. `GapRepairer.GapRepairComplete` is likewise atomic.
-Both are lock-free reads on the hot polling path.
-
-`TailConnected` is false from each dial's `EventTypeConnecting`,
-slack-go's own redials included (§4.1), until that dial's
-`EventTypeConnected`, after a disconnect or error event, and once a
-connection's `RunContext` has returned. `GapRepairComplete` reports on
-the most recent connect, so a drop does not clear it; the next
-connect's `OnConnect` does (§4.7). `IngestHealthy` is therefore false,
-through `TailConnected`, from the moment slack-go reports a drop (its
-`Connecting` or an error event), and stays false until a pass that
-started after the reconnect has completed. slack-go reports a ping
-timeout only on its 30 s ping check, once Slack's last WebSocket ping
-is over 30 s old, so after a silent drop status can read healthy for
-up to about a minute after that last ping.
-
-E14 is the consumer. E14 aggregates signals across sources,
-renders human-facing reason strings, and decides when a transition
-constitutes an operator alert — none of which is E13's job. Keeping
-the ingester at "one interface, three booleans" is what lets E14
-build whatever surface it wants without re-touching E13.
-
-Explicitly out of scope in this package: any status surface, any CLI
-/ MCP / metrics wiring, any aggregation across sources.
-
-### Serve posture: gap-repair wiring is fail-fast
-
-`cmd/recall/serve.go`'s `startSlackTail` treats every gap-repair
-dependency (slackdump runner, marks store, channel lister, stored-items
-lister, fetcher, reconciler, orchestrator) as a hard prerequisite: any
-construction failure returns an error and `recall serve` exits non-zero,
-naming the missing dependency. There is no "tail up, gap repair off"
-degraded mode.
-
-Rationale — matched verbatim to the code comment in `serve.go`: a serve
-that comes up with the tail ingesting live events but WITHOUT gap repair
-would silently lose every message posted while the process was down —
-the exact failure mode this whole subtree was built to fix. The posture
-mirrors token validation (invalid credential → fail fast, name the
-problem) so an operator sees a specific missing dependency at startup
-instead of discovering weeks-later gaps in the store.
-
-The still-defensible "signal absent is not signal green" rule in
-`Health` (a nil source reports its signal as false) remains as
-defense-in-depth for tests and any future consumer that wires `Health`
-without a repairer, but it is not exercised by the production serve
-path.
-
-### Serve posture: the store closes after its writers stop
-
-The legacy tail's store writes come from its dispatch consumer
-(`GapRepairer.Run`) and any gap-repair pass; `Tail.Run` writes
-nothing itself but feeds both, through the events channel and
-`OnConnect`. On the upgrade path the upgrade engine (`upgrade.Run`)
-writes into the store too. None of these goroutines is a runtime
-worker, so `Runtime.Close` does not stop them. Serve stops them
-first, with one teardown (`runtimeTeardown` in
-[`serve.go`](../../cmd/recall/serve.go)) that is the same on every
-exit: a signal, a terminal tail error, a failed upgrade, the host
-returning on its own, or a startup error.
-
-1. Cancel the run context.
-2. Wait for the tail and, on the upgrade path, the upgrade engine to
-   return.
-3. Close the runtime: its workers stop (the connector scheduler
-   first, §1j), then the store closes.
-
-The tail counts as returned only once `Tail.Run`, the dispatch
-consumer and any repair pass have all returned. `startSlackTail`'s
-done channel closes after `Tail.Run` returns, then the dispatch
-consumer (it stops when `Tail.Run` closes the events channel, after
-finishing the event in hand), then any repair pass in flight
-(`GapRepairer.Wait`). `Wait` is called only
-after `Tail.Run` has returned: `OnConnect` fires only inside `Run`,
-so no repair goroutine starts and no reconnect is recorded during the
-wait. A pass handed over to an earlier reconnect (§4.7) runs on the
-goroutine `Wait` already covers, and stops early like any pass on a
-closed connection, since `Tail.Run` cancels every connection context
-before it returns. A pass in its drain first finishes the buffered
-event in hand, within the drain's 10 s dispatch bound (§4.7), well
-inside the 30 s shutdown grace below. A terminal tail error reaches
-serve before this wait, so serve still sees it at once.
-
-The wait is bounded by the shutdown grace (30 s). After a signal the
-drain and the wait share one grace; a second signal ends the drain
-but not the wait. A writer still running when the grace runs out is
-left behind and the store closes anyway, so a wedged writer cannot
-hold the process. Serve names the writers left behind in one stderr
-line, in the order they were tracked:
-
-```
-recall serve: <names> still running at shutdown grace; closing store anyway
-```
-
-`<names>` is `Slack tail`, `upgrade engine` or
-`Slack tail and upgrade engine`. The line is written on every exit
-that leaves a writer behind, so it is the one report of it when
-another error decides the exit. Serve then exits non-zero, with
-`graceful shutdown exceeded <grace>; forcing exit` unless something
-else already explains the exit (an upgrade failure, a terminal tail
-error, a host error, a second signal or a startup error). An upgrade
-cut short this way resumes at the next start
-([Resume after interrupt](../operator/upgrade-and-availability.md#resume-after-interrupt)).
-
-Rationale: a store write that races the close fails with a
-closed-database error instead of ending on the cancellation, and a
-writer left running past the close breaks the shutdown contract.
-
----
-
-## 6. Reuse of the dispatch pipeline (legacy Slack tail)
-
-Live events (from the tail) and reconciler events (from gap repair)
-BOTH flow through the same
-[`dispatch.go`](../../internal/ingest/slack/dispatch.go) entry
-points:
-
-- Disallow list check (hot-reloaded per event; SR-2.4).
-- Channel-name resolution (`CachedChannelResolver` over
-  `conversations.info`; a resolver failure does NOT drop the event —
-  the mapping layer accepts an empty channel name).
-- Permalinker application (the `auth.test`-derived closure).
-- Mapping to `ingest.Event` and `Sink.Emit`.
-
-The reconciler builds `Classified` values directly from slack-go's
-Web API `slack.Message` shape and calls `Dispatcher.DispatchClassified`
-so no code path is unique to gap repair. That is why the disallow
-list, resolver, and permalinker all "just work" for reconciled
-downtime edits and deletes.
-
----
-
-## 7. The upgrade window
+## 2. The upgrade window
 
 During a model-upgrade window (E15) the ingest gate refuses message
-ingestion. Connector instances and the legacy Slack tail meet it
-differently. What opens and closes the window (startup routing and the
-upgrade engine) is in [model-upgrade.md](model-upgrade.md).
+ingestion. This section is what connector instances and the pending
+chunk and embed work do then. What opens and closes the window (startup
+routing and the upgrade engine) is in [model-upgrade.md](model-upgrade.md).
 
 Pending chunk and embed work waits through the window too: the chunk and
 embed workers claim nothing while it is open. Rows queued before it, or
@@ -3913,7 +3312,7 @@ by an item stored during it, drain after the flip under the new model,
 or after a cancel under the unchanged one, with no restart
 ([Ordinary vector writes during the window](model-upgrade.md#ordinary-vector-writes-during-the-window)).
 
-### 7.1 Connector instances
+Connector instances meet the window as follows:
 
 - **Messages are gated.** Every connector message passes through
   `core.IngestSink` and its ingest gate, `core.IngestChecker` (§1d).
@@ -3939,42 +3338,12 @@ or after a cancel under the unchanged one, with no restart
   messages are still stored, and their chunk and embed pending work
   waits until the sidecar returns.
 
-### 7.2 The legacy Slack tail
-
-E15 introduces a controlled upgrade window during which the tail is
-taken offline WITHOUT tearing the process down. The Tail exposes
-two controls, both safe to call concurrently and idempotent
-([`tail.go`](../../internal/ingest/slack/tail.go)):
-
-- `Tail.Disconnect()` aborts the current Socket Mode connection (if
-  any) and holds the supervisor offline. `TailConnected()` returns
-  false as soon as the current connection's `RunContext` returns.
-- `Tail.Reconnect()` releases the pause; the supervisor re-enters
-  the connect path on the next iteration.
-
-`Disconnect` is the "pause without process exit" path E15 drives
-during a cutover. Serve shutdown uses ctx cancellation instead —
-that is a full teardown, not a pause
-([The store closes after its writers stop](#serve-posture-the-store-closes-after-its-writers-stop)).
-
-On the following `Reconnect` (or the natural end of the upgrade
-window), the tail dials Slack, `EventTypeConnected` fires,
-`observeEvent` calls the OnConnect hook, and gap repair runs against
-the current HWMs — filling in exactly the messages, edits, and
-deletes that landed during the upgrade window. E15 does not need to
-signal gap repair separately; the tail's connect event is the trigger.
-
 ---
 
-## 8. Design-decision index
+## 3. Design-decision index
 
 | ID   | Decision                                                                                      | Rationale (short)                                                                                   |
 | ---- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| D1   | Permalinks are BUILT from `<workspace>.slack.com/archives/<C>/p<ts>`; workspace URL from a cached `auth.test` probe. No `chat.getPermalink`. | Deterministic URL, zero per-message API cost, graceful empty-URL fallback on probe failure.         |
-| D2   | Retention-truncated gap fetch is ACCEPTED with a warning log naming the channel and oldest ts.                                              | Slack-expired history cannot be recovered; failing would strand health red on a legitimate gap.     |
-| D3 (amended) | Eligible channels = stored-HWM channels + no-HWM bot-visible channels; no-HWM channels get a bounded initial fetch (default `now − 30d` via `UnknownJoinResolver`, pluggable via `ChannelJoinResolver`), capped by D2. | Slack does not expose bot-join time; bounded window keeps first-touch scans finite.                 |
-| D4   | Live events are BUFFERED during a repair pass and DRAINED in arrival order once a pass's repair step has ended, whether or not every channel repaired, under a mutex that also gates the `repairing` flag. | Prevents `ClassNew` (from reconciler) racing a live `ClassEdit` on the same external ID.            |
-| D5   | The ingester exposes `TailConnected`, `GapRepairComplete`, and their `&&` composite — nothing more. E14 owns aggregation and rendering. | Signals-only keeps E13 stable; E14 builds whatever operator surface it wants without re-touching E13. |
 | D6   | Connectors report only the present (messages, poster reports, conversation descriptors, membership reports); the contract has no history fields, and `recall` records observation times itself (§1.3). | History rules are written and tested once in core; connectors stay stateless and cannot invent history. |
 | D7   | Connectors are pulled by one generic runner (`internal/connector`); scheduling, backfill, cursors, catch-up, idempotency, edit detection and health live in core (§1d). | Every source behaves the same; a new connector implements only reading its source. |
 | D8   | The runner and every package under `internal/ingest` import nothing from `internal/store`; the runner reads no file or environment variable and no binding may import it (§1.6). | Persistence stays behind core; settings come from the caller; request paths cannot drive cycles. Enforced by structural tests. |
@@ -3982,7 +3351,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D10  | Backfill and polling share one fetch path and one durable cursor per conversation, stored only after the page's messages are stored (§1d). | Catch-up after any outage resumes from the cursor; re-fetched pages are harmless because re-delivery is idempotent. |
 | D11  | Connector edits are decided on a persisted SHA-256 of the raw source text, not the searchable text (§1d). | Only a real source change is an edit; the raw text is not stored, so its hash must be. |
 | D12  | Connector failures use a closed six-class set; a per-conversation failure stays with that conversation and an instance's failure never reaches another (§1.4, §1d). | Health and status can name every failure generically; one bad conversation or source never stops the rest. |
-| D13  | Membership and poster refresh bypass the ingest gate; messages do not (§7.1). | A long upgrade window never by itself makes membership or names stale. |
+| D13  | Membership and poster refresh bypass the ingest gate; messages do not (§2). | A long upgrade window never by itself makes membership or names stale. |
 | D14  | Only poster reports set a poster's current name; author names at ingest only accrue (§1e). | Backfilling old messages can never flip a current name. |
 | D15  | Name order comes from a durable observation sequence, not timestamps (§1e). | A→B→A within one second still leaves A current and ordered after B. |
 | D16  | One name normalization package, `internal/namenorm`, provides both the compare form and the lookup form (§1e). | Stored names and queries cannot drift apart. |
@@ -3999,7 +3368,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D27  | `connectors.yaml` is read at start by serve and on each invocation by a one-shot CLI command, through one loader and one path helper in `internal/config`; nothing watches it (§1h). | Serve and the CLI apply the same rules; a running serve never changes its instances under itself. |
 | D28  | Once the database holds instance data (connector items, posters or memberships) for a name, the file must keep an entry for it; retiring means `enabled: false`; the probe is read-only, no-migrate, no-create (§1h). | The name is the stored `source` and the prefix of every poster ID and conversation reference; the check runs before anything is written. |
 | D29  | Config errors report one problem by fixed precedence and name the file, problem kind, schema key and line, never a value from the file (§1h). | Errors are safe to show on every surface; the same file always gives the same error. |
-| D30  | A state directory is a connector deployment when an instance is configured, enabled or not, or the latch is set; otherwise it is open. `visibility.yaml` decides only a connector deployment's mode (enforced, or disabled by `enforce: false` in a valid file). The legacy Slack tail never counts ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | A configured multi-poster source never exposes messages before callers can be identified; legacy-only and open directories behave as before. |
+| D30  | A state directory is a connector deployment when an instance is configured, enabled or not, or the latch is set; otherwise it is open. `visibility.yaml` decides only a connector deployment's mode (enforced, or disabled by `enforce: false` in a valid file). Legacy Slack items (source `slack`) never count ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | A configured multi-poster source never exposes messages before callers can be identified; open directories behave as they do without connectors. |
 | D31  | The latch is set by any recall process that evaluates a valid configuration whose `connectors.yaml` declares an instance (serve at start; one-shot `query`, `annotate`, `status` on every invocation) and is never cleared; `visibility.yaml` never affects it ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Removing or emptying the file can never reopen a directory that has been a connector deployment. |
 | D32  | A config error (invalid `connectors.yaml` or `visibility.yaml`, a pair that breaks the cross-file rule, or a missing `connectors.yaml` over instance data) never widens access, in every mode: serve refuses to start, CLI `query` and `annotate` refuse for every caller, poster reads keep working, and `status` exits 0 reporting mode `undetermined` and the problem. A missing `visibility.yaml` in a connector deployment refuses every non-admin read with `visibility config missing` (a non-admin annotate gets `admin caller required` first, [read-path-visibility.md §8](read-path-visibility.md#8-annotate)) ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | An invalid or missing file can only stop access, never open it; status stays usable so the operator can fix it. |
 | D33  | Serve evaluates its deployment once, at start, loading `connectors.yaml` and `visibility.yaml` then; edits, deletions and latches set by other processes take effect at the next start. One-shot CLI commands evaluate on every invocation ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Matches the read-at-start config model (D27); a running serve never changes its access rules under itself, so deleting `visibility.yaml` can never widen access while it runs. |
@@ -4008,11 +3377,10 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
 | D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only, with its configured thread windows and any request counts (§1j). | CLI and MCP status agree for the same state because both read the same durable rows (health from 008, the rate-limited mark and request counts from `connector_rate_limits` and `connector_request_counts` in 013), and every caller may see the block apart from its admin-only request counts (D66). |
 | D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | The literal SR-14.3 rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |
-| D39  | The tail signal is skipped only when at least one instance is configured, enabled or not, and the legacy tail is not configured; a latch-only directory with no tail and a config error keep it (§1j). | A connector-only deployment is not reported broken for a tail it never had; the rule stays literal where the instances are unknown. |
 | D40  | The query and ingest refusal gates never read connector health (§1j). | A stale or failing instance is reported, never turned into a refusal of queries, annotates or other instances' messages. |
 | D41  | `cycle_interval` in `connectors.yaml` must be less than the effective `membership_max_age` in `visibility.yaml` (15m when unset); the rule applies in every mode, with either file absent at its default, and its error names both files and both keys ([read-path-visibility.md, the cross-file rule](read-path-visibility.md#the-cross-file-rule)). | Membership is refreshed once per cycle, so a healthy instance's membership is never stale between two refreshes. |
 | D42  | Disabled mode needs a present, valid `visibility.yaml` saying `enforce: false` in a connector deployment; it writes a fixed warning to stderr at every serve start and every CLI read, and status reports mode `disabled` and `mode_warnings` ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Enforcement is turned off only explicitly, never by a missing or invalid file, and the operator is always told it is off. |
-| D43  | The Slack connector polls the Web API with a user token from the secrets-file key `token_key` names, re-read at each authentication; the owner comes from `auth.test`; it uses no Socket Mode, no Events API and none of the legacy tail's tokens (§1k). | The pull-driven core and durable cursors give catch-up without a second path, and polling needs only outbound HTTPS and one token. |
+| D43  | The Slack connector polls the Web API with a user token from the secrets-file key `token_key` names, re-read at each authentication; the owner comes from `auth.test`; it uses no Socket Mode, no Events API, no bot token and no app-level token (§1k). | The pull-driven core and durable cursors give catch-up without a second path, and polling needs only outbound HTTPS and one token. |
 | D44  | Every Slack request goes through one client that calls only the tier table's methods, counts every request per method, paces each method to at most its tier floor in any one-minute window and honours `Retry-After` per method; the half-floor steady-state target is measured, not enforced; the tier table in code is the one source of rates (§1k). | Request accounting is exact by construction, and a burst or a 429 on one method waits instead of exceeding Slack's limits or stalling the other methods. |
 | D45  | The included channels are exactly the `channels` allowlist, described by `conversations.info` and classified by its kind flags only; an allowlisted DM or group DM is never read through the allowlist, and DMs are included only by the DM rule (D69, §1k). | No channel outside the allowlist is read, and an ID prefix can never misclassify a conversation. |
 | D46  | `RECALL_CONNECTOR_BASE_URL` is read once by serve, must be a loopback-IP `http` URL or serve refuses to start, is never passed by the supervisor and is stripped from inherited test environments (§1k). | A test can point a served instance at a fake while no deployed process can be redirected off-host. |
@@ -4023,7 +3391,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D51  | A root's mark is the newest reply fetched, skipped replies included, or the parent's `latest_reply` when a fetch read the whole thread (or got `thread_not_found`) and found nothing that new, except when paging stopped early or `latest_reply` is past the request's `latest` bound; kept only for roots inside the horizon, and recorded by the runner with the page's cursor only after the page's messages are stored (§1c, §1k). | A gate refusal or crash never skips a reply, and a thread whose newest reply is skipped, deleted or no longer served is not re-fetched every cycle. |
 | D52  | `thread_reread_window` (D) defaults to the effective `thread_horizon` (30 days by default) and never exceeds it (§1k). | At the defaults every thread inside the horizon is followed every cycle; a longer window would read threads whose state is pruned. |
 | D53  | After backfill, a new reply to an already-fetched parent older than the horizon is not tracked, and thread state of roots older than the horizon is pruned: the horizon gap, an accepted invariant (§1k). Between D and the horizon, the older band follows such parents (D75). | Slack reports thread activity only on the parent's history entry, so tracking every old thread would mean re-reading full history; D bounds each cycle's reads and the horizon each period's. |
-| D54  | The only exclusion from the fetched count is the shared skip predicate in the legacy `mapping.go` (closed skip list and no-content rule); every other fetched message is emitted (§1k). | "Skipped" has one definition for both Slack paths, so fetched equals stored when nothing is lost. |
+| D54  | The only exclusion from the fetched count is the shared skip predicate, `slack.IsSkippedMessage` in `internal/ingest/slack`'s `mapping.go` (closed skip list and no-content rule); every other fetched message is emitted (§1k). | "Skipped" has one definition, shared with the Slack mapping the test and eval corpora load through, so fetched equals stored when nothing is lost. |
 | D55  | The render step is an optional contract interface (`ingest.MessageRenderer`) that core, not the connector, invokes: only after the ingest gate admits a message, only when it is new or its raw-text hash changed; the hash stays on the raw text; an empty result keeps the default text and an error stores nothing (§1.1, §1d). | Re-deliveries (the trailing rescan's included) can never re-render or turn a rename into an edit, whatever the connector does; sources without derived text are untouched. |
 | D56  | Slack mentions are resolved before the message is stored: an unknown user is looked up through `users.info` inside the render step; only a failed lookup leaves the raw mention; a lookup with no answer at all fails the conversation's step so the page is fetched again (§1k). | A stored rendering changes only with the raw text, so an unresolved mention would otherwise stay unsearchable by name; an outage is retried instead of stored. |
 | D57  | Slack posters come from `users.info` and `bots.info` into an in-memory directory; a full refresh looks every known poster up again once per `poster_refresh_period` and is the only path for renames; any other lookup is made only for an ID new to the directory; a failed lookup is not repeated within a cycle, and a lookup with no answer at all fails the whole refresh so it is retried next cycle (§1k). | Steady-state cost is bounded by new IDs plus one lookup per known poster per period; an outage never drops posters or counts a refresh that did not happen. |
@@ -4045,6 +3413,5 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D73  | Edits and deletes older than `rescan_window`, and replies under parents beyond the horizon, are never picked up; the rescan's ranges end one minute before it began (§1k). | Re-reading all history every period would cost requests without bound; the trailing minute keeps a message posted mid-read out of every reported range, so it is never deleted for being unread. |
 | D74  | Status shows each rescanning instance's `rescan_window` and `rescan_period` from its configuration to every caller, and omits them for an instance whose kind runs no rescan (§1j). | Every caller learns how far back edits and deletes are picked up and how soon, without any conversation being named. |
 | D75  | With `thread_reread_window` (D) below `thread_horizon`, the Slack connector re-reads the older band, the horizon older than D, once per `rescan_period` on the trailing rescan's per-conversation schedule, before the rescan's own steps: history over the band and the replies of every thread whose `latest_reply` moved past its mark or that has replies and no mark, emitting only unfetched messages and no presence report, save two harmless re-deliveries core takes as unchanged (a reply also sent to the channel that the pass emitted, and the threads a resumed band re-reads below the current horizon, whose marks the next pass prunes again); with D equal to the horizon (the default) there is no band and no extra request; recall never changes D, the horizon or the pacing (§1k). | Lag gives way, never coverage: a lowered D keeps every thread inside the horizon followed, a late reply between D and the horizon findable within a period plus a cycle; band first keeps the rescan's re-delivery the only one, and edits and deletes stay the rescan's alone. |
-| D76  | On every exit serve cancels its run context, waits for the legacy tail (`Tail.Run`, its dispatch consumer and any gap-repair pass) and the upgrade engine, then closes the runtime; the wait is bounded by the shutdown grace, and a writer still running then is left behind and named in one stderr line, the store closes anyway and serve exits non-zero (§5). | No store write races the close, and a wedged writer cannot hold the process. |
-| D77  | A reconnect during a legacy gap-repair pass is recorded, and the pass hands over to one fresh pass on the latest connection instead of marking `GapRepairComplete`; a pass whose connection context is cancelled (a supervisor reconnect or shutdown) with no reconnect pending ends without success, lets the next connect start a pass, and keeps its undrained live events for that pass; a drained event in dispatch when its connection closes finishes, within a 10 s bound, instead of being cut short (§4.7). | `GapRepairComplete` never reports a gap repaired that was not fetched, a routine reconnect never stops live ingest, and a buffered live edit or delete gap repair could not refetch is not dropped. |
-| D78  | The legacy tail resets `TailConnected` on `EventTypeConnecting` as well as on the disconnect and error events, so every successful connect, slack-go's own redials inside one `SocketConnection` included, fires `OnConnect` exactly once, a failed dial fires nothing, and `TailConnected` reads false while slack-go redials (§4.1, §5). | slack-go reports a redial after a Slack `disconnect` request, a ping timeout or an unexpected close only as `Connecting` then `Connected`; a reconnect that skipped `OnConnect` would leave its gap unfetched while status reads ingest healthy. |
+| D76  | On every exit serve cancels its run context, waits for its tracked writers (the upgrade engine, on the upgrade path), then closes the runtime; the wait is bounded by the shutdown grace, and a writer still running then is left behind and named in one stderr line, the store closes anyway and serve exits non-zero (§1j). | No store write races the close, and a wedged writer cannot hold the process. |
+| D79  | With no connector instance configured (open mode, a latch-only connector deployment, a config error), status reports the ingest path not operational with `no ingest source configured`; the signal takes the last slot of the aggregator's precedence, after upgrade, database, embedder and chunker, and the connector rules never replace it (§1j). | Nothing ingests without an instance, and status says so accurately; a deployment with an instance configured is judged by its connector health instead. |

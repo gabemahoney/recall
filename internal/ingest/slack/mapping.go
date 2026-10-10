@@ -2,28 +2,25 @@ package slack
 
 // Slack message → ingest.Event mapping.
 //
-// # Why this lives alone
+// # Callers
 //
-// Two future callers will consume these functions:
+//   - The Slack connector (internal/ingest/slack/slackconn) uses the
+//     message-level helpers: IsSkippedMessage (the one definition of a
+//     message recall never ingests), ExternalID and ParseTS.
+//   - The eval harness (test/eval/harness, test/eval/cmd/score-probe)
+//     and the backlog perf tool (test/perf/backlog) load their corpora
+//     through MapNewMessage.
+//   - testkit names Source when it seeds items of source "slack".
 //
-//   - The E13 Socket Mode tail (streaming message.channels /
-//     message.groups events), which will call one map-function per
-//     inbound envelope.
-//   - The Slack backfill parser (a later task in this epic), which
-//     walks conversations.history pages and calls the same functions
-//     per historical message.
-//
-// Keeping the mapping in transport-free pure functions is the reason
-// both callers get to share it verbatim. mapping.go therefore has no
-// knowledge of HTTP, Socket Mode, cursors, rate limits, or clocks.
-// Input is a normalized Slack message struct plus a Channel context;
-// output is an ingest.Event (or a "skip" signal).
+// The functions are transport-free and pure: no HTTP, no cursors, no
+// rate limits, no clocks. Input is a normalized Slack message struct
+// plus a Channel context; output is an ingest.Event (or a "skip"
+// signal).
 //
 // # Canonical shape (PM decision, ticket t3.o7w.ve.78.gs)
 //
 //   - Source        : "slack" (the constant Source below).
-//   - Scope         : the channel ID. Recall groups items by scope for
-//                     dispatch (E13); channel-id is the stable key.
+//   - Scope         : the channel ID; channel-id is the stable key.
 //   - ExternalID    : channelID + ":" + ts. The ts alone is only per-
 //                     channel unique — a naive "ts" external ID would
 //                     collide across channels the moment two messages
@@ -58,11 +55,8 @@ package slack
 //
 // # DM / MPDM
 //
-// The legacy Slack mapping never produces an ingest.Event from a DM
-// (im) or group-DM (mpim) input. The legacy Socket Mode app's manifest
-// omits im:history / mpim:history so this path should be unreachable
-// in production; the guard here is belt-and-suspenders in case a
-// mis-scoped token or a future backfill call ever hands us one.
+// MapNewMessage never produces an ingest.Event from a DM (im) or
+// group-DM (mpim) channel.
 
 import (
 	"encoding/json"
@@ -87,21 +81,23 @@ const (
 	KindPublicChannel ChannelKind = "channel"
 	// KindPrivateChannel is a private group / channel (Slack "group").
 	KindPrivateChannel ChannelKind = "group"
-	// KindDM is a direct message (Slack "im"). The legacy Slack mapping
-	// never produces events from DMs.
+	// KindDM is a direct message (Slack "im"). MapNewMessage never
+	// produces events from DMs.
 	KindDM ChannelKind = "im"
-	// KindGroupDM is a multi-party DM (Slack "mpim"). The legacy Slack
-	// mapping never produces events from group DMs.
+	// KindGroupDM is a multi-party DM (Slack "mpim"). MapNewMessage
+	// never produces events from group DMs.
 	KindGroupDM ChannelKind = "mpim"
 )
 
 // IsDM reports whether a ChannelKind is a DM or group-DM — the two
-// container types the legacy Slack mapping never produces events from.
+// container types MapNewMessage never produces events from.
 func (k ChannelKind) IsDM() bool { return k == KindDM || k == KindGroupDM }
 
 // Channel is the minimal context every mapping function needs about
-// the container the message came from. Callers hydrate this once per
-// channel (typically via conversations.info) and pass it per-message.
+// the container the message came from. Callers build it once per
+// channel from their own data (the eval harness from its corpus
+// records, the perf tool from its generated plan) and pass it
+// per-message.
 type Channel struct {
 	// ID is the Slack channel ID (e.g. "C0123ABCD").
 	ID string
@@ -173,38 +169,37 @@ var skippedSubtypes = map[string]struct{}{
 	"tombstone":         {},
 }
 
-// IsSkippedSubtype reports whether a Slack message subtype is one of
-// the enumerated non-content system events recall drops. Exposed so
-// tests and the disallow layer can reuse the exact same set — there
-// is one authoritative list.
-func IsSkippedSubtype(subtype string) bool {
+// isSkippedSubtype reports whether a Slack message subtype is one of
+// the enumerated non-content system events recall drops. Callers outside
+// the package use IsSkippedMessage, which applies it.
+func isSkippedSubtype(subtype string) bool {
 	_, ok := skippedSubtypes[subtype]
 	return ok
 }
 
 // IsSkippedMessage reports whether a message is one recall never
-// ingests: its subtype is on the closed skip list (IsSkippedSubtype),
+// ingests: its subtype is on the closed skip list (isSkippedSubtype),
 // or it has no content (neither text nor blocks, as in a file-only
-// post). It is the one definition of a skipped message, shared by the
-// legacy mappers and the Slack connector (internal/ingest/slack/
+// post). It is the one definition of a skipped message, shared by
+// MapNewMessage and the Slack connector (internal/ingest/slack/
 // slackconn), whose fetched count leaves out exactly these messages
 // (SR-5.4, SR-2.2). The DM guard is not part of it: that is a property
 // of the channel, not of the message.
 func IsSkippedMessage(m Message) bool {
-	return IsSkippedSubtype(m.Subtype) || !m.hasContent()
+	return isSkippedSubtype(m.Subtype) || !m.hasContent()
 }
 
 // ExternalID composes the recall-side external identifier from a
-// channel ID and a Slack ts. Kept a named helper so backfill, tail,
-// and any future edit/delete lookup all format the key identically —
-// a divergence here silently splits an item's history in two.
+// channel ID and a Slack ts. Kept a named helper so MapNewMessage and
+// the Slack connector format the key identically — a divergence here
+// silently splits an item's history in two.
 func ExternalID(channelID, ts string) string {
 	return channelID + ":" + ts
 }
 
 // ParseTS converts a Slack "1699999999.123456" timestamp string to a
-// time.Time in UTC, as every mapper here does. A ts that does not parse
-// is an error.
+// time.Time in UTC, as MapNewMessage does. A ts that does not parse is
+// an error.
 func ParseTS(ts string) (time.Time, error) { return parseTs(ts) }
 
 // parseTs converts a Slack "1699999999.123456" timestamp string to a
@@ -278,10 +273,8 @@ func buildMetadata(ch Channel, m Message) (string, error) {
 // metadata marshal failure); the caller should log and drop it rather
 // than retry.
 //
-// This function is the single canonical entry point both the E13 tail
-// and the backfill parser will call for new messages. Keeping the
-// tri-state (event, ok, err) return here — rather than three separate
-// functions — is what lets callers write one uniform loop.
+// The tri-state (event, ok, err) return lets a caller walk a corpus in
+// one uniform loop.
 func MapNewMessage(ch Channel, m Message) (ingest.Event, bool, error) {
 	if ch.Kind.IsDM() {
 		return ingest.Event{}, false, nil
@@ -308,56 +301,4 @@ func MapNewMessage(ch Channel, m Message) (ingest.Event, bool, error) {
 		MetadataJSON: meta,
 	}
 	return ingest.Event{Kind: ingest.KindNewItem, NewItem: &item}, true, nil
-}
-
-// MapEditedMessage turns an edited Slack message (a message_changed
-// envelope, unwrapped by the caller to its inner .message field) into
-// an ingest.Event of kind KindEdit. The DM/MPDM guard still applies —
-// an edit event in a DM is impossible under the manifest, but the
-// mapper refuses it defensively.
-//
-// The skip list DOES apply: if a channel_topic message is later
-// edited, recall still has no use for it. This matches "only content
-// messages produce items" symmetrically for the edit case.
-//
-// Text is passed through verbatim; the sink is responsible for the
-// enqueue-only propagation semantics documented in ingest.go.
-func MapEditedMessage(ch Channel, m Message) (ingest.Event, bool, error) {
-	if ch.Kind.IsDM() {
-		return ingest.Event{}, false, nil
-	}
-	if IsSkippedSubtype(m.Subtype) {
-		return ingest.Event{}, false, nil
-	}
-	if m.Ts == "" {
-		return ingest.Event{}, false, fmt.Errorf("slack: edit missing ts")
-	}
-	edit := ingest.Edit{
-		Source:     Source,
-		ExternalID: ExternalID(ch.ID, m.Ts),
-		NewText:    m.Text,
-	}
-	return ingest.Event{Kind: ingest.KindEdit, Edit: &edit}, true, nil
-}
-
-// MapDeletedMessage turns a message_deleted envelope into an
-// ingest.Event of kind KindDelete. Slack surfaces the deleted
-// message's ts on the envelope's deleted_ts field; the caller passes
-// it in directly here rather than dressing it up as a Message, since
-// no other fields are relevant to a delete.
-//
-// The DM/MPDM guard still applies: a delete in a DM is impossible
-// under the manifest but the mapper refuses it defensively.
-func MapDeletedMessage(ch Channel, deletedTs string) (ingest.Event, bool, error) {
-	if ch.Kind.IsDM() {
-		return ingest.Event{}, false, nil
-	}
-	if deletedTs == "" {
-		return ingest.Event{}, false, fmt.Errorf("slack: delete missing ts")
-	}
-	del := ingest.Delete{
-		Source:     Source,
-		ExternalID: ExternalID(ch.ID, deletedTs),
-	}
-	return ingest.Event{Kind: ingest.KindDelete, Delete: &del}, true, nil
 }

@@ -34,8 +34,8 @@ import (
 // value is constructed — inside parse helpers (query.go parseTimeFlag/
 // parseFilterPairs, annotate.go parseAnnotateRef/parseSetEntries) or at the
 // RunE raise site for inline checks with no helper (query.go --cursor
-// exclusivity, --k, --max-total, --half-life-days; ingest.go empty channel
-// ID; poster.go posterCLIValidationError, which restates the core's exposed
+// exclusivity, --k, --max-total, --half-life-days; poster.go
+// posterCLIValidationError, which restates the core's exposed
 // poster validation; principal.go's caller-flag checks, which run before every
 // command's RunE; statedirflag.go's refusal of a --state-dir given empty, which
 // runs before those; mcpstdio.go's refusal of an unsendable declaration, via
@@ -413,7 +413,7 @@ func rejectionStateDirFlag(args []string, parsed parsedStateDir) (value string, 
 //     (--half-life-days Float64Var).
 //   - Unset-marker rule: unknown command AND every Args-validator rejection —
 //     cobra.NoArgs (status, serve, mcp-stdio), ExactArgs(1) on the
-//     `ingest slack forget <channel-id>` LEAF (too-few and too-many), and
+//     `poster get <poster-id>` LEAF (too-few and too-many), and
 //     cobra.MaximumNArgs(1) (query, annotate). The ordering is asserted by
 //     TestParseShapeProbe_ArgsRejectionBeforePersistentPreRun as a canary.
 //
@@ -422,13 +422,13 @@ func rejectionStateDirFlag(args []string, parsed parsedStateDir) (value string, 
 // help <badtopic> (help's Run prints "Unknown help topic" but returns nil),
 // completion, completion <badshell> (resolves to the non-runnable completion
 // parent, prints usage, returns nil), __complete, and bare non-runnable
-// grouping commands (e.g. `ingest`).
+// grouping commands (e.g. `poster`).
 //
 // Hazard pin: the marker mechanism is guarded by the SRD option (a) approach —
 // a root PersistentPreRun guard (see persistentprerun_guard_test.go) — chosen
 // over EnableTraverseRunHooks, which is process-global and would leak across
 // invocations. Validation-layer cli_validation stamping lives at the pre-core
-// raise sites in the subcommand files (query.go/annotate.go/ingest.go); see the
+// raise sites in the subcommand files (query.go/annotate.go/poster.go); see the
 // rejectionError doc comment.
 func classifyOutcome(marker *invocationMarker, err error) classification {
 	if err == nil {
@@ -479,9 +479,8 @@ type rootFlags struct {
 	// by validateCallerFlags before the command runs: the --principal
 	// value, or the value of the variable --principal-env names, and ""
 	// when nothing is declared. Its only readers are callerDeclaration
-	// (query, annotate, status, the membership reads and the admin gate
-	// on `ingest …`, admingate.go) and the stdio bridge's header; it is
-	// never printed.
+	// (query, annotate, status, the membership reads and the admin gate,
+	// admingate.go) and the stdio bridge's header; it is never printed.
 	declared string
 }
 
@@ -496,7 +495,7 @@ func (f *rootFlags) callerDeclaration() core.CallerDeclaration {
 // returns only the command; callers that need the marker (the execute seam)
 // use buildRootCmd. This narrower signature is what the SR-3.2 guard test
 // (persistentprerun_guard_test.go) walks. `query` and `annotate` are
-// registered here; sibling subcommands (status, serve, ingest ...) slot in
+// registered here; sibling subcommands (status, serve, ...) slot in
 // without restructuring.
 func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root, _, _ := buildRootCmd(stdout, stderr)
@@ -551,7 +550,6 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newPosterCmd(flags, stdout, stderr))
 	root.AddCommand(newConversationCmd(flags, stdout, stderr))
 	root.AddCommand(newServeCmd(flags, stdout, stderr))
-	root.AddCommand(newIngestCmd(flags, stdout, stderr))
 	root.AddCommand(newStatusCmd(flags, stdout, stderr))
 	root.AddCommand(newMCPStdioCmd(flags, stdout, stderr))
 	root.AddCommand(newSuperviseCmd(stdout, stderr))

@@ -24,7 +24,7 @@ package testkit
 //     the upgrade-in-progress reason when a fault-matrix entry injects
 //     the durable upgrade_state row; all other states allow queries
 //     through without the full Probes fan-out (which would falsely
-//     report chunker/tail/DB unavailable for the read-only handle).
+//     report chunker/DB unavailable for the read-only handle).
 
 import (
 	"context"
@@ -52,10 +52,8 @@ import (
 //     no-partial-degradation, which SR-14.4 keeps for open mode; a
 //     connector deployment would still serve browse and lexical).
 //
-// Chunker and tail are NOT checked: chunker-down leaves the query path
-// up (SR-8 D5 ingest-only signal), and tail-down is the NATURAL state
-// of the release harness (no Slack tail), so checking it would refuse
-// every query unconditionally.
+// The chunker is NOT checked: chunker-down leaves the query path up
+// (SR-8 D5 ingest-only signal).
 //
 // DB and chunker probes are also omitted because the Handle's store
 // connection is a read-only reader opened for query purposes only; the

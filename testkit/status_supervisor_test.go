@@ -32,7 +32,7 @@ func supervisorStatusFixture() availability.Status {
 	mig := 2
 	return availability.Status{
 		Query:  availability.PathStatus{State: availability.StateOperational},
-		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 		Supervisor: &availability.SupervisorStatus{
 			Heartbeat:       availability.SupervisorRunning,
 			LastHeartbeatAt: &beat,

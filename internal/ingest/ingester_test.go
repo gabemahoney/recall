@@ -451,8 +451,9 @@ var noStoreRootsY9 = []string{
 }
 
 // minNoStorePackagesY9 is the number of packages the walk found when
-// this test was last raised (ingest, ingest/jsonl, ingest/slack,
-// ingest/slack/backfill, ingest/testingester, connector). Fewer means
+// this test was last set (ingest, ingest/jsonl, ingest/slack,
+// ingest/slack/slackconn, ingest/testingester, connector; the legacy
+// ingest/slack/backfill went with b.u26). Fewer means
 // the walk silently lost coverage — a moved root or a broken skip rule
 // — and must fail rather than pass vacuously. Packages may be added freely; raise this when
 // one is removed on purpose.

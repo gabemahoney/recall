@@ -20,8 +20,8 @@ package acceptance
 // testkit.SpawnStandaloneCLI against the same state directory while
 // the resident serve is mid-upgrade — MUST render the upgrade reason
 // on BOTH the query and ingest paths (D5 aggregator precedence on
-// the shared availability.Status). The tail-unavailable reason a
-// one-shot CLI would otherwise emit for the ingest path is
+// the shared availability.Status). The no-ingest-source reason the
+// open-mode CLI would otherwise emit for the ingest path is
 // pre-empted by the upgrade precedence, so the resident-serve
 // contract's "both paths not_operational with the upgrade reason
 // throughout the window" clause is observable through this
@@ -146,8 +146,8 @@ func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 	assertDurableProgressInvariants(t, rows, wantTotal, buf)
 
 	// Mid-window CLI status: BOTH paths not_operational with the
-	// upgrade reason. The one-shot CLI's ingest tail would normally
-	// probe down with ReasonTailDown but the aggregator's D5
+	// upgrade reason. In open mode the ingest path would otherwise
+	// report ReasonNoIngestSource, but the aggregator's D5
 	// upgrade-precedence branch pre-empts that — so the reason is
 	// the upgrade reason on BOTH paths.
 	if !sawCLIStatus {
@@ -397,7 +397,7 @@ func assertUpgradeReasonBothPaths(t *testing.T, s availability.Status) {
 	}
 	if !strings.Contains(s.Ingest.Reason, availability.ReasonUpgradeInProgress) {
 		t.Errorf("mid-window CLI: Ingest.Reason = %q; want to contain %q "+
-			"(D5 upgrade precedence must pre-empt the tail-down reason a one-shot CLI would otherwise emit)",
+			"(D5 upgrade precedence must pre-empt the no-ingest-source reason open mode would otherwise emit)",
 			s.Ingest.Reason, availability.ReasonUpgradeInProgress)
 	}
 	if s.Upgrade == nil || !s.Upgrade.InProgress {

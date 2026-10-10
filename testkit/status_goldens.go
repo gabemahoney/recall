@@ -29,7 +29,7 @@ const statusGoldenDir = "testdata/status_237ea59"
 // test/acceptance/cross_surface_status_test.go.
 const (
 	// StatusScenarioHealthy: fake embedder tier, reachable fake
-	// llama-server, no Slack tail.
+	// llama-server.
 	StatusScenarioHealthy = "healthy"
 
 	// StatusScenarioEmbedderDown: TEI tier pointed at a closed loopback

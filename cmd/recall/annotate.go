@@ -152,10 +152,10 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// importantly "upgrade in progress" — refuses the write
 			// with the SAME reason string every other surface returns.
 			// In a one-shot CLI the provider is built from the store
-			// handle + sidecar health seams; tail signals are absent
-			// by design (see serve.OpenOneshotAvailability's file
-			// header). The provider's underlying store handle is
-			// separate from the one AnnotateStateDir opens — SQLite
+			// handle + sidecar health seams
+			// (serve.OpenOneshotAvailability). The provider's
+			// underlying store handle is separate from the one
+			// AnnotateStateDir opens — SQLite
 			// WAL journal mode makes concurrent reads safe.
 			av, err := serve.OpenOneshotAvailability(stateDir, stderr)
 			if err != nil {
@@ -217,7 +217,7 @@ func parseAnnotateRef(args []string, source, externalID string) (core.ItemRef, e
 	haveExternalID := externalID != ""
 	haveExternalForm := haveSource || haveExternalID
 
-	// Placement rule (shared with query.go/ingest.go per t2.d9w.4i.7z):
+	// Placement rule (shared with query.go/poster.go per t2.d9w.4i.7z):
 	// stamp cli_validation at the point the validation error value is
 	// CONSTRUCTED. This helper owns every error it returns and they are all
 	// pre-core input validation, so each is stamped inside the helper.

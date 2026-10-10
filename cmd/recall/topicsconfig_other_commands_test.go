@@ -67,7 +67,6 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -166,7 +165,6 @@ func rowsOC(t *testing.T, st testkit.PosterFilterState, mcpPort int, noSecretsFi
 		{name: "poster conversations", dep: connectorOC, args: asAdmin("poster", "conversations", testkit.PosterFilterCallerOneID)},
 		{name: "conversation members", dep: connectorOC,
 			args: asAdmin("conversation", "members", testkit.JSONLConversationRef(testkit.PosterFilterConvOne))},
-		{name: "ingest slack forget", dep: connectorOC, args: asAdmin("ingest", "slack", "forget", testkit.NonexistentConversation)},
 		{name: "annotate", dep: connectorOC, args: asAdmin("annotate", itemID, "--tag", annotateTagOC)},
 		{name: "mcp-stdio", dep: openOC, bridge: true,
 			args: withStateDirOC("mcp-stdio", "--mcp-port", strconv.Itoa(mcpPort))},
@@ -179,9 +177,10 @@ func rowsOC(t *testing.T, st testkit.PosterFilterState, mcpPort int, noSecretsFi
 
 // commandGroupsOC are SR-4.2's command groups other than serve, by the
 // first word of their argv; `conversation` is the membership read beside
-// `poster conversations`.
+// `poster conversations`. The `ingest` group went with the legacy Slack
+// tail (b.u26).
 var commandGroupsOC = []string{
-	"status", "query", "annotate", "poster", "conversation", "ingest",
+	"status", "query", "annotate", "poster", "conversation",
 	"mcp-stdio", "supervise", "secrets", installGroupCmdName,
 }
 
@@ -364,9 +363,6 @@ func callerStateOC(s availability.Status) string {
 // swaps os.Stdin and os.Stdout.
 func TestTopicsConfig_OtherCommandsIgnoreIt(t *testing.T) {
 	isolate(t)
-	t.Setenv(slack.AppTokenEnvVar, "")
-	t.Setenv(slack.BotTokenEnvVar, "")
-	t.Setenv(slack.BackfillTokenEnvVar, "")
 	w := writeSecretsSR(t, testkit.SecretsFixture{})
 	t.Setenv(adminVarOC, w.AdminSecret.Reveal())
 	t.Setenv(callerVarOC, testkit.PosterFilterCallerOneID)

@@ -5,7 +5,7 @@ package main
 // The admin secret is read by `recall serve` once at start and by the
 // CLI commands that resolve a caller (query, annotate, status, the
 // membership reads `poster conversations` and `conversation members`, and
-// every `ingest …` command through its admin gate, admingate.go) on
+// every command behind the admin gate, admingate.go) on
 // every invocation, in a connector deployment or under a config error
 // (serve never reaches the latter: it refuses to start on one). poster
 // list, get and lookup, mcp-stdio and supervise never read it,
@@ -18,8 +18,8 @@ package main
 // Under a config error query, annotate and the membership reads still
 // read the file before their access gate refuses, so stderr carries the
 // secret's message line (when there is one) and then the refusal: the
-// operator sees every problem with the deployment in one run. An
-// `ingest …` command, and an annotate by anyone but admin, likewise
+// operator sees every problem with the deployment in one run. A command
+// behind the admin gate, and an annotate by anyone but admin, likewise
 // writes the message line before its "admin caller required" refusal.
 //
 // A rejected or insecure secret is never an error: the reader writes

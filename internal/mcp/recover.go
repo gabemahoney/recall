@@ -7,10 +7,10 @@ package mcp
 // caller.
 //
 // Scope is deliberately the per-request path only: the registered tool
-// handlers and the rejection recorder. Startup, ingest, workers, the Slack
-// tail and gap repair, the upgrade engine, the serve host and the transport
-// shutdown watcher recover nothing; a panic there crashes the process,
-// which is the intended posture.
+// handlers and the rejection recorder. Startup, ingest, workers, the
+// upgrade engine, the serve host and the transport shutdown watcher
+// recover nothing; a panic there crashes the process, which is the
+// intended posture.
 
 import (
 	"context"

@@ -71,7 +71,8 @@ package main
 // where absent), after the deployment lines and before the supervisor
 // block. A status without the block (every open-mode and config-problem
 // case above) emits neither the key nor the table. `recall status
-// --help` keeps its text and adds the tail-rule sentence. A Slack
+// --help` states the ingest-source rule (b.u26) and no longer mentions
+// the removed legacy tail. A Slack
 // entry's thread windows, rate-limited flag, admin request counts and
 // DM-list warning add the table's extra columns and the admin-only
 // request and DM-list tables (the warning's count for every caller, its
@@ -183,7 +184,7 @@ func statusCases() []statusCase {
 				availability.ReasonDatabaseUnavailable,
 				availability.ReasonEmbedderDown,
 				availability.ReasonChunkerDown,
-				availability.ReasonTailDown,
+				availability.ReasonNoIngestSource,
 				availability.ReasonUpgradeInProgress,
 			},
 		},
@@ -463,7 +464,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "stale_with_children",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorNotRunning,
 					LastHeartbeatAt: &beat,
@@ -503,7 +504,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "serve_started_degraded_embedder_missing",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -595,7 +596,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "not_started_reasons",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -636,7 +637,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "embedder_device_gpu",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -677,7 +678,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "chunker_device_mode_cpu",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -722,7 +723,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "chunker_device_dedicated_mig",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -761,7 +762,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "chunker_device_shared_gpu",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -801,7 +802,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "chunker_device_refused_serve_degraded",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -843,7 +844,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "embedder_device_refused_serve_degraded",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -890,7 +891,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "detail_parts_in_order",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorRunning,
 					LastHeartbeatAt: &beat,
@@ -921,7 +922,7 @@ func supervisorTableCases() []supervisorTableCase {
 			name: "stopped_cleanly",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &availability.SupervisorStatus{
 					Heartbeat:       availability.SupervisorNotRunning,
 					LastHeartbeatAt: &beat,
@@ -1088,7 +1089,7 @@ func TestStatusCLI_NoSupervisorBlockNoSupervisorLine(t *testing.T) {
 // order, padding, separators, time format) is pinned exactly.
 const supervisorDocExampleTable = `PATH    STATE            REASON
 query   operational      -
-ingest  not_operational  ingest tail unavailable
+ingest  not_operational  no ingest source configured
 supervisor: running, last heartbeat 2026-10-03T12:00:00Z
 CHILD  STATE    RESTARTS_LAST_HOUR  LAST_EXIT                              DETAIL
 serve  backoff  3                   exit status 1 at 2026-10-03T11:59:55Z  backoff 8s, next attempt at 2026-10-03T12:00:03Z
@@ -1144,7 +1145,7 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 	migDevice0 := 0
 	paths := availability.Status{
 		Query:  availability.PathStatus{State: availability.StateOperational},
-		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 	}
 	cases := []struct {
 		name     string
@@ -1930,30 +1931,36 @@ func TestStatusCLI_NoConnectorBlockNoConnectorKeyOrTable(t *testing.T) {
 	}
 }
 
-// statusHelpTailSentence is the sentence the connector work added to
-// `recall status --help`; statusHelpPriorEnd is how the help ended
-// before it.
-const (
-	statusHelpTailSentence = "The tail signal does not apply when only connector instances are configured (no legacy Slack tail)."
-	statusHelpPriorEnd     = "a resident `recall serve` against the same state directory serves live tail signals via its own status surface."
-)
+// statusHelpIngestSourceSentence is the ingest-source sentence of
+// `recall status --help` (b.u26). It replaced the three sentences about
+// the removed legacy Slack tail, whose distinctive fragments are
+// statusHelpRemovedTailFragments.
+const statusHelpIngestSourceSentence = "When no connector instance is configured, or a recall config file is invalid, " +
+	"the ingest row reports not_operational with the reason \"no ingest source configured\"."
 
-// TestStatusCLI_HelpAddsTailRuleSentence pins that `recall status
-// --help` keeps its existing text and appends the tail-rule sentence
-// right after it.
-func TestStatusCLI_HelpAddsTailRuleSentence(t *testing.T) {
+var statusHelpRemovedTailFragments = []string{"ingest tail", "tail signal", "Slack tail"}
+
+// TestStatusCLI_HelpStatesIngestSourceSentence pins that `recall status
+// --help` carries the ingest-source sentence right after the
+// upgrade-reason sentence, and no longer mentions the legacy tail.
+func TestStatusCLI_HelpStatesIngestSourceSentence(t *testing.T) {
 	isolate(t)
 	code, stdout, stderr := run(t, "status", "--help")
 	if code != 0 {
 		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
 	}
-	if !strings.Contains(stdout, statusHelpPriorEnd+" "+statusHelpTailSentence) {
-		t.Fatalf("recall status --help lacks the tail-rule sentence right after its existing text:\n%s", stdout)
+	if !strings.Contains(stdout, statusHelpUpgradeReasonSentence+" "+statusHelpIngestSourceSentence) {
+		t.Fatalf("recall status --help lacks the ingest-source sentence right after the upgrade-reason sentence:\n%s", stdout)
+	}
+	for _, fragment := range statusHelpRemovedTailFragments {
+		if strings.Contains(stdout, fragment) {
+			t.Errorf("recall status --help still mentions the removed legacy tail (%q):\n%s", fragment, stdout)
+		}
 	}
 }
 
 // statusHelpCallerScopeSentence is the caller-scope text SR-14.2 added
-// to `recall status --help`, right after the tail-rule sentence.
+// to `recall status --help`, right after the ingest-source sentence.
 const statusHelpCallerScopeSentence = "In a connector deployment, and whenever a recall config file is invalid, " +
 	"what status shows depends on the caller (--principal or --principal-env): " +
 	"every caller sees service-level health and a caller block; an accepted caller also sees " +
@@ -1962,7 +1969,7 @@ const statusHelpCallerScopeSentence = "In a connector deployment, and whenever a
 	"Status always exits 0, whoever the caller is."
 
 // TestStatusCLI_HelpAddsCallerScopeSentence pins that `recall status
-// --help` appends the caller-scope text right after the tail-rule
+// --help` appends the caller-scope text right after the ingest-source
 // sentence.
 func TestStatusCLI_HelpAddsCallerScopeSentence(t *testing.T) {
 	isolate(t)
@@ -1970,8 +1977,8 @@ func TestStatusCLI_HelpAddsCallerScopeSentence(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
 	}
-	if !strings.Contains(stdout, statusHelpTailSentence+" "+statusHelpCallerScopeSentence) {
-		t.Fatalf("recall status --help lacks the caller-scope text right after the tail-rule sentence:\n%s", stdout)
+	if !strings.Contains(stdout, statusHelpIngestSourceSentence+" "+statusHelpCallerScopeSentence) {
+		t.Fatalf("recall status --help lacks the caller-scope text right after the ingest-source sentence:\n%s", stdout)
 	}
 }
 

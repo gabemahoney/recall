@@ -9,8 +9,8 @@ lines an operator sees and the rollback procedure are in the
 [upgrade runbook](../operator/upgrade-and-availability.md#part-1-upgrade-runbook);
 what status, queries and ingest report during the window is in its
 [Part 2](../operator/upgrade-and-availability.md#part-2-availability-semantics);
-what connector ingest and the legacy Slack tail do during the window is in
-[ingester.md §7](ingester.md#7-the-upgrade-window). None of that is repeated
+what connector ingest does during the window is in
+[ingester.md §2](ingester.md#2-the-upgrade-window). None of that is repeated
 here.
 
 | File | Owns |
@@ -114,8 +114,8 @@ live only in `upgrade_schema.go`; nothing else spells them.
 `DecideStartup` runs in serve after `model_config.yaml` has been accepted and
 its model probed (a refusal there exits before the database is touched; see
 [Configuration refusal cases](../operator/upgrade-and-availability.md#configuration-refusal-cases)),
-after the store is open and the deployment resolved, and before the Slack
-tail, the connector scheduler and the MCP host start. Its inputs are the
+after the store is open and the deployment resolved, and before the
+connector scheduler and the MCP host start. Its inputs are the
 configured model ID, the recorded active model and the `upgrade_state` row.
 
 Routing does not hold back the runtime's background workers.
@@ -185,14 +185,6 @@ Upgrade and resume set `isUpgradePath`. Cancel does not: by the time serve
 continues past it the row is cleared, so it proceeds like a normal start.
 On the upgrade path:
 
-- **The cold-start Slack backfill is skipped**, so the backfill does not
-  run during the window.
-- **The legacy Slack tail is built paused**, before the engine goroutine
-  starts, so it never dials Slack during the window. Only a `nil` return from
-  `Run` releases it (`Tail.Reconnect`, whose connect triggers gap repair;
-  [ingester.md §7.2](ingester.md#72-the-legacy-slack-tail)). A failed run
-  never releases it; the next start routes back into the upgrade (below) and
-  builds it paused again.
 - **The surfaces are up during the window.** The host starts in its own
   goroutine and answers status; queries and ingest are refused by the
   availability gate, which reads the row.
@@ -204,7 +196,7 @@ On the upgrade path:
 
 | `Run` returns | Serve |
 |---------------|-------|
-| `nil` (flipped, or nothing to flip) | Logs completion, releases the tail, keeps serving |
+| `nil` (flipped, or nothing to flip) | Logs `recall serve: upgrade complete`, keeps serving |
 | `*HaltError` (embed backend failure) | Logs `upgrade halted`, shuts down, exits non-zero |
 | Any other error | Logs `upgrade failed ...; shutting down`, shuts down, exits non-zero |
 
@@ -214,13 +206,13 @@ into the upgrade: to resume when the row is set (written by this run's entry
 or an earlier one), and otherwise to upgrade, since the active model still
 differs from the configured one (a fresh upgrade that failed before its
 entry committed leaves no row). The engine's error takes precedence over a
-tail or host error as the exit cause. Exiting rather than idling is
+host error as the exit cause. Exiting rather than idling is
 deliberate: a process that cannot finish the upgrade never sits refusing
 every query with no sign of failure.
 
 Once the flip commits the upgrade is complete, so `Run` returns `nil`
 whether or not the superseded deletion after it succeeds (§6): the window is
-over, the tail is released and serve keeps serving on the new model.
+over and serve keeps serving on the new model.
 
 ---
 
@@ -711,27 +703,25 @@ ordinary vector writes or the embed and chunk workers must preserve these:
     read by every process. Routing, the ordinary vector writes and the
     workers' check before a claim treat an unreadable row as an error; only
     the availability probes read one as no upgrade.
-14. **The tail stays paused for the whole window**, across a failed run and
-    the next start, and is released only after `Run` returns `nil`.
-15. **`DecideStartup` decides and does not act**, apart from first-run
+14. **`DecideStartup` decides and does not act**, apart from first-run
     initialization.
-16. **The schema has one home.** The `upgrade_state` DDL and identifiers,
+15. **The schema has one home.** The `upgrade_state` DDL and identifiers,
     the resume key columns included, live only in `upgrade_schema.go`; every
     writer runs `EnsureUpgradeStateSchema` inside its own write transaction,
     which adds every missing column; the reader never migrates and reads a
     table that lacks any of the later columns.
-17. **The engine and orphan cleanup do not recover panics.** A panic there is
+16. **The engine and orphan cleanup do not recover panics.** A panic there is
     a process-level fault (see
     [Error handling](engineering-best-practices.md#error-handling)); the
     durable state above makes the next start safe.
-18. **No ordinary vector write lands while an upgrade is in progress.**
+17. **No ordinary vector write lands while an upgrade is in progress.**
     `WriteEmbedding` and `WriteChunk` read the row in their own write
     transaction and refuse; during the window only `WriteUpgradeEmbeddings`
     (the re-embed and the coverage check) writes vectors.
-19. **The pass's caps come from a snapshot taken with the gate up**, so
+18. **The pass's caps come from a snapshot taken with the gate up**, so
     every row that can hold an old-model vector is inside the pass, and so
     inside the coverage check.
-20. **The embed and chunk workers never cache the active model.** They read
+19. **The embed and chunk workers never cache the active model.** They read
     the row, then the active model, before each claim, and a write refused
     only because an upgrade entered or a flip committed is not a failure.
     No restart is needed after a flip.
@@ -759,6 +749,6 @@ ordinary vector writes or the embed and chunk workers must preserve these:
   mid-attempt, and an upgrade run with the workers draining through it):
   `internal/worker/upgrade_window_test.go`.
 - End to end in a resident process (routing, resume, atomic flip, re-embed
-  correctness, the window's refusals and tail behaviour):
+  correctness and the window's refusals):
   `test/acceptance/upgrade_*_test.go` and
   `test/acceptance/status_upgrade_in_progress_test.go`.

@@ -96,8 +96,8 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			wantPresent: true,
 		},
 		{
-			name:        "cli_parse/positional_rejection_ingest_forget_exactargs",
-			args:        []string{"ingest", "slack", "forget"},
+			name:        "cli_parse/positional_rejection_poster_get_exactargs",
+			args:        []string{"poster", "get"},
 			want:        core.RejectionCLIParse,
 			wantPresent: true,
 		},

@@ -15,7 +15,6 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -64,6 +63,16 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 	}
 	sort.Strings(names)
 	return connectorHealthSource{store: s, enabled: names, windows: windows}
+}
+
+// hasIngestSource reports whether a resolved deployment has an ingest
+// source (availability.Probes.IngestSourceConfigured): at least one
+// connector instance is configured, enabled or not, and the connector
+// rules judge its ingest path (SR-14.3). Open mode has none, and neither
+// does a config error, whose instances are unknown; their ingest path
+// reports availability.ReasonNoIngestSource.
+func hasIngestSource(dep core.Deployment) bool {
+	return dep.Config.Connectors.Configured()
 }
 
 // ConnectorHealth implements availability.ConnectorHealthSource: one
@@ -138,13 +147,4 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 		out = append(out, rec)
 	}
 	return out, nil
-}
-
-// tailNotApplicable reports SR-14.3's tail rule for a resolved
-// deployment: the legacy tail is not configured (the same check serve
-// uses to decide whether to start it) and at least one connector
-// instance, enabled or not, is configured. Under a config error the
-// instances are unknown and the tail signal keeps applying.
-func tailNotApplicable(dep core.Deployment) bool {
-	return dep.Config.Connectors.Configured() && !slack.LoadTokenConfigFromEnv().Configured()
 }

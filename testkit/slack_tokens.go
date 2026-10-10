@@ -19,18 +19,38 @@ package testkit
 //     SlackTokenEmpty (no characters), SlackTokenWhitespace (spaces and a
 //     tab only; written to a secrets file it reads back as empty, because
 //     the parser trims values).
+//
+// LegacySlackEnvVars names the variables the removed legacy Slack path
+// read, for tests that prove nothing reads them any more.
 
 import (
 	"encoding/hex"
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 )
 
-// SlackUserTokenPrefix is the prefix of a Slack user token.
-const SlackUserTokenPrefix = "xoxp-"
+// Slack token prefixes: a user token's, which the connector accepts, and
+// a bot token's and an app-level token's, which it rejects.
+const (
+	SlackUserTokenPrefix = "xoxp-"
+	SlackBotTokenPrefix  = "xoxb-"
+	SlackAppTokenPrefix  = "xapp-"
+)
+
+// LegacySlackEnvVars are the names of the environment variables the
+// removed legacy Slack path read (b.u26): the Socket Mode tail's
+// app-level and bot tokens, the slackdump backfill's token and binary,
+// and the channel disallow list. Nothing in recall reads them any more;
+// tests set them to prove that nothing does. Callers must not modify the
+// slice.
+var LegacySlackEnvVars = []string{
+	"RECALL_SLACK_APP_TOKEN",
+	"RECALL_SLACK_BOT_TOKEN",
+	"RECALL_SLACK_TOKEN",
+	"RECALL_SLACK_DISALLOW",
+	"RECALL_SLACKDUMP_BIN",
+}
 
 // Random lengths of a generated user token's parts.
 const (
@@ -117,9 +137,9 @@ func NewSlackWrongShapeToken(tb testing.TB, shape SlackTokenShape) TestSecret {
 	tb.Helper()
 	switch shape {
 	case SlackTokenBot:
-		return newTestSecret(slack.BotTokenPrefix + slackTokenBody(tb))
+		return newTestSecret(SlackBotTokenPrefix + slackTokenBody(tb))
 	case SlackTokenApp:
-		return newTestSecret(slack.AppTokenPrefix + slackTokenBody(tb))
+		return newTestSecret(SlackAppTokenPrefix + slackTokenBody(tb))
 	case SlackTokenEmpty:
 		return newTestSecret("")
 	case SlackTokenWhitespace:

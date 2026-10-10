@@ -6,8 +6,7 @@ package core
 // that refuses — semantic, lexical, hybrid or browse — refuses with
 // byte-identical text when the query path is down. Which modes refuse
 // is the one served-modes rule (served_modes.go, ServedQueryModes): in
-// open mode, which includes every legacy-only install, all four refuse
-// together; in a connector deployment (enforced or disabled) an
+// open mode all four refuse together; in a connector deployment (enforced or disabled) an
 // embedder-only outage still serves browse and lexical and refuses
 // semantic and hybrid (SR-14.4). The gate sits in Query itself
 // (query.go), before mode dispatch, so a caller that skips QueryPage
@@ -285,8 +284,8 @@ var ErrQueryRefused = errors.New("recall: query refused by availability gate")
 func (e *QueryRefusalError) Unwrap() error { return ErrQueryRefused }
 
 // IngestChecker is the ingest-side sibling of AvailabilityChecker
-// (E15 D4). Every ingest entry point — core.IngestSink.Emit (tail /
-// backfill dispatch) and core.Annotate (CLI, MCP) — consults
+// (E15 D4). Every ingest entry point — core.IngestSink (Emit and the
+// connector message path) and core.Annotate (CLI, MCP) — consults
 // this ONE shape before touching the store, so a down ingest path
 // refuses ALL entry points with byte-identical text. The reason
 // string is the SAME string the SR-8 aggregator produces for the

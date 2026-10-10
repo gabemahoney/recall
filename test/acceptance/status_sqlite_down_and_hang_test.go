@@ -148,15 +148,14 @@ func TestStatus_SqliteDownAndHangResponsiveness(t *testing.T) {
 
 // inProcessStatusHarness wires one availability.Probes closure into
 // two surfaces (direct + MCP), both reading the same statusFn. Fault
-// knobs (dbFault, fakeTEI, fakeLlama, fakeTail) are exported so
-// subtests can flip them; reset() puts every knob back to the
-// "everything healthy" baseline.
+// knobs (dbFault, fakeTEI, fakeLlama) are exported so subtests can flip
+// them; reset() puts every knob back to the "everything healthy"
+// baseline.
 type inProcessStatusHarness struct {
 	probes    *availability.Probes
 	dbFault   *testkit.DBFault
 	fakeTEI   *testkit.FakeTEIServer
 	fakeLlama *testkit.FakeLlamaServer
-	fakeTail  *testkit.FakeTail
 	// handle exposes the underlying testkit.Load handle so a
 	// harness-consuming test can drive real corpus-backed
 	// core.QueryPage calls through the same *store.Store the harness's
@@ -185,21 +184,18 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 	dbFault := testkit.NewDBFault(t, handle.Store.DB())
 	fakeTEI := testkit.StartFakeTEIServer(t)
 	fakeLlama := testkit.StartFakeLlamaServer(t)
-	fakeTail := testkit.NewFakeTail()
-	// Baseline healthy tail so ingest.state depends only on chunker/DB
-	// signals under the hang/db scenarios.
-	fakeTail.SetConnected(true)
-	fakeTail.SetGapRepairComplete(true)
 
 	// build fresh Probes on every Status call so DBFault.DB() is
 	// re-read after SetDown flips — the closure encapsulates the same
-	// pattern the team-lead brief called out.
+	// pattern the team-lead brief called out. An ingest source is
+	// configured, so ingest.state depends only on chunker/DB signals
+	// under the hang/db scenarios.
 	probes := &availability.Probes{
-		DB:       dbFault.DB(),
-		Embedder: fakeTEI.HealthChecker(),
-		Chunker:  fakeLlama.HealthChecker(),
-		Tail:     fakeTail,
-		Upgrade:  availability.NewUpgradeStateReader(handle.Store.DB()),
+		DB:                     dbFault.DB(),
+		Embedder:               fakeTEI.HealthChecker(),
+		Chunker:                fakeLlama.HealthChecker(),
+		IngestSourceConfigured: true,
+		Upgrade:                availability.NewUpgradeStateReader(handle.Store.DB()),
 	}
 	// One statusFn every surface reads. The DB pointer is updated by
 	// rewiring Probes.DB on every Status call so a mid-test SetDown
@@ -267,7 +263,6 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 		dbFault:   dbFault,
 		fakeTEI:   fakeTEI,
 		fakeLlama: fakeLlama,
-		fakeTail:  fakeTail,
 		handle:    handle,
 		mcpURL:    "http://" + mcpSrv.Addr(),
 	}
@@ -282,8 +277,6 @@ func (h *inProcessStatusHarness) reset() {
 	h.fakeTEI.SetHang(false)
 	h.fakeLlama.SetHealthy(true)
 	h.fakeLlama.SetHang(false)
-	h.fakeTail.SetConnected(true)
-	h.fakeTail.SetGapRepairComplete(true)
 }
 
 // timeStatusDirect calls probes.Status under a bounded sub-context and

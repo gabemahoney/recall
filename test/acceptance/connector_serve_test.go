@@ -15,8 +15,12 @@ package acceptance
 //     their posters and each conversation's current members;
 //   - the disabled instance has no items, posters, memberships or
 //     health row, and no status entry;
-//   - with no legacy tail configured, the ingest path is operational
-//     once the instances are ok, with no "ingest tail unavailable";
+//   - the ingest path is operational once the instances are ok, with no
+//     "no ingest source configured" (a configured instance is an ingest
+//     source);
+//   - serve logs no line about Slack: the legacy Socket Mode tail and
+//     its slackdump cold-start backfill, whose "slack cold-start backfill
+//     skipped" line every start used to log, are gone (b.u26);
 //   - CLI and MCP status agree field for field, show the enforced mode
 //     and the per-instance health, and neither JSON nor table output
 //     holds a fixture conversation ID, name or token;
@@ -53,7 +57,6 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -70,9 +73,8 @@ const (
 )
 
 // connectorServeEnv is the env of a connector serve and its CLI calls:
-// the chunker probe and chunk worker point at a fake llama-server, and
-// the legacy Slack tail is unconfigured whatever the parent env holds.
-// The embedder is the harness's fake tier.
+// the chunker probe and chunk worker point at a fake llama-server. The
+// embedder is the harness's fake tier.
 //
 // It also resolves the harness's shared serve env, whose first call in
 // a process waits on a cross-process build lock (see
@@ -82,12 +84,7 @@ func connectorServeEnv(t *testing.T) []string {
 	t.Helper()
 	_ = serveEnv()
 	llama := testkit.StartFakeLlamaServer(t)
-	return []string{
-		config.LLMEndpointEnvVar + "=" + llama.URL,
-		slack.AppTokenEnvVar + "=",
-		slack.BotTokenEnvVar + "=",
-		slack.BackfillTokenEnvVar + "=",
-	}
+	return []string{config.LLMEndpointEnvVar + "=" + llama.URL}
 }
 
 // TestConnectorServe_RunsEveryEnabledInstance runs the multi-instance
@@ -139,12 +136,20 @@ func TestConnectorServe_RunsEveryEnabledInstance(t *testing.T) {
 		}
 	})
 
-	t.Run("status shows the mode and the ingest path is operational with no tail", func(t *testing.T) {
+	t.Run("status shows the mode and the ingest path is operational", func(t *testing.T) {
 		if st.Mode.String() != testkit.StatusModeEnforced {
 			t.Errorf("mode = %q; want %q", st.Mode, testkit.StatusModeEnforced)
 		}
 		if st.Ingest.State != availability.StateOperational || st.Ingest.Reason != "" {
-			t.Errorf("ingest = %+v; want operational with no reason (not %q)", st.Ingest, availability.ReasonTailDown)
+			t.Errorf("ingest = %+v; want operational with no reason (not %q)", st.Ingest, availability.ReasonNoIngestSource)
+		}
+	})
+
+	t.Run("serve logs no legacy Slack line", func(t *testing.T) {
+		for i, line := range strings.Split(srv.Output.String(), "\n") {
+			if strings.Contains(strings.ToLower(line), "slack") {
+				t.Errorf("serve output line %d mentions Slack, from the removed legacy path: %q", i+1, line)
+			}
 		}
 	})
 

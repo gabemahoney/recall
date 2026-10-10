@@ -13,8 +13,8 @@ follow-up. Every extra call costs time and context; pick the shape up front.
 
 - Binary: `~/.local/bin/recall` (the live `recall serve` is on `127.0.0.1:7318`).
 - Read-only: use only `recall query` (and `recall poster lookup` if a name is
-  ambiguous). Never run `recall ingest …`, `recall annotate`, `recall supervise`
-  or `recall secrets`. Never read recall's secrets file. Annotate is
+  ambiguous). Never run `recall annotate`, `recall supervise` or
+  `recall secrets`. Never read recall's secrets file. Annotate is
   admin-only: bots are read-only on messages and never annotate.
 - **Declare the caller on every call** with your own poster ID:
   `--principal work:U0EXAMPLE01`. Without it a connector deployment

@@ -9,7 +9,7 @@ package acceptance
 //
 // One named subtest per demo step; each step builds on the state the
 // previous one left, so the test stops at the first failed step. AC 6
-// (open-mode and legacy-only behaviour unchanged) is proven by the
+// (open-mode behaviour unchanged) is proven by the
 // existing suites in the full run and is not re-asserted here.
 //
 // This is the narrative path only. The exhaustive variants live

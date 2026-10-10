@@ -159,21 +159,22 @@ func TestParseShapeProbe_ClassificationTable(t *testing.T) {
 		{"noargs_status", []string{"status", "extra"}, false, false, true, "cli_parse"},      // cobra.NoArgs
 		{"noargs_serve", []string{"serve", "extra"}, false, false, true, "cli_parse"},        // cobra.NoArgs
 		{"noargs_mcpstdio", []string{"mcp-stdio", "extra"}, false, false, true, "cli_parse"}, // cobra.NoArgs
-		// ExactArgs(1) lives on the LEAF `ingest slack forget <channel-id>`,
-		// NOT on the `ingest` grouping command (a common misread of the
-		// ticket): `ingest` is a non-runnable parent (see below). Probe the
-		// real ExactArgs shape at the leaf, too-few and too-many.
-		{"exactargs_forget_zero", []string{"ingest", "slack", "forget"}, false, false, true, "cli_parse"},          // ExactArgs(1), too few
-		{"exactargs_forget_two", []string{"ingest", "slack", "forget", "a", "b"}, false, false, true, "cli_parse"}, // ExactArgs(1), too many
-		{"maxnargs_query", []string{"query", "a", "b"}, false, false, true, "cli_parse"},                           // cobra.MaximumNArgs(1)
-		{"maxnargs_annotate", []string{"annotate", "a", "b"}, false, false, true, "cli_parse"},                     // cobra.MaximumNArgs(1)
+		// ExactArgs(1) lives on the LEAF `poster get <poster-id>`, NOT on
+		// the `poster` grouping command: `poster` is a non-runnable parent
+		// (see below). Probe the real ExactArgs shape at the leaf,
+		// too-few and too-many. (The leaf was `ingest slack forget
+		// <channel-id>` until b.u26 removed it.)
+		{"exactargs_poster_get_zero", []string{"poster", "get"}, false, false, true, "cli_parse"},          // ExactArgs(1), too few
+		{"exactargs_poster_get_two", []string{"poster", "get", "a", "b"}, false, false, true, "cli_parse"}, // ExactArgs(1), too many
+		{"maxnargs_query", []string{"query", "a", "b"}, false, false, true, "cli_parse"},                   // cobra.MaximumNArgs(1)
+		{"maxnargs_annotate", []string{"annotate", "a", "b"}, false, false, true, "cli_parse"},             // cobra.MaximumNArgs(1)
 
-		// Non-runnable grouping command with excess args: `ingest` has no Run
-		// and no Args validator, so cobra prints its help and returns NIL
-		// error. This is a NO-ROW path, not a rejection — the marker rule
-		// cannot misfire on it. (Extra positionals do not turn it into a
-		// rejection because ArbitraryArgs is the default validator.)
-		{"ingest_group_bare", []string{"ingest"}, false, false, false, "no-row"},
+		// Non-runnable grouping command with excess args: `poster` has no
+		// Run and no Args validator, so cobra prints its help and returns
+		// NIL error. This is a NO-ROW path, not a rejection — the marker
+		// rule cannot misfire on it. (Extra positionals do not turn it into
+		// a rejection because ArbitraryArgs is the default validator.)
+		{"poster_group_bare", []string{"poster"}, false, false, false, "no-row"},
 
 		// Auto-added-command shapes.
 		//

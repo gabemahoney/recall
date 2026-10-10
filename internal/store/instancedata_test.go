@@ -91,9 +91,9 @@ func TestInstanceDataNames_LegacyItemsNeverCount(t *testing.T) {
 		t.Fatalf("InsertItem (legacy Slack item): %v", err)
 	}
 	for _, source := range []string{testkit.SourceSlackfake, ident.ReservedInstanceName} {
-		has, err := h.Store.HasItemsBySource(ctx, source)
-		if err != nil || !has {
-			t.Fatalf("precondition: items of source %q = (%v, %v), want present", source, has, err)
+		n, err := h.Store.CountItems(ctx, store.ListFilter{Source: source})
+		if err != nil || n == 0 {
+			t.Fatalf("precondition: items of source %q = (%d, %v), want present", source, n, err)
 		}
 	}
 	if err := h.Close(); err != nil {

@@ -662,7 +662,7 @@ const slackStatusProbeTimeout = time.Minute
 // healthy embedder and chunker stand-ins, no supervisor block, the
 // harness clock and slackStatusProbeTimeout as the per-probe deadline.
 func (s *SlackHarness) statusProbes(d core.Deployment) *availability.Probes {
-	probes := (&serve.Runtime{Store: s.h.Store, Deployment: d}).BuildAvailabilityProbes(nil, io.Discard)
+	probes := (&serve.Runtime{Store: s.h.Store, Deployment: d}).BuildAvailabilityProbes(io.Discard)
 	healthy := availability.HealthCheckFunc(func(context.Context) error { return nil })
 	probes.Embedder, probes.Chunker, probes.Supervisor = healthy, healthy, nil
 	probes.Now = s.Clock.Now

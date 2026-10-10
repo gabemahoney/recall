@@ -30,20 +30,15 @@ package serve
 // A separate OpenOneshotAvailability keeps the two lifecycles cleanly
 // distinct: worker start-up only happens for `recall serve`.
 //
-// # Tail signals in a one-shot process
+// # Ingest source in a one-shot process
 //
-// A one-shot CLI has no Slack tail — Probes.Tail is nil, which makes
-// ProbeTail report down with ReasonTailDown. That is the correct
-// SR-8 answer for a CLI-only inspection: the ingest tail is not
-// running in this process. The exception is SR-14.3's tail rule: in a
-// connector deployment whose legacy tail is not configured (the same
-// environment check serve uses), the tail signal does not apply
-// (WithOneshotDeployment). It never triggers query refusal (D5 splits
-// query vs ingest; tail-down is an ingest signal). If a resident
-// `recall serve` is running against the same state directory, its
-// SR-8 status is the one an operator queries via `recall status` or
-// the MCP recall_status tool — and that surface DOES see the live tail
-// signals via the resident-process wiring in cmd/recall/serve.go.
+// The ingest-source signal comes from the deployment, not from this
+// process: with WithOneshotDeployment it is set exactly when serve's is
+// (a connector instance configured, enabled or not), so `recall status`
+// reports the same ingest path the resident process does. Open mode,
+// a config error and a provider built without a deployment have none,
+// and their ingest path reports ReasonNoIngestSource. It never triggers
+// query refusal (D5 splits query vs ingest; it is an ingest signal).
 
 import (
 	"context"
@@ -134,9 +129,7 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 		DB:       s.DB(),
 		Embedder: embHealth,
 		Chunker:  chunkHealth,
-		// Tail deliberately nil — see the file-header comment.
-		Tail:    nil,
-		Upgrade: availability.NewUpgradeStateReader(s.DB()),
+		Upgrade:  availability.NewUpgradeStateReader(s.DB()),
 		// The supervisor block reads the state directory itself, not
 		// serve, so the CLI shows it while serve is down (SR-16.4).
 		Supervisor: availability.NewSupervisorStateReader(stateDir, nil),
@@ -144,11 +137,11 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 	}
 	if oc.deployment != nil {
 		// SR-14.3: the connector health of the enabled instances, from
-		// the same durable rows serve's status reads, and the tail rule
-		// (a one-shot process never has a tail, so without it a
-		// connector deployment would always report ReasonTailDown).
+		// the same durable rows serve's status reads, and whether the
+		// deployment has an ingest source at all, the same rule serve
+		// applies.
 		probes.Connectors = newConnectorHealthSource(s, *oc.deployment)
-		probes.TailNotApplicable = tailNotApplicable(*oc.deployment)
+		probes.IngestSourceConfigured = hasIngestSource(*oc.deployment)
 	}
 	return &OneshotAvailability{Provider: probes, store: s}, nil
 }
@@ -173,10 +166,11 @@ func WithOneshotReadOnly() OneshotOption {
 
 // WithOneshotDeployment passes the deployment the one-shot command
 // resolved. In a connector deployment the provider then carries the
-// connector health of its enabled instances and the tail rule
-// (SR-14.3); under a config error (the enabled set is unknown) and in
-// open mode it adds nothing. Without it the provider is the pre-
-// connector one.
+// connector health of its enabled instances (SR-14.3) and, when an
+// instance is configured, an ingest source; under a config error (the
+// enabled set is unknown) and in open mode it adds neither, so the
+// ingest path reports ReasonNoIngestSource. Without it the provider
+// carries no connector health and no ingest source either.
 func WithOneshotDeployment(d core.Deployment) OneshotOption {
 	return func(c *oneshotConfig) { c.deployment = &d }
 }

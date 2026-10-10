@@ -1,3 +1,3 @@
 PATH    STATE            REASON
 query   operational      -
-ingest  not_operational  ingest tail unavailable
+ingest  not_operational  no ingest source configured

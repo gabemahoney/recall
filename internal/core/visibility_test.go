@@ -98,7 +98,8 @@ package core_test
 //     cross-surface and matrix acceptance tests pin them
 //     (test/acceptance/cross_surface_*, mcp_annotate_test.go and the
 //     status_* acceptance tests).
-//  12. The operator forget path: internal/serve/forget_visibility_test.go.
+//  12. The operator forget path (recall ingest slack forget): removed
+//     with the legacy Slack tail (b.u26), so it has no rows.
 //  13. New paths. The membership reads are not rows here: their
 //     restriction, empty pages and pagination are
 //     internal/core/membership_test.go's, each caller state's view the
@@ -113,8 +114,7 @@ package core_test
 // row's own request supplied (visRowV.echoes). No row repeats that check.
 //
 // Not here: store-level restriction semantics
-// (internal/store/visibility_items_test.go), the operator forget path
-// (internal/serve/forget_visibility_test.go), and end-to-end restricted
+// (internal/store/visibility_items_test.go), and end-to-end restricted
 // behaviour through the real surfaces, which belongs to Epic 13's matrix.
 //
 // Helpers use the V suffix to keep clear of the other helpers in package
@@ -3122,7 +3122,8 @@ func e15finalStatusZeroAudienceRowsV(fx *visStatusFixtureV) []visRowV {
 // that test's package-level list), and elsewhere as repo-relative path
 // globs. Items 1 to 10 are core paths and each has at least one named
 // group here; items 11 to 13 live elsewhere. Item 13 is the new paths:
-// each one that lands adds its files to the entry.
+// each one that lands adds its files to the entry. A path the code no
+// longer has is in visRemovedV and has no rows.
 var visCoverageV = []struct {
 	item      int
 	path      string
@@ -3197,9 +3198,7 @@ var visCoverageV = []struct {
 		"test/acceptance/mcp_annotate_test.go",
 		"test/acceptance/status_*_test.go",
 	}},
-	{12, "operator commands: recall ingest forget -> serve.ForgetSlackChannel", nil, []string{
-		"internal/serve/forget_visibility_test.go",
-	}},
+	{12, "operator commands: recall ingest forget -> serve.ForgetSlackChannel", nil, nil},
 	{13, "new paths: membership queries (PosterConversations, ConversationMembers and their state-dir forms -> store.ListPosterConversations / store.ListConversationMembers)", nil, []string{
 		"internal/core/membership_test.go",
 		"internal/core/caller_visibility_test.go",
@@ -3207,6 +3206,11 @@ var visCoverageV = []struct {
 		"test/acceptance/visibility_matrix_test.go",
 	}},
 }
+
+// visRemovedV is the SR-12.4 items the code no longer has, each with the
+// bee that removed it. The operator forget command went with the legacy
+// Slack tail, whose items it pruned.
+var visRemovedV = map[int]string{12: "b.u26"}
 
 // groupNamesV is the name of every group in gs.
 func groupNamesV[F any](gs []visGroupV[F]) []string {
@@ -3269,6 +3273,12 @@ func TestVisibility_CoversEverySR124Path(t *testing.T) {
 			}
 			grouped = true
 			used[r] = true
+		}
+		if bee, removed := visRemovedV[c.item]; removed {
+			if len(c.rows) > 0 || len(c.elsewhere) > 0 {
+				t.Errorf("path %d (%s) was removed by %s but still names rows", c.item, c.path, bee)
+			}
+			continue
 		}
 		if c.item <= 10 && !grouped {
 			t.Errorf("core path %d (%s) has no named row group", c.item, c.path)

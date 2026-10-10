@@ -17,18 +17,18 @@ package acceptance
 //   - Both surfaces (Query + Ingest) carry no upgrade reason on the
 //     first status poll after completion — the D5 aggregator has
 //     dropped the upgrade precedence branch because upgrade_state is
-//     absent. (Ingest.State's tail-dependence follows the pattern
-//     established by TestUpgrade_StartupRouting_Match / FirstRunInit
-//     — the routing acceptance asserts "no upgrade reason on either
-//     path" rather than requiring live Slack credentials to bring
-//     Ingest fully operational.)
+//     absent. (The serve runs in open mode, so Ingest reports no
+//     ingest source configured; as in TestUpgrade_StartupRouting_Match
+//     / FirstRunInit, the routing acceptance asserts "no upgrade reason
+//     on either path" rather than an operational ingest path.)
 //   - A known-text semantic query against the resident MCP surface
 //     returns items from the seeded corpus and NEVER surfaces an
 //     upgrade reason.
 //
 // When the deferred deletion fails after the flip committed (b.qob),
 // the upgrade is still complete: serve logs the engine's
-// deletion-failure line and "upgrade complete", never "upgrade
+// deletion-failure line and the exact line "recall serve: upgrade
+// complete" (b.u26 dropped its "; releasing Slack tail"), never "upgrade
 // failed" or "upgrade halted", keeps serving on the new model and
 // exits 0 on SIGTERM. The old-model rows stay until the next start on
 // the new model deletes them (OrphanCleanup), which internal/upgrade's
@@ -54,6 +54,7 @@ package acceptance
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -188,8 +189,8 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 	// (d) Status: no upgrade reason on either surface. Follow the
 	// Match/FirstRunInit precedent: Query.State=Operational, no
 	// upgrade signal, Ingest.Reason does not carry an upgrade
-	// signal (its tail-dependence is orthogonal to the routing
-	// clause under test — the seeded corpus has no Slack tail).
+	// signal (open mode reports no ingest source, which is
+	// orthogonal to the routing clause under test).
 	ctx, cancel := context.WithTimeout(context.Background(), reembedStatusPollTimeout)
 	defer cancel()
 	st, err := testkit.StatusSnapshot(ctx, h)
@@ -302,7 +303,10 @@ func TestUpgrade_OldVectorDeletionFails_ServeReportsComplete(t *testing.T) {
 	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
-	const completeLine = "recall serve: upgrade complete; releasing Slack tail"
+	// completeLine is serve's whole success line. Until b.u26 removed the
+	// legacy Slack tail it read "...; releasing Slack tail"; the wait
+	// matches it as a prefix, and the exact line is checked once seen.
+	const completeLine = "recall serve: upgrade complete"
 	// Serve's two upgrade-failure outcomes; each shuts serve down.
 	failureLines := []string{"recall serve: upgrade failed", "recall serve: upgrade halted"}
 	deletionFailedLine := fmt.Sprintf("recall serve: upgrade engine: delete superseded-model vectors (model=%q): ", oldModel)
@@ -351,6 +355,10 @@ func TestUpgrade_OldVectorDeletionFails_ServeReportsComplete(t *testing.T) {
 			t.Fatalf("serve logged no upgrade outcome within %s\n--- subprocess output ---\n%s", reembedUpgradeReadinessTimeout, out)
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	if lines := strings.Split(h.Output.String(), "\n"); !slices.Contains(lines, completeLine) {
+		t.Errorf("serve logged no line that is exactly %q (b.u26: no Slack tail to release)\n--- subprocess output ---\n%s",
+			completeLine, h.Output.String())
 	}
 
 	// Still serving, on the new model.

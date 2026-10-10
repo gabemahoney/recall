@@ -35,7 +35,6 @@ package testkit_test
 //     (405) and a bad body, empty prompt, missing or unknown schema
 //     (400) in llama-server's error envelope; ignores SetHealthy and
 //     SetHang; Completions counts only answered requests.
-//   - FakeTail.SetConnected / SetGapRepairComplete flip ProbeTail.
 //   - SeedUpgradeState round-trips through the availability reader.
 //   - DBFault.SetDown flips ProbeDB up/down while other probes still
 //     answer.
@@ -943,35 +942,6 @@ func TestFakeLlamaServer_Completion_IgnoresHealthFaults(t *testing.T) {
 	}
 }
 
-func TestFakeTail_SettersFlipProbeTail(t *testing.T) {
-	t.Parallel()
-	tail := testkit.NewFakeTail()
-	p := &availability.Probes{Tail: tail}
-	ctx, cancel := probeCtx(t)
-	defer cancel()
-
-	// Zero value: both signals false → down.
-	if got := p.ProbeTail(ctx); got.Up {
-		t.Fatalf("initial: ProbeTail = %+v; want down", got)
-	}
-	// Connected only → still down (E13 two-step recovery: gap-repair
-	// must also be complete before tail is up).
-	tail.SetConnected(true)
-	if got := p.ProbeTail(ctx); got.Up {
-		t.Fatalf("connected-only: ProbeTail = %+v; want down", got)
-	}
-	// Both set → up.
-	tail.SetGapRepairComplete(true)
-	if got := p.ProbeTail(ctx); !got.Up {
-		t.Fatalf("both signals true: ProbeTail = %+v; want up", got)
-	}
-	// Drop connection → down again.
-	tail.SetConnected(false)
-	if got := p.ProbeTail(ctx); got.Up {
-		t.Fatalf("connected cleared: ProbeTail = %+v; want down", got)
-	}
-}
-
 // openTestStore opens a store at a fresh temp dir and registers cleanup.
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
@@ -1034,16 +1004,13 @@ func TestDBFault_FlipsProbeDB_StatusStillAnswers(t *testing.T) {
 	// runs (the status surface stays answerable) while DB is down.
 	tei := testkit.StartFakeTEIServer(t)
 	llama := testkit.StartFakeLlamaServer(t)
-	tail := testkit.NewFakeTail()
-	tail.SetConnected(true)
-	tail.SetGapRepairComplete(true)
 
 	build := func() *availability.Probes {
 		return &availability.Probes{
-			DB:       fault.DB(),
-			Embedder: tei.HealthChecker(),
-			Chunker:  llama.HealthChecker(),
-			Tail:     tail,
+			DB:                     fault.DB(),
+			Embedder:               tei.HealthChecker(),
+			Chunker:                llama.HealthChecker(),
+			IngestSourceConfigured: true,
 		}
 	}
 
@@ -1087,14 +1054,12 @@ func TestFaultControls_ConcurrentFlip_RaceClean(t *testing.T) {
 	fault := testkit.NewDBFault(t, s.DB())
 	tei := testkit.StartFakeTEIServer(t)
 	llama := testkit.StartFakeLlamaServer(t)
-	tail := testkit.NewFakeTail()
 
 	build := func() *availability.Probes {
 		return &availability.Probes{
 			DB:       fault.DB(),
 			Embedder: tei.HealthChecker(),
 			Chunker:  llama.HealthChecker(),
-			Tail:     tail,
 		}
 	}
 
@@ -1109,8 +1074,6 @@ func TestFaultControls_ConcurrentFlip_RaceClean(t *testing.T) {
 		func(v bool) { fault.SetDown(v) },
 		func(v bool) { tei.SetHealthy(v) },
 		func(v bool) { llama.SetHealthy(v) },
-		func(v bool) { tail.SetConnected(v) },
-		func(v bool) { tail.SetGapRepairComplete(v) },
 		func(v bool) { tei.SetEmbedOutage(v) },
 		func(v bool) { tei.SetOverloaded(v) },
 		func(v bool) {

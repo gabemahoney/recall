@@ -19,8 +19,9 @@ const DefaultProbeTimeout = 500 * time.Millisecond
 
 // ProbeResult is the outcome of one binary health probe: up/down plus
 // the operator-facing reason when down. Reason is empty when Up is
-// true. The five probes share this shape except upgrade, which also
-// carries progress counters (see UpgradeProbeResult).
+// true. The DB, embedder, chunker and ingest-source probes share this
+// shape; the upgrade probe carries the durable row instead (see
+// UpgradeProbeResult).
 type ProbeResult struct {
 	Up     bool
 	Reason string
@@ -59,17 +60,6 @@ type HealthCheckFunc func(ctx context.Context) error
 
 // Health implements HealthChecker.
 func (f HealthCheckFunc) Health(ctx context.Context) error { return f(ctx) }
-
-// TailSignals is the narrow interface the tail probe depends on. E13's
-// slack.HealthSignals interface (TailConnected + GapRepairComplete +
-// IngestHealthy) satisfies this shape via method-set subset — importing
-// slack from availability would form a lifecycle-layered dependency the
-// serve wiring can already avoid by holding an interface. Nil signals
-// are legal and report down with the tail reason.
-type TailSignals interface {
-	TailConnected() bool
-	GapRepairComplete() bool
-}
 
 // ConnectorHealthSource is the connector-health seam (SR-14.3): it
 // reads the durable per-instance health of the deployment's enabled
@@ -149,35 +139,7 @@ type ConnectorProbeResult struct {
 	Err     error
 }
 
-// TailControl is the narrow control-plane interface the E15 upgrade
-// wiring uses to pause / release the ingest tail across an upgrade
-// window (E15 Task 3 D5). The concrete *slack.Tail satisfies this
-// shape via its existing Disconnect / Reconnect methods; testkit's
-// FakeTail satisfies it too, with observable counters so an
-// acceptance test can prove the wiring actually invoked Disconnect
-// (rather than merely gated Emit).
-//
-// # Semantics
-//
-//   - Disconnect: pause the supervisor before the next connect
-//     attempt. Idempotent — a second call while already paused is a
-//     no-op. Must not block.
-//   - Reconnect: release a Disconnect. Idempotent — a call while not
-//     paused is a no-op. Must not block.
-//
-// # Nil discipline
-//
-// Wiring code that MAY hold a nil TailControl (e.g. a deployment with
-// no Slack credentials configured) is expected to check for nil at the
-// call site — this file does not provide a no-op default so a bug that
-// drops the control seam surfaces as a nil-panic in test, not a silent
-// no-op in production.
-type TailControl interface {
-	Disconnect()
-	Reconnect()
-}
-
-// Probes bundles the five signal sources with the per-probe timeout.
+// Probes bundles the signal sources with the per-probe timeout.
 // The zero value is not usable (no DB, no sidecars); the caller
 // constructs it explicitly and passes it to the aggregator's Status
 // fan-out. Any field may be nil — an unwired dependency probes down
@@ -196,16 +158,13 @@ type Probes struct {
 	// reports down with ReasonChunkerDown.
 	Chunker HealthChecker
 
-	// Tail exposes the E13 ingest tail composite. When nil, ProbeTail
-	// reports down with ReasonTailDown, unless TailNotApplicable.
-	Tail TailSignals
-
-	// TailNotApplicable reports that the tail signal does not apply
-	// (SR-14.3): the legacy tail is not configured and at least one
-	// connector instance is. ProbeTail then reports up whatever Tail
-	// holds, so a connector deployment never reports a permanent
-	// ReasonTailDown. False (the zero value) keeps the tail signal.
-	TailNotApplicable bool
+	// IngestSourceConfigured reports that the deployment has an ingest
+	// source: at least one connector instance is configured, enabled or
+	// not, so the connector rules judge its ingest path (SR-14.3). When
+	// false (the zero value, like an unwired dependency: open mode, a
+	// config error, and a provider built without a deployment),
+	// ProbeIngestSource reports down with ReasonNoIngestSource.
+	IngestSourceConfigured bool
 
 	// Connectors reads the connector health of a connector deployment
 	// (SR-14.3). When nil there is no connector health block and no
@@ -362,30 +321,16 @@ func (p Probes) ProbeChunker(ctx context.Context) ProbeResult {
 	})
 }
 
-// ProbeTail reads the E13 ingest tail composite. The signals are
-// atomic loads so no timeout is needed structurally, BUT the read runs
-// through runBool anyway so a pathological signal source that blocks
-// on TailConnected cannot stall the fan-out. Down when either signal
-// is false; reason is ReasonTailDown.
-//
-// When TailNotApplicable is set the signal does not apply and the probe
-// reports up without reading Tail.
-func (p Probes) ProbeTail(ctx context.Context) ProbeResult {
-	if p.TailNotApplicable {
-		return ProbeResult{Up: true}
+// ProbeIngestSource reports whether the deployment has an ingest
+// source (IngestSourceConfigured): up when it has, down with
+// ReasonNoIngestSource when it has none. It reads only that field, set
+// once when the provider is built, so it needs no deadline and no
+// goroutine.
+func (p Probes) ProbeIngestSource() ProbeResult {
+	if !p.IngestSourceConfigured {
+		return ProbeResult{Up: false, Reason: ReasonNoIngestSource}
 	}
-	if p.Tail == nil {
-		return ProbeResult{Up: false, Reason: ReasonTailDown}
-	}
-	return p.runBool(ctx, "tail", ReasonTailDown, func(cctx context.Context) (bool, string) {
-		if !p.Tail.TailConnected() {
-			return false, ReasonTailDown
-		}
-		if !p.Tail.GapRepairComplete() {
-			return false, ReasonTailDown
-		}
-		return true, ""
-	})
+	return ProbeResult{Up: true}
 }
 
 // ProbeUpgrade reads the canonical upgrade record under the per-probe

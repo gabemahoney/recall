@@ -4,7 +4,7 @@ package core_test
 // (t3.o7w.kh.r3.xb), and the gate's per-mode decision in connector
 // deployments (SR-14.4, SR-18.5; Epic 15, t3.4oh.n8.zh.o2).
 //
-// Open and legacy-only rule: with the availability provider seeded down
+// Open-mode rule: with the availability provider seeded down
 // (fixed reason) and no connector deployment kind, every mode —
 // semantic, lexical, hybrid, browse — refuses with the SAME reason via
 // *core.QueryRefusalError. Byte-identity of the operator-facing string
@@ -257,13 +257,13 @@ func TestQueryRefusal_NoProviderSkipsGate(t *testing.T) {
 // operator-facing text.
 func TestQueryRefusalError_ErrorStringIncludesReason(t *testing.T) {
 	t.Parallel()
-	e := &core.QueryRefusalError{Reason: availability.ReasonTailDown}
+	e := &core.QueryRefusalError{Reason: availability.ReasonDatabaseUnavailable}
 	msg := e.Error()
 	if msg == "" {
 		t.Fatal("QueryRefusalError.Error(): empty string")
 	}
-	if !containsQR(msg, availability.ReasonTailDown) {
-		t.Fatalf("Error()=%q must contain reason %q", msg, availability.ReasonTailDown)
+	if !containsQR(msg, availability.ReasonDatabaseUnavailable) {
+		t.Fatalf("Error()=%q must contain reason %q", msg, availability.ReasonDatabaseUnavailable)
 	}
 	if !errors.Is(e, core.ErrQueryRefused) {
 		t.Fatal("QueryRefusalError must unwrap to ErrQueryRefused")
@@ -418,7 +418,7 @@ func TestQueryRefusal_PreFeatureCursorContinuationEmptyID(t *testing.T) {
 		t.Fatalf("encode pre-feature cursor: %v", err)
 	}
 
-	stub := &stubAvailability{reason: availability.ReasonTailDown, refuse: true}
+	stub := &stubAvailability{reason: availability.ReasonDatabaseUnavailable, refuse: true}
 	_, err = core.QueryPage(context.Background(), nil,
 		core.PageRequest{Cursor: preFeature}, testkit.OpenVisibility,
 		core.WithAvailability(stub))
@@ -427,9 +427,9 @@ func TestQueryRefusal_PreFeatureCursorContinuationEmptyID(t *testing.T) {
 	if refusal.RequestID != "" {
 		t.Fatalf("pre-feature cursor continuation refusal: RequestID = %q, want empty", refusal.RequestID)
 	}
-	if refusal.Reason != availability.ReasonTailDown {
+	if refusal.Reason != availability.ReasonDatabaseUnavailable {
 		t.Fatalf("pre-feature cursor continuation refusal: Reason = %q, want %q",
-			refusal.Reason, availability.ReasonTailDown)
+			refusal.Reason, availability.ReasonDatabaseUnavailable)
 	}
 }
 

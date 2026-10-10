@@ -51,7 +51,7 @@ package core
 //
 // These reads write no query_log row, mint no request id and consult no
 // availability gate: they are served whenever the database is readable,
-// whatever the state of the embedder, chunker, tail, connectors or an
+// whatever the state of the embedder, chunker, connectors or an
 // upgrade.
 //
 // # Pagination (SR-8.8)

@@ -4,12 +4,6 @@ package slack
 //
 // Scope: this file pins slack-connector-app-manifest.yml, the manifest
 // for the recall-owned internal app the Slack connector reads through.
-// It does NOT assert anything about the legacy Socket Mode ingest
-// manifest (slack-app-manifest.yml); that shape is owned by
-// manifest_test.go. The only contact with the legacy pair is the
-// byte-identity pin: SR-5.1 requires slack-app-manifest.yml and
-// manifest_test.go to stay unchanged, so their SHA-256 digests are
-// pinned at 237ea59 here.
 //
 // What is pinned (SR-5.1):
 //   - oauth_config.scopes.user equals exactly connectorUserScopes
@@ -20,23 +14,25 @@ package slack
 //     enabled, an interactivity block, org-wide deployment enabled,
 //     token rotation enabled, a Marketplace listing block, and any
 //     distribution key.
+//   - The removed legacy Socket Mode tail's manifest
+//     (slack-app-manifest.yml) is gone from beside it (b.u26).
 //
 // Every check is a pure function of the manifest text
 // (connectorManifestViolations), so the negative tests below feed it
 // mutated copies of the real file and assert each offender is named.
 //
-// Parsing: block-style YAML only, like the legacy test (go.mod has no
-// yaml dependency). Flow style is rejected so a scope list cannot hide
-// in `user: [...]`. Module-root resolution reuses manifestPath from
-// manifest_test.go; leadingSpaces and parseBool are reused from there
-// too.
+// Parsing: block-style YAML only (go.mod has no yaml dependency). Flow
+// style is rejected so a scope list cannot hide in `user: [...]`. The
+// manifest is found by walking up from this file to the module root
+// (manifestPath).
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -85,15 +81,6 @@ var connectorFalseOrAbsent = []string{
 	"settings.token_rotation_enabled",
 }
 
-// Legacy byte-identity pins, computed with
-// `git show 237ea59:<path> | sha256sum`.
-const (
-	legacyManifestRelPath     = "slack-app-manifest.yml"
-	legacyManifestSHA256      = "6240baec523afbcde6d7605b027c93c8a24c59675e53c911a8d9c1c64003b18d"
-	legacyManifestTestRelPath = "internal/ingest/slack/manifest_test.go"
-	legacyManifestTestSHA256  = "9ca4d4b38a8a3e4f55970c8cc5861086a965050781deab36e0f9ec7de349f8eb"
-)
-
 // -----------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------
@@ -104,6 +91,22 @@ func TestConnectorManifest_Pinned(t *testing.T) {
 	src := readConnectorManifest(t)
 	for _, v := range connectorManifestViolations(src) {
 		t.Errorf("%s: %s", connectorManifestFileName, v)
+	}
+}
+
+// legacyManifestFileName is the removed legacy Socket Mode tail's app
+// manifest, which sat beside the connector's at the module root.
+const legacyManifestFileName = "slack-app-manifest.yml"
+
+// TestConnectorManifest_LegacyManifestGone pins b.u26: the connector's
+// manifest is the only Slack app manifest at the module root, so an
+// installer cannot paste the removed legacy tail's (whose header still
+// called it the one app recall uses) in its place.
+func TestConnectorManifest_LegacyManifestGone(t *testing.T) {
+	legacy := filepath.Join(filepath.Dir(manifestPath(t)), legacyManifestFileName)
+	if _, err := os.Lstat(legacy); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%s is present (stat error %v); the legacy Socket Mode tail's manifest was removed with the tail (b.u26), "+
+			"and %s is the one Slack app manifest", legacy, err, connectorManifestFileName)
 	}
 }
 
@@ -184,48 +187,6 @@ func TestConnectorManifest_ViolationsNameOffender(t *testing.T) {
 				t.Errorf("want violations containing all of %q; got %q", tc.want, violations)
 			}
 		})
-	}
-}
-
-// TestConnectorManifest_LegacyFilesByteIdentical pins the legacy
-// manifest and its test to their 237ea59 digests (SR-5.1).
-func TestConnectorManifest_LegacyFilesByteIdentical(t *testing.T) {
-	root := filepath.Dir(manifestPath(t))
-	for _, pin := range []struct{ rel, want string }{
-		{legacyManifestRelPath, legacyManifestSHA256},
-		{legacyManifestTestRelPath, legacyManifestTestSHA256},
-	} {
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(pin.rel)))
-		if err != nil {
-			t.Errorf("read %s: %v", pin.rel, err)
-			continue
-		}
-		if msg := digestMismatch(pin.rel, data, pin.want); msg != "" {
-			t.Error(msg)
-		}
-	}
-}
-
-// TestConnectorManifest_DigestCheckCatchesOneByteEdit proves the
-// digest check fails when any single byte of a pinned file changes:
-// first, middle and last byte of the real legacy manifest.
-func TestConnectorManifest_DigestCheckCatchesOneByteEdit(t *testing.T) {
-	root := filepath.Dir(manifestPath(t))
-	data, err := os.ReadFile(filepath.Join(root, legacyManifestRelPath))
-	if err != nil {
-		t.Fatalf("read %s: %v", legacyManifestRelPath, err)
-	}
-	if len(data) == 0 {
-		t.Fatalf("%s is empty", legacyManifestRelPath)
-	}
-	for _, i := range []int{0, len(data) / 2, len(data) - 1} {
-		edited := append([]byte(nil), data...)
-		edited[i] ^= 0x01
-		if msg := digestMismatch(legacyManifestRelPath, edited, legacyManifestSHA256); msg == "" {
-			t.Errorf("flipping byte %d of %s did not fail the digest check", i, legacyManifestRelPath)
-		} else if !strings.Contains(msg, legacyManifestRelPath) {
-			t.Errorf("digest failure does not name the file: %q", msg)
-		}
 	}
 }
 
@@ -346,8 +307,8 @@ type connectorManifestEntry struct {
 }
 
 // parseConnectorManifest flattens block-style YAML into dotted-path
-// entries. Comment stripping follows the legacy parser: everything
-// after '#' is dropped. Tabs and flow style are errors.
+// entries. Everything after '#' on a line is dropped as a comment. Tabs
+// and flow style are errors.
 func parseConnectorManifest(src string) ([]connectorManifestEntry, error) {
 	type frame struct {
 		indent int
@@ -416,7 +377,7 @@ func parseConnectorManifest(src string) ([]connectorManifestEntry, error) {
 
 func readConnectorManifest(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(filepath.Dir(manifestPath(t)), connectorManifestFileName)
+	path := manifestPath(t)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
@@ -424,15 +385,59 @@ func readConnectorManifest(t *testing.T) string {
 	return string(data)
 }
 
-// digestMismatch returns "" when sha256(data) equals want, else a
-// message naming the file and both digests.
-func digestMismatch(name string, data []byte, want string) string {
-	sum := sha256.Sum256(data)
-	got := hex.EncodeToString(sum[:])
-	if got == want {
-		return ""
+// manifestPath resolves <modroot>/slack-connector-app-manifest.yml by
+// walking up from this test file's own directory (via runtime.Caller)
+// until a go.mod is found, so the test works from any checkout location
+// and any working directory.
+func manifestPath(t *testing.T) string {
+	t.Helper()
+	_, self, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatalf("runtime.Caller: could not locate this file")
 	}
-	return fmt.Sprintf("%s changed: sha256 %s, pinned %s (must stay byte-identical to 237ea59)", name, got, want)
+	dir := filepath.Dir(self)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return filepath.Join(dir, connectorManifestFileName)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("walked past filesystem root without finding go.mod (started from %s)", filepath.Dir(self))
+		}
+		dir = parent
+	}
+}
+
+// leadingSpaces counts the run of ASCII spaces at the start of s. Tabs
+// are rejected upstream so this only needs to handle spaces.
+func leadingSpaces(s string) int {
+	n := 0
+	for n < len(s) && s[n] == ' ' {
+		n++
+	}
+	return n
+}
+
+// parseBool accepts the YAML 1.1 boolean literals the Slack manifest
+// spec actually uses. Anything else is an error so a typo doesn't
+// silently coerce to false.
+func parseBool(s string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "yes", "on":
+		return true, nil
+	case "false", "no", "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("not a bool: %s", s)
+}
+
+// toSet builds a set from a slice; duplicate entries collapse.
+func toSet(xs []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(xs))
+	for _, x := range xs {
+		out[x] = struct{}{}
+	}
+	return out
 }
 
 // setDiff returns the sorted members of want absent from got, and of

@@ -57,21 +57,16 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/testkit"
 )
 
 // isolateConnectorCLI is isolate plus the env of a connector CLI test:
 // status's chunker probe dials a fake llama-server rather than the
-// loopback default, and the legacy Slack tail is unconfigured whatever
-// the parent env holds.
+// loopback default.
 func isolateConnectorCLI(t *testing.T) {
 	t.Helper()
 	isolate(t)
 	t.Setenv(config.LLMEndpointEnvVar, testkit.StartFakeLlamaServer(t).URL)
-	t.Setenv(slack.AppTokenEnvVar, "")
-	t.Setenv(slack.BotTokenEnvVar, "")
-	t.Setenv(slack.BackfillTokenEnvVar, "")
 }
 
 // configErrorQueryText is the query text of the ranked-mode

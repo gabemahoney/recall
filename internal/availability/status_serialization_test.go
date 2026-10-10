@@ -225,7 +225,8 @@ func TestStatusJSON_QueryDown_DatabaseReason(t *testing.T) {
 }
 
 // TestStatusJSON_IngestDown_ChunkerReason pins the ingest-only-down
-// shape with the chunker reason (D5: chunker/tail gate ingest only).
+// shape with the chunker reason (D5: the chunker and the ingest source
+// gate ingest only).
 func TestStatusJSON_IngestDown_ChunkerReason(t *testing.T) {
 	s := availability.Status{
 		Query:  availability.PathStatus{State: availability.StateOperational},
@@ -237,17 +238,17 @@ func TestStatusJSON_IngestDown_ChunkerReason(t *testing.T) {
 	assertPathDown(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), availability.ReasonChunkerDown)
 }
 
-// TestStatusJSON_IngestDown_TailReason exercises the second ingest-only
-// reason branch so the (chunker vs tail) alternative surfaces under
-// the same shape assertion.
-func TestStatusJSON_IngestDown_TailReason(t *testing.T) {
+// TestStatusJSON_IngestDown_NoIngestSourceReason exercises the second
+// ingest-only reason branch so the (chunker vs ingest source)
+// alternative surfaces under the same shape assertion.
+func TestStatusJSON_IngestDown_NoIngestSourceReason(t *testing.T) {
 	s := availability.Status{
 		Query:  availability.PathStatus{State: availability.StateOperational},
-		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 	}
 	_, m := decode(t, s)
 	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
-	assertPathDown(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), availability.ReasonTailDown)
+	assertPathDown(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), availability.ReasonNoIngestSource)
 }
 
 // TestStatusJSON_BothDown_DatabaseReason pins the both-paths-down shape
@@ -400,7 +401,7 @@ func TestStatusJSON_ReasonAbsentIffOperational(t *testing.T) {
 		{
 			"ingest_down_only",
 			availability.PathStatus{State: availability.StateOperational},
-			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 		},
 		{
 			"both_down",
@@ -498,7 +499,7 @@ func mustList(t *testing.T, label string, m map[string]any, key string) []any {
 func TestStatusJSON_SupervisorAbsent_WhenPointerNil(t *testing.T) {
 	s := availability.Status{
 		Query:  availability.PathStatus{State: availability.StateOperational},
-		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 	}
 	raw, m := decode(t, s)
 	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
@@ -762,7 +763,7 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 			block := tc.block
 			s := availability.Status{
 				Query:      availability.PathStatus{State: availability.StateOperational},
-				Ingest:     availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Ingest:     availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
 				Supervisor: &block,
 			}
 			_, m := decode(t, s)
@@ -1499,7 +1500,7 @@ func assertStatusRoundTrips(t *testing.T, s availability.Status, raw string) {
 // An empty, non-nil block emits no key either.
 func TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance(t *testing.T) {
 	up := availability.PathStatus{State: availability.StateOperational}
-	tailDown := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown}
+	noSource := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource}
 	prog := availability.UpgradeProgress{InProgress: true, Done: 1, Total: 4}
 	progDown := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)}
 	beat := supervisorBlockTime
@@ -1512,7 +1513,7 @@ func TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance(t *testing.T) {
 		probeErr bool
 		wantKeys []string
 	}{
-		{name: "open", in: availability.Status{Query: up, Ingest: tailDown}, wantKeys: testkit.StatusTopLevelKeysNoUpgrade},
+		{name: "open", in: availability.Status{Query: up, Ingest: noSource}, wantKeys: testkit.StatusTopLevelKeysNoUpgrade},
 		{
 			name:     "open_upgrade",
 			in:       availability.Status{Query: progDown, Ingest: progDown, Upgrade: &prog},
@@ -1520,7 +1521,7 @@ func TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance(t *testing.T) {
 		},
 		{
 			name:     "open_supervisor",
-			in:       availability.Status{Query: up, Ingest: tailDown, Supervisor: &availability.SupervisorStatus{Heartbeat: availability.SupervisorRunning, LastHeartbeatAt: &beat}},
+			in:       availability.Status{Query: up, Ingest: noSource, Supervisor: &availability.SupervisorStatus{Heartbeat: availability.SupervisorRunning, LastHeartbeatAt: &beat}},
 			wantKeys: testkit.StatusTopLevelKeysWithSupervisor,
 		},
 		{

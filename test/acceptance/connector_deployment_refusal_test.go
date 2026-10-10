@@ -18,9 +18,10 @@ package acceptance
 //     disabled-only one. Removing connectors.yaml afterwards (no
 //     instance data, so no config error) leaves the directory a
 //     deployment: reads and annotate are still refused.
-//   - A legacy-only directory (the testkit corpus, no connectors.yaml)
-//     stays open: a query succeeds and leaves the latch unset. The
-//     existing open-mode suites prove the rest of open mode.
+//   - A directory holding only the testkit corpus (items of no connector
+//     instance, no connectors.yaml) stays open: a query succeeds and
+//     leaves the latch unset. The existing open-mode suites prove the
+//     rest of open mode.
 //
 // Not covered here: the mode and config-problem status fields (the
 // status unit tests), config-error refusals and serve's refusal to start
@@ -29,9 +30,9 @@ package acceptance
 // refusals (later work).
 //
 // Every surface call goes through the testkit refusal runner
-// (testkit/refusalrunner.go), with connectorServeEnv's fake chunker and
-// unconfigured legacy tail. The configured source path need not exist:
-// serve's cycles over it fail, which no assertion here reads.
+// (testkit/refusalrunner.go), with connectorServeEnv's fake chunker. The
+// configured source path need not exist: serve's cycles over it fail,
+// which no assertion here reads.
 
 import (
 	"context"
@@ -58,7 +59,8 @@ const (
 // TestConnectorDeployment_RefusesEveryReadAndAnnotate drives every read
 // kind and both annotate forms through both surfaces of one serve
 // started on a connector deployment, plus status, the latch set by
-// serve, and the legacy-only open baseline the directory starts from.
+// serve, and the open baseline the directory starts from (the testkit
+// corpus only).
 func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
@@ -73,7 +75,7 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 	}
 	stateDir := h.StateDir
 
-	// Open (legacy-only) phase: a browse query succeeds, issues the
+	// Open phase (the testkit corpus only): a browse query succeeds, issues the
 	// cursor continued below, and leaves the latch unset.
 	open, err := testkit.NewCLIOnlyHarness(stateDir, env)
 	if err != nil {
@@ -93,7 +95,7 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 		t.Fatalf("open-mode browse page has no cursor (has_more=%v); want one to continue", page.HasMore)
 	}
 	openCursor := *page.NextCursor
-	assertLatch(t, ctx, stateDir, false, "legacy-only directory after a query")
+	assertLatch(t, ctx, stateDir, false, "open directory after a query")
 
 	// The directory becomes a connector deployment; serve sets the latch.
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{
