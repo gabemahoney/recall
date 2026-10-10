@@ -202,6 +202,12 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllTopicsConfigFixtureLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-17.3: the Topic key fixture (topics_fixture.go): the
+	// placeholder key, accented and sharp-s spellings; never a lone or
+	// invisible character, a rule text or a parameter label.
+	for _, s := range AllTopicFixtureLiterals {
+		set[s] = struct{}{}
+	}
 	// SR-12.3: the admin-only populations (jsonl_admin_only.go): the
 	// never-snapshotted conversation's ID and each population's token.
 	for _, s := range AllAdminOnlyLiterals {

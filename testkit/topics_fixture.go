@@ -1,0 +1,362 @@
+package testkit
+
+// The Topic key fixture (SR-17.4, part; SR-17.6): the one source of
+// Topic key test literals. Every key input the key-pipeline test
+// (internal/topickey) feeds in, and every outcome it expects, lives
+// here, so no test file outside testkit holds a key literal.
+//
+// This file holds the key-pipeline part only:
+//
+//   - The SR-3.1 rule texts and the parameter labels callers pass.
+//   - Placeholder keys built from the placeholder "Example Person"
+//     (REQ-0, SR-0.1). No real person's name appears; non-name Unicode
+//     examples such as the sharp-s street word are allowed.
+//   - Fold-equal sets (TopicKeyFoldSets): members with one folded form.
+//   - The accent pair, which stays two keys.
+//   - Keys the pipeline keeps intact (TopicKeyKeptIntact).
+//   - Refused keys with their expected rule (TopicKeyRefusedEmpty,
+//     TopicKeyRefusedInvalidUTF8, TopicKeyRefusedControlOrFormat).
+//   - The SR-3.2 golden table (TopicKeyGoldenTable).
+//
+// Later Epics add the rest of SR-17.4 to this file: aliases, values,
+// query words, input-file contents, raw MCP builders, size builders,
+// seeds and bulk builders. topics.yaml states live in
+// topics_config_fixture.go and message results' topic_summary in
+// topic_summary_fixture.go.
+//
+// Every expected written form, folded form and rule is worked out by
+// hand from the Unicode 15.0.0 data (PropList.txt for White_Space,
+// UnicodeData.txt for general categories Cc and Cf and the canonical
+// decompositions, CaseFolding.txt status C and F for full case
+// folding), never by calling internal/topickey. Every invisible,
+// control, format or non-ASCII character, and every invalid byte, is
+// written as an escape.
+//
+// The distinctive key spellings are registered in the SR-10.1 deny-set
+// (AllTopicFixtureLiterals, see lint_test.go). Identifiers name roles,
+// never a person or a fixture word, because the deny-set matches
+// identifiers in test files too.
+
+// ---------------------------------------------------------------------
+// Rule texts and parameter labels (SR-3.1)
+// ---------------------------------------------------------------------
+
+// The SR-3.1 rule texts, in check order, as the SRD spells them. A
+// refusal's text is "<label>: <rule text>".
+const (
+	TopicKeyRuleEmpty           = "empty after trimming whitespace"
+	TopicKeyRuleInvalidUTF8     = "not valid UTF-8"
+	TopicKeyRuleControlOrFormat = "contains a control or format character"
+)
+
+// The SR-3.1 parameter labels: the caller's key, into_key and from_key,
+// and a sample alias label at index TopicKeyLabelAliasIndex.
+const (
+	TopicKeyLabelKey        = "key"
+	TopicKeyLabelIntoKey    = "into_key"
+	TopicKeyLabelFromKey    = "from_key"
+	TopicKeyLabelAliasIndex = 3
+	TopicKeyLabelAlias      = "aliases[3]"
+)
+
+// TopicKeyLabels lists every label the check-order test passes.
+var TopicKeyLabels = []string{
+	TopicKeyLabelKey,
+	TopicKeyLabelIntoKey,
+	TopicKeyLabelFromKey,
+	TopicKeyLabelAlias,
+}
+
+// ---------------------------------------------------------------------
+// Placeholder keys
+// ---------------------------------------------------------------------
+
+const (
+	// TopicKeyPlaceholder is the placeholder key as typed.
+	TopicKeyPlaceholder = "Example Person"
+	// TopicKeyPlaceholderUpper is TopicKeyPlaceholder in upper case.
+	TopicKeyPlaceholderUpper = "EXAMPLE PERSON"
+	// TopicKeyPlaceholderLower is TopicKeyPlaceholder in lower case.
+	TopicKeyPlaceholderLower = "example person"
+	// TopicKeyPlaceholderFolded is the folded form of every casing
+	// variant: ASCII letters fold to lower case.
+	TopicKeyPlaceholderFolded = TopicKeyPlaceholderLower
+
+	// TopicKeyAccented is the placeholder with a precomposed U+00F3
+	// (small o with acute).
+	TopicKeyAccented = "Example Pers\u00f3n"
+	// TopicKeyAccentedDecomposed is TopicKeyAccented with o followed by
+	// U+0301 (combining acute). NFC composes the pair to U+00F3.
+	TopicKeyAccentedDecomposed = "Example Perso\u0301n"
+	// TopicKeyAccentedUpper is TopicKeyAccented in upper case, with a
+	// precomposed U+00D3, which folds to U+00F3.
+	TopicKeyAccentedUpper = "EXAMPLE PERS\u00d3N"
+	// TopicKeyAccentedUpperDecomposed is TopicKeyAccentedUpper with O
+	// followed by U+0301. NFC composes it to U+00D3, which then folds to
+	// U+00F3.
+	TopicKeyAccentedUpperDecomposed = "EXAMPLE PERSO\u0301N"
+	// TopicKeyAccentedFolded is the folded form of every accented
+	// spelling: the accent stays.
+	TopicKeyAccentedFolded = "example pers\u00f3n"
+
+	// TopicKeySharpS is a street word with U+00DF (sharp s).
+	TopicKeySharpS = "Stra\u00dfe"
+	// TopicKeySharpSUpper is its conventional upper-case spelling.
+	TopicKeySharpSUpper = "STRASSE"
+	// TopicKeySharpSCapital uses U+1E9E (capital sharp s).
+	TopicKeySharpSCapital = "STRA\u1e9eE"
+	// TopicKeySharpSFolded is the folded form of all three: full case
+	// folding maps U+00DF and U+1E9E to "ss" (CaseFolding.txt status F).
+	TopicKeySharpSFolded = "strasse"
+)
+
+// The accent pair: an accented and an unaccented spelling of the
+// placeholder. Accents are never stripped, so they fold to two keys.
+const (
+	TopicKeyAccentPairAccented   = TopicKeyAccented
+	TopicKeyAccentPairUnaccented = TopicKeyPlaceholder
+)
+
+// ---------------------------------------------------------------------
+// Fold-equal sets
+// ---------------------------------------------------------------------
+
+// TopicKeyMember is one input of a fold-equal set and its expected
+// written form (the input with leading and trailing White_Space
+// trimmed, nothing else changed).
+type TopicKeyMember struct {
+	Name    string
+	Input   string
+	Written string
+}
+
+// TopicKeyFoldSet is a named group of inputs that all fold to Folded.
+// Members of different sets fold to different forms.
+type TopicKeyFoldSet struct {
+	Name    string
+	Folded  string
+	Members []TopicKeyMember
+}
+
+// TopicKeyFoldSets lists the fold-equal sets. The surrounding
+// White_Space variants sit in the casing set because they fold to the
+// same key; they differ in input and, for the casing ones, in written
+// form.
+var TopicKeyFoldSets = []TopicKeyFoldSet{
+	{
+		Name:   "casing and surrounding White_Space variants of the placeholder key share one folded form",
+		Folded: TopicKeyPlaceholderFolded,
+		Members: []TopicKeyMember{
+			{"as typed", TopicKeyPlaceholder, TopicKeyPlaceholder},
+			{"upper case", TopicKeyPlaceholderUpper, TopicKeyPlaceholderUpper},
+			{"lower case", TopicKeyPlaceholderLower, TopicKeyPlaceholderLower},
+			{"surrounding ASCII spaces are trimmed", " " + TopicKeyPlaceholderLower + " ", TopicKeyPlaceholderLower},
+			{"a leading U+00A0 no-break space is trimmed", "\u00a0" + TopicKeyPlaceholder, TopicKeyPlaceholder},
+			{"surrounding U+2003 em space and U+3000 ideographic space are trimmed", "\u2003" + TopicKeyPlaceholderUpper + "\u3000", TopicKeyPlaceholderUpper},
+			{"surrounding U+1680, U+2028, U+205F and U+2029 are trimmed", "\u1680\u2028" + TopicKeyPlaceholder + "\u205f\u2029", TopicKeyPlaceholder},
+			// Tab, line feed, carriage return, vertical tab and form feed
+			// are both White_Space and Cc: trimmed at the ends.
+			{"surrounding tab, newline and other White_Space controls are trimmed", "\t\n\v" + TopicKeyPlaceholder + "\f\r\n", TopicKeyPlaceholder},
+			// U+0085 (next line) is both White_Space and Cc.
+			{"surrounding U+0085 next line is trimmed", "\u0085" + TopicKeyPlaceholder + "\u0085", TopicKeyPlaceholder},
+		},
+	},
+	{
+		Name:   "sharp s and its double-s spellings share one folded form",
+		Folded: TopicKeySharpSFolded,
+		Members: []TopicKeyMember{
+			{"with U+00DF sharp s", TopicKeySharpS, TopicKeySharpS},
+			{"upper case with SS", TopicKeySharpSUpper, TopicKeySharpSUpper},
+			{"with U+1E9E capital sharp s", TopicKeySharpSCapital, TopicKeySharpSCapital},
+		},
+	},
+	{
+		Name:   "precomposed and decomposed spellings of the accented placeholder share one folded form",
+		Folded: TopicKeyAccentedFolded,
+		Members: []TopicKeyMember{
+			{"precomposed", TopicKeyAccented, TopicKeyAccented},
+			// The written form keeps the decomposed spelling: NFC is
+			// applied to the folded form only.
+			{"decomposed, kept decomposed in the written form", TopicKeyAccentedDecomposed, TopicKeyAccentedDecomposed},
+			{"upper case precomposed", TopicKeyAccentedUpper, TopicKeyAccentedUpper},
+			{"upper case decomposed", TopicKeyAccentedUpperDecomposed, TopicKeyAccentedUpperDecomposed},
+		},
+	},
+}
+
+// ---------------------------------------------------------------------
+// Accepted keys: kept intact, and the golden table (SR-3.2)
+// ---------------------------------------------------------------------
+
+// TopicKeyRow is one pipeline input and its expected outcome. An empty
+// Rule means the key is accepted with Written and Folded; otherwise Rule
+// is the rule text it is refused with and Written and Folded are empty.
+type TopicKeyRow struct {
+	Name    string
+	Input   string
+	Rule    string
+	Written string
+	Folded  string
+}
+
+// TopicKeyKeptIntact lists accepted keys whose written form is the
+// input unchanged: internal space characters that are not Cc,
+// punctuation and accents are never normalized away.
+var TopicKeyKeptIntact = []TopicKeyRow{
+	{Name: "two internal ASCII spaces are kept", Input: "Example  Person", Written: "Example  Person", Folded: "example  person"},
+	// U+00A0 is White_Space but not Cc, so inside a key it stays.
+	{Name: "an internal U+00A0 no-break space is kept", Input: "Example\u00a0Person", Written: "Example\u00a0Person", Folded: "example\u00a0person"},
+	{Name: "an internal U+3000 ideographic space is kept", Input: "Example\u3000Person", Written: "Example\u3000Person", Folded: "example\u3000person"},
+	{Name: "punctuation is kept", Input: "Example-Person, Ph.D. (#1)", Written: "Example-Person, Ph.D. (#1)", Folded: "example-person, ph.d. (#1)"},
+	{Name: "a precomposed accent is kept", Input: TopicKeyAccented, Written: TopicKeyAccented, Folded: TopicKeyAccentedFolded},
+	// NFC composes o + U+0301 to U+00F3 in the folded form only.
+	{Name: "a decomposed accent is kept in the written form and composed in the folded form", Input: TopicKeyAccentedDecomposed, Written: TopicKeyAccentedDecomposed, Folded: TopicKeyAccentedFolded},
+}
+
+// TopicKeyGoldenTable is the SR-3.2 golden table: rows whose outcome
+// depends on the Unicode 15.0.0 data and on folding being full,
+// non-Turkic and applied after NFC.
+var TopicKeyGoldenTable = []TopicKeyRow{
+	// CaseFolding.txt: 00DF; F; 0073 0073. Simple folding has no entry
+	// and would keep it.
+	{Name: "U+00DF sharp s folds to ss under full folding", Input: "\u00df", Written: "\u00df", Folded: "ss"},
+	// 1E9E; F; 0073 0073 (its simple mapping, status S, is U+00DF).
+	{Name: "U+1E9E capital sharp s folds to ss under full folding", Input: "\u1e9e", Written: "\u1e9e", Folded: "ss"},
+	// FB01; F; 0066 0069. The ligature has no simple folding.
+	{Name: "U+FB01 fi ligature folds to fi under full folding", Input: "\ufb01", Written: "\ufb01", Folded: "fi"},
+	// 0130; F; 0069 0307. The plain i mapping is status T (Turkic),
+	// which is not used.
+	{Name: "U+0130 capital I with dot above folds to i and U+0307 under non-Turkic folding", Input: "\u0130", Written: "\u0130", Folded: "i\u0307"},
+	// 0049; C; 0069: non-Turkic folding maps I to i, never to U+0131.
+	{Name: "capital I folds to i, not dotless i", Input: "I", Written: "I", Folded: "i"},
+	// U+0131 has no CaseFolding.txt entry.
+	{Name: "U+0131 dotless i folds to itself", Input: "\u0131", Written: "\u0131", Folded: "\u0131"},
+	// 03A3; C; 03C3.
+	{Name: "U+03A3 capital sigma folds to small sigma", Input: "\u03a3", Written: "\u03a3", Folded: "\u03c3"},
+	// 03C2; C; 03C3.
+	{Name: "U+03C2 final sigma folds to small sigma", Input: "\u03c2", Written: "\u03c2", Folded: "\u03c3"},
+	{Name: "U+03C3 small sigma folds to itself", Input: "\u03c3", Written: "\u03c3", Folded: "\u03c3"},
+	// Folding has no word-final context: a word-final capital sigma
+	// folds to small sigma, never to final sigma.
+	{Name: "a word ending in capital sigma folds its last letter to small sigma", Input: "\u039f\u0394\u039f\u03a3", Written: "\u039f\u0394\u039f\u03a3", Folded: "\u03bf\u03b4\u03bf\u03c3"},
+	{Name: "a word ending in final sigma folds to the same key", Input: "\u03bf\u03b4\u03bf\u03c2", Written: "\u03bf\u03b4\u03bf\u03c2", Folded: "\u03bf\u03b4\u03bf\u03c3"},
+	// 01F0; F; 006A 030C. Folding runs after NFC, so the result is
+	// not recomposed to U+01F0.
+	{Name: "U+01F0 j with caron folds to j and U+030C, not recomposed", Input: "\u01f0", Written: "\u01f0", Folded: "j\u030c"},
+	// UnicodeData.txt: U+212B decomposes canonically to U+00C5, which
+	// folds (00C5; C; 00E5) to U+00E5.
+	{Name: "U+212B angstrom sign folds through NFC to U+00E5", Input: "\u212b", Written: "\u212b", Folded: "\u00e5"},
+	// U+212A decomposes canonically to K, which folds to k.
+	{Name: "U+212A kelvin sign folds through NFC to k", Input: "\u212a", Written: "\u212a", Folded: "k"},
+	// U+180E was White_Space before Unicode 6.3; at 15.0.0 it is Cf
+	// and not White_Space, so it is refused, not trimmed.
+	{Name: "a leading U+180E mongolian vowel separator is refused, not trimmed", Input: "\u180e" + TopicKeyPlaceholder, Rule: TopicKeyRuleControlOrFormat},
+	// Characters first assigned after Unicode 15.0.0 are unassigned
+	// (Cn) in the 15.0.0 data: accepted and folded to themselves.
+	// U+A7CB (capital rams horn, Unicode 16.0) is cased there and folds
+	// to U+0264; at 15.0.0 it has no folding.
+	{Name: "U+A7CB, assigned and cased after 15.0.0, folds to itself", Input: "\ua7cb", Written: "\ua7cb", Folded: "\ua7cb"},
+	// U+10D50 (Garay capital letter, Unicode 16.0) folds to U+10D70
+	// there; at 15.0.0 it has no folding.
+	{Name: "U+10D50, assigned and cased after 15.0.0, folds to itself", Input: "\U00010d50", Written: "\U00010d50", Folded: "\U00010d50"},
+	// U+2EBF0 is the first CJK Extension I ideograph (Unicode 15.1).
+	{Name: "U+2EBF0, assigned in 15.1, folds to itself", Input: "\U0002ebf0", Written: "\U0002ebf0", Folded: "\U0002ebf0"},
+}
+
+// ---------------------------------------------------------------------
+// Refused keys (SR-3.1 check order)
+// ---------------------------------------------------------------------
+
+// TopicKeyRefusal is a key the pipeline refuses and the rule text of
+// the first rule it breaks.
+type TopicKeyRefusal struct {
+	Name  string
+	Input string
+	Rule  string
+}
+
+// TopicKeyRefusedEmpty lists keys that are empty after trimming. Those
+// whose characters are also Cc report the empty text: trimming runs
+// first, then the empty check.
+var TopicKeyRefusedEmpty = []TopicKeyRefusal{
+	{"the empty string", "", TopicKeyRuleEmpty},
+	{"ASCII spaces only", "   ", TopicKeyRuleEmpty},
+	{"non-ASCII White_Space only", "\u00a0\u3000\u2003\u1680", TopicKeyRuleEmpty},
+	{"White_Space characters that are also Cc only, before the control check", "\t\n\v\f\r", TopicKeyRuleEmpty},
+	{"U+0085 next line only, before the control check", "\u0085", TopicKeyRuleEmpty},
+	{"mixed ASCII, non-ASCII and Cc White_Space only", " \u0085\t\u00a0\u2028 ", TopicKeyRuleEmpty},
+}
+
+// TopicKeyRefusedInvalidUTF8 lists keys whose trimmed form is not
+// valid UTF-8. The UTF-8 check runs before the control check.
+var TopicKeyRefusedInvalidUTF8 = []TopicKeyRefusal{
+	{"a lone invalid byte", "\xff", TopicKeyRuleInvalidUTF8},
+	{"a lead byte with a bad continuation byte", "\xc3\x28", TopicKeyRuleInvalidUTF8},
+	{"an encoded surrogate", "\xed\xa0\x80", TopicKeyRuleInvalidUTF8},
+	{"a truncated sequence after valid text", TopicKeyPlaceholder + "\xe2\x82", TopicKeyRuleInvalidUTF8},
+	{"an invalid byte with U+0000, before the control check", "\x00\xff", TopicKeyRuleInvalidUTF8},
+	{"an invalid byte with U+200B, before the format check", "\xff\u200b", TopicKeyRuleInvalidUTF8},
+	{"an invalid byte with surrounding White_Space", " \u00a0\xff\u3000 ", TopicKeyRuleInvalidUTF8},
+}
+
+// TopicKeyRefusedControlOrFormat lists keys holding a character of
+// general category Cc or Cf: U+0000 (Cc), U+200B zero width space,
+// U+202E right-to-left override and U+FEFF byte order mark (all Cf) at
+// the start, middle and end; the emoji zero-width-joiner sequence;
+// White_Space controls inside a key; and leading Cf characters, which
+// are not White_Space and so are not trimmed.
+var TopicKeyRefusedControlOrFormat = topicKeyControlOrFormatRefusals()
+
+func topicKeyControlOrFormatRefusals() []TopicKeyRefusal {
+	var out []TopicKeyRefusal
+	for _, c := range []struct{ name, char string }{
+		{"U+0000", "\u0000"},
+		{"U+200B zero width space", "\u200b"},
+		{"U+202E right-to-left override", "\u202e"},
+		{"U+FEFF byte order mark", "\ufeff"},
+	} {
+		out = append(out,
+			TopicKeyRefusal{c.name + " at the start", c.char + TopicKeyPlaceholder, TopicKeyRuleControlOrFormat},
+			TopicKeyRefusal{c.name + " in the middle", "Example" + c.char + " Person", TopicKeyRuleControlOrFormat},
+			TopicKeyRefusal{c.name + " at the end", TopicKeyPlaceholder + c.char, TopicKeyRuleControlOrFormat},
+		)
+	}
+	return append(out,
+		// U+1F469 woman, U+200D zero width joiner (Cf), U+1F4BB laptop.
+		TopicKeyRefusal{"an emoji zero-width-joiner sequence", "\U0001f469\u200d\U0001f4bb", TopicKeyRuleControlOrFormat},
+		TopicKeyRefusal{"a tab inside the key", "Example\tPerson", TopicKeyRuleControlOrFormat},
+		TopicKeyRefusal{"a newline inside the key", "Example\nPerson", TopicKeyRuleControlOrFormat},
+		// U+0085 is White_Space and Cc: trimmed at the ends, refused
+		// inside.
+		TopicKeyRefusal{"U+0085 next line inside the key", "Example\u0085Person", TopicKeyRuleControlOrFormat},
+		// U+200B is not White_Space, so a key of only U+200B is not
+		// empty after trimming.
+		TopicKeyRefusal{"U+200B alone is not trimmed to empty", "\u200b", TopicKeyRuleControlOrFormat},
+		// U+00AD soft hyphen is Cf, not White_Space.
+		TopicKeyRefusal{"a leading U+00AD soft hyphen is not trimmed", "\u00ad" + TopicKeyPlaceholder, TopicKeyRuleControlOrFormat},
+		TopicKeyRefusal{"U+0000 with surrounding White_Space", " " + TopicKeyPlaceholder + "\u0000\u00a0", TopicKeyRuleControlOrFormat},
+	)
+}
+
+// ---------------------------------------------------------------------
+// Deny-set literals
+// ---------------------------------------------------------------------
+
+// AllTopicFixtureLiterals enumerates this file's distinctive key
+// spellings for the SR-10.1 deny-set: the placeholder spellings, the
+// accented spellings and the sharp-s street word's spellings. Never a
+// lone character, an invisible character, an escape-only string, a
+// rule text, a parameter label or a short common word.
+var AllTopicFixtureLiterals = []string{
+	TopicKeyPlaceholder,
+	TopicKeyPlaceholderUpper,
+	TopicKeyPlaceholderLower,
+	TopicKeyAccented,
+	TopicKeyAccentedDecomposed,
+	TopicKeyAccentedUpper,
+	TopicKeyAccentedUpperDecomposed,
+	TopicKeyAccentedFolded,
+	TopicKeySharpS,
+	TopicKeySharpSUpper,
+	TopicKeySharpSCapital,
+}
