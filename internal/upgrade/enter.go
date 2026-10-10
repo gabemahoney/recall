@@ -8,8 +8,11 @@
 //     corpus counting per D8 (total = items + chunks).
 //   - enumerator.go   — deterministic keyset-paged cursor over items
 //     then chunks in stable ID order, resumable via
-//     SeekTo(done).
+//     ResumeAfter(saved resume key), or SeekTo(done) for a row
+//     saved without one.
 //   - reembed.go      — (Task 2) batched re-embed loop.
+//   - coverage.go     — the pre-flip coverage check: re-embeds any
+//     entry in the pass left with no vector under the target (b.7qq).
 //   - flip.go         — (Task 3) atomic flip + deferred deletion +
 //     startup orphan cleanup + cancellation of a pending upgrade
 //     whose config was reverted (CancelPendingUpgrade).
@@ -49,11 +52,13 @@ type StateReader interface {
 }
 
 // StateWriter is the write surface EnterUpgradeMode uses to publish the
-// durable entry record (in_progress=true, target model, done, total)
-// in one statement. Satisfied by *availability.UpgradeStateSQLWriter.
-// The flip transaction clears the row through a distinct code path.
+// durable entry record (in_progress=true, target model, done, total,
+// and on a keyed resume the resume key) in one statement. Satisfied by
+// *availability.UpgradeStateSQLWriter. The flip transaction clears the
+// row through a distinct code path.
 type StateWriter interface {
 	SetInProgressFor(targetModelID string, done, total int) error
+	SetInProgressAt(targetModelID string, done, total int, resume availability.UpgradeResumeKey) error
 }
 
 // EntryResult is the observable state after EnterUpgradeMode returns.
@@ -68,9 +73,14 @@ type StateWriter interface {
 // the normal post-upgrade write path.
 type EntryResult struct {
 	// Done is the durable progress counter after this call: 0 on a
-	// fresh entry, preserved-from-prior-run on resume. Capped at Total
-	// defensively so a shrunk corpus (item deletes between runs) cannot
-	// yield Done > Total, which would trip acceptance rendering.
+	// fresh entry. On a resume with a saved resume key it is recounted:
+	// the entries within the snapshot caps at or below the key, i.e.
+	// the ones already re-embedded that still exist, so Total - Done is
+	// exactly what the enumerator has left. On a resume without a key
+	// (a row saved before the key existed) it is preserved from the
+	// prior run, capped at Total defensively so a shrunk corpus (item
+	// deletes between runs) cannot yield Done > Total, which would trip
+	// acceptance rendering.
 	Done int
 
 	// Total is items+chunks within the snapshot caps (D8). Recomputed
@@ -80,14 +90,23 @@ type EntryResult struct {
 
 	// Resumed is true when the durable row was already in_progress with
 	// Done > 0 toward this entry's target — an interrupted prior
-	// upgrade. Callers may log the difference; behaviourally it is the
-	// same start-from-Done path.
+	// upgrade. Callers may log the difference; behaviourally the
+	// enumerator is positioned the same way either way (HasResumeKey
+	// below), a fresh entry being the start of the stream.
 	Resumed bool
 
 	// MaxItemID / MaxChunkID bound the enumerator. Zero means the
 	// corresponding table is empty at entry.
 	MaxItemID  int64
 	MaxChunkID int64
+
+	// HasResumeKey reports a resume from a saved resume key (b.7qq):
+	// the caller positions the enumerator with ResumeAfter(ResumeKey).
+	// False on a fresh entry (start of the stream) and on a resume of a
+	// row saved without a key, which the caller positions with
+	// SeekTo(Done) instead.
+	HasResumeKey bool
+	ResumeKey    availability.UpgradeResumeKey
 }
 
 // EnterUpgradeMode records durable entry into upgrade mode toward
@@ -103,15 +122,21 @@ type EntryResult struct {
 //   - Resume (in-progress row with Done > 0 whose recorded target is
 //     targetModelID, or a legacy row that records no target): total is
 //     recomputed against the current corpus, so the status surface
-//     reflects new arrivals immediately; done is preserved (capped at
-//     total). A legacy row's progress is taken to be toward
-//     targetModelID; the caller (Run, stage 0) has already reset it
-//     when the partial vectors say otherwise.
+//     reflects new arrivals immediately. With a saved resume key
+//     (b.7qq) the key is kept and done is recounted as the entries
+//     within the caps at or below it — the re-embedded entries that
+//     still exist — so entries deleted between runs drop out of both
+//     done and total. Without a key (a row saved before the key
+//     existed) done is preserved (capped at total) and the caller
+//     falls back to the positional SeekTo. A legacy row's progress is
+//     taken to be toward targetModelID; the caller (Run, stage 0) has
+//     already reset it when the partial vectors say otherwise.
 //   - Empty corpus: total = 0 is written verbatim and the caller
 //     proceeds straight to the flip — no enumeration, no re-embed
 //     work.
 //
-// Every entry writes the row through writer.SetInProgressFor, so the
+// Every entry writes the row through writer.SetInProgressFor (or, on a
+// keyed resume, writer.SetInProgressAt, which keeps the key), so the
 // target is recorded in the same statement that sets in_progress
 // (b.uei) — a legacy row becomes a recorded one at its first entry.
 //
@@ -170,8 +195,18 @@ func EnterUpgradeMode(
 	resumed := false
 	ownProgress := row.TargetModelID == "" || row.TargetModelID == targetModelID
 	if row.InProgress && row.Done > 0 && ownProgress {
-		done = row.Done
 		resumed = true
+		if row.HasResumeKey {
+			// Counted after total, so a delete racing the two counts can
+			// only make done smaller, never make done == total while an
+			// entry above the key remains.
+			done, err = countAtOrBelowKey(ctx, db, row.ResumeKey, maxItemID, maxChunkID)
+			if err != nil {
+				return EntryResult{}, err
+			}
+		} else {
+			done = row.Done
+		}
 		if done > total {
 			// Defensive cap — corpus shrank between runs (item deletes).
 			// Trimming keeps the status renderer honest; the flip path
@@ -182,16 +217,44 @@ func EnterUpgradeMode(
 		}
 	}
 
-	if err := writer.SetInProgressFor(targetModelID, done, total); err != nil {
+	keyed := resumed && row.HasResumeKey
+	if keyed {
+		err = writer.SetInProgressAt(targetModelID, done, total, row.ResumeKey)
+	} else {
+		err = writer.SetInProgressFor(targetModelID, done, total)
+	}
+	if err != nil {
 		return EntryResult{}, fmt.Errorf("upgrade.EnterUpgradeMode: write state: %w", err)
 	}
-	return EntryResult{
+	res := EntryResult{
 		Done:       done,
 		Total:      total,
 		Resumed:    resumed,
 		MaxItemID:  maxItemID,
 		MaxChunkID: maxChunkID,
-	}, nil
+	}
+	if keyed {
+		res.HasResumeKey = true
+		res.ResumeKey = row.ResumeKey
+	}
+	return res, nil
+}
+
+// countAtOrBelowKey counts the entries within the snapshot caps at or
+// below the resume key: the items with id <= min(key.ItemID, maxItemID)
+// plus the chunks with id <= min(key.ChunkID, maxChunkID). Those are the
+// entries already re-embedded that still exist; the rest of the pass is
+// what the enumerator emits after ResumeAfter(key).
+func countAtOrBelowKey(ctx context.Context, db *sql.DB, key availability.UpgradeResumeKey, maxItemID, maxChunkID int64) (int, error) {
+	items, err := countIDsLE(ctx, db, "items", min(key.ItemID, maxItemID))
+	if err != nil {
+		return 0, err
+	}
+	chunks, err := countIDsLE(ctx, db, "chunks", min(key.ChunkID, maxChunkID))
+	if err != nil {
+		return 0, err
+	}
+	return items + chunks, nil
 }
 
 // selectMaxID returns MAX(id) for a table, treating an empty table

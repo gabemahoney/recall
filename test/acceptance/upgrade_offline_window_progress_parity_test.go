@@ -71,8 +71,8 @@ import (
 const (
 	// progressParityCorpusSize = 65 forces three D1 batches (default
 	// cap = 32; 65+1 chunk = 66 entries = 32+32+2). Two intermediate
-	// SetInProgress commits (32, 66) and (64, 66) between the entry
-	// SetInProgress(0, 66) and the terminal SetInProgress(66, 66) —
+	// progress commits (32, 66) and (64, 66) between the entry's
+	// (0, 66) and the terminal (66, 66) —
 	// gives the two-instant progress-advance property enough room
 	// even when the CLI subprocess's ~500ms cold-start eats one of
 	// the intermediate windows.
@@ -153,7 +153,7 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 
 	// -----------------------------------------------------------------
 	// Wait for the FIRST observable in-progress snapshot. The engine's
-	// SetInProgress(0, Total) at entry is what we're waiting for —
+	// entry row (0, Total) is what we're waiting for —
 	// once InProgress=true, T1 can fire.
 	// -----------------------------------------------------------------
 	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {

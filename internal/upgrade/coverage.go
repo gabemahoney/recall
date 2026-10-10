@@ -1,0 +1,259 @@
+package upgrade
+
+// Pre-flip coverage check (b.7qq).
+//
+// # Why
+//
+// The flip makes the target the active model and the deferred deletion
+// then removes every vector under the old one. An entry of the pass
+// that has no vector under the target at that point is left with no
+// vector at all: it silently drops out of semantic and hybrid recall.
+// The resume key (enumerator.go) keeps the re-embed pass itself from
+// skipping entries, but the pass being done with every entry at or
+// below the key does not mean each of them still has a target vector.
+// This check is the safety net in front of the irreversible deletion.
+// It re-embeds, under the target, every entry within the snapshot caps
+// that still exists and has no target vector.
+//
+// It catches what the keyed pass cannot:
+//
+//   - A resume of a row saved before the resume key existed. Its
+//     positional SeekTo skips entries when entries below the saved
+//     position were deleted (or items created) between runs, and the
+//     first key the resumed pass saves then sits above the skipped
+//     entries.
+//   - An entry whose target vector was deleted after it was
+//     re-embedded. An edit propagated during the window deletes the
+//     edited item's vectors under every model (store.PropagateEdit)
+//     and the item keeps its ID, so it sits below the resume key with
+//     no target vector.
+//
+// # Known gaps
+//
+//   - An item edited after the check lists the target's vectors and
+//     before the flip commits loses its target vector after the check
+//     has looked, and can be left with no vector after the flip.
+//   - Entries created after the caps were captured are outside the pass
+//     and outside this check, as they are outside the re-embed loop.
+//
+// # Cost
+//
+// One pass over the target's vector keys (store.EmbeddingIDsByModel),
+// one keyset walk over the IDs of the pass's items and chunks, and only
+// for the entries found missing a read of their text and the Embed
+// calls. A complete pass reads no text into Go and makes no Embed call.
+// The ID is the rowid, so the walk still visits each row's table page,
+// but it never copies a text out, nor reads a text's overflow pages.
+//
+// # Crash safety
+//
+// The check writes vectors only, through the same idempotent
+// WriteUpgradeEmbeddings batches as the re-embed loop, and no progress:
+// a crash or halt during it leaves the durable row as the re-embed loop
+// left it, and the next run's check finds whatever is still missing.
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// CoverageStore is the store surface CoverMissing needs: the IDs of the
+// items and chunks with a vector under the target, and the upgrade-side
+// vector write path. Satisfied by *store.Store.
+type CoverageStore interface {
+	UpgradeEmbeddingsWriter
+	EmbeddingIDsByModel(ctx context.Context, modelID string) (items, chunks []int64, err error)
+}
+
+// Compile-time assertion.
+var _ CoverageStore = (*store.Store)(nil)
+
+// CoverageConfig bundles the inputs to CoverMissing. Every field is
+// required except BatchSize (defaults to DefaultBatchSize, clamped to
+// MaxBatchSize) and the snapshot caps (zero means the table was empty
+// at entry).
+type CoverageConfig struct {
+	// DB is the store handle the check reads the items' and chunks'
+	// IDs, and the missing entries' text, through.
+	DB *sql.DB
+
+	// Store lists the target model's vector IDs and writes the
+	// re-embedded entries' vectors.
+	Store CoverageStore
+
+	// Embedder is bound to the target model, as for ReEmbed.
+	Embedder Embedder
+
+	// NewModelID is the upgrade's target model.
+	NewModelID string
+
+	// MaxItemID / MaxChunkID are this run's snapshot caps
+	// (EntryResult): the pass the check covers.
+	MaxItemID  int64
+	MaxChunkID int64
+
+	// Done / Total are the durable progress, reported by a HaltError
+	// only; the check never writes progress.
+	Done  int
+	Total int
+
+	// BatchSize caps the per-Embed batch, as ReEmbedConfig.BatchSize.
+	BatchSize int
+}
+
+// coverageKind is one kind of entry in the pass, as the check walks it:
+// the table its entries live in, the column holding the text they are
+// embedded from (D3: a chunk's stored chunk_text, as the enumerator
+// reads), the kind's snapshot cap, and the sorted IDs with a target
+// vector.
+type coverageKind struct {
+	kind    EntryKind
+	table   string
+	textCol string
+	maxID   int64
+	have    []int64
+}
+
+// CoverMissing re-embeds, under cfg.NewModelID, every item and chunk
+// within the snapshot caps that has no vector under it, and returns how
+// many it re-embedded. The engine runs it after the re-embed pass and
+// before the flip, so every entry of the pass that still exists when
+// the check walks it has a vector under the target (see the file
+// comment for the gaps).
+//
+// It walks the pass's IDs in the enumerator's order (items, then
+// chunks, each ascending) in keyset pages, reads the text of only the
+// entries with no target vector, and re-embeds those in batches that
+// may span the item / chunk boundary.
+//
+// An Embed failure returns a *HaltError carrying cfg.Done / cfg.Total;
+// any other failure returns a plain error. Batches committed before a
+// failure stay committed (each is its own transaction, as in ReEmbed).
+func CoverMissing(ctx context.Context, cfg CoverageConfig) (int, error) {
+	if cfg.DB == nil {
+		return 0, fmt.Errorf("upgrade.CoverMissing: nil DB")
+	}
+	if cfg.Store == nil {
+		return 0, fmt.Errorf("upgrade.CoverMissing: nil Store")
+	}
+	if cfg.Embedder == nil {
+		return 0, fmt.Errorf("upgrade.CoverMissing: nil Embedder")
+	}
+	if cfg.NewModelID == "" {
+		return 0, fmt.Errorf("upgrade.CoverMissing: empty NewModelID")
+	}
+	batchSize := clampBatchSize(cfg.BatchSize)
+
+	haveItems, haveChunks, err := cfg.Store.EmbeddingIDsByModel(ctx, cfg.NewModelID)
+	if err != nil {
+		return 0, fmt.Errorf("upgrade.CoverMissing: list vectors under %q: %w", cfg.NewModelID, err)
+	}
+
+	covered := 0
+	batch := make([]CorpusEntry, 0, batchSize)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := embedAndWrite(ctx, cfg.Embedder, cfg.Store, cfg.NewModelID, batch, cfg.Done, cfg.Total); err != nil {
+			if IsHalt(err) {
+				return err
+			}
+			return fmt.Errorf("upgrade.CoverMissing: %w", err)
+		}
+		covered += len(batch)
+		batch = batch[:0]
+		return nil
+	}
+	for _, k := range []coverageKind{
+		{kind: EntryKindItem, table: "items", textCol: "text", maxID: cfg.MaxItemID, have: haveItems},
+		{kind: EntryKindChunk, table: "chunks", textCol: "chunk_text", maxID: cfg.MaxChunkID, have: haveChunks},
+	} {
+		var cursor int64
+		for {
+			if err := ctx.Err(); err != nil {
+				return covered, fmt.Errorf("upgrade.CoverMissing: context: %w", err)
+			}
+			ids, err := pageIDs(ctx, cfg.DB, k.table, cursor, k.maxID, DefaultPageSize)
+			if err != nil {
+				return covered, fmt.Errorf("upgrade.CoverMissing: %w", err)
+			}
+			if len(ids) == 0 {
+				break
+			}
+			cursor = ids[len(ids)-1]
+			missing := slices.DeleteFunc(ids, func(id int64) bool {
+				_, found := slices.BinarySearch(k.have, id)
+				return found
+			})
+			if len(missing) == 0 {
+				continue
+			}
+			entries, err := loadCoverageEntries(ctx, cfg.DB, k, missing)
+			if err != nil {
+				return covered, fmt.Errorf("upgrade.CoverMissing: %w", err)
+			}
+			for _, ce := range entries {
+				batch = append(batch, ce)
+				if len(batch) == batchSize {
+					if err := flush(); err != nil {
+						return covered, err
+					}
+				}
+			}
+		}
+	}
+	if err := flush(); err != nil {
+		return covered, err
+	}
+	return covered, nil
+}
+
+// pageIDs returns, ascending, up to limit IDs from table above cursor
+// and at or below maxID: one keyset page of the check's ID-only walk.
+// table is one of the fixed names in CoverMissing, never input.
+func pageIDs(ctx context.Context, db *sql.DB, table string, cursor, maxID int64, limit int) ([]int64, error) {
+	rows, err := db.QueryContext(ctx,
+		fmt.Sprintf("SELECT id FROM %s WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?", table),
+		cursor, maxID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("%s id page: %w", table, err)
+	}
+	defer rows.Close()
+	ids := make([]int64, 0, limit)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("%s id scan: %w", table, err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s id rows: %w", table, err)
+	}
+	return ids, nil
+}
+
+// loadCoverageEntries reads the entries of k with the given IDs (at
+// most one ID page), ascending, with the text they are re-embedded
+// from. An ID deleted since its page was read is simply absent.
+func loadCoverageEntries(ctx context.Context, db *sql.DB, k coverageKind, ids []int64) ([]CorpusEntry, error) {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := db.QueryContext(ctx,
+		fmt.Sprintf("SELECT id, %s, source, scope FROM %s WHERE id IN (%s) ORDER BY id ASC",
+			k.textCol, k.table, strings.TrimPrefix(strings.Repeat(",?", len(ids)), ",")),
+		args...)
+	if err != nil {
+		return nil, fmt.Errorf("load missing %ss: %w", k.kind, err)
+	}
+	defer rows.Close()
+	return scanCorpusEntries(rows, k.kind, len(ids))
+}

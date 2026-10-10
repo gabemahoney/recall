@@ -33,7 +33,7 @@ package acceptance
 //
 // The engine's D1 batch cap is 32 (DefaultBatchSize). A corpus of
 // 40 items + 1 aggregate chunk = 41 entries forces exactly two
-// batches; the intermediate SetInProgress(32, 41) commit is what
+// batches; the intermediate progress commit at (32, 41) is what
 // makes the "monotonic and non-degenerate" clause observable
 // without wall-clock racing.
 //

@@ -7,8 +7,11 @@ package store
 // model ID; vectors are 1024-dim; embedding writes never touch the
 // canonical items table; the active-model row is a singleton; a
 // re-embed replaces rather than duplicates; DeleteEmbedding cleans the
-// vec0 row. It also pins the one sqlite-vec internal recall reads: the
-// vec0 rowids shadow table KNNSearch's candidate filter depends on (b.xtx).
+// vec0 row; EmbeddingIDsByModel lists, ascending and split by kind,
+// exactly the IDs with a vector under one model (the upgrade's pre-flip
+// coverage check, b.7qq). It also pins the one sqlite-vec internal
+// recall reads: the vec0 rowids shadow table that KNNSearch's candidate
+// filter (b.xtx) and EmbeddingIDsByModel (b.7qq) depend on.
 //
 // Helpers here are file-local and suffixed `Vec` to avoid colliding
 // with parallel test files in the same package (schema_test.go uses
@@ -21,6 +24,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
 
 	"github.com/gabemahoney/recall/internal/coretype"
 )
@@ -168,18 +173,23 @@ func readVecEmbedding(t *testing.T, s *Store, rowKey string) []float32 {
 // -----------------------------------------------------------------------------
 
 // TestVec0RowidsShadowTableMirrorsRowKeys pins the sqlite-vec internal
-// that KNNSearch's candidate filter reads (b.xtx). KNNSearch drops every
-// candidate key absent from embeddings_rowids.id before handing the set to
-// vec0, because vec0 v0.1.6 returns an empty KNN, with no error, when one
-// key in its IN-set has no row. That is only correct while the shadow
+// that KNNSearch's candidate filter (b.xtx) and EmbeddingIDsByModel
+// (b.7qq) read. KNNSearch drops every candidate key absent from
+// embeddings_rowids.id before handing the set to vec0, because vec0
+// v0.1.6 returns an empty KNN, with no error, when one key in its
+// IN-set has no row; EmbeddingIDsByModel lists a model's vectors from
+// the same column, so the upgrade's pre-flip coverage check sees which
+// entries still need a vector. Both are only correct while the shadow
 // table holds exactly the live row_keys, including after a replace, a
 // write under another model, and a delete. If a sqlite-vec upgrade
 // renames the table or column, or stops keeping it in step, this test
-// fails before the KNN starts dropping or blanking results.
+// fails before the KNN starts dropping or blanking results, or the
+// coverage check starts missing entries.
 func TestVec0RowidsShadowTableMirrorsRowKeys(t *testing.T) {
-	const dependency = "b.xtx: store.KNNSearch filters candidate keys through sqlite-vec's " +
-		"vec0 shadow table embeddings_rowids, whose id column must hold exactly the " +
-		"embeddings.row_key values; rework that filter before changing sqlite-vec"
+	const dependency = "b.xtx, b.7qq: store.KNNSearch filters candidate keys, and " +
+		"store.EmbeddingIDsByModel lists a model's vectors, through sqlite-vec's vec0 " +
+		"shadow table embeddings_rowids, whose id column must hold exactly the " +
+		"embeddings.row_key values; rework both before changing sqlite-vec"
 	s, ctx := openVecStore(t)
 	a := seedItemVec(t, s, ctx, "rowids-a", "rowids a")
 	b := seedItemVec(t, s, ctx, "rowids-b", "rowids b")
@@ -764,4 +774,95 @@ func TestHasEmbedding_IgnoresActiveModel(t *testing.T) {
 	if !has {
 		t.Fatalf("HasEmbedding on stale row = false, want true (HasEmbedding must not filter by active model)")
 	}
+}
+
+// TestEmbeddingIDsByModel_SplitsKindsByModelAscending pins the listing
+// the upgrade's pre-flip coverage check compares the pass against
+// (b.7qq): for one model, exactly the item IDs and the chunk IDs with a
+// vector, each in ascending numeric order (2 before 10, which a row_key
+// order would reverse, and written out of order so an insertion order
+// would too), whether the model is active or not. A vector under
+// another model with the same ID is not listed, nor one under a model
+// whose ID merely ends in ":"+model, which the query's suffix filter
+// lets through and only the decoded model ID tells apart; a model with
+// no vectors lists none. An empty model, a nil store and a row_key that
+// passes the suffix filter but does not decode are errors.
+func TestEmbeddingIDsByModel_SplitsKindsByModelAscending(t *testing.T) {
+	s, ctx := openVecStore(t) // active testModelVec
+	suffixed := "x:" + testModelVecAlt
+	upgrade := func(model string, kind EmbeddingKind, ids ...int64) {
+		t.Helper()
+		var entries []UpgradeEmbedding
+		for _, id := range ids {
+			entries = append(entries, UpgradeEmbedding{
+				Kind: kind, ID: id, Source: testEmbeddingSource, Scope: testEmbeddingScope, Vector: mkVec(0, 1),
+			})
+		}
+		if err := s.WriteUpgradeEmbeddings(ctx, model, entries); err != nil {
+			t.Fatalf("WriteUpgradeEmbeddings(%q, %s %v): %v", model, kind, ids, err)
+		}
+	}
+	for _, id := range []int64{10, 2} {
+		if err := s.WriteEmbedding(ctx, Embedding{
+			ID: id, Kind: EmbeddingKindItem, Source: testEmbeddingSource, Scope: testEmbeddingScope,
+			ModelID: testModelVec, Vector: mkVec(0, 1),
+		}); err != nil {
+			t.Fatalf("WriteEmbedding(item %d): %v", id, err)
+		}
+	}
+	upgrade(testModelVecAlt, EmbeddingKindItem, 10, 9)
+	upgrade(testModelVecAlt, EmbeddingKindChunk, 10, 2, 9, 3)
+	upgrade(suffixed, EmbeddingKindItem, 7)
+	upgrade(suffixed, EmbeddingKindChunk, 4)
+
+	for _, tc := range []struct {
+		name                  string
+		model                 string
+		wantItems, wantChunks []int64
+	}{
+		{"the active model: items only", testModelVec, []int64{2, 10}, nil},
+		{"the upgrade's target, not the model whose ID ends in it", testModelVecAlt, []int64{9, 10}, []int64{2, 3, 9, 10}},
+		{"a model ID holding a colon", suffixed, []int64{7}, []int64{4}},
+		{"a model with no vectors: none", "test-model/none", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, chunks, err := s.EmbeddingIDsByModel(ctx, tc.model)
+			if err != nil {
+				t.Fatalf("EmbeddingIDsByModel(%q): %v", tc.model, err)
+			}
+			if !slices.Equal(items, tc.wantItems) || !slices.Equal(chunks, tc.wantChunks) {
+				t.Errorf("EmbeddingIDsByModel(%q) = items %v chunks %v; want items %v chunks %v",
+					tc.model, items, chunks, tc.wantItems, tc.wantChunks)
+			}
+		})
+	}
+
+	t.Run("refused", func(t *testing.T) {
+		// A store holding one row_key under the target whose ID does
+		// not decode.
+		bad, _ := openVecStore(t)
+		blob, err := sqlitevec.SerializeFloat32(mkVec(0, 1))
+		if err != nil {
+			t.Fatalf("serialize vector: %v", err)
+		}
+		if _, err := bad.DB().ExecContext(ctx,
+			`INSERT INTO embeddings (row_key, source, scope, kind, model_id, embedding) VALUES (?, ?, ?, 'item', ?, ?)`,
+			"item:x9:"+testModelVecAlt, testEmbeddingSource, testEmbeddingScope, testModelVecAlt, blob); err != nil {
+			t.Fatalf("insert undecodable row_key: %v", err)
+		}
+		for _, tc := range []struct {
+			name  string
+			s     *Store
+			model string
+		}{
+			{"empty model", s, ""},
+			{"nil store", nil, testModelVec},
+			{"undecodable row_key under the model", bad, testModelVecAlt},
+		} {
+			if items, chunks, err := tc.s.EmbeddingIDsByModel(ctx, tc.model); err == nil {
+				t.Errorf("%s: EmbeddingIDsByModel(%q) = items %v chunks %v, nil; want an error",
+					tc.name, tc.model, items, chunks)
+			}
+		}
+	})
 }

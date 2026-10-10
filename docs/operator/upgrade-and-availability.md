@@ -138,7 +138,20 @@ While the upgrade is running:
   reconnect after the upgrade completes, the gap-repair pass runs automatically
   and fills in any messages that arrived at Slack during the outage.
 
-Expected downtime is proportional to corpus size and backend throughput.
+Just before switching to the new model, serve checks that every item and
+chunk has a vector under it and re-embeds any that does not, such as a
+message whose edit was applied during the window. Only when it re-embedded
+some does it log, to `serve.log`:
+
+```
+recall serve: upgrade engine: coverage check re-embedded entries that had no vector under "<new>" (count=N)
+```
+
+No action is needed.
+
+Expected downtime is proportional to corpus size and backend throughput. It
+includes that check, which walks the IDs of the whole corpus once more and
+re-embeds only what is missing.
 
 ### Completion
 
@@ -178,7 +191,16 @@ If `recall serve` is stopped mid-upgrade and started again with
   ```
   recall serve: startup routing: resume interrupted upgrade (in-progress, done=N, total=M, ...)
   ```
-- The upgrade resumes from the recorded progress (not from zero).
+  and, when `N` is above 0, the upgrade engine then logs:
+  ```
+  recall serve: upgrade engine: resuming (done=D/T, old="<old>", new="<new>")
+  ```
+- The upgrade resumes from the first item or chunk not yet re-embedded, not
+  from zero, even if messages were deleted in the meantime.
+- The routing line shows the progress saved before the restart. The engine's
+  line counts only the re-embedded items and chunks that still exist, so `D`
+  can be lower than `N` when messages were deleted in the meantime.
+  `recall status` shows the engine's count from then on.
 - The service stays offline (`not_operational`) until the upgrade completes.
 
 This holds across any number of restarts. The operator does not need to take

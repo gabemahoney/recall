@@ -39,6 +39,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
 )
@@ -157,6 +158,72 @@ func (s *Store) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entr
 		return fmt.Errorf("store.WriteUpgradeEmbeddings: commit: %w", err)
 	}
 	return nil
+}
+
+// EmbeddingIDsByModel returns the IDs of the items and of the chunks
+// that have a vector under modelID, each in ascending order. The
+// upgrade engine's pre-flip coverage check (b.7qq) compares them with
+// the entries in the re-embed pass, to find any that would be left
+// with no vector once the flip's deferred deletion removes the old
+// model's.
+//
+// # Cost
+//
+// One pass over vec0's row-key shadow table, embeddings_rowids: a plain
+// SQLite table holding exactly the live row_keys, the same table
+// KNNSearch's candidate filter reads (b.xtx; the dependency is pinned
+// by TestVec0RowidsShadowTableMirrorsRowKeys). Not the embeddings table
+// itself: vec0 answers a query on it with a full scan whatever the
+// WHERE clause, and resolves each column of each row with lookups of
+// its own (for a partition column such as kind, a statement prepared
+// and finalized per row).
+//
+// The kind, ID and model come from decoding each row_key
+// (kind:id:model_id) through parseEmbeddingRowKey, the one decoding
+// site. The SQL suffix test only narrows the keys read into Go; the
+// decoded model_id decides, so a model ID that merely ends in
+// ":"+modelID is not mistaken for it. A row_key that passes the suffix
+// test but does not decode is an error. Memory is one int64 per
+// returned vector.
+func (s *Store) EmbeddingIDsByModel(ctx context.Context, modelID string) (items, chunks []int64, err error) {
+	if s == nil || s.db == nil {
+		return nil, nil, fmt.Errorf("store.EmbeddingIDsByModel: nil store")
+	}
+	if modelID == "" {
+		return nil, nil, fmt.Errorf("store.EmbeddingIDsByModel: empty modelID")
+	}
+	suffix := ":" + modelID
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT r.id FROM embeddings_rowids AS r WHERE substr(r.id, -length(?)) = ?`, suffix, suffix)
+	if err != nil {
+		return nil, nil, fmt.Errorf("store.EmbeddingIDsByModel: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rk string
+		if err := rows.Scan(&rk); err != nil {
+			return nil, nil, fmt.Errorf("store.EmbeddingIDsByModel: scan: %w", err)
+		}
+		kind, id, mid, err := parseEmbeddingRowKey(rk)
+		if err != nil {
+			return nil, nil, fmt.Errorf("store.EmbeddingIDsByModel: %w", err)
+		}
+		if mid != modelID {
+			continue
+		}
+		// parseEmbeddingRowKey accepts only the two kinds.
+		if kind == EmbeddingKindItem {
+			items = append(items, id)
+		} else {
+			chunks = append(chunks, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("store.EmbeddingIDsByModel: rows: %w", err)
+	}
+	slices.Sort(items)
+	slices.Sort(chunks)
+	return items, chunks, nil
 }
 
 // DeleteEmbeddingsByModel removes every embedding row tagged with the
