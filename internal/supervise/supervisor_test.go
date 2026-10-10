@@ -191,16 +191,22 @@ func supWaitRelaunchLogged(t *testing.T, h *testkit.SupervisorHarness, exit supL
 	}
 }
 
-// supRequireFirstRelaunchLogged checks the first relaunch of child's
-// launch pid from the supervisor log (Epic 3 AC 1, SR-16.2): the exit is
-// logged with the production first delay as its backoff, and the launch
-// follows within that backoff plus supRelaunchSlack of reading the exit
-// line. It returns the relaunch's pid.
-func supRequireFirstRelaunchLogged(t *testing.T, h *testkit.SupervisorHarness, child string, pid int) int {
+// supRequireFirstRelaunchLogged checks from the supervisor log the
+// relaunch after child's launch running exits, running being its record
+// taken while it ran (Epic 3 AC 1, SR-16.2): the exit is logged with the
+// backoff for one failure more than running's consecutive failures, and
+// the launch follows within that backoff plus supRelaunchSlack of reading
+// the exit line. It returns the relaunch's pid. The backoff is the
+// production first delay unless running's launch came after a failed one,
+// such as a sidecar launch refused because a parallel test process took
+// its picked port: only an operator restart or an exit after a healthy
+// run resets the count.
+func supRequireFirstRelaunchLogged(t *testing.T, h *testkit.SupervisorHarness, child string, running supervise.ChildState) int {
 	t.Helper()
-	exit := supWaitExitLogged(t, h, child, pid, supRelaunchBound)
-	if exit.backoff != supervise.FirstRestartDelay {
-		t.Errorf("supervisor logged backoff %s after %s pid %d exited, want the production first delay %s", exit.backoff, child, pid, supervise.FirstRestartDelay)
+	exit := supWaitExitLogged(t, h, child, running.PID, supRelaunchBound)
+	if want := supervise.DefaultRestartPolicy.Delay(running.ConsecutiveFailures + 1); exit.backoff != want {
+		t.Errorf("supervisor logged backoff %s after %s pid %d exited with %d earlier consecutive failures, want %s (the production first delay is %s)",
+			exit.backoff, child, running.PID, running.ConsecutiveFailures, want, supervise.FirstRestartDelay)
 	}
 	return supWaitRelaunchLogged(t, h, exit)
 }
@@ -292,10 +298,16 @@ func TestSupervisorRelaunchesKilledServe(t *testing.T) {
 	t.Parallel()
 	h := testkit.NewSupervisorHarness(t)
 	sup, first := supStartRunning(t, h)
+	// serve's launch is never held back for a port (only a sidecar's is),
+	// so its first relaunch must come after the production first delay.
+	if first.ConsecutiveFailures != 0 {
+		t.Fatalf("serve running with consecutive_failures %d before the kill; want 0, so the first relaunch's backoff is the production first delay %s",
+			first.ConsecutiveFailures, supervise.FirstRestartDelay)
+	}
 
 	killedAt := time.Now()
 	h.KillFake(first.PID)
-	relaunched := supRequireFirstRelaunchLogged(t, h, supervise.ChildServe, first.PID)
+	relaunched := supRequireFirstRelaunchLogged(t, h, supervise.ChildServe, first)
 	second := h.WaitServe("relaunched as the logged pid", supRelaunchBound, func(cs supervise.ChildState) bool {
 		return cs.PID == relaunched
 	})

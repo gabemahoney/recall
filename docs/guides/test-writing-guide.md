@@ -796,7 +796,15 @@ binds or dials port 8080 or 8081.
   the test caused, and the expected backoff delay is
   `DefaultRestartPolicy.Delay` of the whole `ConsecutiveFailures`, since
   a refusal lengthens the delay like any failure
-  (`TestSupervisorRelaunchesKilledSidecarLeavingServe`). A case that
+  (`TestSupervisorRelaunchesKilledSidecarLeavingServe`). A refused first
+  launch also makes the next launch a counted relaunch, and its failure
+  stays in `ConsecutiveFailures` after the sidecar is ready
+  ([supervisor.md — Restart policy and child states](../architecture/supervisor.md#6-restart-policy-and-child-states)).
+  So a test measures `RestartsLastHour` and the first relaunch's delay
+  from the `WaitAllRunning` record, never from zero: it asserts
+  `RestartsLastHour` deltas, and `supRequireFirstRelaunchLogged` takes
+  the running record and expects
+  `DefaultRestartPolicy.Delay(running.ConsecutiveFailures+1)`. A case that
   holds the port shows the count skips the refusals. To have the first
   launches refused, the test binds `127.0.0.1:0` and configures that
   port (`TestSupervisorRun_ChunkerNeverLaunchedWithoutDevice`). To have
@@ -810,7 +818,12 @@ binds or dials port 8080 or 8081.
   `127.0.0.1`, not a wildcard. The check before a launch counts a
   listener on any address (`supervise.PortListening`), while readiness
   counts only one `127.0.0.1` reaches, so the relaunch is refused and
-  the running sidecar stays ready until the kill.
+  the running sidecar stays ready until the kill. To have only a
+  harness's first launch refused, the test starts it with
+  `restartStartAll` (same file): it holds the port the same way from
+  before `StartSupervisor` until the `port_conflict` record, then
+  releases it and waits for `WaitAllRunning`, taking fresh ports if
+  another process already holds the picked one.
 - **A database opened by hand sets `busy_timeout` first.** Test code
   that opens recall's database with its own DSN rather than `store.Open`
   (such as `rawOpenMigratedTo` in `internal/store/schema_test.go` or

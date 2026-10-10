@@ -14,8 +14,12 @@ package supervise_test
 //     device mode or device; a relaunch refused because another process
 //     holds its port is counted among those failures and in the delay,
 //     but is none of the sidecar's own (a case holds the port across a
-//     relaunch); serve and the other sidecar keep their PIDs throughout
-//     and serve is never signalled or relaunched;
+//     relaunch); a first launch so refused makes the launch after it a
+//     relaunch and leaves its failure in the count, so the restarts and
+//     the delay are measured from the record before the kill (a case
+//     holds the port when the supervisor starts); serve and the other
+//     sidecar keep their PIDs throughout and serve is never signalled or
+//     relaunched;
 //   - a supervisor SIGKILLed while the sidecars run is replaced by one
 //     that adopts them: no second sidecar launch, never recorded as a
 //     port conflict or not started, serve's PID unchanged, each sidecar's
@@ -23,19 +27,22 @@ package supervise_test
 //     a dedicated device) without a new device listing;
 //   - `recall supervise restart embedder|chunker` restarts only that
 //     child: a new PID for it, the same PIDs for serve and the other
-//     sidecar;
+//     sidecar, one restart more than before it (a case holds the port
+//     when the supervisor starts);
 //   - serve relaunched while a sidecar is down (after serve's first
 //     launch) is relaunched at once, never held for the readiness bound,
 //     and its record names that sidecar as missing at that launch.
 //
 // Not here: single instance with sidecars (supervisor_test.go), start
-// order and the readiness bound (sidecar_start_test.go), a sidecar's
-// port held from before the supervisor starts, the restart command's
-// refusal while it is held and the holder never being signalled
-// (sidecar_portconflict_test.go), the CLI's restart argument handling
-// (cmd/recall).
+// order and the readiness bound (sidecar_start_test.go), the
+// port_conflict record of a sidecar whose port is held from before the
+// supervisor starts, the restart command's refusal while it is held and
+// the holder never being signalled (sidecar_portconflict_test.go), the
+// CLI's restart argument handling (cmd/recall).
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"reflect"
 	"strconv"
@@ -101,55 +108,138 @@ func restartRequireUnchanged(t *testing.T, h *testkit.SupervisorHarness, before 
 // listener 127.0.0.1 reaches, so the running sidecar is left alone.
 func restartHoldPort(t *testing.T, h *testkit.SupervisorHarness, child string) net.Listener {
 	t.Helper()
+	l, err := restartListenPort(t, h, child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// restartListenPort is restartHoldPort's listener, with its error
+// returned: before the supervisor starts, another process can hold the
+// port.
+func restartListenPort(t *testing.T, h *testkit.SupervisorHarness, child string) (net.Listener, error) {
 	port := supSidecarPort(h, child)
 	l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.2", strconv.Itoa(port)))
 	if err != nil {
-		t.Fatalf("hold %s's port %d on 127.0.0.2: %v", child, port, err)
+		return nil, fmt.Errorf("hold %s's port %d on 127.0.0.2: %w", child, port, err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
-	return l
+	return l, nil
+}
+
+// restartStartAll makes a harness, starts a supervisor on it and waits
+// until every child runs. With heldAtStart the test holds child's port
+// from before the start until the supervisor refuses child's first
+// launch, as when a parallel test process takes the picked port first:
+// the launch after the refusal is counted as a relaunch, and the refusal
+// stays in child's consecutive failures, so the returned record starts
+// from both. In every case it requires child's running record to match
+// the launches the supervisor log records as held back: none, no restart
+// and no failure; otherwise one restart and a failure for each.
+func restartStartAll(t *testing.T, child string, heldAtStart bool) (*testkit.SupervisorHarness, *testkit.SupervisorProcess, supervise.State) {
+	t.Helper()
+	h := testkit.NewSupervisorHarness(t)
+	var holder net.Listener
+	if heldAtStart {
+		// Another process can take the picked port before the test holds
+		// it, the race the hold stands in for; the case then takes fresh
+		// ports.
+		deadline := time.Now().Add(supStartupBound)
+		for {
+			l, err := restartListenPort(t, h, child)
+			if err == nil {
+				holder = l
+				break
+			}
+			if !errors.Is(err, syscall.EADDRINUSE) || !time.Now().Before(deadline) {
+				t.Fatal(err)
+			}
+			t.Logf("%v; taking fresh ports", err)
+			h = testkit.NewSupervisorHarness(t)
+		}
+	}
+	sup := h.StartSupervisor()
+	if holder != nil {
+		h.WaitChild(child, "first launch refused while the test holds its port", supStartupBound, func(cs supervise.ChildState) bool {
+			return cs.State == supervise.ChildPortConflict
+		})
+		_ = holder.Close()
+	}
+	st := h.WaitAllRunning(supStartupBound)
+	// The log is read after the state: each launch held back (a port
+	// conflict or no usable device) is logged before the launch after it,
+	// so every one before the running launch is logged by now. Held-back
+	// launches count toward the consecutive failures but not the restarts,
+	// and only the launch after them is a relaunch; with none held back,
+	// the first launch is no relaunch and leaves no failure.
+	cs := st.Children[child]
+	deferred := strings.Count(h.SupervisorLog(), child+" not launched (")
+	if heldAtStart && deferred == 0 {
+		t.Fatalf("supervisor log records no %s launch held back for the port the test held; the held-at-start case shows nothing", child)
+	}
+	wantRestarts := 0
+	if deferred > 0 {
+		wantRestarts = 1
+	}
+	if cs.RestartsLastHour != wantRestarts || cs.ConsecutiveFailures != deferred {
+		t.Fatalf("%s running after %d launches held back: restarts_last_hour %d consecutive_failures %d; want %d and %d",
+			child, deferred, cs.RestartsLastHour, cs.ConsecutiveFailures, wantRestarts, deferred)
+	}
+	return h, sup, st
 }
 
 func TestSupervisorRelaunchesKilledSidecarLeavingServe(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		child string
+		// heldAtStart: the test holds the sidecar's port from before the
+		// supervisor starts until its first launch is refused.
+		heldAtStart bool
 		// held: the test holds the sidecar's port from before the second
 		// kill until the relaunch after it is refused.
 		held bool
 	}{
 		{child: supervise.ChildEmbedder},
 		{child: supervise.ChildChunker},
+		{child: supervise.ChildEmbedder, heldAtStart: true},
+		{child: supervise.ChildChunker, heldAtStart: true},
 		{child: supervise.ChildEmbedder, held: true},
 		{child: supervise.ChildChunker, held: true},
 	}
 	for _, tc := range cases {
 		child, name := tc.child, tc.child
+		if tc.heldAtStart {
+			name += ", port held at start"
+		}
 		if tc.held {
 			name += ", port held at a relaunch"
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			h := testkit.NewSupervisorHarness(t)
-			sup := h.StartSupervisor()
-			before := h.WaitAllRunning(supStartupBound)
+			// The restarts and the first delay are measured from first: a
+			// first launch refused for a held port makes the launch after
+			// it a restart and stays in the consecutive failures.
+			h, sup, before := restartStartAll(t, child, tc.heldAtStart)
 			first := before.Children[child]
 
 			killedAt := time.Now()
 			h.KillFakeOf(child, first.PID)
-			relaunched := supRequireFirstRelaunchLogged(t, h, child, first.PID)
+			relaunched := supRequireFirstRelaunchLogged(t, h, child, first)
 			second := h.WaitChild(child, "relaunched as the logged pid", supRelaunchBound, func(cs supervise.ChildState) bool {
 				return cs.PID == relaunched
 			})
-			if elapsed := time.Since(killedAt); elapsed < supervise.FirstRestartDelay {
-				t.Errorf("%s relaunched %s after the kill; want the production first delay %s", child, elapsed, supervise.FirstRestartDelay)
+			if elapsed, want := time.Since(killedAt), supervise.DefaultRestartPolicy.Delay(first.ConsecutiveFailures+1); elapsed < want {
+				t.Errorf("%s relaunched %s after the kill; want at least the backoff %s for one failure more than the %d before the kill",
+					child, elapsed, want, first.ConsecutiveFailures)
 			}
 			running := h.WaitChildRunning(child, supStartupBound)
 			if running.PID != second.PID {
 				t.Fatalf("%s pid changed again: %d after relaunch, %d running", child, second.PID, running.PID)
 			}
-			if running.RestartsLastHour != 1 || running.LastExit == nil || running.LastExit.Signal != syscall.SIGKILL.String() {
-				t.Errorf("%s after the relaunch: restarts_last_hour %d last_exit %+v; want 1 and a SIGKILL exit", child, running.RestartsLastHour, running.LastExit)
+			if running.RestartsLastHour-first.RestartsLastHour != 1 || running.LastExit == nil || running.LastExit.Signal != syscall.SIGKILL.String() {
+				t.Errorf("%s after the relaunch: restarts_last_hour %d (%d before the kill) last_exit %+v; want 1 more and a SIGKILL exit",
+					child, running.RestartsLastHour, first.RestartsLastHour, running.LastExit)
 			}
 			restartRequireUnchanged(t, h, before, supervise.ChildServe, restartOther(child))
 
@@ -166,15 +256,16 @@ func TestSupervisorRelaunchesKilledSidecarLeavingServe(t *testing.T) {
 				})
 				_ = holder.Close()
 			}
-			// A launch refused for a held port counts toward the consecutive
-			// failures (and so the delay), but is no failure of the sidecar's.
+			// A launch refused for a held port, the first launch included,
+			// counts toward the consecutive failures (and so the delay), but
+			// is no failure of the sidecar's.
 			const failures = 3 // the kill after a short run, the relaunch after it, and that relaunch's quick exit
 			backoff, refused := supWaitSidecarFailures(t, h, child, "backing off after repeated failures", supRelaunchBound+supervise.FirstRestartDelay*2, failures, func(cs supervise.ChildState) bool {
 				return cs.State == supervise.ChildBackoff
 			})
-			if backoff.ConsecutiveFailures-refused != failures || backoff.RestartsLastHour != 2 {
-				t.Errorf("%s in backoff: consecutive_failures %d (%d launches refused for a held port) restarts_last_hour %d; want %d besides the refusals, and 2",
-					child, backoff.ConsecutiveFailures, refused, backoff.RestartsLastHour, failures)
+			if backoff.ConsecutiveFailures-refused != failures || backoff.RestartsLastHour-first.RestartsLastHour != 2 {
+				t.Errorf("%s in backoff: consecutive_failures %d (%d launches refused for a held port) restarts_last_hour %d (%d before the first kill); want %d besides the refusals, and 2 more",
+					child, backoff.ConsecutiveFailures, refused, backoff.RestartsLastHour, first.RestartsLastHour, failures)
 			}
 			if tc.held && refused == 0 {
 				t.Errorf("supervisor log records no %s launch refused for the held port; the held case shows nothing", child)
@@ -320,12 +411,27 @@ func restartRequireAdoption(t *testing.T, opts []testkit.SupervisorConfigOption,
 
 func TestSupervisorRestartSidecar(t *testing.T) {
 	t.Parallel()
-	for _, child := range restartSidecars {
-		t.Run(child, func(t *testing.T) {
+	cases := []struct {
+		child string
+		// heldAtStart: the test holds the sidecar's port from before the
+		// supervisor starts until its first launch is refused.
+		heldAtStart bool
+	}{
+		{child: supervise.ChildEmbedder},
+		{child: supervise.ChildChunker},
+		{child: supervise.ChildEmbedder, heldAtStart: true},
+		{child: supervise.ChildChunker, heldAtStart: true},
+	}
+	for _, tc := range cases {
+		child, name := tc.child, tc.child
+		if tc.heldAtStart {
+			name += ", port held at start"
+		}
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			h := testkit.NewSupervisorHarness(t)
-			sup := h.StartSupervisor()
-			before := h.WaitAllRunning(supStartupBound)
+			// The restart is counted from old: a first launch refused for a
+			// held port makes the launch after it a restart.
+			h, sup, before := restartStartAll(t, child, tc.heldAtStart)
 			old := before.Children[child]
 
 			res := h.RunCLI(supCLIBound, "supervise", "restart", child)
@@ -353,8 +459,9 @@ func TestSupervisorRestartSidecar(t *testing.T) {
 			if running.PID != newPID {
 				t.Errorf("running %s pid %d, want the restarted pid %d", child, running.PID, newPID)
 			}
-			if running.RestartsLastHour != 1 || running.ConsecutiveFailures != 0 {
-				t.Errorf("%s after restart: restarts_last_hour %d consecutive_failures %d; want 1 and 0", child, running.RestartsLastHour, running.ConsecutiveFailures)
+			if running.RestartsLastHour-old.RestartsLastHour != 1 || running.ConsecutiveFailures != 0 {
+				t.Errorf("%s after restart: restarts_last_hour %d (%d before it) consecutive_failures %d; want 1 more and 0",
+					child, running.RestartsLastHour, old.RestartsLastHour, running.ConsecutiveFailures)
 			}
 			if recs := h.FakeRecordsOf(child); len(recs) != 2 {
 				t.Errorf("%d %s launches; want 2 (the first and the restart)", len(recs), child)
