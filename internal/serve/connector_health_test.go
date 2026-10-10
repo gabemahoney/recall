@@ -17,9 +17,15 @@ package serve_test
 // (OpenOneshotAvailability with WithOneshotDeployment), so both status
 // surfaces read the same durable rows the same way. Only the connector
 // seam and the tail probe run: the other probes would dial sidecars.
+// The connector read runs under healthProbeTimeout, not serve's
+// per-probe deadline, so a read slower than serve's deadline on a loaded
+// host still hands over its records (b.eft).
 //
 // Not here: the aggregation rules themselves
-// (internal/availability/aggregator_test.go), the status wire shape and
+// (internal/availability/aggregator_test.go), the per-probe deadline
+// itself (internal/availability/probes_test.go), the slow source the
+// slow-read case wraps around a provider's
+// (testkit/slow_connector_health_test.go), the status wire shape and
 // rendering (internal/availability/status_serialization_test.go,
 // cmd/recall/status_test.go), and the scheduler.
 
@@ -111,12 +117,25 @@ func healthBaseStatus() availability.Status {
 	return availability.Aggregate(up, up, up, up, availability.UpgradeProbeResult{})
 }
 
+// healthProbeTimeout is the per-probe deadline of readHealth, and the
+// context bound of each probe here. Serve's own deadline
+// (availability.DefaultProbeTimeout, 500ms) is product behaviour for a
+// live process; under full-suite load an in-process store read can miss
+// it, and the tests would fail on host speed rather than on what the
+// records say (b.eft). A minute is a backstop far beyond what a read
+// needs (docs/guides/test-writing-guide.md).
+const healthProbeTimeout = time.Minute
+
 // readHealth runs the provider's connector probe on a clock one minute
-// after healthLastOK.
+// after healthLastOK, under healthProbeTimeout.
 func readHealth(t *testing.T, p *availability.Probes) availability.ConnectorProbeResult {
 	t.Helper()
-	probe := availability.Probes{Connectors: p.Connectors, Now: func() time.Time { return healthLastOK.Add(time.Minute) }}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	probe := availability.Probes{
+		Connectors: p.Connectors,
+		Now:        func() time.Time { return healthLastOK.Add(time.Minute) },
+		Timeout:    healthProbeTimeout,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), healthProbeTimeout)
 	defer cancel()
 	return probe.ProbeConnectors(ctx)
 }
@@ -290,7 +309,7 @@ func TestTailNotApplicable(t *testing.T) {
 				if p.TailNotApplicable != tc.wantNotApplicable {
 					t.Fatalf("TailNotApplicable = %v, want %v", p.TailNotApplicable, tc.wantNotApplicable)
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), healthProbeTimeout)
 				defer cancel()
 				// No tail is wired, as in a process with no legacy tail.
 				want := availability.ProbeResult{Up: true}
@@ -362,6 +381,45 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 			}
 			if !w.RateLimited || w.RequestCounts == nil || !reflect.DeepEqual(*w.RequestCounts, wantCounts) || w.ThreadHorizon != 0 {
 				t.Errorf("%s record = %+v (counts %v), want rate limited with %+v and no thread windows", work, w, w.RequestCounts, wantCounts)
+			}
+		})
+	}
+}
+
+// TestConnectorHealthSource_SlowReadKeepsTheRecords pins that readHealth,
+// the read every case here makes, does not depend on host speed (b.eft):
+// on both providers a connector-health read that takes twice serve's
+// per-probe deadline gives the records a prompt read gives, with no
+// error.
+//
+// Timing: the delay is the stimulus, not a wait. Any delay past
+// DefaultProbeTimeout misses serve's deadline whatever the host load,
+// since load only lengthens the read; readHealth's own deadline,
+// healthProbeTimeout, is a one-minute backstop.
+func TestConnectorHealthSource_SlowReadKeepsTheRecords(t *testing.T) {
+	const work = testkit.ConnectorsInstanceWork
+	for surface, provider := range healthProviders {
+		t.Run(surface, func(t *testing.T) {
+			healthClearSlackTokens(t)
+			s, dir := openHealthStore(t)
+			writeHealth(t, s, work, store.HealthUpdate{State: availability.ConnectorStateOK, LastSuccessfulCycleAt: healthLastOK})
+			p := provider(t, s, dir, healthDeployment(healthInstance(work, true)))
+
+			prompt := readHealth(t, p)
+			if prompt.Err != nil || len(prompt.Records) != 1 || prompt.Records[0].Name != work || !prompt.Records[0].Recorded {
+				t.Fatalf("precondition: prompt read = %+v, want one recorded %s record and no error", prompt, work)
+			}
+			next, ok := p.Connectors.(availability.ConnectorHealthAtSource)
+			if !ok {
+				t.Fatalf("precondition: connector-health source %T does not read at the probes' clock", p.Connectors)
+			}
+
+			slow := readHealth(t, &availability.Probes{Connectors: testkit.SlowConnectorHealth{Next: next, Delay: 2 * availability.DefaultProbeTimeout}})
+			if slow.Err != nil {
+				t.Fatalf("read slower than serve's %s deadline: ProbeConnectors Err = %v", availability.DefaultProbeTimeout, slow.Err)
+			}
+			if !reflect.DeepEqual(slow.Records, prompt.Records) {
+				t.Errorf("slow read records = %+v, want the prompt read's %+v", slow.Records, prompt.Records)
 			}
 		})
 	}
