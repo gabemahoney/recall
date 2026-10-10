@@ -222,6 +222,15 @@ type Options struct {
 	// the file changes nothing in-process.
 	Visibility *VisibilityFixture
 
+	// TopicsConfig, when non-nil, is the topics.yaml fixture (see
+	// topics_config_fixture.go) Load writes into the state directory, on
+	// every path (corpus, JSONL and Slack), before it opens the store, so
+	// a prepared state directory can then be served with StartServe. An
+	// Absent fixture removes any file there. nil (the default) leaves the
+	// state directory's topics.yaml untouched. Only serve reads the file,
+	// so it changes nothing in-process.
+	TopicsConfig *TopicsConfigFixture
+
 	// AdminOnly lists the admin-only populations (jsonl_admin_only.go)
 	// Load adds beside the loaded data, before it drains any queue:
 	// each one through AddAdminOnlyPopulation, so a prepared state
@@ -408,6 +417,7 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 	if len(opts) > 0 {
 		opt = opts[0]
 	}
+	opt = writeLoadTopicsConfig(tb, opt)
 	if opt.Slack != nil {
 		return loadSlack(tb, opt)
 	}
@@ -516,6 +526,25 @@ func writeLoadVisibility(tb testing.TB, stateDir string, f *VisibilityFixture) {
 	if err := f.WriteTo(stateDir); err != nil {
 		tb.Fatalf("testkit.Load: visibility fixture %q: %v", f.Name, err)
 	}
+}
+
+// writeLoadTopicsConfig writes Options.TopicsConfig, when one is given,
+// into the state directory Load prepares, failing tb on an error, and
+// returns opt with that directory in StateDir (a new tb.TempDir() when
+// opt left it empty), so the corpus, JSONL and Slack paths all open
+// their store there. With no fixture it returns opt unchanged.
+func writeLoadTopicsConfig(tb testing.TB, opt Options) Options {
+	tb.Helper()
+	if opt.TopicsConfig == nil {
+		return opt
+	}
+	if opt.StateDir == "" {
+		opt.StateDir = tb.TempDir()
+	}
+	if err := opt.TopicsConfig.WriteTo(opt.StateDir); err != nil {
+		tb.Fatalf("testkit.Load: topics config fixture %q: %v", opt.TopicsConfig.Name, err)
+	}
+	return opt
 }
 
 // withMembershipMaxAge returns s with MembershipMaxAge filled in as serve

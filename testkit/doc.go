@@ -268,6 +268,61 @@
 // Options.Visibility. A pair is written with its own Write or WriteTo,
 // or passed to StartServe as its Connectors and Visibility.
 //
+// # The topics.yaml fixture family
+//
+// topics_config_fixture.go builds every topics.yaml state a test needs
+// as a TopicsConfigFixture, rendered from constants, so no test file
+// outside testkit holds the file's YAML, a key name, a cap, a size or a
+// limit (SR-17.6). It holds the documented file name, keys and defaults
+// (TopicsConfigFileName, TopicsConfigKey*, TopicsConfigDefault*,
+// TopicsConfigKeys, TopicsConfigDefaults) and SR-4.4's documented bound
+// (TopicsDocumentedEmbedding*), which tests pin internal/config and
+// internal/core against; every size the family computes uses core's own
+// constants. Each fixture records its outcome: Want (a TopicsCaps; compare
+// a loaded config through TopicsCapsOf) for a valid variant, or the
+// Problem, Key and Line the loader reports and the Planted values no
+// error text may contain (registered in the SR-10.1 deny-set as
+// AllTopicsConfigFixtureLiterals).
+//
+//   - Valid: TopicsConfigAbsent, TopicsConfigEmpty,
+//     TopicsConfigWhitespaceOnly, TopicsConfigCommentsOnly,
+//     TopicsConfigNullDocument, TopicsConfigWith (a TopicsCapsSpec built
+//     with TopicsCap; only the caps it sets are written),
+//     TopicsConfigOnlyKey, TopicsConfigAllPlanted,
+//     TopicsConfigSignedPositive and TopicsConfigInt64Max, all listed
+//     (with the valid sum-rule and CE-15 cases) by
+//     AllTopicsConfigValidFixtures.
+//   - Invalid, one per SR-4.1 class in precedence order:
+//     TopicsConfigInvalidUnreadable, TopicsConfigInvalidUnparsable,
+//     TopicsConfigInvalidRepeatedKey, TopicsConfigInvalidUnknownKey,
+//     TopicsConfigInvalidRootNotMapping, TopicsConfigInvalidWrongType,
+//     TopicsConfigInvalidEmptyValue, TopicsConfigInvalidTooLarge,
+//     TopicsConfigInvalidNotPositive,
+//     TopicsConfigInvalidOverEmbeddingBound and
+//     TopicsConfigInvalidSumOverflow, all listed by
+//     AllTopicsConfigInvalidFixtures.
+//   - Named spellings: TopicsConfigWrongTypeSpellings,
+//     TopicsConfigEmptyValueSpellings, TopicsConfigNotPositiveSpellings,
+//     TopicsConfigTooLargeSpellings and TopicsConfigUnparsableSpellings.
+//   - Precedence and the sum rule: TopicsConfigPrecedenceFixtures,
+//     TopicsConfigSameClassFixtures and TopicsConfigSumRuleFixtures.
+//   - The CE-15 cap-setting scenarios, computed from core's bound and
+//     overhead: TopicsConfigCE15DefaultCaps,
+//     TopicsConfigCE15LargestValueBytes, TopicsConfigCE15OneByteOver,
+//     TopicsConfigCE15OverWithoutOverhead and
+//     TopicsConfigCE15NonPositive, listed by TopicsConfigCE15Scenarios.
+//   - TopicsConfigEnvNames spells each key as an environment variable,
+//     for the rule that caps never come from the environment.
+//
+// A fixture is written into a state directory with Write or WriteTo,
+// which replaces whatever is there (removing it for TopicsConfigAbsent),
+// or handed as TopicsConfig to StartServe (ServeOptions, written after
+// Visibility), to Load (Options, written before the store opens, on
+// every path) or to StartVisibilityMatrix (MatrixOptions, written before
+// the first start, with NoStart too). A nil TopicsConfig leaves the state
+// directory's topics.yaml untouched. Serve reads the file once, at
+// start, so an edit reaches serve only at its next start.
+//
 // # The caller roster and the admin-only populations
 //
 // caller_roster.go is the caller roster: the caller states of the
@@ -318,8 +373,8 @@
 // a JSONL-only connector deployment with no network, served by the real
 // `recall serve` and read through the real CLI and MCP; its file comment
 // details setup and waits. StartVisibilityMatrix returns a
-// MatrixDeployment configured by MatrixOptions (Visibility, Membership
-// fresh or stale, QueryLog, NoStart). MatrixRosterGroups partitions
+// MatrixDeployment configured by MatrixOptions (Visibility, TopicsConfig,
+// Membership fresh or stale, QueryLog, NoStart). MatrixRosterGroups partitions
 // caller roster entries into MatrixRosterGroup values, one deployment
 // each, started from the group's Options. A MatrixDeployment declares callers
 // (Caller, Admin, WrongSecret), reads on the CLI and, while serve runs,

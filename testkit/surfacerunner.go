@@ -237,6 +237,15 @@ type ServeOptions struct {
 	// Connectors and Visibility.
 	Visibility *VisibilityFixture
 
+	// TopicsConfig, when non-nil, is the topics.yaml fixture (see
+	// topics_config_fixture.go): valid, absent, or invalid. StartServe
+	// writes it into StateDir before launching serve, right after
+	// Visibility, replacing whatever topics.yaml is there (an Absent
+	// fixture removes it, writing nothing). Nil leaves the state
+	// directory's topics.yaml untouched. Serve reads the file once, at
+	// start.
+	TopicsConfig *TopicsConfigFixture
+
 	// Secrets, when non-nil, is the secrets file (secrets.go): its
 	// location (default under a test-owned config home, or an override
 	// path) and its run-time admin secret. StartServe writes it before
@@ -508,6 +517,11 @@ func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) 
 	}
 	if opts.Visibility != nil {
 		if err := opts.Visibility.WriteTo(opts.StateDir); err != nil {
+			return nil, err
+		}
+	}
+	if opts.TopicsConfig != nil {
+		if err := opts.TopicsConfig.WriteTo(opts.StateDir); err != nil {
 			return nil, err
 		}
 	}

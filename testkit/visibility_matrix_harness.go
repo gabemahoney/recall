@@ -215,6 +215,15 @@ type MatrixOptions struct {
 	// Nil means VisibilityMatrixScenario.
 	Visibility *VisibilityFixture
 
+	// TopicsConfig, when non-nil, is the topics.yaml fixture (see
+	// topics_config_fixture.go) written into the state directory before
+	// the first start, with NoStart too, replacing whatever is there (an
+	// Absent fixture removes it, writing nothing). Nil leaves the state
+	// directory's topics.yaml untouched (the prepared directory holds
+	// none, so serve runs on every default). Serve reads the file only
+	// at start.
+	TopicsConfig *TopicsConfigFixture
+
 	// Membership selects fresh or stale snapshots at the first start.
 	Membership MatrixMembership
 
@@ -400,6 +409,9 @@ func StartVisibilityMatrix(tb testing.TB, opts MatrixOptions) *MatrixDeployment 
 		vis = *opts.Visibility
 	}
 	vis.Write(tb, d.StateDir)
+	if opts.TopicsConfig != nil {
+		opts.TopicsConfig.Write(tb, d.StateDir)
+	}
 	if !opts.NoStart {
 		d.Start(tb)
 	}
