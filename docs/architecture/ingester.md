@@ -803,6 +803,10 @@ and
 [`014_connector_list_exclusions.sql`](../../internal/store/migrations/014_connector_list_exclusions.sql)
 (below). Migrations 009 and 010 belong to the read path
 ([read-path-visibility.md](read-path-visibility.md)).
+[`015_topics.sql`](../../internal/store/migrations/015_topics.sql)
+holds the Topic store, which is not connector state. Its header
+documents the Topic schema, its indexes and the constraints it
+deliberately leaves unenforced.
 `internal/store/schema_test.go` pins this. Each migration's header
 lists which rules the schema enforces and which it deliberately leaves
 to the application. Read the headers for the full set; this section
