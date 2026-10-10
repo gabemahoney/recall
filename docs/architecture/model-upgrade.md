@@ -182,8 +182,8 @@ On the upgrade path:
   starts, so it never dials Slack during the window. Only a `nil` return from
   `Run` releases it (`Tail.Reconnect`, whose connect triggers gap repair;
   [ingester.md §7.2](ingester.md#72-the-legacy-slack-tail)). A failed run
-  never releases it; while the row survives, the next start routes to resume
-  and builds it paused again.
+  never releases it; the next start routes back into the upgrade (below) and
+  builds it paused again.
 - **The surfaces are up during the window.** The host starts in its own
   goroutine and answers status; queries and ingest are refused by the
   availability gate, which reads the row.
@@ -199,12 +199,19 @@ On the upgrade path:
 | `*HaltError` (embed backend failure) | Logs `upgrade halted`, shuts down, exits non-zero |
 | Any other error | Logs `upgrade failed ...; shutting down`, shuts down, exits non-zero |
 
-A failure before the flip commits leaves the row set, so the next start
-routes to resume. The one failure after it, the superseded deletion (§6),
-leaves no row, so the next start routes to normal. The engine's error takes
-precedence over a tail or host error as the exit cause. Exiting rather than
-idling is deliberate: a process that cannot finish the upgrade never sits
-refusing every query with no sign of failure.
+`Run` returns an error only before the flip commits, so the active model is
+unchanged. With `model_config.yaml` unchanged, the next start routes back
+into the upgrade: to resume when the row is set (written by this run's entry
+or an earlier one), and otherwise to upgrade, since the active model still
+differs from the configured one (a fresh upgrade that failed before its
+entry committed leaves no row). The engine's error takes precedence over a
+tail or host error as the exit cause. Exiting rather than idling is
+deliberate: a process that cannot finish the upgrade never sits refusing
+every query with no sign of failure.
+
+Once the flip commits the upgrade is complete, so `Run` returns `nil`
+whether or not the superseded deletion after it succeeds (§6): the window is
+over, the tail is released and serve keeps serving on the new model.
 
 ---
 
@@ -449,9 +456,14 @@ Every vector deletion is by model ID (`DeleteEmbeddingsByModel`) and is
 idempotent. Three passes exist:
 
 - **`DeleteSupersededVectors(old)`** runs right after a committed flip, in
-  the same process. If it fails, `Run` returns an error and serve exits
-  non-zero, though the upgrade itself has committed; the next start routes to
-  normal and its orphan cleanup finishes the deletion.
+  the same process. The upgrade is complete once the flip commits, so a
+  failure here is logged, not returned: `Run` returns `nil` and serve keeps
+  serving (§3). The flip cleared the row, so with `model_config.yaml`
+  unchanged the next start routes to normal and its orphan cleanup finishes
+  the deletion. A config changed back to the old model routes to upgrade
+  instead, and that re-embed rewrites the leftovers by row key; a config
+  changed to a third model routes to upgrade too, and stage 1b deletes them
+  as foreign.
 - **`OrphanCleanup`** deletes every vector whose model is not the active
   one. It runs on the normal route at every start, and in the engine after
   nothing to flip. With no active model recorded it does nothing, since there
@@ -461,17 +473,21 @@ idempotent. Three passes exist:
 
 A leftover non-active vector is never a correctness problem, because the KNN
 filter never scores it. Cleanup is about reclaiming space and leaving one
-model's vectors after an upgrade, so its failures are logged, except the
-superseded deletion's, which ends the run.
+model's vectors after an upgrade, so a failure of orphan cleanup or of the
+superseded deletion is logged and never ends a start or a run. A failure of
+foreign deletion does end the run: it comes before the flip, and `Run`
+returns it (§3).
 
 ---
 
 ## 7. Crash safety
 
 What the next start does after a crash at each point, with
-`model_config.yaml` unchanged. (A config changed in between is routed by §2:
-back to the active model cancels; to a third model resumes, then restarts
-from 0.)
+`model_config.yaml` unchanged. (A config changed in between is routed by §2.
+With a row in progress, a config naming the active model routes to cancel,
+and one naming a third model routes to resume, which restarts from 0. With
+no row, a config naming the active model routes to normal, and any other to
+upgrade.)
 
 | Crash or halt point | Durable state left | Next start routes | Outcome |
 |-------------|--------------------|-------------------|---------|

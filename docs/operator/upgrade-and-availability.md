@@ -166,7 +166,16 @@ When the upgrade completes:
 - Connector instances resume message ingest at their next cycle, from their
   stored cursors. A page cut short by the window is fetched again;
   re-delivery is idempotent, so that is harmless.
-- Old-model vectors are deleted from the database.
+- Old-model vectors are deleted from the database. If that deletion fails,
+  the upgrade still completes and serve keeps running on the new model. It
+  logs this line before the `upgrade complete` line:
+  ```
+  recall serve: upgrade engine: delete superseded-model vectors (model="<old>"): <error>; the upgrade is complete and the leftover vectors are never queried; the next start on model "<new>" deletes them
+  ```
+  No action is needed: the next start of `recall serve` on the new model
+  deletes the leftover vectors. A
+  [rollback to the old model](#after-the-upgrade-completed) re-embeds over
+  them instead, and an upgrade to a third model deletes them when it starts.
 - After this point, no query can be satisfied by an old-model vector.
 
 ### Step 4 — Run release validation
@@ -304,8 +313,9 @@ wrote are still deleted, with the same `deleted vectors` line. Everything under
 
 ### After the upgrade completed
 
-Once the upgrade has [completed](#completion), the new model is the active
-model and the old model's vectors are deleted. Rolling back is then another
+Once the upgrade has completed, the new model is the active model and the old
+model's vectors are deleted (or, if that deletion failed, left in place and
+never queried; see [Completion](#completion)). Rolling back is then another
 upgrade, from the new model back to the old one: follow this runbook from
 [Preconditions](#preconditions) with the old model's hub ID. Serve logs
 `upgrade required (old="<new>", new="<old>")` and re-embeds the whole corpus

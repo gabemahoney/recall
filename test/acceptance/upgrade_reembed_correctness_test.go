@@ -26,6 +26,14 @@ package acceptance
 //     returns items from the seeded corpus and NEVER surfaces an
 //     upgrade reason.
 //
+// When the deferred deletion fails after the flip committed (b.qob),
+// the upgrade is still complete: serve logs the engine's
+// deletion-failure line and "upgrade complete", never "upgrade
+// failed" or "upgrade halted", keeps serving on the new model and
+// exits 0 on SIGTERM. The old-model rows stay until the next start on
+// the new model deletes them (OrphanCleanup), which internal/upgrade's
+// TestRun_SupersededDeletionFails_UpgradeStillCompletes pins.
+//
 // # Distinguishable vector spaces
 //
 // The seed side installs vectors under the Alpha basis (via the
@@ -56,12 +64,15 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// reembedUpgradeReadinessTimeout bounds the whole upgrade-completion
-// wait in waitForUpgradeAbsent: from the first poll after StartServe
-// returns ready until the DB's active model equals the new model AND
-// upgrade_state is absent. Generous so a loaded suite never times out
-// on a genuinely completing engine; a fast fake-embedder run exits
-// after the first or second 25 ms poll.
+// reembedUpgradeReadinessTimeout bounds StartServe's readiness wait
+// and the whole upgrade-outcome wait that follows it, from the first
+// poll after StartServe returns ready: in waitForUpgradeAbsent, until
+// the DB's active model equals the new model AND upgrade_state is
+// absent; in TestUpgrade_OldVectorDeletionFails_ServeReportsComplete,
+// until serve logs the upgrade complete. Generous so a loaded suite
+// never times out on a genuinely completing engine; a fast
+// fake-embedder run ends either wait after the first or second 25 ms
+// poll.
 const reembedUpgradeReadinessTimeout = 45 * time.Second
 
 // reembedStatusPollTimeout bounds a single StatusSnapshot fan-out.
@@ -277,5 +288,111 @@ func waitForUpgradeAbsent(t *testing.T, h *testkit.ServeHarness, wantModel strin
 				reembedUpgradeReadinessTimeout, activeModel, wantModel, row.InProgress, h.Output.String())
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// TestUpgrade_OldVectorDeletionFails_ServeReportsComplete pins serve's
+// side of b.qob: a failed deletion of the old model's vectors after the
+// flip committed does not fail the upgrade. The fault is a permanent
+// trigger in the database file (testkit.BlockVectorDeletes), installed
+// before serve starts; on a fresh upgrade nothing deletes a vector
+// before the deferred deletion, so that is the first delete it refuses.
+// The old-model rows it leaves prove the fault fired.
+func TestUpgrade_OldVectorDeletionFails_ServeReportsComplete(t *testing.T) {
+	t.Parallel()
+	const oldModel = testkit.UpgradeFakeModelIDAlpha
+	const newModel = testkit.UpgradeFakeModelIDBeta
+	const completeLine = "recall serve: upgrade complete; releasing Slack tail"
+	// Serve's two upgrade-failure outcomes; each shuts serve down.
+	failureLines := []string{"recall serve: upgrade failed", "recall serve: upgrade halted"}
+	deletionFailedLine := fmt.Sprintf("recall serve: upgrade engine: delete superseded-model vectors (model=%q): ", oldModel)
+
+	dir := t.TempDir()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	testkit.WithActiveModelInDB(t, dir, oldModel)
+	seed := testkit.SeedUpgradeCorpus(t, dir, ct, oldModel, testkit.DefaultUpgradeCorpusItems())
+	insp := testkit.OpenStateForInspection(t, dir)
+	testkit.BlockVectorDeletes(t, insp.DB())
+	testkit.WithConfigModel(t, dir, newModel)
+	llmSrv := startFakeLlamaServer(t)
+
+	h, err := testkit.StartServe(t, testkit.ServeOptions{
+		StateDir:         dir,
+		ReadinessTimeout: reembedUpgradeReadinessTimeout,
+		Env: []string{
+			fake.EnvFakeModelID + "=" + newModel,
+			fake.EnvFakeBasisSeed + "=" + fmt.Sprintf("0x%016x", testkit.UpgradeFakeSeedBeta),
+			config.LLMEndpointEnvVar + "=" + llmSrv.URL,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartServe (post-swap): %v", err)
+	}
+
+	// Serve logs the engine's result once. Wait for "complete", failing at
+	// once on a failure outcome or on serve's exit: nothing reaps serve
+	// before Close, so an exit shows as a zombie ("Z") or a gone pid.
+	pid := h.Cmd.Process.Pid
+	deadline := time.Now().Add(reembedUpgradeReadinessTimeout)
+	for out := h.Output.String(); !strings.Contains(out, completeLine); out = h.Output.String() {
+		for _, line := range failureLines {
+			if strings.Contains(out, line) {
+				t.Fatalf("serve reported %q; the flip had committed, so the upgrade is complete\n--- subprocess output ---\n%s", line, out)
+			}
+		}
+		if st, err := testkit.ReadProcStat(pid); err != nil || st.State == 'Z' || st.State == 'X' {
+			t.Fatalf("serve (pid %d) exited while the test waited for the upgrade outcome: state %q, err %v\n--- subprocess output ---\n%s",
+				pid, st.State, err, h.Output.String())
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve logged no upgrade outcome within %s\n--- subprocess output ---\n%s", reembedUpgradeReadinessTimeout, out)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Still serving, on the new model.
+	ctx, cancel := context.WithTimeout(context.Background(), reembedStatusPollTimeout)
+	defer cancel()
+	st, err := testkit.StatusSnapshot(ctx, h)
+	if err != nil {
+		t.Fatalf("StatusSnapshot after the upgrade: %v\n--- subprocess output ---\n%s", err, h.Output.String())
+	}
+	if st.Query.State != availability.StateOperational {
+		t.Errorf("Query.State after the upgrade = %q (reason=%q); want %q",
+			st.Query.State, st.Query.Reason, availability.StateOperational)
+	}
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("stop serve: %v\n--- subprocess output ---\n%s", err, h.Output.String())
+	}
+	out := h.Output.String()
+	if code := h.Cmd.ProcessState.ExitCode(); code != 0 {
+		t.Errorf("serve's exit code on SIGTERM = %d; want 0 (the upgrade completed)", code)
+	}
+	for _, line := range failureLines {
+		if strings.Contains(out, line) {
+			t.Errorf("output reports %q; want none", line)
+		}
+	}
+	if !strings.Contains(out, deletionFailedLine) {
+		t.Errorf("output lacks %q; want the engine's deletion-failure line", deletionFailedLine)
+	}
+	if got, ok := testkit.ReadActiveModelIDFromDB(t, insp); !ok || got != newModel {
+		t.Errorf("active model = (%q, %v); want (%q, true)", got, ok, newModel)
+	}
+	if row := testkit.ReadUpgradeStateRow(t, insp.DB()); row.InProgress {
+		t.Errorf("upgrade_state = %+v; want cleared by the flip, so the next start routes to normal", row)
+	}
+	counts := testkit.CountEmbeddingsByModel(t, insp.DB())
+	for model, n := range map[string]int{oldModel: seed.EmbeddingCount, newModel: seed.EmbeddingCount} {
+		if counts[model] != n {
+			t.Errorf("%q rows = %d; want %d (counts=%v)", model, counts[model], n, counts)
+		}
+	}
+	if t.Failed() {
+		t.Logf("--- subprocess output ---\n%s", out)
 	}
 }

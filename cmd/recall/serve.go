@@ -441,13 +441,17 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			//      done/total via UpgradeStateReader on every Status()).
 			//   4. Launch host.Run in a goroutine (MCP surface up).
 			//   5. If upgrade path: launch upgrade.Run in a goroutine.
-			//      On success, call tail.Reconnect() so E13's
-			//      OnConnect gap-repair pass fires (D5 "restart tail
-			//      only after flip+deletion"). On failure, do NOT
-			//      Reconnect and drive teardown with the causal error.
-			//      Aborted upgrade → durable in-progress row persists
-			//      → next boot routes KindResumeUpgrade and inherits
-			//      the same tail-paused-until-completion invariant.
+			//      On a nil return, call tail.Reconnect() so E13's
+			//      OnConnect gap-repair pass fires (D5 restarts the
+			//      tail only after the flip commits and the deletion
+			//      pass has run, whether or not the deletion
+			//      succeeded). On failure, do NOT Reconnect and drive
+			//      teardown with the causal error. Aborted upgrade →
+			//      the flip has not committed → with model_config.yaml
+			//      unchanged, the next boot routes back into the
+			//      upgrade (KindResumeUpgrade once the in-progress row
+			//      is written) and inherits the same
+			//      tail-paused-until-completion invariant.
 			isUpgradePath := decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade
 			var upgradeDeps upgrade.EngineDeps
 			var upgradeParams upgrade.Params
@@ -666,8 +670,14 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			//     (slack.TerminalAuthError). Same handling as pre-Task-3.
 			//   - upgradeErr: upgrade engine returned a HaltError (SR-4.2
 			//     never-wedge exit — TEI failure post-probe) or any
-			//     other failure. The durable in-progress row persists
-			//     so the next boot resumes via KindResumeUpgrade.
+			//     other failure. Run returns an error only while the
+			//     flip has not committed, so the active model is
+			//     unchanged and, with model_config.yaml unchanged, the
+			//     next boot routes back into the upgrade:
+			//     KindResumeUpgrade once the in-progress row has been
+			//     written, KindUpgrade before that. A failed
+			//     superseded-model deletion after the flip is not an
+			//     error: Run logs it and returns nil.
 			var tailErr error
 			var upgradeErr error
 
@@ -710,15 +720,18 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					upgradeDone = nil // dead-branch subsequent iterations
 					if err == nil {
 						// Success: the flip has committed and the
-						// superseded-model vectors have been deleted
-						// (or the target was already active — nothing
-						// to flip — and the durable row was cleared).
-						// D5 "restart tail only after flip commits +
-						// deletion completes" — release the paused
-						// supervisor here; E13's OnConnect will fire
-						// the gap-repair pass on the first successful
-						// Socket Mode connect, catching Slack up on
-						// anything posted during the window.
+						// superseded-model deletion pass has run (a
+						// failure there is logged by the engine and
+						// left to the next start on the new model), or
+						// the target was already active — nothing to
+						// flip — and the durable row was cleared. D5
+						// restarts the tail only after the flip
+						// commits and the deletion pass has run —
+						// release the paused supervisor here; E13's
+						// OnConnect will fire the gap-repair pass on
+						// the first successful Socket Mode connect,
+						// catching Slack up on anything posted during
+						// the window.
 						fmt.Fprintln(stderr, "recall serve: upgrade complete; releasing Slack tail")
 						if tail != nil {
 							tail.Reconnect()
@@ -730,13 +743,14 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					// SR-4.2 never-wedge log line; every other error
 					// surfaces verbatim through Phase 2. The tail stays
 					// paused (we never call Reconnect on the failure
-					// branch) so an operator-visible re-boot into
-					// KindResumeUpgrade inherits the same
-					// tail-disconnected posture — D5's "aborted upgrade
-					// leaves the tail stopped across the next startup"
-					// invariant is upheld structurally: the durable
-					// in-progress row survives, DecideStartup on the
-					// next boot routes back into this same code path.
+					// branch) so an operator-visible re-boot into the
+					// upgrade inherits the same tail-disconnected
+					// posture — D5's "aborted upgrade leaves the tail
+					// stopped across the next startup" invariant is
+					// upheld structurally: the flip has not committed
+					// (see upgradeErr above), so with model_config.yaml
+					// unchanged DecideStartup on the next boot routes
+					// back into this same code path.
 					if upgrade.IsHalt(err) {
 						fmt.Fprintf(stderr, "recall serve: upgrade halted: %v\n", err)
 					} else {

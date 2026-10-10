@@ -32,10 +32,11 @@ type ActiveModelReader interface {
 }
 
 // ActiveModelWriter is the DB accessor for setting the active model
-// ID. First-run initialization (D6) uses SetActiveModelID once; the
-// upgrade flip transaction (Epic Task 2, out of scope here) will use
-// it later during a completed upgrade. See file-level docs for why
-// no other code path may set this row.
+// ID. Only first-run initialization (D6) uses it, once. The upgrade
+// flip (upgrade.Flip) does not: it writes the row directly, in the
+// same transaction that clears the upgrade_state row. See
+// internal/store/embeddings.go for why no other code path may set
+// this row.
 type ActiveModelWriter interface {
 	SetActiveModelID(ctx context.Context, id string) error
 }

@@ -7,8 +7,8 @@ package store
 //     recorded active model ID; if no active ID is recorded, the
 //     write is refused rather than silently bootstrapping. Per E15
 //     t3.o7w.zn.3b.9m the active model ID is set ONLY by startup's
-//     config-driven routing (first-run initialization + the future
-//     upgrade flip); no worker or write path may set it implicitly.
+//     first-run initialization and the upgrade flip; no worker or
+//     write path may set it implicitly.
 //
 //   • DeleteEmbedding / HasEmbedding — pure vec0 operations. They do
 //     NOT touch canonical rows (SR-1.2 separation): an embedding is
@@ -110,11 +110,13 @@ func (s *Store) GetActiveModelID(ctx context.Context) (string, bool, error) {
 }
 
 // SetActiveModelID records id as the active embedding model ID. An
-// empty id clears the record — E15's upgrade-mode entry point uses
-// this to force a re-bootstrap. The store never sets this row
-// implicitly during a WriteEmbedding; per E15 t3.o7w.zn.3b.9m only
-// startup routing (first-run initialization + the upgrade flip) may
-// call this method, so the lifecycle decision stays grep-visible.
+// empty id clears the record. The store never sets this row
+// implicitly during a WriteEmbedding; per E15 t3.o7w.zn.3b.9m the
+// only production caller is startup routing's first-run
+// initialization (startup.DecideStartup), so the lifecycle decision
+// stays grep-visible. The upgrade flip (upgrade.Flip) does not call
+// it: it writes the row directly, in the same transaction that clears
+// the upgrade_state row.
 //
 // The write is idempotent on repeat and safe from a concurrent
 // WriteEmbedding because SQLite serializes writers (BusyTimeout).
