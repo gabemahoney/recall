@@ -202,7 +202,8 @@ help:
 	@echo "                           gofmt-clean or does not parse, repo-wide."
 	@echo "                           Names the offending files and shows"
 	@echo "                           gofmt's errors. Read-only (never writes)."
-	@echo "  install                  Build recall from main's commit (VCS-stamped)"
+	@echo "  install                  Build recall from main's commit or an annotated"
+	@echo "                           vX.Y.Z release tag's commit (VCS-stamped)"
 	@echo "                           and atomically replace RECALL_INSTALL_BIN_DIR/recall."
 	@echo "                           Also installs, each by write-then-rename, the"
 	@echo "                           respawn loop and start command (recall-supervise-loop,"
@@ -213,7 +214,8 @@ help:
 	@echo "                           empty visibility.yaml into RECALL_INSTALL_STATE_DIR"
 	@echo "                           only when it is absent and the state directory is"
 	@echo "                           not a connector deployment; otherwise warns."
-	@echo "                           Refuses unless HEAD is main's commit and tracked"
+	@echo "                           Refuses unless HEAD is local main's commit or an"
+	@echo "                           annotated vX.Y.Z tag points at it, and tracked"
 	@echo "                           files are clean. Restarts nothing: to run the new"
 	@echo "                           version, recall supervise stop, then the start command."
 	@echo "                           Read back: go version -m <install dir>/recall"
@@ -392,8 +394,9 @@ fmt-check:
 	@echo "fmt-check: all Go files are gofmt-clean"
 
 # ---------------------------------------------------------------------------
-# install: build recall from main's commit into the install directory and
-# install the supervisor assets (SR-16.1)
+# install: build recall from main's commit, or from a commit an annotated
+# vX.Y.Z release tag points at, into the install directory and install the
+# supervisor assets (SR-16.1; release-tag acceptance: Bug b.f5v)
 # ---------------------------------------------------------------------------
 #
 #   make install
@@ -457,8 +460,8 @@ fmt-check:
 #
 # Sequence, all in the checkout make runs in (its working directory):
 #   1. Checkout-state gate (read-only queries only: `realpath -m`, git
-#      rev-parse and `git --no-optional-locks status --porcelain`; no
-#      identity needed, no
+#      rev-parse, git for-each-ref and `git --no-optional-locks status
+#      --porcelain`; no identity needed, no
 #      hooks, works in a primary checkout and in a linked worktree). Nothing
 #      on disk changes before it passes.
 #      - RECALL_INSTALL_STATE_DIR must be an absolute path, and an
@@ -478,9 +481,26 @@ fmt-check:
 #        (a `$` is not expanded by make; the path reaches the recipe through
 #        its environment, never as shell text), so such a path is refused
 #        with nothing run and nothing written.
-#      - The local branch `main` must resolve to a commit and HEAD's commit
-#        must equal it. HEAD at that commit under another branch name, or
-#        detached, is accepted.
+#      - HEAD must resolve to a commit, and that commit (the accepted
+#        commit) must be either:
+#          (a) the commit the local branch `main` resolves to, or
+#          (b) the commit an annotated release tag points at directly
+#              (Bug b.f5v): a ref refs/tags/<name> whose object is a tag
+#              object (a lightweight tag never qualifies) that names
+#              <name> and whose own header says it tags HEAD's commit
+#              (type commit; a tag of a tag never qualifies, whatever
+#              the git version), where <name> is strictly
+#              vMAJOR.MINOR.PATCH (digits only, no leading zeros, no
+#              prerelease or build suffix: v1.0.1 qualifies; v1.0,
+#              v01.0.1, v1.0.1-rc1 and release-1.0.1 do not).
+#        (a) is checked first; (b) is the upgrade path on a host whose
+#        local `main` is older than the tag, and also accepts when local
+#        `main` does not exist. Any qualifying tag on the commit accepts;
+#        with several, the first in refname order is named. HEAD at the
+#        accepted commit under any branch name, or detached, is accepted.
+#        The refusal for a missing local `main` applies only when no tag
+#        qualifies, including when HEAD does not resolve either; with
+#        `main` present, an unresolvable HEAD gets the HEAD refusal.
 #      - Any staged or unstaged change to a tracked file (modification,
 #        addition to the index, deletion, rename, mode change, unmerged
 #        path) refuses and lists the offending paths.
@@ -499,7 +519,8 @@ fmt-check:
 #      `.recall.install.XXXXXXXXXX`; no temp directory is used and nothing
 #      is written into the checkout.
 #   4. Verify the temp binary's stamp (`go version -m`): vcs.revision must
-#      equal main's commit, and vcs.modified must equal the gate's verdict
+#      equal the accepted commit (HEAD's commit, accepted as main's or as
+#      the release tag's), and vcs.modified must equal the gate's verdict
 #      (true iff untracked files were present). A missing or mismatched
 #      stamp aborts.
 #   5. chmod 0755 the binary. Write every asset to its own mktemp file
@@ -547,9 +568,9 @@ fmt-check:
 #   install: refused: install directory is inside the checkout: <dir>
 #   install: refused: autostart directory is inside the checkout: <dir>
 #   install: refused: supervisor config is inside the checkout: <path>
-#   install: refused: local branch main does not resolve to a commit
+#   install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at HEAD
 #   install: refused: HEAD does not resolve to a commit
-#   install: refused: HEAD <commit> is not main <commit>
+#   install: refused: HEAD <commit> is not main <commit> and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at it
 #   install: refused: git status failed
 #   install: refused: tracked files have staged or unstaged changes:
 #     <one porcelain status line per offending path>
@@ -558,6 +579,10 @@ fmt-check:
 # Dirty warning (stderr; install proceeds, build stamped modified):
 #   install: warning: untracked files present; the build will be marked modified (vcs.modified=true):
 #     <one path per line>
+#
+# Gate pass line (stdout), naming what HEAD's commit was accepted as:
+#   install: checkout at main <commit> (modified=<true|false>)
+#   install: checkout at tag vX.Y.Z <commit> (modified=<true|false>)
 #
 # Abort lines (after the gate; stderr, exit non-zero, temp files removed).
 # Up to the first rename every previously installed file is byte-identical
@@ -569,7 +594,7 @@ fmt-check:
 #   install: aborted: cannot create temp file in <dir>; nothing replaced
 #   install: aborted: go build failed; nothing replaced
 #   install: aborted: cannot read build info from <temp file>; nothing replaced
-#   install: aborted: stamp vcs.revision=<value|<missing>> is not main <commit>; nothing replaced
+#   install: aborted: stamp vcs.revision=<value|<missing>> is not <main|tag vX.Y.Z> <commit>; nothing replaced
 #   install: aborted: stamp vcs.modified=<value|<missing>> is not the gate verdict <true|false>; nothing replaced
 #   install: aborted: chmod failed; nothing replaced
 #   install: aborted: cannot write <temp file>; nothing replaced
@@ -678,13 +703,24 @@ install:
 		"$${top%/}"/*) echo "install: refused: supervisor config is inside the checkout: $$config" >&2; exit 1 ;; \
 	esac; \
 	main="$$(git rev-parse --verify --quiet 'refs/heads/main^{commit}')" || main=""; \
-	[ -n "$$main" ] \
-		|| { echo "install: refused: local branch main does not resolve to a commit" >&2; exit 1; }; \
 	head="$$(git rev-parse --verify --quiet 'HEAD^{commit}')" || head=""; \
-	[ -n "$$head" ] \
-		|| { echo "install: refused: HEAD does not resolve to a commit" >&2; exit 1; }; \
-	[ "$$head" = "$$main" ] \
-		|| { echo "install: refused: HEAD $$head is not main $$main" >&2; exit 1; }; \
+	release_tag=""; \
+	if [ -n "$$head" ]; then \
+		release_tag="$$(git for-each-ref --format='%(objecttype) %(object) %(type) %(refname) %(tag)' refs/tags \
+			| awk -v head="$$head" 'NF == 5 && $$1 == "tag" && $$2 == head && $$3 == "commit" && $$4 == ("refs/tags/" $$5) && $$5 ~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/ { print $$5; exit }')" \
+			|| release_tag=""; \
+	fi; \
+	if [ -n "$$main" ] && [ "$$head" = "$$main" ]; then \
+		accepted="main"; \
+	elif [ -n "$$release_tag" ]; then \
+		accepted="tag $$release_tag"; \
+	elif [ -z "$$main" ]; then \
+		echo "install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at HEAD" >&2; exit 1; \
+	elif [ -z "$$head" ]; then \
+		echo "install: refused: HEAD does not resolve to a commit" >&2; exit 1; \
+	else \
+		echo "install: refused: HEAD $$head is not main $$main and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at it" >&2; exit 1; \
+	fi; \
 	status="$$(git --no-optional-locks status --porcelain=v1 --untracked-files=normal)" \
 		|| { echo "install: refused: git status failed" >&2; exit 1; }; \
 	tracked="$$(printf '%s\n' "$$status" | grep -v -e '^??' -e '^$$')"; \
@@ -704,7 +740,7 @@ install:
 		echo "install: warning: untracked files present; the build will be marked modified (vcs.modified=true):" >&2; \
 		printf '%s\n' "$$untracked" | sed 's/^/  /' >&2; \
 	fi; \
-	echo "install: checkout at main $$main (modified=$$modified)"; \
+	echo "install: checkout at $$accepted $$head (modified=$$modified)"; \
 	mkdir -p -- "$$bindir" \
 		|| { echo "install: aborted: cannot create install directory $$bindir; nothing replaced" >&2; exit 1; }; \
 	mkdir -p -- "$$autostartdir" \
@@ -732,8 +768,8 @@ install:
 		|| { echo "install: aborted: cannot read build info from $$tmp; nothing replaced" >&2; exit 1; }; \
 	rev="$$(printf '%s\n' "$$info" | awk '$$1 == "build" && index($$2, "vcs.revision=") == 1 { print substr($$2, 14) }')"; \
 	mod="$$(printf '%s\n' "$$info" | awk '$$1 == "build" && index($$2, "vcs.modified=") == 1 { print substr($$2, 14) }')"; \
-	[ -n "$$rev" ] && [ "$$rev" = "$$main" ] \
-		|| { echo "install: aborted: stamp vcs.revision=$${rev:-<missing>} is not main $$main; nothing replaced" >&2; exit 1; }; \
+	[ -n "$$rev" ] && [ "$$rev" = "$$head" ] \
+		|| { echo "install: aborted: stamp vcs.revision=$${rev:-<missing>} is not $$accepted $$head; nothing replaced" >&2; exit 1; }; \
 	[ -n "$$mod" ] && [ "$$mod" = "$$modified" ] \
 		|| { echo "install: aborted: stamp vcs.modified=$${mod:-<missing>} is not the gate verdict $$modified; nothing replaced" >&2; exit 1; }; \
 	chmod 0755 "$$tmp" \

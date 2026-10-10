@@ -3,9 +3,14 @@ package acceptance
 // Tests: `make install` refusals (SR-16.1, Epic 2 Acceptance Criterion 1;
 // Epic 3 Acceptance Criterion 2 for the supervisor assets).
 //
-// The install gate refuses when HEAD is not main's commit (another branch
-// or detached at a different commit, or no local main at all), when
-// tracked files have staged or unstaged changes, when the install
+// The install gate refuses when HEAD's commit is neither local main's nor
+// one an annotated vMAJOR.MINOR.PATCH release tag points at (another
+// branch or detached at a different commit, or no local main at all; with
+// HEAD carrying only a lightweight tag, an annotated tag not named
+// vMAJOR.MINOR.PATCH or one whose ref and recorded names differ, a
+// release tag of a tag, or with the release tag on main rather than
+// HEAD), when tracked files have
+// staged or unstaged changes (at a release tag too), when the install
 // directory is relative or inside the checkout, when the autostart
 // directory or supervisor config location is relative or inside the
 // checkout, when the state directory is relative or an overridden helper
@@ -42,7 +47,9 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// TestInstallRefusals: every checkout state the gate must reject.
+// TestInstallRefusals: every checkout state the gate must reject. The tag
+// cases (Bug b.f5v) put a stale local main behind a detached HEAD, so only
+// a qualifying release tag at HEAD could let the install through.
 func TestInstallRefusals(t *testing.T) {
 	t.Parallel()
 	const (
@@ -50,21 +57,45 @@ func TestInstallRefusals(t *testing.T) {
 		noMain  = "main does not resolve"
 		tracked = "tracked files have staged or unstaged changes"
 	)
+	detached := []testkit.InstallState{testkit.InstallDetachedDifferentCommit}
+	release := testkit.InstallTag{Name: testkit.InstallReleaseTag, Annotated: true}
+	lightweight := testkit.InstallTag{Name: testkit.InstallReleaseTag}
+	annotated := func(name, ref string) testkit.InstallTag {
+		return testkit.InstallTag{Name: name, Annotated: true, Ref: ref}
+	}
 	cases := []struct {
 		name   string
 		states []testkit.InstallState
 		// wantReason is the stable substring naming the refusal class.
 		wantReason string
+		// tags are created after states (InstallFixture.Tag).
+		tags []testkit.InstallTag
 	}{
-		{"staged tracked modification", []testkit.InstallState{testkit.InstallStagedModification}, tracked},
-		{"unstaged tracked modification", []testkit.InstallState{testkit.InstallUnstagedModification}, tracked},
-		{"newly added staged file", []testkit.InstallState{testkit.InstallStagedAddition}, tracked},
-		{"deleted tracked file", []testkit.InstallState{testkit.InstallDeletedTracked}, tracked},
+		{"staged tracked modification", []testkit.InstallState{testkit.InstallStagedModification}, tracked, nil},
+		{"unstaged tracked modification", []testkit.InstallState{testkit.InstallUnstagedModification}, tracked, nil},
+		{"newly added staged file", []testkit.InstallState{testkit.InstallStagedAddition}, tracked, nil},
+		{"deleted tracked file", []testkit.InstallState{testkit.InstallDeletedTracked}, tracked, nil},
 		{"staged and unstaged changes with an untracked file", []testkit.InstallState{
-			testkit.InstallStagedModification, testkit.InstallUnstagedModification, testkit.InstallUntrackedOnly}, tracked},
-		{"HEAD on another branch at a different commit", []testkit.InstallState{testkit.InstallOtherBranchDifferentCommit}, offMain},
-		{"HEAD detached at a different commit", []testkit.InstallState{testkit.InstallDetachedDifferentCommit}, offMain},
-		{"no main branch", []testkit.InstallState{testkit.InstallNoMainBranch}, noMain},
+			testkit.InstallStagedModification, testkit.InstallUnstagedModification, testkit.InstallUntrackedOnly}, tracked, nil},
+		{"HEAD on another branch at a different commit", []testkit.InstallState{testkit.InstallOtherBranchDifferentCommit}, offMain, nil},
+		{"HEAD detached at a different commit", detached, offMain, nil},
+		{"no main branch", []testkit.InstallState{testkit.InstallNoMainBranch}, noMain, nil},
+		{"HEAD detached past main at a lightweight release-named tag", detached, offMain, []testkit.InstallTag{lightweight}},
+		{"HEAD detached past main at annotated tags that are not release tags", detached, offMain, []testkit.InstallTag{
+			annotated("v1.0", ""), annotated("release-1.0.3", ""), annotated("v01.0.1", ""), annotated("v1.0.1-rc1", ""),
+			// The ref and the name the tag object records must both be
+			// the release name.
+			annotated("release-1.0.2", "v1.0.2"), annotated("v1.0.3", "release-1.0.3-ref"),
+		}},
+		{"HEAD detached past an annotated release tag on main", detached, offMain, []testkit.InstallTag{
+			{Name: testkit.InstallReleaseTag, Annotated: true, Target: "main"}}},
+		// The release tag peels to HEAD's commit only through the inner
+		// tag, which does not qualify on its own.
+		{"HEAD detached past main at an annotated release tag of a tag", detached, offMain, []testkit.InstallTag{
+			annotated("inner", ""), {Name: testkit.InstallReleaseTag, Annotated: true, Target: "refs/tags/inner", AsIs: true}}},
+		{"unstaged tracked modification at an annotated release tag", []testkit.InstallState{
+			testkit.InstallDetachedDifferentCommit, testkit.InstallUnstagedModification}, tracked, []testkit.InstallTag{release}},
+		{"no main branch, HEAD at a lightweight release-named tag", []testkit.InstallState{testkit.InstallNoMainBranch}, noMain, []testkit.InstallTag{lightweight}},
 	}
 	const (
 		priorBinary = "prior binary"
@@ -91,6 +122,7 @@ func TestInstallRefusals(t *testing.T) {
 					}
 					fx.Apply(t, tc.states...)
 				}
+				fx.Tag(t, tc.tags...)
 				binBefore := testkit.SnapshotDir(t, fx.BinDir)
 				before := fx.SnapshotRefusalUntouched(t)
 

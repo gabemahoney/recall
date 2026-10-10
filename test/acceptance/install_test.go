@@ -10,10 +10,13 @@ package acceptance
 // nothing here can reach the real ~/.local/bin, ~/.config/autostart,
 // ~/.config/recall or state directory. Covered:
 //
-//   - Proceeding checkout states (clean, HEAD on another branch or
-//     detached at main's commit, untracked-only, gitignored-only): the
-//     stamp's revision is main's commit, vcs.modified is true only for
-//     untracked files, and the dirty warning appears exactly then.
+//   - Proceeding checkout states: HEAD at main's commit (clean, on another
+//     branch or detached, untracked-only, gitignored-only, main's commit
+//     also carrying a release tag) and HEAD at the commit an annotated
+//     vMAJOR.MINOR.PATCH release tag points at, with local main older or
+//     absent (Bug b.f5v). The gate line names main or the tag, the stamp's
+//     revision is that commit, vcs.modified is true only for untracked
+//     files, and the dirty warning appears exactly then.
 //   - The default install location under HOME (binary, scripts, autostart
 //     entry and supervisor.yaml).
 //   - Atomic replacement and reinstall over a running binary.
@@ -51,13 +54,14 @@ package acceptance
 //     installvisibility_test.go). The other cases here run the step with
 //     the installed stand-in, which does nothing.
 //
-// Refusals (off-main HEAD, tracked changes, a relative or in-checkout
-// install, autostart or config location, a relative state directory, a
-// bad helper binary, an unquotable install directory, a missing deploy
-// asset), including that a refusal leaves previously installed supervisor
-// assets untouched and runs no visibility step, are covered in
-// install_refusal_test.go, not here. The loop's own behaviour is covered
-// in internal/supervise/respawnloop_test.go.
+// Refusals (HEAD at neither main's commit nor a release tag's, tracked
+// changes, a relative or in-checkout install, autostart or config
+// location, a relative state directory, a bad helper binary, an
+// unquotable install directory, a missing deploy asset), including that a
+// refusal leaves previously installed supervisor assets untouched and
+// runs no visibility step, are covered in install_refusal_test.go, not
+// here. The loop's own behaviour is covered in
+// internal/supervise/respawnloop_test.go.
 
 import (
 	"bytes"
@@ -84,24 +88,58 @@ import (
 const installDirtyWarning = "untracked files present"
 
 // TestInstallProceedingStates: each checkout state the gate accepts installs
-// a binary stamped with main's commit, marked modified only for untracked
-// files, with the dirty warning printed exactly when it is so marked.
+// a binary stamped with the accepted commit (main's, or the release tag's),
+// names that commit in the gate line, marks the build modified only for
+// untracked files, and prints the dirty warning exactly when it is so
+// marked.
+//
+// The release-tag cases are Bug b.f5v's upgrade path: on a host whose
+// local main is older than the release (or absent), HEAD detached at the
+// annotated tag installs that tag's commit.
 func TestInstallProceedingStates(t *testing.T) {
 	t.Parallel()
+	release := testkit.InstallTag{Name: testkit.InstallReleaseTag, Annotated: true}
 	cases := []struct {
-		state        testkit.InstallState
+		name   string
+		states []testkit.InstallState
+		// tags are created after states (InstallFixture.Tag).
+		tags []testkit.InstallTag
+		// wantTag is the release tag the gate accepts HEAD's commit as;
+		// empty means main.
+		wantTag      string
 		wantModified bool
 	}{
-		{testkit.InstallClean, false},
-		{testkit.InstallOtherBranchMainCommit, false},
-		{testkit.InstallDetachedMainCommit, false},
-		{testkit.InstallUntrackedOnly, true},
-		{testkit.InstallGitignoredOnly, false},
+		{name: testkit.InstallClean.String()},
+		{name: testkit.InstallOtherBranchMainCommit.String(), states: []testkit.InstallState{testkit.InstallOtherBranchMainCommit}},
+		{name: testkit.InstallDetachedMainCommit.String(), states: []testkit.InstallState{testkit.InstallDetachedMainCommit}},
+		{name: testkit.InstallUntrackedOnly.String(), states: []testkit.InstallState{testkit.InstallUntrackedOnly}, wantModified: true},
+		{name: testkit.InstallGitignoredOnly.String(), states: []testkit.InstallState{testkit.InstallGitignoredOnly}},
+		{name: "main's commit also carrying an annotated release tag", tags: []testkit.InstallTag{release}},
+		// The reported state: stale main still at the older release.
+		{name: "stale main, HEAD detached at a newer annotated release tag",
+			states:  []testkit.InstallState{testkit.InstallDetachedDifferentCommit},
+			tags:    []testkit.InstallTag{{Name: "v1.0.0", Annotated: true, Target: "main"}, release},
+			wantTag: testkit.InstallReleaseTag},
+		{name: "no main branch, HEAD at an annotated release tag",
+			states: []testkit.InstallState{testkit.InstallNoMainBranch},
+			tags:   []testkit.InstallTag{{Name: "v1.10.0", Annotated: true}}, wantTag: "v1.10.0"},
+		{name: "stale main, HEAD at an annotated release tag beside tags that do not qualify",
+			states: []testkit.InstallState{testkit.InstallDetachedDifferentCommit},
+			// Both sort before the release tag in refname order.
+			tags:    []testkit.InstallTag{{Name: "v1.0", Annotated: true}, {Name: "v1.0.0"}, release},
+			wantTag: testkit.InstallReleaseTag},
 	}
 	for _, tc := range cases {
-		t.Run(tc.state.String(), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			fx := testkit.NewInstallFixture(t, tc.state)
+			fx := testkit.NewInstallFixture(t, tc.states...)
+			fx.Tag(t, tc.tags...)
+			accepted, wantRev := "main", ""
+			if tc.wantTag == "" {
+				wantRev = fx.MainCommit(t)
+			} else {
+				accepted, wantRev = "tag "+tc.wantTag, fx.TagCommit(t, tc.wantTag)
+			}
 			before := fx.SnapshotUntouched(t)
 
 			res := fx.RunInstall(t)
@@ -112,10 +150,11 @@ func TestInstallProceedingStates(t *testing.T) {
 				t.Errorf("install changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
 			}
 			assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), fx.DeployAsset(t, deploy.SupervisorConfigTemplateFile))
+			installRequireLine(t, res.Stdout, "install: checkout at "+accepted+" "+wantRev+" (modified="+strconv.FormatBool(tc.wantModified)+")")
 
 			info := fx.ReadBuildInfo(t, fx.InstallPath())
-			if want := fx.MainCommit(t); info.Revision != want {
-				t.Errorf("vcs.revision = %s, want main %s", info.Revision, want)
+			if info.Revision != wantRev {
+				t.Errorf("vcs.revision = %s, want %s %s", info.Revision, accepted, wantRev)
 			}
 			if info.Modified != tc.wantModified {
 				t.Errorf("vcs.modified = %t, want %t", info.Modified, tc.wantModified)
