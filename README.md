@@ -46,7 +46,9 @@ STATE="$HOME/.local/share/recall"              # recall's default state director
   [Disk pre-flight](docs/operator/setup.md#disk-pre-flight)), plus about 5 GB
   while a GPU chunker is built from source. 16 GB of RAM or more: the
   chunker takes about 7 GB on the CPU (or about 6 GB on its GPU instead), the
-  embedder 3 GB plus 3 GB on its GPU.
+  embedder 3 GB, plus on its GPU about 3 GB at rest and about 20 GB at its
+  peak with step 5's arguments; a smaller `--max-batch-tokens` lowers that
+  peak ([Config file](docs/operator/setup.md#config-file)).
 
 ### 2. Install recall
 
@@ -186,7 +188,7 @@ embedder:
 chunker:
   binary: $SIDECARS/llama-b11026/llama-server       # a GPU mode: $SIDECARS/llama-cuda/llama-server
   model: $SIDECARS/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  # device_mode: dedicated                         # default cpu; dedicated or shared need the CUDA build
+  # device_mode: dedicated                         # default cpu; dedicated or shared need the CUDA build; shared on 24 GB: embedder --max-batch-tokens 4096
   # runtime_lib_dir: $SIDECARS/cuda-runtime        # only if step 3's check needed it
   args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 EOF
@@ -198,7 +200,11 @@ overflow the chunker's context and chunking stalls. Keep `--threads` well under
 `nproc` ([Config file](docs/operator/setup.md#config-file)). The supervisor
 sets the chunker's device itself, so `chunker.args` holds no device flag
 such as `--n-gpu-layers` or `--device`. `shared` suits a single GPU with
-room for both sidecars (about 9 GB of a 24 GB device);
+room for both sidecars at their peaks. On a 24 GB device it needs
+`"--max-batch-tokens", "4096"` in `embedder.args`: the embedder then peaks
+at about 7 GB beside the chunker's 6 GB, while at 8192 it peaks at about
+20 GB and runs out of memory. It peaks at warm-up and on every input of
+that many tokens or more;
 [§5](docs/operator/setup.md#5-chunking-sidecar-chunker) compares the modes.
 
 ### 6. Write `model_config.yaml`
@@ -392,9 +398,9 @@ bots would declare one ID. In a git repository, add
 | A bot's recall tool returns `recall serve unavailable, retrying` | serve is not up yet (after a reboot, say) or is restarting; the bot's entry reconnects by itself, so wait for status to show `serve` `running`. If it persists, check that the entry's `--mcp-port` (`claude mcp get recall` in the bot's directory) is serve's port. |
 | A bot's recall tool fails with `missing required resultType` | The bot's `recall mcp-stdio` bridge predates v1.0.1, and its Claude Code (2.1.291 or later) speaks MCP revision 2026-07-28. [Reinstall](docs/operator/setup.md#reinstall), then restart the bot. |
 | `visibility config missing` | Write an empty `$STATE/visibility.yaml`, then `recall supervise restart serve`. |
-| Embedder log has `Using CPU instead`, `DriverError` or `CUDA_ERROR` | Check `embedder.args` (step 5) and the CUDA runtime (step 4); a MIG-enabled GPU needs a MIG device ([Step 2](docs/operator/setup.md#step-2-gpu-attempt-and-proof)). |
+| Embedder log has `Using CPU instead`, `DriverError` or `CUDA_ERROR` | Check `embedder.args` (step 5), with `--max-batch-tokens 4096` in `shared` mode on a 24 GB device, and the CUDA runtime (step 4); a MIG-enabled GPU needs a MIG device ([Step 2](docs/operator/setup.md#step-2-gpu-attempt-and-proof)). |
 | A child shows `port_conflict` | Another process holds the port; find it with `ss -ltnp 'sport = :8080'`. |
-| chunker `not_started`, `nvidia-smi -L lists no GPU or MIG device besides the embedder's` | `dedicated` needs a second GPU or MIG device. On a single GPU use `device_mode: shared`, or remove the key for `cpu`, then `recall supervise stop` and start again. |
+| chunker `not_started`, `nvidia-smi -L lists no GPU or MIG device besides the embedder's` | `dedicated` needs a second GPU or MIG device. On a single GPU use `device_mode: shared` (step 5 gives its `embedder.args`), or remove the key for `cpu`, then `recall supervise stop` and start again. |
 | No child starts | `~/.local/state/recall/supervisor/loop.log` has `supervisor config "<path>" refused: <problem>`; fix that key. |
 
 More: [Health check](docs/operator/setup.md#health-check),

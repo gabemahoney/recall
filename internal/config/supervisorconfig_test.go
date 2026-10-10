@@ -37,10 +37,12 @@ package config_test
 //   - The deploy template: refused verbatim (empty required values, a
 //     refusal row), accepted once filled in (a defaults row); documents
 //     every key; holds no user-specific path, device UUID or
-//     secret-shaped key.
+//     secret-shaped key; tells a shared-mode operator to set the
+//     embedder's --max-batch-tokens to 4096 (b.88g).
 //
 // Not covered here: that a refused config starts no child (the supervisor
-// tests) and the respawn loop's backoff on refusal (the loop tests).
+// tests), the respawn loop's backoff on refusal (the loop tests) and the
+// install docs' shared-mode --max-batch-tokens (shared_mode_docs_test.go).
 
 import (
 	"errors"
@@ -48,6 +50,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -809,11 +812,24 @@ var documentedTemplateKeys = []string{
 	"readiness_bound", "heartbeat_interval", "heartbeat_staleness", "log_dir",
 }
 
+// sharedModeBatchTokens is the embedder's --max-batch-tokens for shared
+// mode on a 24 GB device (b.88g): the embedder peaks at about 7 GB at
+// 4096 and about 20 GB at 8192, beside the chunker's 6 GB.
+// shared_mode_docs_test.go pins it in the install docs.
+const sharedModeBatchTokens = "4096"
+
+// maxBatchTokensValue matches --max-batch-tokens in comment or doc text
+// and captures the first number after it ("--max-batch-tokens to 4096",
+// `"--max-batch-tokens", "4096"`).
+var maxBatchTokensValue = regexp.MustCompile(`--max-batch-tokens\D{0,16}(\d+)`)
+
 // TestSupervisorConfigTemplate_Content: the template is YAML, documents
 // every key (live or commented out) in its section, names no
-// secret-shaped key and holds no user-specific path or device UUID.
-// Loading it, verbatim and filled in, is covered by the refusal and
-// defaults tables.
+// secret-shaped key and holds no user-specific path or device UUID. Its
+// chunker section tells a shared-mode operator to set the embedder's
+// --max-batch-tokens to 4096 (b.88g: at 8192 the embedder's peak and the
+// chunker overflow a 24 GB device). Loading it, verbatim and filled in, is
+// covered by the refusal and defaults tables.
 func TestSupervisorConfigTemplate_Content(t *testing.T) {
 	tmpl := deploy.SupervisorConfigTemplate()
 
@@ -822,21 +838,33 @@ func TestSupervisorConfigTemplate_Content(t *testing.T) {
 		t.Fatalf("template is not YAML: %v", err)
 	}
 	// Dotted key names: a key at column 0 opens a section; an indented
-	// key belongs to the last one opened.
+	// key belongs to the last one opened. The chunker section's comment
+	// text is joined into one string, so a rewrapped comment still reads
+	// as one sentence.
 	keys := map[string]bool{}
 	section := ""
+	var chunkerComments []string
 	for _, line := range strings.Split(string(tmpl), "\n") {
-		m := templateKeyLine.FindStringSubmatch(line)
-		if m == nil {
-			continue
+		if m := templateKeyLine.FindStringSubmatch(line); m != nil {
+			name := m[2]
+			if m[1] == "" {
+				section = name
+			} else {
+				name = section + "." + name
+			}
+			keys[name] = true
 		}
-		name := m[2]
-		if m[1] == "" {
-			section = name
-		} else {
-			name = section + "." + name
+		if comment, ok := strings.CutPrefix(strings.TrimSpace(line), "#"); ok && section == "chunker" {
+			chunkerComments = append(chunkerComments, strings.TrimSpace(comment))
 		}
-		keys[name] = true
+	}
+
+	var batchValues []string
+	for _, m := range maxBatchTokensValue.FindAllStringSubmatch(strings.Join(chunkerComments, " "), -1) {
+		batchValues = append(batchValues, m[1])
+	}
+	if !slices.Contains(batchValues, sharedModeBatchTokens) {
+		t.Errorf("chunker section's comments name --max-batch-tokens values %q, want the shared-mode value %s", batchValues, sharedModeBatchTokens)
 	}
 
 	for _, key := range documentedTemplateKeys {
