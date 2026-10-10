@@ -41,10 +41,12 @@ git push origin v1.0.0
 
 ## 4. Install from the tag
 
-Check out the tag and install, then restart the supervisor so it runs the
-new binary:
+On the release host and on every other host that runs recall, fetch the
+tags, check out the tag (a detached HEAD) and install, then restart the
+supervisor so it runs the new binary:
 
 ```
+git fetch --tags
 git checkout v1.0.0
 make install
 recall supervise stop
@@ -52,11 +54,13 @@ recall supervise stop
 git checkout main
 ```
 
-`make install` builds only when HEAD is the commit local `main` points to;
-a detached HEAD at the tag is accepted. The supervisor restart does not reach
-the bots: a bot gets the new `recall mcp-stdio` bridge only when its MCP
-client relaunches it, in a new session or after a bot restart. See
-[Reinstall](operator/setup.md#reinstall).
+`make install` accepts a detached HEAD at the release tag on any host,
+whatever commit local `main` is at, so `main` need not be updated first
+(see [Checkout state](operator/setup.md#checkout-state)).
+
+The supervisor restart does not reach the bots: a bot gets the new
+`recall mcp-stdio` bridge only when its MCP client relaunches it, in a new
+session or after a bot restart. See [Reinstall](operator/setup.md#reinstall).
 
 ## 5. Check the installed version
 

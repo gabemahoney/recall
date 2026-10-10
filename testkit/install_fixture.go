@@ -33,6 +33,12 @@ package testkit
 //     stricter variant for refused runs (.git/index and the install-owned
 //     paths included).
 //   - PlaceOldBinary: a known prior executable at the install path.
+//   - Release tags (Bug b.f5v): InstallFixture.Tag creates InstallTag
+//     values, annotated or lightweight, at HEAD or another revision, and
+//     an annotated one optionally stored under a ref name other than the
+//     name its tag object records, or tagging another tag object as is (a
+//     tag of a tag). InstallReleaseTag is a name the gate accepts;
+//     TagCommit resolves a tag to its commit.
 //   - The visibility step (SR-16.1): InstallStateDirSeed values put a
 //     state directory into one state each (SeedInstallStateDir, or
 //     InstallFixture.SeedStateDir for the fixture's StateDir): absent,
@@ -507,6 +513,96 @@ func (f *InstallFixture) Apply(t testing.TB, states ...InstallState) {
 func (f *InstallFixture) MainCommit(t testing.TB) string {
 	t.Helper()
 	return strings.TrimSpace(f.git(t, "rev-parse", "--verify", "refs/heads/main^{commit}"))
+}
+
+// InstallReleaseTag is a release tag name `make install` accepts when an
+// annotated tag of that name points at HEAD's commit: strictly
+// vMAJOR.MINOR.PATCH (Bug b.f5v).
+const InstallReleaseTag = "v1.0.1"
+
+// InstallTag is one tag InstallFixture.Tag creates.
+type InstallTag struct {
+	// Name is the tag's name: the name an annotated tag's object records
+	// and, unless Ref is set, the ref refs/tags/<Name>.
+	Name string
+	// Annotated creates a tag object (`git tag --annotate`); false creates
+	// a lightweight tag, a ref straight to the commit.
+	Annotated bool
+	// Ref, when set, stores an annotated tag under refs/tags/<Ref> instead
+	// of refs/tags/<Name>, so the ref's name and the name the tag object
+	// records differ.
+	Ref string
+	// Target is the revision tagged; empty means HEAD. It is peeled to the
+	// commit it resolves to unless AsIs is set.
+	Target string
+	// AsIs tags Target's own object instead of its commit, so an annotated
+	// tag whose Target names another tag (e.g. "refs/tags/inner") is a tag
+	// of that tag object: its header says type tag, and only peeling
+	// through both reaches the commit. It applies to an annotated tag only.
+	AsIs bool
+}
+
+// Tag creates each tag and checks it: its ref resolves to the target's
+// commit, through a tag object whose header records the tagged object
+// (the target's commit, or with AsIs the target's own object), that
+// object's type and Name for an annotated tag, and directly for a
+// lightweight one. Tagging writes only under .git, so it leaves every
+// InstallState Apply verified true; apply tags after the states.
+func (f *InstallFixture) Tag(t testing.TB, tags ...InstallTag) {
+	t.Helper()
+	for _, tag := range tags {
+		if (tag.Ref != "" || tag.AsIs) && !tag.Annotated {
+			t.Fatalf("install fixture: tag %+v: Ref and AsIs apply to an annotated tag only", tag)
+		}
+		target := tag.Target
+		if target == "" {
+			target = "HEAD"
+		}
+		commit := strings.TrimSpace(f.git(t, "rev-parse", "--verify", target+"^{commit}"))
+		object := commit
+		if tag.AsIs {
+			object = strings.TrimSpace(f.git(t, "rev-parse", "--verify", target))
+		}
+		objectType := strings.TrimSpace(f.git(t, "cat-file", "-t", object))
+		ref := "refs/tags/" + tag.Name
+		wantType := "commit"
+		if tag.Annotated {
+			wantType = "tag"
+			f.git(t,
+				"-c", "user.name=Install Fixture",
+				"-c", "user.email=install-fixture@example.invalid",
+				"-c", "tag.gpgSign=false",
+				"-c", "advice.nestedTag=false",
+				"tag", "--annotate", "--message", "install fixture: "+tag.Name, tag.Name, object)
+		} else {
+			f.git(t, "tag", tag.Name, commit)
+		}
+		if tag.Ref != "" {
+			tagObject := strings.TrimSpace(f.git(t, "rev-parse", "--verify", ref))
+			f.git(t, "update-ref", "refs/tags/"+tag.Ref, tagObject)
+			f.git(t, "update-ref", "-d", ref)
+			ref = "refs/tags/" + tag.Ref
+		}
+		gotType := strings.TrimSpace(f.git(t, "cat-file", "-t", ref))
+		gotCommit := strings.TrimSpace(f.git(t, "rev-parse", "--verify", ref+"^{commit}"))
+		if gotType != wantType || gotCommit != commit {
+			t.Fatalf("install fixture: tag %+v: %s is a %s at %s, want a %s at %s", tag, ref, gotType, gotCommit, wantType, commit)
+		}
+		if !tag.Annotated {
+			continue
+		}
+		header := "object " + object + "\ntype " + objectType + "\ntag " + tag.Name + "\n"
+		if got := f.git(t, "cat-file", "tag", ref); !strings.HasPrefix(got, header) {
+			t.Fatalf("install fixture: tag %+v: the tag object at %s is\n%s\nwant it to begin\n%s", tag, ref, got, header)
+		}
+	}
+}
+
+// TagCommit returns the commit refs/tags/<name> resolves to. It fails the
+// test when the tag does not exist.
+func (f *InstallFixture) TagCommit(t testing.TB, name string) string {
+	t.Helper()
+	return strings.TrimSpace(f.git(t, "rev-parse", "--verify", "refs/tags/"+name+"^{commit}"))
 }
 
 // InstallPath is the binary path RunInstall targets.

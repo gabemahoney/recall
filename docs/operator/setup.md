@@ -117,8 +117,9 @@ session in the bot's working directory.
 
 ## Install
 
-Prerequisites: Go, git and make. From a checkout whose HEAD is `main`'s
-commit, run:
+Prerequisites: Go, git and make. From a checkout whose HEAD is local
+`main`'s commit, or the commit of an annotated `vX.Y.Z` release tag (see
+[Checkout state](#checkout-state)), run:
 
 ```
 make install
@@ -251,8 +252,9 @@ go version -m ~/.local/bin/recall
 ```
 
 Among the `build` lines, `vcs.revision` is the commit the binary was built
-from; on a clean install it equals `git rev-parse main`. `vcs.modified` is
-`false` for a clean build and `true` when untracked files were present.
+from: HEAD's commit at install (`git rev-parse HEAD`), which is local
+`main`'s or the release tag's. `vcs.modified` is `false` for a clean build
+and `true` when untracked files were present.
 
 ### Checkout state
 
@@ -260,15 +262,41 @@ Install checks the checkout before it writes anything:
 
 | Checkout state | Install |
 |---|---|
-| HEAD is not `main`'s commit, or local `main` does not exist | Refuses and changes nothing |
+| HEAD's commit is neither local `main`'s nor an annotated `vX.Y.Z` release tag's | Refuses and changes nothing |
 | Tracked files have staged or unstaged changes | Refuses, lists the paths and changes nothing |
 | The install directory is inside the checkout | Refuses and changes nothing |
 | Only untracked files differ | Proceeds, warns, and the build records `vcs.modified=true` |
 | Clean | Records the commit, `vcs.modified=false` |
 
-HEAD may sit on `main`'s commit under any branch name or detached. Gitignored
-files do not count: they neither refuse, warn nor mark the build modified. The
-untracked-files warning reads:
+HEAD's commit is accepted when local `main` points to it or when an
+annotated release tag points to it, as
+[release step 3](../release.md#3-tag-and-push) creates: a `git tag -a` tag
+named exactly `vMAJOR.MINOR.PATCH` (`v1.0.1`, not `v1.0.1-rc1` or
+`v01.0.1`). A lightweight tag does not count, and neither does a tag of
+another tag: the annotated tag must tag the commit directly. With the tag,
+local `main` may be older or missing. HEAD may sit on the accepted commit
+under any branch name or detached. Once the checkout passes, install names
+what it accepted HEAD as:
+
+```
+install: checkout at main <commit> (modified=<true|false>)
+install: checkout at tag vX.Y.Z <commit> (modified=<true|false>)
+```
+
+With local `main` present, a HEAD at any other commit is refused with:
+
+```
+install: refused: HEAD <commit> is not main <commit> and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at it
+```
+
+With no local `main`, a HEAD that no release tag points at is refused with:
+
+```
+install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at HEAD
+```
+
+Gitignored files do not count: they neither refuse, warn nor mark the build
+modified. The untracked-files warning reads:
 
 ```
 install: warning: untracked files present; the build will be marked modified (vcs.modified=true):
@@ -296,9 +324,13 @@ is written. Each of these refuses and changes nothing:
 
 ### Reinstall
 
-Update `main`, check it out, and run `make install` again. The new binary is
-written in full to a temporary file in the install directory and renamed over
-`recall`, so a running process never sees a partially written binary. Install
+Check out the new version and run `make install` again: update `main` and
+check it out, or fetch the tags and check out the new release tag
+(`git fetch --tags`, then `git checkout vX.Y.Z`; local `main` need not be
+updated), as in [release step 4](../release.md#4-install-from-the-tag).
+The new binary is written in full to a temporary file in the install
+directory and renamed over `recall`, so a running process never sees a
+partially written binary. Install
 starts, stops and restarts nothing: a running supervisor, respawn loop and
 `recall serve` keep the binary and scripts they started with. So does each
 bot's running `recall mcp-stdio` bridge: a bot runs the new bridge once its

@@ -353,7 +353,13 @@
 // exists). InstallFixture.HelperBin is the RECALL_INSTALL_HELPER_BIN the
 // runners pass; UseRecallHelper sets it to the testkit-built recall so
 // the step runs the real `recall install visibility-config`, and without
-// it the step runs the installed stand-in, which does nothing.
+// it the step runs the installed stand-in, which does nothing. For the
+// gate's release-tag path (Bug b.f5v), InstallFixture.Tag creates
+// InstallTag values (annotated or lightweight, at HEAD or another
+// revision, optionally under a ref name other than the recorded one, or
+// an annotated tag of another tag object with AsIs) after
+// the InstallState values are applied; InstallReleaseTag is a name the
+// gate accepts and TagCommit resolves a tag to its commit.
 //
 // # The poster performance dataset
 //
