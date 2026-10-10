@@ -490,9 +490,7 @@ func TestSupervisorRun_EmbedderNeverLaunchedWithoutDevice(t *testing.T) {
 			run := devStartInProcess(t, cfg, resolver)
 
 			const attempts = 3 // the first launch and two backoff rechecks
-			st := run.waitEmbedder(t, func(cs supervise.ChildState) bool {
-				return cs.State == supervise.ChildNotStarted && cs.Reason == tc.wantReason && cs.ConsecutiveFailures >= attempts
-			})
+			st := run.waitNotStarted(t, supervise.ChildEmbedder, tc.wantReason, attempts)
 			emb := st.Children[supervise.ChildEmbedder]
 			if emb.PID != 0 || emb.Device != nil {
 				t.Errorf("not-started embedder records pid %d device %+v; want neither", emb.PID, emb.Device)
@@ -612,11 +610,29 @@ func devStartInProcessWith(t *testing.T, cfg config.SupervisorConfig, adjust fun
 	return &devInProcess{cfg: cfg, clk: clk, stop: stop}
 }
 
-// waitEmbedder moves the fake clock to each next timer until the
-// embedder's record satisfies pred, and returns the state.
-func (r *devInProcess) waitEmbedder(t *testing.T, pred func(supervise.ChildState) bool) supervise.State {
+// waitNotStarted moves the fake clock until sidecar child is not started
+// with reason after at least n launch attempts that reached the device
+// step, and returns the state. A refusal because another process holds
+// child's port is no such attempt: it logs no device_mode line and asks no
+// resolver, yet counts toward ConsecutiveFailures. A parallel test process
+// can take a port devInProcessConfig picked (picked free, then released),
+// so the attempts are ConsecutiveFailures less the refusals in the
+// supervisor log.
+func (r *devInProcess) waitNotStarted(t *testing.T, child, reason string, n int) supervise.State {
 	t.Helper()
-	return r.waitChild(t, supervise.ChildEmbedder, pred)
+	port := r.cfg.Embedder.Port
+	if child == supervise.ChildChunker {
+		port = r.cfg.Chunker.Port
+	}
+	refusal := child + " not launched (" + supervise.PortConflictReason(port) + ")"
+	supLog := filepath.Join(r.cfg.LogDir, supervise.LogFileName(supervise.LogWriterSupervisor))
+	return r.waitChild(t, child, func(cs supervise.ChildState) bool {
+		// The log is read after the state: every refusal cs counts is
+		// logged by then, unless it is the latest launch, and then cs is
+		// port_conflict.
+		refused := strings.Count(string(readOrNil(t, supLog)), refusal)
+		return cs.State == supervise.ChildNotStarted && cs.Reason == reason && cs.ConsecutiveFailures-refused >= n
+	})
 }
 
 // waitChild moves the fake clock to each next timer until child's record

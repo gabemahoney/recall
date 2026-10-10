@@ -108,6 +108,12 @@ meaningful. Coverage comes from cases, not test count.
       from serve's output (`testkit.ServePortLost`) only after stopping
       it with `SIGTERM` and a bounded wait, never a bare kill; see
       [test-writing-guide.md](test-writing-guide.md).
+- [ ] **Per-attempt effects are counted against attempts that reach
+      them.** A supervisor test that asserts a log line, resolver call or
+      listing once per launch attempt does not wait on
+      `ConsecutiveFailures` alone, which also counts launches refused for
+      a held port; see
+      [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Hand-built database DSNs set `busy_timeout` first.** Test code
       that opens recall's database without `store.Open` puts the
       `busy_timeout` `_pragma` before every other pragma; see

@@ -737,6 +737,22 @@ binds or dials port 8080 or 8081.
   race and the band layout. The supervisor applies the same ownership
   rule to its own children
   ([supervisor.md — Readiness and port ownership](../architecture/supervisor.md#5-readiness-and-port-ownership)).
+- **A supervisor test counts only the launch attempts that reached the
+  step it checks.** A sidecar's `ConsecutiveFailures` also counts a
+  launch held back because another process holds the sidecar's port, and
+  that attempt ends before device placement: it logs no `device_mode`
+  line, asks no device resolver and takes no listing
+  ([supervisor.md — Sidecar children](../architecture/supervisor.md#16-sidecar-children)).
+  A picked supervisor port can be taken by a parallel test process (see
+  above), so any supervisor test can meet such a refusal. A test that
+  asserts a per-attempt effect (a log line, a resolver call, a listing)
+  n times therefore never waits on `ConsecutiveFailures >= n` alone. It
+  waits on the effect's own count (`SupervisorHarness.WaitNvidiaSMICalls`),
+  or on `ConsecutiveFailures` less the refusals the supervisor log
+  records (`waitNotStarted` in `internal/supervise/device_test.go`). A
+  case that holds the sidecar's port for the first attempts, with a
+  listener the test binds on `127.0.0.1:0`, shows the count skips the
+  refusals (`TestSupervisorRun_ChunkerNeverLaunchedWithoutDevice`).
 - **A database opened by hand sets `busy_timeout` first.** Test code
   that opens recall's database with its own DSN rather than `store.Open`
   (such as `rawOpenMigratedTo` in `internal/store/schema_test.go` or

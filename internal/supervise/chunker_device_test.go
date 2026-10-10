@@ -30,6 +30,7 @@ package supervise_test
 //     records the fixed reason (a cause only in the supervisor log) and
 //     is asked again at each backoff attempt with the mode,
 //     embedder.device and chunker.device; a cpu-mode chunker never asks;
+//     the same over the attempts after a held chunker port is let go;
 //   - the test-build supervisor (testkit hook binary, nvidia-smi stand-in)
 //     in each mode: the chunker's argv, device variable, recorded mode and
 //     device, the "device_mode" line at each attempt, and one listing per
@@ -45,6 +46,7 @@ package supervise_test
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -312,9 +314,19 @@ type chkResolverCall struct {
 // fixed reason, recording no mode or device, and are asked again at every
 // backoff attempt with the mode, embedder.device and chunker.device; in
 // the cpu mode the resolver is never asked and the launch is attempted.
+// A launch refused because another process holds the chunker's port is
+// not counted as an attempt (see waitNotStarted); the portHeld cases hold
+// it for the first two.
 func TestSupervisorRun_ChunkerNeverLaunchedWithoutDevice(t *testing.T) {
 	t.Parallel()
 	const causeSentinel = "chunker-resolver-cause-sentinel"
+	noDevice := func(context.Context, config.ChunkerDeviceMode, string, string) (supervise.SelectedDevice, error) {
+		return supervise.SelectedDevice{}, nil
+	}
+	// aDevice would place the chunker; the cpu mode must never ask it.
+	aDevice := func(context.Context, config.ChunkerDeviceMode, string, string) (supervise.SelectedDevice, error) {
+		return supervise.SelectedDevice{UUID: sf.MIGDevice1}, nil
+	}
 	cases := []struct {
 		name          string
 		mode          config.ChunkerDeviceMode
@@ -324,21 +336,24 @@ func TestSupervisorRun_ChunkerNeverLaunchedWithoutDevice(t *testing.T) {
 		wantReason string
 		// wantCause: the supervisor log names causeSentinel.
 		wantCause bool
+		// portHeld: a listener holds the chunker's port until two
+		// attempts have been refused, then lets it go.
+		portHeld bool
 	}{
 		{name: "dedicated, no resolver", mode: config.ChunkerDeviceModeDedicated, wantReason: supervise.ReasonDeviceListingUnavailable},
 		{name: "shared, resolver returns no device", mode: config.ChunkerDeviceModeShared, wantReason: supervise.ReasonDeviceNoneListed,
-			resolver: func(context.Context, config.ChunkerDeviceMode, string, string) (supervise.SelectedDevice, error) {
-				return supervise.SelectedDevice{}, nil
-			}},
+			resolver: noDevice},
 		{name: "dedicated with chunker.device, resolver error with a cause", mode: config.ChunkerDeviceModeDedicated,
 			chunkerDevice: testkit.SupervisorFixtureChunkerDevice, wantReason: supervise.ReasonChunkerDeviceOverlapsEmbedder, wantCause: true,
 			resolver: func(context.Context, config.ChunkerDeviceMode, string, string) (supervise.SelectedDevice, error) {
 				return supervise.SelectedDevice{}, &supervise.DeviceError{Reason: supervise.ErrChunkerDeviceOverlapsEmbedder, Cause: errors.New(causeSentinel)}
 			}},
 		{name: "cpu never asks the resolver", mode: config.ChunkerDeviceModeCPU, wantReason: supervise.ReasonLaunchFailed,
-			resolver: func(context.Context, config.ChunkerDeviceMode, string, string) (supervise.SelectedDevice, error) {
-				return supervise.SelectedDevice{UUID: sf.MIGDevice1}, nil
-			}},
+			resolver: aDevice},
+		{name: "shared, port held at first, resolver returns no device", mode: config.ChunkerDeviceModeShared, wantReason: supervise.ReasonDeviceNoneListed,
+			resolver: noDevice, portHeld: true},
+		{name: "cpu, port held at first, never asks the resolver", mode: config.ChunkerDeviceModeCPU, wantReason: supervise.ReasonLaunchFailed,
+			resolver: aDevice, portHeld: true},
 	}
 	bins, err := testkit.EnsureSupervisorFakeBinaries()
 	if err != nil {
@@ -360,12 +375,25 @@ func TestSupervisorRun_ChunkerNeverLaunchedWithoutDevice(t *testing.T) {
 			}
 			cfg, _ := devInProcessConfig(t, bins.FakeChild)
 			cfg.Chunker.DeviceMode, cfg.Chunker.Device = tc.mode, tc.chunkerDevice
+			var holder net.Listener
+			if tc.portHeld {
+				l, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatalf("hold a port: %v", err)
+				}
+				t.Cleanup(func() { _ = l.Close() })
+				holder, cfg.Chunker.Port = l, l.Addr().(*net.TCPAddr).Port
+			}
 			run := devStartInProcessWith(t, cfg, func(o *supervise.Options) { o.ChunkerDeviceResolver = resolver })
+			if holder != nil {
+				run.waitChild(t, supervise.ChildChunker, func(cs supervise.ChildState) bool {
+					return cs.State == supervise.ChildPortConflict && cs.ConsecutiveFailures >= 2
+				})
+				_ = holder.Close()
+			}
 
-			const attempts = 3 // the first launch and two backoff rechecks
-			st := run.waitChild(t, supervise.ChildChunker, func(cs supervise.ChildState) bool {
-				return cs.State == supervise.ChildNotStarted && cs.Reason == tc.wantReason && cs.ConsecutiveFailures >= attempts
-			})
+			const attempts = 3 // reaching the device step: the first and two backoff rechecks
+			st := run.waitNotStarted(t, supervise.ChildChunker, tc.wantReason, attempts)
 			ch := st.Children[supervise.ChildChunker]
 			if ch.PID != 0 || ch.DeviceMode != "" || ch.Device != nil {
 				t.Errorf("not-started chunker records pid %d mode %q device %+v; want none", ch.PID, ch.DeviceMode, ch.Device)
