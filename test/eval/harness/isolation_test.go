@@ -18,26 +18,40 @@ package harness
 //   - `recall --help` and `recall query --help` pass through with real
 //     usage markers (--state-dir, --mode, --scope) and exit 0.
 //   - A hostile RECALL_EMBEDDER in the parent env is overridden by the
-//     wrapper's forced fake-tier env and the query still succeeds.
+//     wrapper's forced fake-tier env and the query still succeeds, and a
+//     sidecar the parent env names is never reached (b.ra1).
 //   - Real-binary exit status is preserved through the wrapper (an
 //     invalid flag exits non-zero).
+//   - The wrapper force-exports the executor's pins (sanitizedEnv)
+//     whether the caller left them unset or set them otherwise: both
+//     sidecar endpoints on testkit.ClosedSidecarEndpoint, XDG_CONFIG_HOME
+//     on the config home inside the wrapper dir, RECALL_SECRETS_FILE
+//     empty (b.ra1). Checked over a stub binary that prints the
+//     environment it got.
+//   - MaterializeWrapper rejects a wrapper Dir that is not shell-safe.
 //
-// Hermetic, untagged, cost-guarded with testing.Short() (BuildRecallBinary
-// + BuildState + full drain are the same expense guarded by e2e_test.go).
+// Hermetic, untagged. The real-binary tests are cost-guarded with
+// testing.Short() (BuildRecallBinary + BuildState + full drain are the
+// same expense guarded by e2e_test.go); the stub-binary and validation
+// tests are cheap and run under -short too.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -224,10 +238,12 @@ func setupIsolationFixture(t *testing.T) *isolationFixture {
 
 // runWrapper execs the wrapper with the given args and extra env
 // overlays, always pinning the sentinel escape hatches and the sidecar
-// endpoints (testkit.ClosedSidecarEnv: the wrapper leaves them alone, and
-// the real binary's query would otherwise probe the host's live chunker
-// at the production default). Returns stdout, stderr, and the process
-// error (nil on exit 0).
+// endpoints. The wrapper pins the endpoints itself; the
+// testkit.ClosedSidecarEnv base keeps a wrapper that lost its pins from
+// sending the real binary's query to the host's live chunker, while
+// TestIsolationHostileEnvOverridden and TestWrapperPinsSidecarAndConfigEnv
+// catch the loss. The final env passes testkit.RequireSidecarEnv. Returns
+// stdout, stderr, and the process error (nil on exit 0).
 func (f *isolationFixture) runWrapper(t *testing.T, args []string, extraEnv []string) (string, string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), isolationCmdTimeout)
@@ -259,6 +275,7 @@ func (f *isolationFixture) runWrapper(t *testing.T, args []string, extraEnv []st
 	)
 	env = append(env, testkit.ClosedSidecarEnv()...)
 	env = append(env, extraEnv...)
+	testkit.RequireSidecarEnv(t, env)
 	cmd.Env = env
 
 	var stdout, stderr bytes.Buffer
@@ -576,28 +593,42 @@ func TestIsolationHelpPassthrough(t *testing.T) {
 	f.assertSentinelsAbsent(t)
 }
 
-// TestIsolationHostileEmbedderEnvOverridden covers forced fake-tier env:
-// a hostile RECALL_EMBEDDER in the parent env must not defeat the
-// wrapper's export of RECALL_EMBEDDER=fake.
-func TestIsolationHostileEmbedderEnvOverridden(t *testing.T) {
+// TestIsolationHostileEnvOverridden covers the wrapper's forced env: a
+// hostile RECALL_EMBEDDER in the parent env must not defeat the wrapper's
+// export of RECALL_EMBEDDER=fake, and sidecar endpoints the parent env
+// names (standing in for the host's live sidecars) must never be reached,
+// since the wrapper pins both closed (b.ra1: a one-shot query probes the
+// chunker whatever the embedder tier).
+func TestIsolationHostileEnvOverridden(t *testing.T) {
 	if testing.Short() {
 		t.Skip("isolation smoke builds the real CLI and drains the fixture state")
 	}
 	f := setupIsolationFixture(t)
+
+	var requests atomic.Int64
+	callerSidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer callerSidecar.Close()
 
 	stdout, stderr, err := f.runWrapper(t,
 		[]string{"query", "hello", "--mode", "lexical",
 			"--scope", f.hitScopeID, "--k", "1", "--json"},
 		[]string{
 			"RECALL_EMBEDDER=tei",
-			"RECALL_TEI_ENDPOINT=http://127.0.0.1:1/nope",
+			config.TEIEndpointEnvVar + "=" + callerSidecar.URL,
+			config.LLMEndpointEnvVar + "=" + callerSidecar.URL,
 			"RECALL_FAKE_CONCEPT_TABLE=/nonexistent/concepts.json",
 		},
 	)
 	if err != nil {
-		t.Fatalf("wrapper query with hostile embedder env failed: %v\nstderr: %s", err, stderr)
+		t.Fatalf("wrapper query with hostile env failed: %v\nstderr: %s", err, stderr)
 	}
 	_ = decodeJSONPage(t, stdout)
+	if n := requests.Load(); n != 0 {
+		t.Errorf("the sidecar the caller's env names got %d request(s); want 0 (wrapper must pin both endpoints to the closed endpoint)", n)
+	}
 	f.assertSentinelsAbsent(t)
 }
 
@@ -622,4 +653,122 @@ func TestIsolationExitStatusPassthrough(t *testing.T) {
 		}
 	}
 	f.assertSentinelsAbsent(t)
+}
+
+// stubWrapperSpec returns a WrapperSpec whose BinPath is a stub `recall`
+// that prints the environment it got, NUL-separated (`env -0`), and
+// exits 0. The eval state dir and concept table are never-created paths
+// the stub ignores; everything lives under one t.TempDir.
+func stubWrapperSpec(t *testing.T) WrapperSpec {
+	t.Helper()
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(binDir, "recall")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec env -0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return WrapperSpec{
+		BinPath:      bin,
+		EvalStateDir: filepath.Join(root, "eval-state"),
+		ConceptsPath: filepath.Join(root, "concepts.json"),
+		Dir:          filepath.Join(root, "wrapper"),
+	}
+}
+
+// runStubWrapper materializes spec's wrapper, runs it as the planner
+// would (`recall query hello`) with an environment of only PATH plus
+// callerEnv, and returns the environment the stub received. The child is
+// the stub, not recall, and dials nothing, so callerEnv may leave the
+// sidecar endpoints unset or name the production ones: the pins are what
+// is under test, so no testkit.ClosedSidecarEnv base is added.
+func runStubWrapper(t *testing.T, spec WrapperSpec, callerEnv []string) map[string]string {
+	t.Helper()
+	wrapperPath, pathEnv, err := MaterializeWrapper(spec)
+	if err != nil {
+		t.Fatalf("MaterializeWrapper: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), isolationCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, wrapperPath, "query", "hello")
+	cmd.Env = append([]string{"PATH=" + pathEnv}, callerEnv...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("wrapper over the stub binary: %v\nstderr: %s", err, stderr.String())
+	}
+	got := map[string]string{}
+	for _, kv := range strings.Split(string(out), "\x00") {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			got[k] = v
+		}
+	}
+	return got
+}
+
+// TestWrapperPinsSidecarAndConfigEnv: the child of the wrapper sees the
+// executor's pins (sanitizedEnv, TestSanitizedEnv_PinsConfigIsolation):
+// RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT on
+// testkit.ClosedSidecarEndpoint, XDG_CONFIG_HOME on the config home
+// inside the wrapper dir, and RECALL_SECRETS_FILE set and empty. That
+// holds when the caller left them unset (each endpoint would fall back to
+// the production default, the host's live sidecar) and when the caller
+// set them to the host's live sidecars and the developer's config (b.ra1).
+func TestWrapperPinsSidecarAndConfigEnv(t *testing.T) {
+	devConfigHome := t.TempDir()
+	cases := []struct {
+		name      string
+		callerEnv []string
+	}{
+		{name: "caller unset"},
+		{name: "caller set to live sidecars and developer config", callerEnv: []string{
+			config.TEIEndpointEnvVar + "=" + config.DefaultTEIEndpoint,
+			config.LLMEndpointEnvVar + "=" + config.DefaultLLMEndpoint,
+			config.ConfigHomeEnvVar + "=" + devConfigHome,
+			config.SecretsFileEnvVar + "=" + filepath.Join(devConfigHome, "elsewhere.env"),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := stubWrapperSpec(t)
+			got := runStubWrapper(t, spec, tc.callerEnv)
+			want := map[string]string{
+				config.TEIEndpointEnvVar: testkit.ClosedSidecarEndpoint,
+				config.LLMEndpointEnvVar: testkit.ClosedSidecarEndpoint,
+				config.ConfigHomeEnvVar:  wrapperConfigHome(spec.Dir),
+				config.SecretsFileEnvVar: "",
+			}
+			for name, w := range want {
+				if v, ok := got[name]; !ok || v != w {
+					t.Errorf("child %s = %q (set: %v), want set to %q", name, v, ok, w)
+				}
+			}
+		})
+	}
+}
+
+// TestMaterializeWrapperRejectsUnsafeDir: the script embeds its config
+// home (inside Dir) single-quoted, so a Dir that is not shell-safe is
+// refused before anything is written, like the other embedded paths.
+func TestMaterializeWrapperRejectsUnsafeDir(t *testing.T) {
+	for _, tc := range []struct{ name, leaf string }{
+		{"whitespace", "wrapper dir"},
+		{"single quote", "wrapper'dir"},
+		{"command substitution", "wrapper$(id)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := stubWrapperSpec(t)
+			spec.Dir = filepath.Join(filepath.Dir(spec.Dir), tc.leaf)
+			_, _, err := MaterializeWrapper(spec)
+			if err == nil || !strings.Contains(err.Error(), "harness: Dir ") {
+				t.Fatalf("MaterializeWrapper(Dir %q) err = %v, want the Dir shell-safety refusal", spec.Dir, err)
+			}
+			if _, err := os.Stat(spec.Dir); !os.IsNotExist(err) {
+				t.Errorf("refused Dir %q exists after MaterializeWrapper (stat err %v); want nothing written", spec.Dir, err)
+			}
+		})
+	}
 }
