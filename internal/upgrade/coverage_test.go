@@ -19,6 +19,11 @@ package upgrade
 //     configured Done / Total, a store write failure is a plain error;
 //     the batches committed before either stay committed. The check
 //     never writes the durable upgrade_state row.
+//   - An item edited and an item deleted after the check read their
+//     text and before their batch's write (b.kvg), in the batch being
+//     embedded or a later one, get no target vector, nor do the chunks
+//     the edit dissolves; the count is the vectors written, and the
+//     check logs one line with how many it skipped.
 //   - Run: the check runs after a resumed pass, whether the pass had
 //     work left or not, and a halt in it flows out of Run verbatim
 //     before the flip, carrying the progress the pass left; the old
@@ -46,17 +51,27 @@ import (
 )
 
 // seedTargetVectors writes a vector under the target (Beta) model for
-// each of ids, of kind, through the upgrade write path.
+// each of ids, of kind, through the upgrade write path, which writes an
+// entry only while it holds the text passed with it (b.kvg): each
+// entry's stored text is read first, and a skip fails the test.
 func seedTargetVectors(t *testing.T, s *store.Store, kind store.EmbeddingKind, ids ...int64) {
 	t.Helper()
+	query := `SELECT text FROM items WHERE id = ?`
+	if kind == store.EmbeddingKindChunk {
+		query = `SELECT chunk_text FROM chunks WHERE id = ?`
+	}
 	var entries []store.UpgradeEmbedding
 	for _, id := range ids {
+		var text string
+		if err := s.DB().QueryRowContext(context.Background(), query, id).Scan(&text); err != nil {
+			t.Fatalf("read the text of %s %d: %v", kind, id, err)
+		}
 		vec := make([]float32, store.EmbeddingDim)
 		vec[0] = 1
-		entries = append(entries, store.UpgradeEmbedding{Kind: kind, ID: id, Source: tSource, Scope: tScope, Vector: vec})
+		entries = append(entries, store.UpgradeEmbedding{Kind: kind, ID: id, Source: tSource, Scope: tScope, Text: text, Vector: vec})
 	}
-	if err := s.WriteUpgradeEmbeddings(context.Background(), testkit.UpgradeFakeModelIDBeta, entries); err != nil {
-		t.Fatalf("seed %s vectors under the target: %v", kind, err)
+	if skipped, err := s.WriteUpgradeEmbeddings(context.Background(), testkit.UpgradeFakeModelIDBeta, entries); err != nil || skipped != 0 {
+		t.Fatalf("seed %s vectors under the target = (skipped %d, %v); want (0, nil)", kind, skipped, err)
 	}
 }
 
@@ -93,7 +108,7 @@ type coverageStoreWith struct {
 	w UpgradeEmbeddingsWriter
 }
 
-func (c coverageStoreWith) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) error {
+func (c coverageStoreWith) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) (int, error) {
 	return c.w.WriteUpgradeEmbeddings(ctx, modelID, entries)
 }
 
@@ -330,6 +345,66 @@ func TestCoverMissing_Failures(t *testing.T) {
 			}
 			if got := readStateRow(t, s.DB()); got != row {
 				t.Errorf("upgrade_state = %+v; want %+v (untouched)", got, row)
+			}
+		})
+	}
+}
+
+// TestCoverMissing_EntryEditedOrDeletedBeforeItsWrite_Skipped pins b.kvg
+// in the coverage check, which has the re-embed loop's window for its own
+// batches. The race embedder's first call edits the second item and
+// deletes the third after the check has read their text. The write
+// skips both, and the chunks the edit dissolves, so none has a target
+// vector. Without that check the edited item would get a vector of its
+// old text, which the flip would leave as its only one, and the deleted
+// entries orphan vectors. The window is wider than the batch being
+// embedded: the check reads a whole page of texts before its first
+// batch. The count is the vectors written, and the check logs one line
+// with how many it skipped. The edited item is left with no target
+// vector, never one of its old text (a known gap coverage.go documents).
+func TestCoverMissing_EntryEditedOrDeletedBeforeItsWrite_Skipped(t *testing.T) {
+	const edit, del = 1, 2 // indexes of the items the race edits and deletes
+	for _, tc := range []struct {
+		name        string
+		nChunks     int
+		batchSize   int
+		wantSkipped int
+	}{
+		// One batch holds the pass. The edit dissolves both chunks (each
+		// holds the first two items).
+		{"both items and the chunks the edit dissolves in the batch being embedded", 2, 0, 4},
+		// Batches of 2: the deleted item's text was read with the first
+		// batch's and is written in the second batch.
+		{"the deleted item read with the batch being embedded and written in the next", 0, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t)
+			c := seedEngineCorpus(t, s, 4, tc.nChunks)
+			preEdit := c.itemTexts[edit]
+			maxItem, maxChunk := coverageCaps(t, s)
+			emb := &raceEmbedder{race: editAndDeleteRace(t, s, c, edit, del)}
+			var log bytes.Buffer
+
+			n, err := CoverMissing(context.Background(), CoverageConfig{
+				DB: s.DB(), Store: s, Embedder: emb, NewModelID: tTarget,
+				MaxItemID: maxItem, MaxChunkID: maxChunk, BatchSize: tc.batchSize, Log: &log,
+			})
+			if err != nil {
+				t.Fatalf("CoverMissing: %v", err)
+			}
+			if len(emb.calls) == 0 || !slices.Contains(emb.calls[0], preEdit) {
+				t.Fatalf("premise: the first Embed call got %q; want the edited item's text from before the edit, %q", emb.calls, preEdit)
+			}
+			if n != 2 {
+				t.Errorf("count = %d; want 2, the vectors written (the first and last items)", n)
+			}
+			gotItems, gotChunks := vectorIDsByModel(t, s, tTarget)
+			if want := []int64{c.items[0], c.items[3]}; !slices.Equal(gotItems, want) || len(gotChunks) > 0 {
+				t.Errorf("target vectors = items %v chunks %v; want items %v and no chunk (none for the edited item, the deleted one or a dissolved chunk)",
+					gotItems, gotChunks, want)
+			}
+			if line := raceSkipLine("coverage check", tc.wantSkipped); !strings.Contains(log.String(), line) || strings.Count(log.String(), "skipped") != 1 {
+				t.Errorf("log = %q; want the one line %q", log.String(), line)
 			}
 		})
 	}

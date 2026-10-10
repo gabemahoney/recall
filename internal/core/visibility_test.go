@@ -1166,7 +1166,7 @@ func loadVisBulkFixtureV(t *testing.T) *visFixtureV {
 	entries := make([]store.UpgradeEmbedding, 0, len(corpus)+visBulkVisibleV)
 	embedded := make(map[int64]bool, len(corpus)+visBulkVisibleV+2)
 	for _, it := range corpus {
-		entries = append(entries, store.UpgradeEmbedding{Kind: store.EmbeddingKindItem, ID: it.ID, Source: it.Source, Scope: it.Scope, Vector: query})
+		entries = append(entries, store.UpgradeEmbedding{Kind: store.EmbeddingKindItem, ID: it.ID, Source: it.Source, Scope: it.Scope, Text: it.Text, Vector: query})
 		embedded[it.ID] = true
 	}
 	base := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
@@ -1188,13 +1188,13 @@ func loadVisBulkFixtureV(t *testing.T) *visFixtureV {
 		}
 		v := slices.Clone(query)
 		v[0] += float32(i+1) / 1000
-		entries = append(entries, store.UpgradeEmbedding{Kind: store.EmbeddingKindItem, ID: it.ID, Source: it.Source, Scope: it.Scope, Vector: v})
+		entries = append(entries, store.UpgradeEmbedding{Kind: store.EmbeddingKindItem, ID: it.ID, Source: it.Source, Scope: it.Scope, Text: it.Text, Vector: v})
 	}
 	if err := h.Store.SetActiveModelID(ctx, model+"-visibility-staging"); err != nil {
 		t.Fatalf("SetActiveModelID(staging): %v", err)
 	}
-	if err := h.Store.WriteUpgradeEmbeddings(ctx, model, entries); err != nil {
-		t.Fatalf("WriteUpgradeEmbeddings: %v", err)
+	if skipped, err := h.Store.WriteUpgradeEmbeddings(ctx, model, entries); err != nil || skipped != 0 {
+		t.Fatalf("WriteUpgradeEmbeddings = (skipped %d, %v); want (0, nil)", skipped, err)
 	}
 	if err := h.Store.SetActiveModelID(ctx, model); err != nil {
 		t.Fatalf("SetActiveModelID: %v", err)

@@ -31,6 +31,13 @@ package upgrade
 //     after the flip, as the embed worker holds through the window
 //     (b.i64); the check has it in place at the flip.
 //
+// Every target vector it lists is of its entry's current text: the
+// upgrade write skips an entry edited or deleted since its text was
+// read (b.kvg), and an edit deletes the item's vectors. So an item
+// edited while the re-embed loop embedded it has no target vector here
+// and is re-embedded, rather than keeping a vector of its old text that
+// the check would take as covered.
+//
 // # Known gaps
 //
 // Both are closed after the flip by the embed and chunk workers
@@ -41,11 +48,16 @@ package upgrade
 //
 //   - An item edited after the check lists the target's vectors and
 //     before the flip commits loses its target vector after the check
-//     has looked, so it has no vector at the flip. The edit's queued
-//     re-embed drains after the flip and writes it under the target,
-//     and the chunks the edit dissolved are re-chunked then too: the
-//     item is without a vector only from the edit until that re-embed,
-//     as after any edit.
+//     has looked, so it has no vector at the flip. That includes an
+//     item edited while the check itself re-embeds it. Edited after the
+//     check read its text and before its batch's write, it is skipped
+//     by the write (b.kvg) and counted in the check's skip line, so it
+//     has no target vector, never one of its old text; edited after
+//     that write, it loses the vector the check wrote, and nothing is
+//     logged. In every case the edit's queued re-embed drains after the
+//     flip and writes it under the target, and the chunks the edit
+//     dissolved are re-chunked then too: the item is without a vector
+//     only from the edit until that re-embed, as after any edit.
 //   - Entries created after the caps were captured are outside the pass
 //     and outside this check, as they are outside the re-embed loop. The
 //     caps are taken once the upgrade gate is up (enter.go), so these
@@ -72,6 +84,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -120,6 +133,11 @@ type CoverageConfig struct {
 
 	// BatchSize caps the per-Embed batch, as ReEmbedConfig.BatchSize.
 	BatchSize int
+
+	// Log, when set, receives one operator line at the end of the check
+	// if it skipped entries edited or deleted while they were
+	// re-embedded. Optional: nil writes nothing.
+	Log io.Writer
 }
 
 // coverageKind is one kind of entry in the pass, as the check walks it:
@@ -137,15 +155,17 @@ type coverageKind struct {
 
 // CoverMissing re-embeds, under cfg.NewModelID, every item and chunk
 // within the snapshot caps that has no vector under it, and returns how
-// many it re-embedded. The engine runs it after the re-embed pass and
-// before the flip, so every entry of the pass that still exists when
-// the check walks it has a vector under the target (see the file
-// comment for the gaps).
+// many it re-embedded: the vectors it wrote. The engine runs it after
+// the re-embed pass and before the flip, so every entry of the pass
+// that still exists when the check walks it has a vector under the
+// target (see the file comment for the gaps).
 //
 // It walks the pass's IDs in the enumerator's order (items, then
 // chunks, each ascending) in keyset pages, reads the text of only the
 // entries with no target vector, and re-embeds those in batches that
-// may span the item / chunk boundary.
+// may span the item / chunk boundary. An entry edited or deleted
+// between that read and its batch's write is skipped by the write
+// (b.kvg) and not counted.
 //
 // An Embed failure returns a *HaltError carrying cfg.Done / cfg.Total;
 // any other failure returns a plain error. Batches committed before a
@@ -170,19 +190,21 @@ func CoverMissing(ctx context.Context, cfg CoverageConfig) (int, error) {
 		return 0, fmt.Errorf("upgrade.CoverMissing: list vectors under %q: %w", cfg.NewModelID, err)
 	}
 
-	covered := 0
+	covered, skipped := 0, 0
 	batch := make([]CorpusEntry, 0, batchSize)
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		if err := embedAndWrite(ctx, cfg.Embedder, cfg.Store, cfg.NewModelID, batch, cfg.Done, cfg.Total); err != nil {
+		batchSkipped, err := embedAndWrite(ctx, cfg.Embedder, cfg.Store, cfg.NewModelID, batch, cfg.Done, cfg.Total)
+		if err != nil {
 			if IsHalt(err) {
 				return err
 			}
 			return fmt.Errorf("upgrade.CoverMissing: %w", err)
 		}
-		covered += len(batch)
+		covered += len(batch) - batchSkipped
+		skipped += batchSkipped
 		batch = batch[:0]
 		return nil
 	}
@@ -226,6 +248,9 @@ func CoverMissing(ctx context.Context, cfg CoverageConfig) (int, error) {
 	}
 	if err := flush(); err != nil {
 		return covered, err
+	}
+	if skipped > 0 && cfg.Log != nil {
+		fmt.Fprintf(cfg.Log, "recall serve: upgrade engine: coverage check skipped entries edited or deleted while they were re-embedded (count=%d)\n", skipped)
 	}
 	return covered, nil
 }

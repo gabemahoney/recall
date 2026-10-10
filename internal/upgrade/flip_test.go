@@ -89,10 +89,16 @@ func openFlipStore(t *testing.T) *store.Store {
 // upgrade engine's write path, WriteUpgradeEmbeddings, which the upgrade
 // does not gate and which writes the same row. That path refuses the
 // active model, so the active model is pointed at seedPlaceholderModel
-// for the write and restored after.
+// for the write and restored after. That path also writes an entry only
+// while its row still holds the text passed with it (b.kvg), so the
+// item's stored text is read first, and a skip fails the test.
 func seedVecUnderModel(t *testing.T, s *store.Store, modelID string, id int64, coord int) {
 	t.Helper()
 	ctx := context.Background()
+	var text string
+	if err := s.DB().QueryRowContext(ctx, `SELECT text FROM items WHERE id = ?`, id).Scan(&text); err != nil {
+		t.Fatalf("read the text of item %d: %v", id, err)
+	}
 	prev, hadPrev, err := s.GetActiveModelID(ctx)
 	if err != nil {
 		t.Fatalf("GetActiveModelID: %v", err)
@@ -102,11 +108,11 @@ func seedVecUnderModel(t *testing.T, s *store.Store, modelID string, id int64, c
 	}
 	vec := make([]float32, store.EmbeddingDim)
 	vec[coord] = 1.0
-	if err := s.WriteUpgradeEmbeddings(ctx, modelID, []store.UpgradeEmbedding{{
+	if skipped, err := s.WriteUpgradeEmbeddings(ctx, modelID, []store.UpgradeEmbedding{{
 		ID: id, Kind: store.EmbeddingKindItem,
-		Source: tSource, Scope: tScope, Vector: vec,
-	}}); err != nil {
-		t.Fatalf("WriteUpgradeEmbeddings under %q: %v", modelID, err)
+		Source: tSource, Scope: tScope, Text: text, Vector: vec,
+	}}); err != nil || skipped != 0 {
+		t.Fatalf("WriteUpgradeEmbeddings under %q = (skipped %d, %v); want (0, nil)", modelID, skipped, err)
 	}
 	restore := ""
 	if hadPrev {

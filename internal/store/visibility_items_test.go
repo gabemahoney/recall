@@ -793,7 +793,7 @@ func seedVisBulkStore(t *testing.T, visible, invisible int) *visBulkFixture {
 		fx.Ranked[r] = it.ID
 		v := visBulkQuery()
 		v[1] = float32(r+1) / 1000
-		entries = append(entries, UpgradeEmbedding{Kind: EmbeddingKindItem, ID: it.ID, Source: it.Source, Scope: it.Scope, Vector: v})
+		entries = append(entries, UpgradeEmbedding{Kind: EmbeddingKindItem, ID: it.ID, Source: it.Source, Scope: it.Scope, Text: it.Text, Vector: v})
 	}
 	for i := range 3 {
 		fx.Pending = append(fx.Pending, insert(visConvA1, "pending-"+strconv.Itoa(i)).ID)
@@ -805,14 +805,14 @@ func seedVisBulkStore(t *testing.T, visible, invisible int) *visBulkFixture {
 		}
 		it := insert(key, "invisible-"+strconv.Itoa(i))
 		fx.Invisible = append(fx.Invisible, it.ID)
-		entries = append(entries, UpgradeEmbedding{Kind: EmbeddingKindItem, ID: it.ID, Source: it.Source, Scope: it.Scope, Vector: visBulkQuery()})
+		entries = append(entries, UpgradeEmbedding{Kind: EmbeddingKindItem, ID: it.ID, Source: it.Source, Scope: it.Scope, Text: it.Text, Vector: visBulkQuery()})
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 
-	if err := s.WriteUpgradeEmbeddings(ctx, visModel, entries); err != nil {
-		t.Fatalf("WriteUpgradeEmbeddings: %v", err)
+	if skipped, err := s.WriteUpgradeEmbeddings(ctx, visModel, entries); err != nil || skipped != 0 {
+		t.Fatalf("WriteUpgradeEmbeddings = (skipped %d, %v); want (0, nil)", skipped, err)
 	}
 	if err := s.SetActiveModelID(ctx, visModel); err != nil {
 		t.Fatalf("SetActiveModelID: %v", err)

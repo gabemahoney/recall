@@ -9,7 +9,10 @@ package store
 // re-embed replaces rather than duplicates; DeleteEmbedding cleans the
 // vec0 row; EmbeddingIDsByModel lists, ascending and split by kind,
 // exactly the IDs with a vector under one model (the upgrade's pre-flip
-// coverage check, b.7qq). It also pins the one sqlite-vec internal
+// coverage check, b.7qq); the upgrade write (WriteUpgradeEmbeddings)
+// writes only the entries still holding the text they were embedded
+// from, skipping and counting the rest, behind its active-model guard
+// (b.kvg). It also pins the one sqlite-vec internal
 // recall reads: the vec0 rowids shadow table that KNNSearch's candidate
 // filter (b.xtx) and EmbeddingIDsByModel (b.7qq) depend on.
 //
@@ -22,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,6 +170,40 @@ func readVecEmbedding(t *testing.T, s *Store, rowKey string) []float32 {
 		t.Fatalf("decode embedding json for %q: %v (raw len=%d)", rowKey, err, len(raw))
 	}
 	return out
+}
+
+// insertRawVectorsVec inserts one vec0 row per entry under modelID, in
+// one transaction, straight into the embeddings table: no item or chunk
+// row is checked and no active-model guard runs (entry.Text is unused).
+// It seeds vectors for IDs with no row, which WriteUpgradeEmbeddings
+// skips (b.kvg), for tests of reads that look at vec0 alone.
+func insertRawVectorsVec(t *testing.T, s *Store, modelID string, entries []UpgradeEmbedding) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("insertRawVectorsVec: begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO embeddings(row_key, source, scope, kind, model_id, embedding) VALUES(?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatalf("insertRawVectorsVec: prepare: %v", err)
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, e := range entries {
+		blob, err := sqlitevec.SerializeFloat32(e.Vector)
+		if err != nil {
+			t.Fatalf("insertRawVectorsVec: serialize %s %d: %v", e.Kind, e.ID, err)
+		}
+		if _, err := stmt.ExecContext(ctx,
+			embeddingRowKey(e.Kind, e.ID, modelID), e.Source, e.Scope, string(e.Kind), modelID, blob); err != nil {
+			t.Fatalf("insertRawVectorsVec: insert %s %d under %q: %v", e.Kind, e.ID, modelID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("insertRawVectorsVec: commit: %v", err)
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -787,10 +825,13 @@ func TestHasEmbedding_IgnoresActiveModel(t *testing.T) {
 // lets through and only the decoded model ID tells apart; a model with
 // no vectors lists none. An empty model, a nil store and a row_key that
 // passes the suffix filter but does not decode are errors.
+//
+// The listing reads vec0 alone, so the vectors are seeded for IDs with
+// no item or chunk row, straight into vec0 (insertRawVectorsVec).
 func TestEmbeddingIDsByModel_SplitsKindsByModelAscending(t *testing.T) {
 	s, ctx := openVecStore(t) // active testModelVec
 	suffixed := "x:" + testModelVecAlt
-	upgrade := func(model string, kind EmbeddingKind, ids ...int64) {
+	seedVectors := func(model string, kind EmbeddingKind, ids ...int64) {
 		t.Helper()
 		var entries []UpgradeEmbedding
 		for _, id := range ids {
@@ -798,9 +839,7 @@ func TestEmbeddingIDsByModel_SplitsKindsByModelAscending(t *testing.T) {
 				Kind: kind, ID: id, Source: testEmbeddingSource, Scope: testEmbeddingScope, Vector: mkVec(0, 1),
 			})
 		}
-		if err := s.WriteUpgradeEmbeddings(ctx, model, entries); err != nil {
-			t.Fatalf("WriteUpgradeEmbeddings(%q, %s %v): %v", model, kind, ids, err)
-		}
+		insertRawVectorsVec(t, s, model, entries)
 	}
 	for _, id := range []int64{10, 2} {
 		if err := s.WriteEmbedding(ctx, Embedding{
@@ -810,10 +849,10 @@ func TestEmbeddingIDsByModel_SplitsKindsByModelAscending(t *testing.T) {
 			t.Fatalf("WriteEmbedding(item %d): %v", id, err)
 		}
 	}
-	upgrade(testModelVecAlt, EmbeddingKindItem, 10, 9)
-	upgrade(testModelVecAlt, EmbeddingKindChunk, 10, 2, 9, 3)
-	upgrade(suffixed, EmbeddingKindItem, 7)
-	upgrade(suffixed, EmbeddingKindChunk, 4)
+	seedVectors(testModelVecAlt, EmbeddingKindItem, 10, 9)
+	seedVectors(testModelVecAlt, EmbeddingKindChunk, 10, 2, 9, 3)
+	seedVectors(suffixed, EmbeddingKindItem, 7)
+	seedVectors(suffixed, EmbeddingKindChunk, 4)
 
 	for _, tc := range []struct {
 		name                  string
@@ -863,6 +902,129 @@ func TestEmbeddingIDsByModel_SplitsKindsByModelAscending(t *testing.T) {
 				t.Errorf("%s: EmbeddingIDsByModel(%q) = items %v chunks %v, nil; want an error",
 					tc.name, tc.model, items, chunks)
 			}
+		}
+	})
+}
+
+// -----------------------------------------------------------------------------
+// Upgrade write: only entries still holding their text (b.kvg)
+// -----------------------------------------------------------------------------
+
+// TestWriteUpgradeEmbeddings_WritesOnlyEntriesStillHoldingTheirText pins
+// the upgrade write's check (b.kvg). The upgrade reads an entry's text,
+// embeds it and only then writes, so an edit or a delete can land in
+// between; an entry's vector is written only while its item's text, or
+// its chunk's chunk_text, is still exactly the Text it was embedded
+// from. In one batch, for both kinds, the entries still holding their
+// text are written, and one whose text has changed (by as little as
+// letter case) or whose row is gone is skipped and counted, leaving a
+// target vector already at its row_key as it was. Replaying the batch,
+// as a resume does, writes the same rows and skips the same entries.
+// The active-model guard still refuses a batch first: nothing written
+// and no skips counted.
+func TestWriteUpgradeEmbeddings_WritesOnlyEntriesStillHoldingTheirText(t *testing.T) {
+	s, ctx := openVecStore(t) // active testModelVec; the upgrade's target is testModelVecAlt
+	itemA := seedItemVec(t, s, ctx, "kvg-a", "kvg item a")
+	itemB := seedItemVec(t, s, ctx, "kvg-b", "kvg item b")
+	itemC := seedItemVec(t, s, ctx, "kvg-c", "kvg item c")
+	chunk := func(text string) coretype.Chunk {
+		t.Helper()
+		ch, err := s.WriteChunk(ctx, ChunkWrite{
+			Source: testEmbeddingSource, Scope: testEmbeddingScope,
+			ConstituentItemIDs: []int64{itemA.ID, itemB.ID}, ChunkText: text,
+			TSStart: itemA.Timestamp, TSEnd: itemB.Timestamp,
+			ModelID: testModelVec, Vector: mkVec(0, 1),
+		})
+		if err != nil {
+			t.Fatalf("WriteChunk(%q): %v", text, err)
+		}
+		return ch
+	}
+	chunkA, chunkB := chunk("kvg chunk a"), chunk("kvg chunk b")
+	const gone = 1_000_000 // an ID with no item or chunk row
+	entry := func(kind EmbeddingKind, id int64, text string, coord int) UpgradeEmbedding {
+		return UpgradeEmbedding{
+			Kind: kind, ID: id, Source: testEmbeddingSource, Scope: testEmbeddingScope, Text: text, Vector: mkVec(coord, 1),
+		}
+	}
+	// Target vectors already at item B's and chunk B's row_keys, written
+	// while their text was current.
+	if skipped, err := s.WriteUpgradeEmbeddings(ctx, testModelVecAlt, []UpgradeEmbedding{
+		entry(EmbeddingKindItem, itemB.ID, itemB.Text, 1),
+		entry(EmbeddingKindChunk, chunkB.ID, chunkB.ChunkText, 2),
+	}); err != nil || skipped != 0 {
+		t.Fatalf("seed target vectors = (skipped %d, %v); want (0, nil)", skipped, err)
+	}
+
+	cases := []struct {
+		name  string
+		entry UpgradeEmbedding
+		want  []float32 // the target vector at its row_key afterwards; nil = none
+	}{
+		{"item holding its text: written",
+			entry(EmbeddingKindItem, itemA.ID, itemA.Text, 10), mkVec(10, 1)},
+		{"item edited since its text was read: skipped, its target vector kept",
+			entry(EmbeddingKindItem, itemB.ID, "kvg item b before an edit", 11), mkVec(1, 1)},
+		{"item whose text differs only in letter case: skipped",
+			entry(EmbeddingKindItem, itemC.ID, strings.ToUpper(itemC.Text), 12), nil},
+		{"item deleted since its text was read: skipped",
+			entry(EmbeddingKindItem, gone, "kvg item gone", 13), nil},
+		{"chunk holding its text: written",
+			entry(EmbeddingKindChunk, chunkA.ID, chunkA.ChunkText, 14), mkVec(14, 1)},
+		{"chunk with another text: skipped, its target vector kept",
+			entry(EmbeddingKindChunk, chunkB.ID, "kvg chunk b of another chunking", 15), mkVec(2, 1)},
+		{"chunk dissolved since its text was read: skipped",
+			entry(EmbeddingKindChunk, gone, "kvg chunk gone", 16), nil},
+	}
+	var batch []UpgradeEmbedding
+	wantSkipped := 0
+	for _, tc := range cases {
+		batch = append(batch, tc.entry)
+		if !slices.Equal(tc.want, tc.entry.Vector) { // its row_key does not end holding its vector: skipped
+			wantSkipped++
+		}
+	}
+	targetVector := func(e UpgradeEmbedding) []float32 {
+		t.Helper()
+		rowKey := embeddingRowKey(e.Kind, e.ID, testModelVecAlt)
+		var n int
+		if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM embeddings WHERE row_key = ?`, rowKey).Scan(&n); err != nil {
+			t.Fatalf("count %q: %v", rowKey, err)
+		}
+		if n == 0 {
+			return nil
+		}
+		return readVecEmbedding(t, s, rowKey)
+	}
+
+	for _, run := range []string{"first write", "replayed write"} {
+		skipped, err := s.WriteUpgradeEmbeddings(ctx, testModelVecAlt, batch)
+		if err != nil || skipped != wantSkipped {
+			t.Fatalf("%s: WriteUpgradeEmbeddings = (skipped %d, %v); want (%d, nil)", run, skipped, err, wantSkipped)
+		}
+		for _, tc := range cases {
+			if got := targetVector(tc.entry); !slices.Equal(got, tc.want) {
+				t.Errorf("%s: %s: target vector has its 1 at %d (-1: no vector); want at %d (-1: none)",
+					run, tc.name, slices.Index(got, 1), slices.Index(tc.want, 1))
+			}
+		}
+	}
+	var targetRows int
+	if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM embeddings WHERE model_id = ?`, testModelVecAlt).Scan(&targetRows); err != nil {
+		t.Fatalf("count target rows: %v", err)
+	}
+	if targetRows != 4 {
+		t.Errorf("target rows = %d; want 4 (items A and B, chunks A and B)", targetRows)
+	}
+
+	t.Run("under the active model the guard refuses first", func(t *testing.T) {
+		before := countEmbeddings(t, s)
+		skipped, err := s.WriteUpgradeEmbeddings(ctx, testModelVec, batch)
+		if !errors.Is(err, ErrUpgradeModelIsActive) || skipped != 0 {
+			t.Fatalf("WriteUpgradeEmbeddings under the active model = (skipped %d, %v); want (0, ErrUpgradeModelIsActive)", skipped, err)
+		}
+		if after := countEmbeddings(t, s); after != before {
+			t.Errorf("vec0 rows = %d after the refusal; want %d (nothing written)", after, before)
 		}
 	})
 }

@@ -231,6 +231,7 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 				InitialDone: entry.Done,
 				Total:       entry.Total,
 				BatchSize:   p.BatchSize,
+				Log:         log,
 			}); err != nil {
 				// A HaltError flows out verbatim so the caller can
 				// classify. Other errors get context.
@@ -321,6 +322,7 @@ func coverBeforeFlip(ctx context.Context, deps EngineDeps, p Params, entry Entry
 		Done:       progress.Done,
 		Total:      progress.Total,
 		BatchSize:  p.BatchSize,
+		Log:        log,
 	})
 	if err != nil {
 		if IsHalt(err) {

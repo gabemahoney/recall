@@ -715,19 +715,12 @@ func TestKNN_KBeyondVec0Limit(t *testing.T) {
 				entries = append(entries, UpgradeEmbedding{Kind: kind, ID: decoy, Source: sourceMID, Scope: scopeMID, Vector: vecMID(0, 1.0)})
 			}
 			pending := int64(pop + 3)
-			// Seed the way an upgrade does: batch-write under the incoming
-			// model, then flip it active. One transaction keeps this cheap
-			// (a WriteEmbedding each would cost thousands). KNNSearch reads
-			// only vec0, so no item rows are needed.
-			if err := s.SetActiveModelID(ctx, modelStaleMID); err != nil {
-				t.Fatalf("SetActiveModelID(stale): %v", err)
-			}
-			if err := s.WriteUpgradeEmbeddings(ctx, modelActiveMID, entries); err != nil {
-				t.Fatalf("WriteUpgradeEmbeddings: %v", err)
-			}
-			if err := s.SetActiveModelID(ctx, modelActiveMID); err != nil {
-				t.Fatalf("SetActiveModelID(active): %v", err)
-			}
+			// Seed straight into vec0 under the active model, in one
+			// transaction (a WriteEmbedding each would cost thousands).
+			// KNNSearch reads only vec0, so no item or chunk rows are
+			// needed, and with none the upgrade write path would skip
+			// every vector (b.kvg).
+			insertRawVectorsVec(t, s, modelActiveMID, entries)
 
 			population := slices.Concat(byID, []int64{pending})
 			small := []int64{ranked[200], ranked[3], pending, ranked[50]}

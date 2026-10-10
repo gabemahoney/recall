@@ -151,6 +151,21 @@ window. Only when it re-embedded some does it log, to `serve.log`:
 recall serve: upgrade engine: coverage check re-embedded entries that had no vector under "<new>" (count=N)
 ```
 
+A message edited or deleted while it was being re-embedded is skipped rather
+than given a vector of its old text, or of a message that no longer exists.
+When the re-embed skipped some, serve logs at the end of the re-embed:
+
+```
+recall serve: upgrade engine: re-embed skipped entries edited or deleted while they were re-embedded (count=N)
+```
+
+The check then re-embeds edited messages from their new text. When the check
+itself skipped some, it logs:
+
+```
+recall serve: upgrade engine: coverage check skipped entries edited or deleted while they were re-embedded (count=N)
+```
+
 No action is needed.
 
 Expected downtime is proportional to corpus size and backend throughput. It

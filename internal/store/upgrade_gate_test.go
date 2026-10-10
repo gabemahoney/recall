@@ -93,8 +93,8 @@ func TestVectorWrites_UpgradeGate(t *testing.T) {
 				TSStart:            a.Timestamp, TSEnd: b.Timestamp,
 				ModelID: gateOldModel, Vector: gateVector(),
 			})
-			upgradeErr := s.WriteUpgradeEmbeddings(ctx, gateNewModel, []store.UpgradeEmbedding{{
-				ID: b.ID, Kind: store.EmbeddingKindItem, Source: gateSource, Scope: gateScope, Vector: gateVector(),
+			upgradeSkipped, upgradeErr := s.WriteUpgradeEmbeddings(ctx, gateNewModel, []store.UpgradeEmbedding{{
+				ID: b.ID, Kind: store.EmbeddingKindItem, Source: gateSource, Scope: gateScope, Text: b.Text, Vector: gateVector(),
 			}})
 
 			var wantErr error
@@ -109,8 +109,8 @@ func TestVectorWrites_UpgradeGate(t *testing.T) {
 			if !errors.Is(chunkErr, wantErr) {
 				t.Errorf("WriteChunk err = %v; want %v", chunkErr, wantErr)
 			}
-			if upgradeErr != nil {
-				t.Errorf("WriteUpgradeEmbeddings err = %v; want nil (the upgrade's own writes are not gated)", upgradeErr)
+			if upgradeErr != nil || upgradeSkipped != 0 {
+				t.Errorf("WriteUpgradeEmbeddings = (skipped %d, %v); want (0, nil) (the upgrade's own writes are not gated)", upgradeSkipped, upgradeErr)
 			}
 			if got := readGateWrites(t, s); got != want {
 				t.Errorf("store holds %+v; want %+v", got, want)

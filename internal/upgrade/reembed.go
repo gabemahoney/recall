@@ -29,6 +29,14 @@ package upgrade
 //     the SetInProgressAt call redoes at most one batch on resume — the
 //     writes are idempotent per (kind, id, model_id) row_key (see
 //     store/upgrade.go).
+//   - The write skips an entry edited or deleted since the enumerator
+//     read its text (b.kvg), so no vector of an old text, and none of a
+//     deleted entry, is written. A skipped entry counts toward done and
+//     the key like any other: the pass is done with it. The skip leaves
+//     it as the edit or delete would have, had it landed just after the
+//     write: a deleted entry needs no vector, and an edited item, with
+//     no vector under the target, is re-embedded from its current text
+//     by the coverage check.
 //
 // # Halt on TEI failure
 //
@@ -53,6 +61,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
@@ -83,9 +92,11 @@ type Embedder interface {
 var _ Embedder = (core.Embedder)(nil)
 
 // UpgradeEmbeddingsWriter is the narrow store-side write path ReEmbed
-// consumes. Satisfied by *store.Store.
+// consumes. Satisfied by *store.Store. It writes only the entries that
+// still hold the text they were embedded from, and returns how many it
+// skipped.
 type UpgradeEmbeddingsWriter interface {
-	WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) error
+	WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) (skipped int, err error)
 }
 
 // ProgressWriter is the durable-progress publisher. Satisfied by
@@ -146,6 +157,11 @@ type ReEmbedConfig struct {
 	// values > MaxBatchSize are silently clamped to MaxBatchSize to
 	// preserve the D1 ceiling.
 	BatchSize int
+
+	// Log, when set, receives one operator line at the end of the pass
+	// if it skipped entries edited or deleted while they were re-embedded.
+	// Optional: nil writes nothing.
+	Log io.Writer
 }
 
 // HaltError signals a TEI (embed backend) failure that halts the
@@ -183,13 +199,16 @@ func (e *HaltError) Unwrap() error { return e.Cause }
 //  2. Extract texts from the batch and hand to Embedder.Embed. Any
 //     error at this step is a HaltError — durable Done is unchanged
 //     because no vec0 write has been attempted.
-//  3. Marshal into []store.UpgradeEmbedding and call
-//     Writer.WriteUpgradeEmbeddings. On error the batch has NOT
-//     committed (single-tx per D2); Done is unchanged.
-//  4. done += len(batch); Progress.SetInProgressAt(NewModelID, done,
-//     Total, Enumerator.ResumeKey()). A failure here means the vec0
-//     rows landed but neither Done nor the key advanced — the resume
-//     path redoes this batch (idempotent) so they catch up.
+//  3. Marshal into []store.UpgradeEmbedding, each with the text it was
+//     embedded from, and call Writer.WriteUpgradeEmbeddings, which
+//     skips the entries edited or deleted since the text was read. On
+//     error the batch has NOT committed (single-tx per D2); Done is
+//     unchanged.
+//  4. done += len(batch), skipped entries included; Progress.
+//     SetInProgressAt(NewModelID, done, Total, Enumerator.ResumeKey()).
+//     A failure here means the vec0 rows landed but neither Done nor
+//     the key advanced — the resume path redoes this batch (idempotent)
+//     so they catch up.
 func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 	if cfg.Enumerator == nil {
 		return fmt.Errorf("upgrade.ReEmbed: nil Enumerator")
@@ -224,6 +243,7 @@ func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 		return nil
 	}
 
+	skipped := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("upgrade.ReEmbed: context: %w", err)
@@ -233,15 +253,20 @@ func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 			return fmt.Errorf("upgrade.ReEmbed: enumerate batch at done=%d: %w", done, err)
 		}
 		if len(batch) == 0 {
+			if skipped > 0 && cfg.Log != nil {
+				fmt.Fprintf(cfg.Log, "recall serve: upgrade engine: re-embed skipped entries edited or deleted while they were re-embedded (count=%d)\n", skipped)
+			}
 			return nil
 		}
 
-		if err := embedAndWrite(ctx, cfg.Embedder, cfg.Writer, cfg.NewModelID, batch, done, cfg.Total); err != nil {
+		batchSkipped, err := embedAndWrite(ctx, cfg.Embedder, cfg.Writer, cfg.NewModelID, batch, done, cfg.Total)
+		if err != nil {
 			if IsHalt(err) {
 				return err
 			}
 			return fmt.Errorf("upgrade.ReEmbed: %w", err)
 		}
+		skipped += batchSkipped
 		done += len(batch)
 		if done > cfg.Total {
 			// Defensive: enumerator emitted more than expected. This
@@ -267,13 +292,16 @@ func clampBatchSize(n int) int {
 
 // embedAndWrite embeds batch under modelID and commits its vectors in
 // one store transaction (steps 2 and 3 of ReEmbed's trip through a
-// batch; the pre-flip coverage check uses the same steps). done and
-// total are the durable progress at the call, reported by a HaltError.
+// batch; the pre-flip coverage check uses the same steps), and returns
+// how many entries the write skipped: those edited or deleted since
+// their text was read, whose vectors would be of an old text or of an
+// entry that no longer exists (b.kvg). done and total are the durable
+// progress at the call, reported by a HaltError.
 //
 // An Embed failure, or a vector count that does not match, returns a
 // *HaltError and writes nothing. A store write failure returns a plain
 // error (not a halt): the batch rolled back.
-func embedAndWrite(ctx context.Context, emb Embedder, w UpgradeEmbeddingsWriter, modelID string, batch []CorpusEntry, done, total int) error {
+func embedAndWrite(ctx context.Context, emb Embedder, w UpgradeEmbeddingsWriter, modelID string, batch []CorpusEntry, done, total int) (skipped int, err error) {
 	texts := make([]string, len(batch))
 	for i, b := range batch {
 		texts[i] = b.Text
@@ -283,10 +311,10 @@ func embedAndWrite(ctx context.Context, emb Embedder, w UpgradeEmbeddingsWriter,
 		// TEI failure — halt with preserved Done. The caller
 		// (Task 3's serve wiring) inspects HaltError, prints the
 		// operator diagnostic, and exits non-zero.
-		return &HaltError{Done: done, Total: total, Cause: err}
+		return 0, &HaltError{Done: done, Total: total, Cause: err}
 	}
 	if len(vectors) != len(batch) {
-		return &HaltError{
+		return 0, &HaltError{
 			Done:  done,
 			Total: total,
 			Cause: fmt.Errorf("embedder returned %d vectors for %d texts", len(vectors), len(batch)),
@@ -300,18 +328,20 @@ func embedAndWrite(ctx context.Context, emb Embedder, w UpgradeEmbeddingsWriter,
 			ID:     b.ID,
 			Source: b.Source,
 			Scope:  b.Scope,
+			Text:   b.Text,
 			Vector: vectors[i],
 		}
 	}
-	if err := w.WriteUpgradeEmbeddings(ctx, modelID, entries); err != nil {
+	skipped, err = w.WriteUpgradeEmbeddings(ctx, modelID, entries)
+	if err != nil {
 		// A store-side write error is NOT a HaltError — the
 		// contract distinguishes "embed backend failed" (halt
 		// non-zero exit) from "storage layer bug" (surfaces the
 		// error verbatim). Both are terminal; the caller
 		// diagnostic uses errors.As to distinguish.
-		return fmt.Errorf("write batch at done=%d: %w", done, err)
+		return 0, fmt.Errorf("write batch at done=%d: %w", done, err)
 	}
-	return nil
+	return skipped, nil
 }
 
 // IsHalt reports whether err is (or wraps) a *HaltError. Convenience
