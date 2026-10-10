@@ -380,20 +380,33 @@ func (f progressFunc) SetInProgressAt(target string, done, total int, key availa
 
 // seedOldModelEmbedding writes one Embedding under the currently-active
 // (Alpha / old) model. Used by tests that must prove old-model rows are
-// untouched across the upgrade pass.
+// untouched across the upgrade pass. The entry's row must exist: its
+// stored text (an item's text, a chunk's chunk_text) is read and passed
+// as the text embedded, since WriteEmbedding writes a vector only for
+// an entry holding it (b.ug1).
 func seedOldModelEmbedding(t *testing.T, s *store.Store, kind store.EmbeddingKind, id int64) {
 	t.Helper()
+	ctx := context.Background()
+	query := `SELECT text FROM items WHERE id = ?`
+	if kind == store.EmbeddingKindChunk {
+		query = `SELECT chunk_text FROM chunks WHERE id = ?`
+	}
+	var text string
+	if err := s.DB().QueryRowContext(ctx, query, id).Scan(&text); err != nil {
+		t.Fatalf("seed old-model embedding kind=%q id=%d: read its text: %v", kind, id, err)
+	}
 	vec := make([]float32, store.EmbeddingDim)
 	vec[0] = 1.0
-	if err := s.WriteEmbedding(context.Background(), store.Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, store.Embedding{
 		ID:      id,
 		Kind:    kind,
 		Source:  tSource,
 		Scope:   tScope,
 		ModelID: testkit.UpgradeFakeModelIDAlpha,
+		Text:    text,
 		Vector:  vec,
-	}); err != nil {
-		t.Fatalf("seed old-model embedding kind=%q id=%d: %v", kind, id, err)
+	}); err != nil || skipped {
+		t.Fatalf("seed old-model embedding kind=%q id=%d: skipped=%v err=%v", kind, id, skipped, err)
 	}
 }
 

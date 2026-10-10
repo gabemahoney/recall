@@ -116,6 +116,14 @@ package worker
 // and the worker goes straight to its next check, which holds the queue
 // or writes the row under the new model.
 //
+// An item edited or deleted during an attempt is not a failure either.
+// The store writes a chunk only while every item of its span still
+// holds the text the chunk was built from (store.WriteChunk, b.ug1), and
+// otherwise skips it; the attempt then stops (errSpanChanged) and the
+// row goes back in place, unlogged, with the verdicts carried over, like
+// a held write, so the next attempt derives the conversation again from
+// its stored items. An edit's own re-chunk row then finds them covered.
+//
 // # Threshold constants
 //
 // Threshold values are PM-locked (t3.o7w.23.ca.93): no operator-
@@ -695,7 +703,8 @@ func (w *ChunkWorker) runLoop(ctx context.Context) {
 
 // Drain mirrors Worker.Drain: it stops when no claimable chunk row
 // remains or a model upgrade in progress holds the queue, and goes
-// round again after a write a model upgrade held back. Retryable
+// round again after a write a model upgrade held back, or one the store
+// skipped because an item of its span changed (errSpanChanged). Retryable
 // failures are absorbed as Failed counts; returned rows are left
 // pending for the next Drain.
 func (w *ChunkWorker) Drain(ctx context.Context) (Stats, error) {
@@ -739,7 +748,8 @@ func (w *ChunkWorker) DrainN(ctx context.Context, n int) (Stats, error) {
 
 // ProcessOne claims and processes at most one chunk row. worked means
 // what it does for Worker.ProcessOne: an attempt whose write a model
-// upgrade held back counts as work.
+// upgrade held back counts as work, and so does one sent back because
+// an item of a span changed before its write (errSpanChanged).
 func (w *ChunkWorker) ProcessOne(ctx context.Context) (bool, error) {
 	_, worked, err := w.processOne(ctx)
 	return worked, err
@@ -764,13 +774,30 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 	defer w.markInFlight(row.ID, false)
 
 	info, attemptErr := w.processRow(ctx, row, model)
-	if heldWrite(attemptErr) {
+	if heldWrite(attemptErr) || errors.Is(attemptErr, errSpanChanged) {
 		// As in Worker.processOne: not a failure, so no backoff, no
 		// retry line, and RetryPending rather than RetryPendingLast, so
 		// the row keeps its place; it counts as work with empty Stats,
 		// so the caller goes straight to its next writeModel check
 		// (heldWrite). The verdicts the chunker gave the attempt are
 		// carried over (processRow) for the next attempt.
+		//
+		// The same goes for a span the store skipped because one of its
+		// items was edited or deleted during the attempt
+		// (errSpanChanged): the next attempt derives the conversation
+		// again from its stored items, so the span's other items are
+		// chunked with whatever replaced it. Completing the row instead
+		// could leave them uncovered for good: a delete enqueues a
+		// re-chunk only for the chunks it dissolves, and the skipped span
+		// was never one. The chunks the attempt wrote before the skip
+		// stay, as they would had the edit or delete landed after the
+		// row; their items are covered, so the next attempt skips them.
+		// The verdicts it carries over cannot steer an edited item: they
+		// are keyed by their items' texts (runKey), so its boundaries are
+		// asked about again. And it remembers no split and no given-up
+		// piece: only a completed row does. An attempt is sent back only
+		// when an edit or delete lands inside it, so the row does not
+		// spin.
 		if err := w.store.RetryPending(ctx, row.ID); err != nil {
 			return Stats{}, true, err
 		}
@@ -814,6 +841,14 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 // Terminal 'failed' — same discipline as the embed worker's
 // errMalformedPayload.
 var errChunkMalformedPayload = errors.New("worker: malformed chunk payload")
+
+// errSpanChanged is writeChunkSpan's report that the store skipped its
+// chunk because an item of the span was edited or deleted after
+// processRow read the conversation (store.WriteChunk, b.ug1). The
+// attempt stops there, and processOne sends the row back in place so
+// the next attempt derives the conversation again from what is stored
+// then. It is not a rejection, so writeSpan does not halve the span.
+var errSpanChanged = errors.New("worker: an item of the span changed before its chunk was written")
 
 // chunkRowInfo is what processRow learned about its row, for
 // processOne's log lines.
@@ -1103,11 +1138,13 @@ func (s *runSet) remove(k runKey) {
 // span, already covered by a prior chunker run, or in a piece an
 // earlier row gave up on — all four outcomes complete the pending row.
 // Calls are serialized by deriveMu so concurrent claimers cannot write
-// the same chunk twice. An attempt that fails carries the verdicts the
-// chunker gave it over to the next attempt (carryVerdicts); one that
-// completes remembers its splits between two uncovered items
-// (rememberSplits) and drops what is still carried for its
-// conversation. Chunks are written under model (writeModel).
+// the same chunk twice. An attempt that fails, or stops because the
+// store skipped a span whose items changed since this read them
+// (errSpanChanged), carries the verdicts the chunker gave it over to
+// the next attempt (carryVerdicts); one that completes remembers its
+// splits between two uncovered items (rememberSplits) and drops what is
+// still carried for its conversation. Chunks are written under model
+// (writeModel).
 func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, model string) (info chunkRowInfo, err error) {
 	w.deriveMu.Lock()
 	defer w.deriveMu.Unlock()
@@ -1600,18 +1637,27 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 
 	// TSStart / TSEnd bracket the constituent timestamps. Because the
 	// batch was chronologically ordered, the first and last items
-	// are the extremes.
-	_, err = w.store.WriteChunk(ctx, store.ChunkWrite{
+	// are the extremes. ConstituentTexts are the texts the chunk text
+	// was built from, so the store skips the write if an item has been
+	// edited or deleted since processRow read the batch (b.ug1).
+	_, skipped, err := w.store.WriteChunk(ctx, store.ChunkWrite{
 		Source:             items[0].Source,
 		Scope:              items[0].Scope,
 		ConstituentItemIDs: ids,
+		ConstituentTexts:   texts,
 		ChunkText:          chunkText,
 		TSStart:            items[0].Timestamp,
 		TSEnd:              items[len(items)-1].Timestamp,
 		ModelID:            model,
 		Vector:             vec,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if skipped {
+		return errSpanChanged
+	}
+	return nil
 }
 
 // backoffExclusions returns at most maxBackoffExclusions of the IDs

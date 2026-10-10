@@ -101,22 +101,27 @@ func seedIL(t *testing.T) (*store.Store, func(order []string) []coretype.Envelop
 		byName[name] = it
 	}
 	for _, chunk := range [][]string{{"a1", "a2", "a3", "a4", "a5"}, {"b1", "b2"}} {
-		var ids []int64
+		var (
+			ids   []int64
+			texts []string
+		)
 		for _, name := range chunk {
 			ids = append(ids, byName[name].ID)
+			texts = append(texts, byName[name].Text)
 		}
 		first, last := byName[chunk[0]], byName[chunk[len(chunk)-1]]
-		if _, err := s.WriteChunk(ctx, store.ChunkWrite{
+		if _, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
 			Source:             source,
 			Scope:              scope,
 			ConstituentItemIDs: ids,
+			ConstituentTexts:   texts,
 			ChunkText:          fmt.Sprintf("il chunk %v", chunk),
 			TSStart:            first.Timestamp,
 			TSEnd:              last.Timestamp,
 			ModelID:            modelID,
 			Vector:             make([]float32, store.EmbeddingDim),
-		}); err != nil {
-			t.Fatalf("WriteChunk %v: %v", chunk, err)
+		}); err != nil || skipped {
+			t.Fatalf("WriteChunk %v: skipped=%v err=%v", chunk, skipped, err)
 		}
 	}
 	return s, func(order []string) []coretype.Envelope {

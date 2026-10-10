@@ -42,10 +42,10 @@ func ensureActiveModel(tb testing.TB, s *store.Store) string {
 }
 
 // SeedChunk writes one chunk over items (two or more, one source and
-// scope, in order) with its FTS row and a chunk-kind vector under the
-// active model (UpgradeFakeModelIDAlpha when none is set), plus a
-// second chunk-kind vector under another model, as an upgrade window
-// leaves it. It returns the chunk.
+// scope, in order, each stored with its Text) with its FTS row and a
+// chunk-kind vector under the active model (UpgradeFakeModelIDAlpha
+// when none is set), plus a second chunk-kind vector under another
+// model, as an upgrade window leaves it. It returns the chunk.
 func SeedChunk(tb testing.TB, s *store.Store, items ...coretype.Item) coretype.Chunk {
 	tb.Helper()
 	if len(items) < 2 {
@@ -62,18 +62,19 @@ func SeedChunk(tb testing.TB, s *store.Store, items ...coretype.Item) coretype.C
 		ids[i], texts[i] = it.ID, it.Text
 	}
 	first := items[0]
-	ch, err := s.WriteChunk(context.Background(), store.ChunkWrite{
+	ch, skipped, err := s.WriteChunk(context.Background(), store.ChunkWrite{
 		Source:             string(first.Source),
 		Scope:              first.Scope,
 		ConstituentItemIDs: ids,
+		ConstituentTexts:   texts,
 		ChunkText:          strings.Join(texts, "\n"),
 		TSStart:            first.Timestamp,
 		TSEnd:              items[len(items)-1].Timestamp,
 		ModelID:            active,
 		Vector:             seedVector(),
 	})
-	if err != nil {
-		tb.Fatalf("testkit.SeedChunk: WriteChunk: %v", err)
+	if err != nil || skipped {
+		tb.Fatalf("testkit.SeedChunk: WriteChunk: skipped=%v (an item is not stored with its given text) err=%v", skipped, err)
 	}
 	if skipped, err := s.WriteUpgradeEmbeddings(context.Background(), other, []store.UpgradeEmbedding{{
 		Kind: store.EmbeddingKindChunk, ID: ch.ID, Source: string(first.Source), Scope: first.Scope,
@@ -85,14 +86,15 @@ func SeedChunk(tb testing.TB, s *store.Store, items ...coretype.Item) coretype.C
 }
 
 // SeedItemEmbedding writes an item-kind vector for it under the active
-// model (UpgradeFakeModelIDAlpha when none is set).
+// model (UpgradeFakeModelIDAlpha when none is set). it must be stored
+// with its Text, which the store checks before writing.
 func SeedItemEmbedding(tb testing.TB, s *store.Store, it coretype.Item) {
 	tb.Helper()
-	if err := s.WriteEmbedding(context.Background(), store.Embedding{
+	if skipped, err := s.WriteEmbedding(context.Background(), store.Embedding{
 		ID: it.ID, Kind: store.EmbeddingKindItem, Source: string(it.Source), Scope: it.Scope,
-		ModelID: ensureActiveModel(tb, s), Vector: seedVector(),
-	}); err != nil {
-		tb.Fatalf("testkit.SeedItemEmbedding: %v", err)
+		ModelID: ensureActiveModel(tb, s), Text: it.Text, Vector: seedVector(),
+	}); err != nil || skipped {
+		tb.Fatalf("testkit.SeedItemEmbedding: skipped=%v (the item is not stored with its given text) err=%v", skipped, err)
 	}
 }
 

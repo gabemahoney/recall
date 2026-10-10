@@ -82,13 +82,14 @@ func TestVectorWrites_UpgradeGate(t *testing.T) {
 				tc.state(t, s.DB())
 			}
 
-			embErr := s.WriteEmbedding(ctx, store.Embedding{
+			embSkipped, embErr := s.WriteEmbedding(ctx, store.Embedding{
 				ID: a.ID, Kind: store.EmbeddingKindItem, Source: gateSource, Scope: gateScope,
-				ModelID: gateOldModel, Vector: gateVector(),
+				ModelID: gateOldModel, Text: a.Text, Vector: gateVector(),
 			})
-			_, chunkErr := s.WriteChunk(ctx, store.ChunkWrite{
+			_, chunkSkipped, chunkErr := s.WriteChunk(ctx, store.ChunkWrite{
 				Source: gateSource, Scope: gateScope,
 				ConstituentItemIDs: []int64{a.ID, b.ID},
+				ConstituentTexts:   []string{a.Text, b.Text},
 				ChunkText:          a.Text + "\n" + b.Text,
 				TSStart:            a.Timestamp, TSEnd: b.Timestamp,
 				ModelID: gateOldModel, Vector: gateVector(),
@@ -103,11 +104,11 @@ func TestVectorWrites_UpgradeGate(t *testing.T) {
 				wantErr = store.ErrUpgradeInProgress
 				want = gateWrites{newVectors: 1}
 			}
-			if !errors.Is(embErr, wantErr) {
-				t.Errorf("WriteEmbedding err = %v; want %v", embErr, wantErr)
+			if !errors.Is(embErr, wantErr) || embSkipped {
+				t.Errorf("WriteEmbedding = (skipped %v, %v); want (false, %v)", embSkipped, embErr, wantErr)
 			}
-			if !errors.Is(chunkErr, wantErr) {
-				t.Errorf("WriteChunk err = %v; want %v", chunkErr, wantErr)
+			if !errors.Is(chunkErr, wantErr) || chunkSkipped {
+				t.Errorf("WriteChunk = (skipped %v, %v); want (false, %v)", chunkSkipped, chunkErr, wantErr)
 			}
 			if upgradeErr != nil || upgradeSkipped != 0 {
 				t.Errorf("WriteUpgradeEmbeddings = (skipped %d, %v); want (0, nil) (the upgrade's own writes are not gated)", upgradeSkipped, upgradeErr)

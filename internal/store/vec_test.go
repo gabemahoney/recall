@@ -84,6 +84,29 @@ func seedItemVec(t *testing.T, s *Store, ctx context.Context, extID, text string
 	return it
 }
 
+// writeChunkVec writes a chunk with chunkText over items (seeded by
+// seedItemVec, so one source and scope), under testModelVec, with each
+// item's stored text as its constituent text, and fails the test unless
+// it is written.
+func writeChunkVec(t *testing.T, s *Store, ctx context.Context, chunkText string, items ...coretype.Item) coretype.Chunk {
+	t.Helper()
+	ids := make([]int64, len(items))
+	texts := make([]string, len(items))
+	for i, it := range items {
+		ids[i], texts[i] = it.ID, it.Text
+	}
+	ch, skipped, err := s.WriteChunk(ctx, ChunkWrite{
+		Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		ConstituentItemIDs: ids, ConstituentTexts: texts, ChunkText: chunkText,
+		TSStart: items[0].Timestamp, TSEnd: items[len(items)-1].Timestamp,
+		ModelID: testModelVec, Vector: mkVec(0, 1),
+	})
+	if err != nil || skipped {
+		t.Fatalf("WriteChunk(%q) = (skipped %v, %v); want written", chunkText, skipped, err)
+	}
+	return ch
+}
+
 // mkVec returns a deterministic 1024-dim vector with a scalar loaded
 // into one coordinate. Distinct scalars distinguish two embeddings for
 // the "was it actually replaced" tests. All other coordinates are
@@ -232,24 +255,29 @@ func TestVec0RowidsShadowTableMirrorsRowKeys(t *testing.T) {
 	a := seedItemVec(t, s, ctx, "rowids-a", "rowids a")
 	b := seedItemVec(t, s, ctx, "rowids-b", "rowids b")
 	c := seedItemVec(t, s, ctx, "rowids-c", "rowids c")
-	write := func(id int64, kind EmbeddingKind, v []float32) {
+	write := func(id int64, kind EmbeddingKind, text string, v []float32) {
 		t.Helper()
-		if err := s.WriteEmbedding(ctx, Embedding{
+		if skipped, err := s.WriteEmbedding(ctx, Embedding{
 			ID: id, Kind: kind, Source: testEmbeddingSource, Scope: testEmbeddingScope,
-			ModelID: testModelVec, Vector: v,
-		}); err != nil {
-			t.Fatalf("WriteEmbedding(%s %d): %v", kind, id, err)
+			ModelID: testModelVec, Text: text, Vector: v,
+		}); err != nil || skipped {
+			t.Fatalf("WriteEmbedding(%s %d) = (skipped %v, %v); want written", kind, id, skipped, err)
 		}
 	}
-	write(a.ID, EmbeddingKindItem, mkVec(0, 1.0))
-	write(a.ID, EmbeddingKindChunk, mkVec(1, 1.0))
-	write(b.ID, EmbeddingKindItem, mkVec(2, 1.0))
-	write(b.ID, EmbeddingKindItem, mkVec(3, 1.0)) // replace
+	// A chunk over a and b, so its chunk-kind vector has a chunk row
+	// holding its text (WriteEmbedding writes no vector for an entry
+	// without one, b.ug1). WriteChunk writes the chunk's vector; the
+	// write below replaces it.
+	ch := writeChunkVec(t, s, ctx, "rowids chunk", a, b)
+	write(a.ID, EmbeddingKindItem, a.Text, mkVec(0, 1.0))
+	write(ch.ID, EmbeddingKindChunk, ch.ChunkText, mkVec(1, 1.0))
+	write(b.ID, EmbeddingKindItem, b.Text, mkVec(2, 1.0))
+	write(b.ID, EmbeddingKindItem, b.Text, mkVec(3, 1.0)) // replace
 	seedUnderModel(t, s, ctx, Embedding{
 		ID: b.ID, Kind: EmbeddingKindItem, Source: testEmbeddingSource, Scope: testEmbeddingScope,
-		Vector: mkVec(4, 1.0),
+		Text: b.Text, Vector: mkVec(4, 1.0),
 	}, testModelVecAlt)
-	write(c.ID, EmbeddingKindItem, mkVec(5, 1.0))
+	write(c.ID, EmbeddingKindItem, c.Text, mkVec(5, 1.0))
 	if err := s.DeleteEmbedding(ctx, EmbeddingKindItem, c.ID); err != nil {
 		t.Fatalf("DeleteEmbedding: %v", err)
 	}
@@ -277,7 +305,7 @@ func TestVec0RowidsShadowTableMirrorsRowKeys(t *testing.T) {
 	rowKeys := column(`SELECT row_key FROM embeddings ORDER BY row_key`)
 	ids := column(`SELECT id FROM embeddings_rowids ORDER BY id`)
 	if len(rowKeys) != 4 {
-		t.Fatalf("embeddings row_keys = %q, want 4 (item and chunk under a, b under two models)", rowKeys)
+		t.Fatalf("embeddings row_keys = %q, want 4 (item a, the chunk, b under two models)", rowKeys)
 	}
 	if !slices.Equal(ids, rowKeys) {
 		t.Fatalf("%s\nembeddings_rowids.id = %q\nembeddings.row_key  = %q", dependency, ids, rowKeys)
@@ -311,15 +339,16 @@ func TestWriteEmbedding_RowShape(t *testing.T) {
 	it := seedItemVec(t, s, ctx, "row-shape-1", "row-shape body")
 
 	vec := mkVec(7, 0.75)
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID:      it.ID,
 		Kind:    EmbeddingKindItem,
 		Source:  testEmbeddingSource,
 		Scope:   testEmbeddingScope,
 		ModelID: testModelVec,
+		Text:    it.Text,
 		Vector:  vec,
-	}); err != nil {
-		t.Fatalf("WriteEmbedding: %v", err)
+	}); err != nil || skipped {
+		t.Fatalf("WriteEmbedding: skipped=%v err=%v", skipped, err)
 	}
 
 	// Metadata columns via a partition-scoped read.
@@ -388,15 +417,16 @@ func TestWriteEmbedding_ScopeEmptyStringPersistsAsPartition(t *testing.T) {
 	s, ctx := openVecStore(t)
 	it := seedItemVec(t, s, ctx, "empty-scope-1", "no scope")
 
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID:      it.ID,
 		Kind:    EmbeddingKindItem,
 		Source:  testEmbeddingSource,
 		Scope:   "", // deliberately empty
 		ModelID: testModelVec,
+		Text:    it.Text,
 		Vector:  mkVec(3, 0.5),
-	}); err != nil {
-		t.Fatalf("WriteEmbedding: %v", err)
+	}); err != nil || skipped {
+		t.Fatalf("WriteEmbedding: skipped=%v err=%v", skipped, err)
 	}
 
 	// The row is retrievable via scope="" equality.
@@ -434,28 +464,30 @@ func TestWriteEmbedding_LeavesItemsBytewiseIdentical(t *testing.T) {
 	before := snapshotItemsTable(t, s)
 
 	for i, it := range []coretype.Item{itA, itB, itC} {
-		if err := s.WriteEmbedding(ctx, Embedding{
+		if skipped, err := s.WriteEmbedding(ctx, Embedding{
 			ID:      it.ID,
 			Kind:    EmbeddingKindItem,
 			Source:  testEmbeddingSource,
 			Scope:   testEmbeddingScope,
 			ModelID: testModelVec,
+			Text:    it.Text,
 			Vector:  mkVec(i, 1.0),
-		}); err != nil {
-			t.Fatalf("WriteEmbedding %d: %v", i, err)
+		}); err != nil || skipped {
+			t.Fatalf("WriteEmbedding %d: skipped=%v err=%v", i, skipped, err)
 		}
 	}
 	// Re-embed one item; the replace-not-duplicate path must also
 	// leave items untouched.
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID:      itB.ID,
 		Kind:    EmbeddingKindItem,
 		Source:  testEmbeddingSource,
 		Scope:   testEmbeddingScope,
 		ModelID: testModelVec,
+		Text:    itB.Text,
 		Vector:  mkVec(9, 0.9),
-	}); err != nil {
-		t.Fatalf("WriteEmbedding replace: %v", err)
+	}); err != nil || skipped {
+		t.Fatalf("WriteEmbedding replace: skipped=%v err=%v", skipped, err)
 	}
 
 	after := snapshotItemsTable(t, s)
@@ -471,15 +503,16 @@ func TestDeleteEmbedding_LeavesItemsBytewiseIdentical(t *testing.T) {
 	s, ctx := openVecStore(t)
 	it := seedItemVec(t, s, ctx, "del-iso-1", "delete isolation")
 
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID:      it.ID,
 		Kind:    EmbeddingKindItem,
 		Source:  testEmbeddingSource,
 		Scope:   testEmbeddingScope,
 		ModelID: testModelVec,
+		Text:    it.Text,
 		Vector:  mkVec(0, 1.0),
-	}); err != nil {
-		t.Fatalf("WriteEmbedding: %v", err)
+	}); err != nil || skipped {
+		t.Fatalf("WriteEmbedding: skipped=%v err=%v", skipped, err)
 	}
 
 	before := snapshotItemsTable(t, s)
@@ -569,12 +602,12 @@ func TestWriteEmbedding_ReEmbedReplaces(t *testing.T) {
 	it := seedItemVec(t, s, ctx, "replace-1", "replace body")
 
 	// Initial write.
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: testEmbeddingScope,
-		ModelID: testModelVec, Vector: mkVec(0, 0.25),
-	}); err != nil {
-		t.Fatalf("first WriteEmbedding: %v", err)
+		ModelID: testModelVec, Text: it.Text, Vector: mkVec(0, 0.25),
+	}); err != nil || skipped {
+		t.Fatalf("first WriteEmbedding: skipped=%v err=%v", skipped, err)
 	}
 	if n := countEmbeddings(t, s); n != 1 {
 		t.Fatalf("post-first-write count = %d, want 1", n)
@@ -582,12 +615,12 @@ func TestWriteEmbedding_ReEmbedReplaces(t *testing.T) {
 
 	// Re-embed with a different vector — still exactly one row,
 	// and the stored vector matches the SECOND write.
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: testEmbeddingScope,
-		ModelID: testModelVec, Vector: mkVec(5, 0.99),
-	}); err != nil {
-		t.Fatalf("second WriteEmbedding: %v", err)
+		ModelID: testModelVec, Text: it.Text, Vector: mkVec(5, 0.99),
+	}); err != nil || skipped {
+		t.Fatalf("second WriteEmbedding: skipped=%v err=%v", skipped, err)
 	}
 	if n := countEmbeddings(t, s); n != 1 {
 		t.Fatalf("post-second-write count = %d, want 1 (replace, not duplicate)", n)
@@ -611,20 +644,20 @@ func TestWriteEmbedding_ReEmbedAcrossMovedScope(t *testing.T) {
 	s, ctx := openVecStore(t)
 	it := seedItemVec(t, s, ctx, "moved-scope-1", "scope move")
 
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: "old-scope",
-		ModelID: testModelVec, Vector: mkVec(0, 1.0),
-	}); err != nil {
-		t.Fatalf("initial write: %v", err)
+		ModelID: testModelVec, Text: it.Text, Vector: mkVec(0, 1.0),
+	}); err != nil || skipped {
+		t.Fatalf("initial write: skipped=%v err=%v", skipped, err)
 	}
 
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: "new-scope",
-		ModelID: testModelVec, Vector: mkVec(1, 1.0),
-	}); err != nil {
-		t.Fatalf("moved-scope write: %v", err)
+		ModelID: testModelVec, Text: it.Text, Vector: mkVec(1, 1.0),
+	}); err != nil || skipped {
+		t.Fatalf("moved-scope write: skipped=%v err=%v", skipped, err)
 	}
 
 	if n := countEmbeddings(t, s); n != 1 {
@@ -654,12 +687,12 @@ func TestDeleteEmbedding_RemovesRow(t *testing.T) {
 	s, ctx := openVecStore(t)
 	it := seedItemVec(t, s, ctx, "del-1", "delete body")
 
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: testEmbeddingScope,
-		ModelID: testModelVec, Vector: mkVec(0, 1.0),
-	}); err != nil {
-		t.Fatalf("WriteEmbedding: %v", err)
+		ModelID: testModelVec, Text: it.Text, Vector: mkVec(0, 1.0),
+	}); err != nil || skipped {
+		t.Fatalf("WriteEmbedding: skipped=%v err=%v", skipped, err)
 	}
 	has, err := s.HasEmbedding(ctx, EmbeddingKindItem, it.ID)
 	if err != nil || !has {
@@ -697,12 +730,12 @@ func TestWriteEmbedding_RejectsInvalidInputs(t *testing.T) {
 	good := Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: testEmbeddingScope,
-		ModelID: testModelVec, Vector: mkVec(0, 1.0),
+		ModelID: testModelVec, Text: it.Text, Vector: mkVec(0, 1.0),
 	}
 
 	// Sanity: baseline is accepted.
-	if err := s.WriteEmbedding(ctx, good); err != nil {
-		t.Fatalf("baseline WriteEmbedding: %v", err)
+	if skipped, err := s.WriteEmbedding(ctx, good); err != nil || skipped {
+		t.Fatalf("baseline WriteEmbedding: skipped=%v err=%v", skipped, err)
 	}
 
 	cases := []struct {
@@ -725,7 +758,7 @@ func TestWriteEmbedding_RejectsInvalidInputs(t *testing.T) {
 			// Copy Vector so mut can safely swap it without aliasing.
 			e.Vector = append([]float32(nil), good.Vector...)
 			tc.mut(&e)
-			if err := s.WriteEmbedding(ctx, e); err == nil {
+			if _, err := s.WriteEmbedding(ctx, e); err == nil {
 				t.Fatalf("WriteEmbedding accepted invalid %s", tc.name)
 			}
 		})
@@ -748,10 +781,10 @@ func TestWriteEmbedding_RefusesWhenActiveModelUnset(t *testing.T) {
 
 	it := seedItemVec(t, s, ctx, "unset-1", "unset body")
 
-	err = s.WriteEmbedding(ctx, Embedding{
+	_, err = s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: testEmbeddingScope,
-		ModelID: testModelVec, Vector: mkVec(0, 1.0),
+		ModelID: testModelVec, Text: it.Text, Vector: mkVec(0, 1.0),
 	})
 	if !errors.Is(err, ErrActiveModelUnset) {
 		t.Fatalf("WriteEmbedding on unset-active DB err = %v, want ErrActiveModelUnset", err)
@@ -768,10 +801,11 @@ func TestWriteEmbedding_RefusesWrongModelID(t *testing.T) {
 	s, ctx := openVecStore(t)
 	it := seedItemVec(t, s, ctx, "wrong-mid-1", "wrong model body")
 
-	err := s.WriteEmbedding(ctx, Embedding{
+	_, err := s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: testEmbeddingScope,
 		ModelID: testModelVecAlt, // active is testModelVec
+		Text:    it.Text,
 		Vector:  mkVec(0, 1.0),
 	})
 	if !errors.Is(err, ErrModelInactive) {
@@ -792,12 +826,12 @@ func TestHasEmbedding_IgnoresActiveModel(t *testing.T) {
 	it := seedItemVec(t, s, ctx, "has-stale-1", "has stale body")
 
 	// Write under active model testModelVec.
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: testEmbeddingSource, Scope: testEmbeddingScope,
-		ModelID: testModelVec, Vector: mkVec(0, 1.0),
-	}); err != nil {
-		t.Fatalf("WriteEmbedding: %v", err)
+		ModelID: testModelVec, Text: it.Text, Vector: mkVec(0, 1.0),
+	}); err != nil || skipped {
+		t.Fatalf("WriteEmbedding: skipped=%v err=%v", skipped, err)
 	}
 	// Flip active model — the row is now written under a stale ID.
 	if err := s.SetActiveModelID(ctx, testModelVecAlt); err != nil {
@@ -841,14 +875,7 @@ func TestEmbeddingIDsByModel_SplitsKindsByModelAscending(t *testing.T) {
 		}
 		insertRawVectorsVec(t, s, model, entries)
 	}
-	for _, id := range []int64{10, 2} {
-		if err := s.WriteEmbedding(ctx, Embedding{
-			ID: id, Kind: EmbeddingKindItem, Source: testEmbeddingSource, Scope: testEmbeddingScope,
-			ModelID: testModelVec, Vector: mkVec(0, 1),
-		}); err != nil {
-			t.Fatalf("WriteEmbedding(item %d): %v", id, err)
-		}
-	}
+	seedVectors(testModelVec, EmbeddingKindItem, 10, 2)
 	seedVectors(testModelVecAlt, EmbeddingKindItem, 10, 9)
 	seedVectors(testModelVecAlt, EmbeddingKindChunk, 10, 2, 9, 3)
 	seedVectors(suffixed, EmbeddingKindItem, 7)
@@ -927,20 +954,8 @@ func TestWriteUpgradeEmbeddings_WritesOnlyEntriesStillHoldingTheirText(t *testin
 	itemA := seedItemVec(t, s, ctx, "kvg-a", "kvg item a")
 	itemB := seedItemVec(t, s, ctx, "kvg-b", "kvg item b")
 	itemC := seedItemVec(t, s, ctx, "kvg-c", "kvg item c")
-	chunk := func(text string) coretype.Chunk {
-		t.Helper()
-		ch, err := s.WriteChunk(ctx, ChunkWrite{
-			Source: testEmbeddingSource, Scope: testEmbeddingScope,
-			ConstituentItemIDs: []int64{itemA.ID, itemB.ID}, ChunkText: text,
-			TSStart: itemA.Timestamp, TSEnd: itemB.Timestamp,
-			ModelID: testModelVec, Vector: mkVec(0, 1),
-		})
-		if err != nil {
-			t.Fatalf("WriteChunk(%q): %v", text, err)
-		}
-		return ch
-	}
-	chunkA, chunkB := chunk("kvg chunk a"), chunk("kvg chunk b")
+	chunkA := writeChunkVec(t, s, ctx, "kvg chunk a", itemA, itemB)
+	chunkB := writeChunkVec(t, s, ctx, "kvg chunk b", itemA, itemB)
 	const gone = 1_000_000 // an ID with no item or chunk row
 	entry := func(kind EmbeddingKind, id int64, text string, coord int) UpgradeEmbedding {
 		return UpgradeEmbedding{

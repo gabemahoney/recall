@@ -761,17 +761,22 @@ func writeConversationChunks(ctx context.Context, s *store.Store, seed uint64, i
 				ids[i] = it.ID
 				texts[i] = it.Text
 			}
-			if _, err := s.WriteChunk(ctx, store.ChunkWrite{
+			_, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
 				Source:             instance,
 				Scope:              convID,
 				ConstituentItemIDs: ids,
+				ConstituentTexts:   texts,
 				ChunkText:          strings.Join(texts, "\n"),
 				TSStart:            span[0].Timestamp,
 				TSEnd:              span[len(span)-1].Timestamp,
 				ModelID:            modelID,
 				Vector:             SyntheticVector(seed, "chunk", convID+"#"+strconv.Itoa(spans[start])),
-			}); err != nil {
+			})
+			if err != nil {
 				return 0, fmt.Errorf("backlog: write chunk %d of %s: %w", spans[start], convID, err)
+			}
+			if skipped {
+				return 0, fmt.Errorf("backlog: chunk %d of %s not written: an item changed after it was read", spans[start], convID)
 			}
 			written++
 		}
@@ -815,15 +820,20 @@ func drainQueue(ctx context.Context, s *store.Store, seed uint64, modelID string
 		if err != nil {
 			return fmt.Errorf("backlog: embed row %d item: %w", row.ID, err)
 		}
-		if err := s.WriteEmbedding(ctx, store.Embedding{
+		skipped, err := s.WriteEmbedding(ctx, store.Embedding{
 			ID:      it.ID,
 			Kind:    store.EmbeddingKindItem,
 			Source:  it.Source,
 			Scope:   it.Scope,
 			ModelID: modelID,
+			Text:    it.Text,
 			Vector:  SyntheticVector(seed, "item", it.ExternalID),
-		}); err != nil {
+		})
+		if err != nil {
 			return fmt.Errorf("backlog: write the vector of %s: %w", it.ExternalID, err)
+		}
+		if skipped {
+			return fmt.Errorf("backlog: the vector of %s not written: the item changed after it was read", it.ExternalID)
 		}
 		return nil
 	}); err != nil {

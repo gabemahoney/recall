@@ -2230,12 +2230,13 @@ func loadVisBulkChunkFixtureV(t *testing.T) *visFixtureV {
 			last = it.Timestamp
 			ids, texts = append(ids, it.ID), append(texts, it.Text)
 		}
-		ch, err := h.Store.WriteChunk(ctx, store.ChunkWrite{
-			Source: conv.Source, Scope: conv.Scope, ConstituentItemIDs: ids, ChunkText: strings.Join(texts, "\n"),
-			TSStart: first, TSEnd: last, ModelID: model, Vector: vec,
+		ch, skipped, err := h.Store.WriteChunk(ctx, store.ChunkWrite{
+			Source: conv.Source, Scope: conv.Scope, ConstituentItemIDs: ids, ConstituentTexts: texts,
+			ChunkText: strings.Join(texts, "\n"),
+			TSStart:   first, TSEnd: last, ModelID: model, Vector: vec,
 		})
-		if err != nil {
-			t.Fatalf("WriteChunk: %v", err)
+		if err != nil || skipped {
+			t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)
 		}
 		if !embedded {
 			if err := h.Store.DeleteEmbedding(ctx, store.EmbeddingKindChunk, ch.ID); err != nil {

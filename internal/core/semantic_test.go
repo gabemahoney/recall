@@ -457,12 +457,12 @@ func TestSemantic_DeterministicTiebreakOnEqualScore(t *testing.T) {
 		t.Fatalf("embed synth text: %v", err)
 	}
 	for _, id := range []int64{a.ID, b.ID} {
-		if err := h.Store.WriteEmbedding(ctx, store.Embedding{
+		if skipped, err := h.Store.WriteEmbedding(ctx, store.Embedding{
 			ID: id, Kind: store.EmbeddingKindItem,
 			Source: testkit.SourceSlackfake, Scope: synthScope,
-			ModelID: active, Vector: vec,
-		}); err != nil {
-			t.Fatalf("write embedding id=%d: %v", id, err)
+			ModelID: active, Text: synthText, Vector: vec,
+		}); err != nil || skipped {
+			t.Fatalf("write embedding id=%d: skipped=%v err=%v", id, skipped, err)
 		}
 	}
 

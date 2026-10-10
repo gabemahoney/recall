@@ -123,18 +123,19 @@ func TestChunkLexicalFallback_BoundarySpanningPhrase(t *testing.T) {
 	// path, not KNN.
 	vec := make([]float32, store.EmbeddingDim)
 
-	_, err = s.WriteChunk(ctx, store.ChunkWrite{
+	_, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
 		Source:             "slackfake",
 		Scope:              "fallback-scope",
 		ConstituentItemIDs: []int64{c1.ID, c2.ID},
+		ConstituentTexts:   []string{c1.Text, c2.Text},
 		ChunkText:          chunkText,
 		TSStart:            c1.Timestamp,
 		TSEnd:              c2.Timestamp,
 		ModelID:            modelID,
 		Vector:             vec,
 	})
-	if err != nil {
-		t.Fatalf("WriteChunk: %v", err)
+	if err != nil || skipped {
+		t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)
 	}
 	if _, err := s.AttachAnnotations(ctx, c2.ID, nil, []store.AnnotationEntry{{Key: "urgent", Value: "high"}}); err != nil {
 		t.Fatalf("AttachAnnotations C2: %v", err)

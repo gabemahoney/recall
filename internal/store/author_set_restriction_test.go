@@ -145,18 +145,19 @@ func seedAuthorSetStore(t *testing.T) *asFixture {
 		first, second := items[c.constituents[0]], items[c.constituents[1]]
 		vec := make([]float32, EmbeddingDim)
 		vec[0] = 1
-		ch, err := s.WriteChunk(ctx, ChunkWrite{
+		ch, skipped, err := s.WriteChunk(ctx, ChunkWrite{
 			Source:             c.source,
 			Scope:              c.scope,
 			ConstituentItemIDs: []int64{first.ID, second.ID},
+			ConstituentTexts:   []string{first.Text, second.Text},
 			ChunkText:          c.text,
 			TSStart:            first.Timestamp,
 			TSEnd:              second.Timestamp,
 			ModelID:            asModel,
 			Vector:             vec,
 		})
-		if err != nil {
-			t.Fatalf("WriteChunk(%s): %v", c.name, err)
+		if err != nil || skipped {
+			t.Fatalf("WriteChunk(%s): skipped=%v err=%v", c.name, skipped, err)
 		}
 		fx.Chunks[c.name] = ch.ID
 	}

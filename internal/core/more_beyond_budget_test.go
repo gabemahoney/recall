@@ -692,10 +692,10 @@ func TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InsertItem %d: %v", i, err)
 		}
-		if err := s.WriteEmbedding(ctx, store.Embedding{
-			ID: it.ID, Kind: store.EmbeddingKindItem, Source: source, Scope: scope, ModelID: modelID, Vector: vec,
-		}); err != nil {
-			t.Fatalf("WriteEmbedding %d: %v", i, err)
+		if skipped, err := s.WriteEmbedding(ctx, store.Embedding{
+			ID: it.ID, Kind: store.EmbeddingKindItem, Source: source, Scope: scope, ModelID: modelID, Text: it.Text, Vector: vec,
+		}); err != nil || skipped {
+			t.Fatalf("WriteEmbedding %d: skipped=%v err=%v", i, skipped, err)
 		}
 		return it
 	}
@@ -712,17 +712,18 @@ func TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary(t *testing.T) {
 	}
 	// The chunk's own vector does not matter: every read folds the chunk
 	// in from a constituent hit before the chunk legs run.
-	if _, err := s.WriteChunk(ctx, store.ChunkWrite{
+	if _, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
 		Source:             source,
 		Scope:              scope,
 		ConstituentItemIDs: ids,
+		ConstituentTexts:   texts,
 		ChunkText:          strings.Join(texts, "\n"),
 		TSStart:            constituents[0].Timestamp,
 		TSEnd:              constituents[len(constituents)-1].Timestamp,
 		ModelID:            modelID,
 		Vector:             make([]float32, store.EmbeddingDim),
-	}); err != nil {
-		t.Fatalf("WriteChunk: %v", err)
+	}); err != nil || skipped {
+		t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)
 	}
 	filter, err := core.NewFilter(core.FilterSpec{Source: source, Scope: scope})
 	if err != nil {
