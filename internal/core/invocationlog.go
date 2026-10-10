@@ -53,7 +53,7 @@ type InvocationLogInputs struct {
 	Surface        Surface        // resolved SR-3.1 label (cli | mcp)
 	RejectionClass RejectionClass // stamped SR-2.1 constant
 	ToolName       string         // MCP tool name; empty ⇒ SQL NULL (CLI rows)
-	RawInput       string         // raw invocation input; empty/absent ⇒ {} here
+	RawInput       string         // hook's raw input (none for mcp_dispatch); empty ⇒ {} here
 	ErrorText      string         // rejection error text
 	Timestamp      int64          // caller-supplied unix seconds (items convention)
 	Cap            int            // caller-supplied retention cap (SR-6.2)
@@ -63,8 +63,11 @@ type InvocationLogInputs struct {
 // the typed inputs, mirroring buildQueryLogRecord. This is the ONE place
 // the typed core constants are stringified for the store (SR-2.2) and the
 // SINGLE normalization point for empty/nil raw input → the literal {}
-// (pinned for the whole plan; hook sites pass raw input through verbatim
-// and rely on this builder). An absent tool name (empty string) becomes a
+// (pinned for the whole plan; hook sites rely on this builder and never
+// normalize themselves). The MCP schema and handler hooks pass the
+// submitted arguments verbatim; the dispatch hook passes none, so every
+// mcp_dispatch row stores {}; the CLI funnel passes its redacted argv,
+// cut after an unknown command name. An absent tool name (empty string) becomes a
 // SQL NULL tool_name; a present name is stored verbatim.
 func buildInvocationLogRecord(in InvocationLogInputs) store.InvocationLogRecord {
 	rawInput := in.RawInput

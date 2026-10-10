@@ -4663,9 +4663,9 @@ per-surface semantics:
 | `timestamp` | integer | Unix seconds, stamped by the application at rejection time (same convention as `query_log.timestamp`). |
 | `surface` | text | Exactly `cli` or `mcp` — never `rest` or `direct`. |
 | `rejection_class` | text | One of the closed five-value set below. |
-| `tool_name` | text, nullable | SQL NULL on CLI rows. On MCP rows, the verbatim attempted tool name — including a hallucinated name the caller invented for an unregistered tool. |
-| `raw_input` | text | CLI: the post-binary argv as a JSON array of strings, with every `--principal` value replaced by `[redacted]` (`--principal`, `[redacted]` and `--principal=[redacted]`); `--principal-env` and the variable name it was given are kept as typed. MCP: the verbatim raw tool-call arguments JSON. An MCP call with no arguments is stored as the literal `{}` (two bytes, no coercion to `""` or `null`). No declared caller value is stored on either surface: the MCP header is never recorded. |
-| `error_text` | text | The exact caller-facing rejection text. CLI: the message after the `recall: ` prefix. MCP: the tool-error `TextContent`, or — for a dispatch rejection — the JSON-RPC error message. |
+| `tool_name` | text, nullable | SQL NULL on CLI rows. On MCP rows, the verbatim attempted tool name — including a hallucinated name the caller invented for an unregistered tool. For an unknown tool the name is the only part of the call recorded: `raw_input` is `{}`. |
+| `raw_input` | text | CLI: the post-binary argv as a JSON array of strings, with every `--principal` value replaced by `[redacted]` (`--principal`, `[redacted]` and `--principal=[redacted]`); `--principal-env` and the variable name it was given are kept as typed. A rejection that names an unknown command, or an unknown subcommand under a recognized group, keeps argv only up to and including that name: `recall --principal work:U0EXAMPLE01 topik add "Example Person" "likes tea"` is stored as `["--principal","[redacted]","topik"]`. Every other CLI rejection keeps its full argv. MCP: for `mcp_schema` and `mcp_handler`, the verbatim raw tool-call arguments JSON; an MCP call with no arguments is stored as the literal `{}` (two bytes, no coercion to `""` or `null`). For `mcp_dispatch` (an unknown tool) it is always `{}`, whatever arguments the call carried: a call of `recall_topic_ad` with an argument object is stored as `{}`. No declared caller value is stored on either surface: the MCP header is never recorded. |
+| `error_text` | text | The exact caller-facing rejection text. CLI: the message after the `recall: ` prefix. MCP: the tool-error `TextContent`, or — for a dispatch rejection — the JSON-RPC error message. One exception: when a CLI rejection names an unknown command or subcommand and cobra reported a flag error, the stored text is the fixed form `unknown command "<name>" for "<command path>"`, so nothing typed after the name is stored; stderr still shows the flag error. |
 
 **The closed five-class set.** `rejection_class` is one of exactly these five,
 stamped as a constant at the hook site that turned the invocation away; no sixth
@@ -4676,7 +4676,8 @@ value exists and no class is ever derived from error prose:
 - `cli_validation` — a CLI validation rejection inside the subcommand body,
   before any core call.
 - `mcp_dispatch` — an unknown or hallucinated tool name, rejected at the MCP
-  receiving middleware before any handler was selected.
+  receiving middleware before any handler was selected. The row keeps the
+  name and `{}`, never the arguments.
 - `mcp_schema` — a known tool whose arguments failed schema validation.
 - `mcp_handler` — a handler-level validation rejection, after schema validation
   but before the core call.
@@ -4696,7 +4697,9 @@ command, an unknown flag — came before the flag was parsed;
 `RECALL_STATE_DIR` and the default never apply. Only an
 invocation without `--state-dir` records its row in the directory
 `RECALL_STATE_DIR` or the default resolves (§1). A `--state-dir` with an
-empty, whitespace-only or missing value writes no row anywhere.
+empty, whitespace-only or missing value writes no row anywhere. A
+`--state-dir` typed after an unknown command name still picks the
+directory, although the row's `raw_input` stops at the name.
 
 **The install step writes no row.** Rejections of the hidden
 [`recall install visibility-config`](../reference/surfaces.md#recall-install-visibility-config-cli-only-install-step)
@@ -4743,13 +4746,16 @@ classes, and the caveats are the evidence contract above.
 gates `query_log` — see [The switch](#the-switch). There is no separate knob:
 `off` withholds `invocation_log` rows just as it withholds `query_log` rows.
 
-**Privacy implication.** Each row stores the caller's raw input verbatim in
-cleartext in the state directory: the post-binary argv for a CLI rejection, and
-the raw tool-call arguments for an MCP rejection, alongside the exact rejection
-`error_text`. As with the query log, treat the state directory as a durable
-cleartext record — on a shared box or a privacy-sensitive deployment, argv and
-tool arguments (which may carry query text or filter values) persist here even
-though the invocation was turned away.
+**Privacy implication.** A rejection of an unknown command, subcommand or
+tool keeps only the name: the CLI row stops its argv at that name, and the MCP
+row stores `{}` in place of the arguments. Every other row stores the caller's
+raw input verbatim in cleartext in the state directory: the post-binary argv
+(with `--principal` values redacted) for a CLI rejection, and the raw tool-call
+arguments for an `mcp_schema` or `mcp_handler` rejection, alongside the
+rejection `error_text`. As with the query log, treat the state directory as a
+durable cleartext record — on a shared box or a privacy-sensitive deployment,
+argv and tool arguments (which may carry query text or filter values) persist
+here even though the invocation was turned away.
 
 **Retention cap (`RECALL_INVOCATION_LOG_CAP`).** The table is bounded by a fixed
 row cap, evicting oldest-first once a write would exceed it. The default is

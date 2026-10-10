@@ -31,9 +31,14 @@ package mcp
 //     otherwise; it never runs the wrapped handler.
 //   - A refused body writes no invocation-log row: the test's recording
 //     RecordRejection is never called for it. Every body sent here is a
-//     tools/call for an unregistered tool name, which the SDK's dispatch
-//     records as a row whenever the body reaches it, so the no-row
-//     assertion fails if a refused body ever got through.
+//     tools/call of the nullary recall_status whose one argument, the
+//     padding, is a property its schema forbids, so the schema boundary
+//     records an mcp_schema row carrying the verbatim arguments whenever the
+//     body reaches the SDK. That row is how a body within the limit is
+//     proved to arrive intact (every padding byte), and each refused body's
+//     very arguments are delivered to the same server in process, bypassing
+//     only the HTTP check, to prove they would have recorded a row: the
+//     no-row assertion fails if a refused body ever got through.
 //   - Serving continues after a refusal: the same server and session answer
 //     a following ordinary request normally.
 //   - A real go-sdk client (the SDK's default protocol revision) that makes
@@ -89,15 +94,18 @@ const (
 	// readiness, each HTTP exchange, shutdown and the 100-continue wait.
 	transportWait = time.Minute
 
-	// transportUnregisteredTool is the tool every raw tools/call here names.
-	// It is not registered, so the SDK answers a call to it with a JSON-RPC
-	// error and the dispatch middleware records a row carrying the call's
-	// raw arguments: the observable proof that a body reached the SDK, and
-	// how intact it arrived.
-	transportUnregisteredTool = "recall_transport_unregistered"
+	// transportTool is the tool every tools/call here names: the nullary
+	// recall_status, whose schema forbids every property. A call carrying
+	// the padding argument is therefore a schema rejection, answered with a
+	// tool-error result, and the schema boundary records an mcp_schema row
+	// carrying the call's verbatim raw arguments: the observable proof that
+	// a body reached the SDK, and how intact it arrived. (An unknown-tool
+	// row would not do: it records no argument bytes.)
+	transportTool = statusToolName
 
 	// transportPadKey is the one argument of each raw call; its value is the
-	// padding that brings the body to the size under test.
+	// padding that brings the body to the size under test. recall_status's
+	// schema declares no such property.
 	transportPadKey = "pad"
 
 	// transportPadByte fills the padding. It encodes as one byte inside a
@@ -192,6 +200,7 @@ func (r *transportRecorder) last() rejectionRecord {
 // transportRig is one running serve MCP surface plus an HTTP client and a
 // legacy-revision session the raw requests run over.
 type transportRig struct {
+	srv       *Server
 	url       string
 	client    *http.Client
 	rec       *transportRecorder
@@ -246,6 +255,7 @@ func startTransportRig(t *testing.T) *transportRig {
 	t.Cleanup(httpTransport.CloseIdleConnections)
 
 	rig := &transportRig{
+		srv:    srv,
 		url:    "http://" + srv.Addr() + "/",
 		client: &http.Client{Transport: httpTransport},
 		rec:    rec,
@@ -281,8 +291,8 @@ func (r *transportRig) openSession(t *testing.T, revision string, standaloneSSE 
 }
 
 // sizedCall is a body of exactly size bytes: prefix, padLen padding bytes,
-// suffix. The rig's calls are tools/calls for transportUnregisteredTool
-// with request id id; padMessage's bodies have no id field set.
+// suffix. The rig's calls are tools/calls for transportTool with request
+// id id; padMessage's bodies have no id field set.
 type sizedCall struct {
 	id     int64
 	size   int64
@@ -291,14 +301,20 @@ type sizedCall struct {
 	suffix []byte
 }
 
-// encodeCall returns the wire encoding of a tools/call for
-// transportUnregisteredTool with the given id and padLen bytes of padding.
+// paddedParams is the params of every tools/call here: transportTool with
+// padLen bytes of padding as its one argument.
+func paddedParams(padLen int64) *sdk.CallToolParams {
+	return &sdk.CallToolParams{
+		Name:      transportTool,
+		Arguments: map[string]any{transportPadKey: strings.Repeat(string(rune(transportPadByte)), int(padLen))},
+	}
+}
+
+// encodeCall returns the wire encoding of a tools/call for transportTool
+// with the given id and padLen bytes of padding.
 func encodeCall(t *testing.T, id int64, padLen int) []byte {
 	t.Helper()
-	params, err := json.Marshal(&sdk.CallToolParams{
-		Name:      transportUnregisteredTool,
-		Arguments: map[string]any{transportPadKey: strings.Repeat(string(rune(transportPadByte)), padLen)},
-	})
+	params, err := json.Marshal(paddedParams(int64(padLen)))
 	if err != nil {
 		t.Fatalf("marshal call params: %v", err)
 	}
@@ -428,10 +444,10 @@ func (r *transportRig) do(t *testing.T, req *http.Request) transportReply {
 }
 
 // assertAnsweredBySDK asserts that call reached the go-sdk handler intact:
-// the reply is the SDK's own answer to it (a JSON-RPC error response for
-// the unregistered tool, carried on an event stream, never a 413), and the
-// dispatch recorded exactly one row whose raw arguments carry every
-// padding byte sent.
+// the reply is the SDK's own answer to it (a tool-error result for the
+// forbidden padding argument, carried on an event stream, never a 413), and
+// the schema boundary recorded exactly one row whose raw arguments carry
+// every padding byte sent.
 func (r *transportRig) assertAnsweredBySDK(t *testing.T, call sizedCall, reply transportReply, rowsBefore int) {
 	t.Helper()
 	if reply.status == http.StatusRequestEntityTooLarge {
@@ -442,25 +458,84 @@ func (r *transportRig) assertAnsweredBySDK(t *testing.T, call sizedCall, reply t
 			call.size, reply.status, reply.contentType, http.StatusOK, mediaEventStream, reply.body)
 	}
 	resp := sdkResponseFor(t, reply.body, call.id)
-	if resp.Error == nil {
-		t.Fatalf("the SDK answered the call to unregistered tool %q without an error", transportUnregisteredTool)
+	if resp.Error != nil {
+		t.Fatalf("the SDK answered a %d-byte body with a JSON-RPC error, want a tool-error result: %v", call.size, resp.Error)
 	}
+	var res sdk.CallToolResult
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		t.Fatalf("the SDK's answer is not a tool result: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("the SDK accepted %q with argument %q, want a schema rejection", transportTool, transportPadKey)
+	}
+	r.assertPaddedRow(t, rowsBefore, call.padLen)
+}
 
+// assertPaddedRow asserts that exactly one row was recorded since there
+// were rowsBefore, and that it is transportTool's schema rejection whose
+// raw arguments decode strictly to the padding argument alone, padLen
+// intact padding bytes.
+func (r *transportRig) assertPaddedRow(t *testing.T, rowsBefore int, padLen int64) {
+	t.Helper()
 	if got := r.rec.count(); got != rowsBefore+1 {
-		t.Fatalf("dispatch rows after a %d-byte body: %d, want %d (the body did not reach the SDK's dispatch once)", call.size, got, rowsBefore+1)
+		t.Fatalf("rows after a call with %d padding bytes: %d, want %d (the call did not reach the schema boundary once)", padLen, got, rowsBefore+1)
 	}
 	row := r.rec.last()
-	if row.attempted != transportUnregisteredTool {
-		t.Fatalf("recorded attempted tool %q, want %q", row.attempted, transportUnregisteredTool)
+	if row.class != core.RejectionMCPSchema {
+		t.Fatalf("recorded class %q, want %q", row.class, core.RejectionMCPSchema)
+	}
+	if row.attempted != transportTool {
+		t.Fatalf("recorded attempted tool %q, want %q", row.attempted, transportTool)
 	}
 	var args map[string]string
 	if err := json.Unmarshal(row.rawArgs, &args); err != nil {
 		t.Fatalf("the SDK saw arguments that do not decode (body cut short?): %v", err)
 	}
-	pad := args[transportPadKey]
-	if int64(len(pad)) != call.padLen || strings.Trim(pad, string(rune(transportPadByte))) != "" {
-		t.Fatalf("the SDK saw %d padding bytes, want %d intact ones", len(pad), call.padLen)
+	pad, ok := args[transportPadKey]
+	if !ok || len(args) != 1 {
+		t.Fatalf("the SDK saw %d argument(s), want only %q", len(args), transportPadKey)
 	}
+	if int64(len(pad)) != padLen || strings.Trim(pad, string(rune(transportPadByte))) != "" {
+		t.Fatalf("the SDK saw %d padding bytes, want %d intact ones", len(pad), padLen)
+	}
+}
+
+// assertRecordsIfDelivered is the leak control for a refused call: it
+// delivers the call's very arguments to the rig's own SDK server over an
+// in-process pipe, bypassing only the HTTP size check, and asserts the
+// schema boundary records them as a row. So a refused body that reached the
+// SDK would have recorded one, and the no-row assertion would see it. The
+// pipe's transports lift the SDK's own frame cap (a negative
+// MaxLineLength), which would otherwise drop a frame over the limit.
+func (r *transportRig) assertRecordsIfDelivered(t *testing.T, call sizedCall) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), transportWait)
+	defer cancel()
+	toServer, fromClient := io.Pipe()
+	toClient, fromServer := io.Pipe()
+	serverTransport := &sdk.IOTransport{Reader: toServer, Writer: fromServer, MaxLineLength: -1}
+	clientTransport := &sdk.IOTransport{Reader: toClient, Writer: fromClient, MaxLineLength: -1}
+	serverSession, err := r.srv.sdk.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("connect the rig's SDK server in process: %v", err)
+	}
+	defer serverSession.Close()
+	client := sdk.NewClient(&sdk.Implementation{Name: "transport-test", Version: "v0.0.1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("connect an in-process client: %v", err)
+	}
+	defer session.Close()
+
+	before := r.rec.count()
+	res, err := session.CallTool(ctx, paddedParams(call.padLen))
+	if err != nil {
+		t.Fatalf("in-process delivery of a refused call's arguments: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("in process, the SDK accepted %q with argument %q, want a schema rejection", transportTool, transportPadKey)
+	}
+	r.assertPaddedRow(t, before, call.padLen)
 }
 
 // sdkResponseFor decodes the event stream body and returns the JSON-RPC
@@ -642,9 +717,6 @@ func TestTransport_BodyWithinLimitReachesSDKIntact(t *testing.T) {
 }
 
 func TestTransport_BodyOverLimitRefusedWithJSONRPCError(t *testing.T) {
-	if isRegisteredTool(transportUnregisteredTool) {
-		t.Fatalf("%q is registered; the no-row assertion needs a name the dispatch records", transportUnregisteredTool)
-	}
 	rig := startTransportRig(t)
 	cases := []struct {
 		name    string
@@ -677,6 +749,10 @@ func TestTransport_BodyOverLimitRefusedWithJSONRPCError(t *testing.T) {
 			// ordinary request after the refusal.
 			next := rig.smallestCall(t)
 			rig.assertAnsweredBySDK(t, next, rig.post(t, next, framingDeclared), before)
+
+			// The no-row assertion above would have caught a leak: the
+			// refused call's arguments record a row once they reach the SDK.
+			rig.assertRecordsIfDelivered(t, call)
 		})
 	}
 }
@@ -695,7 +771,7 @@ func TestTransport_RefusalEchoesOnlyAnUnambiguousID(t *testing.T) {
 	// params is a tools/call's params member: the tool name, nested, then
 	// arguments whose one value is padding.
 	params := func(padding string, nested ...member) member {
-		ms := append([]member{{"name", transportUnregisteredTool}}, nested...)
+		ms := append([]member{{"name", transportTool}}, nested...)
 		ms = append(ms, member{"arguments", encodeObject(t, member{transportPadKey, padding})})
 		return member{"params", encodeObject(t, ms...)}
 	}
@@ -822,10 +898,7 @@ func TestTransport_SDKClientSurfacesRefusalAndKeepsSession(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), transportWait)
 	defer cancel()
-	_, err := session.CallTool(ctx, &sdk.CallToolParams{
-		Name:      transportUnregisteredTool,
-		Arguments: map[string]any{transportPadKey: strings.Repeat(string(rune(transportPadByte)), MaxRequestBytes)},
-	})
+	_, err := session.CallTool(ctx, paddedParams(MaxRequestBytes))
 	if err == nil {
 		t.Fatalf("an oversized call succeeded, want serve's refusal")
 	}

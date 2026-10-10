@@ -160,10 +160,13 @@ type ConversationMembersFunc func(ctx context.Context, req core.ConversationMemb
 // every hook site: the dispatch middleware stamps RejectionMCPDispatch,
 // and the later schema/handler hooks (epic t1.d9w.ph) reuse this same
 // member with RejectionMCPSchema / RejectionMCPHandler — no further Deps
-// change. attempted is the tool name the caller named; rawArgs is the
-// verbatim argument bytes (json.RawMessage so both the middleware and
-// schemaValidator.validate can pass the untouched payload); errText is
-// the tool-error message shown to the caller.
+// change. attempted is the tool name the caller named; errText is the
+// tool-error message shown to the caller. rawArgs depends on the hook:
+// the schema and handler hooks pass the caller's verbatim argument bytes
+// (json.RawMessage so schemaValidator.validate and the handlers can pass
+// the untouched payload), while the dispatch middleware passes none (nil)
+// for an unknown tool name, so its row records the name only and core's
+// invocation-log builder stores {} (SR-13.3).
 //
 // The signature carries NO timestamp and NO store handle by design: the
 // serve-built closure stamps the time and the surface (surface=mcp) and

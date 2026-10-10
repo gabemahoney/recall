@@ -124,8 +124,9 @@ and `off` suppresses those rows too. The two surfaces are at parity here:
   the caller-visible outcome — the same error text, exit code, and response
   bytes are returned whether or not the row was written.
 - **Row content is identical in shape.** Each row carries a timestamp, the
-  surface, the rejection class, the verbatim raw input, and the exact
-  caller-facing error text. Tool name is present on MCP rows only.
+  surface, the rejection class, the raw input and the error text as the
+  [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)
+  defines them. Tool name is present on MCP rows only.
 - **Some classes are single-surface, by design.** `cli_parse` and
   `cli_validation` exist only on the CLI; the missing-intent rejection is an MCP
   handler-validation class only. These are deliberate surface differences under

@@ -128,6 +128,33 @@ Invariants an engineer must preserve:
 - `invocation_log` redacts every `--principal` value, in both the
   `--principal=<v>` and `--principal <v>` forms, and keeps `--principal-env`
   variable names as given.
+  - A CLI rejection that names an unknown root command, or an unknown
+    subcommand under any recognized group, records argv only up to and
+    including that name, the one cobra rejects: where its resolver stopped,
+    or, for a runnable group with no flag error, pflag's first positional
+    (a `--` before it is kept); the redaction above applies unchanged to
+    what is kept. `recall --principal work:U0EXAMPLE01
+    topik add "Example Person" "likes tea"` records `--principal`, the
+    redaction placeholder and `topik`. The row's error text carries nothing
+    typed after the name either: it is the printed message, except that
+    when cobra reported a flag error it is the fixed form `unknown command
+    "<name>" for "<command path>"`, while stderr still shows pflag's
+    message. A known leaf's extra argument (`recall status extra`) is not
+    an unknown name, and every other CLI rejection records its full argv
+    and printed message. One function, `rejectionRowInput`
+    (`cmd/recall/principal.go`), derives both columns from parse data,
+    never from error prose.
+  - The MCP half of the same rule: an `mcp_dispatch` (unknown tool) row
+    stores the attempted name as given and `{}`, whatever arguments the
+    call carried. A call of `recall_topic_ad` with an argument object
+    stores `recall_topic_ad` and `{}`. The dispatch middleware
+    (`internal/mcp/middleware.go`) passes no argument bytes, and core's
+    `buildInvocationLogRecord` stays the single point that turns empty raw
+    input into `{}`. The error text and every caller-visible byte are
+    unchanged. `mcp_schema` and `mcp_handler` rows still store the
+    submitted arguments verbatim.
+  - The full column contract is the operator guide's
+    [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract).
 - Serve never logs or records a request header.
 - Every client that sends the header (the bridge, and check-exposure's
   admin `recall_status` call) is built by `newPrincipalClient`

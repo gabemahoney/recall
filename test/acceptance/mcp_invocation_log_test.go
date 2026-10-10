@@ -170,7 +170,9 @@ func recordedRejectionCases() []recordedRejectionCase {
 // map keys deterministically, so json.Marshal of the SAME map reproduces the
 // exact recorded bytes — building the expectation from the case's own map (not a
 // hand-typed literal) keeps the byte-equality assertion honest if a case's args
-// ever change. Mirrors dispatchExpectedRawInput in invocation_log_dispatch_test.go.
+// ever change. Schema and handler rows keep their arguments verbatim; the
+// unknown-tool (mcp_dispatch) row records {} instead (SR-13.3), pinned in
+// invocation_log_dispatch_test.go.
 func expectedRawInput(t *testing.T, args map[string]any) string {
 	t.Helper()
 	b, err := json.Marshal(args)
