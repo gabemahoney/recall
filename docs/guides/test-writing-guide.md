@@ -383,6 +383,13 @@ binds or dials port 8080 or 8081.
   `MatrixOptions.TopicsConfig`; a nil `TopicsConfig` leaves the state
   directory's `topics.yaml` untouched. Review enforces this rule; no lint
   does.
+- **Topic store queries assert their plans; pinned migrations stay
+  frozen.** A store query on a Topic access path asserts its query plan
+  with `assertTopicPlan` in `internal/store/schema_plan_test.go`, and
+  adds or matches a case in `TestTopicPlan_AccessPaths`, whose case
+  table is the access-path table. Never edit migrations 015 or 016
+  (their digests are pinned); a missing index takes a new forward
+  migration with the next free number, recorded as an SRD deviation.
 - **Connector logic is tested in-process on the test clock.** A test
   of connector behaviour loads its state with `testkit.Load` and
   `Options.JSONL`, then drives `Handle.JSONL` (cycles, appends,

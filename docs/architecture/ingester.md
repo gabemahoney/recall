@@ -812,7 +812,16 @@ adds `topic_query_log`, the Topic query-log companion table, which is
 not connector state either. It is one new table, at most one row per
 `query_log` row; `query_log` itself is unchanged. Its header documents
 the table and the constraints it deliberately leaves unenforced.
-`internal/store/schema_test.go` pins this. Each migration's header
+`internal/store/schema_test.go` pins this. It also pins the SHA-256
+digests of 015 and 016
+(`TestSchema_Migrations015And016MatchPinnedDigests`), so neither is
+ever edited: a later schema need, such as an index a Topic access path
+lacks, takes a new forward migration with the next free number.
+`TestSchema_MigrationVersionsUniqueAndContiguous` fails if the embedded
+migration versions repeat or skip a number. The expected query plan of
+each Topic access path is asserted by the case table of
+`TestTopicPlan_AccessPaths` in `internal/store/schema_plan_test.go`,
+which is the access-path table of record. Each migration's header
 lists which rules the schema enforces and which it deliberately leaves
 to the application. Read the headers for the full set; this section
 gives the invariants and the reasons for them.

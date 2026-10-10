@@ -428,7 +428,14 @@
 --                               without a new-model vector (backlog
 --                               batches, the phase-end check, the phase's
 --                               awaiting figure); a given other model:
---                               values left on an abandoned model. The
+--                               values left on an abandoned model. Pending
+--                               values on a listed (abandoned upgrade's)
+--                               model are selected per (vector_model,
+--                               first_outcome_phase) group, each in
+--                               value-number order within its two
+--                               equalities, and the groups are merged in
+--                               code: no index serves strict value-number
+--                               order across one model's groups. The
 --                               current model with first_outcome_phase
 --                               below the start number: the phase's
 --                               re-embedded figure.
@@ -445,11 +452,17 @@
 --   topic_values_collapsed      (owner_id) WHERE collapsed = 1: collapsed-
 --                               marked values (clean-up), by owner.
 --   topic_values_failed_by_due  (retry_due_ms) WHERE failed = 1: failed
---                               values by retry due time (the worker);
---                               failed values' latest attempts (the
---                               phase-end check); admin's failed total.
+--                               values by retry due time (worker
+--                               selection, and a backlog batch's failed
+--                               members).
 --   topic_values_failed_by_owner (owner_id) WHERE failed = 1: an owner's
---                               failed figure.
+--                               failed figure (owner_id equality). With no
+--                               owner prefix SQLite also plans the
+--                               cross-owner failed reads on this index,
+--                               scanning it whole: failed values' latest
+--                               attempts (the phase-end check) and admin's
+--                               failed total. Both partial indexes hold
+--                               exactly the failed rows.
 --
 -- topic_stages
 --   topic_stages_by_owner_state (owner_id, state): an owner's stages by

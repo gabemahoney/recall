@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math"
 	"net/url"
@@ -1209,6 +1210,181 @@ func TestSchema_Migrations001To006MatchPinnedDigests(t *testing.T) {
 		if !seen[name] {
 			t.Errorf("pinned migration %s is missing from the embedded set", name)
 		}
+	}
+}
+
+// csMigrationVersionProblems returns one problem per duplicate or
+// missing version in a list of migration file names, or none when the
+// versions run from 1 to the highest with no repeats. It works on file
+// names, not loadMigrations' sorted output, so it sees a second file at
+// one version, which Migrate would apply one of and silently skip the
+// other.
+func csMigrationVersionProblems(names []string) []string {
+	var problems []string
+	byVersion := map[int][]string{}
+	highest := 0
+	for _, name := range names {
+		v, err := parseVersion(name)
+		if err != nil {
+			problems = append(problems, err.Error())
+			continue
+		}
+		byVersion[v] = append(byVersion[v], name)
+		highest = max(highest, v)
+	}
+	for v := 1; v <= highest; v++ {
+		switch files := byVersion[v]; {
+		case len(files) == 0:
+			problems = append(problems, fmt.Sprintf("version %03d is missing", v))
+		case len(files) > 1:
+			problems = append(problems, fmt.Sprintf("version %03d is claimed by %s", v, strings.Join(files, ", ")))
+		}
+	}
+	return problems
+}
+
+// TestSchema_MigrationVersionsUniqueAndContiguous proves the embedded
+// migration files' versions are unique and run from 1 to the highest,
+// so two parallel branches that each add a migration at one number
+// collide here, not in a database. The table shows the check failing
+// on a duplicate and on a gap, naming the files or the missing version.
+func TestSchema_MigrationVersionsUniqueAndContiguous(t *testing.T) {
+	t.Run("embedded set", func(t *testing.T) {
+		entries, err := fs.ReadDir(migrationsFS, "migrations")
+		if err != nil {
+			t.Fatalf("read embedded migrations: %v", err)
+		}
+		var names []string
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+				names = append(names, e.Name())
+			}
+		}
+		if len(names) == 0 {
+			t.Fatal("no embedded migration files")
+		}
+		for _, p := range csMigrationVersionProblems(names) {
+			t.Error(p)
+		}
+	})
+
+	cases := []struct {
+		name  string
+		files []string
+		want  []string // one substring per expected problem
+	}{
+		{"contiguous from 1", []string{"001_a.sql", "002_b.sql", "003_c.sql"}, nil},
+		{"duplicate version", []string{"001_a.sql", "002_b.sql", "002_c.sql", "003_d.sql"},
+			[]string{"version 002 is claimed by 002_b.sql, 002_c.sql"}},
+		{"gap", []string{"001_a.sql", "002_b.sql", "004_d.sql"},
+			[]string{"version 003 is missing"}},
+		{"does not start at 1", []string{"002_b.sql", "003_c.sql"},
+			[]string{"version 001 is missing"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := csMigrationVersionProblems(tc.files)
+			if len(got) != len(tc.want) {
+				t.Fatalf("problems = %q, want %d matching %q", got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if !strings.Contains(got[i], w) {
+					t.Errorf("problem %d = %q, want it to contain %q", i, got[i], w)
+				}
+			}
+		})
+	}
+}
+
+// csTopicPinnedDigests are the SHA-256 digests of the Topic migrations
+// 015 and 016 as merged. These files are never edited once merged: a
+// later schema need takes a new forward migration with the next free
+// number, never an edit to 015 or 016, and never a change to these
+// digests.
+var csTopicPinnedDigests = map[string]string{
+	"015_topics.sql":          "30e1d481977b28238a866f9cf25d05c363a2b4a9d160940634600feb9f98d25b",
+	"016_topic_query_log.sql": "030e5bf3913ce0bc42cdec7fb952685b11da31b8a2f5cc0aa4aa80973ce8e0cb",
+}
+
+// csDigestProblems returns one problem per pinned file whose bytes in
+// files are missing or hash to a SHA-256 other than its pinned digest,
+// naming the file, in file-name order; none when every pinned file
+// matches. Files in the set that are not pinned are ignored.
+func csDigestProblems(files map[string][]byte, pinned map[string]string) []string {
+	var problems []string
+	for _, name := range slices.Sorted(maps.Keys(pinned)) {
+		body, ok := files[name]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("pinned migration %s is missing from the set", name))
+			continue
+		}
+		sum := sha256.Sum256(body)
+		if got := hex.EncodeToString(sum[:]); got != pinned[name] {
+			problems = append(problems, fmt.Sprintf("%s changed: sha256 %s, pinned %s", name, got, pinned[name]))
+		}
+	}
+	return problems
+}
+
+// TestSchema_Migrations015And016MatchPinnedDigests proves the embedded
+// 015 and 016 are byte-identical to their pinned digests, so any edit
+// after merge fails the suite: a later schema need takes a new
+// migration with the next free number, never an edit. The table shows
+// the check on test-only copies: an unchanged copy passes, a one-byte
+// change fails naming the file, and a pinned file missing from the set
+// fails.
+func TestSchema_Migrations015And016MatchPinnedDigests(t *testing.T) {
+	embedded := map[string][]byte{}
+	for name := range csTopicPinnedDigests {
+		body, err := fs.ReadFile(migrationsFS, "migrations/"+name)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", name, err)
+		}
+		embedded[name] = body
+	}
+
+	t.Run("embedded set", func(t *testing.T) {
+		for _, p := range csDigestProblems(embedded, csTopicPinnedDigests) {
+			t.Error(p)
+		}
+	})
+
+	// copySet returns a test-only copy of the embedded bytes, so a case's
+	// change never reaches the embedded files or another case.
+	copySet := func() map[string][]byte {
+		out := map[string][]byte{}
+		for name, body := range embedded {
+			out[name] = slices.Clone(body)
+		}
+		return out
+	}
+	cases := []struct {
+		name   string
+		mutate func(files map[string][]byte)
+		want   []string // one substring per expected problem
+	}{
+		{"unchanged copy", func(map[string][]byte) {}, nil},
+		{"one byte changed in 015", func(f map[string][]byte) { f["015_topics.sql"][len(f["015_topics.sql"])/2] ^= 0x01 },
+			[]string{"015_topics.sql changed"}},
+		{"one byte changed in 016", func(f map[string][]byte) { f["016_topic_query_log.sql"][0] ^= 0x01 },
+			[]string{"016_topic_query_log.sql changed"}},
+		{"pinned file missing", func(f map[string][]byte) { delete(f, "016_topic_query_log.sql") },
+			[]string{"pinned migration 016_topic_query_log.sql is missing"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := copySet()
+			tc.mutate(files)
+			got := csDigestProblems(files, csTopicPinnedDigests)
+			if len(got) != len(tc.want) {
+				t.Fatalf("problems = %q, want %d matching %q", got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if !strings.Contains(got[i], w) {
+					t.Errorf("problem %d = %q, want it to contain %q", i, got[i], w)
+				}
+			}
+		})
 	}
 }
 
@@ -2822,8 +2998,8 @@ func TestSchema014_RerunIsIdempotent(t *testing.T) {
 // reused; a re-run over 015's own objects. The forward migration from
 // version 14 is TestSchema_ForwardMigration, the header entries
 // TestSchema011Onward_HeadersDocumentUnenforcedConstraints. Not here:
-// which index each access path's query uses (the Topic store's plan
-// tests), and vec0's internal chunk behaviour (vec_test.go).
+// which index each access path's query uses (schema_plan_test.go), and
+// vec0's internal chunk behaviour (vec_test.go).
 //
 // Package store cannot import testkit, so SR-17.6's testkit-literal
 // rule is met through these schema-local placeholders, distinct from
