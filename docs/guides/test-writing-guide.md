@@ -64,7 +64,10 @@ refused at once:
   (package `testkit/sidecarpin`, which imports nothing), the constant
   `testkit.ClosedSidecarEndpoint` is defined as.
 - `cmd/recall`'s `TestMain` (`cmd/recall/testmain_test.go`) pins them for
-  every test in the package and every re-exec'd child.
+  every test in the package and every re-exec'd child. It also sets the
+  one-shot probe deadline to the backstop (see "Wait on an observable
+  condition under a wall-clock deadline" under
+  [Core principles](#core-principles)).
 - Any other test that runs recall code in process (such as
   `serve.OpenRuntime`) calls `testkit.SetClosedSidecarEnv(t)`.
 - A new process-launching helper builds on `testkit.HermeticRecallEnv`
@@ -192,23 +195,52 @@ binds or dials port 8080 or 8081.
   `testkit/faultsidecars_test.go`). To tell whether a request waited on a
   fake sidecar's hang, a test reads the fake's `HangWaits()`, not how long
   the request took (`TestFakeLlamaServer_Completion_IgnoresHealthFaults`).
-  Only a test of a real serve process meets serve's own deadline, which is
-  product behaviour: it accepts a probe's bare reason or its
-  `FormatTimeoutReason` form (a prefix check on the reason constant
-  matches both). Status reports one reason per path, picked by
-  precedence (upgrade, then database, embedder and chunker; `Aggregate`
-  in `internal/availability/aggregator.go`), so a slow database or
-  embedder probe's timeout form can show in place of the reason under
-  test. When a higher-precedence probe's timeout form shows instead, the
-  test queries status again under a wall-clock deadline until the reason
-  under test shows, then checks its prefix. A check the test makes
-  itself, even against a real sidecar, uses the backstop. Code run in
-  process with no seam to set its probe timeout
-  (in-process `recall status`) needs one added. Until it has one, the
-  test re-runs the code while any probe reports a timeout form, under a
-  wall-clock deadline, then asserts the bare reason
+  Code run in process gets the backstop through a seam that sets its
+  `Probes.Timeout`. The one-shot CLI commands (`recall query`,
+  `recall annotate`, `recall status`) open their provider through
+  `openOneshotAvailability` (`cmd/recall/oneshot.go`), which passes
+  `serve.WithOneshotProbeTimeout` while the package variable
+  `oneshotProbeTimeout` is set. Production never sets it. `cmd/recall`'s
+  `TestMain` sets it to `testkit.ProbeBackstopTimeout` before any test
+  runs, so every in-process one-shot command and every re-exec'd child
+  gets the backstop, and an in-process status asserts the bare reason
   (`TestPackageEnv_SidecarEndpointsClosed` in
-  `cmd/recall/testmain_test.go`). A window the code's
+  `cmd/recall/testmain_test.go`). A test that needs another value (serve's
+  500 ms default) saves `oneshotProbeTimeout`, restores it at cleanup and
+  stays serial, with no `t.Parallel` in it or its subtests
+  (`TestOneshotAvailability_ProbeTimeoutSeam`). An in-process serve
+  surface sets `Timeout` on the probes `Runtime.BuildAvailabilityProbes`
+  returns (`startRecallSurface` in `cmd/recall/mcpstdio_protocol_test.go`).
+  In-process code with no such seam gets one added (an option that sets
+  its `Probes.Timeout`, as `serve.WithOneshotProbeTimeout` does); a test
+  never re-runs it to get past a probe timeout instead.
+  Only a test of a real serve process meets serve's own deadline, which is
+  product behaviour. Status reports one reason per path, picked by
+  precedence (upgrade, then database, embedder and chunker; `Aggregate`
+  in `internal/availability/aggregator.go`), so a healthy database or
+  embedder probe's timeout form can show in place of the reason under
+  test, and a timeout on one surface makes two surfaces' statuses (or a
+  status and its golden) differ. Such a test reads status again, under a
+  wall-clock deadline, while any probe shows its timeout result, then
+  judges the last read, in which the reason under test may be bare or in
+  its `FormatTimeoutReason` form. A read that still shows a timeout at
+  the deadline is judged as it is. The acceptance helpers in
+  `test/acceptance/status_probe_deadline_test.go` do this:
+  `untilProbesAnswer` and its wrappers (`statusUntilProbesAnswer`,
+  `cliStatusUntilProbesAnswer`, `cliStatusOutputUntilProbesAnswer`) read
+  again while a reason shows a timeout form or the supervisor block reads
+  unreadable (and, given `connectorBlockMissing`, while the connector
+  block is missing), and `reasonOrItsTimeout` checks the reason
+  (`TestStatus_ChunkerDown_Row` in
+  `test/acceptance/status_chunker_down_test.go`). A real-serve query run
+  only for its side effect accepts a probe's refusal when the refusal has
+  that effect too (`probeRefusalReason` in `cmd/recall/secrets_test.go`).
+  A test of the deadline itself that also needs the healthy probes ranked
+  above the hung one to answer reads again only while one of them shows
+  its timeout form (`outrankingTimeoutSign` in
+  `test/acceptance/status_sqlite_down_and_hang_test.go`). A check the
+  test makes itself, even against a real sidecar, uses the backstop.
+  A window the code's
   own schedule sets is counted from the observed event that opens it, not
   from the test's action: a relaunch is
   awaited for the logged backoff plus slack from the logged exit, not
@@ -746,7 +778,9 @@ binds or dials port 8080 or 8081.
     `TestMain` (`cmd/recall/testmain_test.go`) clears `RECALL_STATE_DIR`,
     points `XDG_DATA_HOME` at a package-owned temp dir and pins both
     sidecar endpoints closed for every in-process test and re-exec'd
-    child. Pass the harness's environment on (`ServeHarness.Env`,
+    child (it also sets their one-shot probe deadline to
+    `testkit.ProbeBackstopTimeout`; see [Core principles](#core-principles)).
+    Pass the harness's environment on (`ServeHarness.Env`,
     `WrittenSecrets.Env`) rather than building a new one, and in an
     in-process test call `WrittenSecrets.Setenv`. A new
     process-launching helper builds on `testkit.HermeticRecallEnv`, which

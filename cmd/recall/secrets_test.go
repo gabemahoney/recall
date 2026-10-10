@@ -52,7 +52,8 @@ package main
 //     fakes under a real respawn loop, plus a test serve for the MCP
 //     status and the database): clean, every location 0 and exit 0;
 //     planted (the secret in the loop's environment, two copies in a
-//     rotated serve log, one MCP query whose text is the secret), exactly
+//     rotated serve log, one MCP query whose text is the secret, served
+//     or refused on a probe that missed serve's deadline), exactly
 //     the respawn loop and supervisor environments, the serve log and
 //     query_log non-zero with their counts, and exit 1; the check adds no
 //     invocation_log row; serve's MCP tool list has no exposure tool.
@@ -771,11 +772,26 @@ func TestSecretsCheckExposure_SupervisedDeployment(t *testing.T) {
 		if err := os.WriteFile(rotated, []byte(planted), 0o644); err != nil {
 			t.Fatalf("plant rotated serve log: %v", err)
 		}
-		// One query_log row: an MCP query whose text is the secret.
+		// One query_log row: an MCP query whose text is the secret. Serve
+		// keeps its own 500ms probe deadline (product behaviour), so on a
+		// loaded host its database or embedder probe can miss it and serve
+		// refuses the query with that probe's reason. A refused fresh query
+		// still writes its one query_log row, text included (core.QueryPage),
+		// so that refusal plants the row too; a retry would plant a second.
+		// Any other failure stops the test, and the report below checks the
+		// row is there.
 		ctx, cancel := context.WithTimeout(context.Background(), exposureBound)
 		defer cancel()
-		if _, err := testkit.RunMCP(ctx, d.srv, testkit.SurfaceRequest{Text: admin.Reveal(), Mode: string(coretype.RetrievalModeLexical)}); err != nil {
+		res, err := testkit.RunMCPQueryResult(ctx, d.srv, testkit.SurfaceRequest{Text: admin.Reveal(), Mode: string(coretype.RetrievalModeLexical)})
+		if err != nil {
 			t.Fatalf("plant the query_log row: the MCP query failed (error withheld: it may echo the query)")
+		}
+		if res.IsError {
+			reason, ok := probeRefusalReason(resultText(res))
+			if !ok {
+				t.Fatalf("plant the query_log row: the MCP query failed, not on a probe refusal (text withheld: it may echo the query)")
+			}
+			t.Logf("plant the query_log row: serve refused the query with %q; the refused row carries its text", reason)
 		}
 
 		got := runExposureCheck(t, d.srv.StateDir, admin)
@@ -789,6 +805,23 @@ func TestSecretsCheckExposure_SupervisedDeployment(t *testing.T) {
 			t.Errorf("invocation_log holds %d rows after the check, want 0", n)
 		}
 	})
+}
+
+// probeRefusalReason returns the reason line of text, a refused
+// recall_query's tool text ("<reason>\nrequest_id: <id>"), and whether
+// it is a reason serve's query gate refuses with when a probe it reads
+// (the database or the embedder) is down: the bare reason, or its
+// FormatTimeoutReason form on serve's per-probe deadline. A real serve
+// keeps availability.DefaultProbeTimeout, and a probe that misses it can
+// report either form.
+func probeRefusalReason(text string) (string, bool) {
+	reason, _, _ := strings.Cut(text, "\n")
+	for _, r := range []string{availability.ReasonDatabaseUnavailable, availability.ReasonEmbedderDown} {
+		if reason == r || reason == availability.FormatTimeoutReason(r, availability.DefaultProbeTimeout) {
+			return reason, true
+		}
+	}
+	return "", false
 }
 
 // assertNoExposureTool lists serve's MCP tools and fails if one is the

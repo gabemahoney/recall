@@ -341,7 +341,8 @@ func decodeResult(t *testing.T, what string, result json.RawMessage, v any) {
 // ephemeral loopback port, assembled as serve's RunE assembles it: a
 // serve.Runtime on a fresh state directory with its deployment resolved
 // (open: nothing is configured), the runtime's availability probes bound
-// where RunE binds them, buildMCPDeps, mcp.New and a serve.Host. It
+// where RunE binds them (with testkit.ProbeBackstopTimeout in place of
+// serve's per-probe deadline), buildMCPDeps, mcp.New and a serve.Host. It
 // returns the port, and stops at cleanup after anything registered later
 // (a bridge attached to it).
 func startRecallSurface(t *testing.T) int {
@@ -360,6 +361,10 @@ func startRecallSurface(t *testing.T) int {
 		t.Fatalf("ResolveDeployment: %v", err)
 	}
 	probes := rt.BuildAvailabilityProbes(io.Discard)
+	// A backstop for serve's per-probe deadline: no test here checks the
+	// deadline, and a probe of a healthy dependency must not time out on a
+	// loaded host.
+	probes.Timeout = testkit.ProbeBackstopTimeout
 	rt.Availability = probes
 	srv := mcp.New(0, buildMCPDeps(rt, probes, io.Discard, false, nil))
 

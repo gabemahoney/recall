@@ -216,7 +216,15 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
 		return !r.InProgress
 	}, "InProgress=false (post-completion)", h.Output)
-	statuses3, err := runStatusUnderDeadline(rootCtx, h)
+	// The real serve and CLI keep serve's probe deadline: read again,
+	// each read under its own deadline, while a probe shows its timeout
+	// result, which would make the query path not operational
+	// (status_probe_deadline_test.go).
+	statuses3, err := untilProbesAnswer(t, rootCtx, func() (map[string]availability.Status, error) {
+		return runStatusUnderDeadline(rootCtx, h)
+	}, func(sts map[string]availability.Status, _ error) string {
+		return statusesSign(sts)
+	})
 	if err != nil {
 		t.Fatalf("post-completion cross-surface Status: %v\n--- subprocess output ---\n%s",
 			err, h.Output.String())

@@ -255,8 +255,10 @@ func TestEmbedderDown_OutageIngestCatchUp(t *testing.T) {
 			t.Parallel()
 			ctx := stepContext(t)
 			for surface, st := range degradedStatus(t, ctx, d, bot) {
-				if st.Ingest.State != availability.StateNotOperational || st.Ingest.Reason != availability.ReasonEmbedderDown {
-					t.Errorf("%s: ingest %+v; want %q with reason %q", surface, st.Ingest, availability.StateNotOperational, availability.ReasonEmbedderDown)
+				// degradedStatus reads again while a probe shows its
+				// timeout result; the embedder's may remain.
+				if st.Ingest.State != availability.StateNotOperational || !reasonOrItsTimeout(st.Ingest.Reason, availability.ReasonEmbedderDown) {
+					t.Errorf("%s: ingest %+v; want %q with reason %q, bare or in its timeout form", surface, st.Ingest, availability.StateNotOperational, availability.ReasonEmbedderDown)
 				}
 				ok := false
 				for _, c := range st.Connectors {

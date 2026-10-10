@@ -103,15 +103,18 @@ meaningful. Coverage comes from cases, not test count.
       test of the deadline itself keeps a short probe deadline, and it
       asserts the timeout result, never up or the bare reason. Whether a
       request waited on a fake's hang is read from its `HangWaits()`, not
-      timed. Only a test of a real serve process meets serve's own
-      deadline, and it accepts a probe's bare reason or its
-      `FormatTimeoutReason` form. Status reports one reason per path by
-      precedence (upgrade, database, embedder, chunker), so when a
-      higher-precedence probe's timeout form shows instead, the test
-      queries status again under a wall-clock deadline. In-process code
-      with no timeout seam needs one; until then the test re-runs the
-      code while any probe reports a timeout form, under a wall-clock
-      deadline, then asserts the bare reason; see
+      timed. In-process code gets the backstop through a seam that sets
+      its `Probes.Timeout`: `cmd/recall`'s `TestMain` sets
+      `oneshotProbeTimeout` for every one-shot query, annotate and
+      status, and a test that changes it saves and restores it and stays
+      serial. In-process code with no seam gets one added, not a re-run
+      loop. Only a test of a real serve process meets serve's own
+      deadline. Status reports one reason per path by precedence
+      (upgrade, database, embedder, chunker), so the test reads status
+      again under a wall-clock deadline while any probe shows its timeout
+      result (`untilProbesAnswer` in `test/acceptance/`), then accepts
+      the reason under test bare or in its `FormatTimeoutReason` form
+      (`reasonOrItsTimeout`); see
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Parallel subtests create their own deadlines.** A context
       deadline is created where its work runs (right after `t.Parallel()`

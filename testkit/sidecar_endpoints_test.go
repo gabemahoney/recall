@@ -488,6 +488,15 @@ func TestStartServe_ReachesNoProductionSidecar(t *testing.T) {
 	// Each status surface probes the chunker: the CLI child itself, MCP
 	// through serve. The fake embedder is up, so a closed chunker decides
 	// the ingest reason.
+	//
+	// Both surfaces probe on serve's real deadline
+	// (availability.DefaultProbeTimeout, 500ms). Under load a DB or
+	// embedder probe can miss it and hide the chunker reason, or the
+	// closed chunker's probe can miss it, so a read whose ingest or query
+	// reason is a probe's timeout form is read again, until
+	// ProbeBackstopTimeout passes or the test's context ends. The last
+	// read must give the bare ReasonChunkerDown: a timeout cannot pass,
+	// because a slow live chunker on a production port also reports one.
 	t.Run("status", func(t *testing.T) {
 		surfaces := []struct {
 			name string
@@ -496,8 +505,12 @@ func TestStartServe_ReachesNoProductionSidecar(t *testing.T) {
 			{StatusSurfaceCLI, RunCLIStatus},
 			{StatusSurfaceMCP, RunMCPStatus},
 		}
+		deadline := time.Now().Add(ProbeBackstopTimeout)
 		for _, s := range surfaces {
 			st, err := s.run(ctx, h)
+			for err == nil && probeTimedOut(st) && time.Now().Before(deadline) && ctx.Err() == nil {
+				st, err = s.run(ctx, h)
+			}
 			if err != nil {
 				t.Fatalf("%s status: %v\n--- serve output ---\n%s", s.name, err, h.Output.String())
 			}
@@ -519,6 +532,20 @@ func TestStartServe_ReachesNoProductionSidecar(t *testing.T) {
 			t.Errorf("serve holds %d connection(s) to a production sidecar port: %s", len(held), strings.Join(held, "; "))
 		}
 	})
+}
+
+// probeTimedOut reports whether st's ingest or query reason is the
+// FormatTimeoutReason form, on serve's deadline, of a probe the status
+// reads here: the database, the embedder or the chunker.
+func probeTimedOut(st availability.Status) bool {
+	for _, reason := range []string{st.Ingest.Reason, st.Query.Reason} {
+		for _, r := range []string{availability.ReasonDatabaseUnavailable, availability.ReasonEmbedderDown, availability.ReasonChunkerDown} {
+			if reason == availability.FormatTimeoutReason(r, availability.DefaultProbeTimeout) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // productionSidecarPorts returns the production sidecar ports: those of

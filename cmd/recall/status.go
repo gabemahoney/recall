@@ -133,7 +133,7 @@ func buildStatus(ctx context.Context, stateDir string, readOnly bool, caller cor
 	// to stderr. Open mode reads nothing and adds nothing.
 	deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
 
-	av, err := serve.OpenOneshotAvailability(stateDir, stderr, append(opts, serve.WithOneshotDeployment(deployment))...)
+	av, err := openOneshotAvailability(stateDir, stderr, append(opts, serve.WithOneshotDeployment(deployment))...)
 	if err != nil {
 		return availability.Status{}, err
 	}

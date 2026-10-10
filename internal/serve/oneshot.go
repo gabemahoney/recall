@@ -1,7 +1,7 @@
 package serve
 
 // One-shot availability wiring for a non-resident CLI process (E14
-// t2.o7w.kh.33 Task 1). Two callers today:
+// t2.o7w.kh.33 Task 1). Three callers today:
 //
 //   - `recall status` (cmd/recall/status.go) — renders the SR-8 status
 //     shared struct on both surfaces; the one-shot CLI variant
@@ -12,6 +12,10 @@ package serve
 //     query-refusal gate (SR-4.2) must hold in every process that
 //     runs a query, including a one-shot CLI. The provider built here
 //     is passed to core.QueryPageStateDir via core.WithAvailability.
+//   - `recall annotate` (cmd/recall/annotate.go) — the ingest-refusal
+//     gate (SR-8, E15 D4) refuses the write before it touches the
+//     store; the provider built here is passed to
+//     core.AnnotateStateDir via core.WithIngestAvailability.
 //
 // # Why here, not cmd/recall
 //
@@ -47,6 +51,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
@@ -134,6 +139,7 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 		// serve, so the CLI shows it while serve is down (SR-16.4).
 		Supervisor: availability.NewSupervisorStateReader(stateDir, nil),
 		Log:        logSink,
+		Timeout:    oc.probeTimeout,
 	}
 	if oc.deployment != nil {
 		// SR-14.3: the connector health of the enabled instances, from
@@ -150,8 +156,9 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 type OneshotOption func(*oneshotConfig)
 
 type oneshotConfig struct {
-	deployment *core.Deployment
-	readOnly   bool
+	deployment   *core.Deployment
+	readOnly     bool
+	probeTimeout time.Duration
 }
 
 // WithOneshotReadOnly opens the existing database read-only
@@ -173,6 +180,21 @@ func WithOneshotReadOnly() OneshotOption {
 // carries no connector health and no ingest source either.
 func WithOneshotDeployment(d core.Deployment) OneshotOption {
 	return func(c *oneshotConfig) { c.deployment = &d }
+}
+
+// WithOneshotProbeTimeout sets the provider's per-probe deadline
+// (availability.Probes.Timeout) to d when d > 0. Without it, or with
+// d <= 0, Probes.Timeout stays 0 and every probe runs on
+// availability.DefaultProbeTimeout, the deadline serve's probes use. No
+// production caller passes it: it is the seam that lets cmd/recall's
+// in-process tests raise the deadline, so a loaded host cannot time out
+// a healthy probe (b.aws).
+func WithOneshotProbeTimeout(d time.Duration) OneshotOption {
+	return func(c *oneshotConfig) {
+		if d > 0 {
+			c.probeTimeout = d
+		}
+	}
 }
 
 // StatusAudience is the caller-scoped status audience for caller in
