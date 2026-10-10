@@ -112,6 +112,18 @@ meaningful. Coverage comes from cases, not test count.
       that opens recall's database without `store.Open` puts the
       `busy_timeout` `_pragma` before every other pragma; see
       [test-writing-guide.md](test-writing-guide.md).
+- [ ] **Temp dirs have an owner, and the package links `proctmp`.** Every
+      `os.MkdirTemp` has a remover (`t.Cleanup`, `defer`, or `TestMain`
+      after `m.Run()`); process-lifetime build artifacts use the testkit
+      stable build dir. A new test package whose tests do not import
+      `testkit` blank-imports `testkit/proctmp` from an untagged
+      `_test.go` file. No non-test package other than `testkit` imports
+      `proctmp`, and no program (`package main`) links `testkit` or
+      `proctmp`, directly or through another package of the module; a
+      non-test helper that only tests import may import `testkit`.
+      Anything that must outlive the process lives under
+      `proctmp.Base()` or the stable build dir, never `os.TempDir()`; see
+      [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Cross-surface changes tested cross-surface.** Behavior touching
       CLI/MCP is exercised through the shared surface runners.
 - [ ] **Stale tests updated, not appended around.** When behavior changes,

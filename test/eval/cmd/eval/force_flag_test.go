@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
 )
 
 // withArgs installs args as os.Args and a fresh flag.CommandLine for the

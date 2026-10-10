@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
 )
 
 // newTestServer returns an httptest.Server serving handler and a

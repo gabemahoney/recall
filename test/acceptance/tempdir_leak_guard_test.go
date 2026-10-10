@@ -19,14 +19,22 @@ package acceptance
 // violated (a new recall-serve-lifecycle-* dir per run) and the new code
 // upholds (the build output lives under the cache dir, not TempDir).
 //
-// SAFETY. This guard is strictly READ-ONLY on the temp root. It never
-// deletes, moves, or writes anything there. os.TempDir() on this shared VM
-// is the same directory seven bots and other repos' suites write to
-// (postinstall-test-*, config-test-*, archive-test-*, and live session
-// state under /tmp/claude-1000); the guard only lists names and compares
-// two snapshots. It also only considers entries matching this repo's own
-// recall-* prefixes, so other repos' scratch can never trip or be touched
-// by it.
+// WHICH DIR. Since b.hwb, os.TempDir() in this process is not the shared
+// $TMPDIR but the process's private instance from testkit/proctmp
+// (<$TMPDIR>/recall-tmp/proc-*/, linked through testkit), where every
+// os.MkdirTemp("", ...) of the run lands; the next recall test process
+// reaps it once this one has exited, even after a kill or a timeout panic.
+// The guard therefore still sees every recall-* dir a build helper of this
+// run creates with os.MkdirTemp and does not remove. Only if proctmp could
+// not claim an instance (it says so on stderr at start) is os.TempDir() the
+// shared $TMPDIR, as before.
+//
+// SAFETY. This guard is strictly READ-ONLY on the temp dir. It never
+// deletes, moves, or writes anything there; it only lists names and
+// compares two snapshots. It also only considers entries matching this
+// repo's own recall-* prefixes, so in the shared fallback, where other
+// bots' and repos' suites write too, their scratch can never trip or be
+// touched by it.
 
 import (
 	"os"
@@ -57,8 +65,9 @@ import (
 // (testkit.BuildReleaseHarness, test/eval/cmd/*, test/eval/harness) that an
 // acceptance run never invokes. They were audited as self-cleaning or fixed
 // in their own suites; including them here would let a CONCURRENT eval or
-// release run by another bot on this shared temp root false-positive the
-// guard against work this suite never did.
+// release run by another bot false-positive the guard against work this
+// suite never did, should os.TempDir() be the shared $TMPDIR (see WHICH
+// DIR above).
 var recallTempPrefixes = []string{
 	"recall-testkit-surface-",
 	"recall-serve-lifecycle-",
@@ -66,8 +75,9 @@ var recallTempPrefixes = []string{
 }
 
 // snapshotRecallTempDirs returns the set of names directly under
-// os.TempDir() that match one of recallTempPrefixes. READ-ONLY: it lists
-// the temp root and nothing more. Errors reading the root are returned so
+// os.TempDir() (the process's proctmp instance; see WHICH DIR) that match
+// one of recallTempPrefixes. READ-ONLY: it lists the temp root and nothing
+// more. Errors reading the root are returned so
 // TestMain can decide whether the guard is meaningful (an unreadable temp
 // root is not a leak).
 func snapshotRecallTempDirs() (map[string]struct{}, error) {

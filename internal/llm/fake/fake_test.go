@@ -36,6 +36,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/llm"
 	llmfake "github.com/gabemahoney/recall/internal/llm/fake"
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
 )
 
 // boundarySchema returns the schema shape LLMBoundaryResolver builds —

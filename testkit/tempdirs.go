@@ -10,17 +10,17 @@ package testkit
 // in the acceptance suite) each minted a FRESH os.MkdirTemp dir per test
 // process and never removed it. The old comments claimed "the whole tree
 // lives under $TMPDIR and is reaped by the OS" — that premise is FALSE on
-// the shared VM this repo is developed on: os.TempDir()/$TMPDIR resolves
-// onto the home filesystem (~/.horde-tmp), which has no reaper. Nothing
-// deleted the trees; 621 of them (~21 MB each, each holding a compiled
+// a host whose os.TempDir()/$TMPDIR resolves onto a filesystem with no
+// reaper. On such a host nothing deleted the trees; 621 of them (~21 MB each, each holding a compiled
 // recall binary) accumulated over three days. See b.r1z.
 //
 // # The fix: one reused, self-limiting location
 //
 // StableBuildDir returns a DETERMINISTIC directory under os.UserCacheDir()
-// (falling back to os.TempDir()), reused by every test invocation: one
-// stable dir per named artifact, nothing random left under $TMPDIR, and a
-// subsequent run reuses the same path.
+// (falling back to proctmp.Base(), the temp dir the process started with),
+// reused by every test invocation: one stable dir per named artifact,
+// nothing random left under $TMPDIR, and a subsequent run reuses the same
+// path.
 //
 // # One instance per process, never one shared copy (b.514)
 //
@@ -43,23 +43,23 @@ package testkit
 // waits on anybody. Each call also reaps the instances of processes that
 // have exited (a lock it can take without blocking has no live owner), so
 // the dir holds one instance per live process plus whatever processes that
-// exited since the last call left behind: still self-limiting.
+// exited since the last call left behind: still self-limiting. The
+// instance mechanism lives in package proctmp, which uses it to give each
+// test process a private, reaped temp dir as well (b.hwb).
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 
-	"golang.org/x/sys/unix"
+	"github.com/gabemahoney/recall/testkit/proctmp"
 )
 
 // stableRoot is the fixed parent under which every StableBuildDir artifact
 // lives. It sits under the user cache dir (home filesystem, but a stable
-// single location — NOT a per-run random dir), or under os.TempDir() if the
-// cache dir cannot be resolved. Distinct from ~/.cache/go-build, which other
-// tooling owns.
+// single location — NOT a per-run random dir), or under proctmp.Base() (the
+// temp dir the process started with) if the cache dir cannot be resolved.
+// Distinct from ~/.cache/go-build, which other tooling owns.
 const stableRootName = "recall-testkit"
 
 // stableCacheBase is the resolved cache base directory under which the
@@ -92,12 +92,17 @@ var stableCacheBase = resolveCacheBase()
 // environment. Called once at package init to seed stableCacheBase. The
 // hermetic tests inject a base by overriding stableCacheBase directly;
 // TestResolveCacheBase_FallsBackToTempDir calls this instead, pinning env only
-// to force the os.UserCacheDir() error path and verify the os.TempDir()
-// fallback.
+// to force the os.UserCacheDir() error path and verify the temp-dir fallback.
+//
+// The fallback is proctmp.Base(), the temp dir the process started with,
+// NOT os.TempDir(): by the time this runs, proctmp (imported by this
+// package, so initialized first) has pointed TMPDIR at the process's
+// private instance, which is reaped once the process exits. The stable dir
+// must outlive the process.
 func resolveCacheBase() string {
 	base, err := os.UserCacheDir()
 	if err != nil || base == "" {
-		base = os.TempDir()
+		base = proctmp.Base()
 	}
 	return base
 }
@@ -126,30 +131,6 @@ func StableBuildDir(name string) (string, error) {
 	return dir, nil
 }
 
-// Instance names under a stable dir: <dir>/proc-<random>/ guarded by
-// <dir>/proc-<random>.lock. The reaper only ever looks at lock files of
-// this shape, so anything else in the dir (e.g. the single shared copy an
-// older checkout of this repo still builds there) is never touched.
-const (
-	instancePrefix  = "proc-"
-	instanceLockExt = ".lock"
-)
-
-// claimInstanceAttempts bounds claimInstance's retry loop. A retry happens
-// only when a reaper removed a just-created lock file before it was locked,
-// so a second attempt essentially always succeeds.
-const claimInstanceAttempts = 10
-
-// heldInstanceLocks retains the process-lifetime instance-lock fds so the
-// garbage collector cannot finalize (and thereby close, releasing the flock)
-// a lock that keeps reapers off an instance this process still uses.
-// Appended to under heldInstanceLocksMu; never removed — the locks are meant
-// to live until the process exits.
-var (
-	heldInstanceLocks   []*os.File
-	heldInstanceLocksMu sync.Mutex
-)
-
 // EnsureProcessArtifact creates a fresh directory private to this process
 // inside the stable dir `dir` (from StableBuildDir), runs build on it, and
 // returns its path. Read the artifact only through the returned path.
@@ -168,108 +149,27 @@ var (
 //   - If build fails, its instance and lock file are removed and the error
 //     is returned.
 //
+// Instance names, claiming and reaping are proctmp's (proctmp.ClaimInstance,
+// proctmp.ReapDeadInstances): <dir>/proc-<random>/ guarded by
+// <dir>/proc-<random>.lock. The reaper only ever looks at lock files of
+// that shape, so anything else in dir (e.g. the single shared copy an older
+// checkout of this repo still builds there) is never touched.
+//
 // Callers invoke it once per process behind a sync.Once.
 func EnsureProcessArtifact(dir string, build func(inst string) error) (string, error) {
-	lock, inst, err := claimInstance(dir)
+	lock, inst, err := proctmp.ClaimInstance(dir)
 	if err != nil {
 		return "", err
 	}
-	reapDeadInstances(dir)
+	proctmp.ReapDeadInstances(dir)
 	if err := build(inst); err != nil {
 		_ = os.RemoveAll(inst)
 		_ = os.Remove(lock.Name())
 		_ = lock.Close()
 		return "", err
 	}
-	heldInstanceLocksMu.Lock()
-	heldInstanceLocks = append(heldInstanceLocks, lock)
-	heldInstanceLocksMu.Unlock()
+	proctmp.Hold(lock)
 	return inst, nil
-}
-
-// claimInstance creates and locks a new instance lock file in dir, then
-// creates the empty instance dir it guards. Returns the locked file and the
-// instance dir.
-//
-// Between creating the lock file and locking it, a reaper can take the
-// still-unlocked file for a dead instance's and remove it; the lock this
-// process then gets is on an unlinked inode and protects nothing. The
-// still-linked check catches that and starts over with a new name.
-func claimInstance(dir string) (*os.File, string, error) {
-	for range claimInstanceAttempts {
-		lock, err := os.CreateTemp(dir, instancePrefix+"*"+instanceLockExt)
-		if err != nil {
-			return nil, "", fmt.Errorf("create instance lock in %q: %w", dir, err)
-		}
-		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
-			_ = lock.Close()
-			return nil, "", fmt.Errorf("lock %q: %w", lock.Name(), err)
-		}
-		if !stillLinked(lock) {
-			_ = lock.Close()
-			continue
-		}
-		// The name is ours alone now. A dir of that name can only be debris
-		// whose lock file someone deleted by hand; clear it so build starts
-		// empty.
-		inst := strings.TrimSuffix(lock.Name(), instanceLockExt)
-		_ = os.RemoveAll(inst)
-		if err := os.Mkdir(inst, 0o755); err != nil {
-			_ = os.Remove(lock.Name())
-			_ = lock.Close()
-			return nil, "", fmt.Errorf("create instance dir %q: %w", inst, err)
-		}
-		return lock, inst, nil
-	}
-	return nil, "", fmt.Errorf("claim an instance in %q: the new lock file was removed before it could be locked, %d times", dir, claimInstanceAttempts)
-}
-
-// reapDeadInstances removes every instance in dir whose owner has exited.
-// Best effort: an instance it fails to remove is left for a later call.
-func reapDeadInstances(dir string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, instancePrefix) && strings.HasSuffix(name, instanceLockExt) {
-			reapIfDead(filepath.Join(dir, name))
-		}
-	}
-}
-
-// reapIfDead removes the instance guarded by lockPath if no process holds
-// that lock. Its owner is then gone (flock locks die with the process), so
-// nothing can still be using the instance through testkit. The instance dir
-// goes first and the lock file last, both under the lock, so a partial
-// removal leaves the lock file for a later reaper to finish.
-func reapIfDead(lockPath string) {
-	lock, err := os.OpenFile(lockPath, os.O_RDWR, 0)
-	if err != nil {
-		return // already reaped
-	}
-	defer lock.Close()
-	if unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
-		return // live owner, or another reaper on it right now
-	}
-	if !stillLinked(lock) {
-		return // another reaper finished it first
-	}
-	if os.RemoveAll(strings.TrimSuffix(lockPath, instanceLockExt)) == nil {
-		_ = os.Remove(lockPath)
-	}
-}
-
-// stillLinked reports whether f is still the file at its path, i.e. no
-// reaper has removed it since it was opened.
-func stillLinked(f *os.File) bool {
-	held, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	named, err := os.Stat(f.Name())
-	return err == nil && os.SameFile(held, named)
 }
 
 // WriteFileAtomic writes data to path via a temp file in the same directory

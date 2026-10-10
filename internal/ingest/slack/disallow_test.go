@@ -24,6 +24,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
 )
 
 // ---------------------------------------------------------------------
