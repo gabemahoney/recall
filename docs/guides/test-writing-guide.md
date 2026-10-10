@@ -150,13 +150,16 @@ binds or dials port 8080 or 8081.
   unstated time budget that host load uses up. The deadline never reads a
   test clock, and no assertion depends on how long the wait took.
   A deadline is a backstop, far beyond what the code needs (a minute, not
-  a second). That covers a deadline a harness inherits as well as one a
-  test sets: a harness that builds production code in process and keeps
-  the code's own deadline (serve's 500 ms per availability probe) makes
-  the test's outcome depend on host speed, so the harness sets a
-  backstop instead (`slackStatusProbeTimeout` in
-  `testkit/slack_harness.go`). A test of a real serve process meets
-  serve's own deadline, which is product behaviour. A window the code's
+  a second). That covers a deadline a harness or test inherits as well
+  as one it sets: a harness or test that builds production code in
+  process and keeps the code's own deadline (serve's 500 ms per
+  availability probe, which an `availability.Probes` with `Timeout` left
+  zero uses), or borrows that deadline for a check of its own, makes the
+  test's outcome depend on host speed, so it sets a backstop instead
+  (`slackStatusProbeTimeout` in `testkit/slack_harness.go`). A test of a
+  real serve process meets serve's own deadline, which is product
+  behaviour; a check the test makes itself, even against a real sidecar,
+  does not. A window the code's
   own schedule sets is counted from the observed event that opens it, not
   from the test's action: a relaunch is
   awaited for the logged backoff plus slack from the logged exit, not

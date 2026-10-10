@@ -226,6 +226,12 @@
 // a state directory's write lock, as a running serve's writer can, for
 // tests that pin a path which must not wait on it.
 //
+// SlowConnectorHealth (slow_connector_health.go) wraps a connector-health
+// source (an availability.ConnectorHealthAtSource, Next) so each read
+// waits Delay first, or returns the context's error once it is done
+// first, then reads through Next on the probes' clock; for tests that pin
+// a read slower than serve's per-probe deadline.
+//
 // # The visibility.yaml fixture family
 //
 // visibility_config_fixture.go builds every visibility.yaml state a

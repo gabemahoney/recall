@@ -7,56 +7,24 @@ package testkit
 // once missed that deadline, the block was dropped and admin status had
 // no entry for the instance (b.r4f).
 //
-// In package testkit (not testkit_test): the slow read is injected
-// through the unexported statusProbes seam that Status builds its probes
-// with, since Status takes no probes and a real store read cannot be made
-// slow on demand.
+// In package testkit (not testkit_test): the slow read (a
+// SlowConnectorHealth over Status's own source) is injected through the
+// unexported statusProbes seam that Status builds its probes with, since
+// Status takes no probes and a real store read cannot be made slow on
+// demand.
 //
-// Not here: the probe deadline itself (internal/availability), and what
-// the connector block holds (the slackconn tests, through AdminStatus).
+// Not here: the probe deadline itself (internal/availability), what the
+// connector block holds (the slackconn tests, through AdminStatus), and
+// SlowConnectorHealth itself (slow_connector_health_test.go).
 
 import (
 	"context"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 )
-
-// slowConnectorHealth reads through next after delay, or returns ctx's
-// error once ctx is done first. It implements ConnectorHealthAt as next
-// does, so the probe still reads on the probes' clock.
-type slowConnectorHealth struct {
-	next  availability.ConnectorHealthAtSource
-	delay time.Duration
-}
-
-func (s slowConnectorHealth) wait(ctx context.Context) error {
-	timer := time.NewTimer(s.delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (s slowConnectorHealth) ConnectorHealth(ctx context.Context) ([]availability.ConnectorHealthRecord, error) {
-	if err := s.wait(ctx); err != nil {
-		return nil, err
-	}
-	return s.next.ConnectorHealth(ctx)
-}
-
-func (s slowConnectorHealth) ConnectorHealthAt(ctx context.Context, now time.Time) ([]availability.ConnectorHealthRecord, error) {
-	if err := s.wait(ctx); err != nil {
-		return nil, err
-	}
-	return s.next.ConnectorHealthAt(ctx, now)
-}
 
 // TestSlackHarnessStatus_SlowConnectorHealthReadKeepsTheBlock: admin
 // status over a connector-health read that takes twice serve's per-probe
@@ -92,7 +60,7 @@ func TestSlackHarnessStatus_SlowConnectorHealthReadKeepsTheBlock(t *testing.T) {
 	if !ok {
 		t.Fatalf("precondition: Status's connector-health source %T does not read at the probes' clock", p.Connectors)
 	}
-	p.Connectors = slowConnectorHealth{next: next, delay: 2 * availability.DefaultProbeTimeout}
+	p.Connectors = SlowConnectorHealth{Next: next, Delay: 2 * availability.DefaultProbeTimeout}
 	slow := core.Status(ctx, p, d.StatusAudience(ctx, s.h.Store, admin))
 
 	if !hasEntry(slow) {
