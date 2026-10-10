@@ -269,7 +269,7 @@ func runToolPanicScenario(t *testing.T, tc toolPanicCase) {
 		stop()
 		<-hostDone
 	})
-	addr := awaitMCPAddr(t, srv, hostDone, &hostErr)
+	addr := awaitMCPAddr(t, srv, hostDone, &hostErr, toolPanicBindTimeout)
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), toolPanicCallTimeout)
 	defer cancelDial()
@@ -416,10 +416,13 @@ func (p *panicSwitchProvider) Status(context.Context) availability.Status {
 }
 
 // awaitMCPAddr polls until the MCP listener is bound, failing if the host
-// exits first or the bind budget elapses.
-func awaitMCPAddr(t *testing.T, srv *mcp.Server, hostDone <-chan struct{}, hostErr *error) string {
+// exits first or the bind budget elapses. The caller passes the budget:
+// the tool-panic child keeps toolPanicBindTimeout inside its own
+// -test.timeout, and a test in the main suite passes a minute-long
+// backstop (bridgeWaitDeadline) that host load cannot use up.
+func awaitMCPAddr(t *testing.T, srv *mcp.Server, hostDone <-chan struct{}, hostErr *error, budget time.Duration) string {
 	t.Helper()
-	deadline := time.After(toolPanicBindTimeout)
+	deadline := time.After(budget)
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -430,7 +433,7 @@ func awaitMCPAddr(t *testing.T, srv *mcp.Server, hostDone <-chan struct{}, hostE
 		case <-hostDone:
 			t.Fatalf("serve host exited before the MCP surface bound: %v", *hostErr)
 		case <-deadline:
-			t.Fatalf("MCP surface did not bind within %s", toolPanicBindTimeout)
+			t.Fatalf("MCP surface did not bind within %s", budget)
 		case <-tick.C:
 		}
 	}

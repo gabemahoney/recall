@@ -46,7 +46,9 @@ package main
 // serve restarts, exit status), cross-transport parity and the caller
 // declaration's other cases (no declaration, redirects, a value refused
 // at start) — test/acceptance/mcp_stdio_failure_test.go,
-// mcp_stdio_test.go and mcp_stdio_transparency_test.go. A dial that
+// mcp_stdio_test.go and mcp_stdio_transparency_test.go. Results per MCP
+// protocol revision (resultType under 2026-07-28, b.tzh) —
+// mcpstdio_protocol_test.go, which reuses launchStdioBridge. A dial that
 // completes after the bridge stopped is not provoked here: the dial's
 // handshake runs on the bridge's run context, which stopping ends.
 //
@@ -661,10 +663,28 @@ type stdioBridge struct {
 }
 
 // startStdioBridge starts runMCPStdio against 127.0.0.1:port, declaring
-// principal ("" declares nothing), and connects a client to it. At cleanup
-// it closes the bridge's stdin and waits for runMCPStdio to return, then
-// ends the client session, before the stdio swap is undone.
+// principal ("" declares nothing), and connects an SDK client to it
+// (launchStdioBridge, then initialize).
 func startStdioBridge(t *testing.T, port int, principal string) *stdioBridge {
+	t.Helper()
+	b := launchStdioBridge(t, port, principal)
+	ctx, cancel := context.WithTimeout(context.Background(), bridgeWaitDeadline)
+	defer cancel()
+	client := sdk.NewClient(&sdk.Implementation{Name: "mcpstdio-test-client", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &sdk.IOTransport{Reader: b.pipes.stdoutR, Writer: b.pipes.stdinW}, nil)
+	if err != nil {
+		t.Fatalf("initialize through the bridge: %v", err)
+	}
+	b.session = session
+	return b
+}
+
+// launchStdioBridge starts runMCPStdio against 127.0.0.1:port, declaring
+// principal ("" declares nothing), with no client: the caller speaks to it
+// over b.pipes. At cleanup it closes the bridge's stdin and waits for
+// runMCPStdio to return, then ends the client session if one was
+// connected, before the stdio swap is undone.
+func launchStdioBridge(t *testing.T, port int, principal string) *stdioBridge {
 	t.Helper()
 	b := &stdioBridge{pipes: swapStdio(t), stderr: &testkit.SafeBuffer{}, done: make(chan struct{})}
 	go func() {
@@ -685,15 +705,6 @@ func startStdioBridge(t *testing.T, port int, principal string) *stdioBridge {
 			_ = b.session.Close()
 		}
 	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), bridgeWaitDeadline)
-	defer cancel()
-	client := sdk.NewClient(&sdk.Implementation{Name: "mcpstdio-test-client", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &sdk.IOTransport{Reader: b.pipes.stdoutR, Writer: b.pipes.stdinW}, nil)
-	if err != nil {
-		t.Fatalf("initialize through the bridge: %v", err)
-	}
-	b.session = session
 	return b
 }
 

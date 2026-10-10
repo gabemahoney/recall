@@ -390,6 +390,7 @@ bots would declare one ID. In a git repository, add
 | `caller identity missing` | No caller was declared. Pass `--principal <instance>:<ID>`, or check the bot's entry with `claude mcp get recall` in its directory and restart the bot. |
 | `caller not recognized` | The ID is not a known bot of a configured instance; take it from `recall poster list --bot`. |
 | A bot's recall tool returns `recall serve unavailable, retrying` | serve is not up yet (after a reboot, say) or is restarting; the bot's entry reconnects by itself, so wait for status to show `serve` `running`. If it persists, check that the entry's `--mcp-port` (`claude mcp get recall` in the bot's directory) is serve's port. |
+| A bot's recall tool fails with `missing required resultType` | The bot's `recall mcp-stdio` bridge predates v1.0.1, and its Claude Code (2.1.291 or later) speaks MCP revision 2026-07-28. [Reinstall](docs/operator/setup.md#reinstall), then restart the bot. |
 | `visibility config missing` | Write an empty `$STATE/visibility.yaml`, then `recall supervise restart serve`. |
 | Embedder log has `Using CPU instead`, `DriverError` or `CUDA_ERROR` | Check `embedder.args` (step 5) and the CUDA runtime (step 4); a MIG-enabled GPU needs a MIG device ([Step 2](docs/operator/setup.md#step-2-gpu-attempt-and-proof)). |
 | A child shows `port_conflict` | Another process holds the port; find it with `ss -ltnp 'sport = :8080'`. |

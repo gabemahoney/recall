@@ -13,7 +13,8 @@ package main
 // tool set internal/mcp's Tools returns — the very descriptors serve
 // registers, compiled into this same binary — so its tools/list is
 // byte-identical to serve's and is answered even while serve is down.
-// Those registrations answer ONLY the initialize handshake and
+// Those registrations answer ONLY the initialize handshake (or, for a
+// 2026-07-28 client, which sends no initialize, server/discover) and
 // tools/list; they never gate tools/call.
 //
 // tools/call is forwarded by a receiving middleware on the local
@@ -22,14 +23,19 @@ package main
 // per-method dispatch and before the local Server.callTool "unknown
 // tool" rejection — and relays the attempted Name and verbatim raw
 // Arguments upstream over the current upstream session, returning the
-// upstream result unchanged. Consequently a hallucinated tool name is
+// upstream result unchanged (but for the resultType a 2026-07-28 caller
+// needs, see "Protocol revisions"). Consequently a hallucinated tool name is
 // forwarded to the resident process (which owns the authoritative
 // unknown-tool error, SR-4.4) rather than being rejected bridge-local,
 // and no local schema validation runs for tools/call. The shapes the
 // bridge still rejects locally without forwarding are exactly the
 // pre-dispatch shapes the SDK screens before the middleware runs:
 // malformed frames, unknown JSON-RPC methods, tools/call params that
-// fail to unmarshal, and calls before initialize. There is no
+// fail to unmarshal, and, from a legacy client, calls before
+// initialize. A 2026-07-28 client sends no initialize, so none of its
+// calls is refused for that; the SDK instead refuses one whose _meta
+// names a revision it does not support or carries missing or invalid
+// client capabilities or invalid client info. There is no
 // hardcoded tool-name list and no raw JSON-RPC frame pumping — the SDK
 // client/server pair owns the wire on both sides.
 //
@@ -53,6 +59,39 @@ package main
 //     client's handshake. Tool arguments and results are unaffected.
 //   - while no resident process answers, tools/call gets a bridge-local
 //     result (see "Availability posture"), not a forwarded one.
+//   - a tools/call made under protocol revision 2026-07-28 or later gets
+//     the forwarded (or bridge-local) result with resultType "complete"
+//     added (see "Protocol revisions"). That is the only change the
+//     bridge makes; after the middleware returns, the SDK
+//     (ServerSession.handle) also adds
+//     _meta["io.modelcontextprotocol/serverInfo"] naming the bridge
+//     ({"name":"recall-mcp-stdio","version":"1"}), as it does to every
+//     result it serves under that revision, unless that key is already
+//     there.
+//
+// # Protocol revisions (b.tzh)
+//
+// The local server is the go-sdk's, so the bridge is dual-era: it answers
+// a legacy client's initialize (negotiating 2025-11-25 or older, whatever
+// the client asks for), and a modern client's server/discover and
+// requests carrying their revision in _meta (2026-07-28). The stdio
+// transport serves every revision the SDK supports, so server/discover
+// advertises 2026-07-28, and a client that speaks it (Claude Code 2.1.291
+// does) makes every request under 2026-07-28.
+//
+// Revision 2026-07-28 requires resultType on every result. Under it the
+// SDK labels every result the bridge's local server builds (server/discover,
+// tools/list), but a tools/call result only inside its Server.callTool,
+// which the forwarding middleware bypasses (go-sdk issue #1225, fixed on
+// the SDK's main branch after v1.8.0, unreleased). The upstream session is
+// never on 2026-07-28 either: serve's stateful Streamable HTTP handler
+// rejects that revision, so the dial falls back to initialize and the
+// resident's results carry no resultType. So the middleware labels the
+// result itself: a tools/call whose _meta names revision
+// modernProtocolVersion or later — the rule the SDK uses to serve a request
+// under that revision — gets resultType "complete", which every recall tool
+// result is (no recall tool asks the client for input). A legacy request's
+// result is relayed untouched, so it stays byte-identical to serve's.
 //
 // # Availability posture
 //
@@ -810,9 +849,9 @@ func (u *upstream) logf(format string, args ...any) {
 // to. It registers mcp.Tools verbatim — the untyped Server.AddTool takes
 // the schemas as-is (no SDK re-inference), preserving byte-parity of
 // tools/list with serve — and those registrations answer only
-// initialize and tools/list; tools/call is forwarded by a receiving
-// middleware registered on the server (see forwardCallToolMiddleware),
-// not by the per-tool handler.
+// initialize (or a 2026-07-28 client's server/discover) and tools/list;
+// tools/call is forwarded by a receiving middleware registered on the
+// server (see forwardCallToolMiddleware), not by the per-tool handler.
 func newBridgeServer(up *upstream) *sdk.Server {
 	local := sdk.NewServer(&sdk.Implementation{Name: "recall-mcp-stdio", Version: "1"}, nil)
 	handler := forwardingHandler(up)
@@ -846,7 +885,10 @@ func newBridgeServer(up *upstream) *sdk.Server {
 //
 // The receiving-side params arrive as *sdk.CallToolParamsRaw; only Name
 // and the verbatim raw Arguments cross upstream. req.Params.Meta is
-// dropped per this file's "Accepted deviations" header.
+// dropped per this file's "Accepted deviations" header; it is read only to
+// tell which protocol revision the call was made under, and a call made
+// under modernProtocolVersion or later gets its result labelled with
+// resultType "complete" (see the file comment's "Protocol revisions").
 func forwardCallToolMiddleware(up *upstream) sdk.Middleware {
 	return func(next sdk.MethodHandler) sdk.MethodHandler {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
@@ -867,9 +909,67 @@ func forwardCallToolMiddleware(up *upstream) sdk.Middleware {
 			if err != nil {
 				return nil, err
 			}
-			return res, nil
+			if !modernRequest(params.Meta) {
+				return res, nil
+			}
+			return withCompleteResultType(res)
 		}
 	}
+}
+
+// modernProtocolVersion is the first MCP protocol revision under which
+// every result must carry resultType (SEP-2322), and requests carry their
+// protocol version in _meta instead of an initialize handshake (SEP-2575).
+// The go-sdk's own constant for it is unexported.
+const modernProtocolVersion = "2026-07-28"
+
+// resultTypeComplete is the resultType of a final result: one that is not
+// an input_required interim result.
+const resultTypeComplete = "complete"
+
+// modernRequest reports whether a request whose _meta is meta was made
+// under modernProtocolVersion or later. It is the go-sdk's own rule for
+// serving a request under that revision (ServerSession.handle): the
+// io.modelcontextprotocol/protocolVersion key of the request's _meta,
+// compared as a string. A request with no such key is a legacy one: its
+// revision is the one its session's initialize negotiated, always older.
+func modernRequest(meta sdk.Meta) bool {
+	version, ok := meta[sdk.MetaKeyProtocolVersion].(string)
+	return ok && version >= modernProtocolVersion
+}
+
+// withCompleteResultType returns a copy of res whose resultType is
+// "complete", or res itself when it already carries a resultType.
+//
+// The go-sdk (v1.8.0) keeps a CallToolResult's resultType in an
+// unexported field with no setter; the one way in from outside the SDK is
+// its UnmarshalJSON, which reads the wire field. So res is encoded, the
+// field is added, and the result is decoded again. Every other field
+// crosses as the same JSON it already encodes to, so the copy encodes to
+// what res encodes to plus resultType. A failure here means the SDK cannot
+// encode its own result, which it would also fail to send; it is returned
+// as an error, which the SDK answers as a JSON-RPC error.
+func withCompleteResultType(res *sdk.CallToolResult) (*sdk.CallToolResult, error) {
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return nil, fmt.Errorf("mcp-stdio: encode tool result: %w", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, fmt.Errorf("mcp-stdio: decode tool result: %w", err)
+	}
+	if _, ok := fields["resultType"]; ok {
+		return res, nil
+	}
+	fields["resultType"] = json.RawMessage(`"` + resultTypeComplete + `"`)
+	if raw, err = json.Marshal(fields); err != nil {
+		return nil, fmt.Errorf("mcp-stdio: encode tool result: %w", err)
+	}
+	labelled := new(sdk.CallToolResult)
+	if err := json.Unmarshal(raw, labelled); err != nil {
+		return nil, fmt.Errorf("mcp-stdio: decode tool result: %w", err)
+	}
+	return labelled, nil
 }
 
 // forwardingHandler is the non-nil handler each AddTool registration

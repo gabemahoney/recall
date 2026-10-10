@@ -207,16 +207,18 @@ stdin/stdout and forwards every tool call to the resident process, so a
 standard stdio MCP client drives the same eight tools against live resident
 state. The bridge carries no tool logic of its own:
 
-- **`initialize` and `tools/list` are answered by the bridge itself**, from the
-  tool set built into the `recall` binary, the same descriptors `recall serve`
-  registers. Its `tools/list` is therefore identical to serve's for the same
-  build, poster and membership tools included, and it is answered whether or
-  not serve is running.
+- **`initialize`, `server/discover` and `tools/list` are answered by the
+  bridge itself**, from the tool set built into the `recall` binary, the same
+  descriptors `recall serve` registers. Its `tools/list` is therefore
+  identical to serve's for the same build, poster and membership tools
+  included, and it is answered whether or not serve is running.
 - **`tools/call` is forwarded by name**, with its arguments unchanged, and
-  serve's result or error comes back unchanged. When the bridge and serve are
-  different builds, the bridge still lists its own build's tools and serve
-  decides what it accepts: a tool serve does not have gets serve's
-  unknown-tool error.
+  serve's result or error comes back unchanged, except that under revision
+  2026-07-28 the bridge adds `resultType` and its own server identity in
+  `_meta` to the result (see **Protocol revisions** below). When the bridge
+  and serve are different builds, the bridge still lists its own build's
+  tools and serve decides what it accepts: a tool serve does not have gets
+  serve's unknown-tool error.
 
 | Flag | Default | Notes |
 |------|---------|-------|
@@ -263,8 +265,8 @@ started before serve (at boot, say) and lives through any number of serve
 restarts, and its stdio client never has to reconnect.
 
 - **Start.** The bridge serves stdin/stdout at once, whether or not serve is
-  running, and answers `initialize` and `tools/list` itself. It contacts serve
-  only from the first `tools/call` on.
+  running, and answers `initialize`, `server/discover` and `tools/list`
+  itself. It contacts serve only from the first `tools/call` on.
 - **Attaching.** The first `tools/call` starts a background loop that attaches
   to serve and keeps it attached until the bridge exits. A failed attempt is
   retried after 250 ms, the wait doubling up to 5 s, so a serve that comes up
@@ -307,6 +309,27 @@ restarts, and its stdio client never has to reconnect.
   served on stdout: the unsendable declaration above, both `--principal` and
   `--principal-env` (see [Caller declaration](#caller-declaration)), or a bad
   flag or argument.
+
+**Protocol revisions.** Over stdio the bridge speaks MCP protocol revisions
+2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, the five its
+`server/discover` lists:
+
+- **2026-07-28.** The client names the revision in each request's `_meta`
+  and sends no `initialize`. Every result carries `resultType: "complete"`,
+  which this revision requires: `server/discover`, `tools/list`, serve's
+  tool results and tool errors, and the bridge's own unavailable tool error.
+  Each of these results also names the bridge in its `_meta`, under the key
+  `io.modelcontextprotocol/serverInfo`, as
+  `{"name":"recall-mcp-stdio","version":"1"}`. Beyond these two fields,
+  serve's tool results and tool errors come back as serve returned them. A
+  tool serve does not have still gets serve's unknown-tool error, a JSON-RPC
+  error with no result.
+- **Older revisions.** A client that sends `initialize` gets the revision it
+  asks for when it is one of the four older ones, and 2025-11-25 otherwise.
+  Tool results come back as serve returned them, with no `resultType`.
+
+The Streamable HTTP surface of `recall serve` does not speak 2026-07-28 (see
+[MCP tools](#mcp-tools)); a client that needs it attaches through the bridge.
 
 **stderr.** stdout belongs to the MCP transport; diagnostics go to stderr, one
 line at start and then one per state change, never one per retry. The cannot
@@ -2279,10 +2302,14 @@ The MCP surface is served over two transports:
 - **Streamable HTTP** on a dedicated loopback listener at
   `127.0.0.1:<--mcp-port>` (default port `7318`). The bind host is structurally
   hard-coded to `127.0.0.1`; no flag, environment variable, or config can expose
-  it off-loopback.
+  it off-loopback. It speaks MCP protocol revisions 2025-11-25 and older, the
+  ones its `server/discover` lists; any other request made under 2026-07-28
+  gets the unsupported-protocol-version error (`-32022`) naming them, so the
+  client falls back to `initialize`.
 - **The `recall mcp-stdio` bridge**, which serves the same tools over
-  stdin/stdout for stdio MCP clients and forwards every tool call to that
-  loopback listener (see [`recall mcp-stdio`](#recall-mcp-stdio)).
+  stdin/stdout for stdio MCP clients, revision 2026-07-28 included, and
+  forwards every tool call to that loopback listener (see
+  [`recall mcp-stdio`](#recall-mcp-stdio)).
 
 Both transports carry the same eight tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to

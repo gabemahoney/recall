@@ -162,6 +162,14 @@ binds or dials port 8080 or 8081.
   both surfaces are asserted equivalent, not through one surface only
   (see
   [engineering-best-practices.md — Surface parity](../architecture/engineering-best-practices.md)).
+- **MCP wire shape is read off the wire.** The go-sdk client fills in what a
+  result lacks (it reads a missing `resultType` as `"complete"`), so a test
+  of which fields an MCP result carries reads the raw JSON-RPC response:
+  `rawStdioClient` (`cmd/recall/mcpstdio_protocol_test.go`) in process, or
+  `spawnRawBridge` (`test/acceptance/mcp_stdio_protocol_test.go`) through
+  the real binaries. A result is checked against the protocol revision's
+  official JSON schema, vendored verbatim in `cmd/recall/testdata/`
+  (`mcp-schema-2026-07-28.json`).
 - **Status shapes come from the testkit key sets.** Every new status
   field or block gets its key constants and key sets in
   `testkit/status_shapes.go` and is walked by `CheckStatusEquivalence`
