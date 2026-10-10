@@ -404,7 +404,7 @@ func TestSecretsCheckExposure_NothingRunning(t *testing.T) {
 		{
 			name: "supervisor config: its state_dir is searched, nothing answers its MCP port",
 			setup: func(t *testing.T) (string, string, []testkit.TestSecret, string) {
-				cfg := testkit.WriteSupervisorConfig(t, testkit.SupervisorVariantMinimal, testkit.WithSupervisorMCPPort(pickClosedLoopbackPort(t)))
+				cfg := testkit.WriteSupervisorConfig(t, testkit.SupervisorVariantMinimal, testkit.WithSupervisorMCPPort(testkit.ReserveClosedPort(t)))
 				w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{ConfigHome: cfg.ConfigHome})
 				w.Setenv(t)
 				if cfg.StateDir == "" {

@@ -83,32 +83,11 @@ var listeningThief = portThief{"another process listens on it", func(t *testing.
 // in use. Only serve's output tells that the port was lost, and serve
 // prints it as it exits, which on a loaded host can be after the
 // readiness deadline: the wait then ends with serve still running and
-// the port held by nothing.
+// the port held by nothing. The socket is ReserveClosedPort's, held until
+// the test ends.
 var boundThief = portThief{"another process has it bound without listening", func(t *testing.T) (int, func() int64) {
-	return bindWithoutListening(t), func() int64 { return 0 }
+	return ReserveClosedPort(t), func() int64 { return 0 }
 }}
-
-// bindWithoutListening binds a TCP socket to 127.0.0.1 on a
-// kernel-chosen port, never listening or connecting on it, and returns
-// the port. Such a socket refuses another bind of the port as in use,
-// yet shows as no listener in the socket-table read. It holds the port
-// until the test ends.
-func bindWithoutListening(t *testing.T) int {
-	t.Helper()
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatalf("socket: %v", err)
-	}
-	t.Cleanup(func() { _ = syscall.Close(fd) })
-	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
-		t.Fatalf("bind 127.0.0.1:0: %v", err)
-	}
-	sa, err := syscall.Getsockname(fd)
-	if err != nil {
-		t.Fatalf("getsockname: %v", err)
-	}
-	return sa.(*syscall.SockaddrInet4).Port
-}
 
 // listenLoopback listens on addr (host:0) for the rest of the test and
 // returns the port.
@@ -443,7 +422,7 @@ func TestWaitPortOwned(t *testing.T) {
 		{
 			name: "running pid has not bound its port yet",
 			setup: func(t *testing.T) (int, int, func() bool) {
-				return startSleeper(t), bindWithoutListening(t), answers
+				return startSleeper(t), ReserveClosedPort(t), answers
 			},
 			timeout: shortPortWait,
 			wantErr: true, notWraps: []error{ErrPortLost, ErrProcessExited},
@@ -467,7 +446,7 @@ func TestWaitPortOwned(t *testing.T) {
 		{
 			name: "pid exited (zombie) with nothing listening",
 			setup: func(t *testing.T) (int, int, func() bool) {
-				return startExited(t, false), bindWithoutListening(t), answers
+				return startExited(t, false), ReserveClosedPort(t), answers
 			},
 			timeout: longPortWait,
 			wantErr: true, wraps: []error{ErrProcessExited}, notWraps: []error{ErrPortLost},
@@ -475,7 +454,7 @@ func TestWaitPortOwned(t *testing.T) {
 		{
 			name: "pid exited and reaped with nothing listening",
 			setup: func(t *testing.T) (int, int, func() bool) {
-				return startExited(t, true), bindWithoutListening(t), answers
+				return startExited(t, true), ReserveClosedPort(t), answers
 			},
 			timeout: longPortWait,
 			wantErr: true, wraps: []error{ErrProcessExited}, notWraps: []error{ErrPortLost},
@@ -539,7 +518,7 @@ func TestLoopbackPortHolder(t *testing.T) {
 			return os.Getpid(), listenOn127002Only(t)
 		}, PortHeldByNone},
 		{"port bound without listening", func(t *testing.T) (int, int) {
-			return startSleeper(t), bindWithoutListening(t)
+			return startSleeper(t), ReserveClosedPort(t)
 		}, PortHeldByNone},
 	}
 	for _, c := range cases {

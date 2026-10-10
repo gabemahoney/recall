@@ -79,9 +79,14 @@ meaningful. Coverage comes from cases, not test count.
       have its own bugs keeps its own `_test.go` coverage.)
 - [ ] **Acceptance tests run in parallel.** Every untagged top-level test
       in `test/acceptance/` calls `t.Parallel()` first, or its doc
-      comment states which serial reason applies (`t.Setenv`, a port that
-      must stay unbound, a tight timing window, a closed in-process
-      listener it then dials); see
+      comment states which serial reason applies (`t.Setenv`, a port it
+      handed a subprocess that must stay unbound, a tight timing window,
+      a closed in-process listener it then dials). The port reason covers
+      only what the pick's reservation leaves open: a process that does
+      not reserve band ports binding the port by number, or, in the band
+      fallback, a `:0` listener or outgoing connection the kernel hands
+      it. A port no subprocess binds is no serial reason: it comes from
+      `testkit.ReserveClosedPort`; see
       [test-writing-guide.md](test-writing-guide.md). The `TestMain` cap
       on the default `-parallel` stays in place.
 - [ ] **Waits are bounded by wall-clock time.** A wait blocks on a
@@ -105,12 +110,16 @@ meaningful. Coverage comes from cases, not test count.
       `startReadyServe`; a test that launches serve itself picks its port
       with `testkit.PickServePort`, and a supervised child's port comes
       from `testkit.PickSupervisorPort`. No port a subprocess binds comes
-      from `testkit.PickFreePort` or `pickFreePort`. A harness that hands
-      a picked port to a subprocess probes it only while the subprocess
-      holds its listener (`testkit.WaitPortOwned`), never with a probe
-      that accepts any answer on the port, and judges a failed readiness
-      from serve's output (`testkit.ServePortLost`) only after stopping
-      it with `SIGTERM` and a bounded wait, never a bare kill; see
+      from `testkit.PickFreePort` or another bind-`:0`-then-close helper,
+      and a port a test dials expecting nothing to answer comes from
+      `testkit.ReserveClosedPort` (`closedport.Reserve` in an in-package
+      test of a package `testkit` imports), never from such a helper. A
+      harness that hands a picked port to a subprocess probes it only
+      while the subprocess holds its listener (`testkit.WaitPortOwned`),
+      never with a probe that accepts any answer on the port, and judges
+      a failed readiness from serve's output (`testkit.ServePortLost`)
+      only after stopping it with `SIGTERM` and a bounded wait, never a
+      bare kill; see
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Per-attempt effects are counted against attempts that reach
       them.** A supervisor test that asserts a log line, resolver call or

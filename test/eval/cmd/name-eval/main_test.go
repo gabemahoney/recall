@@ -32,6 +32,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -70,19 +71,12 @@ func hermetic(t *testing.T) {
 	})
 }
 
-// closedLoopbackURL returns an http URL on a loopback port that was just
-// bound and released, so a dial is refused at once.
+// closedLoopbackURL returns an http URL on a loopback port held closed
+// until the test ends (testkit.ReserveClosedPort, b.zjo), so a dial is
+// refused at once and no other test's listener can answer it.
 func closedLoopbackURL(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve loopback port: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release loopback port: %v", err)
-	}
-	return "http://" + addr
+	return "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(testkit.ReserveClosedPort(t)))
 }
 
 // runCmd invokes run with args and returns what it wrote and its error.

@@ -15,11 +15,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/testkit/closedport"
 	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
 )
 
@@ -808,16 +810,12 @@ func TestNew_BaseURLTrailingSlashStripped(t *testing.T) {
 
 // ---- helpers ----
 
-// unreachableClient returns a client pointed at a loopback port that
-// was opened then immediately closed — any dial will get ECONNREFUSED.
+// unreachableClient returns a client pointed at a loopback port held
+// closed until the test ends (closedport.Reserve, b.zjo): any dial gets
+// ECONNREFUSED, and no other test's listener can take the port first.
 func unreachableClient(t *testing.T) *HTTPClient {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedport.Reserve(t)))
 	c, err := New(Options{BaseURL: "http://" + addr, RequestTimeout: 2 * time.Second})
 	if err != nil {
 		t.Fatalf("New(%q): %v", addr, err)

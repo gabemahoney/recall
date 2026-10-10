@@ -85,7 +85,7 @@ func TestPrincipalClient_HeaderOnlyToEndpointHost(t *testing.T) {
 	value := secret.Reveal()
 	// Ports are never dialled (the base transport answers itself); they
 	// are only distinct numbers.
-	port := pickClosedLoopbackPort(t)
+	port := testkit.ReserveClosedPort(t)
 	otherPort := port + 1
 	endpoint := "http://" + loopbackAddr(port)
 
@@ -142,7 +142,7 @@ func TestPrincipalClient_EmptyHostNeverSetsHeader(t *testing.T) {
 	base := &recordingTransport{}
 	rt := principalRoundTripper{base: base, host: "", value: &value}
 	for _, u := range []string{
-		"http://" + loopbackAddr(pickClosedLoopbackPort(t)) + "/",
+		"http://" + loopbackAddr(testkit.ReserveClosedPort(t)) + "/",
 		"http://" + mcp.LoopbackHost + "/",
 		"http://example.invalid/",
 	} {
@@ -168,14 +168,14 @@ func TestPrincipalClient_EmptyHostNeverSetsHeader(t *testing.T) {
 func TestPrincipalClient_HostlessEndpointRefused(t *testing.T) {
 	secret := testkit.NewAdminSecret(t)
 	value := secret.Reveal()
-	port := strconv.Itoa(pickClosedLoopbackPort(t))
+	port := strconv.Itoa(testkit.ReserveClosedPort(t))
 	for _, tc := range []struct{ name, endpoint string }{
 		{"empty", ""},
 		{"path only", "/mcp"},
 		{"scheme with empty authority", "http:///mcp"},
 		{"file URL", "file:///mcp"},
 		{"host:port without scheme", "localhost:" + port},
-		{"unparsable", "://" + loopbackAddr(pickClosedLoopbackPort(t))},
+		{"unparsable", "://" + loopbackAddr(testkit.ReserveClosedPort(t))},
 	} {
 		endpoint := tc.endpoint
 		t.Run(tc.name, func(t *testing.T) {
@@ -286,7 +286,7 @@ func TestPrincipalClient_RedirectNotFollowed(t *testing.T) {
 func TestPrincipalClient_RenderingsArePlaceholder(t *testing.T) {
 	secret := testkit.NewAdminSecret(t)
 	value := secret.Reveal()
-	rt := principalRoundTripper{base: &recordingTransport{}, host: loopbackAddr(pickClosedLoopbackPort(t)), value: &value}
+	rt := principalRoundTripper{base: &recordingTransport{}, host: loopbackAddr(testkit.ReserveClosedPort(t)), value: &value}
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x"} {
 		got := fmt.Sprintf(verb, rt)
 		if got != core.CallerPlaceholder {

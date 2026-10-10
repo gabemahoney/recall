@@ -374,7 +374,7 @@ func TestTopicsConfig_OtherCommandsIgnoreIt(t *testing.T) {
 	openTpl, connTpl, st := prepareOC(t)
 	base := t.TempDir()
 	openDir, connDir := filepath.Join(base, "open"), filepath.Join(base, "connector")
-	rows := rowsOC(t, st, pickClosedLoopbackPort(t), filepath.Join(base, "no-secrets-file"))
+	rows := rowsOC(t, st, testkit.ReserveClosedPort(t), filepath.Join(base, "no-secrets-file"))
 	assertGroupsCoveredOC(t, rows)
 
 	states := topicsStatesOC()

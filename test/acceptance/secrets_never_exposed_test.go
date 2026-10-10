@@ -1004,8 +1004,10 @@ func driveBridge(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 	}
 }
 
-// runUnreachableBridge runs the bridge with decl against a free port
-// nothing listens on and drives one stdio session through it:
+// runUnreachableBridge runs the bridge with decl against a port nothing
+// can listen on while the test runs (testkit.ReserveClosedPort, b.zjo),
+// so no parallel test's listener can answer its dial, and drives one
+// stdio session through it:
 // initialize, a recall_status call, which must be the bridge's "recall
 // serve unavailable" tool error, then stdin closed. It owns the process
 // and its Wait (no SDK CommandTransport, so it sees the raw stdout) and
@@ -1018,10 +1020,7 @@ func runUnreachableBridge(t *testing.T, ctx context.Context, stateDir string, de
 	if err != nil {
 		t.Fatalf("testkit.EnsureRecallBinary: %v", err)
 	}
-	port, err := testkit.PickFreePort()
-	if err != nil {
-		t.Fatalf("testkit.PickFreePort: %v", err)
-	}
+	port := testkit.ReserveClosedPort(t)
 	var out, errOut safeBuffer
 	cmd := exec.Command(bin, decl.command(stateDir, port)...)
 	cmd.Env = decl.env(serveEnv())

@@ -76,6 +76,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/serve"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // specRevision is the MCP protocol revision under test. specSchemaFile is
@@ -400,7 +401,7 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 	isolate(t)
 	schemas := loadSpecSchemas(t)
 	servePort := startRecallSurface(t)
-	downPort := pickClosedLoopbackPort(t)
+	downPort := testkit.ReserveClosedPort(t)
 
 	cases := []struct {
 		name string
@@ -481,7 +482,7 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 func TestMCPStdio_OversizedCallRefusalPerProtocolRevision(t *testing.T) {
 	isolate(t)
 	schemas := loadSpecSchemas(t)
-	downPort := pickClosedLoopbackPort(t)
+	downPort := testkit.ReserveClosedPort(t)
 	want := bridgeServerInfo(t)
 	tool := mcp.StatusToolName
 	args, _ := sizedArgs(t, tool, sizedASCII, mcp.MaxRequestBytes+1)
@@ -535,7 +536,7 @@ func bridgeServerInfo(t *testing.T) *sdk.Implementation {
 	ctx, cancel := context.WithTimeout(context.Background(), bridgeWaitDeadline)
 	defer cancel()
 	upCtx, stop := context.WithCancel(ctx)
-	up := newUpstream(upCtx, loopbackMCPEndpoint(pickClosedLoopbackPort(t)), "", io.Discard)
+	up := newUpstream(upCtx, loopbackMCPEndpoint(testkit.ReserveClosedPort(t)), "", io.Discard)
 	defer func() {
 		stop()
 		up.stop()

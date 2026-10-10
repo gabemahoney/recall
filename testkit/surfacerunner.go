@@ -401,10 +401,10 @@ func EnsureRecallBinary() (string, error) {
 // be handed it next. A harness that launches serve picks its port with
 // PickServePort instead (StartServe does), and one that launches a
 // supervised child with PickSupervisorPort: both draw from below the
-// ephemeral range (port_bands.go). Tests that need the port to stay
-// unbound (e.g. asserting nothing accepts on it) stay serial, so no
-// parallel test of their package can bind it meanwhile; another process
-// still can.
+// ephemeral range (port_bands.go). A test that needs a port nothing
+// answers on (e.g. asserting a dial is refused) uses ReserveClosedPort
+// (closedport.Reserve in an in-package test of a package testkit
+// imports), which holds the port closed until the test ends.
 func PickFreePort() (int, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -428,8 +428,10 @@ func PickFreePort() (int, error) {
 // below the kernel's ephemeral range, so no listener on :0 and no
 // outgoing connection is handed it while serve starts up, and it was
 // never picked before in this process, so a relaunch never reuses a
-// lost port. Another test process can still take it before serve binds
-// it, rarely; the readiness wait and the relaunch below cover that.
+// lost port. It stays reserved while this process lives, so no other
+// test process's picker returns it, but a process that binds it by
+// number without reserving it (port_bands.go) can still take it before
+// serve binds it; the readiness wait and the relaunch below cover that.
 //
 // Readiness is WaitPortOwned: serve's process must hold the listener on
 // its MCP port before the port is probed. The probe is sent only while
