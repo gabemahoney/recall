@@ -13,6 +13,20 @@ package testkit_test
 //     input) while /info stays up; off, vectors again; EmbedRequests
 //     counts refused and answered requests alike. SetHealthy(false)
 //     alone leaves /embed answering.
+//   - FakeTEIServer.EmbedRequestLog: one entry per /embed request in
+//     arrival order, with its input count, "truncate" state (false only
+//     when the tei.Client call carries core.WithNoTruncation) and answer
+//     status, refused requests included; its length matches
+//     EmbedRequests.
+//   - FakeTEIServer.SetInputLimit: an over-limit "truncate": false
+//     request is refused whole (422, TEI's Validation envelope naming
+//     the limit, no vectors; tei.Client reports rejected input with
+//     422); an input of exactly the limit, a request allowing
+//     truncation, or no limit gets vectors.
+//   - FakeTEIServer.SetOverloaded: 429 with TEI's Overloaded envelope
+//     (tei.Client reports rejected input with 429) until cleared.
+//   - The /embed controls' precedence: outage, then overload, then
+//     method and body, then the limit. /info stays healthy under each.
 //   - FakeLlamaServer.SetHealthy flips ProbeChunker up/down.
 //   - FakeLlamaServer.SetHang blocks longer than DefaultProbeTimeout.
 //   - FakeLlamaServer /completion: answers the boundary-decision and
@@ -31,6 +45,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -196,6 +213,486 @@ func TestFakeTEIServer_SetHealthyFalse_LeavesEmbedAnswering(t *testing.T) {
 	assertEmbedAnswers(t, ctx, teiClient(t, f), "health switch off")
 	if got := f.EmbedRequests(); got != 1 {
 		t.Fatalf("EmbedRequests = %d; want 1", got)
+	}
+}
+
+// fakeTEIInputLimit is the per-input byte limit the SetInputLimit tests
+// set. The inputs below are sized from it.
+const fakeTEIInputLimit = 32
+
+var (
+	// withinLimitInput is well under fakeTEIInputLimit.
+	withinLimitInput = "short input"
+	// atLimitInput is exactly fakeTEIInputLimit bytes, which passes.
+	atLimitInput = strings.Repeat("a", fakeTEIInputLimit)
+	// overLimitInput is one byte over fakeTEIInputLimit.
+	overLimitInput = strings.Repeat("o", fakeTEIInputLimit+1)
+	// overLimitBatch holds one input within the limit and one over it.
+	overLimitBatch = []string{withinLimitInput, overLimitInput}
+)
+
+// teiErrorEnvelope is TEI's error body, {"error":...,"error_type":...}.
+type teiErrorEnvelope struct {
+	Error     string `json:"error"`
+	ErrorType string `json:"error_type"`
+}
+
+// TEI's error_type names the fake answers with.
+const (
+	teiErrorTypeValidation = "Validation"
+	teiErrorTypeOverloaded = "Overloaded"
+	teiErrorTypeOutage     = "unhealthy"
+)
+
+// teiEmbedBody builds an /embed request body with the given "truncate"
+// state (absent leaves the field out).
+func teiEmbedBody(t *testing.T, inputs []string, truncate testkit.TEITruncate) string {
+	t.Helper()
+	body := map[string]any{"inputs": inputs}
+	switch truncate {
+	case testkit.TEITruncateTrue:
+		body["truncate"] = true
+	case testkit.TEITruncateFalse:
+		body["truncate"] = false
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal /embed body: %v", err)
+	}
+	return string(raw)
+}
+
+// rawEmbed sends body to f's /embed with method and returns the status
+// and response body.
+func rawEmbed(t *testing.T, ctx context.Context, f *testkit.FakeTEIServer, method, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, method, f.URL+"/embed", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build %s /embed: %v", method, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s /embed: %v", method, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /embed response: %v", err)
+	}
+	return resp.StatusCode, raw
+}
+
+// embedWith embeds inputs at f with the given "truncate" state: through
+// tei.Client for absent (a plain call) and false (a call carrying
+// core.WithNoTruncation), and as a raw request for true, which
+// tei.Client never sends.
+func embedWith(t *testing.T, ctx context.Context, f *testkit.FakeTEIServer, truncate testkit.TEITruncate, inputs []string) ([][]float32, error) {
+	t.Helper()
+	switch truncate {
+	case testkit.TEITruncateAbsent:
+		return teiClient(t, f).Embed(ctx, inputs)
+	case testkit.TEITruncateFalse:
+		return teiClient(t, f).Embed(core.WithNoTruncation(ctx), inputs)
+	}
+	status, raw := rawEmbed(t, ctx, f, http.MethodPost, teiEmbedBody(t, inputs, truncate))
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("raw /embed: HTTP %d: %s", status, raw)
+	}
+	var vecs [][]float32
+	if err := json.Unmarshal(raw, &vecs); err != nil {
+		return nil, fmt.Errorf("raw /embed: decode vectors: %w", err)
+	}
+	return vecs, nil
+}
+
+// assertVectors fails t unless vecs holds one vector of the store's
+// dimension per input.
+func assertVectors(t *testing.T, vecs [][]float32, inputs []string) {
+	t.Helper()
+	if len(vecs) != len(inputs) {
+		t.Fatalf("%d vectors for %d inputs", len(vecs), len(inputs))
+	}
+	for i, v := range vecs {
+		if len(v) != store.EmbeddingDim {
+			t.Fatalf("vector %d has dimension %d; want %d", i, len(v), store.EmbeddingDim)
+		}
+	}
+}
+
+// assertRejectedInput fails t unless err is a
+// *core.BackendRejectedInputError carrying status.
+func assertRejectedInput(t *testing.T, err error, status int) {
+	t.Helper()
+	var rj *core.BackendRejectedInputError
+	if !errors.As(err, &rj) {
+		t.Fatalf("err = %v; want a *core.BackendRejectedInputError", err)
+	}
+	if rj.StatusCode != status {
+		t.Fatalf("rejected-input status = %d; want %d (err %v)", rj.StatusCode, status, err)
+	}
+}
+
+// assertEmbedLog fails t unless f's request record is want and its
+// length matches EmbedRequests.
+func assertEmbedLog(t *testing.T, f *testkit.FakeTEIServer, want []testkit.TEIEmbedRequest) {
+	t.Helper()
+	got := f.EmbedRequestLog()
+	if len(got) != len(want) {
+		t.Fatalf("EmbedRequestLog has %d entries %+v; want %d %+v", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("EmbedRequestLog[%d] = %+v (truncate %s); want %+v (truncate %s)",
+				i, got[i], got[i].Truncate, want[i], want[i].Truncate)
+		}
+	}
+	if n := f.EmbedRequests(); n != int64(len(got)) {
+		t.Errorf("EmbedRequests = %d; EmbedRequestLog has %d entries", n, len(got))
+	}
+}
+
+func TestTEITruncate_String(t *testing.T) {
+	t.Parallel()
+	for truncate, want := range map[testkit.TEITruncate]string{
+		testkit.TEITruncateAbsent: "absent",
+		testkit.TEITruncateTrue:   "true",
+		testkit.TEITruncateFalse:  "false",
+	} {
+		if got := truncate.String(); got != want {
+			t.Errorf("TEITruncate(%d).String() = %q; want %q", int(truncate), got, want)
+		}
+	}
+}
+
+func TestFakeTEIServer_EmbedRequestLog_RecordsTruncateAndInputs(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeTEIServer(t)
+	c := teiClient(t, f)
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+
+	if len(f.EmbedRequestLog()) != 0 {
+		t.Fatalf("EmbedRequestLog before any request = %+v; want empty", f.EmbedRequestLog())
+	}
+	// Probes of /info are not recorded.
+	if err := f.HealthChecker().Health(ctx); err != nil {
+		t.Fatalf("/info: %v", err)
+	}
+
+	assertEmbedAnswers(t, ctx, c, "plain call")
+	if _, err := c.EmbedOne(core.WithNoTruncation(ctx), withinLimitInput); err != nil {
+		t.Fatalf("EmbedOne with no truncation: %v", err)
+	}
+	if _, err := c.Embed(core.WithNoTruncation(ctx), overLimitBatch); err != nil {
+		t.Fatalf("Embed with no truncation and no limit: %v", err)
+	}
+	threeInputs := []string{"one", "two", "three"}
+	rawCases := []struct {
+		method, body string
+	}{
+		{http.MethodPost, teiEmbedBody(t, threeInputs, testkit.TEITruncateTrue)},
+		{http.MethodPost, `{"inputs":["x"],"truncate":null}`},
+		{http.MethodPost, `{"inputs":["x"],"truncate":"false"}`},
+		{http.MethodGet, ""},
+		{http.MethodPost, `{"inputs":`},
+	}
+	for _, rc := range rawCases {
+		rawEmbed(t, ctx, f, rc.method, rc.body)
+	}
+
+	assertEmbedLog(t, f, []testkit.TEIEmbedRequest{
+		{Decoded: true, Inputs: len(embedInputs), Truncate: testkit.TEITruncateAbsent, Status: http.StatusOK},
+		{Decoded: true, Inputs: 1, Truncate: testkit.TEITruncateFalse, Status: http.StatusOK},
+		{Decoded: true, Inputs: len(overLimitBatch), Truncate: testkit.TEITruncateFalse, Status: http.StatusOK},
+		{Decoded: true, Inputs: len(threeInputs), Truncate: testkit.TEITruncateTrue, Status: http.StatusOK},
+		// null and a non-boolean read as absent.
+		{Decoded: true, Inputs: 1, Truncate: testkit.TEITruncateAbsent, Status: http.StatusOK},
+		{Decoded: true, Inputs: 1, Truncate: testkit.TEITruncateAbsent, Status: http.StatusOK},
+		{Decoded: false, Status: http.StatusMethodNotAllowed},
+		{Decoded: false, Status: http.StatusBadRequest},
+	})
+
+	// The record is a copy: changing it leaves the fake's record alone.
+	snapshot := f.EmbedRequestLog()
+	snapshot[0].Status = http.StatusTeapot
+	if got := f.EmbedRequestLog()[0].Status; got != http.StatusOK {
+		t.Fatalf("EmbedRequestLog()[0].Status = %d after editing a returned copy; want %d", got, http.StatusOK)
+	}
+}
+
+func TestFakeTEIServer_EmbedRequestLog_RecordsRefusedRequests(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeTEIServer(t)
+	c := teiClient(t, f)
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+	noTrunc := core.WithNoTruncation(ctx)
+
+	f.SetEmbedOutage(true)
+	if _, err := c.Embed(noTrunc, overLimitBatch); err == nil {
+		t.Fatal("Embed during the outage succeeded; want an error")
+	}
+	f.SetEmbedOutage(false)
+	f.SetOverloaded(true)
+	if _, err := c.Embed(noTrunc, overLimitBatch); err == nil {
+		t.Fatal("Embed while overloaded succeeded; want an error")
+	}
+	f.SetOverloaded(false)
+	f.SetInputLimit(fakeTEIInputLimit)
+	if _, err := c.Embed(noTrunc, overLimitBatch); err == nil {
+		t.Fatal("over-limit Embed with no truncation succeeded; want an error")
+	}
+	if _, err := c.Embed(noTrunc, []string{withinLimitInput}); err != nil {
+		t.Fatalf("within-limit Embed with no truncation: %v", err)
+	}
+
+	refused := testkit.TEIEmbedRequest{Decoded: true, Inputs: len(overLimitBatch), Truncate: testkit.TEITruncateFalse}
+	outage, overloaded, tooLong := refused, refused, refused
+	outage.Status = http.StatusServiceUnavailable
+	overloaded.Status = http.StatusTooManyRequests
+	tooLong.Status = http.StatusUnprocessableEntity
+	assertEmbedLog(t, f, []testkit.TEIEmbedRequest{
+		outage, overloaded, tooLong,
+		{Decoded: true, Inputs: 1, Truncate: testkit.TEITruncateFalse, Status: http.StatusOK},
+	})
+}
+
+// TestFakeTEIServer_SetInputLimit_RefusesOverLimitNoTruncationWhole is
+// demo evidence for the Epic: run with -v to see the refusal.
+func TestFakeTEIServer_SetInputLimit_RefusesOverLimitNoTruncationWhole(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+
+	for _, tc := range []struct {
+		name   string
+		inputs []string
+	}{
+		{"one input within the limit and one over", overLimitBatch},
+		{"a single input one byte over", []string{overLimitInput}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testkit.StartFakeTEIServer(t)
+			f.SetInputLimit(fakeTEIInputLimit)
+
+			status, raw := rawEmbed(t, ctx, f, http.MethodPost, teiEmbedBody(t, tc.inputs, testkit.TEITruncateFalse))
+			t.Logf("limit %d bytes, inputs of %v bytes, \"truncate\": false -> HTTP %d %s",
+				fakeTEIInputLimit, byteLengths(tc.inputs), status, bytes.TrimSpace(raw))
+			if status != http.StatusUnprocessableEntity {
+				t.Fatalf("status %d; want %d", status, http.StatusUnprocessableEntity)
+			}
+			var env teiErrorEnvelope
+			if err := json.Unmarshal(raw, &env); err != nil {
+				t.Fatalf("body %q is not TEI's error envelope, so not vectors either: %v", raw, err)
+			}
+			if env.ErrorType != teiErrorTypeValidation {
+				t.Errorf("error_type %q; want %q", env.ErrorType, teiErrorTypeValidation)
+			}
+			for _, want := range []string{
+				fmt.Sprintf("less than %d tokens", fakeTEIInputLimit),
+				fmt.Sprintf("Given: %d", len(overLimitInput)),
+			} {
+				if !strings.Contains(env.Error, want) {
+					t.Errorf("error %q does not name %q", env.Error, want)
+				}
+			}
+			if strings.Contains(env.Error, overLimitInput) {
+				t.Errorf("error %q quotes the input; it must name only lengths", env.Error)
+			}
+
+			// Through the production client: rejected input carrying 422, no vectors.
+			vecs, err := teiClient(t, f).Embed(core.WithNoTruncation(ctx), tc.inputs)
+			t.Logf("tei.Client.Embed with core.WithNoTruncation -> vectors %d, err: %v", len(vecs), err)
+			if vecs != nil {
+				t.Errorf("Embed returned %d vectors; want none", len(vecs))
+			}
+			assertRejectedInput(t, err, http.StatusUnprocessableEntity)
+		})
+	}
+}
+
+// byteLengths returns each input's length in bytes, for log lines that
+// must not carry the input text.
+func byteLengths(inputs []string) []int {
+	out := make([]int, len(inputs))
+	for i, in := range inputs {
+		out[i] = len(in)
+	}
+	return out
+}
+
+// TestFakeTEIServer_SetInputLimit_AnswersWithinLimitOrTruncationAllowed
+// is demo evidence for the Epic: run with -v to see the over-limit batch
+// get vectors when truncation is allowed.
+func TestFakeTEIServer_SetInputLimit_AnswersWithinLimitOrTruncationAllowed(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+
+	for _, tc := range []struct {
+		name     string
+		setLimit func(f *testkit.FakeTEIServer)
+		truncate testkit.TEITruncate
+		inputs   []string
+	}{
+		{"limit, no truncation, input exactly at the limit",
+			func(f *testkit.FakeTEIServer) { f.SetInputLimit(fakeTEIInputLimit) },
+			testkit.TEITruncateFalse, []string{withinLimitInput, atLimitInput}},
+		{"limit, truncate absent (plain call), over-limit batch",
+			func(f *testkit.FakeTEIServer) { f.SetInputLimit(fakeTEIInputLimit) },
+			testkit.TEITruncateAbsent, overLimitBatch},
+		{"limit, truncate true (raw request), over-limit batch",
+			func(f *testkit.FakeTEIServer) { f.SetInputLimit(fakeTEIInputLimit) },
+			testkit.TEITruncateTrue, overLimitBatch},
+		{"no limit, no truncation, over-limit batch",
+			func(*testkit.FakeTEIServer) {},
+			testkit.TEITruncateFalse, overLimitBatch},
+		{"no limit, truncate absent, over-limit batch",
+			func(*testkit.FakeTEIServer) {},
+			testkit.TEITruncateAbsent, overLimitBatch},
+		{"no limit, truncate true, over-limit batch",
+			func(*testkit.FakeTEIServer) {},
+			testkit.TEITruncateTrue, overLimitBatch},
+		{"limit cleared with 0, no truncation, over-limit batch",
+			func(f *testkit.FakeTEIServer) { f.SetInputLimit(fakeTEIInputLimit); f.SetInputLimit(0) },
+			testkit.TEITruncateFalse, overLimitBatch},
+		{"negative limit clears, no truncation, over-limit batch",
+			func(f *testkit.FakeTEIServer) { f.SetInputLimit(fakeTEIInputLimit); f.SetInputLimit(-1) },
+			testkit.TEITruncateFalse, overLimitBatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testkit.StartFakeTEIServer(t)
+			tc.setLimit(f)
+			vecs, err := embedWith(t, ctx, f, tc.truncate, tc.inputs)
+			t.Logf("inputs of %v bytes, truncate %s -> vectors %d, err: %v",
+				byteLengths(tc.inputs), tc.truncate, len(vecs), err)
+			if err != nil {
+				t.Fatalf("Embed: %v; want vectors", err)
+			}
+			assertVectors(t, vecs, tc.inputs)
+			// The case sent the "truncate" state it names.
+			assertEmbedLog(t, f, []testkit.TEIEmbedRequest{
+				{Decoded: true, Inputs: len(tc.inputs), Truncate: tc.truncate, Status: http.StatusOK},
+			})
+		})
+	}
+}
+
+func TestFakeTEIServer_SetOverloaded_429UntilCleared(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeTEIServer(t)
+	c := teiClient(t, f)
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+
+	f.SetOverloaded(true)
+	for _, truncate := range []testkit.TEITruncate{testkit.TEITruncateAbsent, testkit.TEITruncateFalse} {
+		vecs, err := embedWith(t, ctx, f, truncate, embedInputs)
+		if vecs != nil {
+			t.Errorf("truncate %s: %d vectors while overloaded; want none", truncate, len(vecs))
+		}
+		// tei.Client maps every 4xx, 429 included, to rejected input;
+		// SR-10.7 classifies by the status it carries.
+		assertRejectedInput(t, err, http.StatusTooManyRequests)
+	}
+	status, raw := rawEmbed(t, ctx, f, http.MethodPost, teiEmbedBody(t, embedInputs, testkit.TEITruncateTrue))
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("raw /embed while overloaded: status %d; want %d", status, http.StatusTooManyRequests)
+	}
+	var env teiErrorEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil || env.ErrorType != teiErrorTypeOverloaded || env.Error == "" {
+		t.Fatalf("raw /embed while overloaded: body %q; want TEI's envelope with error_type %q (err %v)",
+			raw, teiErrorTypeOverloaded, err)
+	}
+
+	f.SetOverloaded(false)
+	assertEmbedAnswers(t, ctx, c, "after the overload cleared")
+}
+
+func TestFakeTEIServer_EmbedControls_Precedence(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+	overLimitNoTrunc := teiEmbedBody(t, overLimitBatch, testkit.TEITruncateFalse)
+	const undecodable = `{"inputs":`
+
+	for _, tc := range []struct {
+		name               string
+		outage, overloaded bool
+		limit              bool
+		method, body       string
+		wantStatus         int
+		wantErrorType      string // "" skips the envelope check
+	}{
+		{"outage beats overload and limit", true, true, true,
+			http.MethodPost, overLimitNoTrunc, http.StatusServiceUnavailable, teiErrorTypeOutage},
+		{"outage beats a wrong method", true, false, false,
+			http.MethodGet, "", http.StatusServiceUnavailable, teiErrorTypeOutage},
+		{"overload beats limit", false, true, true,
+			http.MethodPost, overLimitNoTrunc, http.StatusTooManyRequests, teiErrorTypeOverloaded},
+		{"overload beats a wrong method", false, true, false,
+			http.MethodGet, "", http.StatusTooManyRequests, teiErrorTypeOverloaded},
+		{"overload beats an undecodable body", false, true, false,
+			http.MethodPost, undecodable, http.StatusTooManyRequests, teiErrorTypeOverloaded},
+		{"wrong method beats limit", false, false, true,
+			http.MethodGet, "", http.StatusMethodNotAllowed, ""},
+		{"undecodable body beats limit", false, false, true,
+			http.MethodPost, undecodable, http.StatusBadRequest, ""},
+		{"limit alone refuses", false, false, true,
+			http.MethodPost, overLimitNoTrunc, http.StatusUnprocessableEntity, teiErrorTypeValidation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testkit.StartFakeTEIServer(t)
+			f.SetEmbedOutage(tc.outage)
+			f.SetOverloaded(tc.overloaded)
+			if tc.limit {
+				f.SetInputLimit(fakeTEIInputLimit)
+			}
+			status, raw := rawEmbed(t, ctx, f, tc.method, tc.body)
+			if status != tc.wantStatus {
+				t.Fatalf("status %d (body %q); want %d", status, raw, tc.wantStatus)
+			}
+			if tc.wantErrorType != "" {
+				var env teiErrorEnvelope
+				if err := json.Unmarshal(raw, &env); err != nil || env.ErrorType != tc.wantErrorType {
+					t.Fatalf("body %q; want TEI's envelope with error_type %q (err %v)", raw, tc.wantErrorType, err)
+				}
+			}
+			if log := f.EmbedRequestLog(); len(log) != 1 || log[0].Status != tc.wantStatus {
+				t.Fatalf("EmbedRequestLog = %+v; want one entry with status %d", log, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestFakeTEIServer_EmbedControls_LeaveInfoHealthy(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+
+	for _, tc := range []struct {
+		name string
+		set  func(f *testkit.FakeTEIServer)
+	}{
+		{"overloaded", func(f *testkit.FakeTEIServer) { f.SetOverloaded(true) }},
+		{"input limit", func(f *testkit.FakeTEIServer) { f.SetInputLimit(fakeTEIInputLimit) }},
+		{"every /embed control", func(f *testkit.FakeTEIServer) {
+			f.SetEmbedOutage(true)
+			f.SetOverloaded(true)
+			f.SetInputLimit(fakeTEIInputLimit)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testkit.StartFakeTEIServer(t)
+			tc.set(f)
+			if err := f.HealthChecker().Health(ctx); err != nil {
+				t.Fatalf("/info with %s set: %v; want healthy", tc.name, err)
+			}
+			if got := f.EmbedRequests(); got != 0 {
+				t.Fatalf("EmbedRequests = %d after /info alone; want 0", got)
+			}
+		})
 	}
 }
 
@@ -614,6 +1111,15 @@ func TestFaultControls_ConcurrentFlip_RaceClean(t *testing.T) {
 		func(v bool) { llama.SetHealthy(v) },
 		func(v bool) { tail.SetConnected(v) },
 		func(v bool) { tail.SetGapRepairComplete(v) },
+		func(v bool) { tei.SetEmbedOutage(v) },
+		func(v bool) { tei.SetOverloaded(v) },
+		func(v bool) {
+			if v {
+				tei.SetInputLimit(fakeTEIInputLimit)
+			} else {
+				tei.SetInputLimit(0)
+			}
+		},
 	}
 	for _, fn := range flippers {
 		fn := fn
@@ -644,6 +1150,24 @@ func TestFaultControls_ConcurrentFlip_RaceClean(t *testing.T) {
 			default:
 			}
 			_ = build().Status(ctx)
+		}
+	}()
+
+	// Embedder goroutine — /embed requests read every /embed control and
+	// append to the request record while the flippers run and the record
+	// is read.
+	embedder := teiClient(t, tei)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, _ = embedder.Embed(core.WithNoTruncation(ctx), overLimitBatch)
+			_ = tei.EmbedRequestLog()
 		}
 	}()
 

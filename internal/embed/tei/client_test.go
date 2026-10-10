@@ -1,8 +1,10 @@
 // TEI HTTP client tests. These pin the wire shape, batch-order
 // preservation, decode behaviour, timeout enforcement, and the typed
-// error taxonomy (t3.o7w.cc.v8.jp acceptance criteria). Everything
-// runs against httptest.Server — the suite MUST pass with no real
-// TEI, no GPU, and no external network.
+// error taxonomy (t3.o7w.cc.v8.jp acceptance criteria), and the
+// "truncate" field that only no-truncation calls send (SR-10.8,
+// SR-15.1), byte for byte. Everything runs against httptest.Server —
+// the suite MUST pass with no real TEI, no GPU, and no external
+// network.
 package tei
 
 import (
@@ -16,6 +18,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,71 +43,103 @@ func newTestServer(t *testing.T, handler http.Handler) (*httptest.Server, *Clien
 	return srv, c
 }
 
-// TestEmbed_WireShape_Single pins the /embed request wire shape for
-// a single-text call: method POST, path /embed, JSON body of shape
-// {"inputs":["..."]}, Content-Type application/json.
-func TestEmbed_WireShape_Single(t *testing.T) {
-	var (
-		gotMethod      string
-		gotPath        string
-		gotContentType string
-		gotBody        embedRequest
-	)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod = r.Method
-		gotPath = r.URL.Path
-		gotContentType = r.Header.Get("Content-Type")
-		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
-			t.Errorf("decode request body: %v", err)
-		}
-		writeJSON(w, http.StatusOK, [][]float32{makeVec(1024, 0.1)})
-	})
-	_, c := newTestServer(t, handler)
+// wireBatch is the batch input the wire tests send. It carries a quote
+// and HTML-special characters so the byte-exact bodies below also pin
+// the encoder's escaping, not only the field set.
+var wireBatch = []string{"alpha", `say "hi"`, "a<b>&c", "delta"}
 
-	if _, err := c.Embed(context.Background(), []string{"hello"}); err != nil {
-		t.Fatalf("Embed: %v", err)
+// wireBatchInputs is wireBatch's "inputs" array as the client has
+// always encoded it (encoding/json, HTML escaping on, no trailing
+// newline).
+const wireBatchInputs = `["alpha","say \"hi\"","a` + "\\u003cb\\u003e\\u0026" + `c","delta"]`
+
+// TestEmbed_WireShape pins every /embed request Embed and EmbedOne
+// send, byte for byte (SR-10.8, SR-15.1). A plain call's body is the
+// pre-truncate-field encoding {"inputs":[...]} exactly; a call whose
+// context carries core.WithNoTruncation adds only "truncate":false.
+// Method, path and headers are the same in both forms. Bodies are
+// compared raw, never decoded, so an extra field cannot hide.
+func TestEmbed_WireShape(t *testing.T) {
+	embed := func(texts ...string) func(context.Context, *Client) error {
+		return func(ctx context.Context, c *Client) error {
+			_, err := c.Embed(ctx, texts)
+			return err
+		}
 	}
-	if gotMethod != http.MethodPost {
-		t.Errorf("method = %q, want POST", gotMethod)
+	embedOne := func(ctx context.Context, c *Client) error {
+		_, err := c.EmbedOne(ctx, "solo")
+		return err
 	}
-	if gotPath != "/embed" {
-		t.Errorf("path = %q, want /embed", gotPath)
+	cases := []struct {
+		name     string
+		noTrunc  bool
+		call     func(context.Context, *Client) error
+		wantBody string
+	}{
+		{"Embed single, plain", false, embed("hello"), `{"inputs":["hello"]}`},
+		{"Embed single, no truncation", true, embed("hello"), `{"inputs":["hello"],"truncate":false}`},
+		{"Embed batch, plain", false, embed(wireBatch...), `{"inputs":` + wireBatchInputs + `}`},
+		{"Embed batch, no truncation", true, embed(wireBatch...), `{"inputs":` + wireBatchInputs + `,"truncate":false}`},
+		{"EmbedOne, plain", false, embedOne, `{"inputs":["solo"]}`},
+		{"EmbedOne, no truncation", true, embedOne, `{"inputs":["solo"],"truncate":false}`},
 	}
-	if !strings.HasPrefix(gotContentType, "application/json") {
-		t.Errorf("Content-Type = %q, want application/json", gotContentType)
-	}
-	if len(gotBody.Inputs) != 1 || gotBody.Inputs[0] != "hello" {
-		t.Errorf("request body inputs = %v, want [\"hello\"]", gotBody.Inputs)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, requests := newCaptureServer(t)
+			ctx := context.Background()
+			if tc.noTrunc {
+				ctx = core.WithNoTruncation(ctx)
+			}
+			if err := tc.call(ctx, c); err != nil {
+				t.Fatalf("call: %v", err)
+			}
+			got := requests()
+			if len(got) != 1 {
+				t.Fatalf("server saw %d requests, want 1: %+v", len(got), got)
+			}
+			assertEmbedRequest(t, got[0], tc.wantBody)
+		})
 	}
 }
 
-// TestEmbed_WireShape_Batch pins the batch request shape: multiple
-// inputs are sent in a single POST /embed call, in caller order.
-func TestEmbed_WireShape_Batch(t *testing.T) {
-	texts := []string{"alpha", "bravo", "charlie", "delta"}
-	var gotBody embedRequest
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
-			t.Errorf("decode: %v", err)
-		}
-		out := make([][]float32, len(gotBody.Inputs))
-		for i := range out {
-			out[i] = makeVec(1024, float32(i)*0.01)
-		}
-		writeJSON(w, http.StatusOK, out)
-	})
-	_, c := newTestServer(t, handler)
-
-	if _, err := c.Embed(context.Background(), texts); err != nil {
-		t.Fatalf("Embed: %v", err)
+// TestEmbed_NoTruncation_MixedOnOneClient pins that the truncate field
+// follows each call's own context on a shared client: a no-truncation
+// call followed by a plain one, and the reverse, each send their own
+// form, so no choice sticks to the client between calls.
+func TestEmbed_NoTruncation_MixedOnOneClient(t *testing.T) {
+	c, requests := newCaptureServer(t)
+	plain := context.Background()
+	marked := core.WithNoTruncation(plain)
+	steps := []struct {
+		ctx      context.Context
+		one      bool // EmbedOne rather than Embed
+		text     string
+		wantBody string
+	}{
+		{marked, false, "first", `{"inputs":["first"],"truncate":false}`},
+		{plain, false, "second", `{"inputs":["second"]}`},
+		{marked, true, "third", `{"inputs":["third"],"truncate":false}`},
+		{plain, true, "fourth", `{"inputs":["fourth"]}`},
+		{plain, false, "fifth", `{"inputs":["fifth"]}`},
+		{marked, false, "sixth", `{"inputs":["sixth"],"truncate":false}`},
 	}
-	if len(gotBody.Inputs) != len(texts) {
-		t.Fatalf("inputs len = %d, want %d", len(gotBody.Inputs), len(texts))
-	}
-	for i, w := range texts {
-		if gotBody.Inputs[i] != w {
-			t.Errorf("input[%d] = %q, want %q", i, gotBody.Inputs[i], w)
+	for i, s := range steps {
+		var err error
+		if s.one {
+			_, err = c.EmbedOne(s.ctx, s.text)
+		} else {
+			_, err = c.Embed(s.ctx, []string{s.text})
 		}
+		if err != nil {
+			t.Fatalf("step %d (%q): %v", i, s.text, err)
+		}
+	}
+	got := requests()
+	if len(got) != len(steps) {
+		t.Fatalf("server saw %d requests, want %d", len(got), len(steps))
+	}
+	for i, s := range steps {
+		assertEmbedRequest(t, got[i], s.wantBody)
 	}
 }
 
@@ -165,33 +200,71 @@ func TestEmbedOne_UnwrapsSingleRow(t *testing.T) {
 }
 
 // TestEmbed_HTTP4xx_RejectedInput asserts a 4xx response surfaces as
-// *core.BackendRejectedInputError carrying the status code — the
-// worker/query path uses this to distinguish "bug in our request"
-// from "backend is down".
+// *core.BackendRejectedInputError carrying the status code and the
+// server's message, with no vectors — the worker/query path uses this
+// to distinguish "bug in our request" from "backend is down". The 422
+// cases are TEI's answer to an over-limit input on a no-truncation
+// call (SR-10.8): its Validation envelope, refusing the whole request.
 func TestEmbed_HTTP4xx_RejectedInput(t *testing.T) {
-	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusBadRequest, errorResponse{
-			Error: "input too long", ErrorType: "validation",
-		})
-	})
-	_, c := newTestServer(t, handler)
+	embed := func(ctx context.Context, c *Client) (bool, error) {
+		vecs, err := c.Embed(ctx, []string{"over-limit input"})
+		return vecs != nil, err
+	}
+	embedOne := func(ctx context.Context, c *Client) (bool, error) {
+		vec, err := c.EmbedOne(ctx, "over-limit input")
+		return vec != nil, err
+	}
+	validation422 := errorResponse{
+		Error:     "Input validation error: `inputs` must have less than 512 tokens. Given: 4096",
+		ErrorType: "Validation",
+	}
+	cases := []struct {
+		name     string
+		noTrunc  bool
+		call     func(context.Context, *Client) (gotVectors bool, err error)
+		status   int
+		envelope errorResponse
+	}{
+		{"400, plain Embed", false, embed, http.StatusBadRequest,
+			errorResponse{Error: "input too long", ErrorType: "validation"}},
+		{"422 Validation, no-truncation Embed", true, embed, http.StatusUnprocessableEntity, validation422},
+		{"422 Validation, no-truncation EmbedOne", true, embedOne, http.StatusUnprocessableEntity, validation422},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, tc.status, tc.envelope)
+			})
+			_, c := newTestServer(t, handler)
+			ctx := context.Background()
+			if tc.noTrunc {
+				ctx = core.WithNoTruncation(ctx)
+			}
 
-	_, err := c.Embed(context.Background(), []string{"nope"})
-	var rej *core.BackendRejectedInputError
-	if !errors.As(err, &rej) {
-		t.Fatalf("err = %v (%T), want *core.BackendRejectedInputError", err, err)
-	}
-	if rej.StatusCode != http.StatusBadRequest {
-		t.Errorf("StatusCode = %d, want %d", rej.StatusCode, http.StatusBadRequest)
-	}
-	if rej.Op != "embed" {
-		t.Errorf("Op = %q, want %q", rej.Op, "embed")
-	}
-	if core.IsBackendUnreachable(err) {
-		t.Error("4xx classified as unreachable; must be rejected-input")
-	}
-	if !core.IsBackendRejectedInput(err) {
-		t.Error("IsBackendRejectedInput returned false for 4xx")
+			gotVectors, err := tc.call(ctx, c)
+			if gotVectors {
+				t.Error("rejected call returned vectors; want none")
+			}
+			var rej *core.BackendRejectedInputError
+			if !errors.As(err, &rej) {
+				t.Fatalf("err = %v (%T), want *core.BackendRejectedInputError", err, err)
+			}
+			if rej.StatusCode != tc.status {
+				t.Errorf("StatusCode = %d, want %d", rej.StatusCode, tc.status)
+			}
+			if rej.Op != "embed" {
+				t.Errorf("Op = %q, want %q", rej.Op, "embed")
+			}
+			if !strings.Contains(err.Error(), tc.envelope.Error) {
+				t.Errorf("err = %q, want it to carry the server's message %q", err, tc.envelope.Error)
+			}
+			if core.IsBackendUnreachable(err) {
+				t.Error("4xx classified as unreachable; must be rejected-input")
+			}
+			if !core.IsBackendRejectedInput(err) {
+				t.Error("IsBackendRejectedInput returned false for 4xx")
+			}
+		})
 	}
 }
 
@@ -298,94 +371,137 @@ func TestEmbed_ConnectionRefused(t *testing.T) {
 }
 
 // TestEmbed_TimeoutHonored pins that a stalling server does not
-// exceed the configured RequestTimeout. Uses a very short timeout so
-// the test is quick; the stalling handler blocks until the test
-// finishes.
+// exceed the configured RequestTimeout, for a plain call and for a
+// no-truncation call alike (the option changes only the body). Uses a
+// very short timeout so the test is quick; the stalling handler blocks
+// until the subtest finishes.
 func TestEmbed_TimeoutHonored(t *testing.T) {
-	// Cleanup order matters: t.Cleanup is LIFO, so register srv.Close
-	// FIRST (runs last) and close(stop) AFTER (runs first) — otherwise
-	// httptest.Server.Close would block waiting for the stalled handler
-	// to release the connection before the stop signal ever fires.
-	stop := make(chan struct{})
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-stop:
-		case <-r.Context().Done():
-		}
-	})
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(stop) })
+	for _, tc := range []struct {
+		name    string
+		noTrunc bool
+	}{
+		{"plain", false},
+		{"no truncation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Cleanup order matters: t.Cleanup is LIFO, so register
+			// srv.Close FIRST (runs last) and close(stop) AFTER (runs
+			// first) — otherwise httptest.Server.Close would block
+			// waiting for the stalled handler to release the connection
+			// before the stop signal ever fires.
+			stop := make(chan struct{})
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-stop:
+				case <-r.Context().Done():
+				}
+			})
+			srv := httptest.NewServer(handler)
+			t.Cleanup(srv.Close)
+			t.Cleanup(func() { close(stop) })
 
-	c, err := New(Options{BaseURL: srv.URL, RequestTimeout: 150 * time.Millisecond})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	start := time.Now()
-	_, err = c.Embed(context.Background(), []string{"stall"})
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("Embed returned nil error against stalling server")
-	}
-	// http.Client's Timeout expresses itself as a URL/transport error;
-	// the client wraps that in BackendUnreachableError.
-	var un *core.BackendUnreachableError
-	if !errors.As(err, &un) {
-		t.Fatalf("err = %v (%T), want *core.BackendUnreachableError (timeout)", err, err)
-	}
-	// Ceiling gives generous room for scheduling jitter on a busy CI
-	// box while still catching a client that ignores the timeout.
-	if elapsed > 2*time.Second {
-		t.Errorf("Embed took %v, want <= 2s (timeout 150ms)", elapsed)
+			c, err := New(Options{BaseURL: srv.URL, RequestTimeout: 150 * time.Millisecond})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			ctx := context.Background()
+			if tc.noTrunc {
+				ctx = core.WithNoTruncation(ctx)
+			}
+			start := time.Now()
+			_, err = c.Embed(ctx, []string{"stall"})
+			elapsed := time.Since(start)
+			if err == nil {
+				t.Fatal("Embed returned nil error against stalling server")
+			}
+			// http.Client's Timeout expresses itself as a URL/transport
+			// error reporting Timeout(); the client wraps that in
+			// BackendUnreachableError.
+			var un *core.BackendUnreachableError
+			if !errors.As(err, &un) {
+				t.Fatalf("err = %v (%T), want *core.BackendUnreachableError (timeout)", err, err)
+			}
+			var ne net.Error
+			if !errors.As(un.Err, &ne) || !ne.Timeout() {
+				t.Errorf("underlying err = %v (%T), want a net.Error reporting Timeout()", un.Err, un.Err)
+			}
+			// Ceiling gives generous room for scheduling jitter on a busy
+			// CI box while still catching a client that ignores the
+			// timeout.
+			if elapsed > 2*time.Second {
+				t.Errorf("Embed took %v, want <= 2s (timeout 150ms)", elapsed)
+			}
+		})
 	}
 }
 
-// TestProbe_WireShape pins Probe's wire behaviour: GET /info, then
-// POST /embed once for dimension measurement. The returned
+// TestNew_DefaultRequestTimeout pins the 15 s default round-trip
+// budget, which no-truncation calls share with every other call, and
+// that New installs it when RequestTimeout is unset or non-positive.
+// New never dials, so the placeholder port is never contacted.
+func TestNew_DefaultRequestTimeout(t *testing.T) {
+	if DefaultRequestTimeout != 15*time.Second {
+		t.Errorf("DefaultRequestTimeout = %v, want 15s", DefaultRequestTimeout)
+	}
+	for _, to := range []time.Duration{0, -time.Second} {
+		c, err := New(Options{BaseURL: "http://127.0.0.1:9", RequestTimeout: to})
+		if err != nil {
+			t.Fatalf("New(RequestTimeout=%v): %v", to, err)
+		}
+		if c.hc.Timeout != DefaultRequestTimeout {
+			t.Errorf("RequestTimeout=%v: client timeout = %v, want %v", to, c.hc.Timeout, DefaultRequestTimeout)
+		}
+	}
+}
+
+// TestProbe_WireShape pins Probe's wire behaviour: GET /info with no
+// body, then exactly one POST /embed for dimension measurement whose
+// raw body is {"inputs":["probe"]}, byte-identical to before the
+// truncate field existed (SR-15.1). Probe never sends the field, even
+// when its context carries core.WithNoTruncation. The returned
 // ProbeResult carries the model_id verbatim and the dimension the
 // backend actually produced.
 func TestProbe_WireShape(t *testing.T) {
-	var (
-		gotInfo  int
-		gotEmbed int
-		lastPath string
-	)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lastPath = r.URL.Path
-		switch r.URL.Path {
-		case "/info":
-			if r.Method != http.MethodGet {
-				t.Errorf("/info method = %q, want GET", r.Method)
+	for _, tc := range []struct {
+		name    string
+		noTrunc bool
+	}{
+		{"plain context", false},
+		{"no-truncation context", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, requests := newCaptureServer(t)
+			ctx := context.Background()
+			if tc.noTrunc {
+				ctx = core.WithNoTruncation(ctx)
 			}
-			gotInfo++
-			writeJSON(w, http.StatusOK, infoResponse{ModelID: "Qwen/Qwen3-Embedding-0.6B"})
-		case "/embed":
-			if r.Method != http.MethodPost {
-				t.Errorf("/embed method = %q, want POST", r.Method)
-			}
-			gotEmbed++
-			writeJSON(w, http.StatusOK, [][]float32{makeVec(1024, 0.01)})
-		default:
-			t.Errorf("unexpected path: %s", r.URL.Path)
-		}
-	})
-	_, c := newTestServer(t, handler)
 
-	got, err := c.Probe(context.Background())
-	if err != nil {
-		t.Fatalf("Probe: %v (last path %q)", err, lastPath)
-	}
-	if gotInfo != 1 {
-		t.Errorf("/info call count = %d, want 1", gotInfo)
-	}
-	if gotEmbed != 1 {
-		t.Errorf("/embed call count = %d, want 1 (dimension measurement)", gotEmbed)
-	}
-	if got.ModelID != "Qwen/Qwen3-Embedding-0.6B" {
-		t.Errorf("ModelID = %q, want Qwen3", got.ModelID)
-	}
-	if got.Dim != 1024 {
-		t.Errorf("Dim = %d, want 1024", got.Dim)
+			got, err := c.Probe(ctx)
+			if err != nil {
+				t.Fatalf("Probe: %v", err)
+			}
+			reqs := requests()
+			if len(reqs) != 2 {
+				t.Fatalf("server saw %d requests, want 2 (/info then /embed): %+v", len(reqs), reqs)
+			}
+			info := reqs[0]
+			if info.Method != http.MethodGet || info.Path != "/info" {
+				t.Errorf("first request = %s %s, want GET /info", info.Method, info.Path)
+			}
+			if info.Accept != "application/json" {
+				t.Errorf("/info Accept = %q, want application/json", info.Accept)
+			}
+			if info.Body != "" {
+				t.Errorf("/info body = %q, want empty", info.Body)
+			}
+			assertEmbedRequest(t, reqs[1], `{"inputs":["probe"]}`)
+			if got.ModelID != captureModelID {
+				t.Errorf("ModelID = %q, want %q", got.ModelID, captureModelID)
+			}
+			if got.Dim != 1024 {
+				t.Errorf("Dim = %d, want 1024", got.Dim)
+			}
+		})
 	}
 }
 
@@ -495,6 +611,84 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// captureModelID is the model id newCaptureServer's /info reports.
+const captureModelID = "Qwen/Qwen3-Embedding-0.6B"
+
+// capturedRequest is one request as it arrived on the wire. Body is
+// the raw bytes, never decoded into embedRequest, so a field the
+// client should not send cannot hide.
+type capturedRequest struct {
+	Method, Path, ContentType, Accept, Body string
+}
+
+// newCaptureServer starts a test TEI that records every request in
+// arrival order. /info answers captureModelID; /embed answers one
+// 1024-dim row per input. requests returns a copy of the record.
+func newCaptureServer(t *testing.T) (c *Client, requests func() []capturedRequest) {
+	t.Helper()
+	var (
+		mu  sync.Mutex
+		got []capturedRequest
+	)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		mu.Lock()
+		got = append(got, capturedRequest{
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			ContentType: r.Header.Get("Content-Type"),
+			Accept:      r.Header.Get("Accept"),
+			Body:        string(raw),
+		})
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/info":
+			writeJSON(w, http.StatusOK, infoResponse{ModelID: captureModelID})
+		case "/embed":
+			// Decoded only to size the reply; assertions use the raw body.
+			var req embedRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Errorf("decode /embed body %q: %v", raw, err)
+			}
+			out := make([][]float32, len(req.Inputs))
+			for i := range out {
+				out[i] = makeVec(1024, float32(i)*0.01)
+			}
+			writeJSON(w, http.StatusOK, out)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	_, c = newTestServer(t, handler)
+	return c, func() []capturedRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]capturedRequest(nil), got...)
+	}
+}
+
+// assertEmbedRequest checks one captured request is POST /embed with
+// JSON Content-Type and Accept headers and exactly wantBody as its body.
+func assertEmbedRequest(t *testing.T, got capturedRequest, wantBody string) {
+	t.Helper()
+	if got.Method != http.MethodPost || got.Path != "/embed" {
+		t.Errorf("request = %s %s, want POST /embed", got.Method, got.Path)
+	}
+	if got.ContentType != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got.ContentType)
+	}
+	if got.Accept != "application/json" {
+		t.Errorf("Accept = %q, want application/json", got.Accept)
+	}
+	if got.Body != wantBody {
+		t.Errorf("body =\n  %s\nwant\n  %s", got.Body, wantBody)
+	}
 }
 
 // makeVec returns a float32 slice of length n with a caller-supplied

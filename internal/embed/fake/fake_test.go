@@ -8,7 +8,9 @@
 //
 // It also pins the paused-file seam (EnvFakePausedFile, b.6d6), the
 // signal acceptance tests wait on to know an Embed call is held by the
-// pause.
+// pause, and the no-truncation controls (t3.f43.u8.j3.cw): the input
+// byte limit, failure injection and its release, and the call log's
+// no-truncation flag.
 package fake
 
 import (
@@ -19,10 +21,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
@@ -535,7 +539,725 @@ func TestEmbed_PausedFile_NotCreatedWithoutAPause(t *testing.T) {
 	}
 }
 
+// --- no-truncation controls: input byte limit, failure injection, call-log flag ---
+
+// Named values for the no-truncation tests below. This file cannot
+// import testkit (testkit imports this package), so every limit,
+// marker and status these tests use is declared once here and
+// assertions refer to it by name.
+const (
+	// testInputByteLimit is the per-input byte limit the limit tests set.
+	testInputByteLimit = 32
+	// testRefuseMarker and testChargedMarker are the injection markers.
+	// Neither occurs in any other input these tests embed.
+	testRefuseMarker  = "zqrefusewholezq"
+	testChargedMarker = "zqchargedfailzq"
+	// statusRefusedWhole is TEI's 422 (Unprocessable Entity), the status
+	// of a call refused whole; statusCharged is the status-0 form the TEI
+	// client gives a malformed 2xx answer.
+	statusRefusedWhole = 422
+	statusCharged      = 0
+	// wantOp is the Op every Embed and EmbedOne error carries.
+	wantOp = "embed"
+)
+
+// Inputs for the no-truncation tests. Each is at most
+// testInputByteLimit bytes unless its name says otherwise, and none is
+// a substring of any error text the fake writes, so the
+// no-input-in-error checks cannot pass or fail by chance.
+const (
+	inputDogBridge   = "a dog on a bridge"
+	inputTruckTower  = "trucks near a tower"
+	inputHouseRiver  = "a house by the river"
+	inputRefuseMark  = "a dog " + testRefuseMarker
+	inputChargedMark = "a truck " + testChargedMarker
+)
+
+// atLimitInput is exactly testInputByteLimit bytes long.
+func atLimitInput() string { return strings.Repeat("q", testInputByteLimit) }
+
+// overLimitInput is one byte longer than testInputByteLimit.
+func overLimitInput() string { return strings.Repeat("q", testInputByteLimit+1) }
+
+// multiByteOverLimitInput is over testInputByteLimit in bytes but not in
+// runes: every rune is two bytes of UTF-8.
+func multiByteOverLimitInput(t *testing.T) string {
+	t.Helper()
+	s := strings.Repeat("é", testInputByteLimit/2+1)
+	if runes := utf8.RuneCountInString(s); runes > testInputByteLimit || len(s) <= testInputByteLimit {
+		t.Fatalf("multi-byte input has %d runes and %d bytes; want runes <= %d < bytes",
+			runes, len(s), testInputByteLimit)
+	}
+	return s
+}
+
+// TestEmbed_InputByteLimit pins the in-process byte limit
+// (SetInputByteLimit): a no-truncation call holding any input longer
+// than the limit is refused whole with TEI's 422 and no vectors; a
+// no-truncation call at or under it, every call while no limit is set,
+// and every call that allows truncation get the vectors a fake with no
+// limit gives. Single-input cases run through Embed and EmbedOne.
+func TestEmbed_InputByteLimit(t *testing.T) {
+	unsetNoTruncationSeams(t)
+	ref := newFake(t)
+	over := overLimitInput()
+	farOver := strings.Repeat("q", 10*testInputByteLimit)
+	multiByte := multiByteOverLimitInput(t)
+	cases := []struct {
+		name        string
+		limits      []int // passed to SetInputByteLimit in order; nil for no call
+		noTrunc     bool
+		texts       []string
+		wantRefused bool
+	}{
+		{name: "no limit set, no-truncation inputs of any length embed", noTrunc: true,
+			texts: []string{over, farOver}},
+		{name: "limit removed by zero, no-truncation over-limit input embeds",
+			limits: []int{testInputByteLimit, 0}, noTrunc: true, texts: []string{over}},
+		{name: "limit removed by a negative value, no-truncation over-limit input embeds",
+			limits: []int{testInputByteLimit, -testInputByteLimit}, noTrunc: true, texts: []string{over}},
+		{name: "no-truncation input exactly at the limit embeds",
+			limits: []int{testInputByteLimit}, noTrunc: true, texts: []string{atLimitInput()}},
+		{name: "no-truncation batch at or under the limit embeds",
+			limits: []int{testInputByteLimit}, noTrunc: true, texts: []string{inputDogBridge, atLimitInput()}},
+		{name: "no-truncation input one byte over the limit is refused whole",
+			limits: []int{testInputByteLimit}, noTrunc: true, texts: []string{over}, wantRefused: true},
+		{name: "no-truncation batch with one input one byte over is refused whole",
+			limits: []int{testInputByteLimit}, noTrunc: true,
+			texts: []string{inputDogBridge, over, inputTruckTower}, wantRefused: true},
+		{name: "no-truncation multi-byte input over by bytes but not runes is refused whole",
+			limits: []int{testInputByteLimit}, noTrunc: true, texts: []string{multiByte}, wantRefused: true},
+		{name: "plain batch with over-limit inputs embeds as with no limit",
+			limits: []int{testInputByteLimit},
+			texts:  []string{inputDogBridge, over, multiByte, farOver}},
+		{name: "plain over-limit input embeds as with no limit",
+			limits: []int{testInputByteLimit}, texts: []string{farOver}},
+	}
+	for _, tc := range cases {
+		for _, viaOne := range viasFor(tc.texts) {
+			t.Run(tc.name+"/"+viaName(viaOne), func(t *testing.T) {
+				e := newFake(t)
+				for _, n := range tc.limits {
+					e.SetInputByteLimit(n)
+				}
+				got, err := embedVia(ctxFor(tc.noTrunc), e, viaOne, tc.texts)
+				if tc.wantRefused {
+					assertLimitRefusal(t, got, err, tc.texts...)
+					return
+				}
+				assertEmbedded(t, got, err, plainVectors(t, ref, tc.texts, viaOne))
+			})
+		}
+	}
+}
+
+// TestEnvSeam_InputByteLimit pins EnvFakeInputByteLimit: a positive
+// base-10 integer arms the same limit SetInputByteLimit sets, and an
+// unset, malformed or non-positive value leaves the fake with no limit.
+func TestEnvSeam_InputByteLimit(t *testing.T) {
+	limit := strconv.Itoa(testInputByteLimit)
+	cases := []struct {
+		name      string
+		value     string
+		wantLimit bool
+	}{
+		{name: "positive integer arms the limit", value: limit, wantLimit: true},
+		{name: "unset", value: ""},
+		{name: "zero", value: "0"},
+		{name: "negative", value: "-" + limit},
+		{name: "not a number", value: "banana"},
+		{name: "hex literal", value: "0x" + strconv.FormatInt(testInputByteLimit, 16)},
+		{name: "fractional", value: limit + ".5"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetNoTruncationSeams(t)
+			ref := newFake(t)
+			t.Setenv(EnvFakeInputByteLimit, tc.value)
+			e := newFake(t)
+			ctx := core.WithNoTruncation(context.Background())
+
+			at := []string{atLimitInput()}
+			got, err := e.Embed(ctx, at)
+			assertEmbedded(t, got, err, plainVectors(t, ref, at, false))
+
+			over := []string{overLimitInput()}
+			got, err = e.Embed(ctx, over)
+			if tc.wantLimit {
+				assertLimitRefusal(t, got, err, over...)
+				return
+			}
+			assertEmbedded(t, got, err, plainVectors(t, ref, over, false))
+		})
+	}
+}
+
+// TestInjection_InProcess pins both injection kinds armed in process:
+// any Embed or EmbedOne call holding an input that contains the armed
+// marker fails whole with no vectors, whatever its no-truncation
+// choice. The refusal marker gives a 422 *core.BackendRejectedInputError
+// ("refused whole"); the charged marker a status-0 one (the TEI
+// client's malformed-2xx form), and neither is a
+// *core.BackendUnreachableError. A call with no marked input still
+// embeds.
+func TestInjection_InProcess(t *testing.T) {
+	unsetNoTruncationSeams(t)
+	ref := newFake(t)
+	kinds := []struct {
+		name       string
+		marker     string
+		arm        func(*Embedder, string)
+		wantStatus int
+	}{
+		{name: "refused whole", marker: testRefuseMarker, arm: (*Embedder).ArmRefusal, wantStatus: statusRefusedWhole},
+		{name: "charged failure", marker: testChargedMarker, arm: (*Embedder).ArmChargedFailure, wantStatus: statusCharged},
+	}
+	calls := []struct {
+		name   string
+		viaOne bool
+		texts  func(marker string) []string
+	}{
+		{name: "Embed with one marked input", texts: func(m string) []string { return []string{inputDogBridge + " " + m} }},
+		{name: "EmbedOne with a marked input", viaOne: true, texts: func(m string) []string { return []string{m + " " + inputTruckTower} }},
+		{name: "Embed batch mixing marked and unmarked inputs", texts: func(m string) []string {
+			return []string{inputDogBridge, inputHouseRiver + " " + m, inputTruckTower}
+		}},
+	}
+	unmarked := []string{inputDogBridge, inputTruckTower}
+	for _, kind := range kinds {
+		for _, call := range calls {
+			for _, noTrunc := range []bool{false, true} {
+				t.Run(kind.name+"/"+call.name+"/"+truncName(noTrunc), func(t *testing.T) {
+					e := newFake(t)
+					kind.arm(e, kind.marker)
+					texts := call.texts(kind.marker)
+					got, err := embedVia(ctxFor(noTrunc), e, call.viaOne, texts)
+					assertRejected(t, got, err, kind.wantStatus, append(texts, kind.marker)...)
+
+					got, err = e.Embed(ctxFor(noTrunc), unmarked)
+					assertEmbedded(t, got, err, plainVectors(t, ref, unmarked, false))
+				})
+			}
+		}
+	}
+}
+
+// TestInjection_CheckOrder pins the order of the new checks: the input
+// limit before injection (TEI validates inputs before it answers), and
+// the refusal marker before the charged-failure marker.
+func TestInjection_CheckOrder(t *testing.T) {
+	unsetNoTruncationSeams(t)
+	overAndCharged := testChargedMarker + overLimitInput()
+	cases := []struct {
+		name       string
+		noTrunc    bool
+		texts      []string
+		wantLimit  bool // refused by the input limit
+		wantStatus int  // otherwise, the injected status
+	}{
+		{name: "no-truncation over-limit marked input is refused by the limit",
+			noTrunc: true, texts: []string{overAndCharged}, wantLimit: true},
+		{name: "plain over-limit marked input gets the injected failure",
+			texts: []string{overAndCharged}, wantStatus: statusCharged},
+		{name: "input holding both markers is refused whole",
+			texts: []string{testChargedMarker + " " + testRefuseMarker}, wantStatus: statusRefusedWhole},
+		{name: "batch with a charged-marked input before a refusal-marked one is refused whole",
+			noTrunc: true, texts: []string{inputChargedMark, inputRefuseMark}, wantStatus: statusRefusedWhole},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newFake(t)
+			e.SetInputByteLimit(testInputByteLimit)
+			e.ArmRefusal(testRefuseMarker)
+			e.ArmChargedFailure(testChargedMarker)
+			got, err := e.Embed(ctxFor(tc.noTrunc), tc.texts)
+			unquoted := append(slices.Clone(tc.texts), testRefuseMarker, testChargedMarker)
+			if tc.wantLimit {
+				assertLimitRefusal(t, got, err, unquoted...)
+				return
+			}
+			assertRejected(t, got, err, tc.wantStatus, unquoted...)
+		})
+	}
+}
+
+// TestInjection_ReleaseInProcess pins the in-process release:
+// ReleaseInjection stops both kinds from the next call on, so marked
+// inputs get their usual vectors; arming again afterwards re-arms; and
+// arming one kind with an empty marker disarms that kind only.
+func TestInjection_ReleaseInProcess(t *testing.T) {
+	unsetNoTruncationSeams(t)
+	ref := newFake(t)
+	ctx := context.Background()
+	refused := []string{inputRefuseMark}
+	charged := []string{inputChargedMark}
+	both := []string{inputRefuseMark, inputChargedMark}
+
+	e := newFake(t)
+	e.ArmRefusal(testRefuseMarker)
+	e.ArmChargedFailure(testChargedMarker)
+	got, err := e.Embed(ctx, refused)
+	assertRejected(t, got, err, statusRefusedWhole, inputRefuseMark, testRefuseMarker)
+	got, err = e.Embed(ctx, charged)
+	assertRejected(t, got, err, statusCharged, inputChargedMark, testChargedMarker)
+
+	e.ReleaseInjection()
+	got, err = e.Embed(ctx, both)
+	assertEmbedded(t, got, err, plainVectors(t, ref, both, false))
+
+	e.ArmChargedFailure(testChargedMarker)
+	got, err = e.Embed(ctx, charged)
+	assertRejected(t, got, err, statusCharged, inputChargedMark, testChargedMarker)
+	got, err = e.Embed(ctx, refused)
+	assertEmbedded(t, got, err, plainVectors(t, ref, refused, false))
+
+	e.ArmRefusal(testRefuseMarker)
+	e.ArmRefusal("")
+	got, err = e.Embed(ctx, refused)
+	assertEmbedded(t, got, err, plainVectors(t, ref, refused, false))
+	got, err = e.Embed(ctx, charged)
+	assertRejected(t, got, err, statusCharged, inputChargedMark, testChargedMarker)
+
+	e.ArmChargedFailure("")
+	got, err = e.Embed(ctx, both)
+	assertEmbedded(t, got, err, plainVectors(t, ref, both, false))
+}
+
+// TestInjection_EnvSeamsAndReleaseFile pins the subprocess form: the
+// marker seams arm the same two kinds the in-process methods do, the
+// release file's appearance releases both for good (they stay released
+// after the file is removed), and while the file exists an in-process
+// re-arm is released again on the next call.
+func TestInjection_EnvSeamsAndReleaseFile(t *testing.T) {
+	unsetNoTruncationSeams(t)
+	ref := newFake(t)
+	release := filepath.Join(t.TempDir(), "release")
+	t.Setenv(EnvFakeRefuseMarker, testRefuseMarker)
+	t.Setenv(EnvFakeChargedFailureMarker, testChargedMarker)
+	t.Setenv(EnvFakeInjectionReleaseFile, release)
+	e := newFake(t)
+	both := []string{inputRefuseMark, inputChargedMark}
+
+	for _, noTrunc := range []bool{false, true} {
+		ctx := ctxFor(noTrunc)
+		got, err := embedVia(ctx, e, true, []string{inputRefuseMark})
+		assertRejected(t, got, err, statusRefusedWhole, inputRefuseMark, testRefuseMarker)
+		got, err = e.Embed(ctx, []string{inputDogBridge, inputChargedMark})
+		assertRejected(t, got, err, statusCharged, inputDogBridge, inputChargedMark, testChargedMarker)
+	}
+	assertNoFile(t, release, "after armed calls (the fake must not create the release file)")
+
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatalf("create the release file: %v", err)
+	}
+	got, err := e.Embed(context.Background(), both)
+	assertEmbedded(t, got, err, plainVectors(t, ref, both, false))
+
+	e.ArmRefusal(testRefuseMarker)
+	got, err = embedVia(core.WithNoTruncation(context.Background()), e, true, []string{inputRefuseMark})
+	assertEmbedded(t, got, err, plainVectors(t, ref, []string{inputRefuseMark}, true))
+
+	if err := os.Remove(release); err != nil {
+		t.Fatalf("remove the release file: %v", err)
+	}
+	got, err = e.Embed(core.WithNoTruncation(context.Background()), both)
+	assertEmbedded(t, got, err, plainVectors(t, ref, both, false))
+}
+
+// TestNewSeams_ReadOnceAtNew pins that the new seams are read once, at
+// New: setting or clearing one afterwards changes nothing, and a
+// marker seam set to the empty string is unset.
+func TestNewSeams_ReadOnceAtNew(t *testing.T) {
+	dir := t.TempDir()
+	existingRelease := filepath.Join(dir, "release")
+	if err := os.WriteFile(existingRelease, nil, 0o600); err != nil {
+		t.Fatalf("create the release file: %v", err)
+	}
+	limit := strconv.Itoa(testInputByteLimit)
+	const embeds = -1 // wantStatus for a call that must embed
+	cases := []struct {
+		name       string
+		atNew      map[string]string
+		afterNew   map[string]string
+		noTrunc    bool
+		text       string
+		wantStatus int
+	}{
+		{name: "limit set after New has no effect",
+			afterNew: map[string]string{EnvFakeInputByteLimit: limit},
+			noTrunc:  true, text: overLimitInput(), wantStatus: embeds},
+		{name: "limit cleared after New stays armed",
+			atNew:    map[string]string{EnvFakeInputByteLimit: limit},
+			afterNew: map[string]string{EnvFakeInputByteLimit: ""},
+			noTrunc:  true, text: overLimitInput(), wantStatus: statusRefusedWhole},
+		{name: "refusal marker set after New has no effect",
+			afterNew: map[string]string{EnvFakeRefuseMarker: testRefuseMarker},
+			text:     inputRefuseMark, wantStatus: embeds},
+		{name: "refusal marker cleared after New stays armed",
+			atNew:    map[string]string{EnvFakeRefuseMarker: testRefuseMarker},
+			afterNew: map[string]string{EnvFakeRefuseMarker: ""},
+			text:     inputRefuseMark, wantStatus: statusRefusedWhole},
+		{name: "charged marker set after New has no effect",
+			afterNew: map[string]string{EnvFakeChargedFailureMarker: testChargedMarker},
+			text:     inputChargedMark, wantStatus: embeds},
+		{name: "charged marker cleared after New stays armed",
+			atNew:    map[string]string{EnvFakeChargedFailureMarker: testChargedMarker},
+			afterNew: map[string]string{EnvFakeChargedFailureMarker: ""},
+			text:     inputChargedMark, wantStatus: statusCharged},
+		{name: "release file named after New does not release",
+			atNew:    map[string]string{EnvFakeRefuseMarker: testRefuseMarker},
+			afterNew: map[string]string{EnvFakeInjectionReleaseFile: existingRelease},
+			text:     inputRefuseMark, wantStatus: statusRefusedWhole},
+		{name: "empty markers are unset",
+			atNew: map[string]string{EnvFakeRefuseMarker: "", EnvFakeChargedFailureMarker: ""},
+			text:  inputRefuseMark + " " + inputChargedMark, wantStatus: embeds},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetNoTruncationSeams(t)
+			ref := newFake(t)
+			for name, v := range tc.atNew {
+				t.Setenv(name, v)
+			}
+			e := newFake(t)
+			for name, v := range tc.afterNew {
+				t.Setenv(name, v)
+			}
+			texts := []string{tc.text}
+			got, err := e.Embed(ctxFor(tc.noTrunc), texts)
+			if tc.wantStatus == embeds {
+				assertEmbedded(t, got, err, plainVectors(t, ref, texts, false))
+				return
+			}
+			assertRejected(t, got, err, tc.wantStatus, tc.text, testRefuseMarker, testChargedMarker)
+		})
+	}
+}
+
+// TestNewSeams_UnsetBehaviourUnchanged pins default-off: with every new
+// seam unset, inputs that would trip an armed limit or marker embed
+// through Embed and EmbedOne, with or without the no-truncation option,
+// to the vectors of a plain call; plain calls write exactly the pre-flag
+// call-log lines (raw text and a newline); and the embed and probe
+// counters move as before.
+func TestNewSeams_UnsetBehaviourUnchanged(t *testing.T) {
+	unsetNoTruncationSeams(t)
+	ref := newFake(t)
+	logPath := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv(EnvFakeCallLogFile, logPath)
+	e := newFake(t)
+	texts := []string{inputDogBridge, overLimitInput(), multiByteOverLimitInput(t), inputRefuseMark, inputChargedMark}
+	want := plainVectors(t, ref, texts, false)
+
+	got, err := e.Embed(context.Background(), texts)
+	assertEmbedded(t, got, err, want)
+	var wantLog strings.Builder
+	for _, s := range texts {
+		wantLog.WriteString(s + "\n")
+	}
+	assertFileContent(t, logPath, wantLog.String())
+
+	calls := int64(1)
+	got, err = e.Embed(core.WithNoTruncation(context.Background()), texts)
+	assertEmbedded(t, got, err, want)
+	calls++
+	for i, s := range texts {
+		for _, noTrunc := range []bool{false, true} {
+			v, err := e.EmbedOne(ctxFor(noTrunc), s)
+			assertEmbedded(t, wrapOne(v), err, want[i:i+1])
+			calls++
+		}
+	}
+	if n := e.embedCalls.Load(); n != calls {
+		t.Errorf("embed counter = %d after %d calls; want %d", n, calls, calls)
+	}
+	if n := e.probeCalls.Load(); n != 0 {
+		t.Errorf("probe counter = %d with no Probe call; want 0", n)
+	}
+}
+
+// TestCallLog_NoTruncationFlag pins the call log's flag: a plain call
+// writes its raw lines unchanged; every physical line a no-truncation
+// call writes (an input holding a newline spans two) starts with
+// CallLogNoTruncationPrefix and parses back, through ParseCallLogLine,
+// to its text with the flag set; and a call refused by the limit or
+// failed by either injection kind writes no line.
+func TestCallLog_NoTruncationFlag(t *testing.T) {
+	unsetNoTruncationSeams(t)
+	logPath := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv(EnvFakeCallLogFile, logPath)
+	e := newFake(t)
+	e.SetInputByteLimit(testInputByteLimit)
+	e.ArmRefusal(testRefuseMarker)
+	e.ArmChargedFailure(testChargedMarker)
+	plain := context.Background()
+	noTrunc := core.WithNoTruncation(context.Background())
+	const (
+		plainMultiLine   = "line one\nline two"
+		noTruncMultiLine = "first line\nsecond line"
+	)
+
+	mustEmbed := func(ctx context.Context, viaOne bool, texts ...string) {
+		t.Helper()
+		if _, err := embedVia(ctx, e, viaOne, texts); err != nil {
+			t.Fatalf("embed %d input(s): %v; want success", len(texts), err)
+		}
+	}
+	mustFail := func(ctx context.Context, viaOne bool, texts ...string) {
+		t.Helper()
+		if got, err := embedVia(ctx, e, viaOne, texts); err == nil || got != nil {
+			t.Fatalf("embed %d input(s): %d vectors, err=%v; want a refused call", len(texts), len(got), err)
+		}
+	}
+	mustEmbed(plain, false, inputDogBridge, plainMultiLine)
+	mustFail(noTrunc, false, inputDogBridge, overLimitInput())
+	mustFail(plain, false, inputTruckTower, inputRefuseMark)
+	mustFail(noTrunc, true, inputChargedMark)
+	mustEmbed(noTrunc, false, inputTruckTower, noTruncMultiLine)
+	mustFail(plain, true, inputRefuseMark)
+	mustEmbed(noTrunc, true, inputHouseRiver)
+	mustEmbed(plain, true, overLimitInput())
+
+	wantLines := []struct {
+		text         string
+		noTruncation bool
+	}{
+		{inputDogBridge, false},
+		{"line one", false},
+		{"line two", false},
+		{inputTruckTower, true},
+		{"first line", true},
+		{"second line", true},
+		{inputHouseRiver, true},
+		{overLimitInput(), false},
+	}
+	var wantLog strings.Builder
+	for _, l := range wantLines {
+		if l.noTruncation {
+			wantLog.WriteString(CallLogNoTruncationPrefix)
+		}
+		wantLog.WriteString(l.text + "\n")
+	}
+	content := assertFileContent(t, logPath, wantLog.String())
+
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	if len(lines) != len(wantLines) {
+		t.Fatalf("call log has %d lines; want %d", len(lines), len(wantLines))
+	}
+	for i, line := range lines {
+		text, flag := ParseCallLogLine(line)
+		if text != wantLines[i].text || flag != wantLines[i].noTruncation {
+			t.Errorf("ParseCallLogLine(line %d) = (%q, %v); want (%q, %v)",
+				i+1, text, flag, wantLines[i].text, wantLines[i].noTruncation)
+		}
+		if got := strings.HasPrefix(line, CallLogNoTruncationPrefix); got != wantLines[i].noTruncation {
+			t.Errorf("line %d starts with CallLogNoTruncationPrefix = %v; want %v", i+1, got, wantLines[i].noTruncation)
+		}
+	}
+}
+
+// TestNewChecks_FailAfterProbeGateFirst is the one interaction case
+// with the existing seams: the fail-after-probe gate runs before the
+// input limit and injection, so with all three armed an over-limit
+// no-truncation call and a marked call still fail with
+// *core.BackendUnreachableError, not a rejected-input error. The pause
+// and slow gates fail nothing, so no result of theirs can mask or be
+// masked by the new checks.
+func TestNewChecks_FailAfterProbeGateFirst(t *testing.T) {
+	unsetNoTruncationSeams(t)
+	t.Setenv(EnvFakeFailAfterProbe, "1")
+	t.Setenv(EnvFakeInputByteLimit, strconv.Itoa(testInputByteLimit))
+	t.Setenv(EnvFakeRefuseMarker, testRefuseMarker)
+	t.Setenv(EnvFakeChargedFailureMarker, testChargedMarker)
+	e := newFake(t)
+	cases := []struct {
+		name    string
+		noTrunc bool
+		viaOne  bool
+		text    string
+	}{
+		{name: "over-limit no-truncation call", noTrunc: true, text: overLimitInput()},
+		{name: "refusal-marked call", viaOne: true, text: inputRefuseMark},
+		{name: "charged-marked call", text: inputChargedMark},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := embedVia(ctxFor(tc.noTrunc), e, tc.viaOne, []string{tc.text})
+			if got != nil {
+				t.Fatalf("got %d vectors; want none", len(got))
+			}
+			var unreachable *core.BackendUnreachableError
+			if !errors.As(err, &unreachable) {
+				t.Fatalf("err = %v (%T); want *core.BackendUnreachableError from the fail-after-probe gate", err, err)
+			}
+			if core.IsBackendRejectedInput(err) {
+				t.Fatalf("err = %v; want no *core.BackendRejectedInputError in the chain", err)
+			}
+		})
+	}
+}
+
 // --- helpers ---
+
+// unsetNoTruncationSeams clears the seams the no-truncation tests
+// control, so a value in the developer's environment cannot leak in.
+// Uses t.Setenv, so callers must not be parallel.
+func unsetNoTruncationSeams(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{
+		EnvFakeInputByteLimit,
+		EnvFakeRefuseMarker,
+		EnvFakeChargedFailureMarker,
+		EnvFakeInjectionReleaseFile,
+		EnvFakeCallLogFile,
+	} {
+		t.Setenv(name, "")
+	}
+}
+
+// newFake builds a fake over smallConceptTable from the current env.
+func newFake(t *testing.T) *Embedder {
+	t.Helper()
+	e, err := New(smallConceptTable(t))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return e
+}
+
+// ctxFor returns a context carrying core.WithNoTruncation when noTrunc
+// is set, else a plain one.
+func ctxFor(noTrunc bool) context.Context {
+	if noTrunc {
+		return core.WithNoTruncation(context.Background())
+	}
+	return context.Background()
+}
+
+// truncName and viaName label subtests.
+func truncName(noTrunc bool) string {
+	if noTrunc {
+		return "no-truncation"
+	}
+	return "plain"
+}
+
+func viaName(viaOne bool) string {
+	if viaOne {
+		return "EmbedOne"
+	}
+	return "Embed"
+}
+
+// viasFor returns the call shapes a case runs through: Embed always,
+// and EmbedOne as well when the case has a single input.
+func viasFor(texts []string) []bool {
+	if len(texts) == 1 {
+		return []bool{false, true}
+	}
+	return []bool{false}
+}
+
+// embedVia makes one call on e: EmbedOne on texts[0] when viaOne, else
+// Embed on texts. The vectors come back in Embed's shape, nil when the
+// call returned none.
+func embedVia(ctx context.Context, e *Embedder, viaOne bool, texts []string) ([][]float32, error) {
+	if !viaOne {
+		return e.Embed(ctx, texts)
+	}
+	v, err := e.EmbedOne(ctx, texts[0])
+	return wrapOne(v), err
+}
+
+// wrapOne puts an EmbedOne vector in Embed's shape; nil stays nil.
+func wrapOne(v []float32) [][]float32 {
+	if v == nil {
+		return nil
+	}
+	return [][]float32{v}
+}
+
+// plainVectors returns the vectors ref gives texts on a plain call
+// through the same shape (Embed, or EmbedOne when viaOne). ref must have
+// no limit and no marker armed.
+func plainVectors(t *testing.T, ref *Embedder, texts []string, viaOne bool) [][]float32 {
+	t.Helper()
+	want, err := embedVia(context.Background(), ref, viaOne, texts)
+	if err != nil {
+		t.Fatalf("reference embed: %v", err)
+	}
+	return want
+}
+
+// assertEmbedded fails t unless the call succeeded with vectors
+// bit-identical to want, row for row.
+func assertEmbedded(t *testing.T, got [][]float32, err error, want [][]float32) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("embed: %v; want success", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("embed returned %d vectors; want %d", len(got), len(want))
+	}
+	for i := range want {
+		assertBitIdentical(t, got[i], want[i])
+	}
+}
+
+// assertRejected fails t unless the call returned no vectors and a
+// *core.BackendRejectedInputError with Op wantOp and wantStatus that is
+// not a *core.BackendUnreachableError, and whose text quotes none of
+// unquoted (the call's inputs and the armed markers).
+func assertRejected(t *testing.T, got [][]float32, err error, wantStatus int, unquoted ...string) {
+	t.Helper()
+	if got != nil {
+		t.Fatalf("refused call returned %d vectors; want none", len(got))
+	}
+	var rejected *core.BackendRejectedInputError
+	if !errors.As(err, &rejected) {
+		t.Fatalf("err = %v (%T); want *core.BackendRejectedInputError", err, err)
+	}
+	if rejected.StatusCode != wantStatus {
+		t.Errorf("StatusCode = %d; want %d", rejected.StatusCode, wantStatus)
+	}
+	if rejected.Op != wantOp {
+		t.Errorf("Op = %q; want %q", rejected.Op, wantOp)
+	}
+	var unreachable *core.BackendUnreachableError
+	if errors.As(err, &unreachable) {
+		t.Errorf("err = %v; want no *core.BackendUnreachableError in the chain", err)
+	}
+	msg := err.Error()
+	for _, s := range unquoted {
+		if s != "" && strings.Contains(msg, s) {
+			t.Errorf("error text quotes an input or marker (%d bytes); want neither in %q", len(s), msg)
+		}
+	}
+}
+
+// assertLimitRefusal is assertRejected for a refusal by the input
+// limit: a 422 whose text names testInputByteLimit.
+func assertLimitRefusal(t *testing.T, got [][]float32, err error, unquoted ...string) {
+	t.Helper()
+	assertRejected(t, got, err, statusRefusedWhole, unquoted...)
+	if limit := strconv.Itoa(testInputByteLimit); !strings.Contains(err.Error(), limit) {
+		t.Errorf("limit refusal %q does not name the limit %s", err.Error(), limit)
+	}
+}
+
+// assertFileContent fails t unless the file at path holds exactly want,
+// and returns its content.
+func assertFileContent(t *testing.T, path, want string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if string(b) != want {
+		t.Fatalf("%s = %q; want %q", filepath.Base(path), b, want)
+	}
+	return string(b)
+}
 
 // assertNoFile fails t unless path does not exist; when says at which
 // point of the test.

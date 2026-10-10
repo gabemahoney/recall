@@ -8,7 +8,19 @@
 //
 //	POST /embed
 //	  request  : {"inputs": ["...", "..."]}
+//	  request  : {"inputs": ["...", "..."], "truncate": false}  // no-truncation call
 //	  response : [[f, f, ...], [f, f, ...]]         // one row per input
+//
+// The optional "truncate" field (SR-10.8) is sent, always as false,
+// only when the Embed or EmbedOne context carries core.WithNoTruncation;
+// every other request omits it, so its body is exactly
+// {"inputs": [...]} (SR-15.1). TEI truncates when the field is absent,
+// and with it false answers an over-limit input with HTTP 422, refusing
+// the whole request; the client reports that as
+// core.BackendRejectedInputError. A no-truncation call has the same
+// request time-out as every other call (DefaultRequestTimeout unless
+// Options sets another). Probe's dimension-measuring /embed request
+// never carries the field, whatever context Probe is given.
 //
 //	GET /info
 //	  response : {"model_id": "...", ...}           // served model identity
@@ -121,8 +133,14 @@ func New(opts Options) (*Client, error) {
 // embedRequest / embedResponse mirror TEI's /embed wire shape.
 // Kept as private types in this package: nothing outside speaks
 // this protocol (SR-7.1 grep-audit).
+//
+// Truncate is nil on every call except a no-truncation one, so
+// omitempty drops it and the body stays {"inputs":[...]}; on a
+// no-truncation call it points to false and the body becomes
+// {"inputs":[...],"truncate":false}.
 type embedRequest struct {
-	Inputs []string `json:"inputs"`
+	Inputs   []string `json:"inputs"`
+	Truncate *bool    `json:"truncate,omitempty"`
 }
 
 // infoResponse is the subset of TEI's /info we consume. TEI reports
@@ -141,12 +159,26 @@ type errorResponse struct {
 // Embed sends texts to POST /embed and returns one vector per input,
 // preserving order. Returns *core.BackendRejectedInputError for
 // 4xx / malformed responses and *core.BackendUnreachableError for
-// transport failures and 5xx.
+// transport failures and 5xx. When core.NoTruncation(ctx) reports
+// true the request carries "truncate": false, so TEI refuses an
+// over-limit input (HTTP 422, a *core.BackendRejectedInputError)
+// instead of truncating it.
 func (c *Client) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	return c.embed(ctx, texts, core.NoTruncation(ctx))
+}
+
+// embed is Embed with the no-truncation choice passed explicitly, so
+// Probe can measure the dimension without ever sending the field.
+func (c *Client) embed(ctx context.Context, texts []string, noTruncation bool) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, errors.New("tei.Client.Embed: texts must be non-empty")
 	}
-	body, err := json.Marshal(embedRequest{Inputs: texts})
+	reqBody := embedRequest{Inputs: texts}
+	if noTruncation {
+		truncate := false
+		reqBody.Truncate = &truncate
+	}
+	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("tei.Client.Embed: marshal request: %w", err)
 	}
@@ -261,10 +293,11 @@ func (c *Client) Probe(ctx context.Context) (core.ProbeResult, error) {
 	}
 
 	// Measure served dimension by embedding a stable probe input.
-	// Errors here are already the correct typed shape (Embed returns
+	// Errors here are already the correct typed shape (embed returns
 	// BackendUnreachable / BackendRejectedInput); rewrap Op="probe"
-	// so operator logs point at the right operation.
-	vec, err := c.EmbedOne(ctx, probeText)
+	// so operator logs point at the right operation. The probe never
+	// sends "truncate", even when ctx carries core.WithNoTruncation.
+	vecs, err := c.embed(ctx, []string{probeText}, false)
 	if err != nil {
 		var un *core.BackendUnreachableError
 		if errors.As(err, &un) {
@@ -279,7 +312,8 @@ func (c *Client) Probe(ctx context.Context) (core.ProbeResult, error) {
 		return core.ProbeResult{}, fmt.Errorf("tei.Client.Probe: measure dimension: %w", err)
 	}
 
-	return core.ProbeResult{ModelID: info.ModelID, Dim: len(vec)}, nil
+	// embed already validated len(vecs) == 1.
+	return core.ProbeResult{ModelID: info.ModelID, Dim: len(vecs[0])}, nil
 }
 
 // decodeErrorMessage returns TEI's error string when the body decodes

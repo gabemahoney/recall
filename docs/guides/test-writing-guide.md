@@ -105,7 +105,10 @@ rule only (`testkit/sidecar_tier_release.go`,
 `testkit/sidecar_tier_integration.go`): the release harness serves the
 real sidecars, and an integration test targets a live one. Both still
 refuse an unset or empty endpoint, so a test in either tier that
-launches a recall child sets both endpoints explicitly.
+launches a recall child sets both endpoints explicitly. A release test
+never hard-codes the real embedder's per-input limit: it reads
+`max_input_length` from TEI's `/info` (`testkit.ReleaseTEIMaxInputLength`,
+`testkit/release_tei_probe.go`) and sizes its inputs from that.
 
 A test that wants a sidecar opts in explicitly: it starts a fake
 (`testkit.StartFakeTEIServer`, `testkit.StartFakeLlamaServer`) and sets the
@@ -133,6 +136,25 @@ binds or dials port 8080 or 8081.
   starts serve in a connector deployment with the embedder's `/info` probe
   off (add `SetEmbedOutage(true)` for a full outage); its accepted caller is
   `testkit.DegradedAcceptedBot`.
+  `FakeTEIServer.EmbedRequestLog()` records every `/embed` request with
+  its input count, its `truncate` field and the status answered; to prove
+  a request forbade truncation, or left the field out, assert its
+  `Truncate` is `testkit.TEITruncateFalse` or `testkit.TEITruncateAbsent`.
+  `SetInputLimit(n)` refuses whole, with TEI's 422, any `"truncate": false`
+  request holding an input over `n` bytes (`n <= 0` clears it), and
+  `SetOverloaded(true)` makes `/embed` answer TEI's 429; the
+  `FakeTEIServer` type comment in `testkit/faultsidecars.go` gives the
+  precedence.
+  The deterministic fake (`internal/embed/fake`) has its own in-process
+  controls: `SetInputByteLimit(n)` refuses an over-limit
+  no-truncation call whole with a 422, `ArmRefusal(marker)` refuses whole
+  any call holding an input that contains the marker,
+  `ArmChargedFailure(marker)` fails it as a malformed embedder answer,
+  and `ReleaseInjection()` stops both markers. A test driving `recall` as
+  a subprocess with `RECALL_EMBEDDER=fake` sets the same controls through
+  the `RECALL_FAKE_*` variables in setup.md's
+  [test seams](../operator/setup.md#test-seams); the fake's package
+  comment gives each failure's class and the order of the checks.
   If a test needs heavy mocking, it is probably written at the wrong level —
   move it up to an acceptance test.
 - **Table-driven tests.** 3+ cases differing only in inputs become one
