@@ -285,8 +285,10 @@ func assertNoRowForChain(ctx context.Context, t *testing.T, h *testkit.ServeHarn
 // before binding either surface, so a readiness wait would merely time out and
 // obscure the exit-code/output assertions.
 //
-// Serial: a parallel test could bind the picked port before the
-// not-accepting check.
+// Serial: the picked port must stay unbound for the not-accepting check,
+// and in the band fallback the testkit/port_bands.go header describes the
+// kernel can hand it to a parallel test's :0 listener or outgoing
+// connection.
 func TestQueryLogOffSwitch_InvalidValueStartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
