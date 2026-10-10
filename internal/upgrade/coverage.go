@@ -79,6 +79,22 @@ package upgrade
 // WriteUpgradeEmbeddings batches as the re-embed loop, and no progress:
 // a crash or halt during it leaves the durable row as the re-embed loop
 // left it, and the next run's check finds whatever is still missing.
+//
+// # Embedder gate (SR-10.5)
+//
+// The check's Embed calls are background embeds, so with
+// CoverageConfig.EmbedGate set they pass serve's embedder gate
+// (internal/embedgate) as message work, exactly as the re-embed loop's
+// do (reembed.go): each re-embedded batch is one stretch
+// (embedgate.ProducerUpgradeReembed), opened once the batch is full (or
+// is the final short batch) and closed after its write, that write's
+// re-check of each entry's text (b.kvg) included, or on halt, error or
+// cancellation, and its one Embed call is one admitted message batch of
+// len(batch) inputs, completed when the call returns, before the
+// re-check and the write. The
+// ID walk and the text reads run outside any stretch. A gate wait ended
+// by cancellation returns the check's context error, never a
+// HaltError. Without a gate the check runs exactly as before.
 
 import (
 	"context"
@@ -88,6 +104,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -104,8 +121,8 @@ var _ CoverageStore = (*store.Store)(nil)
 
 // CoverageConfig bundles the inputs to CoverMissing. Every field is
 // required except BatchSize (defaults to DefaultBatchSize, clamped to
-// MaxBatchSize) and the snapshot caps (zero means the table was empty
-// at entry).
+// MaxBatchSize), the snapshot caps (zero means the table was empty at
+// entry) and EmbedGate (nil means ungated).
 type CoverageConfig struct {
 	// DB is the store handle the check reads the items' and chunks'
 	// IDs, and the missing entries' text, through.
@@ -138,6 +155,13 @@ type CoverageConfig struct {
 	// if it skipped entries edited or deleted while they were
 	// re-embedded. Optional: nil writes nothing.
 	Log io.Writer
+
+	// EmbedGate is serve's embedder gate (SR-10.5), not the flip pause
+	// gate. Optional: nil means ungated, and the check runs exactly as
+	// without it. With a gate, each re-embedded batch is one embedding
+	// stretch (embedgate.ProducerUpgradeReembed) and its Embed call is
+	// one admitted message batch; see the file header.
+	EmbedGate *embedgate.Gate
 }
 
 // coverageKind is one kind of entry in the pass, as the check walks it:
@@ -196,12 +220,9 @@ func CoverMissing(ctx context.Context, cfg CoverageConfig) (int, error) {
 		if len(batch) == 0 {
 			return nil
 		}
-		batchSkipped, err := embedAndWrite(ctx, cfg.Embedder, cfg.Store, cfg.NewModelID, batch, cfg.Done, cfg.Total)
+		batchSkipped, err := coverBatch(ctx, cfg, batch)
 		if err != nil {
-			if IsHalt(err) {
-				return err
-			}
-			return fmt.Errorf("upgrade.CoverMissing: %w", err)
+			return err
 		}
 		covered += len(batch) - batchSkipped
 		skipped += batchSkipped
@@ -253,6 +274,37 @@ func CoverMissing(ctx context.Context, cfg CoverageConfig) (int, error) {
 		fmt.Fprintf(cfg.Log, "recall serve: upgrade engine: coverage check skipped entries edited or deleted while they were re-embedded (count=%d)\n", skipped)
 	}
 	return covered, nil
+}
+
+// coverBatch re-embeds and writes one non-empty batch of missing
+// entries, and returns how many the write skipped as edited or deleted
+// since their text was read (b.kvg). With cfg.EmbedGate set, the batch
+// is one embedding stretch (embedgate.ProducerUpgradeReembed), opened
+// here and closed on return, whatever the outcome: after the write,
+// its re-check of each entry's text included, or on halt, error or
+// cancellation. Its Embed call is admitted as one message batch of
+// len(batch) inputs and completed as soon as the call returns, before
+// the re-check and the write, as in the re-embed loop
+// (admitEmbedBatch). A gate wait ended by cancellation returns the
+// check's context error, never a HaltError.
+func coverBatch(ctx context.Context, cfg CoverageConfig, batch []CorpusEntry) (int, error) {
+	stretch := cfg.EmbedGate.StartStretch(embedgate.ProducerUpgradeReembed)
+	defer stretch.End()
+
+	emb, admitted, err := admitEmbedBatch(ctx, cfg.EmbedGate, cfg.Embedder, len(batch))
+	if err != nil {
+		return 0, fmt.Errorf("upgrade.CoverMissing: context: %w", err)
+	}
+	defer admitted.Done()
+
+	skipped, err := embedAndWrite(ctx, emb, cfg.Store, cfg.NewModelID, batch, cfg.Done, cfg.Total)
+	if err != nil {
+		if IsHalt(err) {
+			return 0, err
+		}
+		return 0, fmt.Errorf("upgrade.CoverMissing: %w", err)
+	}
+	return skipped, nil
 }
 
 // pageIDs returns, ascending, up to limit IDs from table above cursor

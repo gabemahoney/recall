@@ -124,6 +124,31 @@ package worker
 // a held write, so the next attempt derives the conversation again from
 // its stored items. An edit's own re-chunk row then finds them covered.
 //
+// # The embedder gate
+//
+// In recall serve the worker's chunk-text embeds are message batches of
+// the embedder gate (ChunkOptions.Gate, internal/embedgate, SR-10.5).
+// writeChunkSpan opens one stretch (embedgate.ProducerChunk) per chunk
+// span, each halved piece of a rejected span included, once the span's
+// chunk text is built, and closes it, deferred, when it returns: after
+// the chunk write commits, is refused (held for a model upgrade, say),
+// is skipped because an item of the span changed (the store's re-check
+// of the span's texts, errSpanChanged), or the span is abandoned on an
+// embedder error, rejection or cancellation. The embed call is admitted
+// as one message batch of one input immediately before it and completed
+// as soon as it returns, before that re-check and the write. The
+// embed-health answer, the re-send of the latest
+// answered chunk text that the embedder's health breaker sends as its
+// probe (retry.go), runs in its own stretch as one message batch
+// (embedHealthResend), wherever the breaker invokes it. So no stretch
+// spans a tier-2 Resolver call (the LLM sidecar never passes the gate),
+// the breaker's decisions, a backoff, an idle poll or an upgrade hold.
+// deriveMu still serializes derivations, so the worker has at most one
+// stretch open at a time. A gate wait ended by the context fails the
+// call with an error wrapping the context's, which is no rejection, so
+// it takes the path a cancelled embed call takes: the row is retried.
+// With no gate (nil, every construction outside serve) nothing changes.
+//
 // # Threshold constants
 //
 // Threshold values are PM-locked (t3.o7w.23.ca.93): no operator-
@@ -157,6 +182,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -485,6 +511,12 @@ type ChunkOptions struct {
 	// (retry.go). Nil discards them. Lines are written whole, one
 	// Write each, from the pool's goroutines.
 	Log io.Writer
+
+	// Gate is the embedder gate the worker's chunk-text embeds and its
+	// embed-health answer pass (see "The embedder gate" above). The
+	// Resolver's calls never pass it. Nil is ungated: the worker
+	// behaves exactly as it does without one.
+	Gate *embedgate.Gate
 }
 
 // ChunkWorker drains pending_chunk rows and writes derived chunks
@@ -504,6 +536,9 @@ type ChunkWorker struct {
 	pollInterval time.Duration
 	clock        Clock
 	log          *failureLog
+
+	// gate is the embedder gate (ChunkOptions.Gate); nil is ungated.
+	gate *embedgate.Gate
 
 	// resolverHealth and embedderHealth are the health breakers of the
 	// chunker and the embedder (retry.go).
@@ -552,7 +587,8 @@ type ChunkWorker struct {
 	// uncovered and each write the same chunk (b.5vp). Holding the
 	// lock across the read-derive-write sequence makes concurrent rows
 	// behave as if drained one after another. It is held across the
-	// Resolver and embed calls; the pool defaults to one goroutine, so
+	// Resolver and embed calls, and across an embed call's wait at the
+	// embedder gate (writeChunkSpan); the pool defaults to one goroutine, so
 	// the lock is uncontended unless a caller drains alongside a
 	// started worker. On a CPU-only chunker a long uncovered backlog
 	// holds it for minutes: ~150 unresolved boundaries of ordinary chat
@@ -589,6 +625,7 @@ func NewChunkWorker(opts ChunkOptions) (*ChunkWorker, error) {
 		maxBackoff:   opts.MaxBackoff,
 		pollInterval: opts.PollInterval,
 		clock:        opts.Clock,
+		gate:         opts.Gate,
 		backoff:      map[int64]backoffEntry{},
 		givenUp:      newRunSet(),
 		knownSplits:  newRunSet(),
@@ -1608,6 +1645,15 @@ func (w *ChunkWorker) writeSpan(ctx context.Context, items []coretype.Item, mode
 // embedding or writing is returned (writeSpan works around an embedder
 // rejection); the write is fully rolled back on failure, so a retry
 // sees a clean slate.
+//
+// It is the span's embedding stretch at the embedder gate: opened once
+// the chunk text is built, ended when it returns (the write committed,
+// refused, or skipped by the store's re-check of the span's texts, or
+// the span abandoned), so each halved piece of a rejected span gets its
+// own. The embed call is one message batch, completed as soon as the
+// call returns, before that re-check and the write. A gate wait the context
+// ends returns an error wrapping the context's, as a cancelled embed
+// call does.
 func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item, model string, ef *embedFallback) error {
 	if len(items) < 2 {
 		// Defensive: partitionSpans + processRow already gate this,
@@ -1626,13 +1672,14 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 	// summarised chunk text is E8's).
 	chunkText := strings.Join(texts, "\n")
 
-	vec, err := w.emb.EmbedOne(ctx, chunkText)
+	stretch := w.gate.StartStretch(embedgate.ProducerChunk)
+	defer stretch.End()
+	vec, err := w.embedChunkText(ctx, chunkText)
 	if err != nil {
 		return err
 	}
 	ef.answer(func(ctx context.Context) error {
-		_, err := w.emb.EmbedOne(ctx, chunkText)
-		return err
+		return w.embedHealthResend(ctx, chunkText)
 	})
 
 	// TSStart / TSEnd bracket the constituent timestamps. Because the
@@ -1658,6 +1705,35 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 		return errSpanChanged
 	}
 	return nil
+}
+
+// embedChunkText is one chunk-text embed call, admitted at the embedder
+// gate as one message batch of one input immediately before the call
+// and completed as soon as it returns. The caller holds the stretch.
+// An admission the context ends returns the gate's error, which wraps
+// the context's. ctx reaches the embedder unchanged. Done is
+// idempotent; the deferred call only covers a panic.
+func (w *ChunkWorker) embedChunkText(ctx context.Context, chunkText string) ([]float32, error) {
+	batch, err := w.gate.AdmitMessage(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer batch.Done()
+	vec, err := w.emb.EmbedOne(ctx, chunkText)
+	batch.Done()
+	return vec, err
+}
+
+// embedHealthResend is the embedder health breaker's probe for the
+// chunk worker (retry.go): the re-send of the latest answered chunk
+// text. It is a background embed call, so it runs in its own stretch
+// at the embedder gate, one message batch, wherever the breaker sends
+// it; its answer is discarded.
+func (w *ChunkWorker) embedHealthResend(ctx context.Context, chunkText string) error {
+	stretch := w.gate.StartStretch(embedgate.ProducerChunk)
+	defer stretch.End()
+	_, err := w.embedChunkText(ctx, chunkText)
+	return err
 }
 
 // backoffExclusions returns at most maxBackoffExclusions of the IDs

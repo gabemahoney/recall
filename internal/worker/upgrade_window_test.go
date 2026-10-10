@@ -24,6 +24,13 @@
 //     leave every item and chunk with exactly one vector, under the new
 //     model.
 //
+// The rig's workers pass the chunk harness's real embedder gate
+// (SR-10.5), as serve's do. A drain the upgrade holds opens no stretch
+// and admits no batch. An attempt whose write the store refuses
+// (heldWrite) admitted and completed its embed call's message batch and
+// ends its stretch before the row goes back, so no stretch stays open
+// through the hold.
+//
 // Every test drives the workers synchronously (Drain) on a fake clock
 // that never moves, so a row put in backoff would stay unclaimed. The
 // store's refusal is pinned in internal/store/upgrade_gate_test.go, and
@@ -45,6 +52,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/upgrade"
 	"github.com/gabemahoney/recall/internal/worker"
@@ -66,11 +74,13 @@ type windowWorker struct {
 	// conversation (two items, one pending row each): one per item, or
 	// its one chunk.
 	vecsPerConv int
+	// producer labels its stretches at the embedder gate.
+	producer embedgate.Producer
 }
 
 var windowWorkers = []windowWorker{
-	{"embed worker", coretype.PendingEmbed, 2},
-	{"chunk worker", coretype.PendingChunk, 1},
+	{"embed worker", coretype.PendingEmbed, 2, embedgate.ProducerItemEmbed},
+	{"chunk worker", coretype.PendingChunk, 1, embedgate.ProducerChunk},
 }
 
 // windowRig is a windowWorker over the chunk harness's store, with an
@@ -97,7 +107,8 @@ func newWindowRig(t *testing.T, ww windowWorker) *windowRig {
 }
 
 // build builds a new worker over the rig's store, as serve does at
-// start.
+// start. Either worker passes the chunk harness's real gate (the chunk
+// worker through newPolicyChunkWorker).
 func (r *windowRig) build() {
 	r.t.Helper()
 	if r.kind == coretype.PendingChunk {
@@ -107,7 +118,7 @@ func (r *windowRig) build() {
 		return
 	}
 	w, err := worker.New(worker.Options{
-		Store: r.h.store, Embedder: r.emb, Clock: newFakeClock(),
+		Store: r.h.store, Embedder: r.emb, Clock: newFakeClock(), Gate: r.h.gate,
 		BaseBackoff: policyBackoff, MaxBackoff: policyBackoff,
 	})
 	if err != nil {
@@ -130,6 +141,12 @@ func (r *windowRig) drain() worker.Stats {
 		r.t.Fatalf("Drain: %v", err)
 	}
 	return stats
+}
+
+// gateRecord reads the record of the gate the rig's worker passes.
+func (r *windowRig) gateRecord() testkit.GateRecord {
+	r.t.Helper()
+	return testkit.ReadGateRecord(r.t, r.h.gate)
 }
 
 // vectors counts the store's vectors by model. The rig's worker is the
@@ -176,9 +193,14 @@ func TestWorkers_HoldThroughUpgrade_ThenWriteUnderActiveModel(t *testing.T) {
 				}
 				r.ingest(1)
 				embeds, asks, before := r.emb.calls(), len(r.res.Calls()), r.vectors()
+				gateBefore := r.gateRecord()
 
 				if st := r.drain(); st != (worker.Stats{}) {
 					t.Fatalf("drain during the upgrade = %+v; want nothing processed or failed", st)
+				}
+				if rec := r.gateRecord(); len(rec.Stretches) != len(gateBefore.Stretches) || len(rec.Batches) != len(gateBefore.Batches) {
+					t.Errorf("drain during the upgrade left %d stretches and %d batches at the gate; want unchanged %d and %d (a held queue opens no stretch)",
+						len(rec.Stretches), len(rec.Batches), len(gateBefore.Stretches), len(gateBefore.Batches))
 				}
 				if c := pendingCounts(t, r.h.ctx, r.h.store, r.kind); c != (store.PendingCounts{Pending: 2, Done: done}) {
 					t.Errorf("queue during the upgrade = %+v; want the window's 2 rows pending", c)
@@ -202,6 +224,10 @@ func TestWorkers_HoldThroughUpgrade_ThenWriteUnderActiveModel(t *testing.T) {
 				if c := pendingCounts(t, r.h.ctx, r.h.store, r.kind); c != (store.PendingCounts{Done: done + 2}) {
 					t.Errorf("queue after the upgrade = %+v; want every row done", c)
 				}
+				// One stretch per vector written, before and after the window.
+				rec := r.gateRecord()
+				assertGatedOneByOne(t, rec, ww.producer, ww.vecsPerConv*(done/2+1), true)
+				testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
 			})
 		}
 	}
@@ -221,6 +247,14 @@ func TestWorkers_HoldThroughUpgrade_ThenWriteUnderActiveModel(t *testing.T) {
 // it. Nothing is logged, and no backoff holds the row: the fake clock
 // never moves. The chunk worker uses the verdict the chunker gave the
 // refused attempt: one chunker call in all.
+//
+// At the embedder gate the refused attempt is one stretch of the
+// worker's producer holding one message batch: admitted for the embed
+// call (in flight while the embed worker's embedder answers), completed
+// when the call returns, before the write, and the stretch ended before
+// the drain returns. While the upgrade holds the queue no stretch is
+// open, and each later attempt has its own stretch: one more per vector
+// written.
 func TestWorkers_UpgradeDuringAttempt_RowWaitsInPlace(t *testing.T) {
 	for _, ww := range windowWorkers {
 		for _, tc := range []struct {
@@ -237,8 +271,10 @@ func TestWorkers_UpgradeDuringAttempt_RowWaitsInPlace(t *testing.T) {
 				r.build()
 				r.ingest(1)
 				var once sync.Once
+				var atCall testkit.GateRecord // the gate's record as the upgrade moves on
 				during := func() {
 					once.Do(func() {
+						atCall = r.gateRecord()
 						enterUpgrade(t, r.h.store)
 						if tc.flips {
 							flipUpgrade(t, r.h.store)
@@ -257,6 +293,13 @@ func TestWorkers_UpgradeDuringAttempt_RowWaitsInPlace(t *testing.T) {
 				if st := r.drain(); st != tc.first {
 					t.Fatalf("drain of the refused attempt = %+v; want %+v, nothing failed and, with the clock unmoved, no row held by a backoff", st, tc.first)
 				}
+				if ww.kind == coretype.PendingEmbed {
+					// Inside the embed call: its stretch open, its batch in flight.
+					if len(atCall.Stretches) != 1 || !atCall.Stretches[0].Open() ||
+						len(atCall.Batches) != 1 || atCall.Batches[0].Kind != embedgate.KindMessage || !atCall.Batches[0].Completed.IsZero() {
+						t.Errorf("gate record during the embed call = %+v; want one open stretch and one message batch in flight", atCall)
+					}
+				}
 				if !tc.flips {
 					if c := pendingCounts(t, r.h.ctx, r.h.store, r.kind); c != (store.PendingCounts{Pending: 2}) {
 						t.Errorf("queue after the refused attempt = %+v; want both rows pending", c)
@@ -264,6 +307,9 @@ func TestWorkers_UpgradeDuringAttempt_RowWaitsInPlace(t *testing.T) {
 					if got := r.vectors(); len(got) != 0 {
 						t.Errorf("vectors after the refused attempt = %v; want none", got)
 					}
+					// The refused attempt's stretch ended, its embed batch
+					// completed inside it; nothing stays open through the hold.
+					assertGatedOneByOne(t, r.gateRecord(), ww.producer, 1, true)
 					flipUpgrade(t, r.h.store)
 					if st := r.drain(); st != (worker.Stats{Processed: 2}) {
 						t.Fatalf("drain after the flip = %+v; want {Processed:2} with the clock unmoved (no backoff)", st)
@@ -284,6 +330,10 @@ func TestWorkers_UpgradeDuringAttempt_RowWaitsInPlace(t *testing.T) {
 						t.Errorf("chunker calls = %d; want 1 (the refused attempt's verdict is used again)", n)
 					}
 				}
+				// The refused attempt's stretch, then one per vector written.
+				rec := r.gateRecord()
+				assertGatedOneByOne(t, rec, ww.producer, 1+ww.vecsPerConv, true)
+				testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
 			})
 		}
 	}

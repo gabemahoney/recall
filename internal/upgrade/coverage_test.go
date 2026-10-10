@@ -29,6 +29,19 @@ package upgrade
 //     before the flip, carrying the progress the pass left; the old
 //     model stays active with its vectors and the durable row stays as
 //     the re-embed loop left it.
+//   - Embedder gate (SR-10.5), through a real gate (embedgate.New): each
+//     Embed call is one admitted message batch of its input count, in
+//     flight during the call and completed before the write, inside its
+//     own upgrade re-embed stretch that ends on success, on a halt at
+//     the first batch and at batch K, and on a writer failure. A batch
+//     held behind a synthetic Topic work batch holds no database lock
+//     while it waits (a second store handle's write with no busy wait
+//     commits) and proceeds, once released, with the count, texts and
+//     vectors of an unheld check. A cancellation while held returns the
+//     check's context error, never a halt, with nothing embedded or
+//     written for the held batch. The other cases here pass no gate,
+//     which pins that a nil gate leaves the check as it was; Run's
+//     hand-off of the gate to the check is in engine_test.go.
 //
 // The resumes that leave entries for the check to find (an edit below
 // the resume key, a positional seek of a row saved without one) are
@@ -41,11 +54,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -482,5 +498,324 @@ func TestRun_CoverageCheckHalt_StopsBeforeFlip(t *testing.T) {
 				t.Errorf("upgrade_state = %+v; want %+v", row, want)
 			}
 		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Embedder gate (SR-10.5): the check's Embed calls pass serve's gate
+// -----------------------------------------------------------------------------
+
+// TestCoverMissing_EmbedGate_EachBatchInItsOwnStretch pins the check's
+// use of the gate on five missing items in batches of two, two and one:
+// each Embed call is one message batch admitted before it, of the
+// call's input count, in flight during the call and completed before
+// the write (gateObserver), inside its own upgrade re-embed stretch,
+// one stretch at a time. Every stretch has ended when the check
+// returns, whether it completed, halted at the first batch or at batch
+// K, or failed a write; a batch admitted for a failed Embed call is
+// still completed, and nothing waits at the gate, with no Topic-side
+// work.
+func TestCoverMissing_EmbedGate_EachBatchInItsOwnStretch(t *testing.T) {
+	const nItems, batch = 5, 2
+	errWrite := errors.New("simulated commit error")
+	for _, tc := range []struct {
+		name        string
+		embedPasses int // Embed calls that succeed; -1 = all
+		writePasses int // batch writes that succeed; -1 = all
+		wantHalt    bool
+		wantErr     error // nil: the check completes
+		wantBatches int   // batches flushed = Embed calls = admitted batches = stretches
+		wantCovered int
+	}{
+		{name: "completion", embedPasses: -1, writePasses: -1, wantBatches: 3, wantCovered: nItems},
+		{name: "halt at the first batch", embedPasses: 0, writePasses: -1,
+			wantHalt: true, wantErr: errBackendDown, wantBatches: 1},
+		{name: "halt at batch K", embedPasses: 1, writePasses: -1,
+			wantHalt: true, wantErr: errBackendDown, wantBatches: 2, wantCovered: batch},
+		{name: "writer failure", embedPasses: -1, writePasses: 1,
+			wantErr: errWrite, wantBatches: 2, wantCovered: batch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t)
+			seedEngineCorpus(t, s, nItems, 0)
+			maxItem, maxChunk := coverageCaps(t, s)
+			g := embedgate.New(embedgate.Options{})
+			obs := &gateObserver{t: t, g: g, emb: newBetaEmbedder(t), writer: s}
+			if tc.writePasses >= 0 {
+				obs.writer = &failingWriter{delegate: s, passes: tc.writePasses, err: errWrite}
+			}
+			sniff := &sizeSniffer{delegate: &controlledEmbedder{delegate: obs, failAt: tc.embedPasses}}
+
+			n, err := CoverMissing(context.Background(), CoverageConfig{
+				DB: s.DB(), Store: coverageStoreWith{Store: s, w: obs}, Embedder: sniff,
+				NewModelID: testkit.UpgradeFakeModelIDBeta,
+				MaxItemID:  maxItem, MaxChunkID: maxChunk, BatchSize: batch,
+				EmbedGate: g,
+			})
+			switch {
+			case tc.wantErr == nil && err != nil:
+				t.Fatalf("CoverMissing: %v; want the check to complete", err)
+			case tc.wantErr != nil && (!errors.Is(err, tc.wantErr) || IsHalt(err) != tc.wantHalt):
+				t.Fatalf("CoverMissing: err = %v (halt %v); want %v (halt %v)", err, IsHalt(err), tc.wantErr, tc.wantHalt)
+			}
+			if n != tc.wantCovered {
+				t.Errorf("count = %d; want %d", n, tc.wantCovered)
+			}
+			if len(sniff.sizes) != tc.wantBatches {
+				t.Fatalf("Embed calls = %v; want %d", sniff.sizes, tc.wantBatches)
+			}
+
+			rec := testkit.ReadGateRecord(t, g)
+			if len(rec.Batches) != tc.wantBatches || len(rec.Stretches) != tc.wantBatches {
+				t.Fatalf("gate record = %d batches, %d stretches; want %d of each (one per Embed call)",
+					len(rec.Batches), len(rec.Stretches), tc.wantBatches)
+			}
+			for i, b := range rec.Batches {
+				st := rec.Stretches[i]
+				if b.Kind != embedgate.KindMessage || b.Inputs != sniff.sizes[i] {
+					t.Errorf("gate batch %d = %+v; want a message batch of Embed call %d's %d inputs", i, b, i+1, sniff.sizes[i])
+				}
+				if st.Producer != embedgate.ProducerUpgradeReembed || st.Open() ||
+					st.Start.After(b.Reached) || b.Completed.IsZero() || b.Completed.After(st.End) {
+					t.Errorf("gate batch %d (reached %s, completed %s) does not lie inside ended upgrade re-embed stretch %+v",
+						b.Seq, b.Reached, b.Completed, st)
+				}
+				if i > 0 && rec.Stretches[i-1].End.After(st.Start) {
+					t.Errorf("stretch %+v starts before the previous one %+v ended", st, rec.Stretches[i-1])
+				}
+			}
+			testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
+			if c := g.Waiting(); c.Total() != 0 {
+				t.Errorf("gate waiting counts = %+v after CoverMissing returned; want none", c)
+			}
+		})
+	}
+}
+
+// writeHook is an UpgradeEmbeddingsWriter that calls at with the
+// 1-based write number before passing each write on to delegate.
+type writeHook struct {
+	delegate UpgradeEmbeddingsWriter
+	at       func(call int)
+	calls    int
+}
+
+func (w *writeHook) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []store.UpgradeEmbedding) (int, error) {
+	w.calls++
+	w.at(w.calls)
+	return w.delegate.WriteUpgradeEmbeddings(ctx, modelID, entries)
+}
+
+// heldCover runs CoverMissing through a gate on its own goroutine, over
+// the missing entries of s, with a writer hook that, at the first
+// batch's write, hands the test whatever atFirstWrite returns. The
+// first batch's flight has ended then and its stretch is still open, so
+// a Topic work batch submitted there is admitted at once and holds the
+// next batch (as heldReEmbed does at the loop's first publish).
+type heldCover struct {
+	emb     *testkit.UpgradeFakeEmbedder
+	writes  *writeHook
+	handoff chan *testkit.GateSubmission
+	done    chan coverResult
+}
+
+// coverResult is one CoverMissing return.
+type coverResult struct {
+	n   int
+	err error
+}
+
+func startHeldCover(t *testing.T, ctx context.Context, s *store.Store, g *embedgate.Gate, batch int,
+	atFirstWrite func() *testkit.GateSubmission) *heldCover {
+	t.Helper()
+	maxItem, maxChunk := coverageCaps(t, s)
+	h := &heldCover{
+		emb:     newBetaEmbedder(t),
+		handoff: make(chan *testkit.GateSubmission, 1),
+		done:    make(chan coverResult, 1),
+	}
+	h.writes = &writeHook{delegate: s, at: func(call int) {
+		if call == 1 {
+			h.handoff <- atFirstWrite()
+		}
+	}}
+	cfg := CoverageConfig{
+		DB: s.DB(), Store: coverageStoreWith{Store: s, w: h.writes}, Embedder: h.emb,
+		NewModelID: testkit.UpgradeFakeModelIDBeta,
+		MaxItemID:  maxItem, MaxChunkID: maxChunk, BatchSize: batch,
+		EmbedGate: g,
+	}
+	go func() {
+		n, err := CoverMissing(ctx, cfg)
+		h.done <- coverResult{n: n, err: err}
+	}()
+	return h
+}
+
+// handedOff waits for the hook's handoff, failing t if the check
+// returns first or nothing arrives by testkit.GatePollDeadline.
+func (h *heldCover) handedOff(t *testing.T) *testkit.GateSubmission {
+	t.Helper()
+	select {
+	case sub := <-h.handoff:
+		return sub
+	case res := <-h.done:
+		t.Fatalf("CoverMissing returned (%d, %v) before its first write", res.n, res.err)
+	case <-time.After(testkit.GatePollDeadline):
+		t.Fatalf("CoverMissing made no write within %s", testkit.GatePollDeadline)
+	}
+	return nil
+}
+
+// result waits for CoverMissing's return, failing t at
+// testkit.GatePollDeadline.
+func (h *heldCover) result(t *testing.T) coverResult {
+	t.Helper()
+	select {
+	case res := <-h.done:
+		return res
+	case <-time.After(testkit.GatePollDeadline):
+		t.Fatalf("CoverMissing did not return within %s", testkit.GatePollDeadline)
+	}
+	return coverResult{}
+}
+
+// TestCoverMissing_EmbedGate_HeldBehindTopicWork_ProceedsUnchanged pins
+// the check under a Topic-side batch in flight. A synthetic Topic work
+// batch is admitted at the first batch's write; the second batch then
+// opens its stretch and is held at the gate (seen in its waiting count)
+// before its Embed call. While it is held, the check holds no database
+// lock: a write through a second store handle with no busy wait
+// commits. Once the Topic work batch completes, the check proceeds, and
+// its count, embedded texts and vectors are exactly those of the same
+// check through a gate with no Topic-side work.
+func TestCoverMissing_EmbedGate_HeldBehindTopicWork_ProceedsUnchanged(t *testing.T) {
+	const nItems, batch = 4, 2
+
+	// The same check with no Topic-side work.
+	base := openReembedStore(t)
+	seedEngineCorpus(t, base, nItems, 0)
+	baseRun := startHeldCover(t, context.Background(), base, embedgate.New(embedgate.Options{}), batch,
+		func() *testkit.GateSubmission { return nil })
+	baseRun.handedOff(t)
+	baseRes := baseRun.result(t)
+	if baseRes.err != nil || baseRes.n != nItems {
+		t.Fatalf("CoverMissing with no Topic-side work = (%d, %v); want (%d, nil)", baseRes.n, baseRes.err, nItems)
+	}
+
+	dir := t.TempDir()
+	s := openReembedStoreIn(t, dir)
+	seedEngineCorpus(t, s, nItems, 0)
+	conn := noBusyWaitConn(t, dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := embedgate.New(embedgate.Options{})
+	run := startHeldCover(t, ctx, s, g, batch, func() *testkit.GateSubmission { return submitTopicWorkAdmitted(ctx, g) })
+
+	topic := run.handedOff(t)
+	if !topic.Admitted() {
+		t.Fatalf("synthetic Topic work batch not admitted at the first write (waiting %v, error %v)", topic.Waiting(), topic.Err())
+	}
+	testkit.WaitGateWaiting(t, g, "the second coverage batch held at the gate",
+		func(c embedgate.WaitCounts) bool { return c.Message == 1 })
+	if n := run.emb.EmbedCalls(); n != 1 {
+		t.Errorf("Embed calls while the second batch is held = %d; want 1 (the held batch has not reached Embed)", n)
+	}
+	if rec := testkit.ReadGateRecord(t, g); len(rec.Stretches) != 2 || len(openGateStretches(rec)) != 1 || !rec.Stretches[1].Open() {
+		t.Errorf("gate stretches while the second batch is held = %+v; want the first ended and the held batch's open", rec.Stretches)
+	}
+
+	requireNoLockWhileHeld(t, ctx, conn, s)
+
+	topic.Complete(t)
+	res := run.result(t)
+	if res.err != nil || res.n != baseRes.n {
+		t.Fatalf("CoverMissing after the Topic work batch completed = (%d, %v); want (%d, nil) as with no Topic-side work",
+			res.n, res.err, baseRes.n)
+	}
+	if got, want := run.emb.CallLog(), baseRun.emb.CallLog(); !slices.Equal(got, want) {
+		t.Errorf("embedded %q; want %q (as with no Topic-side work)", got, want)
+	}
+	if got, want := vectorsByModel(t, s, testkit.UpgradeFakeModelIDBeta), vectorsByModel(t, base, testkit.UpgradeFakeModelIDBeta); !maps.Equal(got, want) || len(got) != nItems {
+		t.Errorf("target vectors = %d rows; want the %d of the check with no Topic-side work, byte for byte", len(got), len(want))
+	}
+
+	rec := testkit.ReadGateRecord(t, g)
+	var kinds []embedgate.Kind
+	for _, b := range rec.Batches {
+		kinds = append(kinds, b.Kind)
+	}
+	wantKinds := []embedgate.Kind{embedgate.KindMessage, embedgate.KindTopicWork, embedgate.KindMessage}
+	if !slices.Equal(kinds, wantKinds) {
+		t.Fatalf("gate batches by sequence = %v; want %v", kinds, wantKinds)
+	}
+	if tw, held := rec.Batches[1], rec.Batches[2]; held.Inputs != batch || !held.Reached.Before(tw.Completed) || held.Admitted.Before(tw.Completed) {
+		t.Errorf("second coverage batch = %+v; want %d inputs, held at the gate until the Topic work batch completed at %s",
+			held, batch, tw.Completed)
+	}
+	if open := openGateStretches(rec); len(open) != 0 || len(rec.Stretches) != nItems/batch {
+		t.Errorf("gate stretches = %d, open %+v; want %d, all ended", len(rec.Stretches), open, nItems/batch)
+	}
+}
+
+// TestCoverMissing_EmbedGate_CancelledWhileHeld_ContextErrorNotHalt pins
+// that a cancellation while a coverage batch is held at the gate ends
+// the check with its context error (upgrade.CoverMissing: context:
+// wrapping context.Canceled), never a HaltError; the count is the
+// batches committed before it, the held batch is never admitted, never
+// embedded and never written, its stretch ends, and nothing is left
+// waiting at the gate.
+func TestCoverMissing_EmbedGate_CancelledWhileHeld_ContextErrorNotHalt(t *testing.T) {
+	const nItems, batch = 4, 2
+	s := openReembedStore(t)
+	c := seedEngineCorpus(t, s, nItems, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := embedgate.New(embedgate.Options{})
+	run := startHeldCover(t, ctx, s, g, batch, func() *testkit.GateSubmission { return submitTopicWorkAdmitted(ctx, g) })
+
+	topic := run.handedOff(t)
+	if !topic.Admitted() {
+		t.Fatalf("synthetic Topic work batch not admitted at the first write (waiting %v, error %v)", topic.Waiting(), topic.Err())
+	}
+	testkit.WaitGateWaiting(t, g, "the second coverage batch held at the gate",
+		func(c embedgate.WaitCounts) bool { return c.Message == 1 })
+	cancel()
+	res := run.result(t)
+	topic.Complete(t)
+
+	if res.err == nil || !errors.Is(res.err, context.Canceled) || IsHalt(res.err) ||
+		!strings.Contains(res.err.Error(), "upgrade.CoverMissing: context:") {
+		t.Fatalf("CoverMissing: err = %v (halt %v); want the check's context error wrapping context.Canceled, never a halt",
+			res.err, IsHalt(res.err))
+	}
+	if res.n != batch {
+		t.Errorf("count = %d; want %d (the first batch only)", res.n, batch)
+	}
+	if n := run.emb.EmbedCalls(); n != 1 {
+		t.Errorf("Embed calls = %d; want 1 (none for the cancelled batch)", n)
+	}
+	if run.writes.calls != 1 {
+		t.Errorf("vector writes = %d; want 1 (none for the cancelled batch)", run.writes.calls)
+	}
+	if gotItems, gotChunks := vectorIDsByModel(t, s, testkit.UpgradeFakeModelIDBeta); !slices.Equal(gotItems, c.items[:batch]) || len(gotChunks) != 0 {
+		t.Errorf("target vectors = items %v chunks %v; want items %v only", gotItems, gotChunks, c.items[:batch])
+	}
+
+	rec := testkit.ReadGateRecord(t, g)
+	var messages int
+	for _, b := range rec.Batches {
+		if b.Kind == embedgate.KindMessage {
+			messages++
+		}
+	}
+	if messages != 1 {
+		t.Errorf("message batches admitted = %d; want 1 (the cancelled batch never admitted)", messages)
+	}
+	if open := openGateStretches(rec); len(open) != 0 || len(rec.Stretches) != 2 {
+		t.Errorf("gate stretches = %d, open %+v; want 2, all ended", len(rec.Stretches), open)
+	}
+	if c := g.Waiting(); c.Total() != 0 {
+		t.Errorf("gate waiting counts = %+v after CoverMissing returned; want none", c)
 	}
 }

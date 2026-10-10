@@ -4485,10 +4485,13 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_FAKE_REFUSE_MARKER` | `RECALL_EMBEDDER=fake` | Non-empty substring | Refuses whole any embed call holding an input that contains it. |
 | `RECALL_FAKE_CHARGED_FAILURE_MARKER` | `RECALL_EMBEDDER=fake` | Non-empty substring | Fails any embed call holding an input that contains it, as a malformed embedder answer. |
 | `RECALL_FAKE_INJECTION_RELEASE_FILE` | `RECALL_EMBEDDER=fake` | File path | Once a file exists at this path, both markers stop for good and marked inputs embed normally. |
+| `RECALL_EMBED_GATE_LOG` | `recall serve`, any embedder tier | File path | Serve appends one line to this file for each embed batch its embedder gate admitted, written when the batch's embed call returns, and one for each embedding stretch's start or end. A path that cannot be written gets no lines, and serve runs as normal. It changes nothing else. The supervisor never passes it to serve. |
 
 The fake tier is described in
-[Embedder tier selection](#embedder-tier-selection); the full rules for these
-variables are in the `internal/embed/fake` package comment.
+[Embedder tier selection](#embedder-tier-selection); the full rules for the
+`RECALL_FAKE_*` variables are in the `internal/embed/fake` package comment, and
+those for `RECALL_EMBED_GATE_LOG`, its line format included, are in the
+`internal/embedgate` package comment.
 
 ---
 

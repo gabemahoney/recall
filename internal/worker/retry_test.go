@@ -180,12 +180,16 @@ func laterConversation(after time.Duration) []testkit.ChunkMsgSpec {
 
 // newPolicyChunkWorker builds a ChunkWorker over h's store with the
 // policyBackoff backoff. opts supplies the Resolver, Clock and Log; a
-// nil Embedder uses h's fake embedder.
+// nil Embedder uses h's fake embedder, and a nil Gate h's real embedder
+// gate, so these tests run through one.
 func newPolicyChunkWorker(t *testing.T, h *chunkHarness, opts worker.ChunkOptions) *worker.ChunkWorker {
 	t.Helper()
 	opts.Store = h.store
 	if opts.Embedder == nil {
 		opts.Embedder = h.emb
+	}
+	if opts.Gate == nil {
+		opts.Gate = h.gate
 	}
 	opts.BaseBackoff, opts.MaxBackoff = policyBackoff, policyBackoff
 	w, err := worker.NewChunkWorker(opts)

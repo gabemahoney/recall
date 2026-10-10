@@ -44,6 +44,12 @@ package upgrade
 //     flip committed is logged, not returned. The upgrade is complete,
 //     the leftover vectors are never queried, and the next start on
 //     the new model deletes them (OrphanCleanup).
+//   - The embedder gate (SR-10.5): engineDeps gives every Run a real
+//     gate, as serve does. Run hands it to the re-embed loop and the
+//     pre-flip coverage check, so a full Run records each Embed call of
+//     either stage as one message batch in its own re-embed stretch,
+//     the loop's then the check's; the target-already-active path and
+//     the refusals record no batch and no stretch.
 //
 // Each stage is unit-tested on its own in enter_test.go,
 // reembed_test.go, coverage_test.go and flip_test.go, which share
@@ -62,12 +68,14 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// engineDeps wires Run's dependencies over s, with emb as the embedder
-// and log as the operator log sink.
+// engineDeps wires Run's dependencies over s, with emb as the embedder,
+// log as the operator log sink and a fresh embedder gate, as serve wires
+// them (a test that reads the gate's record keeps the returned deps).
 func engineDeps(s *store.Store, emb Embedder, log io.Writer) EngineDeps {
 	return EngineDeps{
 		DB:          s.DB(),
@@ -76,6 +84,17 @@ func engineDeps(s *store.Store, emb Embedder, log io.Writer) EngineDeps {
 		StateReader: availability.NewUpgradeStateReader(s.DB()),
 		StateWriter: availability.NewUpgradeStateWriter(s.DB()),
 		Log:         log,
+		EmbedGate:   embedgate.New(embedgate.Options{}),
+	}
+}
+
+// requireNoGateUse fails t unless g's record is empty: no batch admitted
+// and no stretch started.
+func requireNoGateUse(t *testing.T, g *embedgate.Gate) {
+	t.Helper()
+	if rec := testkit.ReadGateRecord(t, g); len(rec.Batches) != 0 || len(rec.Stretches) != 0 {
+		t.Errorf("embedder gate record = %d batches %+v, %d stretches %+v; want none",
+			len(rec.Batches), rec.Batches, len(rec.Stretches), rec.Stretches)
 	}
 }
 
@@ -162,13 +181,15 @@ func TestRun_TargetAlreadyActive_FinishesWithoutReembed(t *testing.T) {
 				t.Fatalf("NewUpgradeFakeEmbedder(alpha): %v", err)
 			}
 
-			err = Run(context.Background(), engineDeps(s, emb, io.Discard), Params{
+			deps := engineDeps(s, emb, io.Discard)
+			err = Run(context.Background(), deps, Params{
 				OldModelID: testkit.UpgradeFakeModelIDAlpha,
 				NewModelID: testkit.UpgradeFakeModelIDAlpha,
 			})
 			if err != nil {
 				t.Fatalf("Run with the target already active: %v; want nil (nothing to flip is a finished upgrade)", err)
 			}
+			requireNoGateUse(t, deps.EmbedGate)
 			if n := emb.EmbedCalls(); n != 0 {
 				t.Errorf("Embed calls = %d; want 0 (nothing to re-embed)", n)
 			}
@@ -619,6 +640,96 @@ func TestRun_EntryEditedOrDeletedDuringReembed_OnlyCurrentVectorsSurviveFlip(t *
 	}
 }
 
+// TestRun_EmbedGate_RecordsEveryReembedBatch pins that Run hands
+// EngineDeps.EmbedGate to both stages that embed, the re-embed loop and
+// the pre-flip coverage check: every Embed call either makes is one
+// admitted message batch of that call's input count, in call order (the
+// loop's, then the check's), each inside its own upgrade re-embed
+// stretch, one stretch at a time, and every stretch has ended when Run
+// returns. In the resume case the coverage check re-embeds the item the
+// positional seek skipped, so the gate records the loop's batch and then
+// the check's. Nothing waits at the gate, with no Topic-side work.
+func TestRun_EmbedGate_RecordsEveryReembedBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		nItems, nChunks int
+		// legacyDone > 0 seeds a row saved without a resume key at that
+		// position, beside the target's vectors for the first legacyDone
+		// items, and deletes item 1 below it.
+		legacyDone int
+		// wantLoop is each loop Embed call's input count; wantCoverage
+		// each coverage-check Embed call's, made after the loop's.
+		wantLoop, wantCoverage []int
+	}{
+		{name: "fresh upgrade", nItems: 5, nChunks: 2, wantLoop: []int{2, 2, 2, 1}},
+		{
+			name:   "resumed upgrade whose coverage check re-embeds a skipped item",
+			nItems: 8, legacyDone: 5,
+			wantLoop: []int{2}, wantCoverage: []int{1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openReembedStore(t) // active Alpha
+			c := seedEngineCorpus(t, s, tc.nItems, tc.nChunks)
+			if tc.legacyDone > 0 {
+				for i := 0; i < tc.legacyDone; i++ {
+					seedVecUnderModel(t, s, testkit.UpgradeFakeModelIDBeta, c.items[i], i)
+				}
+				if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgressFor(
+					testkit.UpgradeFakeModelIDBeta, tc.legacyDone, tc.nItems+tc.nChunks); err != nil {
+					t.Fatalf("seed legacy upgrade_state: %v", err)
+				}
+				c.deleteItem(t, s, 1)
+			}
+			sniff := &sizeSniffer{delegate: newBetaEmbedder(t)}
+			var log bytes.Buffer
+			deps := engineDeps(s, sniff, &log)
+
+			if err := Run(context.Background(), deps, Params{
+				OldModelID: testkit.UpgradeFakeModelIDAlpha,
+				NewModelID: testkit.UpgradeFakeModelIDBeta,
+				BatchSize:  2,
+			}); err != nil {
+				t.Fatalf("Run: %v\n--- engine log ---\n%s", err, log.String())
+			}
+			want := slices.Concat(tc.wantLoop, tc.wantCoverage)
+			if !slices.Equal(sniff.sizes, want) {
+				t.Fatalf("Embed call sizes = %v; want the loop's %v then the coverage check's %v\n--- engine log ---\n%s",
+					sniff.sizes, tc.wantLoop, tc.wantCoverage, log.String())
+			}
+
+			rec := testkit.ReadGateRecord(t, deps.EmbedGate)
+			var inputs []int
+			for _, b := range rec.Batches {
+				if b.Kind != embedgate.KindMessage {
+					t.Errorf("gate batch %d is a %s batch; want every upgrade batch a message batch", b.Seq, b.Kind)
+				}
+				inputs = append(inputs, b.Inputs)
+			}
+			if !slices.Equal(inputs, want) {
+				t.Fatalf("gate batches' input counts = %v; want the loop's Embed calls %v then the coverage check's %v, in order",
+					inputs, tc.wantLoop, tc.wantCoverage)
+			}
+			if len(rec.Stretches) != len(want) {
+				t.Fatalf("gate stretches = %d; want one per Embed call (%d: the loop's %d, the coverage check's %d)",
+					len(rec.Stretches), len(want), len(tc.wantLoop), len(tc.wantCoverage))
+			}
+			for i, b := range rec.Batches {
+				st := rec.Stretches[i]
+				if st.Producer != embedgate.ProducerUpgradeReembed || st.Open() ||
+					st.Start.After(b.Reached) || b.Completed.IsZero() || b.Completed.After(st.End) {
+					t.Errorf("gate batch %d (reached %s, completed %s) does not lie inside ended upgrade re-embed stretch %+v",
+						b.Seq, b.Reached, b.Completed, st)
+				}
+				if i > 0 && rec.Stretches[i-1].End.After(st.Start) {
+					t.Errorf("stretch %+v starts before the previous one %+v ended", st, rec.Stretches[i-1])
+				}
+			}
+			testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
+		})
+	}
+}
+
 // TestRun_RefusesUnlessOldModelIsActive pins Run's precondition: the
 // recorded active model must exist and equal the run's old model. Stage
 // 0 treats every vector under neither the old nor the new model as
@@ -660,7 +771,8 @@ func TestRun_RefusesUnlessOldModelIsActive(t *testing.T) {
 			}
 			emb := newBetaEmbedder(t)
 
-			err := Run(ctx, engineDeps(s, emb, io.Discard), Params{
+			deps := engineDeps(s, emb, io.Discard)
+			err := Run(ctx, deps, Params{
 				OldModelID: tc.old,
 				NewModelID: testkit.UpgradeFakeModelIDBeta,
 			})
@@ -668,6 +780,7 @@ func TestRun_RefusesUnlessOldModelIsActive(t *testing.T) {
 				t.Fatalf("Run(old=%q, new=%q) with active %q: err = %v; want the fatal precondition refusal",
 					tc.old, testkit.UpgradeFakeModelIDBeta, tc.active, err)
 			}
+			requireNoGateUse(t, deps.EmbedGate)
 			if n := emb.EmbedCalls(); n != 0 {
 				t.Errorf("Embed calls = %d; want 0", n)
 			}

@@ -18,12 +18,29 @@
 //     different sources or different scopes never share a chunk row.
 //   - Concurrent claimers (b.5vp): two claimers on one worker whose
 //     rows share a source+scope write the shared chunk once, not twice.
+//   - The embedder gate (SR-10.5, SR-17.5): the chunk harness and
+//     retry_test.go's newPolicyChunkWorker build their workers with a
+//     real gate (chunkHarness.gate), so every test here and in
+//     retry_test.go runs through one; the tests that build a worker
+//     with no harness run ungated, as every construction outside serve
+//     does. The TestChunkWorker_Gate_* tests assert the worker as a
+//     gate producer: one stretch per chunk span, each halved piece
+//     included, ended on every outcome; one message batch of one input
+//     per chunk-text embed and per embed-health re-send (the breaker's
+//     probe), each inside its own stretch, so EmbedOne calls equal
+//     admitted batches; tier-2 Resolver calls never inside a stretch
+//     and never a batch; no wait behind Topic work when there is none;
+//     a chunk-text embed held behind a synthetic Topic work batch
+//     (testkit/embed_gate.go) with no database lock held, then written
+//     as before; and stopped while held, no stretch left open. The
+//     gate's admission rules themselves are internal/embedgate's tests.
 //
-// Synchronization is entirely via testkit worker primitives and the
-// ChunkWorker's Drain/DrainN calls — zero time.Sleep, zero polling
-// (the ticket's "NO time.Sleep synchronization allowed" rule). Tests
-// that hold a call in flight do it with channel-gated fakes and bound
-// every wait with a timeout.
+// Synchronization is via testkit worker primitives and the
+// ChunkWorker's Drain/DrainN calls — zero time.Sleep (the ticket's "NO
+// time.Sleep synchronization allowed" rule). Tests that hold a call in
+// flight do it with channel-gated fakes and bound every wait with a
+// timeout; the gate tests that hold an embed at the gate poll the
+// gate's waiting count or record under testkit.GatePollDeadline.
 package worker_test
 
 import (
@@ -39,6 +56,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
@@ -56,6 +74,10 @@ type chunkHarness struct {
 	emb   core.Embedder
 	wrk   *worker.ChunkWorker
 	rec   *testkit.RecordingResolver
+	dir   string
+	// gate is the real embedder gate wrk, and every worker
+	// newPolicyChunkWorker builds over this harness, passes.
+	gate *embedgate.Gate
 }
 
 // newChunkHarness constructs a fresh store, fake embedder, and
@@ -91,18 +113,20 @@ func newChunkHarness(tb testing.TB) *chunkHarness {
 		tb.Fatalf("fake.New: %v", err)
 	}
 	rec := &testkit.RecordingResolver{}
+	gate := embedgate.New(embedgate.Options{})
 	w, err := worker.NewChunkWorker(worker.ChunkOptions{
 		Store:       s,
 		Embedder:    emb,
 		Resolver:    rec,
 		Clock:       newFakeClock(),
+		Gate:        gate,
 		BaseBackoff: 10 * time.Millisecond,
 		MaxBackoff:  10 * time.Millisecond,
 	})
 	if err != nil {
 		tb.Fatalf("worker.NewChunkWorker: %v", err)
 	}
-	return &chunkHarness{tb: tb, ctx: ctx, store: s, emb: emb, wrk: w, rec: rec}
+	return &chunkHarness{tb: tb, ctx: ctx, store: s, emb: emb, wrk: w, rec: rec, dir: dir, gate: gate}
 }
 
 // seedChunkSequence inserts every message in specs as a canonical item
@@ -1220,6 +1244,7 @@ func TestChunkWorker_StartRequeuesPriorInProgress(t *testing.T) {
 		Store:    h.store,
 		Embedder: h.emb,
 		Clock:    newFakeClock(),
+		Gate:     h.gate,
 	})
 	if err != nil {
 		t.Fatalf("NewChunkWorker: %v", err)
@@ -1284,6 +1309,7 @@ func TestChunkWorker_ConcurrentClaimers_WriteSharedChunkOnce(t *testing.T) {
 		Store:    h.store,
 		Embedder: gate,
 		Clock:    newFakeClock(),
+		Gate:     h.gate,
 	})
 	if err != nil {
 		t.Fatalf("NewChunkWorker: %v", err)
@@ -1407,3 +1433,245 @@ func (g *gatedEmbedder) EmbedOne(ctx context.Context, text string) ([]float32, e
 // open closes release exactly once; safe from both the test body and
 // its cleanup.
 func (g *gatedEmbedder) open() { g.once.Do(func() { close(g.release) }) }
+
+// -----------------------------------------------------------------------
+// The embedder gate (SR-10.5). Shared gate helpers are in
+// embed_worker_test.go; the rejection fakes in retry_test.go.
+// -----------------------------------------------------------------------
+
+// acceptAll is a slowEmbedder failure script that answers every text.
+func acceptAll(string) error { return nil }
+
+// TestChunkWorker_Gate_OneBatchPerChunk_ResolverNeverGated drains two
+// conversations through the harness's real gate, with no Topic-side
+// work: one whose boundaries go to the tier-2 Resolver (all merged) and
+// one tier-1 span. Each written chunk is one stretch of the chunk
+// producer, ended, holding one message batch of one input; the
+// Resolver is called while no stretch is open, and EmbedOne calls equal
+// the admitted batches, so no Resolver call is a batch. No batch waits
+// at the gate. Chunks, rows and summary enqueues are as ungated.
+func TestChunkWorker_Gate_OneBatchPerChunk_ResolverNeverGated(t *testing.T) {
+	h := newChunkHarness(t)
+	clk := newFakeClock()
+	openAtResolve := 0
+	res := &scriptedResolver{clock: clk, answer: func(bs []worker.UnresolvedBoundary) ([]worker.BoundaryVerdict, error) {
+		rec := testkit.ReadGateRecord(t, h.gate)
+		openAtResolve += len(rec.Stretches) - endedStretches(rec)
+		return noSplit(bs), nil
+	}}
+	emb := &slowEmbedder{Embedder: h.emb, clock: clk, fail: acceptAll}
+	w := newPolicyChunkWorker(t, h, worker.ChunkOptions{Resolver: res, Embedder: emb, Clock: clk})
+	specs := alternatingSpecs(3)
+	older := h.seedChunkSequence(specs)
+	later := h.seedChunkSequence(laterConversation(specs[len(specs)-1].OffsetFromBase))
+
+	if _, err := w.Drain(h.ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	if len(res.Calls()) == 0 {
+		t.Fatalf("Resolver calls = 0; the test needs at least one")
+	}
+	if openAtResolve != 0 {
+		t.Fatalf("stretches open during Resolver calls = %d, want 0 (a tier-2 call is never in a stretch)", openAtResolve)
+	}
+	assertScopeChunks(t, h, testkit.ChunkFixtureScope, [][]int64{itemIDs(older)})
+	assertScopeChunks(t, h, testkit.ChunkFixtureScopeAlt, [][]int64{itemIDs(later)})
+	if got, want := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk), (store.PendingCounts{Done: len(older) + len(later)}); got != want {
+		t.Fatalf("pending_chunk counts = %+v, want %+v", got, want)
+	}
+	assertSummaryEnqueuedForChunk(t, h)
+	rec := testkit.ReadGateRecord(t, h.gate)
+	batches := assertGatedOneByOne(t, rec, embedgate.ProducerChunk, 2, true)
+	if got := emb.calls(); got != len(batches) {
+		t.Fatalf("EmbedOne calls = %d, admitted batches = %d; want equal", got, len(batches))
+	}
+	testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
+}
+
+// TestChunkWorker_Gate_RejectedSpan_HalvesAndResendGated covers chunk
+// texts the embedder rejects (retry_test.go's rejection fakes): every
+// halved piece's embed call and every embed-health re-send (the
+// breaker's probe of the latest answered chunk text, answered or
+// refused) is one message batch in a stretch of its own, so EmbedOne
+// calls equal admitted batches, and every stretch has ended, whether
+// pieces were given up and the row completed or the embedder refused
+// every request and the rows stayed pending.
+func TestChunkWorker_Gate_RejectedSpan_HalvesAndResendGated(t *testing.T) {
+	a, b, cc := testkit.ChunkTextA, testkit.ChunkTextB, testkit.ChunkTextC
+	d, e, f := testkit.ChunkTextD, testkit.ChunkTextE, testkit.ChunkTextF
+	cases := []struct {
+		name        string
+		answerFirst bool     // the embedder first answers laterConversation, so the breaker holds a probe
+		refuseAll   bool     // after that it refuses every chunk text; otherwise only those holding ChunkTextA
+		texts       []string // the rejected conversation's one span
+		done        bool     // its rows complete (pieces given up); otherwise they stay pending
+		wantCalls   int      // EmbedOne calls in all, when fixed
+	}{
+		{name: "halved_piece_given_up", texts: []string{a, b, cc, d, e, f}, done: true, wantCalls: 3},
+		{name: "given_up_after_answered_resend", answerFirst: true, texts: []string{a, b}, done: true, wantCalls: 3},
+		{name: "refusing_every_request_no_resend", refuseAll: true, texts: []string{a, b}},
+		{name: "refusing_after_answer_resend_refused", answerFirst: true, refuseAll: true, texts: []string{a, b}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newChunkHarness(t)
+			clk := newFakeClock()
+			refusing := c.refuseAll && !c.answerFirst
+			emb := &slowEmbedder{Embedder: h.emb, clock: clk, fail: func(text string) error {
+				if refusing || strings.Contains(text, testkit.ChunkTextA) {
+					return embedRejected(413)
+				}
+				return nil
+			}}
+			w := newPolicyChunkWorker(t, h, worker.ChunkOptions{Embedder: emb, Clock: clk})
+			answered := 0
+			if c.answerFirst {
+				answered = len(h.seedChunkSequence(laterConversation(0)))
+				drainClaims(t, h.ctx, w, answered)
+				refusing = c.refuseAll
+			}
+			specs := make([]testkit.ChunkMsgSpec, len(c.texts))
+			for i, text := range c.texts {
+				specs[i] = testkit.ChunkMsgSpec{Author: testkit.ChunkAuthorAlpha, Text: text, OffsetFromBase: 10*time.Hour + time.Duration(i)*time.Minute}
+			}
+			conv := h.seedChunkSequence(specs)
+
+			drainClaims(t, h.ctx, w, 10*len(conv))
+
+			want := store.PendingCounts{Pending: len(conv), Done: answered}
+			if c.done {
+				want = store.PendingCounts{Done: answered + len(conv)}
+			}
+			if got := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk); got != want {
+				t.Fatalf("pending_chunk counts = %+v, want %+v", got, want)
+			}
+			if c.wantCalls > 0 && emb.calls() != c.wantCalls {
+				t.Fatalf("EmbedOne calls = %d, want %d", emb.calls(), c.wantCalls)
+			}
+			if c.answerFirst {
+				if got := emb.callsWith(testkit.ChunkTextD); got != 2 {
+					t.Fatalf("sends of the answered chunk text = %d, want 2 (its own and the re-send)", got)
+				}
+			}
+			rec := testkit.ReadGateRecord(t, h.gate)
+			batches := assertGatedOneByOne(t, rec, embedgate.ProducerChunk, emb.calls(), true)
+			if got := emb.calls(); got != len(batches) {
+				t.Fatalf("EmbedOne calls = %d, admitted batches = %d; want equal", got, len(batches))
+			}
+		})
+	}
+}
+
+// TestChunkWorker_Gate_HeldBehindTopicWork holds the chunk-text embed
+// at the gate behind a synthetic Topic work batch in flight. While
+// held: the row is claimed, the span's stretch is open, the embedder
+// has not been called, nothing is written, and a second store handle's
+// write commits, so the waiting worker holds no database lock. Once the
+// Topic work batch completes, the embed is admitted and the chunk row,
+// its embedding and its summary enqueue are written as before.
+func TestChunkWorker_Gate_HeldBehindTopicWork(t *testing.T) {
+	h := newChunkHarness(t)
+	emb := &slowEmbedder{Embedder: h.emb, clock: newFakeClock(), fail: acceptAll}
+	w := newPolicyChunkWorker(t, h, worker.ChunkOptions{Embedder: emb, Clock: newFakeClock()})
+	items := h.seedChunkSequence([]testkit.ChunkMsgSpec{
+		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0},
+		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: 2 * time.Minute},
+	})
+	topic := admitTopicWork(t, h.gate)
+	drained := drainInBackground(t, w)
+
+	testkit.WaitGateWaiting(t, h.gate, "the chunk-text embed waiting behind Topic work", func(c embedgate.WaitCounts) bool {
+		return c.Message == 1
+	})
+	if got := emb.calls(); got != 0 {
+		t.Fatalf("EmbedOne calls while held = %d, want 0", got)
+	}
+	if got := h.countChunks(); got != 0 {
+		t.Fatalf("chunks while held = %d, want 0", got)
+	}
+	if got, want := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk), (store.PendingCounts{Pending: 1, InProgress: 1}); got != want {
+		t.Fatalf("pending_chunk counts while held = %+v, want %+v", got, want)
+	}
+	if rec := testkit.ReadGateRecord(t, h.gate); len(rec.Stretches) != 1 || !rec.Stretches[0].Open() {
+		t.Fatalf("stretches while held = %+v, want the span's one, open", rec.Stretches)
+	}
+	assertSecondHandleWrites(t, h.dir, coretype.PendingEmbed)
+
+	topic.Complete(t)
+	r := waitDrained(t, drained)
+
+	if r.err != nil || r.stats != (worker.Stats{Processed: len(items)}) {
+		t.Fatalf("Drain = (%+v, %v), want ({Processed:%d}, nil)", r.stats, r.err, len(items))
+	}
+	assertScopeChunks(t, h, testkit.ChunkFixtureScope, [][]int64{itemIDs(items)})
+	if has, err := h.store.HasEmbedding(h.ctx, store.EmbeddingKindChunk, h.listChunks()[0].ID); err != nil || !has {
+		t.Fatalf("chunk embedding after the gate admitted it: has=%v err=%v", has, err)
+	}
+	assertSummaryEnqueuedForChunk(t, h)
+	if got, want := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk), (store.PendingCounts{Done: len(items)}); got != want {
+		t.Fatalf("pending_chunk counts = %+v, want %+v", got, want)
+	}
+	if got := emb.calls(); got != 1 {
+		t.Fatalf("EmbedOne calls = %d, want 1", got)
+	}
+	assertGatedOneByOne(t, testkit.ReadGateRecord(t, h.gate), embedgate.ProducerChunk, 1, true)
+}
+
+// TestChunkWorker_Gate_StopWhileHeld stops the started worker while a
+// chunk-text embed is held at the gate, the way serve does: the run
+// context is cancelled, then Stop is called. Stop returns within the
+// package's stop bound, the span's stretch has ended with no batch
+// admitted, the embedder was never called, nothing was written, and
+// every row is pending again.
+func TestChunkWorker_Gate_StopWhileHeld(t *testing.T) {
+	h := newChunkHarness(t)
+	topic := admitTopicWork(t, h.gate)
+	defer topic.Complete(t)
+	items := h.seedChunkSequence([]testkit.ChunkMsgSpec{
+		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0},
+		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: 2 * time.Minute},
+	})
+	emb := &slowEmbedder{Embedder: h.emb, clock: newFakeClock(), fail: acceptAll}
+	w := newPolicyChunkWorker(t, h, worker.ChunkOptions{
+		Embedder:     emb,
+		Clock:        worker.RealClock{},
+		PoolSize:     1,
+		PollInterval: 10 * time.Millisecond,
+	})
+	ctx, cancelRun := context.WithCancel(h.ctx)
+	if err := w.Start(ctx); err != nil {
+		cancelRun()
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		cancelRun()
+		stopCtx, cancel := context.WithTimeout(context.Background(), gateStopBound)
+		defer cancel()
+		_ = w.Stop(stopCtx)
+	})
+
+	testkit.WaitGateWaiting(t, h.gate, "the chunk-text embed waiting behind Topic work", func(c embedgate.WaitCounts) bool {
+		return c.Message == 1
+	})
+	cancelRun()
+	stopCtx, cancel := context.WithTimeout(context.Background(), gateStopBound)
+	defer cancel()
+	if err := w.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop while held at the gate: %v", err)
+	}
+
+	if got, want := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk), (store.PendingCounts{Pending: len(items)}); got != want {
+		t.Fatalf("pending_chunk counts after Stop = %+v, want %+v", got, want)
+	}
+	if got := h.countChunks(); got != 0 {
+		t.Fatalf("chunks = %d, want 0", got)
+	}
+	if got := emb.calls(); got != 0 {
+		t.Fatalf("EmbedOne calls = %d, want 0", got)
+	}
+	if got := h.gate.Waiting(); got.Total() != 0 {
+		t.Fatalf("gate waiting after Stop = %+v, want nothing", got)
+	}
+	assertGatedOneByOne(t, testkit.ReadGateRecord(t, h.gate), embedgate.ProducerChunk, 1, false)
+}
