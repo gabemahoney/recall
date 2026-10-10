@@ -1348,12 +1348,14 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 // (237ea59) database, a pre-latch (version 8) database, a database
 // before the thread-key index (version 10), one before the thread
 // state (version 11), one before request accounting (version 12), one
-// before the list warning (version 13) and one before Topics (version
-// 14), each with a row in every table it holds, open through Open and
-// reach the latest version with exactly a fresh database's tables,
-// every row, rowid, AUTOINCREMENT counter and schema object intact (no
-// table rebuilt; at version 11 the thread-key index too; the vec0
-// tables read by key with their rowids shadow), and the enforcement
+// before the list warning (version 13), one before Topics (version 14)
+// and one before the Topic query-log companion table (version 15, every
+// 015 table populated), each with a row in every table it holds, open
+// through Open and reach the latest version with exactly a fresh
+// database's tables, every row, rowid, AUTOINCREMENT counter and schema
+// object intact (no table rebuilt, query_log included; at version 11
+// the thread-key index too; the vec0 tables read by key with their
+// rowids shadow), and the enforcement
 // latch as it was: unset when the database predates it, its row kept
 // when set. A reopen is a no-op.
 func TestSchema_ForwardMigration(t *testing.T) {
@@ -1373,6 +1375,7 @@ func TestSchema_ForwardMigration(t *testing.T) {
 		{"pre-request-accounting database (version 12)", cs013Version - 1, csPreAccountingTables(), csSeedPreAccounting, true},
 		{"pre-list-warning database (version 13)", cs014Version - 1, csPreListWarningTables(), csSeedPreListWarning, true},
 		{"pre-topics database (version 14)", cs015Version - 1, csPreTopicsTables(), csSeedPreTopics, true},
+		{"pre-topic-query-log database (version 15)", cs016Version - 1, csPreTopicQueryLogTables(), csSeedPreTopicQueryLog, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2622,6 +2625,13 @@ func TestSchema011Onward_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 			"the embedding facts follow SR-10.7 and SR-11",
 			"pass progress belongs to the note or list it was made for",
 		}},
+		{"016_topic_query_log.sql", []string{
+			"a companion row is written only in the same transaction as its query_log row",
+			"operation is a Topic tool name without the recall_ prefix",
+			"topic_params_json holds only key, into_key, from_key and aliases, as submitted",
+			"message rows have no companion row",
+			"query_log rows are never deleted",
+		}},
 	}
 	ms, err := loadMigrations()
 	if err != nil {
@@ -3693,6 +3703,181 @@ func TestSchema015_RerunIsIdempotent(t *testing.T) {
 		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
 	}
 	after := csTakeSnapshot(t, s2.DB(), cs015Tables)
+	csAssertPreserved(t, before, after)
+	for key := range after.master {
+		if _, ok := before.master[key]; !ok {
+			t.Errorf("schema object %q added by the re-run", key)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------
+// Migration 016 (the Topic query-log companion table) — SR-13.1 (part:
+// the schema), SR-15.1 (part: query_log's columns unchanged),
+// Resolution 34.
+//
+// Here: the one table and the one (automatic) index 016 adds and
+// nothing else, with exactly its columns, its unique reference and its
+// foreign key to query_log (no action), no trigger and no row; every
+// constraint 016's header lists as schema-enforced, and a not-refused
+// case for each unenforced entry rows can exercise; a re-run over 016's
+// own objects. The forward migration from version 15 is
+// TestSchema_ForwardMigration (query_log's schema entry and rows byte-
+// identical there), query_log's columns TestSchema005_QueryLogColumns,
+// the header entries
+// TestSchema011Onward_HeadersDocumentUnenforcedConstraints. Not here:
+// writing companion rows and reading them back (Epic 20's).
+// ---------------------------------------------------------------------
+
+// The version and table 016 adds.
+const (
+	cs016Version = 16
+	cs016Table   = "topic_query_log"
+)
+
+// cs016Insert writes one companion row.
+const cs016Insert = `INSERT INTO topic_query_log (query_log_id, operation, topic_params_json) VALUES (?, ?, ?)`
+
+// csPreTopicQueryLogTables lists every non-shadow table a version-15
+// database holds.
+func csPreTopicQueryLogTables() []string {
+	tables := append(csPreTopicsTables(), cs015Tables...)
+	sort.Strings(tables)
+	return tables
+}
+
+// csSeedPreTopicQueryLog writes at least one row into every table of a
+// version-15 database through raw SQL.
+func csSeedPreTopicQueryLog(t *testing.T, db *sql.DB) {
+	t.Helper()
+	csSeedPreTopics(t, db)
+	cs015Seed(t, db)
+}
+
+// TestSchema016_FreshMigrate covers 016 over a version-15 database: it
+// adds exactly the companion table and its UNIQUE constraint's index,
+// and no other schema object; the table has exactly its documented
+// columns, no declared primary key, one foreign key (query_log_id to
+// query_log.id, no ON DELETE or ON UPDATE action), the unique
+// query_log_id as its only index, no trigger and no row; and
+// user_version is the latest.
+func TestSchema016_FreshMigrate(t *testing.T) {
+	dir := t.TempDir()
+	at15 := rawOpenMigratedTo(t, dir, cs016Version-1)
+	before := csTakeSnapshot(t, at15, nil)
+	if err := at15.Close(); err != nil {
+		t.Fatalf("close version-15 db: %v", err)
+	}
+	s := openStoreBAt(t, dir)
+	defer s.Close()
+	db := s.DB()
+
+	var added []string
+	for key := range csTakeSnapshot(t, db, nil).master {
+		if _, ok := before.master[key]; !ok {
+			added = append(added, key)
+		}
+	}
+	sort.Strings(added)
+	if want := []string{"index sqlite_autoindex_topic_query_log_1", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
+		t.Errorf("schema objects 016 added %v, want exactly %v", added, want)
+	}
+
+	if got, want := columnNames(t, db, cs016Table), []string{"operation", "query_log_id", "topic_params_json"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s columns %v, want %v", cs016Table, got, want)
+	}
+	if pk := csDumpRows(t, db, `SELECT name FROM pragma_table_info('`+cs016Table+`') WHERE pk > 0`); len(pk) != 0 {
+		t.Errorf("%s primary key %v, want none declared", cs016Table, pk)
+	}
+	fks := csDumpRows(t, db, `SELECT "from", "table", "to", on_update, on_delete FROM pragma_foreign_key_list('`+cs016Table+`')`)
+	if want := [][]any{{"query_log_id", "query_log", "id", "NO ACTION", "NO ACTION"}}; !reflect.DeepEqual(fks, want) {
+		t.Errorf("%s foreign keys %v, want %v", cs016Table, fks, want)
+	}
+	idx := csDumpRows(t, db, `SELECT name, "unique", partial FROM pragma_index_list('`+cs016Table+`')`)
+	if want := [][]any{{"sqlite_autoindex_topic_query_log_1", int64(1), int64(0)}}; !reflect.DeepEqual(idx, want) {
+		t.Errorf("%s indexes %v, want %v", cs016Table, idx, want)
+	} else if keys := csIndexKeys(t, db, "sqlite_autoindex_topic_query_log_1"); !reflect.DeepEqual(keys, []string{"query_log_id"}) {
+		t.Errorf("%s unique index keys %v, want [query_log_id]", cs016Table, keys)
+	}
+	if n := roCount(t, db, cs016Table); n != 0 {
+		t.Errorf("%s holds %d rows, want 0", cs016Table, n)
+	}
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema016_Constraints covers what 016's header lists as
+// schema-enforced (one companion row per query_log row; a companion row
+// only for an existing query_log row, which then cannot be deleted or
+// renumbered; every column NOT NULL; operation non-empty text) and,
+// for each DELIBERATELY UNENFORCED CONSTRAINT entry rows can exercise,
+// that the schema does not refuse a row breaking it.
+func TestSchema016_Constraints(t *testing.T) {
+	db := openStoreB(t).DB()
+	topicRow := insertQueryLog(t, db, "req-topic-1", "mcp")
+	otherRow := insertQueryLog(t, db, "req-topic-2", "mcp")
+	messageRow := insertQueryLog(t, db, "req-message-1", "cli")
+	csExec(t, db, `INSERT INTO query_results (query_log_id, rank, item_id, score) VALUES (?, 1, 1, 0.5)`, messageRow)
+	csExec(t, db, cs016Insert, topicRow, "topic_add", `{"key":"Schema Topic Alpha"}`)
+	missing := messageRow + 100
+	const fk = "FOREIGN KEY constraint failed"
+	const ck = "CHECK constraint failed: typeof(operation) = 'text' AND operation <> ''"
+	nn := "NOT NULL constraint failed: " + cs016Table + "."
+	csRunCases(t, db, []csCase{
+		// Schema-enforced.
+		{"a companion row for another query_log row", cs016Insert, []any{otherRow, "topic_list", `{}`}, ""},
+		{"a second companion row for one query_log row", cs016Insert, []any{topicRow, "topic_get", `{}`},
+			"UNIQUE constraint failed: topic_query_log.query_log_id"},
+		{"a companion row with no query_log row", cs016Insert, []any{missing, "topic_add", `{}`}, fk},
+		{"a query_log row with a companion row deleted", `DELETE FROM query_log WHERE id = ?`, []any{topicRow}, fk},
+		{"a query_log row with a companion row renumbered", `UPDATE query_log SET id = ? WHERE id = ?`, []any{missing, topicRow}, fk},
+		{"no query_log row", cs016Insert, []any{nil, "topic_add", `{}`}, nn + "query_log_id"},
+		{"no operation", cs016Insert, []any{otherRow, nil, `{}`}, nn + "operation"},
+		{"no parameters", cs016Insert, []any{otherRow, "topic_add", nil}, nn + "topic_params_json"},
+		{"an empty operation", cs016Insert, []any{otherRow, "", `{}`}, ck},
+		{"an operation stored as a blob", cs016Insert, []any{otherRow, []byte("topic_add"), `{}`}, ck},
+
+		// Deliberately unenforced: not refused by the schema.
+		{"a companion row written after its query_log row's transaction", cs016Insert,
+			[]any{otherRow, "topic_add", `{"key":"Schema Topic Beta"}`}, ""},
+		{"a companion row updated", `UPDATE topic_query_log SET operation = 'topic_remove' WHERE query_log_id = ?`, []any{topicRow}, ""},
+		{"a companion row deleted", `DELETE FROM topic_query_log WHERE query_log_id = ?`, []any{topicRow}, ""},
+		{"an operation with the recall_ prefix", cs016Insert, []any{otherRow, "recall_topic_add", `{}`}, ""},
+		{"an operation that is no Topic tool", cs016Insert, []any{otherRow, "search", `{}`}, ""},
+		{"parameters that are not JSON", cs016Insert, []any{otherRow, "topic_add", "not json"}, ""},
+		{"parameters that are a JSON array", cs016Insert, []any{otherRow, "topic_add", `["Schema Topic Beta"]`}, ""},
+		{"parameters holding values and the owner", cs016Insert,
+			[]any{otherRow, "topic_add", `{"key":"Schema Topic Beta","values":["schema value one"],"owner":"` + csPoster + `"}`}, ""},
+		{"a companion row on a message row (one with query_results rows)", cs016Insert, []any{messageRow, "topic_get", `{}`}, ""},
+		{"a query_log row with no companion row deleted", `DELETE FROM query_log WHERE id = ?`, []any{otherRow}, ""},
+	})
+}
+
+// TestSchema016_RerunIsIdempotent covers a re-run of 016 over its own
+// objects: a database holding a query_log row and its companion row
+// (raw SQL), whose user_version was set back to 15, reopens with both
+// tables' rows and every sqlite_master entry (same SQL and root page)
+// unchanged, and no object added.
+func TestSchema016_RerunIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	s1 := openStoreBAt(t, dir)
+	db := s1.DB()
+	logID := insertQueryLog(t, db, "req-topic-rerun", "mcp")
+	csExec(t, db, cs016Insert, logID, "topic_alias_add", `{"aliases":["Alpha Alias"],"key":"Schema Topic Alpha"}`)
+	csExec(t, db, fmt.Sprintf(`PRAGMA user_version = %d`, cs016Version-1))
+	tables := []string{"query_log", cs016Table}
+	before := csTakeSnapshot(t, db, tables)
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
+	}
+	after := csTakeSnapshot(t, s2.DB(), tables)
 	csAssertPreserved(t, before, after)
 	for key := range after.master {
 		if _, ok := before.master[key]; !ok {

@@ -807,6 +807,11 @@ and
 holds the Topic store, which is not connector state. Its header
 documents the Topic schema, its indexes and the constraints it
 deliberately leaves unenforced.
+[`016_topic_query_log.sql`](../../internal/store/migrations/016_topic_query_log.sql)
+adds `topic_query_log`, the Topic query-log companion table, which is
+not connector state either. It is one new table, at most one row per
+`query_log` row; `query_log` itself is unchanged. Its header documents
+the table and the constraints it deliberately leaves unenforced.
 `internal/store/schema_test.go` pins this. Each migration's header
 lists which rules the schema enforces and which it deliberately leaves
 to the application. Read the headers for the full set; this section

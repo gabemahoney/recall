@@ -1,0 +1,114 @@
+-- 016_topic_query_log.sql — the Topic query-log companion table (SR-13.1,
+-- SR-13.2, SR-15.1; Resolution 34).
+--
+-- One new table. No existing table, index or trigger is changed: query_log
+-- (005) gains no column, and every existing row keeps its bytes.
+--
+--   topic_query_log  one row per Topic query_log row: the Topic facts of
+--                    that row, which query_log has no column for.
+--
+-- # Why
+--
+-- With the query log on, every Topic call that passes the caller-identity
+-- check writes one query_log row (SR-13.1). The Topic facts of that row,
+-- the operation and the keys and aliases as submitted, go in a companion
+-- row here rather than in new query_log columns, so query_log's columns
+-- and every message row stay byte-identical and a re-run of this
+-- migration stays a no-op (Resolution 34, SR-15.1). A query_log row with
+-- a companion row is a Topic row; every other row is a message query.
+-- The table is a log table: the secrets-exposure check searches it like
+-- query_log, so a secret pasted as a key or alias is found as one pasted
+-- as query text is. This migration is never edited once merged; a later
+-- need takes a new forward migration.
+--
+--   query_log_id       the query_log row (query_log.id) the companion row
+--                      belongs to, as query_results.query_log_id references
+--                      it (005).
+--   operation          the Topic operation: the MCP tool name without the
+--                      recall_ prefix, for example topic_add.
+--   topic_params_json  the call's key, into_key, from_key and aliases as
+--                      submitted, as a JSON object under those names,
+--                      omitting any not submitted: {} when the call
+--                      submitted none of them (a cursor continuation) or
+--                      records none (a call refused at the per-call limit).
+--
+-- # Enforced by the schema
+--
+--   • query_log_id is required and references query_log(id). Foreign keys
+--     are ON for every store connection, so a companion row without its
+--     query_log row is refused. The foreign key has no ON DELETE or ON
+--     UPDATE action and the table has no trigger: a query_log row that has
+--     a companion row cannot be deleted, and nothing is changed or removed
+--     behind the writer's back.
+--   • query_log_id is UNIQUE: at most one companion row per query_log row.
+--   • operation is required, non-empty text.
+--   • topic_params_json is required (NOT NULL). Every Topic row has
+--     parameters, {} at the least.
+--
+-- # Index
+--
+--   UNIQUE (query_log_id)  its automatic index serves every lookup the
+--                          table has: a query_log row's companion row (the
+--                          join that tells Topic rows from message rows
+--                          and reads them back), the per-row uniqueness and
+--                          the foreign-key check on query_log. The
+--                          secrets-exposure check reads the whole table
+--                          (store.ScanLogTable), which needs no index. No
+--                          other index is created.
+--
+-- # DELIBERATELY UNENFORCED CONSTRAINTS (application-enforced)
+--
+-- The Topic query-log write swallows failures (SR-13.1), so a constraint
+-- that refused a row would drop it silently. The rules below are kept by
+-- the one writer, the store's Topic query-log insert behind core's Topic
+-- logging step, rather than by CHECKs that could lose a row.
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: a companion row is written only in
+-- the same transaction as its query_log row, never on its own and never
+-- later (SR-13.1). The insert writes both rows in one transaction, so a
+-- failure of either leaves neither. Nothing updates or deletes a
+-- companion row.
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: operation is a Topic tool name
+-- without the recall_ prefix (for example topic_add), one of the Topic
+-- operations core defines. A CHECK listing them would need a new
+-- migration for every operation a later change adds.
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: topic_params_json holds only key,
+-- into_key, from_key and aliases, as submitted (SR-13.1), and never
+-- values, owner text, cursor text or the declaration (SR-13.2). It is a
+-- JSON object written by the standard JSON encoder with HTML escaping
+-- off, so a key or alias that is valid UTF-8 appears byte for byte; an
+-- invalid byte is written as U+FFFD, in the log only. No json_valid CHECK
+-- is defined: the encoder always writes valid JSON, and a CHECK could
+-- only drop a row.
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: message rows have no companion row
+-- (SR-13.1, SR-15.1): only the Topic path writes this table, and the
+-- message path (QueryPage and the access refusal row) never does. Topic
+-- rows, in turn, have no query_results rows. Nothing ties a companion row
+-- to a query_log row's other columns, so the schema cannot tell a message
+-- row from a Topic row except by this table.
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: query_log rows are never deleted.
+-- No recall path deletes them (query_results references them the same
+-- way), so the foreign key, which has no ON DELETE action, never refuses
+-- a deletion in practice and the companion row lives as long as its
+-- query_log row.
+--
+-- # Re-running
+--
+-- The table is created IF NOT EXISTS, and its only index is the UNIQUE
+-- constraint's own, so running this migration again over its own objects
+-- (a database whose user_version was set back below 16) leaves the same
+-- schema and rows.
+
+------------------------------------------------------------------------
+-- Topic query-log companion rows (SR-13.1; Resolution 34)
+------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS topic_query_log (
+    query_log_id       INTEGER NOT NULL UNIQUE REFERENCES query_log(id),  -- the Topic row
+    operation          TEXT    NOT NULL,                                  -- tool name without recall_
+    topic_params_json  TEXT    NOT NULL,                                  -- key, into_key, from_key, aliases
+    CHECK (typeof(operation) = 'text' AND operation <> '')
+);
