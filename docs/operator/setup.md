@@ -447,15 +447,38 @@ With these caps the chunker uses about 7 GB of RAM in `cpu` mode, or about
 6 GB of its device's memory in a GPU mode.
 
 The `embedder.args` above are the ones to use for TEI's flashless GPU build
-on a 24 GB MIG device. With no `embedder.args`, TEI runs float16 at its
-default `--max-batch-tokens` of 16384, and the embedder died at model
-warm-up with `CUDA_ERROR_INVALID_VALUE`. With `--dtype float32` at 16384
-it ran out of memory (`CUDA_ERROR_OUT_OF_MEMORY`). The three arguments
-together are the combination that passed warm-up; other combinations were
-not tried. `--max-batch-tokens 8192` also caps each input at 8192 tokens:
-TEI truncates longer inputs without telling recall. `--max-batch-requests 1`
-makes TEI embed one request at a time, which lowers throughput. A larger
-device may take a larger batch; the [GPU proof](#gpu-proof) decides.
+on a 24 GB device with the chunker in `cpu` or `dedicated` mode; `shared`
+mode on a 24 GB device takes `"--max-batch-tokens", "4096"` instead (see
+[§5](#5-chunking-sidecar-chunker)). With no `embedder.args`, TEI runs
+float16 at its default `--max-batch-tokens` of 16384, and the embedder died
+at model warm-up with `CUDA_ERROR_INVALID_VALUE`. With `--dtype float32` at
+16384 it ran out of memory (`CUDA_ERROR_OUT_OF_MEMORY`). `--dtype float32`
+and `--max-batch-requests 1` with a `--max-batch-tokens` from 2048 to 8192
+pass warm-up; other combinations were not tried. `--max-batch-requests 1`
+makes TEI embed one request at a time, which lowers throughput.
+
+`--max-batch-tokens` (N) sets the embedder's peak device memory, which
+grows with the square of N. The embedder reaches that peak at warm-up and
+again on every input of N tokens or more, so a memory budget counts the
+peak; at rest it holds about 2.7 GB whatever N is. Measured with the other
+two arguments above:
+
+| `--max-batch-tokens` | Embedder peak |
+|---|---|
+| 2048 | about 3.8 GB |
+| 4096 | about 7 GB |
+| 6144 | about 12 GB |
+| 7168 | about 16 GB |
+| 8192 | about 20 GB, estimated from the rows above |
+
+N also caps each input at N tokens: TEI truncates longer inputs without
+telling recall. Items and queries stay well under 4096 tokens; on one live
+install about 6% of chunks exceed 4096 tokens and about 2% exceed 8192.
+With `--max-batch-requests 1`, N does not slow inputs shorter than N, and
+on that install 4096 embedded about 39% faster overall than 8192, because
+it truncates the longest chunks. On any device, pick N so that its peak
+fits beside whatever else uses the device, such as the chunker in
+`shared` mode.
 
 #### Refusal
 
@@ -630,7 +653,7 @@ states:
 | chunker `not_started` with one of the four embedder device reasons above | `chunker.device_mode` is `dedicated` or `shared`, and the embedder's device cannot be picked for the same reason; the chunker is not placed without it. Fix the cause as for the embedder |
 | chunker `not_started`, `DETAIL` `chunker.device is not listed by nvidia-smi -L; backoff ...` | `dedicated` mode: `nvidia-smi -L` does not list the device `chunker.device` names. The chunker is not run on another device; fix or remove the key, or restore the device |
 | chunker `not_started`, `DETAIL` `chunker.device overlaps the embedder's device; backoff ...` | `dedicated` mode: `chunker.device` is the embedder's device, a MIG device of it, or the GPU it is a MIG device of. Name another device, remove the key, or use `shared` mode |
-| chunker `not_started`, `DETAIL` `nvidia-smi -L lists no GPU or MIG device besides the embedder's; backoff ...` | `dedicated` mode with no `chunker.device`: every listed device overlaps the embedder's. Use `shared` mode on a host with one GPU, or `cpu` mode |
+| chunker `not_started`, `DETAIL` `nvidia-smi -L lists no GPU or MIG device besides the embedder's; backoff ...` | `dedicated` mode with no `chunker.device`: every listed device overlaps the embedder's. Use `shared` mode on a host with one GPU, with the `embedder.args` [§5](#5-chunking-sidecar-chunker) gives for it, or `cpu` mode |
 | A child `stopped` | The child was stopped on purpose; it stays down until the next start |
 
 #### Post-provisioning check
@@ -2895,13 +2918,26 @@ backend, such as Vulkan or SYCL, ignores it, so `cpu` mode cannot keep such
 a build off its GPU.
 
 Use `dedicated` on a host with a second GPU or MIG device, and `shared` on
-a host with one GPU whose memory holds both sidecars. On a 24 GB device
-the embedder with the `embedder.args` from [Config file](#config-file)
-takes about 2.6 GB and the chunker with the caps below about 6 GB, so both
-fit; under full load from
-both at once each slows down, but both keep making progress. On a device
-too small for both, use `cpu`. On a 24 GB MIG device a chunking request
-runs about 30 times faster on the GPU than on the CPU.
+a host with one GPU whose memory holds both sidecars at their peaks: the
+chunker with the caps below holds about 6 GB, and the embedder's peak
+depends on its `--max-batch-tokens` (see [Config file](#config-file)). On a
+24 GB device, `shared` mode takes `"--max-batch-tokens", "4096"` in
+`embedder.args`, with its other two arguments unchanged:
+
+```yaml
+embedder:
+  args: ["--dtype", "float32", "--max-batch-tokens", "4096", "--max-batch-requests", "1"]
+```
+
+Both sidecars together then peak at about 14 GB, measured under full load
+from both at once, and hold about 9 GB at rest. With 8192 the embedder
+alone peaks at about 20 GB and runs out of memory beside the chunker. 4096
+is the measured value to use. 6144 truncates fewer chunks and should also
+fit, at an estimated 19 GB together: the two sidecars' peaks measured
+separately and summed, not measured together. Under full load from both
+at once each slows down, but both keep making progress. On
+a device too small for both, use `cpu`. On a 24 GB MIG device a chunking
+request runs about 30 times faster on the GPU than on the CPU.
 
 A GPU mode never falls back. When no device can be used, the chunker is
 `not_started` with the reason in status (see [Health check](#health-check)),
@@ -3686,6 +3722,9 @@ tag=<tag>
      args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
    ```
 
+   For `shared` on a 24 GB device, also set the embedder's
+   `--max-batch-tokens` to 4096 (see [§5](#5-chunking-sidecar-chunker)).
+
    The supervisor reads its config only at start. Stop it, take the
    "before" reading of the device's memory while the chunker is not
    running, and start it again:
@@ -3845,7 +3884,9 @@ and `nvidia-smi`. All four checks must pass.
    row in the "MIG devices" table, or for a whole GPU its row in the upper
    table) has risen since the "before" reading by roughly those 6 GB in
    `dedicated` mode, and in `shared` mode by the chunker's and the
-   embedder's together, about 9 GB with the documented arguments.
+   embedder's together: about 9 GB at rest, and up to about 14 GB at the
+   embedder's peak with `--max-batch-tokens 4096` (see
+   [§5](#5-chunking-sidecar-chunker)).
 3. **A completion runs.** A short warm-up request prints a number greater
    than 0, the tokens it generated, and the chunker stays `running`:
 
@@ -3859,8 +3900,8 @@ and `nvidia-smi`. All four checks must pass.
 
 With no "before" reading, after a [pod resume](#pod-resume) or a first
 install from the README, check 2's device must use at least roughly 6 GB
-for the chunker, about 9 GB with the embedder in `shared` mode; the other
-checks are unchanged.
+for the chunker, about 9 GB at rest with the embedder in `shared` mode;
+the other checks are unchanged.
 
 ### Provisioning rules
 

@@ -674,10 +674,19 @@ steps and the allowlist contents are in the operator guide's
     was relaunched since.
   - **Co-residence, not turn-taking.** In `shared` mode both sidecars stay
     resident and run concurrently; nothing arbitrates between them or
-    swaps either out. Rationale: measured on a 24 GB MIG device, the
-    embedder (about 2.6 GB) and the chunker (about 6 GB) fit together, and
-    under full concurrent load both kept making progress with no errors,
-    each slower than alone. A device too small for both is the operator's
+    swaps either out. Rationale: both fit when the device holds the
+    embedder's peak plus the chunker's steady 6 GB. TEI's peak grows with
+    the square of its `--max-batch-tokens` and recurs at warm-up and on
+    every input of that many tokens or more. Measured on a 24 GB MIG
+    device with the embedder at `--max-batch-tokens 4096`, the pair peaked
+    at about 14 GB under full
+    concurrent load, both kept making progress with no errors, and each
+    ran slower than alone. At 8192, the documented value when the
+    embedder has its device to itself, the embedder alone peaks at about
+    20 GB and the pair does not fit. So the fit is the operator's
+    `embedder.args`, not supervisor sequencing: starting the chunker only
+    after the embedder's warm-up would not help, since the next long input
+    reaches the same peak. A device too small for both is the operator's
     cue for `dedicated` or `cpu`.
   - **Fails closed.** A nil chunker device resolver in the Go API runs no
     program and refuses every GPU-mode chunker launch with
