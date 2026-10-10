@@ -137,9 +137,11 @@ import (
 )
 
 const (
-	// neverExposedTimeout bounds the serve test: its serves (the Slack
-	// token part restarts its own three times) and their surface calls. The membership reads' serve bounds each of its steps
-	// with its own membershipStepCtx.
+	// neverExposedTimeout bounds one step of the serve test on one
+	// context (neverExposedContext): a deployment's serve work (the Slack
+	// token part restarts its own three times) or one battery step, and
+	// their surface calls. The membership reads' serve bounds each of its
+	// steps with its own membershipStepCtx.
 	neverExposedTimeout = 5 * time.Minute
 
 	// neverExposedRejectionTimeout bounds one flag-rejection run, which
@@ -161,6 +163,21 @@ const (
 	// deployments: the gate refuses before the item is resolved.
 	neverExposedItemID = 1
 )
+
+// neverExposedContext is a context with a deadline neverExposedTimeout
+// from now, for the serve work t runs next, cancelled when t ends. A
+// parallel subtest waits for a free slot after its parent's body returns,
+// and a t.Run whose subtests are parallel returns only once they have all
+// run, so a deadline set before either wait runs down while the test does
+// nothing (b.h7h). A parallel subtest therefore takes its own right after
+// t.Parallel, and a step after a t.Run with parallel subtests takes a new
+// one.
+func neverExposedContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), neverExposedTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}
 
 // neverExposedValues are every secret and declared value of one test,
 // each generated at run time.
@@ -495,7 +512,8 @@ type neverExposedDeployment struct {
 
 // driveBattery runs every operation of the file comment's battery
 // against d on both surfaces and sweeps every output as it comes back.
-func driveBattery(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, d neverExposedDeployment) {
+// Each subtest takes its own context once it runs (neverExposedContext).
+func driveBattery(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d neverExposedDeployment) {
 	t.Helper()
 	srv := d.srv
 	callers := neverExposedCallers(v, d.fileSecret, d.adminEnabled)
@@ -509,12 +527,13 @@ func driveBattery(t *testing.T, ctx context.Context, sw *neverExposedSweep, v ne
 		for _, c := range callers {
 			t.Run(c.name, func(t *testing.T) {
 				t.Parallel()
-				driveCaller(t, ctx, sw, v, d, c)
+				driveCaller(t, neverExposedContext(t), sw, v, d, c)
 			})
 		}
 	})
 
 	t.Run("one session, header changes between calls", func(t *testing.T) {
+		ctx := neverExposedContext(t)
 		admin := testkit.CallerEnv(v.callerVar, d.fileSecret.Reveal())
 		session, err := testkit.DialMCPHTTPCaller(ctx, srv.MCPURL, admin)
 		if err != nil {
@@ -543,6 +562,7 @@ func driveBattery(t *testing.T, ctx context.Context, sw *neverExposedSweep, v ne
 	})
 
 	t.Run("flag rejections with run-time values", func(t *testing.T) {
+		ctx := neverExposedContext(t)
 		// The declaration flags themselves are the subject here, and no
 		// runner can carry two declarations or declare on serve, so the
 		// argv is built by hand. The secret is only ever in the named
@@ -592,6 +612,7 @@ func driveBattery(t *testing.T, ctx context.Context, sw *neverExposedSweep, v ne
 	})
 
 	t.Run("status on both surfaces", func(t *testing.T) {
+		ctx := neverExposedContext(t)
 		// Each surface on its own: the connector instance's health may
 		// change between the two reads, so no field-by-field comparison.
 		cliStatus, err := testkit.RunCLIStatus(ctx, srv)
@@ -775,9 +796,12 @@ func sweepPosterReads(t *testing.T, ctx context.Context, sw *neverExposedSweep, 
 // each declared read to equal the undeclared one on its surface: poster
 // records are open, whatever the declaration. Each k=0 rejection must
 // write an invocation_log row, so the table sweep sees each declared
-// invocation's recorded input.
-func driveLookup(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, srv *testkit.ServeHarness) {
+// invocation's recorded input. The undeclared reads, each declaration
+// and the final count each take their own context once they run
+// (neverExposedContext).
+func driveLookup(t *testing.T, sw *neverExposedSweep, v neverExposedValues, srv *testkit.ServeHarness) {
 	t.Helper()
+	ctx := neverExposedContext(t)
 	surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
 	callers := neverExposedCallers(v, v.admin, true)
 	invBefore := invocationRows(t, ctx, srv.StateDir)
@@ -808,6 +832,7 @@ func driveLookup(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 		for _, c := range callers {
 			t.Run(c.name, func(t *testing.T) {
 				t.Parallel()
+				ctx := neverExposedContext(t)
 				for _, surface := range surfaces {
 					got := sweepPosterReads(t, ctx, sw, srv, neverExposedLookupReads(), surface, c.name, c.caller)
 					if !slices.Equal(slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(baseline[surface]))) {
@@ -831,7 +856,7 @@ func driveLookup(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 
 	// One k=0 rejection on each surface with no declaration and per
 	// declaration; every other read succeeds and writes no row.
-	if got, want := invocationRows(t, ctx, srv.StateDir)-invBefore, len(surfaces)*(1+len(callers)); got != want {
+	if got, want := invocationRows(t, neverExposedContext(t), srv.StateDir)-invBefore, len(surfaces)*(1+len(callers)); got != want {
 		t.Errorf("the lookup reads wrote %d invocation_log rows; want %d (one per k=0 rejection)", got, want)
 	}
 }
@@ -1269,14 +1294,13 @@ func driveSlackToken(t *testing.T, ctx context.Context, sw *neverExposedSweep, v
 // has its own serve, state directory and secrets file, and every
 // invocation_log count is taken within one deployment. They share the
 // run-time values and the sweep, so each deployment's sweep looks for
-// every value of the test, as before.
+// every value of the test, as before. The deployments wait for a free
+// slot after this function returns, so each takes its own deadlines once
+// it runs, a new one after each group of parallel subtests
+// (neverExposedContext, b.h7h).
 func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 	t.Parallel()
 	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
-	ctx, cancel := context.WithTimeout(context.Background(), neverExposedTimeout)
-	// Cleanups run after the parallel subtests; a deferred cancel would
-	// run before them.
-	t.Cleanup(cancel)
 	v := newNeverExposedValues(t)
 	sw := &neverExposedSweep{values: v.all()}
 	t.Cleanup(func() {
@@ -1296,10 +1320,11 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 			adminState: testkit.StatusAdminSecretPresent,
 			target:     testkit.RefusalAnnotate{ItemID: item.ID},
 		}
-		driveBattery(t, ctx, sw, v, d)
-		t.Run("stdio bridge", func(t *testing.T) { driveBridge(t, ctx, sw, v, srv) })
+		driveBattery(t, sw, v, d)
+		t.Run("stdio bridge", func(t *testing.T) { driveBridge(t, neverExposedContext(t), sw, v, srv) })
 
 		t.Run("file chmodded 0644", func(t *testing.T) {
+			ctx := neverExposedContext(t)
 			if err := os.Chmod(srv.Secrets.Path, chmodRejectedMode); err != nil {
 				t.Fatalf("chmod: %v", err)
 			}
@@ -1332,6 +1357,7 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 				// harness and reads nothing another variant writes.
 				t.Run(variant.String(), func(t *testing.T) {
 					t.Parallel()
+					ctx := neverExposedContext(t)
 					w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{Variant: variant, AdminSecret: v.rejected})
 					positiveControl(t, variant.String()+" secrets file", w.Path, v.rejected)
 					cliEnv := append(append([]string(nil), env...), w.Env...)
@@ -1361,7 +1387,7 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 			}
 		})
 
-		q, r, res, inv := sweepDeployment(t, ctx, sw, "present", d)
+		q, r, res, inv := sweepDeployment(t, neverExposedContext(t), sw, "present", d)
 		if q == 0 || r == 0 || res == 0 || inv == 0 {
 			t.Errorf("present: query_log %d rows (%d refused), query_results %d, invocation_log %d; want each non-zero so the table sweep is not vacuous", q, r, res, inv)
 		}
@@ -1384,8 +1410,8 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 				srv: srv, fileSecret: sc.secret, adminState: sc.state,
 				target: testkit.RefusalAnnotate{ItemID: neverExposedItemID},
 			}
-			driveBattery(t, ctx, sw, v, d)
-			q, r, _, inv := sweepDeployment(t, ctx, sw, sc.name, d)
+			driveBattery(t, sw, v, d)
+			q, r, _, inv := sweepDeployment(t, neverExposedContext(t), sw, sc.name, d)
 			if r == 0 || inv == 0 {
 				t.Errorf("%s: %d refused query_log rows, %d invocation_log rows; want both non-zero", sc.name, r, inv)
 			}
@@ -1397,9 +1423,9 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		t.Parallel()
 		st := testkit.PrepareNameLookupState(t, testkit.NameLookupTwinSet)
 		srv := startNeverExposedServe(t, env, st.StateDir, testkit.SecretsFixture{AdminSecret: v.admin})
-		driveLookup(t, ctx, sw, v, srv)
+		driveLookup(t, sw, v, srv)
 		d := neverExposedDeployment{srv: srv, fileSecret: v.admin}
-		q, _, _, inv := sweepDeployment(t, ctx, sw, "poster lookup", d)
+		q, _, _, inv := sweepDeployment(t, neverExposedContext(t), sw, "poster lookup", d)
 		if inv == 0 {
 			t.Errorf("poster lookup: %d invocation_log rows; want non-zero so the table sweep is not vacuous", inv)
 		}
@@ -1408,7 +1434,7 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 
 	t.Run("slack token", func(t *testing.T) {
 		t.Parallel()
-		driveSlackToken(t, ctx, sw, v, env)
+		driveSlackToken(t, neverExposedContext(t), sw, v, env)
 	})
 
 	t.Run("membership reads", func(t *testing.T) {

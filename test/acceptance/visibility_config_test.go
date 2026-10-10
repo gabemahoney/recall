@@ -79,23 +79,40 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// visibilityConfigTimeout bounds one test's serves and surface calls.
+// visibilityConfigTimeout bounds the serves and surface calls a test or
+// subtest runs on one context (visContext).
 const visibilityConfigTimeout = 3 * time.Minute
 
-// visSetup returns the connector serve env and a context bounded by
-// visibilityConfigTimeout, cancelled when t and all its subtests (the
-// parallel ones included) are done. The recall binary is built, and the
+// visSetup returns visEnv's env and a visContext for t, for a test
+// whose subtests are all sequential. The recall binary is built, and the
 // env resolved, before the deadline starts, so a cold build never eats
 // into it.
 func visSetup(t *testing.T) ([]string, context.Context) {
+	t.Helper()
+	env := visEnv(t)
+	return env, visContext(t)
+}
+
+// visEnv returns the connector serve env, with the recall binary built.
+func visEnv(t *testing.T) []string {
 	t.Helper()
 	env := connectorServeEnv(t)
 	if _, err := testkit.EnsureRecallBinary(); err != nil {
 		t.Fatalf("testkit.EnsureRecallBinary: %v", err)
 	}
+	return env
+}
+
+// visContext is a context with a deadline visibilityConfigTimeout from
+// now, for the work t runs next, cancelled when t ends. A parallel
+// subtest waits for a free slot after its parent's body returns, so a
+// deadline its parent set runs down while it waits: each parallel
+// subtest takes its own right after t.Parallel (b.h7h).
+func visContext(t *testing.T) context.Context {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), visibilityConfigTimeout)
 	t.Cleanup(cancel)
-	return env, ctx
+	return ctx
 }
 
 // visServeWarning and visCLIWarning are the disabled-mode warning lines
@@ -637,13 +654,15 @@ func assertVisView(t *testing.T, what string, st availability.Status, want visVi
 
 // TestVisibilityConfig_StatusContent: in a connector deployment, status
 // reports the missing file, every invalid file and every invalid pair to
-// every caller, naming the file and key and echoing no value.
+// every caller, naming the file and key and echoing no value. Each case
+// is a parallel subtest on its own visContext.
 func TestVisibilityConfig_StatusContent(t *testing.T) {
 	t.Parallel()
-	env, ctx := visSetup(t)
+	env := visEnv(t)
 
 	t.Run("visibility config missing, both surfaces", func(t *testing.T) {
 		t.Parallel()
+		ctx := visContext(t)
 		srv, err := testkit.StartServe(t, testkit.ServeOptions{
 			StateDir:   t.TempDir(),
 			Env:        env,
@@ -697,6 +716,7 @@ func TestVisibilityConfig_StatusContent(t *testing.T) {
 	for _, f := range testkit.AllVisibilityInvalidFixtures() {
 		t.Run("invalid visibility.yaml "+f.Name, func(t *testing.T) {
 			t.Parallel()
+			ctx := visContext(t)
 			stateDir := t.TempDir()
 			visConnectors(t).Write(t, stateDir)
 			f.Write(t, stateDir)
@@ -712,6 +732,7 @@ func TestVisibilityConfig_StatusContent(t *testing.T) {
 	for _, f := range testkit.AllConfigPairInvalidFixtures() {
 		t.Run("invalid pair "+f.Name, func(t *testing.T) {
 			t.Parallel()
+			ctx := visContext(t)
 			stateDir := t.TempDir()
 			f.Write(t, stateDir)
 			forbidden := append(append([]string(nil), f.Planted...), testkit.ConnectorsPlantSourcePath)

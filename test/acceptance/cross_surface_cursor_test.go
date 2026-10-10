@@ -484,12 +484,16 @@ type cursorBindingSurface struct {
 // serve of the name-lookup fixture's twin set, and the membership
 // cursors by the CLI of a visibility-matrix deployment, as admin, so
 // every cursor is a real surface-issued token.
+//
+// The deadline set here bounds the setup only and ends with this
+// function. Each presentation is a parallel subtest that waits for a free
+// slot after this function returns, so it sets its own deadline once it
+// runs and hands it to the target (b.h7h).
 func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
-	// Cancelled at cleanup, once the parallel subtests are done.
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
-	t.Cleanup(cancel)
+	defer cancel()
 
 	corpus := testkit.Load(t)
 	if err := corpus.Close(); err != nil {
@@ -542,8 +546,8 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 	}
 	// posterTarget presents a cursor to the poster operation op on both
 	// surfaces of the open serve, declaring nothing.
-	posterTarget := func(op testkit.PosterOp) func(t *testing.T, cursor string) map[string]cursorBindingSurface {
-		return func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+	posterTarget := func(op testkit.PosterOp) func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface {
+		return func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface {
 			results, err := testkit.RunPoster(ctx, open, testkit.PosterRequest{Op: op, Cursor: cursor})
 			if err != nil {
 				t.Fatalf("poster %s: %v", op, err)
@@ -560,13 +564,15 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 		op   string
 		tool string
 		// decode is the target operation's codec entry point.
-		decode  func(string) error
-		present func(t *testing.T, cursor string) map[string]cursorBindingSurface
+		decode func(string) error
+		// present presents a cursor to the target on both surfaces, on
+		// the calling subtest's ctx.
+		present func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface
 	}{
 		{
 			op: "query", tool: testkit.MCPQueryToolName,
 			decode: func(c string) error { _, err := core.DecodeCursor(c); return err },
-			present: func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+			present: func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface {
 				results, err := testkit.RunRefusal(ctx, open, queryOp(testkit.SurfaceRequest{Cursor: cursor}))
 				if err != nil {
 					t.Fatalf("query: %v", err)
@@ -607,6 +613,8 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 			}
 			t.Run(issuer.op+" cursor presented to "+target.op, func(t *testing.T) {
 				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
+				defer cancel()
 				derr := target.decode(issuer.cursor)
 				var cerr *core.CursorError
 				if !errors.Is(derr, core.ErrCursorOperation) || !errors.As(derr, &cerr) || !strings.Contains(cerr.Msg, "re-issue") {
@@ -616,7 +624,7 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 					testkit.StatusSurfaceCLI: testkit.CLIRefusalPrefix + "--cursor: " + cerr.Error(),
 					testkit.StatusSurfaceMCP: target.tool + ": cursor: " + cerr.Error(),
 				}
-				got := target.present(t, issuer.cursor)
+				got := target.present(t, ctx, issuer.cursor)
 				for surface, w := range want {
 					g, ok := got[surface]
 					if !ok || !g.rejected || g.payload || g.text != w {

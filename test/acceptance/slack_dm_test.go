@@ -228,21 +228,25 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 // TestSlackDM_ServedRoster serves the prepared roster deployment and
 // runs the AC 2 group and the two-member visibility group over it (see
 // the file comment).
+//
+// Each subtest takes its own deadline once it runs (matrixContext): the
+// groups are parallel subtests that wait for a free slot after this
+// function returns, so a deadline set here would run down while they
+// wait (b.h7h).
 func TestSlackDM_ServedRoster(t *testing.T) {
 	t.Parallel()
-	ctx := matrixContext(t)
 	d := prepareSlackDMDeployment(t)
 
 	t.Run("groups", func(t *testing.T) {
 		t.Run("AC2_human_partner_never_looked_up", func(t *testing.T) {
 			t.Parallel()
 			t.Run("users_info_record", func(t *testing.T) { assertSlackDMUsersInfo(t, d.srv.Fake) })
-			t.Run("poster_list_and_get_as_admin", func(t *testing.T) { runSlackDMPosterAbsence(t, ctx, d) })
-			t.Run("admin_status_has_no_never-included_DM_row", func(t *testing.T) { runSlackDMNeverIncludedRows(t, ctx, d) })
+			t.Run("poster_list_and_get_as_admin", func(t *testing.T) { runSlackDMPosterAbsence(t, matrixContext(t), d) })
+			t.Run("admin_status_has_no_never-included_DM_row", func(t *testing.T) { runSlackDMNeverIncludedRows(t, matrixContext(t), d) })
 		})
 		t.Run("DM_visible_to_its_two_members_only", func(t *testing.T) {
 			t.Parallel()
-			runSlackDMVisibility(t, ctx, d)
+			runSlackDMVisibility(t, d)
 		})
 	})
 	t.Run("AC2_users_info_record_after_serving", func(t *testing.T) {
@@ -276,22 +280,24 @@ func waitSlackDMServedCycle(t *testing.T, d *slackDMDeployment) {
 // runSlackDMVisibility is the two-member visibility group. Phase 1 runs
 // every read leg and the annotates by every caller but admin (admin
 // only, b.hat); phase 2, once phase 1 found nothing written, admin's
-// annotates.
-func runSlackDMVisibility(t *testing.T, ctx context.Context, d *slackDMDeployment) {
+// annotates. Each subtest takes its own context once it runs
+// (matrixContext), after any wait for a parallel slot.
+func runSlackDMVisibility(t *testing.T, d *slackDMDeployment) {
 	t.Run("reads", func(t *testing.T) {
 		for _, e := range testkit.SlackDMRoster {
 			t.Run(e.Name, func(t *testing.T) {
 				t.Parallel()
-				runSlackDMReads(t, ctx, d, e)
-				t.Run("membership_reads", func(t *testing.T) { runSlackDMMembership(t, ctx, d, e) })
-				t.Run("status_rows", func(t *testing.T) { runSlackDMStatusRows(t, ctx, d, e) })
+				runSlackDMReads(t, d, e)
+				t.Run("membership_reads", func(t *testing.T) { runSlackDMMembership(t, d, e) })
+				t.Run("status_rows", func(t *testing.T) { runSlackDMStatusRows(t, matrixContext(t), d, e) })
 				if !e.Admin() {
-					runSlackDMAnnotate(t, ctx, d, e)
+					runSlackDMAnnotate(t, d, e)
 				}
 			})
 		}
 	})
 	t.Run("annotate_by_a_non-admin_caller_wrote_nothing", func(t *testing.T) {
+		ctx := matrixContext(t)
 		for _, dm := range testkit.SlackDMRosterDMs {
 			if it := d.dmItems[dm][0]; hasRefusalTag(t, ctx, d.srv.StateDir, it) {
 				t.Errorf("DM %s item %d carries %q after only non-admin callers annotated it", dm, it.ID, testkit.RefusalAnnotateTag)
@@ -301,7 +307,7 @@ func runSlackDMVisibility(t *testing.T, ctx context.Context, d *slackDMDeploymen
 	t.Run("annotate_by_admin", func(t *testing.T) {
 		for _, e := range testkit.SlackDMRoster {
 			if e.Admin() {
-				runSlackDMAnnotate(t, ctx, d, e)
+				runSlackDMAnnotate(t, d, e)
 			}
 		}
 	})
@@ -545,8 +551,9 @@ func (d *slackDMDeployment) reached(t *testing.T, pages ...*core.Page) (convs []
 // otherwise, the chunk legs of the ranked modes likewise; unscoped, a
 // browse walk reaches exactly e's roster conversations, a lexical read
 // of a DM's token reaches the DM exactly when e sees it, and no read
-// reaches a conversation outside e's roster set.
-func runSlackDMReads(t *testing.T, ctx context.Context, d *slackDMDeployment, e testkit.SlackDMRosterEntry) {
+// reaches a conversation outside e's roster set. Each mode and surface is
+// a parallel subtest on a context it takes once it runs (matrixContext).
+func runSlackDMReads(t *testing.T, d *slackDMDeployment, e testkit.SlackDMRosterEntry) {
 	c := d.srv.RosterCaller(t, e)
 	visible := e.Visible()
 	for _, mode := range testkit.MatrixModes {
@@ -554,6 +561,7 @@ func runSlackDMReads(t *testing.T, ctx context.Context, d *slackDMDeployment, e 
 			for _, surface := range matrixSurfaces {
 				t.Run(surface, func(t *testing.T) {
 					t.Parallel()
+					ctx := matrixContext(t)
 					k := slackDMPageK
 					if mode == coretype.RetrievalModeBrowse {
 						convs, _ := d.reached(t, slackDMWalk(t, ctx, d, surface, testkit.SurfaceRequest{Mode: string(mode), K: &k, Caller: c})...)
@@ -617,14 +625,16 @@ func slackDMChunkLeg(mode coretype.RetrievalMode) string {
 // surfaces: each roster DM's members are exactly its two parties for a
 // caller who sees it, and otherwise a page byte-identical to a
 // nonexistent conversation's; each DM party's conversations are its
-// roster set within e's.
-func runSlackDMMembership(t *testing.T, ctx context.Context, d *slackDMDeployment, e testkit.SlackDMRosterEntry) {
+// roster set within e's. Each subtest takes its own context once it runs
+// (matrixContext).
+func runSlackDMMembership(t *testing.T, d *slackDMDeployment, e testkit.SlackDMRosterEntry) {
 	c := d.srv.RosterCaller(t, e)
 	parties := map[string][]string{
 		fakeslack.DMBotPublic:  {testkit.SlackPosterID(fakeslack.UserOwner), testkit.SlackPosterID(fakeslack.UserDMBotPublic)},
 		fakeslack.DMBotPrivate: {testkit.SlackPosterID(fakeslack.UserOwner), testkit.SlackPosterID(fakeslack.UserDMBotPrivate)},
 	}
 	t.Run("conversation_members", func(t *testing.T) {
+		ctx := matrixContext(t)
 		nonexistent := map[string]testkit.PosterResult{}
 		for _, s := range matrixSurfaces {
 			nonexistent[s] = slackDMPoster(t, ctx, d, s, membersOf(testkit.SlackConversationRef(testkit.NonexistentConversation)), c)
@@ -633,6 +643,7 @@ func runSlackDMMembership(t *testing.T, ctx context.Context, d *slackDMDeploymen
 			for _, surface := range matrixSurfaces {
 				t.Run(dm+"/"+surface, func(t *testing.T) {
 					t.Parallel()
+					ctx := matrixContext(t)
 					r := slackDMPoster(t, ctx, d, surface, membersOf(testkit.SlackConversationRef(dm)), c)
 					if r.Rejected() {
 						t.Fatalf("refused %q", r.ErrText)
@@ -663,7 +674,7 @@ func runSlackDMMembership(t *testing.T, ctx context.Context, d *slackDMDeploymen
 			for _, surface := range matrixSurfaces {
 				t.Run(party.PosterID()+"/"+surface, func(t *testing.T) {
 					t.Parallel()
-					r := slackDMPoster(t, ctx, d, surface, conversationsOf(party.PosterID()), c)
+					r := slackDMPoster(t, matrixContext(t), d, surface, conversationsOf(party.PosterID()), c)
 					if r.Rejected() {
 						t.Fatalf("refused %q", r.ErrText)
 					}
@@ -766,8 +777,9 @@ func slackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment, su
 // as e on both surfaces. Annotate is admin only (b.hat): admin's annotate
 // is accepted and writes the tag; every other caller, whether it sees
 // the DM or not, gets exactly "admin caller required", the same text as
-// for the nonexistent reference of the same form.
-func runSlackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment, e testkit.SlackDMRosterEntry) {
+// for the nonexistent reference of the same form. Each DM and surface is
+// a parallel subtest on a context it takes once it runs (matrixContext).
+func runSlackDMAnnotate(t *testing.T, d *slackDMDeployment, e testkit.SlackDMRosterEntry) {
 	c := d.srv.RosterCaller(t, e)
 	for _, form := range slackDMAnnotateForms {
 		t.Run(form.name, func(t *testing.T) {
@@ -775,6 +787,7 @@ func runSlackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment,
 				for _, surface := range matrixSurfaces {
 					t.Run(dm+"/"+surface, func(t *testing.T) {
 						t.Parallel()
+						ctx := matrixContext(t)
 						it := d.dmItems[dm][0]
 						refused, text := slackDMAnnotate(t, ctx, d, surface, form.ref(it), c)
 						if e.Admin() {

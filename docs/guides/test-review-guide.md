@@ -116,7 +116,10 @@ meaningful. Coverage comes from cases, not test count.
 - [ ] **Parallel subtests create their own deadlines.** A context
       deadline is created where its work runs (right after `t.Parallel()`
       in a parallel subtest), never in a parent and handed to parallel
-      subtests, nor used after a `t.Run` whose subtests are parallel; see
+      subtests, nor used after a `t.Run` whose subtests are parallel. The
+      `parallel_deadlines_test.go` scan catches a parallel subtest naming
+      an outer context; check by hand a context reached through a closure
+      the parent built and one used after a parallel `t.Run`; see
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **A subprocess's port is banded and its readiness checks
       ownership.** Serve starts through `testkit.StartServe` or

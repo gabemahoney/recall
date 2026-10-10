@@ -393,18 +393,20 @@ func posterOpenRecordsFixtures() []posterOpenRecordsFixture {
 // caller/config state of its directory, in table order, against that
 // fixture's baseline row. The fixtures run in parallel, each in its own
 // state directory; a fixture's rows share its directory, so they run in
-// order.
+// order. Each fixture sets its deadline once it runs: it waits for a free
+// slot after this function returns, so a deadline set here would run down
+// while it waits (b.h7h).
 func TestPosterOpenRecords(t *testing.T) {
 	t.Parallel()
 	logOn := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
-	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
-	// Cleanups run after the parallel subtests; a deferred cancel would
-	// run before them.
-	t.Cleanup(cancel)
 
 	for _, fx := range posterOpenRecordsFixtures() {
 		t.Run(fx.name, func(t *testing.T) {
 			t.Parallel()
+			// The fixture's deadline: its rows are sequential subtests, so
+			// they share it.
+			ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
+			defer cancel()
 			stateDir, connectors := fx.prepare(t)
 			connectors.Write(t, stateDir)
 			testkit.VisibilityEmpty().Write(t, stateDir)
