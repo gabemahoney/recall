@@ -122,8 +122,8 @@ package testkit
 //
 // # Every child is pinned
 //
-// sanitisedServeEnv (every testkit child), cmd/recall's isolate(), the
-// acceptance serveEnv() mirror and the bridge spawn environment pin
+// HermeticRecallEnv (every testkit child, and the acceptance launchers
+// built on it), cmd/recall's isolate() and the bridge spawn environment pin
 // XDG_CONFIG_HOME to a test-owned directory and RECALL_SECRETS_FILE to
 // empty, so with no fixture every child resolves a secrets path inside a
 // test-owned, empty config home: absent, never the developer's file.

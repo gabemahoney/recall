@@ -1225,8 +1225,12 @@ func (f *InstallFixture) runInstall(t testing.TB, overrideDirs bool) InstallResu
 		// isolation pins: RECALL_SECRETS_FILE empty, HOME and the
 		// config home test-owned. XDG_DATA_HOME stays unset, because it
 		// would move the Makefile's default state directory; HOME is
-		// test-owned anyway.
+		// test-owned anyway. It gets the closed sidecar pins too, checked
+		// like every testkit launcher's recall child (CheckSidecarEnv):
+		// make passes its environment on to the helper.
 		cmd.Env = append(cmd.Env, config.SecretsFileEnvVar+"=")
+		cmd.Env = append(cmd.Env, ClosedSidecarEnv()...)
+		RequireSidecarEnv(t, cmd.Env)
 	}
 	// Own process group, so a timeout kills make and every child it spawned.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

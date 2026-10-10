@@ -56,6 +56,8 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // bannedSurfaceSubstrings is the source-of-truth list of substrings
@@ -109,6 +111,7 @@ func TestSlackSurfaceAbsence_CLI(t *testing.T) {
 	// put that row in the developer's real default state dir; hermeticCLIEnv
 	// pins it into this test's temp dir.
 	env := hermeticCLIEnv(t)
+	testkit.RequireSidecarEnv(t, env)
 
 	tree, err := walkCLICommandTree(bin, env)
 	if err != nil {

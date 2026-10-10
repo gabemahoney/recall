@@ -321,9 +321,11 @@ func bridgeCommand(t *testing.T, stateDir string, mcpPort int, decl bridgeDeclar
 	// The base is serveEnv(), so the bridge, like every recall child,
 	// runs with XDG_CONFIG_HOME on the harness config home and
 	// RECALL_SECRETS_FILE pinned to empty (SR-18.3): it never resolves
-	// a developer's config or secrets file.
+	// a developer's config or secrets file. Its sidecar endpoints stay on
+	// the closed pin, checked after the declaration's own entries.
 	cmd := exec.Command(bin, decl.command(stateDir, mcpPort)...)
 	cmd.Env = decl.env(serveEnv())
+	testkit.RequireSidecarEnv(t, cmd.Env)
 	if stderr != nil {
 		cmd.Stderr = stderr
 	}
@@ -1175,6 +1177,7 @@ func TestMCPStdio_UnrepresentableDeclarationRefused(t *testing.T) {
 				var stdout, stderr bytes.Buffer
 				cmd := exec.Command(bin, form.decl.command(t.TempDir(), proxy.port(t))...)
 				cmd.Env = form.decl.env(hermeticCLIEnv(t))
+				testkit.RequireSidecarEnv(t, cmd.Env)
 				cmd.Stdout = &stdout
 				cmd.Stderr = &stderr
 				if err := cmd.Start(); err != nil {

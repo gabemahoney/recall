@@ -35,37 +35,74 @@ the embedder tier. So every test environment pins both variables to
 `testkit.ClosedSidecarEndpoint`, a loopback port where a connection is
 refused at once:
 
-- testkit's serve environment (`sanitisedServeEnv`), the base of
-  `testkit.StartServe`, `RunCLI` and the other serve and CLI runners, pins
-  them. The acceptance suite's mirrors of it (`serveEnv`,
-  `hermeticCLIEnv`, `sanitisedCLIEnv`), the eval harness's
-  `sanitizedEnv` (`test/eval/harness/exec.go`) and the eval planner's
-  `recall` wrapper script (`test/eval/harness/wrapper.go`, checked by
-  `TestWrapperPinsSidecarAndConfigEnv`) pin them too.
+- `testkit.HermeticRecallEnv(base)` is the one builder of a
+  test-launched recall child's environment. Over `base` (typically
+  `os.Environ()`) it strips the recall tier, sidecar and config
+  overrides, pins both sidecar endpoints closed along with the config,
+  secrets and default-state-directory locations, and primes the fake
+  embedder tier. Every launcher that starts recall from the test
+  process's environment builds on it: testkit's (`testkit.StartServe`,
+  `RunCLI` and the other serve and CLI runners) and the acceptance
+  suite's (`serveEnv` in `test/acceptance/`, and `hermeticCLIEnv` on top
+  of it). `TestHermeticRecallEnv_BuildsOnBase` tests its strip and pin,
+  with the pinned and stripped names unset, empty or on another value in
+  `base`, and with the sidecar endpoints on their production defaults
+  there. A launcher appends its
+  child's own entries after it (the last entry wins) and never
+  re-implements the strip and pin.
+- The supervisor harness (`testkit.NewSupervisorHarness`), which builds
+  its environment from scratch, and the install fixture's `make` run with
+  a `HelperBin` append `testkit.ClosedSidecarEnv()`.
+- The eval harness is built into a binary and does not import testkit.
+  Its `sanitizedEnv` (`test/eval/harness/exec.go`, checked by
+  `TestSanitizedEnv_PinsConfigIsolation`) and the eval planner's `recall`
+  wrapper script (`test/eval/harness/wrapper.go`, checked by
+  `TestWrapperPinsSidecarAndConfigEnv`) pin `sidecarpin.ClosedEndpoint`
+  (package `testkit/sidecarpin`, which imports nothing), the constant
+  `testkit.ClosedSidecarEndpoint` is defined as.
 - `cmd/recall`'s `TestMain` (`cmd/recall/testmain_test.go`) pins them for
   every test in the package and every re-exec'd child.
 - Any other test that runs recall code in process (such as
   `serve.OpenRuntime`) calls `testkit.SetClosedSidecarEnv(t)`.
-- A new process-launching helper appends `testkit.ClosedSidecarEnv()`,
-  joins its package's pin test (`TestSanitisedServeEnv_PinsClosedSidecars`
-  in `testkit`, `TestChildEnvs_PinClosedSidecars` in `test/acceptance`,
-  `TestSanitizedEnv_PinsConfigIsolation` in the eval harness), and checks
-  the child's final environment before starting it:
-  `testkit.CheckSidecarEnv(env)` returns the refusal as an error, and
-  `testkit.RequireSidecarEnv(t, env)` fails the test with it.
+- A new process-launching helper builds on `testkit.HermeticRecallEnv`
+  (or, with an environment built from scratch, appends
+  `testkit.ClosedSidecarEnv()`) and checks the child's final environment
+  before starting it: `testkit.CheckSidecarEnv(env)` returns the refusal
+  as an error, and `testkit.RequireSidecarEnv(t, env)` fails the test
+  with it.
 
 The launchers enforce the pin. Each of testkit's launchers (`StartServe`
 and the other serve runners, `RunCLI` and the CLI status and outcome
 runners, `RunCLIPoster`, `RunCLIPosterHelp`, `SpawnStandaloneCLI`, the
-matrix deployment's `StartExpectingRefusal`) and of the acceptance suite's
-own (`startServe`, `runRecallArgv`, `runServeExpectingExit`) runs
-`CheckSidecarEnv` on the child's final environment, after every override,
-with the last entry for a name winning as `os/exec` applies it. It starts
-no child whose `RECALL_TEI_ENDPOINT` or `RECALL_LLM_ENDPOINT` is unset,
-empty, or on port 8080 or 8081 on any host. The check only reads the
-environment; it dials and binds nothing. A `-tags release` build, whose
-harness serves the real sidecars, is exempt from the port rule only: it
-still refuses an unset or empty endpoint.
+matrix deployment's `StartExpectingRefusal`, the supervisor harness's
+launches of the hook binary, the install fixture's helper run) and every
+recall launch in `test/acceptance/` (`startServe`, `runRecallArgv`,
+`runServeExpectingExit`, the `mcp-stdio` bridge launchers and each
+one-off `exec.Command`) runs `CheckSidecarEnv` on the child's final
+environment, after every override, with the last entry for a name
+winning as `os/exec` applies it. It starts no child whose
+`RECALL_TEI_ENDPOINT` or `RECALL_LLM_ENDPOINT` is unset, empty, or on
+port 8080 or 8081 on any host. The check only reads the environment; it
+dials and binds nothing.
+
+The environment is the only way a child learns a sidecar URL: recall has
+no endpoint flag. The exception is `recall supervise run`, which gives
+the serve it runs endpoints built from the supervisor config's
+`embedder.port` and `chunker.port`, whatever its own environment holds.
+So the supervisor harness also checks the supervisor config its child
+would read (under `XDG_CONFIG_HOME`, else `$HOME/.config`) and refuses
+one that leaves a sidecar port to its default or puts it on 8080 or
+8081; the harness's config takes free ports
+(`testkit.WithSupervisorFreePorts`). The respawn-loop kit runs only that
+config check, because what it starts passes no sidecar variable on to
+recall.
+
+A `-tags release` or `-tags integration` build is exempt from the port
+rule only (`testkit/sidecar_tier_release.go`,
+`testkit/sidecar_tier_integration.go`): the release harness serves the
+real sidecars, and an integration test targets a live one. Both still
+refuse an unset or empty endpoint, so a test in either tier that
+launches a recall child sets both endpoints explicitly.
 
 A test that wants a sidecar opts in explicitly: it starts a fake
 (`testkit.StartFakeTEIServer`, `testkit.StartFakeLlamaServer`) and sets the
@@ -394,11 +431,11 @@ binds or dials port 8080 or 8081.
     served test reaches the fake only through
     `ServeOptions.ConnectorBaseURL`, which sets
     `RECALL_CONNECTOR_BASE_URL` (`config.ConnectorBaseURLEnvVar`) to the
-    fake's loopback URL for that serve. testkit's serve environment
-    (`sanitisedServeEnv`) and the acceptance suite's mirror of it strip
-    the variable from the inherited environment, so no other
-    test-spawned serve ever carries it; a new serve-launching helper
-    strips it too. `SlackServe.Restart(t)` stops that serve and starts
+    fake's loopback URL for that serve. `testkit.HermeticRecallEnv`,
+    the base of every testkit and acceptance serve launcher, strips the
+    variable from the inherited environment, so no other test-spawned
+    serve ever carries it; a new serve-launching helper builds on it.
+    `SlackServe.Restart(t)` stops that serve and starts
     a new one over the same state directory, fake and secrets file (read
     the stopped serve's output first: the new harness's output starts
     empty).
@@ -607,10 +644,12 @@ binds or dials port 8080 or 8081.
     child. Pass the harness's environment on (`ServeHarness.Env`,
     `WrittenSecrets.Env`) rather than building a new one, and in an
     in-process test call `WrittenSecrets.Setenv`. A new
-    process-launching helper adds all six pins
-    (`testkit.ClosedSidecarEnv()` supplies the two sidecar entries) and
-    runs `testkit.CheckSidecarEnv` or `testkit.RequireSidecarEnv` on the
-    child's final environment before starting it; a
+    process-launching helper builds on `testkit.HermeticRecallEnv`, which
+    sets all six pins (one that builds its environment from scratch adds
+    them itself; `testkit.ClosedSidecarEnv()` supplies the two sidecar
+    entries), and runs `testkit.CheckSidecarEnv` or
+    `testkit.RequireSidecarEnv` on the child's final environment before
+    starting it; a
     test that wants an environment-resolved state directory sets
     `RECALL_STATE_DIR` to its own temp dir explicitly, and one that
     wants a sidecar sets its variable to a fake's URL.

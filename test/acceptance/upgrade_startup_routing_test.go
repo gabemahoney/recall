@@ -448,6 +448,7 @@ func TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry(t *testing.T) {
 		fake.EnvFakeModelID+"="+configModelID,
 		fake.EnvFakeFailAfterProbe+"=1",
 	)
+	testkit.RequireSidecarEnv(t, cmd.Env)
 	var buf safeBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf

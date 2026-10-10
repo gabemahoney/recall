@@ -14,13 +14,20 @@ meaningful. Coverage comes from cases, not test count.
       `//go:build release` or `//go:build integration`.
 - [ ] **No live sidecar.** Every recall process and in-process runtime a
       test starts runs with `RECALL_TEI_ENDPOINT` and
-      `RECALL_LLM_ENDPOINT` on `testkit.ClosedSidecarEndpoint` (testkit's
-      launchers, `testkit.ClosedSidecarEnv`, `testkit.SetClosedSidecarEnv`
-      or `cmd/recall`'s `TestMain`). A new process-launching helper runs
+      `RECALL_LLM_ENDPOINT` on `testkit.ClosedSidecarEndpoint`
+      (`testkit.HermeticRecallEnv`, the one child-environment builder;
+      `testkit.ClosedSidecarEnv` for an environment built from scratch;
+      `testkit.SetClosedSidecarEnv` or `cmd/recall`'s `TestMain` in
+      process). A new process-launching helper builds on
+      `HermeticRecallEnv` rather than copying its strip and pin, and runs
       `testkit.CheckSidecarEnv` or `testkit.RequireSidecarEnv` on the
       child's final environment, so it refuses a child whose endpoint is
-      unset, empty, or on port 8080 or 8081 (a release-tier build is
-      exempt from the port rule only). A test that wants a sidecar points
+      unset, empty, or on port 8080 or 8081 (release- and
+      integration-tier builds are exempt from the port rule only). A
+      test launches `recall supervise run` only through
+      `testkit.NewSupervisorHarness` or the respawn-loop kit
+      (`testkit.NewRespawnLoopKit`), which also check the supervisor
+      config's sidecar ports. A test that wants a sidecar points
       the variable at a testkit fake; none sets either variable to empty,
       and none binds or dials port 8080 or 8081; see
       [test-writing-guide.md](test-writing-guide.md#where-tests-live).

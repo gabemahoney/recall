@@ -22,7 +22,9 @@ package testkit
 //     (RunStartCommand, RunStartCommandAt, RunStartCommandArgs, and
 //     RunRestartCommand, the documented `recall supervise stop &&
 //     recall-supervise-start` step: a detached loop that is not the test's
-//     child);
+//     child), failing the test first when the supervisor config the
+//     environment names would give serve a sidecar endpoint
+//     CheckSidecarEnv refuses (requireSupervisedSidecarEnv);
 //   - reads the loop log for `started (pid N)` and `launched recall
 //     supervise run (pid N)` lines and records each PID with its start
 //     identity (supervise.ProcessIdentity) once the process is confirmed
@@ -376,6 +378,7 @@ func (k *RespawnLoopKit) startLoop(script, bin string, timing RespawnLoopTiming,
 	defer out.Close()
 	cmd := exec.Command(script, bin)
 	cmd.Env = mergeEnv(k.h.Env(), append(timing.Env(), extraEnv...))
+	k.requireSupervisedSidecarEnv(script, cmd.Env)
 	cmd.Dir = k.h.Root
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
@@ -393,6 +396,23 @@ func (k *RespawnLoopKit) startLoop(script, bin string, timing RespawnLoopTiming,
 		close(l.done)
 	}()
 	return l
+}
+
+// requireSupervisedSidecarEnv fails the test, before what runs at path
+// starts, when the supervisor its loop would run (under env) would give
+// serve an endpoint on a live sidecar: checkSupervisedSidecarEnv on the
+// supervisor config env names. That is the only sidecar check here.
+// CheckSidecarEnv on env would check nothing that reaches recall: the
+// start command hands its loop a minimal environment carrying no sidecar
+// variable (RespawnLoopCarriedEnv), a direct loop's supervisor reads
+// neither, and serve's endpoints come from the config's ports. A test
+// passes the start command emptied endpoints to show they are not
+// carried.
+func (k *RespawnLoopKit) requireSupervisedSidecarEnv(path string, env []string) {
+	k.tb.Helper()
+	if err := checkSupervisedSidecarEnv(env); err != nil {
+		k.tb.Fatalf("start %s: %v", path, err)
+	}
 }
 
 // WaitStarted waits until the loop log holds l's `started (pid N)` line
@@ -485,6 +505,7 @@ func (k *RespawnLoopKit) runStarting(cmd *exec.Cmd, startPath string, extraEnv [
 	}
 
 	cmd.Env = mergeEnv(k.h.Env(), extraEnv)
+	k.requireSupervisedSidecarEnv(startPath, cmd.Env)
 	cmd.Dir = k.h.Root
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

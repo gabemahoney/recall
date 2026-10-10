@@ -1025,6 +1025,7 @@ func runUnreachableBridge(t *testing.T, ctx context.Context, stateDir string, de
 	var out, errOut safeBuffer
 	cmd := exec.Command(bin, decl.command(stateDir, port)...)
 	cmd.Env = decl.env(serveEnv())
+	testkit.RequireSidecarEnv(t, cmd.Env)
 	cmd.Stderr = &errOut
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	stdin, err := cmd.StdinPipe()
