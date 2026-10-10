@@ -511,7 +511,10 @@ partition → Resolver → embed → write) behind one per-worker lock. That
 lock is shared by the `Start` pool and any concurrent `Drain` / `DrainN` /
 `ProcessOne` caller. Two rows that share a source+scope can't both see the
 same items as uncovered. As a consequence, a pool size above one doesn't
-parallelize chunk derivation (the default pool is one goroutine). The lock
+parallelize chunk derivation (the default pool is one goroutine). Edit
+and delete propagation do not take the lock; `WriteChunk`'s text check
+keeps them from leaving a chunk of an old text
+([Failures and retries](#failures-and-retries)). The lock
 is held for a whole attempt, Resolver requests included, so a long
 uncovered backlog holds up every other conversation's derivation: on a
 chunker in `cpu` mode, ~150 unresolved boundaries take ~38 requests, about 15
@@ -683,6 +686,28 @@ The worker checks again at once: it holds while the upgrade is in
 progress, or writes the row under the model a flip committed. The embed
 worker does the same. Why, and what the store refuses, is in
 [model-upgrade.md](model-upgrade.md#ordinary-vector-writes-during-the-window).
+
+**An edit or delete during an attempt is not a failure.** `store.WriteChunk`
+writes a chunk only while every constituent still exists and holds the
+text the chunk was built from (`ChunkWrite.ConstituentTexts`, one per
+item). It checks inside its write transaction, after the upgrade and
+active-model checks, which still win. Otherwise it writes nothing (no
+chunk row, FTS row, vector or summary job) and reports a skip, with no
+error; a constituent that does not exist is a skip too. The ChunkWorker
+then stops the attempt (`errSpanChanged`) and sends the row back as it
+does a held write: in place, with no backoff, no failure counted and no
+log line. Chunks the attempt wrote before the skip stay. Carried verdicts
+are keyed by item text, so an edited item's boundaries are asked again,
+and splits and given-up pieces are remembered only when a row completes.
+The next attempt derives the conversation again from its stored items.
+Completing the row instead could leave the span's other items unchunked
+for good: a delete enqueues a re-chunk only for the chunks it dissolves,
+and the skipped span had none. A row is sent back only when an edit or
+delete lands inside its attempt, so it does not spin. The embed worker's
+`store.WriteEmbedding` makes the same check on the item's text
+(`Embedding.Text`) and completes the row on a skip: a deleted item needs
+no vector, and an edit enqueued its own re-embed in the transaction that
+changed the text.
 
 **Logging.** Both workers write lines to `recall serve`'s stderr,
 prefixed `recall chunk worker: ` or `recall summary worker: `: each row

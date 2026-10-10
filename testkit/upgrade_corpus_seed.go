@@ -200,16 +200,17 @@ func SeedUpgradeCorpus(
 		}
 		res.ItemIDs = append(res.ItemIDs, inserted.ID)
 
-		if wErr := s.WriteEmbedding(ctx, store.Embedding{
+		if skipped, wErr := s.WriteEmbedding(ctx, store.Embedding{
 			ID:      inserted.ID,
 			Kind:    store.EmbeddingKindItem,
 			Source:  UpgradeCorpusSource,
 			Scope:   corpItem.Scope,
 			ModelID: modelID,
+			Text:    corpItem.Text,
 			Vector:  vectors[i],
-		}); wErr != nil {
-			tb.Fatalf("testkit.SeedUpgradeCorpus: WriteEmbedding item[%d] id=%d: %v",
-				i, inserted.ID, wErr)
+		}); wErr != nil || skipped {
+			tb.Fatalf("testkit.SeedUpgradeCorpus: WriteEmbedding item[%d] id=%d: skipped=%v err=%v",
+				i, inserted.ID, skipped, wErr)
 		}
 		res.EmbeddingCount++
 	}
@@ -226,18 +227,19 @@ func SeedUpgradeCorpus(
 	if err != nil {
 		tb.Fatalf("testkit.SeedUpgradeCorpus: embed chunk text: %v", err)
 	}
-	chunk, err := s.WriteChunk(ctx, store.ChunkWrite{
+	chunk, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
 		Source:             UpgradeCorpusSource,
 		Scope:              scope,
 		ConstituentItemIDs: res.ItemIDs,
+		ConstituentTexts:   texts,
 		ChunkText:          joined,
 		TSStart:            tsBase,
 		TSEnd:              tsBase.Add(time.Duration(len(items)-1) * time.Second),
 		ModelID:            modelID,
 		Vector:             chunkVector,
 	})
-	if err != nil {
-		tb.Fatalf("testkit.SeedUpgradeCorpus: WriteChunk: %v", err)
+	if err != nil || skipped {
+		tb.Fatalf("testkit.SeedUpgradeCorpus: WriteChunk: skipped=%v err=%v", skipped, err)
 	}
 	res.ChunkID = chunk.ID
 	res.EmbeddingCount++

@@ -15,7 +15,8 @@
 //
 // # Crash safety
 //
-// Completion is recorded ONLY after the vector write commits. A crash
+// Completion is recorded ONLY after the vector write commits, or the
+// store skips it because the item changed since it was read. A crash
 // between the embed call and the write leaves the row in_progress; a
 // crash between the write and CompletePending leaves it in_progress
 // too. On restart, Worker.Start calls RequeueInProgress to move both
@@ -161,6 +162,8 @@ type Stats struct {
 	// call — the vector write committed and the row moved to 'done'.
 	// The no-op path for a since-deleted item counts as Processed
 	// too: the row moved to 'done' and there is no work left for it.
+	// So does an embed row whose write the store skipped because the
+	// item was deleted or edited after the worker read it (b.ug1).
 	Processed int
 	// Failed counts attempts that ended with a typed-unreachable
 	// error (or another retryable error) and were returned to
@@ -168,7 +171,8 @@ type Stats struct {
 	// increments across successive drains if the embedder stays
 	// unreachable — Failed is per-attempt, not per-row. An attempt
 	// whose write was held back by a model upgrade (heldWrite) counts
-	// in neither field.
+	// in neither field, and neither does a chunk attempt sent back
+	// because a span's items changed before its write (errSpanChanged).
 	Failed int
 }
 
@@ -523,7 +527,9 @@ var errMalformedPayload = errors.New("worker: malformed embed payload")
 // processRow is the pure per-row work: resolve the item, embed its
 // text, write the vector under model (writeModel), mark done. The
 // deleted-item no-op path is handled here — a missing item is not an
-// error, it is a completed row with no side effect. Retryable errors
+// error, it is a completed row with no side effect, and so is an item
+// deleted or edited between the read and the write, whose vector the
+// store skips (store.WriteEmbedding, b.ug1). Retryable errors
 // (typed-unreachable) are returned so processOne can drive the retry
 // transition; errMalformedPayload signals the terminal-failure
 // transition.
@@ -573,12 +579,19 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 		return fmt.Errorf("worker: embedder returned %d vectors, expected 1", len(vectors))
 	}
 
-	if err := w.store.WriteEmbedding(ctx, store.Embedding{
+	// The skipped report is not needed: a write the store skipped
+	// because the item was deleted or edited since the read above
+	// (b.ug1) completes the row like a written one. Nothing is left to
+	// do for it: a deleted item needs no vector, and an edit enqueued
+	// its own re-embed of the current text in the transaction that
+	// changed it.
+	if _, err := w.store.WriteEmbedding(ctx, store.Embedding{
 		ID:      it.ID,
 		Kind:    store.EmbeddingKindItem,
 		Source:  it.Source,
 		Scope:   it.Scope,
 		ModelID: model,
+		Text:    it.Text,
 		Vector:  vectors[0],
 	}); err != nil {
 		// A heldWrite refusal (an upgrade entered, or a flip

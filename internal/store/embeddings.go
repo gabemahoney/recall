@@ -10,6 +10,8 @@ package store
 //     first-run initialization and the upgrade flip; no worker or
 //     write path may set it implicitly. While a model upgrade is in
 //     progress every write is refused (ErrUpgradeInProgress, b.i64).
+//     A vector is written only while its entry still holds the text
+//     it was embedded from (b.ug1); otherwise the write is skipped.
 //
 //   • DeleteEmbedding / HasEmbedding — pure vec0 operations. They do
 //     NOT touch canonical rows (SR-1.2 separation): an embedding is
@@ -95,13 +97,54 @@ var ErrUpgradeInProgress = errors.New("store: a model upgrade is in progress; or
 // Embedding is one row of the embeddings vec0 table. Scope may be
 // empty when the item has no scope — vec0 partition-key equality
 // treats "" as a first-class partition value.
+//
+// Text is the text Vector was embedded from: the item's text, or the
+// chunk's stored chunk_text, as read before the embed. It is required:
+// WriteEmbedding writes the row only while the entry still holds
+// exactly this text, and skips it otherwise (b.ug1).
 type Embedding struct {
 	ID      int64
 	Kind    EmbeddingKind
 	Source  string
 	Scope   string
 	ModelID string
+	Text    string
 	Vector  []float32
+}
+
+// entryTextQuery reads, per kind, the text an entry's vector is
+// embedded from: an item's text, a chunk's stored chunk_text (D3). They
+// are the columns the embed worker, the chunk worker and
+// internal/upgrade's enumerator and coverage check read the text from.
+var entryTextQuery = map[EmbeddingKind]string{
+	EmbeddingKindItem:  `SELECT text FROM items WHERE id = ?`,
+	EmbeddingKindChunk: `SELECT chunk_text FROM chunks WHERE id = ?`,
+}
+
+// entryHoldsText reports whether the entry (kind, id) still exists and
+// holds exactly text, read inside tx, the vector write's own
+// transaction: the write-time check of WriteEmbedding (b.ug1) and
+// WriteUpgradeEmbeddings (b.kvg). An entry deleted since its text was
+// read has no row; one edited since holds another text. Either way the
+// caller skips its vector. Store transactions begin IMMEDIATE, so the
+// check and the write that follows it are serialized against
+// PropagateEdit and PropagateDelete: each one either committed before
+// the check read the row, or commits after the write and deletes the
+// vector itself.
+//
+// The text is read into Go and compared there, as the caller read the
+// text it embedded, so the comparison does not depend on the column's
+// collation or storage class.
+func entryHoldsText(ctx context.Context, tx *sql.Tx, kind EmbeddingKind, id int64, text string) (bool, error) {
+	var current string
+	err := tx.QueryRowContext(ctx, entryTextQuery[kind], id).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil // deleted since its text was read
+	}
+	if err != nil {
+		return false, err
+	}
+	return current == text, nil // false: edited since its text was read
 }
 
 // GetActiveModelID returns the recorded active embedding model ID and
@@ -153,7 +196,9 @@ func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
 	return nil
 }
 
-// WriteEmbedding upserts one embedding row. Idempotent on the vec0
+// WriteEmbedding upserts one embedding row and reports whether it
+// skipped the write because the entry no longer holds the text the
+// vector was embedded from (see below). Idempotent on the vec0
 // primary key: a rewrite REPLACES rather than duplicating. Rejects
 // any ModelID that is not the current active model ID (SR-1.4);
 // startup routing keeps the DB's active ID authoritative. Refuses
@@ -161,8 +206,8 @@ func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
 // (ErrUpgradeInProgress).
 //
 // SR-1.2 separation is preserved: no row in items/chunks/annotations
-// is read or written here. An embedding is data ABOUT an item, not
-// state OF it.
+// is written here, and the entry's row is read only for the text
+// check below. An embedding is data ABOUT an item, not state OF it.
 //
 // vec0 UPDATE cannot change partition-key columns, so the
 // replace-not-duplicate contract is implemented as DELETE + INSERT
@@ -170,26 +215,50 @@ func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
 // the same (kind, id) is re-embedded with a moved scope (e.g. a Slack
 // message re-parented to a new thread by an edit) — a plain UPDATE
 // would have failed the partition-key rewrite.
-func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
+//
+// # Only current entries are written (b.ug1)
+//
+// The embed worker reads an item's text, embeds it, and only then
+// calls this, so an edit (PropagateEdit) or a delete (PropagateDelete)
+// can land in between. Inside the transaction, after the upgrade and
+// active-model checks, the row is written only if the entry still
+// exists and holds exactly e.Text (entryHoldsText); otherwise nothing
+// is written and skipped is true, with no error. Without the check the
+// write would add an orphan vector for a deleted item under the active
+// model, which orphan cleanup never removes, or a vector of the old
+// text for an edited one.
+//
+// Skipping leaves the entry as the edit or delete left it, which is
+// also how it would be had the edit or delete landed just after this
+// write: a deleted entry has no vector and needs none, and an edited
+// item has no vector and a re-embed of its current text enqueued by
+// the edit's own transaction. A caller therefore has nothing left to do
+// for a skipped write.
+//
+// The upgrade and active-model checks come first, so a write they
+// refuse returns their error whatever the entry holds: the caller
+// retries it under the model of that moment, and reads the entry again
+// then.
+func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) (skipped bool, err error) {
 	if e.Kind != EmbeddingKindItem && e.Kind != EmbeddingKindChunk {
-		return fmt.Errorf("store.WriteEmbedding: invalid kind %q", e.Kind)
+		return false, fmt.Errorf("store.WriteEmbedding: invalid kind %q", e.Kind)
 	}
 	if e.ID <= 0 {
-		return fmt.Errorf("store.WriteEmbedding: non-positive id %d", e.ID)
+		return false, fmt.Errorf("store.WriteEmbedding: non-positive id %d", e.ID)
 	}
 	if e.ModelID == "" {
-		return fmt.Errorf("store.WriteEmbedding: empty model ID")
+		return false, fmt.Errorf("store.WriteEmbedding: empty model ID")
 	}
 	if e.Source == "" {
-		return fmt.Errorf("store.WriteEmbedding: empty source")
+		return false, fmt.Errorf("store.WriteEmbedding: empty source")
 	}
 	if len(e.Vector) != EmbeddingDim {
-		return fmt.Errorf("store.WriteEmbedding: vector has %d dims, want %d", len(e.Vector), EmbeddingDim)
+		return false, fmt.Errorf("store.WriteEmbedding: vector has %d dims, want %d", len(e.Vector), EmbeddingDim)
 	}
 
 	blob, err := sqlitevec.SerializeFloat32(e.Vector)
 	if err != nil {
-		return fmt.Errorf("store.WriteEmbedding: serialize vector: %w", err)
+		return false, fmt.Errorf("store.WriteEmbedding: serialize vector: %w", err)
 	}
 	// row_key now embeds model_id (E15 upgrade coexistence) — the
 	// DELETE + INSERT below therefore only touches THIS entry's row
@@ -205,10 +274,11 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
 	// SQLite write lock up front — the SELECT below sees the
 	// serialized value that no other writer can mutate until we
 	// commit or roll back. The upgrade gate is read the same way, so
-	// neither an upgrade's entry nor its flip can slip in either.
+	// neither an upgrade's entry nor its flip can slip in either, and so
+	// is the entry's text (entryHoldsText), so no edit or delete can.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store.WriteEmbedding: begin: %w", err)
+		return false, fmt.Errorf("store.WriteEmbedding: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -217,36 +287,44 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
 		`SELECT value FROM service_metadata WHERE key = ?`, activeModelKey,
 	).Scan(&activeNS); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrActiveModelUnset
+			return false, ErrActiveModelUnset
 		}
-		return fmt.Errorf("store.WriteEmbedding: read active model: %w", err)
+		return false, fmt.Errorf("store.WriteEmbedding: read active model: %w", err)
 	}
 	if !activeNS.Valid || activeNS.String == "" {
-		return ErrActiveModelUnset
+		return false, ErrActiveModelUnset
 	}
 	if err := refuseDuringUpgrade(ctx, tx, "store.WriteEmbedding"); err != nil {
-		return err
+		return false, err
 	}
 	if activeNS.String != e.ModelID {
-		return ErrModelInactive
+		return false, ErrModelInactive
+	}
+
+	holds, err := entryHoldsText(ctx, tx, e.Kind, e.ID, e.Text)
+	if err != nil {
+		return false, fmt.Errorf("store.WriteEmbedding: read %s %d text: %w", e.Kind, e.ID, err)
+	}
+	if !holds {
+		return true, nil // deleted or edited since its text was read
 	}
 
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM embeddings WHERE row_key = ?`, rowKey,
 	); err != nil {
-		return fmt.Errorf("store.WriteEmbedding: delete prior: %w", err)
+		return false, fmt.Errorf("store.WriteEmbedding: delete prior: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO embeddings(row_key, source, scope, kind, model_id, embedding)
 		VALUES(?, ?, ?, ?, ?, ?)`,
 		rowKey, e.Source, e.Scope, string(e.Kind), e.ModelID, blob,
 	); err != nil {
-		return fmt.Errorf("store.WriteEmbedding: insert: %w", err)
+		return false, fmt.Errorf("store.WriteEmbedding: insert: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store.WriteEmbedding: commit: %w", err)
+		return false, fmt.Errorf("store.WriteEmbedding: commit: %w", err)
 	}
-	return nil
+	return false, nil
 }
 
 // refuseDuringUpgrade returns ErrUpgradeInProgress while the

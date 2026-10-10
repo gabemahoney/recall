@@ -104,21 +104,23 @@ func seedUP(t *testing.T, kind store.EmbeddingKind, withSuperseded bool) (*store
 			labels[it.ID] = u.label
 			ids = append(ids, it.ID)
 		}
+		var skipped bool
 		if kind == store.EmbeddingKindItem {
-			err = s.WriteEmbedding(ctx, store.Embedding{
+			skipped, err = s.WriteEmbedding(ctx, store.Embedding{
 				ID: ids[0], Kind: kind, Source: sourceUP, Scope: scopeUP,
-				ModelID: u.model, Vector: u.vec,
+				ModelID: u.model, Text: u.text, Vector: u.vec,
 			})
 		} else {
-			_, err = s.WriteChunk(ctx, store.ChunkWrite{
+			_, skipped, err = s.WriteChunk(ctx, store.ChunkWrite{
 				Source: sourceUP, Scope: scopeUP, ConstituentItemIDs: ids,
-				ChunkText: u.text + "\n" + u.text,
-				TSStart:   start, TSEnd: start.Add(time.Minute),
+				ConstituentTexts: []string{u.text, u.text},
+				ChunkText:        u.text + "\n" + u.text,
+				TSStart:          start, TSEnd: start.Add(time.Minute),
 				ModelID: u.model, Vector: u.vec,
 			})
 		}
-		if err != nil {
-			t.Fatalf("embed unit %s: %v", u.label, err)
+		if err != nil || skipped {
+			t.Fatalf("embed unit %s: skipped=%v err=%v", u.label, skipped, err)
 		}
 	}
 	return s, labels

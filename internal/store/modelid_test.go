@@ -115,8 +115,8 @@ func seedUnderModel(t *testing.T, s *Store, ctx context.Context, e Embedding, mo
 		t.Fatalf("SetActiveModelID(%q): %v", modelID, err)
 	}
 	e.ModelID = modelID
-	if err := s.WriteEmbedding(ctx, e); err != nil {
-		t.Fatalf("WriteEmbedding under %q: %v", modelID, err)
+	if skipped, err := s.WriteEmbedding(ctx, e); err != nil || skipped {
+		t.Fatalf("WriteEmbedding under %q = (skipped %v, %v); want written", modelID, skipped, err)
 	}
 	// Restore prior active-model row (may be unset — clear if so).
 	restore := ""
@@ -190,16 +190,16 @@ func TestKNN_RefusesStaleEvenWhenNearest(t *testing.T) {
 	seedUnderModel(t, s, ctx, Embedding{
 		ID: itStale.ID, Kind: EmbeddingKindItem,
 		Source: sourceMID, Scope: scopeMID,
-		Vector: vecMID(0, 1.0),
+		Text: itStale.Text, Vector: vecMID(0, 1.0),
 	}, modelStaleMID)
 
 	// Active row: identity along a different coord — far from q.
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: itActive.ID, Kind: EmbeddingKindItem,
 		Source: sourceMID, Scope: scopeMID,
-		ModelID: modelActiveMID, Vector: vecMID(500, 1.0),
-	}); err != nil {
-		t.Fatalf("WriteEmbedding active-far: %v", err)
+		ModelID: modelActiveMID, Text: itActive.Text, Vector: vecMID(500, 1.0),
+	}); err != nil || skipped {
+		t.Fatalf("WriteEmbedding active-far: skipped=%v err=%v", skipped, err)
 	}
 
 	// Sanity: both rows landed in vec0.
@@ -256,11 +256,11 @@ func TestKNN_AllStalePopulationReturnsEmpty(t *testing.T) {
 	// Write two rows under stale model.
 	seedUnderModel(t, s, ctx, Embedding{
 		ID: itA.ID, Kind: EmbeddingKindItem,
-		Source: sourceMID, Scope: scopeMID, Vector: vecMID(0, 1.0),
+		Source: sourceMID, Scope: scopeMID, Text: itA.Text, Vector: vecMID(0, 1.0),
 	}, modelStaleMID)
 	seedUnderModel(t, s, ctx, Embedding{
 		ID: itB.ID, Kind: EmbeddingKindItem,
-		Source: sourceMID, Scope: scopeMID, Vector: vecMID(1, 1.0),
+		Source: sourceMID, Scope: scopeMID, Text: itB.Text, Vector: vecMID(1, 1.0),
 	}, modelStaleMID)
 
 	// Sanity: rows really are present in vec0 (they should just be
@@ -314,18 +314,18 @@ func TestKNN_FlipActiveIDFlipsReachabilityNoRowRewrites(t *testing.T) {
 	itB := seedItemMID(t, s, ctx, "flip-b")
 
 	// Row A under the currently-active model.
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: itA.ID, Kind: EmbeddingKindItem,
 		Source: sourceMID, Scope: scopeMID,
-		ModelID: modelActiveMID, Vector: vecMID(0, 1.0),
-	}); err != nil {
-		t.Fatalf("WriteEmbedding A: %v", err)
+		ModelID: modelActiveMID, Text: itA.Text, Vector: vecMID(0, 1.0),
+	}); err != nil || skipped {
+		t.Fatalf("WriteEmbedding A: skipped=%v err=%v", skipped, err)
 	}
 	// Row B under the (initially) stale model.
 	seedUnderModel(t, s, ctx, Embedding{
 		ID: itB.ID, Kind: EmbeddingKindItem,
 		Source: sourceMID, Scope: scopeMID,
-		Vector: vecMID(1, 1.0),
+		Text: itB.Text, Vector: vecMID(1, 1.0),
 	}, modelStaleMID)
 
 	// Snapshot vec0 before flipping.
@@ -472,23 +472,20 @@ func TestKNN_KindPartitionEnforced(t *testing.T) {
 	it := seedItemMID(t, s, ctx, "kind-partition-1")
 
 	// Write one row under kind=item.
-	if err := s.WriteEmbedding(ctx, Embedding{
+	if skipped, err := s.WriteEmbedding(ctx, Embedding{
 		ID: it.ID, Kind: EmbeddingKindItem,
 		Source: sourceMID, Scope: scopeMID,
-		ModelID: modelActiveMID, Vector: vecMID(0, 1.0),
-	}); err != nil {
-		t.Fatalf("write item embedding: %v", err)
+		ModelID: modelActiveMID, Text: it.Text, Vector: vecMID(0, 1.0),
+	}); err != nil || skipped {
+		t.Fatalf("write item embedding: skipped=%v err=%v", skipped, err)
 	}
-	// Write another vec0 row under kind=chunk directly (no chunks
-	// table row required — the E7 chunk-write path is not this
-	// ticket's scope, we just need vec0 to hold a chunk-kind row).
-	if err := s.WriteEmbedding(ctx, Embedding{
-		ID: it.ID, Kind: EmbeddingKindChunk,
-		Source: sourceMID, Scope: scopeMID,
-		ModelID: modelActiveMID, Vector: vecMID(0, 1.0),
-	}); err != nil {
-		t.Fatalf("write chunk embedding: %v", err)
-	}
+	// Write another vec0 row under kind=chunk, with the same ID,
+	// straight into vec0 (insertRawVectorsVec): no chunks table row is
+	// needed, since KNN reads vec0 alone, and WriteEmbedding would skip
+	// a chunk-kind vector with none (b.ug1).
+	insertRawVectorsVec(t, s, modelActiveMID, []UpgradeEmbedding{{
+		Kind: EmbeddingKindChunk, ID: it.ID, Source: sourceMID, Scope: scopeMID, Vector: vecMID(0, 1.0),
+	}})
 
 	itemHits, err := s.KNNSearch(ctx, KNNQuery{
 		Vector:        vecMID(0, 1.0),
@@ -555,34 +552,46 @@ func TestKNN_CandidateIDsPreFilterBeforeTopK(t *testing.T) {
 	for _, kind := range []EmbeddingKind{EmbeddingKindItem, EmbeddingKindChunk} {
 		t.Run(string(kind), func(t *testing.T) {
 			s, ctx := openMIDStore(t)
+			// embed writes a vector of kind for it under model: an item-kind
+			// vector through WriteEmbedding (seedUnderModel for another
+			// model), and a chunk-kind one, whose ID has no chunks row,
+			// straight into vec0 (insertRawVectorsVec), since KNN reads
+			// vec0 alone and WriteEmbedding would skip it (b.ug1).
+			embed := func(it coretype.Item, model string, v []float32) {
+				t.Helper()
+				e := Embedding{ID: it.ID, Kind: kind, Source: sourceMID, Scope: scopeMID, Text: it.Text, Vector: v}
+				switch {
+				case kind == EmbeddingKindChunk:
+					insertRawVectorsVec(t, s, model, []UpgradeEmbedding{{Kind: kind, ID: it.ID, Source: sourceMID, Scope: scopeMID, Vector: v}})
+				case model == modelActiveMID:
+					e.ModelID = model
+					if skipped, err := s.WriteEmbedding(ctx, e); err != nil || skipped {
+						t.Fatalf("WriteEmbedding %s: skipped=%v err=%v", it.ExternalID, skipped, err)
+					}
+				default:
+					seedUnderModel(t, s, ctx, e, model)
+				}
+			}
 			// seed inserts an item and, unless v is nil, embeds it under
 			// the active model.
-			seed := func(extID string, v []float32) int64 {
+			seed := func(extID string, v []float32) coretype.Item {
 				it := seedItemMID(t, s, ctx, extID)
 				if v != nil {
-					if err := s.WriteEmbedding(ctx, Embedding{
-						ID: it.ID, Kind: kind,
-						Source: sourceMID, Scope: scopeMID,
-						ModelID: modelActiveMID, Vector: v,
-					}); err != nil {
-						t.Fatalf("WriteEmbedding %s: %v", extID, err)
-					}
+					embed(it, modelActiveMID, v)
 				}
-				return it.ID
+				return it
 			}
 			// Query vector is e0: near rows at distance 0 and 0.1, far1 at
 			// sqrt(2), far2 at sqrt(5).
-			near1 := seed("candidates-near-1", vecMID(0, 1.0))
-			near2 := seed("candidates-near-2", vecMID(0, 0.9))
-			far1 := seed("candidates-far-1", vecMID(1, 1.0))
-			far2 := seed("candidates-far-2", vecMID(2, 2.0))
-			pending := seed("candidates-pending", nil)
-			superseded := seed("candidates-superseded", nil)
-			seedUnderModel(t, s, ctx, Embedding{
-				ID: superseded, Kind: kind, Source: sourceMID, Scope: scopeMID,
-				Vector: vecMID(0, 1.0),
-			}, modelStaleMID)
-			deleted := seed("candidates-deleted", vecMID(0, 1.0))
+			near1 := seed("candidates-near-1", vecMID(0, 1.0)).ID
+			near2 := seed("candidates-near-2", vecMID(0, 0.9)).ID
+			far1 := seed("candidates-far-1", vecMID(1, 1.0)).ID
+			far2 := seed("candidates-far-2", vecMID(2, 2.0)).ID
+			pending := seed("candidates-pending", nil).ID
+			supersededItem := seed("candidates-superseded", nil)
+			embed(supersededItem, modelStaleMID, vecMID(0, 1.0))
+			superseded := supersededItem.ID
+			deleted := seed("candidates-deleted", vecMID(0, 1.0)).ID
 			if err := s.DeleteEmbedding(ctx, kind, deleted); err != nil {
 				t.Fatalf("DeleteEmbedding: %v", err)
 			}

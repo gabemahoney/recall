@@ -270,17 +270,18 @@ func seedCA(t *testing.T, pairSide string) (*store.Store, map[int64]string) {
 		}
 	}
 
-	if _, err := s.WriteChunk(ctx, store.ChunkWrite{
+	if _, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
 		Source:             sourceCA,
 		Scope:              scopeCA,
 		ConstituentItemIDs: chunkIDs,
+		ConstituentTexts:   chunkTexts,
 		ChunkText:          strings.Join(chunkTexts, "\n"),
 		TSStart:            tsStart,
 		TSEnd:              tsEnd,
 		ModelID:            modelIDCA,
 		Vector:             unitVecCA(),
-	}); err != nil {
-		t.Fatalf("WriteChunk: %v", err)
+	}); err != nil || skipped {
+		t.Fatalf("WriteChunk: skipped=%v err=%v", skipped, err)
 	}
 	for _, p := range posterNamesCA {
 		for _, n := range p.names {
@@ -538,17 +539,18 @@ func seedFF(t *testing.T, groups ...groupFF) (*store.Store, map[int64]string) {
 			ids = append(ids, it.ID)
 			texts = append(texts, m.text)
 		}
-		if _, err := s.WriteChunk(ctx, store.ChunkWrite{
+		if _, skipped, err := s.WriteChunk(ctx, store.ChunkWrite{
 			Source:             sourceCA,
 			Scope:              scopeCA,
 			ConstituentItemIDs: ids,
+			ConstituentTexts:   texts,
 			ChunkText:          strings.Join(texts, "\n"),
 			TSStart:            start,
 			TSEnd:              start.Add(time.Duration(len(ids)-1) * time.Minute),
 			ModelID:            modelIDCA,
 			Vector:             ch.vec,
-		}); err != nil {
-			t.Fatalf("WriteChunk %s: %v", ch.label, err)
+		}); err != nil || skipped {
+			t.Fatalf("WriteChunk %s: skipped=%v err=%v", ch.label, skipped, err)
 		}
 	}
 	return s, labels

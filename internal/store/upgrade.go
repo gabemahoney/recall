@@ -75,15 +75,6 @@ type UpgradeEmbedding struct {
 	Vector []float32
 }
 
-// upgradeEntryTextQuery reads, per kind, the text an upgrade vector is
-// embedded from: an item's text, a chunk's stored chunk_text (D3). They
-// are the columns internal/upgrade's enumerator and coverage check read
-// the text from.
-var upgradeEntryTextQuery = map[EmbeddingKind]string{
-	EmbeddingKindItem:  `SELECT text FROM items WHERE id = ?`,
-	EmbeddingKindChunk: `SELECT chunk_text FROM chunks WHERE id = ?`,
-}
-
 // WriteUpgradeEmbeddings inserts a batch of embedding rows tagged
 // with modelID and returns how many entries it skipped because they no
 // longer hold the text they were embedded from (see below). modelID
@@ -103,7 +94,8 @@ var upgradeEntryTextQuery = map[EmbeddingKind]string{
 // this, so an edit (PropagateEdit) or a delete (PropagateDelete, or a
 // chunk dissolved by either) can land in between. Inside the
 // transaction each entry is written only if its row still exists and
-// holds exactly e.Text; any other entry is skipped, its row_key left
+// holds exactly e.Text (entryHoldsText, the check WriteEmbedding makes
+// too, b.ug1); any other entry is skipped, its row_key left
 // untouched. Without the check the write would restore a vector of the
 // old text under a surviving ID, which the pre-flip coverage check
 // takes as covered, or an orphan vector for a deleted entry under the
@@ -113,14 +105,9 @@ var upgradeEntryTextQuery = map[EmbeddingKind]string{
 // also how it would be had the edit or delete landed just after this
 // write: a deleted entry has no vector and needs none; an edited item
 // has no vector under any model and a re-embed enqueued, and its
-// dissolved chunks are gone. Store transactions begin IMMEDIATE, so the
-// check and the write are serialized against those propagations: one
-// either committed before the check reads the row, or commits after
-// this write and deletes its vector itself.
-//
-// The text is read into Go and compared there, as the upgrade read the
-// text it embedded, so the comparison does not depend on the column's
-// collation or storage class.
+// dissolved chunks are gone. entryHoldsText says why the check and the
+// write cannot race those propagations, and why the texts are compared
+// in Go.
 //
 // # Idempotence
 //
@@ -184,15 +171,12 @@ func (s *Store) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entr
 	}
 
 	for i, e := range entries {
-		var current string
-		switch err := tx.QueryRowContext(ctx, upgradeEntryTextQuery[e.Kind], e.ID).Scan(&current); {
-		case errors.Is(err, sql.ErrNoRows):
-			skipped++ // deleted since its text was read
-			continue
-		case err != nil:
+		holds, err := entryHoldsText(ctx, tx, e.Kind, e.ID, e.Text)
+		if err != nil {
 			return 0, fmt.Errorf("store.WriteUpgradeEmbeddings: entry %d read %s %d text: %w", i, e.Kind, e.ID, err)
-		case current != e.Text:
-			skipped++ // edited since its text was read
+		}
+		if !holds {
+			skipped++ // deleted or edited since its text was read
 			continue
 		}
 		blob, err := sqlitevec.SerializeFloat32(e.Vector)
