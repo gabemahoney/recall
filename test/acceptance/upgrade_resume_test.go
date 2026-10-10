@@ -256,9 +256,11 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	// (e) Both surfaces answer status. Follow the routing-Match
 	// precedent: Query operational, no upgrade reason on either
 	// path.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// The CLI keeps serve's probe deadline: read again while a probe
+	// shows its timeout result (status_probe_deadline_test.go).
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
-	s, err := testkit.StatusSnapshot(ctx, h)
+	s, err := cliStatusUntilProbesAnswer(t, ctx, h)
 	if err != nil {
 		t.Fatalf("post-resume StatusSnapshot: %v", err)
 	}

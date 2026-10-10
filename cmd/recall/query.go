@@ -24,7 +24,6 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/embed/tei"
-	"github.com/gabemahoney/recall/internal/serve"
 )
 
 // validModeSurface is the operator-facing list of --mode values.
@@ -381,7 +380,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// provider's underlying store handle is separate from
 			// the one QueryPageStateDir opens for the query — SQLite
 			// WAL journal mode makes concurrent reads safe.
-			av, err := serve.OpenOneshotAvailability(stateDir, stderr)
+			av, err := openOneshotAvailability(stateDir, stderr)
 			if err != nil {
 				return err
 			}

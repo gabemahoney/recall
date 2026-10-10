@@ -31,12 +31,32 @@ package main
 // sidecar. A test that wants one sets the variable to a fake's URL
 // (testkit.StartFakeLlamaServer, StartFakeTEIServer) with t.Setenv, which
 // restores this pin afterwards.
+//
+// The package-wide one-shot probe deadline (b.aws).
+//
+// `recall query`, `recall annotate` and `recall status` (with the
+// secrets-exposure check's CLI status) build their availability provider
+// through openOneshotAvailability, whose probes would run on serve's
+// per-probe deadline (availability.DefaultProbeTimeout, 500ms). On a
+// loaded host a healthy probe can miss it: a query then refuses with the
+// probe's timeout reason, and a status shows that reason in place of the
+// one under test. TestMain sets oneshotProbeTimeout to
+// testkit.ProbeBackstopTimeout before any test runs, so every in-process
+// one-shot provider (and every re-exec'd child's, which runs TestMain
+// too) gives each probe a minute. Production never sets it, so a real
+// one-shot CLI keeps the 500ms deadline
+// (TestOneshotAvailability_ProbeTimeoutSeam). No test changes the value
+// while another runs: a test that needs a different one saves and
+// restores it and stays serial. Not covered: the in-process serve
+// surfaces (Runtime.BuildAvailabilityProbes), which set their own
+// Probes.Timeout (startRecallSurface), and a real serve process, whose
+// deadline is product behaviour.
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +82,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "cmd/recall TestMain: %v\n", err)
 		os.Exit(1)
 	}
+	oneshotProbeTimeout = testkit.ProbeBackstopTimeout
 	code := m.Run()
 	_ = os.RemoveAll(dataHome)
 	os.Exit(code)
@@ -113,22 +134,17 @@ func TestPackageEnv_DefaultStateDirIsTestOwned(t *testing.T) {
 
 // TestPackageEnv_SidecarEndpointsClosed: under TestMain's pin, with no
 // test override, both sidecar endpoints resolve to
-// testkit.ClosedSidecarEndpoint, never the production defaults, and an
-// in-process `recall status` reports the chunker down. On a host whose
-// live chunker answers on the default, a status that fell back to it
-// reports the chunker up.
+// testkit.ClosedSidecarEndpoint, never the production defaults, and one
+// in-process `recall status` reports the ingest path down with exactly
+// ReasonChunkerDown. On a host whose live chunker answers on the default,
+// a status that fell back to it reports the chunker up.
 //
-// The in-process status keeps serve's per-probe deadline
-// (availability.DefaultProbeTimeout), which is product behaviour with no
-// test seam, so on a loaded host a probe can miss it (b.vya). A probe
-// that times out reports its reason's FormatTimeoutReason form: from the
-// DB or embedder it outranks the chunker (D5 precedence) and hides it,
-// and from the chunker it cannot tell a refused connection from a slow
-// live chunker. ClosedSidecarEndpoint refuses a connection at once, so a
-// timed-out chunker probe comes from load alone. On any of those forms
-// status runs again until no probe times out, under a one-minute
-// wall-clock deadline, and the test then requires the bare
-// ReasonChunkerDown.
+// The status's probes run on TestMain's one-shot probe deadline
+// (oneshotProbeTimeout, testkit.ProbeBackstopTimeout), not serve's 500ms,
+// so on a loaded host no healthy DB or embedder probe times out and hides
+// the chunker's reason (D5 precedence), and the chunker probe reports the
+// refused connection, which ClosedSidecarEndpoint gives at once, rather
+// than a timeout (b.aws).
 func TestPackageEnv_SidecarEndpointsClosed(t *testing.T) {
 	resolvers := []struct {
 		name    string
@@ -143,22 +159,54 @@ func TestPackageEnv_SidecarEndpointsClosed(t *testing.T) {
 		}
 	}
 	// isolate primes the fake embedder, which is always up, so the
-	// chunker decides the ingest reason unless a probe times out.
+	// chunker decides the ingest reason.
 	isolate(t)
-	var timedOut []string
-	for _, reason := range []string{availability.ReasonDatabaseUnavailable, availability.ReasonEmbedderDown, availability.ReasonChunkerDown} {
-		timedOut = append(timedOut, availability.FormatTimeoutReason(reason, availability.DefaultProbeTimeout))
-	}
-	stateDir := t.TempDir()
-	deadline := time.Now().Add(time.Minute)
-	st, _ := statusJSON(t, stateDir, nil)
-	for slices.Contains(timedOut, st.Ingest.Reason) && time.Now().Before(deadline) {
-		st, _ = statusJSON(t, stateDir, nil)
-	}
-	if slices.Contains(timedOut, st.Ingest.Reason) {
-		t.Fatalf("status ingest = %+v on every run for a minute: a probe timed out each time, so the chunker never answered", st.Ingest)
-	}
-	if st.Ingest.Reason != availability.ReasonChunkerDown {
+	if st, _ := statusJSON(t, t.TempDir(), nil); st.Ingest.Reason != availability.ReasonChunkerDown {
 		t.Errorf("status ingest = %+v, want reason %q", st.Ingest, availability.ReasonChunkerDown)
+	}
+}
+
+// TestOneshotAvailability_ProbeTimeoutSeam pins the seam behind TestMain's
+// one-shot probe deadline (b.aws). TestMain has set oneshotProbeTimeout to
+// testkit.ProbeBackstopTimeout. Unset, as in every production process, or
+// not positive, openOneshotAvailability adds no deadline, so the
+// provider's Probes.Timeout stays zero and every probe runs on serve's
+// availability.DefaultProbeTimeout. Set, it is the provider's
+// Probes.Timeout.
+//
+// It changes the package-level oneshotProbeTimeout, which every
+// in-process query, annotate and status reads, so it stays serial (no
+// t.Parallel, here or in a subtest) and restores TestMain's value at
+// cleanup.
+func TestOneshotAvailability_ProbeTimeoutSeam(t *testing.T) {
+	saved := oneshotProbeTimeout
+	t.Cleanup(func() { oneshotProbeTimeout = saved })
+	if saved != testkit.ProbeBackstopTimeout {
+		t.Errorf("TestMain left oneshotProbeTimeout = %v, want testkit.ProbeBackstopTimeout %v", saved, testkit.ProbeBackstopTimeout)
+	}
+	for _, tc := range []struct {
+		name string
+		set  time.Duration
+		want time.Duration
+	}{
+		{"unset (production) keeps serve's deadline", 0, 0},
+		{"negative keeps serve's deadline", -time.Second, 0},
+		{"set is the provider's deadline", testkit.ProbeBackstopTimeout, testkit.ProbeBackstopTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oneshotProbeTimeout = tc.set
+			av, err := openOneshotAvailability(t.TempDir(), io.Discard)
+			if err != nil {
+				t.Fatalf("openOneshotAvailability: %v", err)
+			}
+			t.Cleanup(func() { _ = av.Close() })
+			p, ok := av.Provider.(*availability.Probes)
+			if !ok {
+				t.Fatalf("one-shot Provider is %T, want *availability.Probes", av.Provider)
+			}
+			if p.Timeout != tc.want {
+				t.Errorf("oneshotProbeTimeout %v: provider Probes.Timeout = %v, want %v", tc.set, p.Timeout, tc.want)
+			}
+		})
 	}
 }

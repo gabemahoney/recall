@@ -122,12 +122,16 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 		config.LLMEndpointEnvVar + "=" + llama.URL,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
 
 	// (1) Cross-surface status parity — both paths not_operational with
-	// ReasonEmbedderDown on every surface, byte-identical reason.
-	statuses, err := testkit.Status(ctx, h)
+	// ReasonEmbedderDown on every surface, byte-identical reason. The
+	// real serve and CLI keep serve's probe deadline, so status is read
+	// again while a probe shows its timeout result (a database timeout
+	// would hide the embedder), and the embedder reason may be bare or
+	// in its timeout form (status_probe_deadline_test.go).
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
@@ -147,16 +151,16 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 			t.Errorf("surface %q: query state = %q; want %q",
 				surface, s.Query.State, availability.StateNotOperational)
 		}
-		if s.Query.Reason != availability.ReasonEmbedderDown {
-			t.Errorf("surface %q: query reason = %q; want %q",
+		if !reasonOrItsTimeout(s.Query.Reason, availability.ReasonEmbedderDown) {
+			t.Errorf("surface %q: query reason = %q; want %q, bare or in its timeout form",
 				surface, s.Query.Reason, availability.ReasonEmbedderDown)
 		}
 		if s.Ingest.State != availability.StateNotOperational {
 			t.Errorf("surface %q: ingest state = %q; want %q",
 				surface, s.Ingest.State, availability.StateNotOperational)
 		}
-		if s.Ingest.Reason != availability.ReasonEmbedderDown {
-			t.Errorf("surface %q: ingest reason = %q; want %q",
+		if !reasonOrItsTimeout(s.Ingest.Reason, availability.ReasonEmbedderDown) {
+			t.Errorf("surface %q: ingest reason = %q; want %q, bare or in its timeout form",
 				surface, s.Ingest.Reason, availability.ReasonEmbedderDown)
 		}
 	}
@@ -332,9 +336,18 @@ func withoutCycleStamps(st availability.Status) availability.Status {
 
 // degradedStatus reads status declaring c on both surfaces and requires
 // them equivalent (CheckStatusEquivalence, the cycle's stamps aside).
+// The real serve and CLI keep serve's probe deadline, so status is read
+// again while either surface shows a probe's timeout result, the
+// connector block left out by a connector health read past it included
+// (the deployment's one enabled instance is always in the block); see
+// status_probe_deadline_test.go.
 func degradedStatus(t *testing.T, ctx context.Context, d *testkit.DegradedDeployment, c testkit.SurfaceCaller) map[string]availability.Status {
 	t.Helper()
-	sts := d.Status(t, ctx, c)
+	sts, _ := untilProbesAnswer(t, ctx, func() (map[string]availability.Status, error) {
+		return d.Status(t, ctx, c), nil
+	}, func(sts map[string]availability.Status, _ error) string {
+		return statusesSign(sts, connectorBlockMissing)
+	})
 	if len(sts) != len(matrixSurfaces) {
 		t.Fatalf("status came back on %d surfaces; want %d", len(sts), len(matrixSurfaces))
 	}
@@ -348,16 +361,17 @@ func degradedStatus(t *testing.T, ctx context.Context, d *testkit.DegradedDeploy
 }
 
 // assertDegradedStatus checks the degraded rule's status on every
-// surface: query and ingest not_operational with the embedder reason,
-// and browse and lexical listed as served.
+// surface (from degradedStatus): query and ingest not_operational with
+// the embedder reason, bare or in its timeout form, and browse and
+// lexical listed as served.
 func assertDegradedStatus(t *testing.T, sts map[string]availability.Status) {
 	t.Helper()
 	for s, st := range sts {
-		if st.Query.State != availability.StateNotOperational || st.Query.Reason != availability.ReasonEmbedderDown {
-			t.Errorf("%s: query %+v; want %q with reason %q", s, st.Query, availability.StateNotOperational, availability.ReasonEmbedderDown)
+		if st.Query.State != availability.StateNotOperational || !reasonOrItsTimeout(st.Query.Reason, availability.ReasonEmbedderDown) {
+			t.Errorf("%s: query %+v; want %q with reason %q, bare or in its timeout form", s, st.Query, availability.StateNotOperational, availability.ReasonEmbedderDown)
 		}
-		if st.Ingest.State != availability.StateNotOperational || st.Ingest.Reason != availability.ReasonEmbedderDown {
-			t.Errorf("%s: ingest %+v; want %q with reason %q", s, st.Ingest, availability.StateNotOperational, availability.ReasonEmbedderDown)
+		if st.Ingest.State != availability.StateNotOperational || !reasonOrItsTimeout(st.Ingest.Reason, availability.ReasonEmbedderDown) {
+			t.Errorf("%s: ingest %+v; want %q with reason %q, bare or in its timeout form", s, st.Ingest, availability.StateNotOperational, availability.ReasonEmbedderDown)
 		}
 		if !slices.Equal(st.QueryModesServed, testkit.StatusQueryModesServedDegraded) {
 			t.Errorf("%s: %s %q; want %q", s, testkit.StatusFieldQueryModesServed, st.QueryModesServed, testkit.StatusQueryModesServedDegraded)
@@ -509,7 +523,10 @@ func TestStatus_EmbedderDown_ConnectorDeployment(t *testing.T) {
 			t.Parallel()
 			ctx := stepContext(t)
 			assertDegradedStatus(t, degradedStatus(t, ctx, d, bot))
-			table, err := testkit.RunCLIStatusOutputCaller(ctx, d.CLI, false, bot)
+			// A database timeout would replace the embedder-only outage
+			// and with it the served-modes line: read the table again
+			// while it shows a probe's timeout result.
+			table, err := cliStatusOutputUntilProbesAnswer(t, ctx, d.CLI, false, bot)
 			if err != nil {
 				t.Fatalf("recall status: %v", err)
 			}

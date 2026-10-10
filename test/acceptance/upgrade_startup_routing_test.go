@@ -103,9 +103,12 @@ func TestUpgrade_StartupRouting_Match(t *testing.T) {
 		t.Fatalf("StartServe: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), upgradeRoutingStatusPollTimeout)
+	// The CLI keeps serve's probe deadline, so status is read again while
+	// a probe shows its timeout result, which would make the query path
+	// not operational (status_probe_deadline_test.go).
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
-	s, err := testkit.StatusSnapshot(ctx, h)
+	s, err := cliStatusUntilProbesAnswer(t, ctx, h)
 	if err != nil {
 		t.Fatalf("StatusSnapshot: %v\n--- subprocess output ---\n%s", err, h.Output.String())
 	}
@@ -270,9 +273,11 @@ func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
 		t.Fatalf("StartServe: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), upgradeRoutingStatusPollTimeout)
+	// Read again while a probe shows its timeout result, as in the Match
+	// test.
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
-	s, err := testkit.StatusSnapshot(ctx, h)
+	s, err := cliStatusUntilProbesAnswer(t, ctx, h)
 	if err != nil {
 		t.Fatalf("StatusSnapshot: %v", err)
 	}
@@ -362,10 +367,11 @@ func TestUpgrade_StartupRouting_ConfigRevertedMidUpgrade_CancelsAndServes(t *tes
 	}
 
 	// Healthy: serve answers status on both surfaces (MCP from the
-	// resident process), query operational, no upgrade signal.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	// resident process), query operational, no upgrade signal. Read
+	// again while a probe shows its timeout result, as in the Match test.
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
-	statuses, err := testkit.Status(ctx, h)
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("status after the restart: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}

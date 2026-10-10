@@ -223,10 +223,13 @@ func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
 
-	statuses, err := testkit.Status(ctx, h)
+	// The real serve and CLI keep serve's probe deadline: every read here
+	// is taken again while a probe shows its timeout result
+	// (status_probe_deadline_test.go).
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
@@ -256,7 +259,7 @@ func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 			t.Errorf("surface %q: open-mode ingest path %+v; want %+v (no connector instance, no ingest source)", surface, got, wantIngest)
 		}
 	}
-	assertStatusGoldens(t, testkit.StatusScenarioHealthy, captureStatusOutputs(ctx, t, h), false)
+	assertStatusGoldens(t, testkit.StatusScenarioHealthy, captureStatusOutputsUntilProbesAnswer(ctx, t, h, testkit.SurfaceCaller{}), false)
 }
 
 // TestStatus_CrossSurfaceEquivalence_EmbedderDown pins the epic
@@ -278,10 +281,13 @@ func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
 
-	statuses, err := testkit.Status(ctx, h)
+	// The real serve and CLI keep serve's probe deadline: every read here
+	// is taken again while a probe shows its timeout result, a database
+	// timeout hiding the embedder included (status_probe_deadline_test.go).
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
@@ -290,9 +296,9 @@ func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 	}
 
 	// Every surface must name the embedder as the failing dependency
-	// with the exact ReasonEmbedderDown constant. Iterating both
-	// surfaces (rather than just the baseline) makes the "identical
-	// reason" property explicit in the failure diagnostic.
+	// with the ReasonEmbedderDown constant, bare or in its timeout form.
+	// Iterating both surfaces (rather than just the baseline) makes the
+	// "identical reason" property explicit in the failure diagnostic.
 	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
 		s, ok := statuses[surface]
 		if !ok {
@@ -301,12 +307,12 @@ func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 		if s.Query.State != availability.StateNotOperational {
 			t.Fatalf("surface %q: query state = %q; want %q", surface, s.Query.State, availability.StateNotOperational)
 		}
-		if s.Query.Reason != availability.ReasonEmbedderDown {
-			t.Fatalf("surface %q: query reason = %q; want %q (identity across surfaces)",
+		if !reasonOrItsTimeout(s.Query.Reason, availability.ReasonEmbedderDown) {
+			t.Fatalf("surface %q: query reason = %q; want %q, bare or in its timeout form (identity across surfaces)",
 				surface, s.Query.Reason, availability.ReasonEmbedderDown)
 		}
 	}
-	assertStatusGoldens(t, testkit.StatusScenarioEmbedderDown, captureStatusOutputs(ctx, t, h), false)
+	assertStatusGoldens(t, testkit.StatusScenarioEmbedderDown, captureStatusOutputsUntilProbesAnswer(ctx, t, h, testkit.SurfaceCaller{}), false)
 }
 
 // TestStatus_CrossSurfaceEquivalence_SupervisorBlock is the healthy
@@ -325,10 +331,13 @@ func TestStatus_CrossSurfaceEquivalence_SupervisorBlock(t *testing.T) {
 		testkit.SupervisorChildFixture{Name: supervise.ChildServe, State: supervise.ChildRunning, RestartsLastHour: 1},
 	))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
 
-	statuses, err := testkit.Status(ctx, h)
+	// Taken again while a probe shows its timeout result, an unreadable
+	// supervisor block included: the state written here is readable
+	// (status_probe_deadline_test.go).
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
@@ -352,22 +361,34 @@ func TestStatus_CrossSurfaceEquivalence_SupervisorBlock(t *testing.T) {
 			t.Fatalf("surface %q: children %+v, want one %q child as recorded (%+v)", surface, sup.Children, supervise.ChildServe, serve)
 		}
 	}
-	assertStatusGoldens(t, testkit.StatusScenarioHealthy, captureStatusOutputs(ctx, t, h), true)
+	assertStatusGoldens(t, testkit.StatusScenarioHealthy, captureStatusOutputsUntilProbesAnswer(ctx, t, h, testkit.SurfaceCaller{}), true)
 }
 
 // statusOutputs holds one scenario's raw status output per golden
 // surface.
 type statusOutputs map[string][]byte
 
-// captureStatusOutputs reads the raw CLI --json, CLI table and MCP text
-// status output from the harness.
-func captureStatusOutputs(ctx context.Context, t *testing.T, h *testkit.ServeHarness) statusOutputs {
+// captureStatusOutputsUntilProbesAnswer is captureStatusOutputsCaller,
+// taken again while any output shows a probe's timeout result
+// (rawStatusSign), so a golden compares a read in which every probe
+// answered within serve's deadline (status_probe_deadline_test.go).
+func captureStatusOutputsUntilProbesAnswer(ctx context.Context, t *testing.T, h *testkit.ServeHarness, c testkit.SurfaceCaller) statusOutputs {
 	t.Helper()
-	return captureStatusOutputsCaller(ctx, t, h, testkit.SurfaceCaller{})
+	outs, _ := untilProbesAnswer(t, ctx, func() (statusOutputs, error) {
+		return captureStatusOutputsCaller(ctx, t, h, c), nil
+	}, func(outs statusOutputs, _ error) string {
+		for _, surface := range slices.Sorted(maps.Keys(outs)) {
+			if s := rawStatusSign(outs[surface]); s != "" {
+				return surface + ": " + s
+			}
+		}
+		return ""
+	})
+	return outs
 }
 
-// captureStatusOutputsCaller is captureStatusOutputs declaring c on
-// every surface.
+// captureStatusOutputsCaller reads the raw CLI --json, CLI table and MCP
+// text status output from the harness, declaring c on every surface.
 func captureStatusOutputsCaller(ctx context.Context, t *testing.T, h *testkit.ServeHarness, c testkit.SurfaceCaller) statusOutputs {
 	t.Helper()
 	cliJSON, err := testkit.RunCLIStatusOutputCaller(ctx, h, true, c)
@@ -456,8 +477,6 @@ func TestStatus_CrossSurfaceOpenModeIgnoresDeclaration(t *testing.T) {
 	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
 	h := startStatusHarness(t, append([]string{config.LLMEndpointEnvVar + "=" + llmSrv.URL}, w.Env...))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
 	for _, c := range []struct {
 		name   string
 		caller testkit.SurfaceCaller
@@ -467,7 +486,9 @@ func TestStatus_CrossSurfaceOpenModeIgnoresDeclaration(t *testing.T) {
 		{"admin secret", testkit.CallerEnv(callerVarName(t), w.AdminSecret.Reveal())},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			outs := captureStatusOutputsCaller(ctx, t, h, c.caller)
+			ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
+			defer cancel()
+			outs := captureStatusOutputsUntilProbesAnswer(ctx, t, h, c.caller)
 			for surface, out := range outs {
 				testkit.AssertNoSecrets(t, surface, out, w.AdminSecret)
 			}
@@ -591,8 +612,24 @@ type scopedRead struct {
 
 // readScoped reads status declaring c through the testkit status
 // runners on the CLI and, while serve runs, over MCP, and requires the
-// surfaces to agree (CheckStatusEquivalence).
+// surfaces to agree (CheckStatusEquivalence). The real serve and CLI
+// keep serve's probe deadline, so both are read again while either shows
+// a probe's timeout result (status_probe_deadline_test.go).
 func readScoped(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, c scopedCaller) scopedRead {
+	t.Helper()
+	r, _ := untilProbesAnswer(t, ctx, func() (scopedRead, error) {
+		return readScopedOnce(t, ctx, d, c), nil
+	}, func(r scopedRead, _ error) string {
+		return statusesSign(r.statuses)
+	})
+	if err := testkit.CheckStatusEquivalence(r.statuses); err != nil {
+		t.Errorf("caller %s: %v", c.name, err)
+	}
+	return r
+}
+
+// readScopedOnce is one of readScoped's reads, with no comparison.
+func readScopedOnce(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, c scopedCaller) scopedRead {
 	t.Helper()
 	r := scopedRead{raw: map[string][]byte{}, statuses: map[string]availability.Status{}}
 	cli, err := testkit.RunCLIStatusOutputCaller(ctx, d.CLI, true, c.caller)
@@ -613,9 +650,6 @@ func readScoped(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, 
 			t.Fatalf("%s status (%s): decode: %v\n%s", surface, c.name, err, raw)
 		}
 		r.statuses[surface] = st
-	}
-	if err := testkit.CheckStatusEquivalence(r.statuses); err != nil {
-		t.Errorf("caller %s: %v", c.name, err)
 	}
 	return r
 }
@@ -790,7 +824,10 @@ func TestStatus_CrossSurfaceConversationRowsDurable(t *testing.T) {
 	d.StartWithoutWait(t)
 	waitConnectorStates(t, ctx, d.Serve, map[string]string{testkit.JSONLInstance: testkit.ConnectorStateOK})
 
-	running, err := testkit.StatusCaller(ctx, d.Serve, d.Admin())
+	// Both surfaces are compared, so status is read again while either
+	// shows a probe's timeout result, the enabled instance's connector
+	// block left out included (status_probe_deadline_test.go).
+	running, err := statusUntilProbesAnswer(t, ctx, d.Serve, d.Admin(), connectorBlockMissing)
 	if err != nil {
 		t.Fatalf("admin status with serve running: %v", err)
 	}
@@ -947,26 +984,67 @@ func assertSettingsJSON(t *testing.T, what string, entry json.RawMessage, v slac
 	}
 }
 
+// readJSONStatusUntilProbesAnswer reads status declaring c (named name
+// in failures) from the served Slack deployment h as raw CLI --json and
+// MCP text, keyed by testkit.StatusSurfaceCLI and StatusSurfaceMCP. The
+// real serve and CLI keep serve's probe deadline, so both are read again
+// while either shows a probe's timeout result, the instance's connector
+// block left out included (status_probe_deadline_test.go). A read or
+// decode error fails the test.
+func readJSONStatusUntilProbesAnswer(t *testing.T, ctx context.Context, h *testkit.ServeHarness, c testkit.SurfaceCaller, name string) map[string][]byte {
+	t.Helper()
+	raw, _ := untilProbesAnswer(t, ctx, func() (map[string][]byte, error) {
+		cli, err := testkit.RunCLIStatusOutputCaller(ctx, h, true, c)
+		if err != nil {
+			t.Fatalf("recall status --json (%s): %v", name, err)
+		}
+		text, err := testkit.RunMCPStatusTextCaller(ctx, h, c)
+		if err != nil {
+			t.Fatalf("recall_status (%s): %v", name, err)
+		}
+		return map[string][]byte{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: []byte(text)}, nil
+	}, func(raw map[string][]byte, _ error) string {
+		statuses := map[string]availability.Status{}
+		for surface, b := range raw {
+			var st availability.Status
+			if err := json.Unmarshal(b, &st); err != nil {
+				return ""
+			}
+			statuses[surface] = st
+		}
+		return statusesSign(statuses, connectorBlockMissing)
+	})
+	return raw
+}
+
+// slackStatusTableUntilProbesAnswer reads the CLI status table declaring
+// c from the served Slack deployment h, again while it shows a probe's
+// timeout result (cliStatusOutputUntilProbesAnswer) or has no row of the
+// instance, which a connector health read past serve's deadline leaves
+// out.
+func slackStatusTableUntilProbesAnswer(t *testing.T, ctx context.Context, h *testkit.ServeHarness, c testkit.SurfaceCaller) ([]byte, error) {
+	t.Helper()
+	return cliStatusOutputUntilProbesAnswer(t, ctx, h, false, c, func(table []byte) string {
+		for _, line := range strings.Split(string(table), "\n") {
+			if f := strings.Fields(line); len(f) > 0 && f[0] == testkit.ConnectorsInstanceWork {
+				return ""
+			}
+		}
+		return "no connector row"
+	})
+}
+
 // assertSlackStatus reads status declaring c on both surfaces (CLI
 // --json, MCP) and the CLI table, requires the surfaces to agree, and
 // checks the instance's entry against v on each: its key set (the
 // request block admin's alone), state, rate-limited flag, thread horizon
 // and D, and rescan window and period; and the table's columns and
 // instance row, with the request table for admin only. It returns the
-// CLI status.
+// CLI status. Every read is taken again while it shows a probe's timeout
+// result (readJSONStatusUntilProbesAnswer, slackStatusTableUntilProbesAnswer).
 func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, v slackStatusView) availability.Status {
 	t.Helper()
-	raw := map[string][]byte{}
-	cli, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, c.caller)
-	if err != nil {
-		t.Fatalf("recall status --json (%s): %v", c.name, err)
-	}
-	raw[testkit.StatusSurfaceCLI] = cli
-	text, err := testkit.RunMCPStatusTextCaller(ctx, srv.ServeHarness, c.caller)
-	if err != nil {
-		t.Fatalf("recall_status (%s): %v", c.name, err)
-	}
-	raw[testkit.StatusSurfaceMCP] = []byte(text)
+	raw := readJSONStatusUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, c.name)
 	statuses := map[string]availability.Status{}
 	for surface, b := range raw {
 		what := fmt.Sprintf("%s status (%s)", surface, c.name)
@@ -998,7 +1076,7 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 		t.Errorf("caller %s: %v", c.name, err)
 	}
 
-	table, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, false, c.caller)
+	table, err := slackStatusTableUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller)
 	if err != nil {
 		t.Fatalf("recall status (%s): %v", c.name, err)
 	}
@@ -1356,20 +1434,13 @@ func waitDMListCycle(t *testing.T, ctx context.Context, srv *testkit.SlackServe,
 
 // readDMListStatus reads status declaring c on CLI --json, MCP and the
 // CLI table, and requires the two JSON surfaces to agree
-// (CheckStatusEquivalence).
+// (CheckStatusEquivalence). Every read is taken again while it shows a
+// probe's timeout result (readJSONStatusUntilProbesAnswer,
+// slackStatusTableUntilProbesAnswer).
 func readDMListStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c dmListCaller) dmListRead {
 	t.Helper()
-	r := dmListRead{raw: map[string][]byte{}, statuses: map[string]availability.Status{}}
-	cli, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, c.caller)
-	if err != nil {
-		t.Fatalf("recall status --json (%s): %v", c.name, err)
-	}
-	r.raw[testkit.StatusSurfaceCLI] = cli
-	text, err := testkit.RunMCPStatusTextCaller(ctx, srv.ServeHarness, c.caller)
-	if err != nil {
-		t.Fatalf("recall_status (%s): %v", c.name, err)
-	}
-	r.raw[testkit.StatusSurfaceMCP] = []byte(text)
+	r := dmListRead{raw: readJSONStatusUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, c.name), statuses: map[string]availability.Status{}}
+	var err error
 	for surface, b := range r.raw {
 		var st availability.Status
 		if err := json.Unmarshal(b, &st); err != nil {
@@ -1380,7 +1451,7 @@ func readDMListStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe
 	if err := testkit.CheckStatusEquivalence(r.statuses); err != nil {
 		t.Errorf("caller %s: %v", c.name, err)
 	}
-	if r.table, err = testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, false, c.caller); err != nil {
+	if r.table, err = slackStatusTableUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller); err != nil {
 		t.Fatalf("recall status (%s): %v", c.name, err)
 	}
 	return r

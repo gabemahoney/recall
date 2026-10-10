@@ -118,7 +118,11 @@ func TestConnectorServe_RunsEveryEnabledInstance(t *testing.T) {
 	waitConnectorStates(t, ctx, srv, bothOK)
 
 	// The quiescent read: the next cycle is a full cycle_interval away.
-	statuses, err := testkit.Status(ctx, srv)
+	// The real serve and CLI keep serve's probe deadline, so status is
+	// read again while a probe shows its timeout result, which would put
+	// a timeout reason on the ingest path or leave out the connector
+	// block (status_probe_deadline_test.go).
+	statuses, err := statusUntilProbesAnswer(t, ctx, srv, testkit.SurfaceCaller{}, connectorBlockMissing)
 	if err != nil {
 		t.Fatalf("cross-surface status: %v\n--- serve output ---\n%s", err, srv.Output.String())
 	}

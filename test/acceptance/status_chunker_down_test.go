@@ -77,11 +77,15 @@ func TestStatus_ChunkerDown_Row(t *testing.T) {
 		config.LLMEndpointEnvVar + "=" + llama.URL,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
 
 	// (1) Status parity — query operational, ingest down w/ ReasonChunkerDown.
-	statuses, err := testkit.Status(ctx, h)
+	// The real serve and CLI keep serve's probe deadline, so status is
+	// read again while a probe shows its timeout result (a database or
+	// embedder timeout would hide the chunker), and the chunker reason
+	// may be bare or in its timeout form (status_probe_deadline_test.go).
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
@@ -108,8 +112,8 @@ func TestStatus_ChunkerDown_Row(t *testing.T) {
 			t.Errorf("surface %q: ingest state = %q; want %q",
 				surface, s.Ingest.State, availability.StateNotOperational)
 		}
-		if s.Ingest.Reason != availability.ReasonChunkerDown {
-			t.Errorf("surface %q: ingest reason = %q; want %q",
+		if !reasonOrItsTimeout(s.Ingest.Reason, availability.ReasonChunkerDown) {
+			t.Errorf("surface %q: ingest reason = %q; want %q, bare or in its timeout form",
 				surface, s.Ingest.Reason, availability.ReasonChunkerDown)
 		}
 	}

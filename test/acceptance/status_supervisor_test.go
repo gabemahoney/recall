@@ -176,10 +176,14 @@ func TestStatusSupervisor_StaleHeartbeatNotRunningOnBothSurfaces(t *testing.T) {
 		testkit.SupervisorChildFixture{Name: supervisorFixtureEmbedder, State: supervise.ChildNotStarted, Reason: supervise.ReasonDeviceOverrideNotListed},
 	))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
 
-	statuses, err := testkit.Status(ctx, h)
+	// The real serve and CLI keep serve's probe deadline: every read here
+	// is taken again while a probe shows its timeout result, an unreadable
+	// supervisor block included, as the state written here is readable
+	// (status_probe_deadline_test.go).
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
@@ -197,7 +201,7 @@ func TestStatusSupervisor_StaleHeartbeatNotRunningOnBothSurfaces(t *testing.T) {
 		assertSupervisorChildren(t, surface, sup.Children, written)
 	}
 
-	table, err := testkit.RunCLIStatusOutput(ctx, h, false)
+	table, err := cliStatusOutputUntilProbesAnswer(t, ctx, h, false, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("recall status: %v", err)
 	}
@@ -231,10 +235,14 @@ func TestStatusSupervisor_ServeDownCLIStillShowsBlock(t *testing.T) {
 		testkit.SupervisorChildFixture{Name: supervisorFixtureEmbedder, State: supervise.ChildStopped},
 	))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// The CLI keeps serve's probe deadline: both reads here are taken
+	// again while the supervisor block is unreadable, which only a
+	// supervisor read past the deadline gives the state written here
+	// (status_probe_deadline_test.go).
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
 
-	st, err := testkit.RunCLIStatus(ctx, h)
+	st, err := cliStatusUntilProbesAnswer(t, ctx, h)
 	if err != nil {
 		t.Fatalf("recall status --json with serve down: %v", err)
 	}
@@ -255,7 +263,7 @@ func TestStatusSupervisor_ServeDownCLIStillShowsBlock(t *testing.T) {
 		t.Fatalf("serve child backoff %+v, want the recorded 8s delay", serve.Backoff)
 	}
 
-	table, err := testkit.RunCLIStatusOutput(ctx, h, false)
+	table, err := cliStatusOutputUntilProbesAnswer(t, ctx, h, false, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("recall status with serve down: %v", err)
 	}
@@ -442,10 +450,13 @@ func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			written := testkit.WriteSupervisorState(t, h.StateDir, testkit.FreshSupervisorState(tc.children...))
 
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			// Every read is taken again while a probe shows its timeout
+			// result, an unreadable supervisor block included, as every
+			// state written here is readable (status_probe_deadline_test.go).
+			ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 			defer cancel()
 
-			statuses, err := testkit.Status(ctx, h)
+			statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 			if err != nil {
 				t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 			}
@@ -469,7 +480,7 @@ func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {
 				}
 			}
 
-			outs := captureStatusOutputs(ctx, t, h)
+			outs := captureStatusOutputsUntilProbesAnswer(ctx, t, h, testkit.SurfaceCaller{})
 			assertSupervisorTable(t, outs[testkit.StatusGoldenCLITable], testkit.SupervisorHeartbeatRunning, written)
 			assertStatusGoldens(t, testkit.StatusScenarioHealthy, outs, true)
 		})

@@ -76,9 +76,10 @@ import (
 // poll.
 const reembedUpgradeReadinessTimeout = 45 * time.Second
 
-// reembedStatusPollTimeout bounds a single StatusSnapshot fan-out.
-// Enough for a slow first probe on the fake tier, not enough to mask
-// a wedged surface.
+// reembedStatusPollTimeout bounds the post-upgrade CLI query. Enough
+// for a slow first probe on the fake tier, not enough to mask a wedged
+// surface. The status reads run under probeAnswerTimeout, which leaves
+// room to read again while a probe misses serve's deadline.
 const reembedStatusPollTimeout = 10 * time.Second
 
 // TestUpgrade_Reembed_Correctness_AndOldVectorDeletion drives the
@@ -191,9 +192,11 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 	// upgrade signal, Ingest.Reason does not carry an upgrade
 	// signal (open mode reports no ingest source, which is
 	// orthogonal to the routing clause under test).
-	ctx, cancel := context.WithTimeout(context.Background(), reembedStatusPollTimeout)
+	// The CLI keeps serve's probe deadline: read again while a probe
+	// shows its timeout result (status_probe_deadline_test.go).
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
-	st, err := testkit.StatusSnapshot(ctx, h)
+	st, err := cliStatusUntilProbesAnswer(t, ctx, h)
 	if err != nil {
 		t.Fatalf("StatusSnapshot post-upgrade: %v\n--- subprocess output ---\n%s", err, h.Output.String())
 	}
@@ -362,9 +365,10 @@ func TestUpgrade_OldVectorDeletionFails_ServeReportsComplete(t *testing.T) {
 	}
 
 	// Still serving, on the new model.
-	ctx, cancel := context.WithTimeout(context.Background(), reembedStatusPollTimeout)
+	// Read again while a probe shows its timeout result, as above.
+	ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 	defer cancel()
-	st, err := testkit.StatusSnapshot(ctx, h)
+	st, err := cliStatusUntilProbesAnswer(t, ctx, h)
 	if err != nil {
 		t.Fatalf("StatusSnapshot after the upgrade: %v\n--- subprocess output ---\n%s", err, h.Output.String())
 	}

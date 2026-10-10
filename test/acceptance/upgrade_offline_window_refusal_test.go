@@ -394,10 +394,12 @@ func assertMidWindowStandaloneCLIAnnotateRefused(t *testing.T, ctx context.Conte
 
 // assertPostCompletionCLIStatus asserts the cross-surface status
 // runner reports Upgrade absent (or InProgress=false) on every
-// surface and Query is operational on both.
+// surface and Query is operational on both. The real serve and CLI keep
+// serve's probe deadline, so status is read again while a probe shows
+// its timeout result (status_probe_deadline_test.go).
 func assertPostCompletionCLIStatus(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
 	t.Helper()
-	statuses, err := testkit.Status(ctx, h)
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{})
 	if err != nil {
 		t.Fatalf("testkit.Status (post-completion): %v\n--- subprocess output ---\n%s",
 			err, h.Output.String())

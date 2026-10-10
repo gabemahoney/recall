@@ -29,6 +29,23 @@ package acceptance
 //     result is chunker-down: query operational, ingest not_op with
 //     the chunker reason (bare or timeout-suffixed, same rationale).
 //
+// # Serve's deadline, kept on purpose
+//
+// The harness's probes keep serve's per-probe deadline (Probes.Timeout
+// zero, availability.DefaultProbeTimeout): the hang subtests test that
+// deadline, and every subtest bounds status latency by it
+// (hangResponsivenessBound, dbDownResponsivenessBound), which only holds
+// while the deadline cuts a slow probe short. So
+// testkit.ProbeBackstopTimeout is not used here. The db_down reason
+// needs no backstop: a nil handle reports ReasonDatabaseUnavailable
+// without running a probe, and the database outranks every other probe
+// but an upgrade, which none of these subtests has in progress. The hang
+// subtests do need the healthy probes ranked above the hung one (the
+// database; for the chunker, the embedder too) to answer within the
+// deadline, which a loaded host can miss: while one of them shows its
+// timeout form, status is taken again, latency bound and all, under a
+// wall-clock deadline (outrankingTimeoutSign, untilProbesAnswer).
+//
 // # Why in-process two-surface
 //
 // DBFault is a nil-swap on the *sql.DB handle — no env var reaches it,
@@ -42,6 +59,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -103,21 +121,29 @@ func TestStatus_SqliteDownAndHangResponsiveness(t *testing.T) {
 		assertDBDownStatus(t, "cli(direct)", direct)
 	})
 
+	// The hang subtests take each status again while a healthy probe
+	// ranked above the hung one shows its timeout form; every take is
+	// held to the latency bound.
 	t.Run("embedder_hang_all_surfaces_answer_within_bound", func(t *testing.T) {
 		defer h.reset()
 		h.fakeTEI.SetHang(true)
 		defer h.fakeTEI.SetHang(false)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 		defer cancel()
+		outranking := outrankingTimeoutSign(availability.ReasonEmbedderDown)
 
-		direct, err := h.timeStatusDirect(ctx, hangResponsivenessBound)
+		direct, err := untilProbesAnswer(t, ctx, func() (availability.Status, error) {
+			return h.timeStatusDirect(ctx, hangResponsivenessBound)
+		}, outranking)
 		if err != nil {
 			t.Fatalf("direct statusFn under embedder hang: %v", err)
 		}
 		assertEmbedderDownStatus(t, "cli(direct)", direct)
 
-		mcpDecoded, err := h.timeStatusMCP(ctx, hangResponsivenessBound)
+		mcpDecoded, err := untilProbesAnswer(t, ctx, func() (availability.Status, error) {
+			return h.timeStatusMCP(ctx, hangResponsivenessBound)
+		}, outranking)
 		if err != nil {
 			t.Fatalf("MCP recall_status under embedder hang: %v", err)
 		}
@@ -129,21 +155,52 @@ func TestStatus_SqliteDownAndHangResponsiveness(t *testing.T) {
 		h.fakeLlama.SetHang(true)
 		defer h.fakeLlama.SetHang(false)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
 		defer cancel()
+		outranking := outrankingTimeoutSign(availability.ReasonChunkerDown)
 
-		direct, err := h.timeStatusDirect(ctx, hangResponsivenessBound)
+		direct, err := untilProbesAnswer(t, ctx, func() (availability.Status, error) {
+			return h.timeStatusDirect(ctx, hangResponsivenessBound)
+		}, outranking)
 		if err != nil {
 			t.Fatalf("direct statusFn under chunker hang: %v", err)
 		}
 		assertChunkerDownStatus(t, "cli(direct)", direct)
 
-		mcpDecoded, err := h.timeStatusMCP(ctx, hangResponsivenessBound)
+		mcpDecoded, err := untilProbesAnswer(t, ctx, func() (availability.Status, error) {
+			return h.timeStatusMCP(ctx, hangResponsivenessBound)
+		}, outranking)
 		if err != nil {
 			t.Fatalf("MCP recall_status under chunker hang: %v", err)
 		}
 		assertChunkerDownStatus(t, "mcp", mcpDecoded)
 	})
+}
+
+// outrankingTimeoutSign returns the sign, for untilProbesAnswer, of a
+// status taken while the dependency whose reason is hung hangs: either
+// path's reason in the timeout form of a probe ranked above it
+// (availability.Aggregate: database, then embedder, then chunker). Those
+// dependencies are healthy, so their timeout form comes from load alone,
+// and it hides the hung one's reason. The hung probe's own timeout form
+// is no sign: it is the result under test. A take that failed (its
+// latency bound included) shows no sign, so it is returned at once.
+func outrankingTimeoutSign(hung string) func(availability.Status, error) string {
+	return func(st availability.Status, err error) string {
+		if err != nil {
+			return ""
+		}
+		for _, reason := range []string{availability.ReasonDatabaseUnavailable, availability.ReasonEmbedderDown, availability.ReasonChunkerDown} {
+			if reason == hung {
+				return ""
+			}
+			timedOut := availability.FormatTimeoutReason(reason, availability.DefaultProbeTimeout)
+			if st.Query.Reason == timedOut || st.Ingest.Reason == timedOut {
+				return fmt.Sprintf("reason %q from a healthy probe ranked above the hung one", timedOut)
+			}
+		}
+		return ""
+	}
 }
 
 // inProcessStatusHarness wires one availability.Probes closure into

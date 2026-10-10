@@ -41,7 +41,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/serve"
 )
 
 // newAnnotateCmd registers the `annotate` subcommand.
@@ -157,7 +156,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// underlying store handle is separate from the one
 			// AnnotateStateDir opens — SQLite
 			// WAL journal mode makes concurrent reads safe.
-			av, err := serve.OpenOneshotAvailability(stateDir, stderr)
+			av, err := openOneshotAvailability(stateDir, stderr)
 			if err != nil {
 				return err
 			}
