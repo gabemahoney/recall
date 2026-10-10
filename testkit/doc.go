@@ -315,7 +315,13 @@
 //     for the rule that caps never come from the environment.
 //
 // A fixture is written into a state directory with Write or WriteTo,
-// which replaces whatever is there (removing it for TopicsConfigAbsent).
+// which replaces whatever is there (removing it for TopicsConfigAbsent),
+// or handed as TopicsConfig to StartServe (ServeOptions, written after
+// Visibility), to Load (Options, written before the store opens, on
+// every path) or to StartVisibilityMatrix (MatrixOptions, written before
+// the first start, with NoStart too). A nil TopicsConfig leaves the state
+// directory's topics.yaml untouched. Serve reads the file once, at
+// start, so an edit reaches serve only at its next start.
 //
 // # The caller roster and the admin-only populations
 //
@@ -367,8 +373,8 @@
 // a JSONL-only connector deployment with no network, served by the real
 // `recall serve` and read through the real CLI and MCP; its file comment
 // details setup and waits. StartVisibilityMatrix returns a
-// MatrixDeployment configured by MatrixOptions (Visibility, Membership
-// fresh or stale, QueryLog, NoStart). MatrixRosterGroups partitions
+// MatrixDeployment configured by MatrixOptions (Visibility, TopicsConfig,
+// Membership fresh or stale, QueryLog, NoStart). MatrixRosterGroups partitions
 // caller roster entries into MatrixRosterGroup values, one deployment
 // each, started from the group's Options. A MatrixDeployment declares callers
 // (Caller, Admin, WrongSecret), reads on the CLI and, while serve runs,

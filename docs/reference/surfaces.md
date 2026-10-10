@@ -178,6 +178,23 @@ The text after `recall: ` is the config-problem text of
 `visibility.yaml` is not a config problem: serve starts, and refuses
 non-admin reads with `visibility config missing`.
 
+An invalid `topics.yaml` also stops serve before it writes anything, with
+one stderr line and exit 1, and without contacting the embedder:
+
+```
+recall: topics config "<state-dir>/topics.yaml" invalid: not positive (key max_topics, line 1)
+```
+
+This line is not an access-gate config-problem text: only `recall serve`
+reads `topics.yaml`, `recall status` does not report it, and every other
+command behaves as without the file. Serve checks `topics.yaml` after
+`connectors.yaml` and `visibility.yaml` and before `model_config.yaml`, and
+prints only the first problem: with `connectors.yaml` or `visibility.yaml`
+also invalid it prints that file's line, and with `model_config.yaml` also
+invalid it prints the `topics.yaml` line. The caps, the problem texts and
+the line's rules are in the
+[operator setup guide](../operator/setup.md#3g-topicsyaml).
+
 **Disabled-mode warning.** In disabled mode (`enforce: false` in a valid
 `visibility.yaml` of a connector deployment) every start writes one line on
 stderr:
@@ -190,7 +207,9 @@ recall serve: visibility enforcement is disabled (enforce: false in visibility.y
 deletion of either, reaches `recall serve` only after serve is restarted;
 one-shot CLI commands apply it on their next invocation. Serve reads both
 files once, at start, and keeps the deployment it resolved then until it
-stops.
+stops. An edit to `topics.yaml`, or its deletion, likewise reaches
+`recall serve` only at its next start: serve reads the file once, at start,
+and keeps those caps until it stops.
 
 ---
 

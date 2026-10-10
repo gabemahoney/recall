@@ -261,6 +261,11 @@ or disabled (an invalid file that says `enforce: false` included), and:
   formatter line, and exits 1. No invocation-log row is written and
   the database is unchanged (a read-only probe may leave empty
   `-wal`/`-shm` files, [ingester.md §1h](ingester.md#instance-names-are-permanent)).
+  Serve's `topics.yaml` check runs right after this evaluation, also
+  before anything is written, but it is not part of the read gate: an
+  invalid `topics.yaml` is never a config error here, no other command
+  reads the file, and status never reports it
+  ([setup.md §3g](../operator/setup.md#3g-topicsyaml)).
 - **CLI `query` and the membership reads** refuse with that text, for
   every caller, admin included (step 1 below). CLI `annotate` refuses
   admin with it too; every other caller stops earlier, at annotate's

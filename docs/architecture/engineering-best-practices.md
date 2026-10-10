@@ -308,6 +308,7 @@ recall reads only these inputs:
 
 - its state directory;
 - its own config file, `model_config.yaml`, in the state directory;
+- the Topic caps file, `topics.yaml`, in the state directory;
 - the environment variables documented in
   [docs/operator/setup.md](../operator/setup.md);
 - files an operator names in those variables (the `slackdump` binary, the

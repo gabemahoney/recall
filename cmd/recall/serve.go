@@ -235,11 +235,35 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// SR-3.3): the snapshot rides on rt.Deployment for the
 			// process lifetime, and nothing re-reads, stats or watches
 			// either file afterwards, so an edit or a deletion changes
-			// nothing until the next start.
+			// nothing until the next start. The topics.yaml gate
+			// (SR-4.2) follows immediately, still before the store
+			// opens and before the embedder is first contacted.
 			deploymentConfig, err := core.LoadDeploymentConfig(cmd.Context(), stateDir)
 			if err != nil {
 				return err
 			}
+
+			// SR-4.2 topics.yaml gate (the per-owner Topic caps), read
+			// ONCE here, immediately after the deployment-config gate,
+			// before the embedder is resolved for the model_config.yaml
+			// probe and before the runtime opens the store. The load is
+			// pure: it reads only the file, so an invalid file is
+			// refused with the embedder down and nothing written. An
+			// invalid file returns the typed *config.TopicsConfigError
+			// itself, unwrapped: main prints its one formatter line
+			// ("recall: topics config ... invalid: ...") and exits 1.
+			// An absent file means every default. Serve is the file's
+			// only reader among the commands that are not Topic calls;
+			// it is not folded into any loader another command shares.
+			// The caps are a snapshot held for the process lifetime:
+			// nothing re-reads, stats or watches the file afterwards, so
+			// an edit or a deletion takes effect at the next start.
+			// Later Topic wiring reads its caps from this snapshot.
+			topicsConfig, err := config.ReadTopicsConfig(stateDir)
+			if err != nil {
+				return err
+			}
+			_ = topicsConfig // no consumer yet; later Topic wiring reads this snapshot.
 
 			mcProber, err := resolveEmbedder()
 			if err != nil {

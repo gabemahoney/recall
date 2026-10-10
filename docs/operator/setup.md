@@ -1212,9 +1212,9 @@ The directory is created automatically if it does not exist. `recall status`
 also creates an empty `recall.db` in a state directory that has none. All
 subsequent paths in this guide are written relative to the chosen state
 directory. Its
-root holds the database (`recall.db`), [`model_config.yaml`](#2-model_configyaml)
-and, when connector instances are configured,
-[`connectors.yaml`](#3a-connectorsyaml-and-the-jsonl-format).
+root holds the database (`recall.db`), [`model_config.yaml`](#2-model_configyaml),
+the optional [`topics.yaml`](#3g-topicsyaml) and, when connector instances are
+configured, [`connectors.yaml`](#3a-connectorsyaml-and-the-jsonl-format).
 
 ### Backup rule (SR-1.1)
 
@@ -2838,6 +2838,122 @@ When the per-cycle thread re-read does not fit, lower D
 
 ---
 
+## 3g. `topics.yaml`
+
+`topics.yaml` sets the per-owner Topic caps. Every key is optional, and
+most installs need no file at all.
+
+### Location
+
+`topics.yaml` sits at the root of the state directory, beside
+`connectors.yaml`, `visibility.yaml` and `model_config.yaml`. Under the
+supervisor, the state directory is `serve.state_dir` in `supervisor.yaml`, or
+recall's default state directory when that key is unset.
+
+An absent file, an empty file, and a file holding only whitespace, comments
+or `null` all mean every default. A key the file does not set keeps its
+default.
+
+The caps come only from this file: never from an environment variable, a
+flag, an MCP argument or the calling process.
+
+### Caps and defaults
+
+| Key | Meaning | Default |
+|-----|---------|---------|
+| `max_topics` | Topics per owner | `100` |
+| `max_values` | Values per owner | `25000` |
+| `max_storage_bytes` | Storage usage per owner, in bytes | `26214400` |
+| `max_value_bytes` | Bytes per value | `4096` |
+| `max_key_bytes` | Bytes per key (a display key or an alias) | `256` |
+
+Each value is a positive whole number no larger than
+`9223372036854775807` (the largest signed 64-bit integer), written as plain
+decimal digits: an optional leading `+`, no leading zero, no quotes, no
+underscores, and no hex, octal, float or tag.
+
+### The sum rule
+
+`max_key_bytes + max_value_bytes + 64` must not exceed the 8000-byte
+embedding bound, with a key the file does not set counted at its default.
+Beside the default `max_key_bytes` of 256, the largest valid
+`max_value_bytes` is 7680 (256 + 7,680 + 64 = 8,000); 7681 breaks the rule.
+
+### Example file
+
+```yaml
+max_topics: 200
+max_value_bytes: 2048
+```
+
+This file raises `max_topics` to 200 and lowers `max_value_bytes` to 2048;
+the other three caps keep their defaults.
+
+### Invalid `topics.yaml`
+
+An invalid file reports one problem: the highest class below that applies,
+then the earliest position in the file. In precedence order:
+
+| Class | Problem text |
+|-------|--------------|
+| The file exists but cannot be read | `file unreadable` |
+| Not one YAML document, or a repeated key | `not parsable as YAML` |
+| A key not in the table above | `unknown key` |
+| A root that is not a mapping, or a value that is not a whole number | `value of the wrong type` |
+| A key with no value (`null`, `~`, nothing, or an empty string) | `empty value` |
+| A whole number above `9223372036854775807` | `whole number too large` |
+| A whole number at or below zero | `not positive` |
+| The [sum rule](#the-sum-rule) is broken | `max_key_bytes + max_value_bytes + 64 exceeds the 8000-byte embedding bound` |
+
+The error line is:
+
+```
+recall: topics config "<state-dir>/topics.yaml" invalid: <problem> (key <key>, line <n>)
+```
+
+The parenthetical names only what applies, and is left out when nothing
+does. The key is always one from the table above: an unknown key, and a
+repeated key at the root, are reported by line only. The sum rule names no
+key; its line is the later of the `max_key_bytes` and `max_value_bytes`
+lines the file sets. No value from the file is ever echoed.
+
+A file holding only `max_topics: 0` gives:
+
+```
+recall: topics config "<state-dir>/topics.yaml" invalid: not positive (key max_topics, line 1)
+```
+
+A file setting `max_key_bytes: 256` on line 1 and `max_value_bytes: 7681` on
+line 2 gives:
+
+```
+recall: topics config "<state-dir>/topics.yaml" invalid: max_key_bytes + max_value_bytes + 64 exceeds the 8000-byte embedding bound (line 2)
+```
+
+With an invalid file:
+
+- `recall serve` refuses to start. It prints the one line on stderr and exits
+  1, before it writes anything. Under the supervisor, serve is relaunched
+  under the restart backoff until the file is fixed (see
+  [Relaunch and adoption](#relaunch-and-adoption)).
+- `recall status` and every other command behave exactly as without the
+  file; status does not report it.
+- The check reads only the file: it never needs the embedder, so serve
+  refuses an invalid file even while the embedder is down.
+
+### Changing a cap
+
+Serve reads `topics.yaml` once, at start, and nothing watches it. Edit the
+file, then restart serve:
+
+```
+recall supervise restart serve
+```
+
+The new caps (or, after a deletion, the defaults) take effect at that start.
+
+---
+
 ## 4. Embedding sidecar (embedder)
 
 **Model:** `Qwen/Qwen3-Embedding-0.6B` (1024-dimensional vectors)  
@@ -4310,33 +4426,38 @@ On startup:
 1. `connectors.yaml` is validated, before anything is written. An invalid
    file, or a missing one while the database holds instance data, stops serve
    here (see [Invalid or missing file](#invalid-or-missing-file)).
-2. `model_config.yaml` is read and the embedder is probed (see
+2. `topics.yaml` is read, before the embedder is contacted and before
+   anything is written. An invalid file stops serve here (see
+   [`topics.yaml`](#3g-topicsyaml)); with both this and step 1 failing,
+   serve prints step 1's line.
+3. `model_config.yaml` is read and the embedder is probed (see
    [Four startup-refusal cases](#four-startup-refusal-cases)).
-3. The database is opened. When `connectors.yaml` declares an instance, the
+4. The database is opened. When `connectors.yaml` declares an instance, the
    state directory is marked a
    [connector deployment](#a-connector-deployment-is-permanent), and the
    [secrets file](#3c-secrets-file-and-admin) is read. A `rejected` or
    `insecure` admin secret writes one `recall serve:` line to stderr and
    serve runs on with admin disabled.
-4. The active model ID is initialized on a fresh state directory. Otherwise
+5. The active model ID is initialized on a fresh state directory. Otherwise
    `model_config.yaml` is compared with it: a changed model starts or resumes
    an upgrade, and an unfinished upgrade whose `model_config.yaml` names the
    active model again is cancelled (see the
    [upgrade runbook](upgrade-and-availability.md#rolling-back-a-model-upgrade)).
-5. The legacy slackdump cold-start backfill is tried when the database holds
+6. The legacy slackdump cold-start backfill is tried when the database holds
    no legacy Slack items (source `slack`; Slack connector items never have
    it). Without `slackdump`, as on every new install, serve logs one
    `recall serve: slack cold-start backfill skipped: ...` line containing
    `slackdump not found on PATH` and carries on. That line is expected and
    needs no action: the Slack connector does not use slackdump.
-6. The legacy Socket Mode tail starts, only when its variables are set
+7. The legacy Socket Mode tail starts, only when its variables are set
    ([appendix](#appendix-legacy-socket-mode-tail-not-needed-for-new-installs)).
-7. One cycle loop starts for each enabled connector instance, and logs
+8. One cycle loop starts for each enabled connector instance, and logs
    `recall serve: connector instance "<name>" (<kind>) started: cycle interval <interval>`.
-8. The MCP surface (`127.0.0.1:7318`) becomes ready.
+9. The MCP surface (`127.0.0.1:7318`) becomes ready.
 
-Serve reads `connectors.yaml` and the admin secret only here; see
-[The restart rule](#the-restart-rule) and
+Serve reads `connectors.yaml`, `topics.yaml` and the admin secret only here;
+see [The restart rule](#the-restart-rule),
+[Changing a cap](#changing-a-cap) and
 [When a change takes effect](#when-a-change-takes-effect). A Slack connector
 instance reads its token from the secrets file afresh each time it
 authenticates.

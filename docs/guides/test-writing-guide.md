@@ -359,7 +359,20 @@ binds or dials port 8080 or 8081.
   `testkit.ConfigPair*` pairs listed by
   `testkit.AllConfigPairInvalidFixtures`, and pass the file to serve
   through `ServeOptions.Visibility` or to `testkit.Load` through
-  `Options.Visibility`. Review enforces this rule; no lint does.
+  `Options.Visibility`. Build `topics.yaml` with the
+  `testkit.TopicsConfig*` fixtures (`TopicsConfigAbsent`,
+  `TopicsConfigEmpty`, `TopicsConfigWith` with a
+  `testkit.TopicsCapsSpec`, `TopicsConfigOnlyKey`, the valid variants
+  listed by `testkit.AllTopicsConfigValidFixtures`, the
+  `TopicsConfigInvalid*` variants listed by
+  `testkit.AllTopicsConfigInvalidFixtures`, the named spellings, the
+  precedence, same-class and sum-rule fixtures, and the CE-15 scenarios
+  listed by `testkit.TopicsConfigCE15Scenarios`), and pass the file to
+  serve through `ServeOptions.TopicsConfig`, to `testkit.Load` through
+  `Options.TopicsConfig`, or to `testkit.StartVisibilityMatrix` through
+  `MatrixOptions.TopicsConfig`; a nil `TopicsConfig` leaves the state
+  directory's `topics.yaml` untouched. Review enforces this rule; no lint
+  does.
 - **Connector logic is tested in-process on the test clock.** A test
   of connector behaviour loads its state with `testkit.Load` and
   `Options.JSONL`, then drives `Handle.JSONL` (cycles, appends,
