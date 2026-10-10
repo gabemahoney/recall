@@ -128,6 +128,10 @@ While the upgrade is running:
   name out of date. A refused message is not a failure and not an error
   class. Details are in
   [ingester architecture §7.1](../architecture/ingester.md#71-connector-instances).
+- **Chunking and embedding wait.** Messages stored before the window whose
+  chunks or vectors were not yet written are not processed while the
+  upgrade runs. They are processed once it completes, under the new model,
+  with no restart.
 - **Poster and membership reads** keep answering
   ([Poster and membership reads keep answering](#poster-and-membership-reads-keep-answering)).
 - **Standalone CLI** — a `recall query` or `recall annotate` launched in
@@ -139,9 +143,9 @@ While the upgrade is running:
   and fills in any messages that arrived at Slack during the outage.
 
 Just before switching to the new model, serve checks that every item and
-chunk has a vector under it and re-embeds any that does not, such as a
-message whose edit was applied during the window. Only when it re-embedded
-some does it log, to `serve.log`:
+chunk stored before the upgrade began has a vector under it and re-embeds
+any that does not, such as a message whose edit was applied during the
+window. Only when it re-embedded some does it log, to `serve.log`:
 
 ```
 recall serve: upgrade engine: coverage check re-embedded entries that had no vector under "<new>" (count=N)
@@ -166,6 +170,8 @@ When the upgrade completes:
 - Connector instances resume message ingest at their next cycle, from their
   stored cursors. A page cut short by the window is fetched again;
   re-delivery is idempotent, so that is harmless.
+- Chunking and embedding that waited through the window resume under the
+  new model. No restart is needed.
 - Old-model vectors are deleted from the database. If that deletion fails,
   the upgrade still completes and serve keeps running on the new model. It
   logs this line before the `upgrade complete` line:
@@ -280,7 +286,8 @@ The cancellation:
   the `upgrade in progress` reason.
 - **Keeps the old model's data.** Its vectors were never touched, so queries
   are answered at once, with no re-embed. Connector instances resume message
-  ingest at their next cycle, from their stored cursors.
+  ingest at their next cycle, from their stored cursors, and chunking and
+  embedding that waited through the window resume under the old model.
 
 Then run the [post-provisioning check](setup.md#post-provisioning-check): the
 embedder must report the old hub ID.

@@ -6,8 +6,9 @@ package upgrade
 //
 // The flip makes the target the active model and the deferred deletion
 // then removes every vector under the old one. An entry of the pass
-// that has no vector under the target at that point is left with no
-// vector at all: it silently drops out of semantic and hybrid recall.
+// that has no vector under the target at that point, and no queued
+// work to write one after the flip, is left with no vector at all: it
+// silently drops out of semantic and hybrid recall.
 // The resume key (enumerator.go) keeps the re-embed pass itself from
 // skipping entries, but the pass being done with every entry at or
 // below the key does not mean each of them still has a target vector.
@@ -26,15 +27,30 @@ package upgrade
 //     re-embedded. An edit propagated during the window deletes the
 //     edited item's vectors under every model (store.PropagateEdit)
 //     and the item keeps its ID, so it sits below the resume key with
-//     no target vector.
+//     no target vector. The edit's queued re-embed restores it only
+//     after the flip, as the embed worker holds through the window
+//     (b.i64); the check has it in place at the flip.
 //
 // # Known gaps
 //
+// Both are closed after the flip by the embed and chunk workers
+// (b.i64). They claim nothing while the upgrade_state row marks the
+// upgrade in progress, the store refuses their vector writes in that
+// window (store.ErrUpgradeInProgress), and from the flip on they write
+// under the new active model.
+//
 //   - An item edited after the check lists the target's vectors and
 //     before the flip commits loses its target vector after the check
-//     has looked, and can be left with no vector after the flip.
+//     has looked, so it has no vector at the flip. The edit's queued
+//     re-embed drains after the flip and writes it under the target,
+//     and the chunks the edit dissolved are re-chunked then too: the
+//     item is without a vector only from the edit until that re-embed,
+//     as after any edit.
 //   - Entries created after the caps were captured are outside the pass
-//     and outside this check, as they are outside the re-embed loop.
+//     and outside this check, as they are outside the re-embed loop. The
+//     caps are taken once the upgrade gate is up (enter.go), so these
+//     entries have no vector under the old model to lose, and the
+//     workers write theirs after the flip, under the new model.
 //
 // # Cost
 //

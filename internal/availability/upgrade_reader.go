@@ -124,6 +124,31 @@ func (r *UpgradeStateReader) readRow(ctx context.Context, cols upgradeStateCols)
 	return row, nil
 }
 
+// UpgradeInProgressTx reports whether the upgrade_state row marks an
+// upgrade in progress, read inside tx: the in-transaction form of Read's
+// InProgress, with the same absence semantics (a missing table or row
+// reads as no upgrade). It is for a writer that must decide in the same
+// transaction as its write, so the decision cannot race the row's own
+// writes: the store's ordinary vector writes refuse while it reports
+// true (b.i64). Like Read, it never migrates.
+func UpgradeInProgressTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	if tx == nil {
+		return false, fmt.Errorf("availability: read upgrade state: nil transaction")
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s = 1",
+		UpgradeStateColInProgress, UpgradeStateTableName, UpgradeStateColID)
+	var inProgress int
+	err := tx.QueryRowContext(ctx, query).Scan(&inProgress)
+	switch {
+	case err == nil:
+		return inProgress != 0, nil
+	case errors.Is(err, sql.ErrNoRows), isMissingTableErr(err):
+		return false, nil
+	default:
+		return false, fmt.Errorf("availability: read upgrade state: %w", err)
+	}
+}
+
 // isMissingColumnErr checks whether err is SQLite's "no such column"
 // signal — here, a table created before target_model or the resume key
 // existed. Matched by text for the reason isMissingTableErr gives.

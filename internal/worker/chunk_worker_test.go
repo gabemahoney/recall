@@ -106,13 +106,17 @@ func newChunkHarness(tb testing.TB) *chunkHarness {
 }
 
 // seedChunkSequence inserts every message in specs as a canonical item
-// plus a pending_chunk row (payload: source+external_id, the shape
-// core.IngestSink.handleNewItem writes). No pending_embed row — these
-// tests never exercise the embed worker, so leaving that queue empty
-// keeps the CountPending assertions focused. Returns the fully-
-// populated items with store-assigned IDs.
-func (h *chunkHarness) seedChunkSequence(specs []testkit.ChunkMsgSpec) []coretype.Item {
+// plus a pending row of each kind in kinds (payload: source+external_id,
+// the shape core.IngestSink.handleNewItem writes). With no kinds it
+// enqueues a pending_chunk row only: most of these tests never exercise
+// the embed worker, so leaving that queue empty keeps the CountPending
+// assertions focused. Returns the fully-populated items with
+// store-assigned IDs.
+func (h *chunkHarness) seedChunkSequence(specs []testkit.ChunkMsgSpec, kinds ...coretype.PendingKind) []coretype.Item {
 	h.tb.Helper()
+	if len(kinds) == 0 {
+		kinds = []coretype.PendingKind{coretype.PendingChunk}
+	}
 	items := testkit.BuildChunkSequence(specs)
 	out := make([]coretype.Item, 0, len(items))
 	for _, it := range items {
@@ -124,11 +128,15 @@ func (h *chunkHarness) seedChunkSequence(specs []testkit.ChunkMsgSpec) []coretyp
 		if err != nil {
 			h.tb.Fatalf("marshal payload: %v", err)
 		}
-		inserted, err := h.store.InsertItem(h.ctx, it, store.PendingWork{
-			Kind:        coretype.PendingChunk,
-			PayloadJSON: string(payload),
-			EnqueuedAt:  it.Timestamp,
-		})
+		pending := make([]store.PendingWork, 0, len(kinds))
+		for _, k := range kinds {
+			pending = append(pending, store.PendingWork{
+				Kind:        k,
+				PayloadJSON: string(payload),
+				EnqueuedAt:  it.Timestamp,
+			})
+		}
+		inserted, err := h.store.InsertItem(h.ctx, it, pending...)
 		if err != nil {
 			h.tb.Fatalf("InsertItem %q: %v", it.ExternalID, err)
 		}

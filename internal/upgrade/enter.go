@@ -67,10 +67,12 @@ type StateWriter interface {
 // (total==0 → straight to flip), start fresh, or resume from Done.
 //
 // MaxItemID / MaxChunkID are the corpus snapshot upper bounds captured
-// at entry time. The enumerator is constructed with these caps so mid-
-// upgrade item arrivals (rows with id > MaxItemID) are excluded from
-// this pass — they never had old-model vectors and will be embedded on
-// the normal post-upgrade write path.
+// at entry time, once the upgrade gate is up. The enumerator is
+// constructed with these caps so mid-upgrade arrivals (rows with
+// id > MaxItemID or MaxChunkID) are excluded from this pass — they were
+// created after the gate, so the store refused them any old-model
+// vector, and the embed and chunk workers write them after the flip,
+// under the new model.
 type EntryResult struct {
 	// Done is the durable progress counter after this call: 0 on a
 	// fresh entry. On a resume with a saved resume key it is recounted:
@@ -148,6 +150,13 @@ type EntryResult struct {
 // only be off-by-one downward at worst if a delete lands between the
 // two, never upward. That is acceptable for a status counter that
 // re-syncs on the next resume.
+//
+// The snapshot is taken twice: once for the row the entry writes, which
+// raises the upgrade gate, and again once the gate is up, so the caps
+// take in every row committed before the gate (b.i64; see the comment at
+// the second snapshot). Done and total are taken again against the second
+// snapshot, and the row is rewritten only when either changed, so status
+// sees one total per entry unless a row landed or went in between.
 func EnterUpgradeMode(
 	ctx context.Context,
 	db *sql.DB,
@@ -173,71 +182,105 @@ func EnterUpgradeMode(
 		return EntryResult{}, fmt.Errorf("upgrade.EnterUpgradeMode: read state: %w", err)
 	}
 
-	maxItemID, err := selectMaxID(ctx, db, "items")
+	snap, err := snapshotCorpus(ctx, db)
 	if err != nil {
 		return EntryResult{}, err
 	}
-	maxChunkID, err := selectMaxID(ctx, db, "chunks")
-	if err != nil {
-		return EntryResult{}, err
-	}
-	itemCount, err := countIDsLE(ctx, db, "items", maxItemID)
-	if err != nil {
-		return EntryResult{}, err
-	}
-	chunkCount, err := countIDsLE(ctx, db, "chunks", maxChunkID)
-	if err != nil {
-		return EntryResult{}, err
-	}
-	total := itemCount + chunkCount
 
-	done := 0
-	resumed := false
 	ownProgress := row.TargetModelID == "" || row.TargetModelID == targetModelID
-	if row.InProgress && row.Done > 0 && ownProgress {
-		resumed = true
-		if row.HasResumeKey {
-			// Counted after total, so a delete racing the two counts can
-			// only make done smaller, never make done == total while an
-			// entry above the key remains.
-			done, err = countAtOrBelowKey(ctx, db, row.ResumeKey, maxItemID, maxChunkID)
-			if err != nil {
+	resumed := row.InProgress && row.Done > 0 && ownProgress
+	keyed := resumed && row.HasResumeKey
+	// write publishes the entry row: on a keyed resume with the saved key
+	// (SetInProgressAt keeps it), otherwise with none.
+	write := func(done, total int) error {
+		var err error
+		if keyed {
+			err = writer.SetInProgressAt(targetModelID, done, total, row.ResumeKey)
+		} else {
+			err = writer.SetInProgressFor(targetModelID, done, total)
+		}
+		if err != nil {
+			return fmt.Errorf("upgrade.EnterUpgradeMode: write state: %w", err)
+		}
+		return nil
+	}
+
+	done, err := entryDone(ctx, db, row, resumed, snap)
+	if err != nil {
+		return EntryResult{}, err
+	}
+	if err := write(done, snap.total); err != nil {
+		return EntryResult{}, err
+	}
+
+	// The row just written is the upgrade gate. From its commit on, the
+	// store refuses every ordinary vector write (store.ErrUpgradeInProgress,
+	// read in the write's own transaction), so no item or chunk gains a
+	// vector under the old model after it. A write that committed between
+	// the snapshot above and the gate, such as a chunk the chunk worker
+	// created, lies past those caps, and its only vector, under the old
+	// model, would be deleted after the flip (b.i64). The pre-flip coverage
+	// check (coverage.go) walks only the entries within the caps, so it
+	// cannot repair such a row either. So the snapshot is taken again now
+	// that the gate is up: it takes in every row committed before the gate.
+	// Done is taken again against it too, since on a keyed resume it is a
+	// recount within the caps, so Total - Done stays exactly what
+	// ResumeAfter leaves. The row is rewritten only when done or the total
+	// changed. On a resume the gate was already up, so it rarely does.
+	gated, err := snapshotCorpus(ctx, db)
+	if err != nil {
+		return EntryResult{}, err
+	}
+	if gated != snap {
+		gatedDone, err := entryDone(ctx, db, row, resumed, gated)
+		if err != nil {
+			return EntryResult{}, err
+		}
+		if gatedDone != done || gated.total != snap.total {
+			if err := write(gatedDone, gated.total); err != nil {
 				return EntryResult{}, err
 			}
-		} else {
-			done = row.Done
 		}
-		if done > total {
-			// Defensive cap — corpus shrank between runs (item deletes).
-			// Trimming keeps the status renderer honest; the flip path
-			// treats Done==Total as "no work left" so the surplus we
-			// discard here has already been accounted for on the prior
-			// run.
-			done = total
-		}
-	}
-
-	keyed := resumed && row.HasResumeKey
-	if keyed {
-		err = writer.SetInProgressAt(targetModelID, done, total, row.ResumeKey)
-	} else {
-		err = writer.SetInProgressFor(targetModelID, done, total)
-	}
-	if err != nil {
-		return EntryResult{}, fmt.Errorf("upgrade.EnterUpgradeMode: write state: %w", err)
+		done = gatedDone
 	}
 	res := EntryResult{
 		Done:       done,
-		Total:      total,
+		Total:      gated.total,
 		Resumed:    resumed,
-		MaxItemID:  maxItemID,
-		MaxChunkID: maxChunkID,
+		MaxItemID:  gated.maxItemID,
+		MaxChunkID: gated.maxChunkID,
 	}
 	if keyed {
 		res.HasResumeKey = true
 		res.ResumeKey = row.ResumeKey
 	}
 	return res, nil
+}
+
+// entryDone is the done an entry records against snap: 0 unless the
+// entry resumes its own progress (resumed). A resume with a saved resume
+// key (b.7qq) recounts it as the entries within snap's caps at or below
+// the key; one without a key keeps the saved count.
+func entryDone(ctx context.Context, db *sql.DB, row availability.UpgradeStateRow, resumed bool, snap corpusSnapshot) (int, error) {
+	if !resumed {
+		return 0, nil
+	}
+	done := row.Done
+	if row.HasResumeKey {
+		// Counted after snap's total, so a delete racing the two counts
+		// can only make done smaller, never make done == total while an
+		// entry above the key remains.
+		var err error
+		done, err = countAtOrBelowKey(ctx, db, row.ResumeKey, snap.maxItemID, snap.maxChunkID)
+		if err != nil {
+			return 0, err
+		}
+	}
+	// Defensive cap — corpus shrank between runs (item deletes).
+	// Trimming keeps the status renderer honest; the flip path treats
+	// Done==Total as "no work left" so the surplus we discard here has
+	// already been accounted for on the prior run.
+	return min(done, snap.total), nil
 }
 
 // countAtOrBelowKey counts the entries within the snapshot caps at or
@@ -255,6 +298,35 @@ func countAtOrBelowKey(ctx context.Context, db *sql.DB, key availability.Upgrade
 		return 0, err
 	}
 	return items + chunks, nil
+}
+
+// corpusSnapshot is the corpus as an entry sees it: the snapshot caps
+// (MAX(id) of items and of chunks) and the count of rows at or below
+// them (D8).
+type corpusSnapshot struct {
+	maxItemID, maxChunkID int64
+	total                 int
+}
+
+// snapshotCorpus captures the caps, then counts the rows within them.
+func snapshotCorpus(ctx context.Context, db *sql.DB) (corpusSnapshot, error) {
+	maxItemID, err := selectMaxID(ctx, db, "items")
+	if err != nil {
+		return corpusSnapshot{}, err
+	}
+	maxChunkID, err := selectMaxID(ctx, db, "chunks")
+	if err != nil {
+		return corpusSnapshot{}, err
+	}
+	itemCount, err := countIDsLE(ctx, db, "items", maxItemID)
+	if err != nil {
+		return corpusSnapshot{}, err
+	}
+	chunkCount, err := countIDsLE(ctx, db, "chunks", maxChunkID)
+	if err != nil {
+		return corpusSnapshot{}, err
+	}
+	return corpusSnapshot{maxItemID: maxItemID, maxChunkID: maxChunkID, total: itemCount + chunkCount}, nil
 }
 
 // selectMaxID returns MAX(id) for a table, treating an empty table
