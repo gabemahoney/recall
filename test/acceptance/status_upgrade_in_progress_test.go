@@ -160,19 +160,17 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 // active model and delete the seed row as part of its own
 // lifecycle).
 //
-// # Why not "seed BEFORE start" any more (E15 t3.o7w.zn.r4)
+// # Why not "seed BEFORE start" (E15 t3.o7w.zn.r4, b.8cm)
 //
 // The pre-engine test seeded the row before StartServe so the very
-// first status poll observed it. With the upgrade engine now
-// wired, that shape routes the subprocess to KindResumeUpgrade at
-// startup — the engine reads the seeded row (Done=3, Total=10),
-// recomputes total against the corpus, tries to re-embed under the
-// config's model, and fails with ErrUpgradeModelIsActive (config
-// model equals DB active model). The workaround is to route
-// through KindNormalStartup (config == active) so surfaces come up
-// cleanly, THEN seed the durable row so subsequent status polls
-// see it via the same D5 precedence branch a real in-progress
-// upgrade triggers.
+// first status poll observed it. With startup routing wired, a row in
+// progress with the config naming the DB's active model is an upgrade
+// whose config was reverted mid-flight: serve routes it to
+// KindCancelUpgrade, which clears the row before the surfaces come up,
+// so no status poll would ever see it. Instead serve starts through
+// KindNormalStartup (no row, config == active), THEN the test seeds
+// the durable row, so subsequent status polls see it via the same D5
+// precedence branch a real in-progress upgrade triggers.
 func prepareUpgradeSeededHarness(t *testing.T, done, total int) *testkit.ServeHarness {
 	t.Helper()
 	ct, err := testkit.NewFakeConceptTable()

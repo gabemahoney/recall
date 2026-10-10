@@ -3,7 +3,8 @@
 // (internal/config/modelconfig.go) has accepted the operator's
 // model_config.yaml and probed the TEI backend, the serve entry point
 // asks this package what to do next: normal startup, first-run
-// initialization, upgrade mode, or resume of an interrupted upgrade.
+// initialization, upgrade mode, resume of an interrupted upgrade, or
+// cancellation of an interrupted upgrade whose config was reverted.
 //
 // Kept in its own package (not internal/config, not internal/serve) so
 // the routing decision is grep-visible in one place and Task 2 of the
@@ -69,13 +70,14 @@ type Decision struct {
 	PriorActiveModelID string
 
 	// UpgradeState is the durable upgrade-state row that was read.
-	// Only meaningful for KindResumeUpgrade (in_progress=true) and
-	// exposed so consumers can render "resume from Done/Total" without
-	// re-reading the row.
+	// Only meaningful for KindResumeUpgrade and KindCancelUpgrade
+	// (in_progress=true) and exposed so consumers can render "resume
+	// from Done/Total" or "cancelled at Done/Total" without re-reading
+	// the row.
 	UpgradeState availability.UpgradeStateRow
 }
 
-// DecisionKind enumerates the four startup routes.
+// DecisionKind enumerates the five startup routes.
 type DecisionKind int
 
 const (
@@ -97,14 +99,26 @@ const (
 	// UpgradeStarter.
 	KindUpgrade
 
-	// KindResumeUpgrade — the durable in-progress flag is set. A
-	// prior upgrade was interrupted; serve routes to the resume path
-	// without resetting progress, regardless of the current config
-	// comparison. If the config happens to match the DB's active ID,
-	// the resume path is still taken — the operator may have flipped
-	// the config back mid-upgrade, but the durable flag is the truth
-	// about "an upgrade is in flight".
+	// KindResumeUpgrade — the durable in-progress flag is set and the
+	// config names a model other than the DB's active one. A prior
+	// upgrade was interrupted; serve routes to the resume path without
+	// resetting progress. The durable row does not record the target
+	// model, so this route also covers a config changed to a THIRD
+	// model mid-upgrade: the upgrade engine detects that from the
+	// partial vectors' model ID and restarts the re-embed from 0
+	// toward the configured model (upgrade.Run, stage 0).
 	KindResumeUpgrade
+
+	// KindCancelUpgrade — the durable in-progress flag is set but the
+	// config names the DB's active model: the operator reverted the
+	// config mid-upgrade (b.8cm). The active model never changed (only
+	// the flip changes it), so the pending upgrade is abandoned: the
+	// caller clears the upgrade-state row and deletes the abandoned
+	// target's partial vectors (upgrade.CancelPendingUpgrade), then
+	// proceeds as a normal startup on the active model. Resuming
+	// instead could never finish — the engine cannot re-embed under,
+	// or flip to, the model that is already active.
+	KindCancelUpgrade
 )
 
 // String is the operator-facing routing label used in log lines and
@@ -119,6 +133,8 @@ func (k DecisionKind) String() string {
 		return "upgrade"
 	case KindResumeUpgrade:
 		return "resume-upgrade"
+	case KindCancelUpgrade:
+		return "cancel-upgrade"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(k))
 	}
@@ -130,14 +146,20 @@ func (k DecisionKind) String() string {
 //
 // Priority is:
 //
-//  1. Durable in-progress flag set → KindResumeUpgrade (regardless of
-//     the config comparison — a prior run's interrupted upgrade owns
-//     the routing).
+//  1. Durable in-progress flag set (a prior run's interrupted upgrade
+//     owns the routing):
+//     a. recorded active model matches config → KindCancelUpgrade
+//     (the config was reverted mid-upgrade);
+//     b. otherwise → KindResumeUpgrade.
 //  2. No recorded active model ID → KindFirstRunInit; the writer is
 //     invoked to record configModelID as the initial active ID. Never
 //     writes upgrade state.
 //  3. Recorded active model matches config → KindNormalStartup.
 //  4. Recorded active model differs from config → KindUpgrade.
+//
+// DecideStartup only decides: apart from the first-run initialization
+// it writes nothing — cancelling a pending upgrade is the caller's
+// step.
 //
 // Errors from either the ActiveModelReader or the UpgradeStateReader
 // surface unwrapped (context text prepended). Nothing is silently
@@ -170,6 +192,14 @@ func DecideStartup(
 	}
 
 	if row.InProgress {
+		if hasActive && active == configModelID {
+			return Decision{
+				Kind:               KindCancelUpgrade,
+				ConfigModelID:      configModelID,
+				PriorActiveModelID: active,
+				UpgradeState:       row,
+			}, nil
+		}
 		return Decision{
 			Kind:               KindResumeUpgrade,
 			ConfigModelID:      configModelID,

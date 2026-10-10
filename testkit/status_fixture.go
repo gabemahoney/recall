@@ -50,8 +50,9 @@ package testkit
 // holds a run-time admin secret (WriteSecretsFile); declare it only
 // through MatrixDeployment.Admin. SeedUpgrade writes a durable
 // upgrade-in-progress row; call it after serve started, as the
-// open-mode upgrade tests do (a row present at serve's start routes
-// serve to resume an upgrade).
+// open-mode upgrade tests do (a row present at serve's start, with the
+// config naming the active model, reads as an upgrade whose config was
+// reverted: serve cancels it and clears the row, b.8cm).
 //
 // The fixture's one new distinctive literal (the empty conversation's
 // ID) is registered in the SR-10.1 deny-set (AllStatusFixtureLiterals,

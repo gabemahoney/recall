@@ -11,7 +11,8 @@
 //     SeekTo(done).
 //   - reembed.go      — (Task 2) batched re-embed loop.
 //   - flip.go         — (Task 3) atomic flip + deferred deletion +
-//     startup orphan cleanup.
+//     startup orphan cleanup + cancellation of a pending upgrade
+//     whose config was reverted (CancelPendingUpgrade).
 //
 // # Ownership boundaries
 //
