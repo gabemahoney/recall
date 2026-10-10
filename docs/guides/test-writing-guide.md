@@ -707,6 +707,24 @@ binds or dials port 8080 or 8081.
   `test/acceptance/mcp_stdio_test.go` sets it).
   A `go test` timeout exits without running `t.Cleanup`, so without it the
   child keeps running after the test binary is gone.
+- **A file a test writes and then executes is written with
+  `testkit.WriteExecutable`.** That covers every stand-in binary or script
+  a test or test helper writes and then runs, or hands to a process that
+  runs it (`InstallFixture.PlaceOldBinary`, `NewRespawnLoopKit`,
+  `writeStandIn` in `testkit/refusalrunner_test.go`); never a plain
+  `os.WriteFile`. Why: a process that a parallel test forks while the
+  write descriptor is open holds a copy of it until that child execs, and
+  exec of a file still open for writing fails with ETXTBSY ("text file
+  busy", golang/go#22315). `WriteExecutable` opens, writes and closes the
+  file while holding `syscall.ForkLock` for reading, which keeps every
+  fork in the test process out of that window. Two kinds of code cannot
+  import `testkit`: non-test code a program links, since no program may
+  link `testkit`, and in-package tests of a package that `testkit` itself
+  imports, which would be an import cycle. Such code holds
+  `syscall.ForkLock.RLock` around its own write the same way
+  (`writeExecutable` in `test/eval/harness/wrapper.go`, which the eval
+  programs link). Retrying an exec on ETXTBSY is a fallback only, never
+  the fix.
 - **A subprocess's port comes from its band, and the subprocess is ready
   only once it holds the port.** Start serve through `testkit.StartServe`
   (or `startReadyServe` in `test/acceptance/`): it picks the port, waits

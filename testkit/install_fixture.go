@@ -763,7 +763,8 @@ func (u InstallUntouched) Diff(after InstallUntouched) []string {
 // dir) and returns its bytes. The content is a copy of the system `sleep`
 // executable: a real ELF binary, so running it maps the file and an
 // in-place write over it fails with ETXTBSY, and `<path> <seconds>` keeps a
-// process running across an install. It carries no Go build info.
+// process running across an install. It carries no Go build info. It is
+// written with WriteExecutable, so the caller can run it at once.
 func (f *InstallFixture) PlaceOldBinary(t testing.TB, dir string) []byte {
 	t.Helper()
 	sleepBin, err := exec.LookPath("sleep")
@@ -777,7 +778,7 @@ func (f *InstallFixture) PlaceOldBinary(t testing.TB, dir string) []byte {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("install fixture: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, InstallBinaryName), content, 0o755); err != nil {
+	if err := WriteExecutable(filepath.Join(dir, InstallBinaryName), content, 0o755); err != nil {
 		t.Fatalf("install fixture: %v", err)
 	}
 	return content

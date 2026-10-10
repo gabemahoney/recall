@@ -325,7 +325,7 @@ func writeGatedSlackdump(t *testing.T, gate string) gatedSlackdump {
 		"exit 1\n",
 		s.invoked, int(startupFailureBackstop/2/time.Second), gate,
 		slackdumpReleasedByGate, slackdumpReleasedByGiveUp, s.released)
-	if err := os.WriteFile(s.path, []byte(script), 0o700); err != nil {
+	if err := testkit.WriteExecutable(s.path, []byte(script), 0o700); err != nil {
 		t.Fatalf("test-setup: write stand-in slackdump: %v", err)
 	}
 	return s
