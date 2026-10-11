@@ -21,15 +21,15 @@ key pipeline and the Unicode freeze (§12), the row budget (§13), the read
 bounds and the hash index (§14), batch spacing (§15), how it is verified
 (§16), the reads and Topic cursors (§17), the status figures (§18) and remove,
 delete and deferred physical work (§19) and clean-up with the expired-lease
-sweep (§20). Each section covers one concern. The
+sweep (§20) and lexical matching and scoring (§21). Each section covers one concern. The
 embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `topics_remove.go`,
+`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
-`topic_add.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
+`topic_add.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
 `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/worker`
 (`topic_cleanup.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
@@ -976,7 +976,8 @@ marks and Topic state.
   clean-up later clears the marks. A staged remove of every live value of a
   Topic marks nothing; the publish's deletion of the Topic hides them.
 - The value-index statistics are the one exception: bm25 counts every row in the
-  index, live or not.
+  index, live or not, so search scores can shift while staged or purge-pending
+  rows exist (§21).
 - The usage counters change only in visible commits (a single-transaction
   add's commit, a remove's, a delete's and a publish) and always equal the totals
   recomputed from live rows. Remove and delete are in §19.
@@ -1114,6 +1115,8 @@ Beyond single-record reads, a Topic transaction or read snapshot reads at most
 1,000 value rows (`TopicValueReadBound`). The wrapper holds a per-transaction
 counter that lookups charge, and a read snapshot makes its own with the same
 bound. No Topic transaction scans a whole Topic or a whole owner.
+Search is the exception to the bound: it is limited by the index matches of its
+words, not by the counter (§21, The read bound).
 
 **The hash.** Every stored value carries a 64-bit hash of its exact bytes,
 computed by one function (FNV-1a, written out in the store, not seeded and the
@@ -1404,7 +1407,7 @@ counters directly.
 
 ## 17. Reads and Topic cursors
 
-get, list and owners are the Topic reads; the caller contract (parameters,
+get, list and owners are the Topic reads, and search pages the same way (§21); the caller contract (parameters,
 result shapes, refusal texts) is in [surfaces.md](../reference/surfaces.md)
 and is not restated here. Their code is `internal/core/topics_read.go`, the
 page reads in `internal/store/topic_read.go` and the cursor codecs in
@@ -1420,7 +1423,7 @@ answered for: an owner's cursor holds that owner's identity; an admin's holds
 a fixed admin marker, which is a flag and never the admin secret or any
 declaration text, and on get and list the target owner admin named. An owners
 cursor holds the marker and no target, because owners is admin only and has no
-target. The tags are `topic_get`, `topic_list` and `topic_owners`, each with
+target. The tags are `topic_get`, `topic_list`, `topic_owners` and `topic_search`, each with
 its own decode entry point, and a decoder refuses every other operation's
 token.
 
@@ -1436,7 +1439,11 @@ or admin's target, never from the position.
 A payload holds the binding, the resolved `k` and `max_total`, the delivered
 count and one position, and the position is the caller's own data: the
 owner-local Topic number and last value position (get), the last folded display
-key (list), the last owner identity (owners). It never holds an internal row
+key (list), the last owner identity (owners), and for search the last result's
+place in its order: the score as the exact bits of the floating-point value, the
+folded display key and the position. A search payload also holds its frozen mode
+and text, the caller's own query, and its scope: all Topics, or the one Topic's
+owner-local number. It never holds an internal row
 ID, value number, internal owner number, key version, stage, phase number, global
 counter or request ID. So a token read or altered on its way reveals only what its bearer
 already holds, and a position is meaningful only inside the owner it is bound
@@ -1475,6 +1482,11 @@ already holds (the plan tests pin them):
 - list follows the folded display key, bytewise, which is code-point order. A
   Topic deleted and re-created under the same folded display key keeps its place
   in a chain.
+- search follows its result order, the score descending, then the folded display
+  key and the position. It uses no keyset index: every page re-ranks the
+  matches (§21) and resumes after the cursor's place. A decoder refuses a payload whose scope, mode, text
+  or score is not one a fresh search could have produced, with the one invalid-cursor
+  text.
 - owners follows the owner identity, bytewise, over owners with at least one live
   Topic. Bytewise is not numeric: native IDs that differ only in a decimal suffix
   order as text.
@@ -1510,7 +1522,8 @@ staged write leaves it untouched and stays invisible to owners as to the others.
 A page holds at most the lesser of `k` and the budget still left
 (`max_total` less the delivered count), and the default budget is the largest
 signed 64-bit integer, so arithmetic never overflows and a default chain
-delivers everything. A `k` or `max_total` beyond 64 bits never reaches core:
+delivers everything. Search alone defaults to 100, so its default chain stops
+there. A `k` or `max_total` beyond 64 bits never reaches core:
 each surface refuses it at tier 1 with its own text (§7, §8). Each read takes one row more than its limit to learn
 whether items remain. `has_more` is true when items remain and the budget
 allows another page; `more_beyond_budget` is true when items remain and the
@@ -1905,3 +1918,124 @@ before the store closes (ingester.md, Serve posture).
 The one-shot CLI runs neither the sweep nor clean-up. A CLI-only deployment
 never reclaims deferred rows; until a serve runs, they stay without effect on
 any result, only costing reads (§18).
+
+## 21. Lexical matching and scoring
+
+Topic search finds an owner's values by words. The operation is
+`internal/core/topics_search.go`, the lexical read `internal/store/topic_lexical.go`
+and the cursor `topic_search` in `internal/core/cursor.go`. The caller contract
+(parameters, result shape, refusal texts) is in
+[surfaces.md](../reference/surfaces.md) and the Shared pagination contract there;
+this section is the matching and scoring design.
+
+### The lexical document
+
+A value's lexical document is two rows matched and scored as one: its own row in
+the owner's value index and its Topic's one row in the owner's key index, the
+Topic's key document (§10). Keys live in one document per Topic, so a change to a
+Topic's keys rewrites at most two index rows, whatever the Topic's size; a
+per-value copy of the keys would rewrite a row for every value. A Topic's keys therefore act as part of each of
+its values for search, and a query naming only a key reaches the values the key
+names.
+
+### Query words
+
+- The text is split on whitespace and each word becomes one quoted FTS5 phrase,
+  quoted by the function message search uses, so no input can inject an FTS5
+  operator.
+- FTS5's own tokenizer decides which words are tokenless (punctuation only, an
+  emoji); no Go-side character class does. The check runs the words through a
+  private in-memory FTS5 table with the owner indexes' tokenizer and reads back,
+  through its vocabulary table, which words produced a token. It never touches
+  the database file, so the one-shot CLI's read-only open stays read-only, and
+  nothing persists between calls.
+- Tokenless words are dropped. A query whose words are all tokenless matches
+  nothing: an empty page, not an error.
+
+### Matching
+
+- **All words.** A live value matches when every remaining word matches its own
+  row or its Topic's key document. Different words may match different rows.
+- **Any word.** The store also offers the form where one matching word is enough.
+  No search mode calls it while semantic and hybrid are refused.
+- **A word never spans the two rows.** A word that tokenizes to several tokens is
+  one phrase and matches inside a single row; its tokens are not split between
+  the value and the key document, because each (word, row) pair is its own match.
+- **A key-only query matches every live value of its Topic.** Every word is in
+  the key document, so each value of the Topic matches.
+- **Case and accents.** Matching is case- and accent-insensitive through the
+  indexes' tokenizer, as message search is, with no full case folding. Key
+  resolution (§12) is different: it folds fully.
+
+### Scoring
+
+The score is the negated `bm25()` of the value row plus that of the key document,
+each computed for all the remaining words joined by OR over its own index; a row
+that matches none of them adds 0. Higher is better. When the Topic's keys hold no
+query word, the score is exactly message lexical search's score for that row
+under the same statistics, which is why ordering behaves as message search does.
+There is no recency weighting.
+
+### Statistics
+
+Each owner has its own two indexes (§10), so a query's scores depend only on the
+owner's own rows and one owner's data never shifts another's scores. Within an
+owner, the value index also holds the rows of staged values and of values awaiting
+purge until they are published or purged: they count in the statistics and never
+match (§11). So scores may shift while a staged write or clean-up of that owner is
+outstanding; otherwise a repeated search over unchanged data returns identical
+results, order and scores. A test that compares scores waits for both first.
+
+### Ranking and order
+
+A result's place is its score descending, then the folded display key of its Topic
+ascending (bytewise, which is code-point order), then its position ascending, a
+total order. A search ranks the top `max_total` + 1 candidates (saturating) on
+every page, one more than the budget so the last page can tell that results remain
+beyond it, and a page takes the candidates strictly after the cursor's place.
+
+### Scope and chains
+
+- Scope is one Topic (`key`) or every live Topic of the owner. Search reads no
+  message data and takes no lease, and it never waits for a staged write (§9).
+- `found` appears only within one Topic, and `display_key` only across Topics; it
+  is the Topic's display key, never an alias. A Topic that is not live reads as
+  not found.
+- Every page re-runs the search with the chain's frozen parameters (mode, text,
+  scope, `k`, `max_total`), over one store snapshot, and resumes after the last
+  result of the previous page. A within-Topic chain follows its Topic by
+  owner-local number. The default budget is 100, so a default chain stops there
+  and reports `more_beyond_budget`.
+- The `topic_search` cursor is §17's; it holds the frozen mode and text, the
+  scope, and the last result's place, with the score as the exact bits of the
+  floating-point value, so the resume comparison is bit-exact.
+
+### Modes and the refusal
+
+There are three modes, `lexical`, `semantic` and `hybrid`; the default is
+semantic. A call's effective mode is the one supplied, else the default. The
+8,000-byte limit on `text` (the embedding bound) applies at tier 5 only when the
+effective mode is semantic or hybrid, so an over-limit text beside `browse` reports
+the mode error and an invalid mode never triggers the limit. Tier 5 checks, in
+order: `text` (required, valid UTF-8, the limit), `key`, `mode`, `k`, `max_total`.
+
+Semantic and hybrid are refused at tier 6 with `embedding backend unavailable`,
+after every tier-5 check and before any read, while no Topic embedding model is
+recorded. The refusal lives in one function (`topicSearchTier6`) and resolves and
+contacts no embedder.
+
+### The read bound
+
+Search is not under §14's 1,000-value-row bound. It is bounded by the index matches
+of its words: the statement ranks every live value that matches (a word in a
+Topic's keys matches all of that Topic's values) and returns only the top
+`max_total` + 1. It is a read snapshot that writes nothing, and it is not a
+by-bytes lookup, so it charges no read counter.
+
+### Cost
+
+Two rows per value, rather than one document per value holding its keys and its
+text, keep a key change cheap at the price of a heavier read. The measured cost of
+the all-words form with key documents, over a population of tens of thousands of
+values, stays well inside the 200 ms search budget, and the any-word form costs
+somewhat more than message-style search over one combined document.

@@ -43,8 +43,15 @@ package core_test
 // _ReadCursorBinding and _ReadTierRows, and the catalogue gains the
 // invalid-cursor and owner-not-accepted texts.
 //
+// Epic 3 (search) joins with the "Search rows" section at the end:
+// TestTopicsErrors_SearchRows (text, key, mode, k, max_total, owner, the
+// effective-mode rule, tier 6 and the pairs of tiers), _SearchTexts,
+// _SearchLexicalPassesTheBound, _SearchCursorExclusivity, _SearchInvalidCursor
+// and _SearchCursorTier6; the catalogue gains the text and backend texts.
+//
 // Helpers use the TE suffix; the fixture, forms and assertTopicErrorTI
-// are topics_identity_test.go's.
+// are topics_identity_test.go's. The search rows reuse searchEnvTQ
+// (topics_search_test.go).
 
 import (
 	"context"
@@ -56,6 +63,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -156,6 +164,10 @@ func catalogueTE() []struct {
 		// Get, list and owners (Epic 7): the fixed tier-5 texts.
 		{"cursor invalid", core.ErrTopicCursorInvalid, core.TopicTierValidation, core.TopicTextCursorInvalid},
 		{"owner not accepted", core.ErrTopicOwnerNotAccepted, core.TopicTierValidation, core.TopicTextOwnerNotAccepted},
+		// Search (Epic 3): the fixed tier-5 texts and the tier-6 text.
+		{"text required", core.ErrTopicTextRequired, core.TopicTierValidation, core.TopicTextTextRequired},
+		{"text invalid UTF-8", core.ErrTopicTextInvalidUTF8, core.TopicTierValidation, core.TopicTextTextInvalidUTF8},
+		{"embedder unavailable", core.ErrTopicEmbedderUnavailable, core.TopicTierEmbedder, core.TopicTextEmbedderUnavailable},
 	}
 }
 
@@ -1969,5 +1981,407 @@ func TestTopicsErrors_RemoveAndDeleteCheckNoCap(t *testing.T) {
 				t.Errorf("delete under every cap: (%+v, %v), want found with 1 value", dres, err)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Search rows (Epic 3)
+//
+// Search's tier 5 runs, for a fresh call, in documented order: text (required,
+// then UTF-8, then, only when the effective mode is semantic or hybrid, the
+// embedding bound), key, mode, k, max_total, owner. A cursor call checks
+// exclusivity first, then the cursor. Tier 6 (semantic and hybrid) follows
+// tier 5 and also meets cursor calls. Runs on both forms over the search
+// world of searchEnvTQ.
+// ---------------------------------------------------------------------------
+
+// searchRowTE is one refused fresh search call: who makes it, how the base
+// call (a lexical search of the world's first word) is changed, and the one
+// error it gets.
+type searchRowTE struct {
+	name string
+	who  string // "bot", "admin" or "unaccepted"
+	mod  func(r *core.TopicSearchRequest, opts *[]core.TopicOption)
+	want *core.TopicError
+}
+
+// baseTE is the base call of who over e: lexical, across Topics, with the
+// well-formed `owner` for admin.
+func (e *searchEnvTQ) baseTE(t *testing.T, who string) core.TopicSearchRequest {
+	t.Helper()
+	switch who {
+	case "bot":
+		return reqTQ(e.owner, testkit.TopicSearchWordA)
+	case "admin":
+		r := reqTQ(e.fx.secrets.admin.Reveal(), testkit.TopicSearchWordA)
+		r.Owner, r.OwnerSupplied = e.owner, true
+		return r
+	case "unaccepted":
+		return reqTQ(distinctPosterTE(t), testkit.TopicSearchWordA)
+	}
+	t.Fatalf("premise: no caller %q", who)
+	return core.TopicSearchRequest{}
+}
+
+// submittedSearchTE is every submitted string of r the error must not echo:
+// everything but the mode, the one token a text quotes.
+func submittedSearchTE(r core.TopicSearchRequest) []string {
+	out := []string{r.Text, r.Key, r.Cursor}
+	if r.OwnerSupplied {
+		out = append(out, r.Owner)
+	}
+	if r.IntentSupplied {
+		out = append(out, r.Intent)
+	}
+	return out
+}
+
+// searchRowsTE are the refused fresh calls: each tier-5 text, the effective-mode
+// rule, the order within tier 5, tier 6 and the pairs of tiers.
+func searchRowsTE(t *testing.T) []searchRowTE {
+	t.Helper()
+	const bound = core.TopicEmbeddingBound
+	text := func(s string) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Text, r.TextSupplied = s, true }
+	}
+	all := func(ms ...func(*core.TopicSearchRequest, *[]core.TopicOption)) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, o *[]core.TopicOption) {
+			for _, m := range ms {
+				m(r, o)
+			}
+		}
+	}
+	mode := func(m string) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Mode, r.ModeSupplied = m, true }
+	}
+	noMode := func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Mode, r.ModeSupplied = "", false }
+	key := func(k string) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Key, r.KeySupplied = k, true }
+	}
+	k := func(n int64) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.K, r.KSupplied = n, true }
+	}
+	maxTotal := func(n int64) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.MaxTotal, r.MaxTotalSupplied = n, true }
+	}
+	owner := func(o string) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Owner, r.OwnerSupplied = o, true }
+	}
+	down := func(_ *core.TopicSearchRequest, o *[]core.TopicOption) { *o = append(*o, probeDownTE()) }
+
+	over := strings.Repeat(testkit.TopicSearchWordA+" ", bound/len(testkit.TopicSearchWordA+" ")+1)
+	overBlank := strings.Repeat(testkit.TopicSearchTextBlank, bound/len(testkit.TopicSearchTextBlank)+1)
+	overBad := strings.Repeat(testkit.TopicSearchTextInvalidUTF8, bound/len(testkit.TopicSearchTextInvalidUTF8)+1)
+	if len(over) <= bound || len(overBlank) <= bound || len(overBad) <= bound {
+		t.Fatalf("premise: the over-bound texts hold %d, %d and %d bytes, want more than %d", len(over), len(overBlank), len(overBad), bound)
+	}
+	badKeys := []struct {
+		name, key string
+		want      *core.TopicError
+	}{
+		{"empty", "", core.ErrTopicKeyEmpty},
+		{"invalid UTF-8", string([]byte{0xff}), core.ErrTopicKeyInvalidUTF8},
+		{"a control character", string(rune(7)), core.ErrTopicKeyControlOrFormat},
+	}
+	badMode := testkit.TopicSearchBadModes[0].Mode
+
+	rows := []searchRowTE{
+		// Text.
+		{"text not given", "bot", func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Text, r.TextSupplied = "", false }, core.ErrTopicTextRequired},
+		{"text empty", "bot", text(""), core.ErrTopicTextRequired},
+		{"text whitespace only", "bot", text(testkit.TopicSearchTextBlank), core.ErrTopicTextRequired},
+		{"text invalid UTF-8", "bot", text(testkit.TopicSearchTextInvalidUTF8), core.ErrTopicTextInvalidUTF8},
+		// The order: required, then UTF-8, then the embedding bound; text first of all.
+		{"blank text over the bound, default mode", "bot", all(text(overBlank), noMode), core.ErrTopicTextRequired},
+		{"invalid UTF-8 text over the bound, hybrid", "bot", all(text(overBad), mode(core.TopicSearchModeHybrid)), core.ErrTopicTextInvalidUTF8},
+		{"text required beside every other error", "admin",
+			all(text(""), key(""), mode(badMode), k(0), maxTotal(0), owner(distinctTE(t))), core.ErrTopicTextRequired},
+		{"invalid UTF-8 text beside a bad key and a bad mode", "bot",
+			all(text(testkit.TopicSearchTextInvalidUTF8), key(""), mode(badMode)), core.ErrTopicTextInvalidUTF8},
+		// The effective-mode rule: the bound applies when the mode in force is
+		// semantic or hybrid, the default included; any other supplied mode
+		// (a refused one too) is checked at its own place, after the key.
+		{"over the bound beside browse", "bot", all(text(over), mode(badMode)), core.TopicModeError(badMode)},
+		{"over the bound beside an empty mode", "bot", all(text(over), mode("")), core.TopicModeError("")},
+		{"over the bound beside browse and an empty key", "bot", all(text(over), mode(badMode), key("")), core.ErrTopicKeyEmpty},
+		{"over the bound, no mode, an empty key", "bot", all(text(over), noMode, key("")), core.TopicSearchTextTooLargeError(int64(len(over)))},
+		{"over the bound, hybrid, an empty key", "bot", all(text(over), mode(core.TopicSearchModeHybrid), key("")), core.TopicSearchTextTooLargeError(int64(len(over)))},
+		// Key.
+		{"key beside a bad mode", "bot", all(key(""), mode(badMode)), core.ErrTopicKeyEmpty},
+		// Mode, k, max_total, owner in order.
+		{"a bad mode beside k below 1", "bot", all(mode(badMode), k(0)), core.TopicModeError(badMode)},
+		{"k below 1 beside max_total below 1", "bot", all(k(0), maxTotal(0)), core.TopicKTooSmallError(0)},
+		{"k above the largest", "bot", k(core.MaxK + 1), core.TopicKTooLargeError(core.MaxK + 1)},
+		{"max_total below 1", "bot", maxTotal(0), core.TopicMaxTotalTooSmallError(0)},
+		{"max_total below 1 beside a malformed owner", "admin", all(maxTotal(0), owner(distinctTE(t))), core.TopicMaxTotalTooSmallError(0)},
+		{"a malformed owner", "admin", owner(distinctTE(t)), core.ErrTopicOwnerMalformed},
+		{"an empty owner", "admin", owner(""), core.ErrTopicOwnerMalformed},
+		// Tier 6: semantic and hybrid, the default included.
+		{"default mode", "bot", noMode, core.ErrTopicEmbedderUnavailable},
+		{"semantic", "bot", mode(core.TopicSearchModeSemantic), core.ErrTopicEmbedderUnavailable},
+		{"hybrid", "bot", mode(core.TopicSearchModeHybrid), core.ErrTopicEmbedderUnavailable},
+		{"hybrid as admin", "admin", mode(core.TopicSearchModeHybrid), core.ErrTopicEmbedderUnavailable},
+		{"hybrid within a Topic that does not exist", "bot", all(mode(core.TopicSearchModeHybrid), key(testkit.TopicKeyPlaceholder)), core.ErrTopicEmbedderUnavailable},
+		// Any tier-5 error beside tier 6 wins.
+		{"default mode beside an empty key", "bot", all(noMode, key("")), core.ErrTopicKeyEmpty},
+		{"default mode beside missing text", "bot", all(noMode, text("")), core.ErrTopicTextRequired},
+		{"hybrid beside k below 1", "bot", all(mode(core.TopicSearchModeHybrid), k(0)), core.TopicKTooSmallError(0)},
+		{"semantic beside max_total below 1", "bot", all(mode(core.TopicSearchModeSemantic), maxTotal(0)), core.TopicMaxTotalTooSmallError(0)},
+		{"semantic beside a malformed owner", "admin", all(mode(core.TopicSearchModeSemantic), owner(distinctTE(t))), core.ErrTopicOwnerMalformed},
+		// Tiers 2 to 4 before the rest.
+		{"database down, browse", "bot", all(mode(badMode), down), core.ErrTopicDatabaseUnavailable},
+		{"database down, default mode and an unaccepted caller", "unaccepted", all(noMode, k(0), down), core.ErrTopicDatabaseUnavailable},
+		{"an unaccepted caller beside a bad k and a bad mode", "unaccepted", all(k(0), mode(badMode)), core.ErrTopicCallerIdentityRequired},
+		{"an unaccepted caller beside the default mode", "unaccepted", noMode, core.ErrTopicCallerIdentityRequired},
+		{"an unaccepted caller supplying owner", "unaccepted", owner(distinctTE(t)), core.ErrTopicCallerIdentityRequired},
+		{"a bot's owner beside a bad mode", "bot", all(owner(distinctTE(t)), mode(badMode)), core.ErrTopicAdminCallerRequired},
+		{"a bot's owner beside the default mode", "bot", all(owner(distinctTE(t)), noMode), core.ErrTopicAdminCallerRequired},
+		{"a bot's own identity as owner beside missing text", "bot", all(owner(testkit.TopicUsageBotOne.Owner), text("")), core.ErrTopicAdminCallerRequired},
+		{"admin naming no owner beside a bad mode", "admin",
+			func(r *core.TopicSearchRequest, _ *[]core.TopicOption) {
+				r.Owner, r.OwnerSupplied = "", false
+				r.Mode, r.ModeSupplied = badMode, true
+			},
+			core.ErrTopicOwnerRequired},
+		{"admin naming no owner beside missing text and the default mode", "admin",
+			func(r *core.TopicSearchRequest, _ *[]core.TopicOption) {
+				r.Owner, r.OwnerSupplied = "", false
+				r.Text, r.TextSupplied = "", false
+				r.Mode, r.ModeSupplied = "", false
+			}, core.ErrTopicOwnerRequired},
+	}
+	for _, bk := range badKeys {
+		rows = append(rows,
+			searchRowTE{"key " + bk.name, "bot", key(bk.key), bk.want},
+			searchRowTE{"key " + bk.name + " beside a bad k", "admin", all(key(bk.key), k(0)), bk.want},
+			searchRowTE{"key " + bk.name + " beside the default mode", "bot", all(key(bk.key), noMode), bk.want})
+	}
+	for _, bm := range testkit.TopicSearchBadModes {
+		rows = append(rows, searchRowTE{"mode " + bm.Name, "bot", mode(bm.Mode), core.TopicModeError(bm.Mode)})
+	}
+	// Size cases: past the bound the refusal is the bound's, for semantic,
+	// hybrid and the default; at it, the call passes to tier 6.
+	for _, sc := range testkit.TopicSearchSizeCases() {
+		want := core.ErrTopicEmbedderUnavailable
+		if sc.Size > bound {
+			want = core.TopicSearchTextTooLargeError(int64(sc.Size))
+		}
+		for _, m := range []struct {
+			name string
+			mod  func(*core.TopicSearchRequest, *[]core.TopicOption)
+		}{{"semantic", mode(core.TopicSearchModeSemantic)}, {"hybrid", mode(core.TopicSearchModeHybrid)}, {"default mode", noMode}} {
+			rows = append(rows, searchRowTE{sc.Name + ", " + m.name, "bot", all(text(sc.Text), m.mod), want})
+		}
+	}
+	return rows
+}
+
+// TestTopicsErrors_SearchRows: every refused fresh search, on both forms and
+// for the caller each row names, is exactly its one error (text, tier and
+// identity), with no result and no submitted text, cursor or secret in it.
+func TestTopicsErrors_SearchRows(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, row := range searchRowsTE(t) {
+			t.Run(f.name+"/"+row.name+" ("+row.who+")", func(t *testing.T) {
+				r := e.baseTE(t, row.who)
+				var opts []core.TopicOption
+				row.mod(&r, &opts)
+				res, err := f.call(e, r, opts...)
+				assertReadRefusedTE(t, row.name, res, err, row.want, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+			})
+		}
+	}
+}
+
+// TestTopicsErrors_SearchTexts: search's texts are their frames with the
+// call's own figures, at tier 5 (6 for the backend), and the same frame on
+// other figures is not the same error; the figures come from
+// core.TopicEmbeddingBound, never a literal.
+func TestTopicsErrors_SearchTexts(t *testing.T) {
+	over := int64(core.TopicEmbeddingBound + 1)
+	rows := []struct {
+		name string
+		got  *core.TopicError
+		tier core.TopicTier
+		text string
+	}{
+		{"text required", core.ErrTopicTextRequired, core.TopicTierValidation, testkit.TopicSearchWantTextRequired},
+		{"text invalid UTF-8", core.ErrTopicTextInvalidUTF8, core.TopicTierValidation, testkit.TopicSearchWantTextInvalidUTF8},
+		{"text too large", core.TopicSearchTextTooLargeError(over), core.TopicTierValidation, testkit.TopicSearchWantTooLarge(int(over))},
+		{"text too large, other figure", core.TopicSearchTextTooLargeError(over + 1), core.TopicTierValidation, testkit.TopicSearchWantTooLarge(int(over + 1))},
+		{"embedder unavailable", core.ErrTopicEmbedderUnavailable, core.TopicTierEmbedder, testkit.TopicSearchWantEmbedderDown},
+	}
+	for _, bm := range testkit.TopicSearchBadModes {
+		rows = append(rows, struct {
+			name string
+			got  *core.TopicError
+			tier core.TopicTier
+			text string
+		}{"mode " + bm.Name, core.TopicModeError(bm.Mode), core.TopicTierValidation, bm.Want})
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			if r.got.Error() != r.text || r.got.Text() != r.text || r.got.Tier() != r.tier || !errors.Is(r.got, core.ErrTopicRefused) {
+				t.Errorf("got (%d, %q), want (%d, %q) wrapping ErrTopicRefused", r.got.Tier(), r.got.Error(), r.tier, r.text)
+			}
+		})
+	}
+	if errors.Is(core.TopicSearchTextTooLargeError(over), core.TopicSearchTextTooLargeError(over+1)) ||
+		errors.Is(core.TopicModeError(testkit.TopicSearchBadModes[0].Mode), core.TopicModeError(testkit.TopicSearchBadModes[1].Mode)) {
+		t.Errorf("errors of different figures or modes match")
+	}
+	if got := core.TopicSearchParams(); !slices.Equal(got, []string{"text", "key", "mode", "k", "max_total", "cursor", "owner", "intent"}) {
+		t.Errorf("TopicSearchParams = %v, want the documented order", got)
+	}
+	if got := core.TopicSearchFreshParams(); slices.Contains(got, "cursor") || len(got) != len(core.TopicSearchParams())-1 {
+		t.Errorf("TopicSearchFreshParams = %v, want every parameter but cursor", got)
+	}
+}
+
+// TestTopicsErrors_SearchLexicalPassesTheBound: the embedding bound is not a
+// tier of lexical search: an over-bound text passes, as does one of exactly
+// the bound, on both forms.
+func TestTopicsErrors_SearchLexicalPassesTheBound(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, sc := range testkit.TopicSearchSizeCases() {
+			t.Run(f.name+"/"+sc.Name, func(t *testing.T) {
+				if res, err := f.call(e, reqTQ(e.owner, sc.Text)); err != nil || len(res.Results) != 0 || res.HasMore {
+					t.Errorf("lexical search of %d bytes = (%+v, %v), want an empty page", sc.Size, res, err)
+				}
+			})
+		}
+	}
+}
+
+// searchCursorTE is a first-page cursor of who's search (k=1) over e, with
+// mutate applied to its decoded payload.
+func searchCursorTE(t *testing.T, e *searchEnvTQ, who string, mutate func(c *core.TopicSearchCursor)) string {
+	t.Helper()
+	req := e.baseTE(t, who)
+	req.K, req.KSupplied = 1, true
+	res, err := core.TopicSearch(context.Background(), e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+	if err != nil || res.Cursor == "" {
+		t.Fatalf("premise: the first page = (%+v, %v), want a cursor", res, err)
+	}
+	if mutate == nil {
+		return res.Cursor
+	}
+	c, err := core.DecodeTopicSearchCursor(res.Cursor)
+	if err != nil {
+		t.Fatalf("premise: decode: %v", err)
+	}
+	mutate(c)
+	tok, err := core.EncodeTopicSearchCursor(c)
+	if err != nil {
+		t.Fatalf("premise: encode: %v", err)
+	}
+	return tok
+}
+
+// TestTopicsErrors_SearchCursorExclusivity: a cursor call that also supplies
+// fresh-query parameters is refused naming exactly those supplied, by MCP name
+// in the order text, key, mode, k, max_total, owner, intent (empty strings and
+// out-of-range numbers included, not otherwise checked), for the bot (no
+// `owner`, its own tier-4 row) and for admin; a malformed or empty cursor is
+// not looked at.
+func TestTopicsErrors_SearchCursorExclusivity(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	set := map[string]func(r *core.TopicSearchRequest, empty bool){
+		"text": func(r *core.TopicSearchRequest, empty bool) {
+			r.Text, r.TextSupplied = map[bool]string{true: "", false: testkit.TopicSearchWordA}[empty], true
+		},
+		"key": func(r *core.TopicSearchRequest, empty bool) { r.Key, r.KeySupplied = "", true },
+		"mode": func(r *core.TopicSearchRequest, empty bool) {
+			r.Mode, r.ModeSupplied = map[bool]string{true: "", false: core.TopicSearchModeLexical}[empty], true
+		},
+		"k":         func(r *core.TopicSearchRequest, _ bool) { r.K, r.KSupplied = 0, true },
+		"max_total": func(r *core.TopicSearchRequest, _ bool) { r.MaxTotal, r.MaxTotalSupplied = 0, true },
+		"owner":     func(r *core.TopicSearchRequest, _ bool) { r.Owner, r.OwnerSupplied = e.owner, true },
+		"intent":    func(r *core.TopicSearchRequest, _ bool) { r.Intent, r.IntentSupplied = distinctTE(t), true },
+	}
+	for _, f := range searchFormsTQ {
+		for _, who := range []string{"bot", "admin"} {
+			var fresh []string
+			for _, n := range core.TopicSearchFreshParams() {
+				if who == "bot" && n == "owner" {
+					continue
+				}
+				fresh = append(fresh, n)
+			}
+			subsets := [][]string{}
+			for _, n := range fresh {
+				subsets = append(subsets, []string{n})
+			}
+			subsets = append(subsets, fresh)
+			for _, names := range subsets {
+				for _, cur := range []string{"valid", "malformed", "empty"} {
+					for _, empty := range []bool{false, true} {
+						t.Run(f.name+"/"+who+"/"+strings.Join(names, "+")+"/"+cur+" cursor/empty "+strconv.FormatBool(empty), func(t *testing.T) {
+							r := core.TopicSearchRequest{TopicRequest: core.TopicRequest{Caller: e.baseTE(t, who).Caller}}
+							switch cur {
+							case "valid":
+								r.Cursor = searchCursorTE(t, e, who, nil)
+							case "malformed":
+								r.Cursor = "not*valid*base64!"
+							}
+							r.CursorSupplied = true
+							for _, n := range names {
+								set[n](&r, empty)
+							}
+							res, err := f.call(e, r)
+							assertReadRefusedTE(t, "cursor with "+strings.Join(names, ", "), res, err, core.TopicCursorExclusiveError(names), submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestTopicsErrors_SearchInvalidCursor: a supplied empty or malformed cursor,
+// alone, is the one invalid-cursor error, for the bot and for admin (never the
+// missing-owner refusal).
+func TestTopicsErrors_SearchInvalidCursor(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, who := range []string{"bot", "admin"} {
+			for _, cur := range []string{"", "not*valid*base64!"} {
+				t.Run(f.name+"/"+who+"/"+cur, func(t *testing.T) {
+					r := core.TopicSearchRequest{
+						TopicRequest:    core.TopicRequest{Caller: e.baseTE(t, who).Caller},
+						TopicPageParams: core.TopicPageParams{Cursor: cur, CursorSupplied: true},
+					}
+					res, err := f.call(e, r)
+					assertReadRefusedTE(t, "cursor "+cur, res, err, core.ErrTopicCursorInvalid, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+				})
+			}
+		}
+	}
+}
+
+// TestTopicsErrors_SearchCursorTier6: a cursor of semantic or hybrid search
+// meets tier 6 like a fresh call (a cursor call has no tier 5 beyond its
+// exclusivity and validity), and a lexical one does not.
+func TestTopicsErrors_SearchCursorTier6(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			for _, who := range []string{"bot", "admin"} {
+				t.Run(f.name+"/"+who+"/"+mode, func(t *testing.T) {
+					r := core.TopicSearchRequest{
+						TopicRequest:    core.TopicRequest{Caller: e.baseTE(t, who).Caller},
+						TopicPageParams: core.TopicPageParams{Cursor: searchCursorTE(t, e, who, func(c *core.TopicSearchCursor) { c.Mode = mode }), CursorSupplied: true},
+					}
+					res, err := f.call(e, r)
+					assertReadRefusedTE(t, "cursor of "+mode, res, err, core.ErrTopicEmbedderUnavailable, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+					// Exclusivity (tier 5) comes before tier 6.
+					r.K, r.KSupplied = 1, true
+					res, err = f.call(e, r)
+					assertReadRefusedTE(t, "cursor of "+mode+" beside k", res, err, core.TopicCursorExclusiveError([]string{"k"}), submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+				})
+			}
+		}
 	}
 }

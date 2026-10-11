@@ -1308,8 +1308,12 @@ they take no decision and read through the unrestricted zero value:
   `store.WithReadOnlyRecords`) and the Topic usage read (`TopicUsage` /
   `TopicUsageStateDir` → `store.Store.TopicUsage` /
   `store.ReadTopicUsage`) and the Topic writes (`TopicAdd`, `TopicRemove`
-  and `TopicDelete`, each with its `...StateDir` form), which touch only poster records and Topic tables,
-  never messages. Topics are scoped by owner, not by message
+  and `TopicDelete`, each with its `...StateDir` form) and the Topic reads
+  (`TopicGet`, `TopicList`, `TopicOwners` and `TopicSearch`, each with its
+  `...StateDir` form), which touch only poster records and Topic tables,
+  never messages. Topic search runs its own lexical read over the owner's
+  Topic indexes, not the message lexical path, so none of this document's
+  lexical-path rules apply to it. Topics are scoped by owner, not by message
   visibility, and Topic calls never pass this gate
   ([topics.md](topics.md)).
 

@@ -345,3 +345,65 @@ var topicOwnersDescription = "Admin only. List every bot that owns at least one 
 	strconv.Itoa(MaxK) + " (got <n>)\", \"max_total: must be >= 1 (got <n>)\", \"" + TopicTextOwnerNotAccepted +
 	"\". No refusal repeats what was submitted.\n\n" +
 	topicReadClosing
+
+// TopicSearchShort is `recall topic search`'s one-line summary.
+const TopicSearchShort = "Search a bot's Topic values by text"
+
+// TopicSearchDescription returns the search operation's description: the
+// recall_topic_search tool description and `recall topic search`'s long
+// help. It is built once, at package initialisation, from the figures it
+// quotes (DefaultK, MaxK, DefaultMaxTotal and the embedding bound); an
+// accessor so no caller can reassign it. It describes what search does
+// today: lexical results; semantic and hybrid are refused while no Topic
+// embedding model is recorded.
+func TopicSearchDescription() string { return topicSearchDescription }
+
+var topicSearchDescription = "Search the caller's Topic values by text, best match first, one page at a time. " +
+	"mode lexical matches words: every word of text must appear in a value or in the keys of the Topic that holds it, " +
+	"case- and accent-insensitively, and a result's score says how well it matches. " +
+	"mode semantic and mode hybrid (the default is " + TopicSearchDefaultMode + ") rank by meaning and need a Topic embedding model. " +
+	"Search covers every Topic of the caller, or only one when key names it. An admin call searches the one bot it names.\n\n" +
+	"Parameters, in order:\n" +
+	"- text (the first argument): required. What to search for; not empty or only whitespace, valid UTF-8, " +
+	"and for semantic and hybrid at most " + strconv.Itoa(TopicEmbeddingBound) + " bytes.\n" +
+	"- key (--key): searches only the Topic this key names, in any case. Default: every Topic.\n" +
+	"- mode (--mode): " + TopicSearchModeLexical + ", " + TopicSearchModeSemantic + " or " + TopicSearchModeHybrid +
+	". Default " + TopicSearchDefaultMode + ".\n" +
+	"- k (--k): page size. Default " + strconv.Itoa(DefaultK) + ", at most " + strconv.Itoa(MaxK) + ".\n" +
+	"- max_total (--max-total): the most results the whole chain delivers. Default " + strconv.Itoa(DefaultMaxTotal) + ".\n" +
+	"- cursor (--cursor): continues a chain. Exclusive with text, key, mode, k, max_total, owner and intent.\n" +
+	"- owner (--owner): admin only, and then required unless a cursor is given: the bot whose Topics to search, " +
+	"a poster ID such as work:U0EXAMPLE01, which need not be known to recall (an unknown bot has no results). No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	"Paging: a page holds at most k results and a whole chain at most max_total. " +
+	"has_more says another page follows and cursor continues the chain; " +
+	"more_beyond_budget says max_total ended the chain with more results left. " +
+	"Every page re-runs the search with the chain's frozen parameters and continues strictly after the last result. " +
+	"The cursor works on the CLI (--cursor) and over MCP alike and is bound to the caller it was issued to: " +
+	"pass it alone, with no other parameter except --json, --state-dir and the caller flags " +
+	"(\"" + TopicTextCursorInvalid + "\" refuses any cursor that cannot continue this call).\n\n" +
+	topicValueInputRules + "\n\n" +
+	"Result: {\"found\", \"results\": [{\"value\", \"score\", \"display_key\"}], \"has_more\", " +
+	"\"more_beyond_budget\", \"cursor\"}. found appears only when key is given: it is false, with no results, " +
+	"when the key names no Topic. display_key, the Topic's display key, appears only on results of a search across Topics. " +
+	"Results come in order of score, best first, then by the Topic's folded display key and the value's place in the Topic. " +
+	"Values are exact: with --json the CLI prints exactly this object; otherwise it prints a table with columns " +
+	"SCORE, VALUE and, across Topics, DISPLAY KEY, then the paging lines.\n\n" +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity, " +
+	"or presented an admin's cursor); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave neither owner nor cursor); " +
+	"then, with a cursor, \"" + topicTextCursorExclusivePrefix + "<names>\" and \"" +
+	TopicTextCursorInvalid + "\"; without one, in parameter order, \"" + TopicTextTextRequired + "\", \"" +
+	TopicTextTextInvalidUTF8 + "\", \"text: <n> bytes exceeds the " + strconv.Itoa(TopicEmbeddingBound) +
+	"-byte limit for semantic and hybrid search\" (only when the mode is semantic or hybrid, the default included; " +
+	"a mode that is not valid never triggers it), \"" + TopicTextKeyEmpty + "\", \"" + TopicTextKeyInvalidUTF8 + "\", \"" +
+	TopicTextKeyControlOrFormat + "\" (the key), \"mode <mode>: not a Topic search mode (want one of: " +
+	TopicSearchModeLexical + ", " + TopicSearchModeSemantic + ", " + TopicSearchModeHybrid + ")\", " +
+	"\"k: must be >= 1 (got <n>)\", \"k: must be <= " + strconv.Itoa(MaxK) + " (got <n>)\", " +
+	"\"max_total: must be >= 1 (got <n>)\", \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
+	"then \"" + TopicTextEmbedderUnavailable + "\" for semantic and hybrid while no Topic embedding model is recorded, " +
+	"so only lexical search answers for now. No refusal repeats what was submitted, but the refused mode.\n\n" +
+	topicReadClosing

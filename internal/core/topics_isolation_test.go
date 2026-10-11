@@ -24,6 +24,17 @@ package core_test
 // so the runs compare it at each write; the last step reads it again and it
 // must be the script's.
 //
+// The script is testkit.TopicIsolationBotACoreSearchScript: the core script and
+// then bot A's lexical searches (across Topics, within one by its fold-equal
+// spelling, a key-only word, a tokenless word, the default mode's refusal, and
+// two chains to the end of the budget). Each page's result as JSON (scores,
+// flags, cursor bytes) is in the transcript. Bot B holds matching values, the
+// same keys and the same words, and the test checks bot B's own search finds
+// them, so the byte comparison is not vacuous. Reads follow every write: each
+// add waits for no staged write, and each search first runs the worker's
+// clean-up passes (no loop runs in process) and polls
+// testkit.WaitTopicCleanupDone, so it reads the settled state.
+//
 // Not here: the per-operation behaviour of add and usage
 // (topics_ops_test.go) and the store's own owner scoping (internal/store).
 
@@ -36,6 +47,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -103,6 +115,8 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 			line = isoChainTIS(t, fx, d, form, caller, step, opts)
 		case testkit.TopicIsolationStatusOwner:
 			line = isoStatusTIS(t, fx, d, caller, step)
+		case testkit.TopicIsolationSearchChain:
+			line = isoSearchTIS(t, fx, d, form, caller, step, opts)
 		default:
 			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
 		}
@@ -220,6 +234,113 @@ func isoChainTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, 
 	return strings.Join(lines, "\n")
 }
 
+// isoCleanUpTIS finishes the Topic clean-up outstanding in fx's database before
+// a read: no clean-up loop runs in this process, so it runs the worker's
+// passes itself (as the serve runtime's loop would), then polls until the
+// database reports nothing outstanding. A search must read the settled state,
+// never one a batch is part way through.
+func isoCleanUpTIS(t *testing.T, fx *topicFixtureTI, name string) {
+	t.Helper()
+	w, err := worker.NewTopicCleanup(worker.TopicCleanupOptions{Store: fx.h.Store})
+	if err != nil {
+		t.Fatalf("%s: build the clean-up worker: %v", name, err)
+	}
+	ctx := context.Background()
+	for range 10000 {
+		ran, err := w.Step(ctx)
+		if err != nil {
+			t.Fatalf("%s: clean-up pass: %v", name, err)
+		}
+		if !ran {
+			break
+		}
+	}
+	testkit.WaitTopicCleanupDone(t, fx.h.StateDir)
+}
+
+// isoSearchTIS runs a search chain step on form index form: the first page,
+// then every cursor, until a page holds none. Each page's whole result as
+// JSON (scores, flags and the cursor's bytes included) is a line of the
+// returned transcript, and the pages must be the step's: their count and their
+// rows together, in order. A step that states a refusal must get exactly it,
+// and its transcript line is the refusal's tier and text.
+func isoSearchTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, caller core.CallerDeclaration, step testkit.TopicIsolationStep, opts []core.TopicOption) string {
+	t.Helper()
+	ctx := context.Background()
+	opts = append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)
+	req := core.TopicSearchRequest{TopicRequest: core.TopicRequest{Caller: caller}, Text: step.Text, TextSupplied: true}
+	if step.Mode != "" {
+		req.Mode, req.ModeSupplied = step.Mode, true
+	}
+	if step.Key != "" {
+		req.Key, req.KeySupplied = step.Key, true
+	}
+	if step.K > 0 {
+		req.K, req.KSupplied = step.K, true
+	}
+	var lines []string
+	var hits []testkit.TopicSearchHit
+	isoCleanUpTIS(t, fx, step.Name)
+	for page := 1; ; page++ {
+		var res core.TopicSearchResult
+		var err error
+		if form == 0 {
+			res, err = core.TopicSearch(ctx, fx.h.Store, req, opts...)
+		} else {
+			res, err = core.TopicSearchStateDir(ctx, fx.h.StateDir, req, opts...)
+		}
+		if step.WantRefusal != nil {
+			if err == nil || !errorsIsTopicTIS(err, step.WantRefusal) {
+				t.Errorf("%s: err %v, result %+v, want exactly %q", step.Name, err, res, step.WantRefusal.Error())
+			}
+			if err == nil {
+				return "accepted"
+			}
+			tier, _ := core.TopicErrorTier(err)
+			return fmt.Sprintf("refused tier=%d text=%q", tier, err.Error())
+		}
+		if err != nil {
+			t.Fatalf("%s: page %d: %v", step.Name, page, err)
+		}
+		for _, r := range res.Results {
+			hits = append(hits, testkit.TopicSearchHit{DisplayKey: r.DisplayKey, Value: r.Value})
+		}
+		b, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("%s: marshal page %d: %v", step.Name, page, err)
+		}
+		lines = append(lines, string(b))
+		if res.Cursor == "" {
+			break
+		}
+		if page >= step.WantPages {
+			t.Errorf("%s: more than the %d pages the script states", step.Name, step.WantPages)
+			break
+		}
+		req = core.TopicSearchRequest{
+			TopicRequest:    core.TopicRequest{Caller: caller},
+			TopicPageParams: core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true},
+		}
+	}
+	if len(lines) != step.WantPages {
+		t.Errorf("%s: %d pages, want %d", step.Name, len(lines), step.WantPages)
+	}
+	if !slices.Equal(hits, step.WantHits) {
+		t.Errorf("%s: %d rows, want %d (first difference: %s)", step.Name, len(hits), len(step.WantHits), isoFirstDiffHitTIS(hits, step.WantHits))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// isoFirstDiffHitTIS names the first index at which a and b differ.
+func isoFirstDiffHitTIS(a, b []testkit.TopicSearchHit) string {
+	for i := 0; i < min(len(a), len(b)); i++ {
+		if a[i] != b[i] {
+			return fmt.Sprintf("row %d is %+v, want %+v", i, a[i], b[i])
+		}
+	}
+	return "one is a prefix of the other"
+}
+
 // isoFirstDiffTIS names the first index at which a and b differ.
 func isoFirstDiffTIS(a, b []string) string {
 	for i := 0; i < min(len(a), len(b)); i++ {
@@ -243,7 +364,7 @@ func errorsIsTopicTIS(err error, want *core.TopicError) bool {
 func TestTopicsIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	secrets := topicSecretsTI(t)
 	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
-	scriptA, scriptB := testkit.TopicIsolationBotACoreScript(), testkit.TopicIsolationBotBScript()
+	scriptA, scriptB := testkit.TopicIsolationBotACoreSearchScript(), testkit.TopicIsolationBotBScript()
 	if botA == botB {
 		t.Fatalf("premise: the two bots are one owner")
 	}
@@ -273,6 +394,25 @@ func TestTopicsIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 			}
 			if strings.Join(with, "\n") != strings.Join(without, "\n") {
 				t.Errorf("the transcripts are not byte for byte the same")
+			}
+
+			// The comparison is not vacuous: bot B's deployment holds rows
+			// that match bot A's first query word (a value under each of five
+			// Topics), which bot A's searches did not return.
+			breq := core.TopicSearchRequest{
+				TopicRequest: core.TopicRequest{Caller: core.DeclareCaller(botB)},
+				Text:         "alpha", TextSupplied: true,
+				Mode: core.TopicSearchModeLexical, ModeSupplied: true,
+			}
+			var bres core.TopicSearchResult
+			var berr error
+			if form == 0 {
+				bres, berr = core.TopicSearch(context.Background(), withFx.h.Store, breq, core.WithTopicDeployment(withD))
+			} else {
+				bres, berr = core.TopicSearchStateDir(context.Background(), withFx.h.StateDir, breq, core.WithTopicDeployment(withD))
+			}
+			if berr != nil || len(bres.Results) != 5 {
+				t.Errorf("bot B's own search for the query word: %d rows, err %v, want 5 rows", len(bres.Results), berr)
 			}
 
 			// Bot B's usage is still its own after bot A's run.

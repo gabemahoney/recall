@@ -77,6 +77,29 @@ package testkit
 // be bot B's. When the surfaces gain remove and delete, the acceptance runner
 // takes the new operations and this script replaces the old one there.
 //
+// # The search script (lexical Topic search, Epic 3)
+//
+// TopicIsolationBotACoreSearchScript is the core script followed by bot A's
+// searches, read at the script's end state (two Topics: the re-created
+// companion Topic of one value and the multi-value Topic after the remove),
+// which bot B's data matches word for word: bot B holds the same keys, the
+// same values and so the same query words, in more Topics and more values
+// (every query word of the steps below also matches bot B's rows, so a search
+// that reached another owner's index or Topics would deliver a row or a cursor
+// position bot A's response cannot hold). The steps: a search over every
+// Topic, a search within one Topic (named by its fold-equal spelling), a
+// key-only query (a word only a Topic's key holds), a query with a tokenless
+// word beside a fixture word (the same rows as without it), the refusal of a
+// default-mode (semantic) call, and two chains read to the end at one page
+// size, over every Topic and within one Topic (more matches than the default
+// budget, so each chain stops at it), each page's whole response, cursor
+// bytes included, joining the transcript so a Topic number or a score that
+// differs once bot B's data is there fails the comparison. A search step's
+// WantHits are the rows the pages deliver together, in order, as
+// TopicSearchHit (a within-Topic step's rows carry no display key, so its
+// hits carry none). The acceptance isolation test, whose surfaces have no
+// search yet, keeps running TopicIsolationBotACoreScript.
+//
 // Values are the placeholders of topic_add_fixture.go, never a real person's
 // text (REQ-0).
 
@@ -107,6 +130,10 @@ const (
 	TopicIsolationRemove
 	// TopicIsolationDelete deletes the Topic of Key.
 	TopicIsolationDelete
+	// TopicIsolationSearchChain searches Text, in Mode (unsupplied when
+	// empty), within the Topic of Key (every Topic when empty), at page size K
+	// (the default when zero), and follows every cursor.
+	TopicIsolationSearchChain
 )
 
 // TopicIsolationStep is one request and the response it must get.
@@ -147,6 +174,13 @@ type TopicIsolationStep struct {
 
 	// Status: the owner block the caller's status must carry.
 	WantTopicsStatus *availability.TopicsOwnerStatus
+
+	// Search chains: the query text and mode (Key, K, WantPages and
+	// WantRefusal are as above), and the rows the pages deliver together, in
+	// order.
+	Text     string
+	Mode     string
+	WantHits []TopicSearchHit
 }
 
 // The values and keys of the script, named by role.
@@ -264,6 +298,54 @@ func TopicIsolationBotACoreScript() []TopicIsolationStep {
 				TopicListItem(keyA, nil, int64(len(left))),
 			}},
 		{Name: "status owner block after the delete", Op: TopicIsolationStatusOwner, WantTopicsStatus: isoACoreStatus()},
+	}...)
+}
+
+// The query words of the search script: a word of the first placeholder value
+// ("Example value alpha"), a word every placeholder value of that form holds,
+// a word only the companion Topic's key holds, and a word only the
+// multi-value Topic's key holds (through the tokenizer's diacritic removal).
+const (
+	isoSearchWordAlpha     = "alpha"
+	isoSearchWordValue     = "value"
+	isoSearchKeyWordOne    = "companion"
+	isoSearchKeyWordAccent = "person"
+)
+
+// isoSearchPageSize is the chains' page size: three pages over the default
+// budget.
+const isoSearchPageSize = 40
+
+// TopicIsolationBotACoreSearchScript is TopicIsolationBotACoreScript and then
+// bot A's lexical Topic searches (see the header's search script section).
+func TopicIsolationBotACoreSearchScript() []TopicIsolationStep {
+	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
+	capKeys := TopicAddCapKeys()
+	value1 := string(isoValue1)
+	alphaRows := []TopicSearchHit{{capKeys[1], value1}, {keyA, value1}}
+	var chainAcross, chainWithin []TopicSearchHit
+	for _, v := range isoACoreValues()[:core.DefaultMaxTotal] {
+		chainAcross = append(chainAcross, TopicSearchHit{keyA, v})
+		chainWithin = append(chainWithin, TopicSearchHit{"", v})
+	}
+	pages := (core.DefaultMaxTotal + isoSearchPageSize - 1) / isoSearchPageSize
+	return append(TopicIsolationBotACoreScript(), []TopicIsolationStep{
+		{Name: "search every Topic", Op: TopicIsolationSearchChain, Text: isoSearchWordAlpha, Mode: core.TopicSearchModeLexical,
+			WantPages: 1, WantHits: alphaRows},
+		{Name: "search within one Topic, by its fold-equal spelling", Op: TopicIsolationSearchChain, Text: isoSearchWordValue,
+			Mode: core.TopicSearchModeLexical, Key: keyFold, WantPages: 1,
+			WantHits: []TopicSearchHit{{"", value1}, {"", TopicAddValueSecond}}},
+		{Name: "search a word only a key holds", Op: TopicIsolationSearchChain, Text: isoSearchKeyWordOne, Mode: core.TopicSearchModeLexical,
+			WantPages: 1, WantHits: []TopicSearchHit{{capKeys[1], value1}}},
+		{Name: "search with a tokenless word beside a fixture word", Op: TopicIsolationSearchChain,
+			Text: isoSearchWordAlpha + " " + TopicSearchTokenlessPunct, Mode: core.TopicSearchModeLexical,
+			WantPages: 1, WantHits: alphaRows},
+		{Name: "search in the default mode", Op: TopicIsolationSearchChain, Text: isoSearchWordAlpha,
+			WantRefusal: core.ErrTopicEmbedderUnavailable},
+		{Name: "search chain over every Topic to the end of the budget", Op: TopicIsolationSearchChain, Text: isoSearchKeyWordAccent,
+			Mode: core.TopicSearchModeLexical, K: isoSearchPageSize, WantPages: pages, WantHits: chainAcross},
+		{Name: "search chain within one Topic to the end of the budget", Op: TopicIsolationSearchChain, Text: isoSearchKeyWordAccent,
+			Mode: core.TopicSearchModeLexical, Key: keyFold, K: isoSearchPageSize, WantPages: pages, WantHits: chainWithin},
 	}...)
 }
 

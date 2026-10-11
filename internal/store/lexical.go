@@ -329,11 +329,18 @@ func buildFTSMatchExprWith(text string, anyToken bool) (string, bool) {
 	}
 	quoted := make([]string, 0, len(fields))
 	for _, f := range fields {
-		quoted = append(quoted, `"`+strings.ReplaceAll(f, `"`, `""`)+`"`)
+		quoted = append(quoted, quoteFTSPhrase(f))
 	}
 	sep := " "
 	if anyToken {
 		sep = " OR "
 	}
 	return strings.Join(quoted, sep), true
+}
+
+// quoteFTSPhrase is the one per-word quoting of both message and Topic
+// lexical search: the word as an FTS5 double-quoted phrase with each `"`
+// doubled, so no input can inject an operator.
+func quoteFTSPhrase(word string) string {
+	return `"` + strings.ReplaceAll(word, `"`, `""`) + `"`
 }

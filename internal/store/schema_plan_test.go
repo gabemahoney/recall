@@ -920,3 +920,76 @@ func TestTopicPlan_RemoveIndexDeletesAreRowidWrites(t *testing.T) {
 		})
 	}
 }
+
+// topicLexicalPlanStmt is the lexical read of one owner's indexes with each
+// numbered placeholder (?1 ... ?12) written as a plain ?, which is how
+// topicPlan binds them (every ? to the value 1). The statement binds the
+// phrases (?2 as JSON, ?4 as a query) loosely: only the plan is read.
+func topicLexicalPlanStmt(names topicIndexNames) string {
+	return regexp.MustCompile(`\?\d+`).ReplaceAllString(topicLexicalSQL(names), "?")
+}
+
+// TestTopicPlan_LexicalRead asserts the plan of the Topic lexical read
+// (topicLexicalSQL, the statement readTopicLexical runs) on an owner's two
+// FTS5 indexes. The statement ranks, so it may sort (a temporary B-tree for
+// the ORDER BY) and read the two score CTEs through automatic indexes
+// SQLite builds on the materialized rows (the correlated scalar subqueries
+// of the ranking); both are accepted. What it must not do is read a Topic
+// table without an index: every read of topic_values, topics and topic_keys
+// is a SEARCH by index or primary key. And each score CTE (vscore, kscore)
+// must be MATERIALIZED, computed once per statement: a per-candidate bm25()
+// is quadratic in the matches.
+func TestTopicPlan_LexicalRead(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	const owner = "plan-owner"
+	if _, err := s.TestOnlySeedTopicValues(context.Background(), TopicSeed{
+		Owner: owner, Keys: []TopicSeedKey{{Written: "Plan Key", Folded: "plan key"}},
+		Values: []TopicSeedValue{{Bytes: []byte("a value")}}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	rec, found, err := s.LookupTopicOwner(context.Background(), owner)
+	if err != nil || !found {
+		t.Fatalf("owner record: found %v, err %v", found, err)
+	}
+	stmt := topicLexicalPlanStmt(topicIndexTables(rec.OwnerID))
+	plan := topicPlan(t, s.DB(), stmt)
+
+	// The ranking sort is accepted, as is an automatic index on a CTE's
+	// materialized rows (topicPlanProblems refuses an automatic index, a
+	// bare SCAN or a whole-index read only on a Topic table).
+	want := topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}
+	_, problems := topicPlanProblems(t, s.DB(), stmt, want)
+	if len(problems) > 0 {
+		t.Errorf("access path %q:\n  %s\nplan:\n  %s", "lexical read", strings.Join(problems, "\n  "), strings.Join(plan, "\n  "))
+	}
+
+	// topic_values (v), topics (tp) and topic_keys (k) are each read by a
+	// SEARCH through an index or the primary key, never a SCAN.
+	for alias, table := range map[string]string{"v": cs015Values, "tp": cs015Topics, "k": cs015Keys} {
+		if !slices.ContainsFunc(plan, func(l string) bool {
+			return strings.HasPrefix(l, "SEARCH "+alias+" USING ") && !strings.Contains(l, "AUTOMATIC")
+		}) {
+			t.Errorf("no indexed SEARCH of %s (alias %s) in the plan:\n  %s", table, alias, strings.Join(plan, "\n  "))
+		}
+		if slices.ContainsFunc(plan, func(l string) bool { return strings.HasPrefix(l, "SCAN "+alias+" ") }) {
+			t.Errorf("the plan scans %s (alias %s):\n  %s", table, alias, strings.Join(plan, "\n  "))
+		}
+	}
+
+	// The score CTEs are materialized, once each.
+	for _, cte := range []string{"vscore", "kscore"} {
+		n := 0
+		for _, line := range plan {
+			if strings.HasPrefix(line, "MATERIALIZE "+cte) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("score CTE %s is materialized %d times in the plan, want once:\n  %s", cte, n, strings.Join(plan, "\n  "))
+		}
+	}
+}

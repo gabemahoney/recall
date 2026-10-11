@@ -831,7 +831,10 @@ figure.
   Status figures are the one whole-owner (and, for admin, whole-table) read:
   they count from covering indexes and subtract the sparse non-live sets,
   reading no value rows one by one, and are bounded by the probe deadline
-  instead ([topics.md §18](topics.md#18-status-figures)).
+  instead ([topics.md §18](topics.md#18-status-figures)). Topic search is the
+  other exception: it is limited by the index matches of its words, not by the
+  read bound, and returns only its top `max_total` + 1
+  ([topics.md §21](topics.md#21-lexical-matching-and-scoring)).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go

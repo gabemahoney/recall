@@ -8,7 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ident"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/jsonl"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -645,6 +648,15 @@ var (
 	TopicOwnersResultKeys = []string{"results", "has_more", "more_beyond_budget"}
 	// TopicOwnerRowKeys: one owner of an owners page.
 	TopicOwnerRowKeys = []string{"owner", "topics", "values_used", "bytes_used"}
+	// TopicSearchAcrossResultKeys: a search page across Topics (no `found`).
+	TopicSearchAcrossResultKeys = []string{"results", "has_more", "more_beyond_budget"}
+	// TopicSearchWithinResultKeys: a search page within one Topic, found or
+	// not (the same keys, `found` first).
+	TopicSearchWithinResultKeys = []string{"found", "results", "has_more", "more_beyond_budget"}
+	// TopicSearchAcrossRowKeys: one result across Topics; TopicSearchWithinRowKeys
+	// one within a Topic (no `display_key`).
+	TopicSearchAcrossRowKeys = []string{"value", "score", "display_key"}
+	TopicSearchWithinRowKeys = []string{"value", "score"}
 )
 
 // TopicMarkupKey and TopicMarkupValue hold the three characters Go's JSON
@@ -688,6 +700,401 @@ func TopicOwnerIdentities(n int) []string {
 }
 
 // ---------------------------------------------------------------------
+// Search fixtures (Epic 3: lexical Topic search in the store and core)
+// ---------------------------------------------------------------------
+//
+// One world for the search tests, seeded through core add (TopicSearchSeeds)
+// or the store's seed. Every query word is a placeholder animal word that no
+// other fixture uses. Every expected result set and order is worked out by
+// hand from the seed's text, never by calling the search.
+
+// The placeholder query words. A value holds them as plain tokens.
+const (
+	TopicSearchWordA = "kestrel"
+	TopicSearchWordB = "quokka"
+	TopicSearchWordC = "marmoset"
+	// TopicSearchWordD is held only by the tie set's values.
+	TopicSearchWordD = "narwhal"
+	// TopicSearchWordE is held only by the over-budget seed's values.
+	TopicSearchWordE = "pangolin"
+
+	// TopicSearchMultiTokenWord is one query word of two tokens (it tokenizes
+	// to the phrase "kestrel quokka"); TopicSearchMultiTokenReversed is the
+	// same two tokens in the other order.
+	TopicSearchMultiTokenWord     = TopicSearchWordA + "-" + TopicSearchWordB
+	TopicSearchMultiTokenReversed = TopicSearchWordB + "-" + TopicSearchWordA
+
+	// TopicSearchAccentQuery matches TopicKeyAccented ("Persón") through the
+	// tokenizer's diacritic removal, in any casing (TopicSearchAccentQueryUpper).
+	TopicSearchAccentQuery      = "person"
+	TopicSearchAccentQueryUpper = "PERSON"
+	// TopicSearchSharpSQuery is the double-s spelling of TopicKeySharpS, which
+	// the tokenizer does not match to the sharp s; TopicSearchSharpSLower is
+	// the sharp s itself in lower case, which does.
+	TopicSearchSharpSQuery = TopicKeySharpSFolded
+	TopicSearchSharpSLower = "straße"
+
+	// TopicSearchDigitsWord is a digits-only word: a token, not tokenless.
+	TopicSearchDigitsWord  = "2024"
+	TopicSearchDigitsValue = "harvest " + TopicSearchDigitsWord
+)
+
+// The tokenless query words: words FTS5's own tokenizer turns into no token.
+// Each is one whitespace-free word.
+const (
+	// TopicSearchTokenlessPunct is punctuation only.
+	TopicSearchTokenlessPunct = "---"
+	// TopicSearchTokenlessEmoji is one emoji (U+1F600).
+	TopicSearchTokenlessEmoji = "\U0001f600"
+	// TopicSearchTokenlessZWJ is the emoji zero-width-joiner sequence of
+	// TopicKeyRefusedControlOrFormat.
+	TopicSearchTokenlessZWJ = "\U0001f469‍\U0001f4bb"
+)
+
+// TopicSearchTokenlessWords lists every tokenless word.
+var TopicSearchTokenlessWords = []string{
+	TopicSearchTokenlessPunct, TopicSearchTokenlessEmoji, TopicSearchTokenlessZWJ,
+}
+
+// TopicSearchTokenlessOnlyText is a query whose words are all tokenless.
+const TopicSearchTokenlessOnlyText = TopicSearchTokenlessPunct + " " + TopicSearchTokenlessEmoji
+
+// The world's keys. None holds a query word except the two that name one.
+const (
+	// TopicSearchKeyHarbor holds no query word.
+	TopicSearchKeyHarbor = "Example harbor"
+	// TopicSearchKeyMeadow holds TopicSearchWordC.
+	TopicSearchKeyMeadow = "Example meadow " + TopicSearchWordC
+	// TopicSearchKeyKestrel holds TopicSearchWordA.
+	TopicSearchKeyKestrel = "Example " + TopicSearchWordA
+	// TopicSearchKeyOrchard holds no query word.
+	TopicSearchKeyOrchard = "Example orchard"
+)
+
+// The world's values. The first three words of each decide its score: every
+// value of the same Topic with the same token count and word counts scores
+// alike.
+const (
+	topicSearchValueNest      = TopicSearchWordA + " " + TopicSearchWordB + " nest"
+	topicSearchValueAlone     = TopicSearchWordA + " alone here"
+	topicSearchValueOther     = TopicSearchWordB + " alone there"
+	topicSearchValueRoams     = TopicSearchWordC + " roams free"
+	topicSearchValueRepeated  = TopicSearchWordA + " " + TopicSearchWordA + " " + TopicSearchWordA
+	topicSearchValueZone      = TopicSearchWordA + " zone"
+	topicSearchValueFiller    = "plain filler"
+	topicSearchValueBurrow    = TopicSearchWordB + " burrow"
+	topicSearchValueTieFirst  = TopicSearchWordD + " 01"
+	topicSearchValueTieSecond = TopicSearchWordD + " 02"
+)
+
+// TopicSearchValueRoams is held by two Topics of the world, one whose key
+// holds TopicSearchWordC and one whose key does not.
+const TopicSearchValueRoams = topicSearchValueRoams
+
+// TopicSearchHit is one expected result: a value and its Topic's display key.
+type TopicSearchHit struct {
+	DisplayKey string
+	Value      string
+}
+
+// TopicSearchSeeds is the world, seeded in order: four Topics with the
+// words, keys and values above, then the tie set (TopicSearchTieSeeds).
+func TopicSearchSeeds() []TopicCoreSeed {
+	v := func(ss ...string) [][]byte {
+		out := make([][]byte, len(ss))
+		for i, s := range ss {
+			out[i] = []byte(s)
+		}
+		return out
+	}
+	world := []TopicCoreSeed{
+		{Key: TopicSearchKeyHarbor, Values: v(topicSearchValueNest, topicSearchValueAlone, topicSearchValueOther, topicSearchValueRoams, topicSearchValueRepeated)},
+		{Key: TopicSearchKeyMeadow, Values: v(topicSearchValueZone, topicSearchValueFiller, topicSearchValueRoams)},
+		{Key: TopicSearchKeyKestrel, Values: v(topicSearchValueBurrow, topicSearchValueFiller)},
+		{Key: TopicSearchKeyOrchard, Values: v(TopicKeyAccented, TopicKeySharpS, TopicSearchDigitsValue)},
+	}
+	return append(world, TopicSearchTieSeeds()...)
+}
+
+// TopicSearchCase is a query over the world and the values it matches,
+// unordered, each with its Topic's display key. Key, when set, limits the
+// search to that Topic and the hits' keys are that Topic's.
+type TopicSearchCase struct {
+	Name string
+	Text string
+	Key  string
+	Want []TopicSearchHit
+}
+
+// TopicSearchCases are queries over TopicSearchSeeds, each with its hand-worked
+// result set, over all Topics unless a key is named.
+var TopicSearchCases = []TopicSearchCase{
+	{Name: "two words held by one value", Text: TopicSearchWordA + " " + TopicSearchWordB, Want: []TopicSearchHit{
+		{TopicSearchKeyHarbor, topicSearchValueNest},
+		// The key holds the first word and the value the second.
+		{TopicSearchKeyKestrel, topicSearchValueBurrow},
+	}},
+	{Name: "one word held by values and a key", Text: TopicSearchWordA, Want: []TopicSearchHit{
+		{TopicSearchKeyHarbor, topicSearchValueNest},
+		{TopicSearchKeyHarbor, topicSearchValueAlone},
+		{TopicSearchKeyHarbor, topicSearchValueRepeated},
+		{TopicSearchKeyMeadow, topicSearchValueZone},
+		{TopicSearchKeyKestrel, topicSearchValueBurrow},
+		{TopicSearchKeyKestrel, topicSearchValueFiller},
+	}},
+	{Name: "a word only a key holds returns every value of that Topic and a value of another Topic", Text: TopicSearchWordC, Want: []TopicSearchHit{
+		{TopicSearchKeyHarbor, topicSearchValueRoams},
+		{TopicSearchKeyMeadow, topicSearchValueZone},
+		{TopicSearchKeyMeadow, topicSearchValueFiller},
+		{TopicSearchKeyMeadow, topicSearchValueRoams},
+	}},
+	{Name: "a key-only word within its Topic", Text: TopicSearchWordC, Key: TopicSearchKeyMeadow, Want: []TopicSearchHit{
+		{TopicSearchKeyMeadow, topicSearchValueZone},
+		{TopicSearchKeyMeadow, topicSearchValueFiller},
+		{TopicSearchKeyMeadow, topicSearchValueRoams},
+	}},
+	{Name: "a key-only word within a Topic whose key lacks it", Text: TopicSearchWordC, Key: TopicSearchKeyHarbor, Want: []TopicSearchHit{
+		{TopicSearchKeyHarbor, topicSearchValueRoams},
+	}},
+	{Name: "one word in the value and one in the key", Text: TopicSearchWordA + " " + TopicSearchWordC, Want: []TopicSearchHit{
+		{TopicSearchKeyMeadow, topicSearchValueZone},
+	}},
+	{Name: "a multi-token word matches inside one row", Text: TopicSearchMultiTokenWord, Want: []TopicSearchHit{
+		{TopicSearchKeyHarbor, topicSearchValueNest},
+	}},
+	{Name: "a multi-token word never spans the key and the value", Text: TopicSearchMultiTokenReversed},
+	{Name: "a word held by no value or key", Text: TopicSearchWordE},
+	{Name: "an accented value is found by the unaccented word, in any casing", Text: TopicSearchAccentQuery, Want: []TopicSearchHit{
+		{TopicSearchKeyOrchard, TopicKeyAccented},
+	}},
+	{Name: "upper case matches as lower case does", Text: TopicSearchAccentQueryUpper, Want: []TopicSearchHit{
+		{TopicSearchKeyOrchard, TopicKeyAccented},
+	}},
+	{Name: "the double-s spelling does not find the sharp s", Text: TopicSearchSharpSQuery},
+	{Name: "the sharp s finds itself, in any casing", Text: TopicSearchSharpSLower, Want: []TopicSearchHit{
+		{TopicSearchKeyOrchard, TopicKeySharpS},
+	}},
+	{Name: "a digits-only word is a token", Text: TopicSearchDigitsWord, Want: []TopicSearchHit{
+		{TopicSearchKeyOrchard, TopicSearchDigitsValue},
+	}},
+}
+
+// TopicSearchAdditivity pins the score of a value to its parts: Bytes is held
+// by a Topic whose key lacks Text (WithoutKey) and by one whose key holds it
+// (WithKey), whose other value KeyOnly (which lacks Text) scores the key
+// document's score alone. So the score of Bytes under WithKey is its score
+// under WithoutKey plus the score of KeyOnly there.
+var TopicSearchAdditivity = struct {
+	Text       string
+	Bytes      string
+	KeyOnly    string
+	WithoutKey string
+	WithKey    string
+}{
+	Text: TopicSearchWordC, Bytes: topicSearchValueRoams, KeyOnly: topicSearchValueFiller,
+	WithoutKey: TopicSearchKeyHarbor, WithKey: TopicSearchKeyMeadow,
+}
+
+// TopicSearchHigherIsBetter: for Text, Better outscores Worse (both of three
+// tokens, the first holding the word three times, the other once), in
+// Topic Key.
+var TopicSearchHigherIsBetter = struct {
+	Text, Key, Better, Worse string
+}{TopicSearchWordA, TopicSearchKeyHarbor, topicSearchValueRepeated, topicSearchValueAlone}
+
+// TopicSearchTieHits are the tie set's values in SR-6.5 order for the query
+// TopicSearchWordD: every one has the same score (the same two-token value
+// text, the keys holding no query word), so the order is the folded display
+// key code-point order (TopicReadOrderKeys: apple, banana, Zebra, Eclair,
+// where the written order puts Zebra first), then the position (the order
+// the values were added).
+var TopicSearchTieHits = topicSearchTieHits()
+
+func topicSearchTieHits() []TopicSearchHit {
+	var out []TopicSearchHit
+	for _, k := range TopicReadOrderKeys {
+		for _, v := range []string{topicSearchValueTieFirst, topicSearchValueTieSecond} {
+			out = append(out, TopicSearchHit{k.Written, v})
+		}
+	}
+	return out
+}
+
+// TopicSearchTieSeeds are the tie set's Topics: one per TopicReadOrderKeys
+// key, in the written-key order of TopicReadOrderKeyWritten, each holding the
+// same two values.
+func TopicSearchTieSeeds() []TopicCoreSeed {
+	var out []TopicCoreSeed
+	for _, k := range TopicReadOrderKeys {
+		out = append(out, TopicCoreSeed{Key: k.Written, Values: [][]byte{[]byte(topicSearchValueTieFirst), []byte(topicSearchValueTieSecond)}})
+	}
+	return out
+}
+
+// TopicSearchTieValues are the tie set's two values, in add order.
+func TopicSearchTieValues() [][]byte {
+	return [][]byte{[]byte(topicSearchValueTieFirst), []byte(topicSearchValueTieSecond)}
+}
+
+// TopicSearchBulkValues returns count distinct values that each hold word as
+// their first token and a distinct second token, so all have the same length
+// in tokens and the same score for word.
+func TopicSearchBulkValues(word string, count int) [][]byte {
+	out := make([][]byte, count)
+	for i := range out {
+		out[i] = []byte(fmt.Sprintf("%s %08d", word, i))
+	}
+	return out
+}
+
+// TopicSearchOverBudgetCount is how many values the over-budget seed holds:
+// more than a default chain's budget (core.DefaultMaxTotal) delivers.
+const TopicSearchOverBudgetCount = core.DefaultMaxTotal + 5
+
+// TopicSearchOverBudgetSeeds is one Topic of key holding
+// TopicSearchOverBudgetCount values that all match TopicSearchWordE, added in
+// calls of at most TopicStoreAtThreshold values.
+func TopicSearchOverBudgetSeeds(key string) []TopicCoreSeed {
+	values := TopicSearchBulkValues(TopicSearchWordE, TopicSearchOverBudgetCount)
+	var out []TopicCoreSeed
+	for len(values) > 0 {
+		m := min(len(values), TopicStoreAtThreshold)
+		out = append(out, TopicCoreSeed{Key: key, Values: values[:m]})
+		values = values[m:]
+	}
+	return out
+}
+
+// TopicSearchScoreScenario is the score-equality scenario: a Topic whose key
+// holds no query word and whose values (Values) are also, one per message, the
+// only messages of a clean message corpus (TopicSearchScoreCorpus), so
+// message lexical search and Topic search rank the same rows under the same
+// statistics and every query's scores are equal.
+var TopicSearchScoreScenario = struct {
+	Key     string
+	Values  []string
+	Queries []string
+}{
+	Key: TopicSearchKeyHarbor,
+	Values: []string{
+		topicSearchValueNest, topicSearchValueAlone, topicSearchValueOther, topicSearchValueRepeated,
+		TopicSearchWordA + " " + TopicSearchWordC + " " + TopicSearchWordB + " roams free",
+		topicSearchValueFiller + " entry",
+	},
+	Queries: []string{
+		TopicSearchWordA,
+		TopicSearchWordB,
+		TopicSearchWordA + " " + TopicSearchWordB,
+	},
+}
+
+// TopicSearchScoreSeeds is the scenario's Topic as a core seed.
+func TopicSearchScoreSeeds() []TopicCoreSeed {
+	var vals [][]byte
+	for _, v := range TopicSearchScoreScenario.Values {
+		vals = append(vals, []byte(v))
+	}
+	return []TopicCoreSeed{{Key: TopicSearchScoreScenario.Key, Values: vals}}
+}
+
+// TopicSearchScoreCorpus is the scenario's message corpus as JSONL source
+// bytes: one poster, one channel and one message per value, in order.
+func TopicSearchScoreCorpus() []byte {
+	recs := []JSONLRecord{
+		jsonlPosterBotOne,
+		jsonlConversation(JSONLChannelOne, JSONLChannelOneName, ingest.ConversationPublicChannel, []string{JSONLBotOne}),
+	}
+	for i, v := range TopicSearchScoreScenario.Values {
+		recs = append(recs, jsonlMessage(JSONLChannelOne, JSONLScratchMessageID(i+1), JSONLBotOne, i+1, v))
+	}
+	b := append([]byte(JSONLHeaderLine(jsonl.FormatVersion)), '\n')
+	return append(b, RenderJSONLRecords(recs...)...)
+}
+
+// TopicSearchSizeCase is a search text of Size bytes (the bound, or one
+// over): ASCII, or escape-heavy, every byte a double quote, which JSON
+// escapes to two bytes.
+type TopicSearchSizeCase struct {
+	Name        string
+	Text        string
+	Size        int
+	EscapeHeavy bool
+}
+
+// TopicSearchSizeCases are the texts of exactly core.TopicEmbeddingBound bytes
+// and of one byte more, each ASCII and escape-heavy.
+func TopicSearchSizeCases() []TopicSearchSizeCase {
+	var out []TopicSearchSizeCase
+	for _, n := range []struct {
+		name string
+		size int
+	}{{"at the bound", core.TopicEmbeddingBound}, {"one byte over the bound", core.TopicEmbeddingBound + 1}} {
+		out = append(out,
+			TopicSearchSizeCase{Name: n.name + ", ASCII", Text: strings.Repeat("a", n.size), Size: n.size},
+			TopicSearchSizeCase{Name: n.name + ", escape-heavy", Text: strings.Repeat(`"`, n.size), Size: n.size, EscapeHeavy: true},
+		)
+	}
+	return out
+}
+
+// TopicSearchWantTooLarge is the refusal of a semantic or hybrid text of n
+// bytes: the bound, from core, and n are its only numbers.
+func TopicSearchWantTooLarge(n int) string {
+	return fmt.Sprintf("text: %d bytes exceeds the %d-byte limit for semantic and hybrid search", n, core.TopicEmbeddingBound)
+}
+
+// The search texts of the catalogue, as the PRD spells them.
+const (
+	TopicSearchWantTextRequired    = "text: required; use recall topic get or recall_topic_get to retrieve a Topic in full"
+	TopicSearchWantTextInvalidUTF8 = "text: not valid UTF-8"
+	TopicSearchWantEmbedderDown    = "embedding backend unavailable"
+)
+
+// TopicSearchTextInvalidUTF8 is a text that is not valid UTF-8.
+const TopicSearchTextInvalidUTF8 = "\xff\xfe"
+
+// TopicSearchTextBlank is a text of whitespace only.
+const TopicSearchTextBlank = " \t 　 "
+
+// TopicSearchBadMode is a mode that is not a Topic search mode and the
+// refusal of it: the mode Go-quoted, the one submitted token the text holds.
+type TopicSearchBadMode struct {
+	Name string
+	Mode string
+	Want string
+}
+
+// TopicSearchBadModes lists refused modes: the message-search mode "browse",
+// the empty mode, and a mode with a double quote and a control byte.
+var TopicSearchBadModes = []TopicSearchBadMode{
+	{"browse, a message-search mode", "browse", `mode "browse": not a Topic search mode (want one of: lexical, semantic, hybrid)`},
+	{"a supplied empty mode", "", `mode "": not a Topic search mode (want one of: lexical, semantic, hybrid)`},
+	{"a double quote and a control byte", "le\"x\x07i", `mode "le\"x\ai": not a Topic search mode (want one of: lexical, semantic, hybrid)`},
+	{"another casing", "Lexical", `mode "Lexical": not a Topic search mode (want one of: lexical, semantic, hybrid)`},
+}
+
+// The identity matrix's and the isolation script's per-owner search data:
+// owner index i (0-based, in TopicUsageSeeds order) holds one Topic whose
+// one value carries TopicSearchWordA and a marker no other owner's value
+// holds, so a search that reached another owner's data shows.
+
+// TopicSearchOwnerKey is the key of owner i's one Topic.
+func TopicSearchOwnerKey(i int) string { return TopicAddKeys(i + 1)[0] }
+
+// TopicSearchOwnerMarker is the word only owner i's value holds.
+func TopicSearchOwnerMarker(i int) string { return "marker" + strconv.Itoa(i+1) }
+
+// TopicSearchOwnerValue is owner i's one value.
+func TopicSearchOwnerValue(i int) string {
+	return TopicSearchWordA + " " + TopicSearchOwnerMarker(i)
+}
+
+// TopicSearchOwnerSeeds is what owner i holds: the one Topic and value.
+func TopicSearchOwnerSeeds(i int) []TopicCoreSeed {
+	return []TopicCoreSeed{{Key: TopicSearchOwnerKey(i), Values: [][]byte{[]byte(TopicSearchOwnerValue(i))}}}
+}
+
+// ---------------------------------------------------------------------
 // Deny-set literals
 // ---------------------------------------------------------------------
 
@@ -724,4 +1131,18 @@ var AllTopicFixtureLiterals = []string{
 	TopicReadOrderKeys[3].Folded,
 	topicOwnerNativePrefix,
 	TopicMarkupKey,
+	// The search world: the query words (distinct animal words), the keys,
+	// the values and the bulk-value prefix. The tokenless words, the digits
+	// word and the generic value texts are left out: short or common.
+	TopicSearchWordA,
+	TopicSearchWordB,
+	TopicSearchWordC,
+	TopicSearchWordD,
+	TopicSearchWordE,
+	TopicSearchKeyHarbor,
+	TopicSearchKeyMeadow,
+	TopicSearchKeyKestrel,
+	TopicSearchKeyOrchard,
+	topicSearchValueNest,
+	topicSearchValueRoams,
 }

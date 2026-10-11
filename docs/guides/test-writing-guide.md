@@ -1308,6 +1308,30 @@ repeat them.
   `TopicMarkupKey` and `TopicMarkupValue` give the `<`, `>` and `&` text for
   the encoder's literal-text rule. Their literals are in
   `AllTopicFixtureLiterals`.
+- **Search tests take their words, seeds and sizes from the search fixtures**
+  in `testkit/topics_fixture.go` ([topics.md §21](../architecture/topics.md#21-lexical-matching-and-scoring)
+  gives the rules they exercise): the tokenless query words (punctuation only,
+  emoji, and a digits-only word that the tokenizer keeps, which proves
+  tokenlessness comes from FTS5's tokenizer), the search pairs (accent, `Straße`
+  against `strasse`, casing), the multi-token words with their seeds (both tokens
+  in the value, both in the key, one in each), the search seeds and tie sets (a
+  key holding a query word that no value holds, the reverse, both, and the
+  equal-score sets whose order the folded display key and the position decide),
+  the seed with more matches than the default search budget, the score-equality
+  scenario (a keyless-of-query-words Topic seed beside a message corpus of the
+  same texts), the search-text size scenarios (exactly the embedding bound and one
+  byte over, plain and escape-heavy, derived from core's constant) and the mode
+  strings. Each member's doc comment names the case it serves, and its literals
+  are in `AllTopicFixtureLiterals`; a search test holds no query word, key,
+  value or size of its own.
+- **A test that compares lexical scores waits first.** Staged values and
+  purge-pending rows count in the owner's statistics until they are published
+  or purged ([topics.md §21](../architecture/topics.md#21-lexical-matching-and-scoring)),
+  so a score comparison, the isolation script's included, first waits for the
+  owner's staged writes and clean-up to finish, with
+  `WaitTopicCleanupDone` and the stage-state waits above, never a sleep.
+- **Store tests of the lexical read live in
+  `internal/store/topic_lexical_test.go`.**
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).
