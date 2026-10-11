@@ -447,10 +447,15 @@ const (
 	// deletes no value, index or vector row.
 	TopicStoreDeleteDeferredValues = TopicStoreDeleteInlineValues + 1
 
+	// TopicStoreRemoveUnderLimit is one under the remove staging threshold
+	// (store.TopicInlineRemoveValues distinct values): a single-transaction
+	// remove.
+	TopicStoreRemoveUnderLimit = store.TopicInlineRemoveValues - 1
 	// TopicStoreRemoveAtLimit is the most distinct values a single-transaction
-	// remove carries.
+	// remove carries: the remove staging threshold itself.
 	TopicStoreRemoveAtLimit = store.TopicInlineRemoveValues
-	// TopicStoreRemoveOverLimit is one more: the remove needs staging.
+	// TopicStoreRemoveOverLimit is one over the remove staging threshold: the
+	// remove needs staging.
 	TopicStoreRemoveOverLimit = store.TopicInlineRemoveValues + 1
 )
 

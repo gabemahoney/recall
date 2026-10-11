@@ -1214,6 +1214,19 @@ repeat them.
   `CoreTopicDeleteRequest` build the core requests. The design is
   [topics.md §19](../architecture/topics.md#19-remove-delete-and-deferred-physical-work).
   With no Topic model recorded these counts carry no vectors.
+- **Staged-remove inputs are the same named counts.** A remove of
+  `TopicStoreRemoveAtLimit` distinct values is one visible commit and one of
+  `TopicStoreRemoveOverLimit` runs staged; `TopicStoreRemoveUnderLimit` and
+  those two in `testkit/topics_fixture.go` give the sizes either side of the
+  threshold, so a bulk remove never writes a figure. A remove that stages for
+  the read bound builds its Topic with `SeedTopicReadBoundSplit`, not
+  `SeedTopicHashCollisions`: that seed puts one value's bucket past the bound,
+  which the staged remove's check cannot split. Observe a staged remove as a staged add
+  (the pause seam and `testkit/topic_state.go`), and assert that before the
+  publish no read, count or usage shows its marks, from the transaction record
+  and the reads, not from counts the test computes. The design is
+  [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
+  The staged remove.
 - **Read stage and lease state through `testkit/topic_state.go`.**
   `TopicStagedWrite`, `TopicLeaseUnexpired` and `TopicStageStates` read a
   state directory read-only and never wait on the write lock, so they are

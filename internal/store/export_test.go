@@ -174,3 +174,8 @@ func (s *Store) TopicValueLive(ctx context.Context, ownerID, topicID int64, valu
 	}
 	return matches, live, nil
 }
+
+// TopicValueLiveSQL is the shared liveness predicate (topicValueLiveSQL, the
+// set form) over a topic_values row aliased v and its Topic row aliased tp,
+// for a test that recomputes counts from the rows the rule keeps live.
+const TopicValueLiveSQL = topicValueLiveSQL

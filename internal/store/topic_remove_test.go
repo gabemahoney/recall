@@ -78,8 +78,9 @@ func trmKeyDocs(t *testing.T, s *store.Store, owner string, topicID int64) int64
 }
 
 // trmCheckCounters recomputes the owner's usage and each of its Topics' counts
-// from the rows the shared liveness rule keeps live (these tests stage
-// nothing) and compares them with what the records hold.
+// from the rows the shared liveness rule keeps live (stage-aware: a staging or
+// abandoned stage's marks have no effect) and compares them with what the
+// records hold.
 func trmCheckCounters(t *testing.T, s *store.Store, owner string) {
 	t.Helper()
 	db, id := s.DB(), tpOwnerID(t, s, owner)
@@ -87,7 +88,7 @@ func trmCheckCounters(t *testing.T, s *store.Store, owner string) {
 	if err != nil {
 		t.Fatalf("usage: %v", err)
 	}
-	const liveRow = `v.removed = 0 AND v.staged_by IS NULL AND v.collapsed = 0 AND tp.state = 'live'`
+	const liveRow = store.TopicValueLiveSQL + ` AND tp.state = 'live'`
 	want := store.TopicUsage{
 		TopicsUsed: tpInt(t, db, `SELECT COUNT(*) FROM topics WHERE owner_id = ? AND state = 'live'`, id),
 		ValuesUsed: tpInt(t, db, `SELECT COUNT(*) FROM topic_values v JOIN topics tp ON tp.topic_id = v.topic_id

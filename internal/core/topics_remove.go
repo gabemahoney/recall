@@ -56,10 +56,13 @@ package core
 //
 // A remove of at most store.TopicInlineRemoveValues (1,000) distinct values
 // is the store's single-transaction remove. More than that, and a remove the
-// store reports must stage (its lookups would pass the read bound), need the
-// staged remove, which core does not have: those calls return
-// errTopicRemoveStagedUnavailable, an internal error with no text from the
-// catalogue, which no surface reaches. Delete is always one transaction.
+// store reports must stage (its lookups would pass the read bound), run as the
+// staged remove (topicRemoveStaged, topics_staged.go) on the owner's lease. The
+// caller cannot tell which side of the threshold a call fell on: the staged
+// flow matches by the same by-bytes lookups and builds the result from the same
+// outcomes, so results, outcomes and errors are identical (SR-8.2). Tier 5 and
+// the per-call limit have passed before the choice, so no lease is taken for a
+// call they refuse. Delete is always one transaction.
 //
 // A database failure at any point, a constraint failure, a lock wait past
 // store.BusyTimeout and a cancelled context are the tier-2 error and leave
@@ -86,11 +89,6 @@ const (
 	// repeated an earlier position of the call, or the Topic was not found.
 	TopicOutcomeNotPresent = "not_present"
 )
-
-// errTopicRemoveStagedUnavailable is returned for a remove that must stage,
-// which core has no way to do. Internal: it holds no catalogue text and is
-// unreachable from any surface.
-var errTopicRemoveStagedUnavailable = errors.New("core: staged Topic remove is not available yet")
 
 // TopicRemoveRequest is the remove operation's request (SR-5.1). A parameter
 // is supplied whenever it is present, the empty string included. Its common
@@ -279,7 +277,7 @@ func topicRemove(ctx context.Context, s *store.Store, pending PendingTopicTarget
 
 	rem := newTopicAddValues(req.Values.Items())
 	if len(rem.distinct) > store.TopicInlineRemoveValues {
-		return TopicRemoveResult{}, errTopicRemoveStagedUnavailable
+		return topicRemoveStaged(ctx, s, target.Owner(), key, rem)
 	}
 	res, err := s.RemoveTopicValues(ctx, store.TopicRemoveRequest{
 		Owner:     target.Owner(),
@@ -289,7 +287,7 @@ func topicRemove(ctx context.Context, s *store.Store, pending PendingTopicTarget
 	switch {
 	case err == nil:
 	case errors.Is(err, store.ErrTopicMustStage):
-		return TopicRemoveResult{}, errTopicRemoveStagedUnavailable
+		return topicRemoveStaged(ctx, s, target.Owner(), key, rem)
 	default:
 		// A database failure, a constraint failure, a lock wait past the
 		// busy timeout, a cancelled context: nothing is visible, and the

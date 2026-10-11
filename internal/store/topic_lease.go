@@ -8,9 +8,10 @@ package store
 // The owner record (topic_owners) holds at most one holder, a stage
 // (topic_stages, whose ids are never reused) and the expiry of the holder's
 // claim. Every statement here applies one owner's internal number, so no
-// write reads or waits for another owner's lease. The staged add built on
-// these primitives is in topic_add.go and runs in core
-// (internal/core/topics_staged.go), which owns the renewal routine.
+// write reads or waits for another owner's lease. The staged add and the
+// staged remove built on these primitives are in topic_add.go and
+// topic_remove.go and run in core (internal/core/topics_staged.go), which owns
+// the renewal routine.
 //
 // Waiting: a write checks the lease inside its own transaction
 // (checkTopicLease; TakeTopicLease for a staged write) and, on an unexpired
@@ -33,8 +34,9 @@ package store
 // expired lease and is harmless when the lease was lost or the stage
 // published. abandonTopicLease, shared by take, check and release, records the
 // stage abandoned, deletes the key rows of a still-staged Topic an add created
-// (recording it deleted) and clears the lease; the stage's value and index
-// rows stay, without effect (never live, never counted). A publish clears the lease inside its own commit
+// (recording it deleted) and clears the lease; an add stage's value and index
+// rows stay, without effect (never live, never counted), and a remove stage's
+// marks stay, not in force. A publish clears the lease inside its own commit
 // (clearTopicLease). checkTopicLease reports TopicLeaseFree, TopicLeaseHeld
 // or TopicLeaseAbandoned and is not a transaction of its own or spaced.
 //

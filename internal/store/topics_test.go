@@ -4758,3 +4758,508 @@ func TestTopicStatus_BulkReadsStayInsideTheProbeDeadline(t *testing.T) {
 			ownerMed, adminMed, availability.DefaultProbeTimeout)
 	}
 }
+
+// ---------------------------------------------------------------------
+// The staged remove (Epic 8: topic_remove.go StagedTopicRemove)
+// ---------------------------------------------------------------------
+
+// tsrBegin takes owner A's lease for a staged remove of vals under key.
+func tsrBegin(t *testing.T, s *store.Store, key store.TopicSeedKey, vals [][]byte) *store.StagedTopicRemove {
+	t.Helper()
+	r, err := s.BeginStagedTopicRemove(context.Background(), store.TopicRemoveRequest{Owner: tpOwnerA, FoldedKey: key.Folded, Values: vals})
+	if err != nil {
+		t.Fatalf("begin the staged remove: %v", err)
+	}
+	return r
+}
+
+// tsrCheck runs the remove's check, which must find something to stage.
+func tsrCheck(t *testing.T, r *store.StagedTopicRemove) {
+	t.Helper()
+	if err := r.Check(context.Background()); err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	if r.Nothing() {
+		t.Fatalf("premise: the check found nothing to remove")
+	}
+}
+
+// tsrReady begins a staged remove of vals under key and runs its check and
+// staging, returning it with its stage's number.
+func tsrReady(t *testing.T, s *store.Store, key store.TopicSeedKey, vals [][]byte) (*store.StagedTopicRemove, int64) {
+	t.Helper()
+	r := tsrBegin(t, s, key, vals)
+	stage := tpInt(t, s.DB(), `SELECT MAX(stage_id) FROM topic_stages WHERE kind = ?`, store.TopicStageRemove)
+	tsrCheck(t, r)
+	if err := r.Stage(context.Background()); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	return r, stage
+}
+
+// tsrMarks is how many value rows of the Topic the stage marked removed.
+func tsrMarks(t *testing.T, db *sql.DB, topicID, stageID int64) int64 {
+	t.Helper()
+	return tpInt(t, db, `SELECT COUNT(*) FROM topic_values WHERE topic_id = ? AND removed = 1 AND removed_by = ?`, topicID, stageID)
+}
+
+// tsrStagingBatches is the committed staging transactions the recorder holds.
+func tsrStagingBatches(rec *testkit.TopicTxRecorder) []store.TopicTxStats {
+	return slices.DeleteFunc(tsOfKind(rec, store.TopicTxStaging), func(r store.TopicTxStats) bool { return !r.Committed })
+}
+
+// tsrWantState fails unless the Topic's reads, usage and counts show exactly
+// want of its values (the Topic kept), with every counter equal to its
+// recomputed total.
+func tsrWantState(t *testing.T, what string, s *store.Store, w trmWorldInfo, topic int64, want [][]byte) {
+	t.Helper()
+	trmWantReads(t, what, s, tpOwnerA, tpKeyOne, w.Number, want)
+	trmWantStatus(t, what, s, tpOwnerA)
+	if got, wantUsage := trmUsage(t, s, tpOwnerA), w.Base; got.ValuesUsed != wantUsage.ValuesUsed+int64(len(want)) ||
+		got.BytesUsed != wantUsage.BytesUsed+tpInt(t, s.DB(), `SELECT COALESCE(SUM(key_bytes), 0) FROM topic_keys WHERE topic_id = ?`, topic)+tpBytesOf(want) {
+		t.Errorf("%s: usage = %+v, want the other Topic's %+v plus the Topic's keys and %d values", what, got, wantUsage, len(want))
+	}
+	if _, _, live, liveBytes := tsTopicCounts(t, s.DB(), topic); live != int64(len(want)) || liveBytes != tpBytesOf(want) {
+		t.Errorf("%s: Topic counts = %d values, %d bytes, want %d values, %d bytes", what, live, liveBytes, len(want), tpBytesOf(want))
+	}
+	trmCheckCounters(t, s, tpOwnerA)
+}
+
+// TestTopicStagedRemove_MarksTakeEffectOnlyOnceTheirStageIsPublished: the
+// remove stage's marks (removed with the stage's number) change no read,
+// count, usage or by-bytes check while the stage is staging, and none again
+// once it is abandoned (the values stay live and unchanged, and an add of one
+// reports it already present); once the stage is published the same marks
+// remove the values, which are then in no read, count or check and add as new.
+// The matched values are over the inline-delete limit, so the published
+// stage's rows are left, marked, for clean-up.
+func TestTopicStagedRemove_MarksTakeEffectOnlyOnceTheirStageIsPublished(t *testing.T) {
+	for _, state := range []store.TopicStageState{store.TopicStageStaging, store.TopicStageAbandoned, store.TopicStagePublished} {
+		t.Run(string(state), func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			db, ctx := s.DB(), context.Background()
+			vals := testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveDeferredValues + 1)
+			w := trmWorld(t, s, vals, false)
+			topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+			removing, kept := vals[:testkit.TopicStoreRemoveDeferredValues], vals[testkit.TopicStoreRemoveDeferredValues:]
+			rowsBefore, _ := trmRowCounts(t, s, tpOwnerA)
+
+			r, stage := tsrReady(t, s, tpKeyOne, removing)
+			if got := tsrMarks(t, db, topic, stage); got != int64(len(removing)) {
+				t.Fatalf("marks = %d, want one per matched value, %d", got, len(removing))
+			}
+			var res store.TopicRemoveResult
+			switch state {
+			case store.TopicStageAbandoned:
+				if err := r.Release(ctx); err != nil {
+					t.Fatalf("release: %v", err)
+				}
+			case store.TopicStagePublished:
+				var err error
+				if res, err = r.Publish(ctx); err != nil {
+					t.Fatalf("publish: %v", err)
+				}
+			}
+			if got := tlStageState(t, db, stage); got != state {
+				t.Fatalf("stage state = %q, want %q", got, state)
+			}
+
+			effect := state == store.TopicStagePublished
+			want, sample := vals, []int{0, len(removing) / 2, len(removing) - 1}
+			if effect {
+				want = kept
+			}
+			tsrWantState(t, string(state), s, w, topic, want)
+			for _, i := range sample {
+				if n, live := tsLive(t, s, tpOwnerA, topic, vals[i]); n != 1 || live == effect {
+					t.Errorf("%s: value %d matches %d rows, live %v, want one row, live %v", state, i, n, live, !effect)
+				}
+			}
+			if got := tsrMarks(t, db, topic, stage); got != int64(len(removing)) {
+				t.Errorf("%s: marks = %d, want them left in place, %d", state, got, len(removing))
+			}
+			if rows, _ := trmRowCounts(t, s, tpOwnerA); rows != rowsBefore {
+				t.Errorf("%s: value rows = %d, was %d, want every row left", state, rows, rowsBefore)
+			}
+			if state == store.TopicStageStaging {
+				if held := tpInt(t, db, `SELECT lease_stage_id FROM topic_owners WHERE owner_id = ?`, tpOwnerID(t, s, tpOwnerA)); held != stage {
+					t.Errorf("staging: lease holder = %d, want the stage %d", held, stage)
+				}
+				trmWantOther(t, s, w.Other)
+				return
+			}
+			trmWantNoLease(t, s, tpOwnerA)
+			if effect && (!res.Found || res.Deleted || res.RowsDeleted || !slices.Equal(res.Removed, slices.Repeat([]bool{true}, len(removing)))) {
+				t.Errorf("publish result = %+v, want found, every value removed, the Topic kept, rows left", res)
+			}
+			add, err := s.AddTopicValues(ctx, tpAddReq(tpOwnerA, tpKeyOne, vals[:1]), nil)
+			if err != nil || add.Created || add.Present[0] == effect {
+				t.Errorf("%s: add of a marked value = (%+v, %v), want it already present: %v", state, add, err, !effect)
+			}
+			trmCheckCounters(t, s, tpOwnerA)
+			trmWantOther(t, s, w.Other)
+		})
+	}
+}
+
+// TestTopicStagedRemove_PublishFreesExactlyTheMatchedValuesInOneTransaction:
+// the publish, one small spaced transaction, lowers the Topic's counts and the
+// owner's usage by exactly the matched values and bytes (and no other), and
+// deletes the matched rows inline when they fit the inline limits: the
+// values a remove that staged for the read bound found among a Topic's many
+// (the buckets together pass the bound), and at most 500 with no model
+// recorded. It clears the lease and publishes the stage.
+func TestTopicStagedRemove_PublishFreesExactlyTheMatchedValuesInOneTransaction(t *testing.T) {
+	cases := []struct {
+		name  string
+		split bool // seed through the read-bound split in place of bulk values
+		count int  // matched values
+	}{
+		{"the most values deleted inline", false, testkit.TopicStoreRemoveInlineValues},
+		{"values whose lookups pass the read bound", true, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec, _ := tpOpenTimed(t)
+			db, ctx := s.DB(), context.Background()
+			var vals, removing [][]byte
+			if tc.split {
+				removing = testkit.TopicStoreValues(tc.count, testkit.TopicStoreValueMinSize)
+				testkit.SeedTopicReadBoundSplit(t, s, tpOwnerA, tpKeyOne, removing)
+				tpDistinct(t, s, tpOwnerB, tpKeyOne, 2)
+			} else {
+				vals = testkit.TopicStoreBulkValues(tc.count + 1)
+				removing = vals[:tc.count]
+				tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(vals))
+				tpDistinct(t, s, tpOwnerB, tpKeyOne, 2)
+			}
+			topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+			otherSnap := trmSnap(t, s, tpOwnerB)
+			usage := trmUsage(t, s, tpOwnerA)
+			_, _, liveBefore, bytesBefore := tsTopicCounts(t, db, topic)
+			rowsBefore, _ := trmRowCounts(t, s, tpOwnerA)
+
+			r, stage := tsrReady(t, s, tpKeyOne, removing)
+			res, err := r.Publish(ctx)
+			if err != nil {
+				t.Fatalf("publish: %v", err)
+			}
+			if !res.Found || res.Deleted || !res.RowsDeleted || len(res.Removed) != tc.count || slices.Contains(res.Removed, false) {
+				t.Errorf("result = %+v, want found, every value removed, the Topic kept, rows deleted inline", res)
+			}
+			if res.Tx.Kind != store.TopicTxPublish || !res.Tx.Committed || res.Tx.BudgetRows() > store.TopicRowBudget {
+				t.Errorf("publish record = kind %q, committed %v, budgeted rows %d, want one committed publish within the budget", res.Tx.Kind, res.Tx.Committed, res.Tx.BudgetRows())
+			}
+			tpPublished(t, rec, res.Tx)
+			if got := tlStageState(t, db, stage); got != store.TopicStagePublished {
+				t.Errorf("stage state = %q, want published", got)
+			}
+			trmWantNoLease(t, s, tpOwnerA)
+			freed := tpBytesOf(removing)
+			if got := trmUsage(t, s, tpOwnerA); got.ValuesUsed != usage.ValuesUsed-int64(tc.count) || got.BytesUsed != usage.BytesUsed-freed || got.TopicsUsed != usage.TopicsUsed {
+				t.Errorf("usage = %+v, want %+v down by exactly %d values and %d bytes", got, usage, tc.count, freed)
+			}
+			if _, _, live, liveBytes := tsTopicCounts(t, db, topic); live != liveBefore-int64(tc.count) || liveBytes != bytesBefore-freed {
+				t.Errorf("Topic counts = %d values, %d bytes, want %d and %d", live, liveBytes, liveBefore-int64(tc.count), bytesBefore-freed)
+			}
+			valueRows, indexRows := trmRowCounts(t, s, tpOwnerA)
+			if valueRows != rowsBefore-int64(tc.count) || indexRows != valueRows || tsrMarks(t, db, topic, stage) != 0 {
+				t.Errorf("rows = %d values, %d index, was %d; want the matched rows deleted and nothing left marked", valueRows, indexRows, rowsBefore)
+			}
+			for _, v := range removing {
+				if n, live := tsLive(t, s, tpOwnerA, topic, v); n != 0 || live {
+					t.Errorf("a removed value still matches %d rows, live %v", n, live)
+				}
+			}
+			if got := trmSnap(t, s, tpOwnerB); got != otherSnap {
+				t.Errorf("the second owner's rows and counters = %+v, want %+v", got, otherSnap)
+			}
+			trmCheckCounters(t, s, tpOwnerA)
+			trmCheckCounters(t, s, tpOwnerB)
+		})
+	}
+}
+
+// TestTopicStagedRemove_LastValuesPublishDeletesTheTopicAndFreesTheKey: a
+// remove of every live value marks nothing, so before the publish the Topic,
+// its keys and every value are live and counted; the publish records the
+// Topic deleted, frees its keys, usage and key document whole, and deletes
+// the rows inline within the inline limits, leaving them, invisible, past
+// them; the key then creates a Topic anew.
+func TestTopicStagedRemove_LastValuesPublishDeletesTheTopicAndFreesTheKey(t *testing.T) {
+	cases := []struct {
+		name   string
+		count  int
+		inline bool
+	}{
+		{"rows deleted inline", 3, true},
+		{"rows past the inline limit are left", testkit.TopicStoreDeleteDeferredValues, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec, _ := tpOpenTimed(t)
+			db, ctx := s.DB(), context.Background()
+			vals := testkit.TopicStoreBulkValues(tc.count)
+			w := trmWorld(t, s, vals, true)
+			topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+			rowsBefore, _ := trmRowCounts(t, s, tpOwnerA)
+
+			r, stage := tsrReady(t, s, tpKeyOne, vals)
+			if !r.Result().Deleted {
+				t.Errorf("check result = %+v, want the Topic deleted", r.Result())
+			}
+			if marks := tpInt(t, db, `SELECT COUNT(*) FROM topic_values WHERE topic_id = ? AND removed = 1`, topic); marks != 0 {
+				t.Errorf("marks = %d, want none: the publish deletes the Topic", marks)
+			}
+			if batches := tsrStagingBatches(rec); len(batches) != 1 {
+				t.Errorf("staging batches = %d, want the one that records the deltas", len(batches))
+			}
+			tsrWantState(t, "staging", s, w, topic, vals)
+			for _, key := range []store.TopicSeedKey{tpKeyOne, tpKeys3} {
+				if !tsKeyAddressed(t, s, key) {
+					t.Errorf("staging: key %q no longer resolves to the Topic", key.Folded)
+				}
+			}
+
+			res, err := r.Publish(ctx)
+			if err != nil {
+				t.Fatalf("publish: %v", err)
+			}
+			if !res.Found || !res.Deleted || res.RowsDeleted != tc.inline || slices.Contains(res.Removed, false) {
+				t.Errorf("result = %+v, want found, every value removed, the Topic deleted, rows deleted %v", res, tc.inline)
+			}
+			if got := tlStageState(t, db, stage); got != store.TopicStagePublished {
+				t.Errorf("stage state = %q, want published", got)
+			}
+			trmWantNoLease(t, s, tpOwnerA)
+			if state, _, live, liveBytes := tsTopicCounts(t, db, topic); state != "deleted" || live != 0 || liveBytes != 0 {
+				t.Errorf("Topic = %q with %d values, %d bytes, want deleted with zeros", state, live, liveBytes)
+			}
+			if got := trmUsage(t, s, tpOwnerA); got != w.Base {
+				t.Errorf("usage = %+v, want only the other Topic's %+v", got, w.Base)
+			}
+			for _, key := range []store.TopicSeedKey{tpKeyOne, tpKeys3} {
+				if tsKeyAddressed(t, s, key) {
+					t.Errorf("key %q still resolves to a live Topic", key.Folded)
+				}
+			}
+			valueRows, _ := trmRowCounts(t, s, tpOwnerA)
+			if tc.inline && valueRows != 2 || !tc.inline && valueRows != rowsBefore {
+				t.Errorf("value rows = %d, was %d, want inline %v: only the other Topic's two, or every row left", valueRows, rowsBefore, tc.inline)
+			}
+			trmWantReads(t, "after the publish", s, tpOwnerA, tpKeyOne, w.Number, nil)
+			again, err := s.AddTopicValues(ctx, tpAddReq(tpOwnerA, tpKeyOne, vals[:1]), nil)
+			if err != nil || !again.Created || again.Present[0] {
+				t.Errorf("add under the freed key = (%+v, %v), want a new Topic with the value new", again, err)
+			}
+			trmCheckCounters(t, s, tpOwnerA)
+			trmWantOther(t, s, w.Other)
+		})
+	}
+}
+
+// TestTopicStagedRemove_BatchesAreWithinTheBudgetSpacedAndRenewTheLease: a
+// remove of more values than one batch marks stages them in batches of at most
+// the row budget (one budgeted row per mark), each at least the batch spacing
+// after the previous one's recorded end and each renewing the lease; nothing
+// changes for any read until the one publish, which reads and writes no value
+// row when the matched rows are left to clean-up.
+func TestTopicStagedRemove_BatchesAreWithinTheBudgetSpacedAndRenewTheLease(t *testing.T) {
+	s, rec, clock := tpOpenTimed(t)
+	db, ctx := s.DB(), context.Background()
+	vals := testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveOverLimit + 1)
+	w := trmWorld(t, s, vals, false)
+	topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+	removing := vals[:testkit.TopicStoreRemoveOverLimit]
+	before := len(rec.Records())
+	waits := len(clock.Waits())
+
+	r, stage := tsrReady(t, s, tpKeyOne, removing)
+	batches := slices.DeleteFunc(slices.Clone(rec.Records()[before:]), func(b store.TopicTxStats) bool {
+		return b.Kind != store.TopicTxStaging || !b.Committed
+	})
+	if len(batches) != 2 {
+		t.Fatalf("staging batches = %d, want 2 for %d marks", len(batches), len(removing))
+	}
+	for i, want := range []int64{store.TopicRowBudget, int64(len(removing)) - store.TopicRowBudget} {
+		if got := batches[i].BudgetRows(); got != want || got > store.TopicRowBudget {
+			t.Errorf("batch %d budgeted rows = %d, want %d, within the budget %d", i, got, want, store.TopicRowBudget)
+		}
+	}
+	if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
+		t.Errorf("batch spacing: %v", err)
+	}
+	if gap := batches[1].Began.Sub(batches[0].SpacingEnd); gap < store.TopicBatchSpacing {
+		t.Errorf("second batch began %s after the first's recorded end, want at least %s", gap, store.TopicBatchSpacing)
+	}
+	if len(clock.Waits()) <= waits {
+		t.Errorf("no spacing wait was made through the sleep seam")
+	}
+	tlWantLease(t, s, tpOwnerA, stage, tlExpiryAfter(batches[1].Began, s.TopicLeasePeriod()))
+	if got := tsrMarks(t, db, topic, stage); got != int64(len(removing)) {
+		t.Errorf("marks = %d, want %d across the batches", got, len(removing))
+	}
+	tsrWantState(t, "before the publish", s, w, topic, vals)
+
+	res, err := r.Publish(ctx)
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if res.Tx.ValueRowsRead != 0 || res.Tx.StatementCount(store.TopicTableValues) != 0 || res.Tx.BudgetRows() != 0 || res.RowsDeleted {
+		t.Errorf("publish record = rows read %d, value statements %d, budgeted rows %d, rows deleted %v, want it to touch no value",
+			res.Tx.ValueRowsRead, res.Tx.StatementCount(store.TopicTableValues), res.Tx.BudgetRows(), res.RowsDeleted)
+	}
+	if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
+		t.Errorf("batch spacing through the publish: %v", err)
+	}
+	tsrWantState(t, "after the publish", s, w, topic, vals[testkit.TopicStoreRemoveOverLimit:])
+	trmWantOther(t, s, w.Other)
+}
+
+// TestTopicStagedRemove_HolderThatLosesItsStageChangesNothing: whichever way
+// the holder loses its lease or stage (see tsLosses), its next staging or
+// publishing transaction rolls back and reports ErrTopicLeaseLost, and nothing
+// it staged takes effect: every read, count and the owner's usage equal the
+// Topic's before the remove, and an add under the lost marks reports the
+// values present.
+func TestTopicStagedRemove_HolderThatLosesItsStageChangesNothing(t *testing.T) {
+	vals := testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveOverLimit + 1)
+	// each point is the n-th wait for the batch spacing at which the loss happens
+	points := []struct {
+		name    string
+		n       int
+		batches bool // whether the first batch has committed by then
+	}{
+		{"before the first batch", 1, false},
+		{"between batches", 2, true},
+	}
+	for _, loss := range tsLosses {
+		for _, p := range points {
+			t.Run(loss.name+"/"+p.name, func(t *testing.T) {
+				s, rec, clock := tpOpenTimed(t)
+				db := s.DB()
+				w := trmWorld(t, s, vals, false)
+				topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+				r := tsrBegin(t, s, tpKeyOne, vals[:testkit.TopicStoreRemoveOverLimit])
+				stage := tpInt(t, db, `SELECT MAX(stage_id) FROM topic_stages WHERE kind = ?`, store.TopicStageRemove)
+				tsrCheck(t, r)
+				tsLoseOnSleep(clock, p.n, func() { loss.cause(t, s, clock, r.Lease(), stage) })
+				if err := r.Stage(context.Background()); !errors.Is(err, store.ErrTopicLeaseLost) {
+					t.Fatalf("stage error = %v, want ErrTopicLeaseLost", err)
+				}
+				wantMarks := int64(0)
+				if p.batches {
+					wantMarks = store.TopicRowBudget
+				}
+				if got := tsrMarks(t, db, topic, stage); got != wantMarks {
+					t.Errorf("marks = %d, want %d: the batches before the loss, and none after it", got, wantMarks)
+				}
+				if last := tlLast(t, rec); last.Committed && !p.batches || last.Kind == store.TopicTxStaging && last.BudgetRows() > store.TopicRowBudget {
+					t.Errorf("last record = %+v, want the lost batch rolled back and within the budget", last)
+				}
+				tsrWantState(t, "after the loss", s, w, topic, vals)
+			})
+		}
+		t.Run(loss.name+"/before the publish", func(t *testing.T) {
+			s, rec, clock := tpOpenTimed(t)
+			db, ctx := s.DB(), context.Background()
+			w := trmWorld(t, s, vals, false)
+			topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+			r, stage := tsrReady(t, s, tpKeyOne, vals[:testkit.TopicStoreRemoveOverLimit])
+			tsLoseOnSleep(clock, 1, func() { loss.cause(t, s, clock, r.Lease(), stage) })
+			res, err := r.Publish(ctx)
+			if !errors.Is(err, store.ErrTopicLeaseLost) {
+				t.Fatalf("publish error = (%+v, %v), want ErrTopicLeaseLost", res, err)
+			}
+			if got := tlStageState(t, db, stage); got == store.TopicStagePublished {
+				t.Errorf("the lost stage was published")
+			}
+			if last := tlLast(t, rec); last.Kind != store.TopicTxPublish || last.Committed {
+				t.Errorf("last record = kind %q committed %v, want a rolled-back publish", last.Kind, last.Committed)
+			}
+			tsrWantState(t, "after the loss", s, w, topic, vals)
+			if got, err := s.AddTopicValues(ctx, tpAddReq(tpOwnerA, tpKeyOne, vals[:1]), nil); err == nil && (got.Created || !got.Present[0]) {
+				t.Errorf("add of a marked value = %+v, want it present in the kept Topic", got)
+			}
+		})
+	}
+}
+
+// TestTopicStagedRemove_NothingAndOutOfOrderCallsChangeNothing: a remove whose
+// key has no live Topic or whose values match none finds nothing to stage
+// (Nothing), reports the single-transaction result, and takes no mark, delta
+// or batch; Stage or Publish before the check, and Publish before staging,
+// are programmer errors that change nothing. The lease is released in each.
+func TestTopicStagedRemove_NothingAndOutOfOrderCallsChangeNothing(t *testing.T) {
+	ctx := context.Background()
+	t.Run("nothing to remove", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			key   store.TopicSeedKey
+			vals  [][]byte
+			found bool
+		}{
+			{"no such Topic", tpKeys3, testkit.TopicStoreBulkValues(2), false},
+			{"no value matches", tpKeyOne, testkit.TopicStoreValues(2, testkit.TopicStoreValueMinSize+7), true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s, rec, _ := tpOpenTimed(t)
+				w := trmWorld(t, s, testkit.TopicStoreBulkValues(3), false)
+				topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+				batches := len(tsrStagingBatches(rec))
+				r := tsrBegin(t, s, tc.key, tc.vals)
+				if err := r.Check(ctx); err != nil {
+					t.Fatalf("check: %v", err)
+				}
+				if !r.Nothing() {
+					t.Fatalf("Nothing = false, want true")
+				}
+				if got := r.Result(); got.Found != tc.found || got.Deleted || slices.Contains(got.Removed, true) {
+					t.Errorf("result = %+v, want found %v, nothing removed, the Topic kept", got, tc.found)
+				}
+				if err := r.Stage(ctx); err == nil {
+					t.Errorf("Stage with nothing to stage succeeded")
+				}
+				if err := r.Release(ctx); err != nil {
+					t.Fatalf("release: %v", err)
+				}
+				trmWantNoLease(t, s, tpOwnerA)
+				if got := len(tsrStagingBatches(rec)); got != batches {
+					t.Errorf("staging batches = %d, was %d", got, batches)
+				}
+				if marks := tpInt(t, s.DB(), `SELECT COUNT(*) FROM topic_values WHERE removed = 1`); marks != 0 {
+					t.Errorf("marks = %d, want none", marks)
+				}
+				if st := tpInt(t, s.DB(), `SELECT COUNT(*) FROM topic_stages WHERE kind = ? AND state = ?`, store.TopicStageRemove, store.TopicStagePublished); st != 0 {
+					t.Errorf("published remove stages = %d, want none", st)
+				}
+				tsrWantState(t, "after", s, w, topic, testkit.TopicStoreBulkValues(3))
+			})
+		}
+	})
+	t.Run("out of order", func(t *testing.T) {
+		s, _, _ := tpOpenTimed(t)
+		vals := testkit.TopicStoreBulkValues(3)
+		w := trmWorld(t, s, vals, false)
+		topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+		r := tsrBegin(t, s, tpKeyOne, vals[:1])
+		if err := r.Stage(ctx); err == nil {
+			t.Errorf("Stage before Check succeeded")
+		}
+		if _, err := r.Publish(ctx); err == nil {
+			t.Errorf("Publish before Check succeeded")
+		}
+		tsrCheck(t, r)
+		if _, err := r.Publish(ctx); err == nil {
+			t.Errorf("Publish before staging succeeded")
+		}
+		if marks := tsrMarks(t, s.DB(), topic, tpInt(t, s.DB(), `SELECT MAX(stage_id) FROM topic_stages`)); marks != 0 {
+			t.Errorf("marks = %d, want none", marks)
+		}
+		tsrWantState(t, "after", s, w, topic, vals)
+		if err := r.Release(ctx); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+	})
+}

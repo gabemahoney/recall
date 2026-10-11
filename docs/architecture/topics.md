@@ -642,7 +642,7 @@ result written to a request that has ended. For the Topic write tools
 (`topicWriteToolNames` in `internal/mcp/requestend.go`, today
 `recall_topic_add`) serve therefore ties the call's context to the POST's
 own: the moment the request ends before the result is written, the call is
-cancelled and a staged add abandons its stage and releases its lease (§9).
+cancelled and a staged write abandons its stage and releases its lease (§9).
 The mechanism has two halves. `trackRequestEnd` wraps serve's HTTP handler:
 it first deletes any `X-Recall-Request-End` header the client sent, then for
 a POST sets it to a fresh random token and records the request context under
@@ -698,9 +698,14 @@ flow and the renewal routine),
 [`internal/store/topic_add.go`](../../internal/store/topic_add.go) (the steps)
 and [`internal/store/topic_lease.go`](../../internal/store/topic_lease.go)
 (the lease); their comments hold the code-level facts, and this section holds
-the design. Add is the only staged operation.
+the design. Add and remove are the staged operations (a remove's own part is
+under The staged remove, below); delete is always one transaction and never
+stages.
 
 ### The four steps
+
+The steps are written for an add; a remove runs the same four, with its own
+checks and staging.
 
 1. **Lease.** The call takes its owner's write lease and records a stage.
 2. **Checks.** Every database-dependent check (tiers 7 and 9) runs under the
@@ -733,9 +738,61 @@ costs.
 A known limit: one value's hash bucket is read whole under the 1,000-entry read
 bound, and the by-bytes lookup reads every row stored under the Topic with that
 hash, live or not. A bucket passes the bound by deliberate 64-bit hash
-collisions, or by more than 1,000 not-yet-cleaned rows of the same bytes left by
-abandoned stages. That add fails with `database unavailable`. Supporting it
-would mean reading the bucket in pages across snapshots under the lease.
+collisions, or by more than 1,000 not-yet-cleaned rows of the same bytes, left
+by abandoned stages or by a published stage's marks awaiting clean-up. That add
+fails with `database unavailable`. Supporting it would mean reading the bucket
+in pages across snapshots under the lease.
+
+### The staged remove
+
+A remove runs staged, on the same lease and flow, when it carries more than
+1,000 distinct values (the row budget, one marked value costing one row), or
+when its single-transaction attempt rolls back because its by-bytes lookups
+would pass the read bound (`store.ErrTopicMustStage`, §19). Tier 5 and the
+per-call limit have passed before the choice. As for an add, the caller cannot
+tell which side fell where: results, outcomes and errors, and their order, are
+identical. The code is `StagedTopicRemove` in
+[`internal/store/topic_remove.go`](../../internal/store/topic_remove.go) and
+`topicRemoveStaged` in `internal/core/topics_staged.go`, which shares the add's
+renewal routine, pause seam and release.
+
+1. **Lease.** The lease is taken as an add's is, with a remove stage, and
+   waits as any write of the owner does. The take creates the owner's record,
+   with its two indexes (§10), for an owner that has none, as a staged add's
+   does; a single-transaction remove never creates one.
+2. **Checks.** In read snapshots, each within the read bounds, the key is
+   resolved to a live Topic and every distinct value is matched by exact bytes
+   among its live values (the lookup the single-transaction remove and the
+   staged add share, §14), which computes every outcome. A remove has no
+   refusal. A key that resolves to nothing, or values that match nothing,
+   stage and publish nothing: the lease is released at once and the
+   single-transaction result returned.
+3. **Staging.** The stage records negative deltas, the matched values' count
+   and bytes for the Topic and the owner, and the matched values are marked
+   removed, carrying the stage, in spaced batches of at most 1,000 marks
+   (one budgeted row each), each renewing the lease. When the matches are
+   every live value of the Topic nothing is marked, only the deltas are
+   recorded: the publish deletes the Topic, which makes all its values not live.
+4. **Publish.** One small spaced transaction confirms the lease, marks the
+   stage published (which is what puts the marks in force, §11), applies the
+   deltas to the Topic's counts and the owner's usage without reading a value,
+   and clears the lease. If the Topic then has no live value it is retired as a
+   delete retires one (§19), its rows deleted inline when they fit the limits
+   there and otherwise left to clean-up, a read that meets the bound leaving
+   them to clean-up too. Otherwise the matched rows are deleted inline when
+   they fit the same limits (§19, Inline or deferred) and else stay marked, for
+   clean-up.
+
+Until the publish, no read, count or check sees any of the marks. The same
+holds for good if the stage is abandoned (below): a failure, a lost lease or
+a caller that goes away leaves every value live and every count
+and usage unchanged. Its marks stay, without effect, until clean-up clears
+them. A holder that lost its lease fails with `database unavailable`, as an
+add does.
+
+The known limit above applies to a remove too: a remove of a value whose own
+bucket passes the read bound cannot be split by the staged check, and fails the
+same way, with `database unavailable`, nothing changed and the lease released.
 
 ### The owner lease
 
@@ -766,8 +823,9 @@ wait.
 - **Abandonment.** A write that finds an expired lease abandons it in its own
   transaction and proceeds: it records the stage abandoned, deletes a created
   staged Topic's key rows (so its key is free) and records that Topic deleted,
-  and clears the lease. The stage's value rows stay, without effect: they are
-  never live and never counted. No write depends on a sweep to find an expired lease; a serve-side
+  and clears the lease. An add stage's value rows stay, without effect: they are
+  never live and never counted. A remove stage's marks stay too, and are not in
+  force (§11): its values remain live. No write depends on a sweep to find an expired lease; a serve-side
   sweep of expired leases is not part of this design yet.
 - **Release.** A refusal, a failure, or a caller that goes away abandons the
   stage the same way and releases the lease at once, on a short context
@@ -797,10 +855,10 @@ transaction then finds its lease gone.
 
 `RECALL_TOPIC_LEASE_TTL_MS` replaces the lease period, and with it the renewal
 interval, so a test can expire a lease in milliseconds.
-`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; a staged add that has staged
+`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; a staged add or remove that has staged
 everything holds before its publish, renewing its lease, until the file exists,
 its call ends or the lease is lost, so a test can observe a written, unpublished
-stage. Both are read where the add runs and are documented for operators in
+stage. Both are read where the write runs and are documented for operators in
 [setup.md](../operator/setup.md#test-seams).
 
 ## 10. Storage and isolation
@@ -864,7 +922,7 @@ never read or write a Topic table, and the chunk and summary workers never read
 one.
 
 **Durability.** An add, remove or delete that has returned is committed: a crash
-of the recall process afterwards loses nothing. A crash of a staged add before its publish
+of the recall process afterwards loses nothing. A crash of a staged add or remove before its publish
 leaves nothing visible (§9).
 
 ## 11. Liveness
@@ -884,6 +942,12 @@ marks and Topic state.
   abandoned is not in force, and a visible commit's mark is in force at once.
 - So a staged write's rows are not live until its publish, and the rows of an
   abandoned stage never become live. A created Topic is not live while staged.
+- A staged remove works the other way round: its marks carry the stage, a
+  value it marked stays live while the stage is staging, and every one becomes
+  not live at the publish commit, together with the count and usage changes.
+  An abandoned remove stage's marks never take effect, so its values stay live;
+  clean-up later clears the marks. A staged remove of every live value of a
+  Topic marks nothing; the publish's deletion of the Topic hides them.
 - The value-index statistics are the one exception: bm25 counts every row in the
   index, live or not.
 - The usage counters change only in visible commits (a single-transaction
@@ -1080,7 +1144,7 @@ only. If another batch wrote a newer end meanwhile, the rules apply afresh.
 
 **The batch kinds.** The closed set of transaction kinds, and which of them are
 batches, is in `internal/store/topic_txrecord.go` (`TopicTxKind.IsBatch`). This
-document names only the kinds the staged add uses: its lease, renewal, staging
+document names only the kinds the staged writes use: their lease, renewal, staging
 and publish transactions are batches.
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
@@ -1530,7 +1594,9 @@ the by-bytes lookup (§14): the hash narrows to candidates, the bytes of every
 candidate are compared in Go, and liveness is the shared definition. A byte that
 differs, a repeat of a value after its first position and a value the Topic does
 not hold are all not present, and a key that resolves to no live Topic finds
-nothing. Neither remove nor delete ever creates an owner record or a Topic.
+nothing. Neither remove nor delete ever creates a Topic, and the single-transaction
+remove and delete create no owner record; only a staged remove's lease take does
+(§9, The staged remove).
 
 - **The last value deletes the Topic.** When the values removed are every live
   value of the Topic, the commit deletes the Topic exactly as a delete does, so
@@ -1538,11 +1604,13 @@ nothing. Neither remove nor delete ever creates an owner record or a Topic.
 - **One transaction, at most 1,000 distinct values,** because marking costs a
   budgeted row each (§13). Beyond that, or when the by-bytes lookups (or the
   liveness checks of their matches) would pass the read bound, the commit rolls
-  back having changed nothing and reports that it must stage. A last-value
-  remove also reads the stored values for the inline decision (below); if that
-  read meets the bound it does not stage, but leaves the rows to clean-up, as
-  delete does, and the Topic is still deleted. Core has no staged remove yet: it
-  returns an internal error that no surface can reach.
+  back having changed nothing and reports that it must stage, and core runs the
+  remove staged on the owner's lease (§9, The staged remove) with identical
+  results. A last-value remove also reads the stored values for the inline
+  decision (below); if that read meets the bound it does not stage, but leaves
+  the rows to clean-up, as delete does, and the Topic is still deleted. A staged
+  remove that takes the Topic's last live value retires the Topic at its
+  publish the same way, and a staged remove of every live value marks no value.
 - **Only the per-call limit applies.** Remove checks no size cap, Topic cap,
   value cap, storage cap or embedding bound, so an owner over every lowered cap
   can still remove and delete.
@@ -1560,7 +1628,8 @@ still deleted.
 
 Deleting a value's rows is physical work, and a visible commit does it inline
 only when a short transaction can hold it; otherwise it deletes none and the
-rows wait. The values whose rows are in question are the matched values of a
+rows wait. A staged remove's publish is such a commit and decides by the same
+three conditions, counting the values it matched. The values whose rows are in question are the matched values of a
 remove, and every value stored under a deleted Topic, live or not (removed
 values and the rows of abandoned stages not yet cleaned included).
 
@@ -1591,7 +1660,10 @@ A commit that is not inline deletes no value, index or vector row at all, never
 a part of them.
 
 **Marks versus deletion.** A remove whose values are not inline marks them
-removed; one that is inline deletes their rows and marks nothing. Both lower
+removed (a visible commit's mark, or at a staged remove's publish the stage's
+marks, which that publish puts in force); one that is inline deletes their rows
+and marks nothing. A staged remove's marks are written before its publish, so an
+inline publish deletes rows that are already marked. Both lower
 the Topic's counts and the owner's usage by exactly the values and bytes
 removed, so the caller-visible result is the same. A delete or last-value remove
 that is not inline leaves the rows stored under a Topic recorded deleted. The

@@ -18,9 +18,9 @@ package store
 // Both calls take the owner's lease the way the add does (checkTopicLeaseRec):
 // held by a stage, the commit rolls back having changed nothing and the call
 // waits, without a time limit; expired, the commit abandons it in its own
-// transaction and proceeds. Neither call ever stages or takes a lease. Neither
-// creates an owner record: an owner with none has no Topics, so the call finds
-// nothing and writes nothing.
+// transaction and proceeds. Neither call ever stages or takes a lease (the
+// staged remove, below, does). Neither creates an owner record: an owner with
+// none has no Topics, so the call finds nothing and writes nothing.
 //
 // # Delete
 //
@@ -71,6 +71,14 @@ package store
 // value-index rows of marked values stay until purged (SR-2.5's exception
 // for lexical statistics); the rows of a Topic's other dead values stay too.
 //
+// # The staged remove
+//
+// A remove of more than TopicInlineRemoveValues distinct values, or one that
+// returns ErrTopicMustStage, runs as a StagedTopicRemove (below) on the
+// owner's lease, with results identical to the visible commit's. Its marks
+// carry the stage (removed_by), which liveness honours only once the stage is
+// published (topic_live.go), and its publish is one function, Publish.
+//
 // # Reads and the record
 //
 // Every statement names the owner it acts on. Reads reach value rows only
@@ -84,6 +92,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // TopicInlineRemoveValues is the most distinct values one single-transaction
@@ -357,7 +366,7 @@ type TopicRemoveResult struct {
 // a wrapped database error. On every error nothing is visible; the record of
 // the transaction, when one ran, is returned beside the error.
 func (s *Store) RemoveTopicValues(ctx context.Context, req TopicRemoveRequest) (TopicRemoveResult, error) {
-	if err := validateTopicRemoveRequest(req); err != nil {
+	if err := validateTopicRemoveRequest(req, TopicInlineRemoveValues); err != nil {
 		return TopicRemoveResult{}, err
 	}
 	var res TopicRemoveResult
@@ -379,8 +388,9 @@ func (s *Store) RemoveTopicValues(ctx context.Context, req TopicRemoveRequest) (
 }
 
 // validateTopicRemoveRequest refuses a request no core caller can build.
-func validateTopicRemoveRequest(req TopicRemoveRequest) error {
-	if len(req.Values) > TopicInlineRemoveValues {
+// maxValues of 0 means no limit (the staged remove's).
+func validateTopicRemoveRequest(req TopicRemoveRequest, maxValues int) error {
+	if maxValues > 0 && len(req.Values) > maxValues {
 		return ErrTopicRemoveTooManyValues
 	}
 	if req.Owner == "" || req.FoldedKey == "" || len(req.Values) == 0 {
@@ -497,5 +507,324 @@ func (s *Store) removeTopicValuesBody(ctx context.Context, t *topicTx, req Topic
 		n, bytes, owner.OwnerID); err != nil {
 		return TopicRemoveResult{}, fmt.Errorf("lower owner usage: %w", err)
 	}
+	return res, nil
+}
+
+// The staged remove's statements (SR-8.3), named so plan tests run the
+// production text. Each applies the owner and, where it acts on a stage, the
+// stage. The stage's other statements are the staged add's (topic_add.go:
+// recordStageDeltasSQL, readStageDeltasSQL, publishStageSQL,
+// publishExistingTopicSQL, publishOwnerUsageSQL).
+const (
+	// markTopicValuesRemovedByStageSQL marks the owner's values removed by a
+	// staging batch: removed = 1 with removed_by the stage, which liveness
+	// (topic_live.go) honours only once the stage is published (args: stage,
+	// owner, JSON array of value numbers).
+	markTopicValuesRemovedByStageSQL = `
+		UPDATE topic_values SET removed = 1, removed_by = ?
+		WHERE owner_id = ? AND value_number IN (SELECT value FROM json_each(?))`
+	// readTopicLiveCountsSQL reads a Topic's live value count after the
+	// publish applied its deltas (args: topic, owner).
+	readTopicLiveCountsSQL = `SELECT live_values FROM topics WHERE topic_id = ? AND owner_id = ?`
+)
+
+// topicStageRemoveBatchValues is the most values one staging batch marks: one
+// budgeted row each, within TopicRowBudget.
+const topicStageRemoveBatchValues = TopicRowBudget
+
+// StagedTopicRemove is one staged remove (SR-8.3) on the owner's lease, the
+// remove's counterpart of StagedTopicAdd: Begin takes the lease, Check
+// resolves the key and matches the values in read snapshots, Stage marks the
+// matched values in batches, Publish makes the whole effect visible in one
+// small transaction. Release abandons it. The steps are called in that order by
+// one goroutine; a renewal routine may call Store.RenewTopicLease with Lease()
+// meanwhile, and every transaction confirms the lease and stage again.
+//
+// # The staged remove
+//
+// It runs for a remove of more than TopicInlineRemoveValues distinct values
+// and for one whose single-transaction attempt returned ErrTopicMustStage,
+// with results identical to the visible commit's (SR-8.2):
+//
+//  1. BeginStagedTopicRemove takes the lease with a remove stage (a spaced lease
+//     batch), waiting through RetryTopicWrite while it is held. As for a staged
+//     add, an owner with no record gets one: the take creates it.
+//  2. Check, in read snapshots, resolves the folded key to a live Topic
+//     (findLiveTopicForWriteSQL) and matches every distinct value by exact bytes
+//     among the Topic's live values (forEachLiveByBytes, snapshots of at most
+//     TopicValueReadBound index entries, halved as the add's are), computing
+//     every outcome. A key that resolves to nothing, or no match, leaves
+//     Nothing true: nothing is staged or published, and the caller releases.
+//     Nothing is written.
+//  3. Stage records the deltas the publish applies (the removed values' count
+//     and bytes, negated, for the Topic and the owner) and marks the matched
+//     values removed with the stage (markTopicValuesRemovedByStageSQL), in
+//     spaced staging batches of at most topicStageRemoveBatchValues (one
+//     budgeted row each), every batch confirming the lease and the stage and
+//     renewing the lease first. A remove of every live value of the Topic marks
+//     nothing: its publish deletes the Topic, which makes every value stored
+//     under it not live, exactly as the single-transaction last-value remove
+//     does.
+//  4. Publish is one small spaced transaction (TopicTxPublish), the visible
+//     commit, in the one function Publish: it confirms the lease and the stage,
+//     marks the stage published (so the marks count, topic_live.go), applies
+//     the recorded deltas to the Topic's counts and the owner's usage without
+//     reading a value, and, when the Topic's live count has reached zero, deletes
+//     the Topic through retireTopic after deleteTopicRowsInline (the rows stay
+//     for clean-up past the inline limits, as a delete's do). Otherwise the
+//     matched values' rows are deleted inline when countTopicPurge allows it
+//     (at most 500 values with no model recorded, so a remove that staged for
+//     the read bound, or one that matched few of its more than 1,000 values,
+//     can be inline) and stay marked, for clean-up, when it does not. It clears the lease. Epic 15a's raise of the owner's
+//     awaiting-purge count, by the once-live rows left to clean-up, lands in
+//     Publish.
+//
+// A marked value is removed only once its stage is published: before that, and
+// for good once the stage is abandoned, the marks have no effect (SR-2.5), so a
+// refusal, a failure, a lost lease or a caller that went away leaves every
+// value live and every count and usage unchanged. Release abandons the stage as
+// an expired lease is abandoned (abandonTopicLease); its marks stay until
+// clean-up clears them. A failed confirmation anywhere is ErrTopicLeaseLost,
+// which core maps to database unavailable. Errors wrap the database's error with
+// a fixed prefix and never hold a key, value or owner byte.
+type StagedTopicRemove struct {
+	s     *Store
+	req   TopicRemoveRequest
+	lease TopicLease
+
+	checked    bool
+	found      bool
+	topicID    int64
+	liveValues int64
+	removed    []bool
+	numbers    []int64 // the matched values' numbers
+	bytes      int64   // their total bytes
+	deletes    bool    // the matches are every live value: publish deletes the Topic
+	opened     bool    // the deltas are recorded
+	staged     int     // marks written
+}
+
+// BeginStagedTopicRemove takes the owner's lease for a staged remove of req
+// (any number of distinct values; see TopicRemoveRequest). While another stage
+// holds the lease it waits, as RetryTopicWrite does, without a time limit.
+// Every error leaves nothing held.
+func (s *Store) BeginStagedTopicRemove(ctx context.Context, req TopicRemoveRequest) (*StagedTopicRemove, error) {
+	if err := validateTopicRemoveRequest(req, 0); err != nil {
+		return nil, err
+	}
+	var lease TopicLease
+	err := s.RetryTopicWrite(ctx, req.Owner, func() error {
+		var err error
+		lease, err = s.TakeTopicLease(ctx, req.Owner, TopicStageRemove)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &StagedTopicRemove{s: s, req: req, lease: lease}, nil
+}
+
+// Lease is the holder token, for the renewal routine and for abandonment.
+func (r *StagedTopicRemove) Lease() TopicLease { return r.lease }
+
+// Release abandons the stage and releases the lease (ReleaseTopicLease): for
+// a failure, a caller that went away, or a remove with Nothing to do. It is
+// harmless after a publish or when the lease was lost.
+func (r *StagedTopicRemove) Release(ctx context.Context) error {
+	return r.s.ReleaseTopicLease(ctx, r.lease)
+}
+
+// Check resolves the key and matches the values under the lease, in read
+// snapshots within the read bounds (see the type comment). Nothing is written.
+// A by-bytes bucket past the read bound that halving cannot divide fails with
+// ErrTopicReadBound (the add's known limit).
+func (r *StagedTopicRemove) Check(ctx context.Context) error {
+	ownerID := r.lease.ownerID
+	snap, err := r.s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("store.StagedTopicRemove.Check: begin read tx: %w", err)
+	}
+	defer func() { _ = snap.Rollback() }()
+	var topicID, liveValues, liveBytes int64
+	err = snap.QueryRowContext(ctx, findLiveTopicForWriteSQL, ownerID, r.req.FoldedKey).Scan(&topicID, &liveValues, &liveBytes)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store.StagedTopicRemove.Check: find topic by key: %w", err)
+	}
+	found := err == nil
+	if err := snap.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		return fmt.Errorf("store.StagedTopicRemove.Check: end read tx: %w", err)
+	}
+
+	removed := make([]bool, len(r.req.Values))
+	var numbers []int64
+	var bytes int64
+	if found {
+		// A match found again after a batch was halved is the same value.
+		byNumber := map[int64]int{}
+		if err := r.s.forEachLiveByBytes(ctx, ownerID, topicID, r.req.Values, func(i int, m topicValueMatch) {
+			byNumber[m.ValueNumber] = i
+		}); err != nil {
+			return fmt.Errorf("store.StagedTopicRemove.Check: %w", err)
+		}
+		for n, i := range byNumber {
+			removed[i] = true
+			numbers = append(numbers, n)
+			bytes += int64(len(r.req.Values[i]))
+		}
+		slices.Sort(numbers)
+	}
+	r.checked, r.found, r.topicID, r.liveValues = true, found, topicID, liveValues
+	r.removed, r.numbers, r.bytes = removed, numbers, bytes
+	r.deletes = len(numbers) > 0 && int64(len(numbers)) >= liveValues
+	return nil
+}
+
+// Nothing reports, after Check, that the call has nothing to stage or publish:
+// the key resolved to no live Topic, or no value matched. The caller releases
+// and returns Result.
+func (r *StagedTopicRemove) Nothing() bool { return r.checked && len(r.numbers) == 0 }
+
+// Result is the remove's result as the single-transaction remove reports it
+// (without a transaction record), valid after Check.
+func (r *StagedTopicRemove) Result() TopicRemoveResult {
+	return TopicRemoveResult{Found: r.found, Removed: r.removed, Deleted: r.deletes}
+}
+
+// Stage records the stage's deltas and marks the matched values removed with
+// the stage, in spaced staging batches (TopicTxStaging) within the row budget,
+// each first confirming the lease and the stage and renewing the lease (see
+// the type comment). A failed confirmation returns ErrTopicLeaseLost.
+func (r *StagedTopicRemove) Stage(ctx context.Context) error {
+	if !r.checked || r.Nothing() {
+		return errors.New("store.StagedTopicRemove.Stage: nothing checked to stage")
+	}
+	marks := r.numbers
+	if r.deletes {
+		marks = nil
+	}
+	ownerID := r.lease.ownerID
+	n := int64(len(r.numbers))
+	for !r.opened || r.staged < len(marks) {
+		end := min(r.staged+topicStageRemoveBatchValues, len(marks))
+		first := !r.opened
+		_, err := r.s.runTopicTx(ctx, TopicTxStaging, func(t *topicTx) error {
+			if err := r.s.confirmAndRenewTopicLease(ctx, t, r.lease); err != nil {
+				return err
+			}
+			if first {
+				if rows, err := t.execBookkeeping(ctx, TopicBookStage, TopicStmtUpdate, recordStageDeltasSQL,
+					r.topicID, 0, -n, -r.bytes, -n, -r.bytes, r.lease.stageID, ownerID); err != nil {
+					return fmt.Errorf("record stage deltas: %w", err)
+				} else if rows != 1 {
+					return ErrTopicLeaseLost
+				}
+			}
+			if end == r.staged {
+				return nil
+			}
+			arg, err := topicNumbersJSON(marks[r.staged:end])
+			if err != nil {
+				return err
+			}
+			if _, err := t.execValues(ctx, TopicStmtUpdate, markTopicValuesRemovedByStageSQL,
+				r.lease.stageID, ownerID, arg); err != nil {
+				return fmt.Errorf("mark values removed: %w", err)
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, ErrTopicLeaseLost) {
+				return err
+			}
+			return fmt.Errorf("store.StagedTopicRemove.Stage: %w", err)
+		}
+		r.opened, r.staged = true, end
+	}
+	return nil
+}
+
+// Publish is the visible commit (see the type comment): one small spaced batch
+// transaction (TopicTxPublish). It returns ErrTopicLeaseLost when the
+// confirmation fails, with nothing visible.
+func (r *StagedTopicRemove) Publish(ctx context.Context) (TopicRemoveResult, error) {
+	marks := len(r.numbers)
+	if r.deletes {
+		marks = 0
+	}
+	if !r.checked || r.Nothing() || !r.opened || r.staged != marks {
+		return TopicRemoveResult{}, errors.New("store.StagedTopicRemove.Publish: not staged")
+	}
+	ownerID := r.lease.ownerID
+	res := r.Result()
+	stats, err := r.s.runTopicTx(ctx, TopicTxPublish, func(t *topicTx) error {
+		if err := r.s.confirmTopicLease(ctx, t, r.lease); err != nil {
+			return err
+		}
+		if n, err := t.execBookkeeping(ctx, TopicBookStage, TopicStmtUpdate, publishStageSQL, r.lease.stageID, ownerID); err != nil {
+			return fmt.Errorf("publish stage: %w", err)
+		} else if n != 1 {
+			return ErrTopicLeaseLost
+		}
+		var topicID sql.NullInt64
+		var ownerTopics, ownerValues, ownerBytes, topicValues, topicBytes int64
+		if err := t.QueryRowContext(ctx, readStageDeltasSQL, r.lease.stageID, ownerID).
+			Scan(&topicID, &ownerTopics, &ownerValues, &ownerBytes, &topicValues, &topicBytes); err != nil {
+			return fmt.Errorf("read stage deltas: %w", err)
+		}
+		if !topicID.Valid {
+			return errors.New("stage records no topic")
+		}
+		if n, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate, publishExistingTopicSQL,
+			topicValues, topicBytes, topicID.Int64, ownerID); err != nil {
+			return fmt.Errorf("apply topic counts: %w", err)
+		} else if n != 1 {
+			return errors.New("apply topic counts: topic is not live")
+		}
+		if _, err := t.execBookkeeping(ctx, TopicBookOwner, TopicStmtUpdate, publishOwnerUsageSQL,
+			ownerTopics, ownerValues, ownerBytes, ownerID); err != nil {
+			return fmt.Errorf("apply owner usage: %w", err)
+		}
+		var left int64
+		if err := t.QueryRowContext(ctx, readTopicLiveCountsSQL, topicID.Int64, ownerID).Scan(&left); err != nil {
+			return fmt.Errorf("read topic counts: %w", err)
+		}
+		names := topicIndexTables(ownerID)
+		if left <= 0 {
+			// The remove took the Topic's last live value: delete it as a
+			// delete does (the owner's usage for its values is already
+			// applied above, so the step frees the Topic and its keys only).
+			rowsDeleted, err := t.deleteTopicRowsInline(ctx, ownerID, names, topicID.Int64)
+			if errors.Is(err, ErrTopicReadBound) {
+				rowsDeleted, err = false, nil // rows left to clean-up
+			}
+			if err != nil {
+				return err
+			}
+			if err := t.retireTopic(ctx, ownerID, names, topicID.Int64, 0, 0); err != nil {
+				return err
+			}
+			res.Deleted, res.RowsDeleted = true, rowsDeleted
+		} else {
+			res.Deleted = false
+			models, err := readTopicModels(ctx, t)
+			if err != nil {
+				return err
+			}
+			if countTopicPurge(int64(len(r.numbers)), models).Inline() {
+				if _, err := t.deleteTopicValueRows(ctx, ownerID, names, models, r.numbers); err != nil {
+					return err
+				}
+				res.RowsDeleted = true
+			}
+		}
+		return clearTopicLease(ctx, t, r.lease)
+	})
+	if err != nil {
+		if errors.Is(err, ErrTopicLeaseLost) {
+			return TopicRemoveResult{Tx: stats}, err
+		}
+		return TopicRemoveResult{Tx: stats}, fmt.Errorf("store.StagedTopicRemove.Publish: %w", err)
+	}
+	res.Tx = stats
 	return res, nil
 }
