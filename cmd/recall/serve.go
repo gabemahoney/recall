@@ -260,7 +260,8 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_ = topicsConfig // no consumer yet; later Topic wiring reads this snapshot.
+			// The first consumer of the snapshot is the MCP Topic closure
+			// (buildTopicUsageClosure), through rt.TopicsConfig below.
 
 			mcProber, err := resolveEmbedder()
 			if err != nil {
@@ -531,6 +532,12 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// core.WithAvailability so every query — on any binding —
 			// inherits the pre-dispatch refusal gate.
 			rt.Availability = availProbes
+
+			// Topic calls consult neither that gate nor the ingest gate
+			// nor the embedder gate: the Topics snapshot loaded above and
+			// the database probe alone reach the MCP Topic closures.
+			rt.TopicsConfig = topicsConfig
+			rt.TopicDatabaseProbe = func(ctx context.Context) bool { return availProbes.ProbeDB(ctx).Up }
 
 			// SR-8 ingest-refusal gate wiring (E15 D4): bind the SAME
 			// provider onto the runtime's canonical ingest sink, which
@@ -919,6 +926,29 @@ func buildConversationMembersClosure(rt *serve.Runtime) func(ctx context.Context
 	}
 }
 
+// buildTopicUsageClosure binds the Runtime into the core.TopicUsage
+// closure recall_topic_usage consumes. Topic closures are built here
+// beside buildQueryClosure and attach only what the operation uses: the
+// runtime's store, the deployment serve resolved at start with the admin
+// secret it loaded (the caller is classified against that start-time
+// deployment, so a config edit reaches it only at the next start), the
+// topics.yaml snapshot loaded at start, and the database probe of the
+// availability probes. They never attach core.WithAvailability, the
+// ingest gate or the embedder gate (a TopicOption cannot carry them), so
+// a model upgrade, an upgrade-in-progress status, a down chunker, a
+// missing ingest source and connector health never refuse a Topic call:
+// with the probe down every call gets exactly "database unavailable" and
+// no other probe or gate is consulted. Later Topic operations add their
+// closures beside this one.
+func buildTopicUsageClosure(rt *serve.Runtime) mcp.TopicUsageFunc {
+	return func(ctx context.Context, req core.TopicRequest) (core.TopicUsageResult, error) {
+		return core.TopicUsage(ctx, rt.Store, req,
+			core.WithTopicDeployment(rt.Deployment),
+			core.WithTopicsConfig(rt.TopicsConfig),
+			core.WithTopicDatabaseProbe(rt.TopicDatabaseProbe))
+	}
+}
+
 // buildMCPDeps assembles the MCP surface's Deps from the shared
 // closures. The surface owns its own function-type aliases; the shared
 // builders above keep the wiring DRY without dragging a shared package
@@ -940,6 +970,7 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		PosterLookup:        buildPosterLookupClosure(rt),
 		PosterConversations: buildPosterConversationsClosure(rt),
 		ConversationMembers: buildConversationMembersClosure(rt),
+		TopicUsage:          buildTopicUsageClosure(rt),
 		RecordRejection:     recordRejection,
 		Diagnostics:         diag,
 	}

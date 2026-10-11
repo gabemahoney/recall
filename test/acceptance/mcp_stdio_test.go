@@ -72,7 +72,9 @@ package acceptance
 //     recall_query (fresh and cursor) and the membership reads
 //     (recall_poster_conversations, recall_conversation_members) give
 //     core.RefusalCallerIdentityMissing, recall_annotate (admin only,
-//     b.hat) core.RefusalAdminCallerRequired, and the poster record
+//     b.hat) core.RefusalAdminCallerRequired, recall_topic_usage (a Topic
+//     call, which needs an accepted caller or admin) the one
+//     core.RefusalAcceptedCallerIdentityRequired, and the poster record
 //     tools and recall_status succeed.
 //
 // Not covered here: the CLI flag surface (cmd/recall), serve's
@@ -1228,7 +1230,8 @@ const noDeclarationAnnotateTag = "bridge-no-declaration"
 // bridge with no declaration starts normally. recall_query, fresh and
 // continuing a real cursor, and both membership reads return
 // core.RefusalCallerIdentityMissing as a tool error, and
-// recall_annotate, admin only (b.hat), core.RefusalAdminCallerRequired;
+// recall_annotate, admin only (b.hat), core.RefusalAdminCallerRequired,
+// and recall_topic_usage core.RefusalAcceptedCallerIdentityRequired;
 // recall_poster_list, recall_poster_get and recall_status succeed.
 //
 // The poster-paging directory holds instance data from the start, so it
@@ -1249,6 +1252,10 @@ func TestMCPStdio_NoDeclarationConnectorDeployment(t *testing.T) {
 	}
 	assertLatch(t, ctx, st.StateDir, true, "after serve started with configured instances")
 	bridge := spawnBridge(t, srv.StateDir, srv.MCPPort)
+	topicUsage, err := testkit.TopicOperationFor(testkit.TopicOpUsage)
+	if err != nil {
+		t.Fatalf("testkit.TopicOperationFor: %v", err)
+	}
 
 	refused := []struct {
 		name string
@@ -1273,6 +1280,7 @@ func TestMCPStdio_NoDeclarationConnectorDeployment(t *testing.T) {
 		{"recall_conversation_members", toolConversationMembers, map[string]any{
 			string(core.PosterParamConversation): testkit.PosterPagingInstanceWork + ":" + testkit.PosterPagingWorkChannel,
 		}, core.RefusalCallerIdentityMissing},
+		{"recall_topic_usage", topicUsage.Tool, map[string]any{}, core.RefusalAcceptedCallerIdentityRequired},
 	}
 	for _, c := range refused {
 		t.Run(c.name+" is refused", func(t *testing.T) {

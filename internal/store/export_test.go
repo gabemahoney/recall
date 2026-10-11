@@ -1,0 +1,149 @@
+package store
+
+// Test shims: the unexported Topic store primitives (topic_txrecord.go,
+// topic_owner.go, topic_lookup.go) that package store_test cannot reach.
+// Only topics_test.go uses them. Nothing here holds logic: each name
+// forwards to the production function it is named for.
+
+import (
+	"context"
+	"time"
+)
+
+// SetSleep installs the wait the batch-spacing runner makes beside the
+// store's Clock (SetClock); nil restores a real timer.
+func (s *Store) SetSleep(f func(context.Context, time.Duration) error) { s.sleeper = f }
+
+// TopicOwnerRecord and TopicValueMatch are the owner record and the
+// by-bytes match the primitives return.
+type (
+	TopicOwnerRecord = topicOwnerRecord
+	TopicValueMatch  = topicValueMatch
+)
+
+// TopicIndexNames returns the names of one owner's two FTS5 indexes.
+func TopicIndexNames(ownerID int64) (value, key string) {
+	n := topicIndexTables(ownerID)
+	return n.Value, n.Key
+}
+
+// TopicVectorKey and ParseTopicVectorKey are the derived-key builder and
+// its inverse.
+func TopicVectorKey(valueNumber int64, modelID string) string {
+	return topicVectorKey(valueNumber, modelID)
+}
+
+// ParseTopicVectorKey reverses TopicVectorKey.
+func ParseTopicVectorKey(key string) (int64, string, error) { return parseTopicVectorKey(key) }
+
+// LookupTopicOwner is the owner-record lookup by identity, over the open
+// store's database.
+func (s *Store) LookupTopicOwner(ctx context.Context, owner string) (TopicOwnerRecord, bool, error) {
+	return lookupTopicOwner(ctx, s.db, owner)
+}
+
+// TopicTx is a Topic write transaction as a test drives it.
+type TopicTx struct{ t *topicTx }
+
+// RunTopicTx runs fn in one Topic transaction of the given kind.
+func (s *Store) RunTopicTx(ctx context.Context, kind TopicTxKind, fn func(*TopicTx) error) (TopicTxStats, error) {
+	return s.runTopicTx(ctx, kind, func(t *topicTx) error { return fn(&TopicTx{t}) })
+}
+
+// GetOrCreateOwner is getOrCreateTopicOwner.
+func (x *TopicTx) GetOrCreateOwner(ctx context.Context, owner string) (TopicOwnerRecord, bool, error) {
+	return x.t.getOrCreateTopicOwner(ctx, owner)
+}
+
+// LookupByBytes is lookupTopicValuesByBytes charged to the transaction's
+// read counter.
+func (x *TopicTx) LookupByBytes(ctx context.Context, ownerID int64, topicIDs []int64, values [][]byte) ([][]TopicValueMatch, error) {
+	return lookupTopicValuesByBytes(ctx, x.t, &x.t.reads, ownerID, topicIDs, values)
+}
+
+// DeleteVectors is deleteTopicVectors.
+func (x *TopicTx) DeleteVectors(ctx context.Context, keys []string) (int64, error) {
+	return x.t.deleteTopicVectors(ctx, keys)
+}
+
+// InsertKeyDocument writes one key document (rowid and text) into the
+// owner's key index through execKeyIndex, so the statement is recorded as a
+// key-index insert.
+func (x *TopicTx) InsertKeyDocument(ctx context.Context, ownerID, rowid int64, text string) error {
+	_, err := x.t.execKeyIndex(ctx, TopicStmtInsert,
+		`INSERT INTO `+topicIndexTables(ownerID).Key+` (rowid, text) VALUES (?, ?)`, rowid, text)
+	return err
+}
+
+// InsertVector is insertTopicVector.
+func (x *TopicTx) InsertVector(ctx context.Context, owner, modelID string, valueNumber int64, vec []float32) error {
+	return x.t.insertTopicVector(ctx, owner, modelID, valueNumber, vec)
+}
+
+// The owner-lease shims (topic_lease.go): the transaction-scoped lease
+// primitives, and the staged-add helper. Only topic_lease_test.go uses them.
+
+// TopicLeaseOwnerID is the internal owner number a lease token names.
+func TopicLeaseOwnerID(l TopicLease) int64 { return l.ownerID }
+
+// ConfirmTopicLease is confirmTopicLease in x's transaction.
+func (s *Store) ConfirmTopicLease(ctx context.Context, x *TopicTx, lease TopicLease) error {
+	return s.confirmTopicLease(ctx, x.t, lease)
+}
+
+// ConfirmAndRenewTopicLease is confirmAndRenewTopicLease in x's transaction.
+func (s *Store) ConfirmAndRenewTopicLease(ctx context.Context, x *TopicTx, lease TopicLease) error {
+	return s.confirmAndRenewTopicLease(ctx, x.t, lease)
+}
+
+// CheckTopicLease is checkTopicLease in x's transaction.
+func (s *Store) CheckTopicLease(ctx context.Context, x *TopicTx, ownerID int64) (TopicLeaseState, error) {
+	return s.checkTopicLease(ctx, x.t, ownerID)
+}
+
+// ClearTopicLease is clearTopicLease in x's transaction.
+func ClearTopicLease(ctx context.Context, x *TopicTx, lease TopicLease) error {
+	return clearTopicLease(ctx, x.t, lease)
+}
+
+// AbandonTopicLease is abandonTopicLease in x's transaction.
+func AbandonTopicLease(ctx context.Context, x *TopicTx, ownerID, stageID int64) error {
+	return abandonTopicLease(ctx, x.t, ownerID, stageID)
+}
+
+// StageTopicForAdd stands in for the staged add flow of a later Epic: in one
+// unspaced transaction it creates a staged Topic with key's key row and
+// records it on lease's stage (topic_stages.topic_id), as an add stage that
+// has staged its Topic would stand. It returns the Topic's internal number.
+// Test-only: no production API, and no new seeding form.
+func (s *Store) StageTopicForAdd(ctx context.Context, lease TopicLease, key TopicSeedKey) (int64, error) {
+	var topicID int64
+	_, err := s.runTopicTx(ctx, TopicTxSeeding, func(t *topicTx) error {
+		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate,
+			`UPDATE topic_key_version_counter SET last_value = last_value + 1 WHERE id = 1`); err != nil {
+			return err
+		}
+		if _, err := t.execBookkeeping(ctx, TopicBookOwner, TopicStmtUpdate,
+			`UPDATE topic_owners SET topic_counter = topic_counter + 1 WHERE owner_id = ?`, lease.ownerID); err != nil {
+			return err
+		}
+		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtInsert, `
+			INSERT INTO topics (owner_id, topic_number, state, key_version)
+			SELECT o.owner_id, o.topic_counter, 'staged', (SELECT last_value FROM topic_key_version_counter WHERE id = 1)
+			FROM topic_owners o WHERE o.owner_id = ?`, lease.ownerID); err != nil {
+			return err
+		}
+		topicID = t.lastInsertID
+		if _, err := t.execBookkeeping(ctx, TopicBookKey, TopicStmtInsert, `
+			INSERT INTO topic_keys (topic_id, owner_id, written, folded, place, key_bytes)
+			VALUES (?, ?, ?, ?, 0, ?)`,
+			topicID, lease.ownerID, key.Written, key.Folded, len(key.Written)); err != nil {
+			return err
+		}
+		_, err := t.execBookkeeping(ctx, TopicBookStage, TopicStmtUpdate,
+			`UPDATE topic_stages SET topic_id = ? WHERE stage_id = ? AND owner_id = ?`,
+			topicID, lease.stageID, lease.ownerID)
+		return err
+	})
+	return topicID, err
+}

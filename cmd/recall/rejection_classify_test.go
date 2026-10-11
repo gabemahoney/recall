@@ -11,10 +11,9 @@ package main
 //   - cli_parse, too, for every unknown-name shape whose recorded row
 //     SR-13.3 cuts after the name: an unknown root command followed by
 //     positionals and flags, or after the root flags (--state-dir and
-//     --principal, bare and `=`, and --principal-env); `topic` with
-//     arguments (an unknown root command until Epic 5b); an unknown
-//     subcommand under `secrets` and `supervise` followed by more tokens;
-//     and an unknown subcommand with arguments and a flag error under a
+//     --principal, bare and `=`, and --principal-env); an unknown
+//     subcommand under `topic`, `secrets` and `supervise` followed by more
+//     tokens; and an unknown subcommand with arguments and a flag error under a
 //     non-runnable group (`poster`). The cut changes only the row, so
 //     these rows pin that the class, the exit code and the bytes printed
 //     stay as they were;
@@ -379,6 +378,15 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			want:        core.RejectionCLIValidation,
 			wantPresent: true,
 		},
+		{
+			// Both caller flags on a Topic command: a caller-flag rule.
+			name: "cli_validation/topic_usage_principal_and_principal_env",
+			args: append(testkit.TopicCommand(testkit.TopicOpUsage),
+				"--"+principalFlagName, testkit.ContractPosterID,
+				"--"+principalEnvFlagName, "NO_SUCH_CALLER_VAR"),
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
 		// --- cli_parse: unknown-name shapes whose row SR-13.3 cuts after
 		// the name (rejection_unknown_name_test.go pins the row) ---
 		{
@@ -418,10 +426,9 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			wantPresent: true,
 		},
 		{
-			// EPIC-5B: `topic` is an unknown root command until Epic 5b adds
-			// the Topic group; replace this row then.
-			name:        "cli_parse/topic_with_arguments_before_epic_5b",
-			args:        []string{"topic", "add", "stray-one", "stray-two"},
+			// An unknown subcommand under the Topic group, then more tokens.
+			name:        "cli_parse/topic_unknown_subcommand_then_tokens",
+			args:        append(testkit.TopicGroupCommand(), "nosuchsub", "stray-one", "stray-two"),
 			want:        core.RejectionCLIParse,
 			wantPresent: true,
 		},

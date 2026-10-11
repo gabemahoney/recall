@@ -1,7 +1,9 @@
 package main
 
-// No command other than `recall serve` reads topics.yaml (SR-4.2,
-// SR-15.1). Every command group SR-4.2 names behaves identically with no
+// No command other than `recall serve` and the Topic commands reads
+// topics.yaml (SR-4.2, SR-15.1; the Topic commands are the exception,
+// pinned in topic_order_test.go). Every other command group SR-4.2 names
+// behaves identically with no
 // topics.yaml, with one that cannot be read and with ones whose content
 // is invalid, and leaves the file as it was. Sprint-demo item 1 is the
 // status table row: `recall status` answers exactly as before beside an
@@ -51,7 +53,8 @@ package main
 // `--principal-env`, and no output holds it (testkit.AssertNoSecrets).
 //
 // Out of scope: serve's own gate (serve_startup_failure_test.go), the
-// loader (internal/config) and the one-shot Topic CLI load (Epic 5b).
+// loader (internal/config) and the one-shot Topic CLI load, which reads
+// topics.yaml on every call (topic_order_test.go).
 
 import (
 	"encoding/json"

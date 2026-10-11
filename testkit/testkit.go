@@ -227,8 +227,9 @@ type Options struct {
 	// every path (corpus, JSONL and Slack), before it opens the store, so
 	// a prepared state directory can then be served with StartServe. An
 	// Absent fixture removes any file there. nil (the default) leaves the
-	// state directory's topics.yaml untouched. Only serve reads the file,
-	// so it changes nothing in-process.
+	// state directory's topics.yaml untouched. Serve and an in-process
+	// `topic usage` read the file; no other in-process command does, so it
+	// changes nothing for them.
 	TopicsConfig *TopicsConfigFixture
 
 	// AdminOnly lists the admin-only populations (jsonl_admin_only.go)

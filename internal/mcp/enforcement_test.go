@@ -33,7 +33,7 @@ package mcp
 //
 // enforcementDeps counts every core-closure invocation (query, annotate,
 // status, poster list, poster get, poster lookup, poster conversations,
-// conversation members) and additionally captures every
+// conversation members, topic usage) and additionally captures every
 // RecordRejection call so
 // in-package tests can assert pre-core rejection recording without a real
 // store: rejectionCalls counts them and rejections holds the full row
@@ -108,7 +108,10 @@ type enforcementDeps struct {
 
 	posterConversationsCalls int
 	conversationMembersCalls int
+	topicUsageCalls          int
 
+	topicUsageReqs          []core.TopicRequest
+	topicUsage              TopicUsageFunc
 	posterListReqs          []core.PosterListRequest
 	posterGetIDs            []string
 	posterLookupReqs        []core.PosterLookupRequest
@@ -128,14 +131,14 @@ type enforcementDeps struct {
 // tool: a schema- or handler-boundary rejection must leave it at zero.
 func (d *enforcementDeps) coreCalls() int {
 	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
-		d.posterConversationsCalls + d.conversationMembersCalls
+		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls
 }
 
 // describeCoreCalls names every closure counter, for failure messages.
 func (d *enforcementDeps) describeCoreCalls() string {
-	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d",
+	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d",
 		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls,
-		d.posterConversationsCalls, d.conversationMembersCalls)
+		d.posterConversationsCalls, d.conversationMembersCalls, d.topicUsageCalls)
 }
 
 // baseDeps builds the always-non-nil handler closures shared by both the
@@ -199,6 +202,14 @@ func (d *enforcementDeps) baseDeps() Deps {
 				return d.conversationMembers(ctx, req)
 			}
 			return &core.ConversationMembersPage{Results: []core.ConversationMember{}}, nil
+		},
+		TopicUsage: func(ctx context.Context, req core.TopicRequest) (core.TopicUsageResult, error) {
+			d.topicUsageCalls++
+			d.topicUsageReqs = append(d.topicUsageReqs, req)
+			if d.topicUsage != nil {
+				return d.topicUsage(ctx, req)
+			}
+			return core.TopicUsageResult{}, nil
 		},
 	}
 }
@@ -454,6 +465,32 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 			args:     map[string]any{"conversation": mcpTestConversationRef, "max_total": "100"},
 			property: string(core.PosterParamMaxTotal),
 		},
+		{
+			// A Topic tool's schema is checked in its own mode (topics.go):
+			// the property is named, never its value.
+			name:     "recall_topic_usage/unknown-property",
+			tool:     topicUsageToolName,
+			args:     map[string]any{"bogus": true},
+			property: "bogus",
+		},
+		{
+			name:     "recall_topic_usage/identity-argument",
+			tool:     topicUsageToolName,
+			args:     map[string]any{"owner": mcpTestPosterID, "caller": mcpTestPosterIDOther},
+			property: "caller",
+		},
+		{
+			name:     "recall_topic_usage/owner-number",
+			tool:     topicUsageToolName,
+			args:     map[string]any{"owner": 7},
+			property: "owner",
+		},
+		{
+			name:     "recall_topic_usage/intent-boolean",
+			tool:     topicUsageToolName,
+			args:     map[string]any{"intent": true},
+			property: "intent",
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -532,6 +569,9 @@ func TestMCPEnforcement_EnumViolationRejectedAtBoundary(t *testing.T) {
 //     start rejecting the legitimate browse path),
 //   - recall_poster_list with no arguments and with every fresh parameter
 //     (all of its parameters are optional), and
+//   - recall_topic_usage with absent arguments, {}, every parameter and
+//     present-but-empty strings (a supplied empty owner is valid at the
+//     schema), and
 //   - recall_poster_get with a well-formed poster_id, and
 //   - recall_poster_lookup with every fresh parameter, and with a cursor
 //     alone (name is required only on a fresh lookup, which the handler,
@@ -570,6 +610,29 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 			t.Fatalf("QueryFunc invoked %d times on valid browse; want 1", rec.queryCalls)
 		}
 	})
+
+	topicUsage := []struct {
+		name string
+		args map[string]any
+	}{
+		{"recall_topic_usage/absent-arguments", nil},
+		{"recall_topic_usage/empty-object", map[string]any{}},
+		{"recall_topic_usage/every-parameter", map[string]any{"owner": mcpTestPosterID, "intent": "check my usage"}},
+		{"recall_topic_usage/empty-strings-are-valid", map[string]any{"owner": "", "intent": ""}},
+	}
+	for _, tc := range topicUsage {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			res := callTool(t, session, topicUsageToolName, tc.args)
+			if res.IsError {
+				t.Fatalf("valid recall_topic_usage must succeed; got IsError=true payload=%s", textOfResult(res))
+			}
+			if rec.topicUsageCalls != 1 || rec.coreCalls() != 1 {
+				t.Fatalf("TopicUsageFunc invoked %d times on a valid call (all closures: %s); want exactly its own, once",
+					rec.topicUsageCalls, rec.describeCoreCalls())
+			}
+		})
+	}
 
 	posterList := []struct {
 		name string

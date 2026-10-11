@@ -1520,7 +1520,13 @@ covers the mark and the refusal order). In a connector deployment:
 - the poster reads (`recall poster list|get|lookup`,
   `recall_poster_list|get|lookup`) keep working and return the same records
   to every caller, whatever it declares (see
-  [Privacy and limits](#3b-privacy-and-limits)).
+  [Privacy and limits](#3b-privacy-and-limits));
+- the Topic commands (`recall topic usage`, `recall_topic_usage`) identify
+  the caller as an owner or admin in enforced and disabled mode and without
+  `visibility.yaml` alike, and any other caller gets
+  `accepted caller identity required`. They resolve the deployment
+  read-only and never set the mark: a Topic call alone does not make a state
+  directory a connector deployment.
 
 Removing `connectors.yaml` never returns the directory to open mode. With
 instance data in the database, a missing file is the config problem above;
@@ -1626,11 +1632,12 @@ ingest.
 ### Poster records are not private
 
 Poster existence, poster IDs, names, name history and the bot and gone flags
-are not private. Visibility protects only message content and conversation
-membership. Anyone who can reach recall, through the CLI on this host or
-through the MCP surface, can enumerate every poster of every connector
-instance, read each poster's name history and find posters by any name they
-have been seen under, with `recall poster list`, `recall poster get` and
+are not private: visibility protects only message content and conversation
+membership, and Topics are private to their owner. Topics are readable,
+modifiable and deletable by admin. Anyone who can reach recall, through the
+CLI on this host or through the MCP surface, can enumerate every poster of
+every connector instance, read each poster's name history and find posters by
+any name they have been seen under, with `recall poster list`, `recall poster get` and
 `recall poster lookup` (or `recall_poster_list`, `recall_poster_get` and
 `recall_poster_lookup`). Every caller gets the same poster records, whatever
 it declares: a caller with no declaration, one refused for message reads, and
@@ -1712,8 +1719,9 @@ a bot that declares its own poster ID sees only the conversations it is a
 member of, so one bot's sessions do not stumble on another's conversations.
 It is not a defence against a hostile bot. recall trusts the declaration it
 is given, so a process that can choose its own declaration, or read the
-operator's config, can claim another poster's identity and read what that
-poster sees. Keep each bot's entry in a scope only that bot loads (see
+operator's config, can claim another poster's identity, read what that
+poster sees, and read, write and delete that poster's Topics. Keep each bot's
+entry in a scope only that bot loads (see
 [Bot onboarding](#3e-bot-onboarding)), and give recall's MCP surface only to
 programs you would trust with that access.
 
@@ -1826,9 +1834,9 @@ recall supervise restart serve
 - `recall serve`, at start, in a connector deployment, and again each time a
   Slack connector instance authenticates (to read its `token_key`).
 - `recall query`, `recall annotate`, `recall status`,
-  `recall poster conversations` and `recall conversation members`, on every
-  invocation, in a connector deployment or under a
-  [config problem](#invalid-or-missing-file).
+  `recall poster conversations`, `recall conversation members` and
+  `recall topic usage`, on every invocation, in a connector deployment or
+  under a [config problem](#invalid-or-missing-file).
 - `recall secrets check-exposure`, the one documented exception, in any
   deployment (see [Secrets-exposure check](#secrets-exposure-check)).
 
@@ -1937,7 +1945,15 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
 The value never appears on a command line, on screen or in your shell
 history, and the variable is set only in that one `recall` process. The same
 form works for `recall annotate`, `recall status`,
-`recall poster conversations` and `recall conversation members`.
+`recall poster conversations`, `recall conversation members` and
+`recall topic usage`. Admin names the bot whose Topics it reads with
+`--owner`:
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+  recall topic usage --principal-env ADMIN_CALLER --owner work:U0EXAMPLE01 --state-dir <serve.state_dir>
+```
 
 Never give the admin secret with `--principal`: a command line is visible to
 every process on the host (`ps`), and the secret would sit in that process's
@@ -1954,6 +1970,8 @@ whether it resembled the admin secret. What it gets depends on the command:
   an enforced connector deployment with `visibility.yaml` present.
 - `recall annotate` refuses it with `admin caller required`.
 - `recall status` never refuses; it shows `caller: not_recognized`.
+- `recall topic usage` refuses it with `accepted caller identity required`,
+  in every deployment state.
 
 If a correct value is refused, check that status shows
 `admin secret: present`.
@@ -2915,6 +2933,10 @@ With an invalid file:
   1, before it writes anything. Under the supervisor, serve is relaunched
   under the restart backoff until the file is fixed (see
   [Relaunch and adoption](#relaunch-and-adoption)).
+- Every `recall topic` command fails the same way: it prints the one line
+  on stderr, exits 1 and prints nothing on stdout. It reads the file on
+  every call, right after it parses its arguments and before it reads
+  anything else (the database included).
 - `recall status` and every other command behave exactly as without the
   file; status does not report it.
 - The check reads only the file: it never needs the embedder, so serve
@@ -2930,6 +2952,8 @@ recall supervise restart serve
 ```
 
 The new caps (or, after a deletion, the defaults) take effect at that start.
+A `recall topic` command reads the file afresh on each call, so it shows an
+edit, or a deletion, on its next invocation without a restart.
 
 ---
 
@@ -4486,12 +4510,17 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_FAKE_CHARGED_FAILURE_MARKER` | `RECALL_EMBEDDER=fake` | Non-empty substring | Fails any embed call holding an input that contains it, as a malformed embedder answer. |
 | `RECALL_FAKE_INJECTION_RELEASE_FILE` | `RECALL_EMBEDDER=fake` | File path | Once a file exists at this path, both markers stop for good and marked inputs embed normally. |
 | `RECALL_EMBED_GATE_LOG` | `recall serve`, any embedder tier | File path | Serve appends one line to this file for each embed batch its embedder gate admitted, written when the batch's embed call returns, and one for each embedding stretch's start or end. A path that cannot be written gets no lines, and serve runs as normal. It changes nothing else. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
 
 The fake tier is described in
 [Embedder tier selection](#embedder-tier-selection); the full rules for the
-`RECALL_FAKE_*` variables are in the `internal/embed/fake` package comment, and
+`RECALL_FAKE_*` variables are in the `internal/embed/fake` package comment,
 those for `RECALL_EMBED_GATE_LOG`, its line format included, are in the
-`internal/embedgate` package comment.
+`internal/embedgate` package comment, and those for `RECALL_TOPIC_TX_LOG`,
+its line format included, are in the comments of
+`internal/store/topic_txrecord.go`, and those for `RECALL_TOPIC_LEASE_TTL_MS`
+are in the comments of `internal/store/topic_lease.go`.
 
 ---
 
@@ -4597,8 +4626,9 @@ RECALL_QUERY_LOG="maybe": unknown value (want "on" or "off")
 ```
 
 `recall serve` fails this at startup and exits non-zero; a one-shot
-`recall query` fails it at invocation. In neither case does the query path
-proceed with a misconfigured audit knob.
+`recall query` fails it at invocation, and so does a one-shot
+`recall topic` command, after an invalid `topics.yaml`. In none of these cases
+does the command proceed with a misconfigured audit knob.
 
 A log-write failure never affects a query response: the served page and error
 are returned unchanged, and at most one diagnostic line is written to the
@@ -4651,7 +4681,7 @@ per-surface semantics:
 | `surface` | text | Exactly `cli` or `mcp` — never `rest` or `direct`. |
 | `rejection_class` | text | One of the closed five-value set below. |
 | `tool_name` | text, nullable | SQL NULL on CLI rows. On MCP rows, the verbatim attempted tool name — including a hallucinated name the caller invented for an unregistered tool. For an unknown tool the name is the only part of the call recorded: `raw_input` is `{}`. |
-| `raw_input` | text | CLI: the post-binary argv as a JSON array of strings, with every `--principal` value replaced by `[redacted]` (`--principal`, `[redacted]` and `--principal=[redacted]`); `--principal-env` and the variable name it was given are kept as typed. A rejection that names an unknown command, or an unknown subcommand under a recognized group, keeps argv only up to and including that name: `recall --principal work:U0EXAMPLE01 topik add "Example Person" "likes tea"` is stored as `["--principal","[redacted]","topik"]`. Every other CLI rejection keeps its full argv. MCP: for `mcp_schema` and `mcp_handler`, the verbatim raw tool-call arguments JSON; an MCP call with no arguments is stored as the literal `{}` (two bytes, no coercion to `""` or `null`). For `mcp_dispatch` (an unknown tool) it is always `{}`, whatever arguments the call carried: a call of `recall_topic_ad` with an argument object is stored as `{}`. No declared caller value is stored on either surface: the MCP header is never recorded. |
+| `raw_input` | text | CLI: the post-binary argv as a JSON array of strings, with every `--principal` value replaced by `[redacted]` (`--principal`, `[redacted]` and `--principal=[redacted]`); `--principal-env` and the variable name it was given are kept as typed. A rejection that names an unknown command, or an unknown subcommand under a recognized group, keeps argv only up to and including that name: `recall --principal work:U0EXAMPLE01 topik add "Example Person" "likes tea"` is stored as `["--principal","[redacted]","topik"]`. A rejection of a `recall topic` command keeps only recall's own names: the command path, the flag names it defines and `--`, with every other token, a `--principal-env` variable name and every `--state-dir` value included, stored as `[redacted]`; an unknown subcommand under `topic` is stored as `["topic","[redacted]"]`, and `recall topic usage --owner work:U0EXAMPLE01 --bogus` as `["topic","usage","--owner","[redacted]","[redacted]"]`. Every other CLI rejection keeps its full argv. MCP: for `mcp_schema` and `mcp_handler`, the verbatim raw tool-call arguments JSON, except for a Topic tool (see `mcp_schema` below); an MCP call with no arguments is stored as the literal `{}` (two bytes, no coercion to `""` or `null`). For `mcp_dispatch` (an unknown tool) it is always `{}`, whatever arguments the call carried: a call of `recall_topic_ad` with an argument object is stored as `{}`. No declared caller value is stored on either surface: the MCP header is never recorded. |
 | `error_text` | text | The exact caller-facing rejection text. CLI: the message after the `recall: ` prefix. MCP: the tool-error `TextContent`, or — for a dispatch rejection — the JSON-RPC error message. One exception: when a CLI rejection names an unknown command or subcommand and cobra reported a flag error, the stored text is the fixed form `unknown command "<name>" for "<command path>"`, so nothing typed after the name is stored; stderr still shows the flag error. |
 
 **The closed five-class set.** `rejection_class` is one of exactly these five,
@@ -4665,7 +4695,11 @@ value exists and no class is ever derived from error prose:
 - `mcp_dispatch` — an unknown or hallucinated tool name, rejected at the MCP
   receiving middleware before any handler was selected. The row keeps the
   name and `{}`, never the arguments.
-- `mcp_schema` — a known tool whose arguments failed schema validation.
+- `mcp_schema` — a known tool whose arguments failed schema validation. For
+  `recall_topic_usage` the row keeps the argument object's property names with
+  every value stored as `[redacted]` (the placeholder alone when the arguments
+  are not an object), so `{"owner":"work:U0EXAMPLE01","bogus":1}` is stored as
+  `{"owner":"[redacted]","bogus":"[redacted]"}`.
 - `mcp_handler` — a handler-level validation rejection, after schema validation
   but before the core call.
 
@@ -4673,7 +4707,11 @@ The [caller refusals](../reference/surfaces.md#caller-refusals)
 (`visibility config missing`, `caller identity missing`,
 `caller not recognized`) and config-problem refusals of a connector
 deployment are not rejections: they write no
-`invocation_log` row. Both caller-flag rejections (both flags given, or a
+`invocation_log` row. The Topic refusals (`accepted caller identity required`,
+`admin caller required`, the owner texts and `database unavailable`) are not
+rejections either, and only a Topic tier-1 rejection (a CLI parse failure or
+an MCP schema failure) writes a row; no `mcp_handler` row is written for a
+Topic tool. Both caller-flag rejections (both flags given, or a
 flag on `recall serve`, `recall supervise` or `recall secrets`) are
 `cli_validation` rows.
 
@@ -4735,7 +4773,9 @@ gates `query_log` — see [The switch](#the-switch). There is no separate knob:
 
 **Privacy implication.** A rejection of an unknown command, subcommand or
 tool keeps only the name: the CLI row stops its argv at that name, and the MCP
-row stores `{}` in place of the arguments. Every other row stores the caller's
+row stores `{}` in place of the arguments. A Topic rejection never stores
+argument text: its CLI row keeps only recall's own names and its MCP row only
+property names. Every other row stores the caller's
 raw input verbatim in cleartext in the state directory: the post-binary argv
 (with `--principal` values redacted) for a CLI rejection, and the raw tool-call
 arguments for an `mcp_schema` or `mcp_handler` rejection, alongside the

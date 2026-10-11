@@ -60,11 +60,14 @@ package testkit
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/store"
@@ -236,4 +239,15 @@ func prepareStatusTemplate(tb testing.TB) *matrixTemplate {
 		tb.Fatalf("testkit: status fixture: read prepared state directory: %v", err)
 	}
 	return &matrixTemplate{files: files, source: source, items: items, adminOnly: adminOnly, preparedAt: freshAt}
+}
+
+// WaitIngestReasonPrefix polls serve's status (as admin) until the ingest
+// path is not operational with a reason starting with prefix, up to
+// MatrixWaitTimeout, and returns the status that satisfied it. Serve must
+// be running.
+func (d *MatrixDeployment) WaitIngestReasonPrefix(tb testing.TB, ctx context.Context, prefix string) availability.Status {
+	tb.Helper()
+	return d.waitStatus(tb, ctx, fmt.Sprintf("ingest not operational with reason %q", prefix), func(st availability.Status) bool {
+		return st.Ingest.State == availability.StateNotOperational && strings.HasPrefix(st.Ingest.Reason, prefix)
+	})
 }

@@ -458,6 +458,18 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   see every conversation and the upgrade progress in `recall status`, and to
   annotate. The admin secret
   never goes on the command line, so never use `--principal` for it.
+- Topics: `recall topic usage` and `recall_topic_usage` read a bot's own Topic
+  usage and limits. A bot sees only its own Topics. Admin must name one bot
+  with `--owner` (MCP `owner`). Every caller that is neither an accepted bot
+  nor admin, and every call in open mode, gets
+  `accepted caller identity required`.
+
+  ```
+  recall topic usage --principal work:U0EXAMPLE01
+  f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+  ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+    recall topic usage --principal-env ADMIN_CALLER --owner work:U0EXAMPLE01
+  ```
 
 ## Privacy and limits
 
@@ -465,16 +477,18 @@ Poster records are not private: poster existence, IDs, names, name history and
 the bot and gone flags are returned to every caller alike by `recall poster
 list`, `recall poster get`, `recall poster lookup` and their MCP tools,
 whatever the caller declares, and visibility protects only message content and
-conversation membership: `recall poster conversations` and
-`recall conversation members` answer only within the caller's visible
-conversations.
+conversation membership: `recall poster conversations` and `recall
+conversation members` answer only within the caller's visible conversations.
+Topics are private to their owner, and readable, modifiable and deletable by
+admin.
 
 In a connector deployment each declared bot sees only the conversations it is
 a member of. This prevents inadvertent cross-bot visibility; it is not a
 defence against a hostile bot. recall trusts the declaration it is given, so a
 process that can choose its own declaration or read the operator's config can
-claim another bot's identity and read what that bot sees. Give each bot its
-own MCP entry, in a config scope only that bot loads.
+claim another bot's identity and read what that bot sees, and read, write and
+delete that bot's Topics. Give each bot its own MCP entry, in a config scope
+only that bot loads.
 
 `recall poster lookup` ranks names as they are when each page is served, so
 paging through a lookup with `--cursor` can skip or repeat a poster whose

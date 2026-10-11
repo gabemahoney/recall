@@ -1,0 +1,438 @@
+package testkit
+
+// Self-test of topic_txlog.go: the readers, every check and the per-test
+// hook, over fabricated records and file lines. The test-review guide allows
+// this meta-test because the checks are harness code complex enough to have
+// bugs of their own (SR-17.4). Every limit is the store's exported constant;
+// an over-limit count is the constant plus one.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+var txlogBase = time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+// txOf builds a committed record of kind, with the batch and visible-commit
+// flags the store derives from the kind.
+func txOf(kind store.TopicTxKind, stmts ...store.TopicStmt) store.TopicTxStats {
+	return store.TopicTxStats{
+		Kind: kind, Batch: kind.IsBatch(), VisibleCommit: kind.IsVisibleCommit(),
+		Began: txlogBase, Ended: txlogBase.Add(time.Millisecond), Committed: true, Statements: stmts,
+	}
+}
+
+func rows(table store.TopicTable, kind store.TopicStmtKind, n int64) store.TopicStmt {
+	return store.TopicStmt{Table: table, Kind: kind, Rows: n}
+}
+
+func vecStmt(kind store.TopicStmtKind, form store.TopicVectorForm, n int64) store.TopicStmt {
+	return store.TopicStmt{Table: store.TopicTableVectors, Kind: kind, Form: form, Rows: n}
+}
+
+func bookRows(what store.TopicBookkeeping, n int64) store.TopicStmt {
+	return store.TopicStmt{Table: store.TopicTableBookkeeping, Bookkeeping: what, Kind: store.TopicStmtUpdate, Rows: n}
+}
+
+func withRemoved(rec store.TopicTxStats, n int64) store.TopicTxStats {
+	rec.VectorsRemoved = n
+	return rec
+}
+
+func withChunks(rec store.TopicTxStats, cs ...store.TopicChunkDelete) store.TopicTxStats {
+	rec.ChunkDeletes = cs
+	return rec
+}
+
+func withCompaction(rec store.TopicTxStats, slots, valid int64) store.TopicTxStats {
+	rec.Compaction = &store.TopicCompaction{SourceChunkID: 1, PartitionSlots: slots, PartitionValidVectors: valid}
+	return rec
+}
+
+func rolledBack(rec store.TopicTxStats) store.TopicTxStats {
+	rec.Committed = false
+	return rec
+}
+
+func chunkDelStmts() []store.TopicStmt {
+	return []store.TopicStmt{vecStmt(store.TopicStmtDelete, store.TopicVectorChunkDelete, 2)}
+}
+
+// ruleOf returns the one rule err names, or "" for nil.
+func ruleOf(t *testing.T, err error) string {
+	t.Helper()
+	vs := TopicTxViolations(err)
+	if err == nil {
+		return ""
+	}
+	if len(vs) != 1 {
+		t.Fatalf("error %v holds %d violations, want exactly one", err, len(vs))
+	}
+	if !strings.Contains(err.Error(), vs[0].Rule) {
+		t.Errorf("error %q does not name its rule %q", err, vs[0].Rule)
+	}
+	return vs[0].Rule
+}
+
+func TestTopicTxLogChecks_Limits(t *testing.T) {
+	const pass = ""
+	valid := int64(store.TopicChunkSlots)
+	atThreshold := int64(store.TopicCompactionFactor*float64(valid) + store.TopicCompactionAllowance)
+	oneChunk := store.TopicChunkDelete{ChunkID: 1, ValidSlots: 0, NewestChunkID: 2}
+	cases := []struct {
+		name string
+		rec  store.TopicTxStats
+		want string
+	}{
+		// The demo-item-3 inputs and the other failures.
+		{"budget plus one rows in one table", txOf(store.TopicTxVisibleCommit,
+			rows(store.TopicTableValues, store.TopicStmtInsert, store.TopicRowBudget+1)), TopicRuleRowBudget},
+		{"budget plus one rows across the three counted tables", txOf(store.TopicTxVisibleCommit,
+			rows(store.TopicTableValues, store.TopicStmtInsert, store.TopicRowBudget/2),
+			rows(store.TopicTableValueIndex, store.TopicStmtInsert, store.TopicRowBudget/2),
+			vecStmt(store.TopicStmtInsert, store.TopicVectorInsert, 1)), TopicRuleRowBudget},
+		{"a key-set vector delete", txOf(store.TopicTxVectorPass,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorOther, 3)), TopicRulePointDelete},
+		{"a partition-filter vector delete", txOf(store.TopicTxCleanup,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorOther, 1)), TopicRulePointDelete},
+		{"a vector delete declaring the insert form", txOf(store.TopicTxCleanup,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorInsert, 1)), TopicRulePointDelete},
+		{"cap plus one vectors removed", withRemoved(txOf(store.TopicTxVectorPass,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicVectorCap+1), TopicRuleVectorCap},
+		{"inline limit plus one in a visible commit", withRemoved(txOf(store.TopicTxVisibleCommit,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicInlineVectorLimit+1), TopicRuleInlineLimit},
+		{"inline limit plus one in a publish (batch and visible commit)", withRemoved(txOf(store.TopicTxPublish,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicInlineVectorLimit+1), TopicRuleInlineLimit},
+		{"inline limit plus one in a compaction batch", withRemoved(withCompaction(txOf(store.TopicTxCompaction,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), atThreshold+1, valid), store.TopicInlineVectorLimit+1), TopicRuleInlineLimit},
+		{"a chunk deletion of a chunk with a valid slot", withChunks(txOf(store.TopicTxChunkDeletion, chunkDelStmts()...),
+			store.TopicChunkDelete{ChunkID: 1, ValidSlots: 1, NewestChunkID: 2}), TopicRuleChunkDeletion},
+		{"a chunk deletion of a newest chunk", withChunks(txOf(store.TopicTxChunkDeletion, chunkDelStmts()...),
+			store.TopicChunkDelete{ChunkID: 2, ValidSlots: 0, NewestChunkID: 2}), TopicRuleChunkDeletion},
+		{"two chunk deletions in one transaction", withChunks(txOf(store.TopicTxChunkDeletion, chunkDelStmts()...),
+			oneChunk, store.TopicChunkDelete{ChunkID: 3, ValidSlots: 0, NewestChunkID: 4}), TopicRuleChunkDeletion},
+		{"a chunk-id delete with no recorded chunk facts", txOf(store.TopicTxChunkDeletion, chunkDelStmts()...), TopicRuleChunkDeletion},
+		{"a compaction at the threshold, not over it", withCompaction(txOf(store.TopicTxCompaction,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), atThreshold, valid), TopicRuleCompaction},
+		{"a compaction batch that changed something with no partition facts", txOf(store.TopicTxCompaction,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), TopicRuleCompaction},
+		{"two deletes on one table in one batch", txOf(store.TopicTxCleanup,
+			rows(store.TopicTableValues, store.TopicStmtDelete, 1), rows(store.TopicTableValues, store.TopicStmtDelete, 1)), TopicRuleOneSetStatement},
+		{"an update and a delete on one table in one batch", txOf(store.TopicTxCleanup,
+			rows(store.TopicTableValueIndex, store.TopicStmtUpdate, 1), rows(store.TopicTableValueIndex, store.TopicStmtDelete, 1)), TopicRuleOneSetStatement},
+		{"a hold over the limit", func() store.TopicTxStats {
+			r := txOf(store.TopicTxVisibleCommit)
+			r.LockHold = store.TopicHoldLimit + time.Nanosecond
+			return r
+		}(), TopicRuleLockHold},
+
+		// Each limit exactly, and what is outside the rules.
+		{"exactly the budget", txOf(store.TopicTxVisibleCommit,
+			rows(store.TopicTableValues, store.TopicStmtInsert, store.TopicRowBudget/2),
+			rows(store.TopicTableValueIndex, store.TopicStmtInsert, store.TopicRowBudget/2)), pass},
+		{"many inserts on one table", txOf(store.TopicTxCleanup,
+			rows(store.TopicTableValues, store.TopicStmtInsert, 1), rows(store.TopicTableValues, store.TopicStmtInsert, 1),
+			rows(store.TopicTableValues, store.TopicStmtInsert, 1)), pass},
+		{"key-index and bookkeeping rows outside the budget", txOf(store.TopicTxVisibleCommit,
+			rows(store.TopicTableValues, store.TopicStmtInsert, store.TopicRowBudget),
+			rows(store.TopicTableKeyIndex, store.TopicStmtInsert, store.TopicRowBudget),
+			bookRows(store.TopicBookKey, store.TopicRowBudget), bookRows(store.TopicBookTopic, 2)), pass},
+		{"exactly the cap", withRemoved(txOf(store.TopicTxVectorPass,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicVectorCap), pass},
+		{"point deletes beside inserts on the vector table in one batch", txOf(store.TopicTxWorker,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1), vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1),
+			vecStmt(store.TopicStmtInsert, store.TopicVectorInsert, 1)), pass},
+		{"exactly the inline limit in a visible commit", withRemoved(txOf(store.TopicTxVisibleCommit,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicInlineVectorLimit), pass},
+		{"exactly the inline limit in a compaction batch", withRemoved(withCompaction(txOf(store.TopicTxCompaction,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), atThreshold+1, valid), store.TopicInlineVectorLimit), pass},
+		{"more than the inline limit outside a visible commit", withRemoved(txOf(store.TopicTxCleanup,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicInlineVectorLimit+1), pass},
+		{"a chunk deletion of an empty older chunk", withChunks(txOf(store.TopicTxChunkDeletion, chunkDelStmts()...), oneChunk), pass},
+		{"a compaction one slot over the threshold", withCompaction(txOf(store.TopicTxCompaction,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), atThreshold+1, valid), pass},
+		{"a compaction batch that found nothing to do", txOf(store.TopicTxCompaction), pass},
+		{"a compaction batch that only recorded its spacing end", txOf(store.TopicTxCompaction,
+			bookRows(store.TopicBookBatchSpacing, 1)), pass},
+		{"a key document deleted and another rewritten in one batch", txOf(store.TopicTxPublish,
+			rows(store.TopicTableKeyIndex, store.TopicStmtDelete, 1), rows(store.TopicTableKeyIndex, store.TopicStmtDelete, 1),
+			rows(store.TopicTableKeyIndex, store.TopicStmtUpdate, 1)), pass},
+		{"two deletes on one table outside a batch", txOf(store.TopicTxVisibleCommit,
+			rows(store.TopicTableValues, store.TopicStmtDelete, 1), rows(store.TopicTableValues, store.TopicStmtDelete, 1)), pass},
+		{"exactly the hold limit", func() store.TopicTxStats {
+			r := txOf(store.TopicTxVisibleCommit)
+			r.LockHold = store.TopicHoldLimit
+			return r
+		}(), pass},
+		{"a refused over-budget attempt that rolled back", rolledBack(txOf(store.TopicTxSeeding,
+			rows(store.TopicTableVectors, store.TopicStmtInsert, store.TopicRowBudget+1))), pass},
+		{"a refused over-cap attempt that rolled back", rolledBack(withRemoved(txOf(store.TopicTxVectorPass,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicVectorCap+1)), pass},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recs := []store.TopicTxStats{tc.rec}
+			err := errors.Join(CheckTopicTxLimits(recs), CheckTopicTxHolds(recs))
+			if got := ruleOf(t, err); got != tc.want {
+				t.Fatalf("checks named rule %q (err %v), want %q", got, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("a violation names its transaction", func(t *testing.T) {
+		err := CheckTopicTxLimits([]store.TopicTxStats{txOf(store.TopicTxVisibleCommit),
+			withRemoved(txOf(store.TopicTxPublish), store.TopicInlineVectorLimit+1)})
+		if err == nil || !strings.Contains(err.Error(), "transaction 1") || !strings.Contains(err.Error(), string(store.TopicTxPublish)) {
+			t.Fatalf("error %v, want it to name transaction 1 and kind %q", err, store.TopicTxPublish)
+		}
+	})
+}
+
+// batchAt builds a committed batch that began at began and recorded end as
+// its spacing end, ending (releasing the lock) after commitLag.
+func batchAt(began, end time.Time, commitLag time.Duration) store.TopicTxStats {
+	r := txOf(store.TopicTxCleanup, bookRows(store.TopicBookBatchSpacing, 1))
+	r.Began, r.SpacingEnd, r.Ended = began, end, end.Add(commitLag)
+	return r
+}
+
+func TestTopicTxLogChecks_Spacing(t *testing.T) {
+	first := batchAt(txlogBase, txlogBase.Add(10*time.Millisecond), 0)
+	next := func(gap time.Duration) store.TopicTxStats {
+		b := first.SpacingEnd.Add(gap)
+		return batchAt(b, b.Add(5*time.Millisecond), 0)
+	}
+	single := txOf(store.TopicTxVisibleCommit)
+	single.Began = first.SpacingEnd.Add(time.Millisecond)
+	seed := txOf(store.TopicTxSeeding)
+	seed.Began = first.SpacingEnd.Add(time.Millisecond)
+	early := txOf(store.TopicTxCleanup)
+	early.EarlyAttempt, early.Committed, early.Began = true, false, first.SpacingEnd.Add(time.Millisecond)
+	aborted := rolledBack(txOf(store.TopicTxCleanup, bookRows(store.TopicBookBatchSpacing, 1)))
+	aborted.Began = first.SpacingEnd.Add(time.Millisecond)
+
+	cases := []struct {
+		name string
+		recs []store.TopicTxStats
+		want string
+	}{
+		{"a gap of the spacing minus 1 ms", []store.TopicTxStats{first, next(store.TopicBatchSpacing - time.Millisecond)}, TopicRuleBatchSpacing},
+		{"a gap of the spacing", []store.TopicTxStats{first, next(store.TopicBatchSpacing)}, ""},
+		{"a gap over the spacing", []store.TopicTxStats{first, next(2 * store.TopicBatchSpacing)}, ""},
+		{"records out of order are ordered by begin first", []store.TopicTxStats{next(store.TopicBatchSpacing - time.Millisecond), first}, TopicRuleBatchSpacing},
+		{"a single-transaction write right after a batch", []store.TopicTxStats{first, single, next(store.TopicBatchSpacing)}, ""},
+		{"seeding right after a batch", []store.TopicTxStats{first, seed, next(store.TopicBatchSpacing)}, ""},
+		{"an early attempt inside the gap", []store.TopicTxStats{first, early, next(store.TopicBatchSpacing)}, ""},
+		{"a rolled-back batch inside the gap", []store.TopicTxStats{first, aborted, next(store.TopicBatchSpacing)}, ""},
+		{"a publish is a batch", []store.TopicTxStats{first, func() store.TopicTxStats {
+			p := next(store.TopicBatchSpacing - time.Millisecond)
+			p.Kind, p.VisibleCommit = store.TopicTxPublish, true
+			return p
+		}()}, TopicRuleBatchSpacing},
+		{"a batch measured from its recorded end, not its commit", []store.TopicTxStats{
+			batchAt(txlogBase, txlogBase.Add(10*time.Millisecond), 40*time.Millisecond), next(store.TopicBatchSpacing)}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ruleOf(t, CheckTopicTxSpacing(tc.recs)); got != tc.want {
+				t.Fatalf("spacing check named rule %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("only the short pair of three is reported", func(t *testing.T) {
+		second := next(store.TopicBatchSpacing)
+		third := batchAt(second.SpacingEnd.Add(store.TopicBatchSpacing-time.Millisecond), second.SpacingEnd.Add(store.TopicBatchSpacing+time.Second), 0)
+		if vs := TopicTxViolations(CheckTopicTxSpacing([]store.TopicTxStats{first, second, third})); len(vs) != 1 {
+			t.Fatalf("%d violations, want 1", len(vs))
+		}
+	})
+
+	t.Run("the commit-time gap is reported and never checked", func(t *testing.T) {
+		committedLate := batchAt(txlogBase, txlogBase.Add(10*time.Millisecond), 40*time.Millisecond)
+		n := next(store.TopicBatchSpacing)
+		gaps := TopicTxCommitGaps([]store.TopicTxStats{n, committedLate})
+		want := n.Began.Sub(committedLate.Ended)
+		if len(gaps) != 1 || gaps[0] != want || want >= store.TopicBatchSpacing {
+			t.Fatalf("commit gaps %v, want [%v] (under the spacing, and still no violation)", gaps, want)
+		}
+		if err := CheckTopicTxSpacing([]store.TopicTxStats{committedLate, n}); err != nil {
+			t.Fatalf("spacing from the recorded end failed: %v", err)
+		}
+	})
+}
+
+func marshalLines(t *testing.T, recs ...store.TopicTxStats) string {
+	t.Helper()
+	var b strings.Builder
+	for _, r := range recs {
+		line, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func writeLog(t *testing.T, name, text string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	return p
+}
+
+func TestTopicTxLogReaders(t *testing.T) {
+	a := withChunks(txOf(store.TopicTxChunkDeletion, chunkDelStmts()...), store.TopicChunkDelete{ChunkID: 1, NewestChunkID: 2})
+	b := withCompaction(txOf(store.TopicTxCompaction, bookRows(store.TopicBookBatchSpacing, 1)), 3, 2)
+	b.SpacingEnd = txlogBase.Add(2 * time.Millisecond)
+	c := txOf(store.TopicTxSeeding)
+	c.Statements = nil
+	a.Began = txlogBase.Add(time.Second)
+	b.Began = txlogBase.Add(3 * time.Second)
+	c.Began = txlogBase.Add(2 * time.Second)
+
+	t.Run("a file round-trips every field", func(t *testing.T) {
+		got, err := ReadTopicTxLog(writeLog(t, "one.jsonl", marshalLines(t, a, b)))
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if len(got) != 2 || !got[0].Began.Equal(a.Began) || got[0].ChunkDeletes[0] != a.ChunkDeletes[0] ||
+			got[1].Compaction == nil || *got[1].Compaction != *b.Compaction || !got[1].SpacingEnd.Equal(b.SpacingEnd) ||
+			len(got[1].Statements) != 1 || got[1].Statements[0] != b.Statements[0] {
+			t.Fatalf("round-trip lost fields: %+v", got)
+		}
+	})
+	t.Run("a null statement list and an empty file parse", func(t *testing.T) {
+		if got, err := ReadTopicTxLog(writeLog(t, "c.jsonl", marshalLines(t, c))); err != nil || len(got) != 1 || len(got[0].Statements) != 0 {
+			t.Fatalf("null statements: %v, %+v", err, got)
+		}
+		if got, err := ReadTopicTxLog(writeLog(t, "empty.jsonl", "")); err != nil || len(got) != 0 {
+			t.Fatalf("empty file: %v, %+v", err, got)
+		}
+	})
+	t.Run("files from two writers merge ordered by begin time", func(t *testing.T) {
+		p1 := writeLog(t, "w1.jsonl", marshalLines(t, a, b))
+		p2 := writeLog(t, "w2.jsonl", marshalLines(t, c))
+		got, err := ReadTopicTxLogs(p1, p2)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		kinds := []store.TopicTxKind{got[0].Kind, got[1].Kind, got[2].Kind}
+		if want := []store.TopicTxKind{a.Kind, c.Kind, b.Kind}; len(got) != 3 || !slices.Equal(kinds, want) {
+			t.Fatalf("merged kinds %v, want %v", kinds, want)
+		}
+	})
+	t.Run("an unparseable line is an error naming the file and the line", func(t *testing.T) {
+		p := writeLog(t, "bad.jsonl", marshalLines(t, a)+"{not json}\n")
+		_, err := ReadTopicTxLogs(p)
+		if err == nil || !strings.Contains(err.Error(), p) || !strings.Contains(err.Error(), "line 2") {
+			t.Fatalf("error %v, want it to name %s and line 2", err, p)
+		}
+	})
+	t.Run("an unknown field, a torn last line and a missing file are errors", func(t *testing.T) {
+		for name, text := range map[string]string{
+			"unknown.jsonl": `{"kind":"seeding","extra":1}` + "\n",
+			"torn.jsonl":    strings.TrimSuffix(marshalLines(t, a), "\n"),
+			"two.jsonl":     `{"kind":"seeding"}{"kind":"seeding"}` + "\n",
+		} {
+			if _, err := ReadTopicTxLog(writeLog(t, name, text)); err == nil || !strings.Contains(err.Error(), "line 1") {
+				t.Errorf("%s: error %v, want one naming line 1", name, err)
+			}
+		}
+		if _, err := ReadTopicTxLog(filepath.Join(t.TempDir(), "absent.jsonl")); err == nil {
+			t.Error("a missing file was not an error")
+		}
+	})
+}
+
+// fakeTB captures what the hook reports, so the hook is tested without
+// failing the test that tests it.
+type fakeTB struct {
+	testing.TB
+	errs     []string
+	cleanups []func()
+}
+
+func (f *fakeTB) Helper()                           {}
+func (f *fakeTB) Cleanup(fn func())                 { f.cleanups = append(f.cleanups, fn) }
+func (f *fakeTB) Errorf(format string, args ...any) { f.errs = append(f.errs, format) }
+func (f *fakeTB) runCleanups() {
+	for _, fn := range slices.Backward(f.cleanups) {
+		fn()
+	}
+}
+
+func TestRecordTopicTx_FailsTheTestOnAViolation(t *testing.T) {
+	t.Run("a violating record fails the test at cleanup", func(t *testing.T) {
+		tb := &fakeTB{TB: t}
+		r := newTopicTxRecorder(tb)
+		r.add(txOf(store.TopicTxVisibleCommit))
+		r.add(withRemoved(txOf(store.TopicTxVisibleCommit), store.TopicInlineVectorLimit+1))
+		if len(r.Records()) != 2 {
+			t.Fatalf("recorder holds %d records, want 2", len(r.Records()))
+		}
+		tb.runCleanups()
+		if len(tb.errs) != 1 {
+			t.Fatalf("the hook reported %d errors at cleanup, want 1", len(tb.errs))
+		}
+	})
+	t.Run("holds and spacing are not the hook's rules", func(t *testing.T) {
+		tb := &fakeTB{TB: t}
+		r := newTopicTxRecorder(tb)
+		slow := batchAt(txlogBase, txlogBase.Add(time.Millisecond), 0)
+		slow.LockHold = store.TopicHoldLimit + time.Second
+		r.add(slow)
+		r.add(batchAt(txlogBase.Add(2*time.Millisecond), txlogBase.Add(3*time.Millisecond), 0))
+		tb.runCleanups()
+		if len(tb.errs) != 0 {
+			t.Fatalf("the hook failed a long hold or a short gap: %v", tb.errs)
+		}
+	})
+	t.Run("a store handle's transactions reach the recorder", func(t *testing.T) {
+		ctx := context.Background()
+		s, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		tb := &fakeTB{TB: t}
+		r := RecordTopicTx(tb, s)
+		res, err := s.TestOnlySeedTopicValues(ctx, store.TopicSeed{
+			Owner:  JSONLPosterID(JSONLBotOne),
+			Keys:   []store.TopicSeedKey{TopicStoreKeys[0]},
+			Values: seedValuesOf(TopicStoreValues(2, TopicStoreValueMinSize)),
+		})
+		if err != nil {
+			t.Fatalf("seed values: %v", err)
+		}
+		got := r.Records()
+		if len(got) != len(res.Transactions) || len(got) == 0 || got[0].Kind != store.TopicTxSeeding {
+			t.Fatalf("recorder holds %d records of %v, want the seed's %d seeding transactions", len(got), got, len(res.Transactions))
+		}
+		tb.runCleanups()
+		if len(tb.errs) != 0 {
+			t.Fatalf("the hook failed a clean seed: %v", tb.errs)
+		}
+	})
+}
+
+func seedValuesOf(vals [][]byte) []store.TopicSeedValue {
+	out := make([]store.TopicSeedValue, len(vals))
+	for i, v := range vals {
+		out[i] = store.TopicSeedValue{Bytes: v}
+	}
+	return out
+}

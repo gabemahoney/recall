@@ -262,8 +262,10 @@ or disabled (an invalid file that says `enforce: false` included), and:
   `-wal`/`-shm` files, [ingester.md §1h](ingester.md#instance-names-are-permanent)).
   Serve's `topics.yaml` check runs right after this evaluation, also
   before anything is written, but it is not part of the read gate: an
-  invalid `topics.yaml` is never a config error here, no other command
-  reads the file, and status never reports it
+  invalid `topics.yaml` is never a config error here, no command reads
+  the file except serve and the Topic commands (which load it on every
+  call, [topics.md §7](topics.md#7-the-cli-binding)), and status never
+  reports it
   ([setup.md §3g](../operator/setup.md#3g-topicsyaml)).
 - **CLI `query` and the membership reads** refuse with that text, for
   every caller, admin included (step 1 below). CLI `annotate` refuses
@@ -502,11 +504,13 @@ persistent pre-run hook is used.
 ## 2b. Caller resolution and the visible set
 
 Both are in [`internal/core`](../../internal/core/caller_resolution.go)
-and run only at steps 5 and 6 of the refusal order (§2a), so only for
+and, for message reads, run only at steps 5 and 6 of the refusal order (§2a), so only for
 a non-admin declaration in an enforced connector deployment with
 `visibility.yaml` present. Caller-scoped status runs the same
 resolution, and in disabled mode too, where it only reports the
-identity (§9).
+identity (§9). The Topic caller classification applies the acceptance
+rule below, unchanged, outside this gate and builds no visible set
+([topics.md §1](topics.md#1-caller-identity)).
 
 ### Acceptance
 
@@ -869,7 +873,10 @@ delivers every visible envelope, and a budget one short ends with
 
 Annotate is the one message write, and it is admin only: bots are
 read-only on messages (what a bot wants to remember later belongs in
-Topics, a later feature). Both entry points (`Annotate`,
+Topics, which sit outside the message read gate: no visible set, no
+grants, denies or memberships; see [topics.md](topics.md) and the
+[Topics chapter](../reference/surfaces.md#topics) of the surface
+reference). Both entry points (`Annotate`,
 `AnnotateStateDir`) run the admin check,
 `core.Deployment.AuthorizeOperator`
 ([The admin check](#the-admin-check)), first of all, on every
@@ -1279,7 +1286,15 @@ they take no decision and read through the unrestricted zero value:
   which return no message-derived data and are
   open to every caller by design: they take no caller and no decision (see
   [Poster records](../reference/surfaces.md#poster-records)). The
-  membership reads beside them take a decision (§9a).
+  membership reads beside them take a decision (§9a);
+- the Topic caller classification (`Deployment.ClassifyTopicCaller` /
+  `ClassifyTopicCallerStateDir`, through `store.GetPoster` or
+  `store.WithReadOnlyRecords`) and the Topic usage read (`TopicUsage` /
+  `TopicUsageStateDir` → `store.Store.TopicUsage` /
+  `store.ReadTopicUsage`), which read poster records and Topic tables,
+  never messages. Topics are scoped by owner, not by message
+  visibility, and Topic calls never pass this gate
+  ([topics.md](topics.md)).
 
 ## 13. How it is verified
 

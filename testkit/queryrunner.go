@@ -1117,7 +1117,7 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 
 	// Full Deps bundle: the Query closure re-dispatches to core.QueryPage;
 	// the Annotate/Status/PosterList/PosterGet/PosterLookup/
-	// PosterConversations/ConversationMembers stubs are non-nil (the seam
+	// PosterConversations/ConversationMembers/TopicUsage stubs are non-nil (the seam
 	// never defaults them) but are never invoked by the recall_query path
 	// exercised here.
 	// Diagnostics goes to stderr so a core panic recovered by the MCP layer
@@ -1148,6 +1148,9 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		},
 		ConversationMembers: func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
 			return &core.ConversationMembersPage{Results: []core.ConversationMember{}}, nil
+		},
+		TopicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+			return core.TopicUsageResult{}, nil
 		},
 	}
 	session, closeFn, err := mcp.NewInProcess(ctx, deps)

@@ -123,7 +123,8 @@ type parsedStateDir struct {
 
 // rejectionRow is what a rejection's invocation-log row records, as
 // rejectionRowInput (principal.go) derives it from the parse: the argv,
-// --principal values redacted, and the error text.
+// --principal values redacted (for a Topic command, recall's own names
+// only, by the Topic keep-rule), and the error text.
 type rejectionRow struct {
 	args      []string
 	errorText string
@@ -142,8 +143,11 @@ type rejectionRow struct {
 // the root or an unknown subcommand of a group, whatever error cobra
 // reported (SR-13.3): argv is then cut after the unknown name, and a flag
 // error's message is replaced by a fixed unknown-command form
-// (rejectionRowInput). The state directory is still read from the whole
-// argv (rejectionStateDirFlag).
+// (rejectionRowInput). A rejection of a Topic command (the `topic`
+// subtree, topic.go) records instead argv with every token but recall's
+// own names replaced by the placeholder, and its printed fixed text
+// (rejectionRowInput's Topic keep-rule, topicRejectionArgs). The state
+// directory is still read from the whole argv (rejectionStateDirFlag).
 //
 // Exception: a rejection of a command carrying invocationLogExemptAnnotation
 // (the hidden install group and its helper, installvisibility.go) is never
@@ -192,7 +196,8 @@ func execute(args []string, stdout, stderr io.Writer) (int, classification) {
 // rejection records (rejectionRowInput, from the printed error text — the
 // message after the "recall: " prefix, the typed stamp's Error() being
 // byte-identical to the wrapped text — the resolved command and the marker's
-// flag-error state), what the parse left of --state-dir (parsedStateDirOf;
+// flag-error state; for a Topic command, the Topic keep-rule's argv and the
+// printed fixed text), what the parse left of --state-dir (parsedStateDirOf;
 // the value is threaded out of buildRootCmd's per-invocation rootFlags, never
 // process-global), and whether the command cobra resolved is exempt from the
 // funnel write (invocationLogExempt). It stays write-free; the funnel write
@@ -270,8 +275,20 @@ func parsedStateDirOf(cmd *cobra.Command, marker *invocationMarker, flags *rootF
 // at the root or an unknown subcommand of a group (SR-13.3), whatever error
 // cobra reported, argv is recorded only up to and including that name, and
 // a flag error's message is replaced by `unknown command "<name>" for
-// "<command path>"`, so no text typed after the name reaches the row. args
-// is the whole argv, read only for the state directory.
+// "<command path>"`, so no text typed after the name reaches the row.
+//
+// A rejection of a Topic command (SR-13.3) is recorded by the Topic
+// keep-rule (topicRejectionArgs, called from rejectionRowInput): argv read
+// as the parser reads it, keeping only recall's own names (the command
+// path, defined flag names where a flag can stand, `--`) and replacing
+// every other token with core.CallerPlaceholder; an unrecognized
+// subcommand under `topic` is recorded as `topic`, the placeholder and
+// nothing after it. Its error text is the printed fixed tier-1 text
+// (topic.go). Only tier-1 Topic rejections carry a class: every Topic
+// error from the state directory on (an invalid topics.yaml, an invalid
+// RECALL_QUERY_LOG, tiers 2 to 9) is unstamped and writes no row.
+//
+// args is the whole argv, read only for the state directory.
 //
 // The row goes to the caller's state dir (rejectionStateDirFlag): when the
 // invocation gave --state-dir, only ever the directory it names, never
@@ -549,6 +566,9 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newAnnotateCmd(flags, stdout, stderr))
 	root.AddCommand(newPosterCmd(flags, stdout, stderr))
 	root.AddCommand(newConversationCmd(flags, stdout, stderr))
+	// The topic group takes the marker for its own flag-error hook, which
+	// keeps the root hook's duties (topic.go).
+	root.AddCommand(newTopicCmd(flags, marker, stdout, stderr))
 	root.AddCommand(newServeCmd(flags, stdout, stderr))
 	root.AddCommand(newStatusCmd(flags, stdout, stderr))
 	root.AddCommand(newMCPStdioCmd(flags, stdout, stderr))

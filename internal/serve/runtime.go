@@ -147,6 +147,18 @@ type Runtime struct {
 	// annotate.
 	Deployment core.Deployment
 
+	// TopicsConfig is the topics.yaml snapshot serve loaded once, at
+	// start (the per-owner Topic caps). It is fixed for the process
+	// lifetime: an edit or a deletion takes effect at the next start. The
+	// MCP Topic closures (cmd/recall buildTopicUsageClosure) read it.
+	TopicsConfig config.TopicsConfig
+
+	// TopicDatabaseProbe is the database probe of the availability probes
+	// serve built, and only that probe: the one signal a Topic call
+	// consults (SR-7.2, SR-7.5). cmd/recall/serve.go sets it with
+	// Availability. Nil means no probe.
+	TopicDatabaseProbe core.TopicDatabaseProbe
+
 	// ingestSink is the canonical core-side ingest sink, built by
 	// SetSinkAvailability, which also binds its ingest-refusal gate
 	// (E15 D4). The connector scheduler emits through it

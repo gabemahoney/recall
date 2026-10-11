@@ -28,6 +28,14 @@ Concretely:
   CLI-only because it reads the secrets file) must be documented with
   rationale in [docs/reference/surfaces.md](../reference/surfaces.md), not
   left implicit.
+- Topic operations show the rule in two places. One description per
+  operation, defined once in core (`internal/core/topics_describe.go`), is
+  both the MCP tool description and the CLI command's long help. A Topic
+  error from tier 2 down is one catalogue text that renders bare on MCP
+  (no tool-name prefix, no request id) and as `recall: <text>` on the CLI.
+  The tier-1 texts (parse and schema) belong to each binding and are the
+  one permitted difference. The poster tools' privacy sentence is shared
+  the same way (`core.PosterNotPrivateSentence`).
 
 This generalizes the SR-7.1 principle documented in
 [docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
@@ -145,6 +153,25 @@ Invariants an engineer must preserve:
     and printed message. One function, `rejectionRowInput`
     (`cmd/recall/principal.go`), derives both columns from parse data,
     never from error prose.
+  - **The Topic keep-rule.** A rejection of any command under `recall
+    topic` is recorded by a separate rule, called from inside
+    `rejectionRowInput` ahead of the unknown-name reading, which never
+    applies under `topic`. The row keeps only recall's own names: the
+    command path, the names of flags the command or the root defines
+    (wherever a flag can stand), and `--`. Every other token becomes
+    `core.CallerPlaceholder`: positionals, every flag value (`--name=value`
+    keeps `--name=` and the placeholder), every token after `--`, an
+    undefined flag's value-position token, and any token the parse
+    cannot read as a name. An undefined flag never swallows a following
+    `--`. `--principal` and `--principal-env` values are therefore
+    placeholders too, the redaction above subsumed. An unrecognized
+    subcommand under `topic` records `topic`, one placeholder and nothing
+    after it, as the unknown-name rule cuts after an unknown name. The
+    error text is the printed fixed tier-1 text, never an argv token
+    (see [topics.md §7](topics.md#7-the-cli-binding)). Only tier-1 Topic
+    rejections write a row: an invalid `topics.yaml`, an invalid
+    `RECALL_QUERY_LOG` and tiers 2 to 9 are unstamped and write none, and
+    no command outside `topic` changes its row.
   - The MCP half of the same rule: an `mcp_dispatch` (unknown tool) row
     stores the attempted name as given and `{}`, whatever arguments the
     call carried. A call of `recall_topic_ad` with an argument object
@@ -152,8 +179,19 @@ Invariants an engineer must preserve:
     (`internal/mcp/middleware.go`) passes no argument bytes, and core's
     `buildInvocationLogRecord` stays the single point that turns empty raw
     input into `{}`. The error text and every caller-visible byte are
-    unchanged. `mcp_schema` and `mcp_handler` rows still store the
-    submitted arguments verbatim.
+    unchanged. For every tool except the Topic tools, `mcp_schema` and
+    `mcp_handler` rows still store the submitted arguments verbatim.
+  - **The MCP Topic rule.** A rejection of `recall_topic_usage` at the
+    schema check writes an `mcp_schema` row that keeps the argument
+    object's property names, in object order, and replaces every value
+    with `core.CallerPlaceholder`; arguments that are not an object
+    record the placeholder alone. The error text is the fixed schema text,
+    which names a property and a violation class and never a value. A
+    Topic tool writes no `mcp_handler` row at all, and as a registered
+    name no `mcp_dispatch` row. Like the CLI keep-rule above, the row
+    holds only recall's own names, never submitted text. Errors from
+    tier 2 down write no row on either surface. See
+    [topics.md §8](topics.md#8-the-mcp-binding).
   - The full column contract is the operator guide's
     [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract).
 - Serve never logs or records a request header.
@@ -250,6 +288,19 @@ actionable.
   directory, every `query_log`, `query_results` and `invocation_log` column,
   and the supervisor's and its children's output, logs, argv and
   environment. Add any new place a value could surface to that sweep.
+- Topic errors are fixed texts from one catalogue in core
+  (`internal/core/topics_errors.go`), one per call at the earliest tier.
+  `accepted caller identity required` is the one caller-identity
+  refusal, byte-identical whatever was declared (nothing, an unknown
+  poster ID, a wrong admin secret) and in every deployment state;
+  `admin caller required` answers any non-admin that supplies `owner`,
+  whatever its value; an admin call naming no owner gets `owner
+  required: name the bot whose Topics this admin call acts on`; and a
+  malformed `owner` gets `owner: not a well-formed caller identity`,
+  which never echoes the value. No Topic error text at any tier carries
+  submitted text (owner, key, alias, value, query, cursor or the
+  declaration), and store errors are dropped at the core boundary, not
+  wrapped into them. See [topics.md §3](topics.md#3-errors-and-tiers).
 - Recover panics only on the resident process's per-request path: the MCP
   tool handlers and rejection recorder (`internal/mcp/recover.go`) and the
   availability probe goroutines (`internal/availability/probes.go`, plus
@@ -428,8 +479,12 @@ every authentication of a Slack connector instance, which reads its
 [ingester.md §1k](ingester.md#1k-the-slack-connector)), and `recall query`,
 `recall annotate`, `recall status`, and the membership reads
 `recall poster conversations` and `recall conversation members` on every
-invocation. Under a deployment config error the same CLI commands
-still read it (serve refuses to start then). `recall poster list`,
+invocation, as does every `recall topic` command, after its read-only
+deployment resolution and before it classifies the caller. Under a
+deployment config error the same CLI commands still read it (serve
+refuses to start then). A rejected or insecure secret writes its one
+fixed line first on a Topic call's stderr, ahead of any refusal, and the
+call otherwise proceeds with admin disabled. `recall poster list`,
 `get` and `lookup` and `recall mcp-stdio` never read it. In open mode,
 and before the deployment resolves, nothing reads it, so open-mode
 output is unchanged. No other command reads it, with one documented
@@ -708,6 +763,95 @@ disk-full failure mid-run cascades into unrelated bots' work.
 With build artifacts in the stable dir, steady-state consumption is small and
 bounded, so this is a cheap safety net — not a routine necessity, and not a
 substitute for the stable-dir pattern above.
+
+---
+
+## Database notes: Topics
+
+Review-time rules for code that reads or writes the Topic tables. The
+store's design for them is in the doc comments of `internal/store/topic_*.go`
+(the transaction wrapper, the owner record, the lookups, batch spacing, the
+owner lease, the seeding entry point).
+
+### Why Topic transactions are bounded by design
+
+SQLite has one write lock. A Topic write that holds it for long delays every
+other writer, so Topic work is split into bounded transactions and never
+holds up message search. The bounds are constants in
+`internal/store/topic_txrecord.go` (and `topic_spacing.go` for the batch
+spacing), the only places they are defined: reuse them, never restate a
+figure.
+
+### The read bounds
+
+- **No Topic transaction scans a whole Topic or a whole owner.** Beyond
+  single-record reads, a Topic transaction or read snapshot reads at most
+  `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
+  stops and returns `ErrTopicReadBound`; the operation rolls back and runs
+  staged.
+- **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
+  `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
+  reads the entries of one hash under the owner, compares the bytes in Go
+  (a hash match is only a candidate) and counts every entry it reads against
+  the bound, matching or not. Flag any by-bytes read that bypasses
+  `topic_values_by_hash` or the counter, and any change to the hash function
+  (it invalidates every stored hash).
+- **Owner scoping is part of each statement,** never a filter applied after
+  the read.
+
+### The row budget
+
+- **A Topic transaction changes at most `TopicRowBudget` (1,000) rows** across
+  the value table, the owners' value indexes and the vector table. Two groups
+  of rows are outside the budget. The key-index rows (the Topics' key
+  documents) are the key-index table class. The bookkeeping rows are only the
+  kinds the transaction wrapper names (`TopicBookkeeping`): the owner and
+  Topic records, the stage and lease records, the embedding state, the
+  batch-spacing record and the owner-index creation. Flag a statement that
+  puts a budgeted row under a bookkeeping kind.
+- **The wrapper's refusal is a backstop.** A statement that passes the budget
+  fails with `ErrTopicRowBudget` and rolls back; code should size its batches
+  so it never fires.
+- **Every Topic test proves the budget from the transaction record.** The
+  record (`TopicTxStats`) lists each statement with its table class and rows,
+  and the per-test hook in `testkit/topic_txlog.go` fails the test on a
+  violation. Do not assert the budget from counts a test computes itself.
+
+### Batch spacing
+
+- **Topic batch transactions are 150 ms apart (`TopicBatchSpacing`), across
+  processes.** A batch transaction changes nothing unless the spacing has
+  passed since the previous batch's recorded end; an early attempt rolls back
+  and waits with the lock released. One record serves every owner.
+- **Why:** the busy handler re-polls a waiting writer at intervals of at most
+  100 ms, so a gap longer than that gives every waiting writer, a message
+  query's query-log write included, a try at the write lock between Topic
+  batches. The premise is pinned to the linked SQLite runtime and bindings
+  versions by a store test: a bump of either must re-verify the interval
+  before the pin is updated.
+- **Single-transaction writes and seeding are unspaced.** `runTopicTx` sends
+  exactly the batch kinds through the spacing runner, so a new batch kind
+  needs no wiring of its own and a non-batch kind never waits. Flag a batch
+  write that opens its own transaction around the wrapper.
+- **Time and waiting go through the store's seams.** The spacing reads
+  `Store.now` and waits through the store's sleep seam, and lease expiry
+  reads `Store.now` too, so a test steps the fake `Clock` and never sleeps
+  for real.
+
+Details are in the doc comments of `internal/store/topic_spacing.go` and
+`internal/store/topic_txrecord.go`.
+
+### vec0 deletes
+
+Vector rows are deleted by primary key only: one prepared point delete per
+derived key (`DELETE FROM topic_vectors WHERE vector_key = ?`). Flag any
+vector delete by a key set (`IN (...)`) or a partition filter, because vec0
+v0.1.6 answers those with a scan of the whole table whatever the set's size.
+The point delete carries no owner predicate; owner scoping comes from
+deriving the keys only from owner-scoped value reads, so do not flag its
+absence.
+A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
+catches a form that loses its index or point plan.
 
 ---
 

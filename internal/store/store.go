@@ -34,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
@@ -72,6 +73,21 @@ type Store struct {
 	// clock-of-record contract can extend here without churn). Nil means
 	// use time.Now UTC. See SetClock and Store.now.
 	clock Clock
+
+	// sleeper waits for the Topic batch-spacing runner (topic_spacing.go);
+	// nil means a real timer. It sits beside clock so a test that fakes
+	// the clock can fake the wait too. See Store.sleep.
+	sleeper sleepFunc
+
+	// txObserver is the in-process observer of Topic transaction records,
+	// nil when none is installed (topic_txrecord.go). txLog is the
+	// RECALL_TOPIC_TX_LOG file sink, nil when the seam is off.
+	txObserver atomic.Pointer[TopicTxObserver]
+	txLog      *topicTxLog
+
+	// leaseTTL is the owner lease period RECALL_TOPIC_LEASE_TTL_MS set at
+	// Open; zero means the default (topic_lease.go).
+	leaseTTL time.Duration
 }
 
 // Clock is the time source used by write paths that need attached-at,
@@ -80,8 +96,13 @@ type Store struct {
 // first surface that had to be deterministic under test. Pending-enqueue
 // now also routes through this injectable clock — enqueuePendingTx stamps
 // its zero-value fallback via s.now() rather than reaching for time.Now
-// directly. Broader adoption (routing every timestamp through this clock)
-// continues as callers need it.
+// directly. Topic batch spacing (topic_spacing.go) is another consumer:
+// the recorded batch end, the comparison with it and the wait it
+// computes are all on this clock, and the Topic transaction record's
+// times too. Topic owner-lease expiry (topic_lease.go) is a third: the
+// expiry a take or renewal records and every comparison with it use this
+// clock. Broader adoption (routing every timestamp through this
+// clock) continues as callers need it.
 type Clock func() time.Time
 
 // SetClock installs a deterministic time source on this Store. Passing
@@ -108,8 +129,10 @@ func (s *Store) DB() *sql.DB { return s.db }
 // Path returns the SQLite file path this Store was opened against.
 func (s *Store) Path() string { return s.dbPath }
 
-// Close closes the underlying database handle.
+// Close releases the RECALL_TOPIC_TX_LOG file, if the seam opened one,
+// and closes the underlying database handle.
 func (s *Store) Close() error {
+	s.txLog.close()
 	if s.db == nil {
 		return nil
 	}
@@ -184,7 +207,7 @@ func Open(stateDir string) (*Store, error) {
 		return nil, err
 	}
 
-	return &Store{db: db, dbPath: dbPath}, nil
+	return &Store{db: db, dbPath: dbPath, txLog: openTopicTxLog(), leaseTTL: leaseTTLFromEnv()}, nil
 }
 
 // lockContentionCodes are the SQLite result codes of lock contention,

@@ -20,8 +20,9 @@ package acceptance
 //
 // Not covered here: the refusal text of each problem class, the pass of a
 // valid or absent file, and that a refused start writes nothing
-// (cmd/recall/serve_startup_failure_test.go); that no other command reads
-// the file (cmd/recall/topicsconfig_other_commands_test.go).
+// (cmd/recall/serve_startup_failure_test.go); that no other command but the
+// Topic commands reads the file (cmd/recall/topicsconfig_other_commands_test.go,
+// cmd/recall/topic_order_test.go).
 
 import (
 	"context"

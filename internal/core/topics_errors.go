@@ -1,0 +1,209 @@
+package core
+
+// The Topic error catalogue and its tiers (SR-7.1 to SR-7.4, SR-1.2,
+// SR-1.4). Design: docs/architecture/topics.md §3.
+//
+// # One error per call, the earliest tier
+//
+// A refused Topic call reports exactly one error: the one of the earliest
+// tier that applies. Within a tier, parameters are checked in their
+// documented order (SR-5.1) and items by position, lowest first. The nine
+// tiers, in order:
+//
+//  1. parse and decode: CLI parsing (cobra and pflag, positional counts,
+//     the caller-flag rules, an empty --state-dir) and MCP argument decode
+//     and schema. These texts belong to the bindings and are not in this
+//     catalogue. On a one-shot CLI call three more errors follow tier 1
+//     and come before tier 2, in this order: an invalid topics.yaml, an
+//     invalid RECALL_QUERY_LOG, an unreadable --values-file or
+//     --aliases-file (SR-7.1). Their texts belong to the binding too;
+//  2. database unavailable (TopicTextDatabaseUnavailable);
+//  3. caller identity: the one caller-identity refusal (SR-1.2,
+//     RefusalAcceptedCallerIdentityRequired);
+//  4. admin targeting: admin-only use by a non-admin
+//     (TopicTextAdminCallerRequired) and an admin call that names no
+//     owner (TopicTextOwnerRequired) (SR-1.4); a non-admin presenting an
+//     admin-issued cursor joins with cursors (SR-9.4);
+//  5. argument validation, each operation's parameters in its documented
+//     order: cursor exclusivity first where a cursor is taken (SR-9.4),
+//     and the well-formed owner check (TopicTextOwnerMalformed) at
+//     `owner`'s position (for usage, the only rule);
+//  6. embedding backend unavailable (semantic and hybrid search only);
+//  7. the per-call limit, then the key and value (or alias) size caps by
+//     position, then the embedding bound (SR-4.4, SR-4.5);
+//  8. the key conflict and the last-key refusal (SR-5.6, SR-5.7);
+//  9. the caps: Topic, then value, then storage (SR-4.3).
+//
+// # Rendering
+//
+// Every text from tier 2 down is one constant here, identical on both
+// surfaces. A TopicError's Error() is exactly its text: no prefix, no
+// request id, no wrapping prose. MCP returns it bare as an isError tool
+// result; the CLI prints `recall: <text>` on stderr, exits 1 and writes
+// nothing to stdout. A TopicError carries no rejection class, so neither
+// the CLI funnel nor the MCP recorder writes an invocation_log row for it
+// (default-deny, rejectionclass.go, SR-13.3).
+//
+// Parameter names in texts are MCP property names (`owner`, `values`,
+// `max_total`), never CLI flag spellings; positions are written
+// `values[<i>]` and `aliases[<i>]`, 0-based.
+//
+// # What a text never holds
+//
+// No text holds submitted text: never an owner, key, alias, value, query
+// or cursor, never the caller's declaration, never another argv token.
+// So no text is formatted from caller-supplied text, and the catalogue's
+// texts here are constants. A refusal of the owner `work:U0EXAMPLE01`
+// reads the same as a refusal of any other value. The only formatted
+// parts later Epics add are numbers recall writes itself: positions and
+// figures such as a `k` value (SR-7.3).
+//
+// # Where later Epics add texts
+//
+// Each operation Epic appends its own texts to this catalogue, in tier
+// order: the key, alias and value rule texts (referencing
+// internal/topickey's constants) and the bound, per-call limit, conflict
+// and cap texts with add; the `k`, `max_total`, cursor and `owners` texts
+// with get, list and owners; the search texts and tier 6 with search.
+// Each text is defined once, here, and every description quoting it
+// (topics_describe.go) uses the constant.
+
+import (
+	"errors"
+
+	"github.com/gabemahoney/recall/internal/availability"
+)
+
+// TopicTier is a Topic error's tier, 1 to 9 (SR-7.2). A lower tier is
+// reported first.
+type TopicTier int
+
+// The nine Topic error tiers, in report order.
+const (
+	// TopicTierParse: CLI parse and MCP decode and schema (bindings
+	// only; no catalogue text).
+	TopicTierParse TopicTier = 1
+
+	// TopicTierDatabase: database unavailable.
+	TopicTierDatabase TopicTier = 2
+
+	// TopicTierIdentity: the caller-identity refusal.
+	TopicTierIdentity TopicTier = 3
+
+	// TopicTierAdmin: admin-only use by a non-admin, an admin call with no
+	// owner, an admin-issued cursor presented by a non-admin.
+	TopicTierAdmin TopicTier = 4
+
+	// TopicTierValidation: argument validation.
+	TopicTierValidation TopicTier = 5
+
+	// TopicTierEmbedder: embedding backend unavailable (semantic and
+	// hybrid search).
+	TopicTierEmbedder TopicTier = 6
+
+	// TopicTierLimit: the per-call limit, the key and value (or alias)
+	// size caps, the embedding bound.
+	TopicTierLimit TopicTier = 7
+
+	// TopicTierConflict: the key conflict and the last-key refusal.
+	TopicTierConflict TopicTier = 8
+
+	// TopicTierCap: the Topic, value and storage caps.
+	TopicTierCap TopicTier = 9
+)
+
+// The Topic error texts of tiers 2 to 5 this Epic's operation needs.
+// Later operation Epics append theirs (see the file comment).
+const (
+	// TopicTextDatabaseUnavailable (tier 2): the database cannot be
+	// opened or read, or a database operation of the call failed. Exactly
+	// the availability reason text, with no timeout suffix.
+	TopicTextDatabaseUnavailable = availability.ReasonDatabaseUnavailable
+
+	// TopicTextAdminCallerRequired (tier 4): a non-admin call supplied the
+	// admin-only `owner` parameter, whatever its value (the empty string
+	// and the caller's own identity included). The operator-command
+	// refusal text, reused.
+	TopicTextAdminCallerRequired = RefusalAdminCallerRequired
+
+	// TopicTextOwnerRequired (tier 4): an admin call that names no owner.
+	TopicTextOwnerRequired = "owner required: name the bot whose Topics this admin call acts on"
+
+	// TopicTextOwnerMalformed (tier 5): an admin's `owner` is not a
+	// well-formed poster ID (ident.ParsePosterID), the empty string and
+	// the admin secret included. The value is never echoed.
+	TopicTextOwnerMalformed = "owner: not a well-formed caller identity"
+)
+
+// The tier-3 text is RefusalAcceptedCallerIdentityRequired, beside the
+// personas refusal texts (access.go).
+
+// TopicError is a refused Topic call's one error: a tier and a fixed
+// catalogue text. Error() is exactly the text. Only this package builds
+// one, from the catalogue, so no TopicError ever holds submitted text.
+type TopicError struct {
+	tier TopicTier
+	text string
+}
+
+// Error returns the catalogue text, exactly.
+func (e *TopicError) Error() string { return e.text }
+
+// Tier returns the error's tier.
+func (e *TopicError) Tier() TopicTier { return e.tier }
+
+// Text returns the catalogue text (the same as Error()).
+func (e *TopicError) Text() string { return e.text }
+
+// Is reports whether target is a TopicError with the same tier and text,
+// so errors.Is matches a catalogue entry (ErrTopicDatabaseUnavailable and
+// the others) by value, through any wrapping.
+func (e *TopicError) Is(target error) bool {
+	var t *TopicError
+	if !errors.As(target, &t) || t == nil {
+		return false
+	}
+	return e.tier == t.tier && e.text == t.text
+}
+
+// Unwrap returns ErrTopicRefused, so errors.Is(err, ErrTopicRefused)
+// holds for every Topic error.
+func (e *TopicError) Unwrap() error { return ErrTopicRefused }
+
+// ErrTopicRefused is the sentinel every TopicError unwraps to. Its text
+// is never rendered: surfaces render the TopicError's own text.
+var ErrTopicRefused = errors.New("recall: Topic call refused")
+
+// newTopicError is the one constructor: tier and a catalogue text.
+func newTopicError(tier TopicTier, text string) *TopicError {
+	return &TopicError{tier: tier, text: text}
+}
+
+// The catalogue's errors. Each call site returns these values (or an
+// equal one from newTopicError); errors.Is compares by tier and text.
+var (
+	// ErrTopicDatabaseUnavailable is the tier-2 error.
+	ErrTopicDatabaseUnavailable = newTopicError(TopicTierDatabase, TopicTextDatabaseUnavailable)
+
+	// ErrTopicCallerIdentityRequired is the tier-3 error.
+	ErrTopicCallerIdentityRequired = newTopicError(TopicTierIdentity, RefusalAcceptedCallerIdentityRequired)
+
+	// ErrTopicAdminCallerRequired is the tier-4 admin-only refusal.
+	ErrTopicAdminCallerRequired = newTopicError(TopicTierAdmin, TopicTextAdminCallerRequired)
+
+	// ErrTopicOwnerRequired is the tier-4 missing-owner refusal.
+	ErrTopicOwnerRequired = newTopicError(TopicTierAdmin, TopicTextOwnerRequired)
+
+	// ErrTopicOwnerMalformed is the tier-5 well-formedness error.
+	ErrTopicOwnerMalformed = newTopicError(TopicTierValidation, TopicTextOwnerMalformed)
+)
+
+// TopicErrorTier returns the tier of the TopicError err is or wraps, and
+// false when err holds none.
+func TopicErrorTier(err error) (TopicTier, bool) {
+	var te *TopicError
+	if !errors.As(err, &te) || te == nil {
+		return 0, false
+	}
+	return te.tier, true
+}

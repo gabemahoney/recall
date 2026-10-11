@@ -1,0 +1,468 @@
+package testkit
+
+// The Topic transaction record's readers, checks and per-test hook (SR-17.3,
+// SR-17.4, SR-17.6, part). The record itself, its limits and the rules the
+// checks apply are the store's: see the comments of
+// internal/store/topic_txrecord.go (the record, the row budget, the vector
+// cap, the inline vector limit, the lock hold) and
+// internal/store/topic_spacing.go (batch spacing). Every limit here is one
+// of the store's exported constants; this file restates none of them.
+//
+// Readers: the record in process comes through the store's observer
+// (RecordTopicTx); the record of a process that ran with
+// store.TopicTxLogEnvVar set comes from its file (ReadTopicTxLog), and the
+// files of several processes merge by begin time (ReadTopicTxLogs).
+//
+// Checks: each CheckTopicTx* function returns nil or a *TopicTxViolation
+// naming its rule. A rolled-back transaction changed nothing, and the store
+// refuses an over-limit transaction by rolling it back, so the limit checks
+// that count what a transaction changed (the row budget, the vector cap, the
+// inline limit, the chunk rules) judge committed transactions only; the
+// point form and the one-set-statement rule judge every transaction that ran
+// statements. CheckTopicTxLimits runs the set every Topic test process must
+// pass (the per-test hook); holds and spacing are asserted only where a test
+// measures them, because an untagged test asserts no latency bound.
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// The rules a TopicTxViolation names.
+const (
+	TopicRuleRowBudget       = "row budget"
+	TopicRuleOneSetStatement = "one set statement per table per batch"
+	TopicRulePointDelete     = "vector point-delete form"
+	TopicRuleVectorCap       = "vector cap"
+	TopicRuleInlineLimit     = "inline vector limit"
+	TopicRuleChunkDeletion   = "chunk deletion"
+	TopicRuleCompaction      = "compaction threshold"
+	TopicRuleLockHold        = "write-lock hold"
+	TopicRuleBatchSpacing    = "batch spacing"
+)
+
+// TopicTxViolation is a record that breaks a rule. The text names the rule
+// and carries counts and times only, never Topic text.
+type TopicTxViolation struct {
+	Rule   string
+	Detail string
+}
+
+// Error implements error.
+func (v *TopicTxViolation) Error() string { return v.Rule + ": " + v.Detail }
+
+func violate(rule, format string, args ...any) error {
+	return &TopicTxViolation{Rule: rule, Detail: fmt.Sprintf(format, args...)}
+}
+
+// TopicTxViolations lists the violations in err, however it was wrapped or
+// joined, in order.
+func TopicTxViolations(err error) []*TopicTxViolation {
+	if err == nil {
+		return nil
+	}
+	var out []*TopicTxViolation
+	if v, ok := err.(*TopicTxViolation); ok {
+		return append(out, v)
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, c := range e.Unwrap() {
+			out = append(out, TopicTxViolations(c)...)
+		}
+	case interface{ Unwrap() error }:
+		out = append(out, TopicTxViolations(e.Unwrap())...)
+	}
+	return out
+}
+
+// TopicStoreClockBase is the time a store test's fake Clock starts at.
+var TopicStoreClockBase = time.Date(2031, time.March, 4, 5, 6, 7, 0, time.UTC)
+
+// The module versions on which SR-8.1's busy-handler re-poll interval (at
+// most 100 ms, the premise of the 150 ms batch spacing) was verified: the
+// SQLite runtime and the sqlite-vec bindings that embed its WASM build. A
+// store test pins the versions the binary links to these.
+const (
+	TopicBusyHandlerRuntimeModule  = "github.com/ncruces/go-sqlite3"
+	TopicBusyHandlerRuntimeVersion = "v0.20.0"
+	TopicBusyHandlerBindingsModule = "github.com/asg017/sqlite-vec-go-bindings"
+	TopicBusyHandlerBindingsVer    = "v0.1.6"
+)
+
+// ---------------------------------------------------------------------
+// Readers
+// ---------------------------------------------------------------------
+
+// ParseTopicTxLog decodes a RECALL_TOPIC_TX_LOG stream: one JSON object per
+// line, each ending in a newline. name labels errors. A line that does not
+// decode as a record (unknown fields included), or a last line without its
+// newline, is an error naming name and the line number.
+func ParseTopicTxLog(name string, r io.Reader) ([]store.TopicTxStats, error) {
+	br := bufio.NewReader(r)
+	var out []store.TopicTxStats
+	for line := 1; ; line++ {
+		raw, err := br.ReadBytes('\n')
+		if len(raw) == 0 && errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("%s: line %d: %w", name, line, err)
+		}
+		if !bytes.HasSuffix(raw, []byte("\n")) {
+			return nil, fmt.Errorf("%s: line %d: incomplete line (no newline)", name, line)
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		var rec store.TopicTxStats
+		if err := dec.Decode(&rec); err != nil {
+			return nil, fmt.Errorf("%s: line %d: not a Topic transaction record: %w", name, line, err)
+		}
+		if dec.More() {
+			return nil, fmt.Errorf("%s: line %d: not a Topic transaction record: data after the object", name, line)
+		}
+		out = append(out, rec)
+	}
+}
+
+// ReadTopicTxLog reads one RECALL_TOPIC_TX_LOG file.
+func ReadTopicTxLog(path string) ([]store.TopicTxStats, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read Topic transaction log: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	return ParseTopicTxLog(path, f)
+}
+
+// ReadTopicTxLogs reads several files and merges their records ordered by
+// begin time (equal begins keep their file and line order).
+func ReadTopicTxLogs(paths ...string) ([]store.TopicTxStats, error) {
+	var all []store.TopicTxStats
+	for _, p := range paths {
+		recs, err := ReadTopicTxLog(p)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, recs...)
+	}
+	return SortTopicTxByBegin(all), nil
+}
+
+// SortTopicTxByBegin returns the records ordered by begin time, stably.
+func SortTopicTxByBegin(recs []store.TopicTxStats) []store.TopicTxStats {
+	out := slices.Clone(recs)
+	slices.SortStableFunc(out, func(a, b store.TopicTxStats) int { return a.Began.Compare(b.Began) })
+	return out
+}
+
+// ---------------------------------------------------------------------
+// Checks on one record
+// ---------------------------------------------------------------------
+
+// CheckTopicTxRowBudget fails a committed transaction that changed more
+// than store.TopicRowBudget rows in the value table, the value index and the
+// vector table (a chunk deletion's shadow rows too). Bookkeeping rows and
+// the key index's rows are outside the budget (SR-8.1). The sum is taken
+// here from the statements, not from the store's own BudgetRows, so the
+// check is independent of the store's backstop.
+func CheckTopicTxRowBudget(rec store.TopicTxStats) error {
+	rows := rec.Rows(store.TopicTableValues) + rec.Rows(store.TopicTableValueIndex) + rec.Rows(store.TopicTableVectors)
+	if rec.Committed && rows > store.TopicRowBudget {
+		return violate(TopicRuleRowBudget, "%d budgeted rows, limit %d", rows, store.TopicRowBudget)
+	}
+	return nil
+}
+
+// CheckTopicTxOneSetStatement fails a batch transaction that ran more than
+// one update or delete statement on a value or value-index table. Inserts,
+// bookkeeping, the vector table and the key index are exempt (a staged
+// merge's publish may delete one key document and rewrite another).
+func CheckTopicTxOneSetStatement(rec store.TopicTxStats) error {
+	if !rec.Batch {
+		return nil
+	}
+	counts := map[store.TopicTable]int{}
+	for _, st := range rec.Statements {
+		if st.Kind == store.TopicStmtInsert {
+			continue
+		}
+		switch st.Table {
+		case store.TopicTableValues, store.TopicTableValueIndex:
+			counts[st.Table]++
+		}
+	}
+	for _, table := range []store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex} {
+		if counts[table] > 1 {
+			return violate(TopicRuleOneSetStatement, "%d update or delete statements on table class %q", counts[table], table)
+		}
+	}
+	return nil
+}
+
+// CheckTopicTxPointDelete fails a vector-table delete that is not a delete by
+// primary key (or by chunk id, a chunk deletion's form): a key set, a
+// partition filter or any other form.
+func CheckTopicTxPointDelete(rec store.TopicTxStats) error {
+	for i, st := range rec.Statements {
+		if st.Table != store.TopicTableVectors || st.Kind != store.TopicStmtDelete {
+			continue
+		}
+		if st.Form != store.TopicVectorPointDelete && st.Form != store.TopicVectorChunkDelete {
+			return violate(TopicRulePointDelete, "statement %d deletes vectors in form %q", i, st.Form)
+		}
+	}
+	return nil
+}
+
+// CheckTopicTxVectorCap fails a committed transaction whose deletes removed
+// more than store.TopicVectorCap vectors.
+func CheckTopicTxVectorCap(rec store.TopicTxStats) error {
+	if rec.Committed && rec.VectorsRemoved > store.TopicVectorCap {
+		return violate(TopicRuleVectorCap, "%d vectors removed, limit %d", rec.VectorsRemoved, store.TopicVectorCap)
+	}
+	return nil
+}
+
+// CheckTopicTxInlineLimit fails a committed visible commit or compaction
+// batch whose deletes removed more than store.TopicInlineVectorLimit vectors.
+func CheckTopicTxInlineLimit(rec store.TopicTxStats) error {
+	if !rec.Committed || !(rec.VisibleCommit || rec.Kind == store.TopicTxCompaction) {
+		return nil
+	}
+	if rec.VectorsRemoved > store.TopicInlineVectorLimit {
+		return violate(TopicRuleInlineLimit, "%d vectors removed in a %s, limit %d",
+			rec.VectorsRemoved, rec.Kind, store.TopicInlineVectorLimit)
+	}
+	return nil
+}
+
+// CheckTopicTxChunkRules fails a committed transaction that deletes a chunk
+// other than as SR-8.4 allows: more than one per transaction, a chunk with a
+// valid slot, a partition's newest chunk, or a chunk-id delete with no
+// recorded chunk facts.
+func CheckTopicTxChunkRules(rec store.TopicTxStats) error {
+	if !rec.Committed {
+		return nil
+	}
+	hasChunkStmt := false
+	for _, st := range rec.Statements {
+		if st.Table == store.TopicTableVectors && st.Form == store.TopicVectorChunkDelete {
+			hasChunkStmt = true
+		}
+	}
+	if len(rec.ChunkDeletes) > 1 {
+		return violate(TopicRuleChunkDeletion, "%d chunks deleted in one transaction", len(rec.ChunkDeletes))
+	}
+	if hasChunkStmt && len(rec.ChunkDeletes) == 0 {
+		return violate(TopicRuleChunkDeletion, "a chunk-id delete with no recorded chunk facts")
+	}
+	for _, c := range rec.ChunkDeletes {
+		if c.ValidSlots != 0 {
+			return violate(TopicRuleChunkDeletion, "chunk %d deleted with %d valid slots", c.ChunkID, c.ValidSlots)
+		}
+		if c.ChunkID == c.NewestChunkID {
+			return violate(TopicRuleChunkDeletion, "chunk %d deleted is its partition's newest chunk", c.ChunkID)
+		}
+	}
+	return nil
+}
+
+// CheckTopicTxCompaction fails a committed compaction whose partition's
+// slots do not exceed store.TopicCompactionFactor times its valid vectors
+// plus store.TopicCompactionAllowance, and a committed compaction batch that
+// changed something without recording its partition facts.
+func CheckTopicTxCompaction(rec store.TopicTxStats) error {
+	if !rec.Committed {
+		return nil
+	}
+	c := rec.Compaction
+	if c == nil {
+		if rec.Kind == store.TopicTxCompaction && changesMoreThanSpacing(rec) {
+			return violate(TopicRuleCompaction, "a compaction batch with no recorded partition facts")
+		}
+		return nil
+	}
+	threshold := store.TopicCompactionFactor*float64(c.PartitionValidVectors) + store.TopicCompactionAllowance
+	if float64(c.PartitionSlots) <= threshold {
+		return violate(TopicRuleCompaction, "partition of %d slots and %d valid vectors is not over the threshold %.1f",
+			c.PartitionSlots, c.PartitionValidVectors, threshold)
+	}
+	return nil
+}
+
+// changesMoreThanSpacing reports whether the record ran any statement beyond
+// writing the batch-spacing record, which every committed batch does.
+func changesMoreThanSpacing(rec store.TopicTxStats) bool {
+	for _, st := range rec.Statements {
+		if st.Table != store.TopicTableBookkeeping || st.Bookkeeping != store.TopicBookBatchSpacing {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckTopicTxHold fails a transaction that held the write lock longer than
+// store.TopicHoldLimit.
+func CheckTopicTxHold(rec store.TopicTxStats) error {
+	if rec.LockHold > store.TopicHoldLimit {
+		return violate(TopicRuleLockHold, "held the write lock %s, limit %s", rec.LockHold, store.TopicHoldLimit)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------
+// Checks on a sequence of records
+// ---------------------------------------------------------------------
+
+// topicTxLimitChecks is the set the per-test hook applies.
+var topicTxLimitChecks = []func(store.TopicTxStats) error{
+	CheckTopicTxRowBudget,
+	CheckTopicTxOneSetStatement,
+	CheckTopicTxPointDelete,
+	CheckTopicTxVectorCap,
+	CheckTopicTxInlineLimit,
+	CheckTopicTxChunkRules,
+	CheckTopicTxCompaction,
+}
+
+func checkEach(recs []store.TopicTxStats, checks []func(store.TopicTxStats) error) error {
+	var errs []error
+	for i, rec := range recs {
+		for _, check := range checks {
+			if err := check(rec); err != nil {
+				errs = append(errs, fmt.Errorf("transaction %d (%s, began %s): %w",
+					i, rec.Kind, rec.Began.Format(time.RFC3339Nano), err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// CheckTopicTxLimits applies the row budget, one-set-statement, point-form,
+// vector cap, inline limit, chunk and compaction checks to every record: the
+// set SR-17.6 makes every Topic test fail on.
+func CheckTopicTxLimits(recs []store.TopicTxStats) error {
+	return checkEach(recs, topicTxLimitChecks)
+}
+
+// CheckTopicTxHolds applies the hold check to every record.
+func CheckTopicTxHolds(recs []store.TopicTxStats) error {
+	return checkEach(recs, []func(store.TopicTxStats) error{CheckTopicTxHold})
+}
+
+// spaced reports whether a record counts for spacing: a batch transaction
+// that committed and recorded its end. Early attempts, roll-backs,
+// single-transaction writes and seeding are neither batch ends nor batch
+// begins.
+func spaced(rec store.TopicTxStats) bool {
+	return rec.Batch && rec.Committed && !rec.EarlyAttempt && !rec.SpacingEnd.IsZero()
+}
+
+// CheckTopicTxSpacing fails each batch transaction that began less than
+// store.TopicBatchSpacing after the previous batch's recorded end. recs are
+// ordered by begin time first, so files merged from several processes may be
+// passed in any order.
+func CheckTopicTxSpacing(recs []store.TopicTxStats) error {
+	var errs []error
+	var prev *store.TopicTxStats
+	for _, rec := range SortTopicTxByBegin(recs) {
+		if !spaced(rec) {
+			continue
+		}
+		if prev != nil {
+			if gap := rec.Began.Sub(prev.SpacingEnd); gap < store.TopicBatchSpacing {
+				errs = append(errs, fmt.Errorf("transaction %s began %s: %w", rec.Kind, rec.Began.Format(time.RFC3339Nano),
+					violate(TopicRuleBatchSpacing, "began %s after the previous batch's recorded end (%s), least %s",
+						gap, prev.Kind, store.TopicBatchSpacing)))
+			}
+		}
+		cur := rec
+		prev = &cur
+	}
+	return errors.Join(errs...)
+}
+
+// TopicTxCommitGaps lists, for information only, the gap from each spaced
+// batch's commit (lock release) to the next spaced batch's begin, in begin
+// order. It is not checked: the spacing is measured from the recorded end.
+func TopicTxCommitGaps(recs []store.TopicTxStats) []time.Duration {
+	var gaps []time.Duration
+	var prev *store.TopicTxStats
+	for _, rec := range SortTopicTxByBegin(recs) {
+		if !spaced(rec) {
+			continue
+		}
+		if prev != nil {
+			gaps = append(gaps, rec.Began.Sub(prev.Ended))
+		}
+		cur := rec
+		prev = &cur
+	}
+	return gaps
+}
+
+// CheckTopicTxAll applies every check: the limits, the holds and the
+// spacing.
+func CheckTopicTxAll(recs []store.TopicTxStats) error {
+	return errors.Join(CheckTopicTxLimits(recs), CheckTopicTxHolds(recs), CheckTopicTxSpacing(recs))
+}
+
+// ---------------------------------------------------------------------
+// The per-test hook
+// ---------------------------------------------------------------------
+
+// TopicTxRecorder holds the Topic transaction records of one store handle
+// for a test.
+type TopicTxRecorder struct {
+	mu   sync.Mutex
+	recs []store.TopicTxStats
+}
+
+// Records returns a copy of the records so far, in the order the
+// transactions ended, early spacing attempts included.
+func (r *TopicTxRecorder) Records() []store.TopicTxStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.recs)
+}
+
+// RecordTopicTx records s's Topic transactions for the test and, at cleanup,
+// fails the test on any SR-17.6 violation (CheckTopicTxLimits). Holds and
+// spacing are not checked here. Install it once per store handle, right
+// after opening it; it replaces any observer the handle had.
+func RecordTopicTx(t testing.TB, s *store.Store) *TopicTxRecorder {
+	t.Helper()
+	r := newTopicTxRecorder(t)
+	s.SetTopicTxObserver(r.add)
+	return r
+}
+
+func (r *TopicTxRecorder) add(rec store.TopicTxStats) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recs = append(r.recs, rec)
+}
+
+// newTopicTxRecorder makes a recorder whose cleanup applies the limit checks
+// to what it holds.
+func newTopicTxRecorder(t testing.TB) *TopicTxRecorder {
+	r := &TopicTxRecorder{}
+	t.Cleanup(func() {
+		if err := CheckTopicTxLimits(r.Records()); err != nil {
+			t.Errorf("Topic transaction record check (SR-17.6): %v", err)
+		}
+	})
+	return r
+}

@@ -55,8 +55,9 @@ import (
 )
 
 // Unknown tool names this file sends. None is a member of toolNames.
-// mistypedTopicToolName stands for a bot mistyping a Topic tool (no Topic tool
-// is registered yet); mixedCaseQueryToolName differs from a registered name
+// mistypedTopicToolName stands for a bot mistyping a Topic tool name (the
+// Topic tool is registered under another name, so this one is unknown);
+// mixedCaseQueryToolName differs from a registered name
 // only in letter case, so the exact-match membership check treats it as
 // unknown and the row must keep the case as given.
 const (
@@ -507,4 +508,47 @@ func bytesEqual(a, b json.RawMessage) bool {
 		}
 	}
 	return true
+}
+
+// TestDispatchTopicToolRecordsNothing pins that the registered Topic tool is
+// never an mcp_dispatch row: a Go error under its name at the stub level
+// records nothing with the error returned unchanged, and through the real
+// in-process server a Topic call that succeeds or is refused by the closure
+// records no row of any class.
+func TestDispatchTopicToolRecordsNothing(t *testing.T) {
+	t.Run("stub/go-error-under-the-topic-name", func(t *testing.T) {
+		wrappedErr := errors.New("SDK-internal machinery error")
+		req := rawArgsRequest(topicUsageToolName, json.RawMessage(distinctiveArgs))
+		rec, _, gotErr := stubMiddlewareCall(methodCallTool, req, newStubResult(), wrappedErr)
+		if gotErr != wrappedErr {
+			t.Fatalf("error identity broken: got %v, want %v", gotErr, wrappedErr)
+		}
+		if len(rec.rows) != 0 {
+			t.Fatalf("Topic tool name + Go error recorded %d rows; want 0: %+v", len(rec.rows), rec.rows)
+		}
+	})
+
+	t.Run("real-server/success-and-refusal", func(t *testing.T) {
+		session, rec := newEnforcementSessionRecording(t)
+		ctx := context.Background()
+		call := func() *sdk.CallToolResult {
+			res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: topicUsageToolName, Arguments: json.RawMessage(`{}`)})
+			if err != nil {
+				t.Fatalf("Topic CallTool transport error: %v", err)
+			}
+			return res
+		}
+		if res := call(); res.IsError {
+			t.Fatalf("success call: IsError=true payload=%s", textOfResult(res))
+		}
+		rec.topicUsage = func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+			return core.TopicUsageResult{}, core.ErrTopicCallerIdentityRequired
+		}
+		if res := call(); !res.IsError || textOfResult(res) != core.ErrTopicCallerIdentityRequired.Text() {
+			t.Fatalf("refusal call: IsError=%v payload=%q; want the bare identity refusal", res.IsError, textOfResult(res))
+		}
+		if rec.rejectionCalls != 0 {
+			t.Fatalf("Topic success and closure refusal recorded %d rows; want 0: %+v", rec.rejectionCalls, rec.rejections)
+		}
+	})
 }

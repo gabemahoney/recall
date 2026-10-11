@@ -1382,3 +1382,30 @@ func TestMembershipCLI_HelpStatesCallerGate(t *testing.T) {
 		})
 	}
 }
+
+// posterPrivacyClausePS is the privacy clause every poster help copy
+// carries (SR-8.3, SR-15.2), pinned here as the one wording.
+const posterPrivacyClausePS = "visibility protects only message content and conversation membership, " +
+	"and Topics are private to their owner"
+
+// TestPosterCLI_HelpCarriesThePrivacyClause: the help of the poster group
+// and of list, get and lookup each state, exactly once, that visibility
+// protects only message content and conversation membership and that
+// Topics are private to their owner, in the same words.
+func TestPosterCLI_HelpCarriesThePrivacyClause(t *testing.T) {
+	isolate(t)
+	for _, args := range [][]string{{"poster"}, {"poster", "list"}, {"poster", "get"}, {"poster", "lookup"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			code, stdout, stderr := run(t, append(args, "--help")...)
+			if code != 0 {
+				t.Fatalf("recall %s --help: exit %d, stderr %q", strings.Join(args, " "), code, stderr)
+			}
+			if n := strings.Count(stdout, posterPrivacyClausePS); n != 1 {
+				t.Errorf("recall %s --help holds the privacy clause %d times, want once:\n%s", strings.Join(args, " "), n, stdout)
+			}
+			if n := strings.Count(stdout, "Topics are private to their owner"); n != 1 {
+				t.Errorf("recall %s --help says Topics are private %d times, want once", strings.Join(args, " "), n)
+			}
+		})
+	}
+}

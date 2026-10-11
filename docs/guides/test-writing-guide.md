@@ -1007,6 +1007,138 @@ binds or dials port 8080 or 8081.
   through a closure the parent built, or one used after a `t.Run` whose
   subtests are parallel; review checks those.
 
+### Topics
+
+Topic tests (`recall topic ...` and the `recall_topic_*` tools; the design
+is in [topics.md](../architecture/topics.md), section 9 lists the suites)
+follow the rules below. The `topics.yaml` fixture family and the Topic
+store query plans are covered by the bullets above; this section does not
+repeat them.
+
+- **Both surfaces go through `RunTopic` and `CheckTopicEquivalence`.**
+  `testkit/topicrunner.go` holds the runners. `TopicOperations` and
+  `TopicParamSpellings` are the one place a Topic command, tool or
+  parameter is spelled per surface; build every argv from them
+  (`TopicCommand`, `TopicGroupCommand`, `TopicFlag`, `TopicCLIArgs`).
+  `TopicRequest` is the surface-neutral request (a pointer field keeps an
+  absent parameter apart from an explicit empty one). `RunCLITopic` runs
+  the real binary with `--json`, `RunMCPTopic` calls the tool over serve's
+  Streamable HTTP, and `RunTopic` runs one request on both. A refusal is a
+  `TopicResult`, not a Go error. `CheckTopicEquivalence` compares the
+  results: the CLI's stdout minus its newline equals the MCP text, the
+  CLI's stderr after `recall: ` equals the MCP error text, and the one
+  extra thing allowed is a secrets reader's fixed admin-secret line, first
+  on stderr. A tier-1 MCP schema error compares by outcome only, because
+  its text is surface-specific by design. The launchers refuse a child
+  environment that could reach a live sidecar (`CheckSidecarEnv`) and
+  declare callers only as a `SurfaceCaller`, so a secret never reaches
+  argv.
+- **Other runners.** `RunMCPTopicRaw` sends exact argument bytes, for a
+  payload no Go map can carry (invalid UTF-8, a lone surrogate escape);
+  the raw builders in `testkit/topic_raw_args.go` assemble each escape
+  with an escape helper and are the only place such bytes are written.
+  `RunCLITopicHelp` reads a command's `--help` (compare it with the tool
+  description), `RunCLITopicTable` returns the table a person reads and
+  `ParseTopicUsageTable` parses it, and `TopicToolSchema` reads the
+  advertised input schema.
+- **Roster and matrix.** Each `testkit.CallerRosterEntry` carries its Topic
+  expectation per deployment state (`TopicExpectation`, over
+  `TopicDeploymentStates`: open, enforced, disabled, `visibility.yaml`
+  missing, config error, unresolved), computed from fixture constants, so a
+  test compares a row's outcome with the roster, never with a literal.
+  `MatrixDeployment.Topic` runs a request on both surfaces and `TopicOn` on
+  one, with roster callers and `Admin`.
+- **Seed usage with the usage-only owner seed.** `SeedTopicUsage`,
+  `SeedTopicUsageStateDir` and `SeedTopicUsageOwners`
+  (`testkit/topic_usage_seed.go`) give each fixture owner a distinct figure
+  set (`TopicUsageSeeds`: bot A, bot B and the accepted human), so reading
+  its own record differs from reading another's. The seed writes the
+  owner record's counters alone. Seed a served deployment through the
+  state-directory form, after serve started.
+- **The availability fixture is a connector deployment.** Start it with
+  `testkit.StartStatusDeployment`, never `testkit.Load`, which is open
+  mode, where every Topic call is refused. The chunker is down by default.
+  Call `MatrixDeployment.SeedUpgrade` after serve has started, since a row
+  present at start is cancelled. Run `recall query` as an accepted caller
+  or admin: in a connector deployment the caller gate runs before the
+  availability gate.
+- **Fixed choices.** Owners are the named fixture owners above and the
+  placeholder roster; refused callers are the roster's not-recognized
+  entries and an undeclared caller; deployments are the states of
+  `TopicDeploymentStates`; the database probe going down is tested where a
+  fault can be injected (serve's closure and the store), because the real
+  binary has no seam for it; a test that reads the invocation log starts
+  its deployment with `MatrixOptions.QueryLog`; every call and wait runs
+  under a bounded context.
+- **No literals outside `testkit/` (SR-17.6).** No Topic key, alias,
+  value, owner, size or limit literal in a test file: take them from the
+  testkit constants and generators, and use `testkit.TopicsConfig*` for
+  `topics.yaml`. Run-time values (an owner or flag name to prove an
+  absence from a log) come from a generator, never a constant. No inline
+  YAML or JSON. Waits poll an observable state under a deadline, never a
+  fixed sleep. A visibility-settings test keeps `human_callers` fixed,
+  since changing it changes who is accepted.
+- **Keep Topic fixtures apart** from `testkit/topic_summary_fixture.go`: a
+  Topic is unrelated to a chunk's `topic_summary`.
+- **Store tests seed through the `TestOnly` entry points.**
+  `Store.TestOnlySeedTopicValues` seeds values into a Topic, creating the
+  owner and Topic records as the production writers do;
+  `TestOnlySeedTopicVectors` writes vectors and records them on their value
+  rows, `TestOnlySeedUnrecordedTopicVectors` writes them and leaves the
+  value rows unchanged (replaced-model and stale vectors), and
+  `TestOnlyReseedTopicVectors` replaces a value's vector (churn). They are
+  test-only: no production code calls them. Forms and limits are in the
+  doc comment of `internal/store/topic_seed.go`.
+- **Store tests take placeholders from the `TopicStore*` fixtures** in
+  `testkit/topics_fixture.go` (`TopicStoreKeys`, `TopicStoreValues`,
+  `TopicStoreVector`, and the hash and derived-key golden tables), not from
+  literals.
+- **Every Topic store test installs the record hook.** Call
+  `testkit.RecordTopicTx(t, s)` right after opening the store (the
+  `topics_test.go` setup helper does). It records the store's Topic
+  transaction records (`store.TopicTxStats`) in process and, at cleanup,
+  fails the test on any violation of the limit checks (`CheckTopicTxLimits`,
+  the set `topicTxLimitChecks` in `testkit/topic_txlog.go` lists; SR-17.6);
+  assert nothing of the kind by hand. `testkit/topic_txlog.go` holds the checks
+  (`CheckTopicTx*`, `CheckTopicTxAll`), the readers for a
+  `RECALL_TOPIC_TX_LOG` file (`ReadTopicTxLog`, `ReadTopicTxLogs`) and a
+  test of each check over fabricated records. The hook does not check lock
+  holds or spacing; a test that wants them applies `CheckTopicTxHolds` or
+  `CheckTopicTxSpacing` to the records itself. The record's contents and the
+  file seam are in the doc comments of `internal/store/topic_txrecord.go`
+  and in [setup.md](../operator/setup.md#test-seams).
+- **Batch-spacing tests never sleep for real.** Install a fake `Clock` with
+  `SetClock` and replace the store's sleep seam beside it (`SetSleep`, in the shim
+  `internal/store/export_test.go`), so the test steps time and reads the
+  waits the runner asked for. Start the clock from `TopicStoreClockBase`.
+  The design is in the doc comment of `internal/store/topic_spacing.go`.
+- **Lease-expiry tests never sleep for real.** In process, step the store's
+  fake `Clock` (`SetClock`, as above) past the lease period, or back more than
+  two periods for the clock-stepped-back rule. A launched process takes a
+  short period from the `RECALL_TOPIC_LEASE_TTL_MS` seam
+  (`testkit.TopicStoreShortLeasePeriod`, written with
+  `TopicStoreLeaseTTLValue`) and the test polls for the expiry. The rules
+  and the seam are in the doc comment of `internal/store/topic_lease.go` and
+  in [setup.md](../operator/setup.md#test-seams).
+- **Read stage and lease state through `testkit/topic_state.go`.**
+  `TopicStagedWrite`, `TopicLeaseUnexpired` and `TopicStageStates` read a
+  state directory read-only and never wait on the write lock, so they are
+  safe beside a running serve. `TopicLeaseUnexpired(tb, stateDir, now,
+  period)` takes the store clock's time in process; a subprocess test passes
+  the wall clock and the launched process's lease period,
+  `testkit.TopicStoreShortLeasePeriod`. Outside `internal/store`, never
+  query the stage or owner tables from a test; the store's own tests query
+  them directly.
+- **A new Topic statement gets a plan case** in
+  `internal/store/schema_plan_test.go` that references the production SQL
+  constant, never a copy of the text (see the plan rule above).
+- **Every new Topic operation joins the shared tables:** the identity
+  matrix and the parity test (`test/acceptance/topics_identity_test.go`,
+  `topics_parity_test.go`), the error-tier table, rejection redaction
+  (`invocation_log_cli_rows_test.go`, `mcp_invocation_log_test.go`,
+  `mcp_stdio_dispatch_test.go`), the never-exposed sweep
+  (`secrets_never_exposed_test.go`) and every loop over `mcp.Tools()`.
+
 ## Running
 
 ```

@@ -144,6 +144,15 @@ const (
 	// RefusalVisibilityConfigMissing: a connector deployment without
 	// visibility.yaml, for every caller but admin (step 3, SR-3.4).
 	RefusalVisibilityConfigMissing = "visibility config missing"
+
+	// RefusalAcceptedCallerIdentityRequired: the one caller-identity
+	// refusal of every Topic call (SR-1.2), the tier-3 Topic error
+	// (topics_errors.go). It is byte-identical whatever was declared and
+	// whatever the deployment's state: nothing declared, an unrecognized
+	// declaration, a wrong admin secret, open mode, a config error and an
+	// unresolved deployment alike. Message reads keep the three texts
+	// above.
+	RefusalAcceptedCallerIdentityRequired = "accepted caller identity required"
 )
 
 // AccessRefusalKind says which step of the gate refused. Every kind is

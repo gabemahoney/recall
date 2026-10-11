@@ -11,7 +11,8 @@ package core
 // # Open records (SR-8.3)
 //
 // Poster records are not private: visibility protects only message
-// content and conversation membership. These entry points therefore
+// content and conversation membership, and Topics are private to their
+// owner. These entry points therefore
 // take no caller and no Visibility, and never refuse on identity or on
 // configuration state. They are deliberately off every gate the message
 // reads pass through: no access gate (access.go), no deployment
@@ -53,6 +54,18 @@ import (
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/store"
 )
+
+// PosterPrivacyClause is the one wording of the privacy clause every
+// poster help text and poster tool description carries (SR-8.3,
+// SR-15.2): what visibility protects, and that Topics are private to
+// their owner. The CLI's poster help (cmd/recall) and the MCP poster
+// tool descriptions (internal/mcp) both read it from here.
+const PosterPrivacyClause = "visibility protects only message content and conversation membership, " +
+	"and Topics are private to their owner"
+
+// PosterNotPrivateSentence is the closing sentence of the poster list,
+// get and lookup help texts and tool descriptions.
+const PosterNotPrivateSentence = "Poster records are not private: " + PosterPrivacyClause + "."
 
 // PosterRecord is the SR-8.2 poster record, the shared result struct of
 // poster get and of every poster-list result.

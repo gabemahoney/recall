@@ -22,7 +22,8 @@ package mcp
 //
 //   - Validation rejection (handler-level bad args): nil Go error,
 //     IsError=true, no InputRequests, and — via the capturing recorder —
-//     zero mcp_dispatch rows. The zero-row assertion here is CLASS-SCOPED
+//     zero mcp_dispatch rows (the Topic tool's validation rejection is a
+//     schema rejection, as it has no pre-closure handler check). The zero-row assertion here is CLASS-SCOPED
 //     (mcp_dispatch only), NOT zero-total: epic t1.d9w.ph will add
 //     mcp_schema / mcp_handler rows through this same recorder for
 //     registered-tool validation rejections, and a total-zero assertion
@@ -31,7 +32,8 @@ package mcp
 //     SR-2.2: rows are only ever written for unregistered names).
 //
 //   - Execution failure (a failing Query / Annotate closure, a poster-list
-//     or poster-lookup closure returning a cursor error, a poster-get
+//     or poster-lookup closure returning a cursor error, a Topic usage
+//     closure returning each Topic refusal or a plain error, a poster-get
 //     closure returning not-found, a poster-lookup closure returning its
 //     empty-after-normalization error, a membership closure returning a
 //     caller refusal, a cursor error or a plain error): nil Go error,
@@ -96,7 +98,9 @@ type invariantDeps struct {
 
 	posterConversations PosterConversationsFunc
 	conversationMembers ConversationMembersFunc
+	topicUsage          TopicUsageFunc
 
+	topicUsageCalls          int
 	posterLookupCalls        int
 	posterConversationsCalls int
 	conversationMembersCalls int
@@ -165,6 +169,13 @@ func (d *invariantDeps) deps() Deps {
 			}
 			return &core.ConversationMembersPage{Results: []core.ConversationMember{}}, nil
 		},
+		TopicUsage: func(ctx context.Context, req core.TopicRequest) (core.TopicUsageResult, error) {
+			d.topicUsageCalls++
+			if d.topicUsage != nil {
+				return d.topicUsage(ctx, req)
+			}
+			return core.TopicUsageResult{}, nil
+		},
 		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
 			d.rejections = append(d.rejections, rejectionRecord{
 				class:     class,
@@ -186,6 +197,8 @@ func (d *invariantDeps) countedCalls(tool string) (n int, counted bool) {
 		return d.posterConversationsCalls, true
 	case conversationMembersToolName:
 		return d.conversationMembersCalls, true
+	case topicUsageToolName:
+		return d.topicUsageCalls, true
 	}
 	return 0, false
 }
@@ -338,6 +351,18 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 			tool: conversationMembersToolName,
 			args: map[string]any{"conversation": mcpTestConversationRef, "k": 0},
 		},
+		{
+			// A Topic tool has no handler-level pre-closure check: its
+			// validation rejection is the schema's, an mcp_schema row.
+			name: "recall_topic_usage/unknown-property",
+			tool: topicUsageToolName,
+			args: map[string]any{"bogus": true},
+		},
+		{
+			name: "recall_topic_usage/owner-wrong-type",
+			tool: topicUsageToolName,
+			args: map[string]any{"owner": 7},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -354,7 +379,7 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 					tc.tool, got, rec.rejections)
 			}
 			// The rejection is the handler's: no counted closure ran.
-			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName} {
+			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName} {
 				if n, _ := rec.countedCalls(counted); n != 0 {
 					t.Fatalf("%s validation rejection invoked the %s closure %d time(s); want 0", tc.tool, counted, n)
 				}
@@ -532,6 +557,45 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "recall_topic_usage/plain-error",
+			tool: topicUsageToolName,
+			args: map[string]any{},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					topicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+						return core.TopicUsageResult{}, execErr
+					},
+				}
+			},
+		},
+	}
+	// Every Topic refusal the closure can return is an execution failure
+	// of the tool, not a rejection of any class.
+	for name, refusal := range map[string]error{
+		"database-unavailable": core.ErrTopicDatabaseUnavailable,
+		"identity-required":    core.ErrTopicCallerIdentityRequired,
+		"admin-required":       core.ErrTopicAdminCallerRequired,
+		"owner-required":       core.ErrTopicOwnerRequired,
+		"owner-malformed":      core.ErrTopicOwnerMalformed,
+	} {
+		cases = append(cases, struct {
+			name string
+			tool string
+			args map[string]any
+			rec  func() *invariantDeps
+		}{
+			name: "recall_topic_usage/" + name,
+			tool: topicUsageToolName,
+			args: map[string]any{"owner": mcpTestPosterID},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					topicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+						return core.TopicUsageResult{}, refusal
+					},
+				}
+			},
+		})
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -606,6 +670,11 @@ func TestSR43Invariants_Success(t *testing.T) {
 			name: "recall_conversation_members/conversation",
 			tool: conversationMembersToolName,
 			args: map[string]any{"conversation": mcpTestConversationRef},
+		},
+		{
+			name: "recall_topic_usage/empty",
+			tool: topicUsageToolName,
+			args: map[string]any{},
 		},
 	}
 	for _, tc := range cases {

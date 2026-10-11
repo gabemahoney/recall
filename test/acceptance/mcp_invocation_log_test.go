@@ -62,6 +62,15 @@ package acceptance
 //     there is no error-object framing to compare). One shared logging-off
 //     control server answers every shape.
 //
+//   - Topic rejections (SR-13.3). A recall_topic_usage schema rejection
+//     (TestInvocationLogMCP_TopicSchemaRejectionsRecordNamesOnly) writes an
+//     mcp_schema row whose raw_input keeps the argument object's property
+//     names and replaces every value with core.CallerPlaceholder (the
+//     placeholder alone for arguments that are not an object); recall_query's
+//     rows above stay verbatim. Values and the unknown property's name are
+//     generated at run time; the stdio bridge leg is in
+//     mcp_stdio_dispatch_test.go.
+//
 // # Placement
 //
 // A sibling of mcp_query_test.go (the recall_query behavior suite) and of the
@@ -75,8 +84,11 @@ package acceptance
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"testing"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
@@ -368,4 +380,111 @@ func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
 			t.Errorf("invocation_log has %d row(s), want 0; a post-closure execution error is not a recorded rejection", len(invRows))
 		}
 	})
+}
+
+// topicRejectionCase is one recall_topic_usage schema rejection: the exact
+// argument bytes sent, and the raw_input the row must hold (SR-13.3: the
+// property names kept, every value core.CallerPlaceholder, the placeholder
+// alone when the arguments are not an object). Values and the unknown
+// property's name are generated at run time.
+type topicRejectionCase struct {
+	name    string
+	raw     json.RawMessage
+	wantRaw string
+	// absent are the argument values no column may hold.
+	absent []string
+}
+
+// topicRejectionCases are the Topic schema rejections shared by the HTTP
+// and the bridge leg: an unknown property after a well-typed owner, a
+// wrong-typed owner, and arguments that are not an object.
+func topicRejectionCases(t *testing.T) []topicRejectionCase {
+	t.Helper()
+	owner, other, value := topicRuntimeValue(t, ""), topicRuntimeValue(t, "p"), topicRuntimeValue(t, "")
+	cases := []topicRejectionCase{
+		{
+			name:    "unknown property after owner",
+			raw:     testkit.TopicRawArgsOwnerThenUnknown(owner, other, value),
+			wantRaw: testkit.TopicRedactedRawInput(string(testkit.TopicParamOwner), other),
+			absent:  []string{owner, value},
+		},
+		{
+			name:    "wrong-typed owner",
+			raw:     testkit.TopicRawArgsOwnerWrongType(),
+			wantRaw: testkit.TopicRedactedRawInput(string(testkit.TopicParamOwner)),
+		},
+	}
+	labels := make([]string, 0, len(testkit.TopicRawNonObjectArgs))
+	for label := range testkit.TopicRawNonObjectArgs {
+		labels = append(labels, label)
+	}
+	sort.Strings(labels)
+	for _, label := range labels {
+		cases = append(cases, topicRejectionCase{
+			name:    "arguments not an object: " + label,
+			raw:     testkit.TopicRawNonObjectArgs[label],
+			wantRaw: testkit.TopicRedactedRawInputNonObject(),
+		})
+	}
+	return cases
+}
+
+// assertTopicRejectionRow fails unless row is the mcp_schema row of tool for
+// c: surface mcp, the redacted raw_input, error_text equal to the wire
+// text, and no argument value in either column.
+func assertTopicRejectionRow(t *testing.T, row testkit.InvocationLogEntry, tool string, c topicRejectionCase, wireText string) {
+	t.Helper()
+	if row.Surface != core.SurfaceMCP || row.RejectionClass != core.RejectionMCPSchema {
+		t.Errorf("%s: row surface %q class %q; want %q %q", c.name, row.Surface, row.RejectionClass, core.SurfaceMCP, core.RejectionMCPSchema)
+	}
+	if !row.ToolName.Valid || row.ToolName.String != tool {
+		t.Errorf("%s: row tool_name = %#v, want valid %q", c.name, row.ToolName, tool)
+	}
+	if row.RawInput != c.wantRaw {
+		t.Errorf("%s: raw_input %s; want %s", c.name, row.RawInput, c.wantRaw)
+	}
+	if row.ErrorText != wireText {
+		t.Errorf("%s: error_text %q; want the wire text %q", c.name, row.ErrorText, wireText)
+	}
+	for _, v := range c.absent {
+		if strings.Contains(row.RawInput, v) || strings.Contains(row.ErrorText, v) {
+			t.Errorf("%s: a row column holds the argument value %q", c.name, v)
+		}
+	}
+}
+
+// TestInvocationLogMCP_TopicSchemaRejectionsRecordNamesOnly: over Streamable
+// HTTP, each Topic schema rejection writes one mcp_schema row holding the
+// property names with placeholder values (the placeholder alone for a
+// non-object), unlike recall_query's rows above, which stay verbatim. One
+// logging-on serve answers every case; its rows come back in call order.
+func TestInvocationLogMCP_TopicSchemaRejectionsRecordNamesOnly(t *testing.T) {
+	t.Parallel()
+	op, err := testkit.TopicOperationFor(testkit.TopicOpUsage)
+	if err != nil {
+		t.Fatalf("testkit.TopicOperationFor: %v", err)
+	}
+	mt := startMCPServeEnv(t, invocationLoggingOnEnv())
+	cases := topicRejectionCases(t)
+	wire := make([]string, len(cases))
+	for i, c := range cases {
+		res, err := mt.Session.CallTool(topicStepCtx(t), &sdk.CallToolParams{Name: op.Tool, Arguments: c.raw})
+		if err != nil {
+			t.Fatalf("%s: CallTool: %v", c.name, err)
+		}
+		if !res.IsError {
+			t.Fatalf("%s: IsError=false; want a schema rejection (%s)", c.name, textOf(res))
+		}
+		wire[i] = textOf(res)
+	}
+	rows, err := testkit.ReadInvocationLogStateDir(context.Background(), mt.StateDir)
+	if err != nil {
+		t.Fatalf("ReadInvocationLogStateDir: %v", err)
+	}
+	if len(rows) != len(cases) {
+		t.Fatalf("invocation_log has %d row(s); want %d, one per rejection", len(rows), len(cases))
+	}
+	for i, c := range cases {
+		assertTopicRejectionRow(t, rows[i], op.Tool, c, wire[i])
+	}
 }

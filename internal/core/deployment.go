@@ -220,11 +220,14 @@ func (d Deployment) readsSecretsFile() bool {
 // Only the secrets file's readers call it: `recall serve` once at start
 // (always a connector or open deployment: serve refuses to start under
 // a config error), and the CLI commands that resolve a caller (query,
-// annotate, status, poster conversations, conversation members, and
-// every command behind the admin gate, admingate.go) on every
-// invocation. The binding writes
-// AdminSecret.Message, when non-empty, to its stderr; a rejected or
-// insecure secret leaves admin disabled and is never an error.
+// annotate, status, poster conversations, conversation members, the
+// Topic commands under `recall topic`, and every command behind the
+// admin gate, admingate.go) on every invocation. The Topic commands load
+// it after ResolveTopicDeploymentStateDir and before classifying the
+// caller, write no disabled-mode warning, and, as every reader, read
+// nothing in open mode. The binding writes AdminSecret.Message, when
+// non-empty, to its stderr; a rejected or insecure secret leaves admin
+// disabled and is never an error.
 func (d Deployment) LoadAdminSecret(stateDir string) Deployment {
 	if !d.readsSecretsFile() {
 		return d

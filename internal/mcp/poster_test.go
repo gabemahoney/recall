@@ -689,3 +689,39 @@ func TestPosterMCP_MembershipDescriptionsEndWithCallerSentence(t *testing.T) {
 		}
 	}
 }
+
+// TestPosterToolDescriptions_CarryThePrivacySentence pins SR-8.3 / SR-15.2
+// for the tool descriptions: the poster list, get and lookup descriptions
+// each end with core's one privacy sentence, once, and that sentence says
+// Topics are private to their owner. The membership reads' descriptions
+// carry the caller sentence instead and no privacy sentence.
+func TestPosterToolDescriptions_CarryThePrivacySentence(t *testing.T) {
+	if !strings.Contains(core.PosterPrivacyClause, "Topics are private to their owner") {
+		t.Fatalf("core.PosterPrivacyClause = %q; want it to say Topics are private to their owner", core.PosterPrivacyClause)
+	}
+	if !strings.HasSuffix(core.PosterNotPrivateSentence, core.PosterPrivacyClause+".") {
+		t.Fatalf("core.PosterNotPrivateSentence = %q; want it to end with the clause", core.PosterNotPrivateSentence)
+	}
+	descriptions := map[string]string{}
+	for _, tool := range Tools() {
+		descriptions[tool.Name] = tool.Description
+	}
+	for _, name := range []string{posterListToolName, posterGetToolName, posterLookupToolName} {
+		desc, ok := descriptions[name]
+		if !ok {
+			t.Errorf("%s not registered", name)
+			continue
+		}
+		if !strings.HasSuffix(desc, " "+core.PosterNotPrivateSentence) {
+			t.Errorf("%s description does not end with the privacy sentence:\n%s", name, desc)
+		}
+		if n := strings.Count(desc, core.PosterPrivacyClause); n != 1 {
+			t.Errorf("%s description holds the privacy clause %d times; want once", name, n)
+		}
+	}
+	for _, name := range []string{posterConversationsToolName, conversationMembersToolName} {
+		if strings.Contains(descriptions[name], core.PosterPrivacyClause) {
+			t.Errorf("%s description carries the poster privacy clause; it belongs to the poster records' descriptions", name)
+		}
+	}
+}

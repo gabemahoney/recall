@@ -17,6 +17,11 @@ package mcp
 // the Go error. A non-nil Go error whose attempted name IS registered records
 // nothing; the row is a pure "hallucinated tool name" signal.
 //
+// A registered Topic tool (recall_topic_usage) is a member of the
+// canonical collection like any other, so a call to it never produces an
+// mcp_dispatch row; its own rejections are recorded by the schema funnel
+// alone, redacted (topics.go).
+//
 // # Observer-only (SR-4.2)
 //
 // On every path — recording, registered-name no-row, non-tools/call,

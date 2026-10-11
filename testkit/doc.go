@@ -363,6 +363,39 @@
 // CallerMalformedPosterID; the roster's distinctive literal is
 // registered in the SR-10.1 deny-set as AllCallerRosterLiterals.
 //
+// Each entry also carries its Topic expectation (Topics SRD SR-1.1,
+// SR-17.3), apart from Refusal, which stays the message gate's text.
+// TopicDeploymentState names every row of SR-1.1's table
+// (TopicStateOpen, TopicStateEnforced, TopicStateDisabled,
+// TopicStateVisibilityMissing, TopicStateConfigError,
+// TopicStateUnresolved; all listed by TopicDeploymentStates).
+// CallerRosterEntry.TopicExpectation(state) is a TopicExpectation:
+// TopicAdmin, TopicOwner with the owner identity, or TopicRefused with
+// core.RefusalAcceptedCallerIdentityRequired, computed from fixture
+// constants alone: in a connector state an entry is an owner exactly
+// when its declaration passes the acceptance rule with that state's
+// human_callers (none without visibility.yaml; staleness, grants,
+// denies and enforce never matter), admin when Admin; a config error
+// admits admin only; open and unresolved refuse every entry.
+// CallerRosterEntry.TopicVisibility(state) is the visibility.yaml the
+// entry runs under in that state.
+//
+// # The usage-only Topic owner seed
+//
+// topic_usage_seed.go sets one owner record's usage counters directly
+// (raw SQL against migration 015), because Topic usage is all zero until
+// Topic writes exist: SeedTopicUsage over a database handle,
+// SeedTopicUsageStateDir over a state directory (busy_timeout set first,
+// so it can write into a served deployment), SeedTopicUsageOwners for
+// every named figure set. It is usage-only: it creates no Topic, key or
+// value and bypasses the owner's lexical-index creation; Epic 6a's
+// seeding entry point supersedes it for anything else. The named figure
+// sets are TopicUsageBotOne, TopicUsageBotTwo and TopicUsageHuman (one
+// per SR-17.2 fixture owner, distinct in every counter), listed by
+// TopicUsageSeeds and looked up with TopicUsageSeedOf, so no count
+// literal appears outside testkit. TopicUsageResultKeys is SR-5.9's
+// usage object keys in order.
+//
 // jsonl_admin_only.go builds the admin-only populations (SR-12.3), each
 // an AdminOnlyPopulation with its own token (Token):
 // AdminOnlyNeverSnapshotted (a JSONL connector conversation,
@@ -390,7 +423,7 @@
 // each, started from the group's Options. A MatrixDeployment declares callers
 // (Caller, Admin, WrongSecret), reads on the CLI and, while serve runs,
 // MCP (Query, QueryCLI, QueryMCP, QueryPages, Annotate with
-// AnnotateByID or AnnotateByExternalID, Posters, Status, each result a
+// AnnotateByID or AnnotateByExternalID, Posters, Topic, Status, each result a
 // MatrixOutcome or the runner's own), maps pages to roster tokens
 // (Tokens), and changes the deployment between reads with bounded
 // status polling: AppendScript, AppendMalformedRecord, RepairSource
@@ -458,6 +491,31 @@
 // AllPosterFilterIDLiterals and AllPosterFilterTextLiterals. Parity runs
 // put the filter on SurfaceRequest.Poster; CheckEquivalence compares
 // matched_posters.
+//
+// # The Topic runners
+//
+// topicrunner.go holds the cross-surface Topic runners (Epic 5b):
+// TopicOperations and TopicParamSpellings are the one name
+// table (command path, MCP tool, parameter order, flags), so no test
+// spells a Topic command or flag; TopicCLIArgs, TopicCommand,
+// TopicGroupCommand and TopicFlag build every argv from it. RunCLITopic
+// runs `recall topic <op> --json` with a SurfaceCaller declaration and
+// returns a TopicResult (output bytes, the decoded usage result on
+// success, stderr text and exit code on a refusal); RunCLITopicHelp
+// reads --help; RunCLITopicTable returns the table a person reads and
+// ParseTopicUsageTable parses it. All refuse an environment that could
+// reach a live sidecar. RunMCPTopic calls the tool over serve's loopback HTTP with the
+// caller's header; RunMCPTopicRaw sends exact argument bytes (the
+// builders of topic_raw_args.go: TopicRawOwnerCases with the decoded
+// bytes each must reach the closure as, TopicRawArgsOwner,
+// TopicRawNonObjectArgs, TopicRawArgsUnknownProperty); RunTopic runs one
+// request on both surfaces and CheckTopicEquivalence compares the results
+// (CLI stdout minus its newline equals the MCP text, CLI stderr after
+// "recall: " equals the MCP error text, only a leading admin-secret line
+// may be extra, a tier-1 MCP schema error compares by outcome only);
+// TopicToolSchema reads the advertised schema. A MatrixDeployment runs
+// Topic requests with Topic and TopicOn, usable with roster callers and
+// Admin.
 //
 // # The fake Slack Web API and run-time tokens
 //
