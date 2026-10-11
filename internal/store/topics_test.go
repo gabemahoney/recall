@@ -34,12 +34,17 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
 
@@ -58,15 +63,127 @@ var (
 // tpErrRollback makes a transaction function fail on purpose.
 var tpErrRollback = errors.New("test: roll back")
 
-// tpOpen opens a store in t.TempDir(), closed on cleanup.
-func tpOpen(t *testing.T) *store.Store {
+// tpOpenIn opens a store on dir, closed on cleanup, with the per-test record
+// hook installed: the test fails at cleanup on any row-budget, vector-cap,
+// inline-limit, point-form or chunk violation in the handle's Topic
+// transactions (SR-17.6). Every Topic store test opens its handles here.
+func tpOpenIn(t *testing.T, dir string) (*store.Store, *testkit.TopicTxRecorder) {
 	t.Helper()
-	s, err := store.Open(t.TempDir())
+	s, err := store.Open(dir)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	return s, testkit.RecordTopicTx(t, s)
+}
+
+// tpOpen opens a store in t.TempDir() under the record hook.
+func tpOpen(t *testing.T) *store.Store {
+	t.Helper()
+	s, _ := tpOpenIn(t, t.TempDir())
 	return s
+}
+
+// tpOpenRecorded is tpOpen that also returns the handle's recorder.
+func tpOpenRecorded(t *testing.T) (*store.Store, *testkit.TopicTxRecorder) {
+	t.Helper()
+	return tpOpenIn(t, t.TempDir())
+}
+
+// tpFakeTime is a store Clock and sleep seam that waits for nothing: a
+// sleep advances the clock by the wait and notes it, so batch spacing runs
+// instantly and exactly. onSleep, when set, runs at the start of each wait,
+// with the clock not yet advanced.
+type tpFakeTime struct {
+	mu      sync.Mutex
+	now     time.Time
+	slept   []time.Duration
+	onSleep func(ctx context.Context, d time.Duration)
+}
+
+func (c *tpFakeTime) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *tpFakeTime) Set(at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = at
+}
+
+func (c *tpFakeTime) Advance(d time.Duration) { c.Set(c.Now().Add(d)) }
+
+func (c *tpFakeTime) Waits() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.slept)
+}
+
+func (c *tpFakeTime) Sleep(ctx context.Context, d time.Duration) error {
+	if c.onSleep != nil {
+		c.onSleep(ctx, d)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.slept = append(c.slept, d)
+	c.mu.Unlock()
+	c.Advance(d)
+	return nil
+}
+
+// tpOpenTimed opens a recorded store whose clock and waits are fake, starting
+// at the fixture's base time.
+func tpOpenTimed(t *testing.T) (*store.Store, *testkit.TopicTxRecorder, *tpFakeTime) {
+	t.Helper()
+	return tpTimedIn(t, t.TempDir())
+}
+
+// tpTimedIn is tpOpenTimed on dir.
+func tpTimedIn(t *testing.T, dir string) (*store.Store, *testkit.TopicTxRecorder, *tpFakeTime) {
+	t.Helper()
+	s, rec := tpOpenIn(t, dir)
+	clock := &tpFakeTime{now: testkit.TopicStoreClockBase}
+	s.SetClock(clock.Now)
+	s.SetSleep(clock.Sleep)
+	return s, rec, clock
+}
+
+// tpPublished fails unless stats is one of the records the handle's observer
+// received, whole.
+func tpPublished(t *testing.T, rec *testkit.TopicTxRecorder, stats store.TopicTxStats) {
+	t.Helper()
+	if !slices.ContainsFunc(rec.Records(), func(r store.TopicTxStats) bool { return reflect.DeepEqual(r, stats) }) {
+		t.Errorf("the returned record %+v was not published to the observer", stats)
+	}
+}
+
+// tpSpacingMS is the batch-spacing record's end in unix milliseconds, -1
+// while none has been written.
+func tpSpacingMS(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+	return tpInt(t, db, `SELECT COALESCE(last_end_ms, -1) FROM topic_batch_spacing WHERE id = 1`)
+}
+
+// tpBatch runs a Topic transaction of kind whose body is fn, or nothing.
+func tpBatch(ctx context.Context, s *store.Store, kind store.TopicTxKind, fn func(*store.TopicTx) error) (store.TopicTxStats, error) {
+	return s.RunTopicTx(ctx, kind, func(x *store.TopicTx) error {
+		if fn == nil {
+			return nil
+		}
+		return fn(x)
+	})
+}
+
+// tpEnsureIn is a transaction body that ensures owner's record.
+func tpEnsureIn(owner string) func(*store.TopicTx) error {
+	return func(x *store.TopicTx) error {
+		_, _, err := x.GetOrCreateOwner(context.Background(), owner)
+		return err
+	}
 }
 
 // tpInt returns the one integer q returns.
@@ -344,11 +461,7 @@ func TestTopicOwner_TwoHandlesCreateOneRecordAndPair(t *testing.T) {
 	dir := t.TempDir()
 	var handles []*store.Store
 	for range 2 {
-		s, err := store.Open(dir)
-		if err != nil {
-			t.Fatalf("store.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = s.Close() })
+		s, _ := tpOpenIn(t, dir)
 		handles = append(handles, s)
 	}
 	var wg sync.WaitGroup
@@ -514,7 +627,7 @@ func tpMatchNumbers(ms []store.TopicValueMatch) []int64 {
 }
 
 func TestTopicLookup_ByBytes(t *testing.T) {
-	s := tpOpen(t)
+	s, _, _ := tpOpenTimed(t) // batch kinds: spacing runs on a fake clock
 	alpha, beta, third := testkit.TopicStoreHashGoldens[2], testkit.TopicStoreHashGoldens[3], testkit.TopicStoreHashGoldens[1]
 	// Owner A, Topic one: alpha, and beta stored under alpha's hash.
 	// Owner A, Topic two: alpha again. Owner B, Topic one: alpha again.
@@ -585,7 +698,7 @@ func TestTopicLookup_ByBytes(t *testing.T) {
 }
 
 func TestTopicLookup_ReadBound(t *testing.T) {
-	s := tpOpen(t)
+	s, rec, _ := tpOpenTimed(t) // batch kinds: spacing runs on a fake clock
 	alpha, beta := testkit.TopicStoreHashGoldens[2], testkit.TopicStoreHashGoldens[3]
 	half := store.TopicValueReadBound / 2
 	// Two hash buckets of half the bound each: the lookup value itself
@@ -660,6 +773,11 @@ func TestTopicLookup_ReadBound(t *testing.T) {
 				t.Errorf("read %d entries before refusing, want exactly the bound %d (no reading past it)",
 					stats.ValueRowsRead, store.TopicValueReadBound)
 			}
+			// The rollback is recorded: a batch that wrote nothing and ended no spacing.
+			if stats.Kind != store.TopicTxWorker || !stats.Batch || stats.EarlyAttempt || len(stats.Statements) != 0 || !stats.SpacingEnd.IsZero() {
+				t.Errorf("record of the read-bound rollback: %+v", stats)
+			}
+			tpPublished(t, rec, stats)
 		})
 	}
 	t.Run("a bucket within the bound still passes on its own", func(t *testing.T) {
@@ -694,7 +812,7 @@ func tpKeys(nums []int64, model string) []string {
 
 func TestTopicVectors_PointDeletes(t *testing.T) {
 	ctx := context.Background()
-	s := tpOpen(t)
+	s, _, _ := tpOpenTimed(t) // batch kinds: spacing runs on a fake clock
 	alpha, beta := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
 	a := tpDistinct(t, s, tpOwnerA, tpKeyOne, 3)
 	b := tpDistinct(t, s, tpOwnerB, tpKeyOne, 2)
@@ -716,13 +834,22 @@ func TestTopicVectors_PointDeletes(t *testing.T) {
 	if err != nil || n != 2 || stats.VectorsRemoved != 2 {
 		t.Fatalf("delete: removed %d (record %d), err %v, want 2 (the absent key is not counted)", n, stats.VectorsRemoved, err)
 	}
+	// The batch's only other statement is its spacing record.
+	if got := stats.BookkeepingRows(store.TopicBookBatchSpacing); got != 1 {
+		t.Errorf("batch wrote %d spacing rows, want 1", got)
+	}
+	deletes := 0
 	for _, st := range stats.Statements {
+		if st.Table == store.TopicTableBookkeeping {
+			continue
+		}
+		deletes++
 		if st.Table != store.TopicTableVectors || st.Kind != store.TopicStmtDelete || st.Form != store.TopicVectorPointDelete {
 			t.Errorf("recorded statement %+v, want a vector point delete", st)
 		}
 	}
-	if len(stats.Statements) != len(keys) {
-		t.Errorf("%d statements for %d keys: want one point delete per key", len(stats.Statements), len(keys))
+	if deletes != len(keys) {
+		t.Errorf("%d statements for %d keys: want one point delete per key", deletes, len(keys))
 	}
 	if got := tpVectorCount(t, s.DB()); got != total-2 {
 		t.Errorf("%d vectors remain, want %d", got, total-2)
@@ -745,7 +872,7 @@ func TestTopicVectors_PointDeletes(t *testing.T) {
 
 func TestTopicVectors_CapRefusesAndChangesNothing(t *testing.T) {
 	ctx := context.Background()
-	s := tpOpen(t)
+	s, rec, _ := tpOpenTimed(t) // batch kinds: spacing runs on a fake clock
 	model := testkit.UpgradeFakeModelIDAlpha
 	vals := tpDistinct(t, s, tpOwnerA, tpKeyOne, store.TopicVectorCap+1)
 	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, vals.ValueNumbers, tpVectorOf)); err != nil {
@@ -759,6 +886,18 @@ func TestTopicVectors_CapRefusesAndChangesNothing(t *testing.T) {
 	}
 	if got := tpVectorCount(t, s.DB()); got != int64(len(keys)) {
 		t.Errorf("%d vectors remain after the refused delete, want all %d", got, len(keys))
+	}
+	// The refusal is recorded as it happened: one removal past the cap, every
+	// statement a point delete, rolled back with no spacing end written (the
+	// rollback is not a violation to the hook).
+	if stats.VectorsRemoved != store.TopicVectorCap+1 || stats.Rows(store.TopicTableVectors) != store.TopicVectorCap+1 ||
+		stats.StatementCount(store.TopicTableVectors) != store.TopicVectorCap+1 || stats.EarlyAttempt || !stats.SpacingEnd.IsZero() {
+		t.Errorf("record of the cap refusal: %d removed, %d vector rows, %d vector statements, early %v, spacing end %v",
+			stats.VectorsRemoved, stats.Rows(store.TopicTableVectors), stats.StatementCount(store.TopicTableVectors), stats.EarlyAttempt, stats.SpacingEnd)
+	}
+	tpPublished(t, rec, stats)
+	if got := tpSpacingMS(t, s.DB()); got != -1 {
+		t.Errorf("the refused batch wrote spacing end %d", got)
 	}
 
 	// Exactly the cap passes, and absent keys beside it are not counted.
@@ -790,6 +929,27 @@ func TestTopicTx_RowBudgetBackstop(t *testing.T) {
 		stats, err := insert(s, store.TopicRowBudget)
 		if err != nil || !stats.Committed || stats.BudgetRows() != store.TopicRowBudget || stats.Rows(store.TopicTableVectors) != store.TopicRowBudget {
 			t.Errorf("err %v, committed %v, %d budgeted rows", err, stats.Committed, stats.BudgetRows())
+		}
+	})
+	t.Run("a full budget plus a key-index row commits", func(t *testing.T) {
+		s := tpOpen(t)
+		stats, err := s.RunTopicTx(ctx, store.TopicTxSeeding, func(x *store.TopicTx) error {
+			for i := range store.TopicRowBudget {
+				if err := x.InsertVector(ctx, tpOwnerA, model, int64(i+1), testkit.TopicStoreVector(i)); err != nil {
+					return err
+				}
+			}
+			owner, _, err := x.GetOrCreateOwner(ctx, tpOwnerA)
+			if err != nil {
+				return err
+			}
+			return x.InsertKeyDocument(ctx, owner.OwnerID, 1, "alpha")
+		})
+		if errors.Is(err, store.ErrTopicRowBudget) || err != nil || !stats.Committed {
+			t.Fatalf("err %v, committed %v, want a commit with no ErrTopicRowBudget", err, stats.Committed)
+		}
+		if stats.BudgetRows() != store.TopicRowBudget || stats.Rows(store.TopicTableKeyIndex) != 1 {
+			t.Errorf("%d budgeted rows, %d key-index rows, want the budget and one", stats.BudgetRows(), stats.Rows(store.TopicTableKeyIndex))
 		}
 	})
 	t.Run("a statement past the budget fails and rolls back", func(t *testing.T) {
@@ -1215,6 +1375,10 @@ func TestTopicSeed_VectorBatchesStayWithinLimits(t *testing.T) {
 		t.Fatalf("re-seed: %v", err)
 	}
 	tpWithinLimits(t, txs)
+	// The re-seed removes more vectors than the cap allows one transaction.
+	if least := (count + store.TopicVectorCap - 1) / store.TopicVectorCap; len(txs) < least {
+		t.Errorf("%d re-seed transactions for %d removals, want at least %d (the cap per transaction)", len(txs), count, least)
+	}
 	var removed int64
 	for _, tx := range txs {
 		removed += tx.VectorsRemoved
@@ -1303,6 +1467,762 @@ func TestTopicSeed_Refusals(t *testing.T) {
 	} {
 		if _, err := s.TestOnlySeedTopicValues(ctx, in); err == nil {
 			t.Errorf("value seed with %s was not refused", name)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------
+// The transaction record of each primitive
+// ---------------------------------------------------------------------
+
+var (
+	tpAllTables = []store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex,
+		store.TopicTableKeyIndex, store.TopicTableVectors, store.TopicTableBookkeeping}
+	tpAllBookkeeping = []store.TopicBookkeeping{store.TopicBookOwner, store.TopicBookTopic, store.TopicBookKey,
+		store.TopicBookStage, store.TopicBookLease, store.TopicBookEmbeddingState, store.TopicBookBatchSpacing,
+		store.TopicBookOwnerIndex}
+)
+
+// tpRecordWant is what a primitive's record must carry. A table or
+// bookkeeping kind missing from a map is wanted at zero.
+type tpRecordWant struct {
+	kind    store.TopicTxKind
+	rows    map[store.TopicTable]int64
+	stmts   map[store.TopicTable]int
+	kinds   map[store.TopicTable]store.TopicStmtKind // every statement on the table is of this kind
+	book    map[store.TopicBookkeeping]int64
+	forms   []store.TopicVectorForm // the vector statements' forms, in order
+	removed int64
+	read    int64
+}
+
+func TestTopicTxRecord_EachPrimitive(t *testing.T) {
+	ctx := context.Background()
+	alpha, beta := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	// withValues makes owner A's record and three values in a Topic.
+	withValues := func(t *testing.T, s *store.Store) []int64 {
+		tpEnsure(t, s, tpOwnerA)
+		return tpDistinct(t, s, tpOwnerA, tpKeyOne, 3).ValueNumbers
+	}
+	insert, update, del := store.TopicStmtInsert, store.TopicStmtUpdate, store.TopicStmtDelete
+	pd, in := store.TopicVectorPointDelete, store.TopicVectorInsert
+	vectors, values := store.TopicTableVectors, store.TopicTableValues
+
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, s *store.Store) store.TopicTxStats
+		want tpRecordWant
+	}{
+		{"owner creation", func(t *testing.T, s *store.Store) store.TopicTxStats {
+			_, _, st := tpEnsure(t, s, tpOwnerA)
+			return st
+		}, tpRecordWant{
+			kind:  store.TopicTxSeeding,
+			stmts: map[store.TopicTable]int{store.TopicTableBookkeeping: 3},
+			book:  map[store.TopicBookkeeping]int64{store.TopicBookOwner: 1, store.TopicBookOwnerIndex: 2},
+		}},
+		{"a value seed", func(t *testing.T, s *store.Store) store.TopicTxStats {
+			tpEnsure(t, s, tpOwnerA)
+			return tpDistinct(t, s, tpOwnerA, tpKeyOne, 3).Transactions[0]
+		}, tpRecordWant{
+			kind:  store.TopicTxSeeding,
+			rows:  map[store.TopicTable]int64{values: 3, store.TopicTableValueIndex: 3, store.TopicTableKeyIndex: 1},
+			stmts: map[store.TopicTable]int{values: 1, store.TopicTableValueIndex: 1, store.TopicTableKeyIndex: 1, store.TopicTableBookkeeping: 6},
+			kinds: map[store.TopicTable]store.TopicStmtKind{values: insert, store.TopicTableValueIndex: insert, store.TopicTableKeyIndex: insert},
+			book:  map[store.TopicBookkeeping]int64{store.TopicBookOwner: 2, store.TopicBookTopic: 3, store.TopicBookKey: 1},
+		}},
+		{"a recorded vector seed", func(t *testing.T, s *store.Store) store.TopicTxStats {
+			nums := withValues(t, s)
+			txs, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, nums[:2], tpVectorOf))
+			if err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			return txs[0]
+		}, tpRecordWant{
+			kind:  store.TopicTxSeeding,
+			rows:  map[store.TopicTable]int64{values: 2, vectors: 2},
+			stmts: map[store.TopicTable]int{values: 1, vectors: 2},
+			kinds: map[store.TopicTable]store.TopicStmtKind{values: update, vectors: insert},
+			forms: []store.TopicVectorForm{in, in},
+			read:  2,
+		}},
+		{"an unrecorded vector seed", func(t *testing.T, s *store.Store) store.TopicTxStats {
+			nums := withValues(t, s)
+			txs, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, beta, nums, tpVectorOf))
+			if err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			return txs[0]
+		}, tpRecordWant{
+			kind:  store.TopicTxSeeding,
+			rows:  map[store.TopicTable]int64{vectors: 3},
+			stmts: map[store.TopicTable]int{vectors: 3},
+			kinds: map[store.TopicTable]store.TopicStmtKind{vectors: insert},
+			forms: []store.TopicVectorForm{in, in, in},
+			read:  3,
+		}},
+		{"a re-seed", func(t *testing.T, s *store.Store) store.TopicTxStats {
+			nums := withValues(t, s)
+			if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, nums[:2], tpVectorOf)); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			txs, err := s.TestOnlyReseedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, nums, tpVectorOf))
+			if err != nil {
+				t.Fatalf("re-seed: %v", err)
+			}
+			return txs[0]
+		}, tpRecordWant{
+			kind: store.TopicTxSeeding,
+			// Three point deletes (the third finds nothing) and three inserts.
+			rows:    map[store.TopicTable]int64{vectors: 5},
+			stmts:   map[store.TopicTable]int{vectors: 6},
+			forms:   []store.TopicVectorForm{pd, pd, pd, in, in, in},
+			removed: 2,
+			read:    3,
+		}},
+		{"a point delete", func(t *testing.T, s *store.Store) store.TopicTxStats {
+			nums := withValues(t, s)
+			if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, nums, tpVectorOf)); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			absent := store.TopicVectorKey(nums[len(nums)-1]+1, alpha)
+			_, st, err := tpDelete(t, s, append(tpKeys(nums[:2], alpha), absent))
+			if err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			return st
+		}, tpRecordWant{
+			kind:    store.TopicTxVectorPass,
+			rows:    map[store.TopicTable]int64{vectors: 2},
+			stmts:   map[store.TopicTable]int{vectors: 3, store.TopicTableBookkeeping: 1},
+			kinds:   map[store.TopicTable]store.TopicStmtKind{vectors: del},
+			book:    map[store.TopicBookkeeping]int64{store.TopicBookBatchSpacing: 1},
+			forms:   []store.TopicVectorForm{pd, pd, pd},
+			removed: 2,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec, clock := tpOpenTimed(t)
+			got := tc.run(t, s)
+			w := tc.want
+			if got.Kind != w.kind || got.Batch != w.kind.IsBatch() || got.VisibleCommit {
+				t.Errorf("kind %q (batch %v, visible commit %v), want %q (batch %v), not a visible commit", got.Kind, got.Batch, got.VisibleCommit, w.kind, w.kind.IsBatch())
+			}
+			if !got.Committed || got.EarlyAttempt {
+				t.Errorf("committed %v, early attempt %v", got.Committed, got.EarlyAttempt)
+			}
+			for _, table := range tpAllTables {
+				if r := got.Rows(table); table != store.TopicTableBookkeeping && r != w.rows[table] {
+					t.Errorf("%s: %d rows, want %d", table, r, w.rows[table])
+				}
+				if n := got.StatementCount(table); n != w.stmts[table] {
+					t.Errorf("%s: %d statements, want %d", table, n, w.stmts[table])
+				}
+				if k, ok := w.kinds[table]; ok {
+					for _, st := range got.Statements {
+						if st.Table == table && st.Kind != k {
+							t.Errorf("%s statement of kind %q, want %q", table, st.Kind, k)
+						}
+					}
+				}
+			}
+			for _, b := range tpAllBookkeeping {
+				if r := got.BookkeepingRows(b); r != w.book[b] {
+					t.Errorf("bookkeeping %s: %d rows, want %d", b, r, w.book[b])
+				}
+			}
+			var forms []store.TopicVectorForm
+			for _, st := range got.Statements {
+				if st.Table == vectors {
+					forms = append(forms, st.Form)
+				} else if st.Form != "" {
+					t.Errorf("a %s statement declares vector form %q", st.Table, st.Form)
+				}
+			}
+			if !slices.Equal(forms, w.forms) {
+				t.Errorf("vector statement forms %v, want %v", forms, w.forms)
+			}
+			if got.VectorsRemoved != w.removed || got.ValueRowsRead != w.read {
+				t.Errorf("%d vectors removed, %d value rows read, want %d and %d", got.VectorsRemoved, got.ValueRowsRead, w.removed, w.read)
+			}
+			if len(got.ChunkDeletes) != 0 || got.Compaction != nil {
+				t.Errorf("chunk deletes %v, compaction %v, want none", got.ChunkDeletes, got.Compaction)
+			}
+			// Times are the store's clock; the hold is the real time the lock was held.
+			if !got.Began.Equal(testkit.TopicStoreClockBase) || !got.Ended.Equal(got.Began) || got.LockHold <= 0 {
+				t.Errorf("began %v, ended %v, hold %v, want the clock's time twice and a positive hold", got.Began, got.Ended, got.LockHold)
+			}
+			if wantEnd := got.Batch; got.SpacingEnd.IsZero() == wantEnd || (wantEnd && !got.SpacingEnd.Equal(clock.Now())) {
+				t.Errorf("spacing end %v for a batch %v", got.SpacingEnd, got.Batch)
+			}
+			tpPublished(t, rec, got)
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// The RECALL_TOPIC_TX_LOG file
+// ---------------------------------------------------------------------
+
+// tpCaptureStderr redirects os.Stderr to a file until cleanup and returns a
+// reader of what was written. Callers do not run in parallel.
+func tpCaptureStderr(t *testing.T) func() string {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+	if err != nil {
+		t.Fatalf("create stderr capture: %v", err)
+	}
+	old := os.Stderr
+	os.Stderr = f
+	t.Cleanup(func() { os.Stderr = old; _ = f.Close() })
+	return func() string {
+		b, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatalf("read stderr capture: %v", err)
+		}
+		return string(b)
+	}
+}
+
+// tpUsePrimitives runs each primitive on s with the placeholder owner, key
+// and value text, ending on an early batch attempt, and returns the placeholder
+// texts that no record may carry. The clock is s's fake one.
+func tpUsePrimitives(t *testing.T, s *store.Store, clock *tpFakeTime) []string {
+	t.Helper()
+	ctx := context.Background()
+	alpha := testkit.UpgradeFakeModelIDAlpha
+	vals := testkit.TopicStoreValues(3, testkit.TopicStoreValueMinSize)
+	tpEnsure(t, s, tpOwnerB)
+	res := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(vals))
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, res.ValueNumbers[:2], tpVectorOf)); err != nil {
+		t.Fatalf("seed vectors: %v", err)
+	}
+	if _, err := s.TestOnlyReseedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, res.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatalf("re-seed vectors: %v", err)
+	}
+	keys := tpKeys(res.ValueNumbers, alpha)
+	if _, _, err := tpDelete(t, s, keys[:1]); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	clock.Advance(store.TopicBatchSpacing / 2) // the next batch is early once, then runs
+	if _, _, err := tpDelete(t, s, keys[1:]); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	forbidden := []string{tpOwnerA, tpOwnerB, tpKeyOne.Written, tpKeyOne.Folded}
+	for _, v := range vals {
+		forbidden = append(forbidden, string(v))
+	}
+	return forbidden
+}
+
+func tpLogLines(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the log: %v", err)
+	}
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		t.Fatalf("the log does not end on a whole line: %q", raw)
+	}
+	return strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+}
+
+func TestTopicTxLog_FileSeam(t *testing.T) {
+	t.Run("set: one whole line per transaction, equal to the in-process record, no forbidden text", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "tx.log")
+		t.Setenv(store.TopicTxLogEnvVar, path)
+		s, rec, clock := tpTimedIn(t, t.TempDir())
+		forbidden := tpUsePrimitives(t, s, clock)
+
+		recs := rec.Records()
+		lines := tpLogLines(t, path)
+		if len(lines) != len(recs) {
+			t.Fatalf("%d log lines for %d records", len(lines), len(recs))
+		}
+		early := 0
+		var inProcess strings.Builder
+		for i, r := range recs {
+			want, err := json.Marshal(r)
+			if err != nil {
+				t.Fatalf("marshal record %d: %v", i, err)
+			}
+			inProcess.Write(want)
+			if lines[i] != string(want) {
+				t.Errorf("line %d = %s, want the record %s", i, lines[i], want)
+			}
+			if r.EarlyAttempt {
+				early++
+			}
+		}
+		if early != 1 {
+			t.Errorf("%d early attempts in the record, want the one the fixture makes", early)
+		}
+		parsed, err := testkit.ReadTopicTxLog(path)
+		if err != nil || len(parsed) != len(recs) {
+			t.Fatalf("the reader returned %d records (err %v), want %d", len(parsed), err, len(recs))
+		}
+		for i, p := range parsed {
+			if !p.Began.Equal(recs[i].Began) || !p.Ended.Equal(recs[i].Ended) || p.Kind != recs[i].Kind || p.Committed != recs[i].Committed {
+				t.Errorf("parsed record %d = %+v, want %+v", i, p, recs[i])
+			}
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("log file mode %v (err %v), want no group or other access", info.Mode(), err)
+		}
+		raw, _ := os.ReadFile(path)
+		for _, text := range forbidden {
+			if strings.Contains(string(raw), text) || strings.Contains(inProcess.String(), text) {
+				t.Errorf("placeholder text %q appears in a record", text)
+			}
+		}
+	})
+
+	t.Run("unset: no file and no output", func(t *testing.T) {
+		t.Setenv(store.TopicTxLogEnvVar, "")
+		stderr := tpCaptureStderr(t)
+		dir := t.TempDir()
+		s, rec, clock := tpTimedIn(t, dir)
+		tpUsePrimitives(t, s, clock)
+		if len(rec.Records()) == 0 {
+			t.Error("the in-process record is empty with the seam off")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read the state dir: %v", err)
+		}
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), filepath.Base(s.Path())) {
+				t.Errorf("the state dir holds %q beside the database", e.Name())
+			}
+		}
+		if out := stderr(); out != "" {
+			t.Errorf("stderr %q with the seam off", out)
+		}
+	})
+
+	t.Run("two handles append only whole lines", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "tx.log")
+		t.Setenv(store.TopicTxLogEnvVar, path)
+		dir := t.TempDir()
+		type handle struct {
+			s     *store.Store
+			rec   *testkit.TopicTxRecorder
+			owner string
+		}
+		var hs []handle
+		for _, owner := range []string{tpOwnerA, tpOwnerB} {
+			s, rec := tpOpenIn(t, dir)
+			hs = append(hs, handle{s, rec, owner})
+		}
+		count := store.TopicRowBudget + store.TopicRowBudget/2 // several transactions each
+		errs := make([]error, len(hs))
+		var wg sync.WaitGroup
+		for i, h := range hs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, errs[i] = h.s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{
+					Owner: h.owner, Keys: []store.TopicSeedKey{tpKeyOne},
+					Values: tpSeedValues(testkit.TopicStoreValues(count, testkit.TopicStoreValueMinSize))})
+			}()
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("handle %d seed: %v", i, err)
+			}
+		}
+		lines := tpLogLines(t, path)
+		parsed, err := testkit.ReadTopicTxLog(path)
+		if err != nil {
+			t.Fatalf("the log has a torn or foreign line: %v", err)
+		}
+		want := map[string]int{}
+		for _, h := range hs {
+			if len(h.rec.Records()) < 2 {
+				t.Errorf("handle of %q ran %d transactions, want several", h.owner, len(h.rec.Records()))
+			}
+			for _, r := range h.rec.Records() {
+				b, _ := json.Marshal(r)
+				want[string(b)]++
+			}
+		}
+		if len(lines) != len(parsed) {
+			t.Errorf("%d lines but %d records parsed", len(lines), len(parsed))
+		}
+		for _, l := range lines {
+			want[l]--
+		}
+		for l, n := range want {
+			if n != 0 {
+				t.Errorf("line %s is off by %d against the handles' records", l, n)
+			}
+		}
+	})
+
+	t.Run("an unopenable path: one stderr line, the log off, the outcome unchanged", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "no-such-dir", "tx.log")
+		t.Setenv(store.TopicTxLogEnvVar, path)
+		stderr := tpCaptureStderr(t)
+		s, rec, clock := tpTimedIn(t, t.TempDir())
+		forbidden := tpUsePrimitives(t, s, clock)
+		if len(rec.Records()) == 0 {
+			t.Error("the in-process record is empty after the log failed to open")
+		}
+		tpOneStderrLine(t, stderr(), path, forbidden)
+		if _, err := os.Stat(path); err == nil {
+			t.Error("a file exists at the unopenable path")
+		}
+	})
+
+	t.Run("a failing write: one stderr line, the log off, the outcome unchanged", func(t *testing.T) {
+		const full = "/dev/full" // opens, and refuses every write
+		if _, err := os.Stat(full); err != nil {
+			t.Skipf("%s: %v", full, err)
+		}
+		t.Setenv(store.TopicTxLogEnvVar, full)
+		stderr := tpCaptureStderr(t)
+		s, rec, clock := tpTimedIn(t, t.TempDir())
+		forbidden := tpUsePrimitives(t, s, clock)
+		if len(rec.Records()) < 2 {
+			t.Errorf("%d records after the log failed, want every transaction recorded", len(rec.Records()))
+		}
+		tpOneStderrLine(t, stderr(), full, forbidden)
+	})
+}
+
+// tpOneStderrLine fails unless out is exactly one line that names the seam
+// and the path and holds no placeholder text.
+func tpOneStderrLine(t *testing.T, out, path string, forbidden []string) {
+	t.Helper()
+	if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") {
+		t.Fatalf("stderr %q, want exactly one line", out)
+	}
+	if !strings.Contains(out, store.TopicTxLogEnvVar) || !strings.Contains(out, path) {
+		t.Errorf("the stderr line %q does not name the seam and the path", out)
+	}
+	for _, text := range forbidden {
+		if strings.Contains(out, text) {
+			t.Errorf("the stderr line carries placeholder text %q", text)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------
+// Batch spacing (SR-8.1, SR-2.3)
+// ---------------------------------------------------------------------
+
+// tpBatchOne runs one empty batch and returns its record, which must have
+// committed and recorded its end.
+func tpBatchOne(t *testing.T, s *store.Store, fn func(*store.TopicTx) error) store.TopicTxStats {
+	t.Helper()
+	st, err := tpBatch(context.Background(), s, store.TopicTxCleanup, fn)
+	if err != nil || !st.Committed || st.SpacingEnd.IsZero() {
+		t.Fatalf("batch: err %v, committed %v, spacing end %v", err, st.Committed, st.SpacingEnd)
+	}
+	return st
+}
+
+func tpEarlyCount(recs []store.TopicTxStats) int {
+	n := 0
+	for _, r := range recs {
+		if r.EarlyAttempt {
+			n++
+		}
+	}
+	return n
+}
+
+func TestTopicSpacing_EarlyBatchWaitsWithTheLockReleased(t *testing.T) {
+	ctx := context.Background()
+	s, rec, clock := tpOpenTimed(t)
+	first := tpBatchOne(t, s, nil)
+	clock.Advance(store.TopicBatchSpacing / 3)
+
+	probed := false
+	clock.onSleep = func(ctx context.Context, _ time.Duration) {
+		probed = true
+		// Another connection takes the write lock now, and finds only the
+		// earlier end and no change from the waiting batch.
+		tx, err := s.DB().BeginTx(ctx, nil)
+		if err != nil {
+			t.Errorf("no other connection could begin a write transaction during the wait: %v", err)
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
+		var last, owners int64
+		if err := tx.QueryRowContext(ctx, `SELECT last_end_ms FROM topic_batch_spacing WHERE id = 1`).Scan(&last); err != nil {
+			t.Errorf("read spacing end: %v", err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM topic_owners`).Scan(&owners); err != nil {
+			t.Errorf("count owners: %v", err)
+		}
+		if last != first.SpacingEnd.UnixMilli() || owners != 0 {
+			t.Errorf("during the wait: spacing end %d (want %d), %d owners (want none)", last, first.SpacingEnd.UnixMilli(), owners)
+		}
+	}
+	second, err := tpBatch(ctx, s, store.TopicTxCleanup, tpEnsureIn(tpOwnerA))
+	if err != nil || !second.Committed {
+		t.Fatalf("second batch: err %v, committed %v", err, second.Committed)
+	}
+	if !probed {
+		t.Fatal("the batch did not wait")
+	}
+	if want := []time.Duration{store.TopicBatchSpacing - store.TopicBatchSpacing/3}; !slices.Equal(clock.Waits(), want) {
+		t.Errorf("waits %v, want the remainder %v", clock.Waits(), want)
+	}
+	recs := rec.Records()
+	if len(recs) != 3 || !recs[1].EarlyAttempt || recs[1].Committed || len(recs[1].Statements) != 0 || !recs[1].SpacingEnd.IsZero() {
+		t.Fatalf("records %+v, want the first batch, an early attempt that changed nothing, and the second batch", recs)
+	}
+	if want := first.SpacingEnd.Add(store.TopicBatchSpacing); !second.Began.Equal(want) || !second.SpacingEnd.Equal(want) {
+		t.Errorf("second batch began %v and ended at %v, want %v", second.Began, second.SpacingEnd, want)
+	}
+	if got := tpSpacingMS(t, s.DB()); got != second.SpacingEnd.UnixMilli() {
+		t.Errorf("recorded end %d, want the second batch's %d", got, second.SpacingEnd.UnixMilli())
+	}
+	if err := testkit.CheckTopicTxSpacing(recs); err != nil {
+		t.Errorf("spacing check: %v", err)
+	}
+}
+
+func TestTopicSpacing_GapAgainstTheSpacing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gap  time.Duration
+		wait time.Duration // 0: none
+	}{
+		{"exactly the spacing", store.TopicBatchSpacing, 0},
+		{"past the spacing", store.TopicBatchSpacing + time.Millisecond, 0},
+		{"a millisecond short", store.TopicBatchSpacing - time.Millisecond, time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec, clock := tpOpenTimed(t)
+			tpBatchOne(t, s, nil)
+			clock.Advance(tc.gap)
+			tpBatchOne(t, s, nil)
+			var want []time.Duration
+			if tc.wait != 0 {
+				want = []time.Duration{tc.wait}
+			}
+			if !slices.Equal(clock.Waits(), want) || tpEarlyCount(rec.Records()) != len(want) {
+				t.Errorf("waits %v with %d early attempts, want %v", clock.Waits(), tpEarlyCount(rec.Records()), want)
+			}
+		})
+	}
+}
+
+func TestTopicSpacing_FutureEndDelaysByTheSpacingOnly(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*store.Store, *testkit.TopicTxRecorder, *tpFakeTime, time.Time) {
+		s, rec, clock := tpOpenTimed(t)
+		end := tpBatchOne(t, s, nil).SpacingEnd
+		clock.Set(end.Add(-10 * store.TopicBatchSpacing)) // the wall clock stepped back
+		return s, rec, clock, end
+	}
+	t.Run("one wait of the spacing, then the batch runs and its end replaces the future one", func(t *testing.T) {
+		s, rec, clock, end := setup(t)
+		stepped := clock.Now()
+		st, err := tpBatch(ctx, s, store.TopicTxCleanup, tpEnsureIn(tpOwnerA))
+		if err != nil || !st.Committed {
+			t.Fatalf("batch: err %v, committed %v", err, st.Committed)
+		}
+		if want := []time.Duration{store.TopicBatchSpacing}; !slices.Equal(clock.Waits(), want) {
+			t.Errorf("waits %v, want exactly the spacing %v (not until the future end %v plus the spacing)", clock.Waits(), want, end)
+		}
+		if want := stepped.Add(store.TopicBatchSpacing); !st.Began.Equal(want) || !st.SpacingEnd.Equal(want) {
+			t.Errorf("began %v, recorded end %v, want %v", st.Began, st.SpacingEnd, want)
+		}
+		if got := tpSpacingMS(t, s.DB()); got != st.SpacingEnd.UnixMilli() {
+			t.Errorf("recorded end %d, want the batch's own %d", got, st.SpacingEnd.UnixMilli())
+		}
+		if n := tpEarlyCount(rec.Records()); n != 1 {
+			t.Errorf("%d early attempts, want 1", n)
+		}
+	})
+	t.Run("a newer end written meanwhile applies the rules afresh", func(t *testing.T) {
+		s, _, clock, end := setup(t)
+		newer := end.Add(store.TopicBatchSpacing)
+		clock.onSleep = func(context.Context, time.Duration) {
+			if _, err := s.DB().Exec(`UPDATE topic_batch_spacing SET last_end_ms = ? WHERE id = 1`, newer.UnixMilli()); err != nil {
+				t.Errorf("write a newer end: %v", err)
+			}
+			clock.onSleep = nil
+		}
+		if _, err := tpBatch(ctx, s, store.TopicTxCleanup, nil); err != nil {
+			t.Fatalf("batch: %v", err)
+		}
+		if want := []time.Duration{store.TopicBatchSpacing, store.TopicBatchSpacing}; !slices.Equal(clock.Waits(), want) {
+			t.Errorf("waits %v, want the spacing again for the newer end", clock.Waits())
+		}
+	})
+}
+
+func TestTopicSpacing_SingleTransactionWritesAndSeedingAreNotSpaced(t *testing.T) {
+	ctx := context.Background()
+	s, rec, clock := tpOpenTimed(t)
+	end := tpBatchOne(t, s, nil).SpacingEnd // the clock has not moved: a batch now would wait
+	for _, kind := range []store.TopicTxKind{store.TopicTxSeeding, store.TopicTxVisibleCommit, store.TopicTxRelease} {
+		st, err := tpBatch(ctx, s, kind, nil)
+		if err != nil || !st.Committed || st.Batch || !st.SpacingEnd.IsZero() {
+			t.Errorf("%s: err %v, committed %v, batch %v, spacing end %v", kind, err, st.Committed, st.Batch, st.SpacingEnd)
+		}
+	}
+	tpEnsure(t, s, tpOwnerA)
+	tpDistinct(t, s, tpOwnerA, tpKeyOne, 2)
+	if w := clock.Waits(); len(w) != 0 || tpEarlyCount(rec.Records()) != 0 {
+		t.Errorf("waits %v, %d early attempts, want none", w, tpEarlyCount(rec.Records()))
+	}
+	if got := tpSpacingMS(t, s.DB()); got != end.UnixMilli() {
+		t.Errorf("recorded end %d, want %d untouched", got, end.UnixMilli())
+	}
+	// And seeding does not start a spacing of its own.
+	s2, _, clock2 := tpOpenTimed(t)
+	tpEnsure(t, s2, tpOwnerA)
+	tpBatchOne(t, s2, nil)
+	if w := clock2.Waits(); len(w) != 0 {
+		t.Errorf("a batch after seeding waited %v", w)
+	}
+}
+
+func TestTopicSpacing_OwnersShareOneSpacing(t *testing.T) {
+	s, _, clock := tpOpenTimed(t)
+	tpBatchOne(t, s, tpEnsureIn(tpOwnerA))
+	tpBatchOne(t, s, tpEnsureIn(tpOwnerB))
+	if want := []time.Duration{store.TopicBatchSpacing}; !slices.Equal(clock.Waits(), want) {
+		t.Errorf("a second owner's batch waited %v, want %v", clock.Waits(), want)
+	}
+}
+
+func TestTopicSpacing_CancellationDuringTheWaitChangesNothing(t *testing.T) {
+	s, rec, clock := tpOpenTimed(t)
+	end := tpBatchOne(t, s, nil).SpacingEnd
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clock.onSleep = func(context.Context, time.Duration) { cancel() }
+	ran := false
+	st, err := tpBatch(ctx, s, store.TopicTxCleanup, func(x *store.TopicTx) error {
+		ran = true
+		return tpEnsureIn(tpOwnerA)(x)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v, want context.Canceled", err)
+	}
+	if ran || st.Committed || !st.EarlyAttempt {
+		t.Errorf("body ran %v, committed %v, early attempt %v: want the early attempt only", ran, st.Committed, st.EarlyAttempt)
+	}
+	if got := tpSpacingMS(t, s.DB()); got != end.UnixMilli() {
+		t.Errorf("recorded end %d, want %d untouched", got, end.UnixMilli())
+	}
+	if n := tpInt(t, s.DB(), `SELECT COUNT(*) FROM topic_owners`); n != 0 {
+		t.Errorf("%d owners after the cancelled batch", n)
+	}
+	if got := rec.Records(); len(got) != 2 || !got[1].EarlyAttempt {
+		t.Errorf("records %+v, want the first batch and the early attempt", got)
+	}
+}
+
+func TestTopicSpacing_TwoHandlesKeepTheSpacingOnTheWallClock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tx.log")
+	t.Setenv(store.TopicTxLogEnvVar, path)
+	dir := t.TempDir()
+	type handle struct {
+		s     *store.Store
+		rec   *testkit.TopicTxRecorder
+		owner string
+	}
+	var hs []handle
+	for _, owner := range []string{tpOwnerA, tpOwnerB} {
+		s, rec := tpOpenIn(t, dir) // the real clock and the real wait
+		hs = append(hs, handle{s, rec, owner})
+	}
+	// Each round runs one batch on each handle together and finishes before
+	// the next, so the two batches of a round are adjacent in the merged
+	// record and come from different handles.
+	const rounds = 2
+	for range rounds {
+		errs := make([]error, len(hs))
+		var wg sync.WaitGroup
+		for i, h := range hs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, errs[i] = tpBatch(context.Background(), h.s, store.TopicTxCleanup, tpEnsureIn(h.owner))
+			}()
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("handle %d batch: %v", i, err)
+			}
+		}
+	}
+	merged, err := testkit.ReadTopicTxLog(path)
+	if err != nil {
+		t.Fatalf("read the merged record: %v", err)
+	}
+	if err := testkit.CheckTopicTxSpacing(merged); err != nil {
+		t.Errorf("spacing check on the merged record: %v", err)
+	}
+	for i, r := range merged {
+		if r.LockHold > r.Ended.Sub(r.Began) {
+			t.Errorf("record %d: lock hold %v exceeds the wall-clock span %v", i, r.LockHold, r.Ended.Sub(r.Began))
+		}
+	}
+	owner := map[int64]int{} // began (unix nanoseconds) to handle index
+	for i, h := range hs {
+		for _, r := range h.rec.Records() {
+			owner[r.Began.UnixNano()] = i
+		}
+	}
+	var committed []int
+	for _, r := range testkit.SortTopicTxByBegin(merged) {
+		if r.Batch && r.Committed && !r.EarlyAttempt {
+			committed = append(committed, owner[r.Began.UnixNano()])
+		}
+	}
+	if len(committed) != rounds*len(hs) {
+		t.Fatalf("%d committed batches in the merged record, want %d", len(committed), rounds*len(hs))
+	}
+	crossed := false
+	for i := 1; i < len(committed); i++ {
+		crossed = crossed || committed[i] != committed[i-1]
+	}
+	if !crossed {
+		t.Error("no two consecutive batches came from different handles")
+	}
+}
+
+// ---------------------------------------------------------------------
+// The busy-handler version pin
+// ---------------------------------------------------------------------
+
+func TestTopicBusyHandler_VersionPin(t *testing.T) {
+	// A test binary carries no module list, so the linked versions are the
+	// ones go.mod requires (the build has no vendor directory and no replace).
+	raw, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	have, replaced := map[string]string{}, map[string]bool{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(strings.SplitN(line, "//", 2)[0])
+		switch {
+		case len(f) > 1 && f[0] == "replace":
+			replaced[f[1]] = true
+		case len(f) == 3 && f[0] == "require":
+			have[f[1]] = f[2]
+		case len(f) == 2:
+			have[f[0]] = f[1]
+		}
+	}
+	for _, pin := range []struct{ module, version string }{
+		{testkit.TopicBusyHandlerRuntimeModule, testkit.TopicBusyHandlerRuntimeVersion},
+		{testkit.TopicBusyHandlerBindingsModule, testkit.TopicBusyHandlerBindingsVer},
+	} {
+		if got := have[pin.module]; got != pin.version || replaced[pin.module] {
+			t.Errorf("SR-8.1: %s is %q (replaced %v), not %q. The 150 ms batch spacing rests on the busy handler of that build re-polling a waiting writer at least every 100 ms, which was verified only there: re-verify the re-poll interval (SRD, Verified behaviour and measurements), then update the pin in testkit/topic_txlog.go",
+				pin.module, got, replaced[pin.module], pin.version)
 		}
 	}
 }

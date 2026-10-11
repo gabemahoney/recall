@@ -74,8 +74,9 @@ import (
 // Seeding batch sizes, each within the row budget and the vector cap.
 const (
 	// A value costs two budgeted rows (its value row and its index row);
-	// one more is the key document a first batch may write.
-	seedValuesPerTx = 499
+	// the key document a first batch may write is bookkeeping and costs
+	// none.
+	seedValuesPerTx = TopicRowBudget / 2
 	// A recorded vector costs two rows (its insert and its value-row
 	// update).
 	seedRecordedVectorsPerTx = 500

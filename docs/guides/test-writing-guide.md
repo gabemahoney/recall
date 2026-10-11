@@ -1093,6 +1093,25 @@ repeat them.
   `testkit/topics_fixture.go` (`TopicStoreKeys`, `TopicStoreValues`,
   `TopicStoreVector`, and the hash and derived-key golden tables), not from
   literals.
+- **Every Topic store test installs the record hook.** Call
+  `testkit.RecordTopicTx(t, s)` right after opening the store (the
+  `topics_test.go` setup helper does). It records the store's Topic
+  transaction records (`store.TopicTxStats`) in process and, at cleanup,
+  fails the test on any violation of the limit checks (`CheckTopicTxLimits`,
+  the set `topicTxLimitChecks` in `testkit/topic_txlog.go` lists; SR-17.6);
+  assert nothing of the kind by hand. `testkit/topic_txlog.go` holds the checks
+  (`CheckTopicTx*`, `CheckTopicTxAll`), the readers for a
+  `RECALL_TOPIC_TX_LOG` file (`ReadTopicTxLog`, `ReadTopicTxLogs`) and a
+  test of each check over fabricated records. The hook does not check lock
+  holds or spacing; a test that wants them applies `CheckTopicTxHolds` or
+  `CheckTopicTxSpacing` to the records itself. The record's contents and the
+  file seam are in the doc comments of `internal/store/topic_txrecord.go`
+  and in [setup.md](../operator/setup.md#test-seams).
+- **Batch-spacing tests never sleep for real.** Install a fake `Clock` with
+  `SetClock` and replace the store's sleep seam beside it (`SetSleep`, in the shim
+  `internal/store/export_test.go`), so the test steps time and reads the
+  waits the runner asked for. Start the clock from `TopicStoreClockBase`.
+  The design is in the doc comment of `internal/store/topic_spacing.go`.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).

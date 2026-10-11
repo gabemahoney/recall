@@ -7,7 +7,12 @@ package store
 
 import (
 	"context"
+	"time"
 )
+
+// SetSleep installs the wait the batch-spacing runner makes beside the
+// store's Clock (SetClock); nil restores a real timer.
+func (s *Store) SetSleep(f func(context.Context, time.Duration) error) { s.sleeper = f }
 
 // TopicOwnerRecord and TopicValueMatch are the owner record and the
 // by-bytes match the primitives return.
@@ -59,6 +64,15 @@ func (x *TopicTx) LookupByBytes(ctx context.Context, ownerID int64, topicIDs []i
 // DeleteVectors is deleteTopicVectors.
 func (x *TopicTx) DeleteVectors(ctx context.Context, keys []string) (int64, error) {
 	return x.t.deleteTopicVectors(ctx, keys)
+}
+
+// InsertKeyDocument writes one key document (rowid and text) into the
+// owner's key index through execKeyIndex, so the statement is recorded as a
+// key-index insert.
+func (x *TopicTx) InsertKeyDocument(ctx context.Context, ownerID, rowid int64, text string) error {
+	_, err := x.t.execKeyIndex(ctx, TopicStmtInsert,
+		`INSERT INTO `+topicIndexTables(ownerID).Key+` (rowid, text) VALUES (?, ?)`, rowid, text)
+	return err
 }
 
 // InsertVector is insertTopicVector.

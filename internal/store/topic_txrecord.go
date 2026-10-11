@@ -18,11 +18,34 @@ package store
 // owner-index creation). Reads are not statements: they pass through
 // unrecorded.
 //
-// The wrapper keeps what a Topic transaction record holds (SR-8.5): the
-// kind, the statements with their rows, the vectors removed, the value
-// rows read and the write-lock hold. It holds no key, alias, value,
-// owner or cursor text. runTopicTx returns the record to its caller;
-// nothing publishes it.
+// # The record
+//
+// The wrapper keeps what a Topic transaction record (TopicTxStats,
+// SR-8.5) holds, and tests prove the row budget, the vector cap, the
+// point-delete form, the chunk rules, the lock holds and the batch
+// spacing from it, so it holds everything those checks need and nothing
+// else: the kind with its batch and visible-commit flags; every
+// statement in order with its table class, kind, bookkeeping kind or
+// vector form and rows changed (from which the rows per table class, the
+// statements per table and each statement's kind follow); the vectors
+// removed; the value rows read; the chunks a chunk-deletion transaction
+// deleted, each with its valid-slot count and its partition's newest
+// chunk id as read in the transaction; a compaction batch's source chunk
+// and its partition's slot and valid-vector counts; when the transaction
+// began (the lock held), when it ended (commit or roll-back, the lock
+// release) and, for a batch, the end it wrote into the batch-spacing
+// record just before commit, all on the store's Clock; the write-lock
+// hold; whether it committed; and whether it was an early spacing
+// attempt (topic_spacing.go). It holds no key, alias, value, owner or
+// cursor text: every field is a number, a time or a member of a closed
+// enumeration, so no later code path can leak text through it.
+//
+// Every transaction run through runTopicTx yields exactly one record, a
+// rolled-back one (a body error, a read-bound rollback, a cap refusal)
+// included. runTopicTx returns it to its caller, and publishes it to the
+// store's observer (SetTopicTxObserver) and to the RECALL_TOPIC_TX_LOG
+// file, when either is set. With neither, nothing is kept, so a
+// long-running serve's records do not pile up.
 //
 // # The transaction kinds
 //
@@ -37,9 +60,10 @@ package store
 // # Row budget, vector cap and inline limit
 //
 // A Topic transaction changes at most TopicRowBudget (1,000) rows in
-// total across the value table, the owner's two lexical indexes and the
+// total across the value table, the owner's value lexical index and the
 // vector table. Bookkeeping rows are outside the budget: the owner
-// record, at most two Topic records and their key-document rows, stage
+// record, at most two Topic records and their key documents (the only
+// rows of the owner's key index), stage
 // and lease records, the Topic embedding state, the batch-spacing record
 // and the key rows of at most two Topics. The wrapper enforces the
 // budget as a backstop: a statement that takes a transaction past it
@@ -63,16 +87,20 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"sync"
 	"time"
 )
 
 // The Topic limits (SR-8.1). Each is defined here and nowhere else.
 const (
 	// TopicRowBudget is the most rows a Topic transaction changes in
-	// total across the value table, the owners' lexical indexes and the
-	// vector table. Bookkeeping rows are outside it.
+	// total across the value table, the owners' value lexical indexes and
+	// the vector table. Bookkeeping rows are outside it, key documents
+	// (the key-index rows) among them.
 	TopicRowBudget = 1000
 	// TopicVectorCap is the most vectors that exist a Topic transaction
 	// deletes (vec0 reads a vector before deleting it).
@@ -83,6 +111,22 @@ const (
 	// TopicValueReadBound is the most value rows (index entries) a Topic
 	// transaction or read snapshot reads beyond single-record reads.
 	TopicValueReadBound = 1000
+	// TopicHoldLimit is the longest a Topic transaction may hold the write
+	// lock, from its begin to its commit or roll-back (SR-8.5), at the
+	// 25,000-value scale on the release machine. Tests check every record's
+	// LockHold against it.
+	TopicHoldLimit = 250 * time.Millisecond
+)
+
+// The vector-space figures (SR-8.4) a compaction check needs. A chunk is
+// TopicChunkSlots vector slots of one partition. A partition is over the
+// compaction threshold when its slots exceed TopicCompactionFactor times
+// its valid vectors plus TopicCompactionAllowance, the figures a
+// compaction record (TopicCompaction) is checked against.
+const (
+	TopicChunkSlots          = 1024
+	TopicCompactionFactor    = 1.5
+	TopicCompactionAllowance = 1024
 )
 
 // Errors a Topic transaction refuses with. None holds Topic data.
@@ -111,7 +155,13 @@ const (
 )
 
 // budgeted reports whether the class counts toward TopicRowBudget.
-func (c TopicTable) budgeted() bool { return c != TopicTableBookkeeping }
+func (c TopicTable) budgeted() bool {
+	switch c {
+	case TopicTableValues, TopicTableValueIndex, TopicTableVectors:
+		return true
+	}
+	return false
+}
 
 // TopicBookkeeping names what a bookkeeping statement changes.
 type TopicBookkeeping string
@@ -153,11 +203,31 @@ const (
 // TopicStmt is one recorded statement: its class, kind and rows. Form is
 // set for vector-table statements and Bookkeeping for bookkeeping ones.
 type TopicStmt struct {
-	Table       TopicTable
-	Bookkeeping TopicBookkeeping
-	Kind        TopicStmtKind
-	Form        TopicVectorForm
-	Rows        int64
+	Table       TopicTable       `json:"table"`
+	Bookkeeping TopicBookkeeping `json:"bookkeeping,omitempty"`
+	Kind        TopicStmtKind    `json:"kind"`
+	Form        TopicVectorForm  `json:"form,omitempty"`
+	Rows        int64            `json:"rows"`
+}
+
+// TopicChunkDelete is the facts of one chunk a chunk-deletion transaction
+// deleted, read in that transaction (SR-8.4, SR-8.5): the chunk's id, its
+// count of valid slots (0 for a chunk that may be deleted) and the newest
+// chunk id of its partition (a newest chunk is never deleted). Numbers
+// only.
+type TopicChunkDelete struct {
+	ChunkID       int64 `json:"chunk_id"`
+	ValidSlots    int64 `json:"valid_slots"`
+	NewestChunkID int64 `json:"newest_chunk_id"`
+}
+
+// TopicCompaction is the facts of a compaction batch, read in its
+// transaction: the chunk it rewrites and its partition's slot count
+// (TopicChunkSlots times its chunks) and valid-vector count. Numbers only.
+type TopicCompaction struct {
+	SourceChunkID         int64 `json:"source_chunk_id"`
+	PartitionSlots        int64 `json:"partition_slots"`
+	PartitionValidVectors int64 `json:"partition_valid_vectors"`
 }
 
 // TopicTxKind is a Topic transaction's kind, from the closed set below.
@@ -208,22 +278,184 @@ func (k TopicTxKind) IsVisibleCommit() bool {
 }
 
 // TopicTxStats is a Topic transaction's record (SR-8.5): no key, alias,
-// value, owner or cursor text.
+// value, owner or cursor text. The JSON tags are the file form
+// (RECALL_TOPIC_TX_LOG), one object per line, and testkit decodes it with
+// this type.
 type TopicTxStats struct {
-	Kind TopicTxKind
-	// Began and Ended are on the store's clock.
-	Began, Ended time.Time
+	Kind TopicTxKind `json:"kind"`
+	// Batch and VisibleCommit are Kind's IsBatch and IsVisibleCommit.
+	Batch         bool `json:"batch"`
+	VisibleCommit bool `json:"visible_commit"`
+	// Began and Ended are on the store's clock, in UTC at nanosecond
+	// resolution: Began when the transaction took the write lock and Ended
+	// when it committed or rolled back (released it).
+	Began time.Time `json:"began"`
+	Ended time.Time `json:"ended"`
+	// SpacingEnd is the end this batch wrote into the batch-spacing record
+	// just before commit, as stored (whole milliseconds); the zero time
+	// for a transaction that wrote none: a non-batch, a rolled-back or an
+	// early attempt. The spacing is measured from it to the next batch's
+	// Began.
+	SpacingEnd time.Time `json:"spacing_end,omitzero"`
 	// LockHold is how long the transaction held the write lock, from the
 	// begin (which takes it) to the commit or roll-back.
-	LockHold time.Duration
+	LockHold time.Duration `json:"lock_hold_ns"`
 	// Committed is false for a rolled-back transaction.
-	Committed bool
+	Committed bool `json:"committed"`
+	// EarlyAttempt marks a batch attempt that read the batch-spacing
+	// record, found it too recent (or in the future), released the lock
+	// and changed nothing (topic_spacing.go). It has no statements.
+	EarlyAttempt bool `json:"early_attempt"`
 	// Statements lists every statement in order.
-	Statements []TopicStmt
+	Statements []TopicStmt `json:"statements"`
 	// VectorsRemoved is the vectors point deletes actually removed.
-	VectorsRemoved int64
+	VectorsRemoved int64 `json:"vectors_removed"`
 	// ValueRowsRead is the index entries lookups charged.
-	ValueRowsRead int64
+	ValueRowsRead int64 `json:"value_rows_read"`
+	// ChunkDeletes is the chunks a chunk-deletion transaction deleted.
+	ChunkDeletes []TopicChunkDelete `json:"chunk_deletes,omitempty"`
+	// Compaction is a compaction batch's facts; nil for any other kind.
+	Compaction *TopicCompaction `json:"compaction,omitempty"`
+}
+
+// StatementCount is the statements the transaction ran on one table
+// class.
+func (s TopicTxStats) StatementCount(table TopicTable) int {
+	n := 0
+	for _, st := range s.Statements {
+		if st.Table == table {
+			n++
+		}
+	}
+	return n
+}
+
+// BookkeepingRows is the bookkeeping rows the transaction changed of one
+// kind.
+func (s TopicTxStats) BookkeepingRows(what TopicBookkeeping) int64 {
+	var n int64
+	for _, st := range s.Statements {
+		if st.Table == TopicTableBookkeeping && st.Bookkeeping == what {
+			n += st.Rows
+		}
+	}
+	return n
+}
+
+// TopicTxObserver receives every Topic transaction record of a store, on
+// the goroutine that ran the transaction, after the transaction has ended.
+// It must not retain or modify the record's slices.
+type TopicTxObserver func(TopicTxStats)
+
+// SetTopicTxObserver installs the in-process observer of this store's
+// Topic transaction records, early spacing attempts included; nil removes
+// it. With none installed nothing is kept. Safe for concurrent use.
+func (s *Store) SetTopicTxObserver(o TopicTxObserver) {
+	if o == nil {
+		s.txObserver.Store(nil)
+		return
+	}
+	s.txObserver.Store(&o)
+}
+
+// noteChunkDeletion attaches one deleted chunk's facts to the record. The
+// chunk-deletion transaction (SR-8.4) calls it for the chunk it deletes,
+// with the facts it read in this transaction.
+func (t *topicTx) noteChunkDeletion(c TopicChunkDelete) {
+	t.stats.ChunkDeletes = append(t.stats.ChunkDeletes, c)
+}
+
+// noteCompaction attaches a compaction batch's facts to the record.
+func (t *topicTx) noteCompaction(c TopicCompaction) {
+	t.stats.Compaction = &c
+}
+
+// TopicTxLogEnvVar names the seam that makes every store handle append
+// its Topic transaction records to a file. Unset or empty (the default)
+// means off: no file is opened or written and nothing is printed.
+//
+// It names a file path. Each store reads it once, at open, so serve and
+// the CLI need no wiring. When set, the store opens the file for append
+// (creating it, mode 0600) and writes each record as one JSON line: the
+// TopicTxStats object, compact, followed by "\n", in one write call, so
+// lines from several processes, and from several handles in one process,
+// never interleave. Times are RFC 3339 UTC at nanosecond resolution,
+// comparable across processes (the lines of several files merge by Began).
+// A line holds no key, alias, value, owner or cursor text.
+//
+// If the file cannot be opened, or a write fails, the Topic transaction's
+// outcome is unchanged: the store prints one line to stderr naming the
+// seam, the path and the error (never a record), turns the log off for that
+// handle, and goes on. testkit's launchers set the seam for Topic test
+// processes.
+const TopicTxLogEnvVar = "RECALL_TOPIC_TX_LOG"
+
+// topicTxLog is the file sink of one store handle. A nil *topicTxLog is
+// the seam being off.
+type topicTxLog struct {
+	path string
+	mu   sync.Mutex
+	f    *os.File // nil once closed or after a failure
+}
+
+// openTopicTxLog reads the seam and opens its file; nil when the seam is
+// off or the file cannot be opened (reported on stderr).
+func openTopicTxLog() *topicTxLog {
+	path := os.Getenv(TopicTxLogEnvVar)
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "recall: %s: cannot open %q: %v; the Topic transaction log is off for this store\n",
+			TopicTxLogEnvVar, path, err)
+		return nil
+	}
+	return &topicTxLog{path: path, f: f}
+}
+
+// append writes one record as one line. A failure turns the log off and
+// is reported once.
+func (l *topicTxLog) append(rec TopicTxStats) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return
+	}
+	line, err := json.Marshal(rec)
+	if err == nil {
+		_, err = l.f.Write(append(line, '\n'))
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "recall: %s: write to %q failed: %v; the Topic transaction log is off for this store\n",
+			TopicTxLogEnvVar, l.path, err)
+		_ = l.f.Close()
+		l.f = nil
+	}
+}
+
+// close releases the file.
+func (l *topicTxLog) close() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f != nil {
+		_ = l.f.Close()
+		l.f = nil
+	}
+}
+
+// publishTopicTx hands a finished record to the observer and the file.
+func (s *Store) publishTopicTx(rec TopicTxStats) {
+	if o := s.txObserver.Load(); o != nil {
+		(*o)(rec)
+	}
+	s.txLog.append(rec)
 }
 
 // Rows is the rows the transaction changed in one table class.
@@ -238,7 +470,8 @@ func (s TopicTxStats) Rows(table TopicTable) int64 {
 }
 
 // BudgetRows is the rows counted toward TopicRowBudget: the value table,
-// both lexical indexes and the vector table.
+// the value lexical index and the vector table. Key-index rows (the key
+// documents) are bookkeeping and not counted.
 func (s TopicTxStats) BudgetRows() int64 {
 	var n int64
 	for _, st := range s.Statements {
@@ -356,29 +589,63 @@ func (t *topicTx) execBookkeeping(ctx context.Context, what TopicBookkeeping, ki
 	return t.exec(ctx, TopicStmt{Table: TopicTableBookkeeping, Bookkeeping: what, Kind: kind}, q, args...)
 }
 
-// runTopicTx runs fn in one Topic write transaction of the given kind. It
-// begins the transaction (which takes the write lock), notes when the lock
-// is held, and commits when fn returns nil, otherwise rolls back. The
-// returned record is complete on both paths.
+// runTopicTx runs fn in one Topic write transaction of the given kind and
+// returns its record, complete on both the commit and the roll-back path.
+// A batch kind (TopicTxKind.IsBatch) runs through the batch-spacing runner
+// (topic_spacing.go) and so cannot run unspaced: the record returned is
+// that of the attempt that ran fn (earlier, early attempts are published
+// but not returned). Every other kind, seeding included, runs once and
+// never waits.
 func (s *Store) runTopicTx(ctx context.Context, kind TopicTxKind, fn func(*topicTx) error) (TopicTxStats, error) {
+	if kind.IsBatch() {
+		return s.runSpacedBatch(ctx, kind, fn)
+	}
+	stats, _, err := s.runTopicAttempt(ctx, kind, nil, fn)
+	return stats, err
+}
+
+// runTopicAttempt is one transaction: it begins (which takes the write
+// lock), notes when the lock is held and runs gate, if any, which reads
+// and may declare the attempt early: the transaction then rolls back
+// having changed nothing, and early is true. Otherwise it runs fn, commits
+// when fn returns nil and rolls back when it errs. The record is
+// published, and returned.
+func (s *Store) runTopicAttempt(ctx context.Context, kind TopicTxKind, gate func(*topicTx) (early bool, err error), fn func(*topicTx) error) (stats TopicTxStats, early bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return TopicTxStats{Kind: kind}, fmt.Errorf("begin topic tx: %w", err)
+		return TopicTxStats{Kind: kind}, false, fmt.Errorf("begin topic tx: %w", err)
 	}
-	t := &topicTx{tx: tx, stats: TopicTxStats{Kind: kind, Began: s.now()}, lockedAt: time.Now()}
+	// Began is sampled before the hold clock starts, and Ended after it
+	// stops, so the hold always lies within the began-to-ended span.
+	t := &topicTx{tx: tx, stats: TopicTxStats{
+		Kind: kind, Batch: kind.IsBatch(), VisibleCommit: kind.IsVisibleCommit(), Began: s.now(),
+	}}
+	t.lockedAt = time.Now()
 	finish := func(committed bool) TopicTxStats {
-		t.stats.Ended = s.now()
 		t.stats.LockHold = time.Since(t.lockedAt)
+		t.stats.Ended = s.now()
 		t.stats.Committed = committed
+		if !committed {
+			t.stats.SpacingEnd = time.Time{} // nothing recorded it
+		}
 		t.stats.ValueRowsRead = t.reads.n
+		s.publishTopicTx(t.stats)
 		return t.stats
+	}
+	if gate != nil {
+		early, err := gate(t)
+		if err != nil || early {
+			_ = tx.Rollback()
+			t.stats.EarlyAttempt = early && err == nil
+			return finish(false), t.stats.EarlyAttempt, err
+		}
 	}
 	if err := fn(t); err != nil {
 		_ = tx.Rollback()
-		return finish(false), err
+		return finish(false), false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return finish(false), fmt.Errorf("commit topic tx: %w", err)
+		return finish(false), false, fmt.Errorf("commit topic tx: %w", err)
 	}
-	return finish(true), nil
+	return finish(true), false, nil
 }

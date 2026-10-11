@@ -205,7 +205,12 @@ meaningful. Coverage comes from cases, not test count.
       entry points (test-only, no production caller), takes placeholders
       from the `TopicStore*` fixtures, and gives each new Topic statement a
       plan case in `internal/store/schema_plan_test.go` that references the
-      production SQL constant, not a copy. See
+      production SQL constant, not a copy. A Topic store test installs
+      `testkit.RecordTopicTx` on its store (it fails the test on any
+      violation of the limit checks `topicTxLimitChecks` lists in
+      `testkit/topic_txlog.go`),
+      and a batch-spacing test steps a fake `Clock` and the store's sleep
+      seam instead of sleeping. See
       [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left

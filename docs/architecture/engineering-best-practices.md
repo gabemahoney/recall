@@ -778,8 +778,9 @@ point).
 SQLite has one write lock. A Topic write that holds it for long delays every
 other writer, so Topic work is split into bounded transactions and never
 holds up message search. The bounds are constants in
-`internal/store/topic_txrecord.go`, the only place they are defined: reuse
-them, never restate a figure.
+`internal/store/topic_txrecord.go` (and `topic_spacing.go` for the batch
+spacing), the only places they are defined: reuse them, never restate a
+figure.
 
 ### The read bounds
 
@@ -797,6 +798,47 @@ them, never restate a figure.
   (it invalidates every stored hash).
 - **Owner scoping is part of each statement,** never a filter applied after
   the read.
+
+### The row budget
+
+- **A Topic transaction changes at most `TopicRowBudget` (1,000) rows** across
+  the value table, the owners' value indexes and the vector table. Two groups
+  of rows are outside the budget. The key-index rows (the Topics' key
+  documents) are the key-index table class. The bookkeeping rows are only the
+  kinds the transaction wrapper names (`TopicBookkeeping`): the owner and
+  Topic records, the stage and lease records, the embedding state, the
+  batch-spacing record and the owner-index creation. Flag a statement that
+  puts a budgeted row under a bookkeeping kind.
+- **The wrapper's refusal is a backstop.** A statement that passes the budget
+  fails with `ErrTopicRowBudget` and rolls back; code should size its batches
+  so it never fires.
+- **Every Topic test proves the budget from the transaction record.** The
+  record (`TopicTxStats`) lists each statement with its table class and rows,
+  and the per-test hook in `testkit/topic_txlog.go` fails the test on a
+  violation. Do not assert the budget from counts a test computes itself.
+
+### Batch spacing
+
+- **Topic batch transactions are 150 ms apart (`TopicBatchSpacing`), across
+  processes.** A batch transaction changes nothing unless the spacing has
+  passed since the previous batch's recorded end; an early attempt rolls back
+  and waits with the lock released. One record serves every owner.
+- **Why:** the busy handler re-polls a waiting writer at intervals of at most
+  100 ms, so a gap longer than that gives every waiting writer, a message
+  query's query-log write included, a try at the write lock between Topic
+  batches. The premise is pinned to the linked SQLite runtime and bindings
+  versions by a store test: a bump of either must re-verify the interval
+  before the pin is updated.
+- **Single-transaction writes and seeding are unspaced.** `runTopicTx` sends
+  exactly the batch kinds through the spacing runner, so a new batch kind
+  needs no wiring of its own and a non-batch kind never waits. Flag a batch
+  write that opens its own transaction around the wrapper.
+- **Time and waiting go through the store's seams.** The spacing reads
+  `Store.now` and waits through the store's sleep seam, so a test steps the
+  fake `Clock` and never sleeps for real.
+
+Details are in the doc comments of `internal/store/topic_spacing.go` and
+`internal/store/topic_txrecord.go`.
 
 ### vec0 deletes
 
