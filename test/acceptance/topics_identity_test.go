@@ -119,13 +119,22 @@ type topicTarget struct {
 	caps     testkit.TopicsCaps
 	caller   func(testkit.CallerRosterEntry) testkit.SurfaceCaller
 	run      func(t *testing.T, ctx context.Context, req testkit.TopicRequest, c testkit.SurfaceCaller) map[string]testkit.TopicResult
+	// names are the surfaces that answer, and on runs req on one of them.
+	names []string
+	on    func(t *testing.T, ctx context.Context, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller) testkit.TopicResult
 }
 
 // matrixTopicTarget is d as a target, with the default caps.
 func matrixTopicTarget(d *testkit.MatrixDeployment) topicTarget {
 	tg := topicTarget{surfaces: 2, caps: testkit.TopicsConfigDefaults(), caller: d.Caller}
+	tg.names = []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
 	if d.Serve == nil {
 		tg.surfaces = 1
+		tg.names = tg.names[:1]
+	}
+	tg.on = func(t *testing.T, ctx context.Context, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller) testkit.TopicResult {
+		t.Helper()
+		return d.TopicOn(t, ctx, surface, req, c)
 	}
 	tg.run = func(t *testing.T, ctx context.Context, req testkit.TopicRequest, c testkit.SurfaceCaller) map[string]testkit.TopicResult {
 		t.Helper()
@@ -141,7 +150,20 @@ func openTopicTarget(t *testing.T, srv *testkit.ServeHarness) topicTarget {
 	wrong := testkit.CallerLiteral(testkit.NewWrongSecret(t, srv.Secrets.AdminSecret).Reveal())
 	return topicTarget{
 		surfaces: 2,
+		names:    []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP},
 		caps:     testkit.TopicsConfigDefaults(),
+		on: func(t *testing.T, ctx context.Context, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller) testkit.TopicResult {
+			t.Helper()
+			run := testkit.RunCLITopic
+			if surface == testkit.StatusSurfaceMCP {
+				run = testkit.RunMCPTopic
+			}
+			res, err := run(ctx, srv, req, c)
+			if err != nil {
+				t.Fatalf("%s Topic %s: %v", surface, req.Op, err)
+			}
+			return res
+		},
 		caller: func(e testkit.CallerRosterEntry) testkit.SurfaceCaller {
 			switch e.Declares {
 			case testkit.RosterDeclaresNothing:
@@ -328,6 +350,16 @@ func TestTopicIdentity_RosterOtherStates(t *testing.T) {
 // instance) with a secrets file and the seeded owners.
 func startOpenTopicServe(t *testing.T) *testkit.ServeHarness {
 	t.Helper()
+	srv := startBareOpenTopicServe(t)
+	seedTopicOwners(t, srv.StateDir)
+	return srv
+}
+
+// startBareOpenTopicServe is startOpenTopicServe with no seeded owner, for
+// the add rows: a usage-only seed writes owner records without indexes, and
+// no owner it seeds may be written through add.
+func startBareOpenTopicServe(t *testing.T) *testkit.ServeHarness {
+	t.Helper()
 	h := testkit.Load(t)
 	if err := h.Close(); err != nil {
 		t.Fatalf("testkit.Handle.Close: %v", err)
@@ -336,7 +368,6 @@ func startOpenTopicServe(t *testing.T) *testkit.ServeHarness {
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
 	}
-	seedTopicOwners(t, srv.StateDir)
 	return srv
 }
 
@@ -345,9 +376,17 @@ func startOpenTopicServe(t *testing.T) *testkit.ServeHarness {
 // only the one-shot CLI answers.
 func startConfigErrorTopicDeployment(t *testing.T) *testkit.MatrixDeployment {
 	t.Helper()
+	d := startBareConfigErrorTopicDeployment(t)
+	seedTopicOwners(t, d.StateDir)
+	return d
+}
+
+// startBareConfigErrorTopicDeployment is startConfigErrorTopicDeployment with
+// no seeded owner (see startBareOpenTopicServe).
+func startBareConfigErrorTopicDeployment(t *testing.T) *testkit.MatrixDeployment {
+	t.Helper()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{NoStart: true})
 	d.SetConnectors(t, testkit.ConnectorsInvalidUnknownKey())
-	seedTopicOwners(t, d.StateDir)
 	return d
 }
 
@@ -556,4 +595,444 @@ func TestTopicIdentity_AdminSecretAsOwnerAndRotation(t *testing.T) {
 	// CLI: the file's current secret answers; the old one is refused.
 	check(testkit.StatusSurfaceCLI, newAdmin, core.TopicTextOwnerRequired)
 	check(testkit.StatusSurfaceCLI, oldAdmin, core.RefusalAcceptedCallerIdentityRequired)
+}
+
+// ---------------------------------------------------------------------
+// Add rows (Topics SRD SR-1.1, II-1 to II-7, AD-4; Epic 6b)
+// ---------------------------------------------------------------------
+//
+// An add changes state, so the second surface of one request would find the
+// first's Topic: addEach gives every surface a Topic key of its own (the add
+// result echoes no key, so the two results are still byte-comparable) and
+// then compares the owner's usage before and after against the figures the
+// calls must add. Add rows run in deployments that never seed usage figures
+// (a usage-only seed writes an owner record without its indexes, and no
+// owner it seeds may be written through add) and run their entries one at a
+// time, so each entry's before and after reads are its own.
+//
+//   - TestTopicIdentity_AddRoster and TestTopicIdentity_AddRosterOtherStates:
+//     every roster entry in every served SR-1.1 state, on both surfaces.
+//     A refused entry gets exactly the one caller-identity refusal whatever
+//     it names, and nothing is written for any owner it could have named; an
+//     accepted bot adds to its own Topics and to nobody else's, and is
+//     refused "admin caller required" when it supplies `owner` (II-5, bot
+//     B's figures unchanged, its own too); admin without `owner` gets
+//     "owner required" (AD-4), and with a well-formed owner adds under it.
+//   - TestTopicIdentity_AddIgnoresVisibilityConfig (II-3).
+//   - TestTopicIdentity_AddSharedAndSeparateSets (II-4, II-6).
+
+// topicAddKey is a fresh valid key for one add.
+func topicAddKey(t testing.TB) string {
+	t.Helper()
+	return testkit.TopicKeyPlaceholder + " " + topicRuntimeValue(t, "")
+}
+
+func topicAddReq(key string, values ...string) testkit.TopicRequest {
+	return testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(key), Values: values}
+}
+
+func topicAddOwnerReq(key, owner string, values ...string) testkit.TopicRequest {
+	req := topicAddReq(key, values...)
+	req.Owner = testkit.TopicOwnerArg(owner)
+	return req
+}
+
+// topicAddValues are the two distinct values the roster rows add.
+func topicAddValues() []string {
+	return []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
+}
+
+// topicFreshOwner is a well-formed owner no other row names.
+func topicFreshOwner(t testing.TB) string {
+	t.Helper()
+	return testkit.JSONLPosterID(topicRuntimeValue(t, "U0"))
+}
+
+// addEach runs an add of values with a key of its own on every surface of tg
+// for c (naming owner when it is not nil), requires the surfaces equivalent
+// and returns the results with the bytes of the keys it used.
+func (tg topicTarget) addEach(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, owner *string, values []string) (map[string]testkit.TopicResult, int64) {
+	t.Helper()
+	res := map[string]testkit.TopicResult{}
+	var keyBytes int64
+	for _, name := range tg.names {
+		req := topicAddReq(topicAddKey(t), values...)
+		req.Owner = owner
+		keyBytes += int64(len(*req.Key))
+		res[name] = tg.on(t, ctx, name, req, c)
+	}
+	if err := testkit.CheckTopicEquivalence(res); err != nil {
+		t.Errorf("add: %v", err)
+	}
+	return res, keyBytes
+}
+
+// requireCreated fails t unless every result is an accepted add that created
+// its Topic with every value added.
+func requireCreated(t *testing.T, res map[string]testkit.TopicResult, values []string) {
+	t.Helper()
+	for surface, r := range res {
+		if r.Rejected() || r.Add == nil || !r.Add.Created || !slices.Equal(r.Add.Outcomes, testkit.TopicAddedOutcomes(len(values))) {
+			t.Errorf("%s: rejected %v (%q), add %+v; want created with %d added", surface, r.Rejected(), r.ErrorText, r.Add, len(values))
+		}
+	}
+}
+
+// usageOf is owner's usage as admin reads it on tg's first surface; nil when
+// the read is refused.
+func (tg topicTarget) usageOf(t *testing.T, ctx context.Context, owner string) *core.TopicUsageResult {
+	t.Helper()
+	r := tg.on(t, ctx, tg.names[0], topicOwnerReq(owner), tg.caller(testkit.RosterAdmin))
+	if r.Rejected() {
+		return nil
+	}
+	return r.Usage
+}
+
+// snapshot reads the usage of every owner.
+func (tg topicTarget) snapshot(t *testing.T, ctx context.Context, owners ...string) map[string]*core.TopicUsageResult {
+	t.Helper()
+	out := map[string]*core.TopicUsageResult{}
+	for _, o := range owners {
+		out[o] = tg.usageOf(t, ctx, o)
+	}
+	return out
+}
+
+func sameUsage(a, b *core.TopicUsageResult) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// requireUnchanged fails t for every owner whose usage differs from before.
+func (tg topicTarget) requireUnchanged(t *testing.T, ctx context.Context, what string, before map[string]*core.TopicUsageResult) {
+	t.Helper()
+	for o, was := range before {
+		if now := tg.usageOf(t, ctx, o); !sameUsage(was, now) {
+			t.Errorf("%s changed an owner's usage: %+v before, %+v after", what, was, now)
+		}
+	}
+}
+
+// requireAdded fails t unless owner's usage grew by exactly what addEach's
+// calls stored: one Topic and every value per surface, and the bytes of the
+// keys and the values.
+func (tg topicTarget) requireAdded(t *testing.T, ctx context.Context, owner string, before *core.TopicUsageResult, keyBytes int64, values []string) {
+	t.Helper()
+	n := int64(len(tg.names))
+	var valueBytes int64
+	for _, v := range values {
+		valueBytes += int64(len(v))
+	}
+	after := tg.usageOf(t, ctx, owner)
+	if before == nil || after == nil {
+		t.Errorf("usage of the target is unreadable: before %+v, after %+v", before, after)
+		return
+	}
+	want := *before
+	want.TopicsUsed += n
+	want.ValuesUsed += n * int64(len(values))
+	want.BytesUsed += keyBytes + n*valueBytes
+	if *after != want {
+		t.Errorf("usage after the adds %+v; want %+v", *after, want)
+	}
+}
+
+// checkTopicAddRosterEntry runs entry e's add rows against tg in state.
+func checkTopicAddRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	c := tg.caller(e)
+	want := e.TopicExpectation(state)
+	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
+	probe := topicFreshOwner(t)
+	values := topicAddValues()
+	switch want.Outcome {
+	case testkit.TopicRefused:
+		owners := []string{probe, botA, botB}
+		if e.Declares == testkit.RosterDeclaresPoster {
+			owners = append(owners, e.Poster)
+		}
+		before := tg.snapshot(t, ctx, owners...)
+		// The identity tier precedes every other check, a value that would
+		// fail validation included, and naming an owner changes nothing.
+		for _, req := range []testkit.TopicRequest{
+			topicAddReq(topicAddKey(t), values...),
+			topicAddOwnerReq(topicAddKey(t), probe, values...),
+			topicAddOwnerReq(topicAddKey(t), botA, values...),
+			topicAddReq(topicAddKey(t), ""),
+		} {
+			tg.refusal(t, ctx, req, c, want.Refusal)
+		}
+		tg.requireUnchanged(t, ctx, "a refused add", before)
+	case testkit.TopicOwner:
+		own := want.Owner
+		before := tg.snapshot(t, ctx, own, botA, botB, probe)
+		res, keyBytes := tg.addEach(t, ctx, c, nil, values)
+		requireCreated(t, res, values)
+		tg.requireAdded(t, ctx, own, before[own], keyBytes, values)
+		for _, o := range []string{botA, botB, probe} {
+			if o != own && !sameUsage(before[o], tg.usageOf(t, ctx, o)) {
+				t.Errorf("an add by %s changed another owner's usage", e.Name)
+			}
+		}
+		// Supplying `owner` is admin's alone: itself, another bot and the
+		// empty string alike, and nothing is written for any of them.
+		after := tg.snapshot(t, ctx, own, botA, botB, probe)
+		for _, owner := range []string{own, botB, ""} {
+			tg.refusal(t, ctx, topicAddOwnerReq(topicAddKey(t), owner, values...), c, core.RefusalAdminCallerRequired)
+		}
+		tg.requireUnchanged(t, ctx, "an add naming an owner", after)
+	case testkit.TopicAdmin:
+		before := tg.snapshot(t, ctx, botA, botB, probe)
+		tg.refusal(t, ctx, topicAddReq(topicAddKey(t), values...), c, core.TopicTextOwnerRequired)
+		tg.refusal(t, ctx, topicAddOwnerReq(topicAddKey(t), testkit.CallerMalformedPosterID, values...), c, core.TopicTextOwnerMalformed)
+		tg.requireUnchanged(t, ctx, "an admin add that names no valid owner", before)
+		res, keyBytes := tg.addEach(t, ctx, c, testkit.TopicOwnerArg(probe), values)
+		requireCreated(t, res, values)
+		tg.requireAdded(t, ctx, probe, before[probe], keyBytes, values)
+		for _, o := range []string{botA, botB} {
+			if !sameUsage(before[o], tg.usageOf(t, ctx, o)) {
+				t.Errorf("an admin add to another owner changed an owner's usage")
+			}
+		}
+	}
+}
+
+// runTopicAddRoster runs every entry against tg in state, one at a time.
+func runTopicAddRoster(t *testing.T, tg topicTarget, entries []testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
+	t.Helper()
+	for _, e := range entries {
+		t.Run(e.Name, func(t *testing.T) { checkTopicAddRosterEntry(t, tg, e, state) })
+	}
+}
+
+func TestTopicIdentity_AddRoster(t *testing.T) {
+	t.Parallel()
+	for _, rg := range testkit.MatrixRosterGroups(topicFullRoster()) {
+		t.Run(rg.Name, func(t *testing.T) {
+			t.Parallel()
+			d := testkit.StartVisibilityMatrix(t, rg.Options())
+			runTopicAddRoster(t, matrixTopicTarget(d), rg.Entries, testkit.TopicStateEnforced)
+		})
+	}
+}
+
+func TestTopicIdentity_AddRosterOtherStates(t *testing.T) {
+	t.Parallel()
+	roster := topicFullRoster()
+	t.Run("disabled", func(t *testing.T) {
+		t.Parallel()
+		var listed, unlisted []testkit.CallerRosterEntry
+		for _, e := range roster {
+			if e.Poster == testkit.JSONLPosterID(testkit.JSONLHuman) && !e.HumanCaller {
+				unlisted = append(unlisted, e)
+			} else {
+				listed = append(listed, e)
+			}
+		}
+		for _, part := range []struct {
+			name    string
+			entries []testkit.CallerRosterEntry
+			vis     testkit.VisibilityFixture
+		}{
+			{"human callers listed", listed, topicDisabledVisibility(listed)},
+			{"human not listed", unlisted, testkit.VisibilityDisabled()},
+		} {
+			t.Run(part.name, func(t *testing.T) {
+				t.Parallel()
+				d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &part.vis})
+				runTopicAddRoster(t, matrixTopicTarget(d), part.entries, testkit.TopicStateDisabled)
+			})
+		}
+	})
+	t.Run("visibility config missing", func(t *testing.T) {
+		t.Parallel()
+		vis := testkit.VisibilityAbsent()
+		d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &vis})
+		runTopicAddRoster(t, matrixTopicTarget(d), roster, testkit.TopicStateVisibilityMissing)
+	})
+	t.Run("open", func(t *testing.T) {
+		t.Parallel()
+		runTopicAddRoster(t, openTopicTarget(t, startBareOpenTopicServe(t)), roster, testkit.TopicStateOpen)
+	})
+	t.Run("config error", func(t *testing.T) {
+		t.Parallel()
+		runTopicAddRoster(t, matrixTopicTarget(startBareConfigErrorTopicDeployment(t)), roster, testkit.TopicStateConfigError)
+	})
+}
+
+// TestTopicIdentity_AddIgnoresVisibilityConfig (II-3) runs one deployment
+// through every visibility variant (a restart each) and requires every
+// caller's add, without `owner` and naming bot B, to give on both surfaces the
+// result or refusal it gave under the baseline.
+func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	variants := topicVisibilityVariants()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &variants[0], NoStart: true})
+	callers := []testkit.CallerRosterEntry{
+		testkit.RosterAdmin, testkit.RosterNothingDeclared, testkit.RosterUnknownPoster,
+		testkit.RosterBotFresh, testkit.RosterGrantStale, testkit.RosterHumanAllowlisted,
+	}
+	named := testkit.TopicUsageBotTwo.Owner
+	values := topicAddValues()
+	var baseline map[string]string
+	for i, v := range variants {
+		if i > 0 {
+			d.Stop(t)
+		}
+		d.SetVisibility(t, v)
+		if d.Serve == nil {
+			d.Start(t)
+		}
+		got := map[string]string{}
+		for _, e := range callers {
+			for _, owner := range []*string{nil, testkit.TopicOwnerArg(named)} {
+				res := map[string]testkit.TopicResult{}
+				for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+					req := topicAddReq(topicAddKey(t), values...)
+					req.Owner = owner
+					res[surface] = d.TopicOn(t, ctx, surface, req, d.Caller(e))
+				}
+				if err := testkit.CheckTopicEquivalence(res); err != nil {
+					t.Errorf("%s, %s: %v", v.Name, e.Name, err)
+				}
+				text, rejected, _, err := testkit.TopicCanonical(res[testkit.StatusSurfaceMCP])
+				if err != nil {
+					t.Fatalf("%s, %s: %v", v.Name, e.Name, err)
+				}
+				outcome := "ok"
+				if rejected {
+					outcome = "refused"
+				}
+				got[e.Name+"/"+topicAddOwnerLabel(owner)] = text + "|" + outcome
+			}
+		}
+		if baseline == nil {
+			baseline = got
+			continue
+		}
+		for k, want := range baseline {
+			if got[k] != want {
+				t.Errorf("variant %s, %s: %q; baseline %q", v.Name, k, got[k], want)
+			}
+		}
+	}
+	for _, e := range callers {
+		own, withOwner := baseline[e.Name+"/-"], baseline[e.Name+"/owner"]
+		switch e.TopicExpectation(testkit.TopicStateEnforced).Outcome {
+		case testkit.TopicRefused:
+			if !strings.HasSuffix(own, "|refused") || !strings.HasSuffix(withOwner, "|refused") {
+				t.Errorf("%s: baseline %q / %q; want both refused", e.Name, own, withOwner)
+			}
+		case testkit.TopicOwner:
+			if !strings.HasSuffix(own, "|ok") || !strings.HasSuffix(withOwner, "|refused") {
+				t.Errorf("%s: baseline %q / %q; want it to add, and be refused naming an owner", e.Name, own, withOwner)
+			}
+		case testkit.TopicAdmin:
+			if !strings.HasSuffix(own, "|refused") || !strings.HasSuffix(withOwner, "|ok") {
+				t.Errorf("%s: baseline %q / %q; want it refused naming none, and to add naming one", e.Name, own, withOwner)
+			}
+		}
+	}
+}
+
+// topicAddOwnerLabel is "owner" when an add names an owner, "-" when not.
+func topicAddOwnerLabel(owner *string) string {
+	return topicOwnerKey(testkit.TopicRequest{Owner: owner})
+}
+
+// topicUsageAfter is the usage of an owner holding exactly the given Topics,
+// each a key and its values, under caps.
+func topicUsageAfter(caps testkit.TopicsCaps, topics ...[]string) core.TopicUsageResult {
+	u := core.TopicUsageResult{TopicsLimit: caps.MaxTopics, ValuesLimit: caps.MaxValues, BytesLimit: caps.MaxStorageBytes}
+	for _, topic := range topics {
+		u.TopicsUsed++
+		for i, s := range topic {
+			if i > 0 {
+				u.ValuesUsed++
+			}
+			u.BytesUsed += int64(len(s))
+		}
+	}
+	return u
+}
+
+// requireAddOutcome runs req on surface for c and requires the add result.
+func requireAddOutcome(t *testing.T, ctx context.Context, tg topicTarget, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller, created bool, outcomes []string) {
+	t.Helper()
+	r := tg.on(t, ctx, surface, req, c)
+	if r.Rejected() || r.Add == nil || r.Add.Created != created || !slices.Equal(r.Add.Outcomes, outcomes) {
+		t.Errorf("%s: rejected %v (%q), add %+v; want created %v, outcomes %v", surface, r.Rejected(), r.ErrorText, r.Add, created, outcomes)
+	}
+}
+
+// TestTopicIdentity_AddOneIdentityOneSet (II-4, first half): a CLI process and
+// an MCP session declaring one bot share its Topics and its usage; the second
+// call finds the first's Topic, and another bot has none.
+func TestTopicIdentity_AddOneIdentityOneSet(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
+	tg := matrixTopicTarget(d)
+	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+	botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+	key := topicAddKey(t)
+	first, second, third := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
+
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, first, second), botA, true,
+		testkit.TopicAddedOutcomes(2))
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceMCP, topicAddReq(key, second, third), botA, false,
+		[]string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded})
+	tg.usage(t, ctx, topicUsageReq(), botA, topicUsageAfter(tg.caps, []string{key, first, second, third}))
+	tg.usage(t, ctx, topicUsageReq(), botB, topicUsageAfter(tg.caps))
+}
+
+// TestTopicIdentity_AddOneBotTwoInstances (II-4, second half): one bot's
+// native ID under two instances is two identities with two separate sets.
+// Only the JSONL instance is configured, so admin names both.
+func TestTopicIdentity_AddOneBotTwoInstances(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
+	tg := matrixTopicTarget(d)
+	admin := d.Admin()
+	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+	key := topicAddKey(t)
+	first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
+	instances := []struct{ owner, value string }{
+		{testkit.TopicUsageBotOne.Owner, first},
+		{testkit.CallerUnconfiguredInstancePosterID, second},
+	}
+	for i, in := range instances {
+		surface := tg.names[i%len(tg.names)]
+		requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, in.owner, in.value), admin, true, testkit.TopicAddedOutcomes(1))
+	}
+	for _, in := range instances {
+		tg.usage(t, ctx, topicOwnerReq(in.owner), admin, topicUsageAfter(tg.caps, []string{key, in.value}))
+	}
+	// The configured instance's identity is the bot's own set, as it reads it.
+	tg.usage(t, ctx, topicUsageReq(), botA, topicUsageAfter(tg.caps, []string{key, first}))
+}
+
+// TestTopicIdentity_AddSameKeyTwoBots (II-6, part): two bots each create a
+// Topic of the same key with different values; each gets created: true and
+// each usage shows only its own.
+func TestTopicIdentity_AddSameKeyTwoBots(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
+	tg := matrixTopicTarget(d)
+	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+	botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+	key := testkit.TopicKeyPlaceholder
+	first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
+
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, first), botA, true, testkit.TopicAddedOutcomes(1))
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceMCP, topicAddReq(key, second), botB, true, testkit.TopicAddedOutcomes(1))
+	tg.usage(t, ctx, topicUsageReq(), botA, topicUsageAfter(tg.caps, []string{key, first}))
+	tg.usage(t, ctx, topicUsageReq(), botB, topicUsageAfter(tg.caps, []string{key, second}))
 }

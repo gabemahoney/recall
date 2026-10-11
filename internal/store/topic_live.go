@@ -6,6 +6,8 @@ package store
 // the rule: the single-transaction add (topic_add.go), the staged add, the
 // reads of later Epics and clean-up all use one of the two forms below.
 //
+// The rule in prose is in docs/architecture/topics.md, section "Liveness".
+//
 // # The rule
 //
 // A Topic is live when its state is 'live' (topicLiveCond, used through

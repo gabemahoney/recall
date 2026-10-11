@@ -780,10 +780,15 @@ substitute for the stable-dir pattern above.
 ## Database notes: Topics
 
 Review-time rules for code that reads or writes the Topic tables. The
-store's design for them is in the doc comments of `internal/store/topic_*.go`
-(the transaction wrapper, the owner record, the lookups, batch spacing, the
-owner lease, the single-transaction add, the staged add, the liveness definition, the
-seeding entry point).
+store's design for them is in [topics.md](topics.md): storage and isolation
+([§10](topics.md#10-storage-and-isolation)), liveness
+([§11](topics.md#11-liveness)), the key pipeline
+([§12](topics.md#12-the-key-pipeline-and-the-unicode-freeze)), the row budget
+([§13](topics.md#13-the-row-budget)), the read bounds and the hash index
+([§14](topics.md#14-the-read-bounds-and-the-hash-index)), batch spacing
+([§15](topics.md#15-batch-spacing)) and the staged writes and owner lease
+([§9](topics.md#9-staged-writes-and-the-owner-lease)). The doc comments of
+`internal/store/topic_*.go` hold the code-level facts.
 
 ### Why Topic transactions are bounded by design
 
@@ -854,8 +859,8 @@ figure.
   reads `Store.now` too, so a test steps the fake `Clock` and never sleeps
   for real.
 
-Details are in the doc comments of `internal/store/topic_spacing.go` and
-`internal/store/topic_txrecord.go`.
+The design is [topics.md §15](topics.md#15-batch-spacing) and the record's
+contents [§13](topics.md#13-the-row-budget).
 
 ### The owner lease and staged writes
 
@@ -870,6 +875,12 @@ Details are in the doc comments of `internal/store/topic_spacing.go` and
 - **Results do not depend on the threshold.** The staged flow reuses the
   visible commit's check function, so results, positions and errors match
   across it. A test of a new add check covers both sides.
+- **A Topic write tool is tied to its request and never retried by the
+  bridge.** Every Topic write tool is in `topicWriteToolNames`
+  (`internal/mcp/requestend.go`, which `mcp.IsTopicWriteTool` reads), so serve
+  cancels it when its HTTP request ends and the stdio bridge never retries it
+  after serve dies mid-call. Flag a new write tool missing from the set. The
+  design is [topics.md §8](topics.md#8-the-mcp-binding), The request-end tie.
 - **Waits and holds go through seams.** The lease period is
   `RECALL_TOPIC_LEASE_TTL_MS` and the hold before publish is
   `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`, both test seams (see

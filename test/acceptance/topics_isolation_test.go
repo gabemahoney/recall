@@ -1,0 +1,192 @@
+package acceptance
+
+// Scope: Topic isolation over the real binaries (PRD II-7 for add and usage,
+// SR-17.6; Epic 6b): bot A's responses to the shared script
+// (testkit.TopicIsolationBotAScript) are byte for byte the same whether or
+// not bot B's data (testkit.TopicIsolationBotBScript) was written first.
+//
+// The script is run, not copied: each step's request is built from the
+// script's data, and each response is checked against what the script states
+// as well as compared between the two deployments, so a defect that reads
+// bot B's rows in both runs the same way still fails. For each surface the
+// CLI and MCP (serve over Streamable HTTP) there are two fresh deployments,
+// one where bot B ran its script first and one without; then the CLI's
+// transcript is compared with MCP's, so the four runs agree line for line.
+// Topic responses carry no request id, so nothing is masked.
+//
+// A step with its own caps runs against a topics.yaml of exactly those caps
+// (the CLI reads it on every call; serve reads it at start, so an MCP run
+// restarts serve when the caps change) and the following steps run against
+// the defaults again. A write waits for the state directory to hold no
+// staged write before the next step reads (TopicStagedWrite). The
+// in-process form of the same script is internal/core/topics_isolation_test.go.
+//
+// Bot B's usage is read again after bot A's run: it is still its own two
+// Topics and five values.
+//
+// Not here: the per-operation behaviour of add and usage (topics_keys_values_
+// test.go, topics_caps_test.go, topics_identity_test.go).
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// isolationRun is one deployment of the isolation test and the caps its
+// config holds now.
+type isolationRun struct {
+	d       *testkit.MatrixDeployment
+	surface string
+	caps    testkit.TopicsCaps
+}
+
+// setCaps makes the deployment's caps those of step (the defaults when it
+// sets none): the file is rewritten, and serve restarted when the MCP
+// surface is the one under test and the caps changed.
+func (r *isolationRun) setCaps(t *testing.T, step testkit.TopicIsolationStep) {
+	t.Helper()
+	want := testkit.TopicsConfigDefaults()
+	if step.Caps != nil {
+		want = *step.Caps
+	}
+	if want == r.caps {
+		return
+	}
+	cfg := testkit.TopicsConfigAbsent()
+	if step.Caps != nil {
+		cfg = testkit.TopicsConfigOfCaps(want)
+	}
+	if r.surface == testkit.StatusSurfaceMCP {
+		r.d.Stop(t)
+	}
+	cfg.Write(t, r.d.StateDir)
+	if r.surface == testkit.StatusSurfaceMCP {
+		r.d.Start(t)
+	}
+	r.caps = want
+}
+
+// run runs req for c on the run's surface, sending the exact bytes of the
+// key and values over MCP when raw is set (an invalid UTF-8 key).
+func (r *isolationRun) run(t *testing.T, ctx context.Context, req testkit.TopicRequest, c testkit.SurfaceCaller, raw bool) testkit.TopicResult {
+	t.Helper()
+	if raw && r.surface == testkit.StatusSurfaceMCP {
+		res, err := testkit.RunMCPTopicRaw(ctx, r.d.Serve, req.Op, testkit.TopicRawArgsAddBytes(*req.Key, req.Values), c)
+		if err != nil {
+			t.Fatalf("MCP Topic %s: %v", req.Op, err)
+		}
+		return res
+	}
+	return r.d.TopicOn(t, ctx, r.surface, req, c)
+}
+
+// script runs steps as c and returns the transcript, a line per step,
+// checking each response against the step's stated one.
+func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, steps []testkit.TopicIsolationStep) []string {
+	t.Helper()
+	var transcript []string
+	for _, step := range steps {
+		r.setCaps(t, step)
+		var res testkit.TopicResult
+		switch step.Op {
+		case testkit.TopicIsolationAdd:
+			strs := testkit.TopicItemStrings(step.Items)
+			req := topicAddReq(step.Key, strs...)
+			if len(step.Items) >= testkit.TopicStoreOverThreshold {
+				req = topicAddReq(step.Key)
+				req.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: strs}
+			}
+			res = r.run(t, ctx, req, c, !utf8.ValidString(step.Key))
+			testkit.WaitTopicCondition(t, "no stage in staging after "+step.Name, func() (bool, string) {
+				staged := testkit.TopicStagedWrite(t, r.d.StateDir)
+				return !staged, fmt.Sprintf("a stage in staging: %v", staged)
+			})
+			switch {
+			case step.WantRefusal != nil:
+				if !res.Rejected() || res.ErrorText == "" || !strings.HasSuffix(res.ErrorText, step.WantRefusal.Error()) {
+					t.Errorf("%s: %s: rejected %v, text %q; want the refusal %q", r.surface, step.Name, res.Rejected(), res.ErrorText, step.WantRefusal.Error())
+				}
+			case res.Rejected() || res.Add == nil || res.Add.Created != step.WantCreated || !slices.Equal(res.Add.Outcomes, step.WantOutcomes):
+				t.Errorf("%s: %s: rejected %v (%q), add %+v; want created %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Add, step.WantCreated, step.WantOutcomes)
+			}
+		case testkit.TopicIsolationUsage:
+			res = r.run(t, ctx, topicUsageReq(), c, false)
+			if res.Rejected() || res.Usage == nil || res.Usage.TopicsUsed != step.WantTopics || res.Usage.ValuesUsed != step.WantValues {
+				t.Errorf("%s: %s: rejected %v (%q), usage %+v; want %d Topics and %d values", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Usage, step.WantTopics, step.WantValues)
+			}
+		default:
+			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
+		}
+		text, rejected, _, err := testkit.TopicCanonical(res)
+		if err != nil {
+			t.Fatalf("%s: %s: %v", r.surface, step.Name, err)
+		}
+		transcript = append(transcript, fmt.Sprintf("%s: rejected=%v %s", step.Name, rejected, text))
+	}
+	return transcript
+}
+
+// TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.
+func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
+	t.Parallel()
+	scriptA, scriptB := testkit.TopicIsolationBotAScript(), testkit.TopicIsolationBotBScript()
+	surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
+
+	var mu sync.Mutex
+	transcripts := map[string][]string{}
+	key := func(surface string, withB bool) string { return fmt.Sprintf("%s/with B %v", surface, withB) }
+
+	t.Run("runs", func(t *testing.T) {
+		for _, surface := range surfaces {
+			for _, withB := range []bool{false, true} {
+				t.Run(key(surface, withB), func(t *testing.T) {
+					t.Parallel()
+					ctx := topicStepCtx(t)
+					var d *testkit.MatrixDeployment
+					if surface == testkit.StatusSurfaceMCP {
+						d = startUnseededTopicDeployment(t, nil)
+					} else {
+						d = testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+					}
+					r := &isolationRun{d: d, surface: surface, caps: testkit.TopicsConfigDefaults()}
+					botA := d.Caller(testkit.RosterBotFresh)
+					botB := d.Caller(testkit.CallerRosterEntry{Name: "bot B", Poster: testkit.TopicUsageBotTwo.Owner})
+					if withB {
+						r.script(t, ctx, botB, scriptB)
+					}
+					got := r.script(t, ctx, botA, scriptA)
+					if withB {
+						// Bot A's run left bot B's data as it was.
+						r.script(t, ctx, botB, scriptB[len(scriptB)-1:])
+					}
+					mu.Lock()
+					transcripts[key(surface, withB)] = got
+					mu.Unlock()
+				})
+			}
+		}
+	})
+
+	base := transcripts[key(testkit.StatusSurfaceCLI, false)]
+	if len(base) != len(scriptA) {
+		t.Fatalf("the CLI transcript has %d lines; want %d", len(base), len(scriptA))
+	}
+	for k, got := range transcripts {
+		if len(got) != len(scriptA) {
+			t.Errorf("%s: %d lines; want %d", k, len(got), len(scriptA))
+			continue
+		}
+		for i := range scriptA {
+			if got[i] != base[i] {
+				t.Errorf("step %q: %s answers\n  %s\nthe CLI without bot B's data answers\n  %s", scriptA[i].Name, k, got[i], base[i])
+			}
+		}
+	}
+}

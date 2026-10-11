@@ -3,41 +3,22 @@ package store
 // The value hash, by-bytes lookups and the Topic vector primitives (SR-2.1,
 // SR-8.1; Resolutions 41, 42 and 61; migration 015).
 //
-// # The value hash
+// # The value hash and by-bytes lookups
 //
-// Every stored value carries a 64-bit hash of its exact bytes in
-// topic_values.hash. TopicValueHash is the one function that computes it
-// and every value write uses it (the only exception is the test-only
-// seeding entry point's chosen-hash option). It is FNV-1a over the bytes,
-// written out here rather than taken from a library, and it is fixed:
-// not seeded, never hash/maphash, the same in every process and every
-// run. Changing it invalidates every stored hash, because a by-bytes
-// lookup finds a value only through the hash it was stored with, so the
-// function is never changed in place. The hash is stored as the signed
-// reading of the unsigned 64-bit result, in 015's integer column.
+// TopicValueHash is the one function that computes the 64-bit FNV-1a hash
+// stored with every value (topic_values.hash), written out here, unseeded
+// and fixed: it is never changed in place, because a by-bytes lookup finds a
+// value only through the hash it was stored with. A by-bytes lookup reads
+// candidates through topic_values_by_hash with the owner in the same
+// statement, compares the bytes of every candidate, charges every entry it
+// reads to the read bound (TopicValueReadBound) and returns ErrTopicReadBound
+// rather than read the 1,001st. The caller decides liveness by the definition
+// in topic_live.go. A lookup takes the stored Topics to read as a list, so
+// rows under a Topic merged into the named Topic can be added without
+// changing its shape.
 //
-// # By-bytes lookups and the read bound
-//
-// A by-bytes lookup (an add's already-present check, a remove's match, a
-// merge's collapse check) reads candidates through the index on (stored
-// Topic, hash), topic_values_by_hash, with the owner in the same
-// statement. A hash match is only a candidate: the lookup compares the
-// bytes of every candidate, so two values with one hash are told apart
-// and a collision never reports a value that is not there. It returns
-// each byte-equal row with the row facts liveness depends on (its stage
-// and marks); deciding liveness (SR-2.5) is the caller's, by the definition
-// in topic_live.go.
-//
-// Every index entry a lookup reads counts toward the read bound
-// (TopicValueReadBound, 1,000 value rows per transaction or read
-// snapshot), whether or not its bytes match. A lookup that would read a
-// 1,001st entry stops without reading further and returns
-// ErrTopicReadBound: the operation rolls back and runs staged, where its
-// checks make the same lookups in read snapshots within the same bound
-// per snapshot. A lookup therefore never reads a whole Topic. A lookup
-// takes the stored Topics to read as a list, so rows under a Topic merged
-// into the named Topic whose move is outstanding can be added to it
-// without changing its shape.
+// The design is in docs/architecture/topics.md, section "The read bounds and
+// the hash index".
 //
 // # Derived vector keys
 //

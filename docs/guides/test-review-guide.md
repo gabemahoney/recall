@@ -216,8 +216,14 @@ meaningful. Coverage comes from cases, not test count.
       reads stage and lease state through `testkit/topic_state.go`
       (`TopicStagedWrite`, `TopicLeaseUnexpired`, `TopicStageStates`), never
       raw SQL, except in `internal/store`'s own tests, which query the stage
-      and owner tables directly. See
-      [test-writing-guide.md](test-writing-guide.md#topics).
+      and owner tables directly. An acceptance test of an add takes its
+      inputs from `testkit/topic_accept_values.go`, `topic_parity_add.go` and
+      `topic_bulk.go`, with sizes computed from core's constants; a staged
+      add held across processes uses `StartTopicCLI`, `StartTopicMCPCall`,
+      `DialTopicDroppable` and `WaitTopicStageAbandoned`, never a fixed
+      sleep; and a launched Topic process records `RECALL_TOPIC_TX_LOG`
+      through `testkit/topic_launch.go` (the 250 ms hold is recorded, not
+      asserted). See [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

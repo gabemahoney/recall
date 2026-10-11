@@ -1010,7 +1010,7 @@ binds or dials port 8080 or 8081.
 ### Topics
 
 Topic tests (`recall topic ...` and the `recall_topic_*` tools; the design
-is in [topics.md](../architecture/topics.md), section 9 lists the suites)
+is in [topics.md](../architecture/topics.md), [section 16](../architecture/topics.md#16-how-it-is-verified) lists the suites)
 follow the rules below. The `topics.yaml` fixture family and the Topic
 store query plans are covered by the bullets above; this section does not
 repeat them.
@@ -1123,7 +1123,7 @@ repeat them.
   `SetClock` and replace the store's sleep seam beside it (`SetSleep`, in the shim
   `internal/store/export_test.go`), so the test steps time and reads the
   waits the runner asked for. Start the clock from `TopicStoreClockBase`.
-  The design is in the doc comment of `internal/store/topic_spacing.go`.
+  The design is [topics.md §15](../architecture/topics.md#15-batch-spacing).
 - **Lease-expiry tests never sleep for real.** In process, step the store's
   fake `Clock` (`SetClock`, as above) past the lease period, or back more than
   two periods for the clock-stepped-back rule. A launched process takes a
@@ -1158,6 +1158,43 @@ repeat them.
   `testkit.TopicStoreShortLeasePeriod`. Outside `internal/store`, never
   query the stage or owner tables from a test; the store's own tests query
   them directly.
+- **Acceptance tests of keys, values and input forms take their inputs from
+  `testkit/topic_accept_values.go` and `testkit/topic_parity_add.go`.**
+  `TopicRawArgsAddBytes` builds the exact argument bytes of an add (invalid
+  UTF-8 and U+0000 included) for `RunMCPTopicRaw`, and
+  `TopicRawAddCLIRequests` gives the CLI request equivalent to each failing
+  raw payload. `TopicsConfigOfCaps` writes every cap of a `TopicsCaps`;
+  `TopicSizeScenarioOf` is the lowered-size-cap scenario; `TopicRaceTopics`,
+  `TopicRaceValues` and `TopicRaceStorage` are the concurrent-add scenarios;
+  `TopicSeparationScriptNew` and `TopicSeparationScriptEditDelete` are the
+  message-side scripts of the durability and separation tests.
+  `TopicAddOversizeOfDefaults` and `TopicAddCapCases` give the over-limit
+  inputs and the one-refusal-per-cap cases of the parity rows, and
+  `TopicCLIArgsFlagsAround` the argument order that puts a flag before the
+  positionals. Sizes are computed from core's constants, never written. The
+  header comments list each helper.
+- **Staged-add tests across processes use `testkit/topic_bulk.go`.**
+  `TopicBulkValues`, `TopicBulkBatches`, `TopicOutcomes` and
+  `TopicBulkUsage` build a bulk add and the results and usage it must give.
+  `StartTopicCLI` starts `recall topic add` as a child the test can kill
+  (`TopicCLIProc.Kill`) while its stage is held; `StartTopicMCPCall` runs an
+  MCP add without waiting and `WaitTopicCall` collects it;
+  `DialTopicDroppable` gives an MCP session over Streamable HTTP whose
+  connections `Drop` resets mid-call, the real dropped client; and
+  `WaitTopicStageAbandoned` polls until a stage is abandoned and no lease is
+  unexpired. Pair them with the pause seam above and a lease period from
+  `TopicBulkLongLeasePeriod` (nothing waits it out) or
+  `TopicBulkKilledLeasePeriod` (a test waits it out). Every wait polls under
+  a deadline.
+- **Every launched Topic process records `RECALL_TOPIC_TX_LOG`.**
+  `testkit/topic_launch.go` gives each serve and each CLI child of a harness
+  one test-owned record file; at the launching test's cleanup the merged
+  record is read and the test fails on any row-budget, vector-cap,
+  inline-limit, point-delete, chunk or batch-spacing violation. The 250 ms
+  lock hold is recorded, not asserted: no untagged test asserts a latency
+  bound. A caller that already sets the variable keeps its own file
+  (`TopicTxLogPath` finds it). `testkit.StartStatusDeployment` honours
+  `MatrixOptions.TopicsConfig` as `StartVisibilityMatrix` does.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).

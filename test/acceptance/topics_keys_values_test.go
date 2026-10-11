@@ -1,0 +1,754 @@
+package acceptance
+
+// Topic keys, values and input forms over the real binaries (Topics PRD
+// KV-1, KV-2, KV-4, KV-5, CE-9, SD-3 and, below them, EA-16, SP-1, SP-2,
+// SR-2.4 and SR-15.1; Epic 6b): `recall topic add` as a one-shot CLI child
+// and recall_topic_add over a real `recall serve`, over Streamable HTTP and
+// over the `mcp-stdio` bridge, every row compared with
+// testkit.CheckTopicEquivalence and then with the figure worked out by hand.
+//
+// Groups, by top-level test:
+//
+//   - TestTopicAddKeys_FoldEqualSetsAddressOneTopic (KV-1, CE-9): every
+//     fold-equal set, its members delivered alternately through CLI argv
+//     and MCP JSON, addresses one Topic (`created` true once, then false),
+//     and usage counts the first written form's bytes.
+//   - TestTopicAddKeys_AccentPairIsTwoTopics (KV-2).
+//   - TestTopicAddKeys_RefusedWithTheRulesText (KV-1, KV-2, KV-4): every
+//     refused-key fixture on both surfaces with the rule's text, nothing
+//     stored. A key holding U+0000 or invalid UTF-8 cannot ride a Go map
+//     or argv, so those rows go over MCP as raw bytes and, when they hold
+//     no U+0000, over the CLI.
+//   - TestTopicAddValues_RefusedWithTheRulesText (KV-4): every
+//     value-rule fixture, the same way, with the position of the lowest
+//     failure.
+//   - TestTopicAddValues_ValidValuesKeptByteForByte (KV-4): values the
+//     rules accept are stored exactly as sent.
+//   - TestTopicAddRaw_InvalidUTF8MatchesTheCLI (KV-5): the raw payloads of
+//     topic_raw_args.go over HTTP and the bridge against the CLI given the
+//     bytes they decode to, nothing stored.
+//   - TestTopicAddInputForms_IdenticalResults and
+//     TestTopicAddInputForms_TableAndJSON (SD-3, CE-9): arguments,
+//     --values-file and standard input give identical results, the table
+//     reads as documented and --json equals the MCP text.
+//
+// Not covered here: the cap and size cases (topics_caps_test.go), the
+// outcome words and `created` on both surfaces for every kind of call, and
+// the parse-level CLI cases.
+//
+// Every test starts its own deployment and calls t.Parallel().
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// kvStart starts a static connector deployment with the caps written first
+// when given. No owner is seeded: usage starts at zero.
+func kvStart(t *testing.T, caps *testkit.TopicsCaps) *testkit.MatrixDeployment {
+	t.Helper()
+	var cfg *testkit.TopicsConfigFixture
+	if caps != nil {
+		f := testkit.TopicsConfigOfCaps(*caps)
+		cfg = &f
+	}
+	return startUnseededTopicDeployment(t, cfg)
+}
+
+// kvBot is the accepted bot every add in this file is made by.
+func kvBot(d *testkit.MatrixDeployment) testkit.SurfaceCaller {
+	return d.Caller(testkit.RosterBotFresh)
+}
+
+// kvAddOn runs req on surface and requires an add result.
+func kvAddOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surface string, req testkit.TopicRequest) core.TopicAddResult {
+	t.Helper()
+	r := d.TopicOn(t, ctx, surface, req, kvBot(d))
+	if r.Rejected() || r.Add == nil {
+		t.Fatalf("%s add: rejected %v (%q), result %+v; want an add result", surface, r.Rejected(), r.ErrorText, r.Add)
+	}
+	return *r.Add
+}
+
+// kvWantAdd requires res to be the add result created with outcomes.
+func kvWantAdd(t *testing.T, label string, res core.TopicAddResult, created bool, outcomes []string) {
+	t.Helper()
+	if res.Created != created || strings.Join(res.Outcomes, ",") != strings.Join(outcomes, ",") {
+		t.Errorf("%s: created %v, outcomes %v; want created %v, outcomes %v", label, res.Created, res.Outcomes, created, outcomes)
+	}
+}
+
+// kvUsage reads the bot's usage on both surfaces, requires them to agree and
+// returns it.
+func kvUsage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment) core.TopicUsageResult {
+	t.Helper()
+	res := d.Topic(t, ctx, topicUsageReq(), kvBot(d))
+	if err := testkit.CheckTopicEquivalence(res); err != nil {
+		t.Errorf("usage: %v", err)
+	}
+	for surface, r := range res {
+		if r.Rejected() || r.Usage == nil {
+			t.Fatalf("%s usage: rejected %v (%q), usage %+v", surface, r.Rejected(), r.ErrorText, r.Usage)
+		}
+	}
+	return *res[testkit.StatusSurfaceCLI].Usage
+}
+
+// kvWantUsage requires the bot's usage to be topics Topics, values values
+// and bytes bytes under the default caps.
+func kvWantUsage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, topics, values, bytes int64) {
+	t.Helper()
+	caps := testkit.TopicsConfigDefaults()
+	want := core.TopicUsageResult{
+		TopicsUsed: topics, TopicsLimit: caps.MaxTopics,
+		ValuesUsed: values, ValuesLimit: caps.MaxValues,
+		BytesUsed: bytes, BytesLimit: caps.MaxStorageBytes,
+	}
+	if got := kvUsage(t, ctx, d); got != want {
+		t.Errorf("usage %+v; want %+v", got, want)
+	}
+}
+
+// kvKeyRefusalText is the catalogue text of the key rule named by the
+// fixture's rule text.
+func kvKeyRefusalText(t *testing.T, rule string) string {
+	t.Helper()
+	var err *core.TopicError
+	switch rule {
+	case testkit.TopicKeyRuleEmpty:
+		err = core.ErrTopicKeyEmpty
+	case testkit.TopicKeyRuleInvalidUTF8:
+		err = core.ErrTopicKeyInvalidUTF8
+	case testkit.TopicKeyRuleControlOrFormat:
+		err = core.ErrTopicKeyControlOrFormat
+	default:
+		t.Fatalf("no catalogue text for the key rule %q", rule)
+	}
+	if text := err.Error(); !strings.HasSuffix(text, rule) {
+		t.Fatalf("catalogue text %q does not end with the fixture's rule %q", text, rule)
+	}
+	return err.Error()
+}
+
+// kvRefusalRow is a refused add: what is sent as a request, as raw MCP
+// arguments, whether the CLI can carry it and the text every surface returns.
+type kvRefusalRow struct {
+	name string
+	key  string
+	vals []string
+	want string
+}
+
+// kvRunRefusalRow sends row over the CLI (when argv can carry it) and over
+// Streamable HTTP as raw bytes, requires one refusal text from both and that
+// it is want.
+func kvRunRefusalRow(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, row kvRefusalRow) {
+	t.Helper()
+	results := map[string]testkit.TopicResult{}
+	if !strings.ContainsRune(row.key+strings.Join(row.vals, ""), 0) {
+		r, err := testkit.RunCLITopic(ctx, d.CLI, topicAddReq(row.key, row.vals...), kvBot(d))
+		if err != nil {
+			t.Fatalf("RunCLITopic: %v", err)
+		}
+		results[testkit.StatusSurfaceCLI] = r
+	}
+	r, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpAdd, testkit.TopicRawArgsAddBytes(row.key, row.vals), kvBot(d))
+	if err != nil {
+		t.Fatalf("RunMCPTopicRaw: %v", err)
+	}
+	results[testkit.StatusSurfaceMCP] = r
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Error(err)
+	}
+	for surface, r := range results {
+		if text, rejected, _, err := testkit.TopicCanonical(r); err != nil || !rejected || text != row.want {
+			t.Errorf("%s: text %q, rejected %v, err %v; want the refusal %q", surface, text, rejected, err, row.want)
+		}
+	}
+}
+
+// kvFirstWritten is the written form of the first member of a fold-equal set:
+// the Topic's display key.
+func kvFirstWritten(set testkit.TopicKeyFoldSet) string { return set.Members[0].Written }
+
+func TestTopicAddKeys_FoldEqualSetsAddressOneTopic(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	value := testkit.TopicAddValueFirst
+	var topics, bytes int64
+	for _, set := range testkit.TopicKeyFoldSets {
+		t.Run(set.Name, func(t *testing.T) {
+			surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
+			for i, m := range set.Members {
+				surface := surfaces[i%len(surfaces)]
+				res := kvAddOn(t, ctx, d, surface, topicAddReq(m.Input, value))
+				if i == 0 {
+					kvWantAdd(t, m.Name+" ("+surface+")", res, true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+					continue
+				}
+				kvWantAdd(t, m.Name+" ("+surface+")", res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+			}
+			// Every member also addresses the Topic from the other surface.
+			for i, m := range set.Members {
+				surface := surfaces[(i+1)%len(surfaces)]
+				res := kvAddOn(t, ctx, d, surface, topicAddReq(m.Input, value))
+				kvWantAdd(t, m.Name+" again ("+surface+")", res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+			}
+			topics++
+			bytes += int64(len(kvFirstWritten(set)) + len(value))
+			kvWantUsage(t, ctx, d, topics, topics, bytes)
+		})
+	}
+}
+
+func TestTopicAddKeys_AccentPairIsTwoTopics(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	value := testkit.TopicAddValueFirst
+	var bytes int64
+	for i, key := range []string{testkit.TopicKeyAccentPairAccented, testkit.TopicKeyAccentPairUnaccented} {
+		// The key's first add creates its Topic; the second, from the
+		// other surface, finds it.
+		kvWantAdd(t, "cli", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		kvWantAdd(t, "mcp", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, value)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+		bytes += int64(len(key) + len(value))
+		n := int64(i + 1)
+		kvWantUsage(t, ctx, d, n, n, bytes)
+	}
+}
+
+func TestTopicAddKeys_RefusedWithTheRulesText(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	for _, group := range [][]testkit.TopicKeyRefusal{
+		testkit.TopicKeyRefusedEmpty, testkit.TopicKeyRefusedInvalidUTF8, testkit.TopicKeyRefusedControlOrFormat,
+	} {
+		for _, row := range group {
+			t.Run(row.Name, func(t *testing.T) {
+				kvRunRefusalRow(t, ctx, d, kvRefusalRow{
+					name: row.Name, key: row.Input, vals: []string{testkit.TopicAddValueFirst},
+					want: kvKeyRefusalText(t, row.Rule),
+				})
+			})
+		}
+	}
+	// Nothing was created by any refusal.
+	kvWantUsage(t, ctx, d, 0, 0, 0)
+}
+
+func TestTopicAddValues_RefusedWithTheRulesText(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	key := testkit.TopicKeyPlaceholder
+	for _, row := range testkit.TopicAddValueRefusals() {
+		t.Run(row.Name, func(t *testing.T) {
+			vals := make([]string, len(row.Items))
+			for i, it := range row.Items {
+				vals[i] = string(it)
+			}
+			kvRunRefusalRow(t, ctx, d, kvRefusalRow{
+				name: row.Name, key: key, vals: vals,
+				want: core.TopicValueError(row.Pos, row.Rule).Error(),
+			})
+		})
+	}
+	// A refused add stores nothing, not even its valid leading values or
+	// its Topic.
+	kvWantUsage(t, ctx, d, 0, 0, 0)
+}
+
+func TestTopicAddValues_ValidValuesKeptByteForByte(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	key := testkit.TopicKeyPlaceholder
+	cases := testkit.TopicAddValidValueCases()
+	var vals, trimmed []string
+	var valueBytes int64
+	for _, c := range cases {
+		vals = append(vals, string(c.Value))
+		valueBytes += int64(len(c.Value))
+		if c.Trimmed != nil {
+			trimmed = append(trimmed, string(c.Trimmed))
+		}
+	}
+	res := kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, vals...))
+	kvWantAdd(t, "every valid value over MCP", res, true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(vals)))
+	// The same bytes over the CLI are all present: stored untrimmed and
+	// untouched.
+	res = kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, vals...))
+	kvWantAdd(t, "the same values over the CLI", res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(vals)))
+	kvWantUsage(t, ctx, d, 1, int64(len(vals)), int64(len(key))+valueBytes)
+	// Their trimmed forms are other values.
+	res = kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, trimmed...))
+	kvWantAdd(t, "the trimmed forms", res, false, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(trimmed)))
+}
+
+// kvBridgeAdd calls recall_topic_add on a bridge session with the exact
+// argument bytes raw.
+func kvBridgeAdd(t *testing.T, ctx context.Context, session *sdk.ClientSession, raw json.RawMessage) testkit.TopicResult {
+	t.Helper()
+	op, err := testkit.TopicOperationFor(testkit.TopicOpAdd)
+	if err != nil {
+		t.Fatalf("testkit.TopicOperationFor: %v", err)
+	}
+	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: op.Tool, Arguments: raw})
+	if err != nil {
+		t.Fatalf("bridge %s: %v", op.Tool, err)
+	}
+	r := testkit.TopicResult{Surface: testkit.StatusSurfaceMCP, Op: testkit.TopicOpAdd, IsError: res.IsError}
+	if res.IsError {
+		r.ErrorText = textOf(res)
+		return r
+	}
+	r.Output = []byte(textOf(res))
+	var add core.TopicAddResult
+	if err := json.Unmarshal(r.Output, &add); err != nil {
+		t.Fatalf("bridge %s result %q: %v", op.Tool, r.Output, err)
+	}
+	r.Add = &add
+	return r
+}
+
+func TestTopicAddRaw_InvalidUTF8MatchesTheCLI(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	poster := testkit.RosterBotFresh.Poster
+	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareNamedVar(poster))
+	cli := testkit.TopicRawAddCLIRequests()
+	var refused, stored []testkit.TopicRawAddCase
+	for _, c := range testkit.TopicRawAddCases() {
+		if _, ok := cli[c.Name]; !ok {
+			t.Fatalf("no CLI request for the raw case %q", c.Name)
+		}
+		if c.WantText == "" {
+			stored = append(stored, c)
+		} else {
+			refused = append(refused, c)
+		}
+	}
+	for _, c := range refused {
+		t.Run(c.Name, func(t *testing.T) {
+			httpRes, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpAdd, c.Args, kvBot(d))
+			if err != nil {
+				t.Fatalf("RunMCPTopicRaw: %v", err)
+			}
+			cliRes, err := testkit.RunCLITopic(ctx, d.CLI, cli[c.Name], kvBot(d))
+			if err != nil {
+				t.Fatalf("RunCLITopic: %v", err)
+			}
+			results := map[string]testkit.TopicResult{"cli": cliRes, "http": httpRes, "bridge": kvBridgeAdd(t, ctx, bridge.Session, c.Args)}
+			if err := testkit.CheckTopicEquivalence(results); err != nil {
+				t.Error(err)
+			}
+			for label, r := range results {
+				if text, rejected, _, err := testkit.TopicCanonical(r); err != nil || !rejected || text != c.WantText {
+					t.Errorf("%s: text %q, rejected %v, err %v; want the refusal %q", label, text, rejected, err, c.WantText)
+				}
+			}
+		})
+	}
+	// Nothing was stored by any refusal, not even the valid values that
+	// led the refused ones.
+	kvWantUsage(t, ctx, d, 0, 0, 0)
+	for _, c := range stored {
+		t.Run(c.Name, func(t *testing.T) {
+			// Valid escapes decode to the bytes the CLI's argv spells: the
+			// first add, over HTTP, creates the Topic; the bridge and the CLI
+			// find every value present.
+			req := cli[c.Name]
+			httpRes, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpAdd, c.Args, kvBot(d))
+			if err != nil || httpRes.Rejected() || httpRes.Add == nil {
+				t.Fatalf("http: %+v, err %v; want an add result", httpRes, err)
+			}
+			kvWantAdd(t, "http", *httpRes.Add, true, c.WantOutcomes)
+			bridgeRes := kvBridgeAdd(t, ctx, bridge.Session, c.Args)
+			if bridgeRes.Add == nil {
+				t.Fatalf("bridge: %+v; want an add result", bridgeRes)
+			}
+			kvWantAdd(t, "bridge", *bridgeRes.Add, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(c.WantOutcomes)))
+			kvWantAdd(t, "cli", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, req), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(req.Values)))
+			var bytes int64
+			for _, v := range req.Values {
+				bytes += int64(len(v))
+			}
+			kvWantUsage(t, ctx, d, 1, int64(len(req.Values)), int64(len(*req.Key))+bytes)
+		})
+	}
+}
+
+// kvFormKeys returns one distinct key per input form.
+func kvFormKeys() []string { return testkit.TopicAddKeys(4) }
+
+func TestTopicAddInputForms_IdenticalResults(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	keys := kvFormKeys()
+	first, rest := testkit.TopicAddValueFirst, []string{testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
+	forms := []struct {
+		name string
+		req  testkit.TopicRequest
+	}{
+		{"arguments", testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(keys[0]), Values: append([]string{first}, rest...)}},
+		{"--values-file", testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(keys[1]), Values: []string{first},
+			Input: testkit.TopicInput{Mode: testkit.TopicInputFile, Items: rest}}},
+		{"standard input", testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(keys[2]), Values: []string{first},
+			Input: testkit.TopicInput{Mode: testkit.TopicInputStdin, Items: rest}}},
+		{"standard input alone", testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(keys[3]),
+			Input: testkit.TopicInput{Mode: testkit.TopicInputStdin, Items: append([]string{first}, rest...)}}},
+	}
+	results := map[string]testkit.TopicResult{}
+	var valueBytes int64
+	for _, v := range append([]string{first}, rest...) {
+		valueBytes += int64(len(v))
+	}
+	var keyBytes int64
+	for _, f := range forms {
+		r, err := testkit.RunCLITopic(ctx, d.CLI, f.req, kvBot(d))
+		if err != nil {
+			t.Fatalf("%s: RunCLITopic: %v", f.name, err)
+		}
+		results["cli "+f.name] = r
+		keyBytes += int64(len(*f.req.Key))
+	}
+	// The same values over MCP, under a fifth key, reach the same result.
+	mcpKey := testkit.TopicAddKeys(5)[4]
+	mcp, err := testkit.RunMCPTopic(ctx, d.Serve, topicAddReq(mcpKey, append([]string{first}, rest...)...), kvBot(d))
+	if err != nil {
+		t.Fatalf("RunMCPTopic: %v", err)
+	}
+	results["mcp"] = mcp
+	keyBytes += int64(len(mcpKey))
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Error(err)
+	}
+	want := core.TopicAddResult{Created: true, Outcomes: testkit.TopicOutcomes(core.TopicOutcomeAdded, 3)}
+	for label, r := range results {
+		if r.Rejected() || r.Add == nil || r.Add.Created != want.Created || strings.Join(r.Add.Outcomes, ",") != strings.Join(want.Outcomes, ",") {
+			t.Errorf("%s: rejected %v (%q), result %+v; want %+v", label, r.Rejected(), r.ErrorText, r.Add, want)
+		}
+	}
+	// CE-9: usage is the hand-computed sum for the five Topics.
+	n := int64(len(results))
+	kvWantUsage(t, ctx, d, n, n*3, keyBytes+n*valueBytes)
+}
+
+func TestTopicAddInputForms_TableAndJSON(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	keys := testkit.TopicAddKeys(3)
+	vals := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueFirst}
+	wantRows := []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}
+
+	// The table: created, then one row per call position.
+	out, err := testkit.RunCLITopicTable(ctx, d.CLI, topicAddReq(keys[0], vals...), kvBot(d))
+	if err != nil || out.ExitCode != 0 {
+		t.Fatalf("table add: exit %d, err %v, stderr %q", out.ExitCode, err, out.Stderr)
+	}
+	lines := strings.Split(strings.TrimSuffix(out.Stdout, "\n"), "\n")
+	if len(lines) != 2+len(wantRows) || strings.Join(strings.Fields(lines[0]), " ") != testkit.TopicAddTableCreatedYes ||
+		strings.Join(strings.Fields(lines[1]), " ") != testkit.TopicAddTableHeader {
+		t.Fatalf("table:\n%s\nwant the created line, the header and %d rows", out.Stdout, len(wantRows))
+	}
+	for i, want := range wantRows {
+		if got := strings.Join(strings.Fields(lines[2+i]), " "); got != fmt.Sprintf("%d %s", i, want) {
+			t.Errorf("table row %d: %q; want %q", i, got, fmt.Sprintf("%d %s", i, want))
+		}
+	}
+	// A repeat reads `created: no` and already_present at every position.
+	out, err = testkit.RunCLITopicTable(ctx, d.CLI, topicAddReq(keys[0], vals[:2]...), kvBot(d))
+	if err != nil || out.ExitCode != 0 {
+		t.Fatalf("table repeat: exit %d, err %v, stderr %q", out.ExitCode, err, out.Stderr)
+	}
+	lines = strings.Split(strings.TrimSuffix(out.Stdout, "\n"), "\n")
+	if len(lines) != 4 || strings.Join(strings.Fields(lines[0]), " ") != testkit.TopicAddTableCreatedNo ||
+		strings.Join(strings.Fields(lines[2]), " ") != "0 "+core.TopicOutcomeAlreadyPresent ||
+		strings.Join(strings.Fields(lines[3]), " ") != "1 "+core.TopicOutcomeAlreadyPresent {
+		t.Errorf("repeat table:\n%s", out.Stdout)
+	}
+
+	// --json: stdout minus its newline is the MCP text, the same call under
+	// another key.
+	cli, err := testkit.RunCLITopic(ctx, d.CLI, topicAddReq(keys[1], vals...), kvBot(d))
+	if err != nil {
+		t.Fatalf("RunCLITopic: %v", err)
+	}
+	mcp, err := testkit.RunMCPTopic(ctx, d.Serve, topicAddReq(keys[2], vals...), kvBot(d))
+	if err != nil {
+		t.Fatalf("RunMCPTopic: %v", err)
+	}
+	if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{"cli": cli, "mcp": mcp}); err != nil {
+		t.Error(err)
+	}
+	if got, want := strings.TrimSuffix(string(cli.Output), "\n"), string(mcp.Output); got != want {
+		t.Errorf("--json %q; want the MCP text %q", got, want)
+	}
+	var keysOf map[string]json.RawMessage
+	if err := json.Unmarshal(mcp.Output, &keysOf); err != nil || len(keysOf) != len(testkit.TopicAddResultKeys) {
+		t.Errorf("MCP text %q: keys %v, err %v; want exactly %v", mcp.Output, keysOf, err, testkit.TopicAddResultKeys)
+	}
+}
+
+// kvSurvivalSurface is the surface the i-th re-add of a durability check
+// uses: Streamable HTTP while serve runs (alternating with the CLI), the
+// one-shot CLI alone while it is stopped.
+func kvSurvivalSurface(d *testkit.MatrixDeployment, i int) string {
+	if d.Serve != nil && i%2 == 0 {
+		return testkit.StatusSurfaceMCP
+	}
+	return testkit.StatusSurfaceCLI
+}
+
+// TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths (EA-16,
+// SR-2.4): values added through returned calls survive, observed without a
+// read (re-adding reports already_present at every position and usage is
+// unchanged), a connector cycle that ingests messages, message edit and
+// delete propagation, a stopped serve (only one-shot CLI children answer), a
+// serve restart, a serve killed with SIGKILL after an add returned and a
+// completed message model upgrade.
+//
+// Not covered: message forget and the disallow-list prune, which have no
+// command or code path in this build to drive (nothing deletes a message but
+// the connector's delete records, covered here), and a CLI process killed
+// after its add returned, which a one-shot child's exit makes the same as
+// the stopped-serve step: the add is durable once the call returns.
+func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
+	keys := testkit.TopicAddKeys(3)
+	vals := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
+	var valueBytes int64
+	for _, v := range vals {
+		valueBytes += int64(len(v))
+	}
+	var added int64
+	add := func(surface, key string) {
+		t.Helper()
+		kvWantAdd(t, surface+" add of "+key, kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(vals)))
+		added++
+	}
+	add(testkit.StatusSurfaceMCP, keys[0])
+	add(testkit.StatusSurfaceCLI, keys[1])
+
+	// survives re-adds every added Topic's values and requires usage to be
+	// exactly what the adds made.
+	survives := func(step string) {
+		t.Helper()
+		for i, key := range keys[:added] {
+			surface := kvSurvivalSurface(d, i)
+			res := kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...))
+			kvWantAdd(t, step+": "+surface, res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(vals)))
+		}
+		want := core.TopicUsageResult{
+			TopicsUsed: added, ValuesUsed: added * int64(len(vals)), BytesUsed: added*valueBytes + kvKeyBytes(keys[:added]),
+		}
+		caps := testkit.TopicsConfigDefaults()
+		want.TopicsLimit, want.ValuesLimit, want.BytesLimit = caps.MaxTopics, caps.MaxValues, caps.MaxStorageBytes
+		if got := kvUsage(t, ctx, d); got != want {
+			t.Errorf("%s: usage %+v; want %+v", step, got, want)
+		}
+	}
+	survives("after the adds")
+
+	d.AppendScript(t, ctx, testkit.TopicSeparationScriptNew)
+	survives("after a connector cycle ingested new messages")
+	d.AppendScript(t, ctx, testkit.TopicSeparationScriptEditDelete)
+	survives("after a message edit and a message delete propagated")
+
+	d.Stop(t)
+	survives("with serve stopped")
+	d.Start(t)
+	survives("after a serve restart")
+
+	// A serve killed after an add returned: the add's result is durable.
+	add(testkit.StatusSurfaceMCP, keys[2])
+	testkit.Kill(t, d.Serve)
+	d.Serve = nil
+	survives("with serve killed")
+	d.Start(t)
+	survives("after a restart from a killed serve")
+
+	// A completed message model upgrade: the new model's active row and no
+	// upgrade in progress.
+	d.Stop(t)
+	testkit.WithConfigModel(t, d.StateDir, testkit.UpgradeFakeModelIDBeta)
+	d.SetEnv(t,
+		fake.EnvFakeModelID+"="+testkit.UpgradeFakeModelIDBeta,
+		fake.EnvFakeBasisSeed+"="+fmt.Sprintf("0x%016x", testkit.UpgradeFakeSeedBeta))
+	d.StartWithoutWait(t)
+	waitForUpgradeAbsent(t, d.Serve, testkit.UpgradeFakeModelIDBeta)
+	survives("after a completed model upgrade")
+}
+
+// kvKeyBytes is the bytes of keys, each written as given.
+func kvKeyBytes(keys []string) int64 {
+	var n int64
+	for _, k := range keys {
+		n += int64(len(k))
+	}
+	return n
+}
+
+// kvSeparationQueries are the message queries SP-1 and SP-2 run, each as
+// the bot: lexical, semantic and hybrid on text, browse, and a filtered one.
+func kvSeparationQueries(bot testkit.SurfaceCaller, text string) []testkit.SurfaceRequest {
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+	var out []testkit.SurfaceRequest
+	for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeLexical, coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
+		out = append(out, testkit.SurfaceRequest{Text: text, Mode: string(mode), Caller: bot})
+		out = append(out, testkit.SurfaceRequest{Text: text, Mode: string(mode), Poster: &human, Caller: bot})
+	}
+	return append(out, testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse), Caller: bot})
+}
+
+// kvQueryPages runs every query on both surfaces and returns each page as
+// JSON without its request id, in run order.
+func kvQueryPages(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, queries []testkit.SurfaceRequest) []string {
+	t.Helper()
+	var out []string
+	for i, q := range queries {
+		res := d.Query(t, ctx, q)
+		for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+			o := res[surface]
+			if o.Refused || o.Page == nil {
+				t.Fatalf("query %d on %s: refused %v (%q), page %v", i, surface, o.Refused, o.Text, o.Page)
+			}
+			page := *o.Page
+			page.RequestID = nil
+			b, err := json.Marshal(page)
+			if err != nil {
+				t.Fatalf("encode the page of query %d on %s: %v", i, surface, err)
+			}
+			out = append(out, string(b))
+		}
+	}
+	return out
+}
+
+// kvLogRow is a query_log row without the columns that differ between two
+// identical queries: id, request id, timestamp and latency.
+func kvLogRow(e testkit.QueryLogEntry) testkit.QueryLogEntry {
+	e.ID, e.RequestID, e.Timestamp, e.LatencyMS = 0, "", 0, sql.NullInt64{}
+	return e
+}
+
+// TestTopicSeparation_MessageSearchNeverSeesTopics (SP-1, SP-2, SR-15.1): a
+// Topic value never appears in message search results in any mode or with a
+// filter, and a fixed set of message queries returns byte-identical results,
+// ranking and scores, and writes identical query-log rows, before and after
+// a series of Topic adds (whose own calls write no query-log row).
+func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true})
+	bot := kvBot(d)
+	d.AppendScript(t, ctx, testkit.TopicSeparationScriptNew)
+
+	// Wait until the new messages are embedded: a semantic query for the
+	// first one returns it.
+	queries := kvSeparationQueries(bot, testkit.TopicSeparationTextFirst)
+	deadline := time.Now().Add(topicStepTimeout / 2)
+	for {
+		o := d.QueryMCP(t, ctx, testkit.SurfaceRequest{Text: testkit.TopicSeparationTextFirst, Mode: string(coretype.RetrievalModeSemantic), Caller: bot})
+		if !o.Refused && o.Page != nil {
+			if b, err := json.Marshal(o.Page); err == nil && strings.Contains(string(b), testkit.TopicSeparationTextFirst) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the semantic query found no message before the deadline: %+v", o)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	logBefore, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("ReadQueryLogStateDir: %v", err)
+	}
+	pagesBefore := kvQueryPages(t, ctx, d, queries)
+	rowsBefore, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("ReadQueryLogStateDir: %v", err)
+	}
+
+	// The Topic adds: the distinctive word alone, with other text, and
+	// values that are the messages' own texts.
+	word := topicRuntimeValue(t, "")
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[0], word))
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(testkit.TopicAddKeys(3)[1], word+" "+word, testkit.TopicAddValueFirst))
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[2], testkit.TopicSeparationTextFirst, testkit.TopicSeparationTextSecond))
+	if got := kvUsage(t, ctx, d); got.TopicsUsed != 3 || got.ValuesUsed != 5 {
+		t.Fatalf("usage after the adds: %+v; want 3 Topics and 5 values", got)
+	}
+
+	rowsMid, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("ReadQueryLogStateDir: %v", err)
+	}
+	if len(rowsMid) != len(rowsBefore) {
+		t.Errorf("the Topic adds wrote %d query-log rows; want none", len(rowsMid)-len(rowsBefore))
+	}
+	pagesAfter := kvQueryPages(t, ctx, d, queries)
+	if !slices.Equal(pagesBefore, pagesAfter) {
+		for i := range pagesBefore {
+			if pagesBefore[i] != pagesAfter[i] {
+				t.Errorf("query run %d changed after the Topic adds:\nbefore %s\nafter  %s", i, pagesBefore[i], pagesAfter[i])
+			}
+		}
+	}
+	rowsAfter, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("ReadQueryLogStateDir: %v", err)
+	}
+	first, second := rowsBefore[len(logBefore):], rowsAfter[len(rowsBefore):]
+	if len(first) != len(pagesBefore) || len(second) != len(first) {
+		t.Fatalf("query-log rows: %d for the first run and %d for the second; want %d each", len(first), len(second), len(pagesBefore))
+	}
+	for i := range first {
+		if kvLogRow(first[i]) != kvLogRow(second[i]) {
+			t.Errorf("query-log row %d differs after the Topic adds:\nbefore %+v\nafter  %+v", i, kvLogRow(first[i]), kvLogRow(second[i]))
+		}
+		a, err1 := testkit.ReadQueryResultsStateDir(ctx, d.StateDir, first[i].ID)
+		b, err2 := testkit.ReadQueryResultsStateDir(ctx, d.StateDir, second[i].ID)
+		if err1 != nil || err2 != nil {
+			t.Fatalf("ReadQueryResultsStateDir: %v, %v", err1, err2)
+		}
+		for j := range a {
+			a[j].QueryLogID = 0
+		}
+		for j := range b {
+			b[j].QueryLogID = 0
+		}
+		if !slices.Equal(a, b) {
+			t.Errorf("query-result rows of run %d differ after the Topic adds: %+v then %+v", i, a, b)
+		}
+	}
+
+	// SP-1: the distinctive word, searched in every mode and with the
+	// filter, appears in no result.
+	for i, page := range kvQueryPages(t, ctx, d, kvSeparationQueries(bot, word)) {
+		if strings.Contains(page, word) {
+			t.Errorf("query %d for the Topic value's word returned it in a result: %s", i, page)
+		}
+	}
+}

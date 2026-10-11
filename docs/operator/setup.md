@@ -1217,6 +1217,12 @@ running WAL database is not a supported backup path. The database file is
 (`recall.db-wal`, `recall.db-shm`) must be captured in the same copy
 operation while the process is stopped.
 
+Topics cannot be rebuilt from any source, so a backup of the state directory
+is their only protection.
+Back up only by copying the stopped state directory, SQLite's backup API or `VACUUM INTO`; never by an SQL dump and restore.
+A message re-ingest, a connector cycle and a model upgrade leave Topics
+untouched.
+
 ---
 
 ## 2. `model_config.yaml`
@@ -2876,6 +2882,31 @@ underscores, and no hex, octal, float or tag.
 embedding bound, with a key the file does not set counted at its default.
 Beside the default `max_key_bytes` of 256, the largest valid
 `max_value_bytes` is 7680 (256 + 7,680 + 64 = 8,000); 7681 breaks the rule.
+The bound behind it is explained in [The embedding bound](#the-embedding-bound).
+
+### The embedding bound
+
+Every Topic value is embedded together with its Topic's keys. The bound B is
+8,000 bytes and the overhead is 64 bytes, the same for every model and
+deployment; neither is configured. An add stores a value only when
+
+```
+the value's bytes + the Topic's key size + 64 <= 8000
+```
+
+The Topic's key size is the bytes of all its keys, plus one per key after the
+first, and it counts whichever key the add used. The sum rule above keeps
+`max_key_bytes + max_value_bytes + 64` within B, but the caps can change after
+a Topic exists, so an add can be refused within every cap. For example, a
+Topic created under `max_key_bytes: 4096` and `max_value_bytes: 1024` can hold
+a 4,000-byte key. After the caps become `max_key_bytes: 256` and
+`max_value_bytes: 7000`, which also pass the sum rule, a 3,000-byte value added
+to that Topic is stored, but a 4,500-byte value passes `max_value_bytes` and is
+refused with `values[<i>]: 8564 bytes with the Topic's keys exceeds the
+8000-byte embedding bound` (4,500 + 4,000 + 64 = 8,564). The refusal changes
+nothing. The rules and texts are in
+[The embedding bound](../reference/surfaces.md#the-embedding-bound) of the
+Topics chapter.
 
 ### Example file
 

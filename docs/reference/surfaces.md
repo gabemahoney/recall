@@ -1003,8 +1003,8 @@ Attach tags and key/value entries to an existing item. At least one `--tag`
 or `--set` is required.
 
 **Admin only in connector deployments.** Bots are read-only on messages:
-what a bot wants to remember belongs in Topics (`recall topic` and the
-`recall_topic_*` tools). In a
+what a bot wants to remember belongs in [Topics](#topics) (`recall topic` and
+the `recall_topic_*` tools). In a
 [connector deployment](#connector-deployments), with enforcement on or off,
 and under a config problem, only [admin](#admin) may annotate, declared with
 `--principal-env` as in
@@ -2174,7 +2174,132 @@ recall: topic: unknown subcommand (want one of: add, usage)
 ```
 
 which lists the subcommands the group has, never the name given. The
-subcommands so far: `add` and [`usage`](#recall-topic-usage).
+subcommands are [`add`](#recall-topic-add) and [`usage`](#recall-topic-usage).
+
+---
+
+### `recall topic add`
+
+```
+recall topic add <key> [<value>...] [--values-file <path>]
+                 [--owner <id>] [--intent <text>] [--json]
+                 [--state-dir <path>]
+                 [--principal <id> | --principal-env <VAR>]
+```
+
+Add values to one of the caller's [Topics](#topics), named by `key`. The first
+add of a key creates the Topic, subject to the Topic cap
+([`max_topics`](../operator/setup.md#3g-topicsyaml)), with the key as written
+(trimmed of whitespace) as its display key. A later add through any key of the
+Topic appends in call order, is not subject to the Topic cap, and never changes
+the display key. Values are distinct by exact bytes within a Topic.
+
+| Argument or flag | MCP parameter | Default | Notes |
+|------------------|---------------|---------|-------|
+| `<key>` | `key` | — | Required, the first argument. The empty string is a supplied key and is refused by the key rules. |
+| `<value>...` | `values` | — | The arguments after the key. |
+| `--values-file <path>` | `values` | — | More values, after the arguments: the content of the file, or of standard input for `-`, split on U+0000. At least one value must come from the arguments and the file together. See [Topic input](#topic-input). |
+| `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topics to add to, for example `work:U0EXAMPLE01`. It need not be known to recall. Any other caller that supplies it, empty or its own identity included, is refused. An admin add [counts against the target](#admin-writes). |
+| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
+
+A flag given with an empty value counts as supplied. Positions are 0-based
+over the arguments, then the file's items. Every position gets one outcome:
+
+| Outcome | Meaning |
+|---------|---------|
+| `added` | The value is new to the Topic and is stored. |
+| `already_present` | The value is already in the Topic. |
+| `duplicate_in_call` | The value is new to the Topic, and an earlier position of this call repeats it (that position reads `added`). |
+
+An add is all or nothing: one refusal rejects the whole call and stores
+nothing. The values are in the lexical index when the call returns, and the
+add never embeds. [Large adds](#large-adds) are staged. The command is
+unrelated to the `topic_summary` field of message results.
+
+The table is a line `created: yes` or `created: no` (`yes` exactly when this
+call created the Topic), then the columns `POSITION` and `OUTCOME`, one row per
+position. `--json` prints the object
+[`recall_topic_add`](#recall_topic_add) returns, `{"created", "outcomes"}`,
+plus one final newline.
+
+Worked example, a first add and its repeat:
+
+```
+$ recall --principal work:U0EXAMPLE01 topic add "Example Person" "likes tea" "likes cats"
+created: yes
+POSITION  OUTCOME
+0         added
+1         added
+$ recall --principal work:U0EXAMPLE01 topic add "example person" "likes tea" "likes cats"
+created: no
+POSITION  OUTCOME
+0         already_present
+1         already_present
+```
+
+Values from a file or standard input, with U+0000 between items (see
+[Topic input](#topic-input)):
+
+```
+printf '%s\0' "likes tea" "likes cats" | recall --principal work:U0EXAMPLE01 topic add "Example Person" --values-file -
+```
+
+Exit codes: `0` on success; `1` on any error, which prints `recall: <text>` on
+stderr and nothing on stdout.
+
+**Parse errors.** Each is a `cli_parse` rejection with a fixed text that never
+holds a token from the command line:
+
+```
+recall: topic add: unknown flag; a value that begins with "-" goes after "--"
+recall: topic add: flag --values-file needs a value
+recall: topic add: invalid value for flag --json
+recall: topic add: cannot parse the flags
+```
+
+The flag named is the defined one (`--owner`, `--intent`, `--values-file` or
+`--json`). The command takes any number of arguments. The global caller-flag
+rules and an empty `--state-dir` refuse as they do for every command (see
+[Caller declaration](#caller-declaration)).
+
+**Refusals, earliest first.** A call reports one error. After the parse
+errors, the first of these that applies; the texts are the same bytes on both
+surfaces apart from the rows marked CLI only:
+
+| Order | Condition | Text (after `recall: `) |
+|-------|-----------|-------------------------|
+| After 1 (CLI only) | `topics.yaml` is invalid; `RECALL_QUERY_LOG` has an invalid value | The `topics config … invalid: …` line; the [`RECALL_QUERY_LOG`](#caller-declaration) message |
+| After 1 (CLI only) | `--values-file` cannot be opened or read | `topic add: --values-file: cannot read the input` (names the flag only, never the path or any content) |
+| 2 | An existing database cannot be opened or read | `database unavailable` |
+| 3 | The caller is neither an accepted owner nor admin | `accepted caller identity required` |
+| 4 | A non-admin supplied `--owner` | `admin caller required` |
+| 4 | Admin supplied no `--owner` | `owner required: name the bot whose Topics this admin call acts on` |
+| 5 | No key | `key: required` |
+| 5 | The key, in check order | `key: empty after trimming whitespace`; `key: not valid UTF-8`; `key: contains a control or format character` |
+| 5 | No value from arguments and file | `values: none given` |
+| 5 | The lowest position with a bad value, in check order | `values[<i>]: empty`; `values[<i>]: not valid UTF-8`; `values[<i>]: contains U+0000` |
+| 5 | Admin's `--owner` is not a poster ID | `owner: not a well-formed caller identity` |
+| 7 | The values total more than the per-call limit | `values: <n> bytes in this call exceeds the 1048576-byte per-call limit` |
+| 7 | The call creates the Topic and its key is over `max_key_bytes` | `key: <n> bytes exceeds the <limit>-byte key limit` |
+| 7 | A new value is over `max_value_bytes` (first position of the value; checked before the bound for the same value) | `values[<i>]: <n> bytes exceeds the <limit>-byte value limit` |
+| 7 | A new value is over [the embedding bound](#the-embedding-bound) | `values[<i>]: <size> bytes with the Topic's keys exceeds the 8000-byte embedding bound` |
+| 9 | The call creates a Topic at the Topic cap | `Topic cap reached: <n> of <limit> Topics; delete or merge Topics to make room` |
+| 9 | The new values would pass `max_values` | `value cap reached: <n> of <limit> values` |
+| 9 | The new bytes (a created Topic's key included) would pass `max_storage_bytes` | `storage cap reached: <n> of <limit> bytes` |
+
+The numbers in a text are figures recall writes itself: the call's own counts
+and sizes, the configured limits and the current use; `<i>` is 0-based. No text
+repeats what was submitted. The tier 7 and 9 checks apply only to what the call
+newly writes, so an add made only of `already_present` values passes them all
+(see [Caps](#caps)). The refusals are not rejections and write no
+`invocation_log` row; only the parse errors do, with names and `[redacted]`
+only. The secrets-file lines and
+the availability rules are those of [`recall topic usage`](#recall-topic-usage):
+no model upgrade, down chunker, missing ingest source, unhealthy connector or
+down embedder refuses an add.
 
 ---
 
@@ -2767,6 +2892,59 @@ malformed ID is an error, the empty-page rules, the page shape with the `k`
 and `max_total` defaults, the cursor rules and that conversation membership
 is protected, as the commands' `--help` does.
 
+### `recall_topic_add`
+
+Add values to one of the caller's Topics, creating it on its first add. The
+semantics are those of [`recall topic add`](#recall-topic-add): the display
+key, appending in call order, the outcomes and their 0-based positions,
+all-or-nothing, the refusals in tier order and the
+[embedding bound](#the-embedding-bound). There is no identity parameter: the
+caller is declared through the `X-Recall-Principal` header (see
+[MCP tools](#mcp-tools)).
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `key` | string | — | first argument | Required by the call, not the schema. |
+| `values` | array of strings | — | arguments after the key, then `--values-file` | At least one is required by the call. Each element is one value, kept exactly. |
+| `owner` | string | — | `--owner` | Admin only, and then required. |
+| `intent` | string | — | `--intent` | Accepted, no effect. |
+
+All four parameters are optional in the schema, which is hand-written and
+declares types only: no `required`, enum, length or format, and unknown
+properties are refused. The rules above are enforced by the call, not the
+schema. The CLI's input conveniences (a file, standard input, U+0000
+separation) do not exist here: `values` is the whole list, and the
+[per-call limit](#topic-input) counts its elements' bytes.
+
+Response: `{"created", "outcomes"}` as JSON, in `structuredContent` and as the
+text of one `TextContent`, byte-identical to `recall topic add --json` without
+its final newline:
+
+```json
+{
+  "created": true,
+  "outcomes": [
+    "added",
+    "added"
+  ]
+}
+```
+
+A refusal is a tool error (`isError`) whose text is the bare catalogue text,
+with no tool-name prefix, no request id and no echo of what was submitted,
+for example `values: none given`: the CLI's text without `recall: `. Arguments
+that fail the schema get the texts in
+[Argument validation](#argument-validation), and string arguments, `values`
+elements included, are decoded without repair there. Serve classifies the
+caller against the deployment, admin secret and `topics.yaml` it read at start
+(see [Topics](#topics)), and cancels the write when the call's HTTP request
+ends (see [Large adds](#large-adds)).
+
+The tool description is the command's long help: it states the parameters, the
+outcomes, the result, the value-input rules that apply, the refusals in tier
+order, the large-add note, that Topics are private to their owner and readable
+by admin, and that Topics are unrelated to the `topic_summary` field.
+
 ### `recall_topic_usage`
 
 Show a bot's Topic usage and limits. The parameters mirror
@@ -2847,14 +3025,16 @@ the MCP boundary, before the handler runs. This holds for every tool:
   wording so the model sees one consistent message across surfaces.
 - **Type and `required` constraints are enforced here** as generic
   `<tool>: invalid arguments: …` tool errors.
-- **Topic schema errors are fixed texts.** `recall_topic_usage` declares
-  property types only, and its errors name the tool, `invalid arguments`,
-  the property and a fixed violation class, never a value:
+- **Topic schema errors are fixed texts.** `recall_topic_usage` and
+  `recall_topic_add` declare property types only, and their errors name the
+  tool, `invalid arguments`, the property and a fixed violation class, never
+  a value:
 
   ```
   recall_topic_usage: invalid arguments: owner: wrong type (want string)
-  recall_topic_usage: invalid arguments: "bogus": unknown property
-  recall_topic_usage: invalid arguments: arguments must be a JSON object
+  recall_topic_add: invalid arguments: values: wrong type (want array of string)
+  recall_topic_add: invalid arguments: "bogus": unknown property
+  recall_topic_add: invalid arguments: arguments must be a JSON object
   ```
 
   One violation is reported: a wrong-typed documented property first, in
@@ -2862,11 +3042,13 @@ the MCP boundary, before the handler runs. This holds for every tool:
   The unknown property's name is quoted, as it is the caller's spelling;
   its value is never included. Absent, empty and `null` arguments are the
   empty object.
-- **Topic string arguments are decoded raw.** `recall_topic_usage` reads
-  its strings from the argument bytes without repair: invalid UTF-8 and an
+- **Topic string arguments are decoded raw.** `recall_topic_usage` and
+  `recall_topic_add` read their strings (`values` elements included) from
+  the argument bytes without repair: invalid UTF-8 and an
   unpaired surrogate escape reach validation as sent, and get the CLI's
   error for the same bytes (a malformed `owner` from admin is
-  `owner: not a well-formed caller identity` on both surfaces), never a
+  `owner: not a well-formed caller identity` on both surfaces, and a value
+  with an unpaired surrogate is `values[<i>]: not valid UTF-8`), never a
   silently replaced character.
 
 ### Internal errors
@@ -2888,9 +3070,10 @@ stack, to its stderr (see the
 resident process keeps serving every other call. An internal error is not a
 rejection and writes no `invocation_log` row.
 
-`recall_topic_usage` is behind the same guard, and its internal error
-carries the tool-name prefix like the one above
-(`recall_topic_usage: internal error: …`), unlike its bare refusals.
+The Topic tools are behind the same guard, and their internal error carries
+the tool-name prefix like the one above
+(`recall_topic_usage: internal error: …`, `recall_topic_add: internal error: …`),
+unlike their bare refusals.
 
 The CLI has no counterpart text, by design: each CLI invocation is its own
 process, so a fault there already fails only that invocation (Go's panic trace
@@ -3650,10 +3833,11 @@ except where a row says otherwise.
 A Topic is a named list of text values that one bot keeps in recall. Topics
 are separate from messages: no message read, message write or message
 worker touches them. They are unrelated to the `topic_summary` field of
-message results, which is a chunk's summary. The commands so far are
+message results, which is a chunk's summary. The commands are
+[`recall topic add`](#recall-topic-add) and
+[`recall_topic_add`](#recall_topic_add), which store values, and
 [`recall topic usage`](#recall-topic-usage) and
-[`recall_topic_usage`](#recall_topic_usage), and `recall topic add` and
-`recall_topic_add`.
+[`recall_topic_usage`](#recall_topic_usage), which read the usage.
 
 ### Owners
 
@@ -3708,6 +3892,10 @@ answers every owner, and the declaration is never echoed.
 | 4 | `owner required: name the bot whose Topics this admin call acts on` | Admin supplied no `owner` |
 | 5 | `owner: not a well-formed caller identity` | Admin's `owner` is not a poster ID, the empty value and the admin secret included |
 
+The tier 5 key and value texts, the tier 7 limit and bound texts and the tier 9
+cap texts of an add are in the
+[`recall topic add` refusals](#recall-topic-add).
+
 `accepted caller identity required` mentions neither admin nor any owner and
 is byte-identical for every cause. Topic calls never use the message
 gate's `caller identity missing`, `caller not recognized` or
@@ -3722,6 +3910,133 @@ and `topics.yaml` it read at start, so a change to `connectors.yaml`,
 `recall_topic_usage` at serve's next start. A one-shot `recall topic` call
 resolves all of them on every invocation. Both give the same outcome for the
 same state; they differ in when a change is seen.
+
+### Data model
+
+An owner holds Topics. A Topic has keys (an add creates a Topic with its
+display key as its only key) and an ordered list of values, in the order they were added. Within a Topic,
+byte-identical values are one value; the same bytes in two Topics are two
+values. Values are kept until removed and are never expired or evicted. Two
+callers that share one identity share its Topics and its caps, and one bot on
+two connector instances is two owners (see [Owners](#owners)).
+
+### Keys and the display key
+
+A key names a Topic. recall trims Unicode whitespace from both ends of a key
+and matches keys by their NFC form with full case folding, so `Example Person`,
+`EXAMPLE PERSON` and `  example person ` are one key, and `Straße` and `STRASSE`
+are one key. Nothing else is normalized: accents (`Example Persón` is another
+key), internal whitespace and punctuation are kept as written. There is no
+fuzzy, phonetic or prefix matching, and a key is never resolved to a person.
+
+A key is refused when, after trimming, it is empty (`key: empty after trimming
+whitespace`), is not valid UTF-8 (`key: not valid UTF-8`) or holds a control or
+format character (`key: contains a control or format character`), checked in
+that order. The last covers U+0000, a tab or newline inside a key, U+200B and
+U+202E, among others.
+
+The display key is the written form from the add that created the Topic: the
+trimmed key, byte for byte. An add through the same key in other casing
+appends to the Topic and never changes its display key. A key's bytes are those
+of its written form. A Topic's key size is its keys' bytes plus one for each key
+after the first, which counts toward [the embedding bound](#the-embedding-bound);
+storage usage counts each key's bytes once, with the value bytes.
+
+### Values
+
+A value is exact text: kept byte for byte, never trimmed, normalized or
+repaired. A whitespace-only value is valid. A value is refused when it is empty
+(`values[<i>]: empty`), is not valid UTF-8 (`values[<i>]: not valid UTF-8`) or
+contains U+0000 (`values[<i>]: contains U+0000`), checked in that order at the
+lowest position first. How values reach an add from files and standard input is
+in [Topic input](#topic-input).
+
+### Topic input
+
+Values for `recall topic add` come from its arguments after the key, then from
+`--values-file <path>`, where `-` means standard input. The two are combined in
+that order and numbered from 0. Pass a few values as arguments; pass large
+input through a file or standard input. The same rules serve every Topic
+command that takes values from a file.
+
+Items in a file or on standard input are separated by U+0000, and bytes are
+taken exactly:
+
+- One trailing U+0000 is dropped as a terminator.
+- Content with no U+0000 is one item.
+- A single U+0000 is one empty item, which is refused (`values[<i>]: empty`).
+- Empty content adds nothing, so with no argument values the call is refused
+  with `values: none given`.
+
+`printf '%s\0' ...` writes items exactly. `echo` and a here-string add a
+trailing newline, which becomes part of the last value (`likes tea` and
+`likes tea` plus a newline are two different values), so use `printf`:
+
+```
+printf '%s\0' "likes tea" "likes cats" | recall --principal work:U0EXAMPLE01 topic add "Example Person" --values-file -
+```
+
+adds exactly `likes tea` and `likes cats` as positions 0 and 1, with no
+trailing newline. A value that begins with `-` goes after `--`:
+
+```
+recall --principal work:U0EXAMPLE01 topic add "Example Person" -- "-5 degrees"
+```
+
+The per-call limit is 1,048,576 bytes of value text, every item counted as
+received, duplicates included. A call over it is refused with its true total in
+`values: <n> bytes in this call exceeds the 1048576-byte per-call limit`, and an
+item that is empty or invalid is still reported at its position first, because
+validity outranks the limit.
+
+An unreadable `--values-file` (a missing path, a directory or a read error) is
+reported with one fixed text naming only the flag, `topic add:
+--values-file: cannot read the input`, after the configuration errors and
+before `database unavailable`. When reading values back to remove them by
+their exact text, use `--json`, which keeps each value exact.
+
+### Caps
+
+Five caps from [`topics.yaml`](../operator/setup.md#3g-topicsyaml) bound each
+owner: `max_topics`, `max_values`, `max_storage_bytes`, `max_value_bytes` and
+`max_key_bytes`. A call is checked only against what it newly writes: the key
+cap against the key of a Topic it creates, the value cap against each new
+value, the Topic cap against a Topic it creates, the value and storage caps
+against the new values (and a created key's bytes). So an add made only of
+values already in the Topic succeeds even over a cap that was lowered, and a
+value stored under an earlier, larger cap reports `already_present` rather than
+being refused. Lowering a cap deletes nothing. At a cap nothing is written or
+evicted: the add is refused, and works again once there is room. The Topic
+cap's refusal suggests deleting or merging Topics.
+
+### The embedding bound
+
+Each Topic value is embedded together with its Topic's keys, and the text must
+fit the embedder. The bound B is 8,000 bytes and the overhead is 64 bytes, the
+same for every model and deployment. For each newly stored value,
+
+```
+value bytes + the Topic's key size + 64 <= 8000
+```
+
+must hold, whichever key the add used. The sum rule of `topics.yaml` keeps
+`max_key_bytes + max_value_bytes + 64` within B, but caps can change and a
+Topic's key size can exceed the current `max_key_bytes`, so an add can be
+refused within every cap. For example, a Topic with a 4,000-byte key, under
+`max_value_bytes: 7000`: a 4,500-byte value passes the value cap and is refused
+as `values[<i>]: 8564 bytes with the Topic's keys exceeds the 8000-byte
+embedding bound` (4,500 + 4,000 + 64), while a 3,000-byte value is accepted.
+Nothing is written by a refused call. For a Topic the add creates, the key size
+is the new key's bytes. The operator-side explanation is in
+[the embedding bound](../operator/setup.md#the-embedding-bound).
+
+### Admin writes
+
+An admin add names the owner with `owner`. It counts against the target's caps,
+and its result and its errors are identical to the owner's own add. A target
+that is well formed but mistyped is not refused: the add creates its first Topic
+under that identity, which a bot of that identity would own, so check the poster
+ID before adding.
 
 ### Large adds
 

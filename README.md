@@ -458,13 +458,15 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   see every conversation and the upgrade progress in `recall status`, and to
   annotate. The admin secret
   never goes on the command line, so never use `--principal` for it.
-- Topics: `recall topic usage` and `recall_topic_usage` read a bot's own Topic
-  usage and limits. A bot sees only its own Topics. Admin must name one bot
-  with `--owner` (MCP `owner`). Every caller that is neither an accepted bot
-  nor admin, and every call in open mode, gets
+- Topics: `recall topic add` and `recall_topic_add` store values under a key
+  in a bot's own Topics, and `recall topic usage` and `recall_topic_usage`
+  read its Topic usage and limits. A bot sees only its own Topics. Admin must
+  name one bot with `--owner` (MCP `owner`). Every caller that is neither an
+  accepted bot nor admin, and every call in open mode, gets
   `accepted caller identity required`.
 
   ```
+  recall topic add "Example Person" "likes tea" --principal work:U0EXAMPLE01
   recall topic usage --principal work:U0EXAMPLE01
   f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
   ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \

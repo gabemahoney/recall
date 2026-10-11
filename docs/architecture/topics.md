@@ -16,15 +16,19 @@ how a call's caller becomes an owner (§1), how admin names the owner it
 acts on (§2), the error tiers and catalogue (§3), what a Topic call
 never consults (§4), the usage read (§5), the shared descriptions
 (§6), the CLI binding (§7), the MCP binding (§8) and staged writes and
-the owner lease (§9). Each section covers one concern; sections for Topic storage, writes, search and
-embedding join it as they are built. The embedder gate is documented in
+the owner lease (§9), storage and isolation (§10), liveness (§11), the
+key pipeline and the Unicode freeze (§12), the row budget (§13), the read
+bounds and the hash index (§14), batch spacing (§15) and how it is verified
+(§16). Each section covers one concern. The embedder gate is documented in
 the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_add.go`,
 `topics_add_input.go`, `topics_staged.go`), `internal/store` (`topic_read.go`,
-`topic_add.go`, `topic_lease.go`, `topic_live.go`), `internal/config` (`topicsconfig.go`), the CLI
+`topic_add.go`, `topic_lease.go`, `topic_live.go`, `topic_owner.go`,
+`topic_lookup.go`, `topic_txrecord.go`, `topic_spacing.go`), `internal/topickey`,
+`internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
 and serve's closure in `cmd/recall/serve.go`. Each file's header comment states its
 part of this design at code level.
@@ -266,7 +270,7 @@ availability signal a Topic call consults. A model upgrade, an
 upgrade-in-progress status, a down chunker, a missing ingest source
 and connector health never refuse a Topic call.
 
-The classification and the usage read read poster records and Topic
+The classification, the usage read and the add read poster records and Topic
 tables, never messages, so they take no message read decision
 ([read-path-visibility.md §12](read-path-visibility.md#paths-that-deliberately-take-no-decision)).
 
@@ -625,7 +629,7 @@ flow and the renewal routine),
 [`internal/store/topic_add.go`](../../internal/store/topic_add.go) (the steps)
 and [`internal/store/topic_lease.go`](../../internal/store/topic_lease.go)
 (the lease); their comments hold the code-level facts, and this section holds
-the design. Add is the only staged operation so far.
+the design. Add is the only staged operation.
 
 ### The four steps
 
@@ -730,7 +734,287 @@ its call ends or the lease is lost, so a test can observe a written, unpublished
 stage. Both are read where the add runs and are documented for operators in
 [setup.md](../operator/setup.md#test-seams).
 
-## 10. How it is verified
+## 10. Storage and isolation
+
+Topic data lives in its own tables in `recall.db`, created by migration
+[`015_topics.sql`](../../internal/store/migrations/015_topics.sql), whose header
+documents every column and index. No Topic table is in the message tables, and
+no message statement names one. In prose:
+
+- **Owner record.** One row per owner that has ever written a Topic: its
+  identity (compared bytewise), the usage counters (Topics, values, bytes), the
+  Topic counter, the internal owner number, the write lease and its stage.
+- **Topic record.** One row per Topic: its owner, an owner-local number, its
+  state (live, staged, deleted or merged), its key version, its position
+  counter and its live value count and bytes.
+- **Key record.** One row per key of a live or staged Topic: the written form,
+  the folded form, the place in key order and the byte length. A folded key is
+  unique within an owner, which is what resolves a key to its Topic.
+- **Value record.** One row per stored value: the exact bytes, length, 64-bit
+  hash, the stored Topic and position, a value number, the stage marks and the
+  embedding facts.
+- **Stage record.** One row per staged write: its kind, the Topics it acts on,
+  its state (staging, published or abandoned) and the deltas its publish
+  applies (§9).
+- **Shared records.** A vector table with one vector per value and model, the
+  Topic embedding state, the batch-spacing record (§15) and the key-version
+  counter. An add never writes a vector.
+
+**Owner scoping is structural.** Every Topic statement takes the owner's
+internal number and applies it in the same statement as any match, count or
+`LIMIT`, never as a filter after the read. The number is resolved from the
+identity by one lookup, is never exposed in a response, cursor or error, and
+names the owner's indexes. The identity is only ever a statement argument, so no
+error text holds it. No Topic read or write spans owners: the batch-spacing
+record is the only Topic row owners share.
+
+**Two lexical indexes per owner.** bm25 statistics are table-wide, so each
+owner has its own value index and its own key index, both FTS5 tables with the
+tokenizer of `search_fts` (`unicode61 remove_diacritics 2`).
+
+- The value index holds one row per stored value, live or staged, its row id the
+  value number and its text the value's bytes. It is written in the transaction
+  that stores or stages the value.
+- The key index holds one row per live Topic, its row id the Topic's internal
+  number and its text the Topic's keys in key order, written form, separated by
+  a line feed. A created Topic's row is written in its visible commit.
+
+Both are created in the transaction that creates the owner record, so an owner
+record never exists without them and a rolled-back creation leaves neither. They
+are named from the internal owner number alone, by one function, so no name
+carries an identity. They are never shared between owners, and never dropped
+while the owner record exists. Two handles creating one owner at once serialize
+on the write lock: the second finds the record and creates nothing.
+
+**Who touches the tables.** Only the Topic operations do. Edit and delete
+propagation, connector cycles, the model upgrade engine and orphan clean-up
+never read or write a Topic table, and the chunk and summary workers never read
+one.
+
+**Durability.** An add that has returned is committed: a crash of the recall
+process afterwards loses nothing. A crash of a staged add before its publish
+leaves nothing visible (§9).
+
+## 11. Liveness
+
+Every read, count, check and result covers live Topics and live values only, and
+decides liveness in one place, `internal/store/topic_live.go`, in a set form (a
+predicate for statements that filter rows) and a row form (for a caller that
+holds a row), which a test pins equal over every combination of stage state,
+marks and Topic state.
+
+- A Topic is live when its state is live.
+- A value is live when no unpublished or abandoned stage staged it, no
+  published stage removed or collapsed it, and its stored Topic is live or is
+  merged into one that is. Only a published stage's marks count; a mark of a
+  stage still staging or abandoned is not in force.
+- So a staged write's rows are not live until its publish, and the rows of an
+  abandoned stage never become live. A created Topic is not live while staged.
+- The value-index statistics are the one exception: bm25 counts every row in the
+  index, live or not.
+- The usage counters change only in visible commits (a single-transaction
+  add's commit and a publish) and always equal the totals recomputed from live
+  rows.
+
+## 12. The key pipeline and the Unicode freeze
+
+`internal/topickey` is the one implementation of the Topic key pipeline. Every
+Topic operation, the store and the tests turn a raw key into its written and
+folded forms through `topickey.Parse`, and nothing else computes them. A second
+implementation, however close, would let stored folded keys and the folded forms
+of incoming keys drift apart, splitting or joining Topics and leaving stored
+keys unaddressable. The package is a leaf: it imports only the standard library
+and `golang.org/x/text`, so `internal/core` and every store can import it.
+
+**The steps.** In order, on one raw key:
+
+1. Trim: leading and trailing characters with the Unicode `White_Space`
+   property are removed. Nothing inside the key is touched.
+2. Validate the trimmed form, stopping at the first rule it breaks (below).
+3. Written form: the trimmed form, byte for byte. It is what a Topic displays.
+4. Folded form: NFC normalization of the written form, then full case folding
+   with the default (non-Turkic) mappings.
+
+Two keys are the same key exactly when their folded forms are byte-identical.
+
+**The check order.** The trimmed form is checked for: empty (an all-whitespace
+key reports this first), not valid UTF-8, then a character of general category
+Cc or Cf (U+0000, a tab or newline inside a key, U+200B, U+202E, U+FEFF and an
+emoji sequence's zero-width joiner among them). A refusal is a typed error whose
+text is the caller's parameter label, a colon and the rule text, and never holds
+a byte of the key. The three rule texts are exported constants in the package,
+the single source: the core error catalogue (§3) references them and never holds
+a copy. The labels are `key`, `into_key`, `from_key` and `aliases[<i>]`.
+
+**What is not normalized.** Only trimming, NFC and case folding change a key.
+Accents (`Example Persón` and `Example Person` are two keys; NFC composes a
+decomposed accent in the folded form only), internal whitespace (runs of spaces,
+U+00A0 and U+3000 are kept) and punctuation are kept as written. There is no
+fuzzy, phonetic or prefix matching, no compatibility (NFKC) normalization and no
+lookup of posters or names: a key is never resolved to a person. This differs on
+purpose from `internal/namenorm`, whose lookup form for poster names applies
+NFKC, strips accents, collapses internal whitespace and drops a leading `@`. The
+two packages share no code and neither calls the other.
+
+**The 15.0.0 freeze.** Every Unicode data source the pipeline uses is pinned to
+Unicode 15.0.0: `White_Space`, Cc and Cf from the standard library's `unicode`
+package, NFC from `golang.org/x/text/unicode/norm` and full case folding from
+`golang.org/x/text/cases`. The package reports each source with the version its
+provider declares, and any source the pipeline adds joins that list. Stored
+folded keys are never recomputed, so a Unicode change must never split or join a
+stored Topic.
+
+- A guard test fails the build when any reported source is not 15.0.0, when any
+  of the five sources is missing from the list, or when the package's version
+  constant is not 15.0.0. It compares against its own literal, so editing the
+  constant cannot satisfy it.
+- A golden table pins outcomes for a fixed character set whose folding depends
+  on the 15.0.0 data and on folding being full, non-Turkic and after NFC: U+00DF
+  and U+1E9E fold to `ss`; capital, small and final sigma fold to small sigma;
+  U+0130 folds to `i` followed by U+0307, and `I` folds to `i`, never to dotless
+  i; characters assigned after 15.0.0 (such as U+A7CB, U+10D50 and U+2EBF0) are
+  accepted and fold to themselves.
+- When the guard fails, typically after a Go toolchain or `golang.org/x/text`
+  upgrade, never relax the guard, its literal or the golden table. The package
+  must carry the 15.0.0 data itself, so its results stay those of 15.0.0
+  whatever the toolchain ships.
+
+**As the add implements it.** Add parses `key` first among its parameters at
+tier 5. The written form is stored byte for byte as the display key of a Topic
+the add creates. The folded form resolves the key through the unique
+`(owner, folded)` index to one of the owner's live Topics, and a fold-equal key
+of a live Topic appends to it and never changes its display key. A key's
+validity texts are core constants built from the package's.
+
+## 13. The row budget
+
+Every Topic transaction changes at most 1,000 rows (`TopicRowBudget`) in total
+across the value table, the owner's value lexical index and the vector table.
+The rows outside the budget are the bookkeeping rows, named by a closed set in
+the transaction wrapper (the owner record, at most two Topic records, the stage
+and lease records, the embedding state, the batch-spacing record, the key rows
+of at most two Topics and the owner-index creation), and the key documents, the
+only rows of the owner's key index. The constants are in
+`internal/store/topic_txrecord.go`, the one place the figures are defined.
+
+**Why.** SQLite has one write lock, and a message query writes its query-log row
+synchronously, so a Topic transaction that held the lock for long would delay
+message search. Bounding the rows keeps every hold short: no Topic transaction
+holds the lock longer than 250 ms (`TopicHoldLimit`), measured at the
+25,000-value scale. An add of up to 500 distinct values fits one transaction
+because a value costs two budgeted rows; more is staged (§9).
+
+**Vectors.** Vector rows are deleted only by primary key, so a transaction
+removes at most 250 vectors that exist, and a visible commit at most 64 because
+it does the rest of its write in the same transaction. A single add never writes
+a vector.
+
+**The wrapper.** Every Topic table is touched only through the transaction
+wrapper, so every statement declares its table class (value table, the owner's
+value index, the owner's key index, the vector table or bookkeeping), its kind
+and the rows it changed. The wrapper enforces the budget as a backstop: a
+statement that takes a transaction past it fails with `ErrTopicRowBudget` and the
+transaction rolls back. The error maps to an error tier and is never control
+flow; code sizes its batches so it never fires.
+
+**The transaction record.** Each transaction yields exactly one record, a
+rolled-back one included. A record holds the transaction's kind, every statement
+in order with its class, kind and rows, the value rows it read, when it began
+(the lock taken) and ended (commit or rollback), the lock hold, whether it
+committed, whether it was an early spacing attempt (§15) and, for a batch, the
+end it wrote into the batch-spacing record. Every field is a number, a time or a
+member of a closed enumeration, so no key, value, owner or cursor text can leak
+through it. Tests prove the row budget, the vector cap, the lock hold and the
+spacing from the record, never from counts they compute themselves.
+
+The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
+a write's effect visible to callers; a publish is both. A single-transaction add
+is a visible commit and not a batch. A lease release and test seeding are
+neither.
+
+The store hands each record to an observer when one is set (a test's hook) and
+appends it to the file named by `RECALL_TOPIC_TX_LOG` when that variable is
+set; with neither, nothing is kept. Each store reads the variable once, at open,
+so serve and the CLI need no wiring. The file form is one compact JSON object
+per record per line, written in one call to a file opened for append with mode
+0600, so lines from several processes never interleave; times are RFC 3339 UTC
+at nanosecond resolution, so the lines of several files merge by the begin time.
+If the file cannot be opened or written, the transaction's outcome is unchanged:
+the store prints one line to stderr naming the variable, the path and the error,
+turns the log off for that handle and goes on.
+
+## 14. The read bounds and the hash index
+
+Beyond single-record reads, a Topic transaction or read snapshot reads at most
+1,000 value rows (`TopicValueReadBound`). The wrapper holds a per-transaction
+counter that lookups charge, and a read snapshot makes its own with the same
+bound. No Topic transaction scans a whole Topic or a whole owner.
+
+**The hash.** Every stored value carries a 64-bit hash of its exact bytes,
+computed by one function (FNV-1a, written out in the store, not seeded and the
+same in every process and run). It is never changed in place, because a by-bytes
+lookup finds a value only through the hash it was stored with.
+
+**By-bytes lookups.** An add's already-present check reads through the index on
+(stored Topic, hash), with the owner in the same statement. A hash match is only
+a candidate: the lookup compares the bytes of every candidate in Go, so two
+values with one hash are told apart and a collision never reports a value that
+is not there. Each match is returned with the row facts liveness depends on, and
+liveness is decided by the shared definition (§11).
+
+**The bound.** Every index entry a lookup reads counts toward the bound, whether
+or not its bytes match. A lookup that would read the 1,001st entry stops and
+returns `ErrTopicReadBound`. A single-transaction add that meets it rolls back,
+having changed nothing, and runs staged, where its checks make the same lookups
+in read snapshots within the same bound per snapshot (§9). So a lookup never
+reads a whole Topic. The one known limit of this design is in §9, When an add is
+staged.
+
+## 15. Batch spacing
+
+A Topic batch transaction changes nothing unless at least 150 ms (`TopicBatchSpacing`) has
+passed since the previous one, in any process, ended. Each batch records its end
+in the one batch-spacing record as its last write, just before commit. One record
+serves every owner, so one owner's batches can delay another's by the spacing.
+
+**Why.** The point is the gap. A writer waiting for the write lock, a message
+query's query-log write included, must get a chance at it between Topic batches.
+The busy handler re-polls a waiting writer after 1, 2, 5, 10, 15, 20, 25, 25, 25,
+50 and 50 ms and then every 100 ms, so the gap, longer than the longest interval,
+lets every waiting writer try for the lock at least once; which waiter gets it is
+not determined. A store test pins this premise to the linked SQLite runtime and
+bindings versions; a bump of either must re-verify the intervals first.
+
+**Early attempts.** The runner begins the transaction, which takes the lock,
+reads the spacing record and compares its recorded end with the transaction's
+begin time. If the end is less than the spacing before it, the attempt is early:
+it rolls back at once, having read only that record and changed nothing, is
+recorded as an early attempt, waits until the spacing after that end, exactly, on
+the store's clock with the lock released, and tries again. So, barring a clock
+step, every batch that changed anything began at least the spacing after the
+previous recorded end. An end is rounded up to the millisecond, so an end less
+than a millisecond ahead of the begin is the round-up of the previous batch, not
+a step, and is an ordinary early attempt.
+
+**A clock step.** A recorded end a whole millisecond or more later than the
+current time means the wall clock stepped back. The batch releases the lock,
+waits the spacing once, then proceeds if the record still holds that end, without
+waiting again, because the clock is still behind it; its own end replaces the
+recorded one. A recorded end in the future therefore delays a batch by 150 ms
+only. If another batch wrote a newer end meanwhile, the rules apply afresh.
+
+**The batch kinds.** The closed set of transaction kinds, and which of them are
+batches, is in `internal/store/topic_txrecord.go` (`TopicTxKind.IsBatch`). This
+document names only the kinds the staged add uses: its lease, renewal, staging
+and publish transactions are batches.
+
+**Scope.** Single-transaction writes (visible commits that are not batches),
+lease releases and seeding are not spaced and never wait. The transaction runner
+sends exactly the batch kinds through the spacing runner, so a batch kind cannot
+run unspaced. Every time comes from the store's clock and every wait goes through
+its sleep seam, which a test replaces beside the clock.
+
+## 16. How it is verified
 
 - **`internal/core/topics_identity_test.go`**: every SR-1.1 deployment
   state against the whole caller roster (`testkit.CallerRosterEntry`'s
@@ -741,8 +1025,9 @@ stage. Both are read where the add runs and are documented for operators in
 - **`internal/core/topics_errors_test.go`**: the catalogue, the tier
   rows, that a pair of errors reports the earlier tier, and that no
   error text holds submitted text.
-- **`internal/core/topics_ops_test.go`**: the usage result's shape and
-  limits, an owner reading only its own figures, an unknown owner
+- **`internal/core/topics_ops_test.go`**: the add's outcomes, exact-byte
+  distinctness, key resolution by folded form and owner scoping; the usage
+  result's shape and limits, an owner reading only its own figures, an unknown owner
   reading as zeros, `intent` having no effect, message availability
   never refusing usage, and the state-directory form reading only.
 - **`internal/core/topics_describe_test.go`**: the descriptions and
@@ -763,7 +1048,9 @@ stage. Both are read where the add runs and are documented for operators in
   statement's plan, the one snapshot, the read-only form against an
   absent, pre-015 and unreadable database, and that errors never hold
   the owner.
-
+- **`internal/core/topics_isolation_test.go`**: the isolation script
+  (`testkit/topic_isolation_script.go`) in process: bot A's responses are the
+  same whatever bot B holds.
 - **`cmd/recall/topic_test.go`**: add's positionals, `--values-file` and
   standard input, NUL splitting and the add table; the table and `--json` renderings, the
   errors on stderr with nothing on stdout, the fixed parse texts, the
@@ -797,7 +1084,33 @@ stage. Both are read where the add runs and are documented for operators in
   `--help` text against the tool description and the advertised schema,
   raw owner decoding, the stdio bridge's tool list, and that Topic calls
   are served while queries are not, over serve's Streamable HTTP and the
-  stdio bridge as well as the CLI.
+  stdio bridge as well as the CLI; and the add rows (identical results and
+  errors on both surfaces, the oversize and lowered-cap refusals, and the
+  flag-before-positionals order).
+- **`test/acceptance/topics_keys_values_test.go`**: key folding and the
+  accent pair, the key and value rule texts, values kept byte for byte, invalid
+  UTF-8 and unpaired surrogates over MCP matching the CLI, the input forms
+  (arguments, file, standard input), the table and `--json`, durability across
+  restarts, a killed serve, a connector cycle, edit and delete propagation and a
+  completed model upgrade, and that message search never sees a Topic.
+- **`test/acceptance/topics_caps_test.go`**: the Topic, value and storage caps
+  at the cap, a lowered cap deleting nothing, lowered size caps, the caps read
+  from the file only, the per-call limit with its true total and just under it
+  on every transport, the embedding bound after the caps change, and concurrent
+  adds never passing a cap.
+- **`test/acceptance/topics_bulk_test.go`**: staged adds across processes: an
+  add just over the threshold giving the results of a smaller one on both
+  surfaces; a killed CLI add leaving nothing visible and the owner's writes
+  waiting until the lease expires; an MCP add whose connection drops
+  abandoning its stage and releasing its lease at once; message search
+  answering during a held stage; and a crash after the publish keeping every
+  value. Every process records its transactions (`RECALL_TOPIC_TX_LOG`); the
+  250 ms hold is recorded, not asserted.
+- **`test/acceptance/topics_admin_test.go`**: an admin add acting on the
+  target alone and counting against its caps, and an add to an unknown
+  well-formed target creating the Topic under it.
+- **`test/acceptance/topics_isolation_test.go`**: the isolation script over
+  the real binaries.
 - **`test/acceptance/invocation_log_cli_rows_test.go`**,
   **`mcp_invocation_log_test.go`**, **`mcp_stdio_dispatch_test.go`**,
   **`mcp_stdio_test.go`** and **`secrets_never_exposed_test.go`**: the

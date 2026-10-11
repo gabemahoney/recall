@@ -140,8 +140,9 @@ func sortedRefs(natives ...string) []string {
 // comment) in a new deployment owned by tb and, unless opts.NoStart,
 // starts serve and waits for it to be ready. opts.Visibility replaces
 // the default VisibilityEnforced; opts.QueryLog applies as for
-// StartVisibilityMatrix; opts.Membership must be MatrixMembershipFresh
-// (the fixture fixes its own freshness).
+// StartVisibilityMatrix; opts.TopicsConfig, when set, is written before the
+// first start as for StartVisibilityMatrix; opts.Membership must be
+// MatrixMembershipFresh (the fixture fixes its own freshness).
 func StartStatusDeployment(tb testing.TB, opts MatrixOptions) *MatrixDeployment {
 	tb.Helper()
 	if opts.Membership != MatrixMembershipFresh {
@@ -155,6 +156,9 @@ func StartStatusDeployment(tb testing.TB, opts MatrixOptions) *MatrixDeployment 
 		vis = *opts.Visibility
 	}
 	vis.Write(tb, d.StateDir)
+	if opts.TopicsConfig != nil {
+		opts.TopicsConfig.Write(tb, d.StateDir)
+	}
 	if !opts.NoStart {
 		d.Start(tb)
 	}
