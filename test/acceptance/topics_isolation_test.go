@@ -21,8 +21,11 @@ package acceptance
 // staged write before the next step reads (TopicStagedWrite). The
 // in-process form of the same script is internal/core/topics_isolation_test.go.
 //
-// Bot B's usage is read again after bot A's run: it is still its own two
-// Topics and five values.
+// The script ends with get and list chains that follow every cursor; each
+// page's whole response, cursor included, is in the transcript.
+//
+// Bot B's usage is read again after bot A's run: it is still its own six
+// Topics and its values.
 //
 // Not here: the per-operation behaviour of add and usage (topics_keys_values_
 // test.go, topics_caps_test.go, topics_identity_test.go).
@@ -121,6 +124,9 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 			if res.Rejected() || res.Usage == nil || res.Usage.TopicsUsed != step.WantTopics || res.Usage.ValuesUsed != step.WantValues {
 				t.Errorf("%s: %s: rejected %v (%q), usage %+v; want %d Topics and %d values", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Usage, step.WantTopics, step.WantValues)
 			}
+		case testkit.TopicIsolationGetChain, testkit.TopicIsolationListChain:
+			transcript = append(transcript, r.chain(t, ctx, c, step))
+			continue
 		default:
 			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
 		}
@@ -131,6 +137,54 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 		transcript = append(transcript, fmt.Sprintf("%s: rejected=%v %s", step.Name, rejected, text))
 	}
 	return transcript
+}
+
+// chain runs a get or list chain step: the first page at the step's page
+// size, then every cursor until a page holds none. The transcript line holds
+// every page's whole canonical response, cursor included; the pages must be
+// the step's (count, found, items together in order).
+func (r *isolationRun) chain(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
+	t.Helper()
+	req := testkit.TopicRequest{Op: testkit.TopicOpGet, K: testkit.TopicKArg(step.K), Key: &step.Key}
+	if step.Op == testkit.TopicIsolationListChain {
+		req = testkit.TopicRequest{Op: testkit.TopicOpList, K: testkit.TopicKArg(step.K)}
+	}
+	var lines, items []string
+	found := false
+	for page := 1; ; page++ {
+		res := r.run(t, ctx, req, c, false)
+		if res.Rejected() {
+			t.Fatalf("%s: %s: page %d rejected: %q", r.surface, step.Name, page, res.ErrorText)
+		}
+		text, _, _, err := testkit.TopicCanonical(res)
+		if err != nil {
+			t.Fatalf("%s: %s: %v", r.surface, step.Name, err)
+		}
+		lines = append(lines, text)
+		items = append(items, testkit.TopicPageItems(res)...)
+		if res.Get != nil {
+			found = found || res.Get.Found
+		}
+		cursor := res.NextCursor()
+		if cursor == "" {
+			break
+		}
+		if page >= step.WantPages {
+			t.Errorf("%s: %s: more than the %d pages the script states", r.surface, step.Name, step.WantPages)
+			break
+		}
+		req = testkit.TopicRequest{Op: req.Op, Cursor: testkit.TopicCursorArg(cursor)}
+	}
+	if len(lines) != step.WantPages {
+		t.Errorf("%s: %s: %d pages, want %d", r.surface, step.Name, len(lines), step.WantPages)
+	}
+	if step.Op == testkit.TopicIsolationGetChain && found != step.WantFound {
+		t.Errorf("%s: %s: found %v, want %v", r.surface, step.Name, found, step.WantFound)
+	}
+	if !slices.Equal(items, step.WantItems) {
+		t.Errorf("%s: %s: %d items, want %d", r.surface, step.Name, len(items), len(step.WantItems))
+	}
+	return step.Name + ": " + strings.Join(lines, "\n")
 }
 
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.

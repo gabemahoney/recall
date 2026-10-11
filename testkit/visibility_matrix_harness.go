@@ -1048,6 +1048,34 @@ func (d *MatrixDeployment) TopicOn(tb testing.TB, ctx context.Context, surface s
 	return r
 }
 
+// TopicPages runs paged Topic request req (get, list or owners) declaring c
+// and replays each page's cursor (a request holding only the cursor, with
+// the same declaration) until a page carries no cursor or is rejected.
+// Reaching maxPages pages with a cursor still to come fails tb; a maxPages
+// below 1 means matrixMaxPages. Page i runs on surfaces[i % len(surfaces)];
+// no surface means the CLI. Starting a page with a cursor in req resumes the
+// chain there. It returns every page's result, in order.
+func (d *MatrixDeployment) TopicPages(tb testing.TB, ctx context.Context, req TopicRequest, c SurfaceCaller, maxPages int, surfaces ...string) []TopicResult {
+	tb.Helper()
+	if len(surfaces) == 0 {
+		surfaces = []string{StatusSurfaceCLI}
+	}
+	if maxPages < 1 {
+		maxPages = matrixMaxPages
+	}
+	var out []TopicResult
+	for len(out) < maxPages {
+		r := d.TopicOn(tb, ctx, surfaces[len(out)%len(surfaces)], req, c)
+		out = append(out, r)
+		if r.Rejected() || r.NextCursor() == "" {
+			return out
+		}
+		req = TopicRequest{Op: req.Op, Cursor: TopicCursorArg(r.NextCursor())}
+	}
+	tb.Fatalf("testkit: visibility matrix: TopicPages: more than %d pages", maxPages)
+	return out
+}
+
 // SetEnv adds entries to Env, for serve's next start and every CLI child
 // from now on (a later entry for a name wins over the harness's own). It
 // fails tb while serve runs.

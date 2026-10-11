@@ -24,6 +24,13 @@ package acceptance
 //     sessions and CLI processes against a cap, repeated on fresh
 //     deployments, asserted per outcome (no timing).
 //
+// The reads over lowered caps (SR-4.3, SR-9.1, KV-6, CE-26; Epic 7): a read
+// never checks a cap, so with every cap lowered below what is stored get and
+// list still deliver everything, byte for byte, to the bot and to admin
+// naming it, and the list's usage is the usage read's own answer:
+// TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps (count and storage caps)
+// and TestTopicCaps_ReadsDeliverOverSizeKeysAndValues (the size caps).
+//
 // Every test starts its own deployment and calls t.Parallel().
 
 import (
@@ -469,6 +476,111 @@ func TestTopicCapsConcurrent_StorageCapIsNeverPassed(t *testing.T) {
 		t.Run("round "+strconv.Itoa(round), func(t *testing.T) {
 			t.Parallel()
 			capRace(t, testkit.TopicRaceStorage())
+		})
+	}
+}
+
+// capReaders are the two callers that read the bot's Topics: the bot, and
+// admin naming the bot as `owner`.
+func capReaders(d *testkit.MatrixDeployment) map[string]func(testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller) {
+	return map[string]func(testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller){
+		"bot": func(r testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller) { return r, kvBot(d) },
+		"admin naming the bot": func(r testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller) {
+			r.Owner = testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
+			return r, d.Admin()
+		},
+	}
+}
+
+// capRequireListUsage requires every page of list's chain to carry want as
+// its usage, and the usage read of the same caller to answer the same.
+func capRequireListUsage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, label string, req testkit.TopicRequest, c testkit.SurfaceCaller, want core.TopicUsageResult) {
+	t.Helper()
+	for i, p := range kvChain(t, ctx, d, req, c) {
+		if p.List == nil || p.List.Usage != want {
+			t.Errorf("%s: list page %d usage %+v; want %+v", label, i+1, p.List, want)
+		}
+	}
+	usage := topicUsageReq()
+	usage.Owner = req.Owner
+	for surface, r := range d.Topic(t, ctx, usage, c) {
+		if r.Rejected() || r.Usage == nil || *r.Usage != want {
+			t.Errorf("%s: usage on %s: rejected %v (%q), %+v; want %+v", label, surface, r.Rejected(), r.ErrorText, r.Usage, want)
+		}
+	}
+}
+
+func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	keys := testkit.TopicAddKeys(3)
+	first := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
+	var bytes, values int64
+	for i, k := range keys {
+		vals := first[:1]
+		if i == 0 {
+			vals = first
+		}
+		kvAddOn(t, ctx, d, capSurface(i), topicAddReq(k, vals...))
+		bytes += int64(len(k))
+		for _, v := range vals {
+			bytes += int64(len(v))
+		}
+		values += int64(len(vals))
+	}
+	// Every count and storage cap is below what is stored.
+	caps := testkit.TopicsConfigDefaults().
+		With(testkit.TopicsConfigKeyMaxTopics, int64(len(keys)-1)).
+		With(testkit.TopicsConfigKeyMaxValues, values-1).
+		With(testkit.TopicsConfigKeyMaxStorageBytes, bytes-1)
+	capRestart(t, d, caps)
+	want := core.TopicUsageResult{
+		TopicsUsed: int64(len(keys)), TopicsLimit: caps.MaxTopics,
+		ValuesUsed: values, ValuesLimit: caps.MaxValues,
+		BytesUsed: bytes, BytesLimit: caps.MaxStorageBytes,
+	}
+	wantList := []string{testkit.TopicListItem(keys[0], nil, int64(len(first)))}
+	for _, k := range keys[1:] {
+		wantList = append(wantList, testkit.TopicListItem(k, nil, 1))
+	}
+	for name, as := range capReaders(d) {
+		t.Run(name, func(t *testing.T) {
+			getReq, c := as(kvGetReq(keys[0]))
+			kvRequireItems(t, "get", kvChain(t, ctx, d, getReq, c), first)
+			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
+			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), wantList)
+			capRequireListUsage(t, ctx, d, "over lowered counts", listReq, c, want)
+		})
+	}
+}
+
+func TestTopicCaps_ReadsDeliverOverSizeKeysAndValues(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	s := testkit.TopicSizeScenarioOf()
+	if int64(len(s.Key)) <= s.Caps.MaxKeyBytes || int64(len(s.FirstValue)) <= s.Caps.MaxValueBytes {
+		t.Fatalf("premise: the key (%d bytes) and first value (%d bytes) are not over the lowered caps %d and %d", len(s.Key), len(s.FirstValue), s.Caps.MaxKeyBytes, s.Caps.MaxValueBytes)
+	}
+	d := kvStart(t, nil)
+	kvWantAdd(t, "create under the default caps", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Key, s.FirstValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capRestart(t, d, s.Caps)
+	want := core.TopicUsageResult{
+		TopicsUsed: 1, TopicsLimit: s.Caps.MaxTopics,
+		ValuesUsed: 1, ValuesLimit: s.Caps.MaxValues,
+		BytesUsed: int64(len(s.Key) + len(s.FirstValue)), BytesLimit: s.Caps.MaxStorageBytes,
+	}
+	for name, as := range capReaders(d) {
+		t.Run(name, func(t *testing.T) {
+			getReq, c := as(kvGetReq(s.Key))
+			pages := kvChain(t, ctx, d, getReq, c)
+			kvRequireItems(t, "get", pages, []string{s.FirstValue})
+			if g := pages[0].Get; g == nil || g.DisplayKey != s.Key {
+				t.Errorf("get: %+v; want the over-size key %q byte for byte", g, s.Key)
+			}
+			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
+			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), []string{testkit.TopicListItem(s.Key, nil, 1)})
+			capRequireListUsage(t, ctx, d, "over lowered sizes", listReq, c, want)
 		})
 	}
 }

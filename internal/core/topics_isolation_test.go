@@ -15,6 +15,10 @@ package core_test
 // Both core forms run. The acceptance isolation test runs the same script
 // over the surfaces; the script lives in testkit so neither copies it.
 //
+// The script ends with get and list chains: each follows every cursor, and
+// every page, cursor bytes included, is in the transcript, so a cursor that
+// differs once bot B's data is there fails the comparison.
+//
 // Not here: the per-operation behaviour of add and usage
 // (topics_ops_test.go) and the store's own owner scoping (internal/store).
 
@@ -76,12 +80,99 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 				t.Errorf("%s: usage %+v, want %d Topics and %d values", step.Name, res, step.WantTopics, step.WantValues)
 			}
 			line = fmt.Sprintf("%+v err=%v", res, err)
+		case testkit.TopicIsolationGetChain, testkit.TopicIsolationListChain:
+			line = isoChainTIS(t, fx, d, form, caller, step, opts)
 		default:
 			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
 		}
 		transcript = append(transcript, step.Name+": "+line)
 	}
 	return transcript
+}
+
+// isoChainTIS runs a get or list chain step on form index form: the first
+// page at the step's page size, then every cursor, until a page holds none.
+// Each page's whole result, cursor included, is the returned transcript line,
+// and the pages must be the step's: their count, whether a get finds its
+// Topic, and their items together, in order.
+func isoChainTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, caller core.CallerDeclaration, step testkit.TopicIsolationStep, opts []core.TopicOption) string {
+	t.Helper()
+	ctx := context.Background()
+	opts = append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)
+	req := core.TopicRequest{Caller: caller}
+	params := core.TopicPageParams{K: step.K, KSupplied: true}
+	var lines, items []string
+	found := false
+	for page := 1; ; page++ {
+		var cursor string
+		if step.Op == testkit.TopicIsolationGetChain {
+			greq := core.TopicGetRequest{TopicRequest: req, TopicPageParams: params}
+			if page == 1 {
+				greq.Key, greq.KeySupplied = step.Key, true
+			}
+			var res core.TopicGetResult
+			var err error
+			if form == 0 {
+				res, err = core.TopicGet(ctx, fx.h.Store, greq, opts...)
+			} else {
+				res, err = core.TopicGetStateDir(ctx, fx.h.StateDir, greq, opts...)
+			}
+			if err != nil {
+				t.Fatalf("%s: page %d: %v", step.Name, page, err)
+			}
+			found = found || res.Found
+			for _, v := range res.Results {
+				items = append(items, v.Value)
+			}
+			cursor = res.Cursor
+			lines = append(lines, fmt.Sprintf("%+v", res))
+		} else {
+			lreq := core.TopicListRequest{TopicRequest: req, TopicPageParams: params}
+			var res core.TopicListResult
+			var err error
+			if form == 0 {
+				res, err = core.TopicList(ctx, fx.h.Store, lreq, opts...)
+			} else {
+				res, err = core.TopicListStateDir(ctx, fx.h.StateDir, lreq, opts...)
+			}
+			if err != nil {
+				t.Fatalf("%s: page %d: %v", step.Name, page, err)
+			}
+			for _, row := range res.Results {
+				items = append(items, testkit.TopicListItem(row.DisplayKey, row.Aliases, row.Values))
+			}
+			cursor = res.Cursor
+			lines = append(lines, fmt.Sprintf("%+v", res))
+		}
+		if cursor == "" {
+			break
+		}
+		if page >= step.WantPages {
+			t.Errorf("%s: more than the %d pages the script states", step.Name, step.WantPages)
+			break
+		}
+		params = core.TopicPageParams{Cursor: cursor, CursorSupplied: true}
+	}
+	if len(lines) != step.WantPages {
+		t.Errorf("%s: %d pages, want %d", step.Name, len(lines), step.WantPages)
+	}
+	if step.Op == testkit.TopicIsolationGetChain && found != step.WantFound {
+		t.Errorf("%s: found %v, want %v", step.Name, found, step.WantFound)
+	}
+	if !slices.Equal(items, step.WantItems) {
+		t.Errorf("%s: %d items, want %d (first difference: %s)", step.Name, len(items), len(step.WantItems), isoFirstDiffTIS(items, step.WantItems))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// isoFirstDiffTIS names the first index at which a and b differ.
+func isoFirstDiffTIS(a, b []string) string {
+	for i := 0; i < min(len(a), len(b)); i++ {
+		if a[i] != b[i] {
+			return fmt.Sprintf("item %d is %q, want %q", i, a[i], b[i])
+		}
+	}
+	return "one is a prefix of the other"
 }
 
 // errorsIsTopicTIS is exact equality of a Topic error: tier and text.

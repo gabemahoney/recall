@@ -185,6 +185,15 @@ func (d *invariantDeps) deps() Deps {
 			}
 			return core.TopicAddResult{}, nil
 		},
+		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
+			return core.TopicGetResult{}, nil
+		},
+		TopicList: func(context.Context, core.TopicListRequest) (core.TopicListResult, error) {
+			return core.TopicListResult{}, nil
+		},
+		TopicOwners: func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+			return core.TopicOwnersResult{}, nil
+		},
 		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
 			d.rejections = append(d.rejections, rejectionRecord{
 				class:     class,
@@ -383,6 +392,21 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 			name: "recall_topic_add/values-wrong-type",
 			tool: topicAddToolName,
 			args: map[string]any{"key": "k", "values": "v"},
+		},
+		{
+			name: "recall_topic_get/k-wrong-type",
+			tool: topicGetToolName,
+			args: map[string]any{"key": "k", "k": "5"},
+		},
+		{
+			name: "recall_topic_list/max-total-fraction",
+			tool: topicListToolName,
+			args: map[string]any{"max_total": 1.5},
+		},
+		{
+			name: "recall_topic_owners/unknown-property",
+			tool: topicOwnersToolName,
+			args: map[string]any{"bogus": true},
 		},
 	}
 	for _, tc := range cases {
@@ -718,6 +742,21 @@ func TestSR43Invariants_Success(t *testing.T) {
 			name: "recall_topic_add/key-and-values",
 			tool: topicAddToolName,
 			args: map[string]any{"key": "k", "values": []any{"v"}},
+		},
+		{
+			name: "recall_topic_get/key",
+			tool: topicGetToolName,
+			args: map[string]any{"key": "k", "k": 5},
+		},
+		{
+			name: "recall_topic_list/empty",
+			tool: topicListToolName,
+			args: map[string]any{},
+		},
+		{
+			name: "recall_topic_owners/empty",
+			tool: topicOwnersToolName,
+			args: map[string]any{},
 		},
 	}
 	for _, tc := range cases {

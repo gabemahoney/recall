@@ -233,7 +233,7 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 Bridge a stdio MCP client to the `recall serve` MCP surface at
 `127.0.0.1:<--mcp-port>`. The bridge serves the MCP surface over its own
 stdin/stdout and forwards tool calls to the resident process, so a
-standard stdio MCP client drives the same ten tools against live resident
+standard stdio MCP client drives the same thirteen tools against live resident
 state. The bridge carries no tool logic of its own:
 
 - **`initialize`, `server/discover` and `tools/list` are answered by the
@@ -331,7 +331,7 @@ restarts, and its stdio client never has to reconnect.
   redialled at once, and the retry wait starts again at 250 ms. One lost
   sooner is redialled only after the retry wait, which keeps doubling, so a
   serve that drops every session soon after accepting it is not redialled in
-  a tight loop; a tool call cuts the wait short. A read, `recall_topic_usage`
+  a tight loop; a tool call cuts the wait short. A read, the Topic reads
   included, and the idempotent annotate that fails at the connection level is
   retried once on a fresh session; a `recall_query` that serve was running
   when it died may run twice and appear twice in `query_log`. A Topic write
@@ -2161,7 +2161,10 @@ Rejections and refusals are in [Membership errors](#membership-errors).
 
 ```
 recall topic add
+recall topic get
+recall topic list
 recall topic usage
+recall topic owners
 ```
 
 The group for a bot's Topics (see [Topics](#topics)). `recall topic` with no
@@ -2170,11 +2173,13 @@ subcommand, with or without arguments or a flag error after it, is the
 `cli_parse` rejection
 
 ```
-recall: topic: unknown subcommand (want one of: add, usage)
+recall: topic: unknown subcommand (want one of: add, get, list, usage, owners)
 ```
 
 which lists the subcommands the group has, never the name given. The
-subcommands are [`add`](#recall-topic-add) and [`usage`](#recall-topic-usage).
+subcommands are [`add`](#recall-topic-add), [`get`](#recall-topic-get),
+[`list`](#recall-topic-list), [`usage`](#recall-topic-usage) and
+[`owners`](#recall-topic-owners).
 
 ---
 
@@ -2303,6 +2308,167 @@ down embedder refuses an add.
 
 ---
 
+### `recall topic get`
+
+```
+recall topic get [<key>] [--k <n>] [--max-total <n>] [--cursor <c>]
+                 [--owner <id>] [--intent <text>] [--json]
+                 [--state-dir <path>]
+                 [--principal <id> | --principal-env <VAR>]
+```
+
+Read one of the caller's [Topics](#topics) back: its display key, its aliases
+and its values, byte for byte, in the order they were added, a page at a
+time. The command is unrelated to the `topic_summary` field of message
+results.
+
+| Argument or flag | MCP parameter | Default | Notes |
+|------------------|---------------|---------|-------|
+| `<key>` | `key` | — | Fresh. Required without a cursor, and then at most one argument. Any key of the Topic, in any case. The empty string is a supplied key and is refused by the key rules (see [Keys and the display key](#keys-and-the-display-key)). |
+| `--k <n>` | `k` | `25` | Fresh. Values per page, at most `1000`. |
+| `--max-total <n>` | `max_total` | unbounded | Fresh. The most values the whole chain delivers; a default chain delivers all. |
+| `--cursor <c>` | `cursor` | — | Continues a chain, and is exclusive with every fresh parameter (see [Cursor exclusivity](#cursor-exclusivity)). |
+| `--owner <id>` | `owner` | — | Fresh. Admin only, and then required unless a cursor is given: the poster ID of the bot whose Topic to read, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
+| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Accepted and has no effect on the result. |
+| `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
+
+A flag given with an empty value counts as supplied. The paging rules (units,
+cursors, binding, `max_total`) are the
+[Shared pagination contract](#shared-pagination-contract)'s, and what a chain
+guarantees is in [Topic pagination](#topic-pagination). An admin reads one target at a
+time; a target that is well formed but unknown reads like a bot with no
+Topics.
+
+The table is the lines `display key: <Go-quoted>` and `aliases: <aliases>`
+(each alias Go-quoted, comma-separated, or `-` when there are none), then a
+`VALUE` column of Go-quoted values in the order they were added, then the
+trailer. A Topic that does not exist is not an error: it prints only
+`--- Topic not found` and exits 0.
+
+```
+$ recall --principal work:U0EXAMPLE01 topic get "EXAMPLE PERSON"
+display key: "Example Person"
+aliases: -
+VALUE
+"likes tea"
+"likes cats"
+
+--- (no more results)
+```
+
+The trailer is `--- (no more results)` on the final page,
+`--- more results available; resume with --cursor <c>` when `has_more` is true,
+and the `--- delivery budget (max-total) reached; …` line when `max_total` ended
+the chain with values left. To continue, pass the cursor alone:
+
+```
+recall --principal work:U0EXAMPLE01 topic get --cursor <c>
+```
+
+`--json` prints the object [`recall_topic_get`](#recall_topic_get) returns,
+`{"found", "display_key", "aliases", "results", "has_more",
+"more_beyond_budget", "cursor"}`, plus one final newline. Values are exact
+there, so use `--json` when reading values back to act on them. No result
+carries a position, timestamp, internal ID or request id.
+
+Exit codes: `0` on success, a missing Topic included; `1` on any error, which
+prints `recall: <text>` on stderr and nothing on stdout.
+
+**Parse errors.** Each is a `cli_parse` rejection with a fixed text that never
+holds a token from the command line:
+
+```
+recall: topic get: unknown flag; a value that begins with "-" goes after "--"
+recall: topic get: flag --k needs a value
+recall: topic get: invalid value for flag --k
+recall: topic get: cannot parse the flags
+recall: topic get: too many arguments
+```
+
+The flag named is the defined one. An `--k` or `--max-total` that is not a
+signed 64-bit integer is `invalid value for flag --k` (or `--max-total`); MCP
+refuses the same input with a [schema text](#argument-validation), a tier 1
+difference between the surfaces. The global caller-flag rules and an empty
+`--state-dir` refuse as they do for every command (see
+[Caller declaration](#caller-declaration)).
+
+**Refusals, earliest first.** A call reports one error. After the parse
+errors, the first of these that applies; the texts are the same bytes on both
+surfaces apart from the rows marked CLI only:
+
+| Order | Condition | Text (after `recall: `) |
+|-------|-----------|-------------------------|
+| After 1 (CLI only) | `topics.yaml` is invalid; `RECALL_QUERY_LOG` has an invalid value | The `topics config … invalid: …` line; the [`RECALL_QUERY_LOG`](#caller-declaration) message |
+| 2 | An existing database cannot be opened or read | `database unavailable` |
+| 3 | The caller is neither an accepted owner nor admin | `accepted caller identity required` |
+| 4 | A non-admin supplied `--owner`, or presented an admin's cursor | `admin caller required` |
+| 4 | Admin supplied neither `--owner` nor `--cursor` | `owner required: name the bot whose Topics this admin call acts on` |
+| 5, with a cursor | A fresh parameter beside it, all named by MCP name | `cursor is exclusive with fresh-query parameters; remove: <names>` |
+| 5, with a cursor | The cursor cannot be used by this caller for this call | `cursor: not valid for this call; re-issue the call without a cursor` |
+| 5, without | No key; the key, in check order | `key: required`; `key: empty after trimming whitespace`; `key: not valid UTF-8`; `key: contains a control or format character` |
+| 5, without | `--k` out of range | `k: must be >= 1 (got <n>)`; `k: must be <= 1000 (got <n>)` |
+| 5, without | `--max-total` below 1 | `max_total: must be >= 1 (got <n>)` |
+| 5, without | Admin's `--owner` is not a poster ID | `owner: not a well-formed caller identity` |
+
+The numbers in a text are the call's own. No text repeats what was submitted.
+The refusals are not rejections and write no `invocation_log` row; only the
+parse errors do, with names and `[redacted]` only. The secrets-file lines and
+the availability rules are those of [`recall topic usage`](#recall-topic-usage):
+no model upgrade, down chunker, missing ingest source, unhealthy connector or
+down embedder refuses a read.
+
+---
+
+### `recall topic list`
+
+```
+recall topic list [--k <n>] [--max-total <n>] [--cursor <c>]
+                  [--owner <id>] [--intent <text>] [--json]
+                  [--state-dir <path>]
+                  [--principal <id> | --principal-env <VAR>]
+```
+
+List the caller's [Topics](#topics) by folded display key, each with its
+aliases and its number of values, a page at a time, with the caller's usage.
+The command takes no positional argument. Its flags are `get`'s without the
+key, with the same defaults, fresh parameters and exclusivity: `--k` `25`
+(at most `1000`), `--max-total` unbounded, `--cursor`, admin's `--owner`
+(required unless a cursor is given; an unknown, well-formed target lists no
+Topics) and `--intent`. The MCP parameters are [`recall_topic_list`](#recall_topic_list)'s.
+
+The table has the columns `DISPLAY KEY` (Go-quoted), `ALIASES` (each alias
+Go-quoted, comma-separated, `-` when there are none) and `VALUES` (the Topic's
+value count), sorted by folded display key in Unicode code-point order, then
+a blank line, the usage line and the trailer. The usage line is the owner's
+whole usage, not the page's:
+
+```
+$ recall --principal work:U0EXAMPLE01 topic list
+DISPLAY KEY       ALIASES  VALUES
+"Example Person"  -        2
+
+--- usage: 1 of 100 Topics, 2 of 25000 values, 33 of 26214400 bytes
+
+--- (no more results)
+```
+
+With `--k 1` and more Topics, the trailer is
+`--- more results available; resume with --cursor <c>`, and `recall topic list
+--cursor <c>` (or `recall_topic_list` with the cursor) continues. The trailer
+lines are `get`'s. `--json` prints the object
+[`recall_topic_list`](#recall_topic_list) returns, `{"results", "usage",
+"has_more", "more_beyond_budget", "cursor"}`, with `usage` the object
+[`recall topic usage --json`](#recall-topic-usage) prints, plus one final
+newline. Use it when reading keys back to act on them. No result carries a
+position, timestamp, internal ID or request id.
+
+Exit codes, parse errors (with `topic list:` as the command) and refusals are
+[`get`'s](#recall-topic-get) without the key rows.
+
+---
+
 ### `recall topic usage`
 
 ```
@@ -2418,6 +2584,69 @@ migrates or writes the database, never marks a state directory a
 connector deployment, and never prints the disabled-mode warning. Opening an
 existing database read-only may leave empty `-shm` and `-wal` files beside
 it.
+
+---
+
+### `recall topic owners`
+
+```
+recall topic owners [--k <n>] [--max-total <n>] [--cursor <c>]
+                    [--intent <text>] [--json]
+                    [--state-dir <path>]
+                    [--principal <id> | --principal-env <VAR>]
+```
+
+List the owners that hold at least one live [Topic](#topics), with each
+owner's Topic, value and byte counts, a page at a time. It is admin only: an
+accepted bot gets `admin caller required`, with or
+without a cursor. It takes no target. `--owner` is parsed so that it can be
+refused: an admin that supplies it, even empty, gets
+`owner: not accepted by this operation`. The command takes no positional
+argument. Its other flags are `list`'s, with the same defaults and
+exclusivity: `--k` `25` (at most `1000`), `--max-total` unbounded (so a default
+chain returns every owner), `--cursor` and `--intent`. The MCP parameters are
+[`recall_topic_owners`](#recall_topic_owners)'s.
+
+The table has the columns `OWNER` (the identity as stored, not quoted),
+`TOPICS`, `VALUES` and `BYTES`, sorted by identity bytewise, then the trailer.
+Each row's counts are those of
+[`recall topic usage`](#recall-topic-usage) for that owner. An owner with no
+live Topic is not listed.
+
+```
+$ recall --principal-env ADMIN_CALLER topic owners
+OWNER             TOPICS  VALUES  BYTES
+work:U0EXAMPLE01  1       2       33
+work:U0EXAMPLE02  3       10      412
+
+--- (no more results)
+```
+
+(`ADMIN_CALLER` is set as in [`recall topic usage`](#recall-topic-usage).) A
+bot gets `recall: admin caller required`. `--json` prints the object
+[`recall_topic_owners`](#recall_topic_owners) returns, `{"results", "has_more",
+"more_beyond_budget", "cursor"}`, plus one final newline; each result is
+`{"owner", "topics", "values_used", "bytes_used"}`. A cursor carries admin's
+marker and no target, so the continuation is `recall topic owners --cursor <c>`
+with no other parameter.
+
+Exit codes, parse errors (with `topic owners:` as the command) and the trailer
+lines are [`get`'s](#recall-topic-get). Refusals, earliest first:
+
+| Order | Condition | Text (after `recall: `) |
+|-------|-----------|-------------------------|
+| After 1 (CLI only) | `topics.yaml` is invalid; `RECALL_QUERY_LOG` has an invalid value | The `topics config … invalid: …` line; the [`RECALL_QUERY_LOG`](#caller-declaration) message |
+| 2 | An existing database cannot be opened or read | `database unavailable` |
+| 3 | The caller is neither an accepted owner nor admin | `accepted caller identity required` |
+| 4 | The caller is not admin | `admin caller required` |
+| 5, with a cursor | A fresh parameter beside it | `cursor is exclusive with fresh-query parameters; remove: <names>` |
+| 5, with a cursor | The cursor cannot be used by this caller for this call | `cursor: not valid for this call; re-issue the call without a cursor` |
+| 5, without | `--k` out of range; `--max-total` below 1 | `k: must be >= 1 (got <n>)`; `k: must be <= 1000 (got <n>)`; `max_total: must be >= 1 (got <n>)` |
+| 5, without | Admin supplied `--owner` | `owner: not accepted by this operation` |
+
+An `--owner` beside a cursor is a fresh parameter and is named by the
+exclusivity text instead. No text repeats what was submitted, and the refusals
+write no `invocation_log` row.
 
 ---
 
@@ -2619,12 +2848,13 @@ The MCP surface is served over two transports:
   the request size limit above, which it answers itself (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
-Both transports carry the same ten tools via the official
+Both transports carry the same thirteen tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
-both. Ten tools: `recall_query`, `recall_annotate`, `recall_status`,
+both. Thirteen tools: `recall_query`, `recall_annotate`, `recall_status`,
 `recall_poster_list`, `recall_poster_get`, `recall_poster_lookup`,
 `recall_poster_conversations`, `recall_conversation_members`,
-`recall_topic_usage` and `recall_topic_add`.
+`recall_topic_usage`, `recall_topic_add`, `recall_topic_get`,
+`recall_topic_list` and `recall_topic_owners`.
 
 **Caller declaration.** An MCP caller declares who it is with the
 `X-Recall-Principal` HTTP request header, never with a tool argument: no tool
@@ -2638,7 +2868,8 @@ the session or the server, so two calls on one session can declare different
 callers. An absent or empty header declares nothing. `recall_query`,
 `recall_annotate`, `recall_status`, the membership tools
 (`recall_poster_conversations`, `recall_conversation_members`) and
-the Topic tools (`recall_topic_usage`, `recall_topic_add`) read it; the
+the Topic tools (`recall_topic_usage`, `recall_topic_add`,
+`recall_topic_get`, `recall_topic_list`, `recall_topic_owners`) read it; the
 poster record tools (`recall_poster_list`, `recall_poster_get`,
 `recall_poster_lookup`) accept and ignore it. The
 declaration's meaning is the CLI's ([Caller declaration](#caller-declaration))
@@ -2991,9 +3222,153 @@ parameters, the result, the refusals in tier order, that Topics are private
 to their owner and readable by admin, and that Topics are unrelated to the
 `topic_summary` field.
 
+### `recall_topic_get`
+
+Read one of the caller's Topics back: its display key, aliases and values in
+the order they were added, a page at a time. The parameters mirror
+[`recall topic get`](#recall-topic-get) one to one, and the semantics (the
+key rules, the admin `owner` rule, the not-found result, the refusals in tier
+order) are the CLI section's. The caller is declared through the
+`X-Recall-Principal` header (see [MCP tools](#mcp-tools)).
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `key` | string | — | first argument | Fresh. Required by the call, not the schema, unless a cursor is given. |
+| `k` | integer | `25` | `--k` | Fresh. At most `1000`. |
+| `max_total` | integer | unbounded | `--max-total` | Fresh. |
+| `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
+| `owner` | string | — | `--owner` | Fresh. Admin only, and then required unless a cursor is given. |
+| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+
+All six are optional in the schema, which declares types only; the rules above
+are enforced by the call. The paging rules are the
+[Shared pagination contract](#shared-pagination-contract)'s.
+
+Response, as JSON, in `structuredContent` and as the text of one `TextContent`,
+byte-identical to `recall topic get --json` without its final newline:
+
+```json
+{
+  "found": true,
+  "display_key": "Example Person",
+  "aliases": [],
+  "results": [
+    {
+      "value": "likes tea"
+    },
+    {
+      "value": "likes cats"
+    }
+  ],
+  "has_more": false,
+  "more_beyond_budget": false
+}
+```
+
+`display_key` and `aliases` are on every page, as read at that page; `cursor`
+is present only when `has_more` is true. A key that names no Topic is a result,
+not an error, with `found` false, no `display_key` or `aliases` and no
+results:
+
+```json
+{
+  "found": false,
+  "results": [],
+  "has_more": false,
+  "more_beyond_budget": false
+}
+```
+
+No result carries a position, timestamp, internal ID or request id. A refusal
+is a tool error (`isError`) whose text is the bare catalogue text, for example
+`admin caller required`; arguments that fail the schema get the texts in
+[Argument validation](#argument-validation). The tool description is the
+command's long help.
+
+### `recall_topic_list`
+
+List the caller's Topics by folded display key, each with its aliases and
+value count, with the caller's usage on every page. The parameters are
+[`recall topic list`](#recall-topic-list)'s, one to one, and are
+`recall_topic_get`'s without `key`; the semantics are the CLI section's.
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `k` | integer | `25` | `--k` | Fresh. At most `1000`. |
+| `max_total` | integer | unbounded | `--max-total` | Fresh. |
+| `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
+| `owner` | string | — | `--owner` | Fresh. Admin only, and then required unless a cursor is given. |
+| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+
+Response, byte-identical to `recall topic list --json` without its final
+newline (`usage` is the object [`recall_topic_usage`](#recall_topic_usage)
+returns):
+
+```json
+{
+  "results": [
+    {
+      "display_key": "Example Person",
+      "aliases": [],
+      "values": 2
+    }
+  ],
+  "usage": {
+    "topics_used": 1,
+    "topics_limit": 100,
+    "values_used": 2,
+    "values_limit": 25000,
+    "bytes_used": 33,
+    "bytes_limit": 26214400
+  },
+  "has_more": false,
+  "more_beyond_budget": false
+}
+```
+
+`cursor` is present only when `has_more` is true. No result carries a
+position, timestamp, internal ID or request id. Refusals, schema errors and
+the description are as for [`recall_topic_get`](#recall_topic_get).
+
+### `recall_topic_owners`
+
+List the owners that hold at least one live Topic, admin only. The parameters
+are those of `recall_topic_list`, and `owner` is refused; the semantics are
+[`recall topic owners`](#recall-topic-owners)'s.
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `k` | integer | `25` | `--k` | Fresh. At most `1000`. |
+| `max_total` | integer | unbounded | `--max-total` | Fresh. |
+| `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
+| `owner` | string | — | `--owner` | Fresh. Not accepted: admin supplying it gets `owner: not accepted by this operation`. |
+| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+
+Response, byte-identical to `recall topic owners --json` without its final
+newline:
+
+```json
+{
+  "results": [
+    {
+      "owner": "work:U0EXAMPLE01",
+      "topics": 1,
+      "values_used": 2,
+      "bytes_used": 33
+    }
+  ],
+  "has_more": false,
+  "more_beyond_budget": false
+}
+```
+
+`cursor` is present only when `has_more` is true. Refusals, schema errors and
+the description are as for [`recall_topic_get`](#recall_topic_get); every
+non-admin call gets `admin caller required`.
+
 Pagination for `recall_query`, `recall_poster_list`, `recall_poster_lookup`,
-`recall_poster_conversations` and `recall_conversation_members` is a `cursor`
-parameter on the tool itself, not a separate tool.
+`recall_poster_conversations`, `recall_conversation_members` and the three
+Topic reads is a `cursor` parameter on the tool itself, not a separate tool.
 
 ### Argument validation
 
@@ -3025,8 +3400,8 @@ the MCP boundary, before the handler runs. This holds for every tool:
   wording so the model sees one consistent message across surfaces.
 - **Type and `required` constraints are enforced here** as generic
   `<tool>: invalid arguments: …` tool errors.
-- **Topic schema errors are fixed texts.** `recall_topic_usage` and
-  `recall_topic_add` declare property types only, and their errors name the
+- **Topic schema errors are fixed texts.** The five Topic tools declare
+  property types only, and their errors name the
   tool, `invalid arguments`, the property and a fixed violation class, never
   a value:
 
@@ -3035,15 +3410,22 @@ the MCP boundary, before the handler runs. This holds for every tool:
   recall_topic_add: invalid arguments: values: wrong type (want array of string)
   recall_topic_add: invalid arguments: "bogus": unknown property
   recall_topic_add: invalid arguments: arguments must be a JSON object
+  recall_topic_list: invalid arguments: k: not a signed 64-bit integer
   ```
+
+  The last is the integer check of `k` and `max_total` on `recall_topic_get`,
+  `recall_topic_list` and `recall_topic_owners`: a number that is not a signed
+  64-bit integer (a fraction, an exponent or a value out of range) is refused
+  at the schema, where the CLI refuses an out-of-range flag value at parse
+  (see [Defaults and limits](#defaults-and-limits)).
 
   One violation is reported: a wrong-typed documented property first, in
   documented order, then an unknown property, in the order of the object.
   The unknown property's name is quoted, as it is the caller's spelling;
   its value is never included. Absent, empty and `null` arguments are the
   empty object.
-- **Topic string arguments are decoded raw.** `recall_topic_usage` and
-  `recall_topic_add` read their strings (`values` elements included) from
+- **Topic string arguments are decoded raw.** The Topic tools read their
+  strings (`values` elements included) from
   the argument bytes without repair: invalid UTF-8 and an
   unpaired surrogate escape reach validation as sent, and get the CLI's
   error for the same bytes (a malformed `owner` from admin is
@@ -3072,7 +3454,7 @@ rejection and writes no `invocation_log` row.
 
 The Topic tools are behind the same guard, and their internal error carries
 the tool-name prefix like the one above
-(`recall_topic_usage: internal error: …`, `recall_topic_add: internal error: …`),
+(`recall_topic_usage: internal error: …`, `recall_topic_get: internal error: …`),
 unlike their bare refusals.
 
 The CLI has no counterpart text, by design: each CLI invocation is its own
@@ -3263,8 +3645,8 @@ Elsewhere in a connector deployment:
 - **Annotate needs admin**: `recall annotate` and `recall_annotate` refuse
   every caller but admin with `admin caller required`, in either
   mode and under a config problem ([`recall annotate`](#recall-annotate)).
-- **Topic calls have their own refusals**: `recall topic usage` and
-  `recall_topic_usage` never return the texts above. Their refusals are in
+- **Topic calls have their own refusals**: the `recall topic` commands and the
+  `recall_topic_*` tools never return the texts above. Their refusals are in
   [Topics](#topics).
 
 ---
@@ -3835,9 +4217,16 @@ are separate from messages: no message read, message write or message
 worker touches them. They are unrelated to the `topic_summary` field of
 message results, which is a chunk's summary. The commands are
 [`recall topic add`](#recall-topic-add) and
-[`recall_topic_add`](#recall_topic_add), which store values, and
+[`recall_topic_add`](#recall_topic_add), which store values;
+[`recall topic get`](#recall-topic-get) and
+[`recall_topic_get`](#recall_topic_get), which read a Topic's values back;
+[`recall topic list`](#recall-topic-list) and
+[`recall_topic_list`](#recall_topic_list), which list Topics;
 [`recall topic usage`](#recall-topic-usage) and
-[`recall_topic_usage`](#recall_topic_usage), which read the usage.
+[`recall_topic_usage`](#recall_topic_usage), which read the usage; and
+[`recall topic owners`](#recall-topic-owners) and
+[`recall_topic_owners`](#recall_topic_owners), which list the owners that hold
+Topics, for admin.
 
 ### Owners
 
@@ -3853,6 +4242,14 @@ and acts on one owner's Topics at a time, and must name that owner with
 other caller that supplies it is refused, whatever the value. Admin can
 read, modify and delete any owner's Topics (see
 [Privacy and limits](#privacy-and-limits)).
+
+An admin read of a target (`get` and `list`) reads that owner's Topics as the
+owner would, and `list`'s `usage` describes the target, not admin. A target
+that is well formed but unknown reads like a bot with no Topics: `get` finds
+nothing, `list` returns no rows with zero usage, and no refusal tells the two
+apart. `recall topic owners` is admin's way to see which owners hold Topics:
+it lists every owner with at least one live Topic and takes no target (it
+refuses `owner`). Only admin may call it.
 
 ### Who the caller is
 
@@ -3888,13 +4285,21 @@ answers every owner, and the declaration is never echoed.
 | After 1 (CLI only) | The `topics.yaml` and `RECALL_QUERY_LOG` errors; they write no `invocation_log` row | The configuration is invalid |
 | 2 | `database unavailable` | An existing database cannot be opened or read |
 | 3 | `accepted caller identity required` | The caller is neither an accepted owner nor admin, for every cause: nothing declared, an unknown poster, a wrong secret, open mode, a config problem |
-| 4 | `admin caller required` | A non-admin supplied `owner` |
-| 4 | `owner required: name the bot whose Topics this admin call acts on` | Admin supplied no `owner` |
+| 4 | `admin caller required` | A non-admin supplied `owner`; a non-admin called `owners`; a bot presented an [admin's cursor](#cursor-binding) |
+| 4 | `owner required: name the bot whose Topics this admin call acts on` | Admin supplied no `owner` and no cursor to `get` or `list` |
+| 5 | `cursor is exclusive with fresh-query parameters; remove: <names>` | A Topic read supplied a cursor beside a fresh parameter; the first tier 5 check, [by MCP name](#cursor-exclusivity) |
+| 5 | `cursor: not valid for this call; re-issue the call without a cursor` | Every [unusable Topic cursor](#malformed-or-version-mismatched-cursor) |
+| 5 | `k: must be >= 1 (got <n>)`; `k: must be <= 1000 (got <n>)` | A fresh `k` out of range |
+| 5 | `max_total: must be >= 1 (got <n>)` | A fresh `max_total` below 1 |
 | 5 | `owner: not a well-formed caller identity` | Admin's `owner` is not a poster ID, the empty value and the admin secret included |
+| 5 | `owner: not accepted by this operation` | Admin supplied `owner` to `owners` |
 
 The tier 5 key and value texts, the tier 7 limit and bound texts and the tier 9
 cap texts of an add are in the
-[`recall topic add` refusals](#recall-topic-add).
+[`recall topic add` refusals](#recall-topic-add). A fresh read checks, in
+documented order, `key` (`get`), `k`, `max_total` and `owner`. A `k` or
+`max_total` beyond the signed 64-bit range is a tier 1 error with each
+surface's own text (see [Defaults and limits](#defaults-and-limits)).
 
 `accepted caller identity required` mentions neither admin nor any owner and
 is byte-identical for every cause. Topic calls never use the message
@@ -3907,7 +4312,7 @@ upgrade, a down chunker, a missing ingest source or connector health.
 `recall serve` classifies MCP callers against the deployment, admin secret
 and `topics.yaml` it read at start, so a change to `connectors.yaml`,
 `visibility.yaml`, the secrets file or `topics.yaml` reaches
-`recall_topic_usage` at serve's next start. A one-shot `recall topic` call
+the Topic tools at serve's next start. A one-shot `recall topic` call
 resolves all of them on every invocation. Both give the same outcome for the
 same state; they differ in when a change is seen.
 
@@ -4068,6 +4473,28 @@ nothing visible:
 Waiting is per bot. How the waiting is built and bounded is in
 [setup.md](../operator/setup.md#how-topic-writes-are-bounded).
 
+### Topic pagination
+
+`get`, `list` and `owners` page by the
+[Shared pagination contract](#shared-pagination-contract): the units,
+defaults, cursor, binding and exclusivity rules are there. What a chain
+guarantees:
+
+- **`list`:** every Topic present for the whole chain is returned exactly
+  once, in folded display key order.
+- **`get`:** the chain follows its Topic, and every value present for the
+  whole chain is returned exactly once, in the order the values were added.
+  The display key and aliases are read again on every page.
+- **`owners`:** owners come in identity order, bytewise.
+- **Staged writes:** a [staged add](#large-adds)'s Topics and values appear in
+  no read until it publishes, and a read never waits for it. A page read after
+  the publish shows them, wherever the chain's position allows.
+
+Each page is read from one snapshot of the database. A Topic or value added
+during a chain appears if it sorts after the chain's position (a value's
+position for `get`, the folded display key for `list`, the identity for
+`owners`) and is otherwise not shown to that chain.
+
 ---
 
 ## Shared pagination contract
@@ -4082,7 +4509,12 @@ operation: queries ([`recall query`](#recall-query) /
 ([`recall poster conversations`](#recall-poster-conversations) /
 [`recall_poster_conversations`](#recall_poster_conversations) and
 [`recall conversation members`](#recall-conversation-members) /
-[`recall_conversation_members`](#recall_conversation_members)). "The operation" below is the
+[`recall_conversation_members`](#recall_conversation_members)) and the Topic
+reads ([`recall topic get`](#recall-topic-get) /
+[`recall_topic_get`](#recall_topic_get), [`recall topic list`](#recall-topic-list) /
+[`recall_topic_list`](#recall_topic_list) and
+[`recall topic owners`](#recall-topic-owners) /
+[`recall_topic_owners`](#recall_topic_owners)). "The operation" below is the
 one that issued the page. [Browse total_matching](#browse-total_matching),
 [half_life_days validation](#half_life_days-validation) and
 [Chunk-vs-constituent deduplication](#chunk-vs-constituent-deduplication)
@@ -4100,16 +4532,20 @@ One result of the operation counts as one result against `k` and
 - **Poster list and poster lookup:** one poster is one result.
 - **Membership reads:** one conversation entry or one member entry is one
   result.
+- **Topic reads:** for `list`, one Topic; for `get`, one value of the Topic;
+  for `owners`, one owner.
 
 ### Defaults and limits
 
 | Parameter | Default | Maximum | Rejection rule |
 |-----------|---------|---------|----------------|
 | `k` | `25` | `1000` | Non-positive or > 1000 → validation error |
-| `max_total` | `100` | — (caller-controlled) | Non-positive → validation error |
+| `max_total` | `100` (the Topic reads: unbounded) | — (caller-controlled) | Non-positive → validation error |
 
 `max_total` defaults to `100` across both surfaces and every paginated
-operation. It is documented here in the shared section to avoid duplication;
+operation except the three Topic reads, whose default is unbounded: a chain
+that sets none delivers every result, over a lowered cap and for admin
+alike. It is documented here in the shared section to avoid duplication;
 every surface section above also states the default.
 
 `max_total` has no service-imposed maximum. Both surfaces accept any value up
@@ -4120,6 +4556,17 @@ at that value delivers the whole matching population and ends with
 rejected: the CLI reports the `--max-total` flag value out of range, and MCP
 returns a `<tool>: invalid arguments: …` tool error (for example
 `recall_query: invalid arguments: …`).
+
+For the Topic reads the same holds for `k` and `max_total` alike, and the
+refusal is a tier 1 error with each surface's own text, which tier 1's
+exemption from parity allows. The CLI's is the flag parse text
+`recall: topic list: invalid value for flag --k` (or `--max-total`, and for
+`get` and `owners` their own command name). MCP's is the schema text
+`recall_topic_list: invalid arguments: k: not a signed 64-bit integer`
+(`max_total` likewise), which names the property and quotes no value. The
+range texts of a value that does parse are tier 5 and the same on both
+surfaces: `k: must be >= 1 (got <n>)`, `k: must be <= 1000 (got <n>)` and
+`max_total: must be >= 1 (got <n>)`.
 
 No result is silently dropped: a chain ends either with every matching result
 delivered or with `more_beyond_budget: true` (see
@@ -4145,16 +4592,28 @@ issuing operation's normalized parameters and its position in the chain:
 - **Membership reads:** the poster ID or conversation reference, `k`,
   `max_total`, the last delivered conversation reference or poster ID and
   the running count of entries delivered so far.
+- **Topic reads:** the operation's tag (`topic_get`, `topic_list` or
+  `topic_owners`), the caller it is bound to (see
+  [Cursor binding](#cursor-binding)), `k`, `max_total`, the running count of
+  results delivered so far and the position of the last one: for `get`, the
+  Topic's owner-local number and the last value's position; for `list`, the
+  last folded display key; for `owners`, the last owner identity. It holds
+  only the caller's own data, never an internal row ID, a value number, a
+  request id or the admin secret.
 
 The cursor is cross-surface: a cursor obtained from a CLI response resumes
 the same operation via its MCP tool, and vice versa (`recall query` and
 `recall_query`; `recall poster list` and `recall_poster_list`;
 `recall poster lookup` and `recall_poster_lookup`;
 `recall poster conversations` and `recall_poster_conversations`;
-`recall conversation members` and `recall_conversation_members`). It resumes
-only the operation that issued it (see [Cursor binding](#cursor-binding)).
+`recall conversation members` and `recall_conversation_members`;
+`recall topic get` and `recall_topic_get`, `recall topic list` and
+`recall_topic_list`, `recall topic owners` and `recall_topic_owners`). It
+resumes only the operation that issued it (see
+[Cursor binding](#cursor-binding)).
 
-The cursor survives service restarts (no server-side session).
+The cursor survives service restarts (no server-side session). A Topic cursor
+is stateless too.
 
 ### Cursor exclusivity
 
@@ -4181,6 +4640,21 @@ and `max_total`. The `--json` flag is presentation, and `--state-dir`,
 `--principal` and `--principal-env` are environment — they are allowed
 alongside `--cursor` and are never offenders.
 
+The Topic reads follow the same rule with their own fresh parameters: `key`
+(`get` only, the CLI positional), `k`, `max_total`, `owner` and `intent`. A
+parameter counts as supplied whenever it is given, an empty value included.
+Exclusivity is the first tier 5 check, made before the cursor is looked at,
+and it names every offender by its MCP name, in documented order, on both
+surfaces, `--cursor` or not:
+
+```
+cursor is exclusive with fresh-query parameters; remove: k, max_total
+```
+
+It is printed after `recall: ` on the CLI and bare on MCP. Only the cursor
+and the environment flags are allowed together, and admin continuing its own
+chain gives no `owner`: the cursor already names the target.
+
 ### Malformed or version-mismatched cursor
 
 A cursor that cannot be decoded, that carries a version byte the current
@@ -4201,6 +4675,19 @@ The reasons are `malformed base64`, `missing version byte`,
 poster list, the poster lookup and the membership reads only,
 `invalid payload` (a payload no page of that operation could have issued). None of these rejections is recorded in `invocation_log`.
 
+The Topic reads answer every cursor they cannot use with the one text
+
+```
+cursor: not valid for this call; re-issue the call without a cursor
+```
+
+(after `recall: ` on the CLI, bare on MCP, and the same bytes on both). Its
+causes are an empty cursor, a malformed one, one of another version, one that
+another operation issued (a message cursor included), another bot's cursor,
+and a bot's cursor presented by admin. It names none of them, so it says
+nothing about another bot. Topic cursor refusals write no `invocation_log`
+row.
+
 ### Cursor binding
 
 A cursor is valid only for the operation that issued it. Any other operation,
@@ -4212,8 +4699,32 @@ recall: --cursor: cursor: issued by a different operation; re-issue the query fr
 recall_poster_list: cursor: cursor: issued by a different operation; re-issue the query from page 1
 ```
 
+A Topic cursor presented to any operation but its own is refused the same
+way: the existing operations answer with the text above, the Topic reads with
+the Topic text.
+
 Every query cursor, whenever it was issued, resumes on `recall query` and
 `recall_query`. No message cursor carries visibility or caller identity.
+
+A Topic cursor is bound to the caller it was issued to, and carries only that
+caller's own data:
+
+- A bot's cursor carries the bot's identity and resumes only for that
+  identity. Another bot presenting it gets the Topic invalid-cursor text.
+- Admin's cursor carries an admin marker (a flag, never the admin secret) and,
+  on `get` and `list`, the target the admin named. `owners` cursors carry no
+  target. Admin continuing its chain gives only the cursor and gets the next
+  page of the carried target. Admin presenting a bot's cursor gets the Topic
+  invalid-cursor text, never the missing-owner refusal.
+- A bot presenting an admin's cursor gets `admin caller required`, even with
+  fresh parameters beside it. `owners` gives a non-admin that text for every
+  call.
+
+A cursor whose delivered count equals its `max_total` is valid for a Topic
+read: it answers an empty final page, with `more_beyond_budget` true exactly
+when results remain after its position. (A message cursor in that state is
+refused.) Every page of a chain is read from one snapshot of the database as
+of that page; see [Topics](#topics) for what a chain guarantees.
 
 ### Cursors while the embedder is down
 
@@ -4266,8 +4777,9 @@ versus a genuinely complete chain (the caller has everything):
 The field lands identically on both surfaces (CLI `--json` and MCP), because
 both marshal the operation's one page struct verbatim (`*core.Page` for
 queries, the poster page for the poster list, the lookup page for the poster
-lookup). In the CLI human table (`recall query`, `recall poster list` and
-`recall poster lookup`) a budget-exhausted terminal page
+lookup, and the get, list and owners pages of the Topic reads). In the CLI
+human table (`recall query`, `recall poster list`, `recall poster lookup`
+and the three Topic reads) a budget-exhausted terminal page
 prints a truthful trailer line —
 `--- delivery budget (max-total) reached; more matching results exist — raise
 --max-total to retrieve them` — where genuine completion prints

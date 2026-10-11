@@ -355,9 +355,9 @@ constant, never retyped. Examples use placeholders only.
 
 ## 7. The CLI binding
 
-`recall topic` is a command group with the subcommands `add` and `usage`,
-and each later operation joins at its place in the unknown-subcommand
-text's order. The binding (`cmd/recall/topic.go`)
+`recall topic` is a command group with the subcommands `add`, `get`, `list`,
+`usage` and `owners`, and each later operation joins at its place in the
+unknown-subcommand text's order. The binding (`cmd/recall/topic.go`)
 parses, calls core's state-directory forms and renders. It checks no
 identity, emptiness or well-formedness: every rule from tier 2 down is
 core's, so the CLI and MCP texts cannot differ. `recall topic` alone
@@ -463,6 +463,39 @@ computes every value fact, so the CLI and MCP agree on the same bytes.
 - **No signal handling.** The command installs no handler: an add killed
   mid-way leaves its lease to expire (§9).
 
+### The reads' flags
+
+`get`, `list` and `owners` share `--k`, `--max-total`, `--cursor`, `--owner`,
+`--intent` and `--json`; `get` also takes its one positional, the key. `owners`
+parses `--owner` only so that core refuses it (admin: `owner: not accepted by
+this operation`; anyone else: `admin caller required`, as owners is admin
+only). The binding decides nothing about them:
+
+- **Presence.** A flag counts as supplied whenever it is given
+  (`Changed`), `--cursor ""` and an empty key included, and core's presence
+  tracking does the rest: the defaults, the ranges, the cursor's validity and
+  exclusivity are core's, so both surfaces give the same texts.
+- **Integers.** `--k` and `--max-total` are signed 64-bit flags. A value that
+  does not parse as one (a fraction, text, or a magnitude past 64 bits) is
+  pflag's invalid-value error, worded `<command>: invalid value for flag --k`
+  (or `--max-total`): a tier-1 `cli_parse` text that names the flag and no
+  value. A value that parses reaches core whole, so the largest signed 64-bit
+  integer works and `k: must be >= 1 (got <n>)` and the other range texts are
+  tier 5, identical on both surfaces. MCP refuses the same input at its own
+  schema (§8): that difference is the tier-1 exemption from parity.
+- **Tables.** A successful page prints one of these shapes, each ending with
+  the pagination trailer `recall query` prints (`renderPaginationTrailer`).
+  `get`: the
+  `display key:` and `aliases:` lines, a `VALUE` column of Go-quoted values in
+  add order, or only `--- Topic not found` for a missing key (exit 0). `list`:
+  columns `DISPLAY KEY`, `ALIASES`, `VALUES`, a usage line, then the trailer.
+  `owners`: columns `OWNER` (as stored, not quoted), `TOPICS`, `VALUES`,
+  `BYTES`. An alias cell is Go-quoted, comma-separated, `-` when empty, as on
+  get's `aliases:` line. The exact forms are in
+  [surfaces.md](../reference/surfaces.md#recall-topic-get).
+- **`--json`.** The page's `core.EncodeTopicResult` bytes plus one newline,
+  as for add and usage (below).
+
 ### Parse texts and rendering
 
 No Topic parse text holds an argv token. The group replaces pflag's prose
@@ -470,7 +503,7 @@ with fixed texts that name the command, the defined flag where one is
 involved, and the problem class: an unknown flag (with the hint that a
 value beginning with `-` goes after `--`), a flag that needs a value, an
 invalid flag value, and unparsable flags. A command's positional maximum
-(zero for `usage`; `add` takes any number) gives `<command>: too many arguments`. A stray name
+(zero for `usage`, `list` and `owners`; one for `get`; `add` takes any number) gives `<command>: too many arguments`. A stray name
 under the group gives `topic: unknown subcommand (want one of: <names>)`,
 which lists the subcommands the group has, in the documented operation
 order, and never the name given, whether the parse otherwise succeeded or
@@ -479,7 +512,8 @@ met a flag error after the name. All of these are `cli_parse` rejections.
 Errors print as `recall: <text>` on stderr and exit 1, with nothing on
 stdout. Success prints the usage table (columns `USAGE`, `USED`, `LIMIT`;
 rows `topics`, `values`, `bytes`), or for add a `created: yes|no` line and a
-table (columns `POSITION`, `OUTCOME`, one row per call position), or with
+table (columns `POSITION`, `OUTCOME`, one row per call position), or a read's
+table (above), or with
 `--json` `core.EncodeTopicResult`'s bytes plus one newline, the text the
 matching MCP tool returns.
 
@@ -493,8 +527,9 @@ beside the unknown-name rule it runs ahead of.
 
 ## 8. The MCP binding
 
-`recall_topic_usage` is the MCP tool for the usage read, and
-`recall_topic_add` the one for an add. The binding
+`recall_topic_usage` is the MCP tool for the usage read, `recall_topic_add`
+the one for an add, and `recall_topic_get`, `recall_topic_list` and
+`recall_topic_owners` the ones for the three paged reads. The binding
 (`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
 the caller from the request header, calls the closure and renders. Like
 the CLI binding it checks no identity, emptiness or well-formedness:
@@ -505,14 +540,19 @@ every rule from tier 2 down is core's.
 The tool is registered through the canonical tool list (`toolNames`), the
 one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
 is appended after the message and poster tools, in operation order (usage,
-then add). Its description is
+add, get, list, owners). Its description is
 core's usage description (§6), byte for byte, and its input schema is
 hand-written: an object with `additionalProperties: false` and the string
 properties `owner` and `intent`, types only (no required, enum, length or
 format), in documented order. `recall_topic_add`'s description is core's add description, and its schema
 has `key` (string), `values` (array of strings), `owner` and `intent`
-(strings), in documented order and types only. The closures
-(`Deps.TopicUsage`, `Deps.TopicAdd`) are required like every other closure,
+(strings), in documented order and types only. `recall_topic_get` has `key`
+(string), `k` and `max_total` (integers), `cursor`, `owner` and `intent`
+(strings); `recall_topic_list` and `recall_topic_owners` have the same without
+`key`. Each description is core's, byte for byte (the `Topic*Description`
+helpers), the one the CLI's long help shows. The closures
+(`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicGet`, `Deps.TopicList`,
+`Deps.TopicOwners`) are required like every other closure,
 so an assembler that omits one fails at construction. The handler runs behind the same panic guard as every tool.
 
 A call runs in this order: the schema check, the raw decode, the caller
@@ -533,6 +573,13 @@ the per-call limit and every value rule are core's. A property is supplied whene
 is present, the empty string included; absent, empty or `null` arguments
 are the empty object.
 
+An integer property (`k`, `max_total`) is read from the number's own text,
+parsed exactly as a signed 64-bit integer, so the largest value arrives
+without the loss a float64 decode would cause and a fraction or an exponent
+(`1.0`, `1e3`) is not an integer. The schema check has already refused every
+number that is not one (below), so the closure receives only exact `int64`
+values with their supplied flags.
+
 The reason is parity. Core rejects the same bytes with the same tier-5
 error at the same position whichever surface carried them, and the CLI
 receives bytes unrepaired. `encoding/json` replaces both kinds of bad
@@ -544,18 +591,25 @@ different, valid one on MCP only.
 The schema check is the existing validator in a Topic mode: it decides
 each violation from the structure of the argument object, never from the
 schema library's prose, which can quote values. It reports one violation,
-in this choice order: documented properties in documented order for a
-wrong type, then unknown properties in object order. The texts are fixed
+in this choice order: documented properties in documented order, each for a
+wrong type and then, for an integer property, for a number that is not a
+signed 64-bit integer, then unknown properties in object order. The texts are fixed
 and name a property and a violation class, never a value:
 
 - `recall_topic_usage: invalid arguments: <property>: wrong type (want string)`
-  (for an array property, `want array of string`)
+  (for an array property, `want array of string`; for `k` and `max_total`,
+  `want integer`)
+- `recall_topic_list: invalid arguments: k: not a signed 64-bit integer`
+  (`max_total` likewise; get and owners as their own tool)
 - `recall_topic_usage: invalid arguments: "<property>": unknown property`
   (the name quoted, as it is a caller's spelling)
 - `recall_topic_usage: invalid arguments: arguments must be a JSON object`
 
 These are tier 1: they belong to the binding, not the catalogue, and no
-closure runs on one. They are `mcp_schema` rejections; the row keeps the
+closure runs on one. The integer text is the MCP half of the reads' tier-1
+exemption from parity: the CLI refuses the same input at flag parsing with its
+own text (§7), and an integer that is in range but outside a rule's range is
+tier 5 and the same on both. They are `mcp_schema` rejections; the row keeps the
 argument object's property names in object order and replaces every value
 with `core.CallerPlaceholder`, or is the placeholder alone when the
 arguments are not an object. A Topic tool has no handler-stage raise site
@@ -571,7 +625,12 @@ tool error, with no tool-name prefix and no request id, so it is the
 text the CLI prints after `recall: `. An error that is not a Topic error
 renders as `database unavailable`, never with its own prose. A success is
 `core.EncodeTopicResult`'s bytes as the one text content, beside the same
-result as structured content.
+result as structured content. The structured content is those bytes
+themselves (a `json.RawMessage`), not the result value: the SDK marshals a
+value with HTML escaping, which would turn a get value holding `<`, `>` or `&`
+into something other than the text. So for every Topic tool the text equals
+the CLI's `--json` output minus its final newline, and the structured content
+decodes to the same value.
 
 ### The request-end tie
 
@@ -588,14 +647,20 @@ a POST sets it to a fresh random token and records the request context under
 it until the handler returns. `cancelOnRequestEnd` wraps the Topic write
 handlers, reads the token from the request's header map and ties the call
 context to the recorded one. A client header can neither trigger nor suppress
-the tie. Every other tool, `recall_topic_usage` included, is untouched, and a
-call that arrives with no token (an in-memory transport) is not tied.
+the tie. Every other tool is untouched, and a
+call that arrives with no token (an in-memory transport) is not tied. The
+reads (`recall_topic_usage`, `recall_topic_get`, `recall_topic_list` and
+`recall_topic_owners`) are not Topic write tools: they change nothing and
+hold no lease, so a dropped request leaves nothing to abandon, and they are
+not in `topicWriteToolNames`.
 
 The `recall mcp-stdio` bridge cancels its forwarded call when its client
 closes stdin, and a killed bridge drops its HTTP connection, which this tie
 notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`) after
 serve dies mid-call: the earlier attempt may or may not have taken effect, so
-its caller gets the bridge's unavailable tool error. Reads keep the one retry.
+its caller gets the bridge's unavailable tool error. Reads, the three paged
+Topic reads included, keep the one retry: repeating a read is safe, and a
+cursor is stateless, so the retried page is the same page.
 
 ### Classification and the snapshot
 
@@ -609,8 +674,9 @@ same state; the difference is when a change is seen.
 
 ### Availability
 
-Serve builds each Topic closure (`buildTopicUsageClosure` and
-`buildTopicAddClosure`, beside the query closure) with the store, the start-time deployment, the Topics snapshot
+Serve builds each Topic closure (`buildTopicUsageClosure`,
+`buildTopicAddClosure`, `buildTopicGetClosure`, `buildTopicListClosure` and
+`buildTopicOwnersClosure`, beside the query closure) with the store, the start-time deployment, the Topics snapshot
 and the database probe, and nothing else. It never attaches the message
 availability gate, the ingest gate or the embedder gate (§4). With the
 database probe down every Topic call gets exactly `database unavailable`;
@@ -1063,6 +1129,11 @@ its sleep seam, which a test replaces beside the clock.
   standard input, NUL splitting and the add table; the table and `--json` renderings, the
   errors on stderr with nothing on stdout, the fixed parse texts, the
   group help and the absent disabled-mode warning.
+- **`cmd/recall/topic_read_test.go`**: the `get`, `list` and `owners`
+  bindings: the three tables and `--json`, the paging flags counting as
+  supplied whenever given (an empty `--cursor` included), the tier-1
+  invalid-value text for an integer past 64 bits and the largest value
+  accepted, the positional rules, and the help being the tool description.
 - **`cmd/recall/topic_order_test.go`**: the pre-tier-2 order (the first
   error wins, an unreadable `--values-file` included), that an edit to `topics.yaml` shows on the next call, and
   the state directory's effects (latch unset, no database created).
@@ -1074,38 +1145,54 @@ its sleep seam, which a test replaces beside the clock.
 - **`internal/mcp/topics_add_test.go`**: `recall_topic_add`'s schema and
   description, the array-of-strings decoding byte for byte, the wrong-type
   text for `values`, success JSON, and the caller header over HTTP.
+- **`internal/mcp/topics_read_test.go`**: `recall_topic_get`, `_list` and
+  `_owners`: the advertised schemas and descriptions, the integer schema texts
+  (wrong type, fraction, exponent, out of range), the extreme `int64` values
+  reaching the closure exactly, raw decoding of `key`, `cursor`, `owner` and
+  `intent`, and the rendering: text equal to core's encoding with `<`, `>` and
+  `&` literal, and structured content built from those bytes.
 - **`internal/mcp/topics_schema_test.go`** and the `internal/mcp`
   registration, enforcement, recording and panic tests: the advertised
   schema and description, the schema texts and their choice order, the
   raw decoding byte for byte, bare rendering, the redacted `mcp_schema`
   rows and the absent `mcp_handler` rows, the tool list's order and the
   panic guard.
-- **`cmd/recall/serve_topic_closure_test.go`**: serve's closures over a
-  real store with only the database probe bound, and the stdio bridge's
-  tool list in `cmd/recall/mcpstdio_protocol_test.go`.
+- **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the three
+  read closures included, over a real store with only the database probe
+  bound, and the stdio bridge's tool list in
+  `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
   real binary and the served tool, in an enforced deployment and in every
   other state; that every refusal cause returns the same bytes; that
-  message-visibility settings change no outcome; and the admin secret as
-  an owner and across a rotation.
+  message-visibility settings change no outcome; the admin secret as
+  an owner and across a rotation; and the three reads joining each roster
+  entry's row (the same refusal as usage, and `admin caller required` from
+  owners and from `owner` for an accepted bot).
 - **`test/acceptance/topics_parity_test.go`**: the usage figures, the
   `--help` text against the tool description and the advertised schema,
   raw owner decoding, the stdio bridge's tool list, and that Topic calls
   are served while queries are not, over serve's Streamable HTTP and the
-  stdio bridge as well as the CLI; and the add rows (identical results and
+  stdio bridge as well as the CLI; the add rows (identical results and
   errors on both surfaces, the oversize and lowered-cap refusals, and the
-  flag-before-positionals order).
+  flag-before-positionals order); and the read rows (get found, missing and a
+  middle page, list, owners, each with an `intent`, and an unreadable
+  database).
 - **`test/acceptance/topics_keys_values_test.go`**: key folding and the
   accent pair, the key and value rule texts, values kept byte for byte, invalid
   UTF-8 and unpaired surrogates over MCP matching the CLI, the input forms
   (arguments, file, standard input), the table and `--json`, durability across
   restarts, a killed serve, a connector cycle, edit and delete propagation and a
-  completed model upgrade, and that message search never sees a Topic.
+  completed model upgrade, and that message search never sees a Topic; and the
+  read-back groups, where get returns every value byte for byte in add order,
+  the display key is the creating add's written form, list is in folded key
+  order, and a staged add shows nowhere until it publishes.
 - **`test/acceptance/topics_caps_test.go`**: the Topic, value and storage caps
   at the cap, a lowered cap deleting nothing, lowered size caps, the caps read
   from the file only, the per-call limit with its true total and just under it
   on every transport, the embedding bound after the caps change, and concurrent
-  adds never passing a cap.
+  adds never passing a cap; and get and list delivering everything, to the bot
+  and to admin naming it, over caps lowered below what is stored (a read never
+  checks a cap).
 - **`test/acceptance/topics_bulk_test.go`**: staged adds across processes: an
   add just over the threshold giving the results of a smaller one on both
   surfaces; a killed CLI add leaving nothing visible and the owner's writes
@@ -1115,20 +1202,38 @@ its sleep seam, which a test replaces beside the clock.
   value. Every process records its transactions (`RECALL_TOPIC_TX_LOG`); the
   250 ms hold is recorded, not asserted.
 - **`test/acceptance/topics_admin_test.go`**: an admin add acting on the
-  target alone and counting against its caps, and an add to an unknown
-  well-formed target creating the Topic under it.
+  target alone and counting against its caps, an add to an unknown
+  well-formed target creating the Topic under it, and admin's reads: get and
+  list naming a bot give that bot's own result, owners lists the owners that
+  hold a Topic in identity order, a chain continues from its cursor alone, and
+  an unknown well-formed target reads as a bot with no Topics.
+- **`test/acceptance/topics_pagination_test.go`**: the pagination contract
+  of the three reads over the real binaries, every page compared across the
+  surfaces: the default page and whole chains, the largest page, budgets
+  ending a chain, additions between pages, and a cursor serving only the
+  caller it was issued to. Populations come from
+  `testkit/topic_read_fixture.go`.
+- **`test/acceptance/cross_surface_cursor_test.go`**: the Topic cursors'
+  hand-off between surfaces page by page in both directions, their survival
+  across a serve restart, and the Topic operations as issuers and targets in
+  the operation-binding table (§17).
 - **`test/acceptance/topics_isolation_test.go`**: the isolation script over
-  the real binaries.
+  the real binaries, its get and list chains included.
 - **`test/acceptance/invocation_log_cli_rows_test.go`**,
   **`mcp_invocation_log_test.go`**, **`mcp_stdio_dispatch_test.go`**,
   **`mcp_stdio_test.go`** and **`secrets_never_exposed_test.go`**: the
   Topic rows of the rejection records, the bridge's no-declaration
-  refusal row, the stdio dispatch and the never-exposed sweep.
+  refusal row, the stdio dispatch and the never-exposed sweep, which
+  follows each accepted read through its cursors and sweeps every token and
+  its decoded payload.
 - **`testkit/topic_read_order_test.go`**: the read-order keys fold to their
   stated order and agree with the key pipeline, and the owner identities are
   well formed, distinct and bytewise ordered.
 - **`testkit/topicrunner_test.go`**: the Topic runners' MCP argument
   mapping and the cross-surface equivalence check.
+- **`testkit/topic_read_fixture.go`**: the populations the read suites seed
+  (sizes derived from core's `DefaultK` and `MaxK`); it is a helper file and
+  has no test of its own.
 - **`testkit/topic_launch.go`**: every Topic process testkit launches writes
   `RECALL_TOPIC_TX_LOG`, and the launching test's cleanup checks the merged
   record against the row budget, the vector limits and the 150 ms spacing.
@@ -1245,7 +1350,8 @@ staged write leaves it untouched and stays invisible to owners as to the others.
 A page holds at most the lesser of `k` and the budget still left
 (`max_total` less the delivered count), and the default budget is the largest
 signed 64-bit integer, so arithmetic never overflows and a default chain
-delivers everything. Each read takes one row more than its limit to learn
+delivers everything. A `k` or `max_total` beyond 64 bits never reaches core:
+each surface refuses it at tier 1 with its own text (§7, §8). Each read takes one row more than its limit to learn
 whether items remain. `has_more` is true when items remain and the budget
 allows another page; `more_beyond_budget` is true when items remain and the
 budget is spent. A Topic cursor whose delivered count equals its `max_total` is

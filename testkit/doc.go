@@ -517,6 +517,18 @@
 // Topic requests with Topic and TopicOn, usable with roster callers and
 // Admin.
 //
+// The read operations (get, list, owners; Epic 7) add rows to the same
+// tables, paging fields to TopicRequest (K, MaxTotal and Cursor, each a
+// presence-tracked pointer made with TopicKArg, TopicMaxTotalArg and
+// TopicCursorArg) and decoded pages to TopicResult (Get, List, Owners,
+// NextCursor). An MCP success must also carry structured content that
+// decodes to the same value as its text, which the runner checks.
+// MatrixDeployment.TopicPages runs a paged request as a chain, replaying
+// each page's cursor on the surface the page's index selects (so a chain
+// can alternate surfaces, or resume where it was started) under a page
+// bound; TopicPageItems and TopicChainItems flatten pages into comparable
+// strings.
+//
 // # The fake Slack Web API and run-time tokens
 //
 // The fake Slack Web API (SR-18.4) is the leaf package

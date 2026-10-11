@@ -1,10 +1,12 @@
 package acceptance
 
-// Admin Topic writes over the real binaries (Topics SRD SR-1.4 part, AD-2
-// add, AD-5; Epic 6b): `recall topic add` as a one-shot CLI child and
-// recall_topic_add over a real `recall serve`, the admin secret generated at
-// run time and declared only through testkit.CallerEnv (MatrixDeployment.Admin).
-// Later Epics add the admin rows of remove, delete, alias and merge here.
+// Admin Topic writes and reads over the real binaries (Topics SRD SR-1.4
+// part, AD-2 add, AD-5; Epic 6b; SR-1.5, SR-9.4, AD-1, AD-3, AD-4, AD-6 for
+// the reads): `recall topic add`, `get`, `list` and `owners` as one-shot CLI
+// children and the recall_topic_ tools over a real `recall serve`, the admin
+// secret generated at run time and declared only through testkit.CallerEnv
+// (MatrixDeployment.Admin). Later Epics add the admin rows of remove, delete,
+// alias and merge here.
 //
 //   - TestTopicAdmin_AddActsOnTheTargetOnly (AD-2): an admin add with `owner`
 //     naming bot A creates and appends in bot A's Topics alone (bot B's, which
@@ -17,7 +19,19 @@ package acceptance
 //     identity; admin's usage read with the same `owner` shows it, a second
 //     add finds it, and bot A's figures are unchanged.
 //
-// Each case runs once per surface, on its own deployment (a state-changing
+//   - TestTopicAdmin_Reads (AD-1, AD-3, AD-4, AD-5, AD-6): over a seeded
+//     deployment, admin's get and list with `owner` give exactly the result
+//     the target's own identical call gives (its items, flags and cursor presence) and none
+//     of another bot's; owners lists exactly the owners holding a Topic,
+//     bytewise sorted, each row equal to that bot's usage, an owner with
+//     nothing absent; a fresh get or list naming no owner or a malformed one
+//     is refused; a chain continues from its cursor alone and is refused with
+//     `owner` beside it; owners refuses `owner` of any kind; an unknown
+//     well-formed target reads as a bot with no Topics; and no refusal or
+//     read of a target echoes its text. The reads change nothing, so one
+//     deployment serves every row, each on both surfaces.
+//
+// Each write case runs once per surface, on its own deployment (a state-changing
 // add run on both surfaces of one deployment would find the first call's
 // Topic). The CLI deployment is never started as a server.
 //
@@ -26,7 +40,10 @@ package acceptance
 // redaction of the admin secret (secrets_never_exposed_test.go).
 
 import (
+	"bytes"
 	"context"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -153,4 +170,196 @@ func TestTopicAdmin_AddToUnknownTarget(t *testing.T) {
 			tg.usage(t, ctx, topicUsageReq(), botA, aFigures)
 		})
 	}
+}
+
+// taReadEnv is a seeded deployment of two bots and admin.
+type taReadEnv struct {
+	d          *testkit.MatrixDeployment
+	tg         topicTarget
+	admin      testkit.SurfaceCaller
+	botA, botB testkit.SurfaceCaller
+	setA, setB testkit.TopicOwnerSeed
+}
+
+// taStartReads seeds bot A with Topics and values under the placeholder key
+// and bot B with Topics alone, then serves.
+func taStartReads(t *testing.T) *taReadEnv {
+	t.Helper()
+	n := testkit.TopicReadChainSize()
+	e := &taReadEnv{
+		setA: testkit.TopicOwnerSeed{Owner: testkit.TopicUsageBotOne.Owner, Seeds: append(testkit.TopicReadTopicSeeds(n), testkit.TopicReadValueSeeds(testkit.TopicKeyPlaceholder, n)...)},
+		setB: testkit.TopicOwnerSeed{Owner: testkit.TopicUsageBotTwo.Owner, Seeds: testkit.TopicReadTopicSeeds(2)},
+	}
+	e.d = testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	e.d.SeedTopics(t, testkit.TopicsConfigDefaults(), e.setA, e.setB)
+	e.d.Start(t)
+	e.tg = matrixTopicTarget(e.d)
+	e.admin = e.d.Admin()
+	e.botA, e.botB = testkit.CallerLiteral(e.setA.Owner), testkit.CallerLiteral(e.setB.Owner)
+	return e
+}
+
+// taNamed is op's first-page request naming owner.
+func taNamed(op testkit.TopicOp, owner string, k int64) testkit.TopicRequest {
+	req := pgFirst(op)
+	req.Owner = testkit.TopicOwnerArg(owner)
+	if k > 0 {
+		req.K = testkit.TopicKArg(k)
+	}
+	return req
+}
+
+// taSamePage reports whether a and b are the same page but for the cursor,
+// which holds the admin marker and target in one and the owner in the other.
+func taSamePage(a, b testkit.TopicResult) bool {
+	aMore, aBeyond := a.TopicPageMeta()
+	bMore, bBeyond := b.TopicPageMeta()
+	return slices.Equal(testkit.TopicPageItems(a), testkit.TopicPageItems(b)) &&
+		aMore == bMore && aBeyond == bBeyond && (a.NextCursor() == "") == (b.NextCursor() == "")
+}
+
+// taRequireNoEcho requires no output, stderr or error text of rs to hold text.
+func taRequireNoEcho(t *testing.T, text string, rs map[string]testkit.TopicResult) {
+	t.Helper()
+	for surface, r := range rs {
+		if bytes.Contains(r.Output, []byte(text)) || strings.Contains(r.ErrorText, text) {
+			t.Errorf("%s: the %s call echoes the target it named: output %q, error %q", surface, r.Op, r.Output, r.ErrorText)
+		}
+	}
+}
+
+func TestTopicAdmin_Reads(t *testing.T) {
+	t.Parallel()
+	e := taStartReads(t)
+	target := topicFreshOwner(t)
+
+	t.Run("get and list act on the target only", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList} {
+			asAdmin := e.tg.results(t, ctx, taNamed(op, e.setA.Owner, 0), e.admin)
+			own := e.tg.results(t, ctx, pgFirst(op), e.botA)
+			for surface, r := range asAdmin {
+				if r.Rejected() || len(testkit.TopicPageItems(r)) == 0 {
+					t.Fatalf("%s %s naming bot A: rejected %v (%q) or empty", surface, op, r.Rejected(), r.ErrorText)
+				}
+				if !taSamePage(r, own[surface]) {
+					t.Errorf("%s %s naming bot A differs from bot A's own call", surface, op)
+				}
+			}
+			if err := testkit.CheckTopicEquivalence(asAdmin); err != nil {
+				t.Errorf("%s naming bot A: %v", op, err)
+			}
+			// Bot B's Topics are not bot A's: B has no placeholder values, and
+			// its list holds none of A's items beyond the keys they share.
+			other := e.tg.results(t, ctx, taNamed(op, e.setB.Owner, 0), e.admin)
+			ownB := e.tg.results(t, ctx, pgFirst(op), e.botB)
+			for surface, r := range other {
+				if !taSamePage(r, ownB[surface]) {
+					t.Errorf("%s %s naming bot B differs from bot B's own call", surface, op)
+				}
+				if taSamePage(r, asAdmin[surface]) {
+					t.Errorf("%s %s naming bot B gives bot A's output", surface, op)
+				}
+			}
+		}
+	})
+
+	t.Run("owners lists every owner of a Topic, sorted, matching usage", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		results := e.tg.results(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpOwners}, e.admin)
+		if err := testkit.CheckTopicEquivalence(results); err != nil {
+			t.Error(err)
+		}
+		for surface, r := range results {
+			if r.Rejected() {
+				t.Fatalf("%s owners: %q", surface, r.ErrorText)
+			}
+			if got, want := testkit.TopicPageItems(r), testkit.TopicReadOwnerItems(e.setA, e.setB); !slices.Equal(got, want) {
+				t.Errorf("%s owners: %q, want exactly bot A and bot B, bytewise sorted: %q", surface, got, want)
+			}
+			rows := r.Owners.Results
+			if !slices.IsSortedFunc(rows, func(a, b core.TopicOwnerRow) int { return strings.Compare(a.Owner, b.Owner) }) {
+				t.Errorf("%s owners: rows are not sorted bytewise: %+v", surface, rows)
+			}
+			for _, row := range rows {
+				c := e.botA
+				if row.Owner == e.setB.Owner {
+					c = e.botB
+				}
+				u := e.tg.results(t, ctx, topicUsageReq(), c)[surface].Usage
+				if u == nil || u.TopicsUsed != row.Topics || u.ValuesUsed != row.ValuesUsed || u.BytesUsed != row.BytesUsed {
+					t.Errorf("%s owners: row %+v differs from that bot's usage %+v", surface, row, u)
+				}
+			}
+			if slices.ContainsFunc(rows, func(row core.TopicOwnerRow) bool { return row.Owner == target }) {
+				t.Errorf("%s owners lists an owner holding no Topic", surface)
+			}
+		}
+	})
+
+	t.Run("a fresh get or list names a valid owner", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList} {
+			e.tg.refusal(t, ctx, pgFirst(op), e.admin, core.TopicTextOwnerRequired)
+			e.tg.refusal(t, ctx, taNamed(op, testkit.CallerMalformedPosterID, 0), e.admin, core.TopicTextOwnerMalformed)
+		}
+	})
+
+	t.Run("a chain continues from its cursor alone", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList} {
+			for _, surface := range pgSurfaces {
+				viaAdmin := e.d.TopicPages(t, ctx, taNamed(op, e.setA.Owner, 0), e.admin, 0, surface)
+				viaBot := e.d.TopicPages(t, ctx, pgFirst(op), e.botA, 0, surface)
+				if len(viaAdmin) < 3 || len(viaAdmin) != len(viaBot) {
+					t.Fatalf("%s %s: %d pages via admin and %d via the bot; want equal chains of several pages", surface, op, len(viaAdmin), len(viaBot))
+				}
+				for i := range viaAdmin {
+					if !taSamePage(viaAdmin[i], viaBot[i]) {
+						t.Errorf("%s %s page %d: admin's continuation differs from the bot's", surface, op, i+1)
+					}
+				}
+				// `owner` beside the cursor is the offender.
+				beside := testkit.TopicRequest{Op: op, Owner: testkit.TopicOwnerArg(e.setA.Owner), Cursor: testkit.TopicCursorArg(viaAdmin[0].NextCursor())}
+				e.tg.refusal(t, ctx, beside, e.admin, core.TopicCursorExclusiveError([]string{"owner"}).Error())
+			}
+		}
+	})
+
+	t.Run("owners accepts no owner", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for _, owner := range []string{testkit.CallerMalformedPosterID, e.setA.Owner, target, ""} {
+			e.tg.refusal(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpOwners, Owner: testkit.TopicOwnerArg(owner)}, e.admin, core.TopicTextOwnerNotAccepted)
+		}
+	})
+
+	t.Run("an unknown target is a bot with no Topics", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for surface, r := range e.tg.results(t, ctx, taNamed(testkit.TopicOpGet, target, 0), e.admin) {
+			if r.Rejected() || r.Get == nil || r.Get.Found || len(r.Get.Results) != 0 || r.Get.HasMore {
+				t.Errorf("%s get: rejected %v (%q), result %+v; want not found", surface, r.Rejected(), r.ErrorText, r.Get)
+			}
+		}
+		for surface, r := range e.tg.results(t, ctx, taNamed(testkit.TopicOpList, target, 0), e.admin) {
+			if want := topicUsageAfter(e.tg.caps); r.Rejected() || r.List == nil || len(r.List.Results) != 0 || r.List.HasMore || r.List.Usage != want {
+				t.Errorf("%s list: rejected %v (%q), result %+v; want an empty page with usage %+v", surface, r.Rejected(), r.ErrorText, r.List, want)
+			}
+		}
+	})
+
+	t.Run("no call echoes its target", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for _, text := range []string{target, testkit.CallerMalformedPosterID} {
+			for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+				taRequireNoEcho(t, text, e.tg.results(t, ctx, testkit.TopicRequest{Op: op, Owner: testkit.TopicOwnerArg(text), Key: pgFirst(op).Key}, e.admin))
+			}
+		}
+	})
 }

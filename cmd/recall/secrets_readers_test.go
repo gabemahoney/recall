@@ -19,7 +19,7 @@ package main
 //   - Connector deployment (Epic 10's connector fixture over instance
 //     data): the readers, `query` (browse, --json, lexical), `annotate`,
 //     `status` (table and --json), the membership reads `poster
-//     conversations` and `conversation members`, `topic usage` and `topic add`
+//     conversations` and `conversation members`, `topic usage`, `topic add`, `topic get`, `topic list` and `topic owners`
 //     (table and --json, refused as tier 3 when undeclared), write exactly one line,
 //     `recall: <fixed message>`, ahead of their unchanged stderr, so the
 //     read comes before the access gate's or the admin gate's refusal
@@ -41,7 +41,7 @@ package main
 //     fixed line first, then their unchanged config-error refusal, with
 //     the refusal's exit code and empty stdout; `annotate` (admin only,
 //     b.hat) writes it ahead of its unchanged "admin caller required"
-//     refusal; `topic usage` and `topic add` (table and --json) write it ahead of
+//     refusal; `topic usage`, `topic add` and the three reads (table and --json) write it ahead of
 //     their tier-3 refusal.
 //   - Open mode (a loaded legacy corpus, no connectors.yaml): with a
 //     rejected file (default location and override), an insecure file
@@ -201,12 +201,34 @@ func topicAddArgsSR() []string {
 	return append(testkit.TopicCommand(testkit.TopicOpAdd), testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst)
 }
 
+// topicReadArgsSR is `topic get <key>`, `topic list` or `topic owners`, a
+// fresh slice each call.
+func topicReadArgsSR(op testkit.TopicOp) []string {
+	args := testkit.TopicCommand(op)
+	if op == testkit.TopicOpGet {
+		args = append(args, testkit.TopicKeyPlaceholder)
+	}
+	return args
+}
+
+// topicReadRowsSR are the read commands' rows, table and --json: undeclared,
+// so each is the tier-3 refusal.
+func topicReadRowsSR() []invocationSR {
+	var rows []invocationSR
+	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+		name := strings.Join(testkit.TopicCommand(op), " ")
+		rows = append(rows, invocationSR{name, topicReadArgsSR(op)},
+			invocationSR{name + " json", append(topicReadArgsSR(op), testkit.TopicJSONFlag)})
+	}
+	return rows
+}
+
 // annotateTagSR is the tag the annotate invocations attach; generic.
 const annotateTagSR = "secrets-readers"
 
 // TestSecretsReaders_ConnectorDeployment: in a connector deployment
 // exactly query, annotate, status, poster conversations, conversation
-// members, topic usage and topic add react to a rejected or insecure secrets
+// members, topic usage, topic add and the topic reads react to a rejected or insecure secrets
 // file, each with one fixed line ahead of its unchanged output; poster
 // list, poster get, poster lookup and mcp-stdio start-up do not.
 func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
@@ -233,6 +255,7 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 		{"topic add", topicAddArgsSR()},
 		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 	}
+	readers = append(readers, topicReadRowsSR()...)
 	// statusSR names the readers whose stdout reports the admin-secret
 	// state, so it legitimately changes with the file.
 	statusSR := map[string]bool{"status": true, "status json": true}
@@ -324,6 +347,7 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 		{"topic add", topicAddArgsSR()},
 		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 	}
+	topics = append(topics, topicReadRowsSR()...)
 	// Undeclared, so the admin gate's refusal rather than the config
 	// error's: annotate, admin only (b.hat).
 	operators := []invocationSR{
@@ -467,6 +491,9 @@ func TestSecretsReaders_OpenModeByteIdentical(t *testing.T) {
 		{"topic usage json", append(topicUsageArgsSR(), testkit.TopicJSONFlag)},
 		{"topic add", topicAddArgsSR()},
 		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
+		{"topic get", topicReadArgsSR(testkit.TopicOpGet)},
+		{"topic list", topicReadArgsSR(testkit.TopicOpList)},
+		{"topic owners", topicReadArgsSR(testkit.TopicOpOwners)},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
 	}
 	base := baselineSR(t, h.StateDir, invs)

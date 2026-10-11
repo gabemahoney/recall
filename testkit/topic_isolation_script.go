@@ -38,6 +38,21 @@ package testkit
 // stage in staging (TopicStagedWrite) before the next read, identically in
 // both runs, so a read sees a settled owner.
 //
+// # The read steps (get and list)
+//
+// A chain step reads a get or a list at its own k and follows every cursor to
+// the end: each page's whole response, cursor bytes included, joins the
+// transcript, so a counter shared across owners (a Topic number in a cursor,
+// say) that differs once bot B's data is there fails the comparison, and the
+// items the pages deliver, concatenated, must be the step's WantItems in
+// order. A get of a missing key is a chain step of one page. Owners is
+// cross-owner by definition and is not in bot A's script.
+//
+// Bot B's data holds the same keys with the same values, more Topics and
+// values than bot A's, and Topics whose folded keys sort before, between and
+// after bot A's, so a read that reaches another owner's rows delivers an item
+// or a cursor position bot A's responses cannot hold.
+//
 // Values are the placeholders of topic_add_fixture.go, never a real person's
 // text (REQ-0).
 
@@ -52,6 +67,12 @@ const (
 	TopicIsolationAdd TopicIsolationOp = iota + 1
 	// TopicIsolationUsage reads the caller's usage.
 	TopicIsolationUsage
+	// TopicIsolationGetChain reads the Topic of Key at page size K and
+	// follows every cursor.
+	TopicIsolationGetChain
+	// TopicIsolationListChain lists the caller's Topics at page size K and
+	// follows every cursor.
+	TopicIsolationListChain
 )
 
 // TopicIsolationStep is one request and the response it must get.
@@ -75,6 +96,14 @@ type TopicIsolationStep struct {
 
 	// Usage: the counts of Topics and values the caller must read.
 	WantTopics, WantValues int64
+
+	// Chains: the page size, the pages the chain must take, whether a get
+	// finds its Topic, and the items the pages deliver together, in order
+	// (a get's values; a list's rows as TopicListItem renders them).
+	K         int64
+	WantPages int
+	WantFound bool
+	WantItems []string
 }
 
 // The values and keys of the script, named by role.
@@ -86,7 +115,15 @@ var (
 	isoValue5 = TopicAddValueOfSize(1, TopicStoreValueMinSize)
 	isoValue6 = TopicAddValueOfSize(2, TopicStoreValueMinSize)
 	isoValue7 = TopicAddValueOfSize(3, TopicStoreValueMinSize)
+
+	// isoKeyBefore and isoKeyAfter are bot B's keys whose folded forms sort
+	// before and after every key of bot A's.
+	isoKeyBefore = "Example Aardvark"
+	isoKeyAfter  = "Example Zebra"
 )
+
+// isoGetK is the get chain's page size: four pages over bot A's values.
+func isoGetK() int64 { return int64((4 + TopicStoreOverThreshold + 3) / 4) }
 
 // isoCaps is a copy of the defaults with one cap set.
 func isoCaps(key string, n int64) *TopicsCaps {
@@ -97,8 +134,10 @@ func isoCaps(key string, n int64) *TopicsCaps {
 // TopicIsolationBotAScript is bot A's steps: a Topic created, appended to
 // (with an already-present value and a duplicate in the call), written through
 // a fold-equal key, a refusal at tier 5, two refusals at lowered caps, and a
-// usage read after each write, and last a staged add (Epic 6b). Bot A ends
-// with one Topic and 4 + TopicStoreOverThreshold values.
+// usage read after each write, a staged add (Epic 6b), two more Topics, and
+// last the reads: a get chain over the multi-page Topic, a get of a missing
+// key and a list chain at one Topic a page. Bot A ends with three Topics and
+// 6 + TopicStoreOverThreshold values.
 func TopicIsolationBotAScript() []TopicIsolationStep {
 	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
 	capKeys := TopicAddCapKeys()
@@ -126,7 +165,33 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 			Items:        isoStagedItems(),
 			WantOutcomes: isoStagedOutcomes()},
 		{Name: "usage after the staged add", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4 + TopicStoreOverThreshold},
+		{Name: "a second Topic, a value bot B holds too", Op: TopicIsolationAdd, Key: capKeys[1], Items: [][]byte{isoValue1},
+			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+		{Name: "a third Topic", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
+			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+		{Name: "usage after three Topics", Op: TopicIsolationUsage, WantTopics: 3, WantValues: 6 + TopicStoreOverThreshold},
+		{Name: "get chain over the multi-page Topic", Op: TopicIsolationGetChain, Key: keyFold, K: isoGetK(),
+			WantPages: 4, WantFound: true, WantItems: isoAValues()},
+		{Name: "get of a missing key", Op: TopicIsolationGetChain, Key: TopicAddKeys(1)[0], K: isoGetK(),
+			WantPages: 1},
+		{Name: "list chain, one Topic a page", Op: TopicIsolationListChain, K: 1, WantPages: 3,
+			WantItems: []string{
+				TopicListItem(capKeys[1], nil, 1),
+				TopicListItem(keyA, nil, 4+TopicStoreOverThreshold),
+				TopicListItem(capKeys[2], nil, 1),
+			}},
 	}
+}
+
+// isoAValues is bot A's values under its Topic, in add order: the four
+// written one by one, then the staged call's, the already-present first
+// skipped.
+func isoAValues() []string {
+	out := []string{string(isoValue1), string(isoValue2), string(isoValue3), string(isoValue4)}
+	for _, v := range TopicStoreBulkValues(TopicStoreOverThreshold) {
+		out = append(out, string(v))
+	}
+	return out
 }
 
 // isoStagedItems is the staged step's items: bot A's first value, already
@@ -148,8 +213,10 @@ func isoStagedOutcomes() []string {
 // TopicIsolationBotBScript is bot B's data: the key whose spelling folds equal
 // to bot A's, with bot A's first two values; bot A's own spelling of that key
 // with different values; another Topic holding one of the same values; and a
-// refusal at bot B's Topic cap (two Topics). Bot B ends with two Topics and
-// five values.
+// refusal at bot B's Topic cap (two Topics); then a staged add to bot A's
+// spelling, and Topics whose folded keys sort before, between and after bot
+// A's, one of them bot A's third key. Bot B ends with six Topics and
+// 11 + TopicStoreOverThreshold values: more of each than bot A.
 func TopicIsolationBotBScript() []TopicIsolationStep {
 	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
 	capKeys := TopicAddCapKeys()
@@ -162,6 +229,31 @@ func TopicIsolationBotBScript() []TopicIsolationStep {
 			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
 		{Name: "refused at bot B's Topic cap", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
 			Caps: isoCaps(TopicsConfigKeyMaxTopics, 2), WantRefusal: core.TopicCapTopicsError(2, 2)},
-		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 5},
+		{Name: "staged add to bot A's spelling, more values", Op: TopicIsolationAdd, Key: keyA, Items: isoBStagedItems(),
+			WantOutcomes: append(isoStagedOutcomes(), core.TopicOutcomeAdded)},
+		{Name: "a Topic sorting before bot A's", Op: TopicIsolationAdd, Key: isoKeyBefore, Items: [][]byte{isoValue1},
+			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+		{Name: "a Topic sorting between bot A's", Op: TopicIsolationAdd, Key: capKeys[0], Items: [][]byte{isoValue1, isoValue2},
+			WantCreated: true, WantOutcomes: isoAdded(2)},
+		{Name: "bot A's third key, another value", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
+			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+		{Name: "a Topic sorting after bot A's", Op: TopicIsolationAdd, Key: isoKeyAfter, Items: [][]byte{isoValue1},
+			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 6, WantValues: 11 + TopicStoreOverThreshold},
 	}
+}
+
+// isoBStagedItems is bot B's staged step: a value bot A holds, the staged
+// call's bulk and one more, none yet present in bot B's Topic.
+func isoBStagedItems() [][]byte {
+	return append(isoStagedItems(), isoValue7)
+}
+
+// isoAdded is n outcomes of "added".
+func isoAdded(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = core.TopicOutcomeAdded
+	}
+	return out
 }

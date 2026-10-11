@@ -516,7 +516,7 @@ func bytesEqual(a, b json.RawMessage) bool {
 // real in-process server a Topic call that succeeds or is refused by the
 // closure records no row of any class.
 func TestDispatchTopicToolRecordsNothing(t *testing.T) {
-	for _, tool := range []string{topicUsageToolName, topicAddToolName} {
+	for _, tool := range []string{topicUsageToolName, topicAddToolName, topicGetToolName, topicListToolName, topicOwnersToolName} {
 		t.Run(tool+"/stub/go-error-under-the-topic-name", func(t *testing.T) {
 			wrappedErr := errors.New("SDK-internal machinery error")
 			req := rawArgsRequest(tool, json.RawMessage(distinctiveArgs))
@@ -530,7 +530,7 @@ func TestDispatchTopicToolRecordsNothing(t *testing.T) {
 		})
 	}
 
-	for _, tool := range []string{topicUsageToolName, topicAddToolName} {
+	for _, tool := range []string{topicUsageToolName, topicAddToolName, topicGetToolName, topicListToolName, topicOwnersToolName} {
 		t.Run(tool+"/real-server/success-and-refusal", func(t *testing.T) {
 			session, rec := newEnforcementSessionRecording(t)
 			ctx := context.Background()
@@ -549,6 +549,15 @@ func TestDispatchTopicToolRecordsNothing(t *testing.T) {
 			}
 			rec.topicAdd = func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
 				return core.TopicAddResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			rec.topicGet = func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
+				return core.TopicGetResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			rec.topicList = func(context.Context, core.TopicListRequest) (core.TopicListResult, error) {
+				return core.TopicListResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			rec.topicOwners = func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+				return core.TopicOwnersResult{}, core.ErrTopicCallerIdentityRequired
 			}
 			if res := call(); !res.IsError || textOfResult(res) != core.ErrTopicCallerIdentityRequired.Text() {
 				t.Fatalf("refusal call: IsError=%v payload=%q; want the bare identity refusal", res.IsError, textOfResult(res))

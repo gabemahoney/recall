@@ -20,8 +20,8 @@ package acceptance
 //   - TestTopicParity_HelpAndSchema: SD-4, each Topic CLI long help is
 //     the MCP tool description, which says Topics are unrelated to
 //     topic_summary and the group help is reachable; tools/list
-//     of serve and of the bridge both equal mcp.Tools(), ten tools with
-//     the Topic tools last, usage then add; SD-2, each Topic tool's
+//     of serve and of the bridge both equal mcp.Tools(), thirteen tools with
+//     the Topic tools last, in testkit.TopicOperations order; SD-2, each Topic tool's
 //     advertised schema's properties are exactly its operation's
 //     parameters (testkit.TopicOperations over TopicParamSpellings), an
 //     unknown property and a non-object argument get their tier-1 schema
@@ -52,11 +52,22 @@ package acceptance
 //   - TestTopicParity_AddDatabaseUnavailable (EA-15): the CLI's add with an
 //     unreadable database.
 //
+//   - TestTopicParity_ReadRows (SD-1, RS-9; SR-14.1, SR-17.6): over a seeded
+//     deployment, get found, get not found and a middle page, list a middle
+//     and the final page, and owners as admin give the same result on both
+//     surfaces; each first-page row also with an `intent`, which changes
+//     nothing, and each continuation with one, which is refused alike on
+//     both (a cursor is exclusive with fresh-query parameters).
+//   - TestTopicParity_ReadDatabaseUnavailable (EA-15): the CLI's get, list
+//     and owners with an unreadable database, whoever calls and however the
+//     call is malformed.
+//
 // Not covered here: the identity matrix, refusal bytes and the secrets
 // file's handling (topics_identity_test.go); the rejection rows
 // (invocation_log_*_test.go, mcp_invocation_log_test.go,
 // mcp_stdio_dispatch_test.go); serve's database probe going down (serve's
-// closure, cmd/recall/serve_topic_closure_test.go: the real binary has no
+// closure, cmd/recall/serve_topic_closure_test.go, which covers the reads
+// too: the real binary has no
 // fault seam for it, so only the probe-up direction runs here, in every
 // served row, and the add's tier 2 is driven through the CLI alone).
 
@@ -80,9 +91,9 @@ import (
 )
 
 // topicToolCount is how many tools serve and the bridge list: the eight
-// earlier tools and the Topic tools, recall_topic_usage then
-// recall_topic_add, last.
-const topicToolCount = 10
+// earlier tools and the Topic tools, in testkit.TopicOperations order
+// (usage, add, get, list, owners), last.
+const topicToolCount = 13
 
 // startTopicDeployment starts a static connector deployment, with caps
 // written first when given, and seeds the owners after serve started. env
@@ -423,8 +434,27 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		// the message availability gate nor the ingest gate (SR-7.5). The
 		// adds go to an owner of their own, so the seeded figures above
 		// stay what they were.
-		res, _ := tg.addEach(t, ctx, admin, testkit.TopicOwnerArg(topicFreshOwner(t)), topicAddValues())
+		owner := topicFreshOwner(t)
+		res, _ := tg.addEach(t, ctx, admin, testkit.TopicOwnerArg(owner), topicAddValues())
 		requireCreated(t, res, topicAddValues())
+		// The reads are served the same way, and read what the add wrote.
+		listed := tg.results(t, ctx, taNamed(testkit.TopicOpList, owner, 0), admin)
+		for surface, r := range listed {
+			if r.Rejected() || r.List == nil || len(r.List.Results) != len(tg.names) {
+				t.Fatalf("%s list: rejected %v (%q), result %+v; want the %d Topics just added", surface, r.Rejected(), r.ErrorText, r.List, len(tg.names))
+			}
+		}
+		get := testkit.TopicRequest{Op: testkit.TopicOpGet, Key: testkit.TopicKeyArg(listed[tg.names[0]].List.Results[0].DisplayKey), Owner: testkit.TopicOwnerArg(owner)}
+		for surface, r := range tg.results(t, ctx, get, admin) {
+			if r.Rejected() || r.Get == nil || !r.Get.Found {
+				t.Errorf("%s get: rejected %v (%q), result %+v; want the Topic found", surface, r.Rejected(), r.ErrorText, r.Get)
+			}
+		}
+		for surface, r := range tg.results(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpOwners}, admin) {
+			if r.Rejected() || r.Owners == nil || !slices.ContainsFunc(r.Owners.Results, func(row core.TopicOwnerRow) bool { return row.Owner == owner }) {
+				t.Errorf("%s owners: rejected %v (%q); want the owner just added listed", surface, r.Rejected(), r.ErrorText)
+			}
+		}
 	}
 	// The upgrade's progress detail varies by surface, and an MCP refusal
 	// carries a request_id line, so the first line is compared by prefix.
@@ -694,5 +724,118 @@ func TestTopicParity_AddDatabaseUnavailable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tg.refusal(t, ctx, row.req, row.c, core.TopicTextDatabaseUnavailable)
 		})
+	}
+}
+
+func TestTopicParity_ReadRows(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	n := testkit.TopicReadChainSize()
+	set := testkit.TopicOwnerSeed{Owner: testkit.TopicUsageBotOne.Owner, Seeds: append(testkit.TopicReadTopicSeeds(n), testkit.TopicReadValueSeeds(testkit.TopicKeyPlaceholder, n)...)}
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), set)
+	d.Start(t)
+	tg := matrixTopicTarget(d)
+	bot, admin := testkit.CallerLiteral(set.Owner), d.Admin()
+
+	missing := pgFirst(testkit.TopicOpGet)
+	missing.Key = testkit.TopicKeyArg(testkit.TopicAddKeys(n + 1)[n])
+	// A middle page and a final page: the chains have three pages each.
+	pages := func(op testkit.TopicOp) []testkit.TopicResult {
+		return d.TopicPages(t, ctx, pgFirst(op), bot, 0, testkit.StatusSurfaceCLI)
+	}
+	getPages, listPages := pages(testkit.TopicOpGet), pages(testkit.TopicOpList)
+	if len(getPages) != 3 || len(listPages) != 3 {
+		t.Fatalf("test-setup: the get chain has %d pages and the list chain %d; want three each", len(getPages), len(listPages))
+	}
+	resume := func(op testkit.TopicOp, pages []testkit.TopicResult, i int) testkit.TopicRequest {
+		return testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(pages[i-1].NextCursor())}
+	}
+	rows := []struct {
+		name   string
+		req    testkit.TopicRequest
+		caller testkit.SurfaceCaller
+	}{
+		{"get found", pgFirst(testkit.TopicOpGet), bot},
+		{"get not found", missing, bot},
+		{"get middle page", resume(testkit.TopicOpGet, getPages, 1), bot},
+		{"list middle page", resume(testkit.TopicOpList, listPages, 1), bot},
+		{"list final page", resume(testkit.TopicOpList, listPages, 2), bot},
+		{"owners", testkit.TopicRequest{Op: testkit.TopicOpOwners}, admin},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			plain := tg.results(t, ctx, row.req, row.caller)
+			withIntent := row.req
+			withIntent.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+			if row.req.Cursor != nil {
+				// A continuation takes no fresh-query parameter, `intent`
+				// among them, on either surface.
+				tg.refusal(t, ctx, withIntent, row.caller, core.TopicCursorExclusiveError([]string{"intent"}).Error())
+				if err := testkit.CheckTopicEquivalence(plainLabelled(plain)); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			intent := tg.results(t, ctx, withIntent, row.caller)
+			all := plainLabelled(plain)
+			for surface, r := range intent {
+				all[surface+" with intent"] = r
+			}
+			if err := testkit.CheckTopicEquivalence(all); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// plainLabelled labels each surface's result, failing nothing: a rejected
+// one differs from the rest in CheckTopicEquivalence.
+func plainLabelled(results map[string]testkit.TopicResult) map[string]testkit.TopicResult {
+	out := map[string]testkit.TopicResult{}
+	for surface, r := range results {
+		out[surface+" plain"] = r
+	}
+	return out
+}
+
+// TestTopicParity_ReadDatabaseUnavailable (EA-15, the CLI side): with the
+// database unreadable the CLI's get, list and owners report `database
+// unavailable` for a bot, for admin and for a caller that would otherwise be
+// refused at a later tier. Serve's probe going down is covered in process by
+// cmd/recall/serve_topic_closure_test.go.
+func TestTopicParity_ReadDatabaseUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	dbPath := config.DBPath(d.StateDir)
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.RemoveAll(dbPath + suffix); err != nil {
+			t.Fatalf("remove %s: %v", dbPath+suffix, err)
+		}
+	}
+	if err := os.Mkdir(dbPath, 0o700); err != nil {
+		t.Fatalf("make the database path unreadable: %v", err)
+	}
+	tg := matrixTopicTarget(d)
+	named := func(op testkit.TopicOp) testkit.TopicRequest { return taNamed(op, topicFreshOwner(t), 0) }
+	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+		for name, row := range map[string]struct {
+			req testkit.TopicRequest
+			c   testkit.SurfaceCaller
+		}{
+			"bot":                    {pgFirst(op), d.Caller(testkit.RosterBotFresh)},
+			"admin":                  {named(op), d.Admin()},
+			"unaccepted caller":      {pgFirst(op), d.Caller(testkit.RosterUnknownPoster)},
+			"an owner from a bot":    {named(op), d.Caller(testkit.RosterBotFresh)},
+			"admin without an owner": {pgFirst(op), d.Admin()},
+			"a cursor nobody issued": {testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(topicRuntimeValue(t, ""))}, d.Caller(testkit.RosterBotFresh)},
+		} {
+			t.Run(string(op)+" "+name, func(t *testing.T) {
+				tg.refusal(t, ctx, row.req, row.c, core.TopicTextDatabaseUnavailable)
+			})
+		}
 	}
 }

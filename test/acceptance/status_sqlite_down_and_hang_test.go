@@ -299,6 +299,18 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 			t.Errorf("Deps.TopicAdd invoked from a status-only test")
 			return core.TopicAddResult{}, errStatusOnlyStubInvoked
 		},
+		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
+			t.Errorf("Deps.TopicGet invoked from a status-only test")
+			return core.TopicGetResult{}, errStatusOnlyStubInvoked
+		},
+		TopicList: func(context.Context, core.TopicListRequest) (core.TopicListResult, error) {
+			t.Errorf("Deps.TopicList invoked from a status-only test")
+			return core.TopicListResult{}, errStatusOnlyStubInvoked
+		},
+		TopicOwners: func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+			t.Errorf("Deps.TopicOwners invoked from a status-only test")
+			return core.TopicOwnersResult{}, errStatusOnlyStubInvoked
+		},
 	}
 	mcpSrv := mcp.New(0, mcpDeps)
 	mcpReady := make(chan struct{})

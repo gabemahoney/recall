@@ -53,6 +53,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -73,6 +74,12 @@ const (
 	TopicOpUsage TopicOp = "usage"
 	// TopicOpAdd is `recall topic add` / recall_topic_add.
 	TopicOpAdd TopicOp = "add"
+	// TopicOpGet is `recall topic get` / recall_topic_get.
+	TopicOpGet TopicOp = "get"
+	// TopicOpList is `recall topic list` / recall_topic_list.
+	TopicOpList TopicOp = "list"
+	// TopicOpOwners is `recall topic owners` / recall_topic_owners (admin).
+	TopicOpOwners TopicOp = "owners"
 )
 
 // TopicParam is an MCP property name of a Topic operation.
@@ -90,6 +97,12 @@ const (
 	TopicParamOwner TopicParam = "owner"
 	// TopicParamIntent is `intent` (--intent): no effect on the result.
 	TopicParamIntent TopicParam = "intent"
+	// TopicParamK is `k` (--k): the page size of get, list and owners.
+	TopicParamK TopicParam = "k"
+	// TopicParamMaxTotal is `max_total` (--max-total): the chain's budget.
+	TopicParamMaxTotal TopicParam = "max_total"
+	// TopicParamCursor is `cursor` (--cursor): continues a chain.
+	TopicParamCursor TopicParam = "cursor"
 )
 
 // topicGroupName is the CLI command group of every Topic command.
@@ -146,6 +159,13 @@ type TopicRequest struct {
 	// empty one.
 	Owner  *string
 	Intent *string
+
+	// K, MaxTotal and Cursor are the paging parameters of get, list and
+	// owners (`k`, `max_total`, `cursor`); a nil pointer is absent, so a
+	// supplied empty cursor is expressible.
+	K        *int64
+	MaxTotal *int64
+	Cursor   *string
 }
 
 // TopicOperation is one operation's names on each surface.
@@ -173,6 +193,24 @@ var TopicOperations = []TopicOperation{
 		Tool:    "recall_topic_add",
 		Params:  []TopicParam{TopicParamKey, TopicParamValues, TopicParamOwner, TopicParamIntent},
 	},
+	{
+		Op:      TopicOpGet,
+		Command: []string{topicGroupName, "get"},
+		Tool:    "recall_topic_get",
+		Params:  []TopicParam{TopicParamKey, TopicParamK, TopicParamMaxTotal, TopicParamCursor, TopicParamOwner, TopicParamIntent},
+	},
+	{
+		Op:      TopicOpList,
+		Command: []string{topicGroupName, "list"},
+		Tool:    "recall_topic_list",
+		Params:  []TopicParam{TopicParamK, TopicParamMaxTotal, TopicParamCursor, TopicParamOwner, TopicParamIntent},
+	},
+	{
+		Op:      TopicOpOwners,
+		Command: []string{topicGroupName, "owners"},
+		Tool:    "recall_topic_owners",
+		Params:  []TopicParam{TopicParamK, TopicParamMaxTotal, TopicParamCursor, TopicParamOwner, TopicParamIntent},
+	},
 }
 
 // TopicParamSpelling is one parameter's names: MCP is the property name;
@@ -192,6 +230,9 @@ type TopicParamSpelling struct {
 var TopicParamSpellings = []TopicParamSpelling{
 	{MCP: TopicParamKey, CLI: "", value: func(r TopicRequest) (any, bool) { return derefAny(r.Key) }},
 	{MCP: TopicParamValues, CLI: "--values-file", value: topicValuesValue},
+	{MCP: TopicParamK, CLI: "--k", value: func(r TopicRequest) (any, bool) { return derefAny(r.K) }},
+	{MCP: TopicParamMaxTotal, CLI: "--max-total", value: func(r TopicRequest) (any, bool) { return derefAny(r.MaxTotal) }},
+	{MCP: TopicParamCursor, CLI: "--cursor", value: func(r TopicRequest) (any, bool) { return derefAny(r.Cursor) }},
 	{MCP: TopicParamOwner, CLI: "--owner", value: func(r TopicRequest) (any, bool) { return derefAny(r.Owner) }},
 	{MCP: TopicParamIntent, CLI: "--intent", value: func(r TopicRequest) (any, bool) { return derefAny(r.Intent) }},
 }
@@ -213,6 +254,15 @@ func TopicOwnerArg(v string) *string { return &v }
 
 // TopicIntentArg returns a pointer to v, for TopicRequest.Intent.
 func TopicIntentArg(v string) *string { return &v }
+
+// TopicKArg returns a pointer to v, for TopicRequest.K.
+func TopicKArg(v int64) *int64 { return &v }
+
+// TopicMaxTotalArg returns a pointer to v, for TopicRequest.MaxTotal.
+func TopicMaxTotalArg(v int64) *int64 { return &v }
+
+// TopicCursorArg returns a pointer to v, for TopicRequest.Cursor.
+func TopicCursorArg(v string) *string { return &v }
 
 // TopicOperationFor returns op's row of TopicOperations.
 func TopicOperationFor(op TopicOp) (TopicOperation, error) {
@@ -329,6 +379,8 @@ func TopicCLIArgsFile(stateDir string, req TopicRequest, asJSON bool, valuesFile
 			flags = append(flags, p.CLI, v)
 		case int:
 			flags = append(flags, p.CLI, strconv.Itoa(v))
+		case int64:
+			flags = append(flags, p.CLI, strconv.FormatInt(v, 10))
 		default:
 			return nil, fmt.Errorf("testkit: Topic parameter %q has unsupported type %T", p.MCP, v)
 		}
@@ -371,6 +423,11 @@ type TopicResult struct {
 	// Add is the decoded add result, on success.
 	Add *core.TopicAddResult
 
+	// Get, List and Owners are the decoded read pages, on success.
+	Get    *core.TopicGetResult
+	List   *core.TopicListResult
+	Owners *core.TopicOwnersResult
+
 	// ErrorText is the CLI's stderr without its final newline (so
 	// CLIRefusalPrefix plus the text on a refusal, empty on a clean
 	// success).
@@ -411,8 +468,134 @@ func decodeTopicOutput(res *TopicResult) error {
 			return fmt.Errorf("decode recall %s output: %w", topicCommandName(res.Op), err)
 		}
 		res.Add = &a
+	case TopicOpGet:
+		var g core.TopicGetResult
+		if err := decodeTopicStrict(res, &g); err != nil {
+			return err
+		}
+		res.Get = &g
+	case TopicOpList:
+		var l core.TopicListResult
+		if err := decodeTopicStrict(res, &l); err != nil {
+			return err
+		}
+		res.List = &l
+	case TopicOpOwners:
+		var o core.TopicOwnersResult
+		if err := decodeTopicStrict(res, &o); err != nil {
+			return err
+		}
+		res.Owners = &o
 	default:
 		return fmt.Errorf("testkit: no decoder for Topic operation %q", res.Op)
+	}
+	return nil
+}
+
+// decodeTopicStrict decodes res.Output into v, refusing unknown fields.
+func decodeTopicStrict(res *TopicResult, v any) error {
+	dec := json.NewDecoder(strings.NewReader(string(res.Output)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("decode recall %s output: %w", topicCommandName(res.Op), err)
+	}
+	return nil
+}
+
+// TopicPageMeta is a successful read page's flags: has_more and
+// more_beyond_budget. Both are false for a rejection or another operation.
+func (r TopicResult) TopicPageMeta() (hasMore, moreBeyondBudget bool) {
+	switch {
+	case r.Get != nil:
+		return r.Get.HasMore, r.Get.MoreBeyondBudget
+	case r.List != nil:
+		return r.List.HasMore, r.List.MoreBeyondBudget
+	case r.Owners != nil:
+		return r.Owners.HasMore, r.Owners.MoreBeyondBudget
+	}
+	return false, false
+}
+
+// NextCursor is the cursor a successful get, list or owners page carries, or
+// "" when it carries none (a final page, a rejection or another operation).
+func (r TopicResult) NextCursor() string {
+	switch {
+	case r.Get != nil:
+		return r.Get.Cursor
+	case r.List != nil:
+		return r.List.Cursor
+	case r.Owners != nil:
+		return r.Owners.Cursor
+	}
+	return ""
+}
+
+// TopicPageItems is the items a successful read page holds, one string each,
+// for comparing chains: a get page's values, a list page's display keys with
+// their aliases and value counts, an owners page's rows. Nil for any other
+// result.
+func TopicPageItems(r TopicResult) []string {
+	var out []string
+	switch {
+	case r.Get != nil:
+		for _, v := range r.Get.Results {
+			out = append(out, v.Value)
+		}
+	case r.List != nil:
+		for _, row := range r.List.Results {
+			out = append(out, TopicListItem(row.DisplayKey, row.Aliases, row.Values))
+		}
+	case r.Owners != nil:
+		for _, row := range r.Owners.Results {
+			out = append(out, TopicOwnerItem(row))
+		}
+	}
+	return out
+}
+
+// TopicListItem is the item string TopicPageItems gives a list row.
+func TopicListItem(displayKey string, aliases []string, values int64) string {
+	return fmt.Sprintf("%q %q %d", displayKey, aliases, values)
+}
+
+// TopicOwnerItem is the item string TopicPageItems gives an owners row.
+func TopicOwnerItem(row core.TopicOwnerRow) string {
+	return fmt.Sprintf("%q %d %d %d", row.Owner, row.Topics, row.ValuesUsed, row.BytesUsed)
+}
+
+// TopicChainItems flattens every page of a chain with TopicPageItems.
+func TopicChainItems(pages []TopicResult) []string {
+	var out []string
+	for _, p := range pages {
+		out = append(out, TopicPageItems(p)...)
+	}
+	return out
+}
+
+// checkTopicStructured requires an MCP success's structured content to
+// decode to the same value as its text (the SDK may escape characters in
+// the structured form, so the decoded values are compared, never bytes).
+func checkTopicStructured(res TopicResult, structured any) error {
+	if structured == nil {
+		return fmt.Errorf("recall %s: MCP success carries no structured content", topicCommandName(res.Op))
+	}
+	raw, err := json.Marshal(structured)
+	if err != nil {
+		return fmt.Errorf("recall %s: structured content: %w", topicCommandName(res.Op), err)
+	}
+	var fromStructured, fromText any
+	for _, c := range []struct {
+		in  []byte
+		out *any
+	}{{raw, &fromStructured}, {res.Output, &fromText}} {
+		dec := json.NewDecoder(strings.NewReader(string(c.in)))
+		dec.UseNumber()
+		if err := dec.Decode(c.out); err != nil {
+			return fmt.Errorf("recall %s: structured content or text is not JSON: %w", topicCommandName(res.Op), err)
+		}
+	}
+	if !reflect.DeepEqual(fromStructured, fromText) {
+		return fmt.Errorf("recall %s: structured content decodes to a different value than the text", topicCommandName(res.Op))
 	}
 	return nil
 }
@@ -611,7 +794,10 @@ func runMCPTopicArgs(ctx context.Context, h *ServeHarness, op TopicOp, args any,
 		return res, nil
 	}
 	res.Output = []byte(text)
-	return res, caller.redactErr(decodeTopicOutput(&res))
+	if err := decodeTopicOutput(&res); err != nil {
+		return res, caller.redactErr(err)
+	}
+	return res, caller.redactErr(checkTopicStructured(res, callRes.StructuredContent))
 }
 
 // RunTopic runs req on both surfaces of h declaring caller and returns

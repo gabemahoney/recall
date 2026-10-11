@@ -38,6 +38,11 @@ package acceptance
 //     admin secret serve started with while the CLI follows the file on
 //     each call.
 //
+// The reads join each entry's row: a refused entry gets the same refusal
+// from get, list and owners as from usage, and an accepted bot gets
+// "admin caller required" from owners and from `owner` on any of the three.
+// The admin-side reads are topics_admin_test.go's.
+//
 // Seeded figures are written into the served state directory through
 // testkit.SeedTopicUsageStateDir after serve started. The bridge's
 // refusal of an undeclared recall_topic_usage is in mcp_stdio_test.go.
@@ -234,6 +239,10 @@ func checkTopicRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterE
 		// changes nothing, and the refusal echoes nothing.
 		tg.refusal(t, ctx, topicOwnerReq(topicRuntimeValue(t, "")), c, want.Refusal)
 		tg.refusal(t, ctx, topicOwnerReq(bot), c, want.Refusal)
+		// The same for each read, whatever else the call holds.
+		for _, req := range topicReadIdentityReqs(t, bot) {
+			tg.refusal(t, ctx, req, c, want.Refusal)
+		}
 	case testkit.TopicOwner:
 		own := topicUsageOf(want.Owner, tg.caps)
 		tg.usage(t, ctx, topicUsageReq(), c, own)
@@ -245,6 +254,15 @@ func checkTopicRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterE
 		for _, owner := range []string{want.Owner, testkit.TopicUsageBotTwo.Owner, ""} {
 			tg.refusal(t, ctx, topicOwnerReq(owner), c, core.RefusalAdminCallerRequired)
 		}
+		// Owners is admin's alone, and so is `owner` on get and list.
+		tg.refusal(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpOwners}, c, core.RefusalAdminCallerRequired)
+		for _, op := range []testkit.TopicOp{testkit.TopicOpOwners, testkit.TopicOpGet, testkit.TopicOpList} {
+			for _, owner := range []string{want.Owner, testkit.TopicUsageBotTwo.Owner, ""} {
+				req := pgFirst(op)
+				req.Owner = testkit.TopicOwnerArg(owner)
+				tg.refusal(t, ctx, req, c, core.RefusalAdminCallerRequired)
+			}
+		}
 	case testkit.TopicAdmin:
 		tg.refusal(t, ctx, topicUsageReq(), c, core.TopicTextOwnerRequired)
 		tg.refusal(t, ctx, topicOwnerReq(testkit.CallerMalformedPosterID), c, core.TopicTextOwnerMalformed)
@@ -253,6 +271,21 @@ func checkTopicRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterE
 			tg.usage(t, ctx, topicOwnerReq(s.Owner), c, topicUsageOf(s.Owner, tg.caps))
 		}
 	}
+}
+
+// topicReadIdentityReqs are calls of get, list and owners that only an
+// accepted caller could answer: bare, naming an owner and holding a cursor
+// no caller could present, none of which any refusal may reach.
+func topicReadIdentityReqs(t *testing.T, owner string) []testkit.TopicRequest {
+	t.Helper()
+	var out []testkit.TopicRequest
+	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+		named := pgFirst(op)
+		named.Owner = testkit.TopicOwnerArg(owner)
+		cursor := testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(topicRuntimeValue(t, ""))}
+		out = append(out, pgFirst(op), named, cursor)
+	}
+	return out
 }
 
 // runTopicRoster runs every roster entry of entries against tg in state,

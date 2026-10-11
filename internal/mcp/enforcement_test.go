@@ -110,7 +110,16 @@ type enforcementDeps struct {
 	conversationMembersCalls int
 	topicUsageCalls          int
 	topicAddCalls            int
+	topicGetCalls            int
+	topicListCalls           int
+	topicOwnersCalls         int
 
+	topicGetReqs            []core.TopicGetRequest
+	topicGet                TopicGetFunc
+	topicListReqs           []core.TopicListRequest
+	topicList               TopicListFunc
+	topicOwnersReqs         []core.TopicOwnersRequest
+	topicOwners             TopicOwnersFunc
 	topicUsageReqs          []core.TopicRequest
 	topicUsage              TopicUsageFunc
 	topicAddReqs            []core.TopicAddRequest
@@ -134,14 +143,16 @@ type enforcementDeps struct {
 // tool: a schema- or handler-boundary rejection must leave it at zero.
 func (d *enforcementDeps) coreCalls() int {
 	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
-		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls + d.topicAddCalls
+		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls + d.topicAddCalls +
+		d.topicGetCalls + d.topicListCalls + d.topicOwnersCalls
 }
 
 // describeCoreCalls names every closure counter, for failure messages.
 func (d *enforcementDeps) describeCoreCalls() string {
-	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d",
+	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d topic_get=%d topic_list=%d topic_owners=%d",
 		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls,
-		d.posterConversationsCalls, d.conversationMembersCalls, d.topicUsageCalls, d.topicAddCalls)
+		d.posterConversationsCalls, d.conversationMembersCalls, d.topicUsageCalls, d.topicAddCalls,
+		d.topicGetCalls, d.topicListCalls, d.topicOwnersCalls)
 }
 
 // baseDeps builds the always-non-nil handler closures shared by both the
@@ -221,6 +232,30 @@ func (d *enforcementDeps) baseDeps() Deps {
 				return d.topicAdd(ctx, req)
 			}
 			return core.TopicAddResult{}, nil
+		},
+		TopicGet: func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
+			d.topicGetCalls++
+			d.topicGetReqs = append(d.topicGetReqs, req)
+			if d.topicGet != nil {
+				return d.topicGet(ctx, req)
+			}
+			return core.TopicGetResult{}, nil
+		},
+		TopicList: func(ctx context.Context, req core.TopicListRequest) (core.TopicListResult, error) {
+			d.topicListCalls++
+			d.topicListReqs = append(d.topicListReqs, req)
+			if d.topicList != nil {
+				return d.topicList(ctx, req)
+			}
+			return core.TopicListResult{}, nil
+		},
+		TopicOwners: func(ctx context.Context, req core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+			d.topicOwnersCalls++
+			d.topicOwnersReqs = append(d.topicOwnersReqs, req)
+			if d.topicOwners != nil {
+				return d.topicOwners(ctx, req)
+			}
+			return core.TopicOwnersResult{}, nil
 		},
 	}
 }

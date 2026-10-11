@@ -201,7 +201,11 @@ meaningful. Coverage comes from cases, not test count.
       `human_callers` fixed in a visibility-settings test; and adds each
       new Topic operation to the shared tables (identity matrix, parity,
       error tiers, rejection redaction, the never-exposed sweep, the
-      `mcp.Tools()` loops). A store test seeds through the `TestOnly`
+      `mcp.Tools()` loops). A paged-read test builds paging parameters with
+      `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`, follows a chain
+      through `MatrixDeployment.TopicPages` or `TopicChainItems` and seeds its
+      population from `testkit/topic_read_fixture.go`, never a loop, count or
+      cursor of its own. A store test seeds through the `TestOnly`
       entry points (test-only, no production caller), takes placeholders
       from the `TopicStore*` fixtures, and gives each new Topic statement a
       plan case in `internal/store/schema_plan_test.go` that references the

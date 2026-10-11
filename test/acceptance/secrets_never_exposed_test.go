@@ -68,7 +68,18 @@ package acceptance
 //     serve's output and argv and every log table row, but not the state
 //     directory's files, which hold the stored values and owners by
 //     design. Key text is not swept (an Epic 20 Topic query-log row may
-//     hold it), so the sweep stays valid when those rows exist;
+//     hold it), so the sweep stays valid when those rows exist; then
+//     `topic get`, `topic list` and `topic owners` (SR-7.4, SR-13.2, SP-3,
+//     AD-6) on both surfaces under the same callers: the accepted reads
+//     (the bot's own get and list, admin's get and list naming the bot,
+//     admin's owners) are followed through their cursors, and every
+//     output, error text and runner error, every cursor token and its
+//     payload decoded with core's Topic decoders (an admin cursor holding
+//     only its marker and target) is swept for the secrets of the test;
+//     one tier-1 rejection per surface (a CLI parse error, an MCP schema
+//     error) carries a run-time owner as an argument value, and its
+//     invocation_log row must not hold it; the log tables are swept at
+//     the end with the rest;
 //   - the Slack token (SR-15.2): a served Slack instance pointed at the
 //     fake, started with a wrong-prefix token, then through serve
 //     restarts over the same state and secrets file the token the fake
@@ -1219,6 +1230,223 @@ func driveTopicAdd(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d 
 	return asw
 }
 
+// neverExposedReadPages is how many pages of each accepted read chain the
+// topic read sweep follows: the first and one continuation.
+const neverExposedReadPages = 2
+
+// neverExposedReadKind is how a read's caller stands to the operation.
+type neverExposedReadKind int
+
+const (
+	readRefused neverExposedReadKind = iota
+	readBot
+	readAdmin
+	readAdminNamed
+)
+
+// topicReadAccepted reports whether a caller of kind (naming an owner or
+// not) is accepted for op: get and list by the bot's own call and by admin
+// naming an owner, owners by admin alone.
+func topicReadAccepted(op testkit.TopicOp, kind neverExposedReadKind) bool {
+	if op == testkit.TopicOpOwners {
+		return kind == readAdmin
+	}
+	return kind == readBot || kind == readAdminNamed
+}
+
+// topicCursor sweeps the token and its decoded payload and requires
+// the binding to be the caller's: the owner for the bot, for admin the
+// marker alone with, on get and list, the target it named.
+func (s *neverExposedSweep) topicCursor(t *testing.T, where string, op testkit.TopicOp, token, target string, kind neverExposedReadKind) {
+	t.Helper()
+	s.text(t, where+" cursor token", token)
+	var payload any
+	var binding core.TopicCursorBinding
+	var err error
+	switch op {
+	case testkit.TopicOpGet:
+		var c *core.TopicGetCursor
+		if c, err = core.DecodeTopicGetCursor(token); err == nil {
+			payload, binding = c, c.TopicCursorBinding
+		}
+	case testkit.TopicOpList:
+		var c *core.TopicListCursor
+		if c, err = core.DecodeTopicListCursor(token); err == nil {
+			payload, binding = c, c.TopicCursorBinding
+		}
+	default:
+		var c *core.TopicOwnersCursor
+		if c, err = core.DecodeTopicOwnersCursor(token); err == nil {
+			payload, binding = c, c.TopicCursorBinding
+		}
+	}
+	if err != nil {
+		t.Errorf("%s: the cursor does not decode with core's Topic decoder: %v", where, err)
+		return
+	}
+	s.json(t, where+" cursor payload", payload)
+	want := core.TopicCursorBinding{Owner: target}
+	if kind == readAdmin || kind == readAdminNamed {
+		want = core.TopicCursorBinding{Admin: true}
+		if op != testkit.TopicOpOwners {
+			want.Target = target
+		}
+	}
+	if binding != want {
+		t.Errorf("%s: the cursor's binding is not the caller's (owner set %v, admin %v, target set %v)", where, binding.Owner != "", binding.Admin, binding.Target != "")
+	}
+}
+
+// driveTopicRead runs `topic get`, `topic list` and `topic owners` on both
+// surfaces of d under every kind of caller: no declaration, admin without
+// and with the bot as owner, the accepted bot without and with an owner,
+// d's wrong secret and every declaration of v, each with and without the
+// owner. Every result's output, error text and runner error is swept for
+// every value of sw; the accepted reads must succeed and are followed
+// through their cursors (page size one), each cursor token and decoded
+// payload swept and its binding checked. The stored values and owners are
+// placeholders, which the reads return by design, so they are not among
+// sw's values; the log tables are swept by the caller afterwards. Then one
+// tier-1 rejection per surface (a CLI parse error, an MCP schema error)
+// carries a run-time owner as an argument value; its invocation_log row
+// must not hold it, so the owner joins osw, the caller's sweep of the log
+// tables for the run-time values.
+func driveTopicRead(t *testing.T, sw, osw *neverExposedSweep, v neverExposedValues, d *testkit.MatrixDeployment) {
+	t.Helper()
+	ctx := membershipStepCtx(t)
+	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
+	botOwner := testkit.RosterBotFresh.Poster
+	key := testkit.TopicKeyPlaceholder
+	if r, err := testkit.RunCLITopic(ctx, d.Serve, topicAddReq(key, testkit.TopicAddValueFirst, testkit.TopicAddValueSecond), bot); err != nil || r.Rejected() {
+		t.Fatalf("seeding the bot's Topic: err %v, rejected %v", err != nil, r.Rejected())
+	}
+	other := testkit.NewWeakSecret(t, testkit.WeakSecretPosterID)
+	otherKey := testkit.TopicAddKeys(1)[0]
+	for _, k := range []string{key, otherKey} {
+		if r, err := testkit.RunCLITopic(ctx, d.Serve, topicAddOwnerReq(k, other.Reveal(), testkit.TopicAddValueFirst, testkit.TopicAddValueSecond), admin); err != nil || r.Rejected() {
+			t.Fatalf("seeding another owner's Topic: err %v, rejected %v", err != nil, r.Rejected())
+		}
+	}
+
+	type readCaller struct {
+		name   string
+		caller testkit.SurfaceCaller
+		kind   neverExposedReadKind
+		named  bool
+	}
+	callers := []readCaller{
+		{"no declaration", testkit.SurfaceCaller{}, readRefused, false},
+		{"admin", admin, readAdmin, false},
+		{"admin naming the bot", admin, readAdminNamed, true},
+		{"accepted bot", bot, readBot, false},
+		{"accepted bot naming an owner", bot, readRefused, true},
+		{"deployment's wrong secret", d.WrongSecret(), readRefused, false},
+		{"deployment's wrong secret naming an owner", d.WrongSecret(), readRefused, true},
+	}
+	for _, c := range neverExposedCallers(v, v.admin, false) {
+		callers = append(callers, readCaller{c.name, c.caller, readRefused, false}, readCaller{c.name + " naming an owner", c.caller, readRefused, true})
+	}
+	request := func(op testkit.TopicOp, named bool) testkit.TopicRequest {
+		req := testkit.TopicRequest{Op: op, K: testkit.TopicKArg(1)}
+		if op == testkit.TopicOpGet {
+			req.Key = testkit.TopicKeyArg(key)
+		}
+		if named {
+			req.Owner = testkit.TopicOwnerArg(botOwner)
+		}
+		return req
+	}
+
+	t.Run("topic read declarations", func(t *testing.T) {
+		for _, c := range callers {
+			for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+				t.Run(c.name+" "+string(op), func(t *testing.T) {
+					t.Parallel()
+					ctx := membershipStepCtx(t)
+					accepted := topicReadAccepted(op, c.kind)
+					for surface, run := range map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
+						testkit.StatusSurfaceCLI: testkit.RunCLITopic,
+						testkit.StatusSurfaceMCP: testkit.RunMCPTopic,
+					} {
+						req := request(op, c.named)
+						for page := 1; page <= neverExposedReadPages; page++ {
+							where := fmt.Sprintf("%s topic %s page %d (%s)", surface, op, page, c.name)
+							r, err := run(ctx, d.Serve, req, c.caller)
+							if err != nil {
+								sw.text(t, where+" runner error", err.Error())
+								t.Fatalf("%s: runner failed (its text is swept, not shown)", where)
+							}
+							sw.bytes(t, where+" output", r.Output)
+							sw.text(t, where+" error text", r.ErrorText)
+							if r.Rejected() == accepted {
+								t.Errorf("%s: rejected %v; want %v", where, r.Rejected(), !accepted)
+								break
+							}
+							cursor := r.NextCursor()
+							if !accepted || cursor == "" {
+								if accepted && page == 1 {
+									t.Errorf("%s: no cursor at page size one; the chain was not followed", where)
+								}
+								break
+							}
+							sw.topicCursor(t, where, op, cursor, botOwner, c.kind)
+							// The cursor carries the target: a continuation names no owner.
+							req = testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(cursor)}
+						}
+					}
+				})
+			}
+		}
+	})
+
+	// The tier-1 rejections: an unknown flag and an unknown property on
+	// `topic get`, each carrying the other owner as its --owner value.
+	// Each writes an invocation_log row; the refusals above write none.
+	osw.values = append(osw.values, other)
+	ctx = membershipStepCtx(t)
+	// Admin follows a cursor chain on the run-time owner, on each surface,
+	// so a continuation that recorded the owner would reach the caller's
+	// sweep of the log tables. Page size one: two pages per chain.
+	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList} {
+		req := testkit.TopicRequest{Op: op, K: testkit.TopicKArg(1), Owner: testkit.TopicOwnerArg(other.Reveal())}
+		if op == testkit.TopicOpGet {
+			req.Key = testkit.TopicKeyArg(key)
+		}
+		for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+			pages := d.TopicPages(t, ctx, req, admin, 0, surface)
+			if last := pages[len(pages)-1]; len(pages) < 2 || last.Rejected() {
+				t.Errorf("admin's %s chain on the run-time owner over %s: %d page(s), last rejected %v; want at least two, accepted", op, surface, len(pages), last.Rejected())
+			}
+		}
+	}
+	invBefore := invocationRows(t, ctx, d.StateDir)
+	flagName, propName := topicRuntimeValue(t, "f"), topicRuntimeValue(t, "p")
+	cli := runRecallCLI(t, d.StateDir, append(testkit.TopicCommand(testkit.TopicOpGet), key, testkit.TopicFlag(testkit.TopicParamOwner), other.Reveal(), "--"+flagName))
+	osw.text(t, "topic read rejection CLI stdout", cli.stdout)
+	osw.text(t, "topic read rejection CLI stderr", cli.stderr)
+	raw, err := json.Marshal(map[string]any{
+		string(testkit.TopicParamKey):   key,
+		string(testkit.TopicParamOwner): other.Reveal(),
+		propName:                        1,
+	})
+	if err != nil {
+		t.Fatalf("marshal arguments: %v", err)
+	}
+	res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpGet, raw, admin)
+	if err != nil {
+		osw.text(t, "topic read rejection MCP runner error", err.Error())
+		t.Fatalf("topic read rejection MCP runner failed (its text is swept, not shown)")
+	}
+	osw.bytes(t, "topic read rejection MCP output", res.Output)
+	osw.text(t, "topic read rejection MCP error text", res.ErrorText)
+	if cli.exitCode == 0 || !res.Rejected() {
+		t.Errorf("the Topic read rejections were accepted: CLI exit %d, MCP rejected %v", cli.exitCode, res.Rejected())
+	}
+	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 2 {
+		t.Errorf("the Topic read rejections wrote %d invocation_log rows; want 2 (one per surface)", got)
+	}
+}
+
 // driveBridge declares through the stdio bridge: the present secret via
 // its named variable (accepted) and the unknown ID as a literal
 // (refused), each against the serve and against a port nothing listens
@@ -1693,6 +1921,7 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		driveTopic(t, msw, v, d, testkit.NewWeakSecret(t, testkit.WeakSecretPosterID))
 		asw := driveTopicAdd(t, msw, v, d)
 		defer func() { sw.locations.Add(asw.locations.Load()) }()
+		driveTopicRead(t, msw, asw, v, d)
 		positiveControl(t, "membership reads secrets file", d.Secrets.Path, d.Secrets.AdminSecret)
 		msw.process(t, "membership reads serve", d.Serve.Cmd.Process.Pid, true)
 		msw.text(t, "membership reads serve output", d.Serve.Output.String())

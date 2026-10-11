@@ -40,7 +40,11 @@ Concretely:
   error from tier 2 down is one catalogue text that renders bare on MCP
   (no tool-name prefix, no request id) and as `recall: <text>` on the CLI.
   The tier-1 texts (parse and schema) belong to each binding and are the
-  one permitted difference. The poster tools' privacy sentence is shared
+  one permitted difference; the paged reads' `k` and `max_total` beyond 64 bits
+  are the example (a flag-parse text on the CLI, a schema text on MCP). Every
+  Topic tool's success text is `core.EncodeTopicResult`'s bytes, equal to the
+  CLI's `--json` minus its newline, and its structured content is those same
+  bytes, never a re-marshalled value. The poster tools' privacy sentence is shared
   the same way (`core.PosterNotPrivateSentence`).
 
 This generalizes the SR-7.1 principle documented in
@@ -214,7 +218,9 @@ Invariants an engineer must preserve:
   placeholder; a reflective print of an unexported field holding one
   shows only an address, because the claim sits behind a pointer. Keep
   the claim behind that pointer. It is never part of a cursor or a
-  `query_log` input. A secret declaration is supplied only through the
+  `query_log` input. (A Topic cursor holds the owner's own identity or an
+  admin marker flag, never the declaration or the admin secret; see
+  [topics.md §17](topics.md#17-reads-and-topic-cursors).) A secret declaration is supplied only through the
   named-variable form, never on argv.
 
 The caller-facing statement of the flags, the header and their semantics is
@@ -300,7 +306,10 @@ actionable.
   refusal, byte-identical whatever was declared (nothing, an unknown
   poster ID, a wrong admin secret) and in every deployment state;
   `admin caller required` answers any non-admin that supplies `owner`,
-  whatever its value; an admin call naming no owner gets `owner
+  whatever its value, calls `owners` or presents an admin-marked cursor; every
+  unusable Topic cursor gets the one text `cursor: not valid for this call;
+  re-issue the call without a cursor`, which names no cause and so cannot say
+  whether another owner exists; an admin call naming no owner gets `owner
   required: name the bot whose Topics this admin call acts on`; and a
   malformed `owner` gets `owner: not a well-formed caller identity`,
   which never echoes the value. No Topic error text at any tier carries
@@ -814,7 +823,14 @@ figure.
   `topic_values_by_hash` or the counter, and any change to the hash function
   (it invalidates every stored hash).
 - **Owner scoping is part of each statement,** never a filter applied after
-  the read.
+  the read. The one exception is the owners read, which crosses owners by
+  design and is admin only.
+- **Topic reads page by keyset, never offset,** over an index the schema
+  already holds, and a Topic cursor is bound to the caller it was issued to
+  and holds only that caller's own data. Flag a Topic page read that uses
+  `OFFSET`, one that omits the owner from a get or list statement, or a
+  cursor payload that carries an internal ID
+  ([topics.md §17](topics.md#17-reads-and-topic-cursors)).
 - **Liveness is decided in one place.** Which Topics and values a read,
   check or count covers is defined once, in `internal/store/topic_live.go`,
   in a set form and a row form that a test pins equal. Flag a Topic read
@@ -879,7 +895,9 @@ contents [§13](topics.md#13-the-row-budget).
   bridge.** Every Topic write tool is in `topicWriteToolNames`
   (`internal/mcp/requestend.go`, which `mcp.IsTopicWriteTool` reads), so serve
   cancels it when its HTTP request ends and the stdio bridge never retries it
-  after serve dies mid-call. Flag a new write tool missing from the set. The
+  after serve dies mid-call. Flag a new write tool missing from the set, and a
+  read (usage, get, list, owners) added to it: reads are not tied, and the
+  bridge retries them once. The
   design is [topics.md §8](topics.md#8-the-mcp-binding), The request-end tie.
 - **Waits and holds go through seams.** The lease period is
   `RECALL_TOPIC_LEASE_TTL_MS` and the hold before publish is

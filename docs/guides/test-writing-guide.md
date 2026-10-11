@@ -1048,6 +1048,25 @@ repeat them.
   test compares a row's outcome with the roster, never with a literal.
   `MatrixDeployment.Topic` runs a request on both surfaces and `TopicOn` on
   one, with roster callers and `Admin`.
+- **Paged reads (get, list, owners) go through the paging helpers.**
+  `TopicRequest` carries `K`, `MaxTotal` and `Cursor` as pointers (build them
+  with `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`), so an absent
+  paging parameter differs from an explicit or empty one. A successful read's
+  `TopicResult` decodes into `Get`, `List` or `Owners`; read a page through
+  `NextCursor`, `TopicPageMeta` (`has_more`, `more_beyond_budget`) and
+  `TopicPageItems`, or a whole chain through `TopicChainItems`, and render an
+  expected row with `TopicListItem` or `TopicOwnerItem`, never a literal.
+  `MatrixDeployment.TopicPages` runs a read and replays each cursor (a request
+  holding only the cursor, with the same declaration) until a page has none,
+  on one surface or alternating between surfaces, so a hand-off test compares
+  a chain with no loop of its own. Compare each page's two surfaces with
+  `CheckTopicEquivalence`.
+- **Read populations come from `testkit/topic_read_fixture.go`.** Its sizes
+  derive from core's `DefaultK` and `MaxK` (`TopicReadChainSize`,
+  `TopicReadLargeSize`, `TopicReadBudget`), and `MatrixDeployment.SeedTopics`
+  writes a population through core add as admin before serve starts, so a
+  test holds no count of its own. The file's header comment lists each
+  helper.
 - **Seed usage with the usage-only owner seed.** `SeedTopicUsage`,
   `SeedTopicUsageStateDir` and `SeedTopicUsageOwners`
   (`testkit/topic_usage_seed.go`) give each fixture owner a distinct figure
@@ -1104,7 +1123,11 @@ repeat them.
   `TopicIsolationBotAScript` and `TopicIsolationBotBScript` define the
   steps once, so the in-process and acceptance isolation tests run the same
   requests; extend the script, never copy a step into a test. Its header
-  comment says how to append steps.
+  comment says how to append steps. Its read steps (`TopicIsolationGetChain`
+  and `TopicIsolationListChain`) read a get or list at their own page size
+  and follow every cursor, and the run checks the page count and the items
+  delivered together, so a chain that leaks across owners fails on both
+  runners.
 - **Every Topic store test installs the record hook.** Call
   `testkit.RecordTopicTx(t, s)` right after opening the store (the
   `topics_test.go` setup helper does). It records the store's Topic

@@ -387,6 +387,16 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			want:        core.RejectionCLIValidation,
 			wantPresent: true,
 		},
+		{
+			// The same rule on the reads, paging flags beside it.
+			name: "cli_validation/topic_get_principal_and_principal_env",
+			args: append(testkit.TopicCommand(testkit.TopicOpGet), testkit.TopicKeyPlaceholder,
+				testkit.TopicFlag(testkit.TopicParamK), "1",
+				"--"+principalFlagName, testkit.ContractPosterID,
+				"--"+principalEnvFlagName, "NO_SUCH_CALLER_VAR"),
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
 		// --- cli_parse: unknown-name shapes whose row SR-13.3 cuts after
 		// the name (rejection_unknown_name_test.go pins the row) ---
 		{

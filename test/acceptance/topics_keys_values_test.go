@@ -32,6 +32,21 @@ package acceptance
 //     --values-file and standard input give identical results, the table
 //     reads as documented and --json equals the MCP text.
 //
+// The read-back groups (Epic 7: get and list; KV-3, KV-6, KV-7, RS-1 part,
+// RS-2, CE-26) read what the adds above stored, on both surfaces, every page
+// compared with testkit.CheckTopicEquivalence:
+//
+//   - TestTopicReadBack_ValuesByteForByteInCallOrder: get returns every value
+//     byte for byte, in the order the calls added them (an already-present
+//     value keeps its first place, a duplicate in a call is stored once).
+//   - TestTopicReadBack_DisplayKeyIsTheCreatingWrittenForm: the display key
+//     get and list show is the creating add's written form, whatever casing
+//     later adds and reads use, and any casing of the key finds the Topic.
+//   - TestTopicReadBack_ListIsInFoldedKeyOrder: list order is the folded
+//     display key's, not the written key's or the creation order.
+//   - TestTopicReadBack_StagedAddIsInvisibleUntilPublish: while a staged add
+//     is held before its publish, get, list and usage show none of it.
+//
 // Not covered here: the cap and size cases (topics_caps_test.go), the
 // outcome words and `created` on both surfaces for every kind of call, and
 // the parse-level CLI cases.
@@ -751,4 +766,223 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 			t.Errorf("query %d for the Topic value's word returned it in a result: %s", i, page)
 		}
 	}
+}
+
+// kvChain runs req's whole chain as c on each surface, requires the two to
+// agree page by page, and returns the CLI's pages.
+func kvChain(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, req testkit.TopicRequest, c testkit.SurfaceCaller) []testkit.TopicResult {
+	t.Helper()
+	cli := d.TopicPages(t, ctx, req, c, 0, testkit.StatusSurfaceCLI)
+	mcp := d.TopicPages(t, ctx, req, c, 0, testkit.StatusSurfaceMCP)
+	if len(cli) != len(mcp) {
+		t.Fatalf("the CLI chain has %d pages and MCP's %d", len(cli), len(mcp))
+	}
+	for i := range cli {
+		if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: cli[i], testkit.StatusSurfaceMCP: mcp[i]}); err != nil {
+			t.Errorf("page %d: %v", i+1, err)
+		}
+		if cli[i].Rejected() {
+			t.Fatalf("page %d rejected: %q", i+1, cli[i].ErrorText)
+		}
+	}
+	return cli
+}
+
+// kvRequireItems requires the whole chain of req to deliver exactly want, in
+// order.
+func kvRequireItems(t *testing.T, label string, pages []testkit.TopicResult, want []string) {
+	t.Helper()
+	if got := testkit.TopicChainItems(pages); !slices.Equal(got, want) {
+		t.Errorf("%s: %d items %q; want %d items %q", label, len(got), got, len(want), want)
+	}
+}
+
+// kvGetReq is a get of key.
+func kvGetReq(key string) testkit.TopicRequest {
+	return testkit.TopicRequest{Op: testkit.TopicOpGet, Key: testkit.TopicKeyArg(key)}
+}
+
+func TestTopicReadBack_ValuesByteForByteInCallOrder(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	bot := kvBot(d)
+	key := testkit.TopicKeyPlaceholder
+	var all []string
+	for _, c := range testkit.TopicAddValidValueCases() {
+		all = append(all, string(c.Value))
+	}
+	if len(all) < 5 {
+		t.Fatalf("premise: %d valid value cases, want at least 5", len(all))
+	}
+	a, b, c, rest := all[0], all[1], all[2], all[3:]
+
+	// The first call has a duplicate in it; the second repeats a value the
+	// first stored and adds the rest.
+	kvWantAdd(t, "first call", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, a, b, b, c)), true,
+		[]string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall, core.TopicOutcomeAdded})
+	second := append([]string{b}, rest...)
+	kvWantAdd(t, "second call", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, second...)), false,
+		append([]string{core.TopicOutcomeAlreadyPresent}, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(rest))...))
+
+	want := append([]string{a, b, c}, rest...)
+	pages := kvChain(t, ctx, d, kvGetReq(key), bot)
+	kvRequireItems(t, "get", pages, want)
+	for _, p := range pages {
+		if p.Get == nil || !p.Get.Found || p.Get.DisplayKey != key {
+			t.Errorf("get page: %+v; want a found Topic displayed as the written key", p.Get)
+		}
+	}
+	// The same chain at the largest page size is the same values.
+	big := kvGetReq(key)
+	big.K = testkit.TopicKArg(int64(core.MaxK))
+	kvRequireItems(t, "get at the largest page", kvChain(t, ctx, d, big, bot), want)
+}
+
+func TestTopicReadBack_DisplayKeyIsTheCreatingWrittenForm(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	bot := kvBot(d)
+	values := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
+	for _, set := range testkit.TopicKeyFoldSets {
+		t.Run(set.Name, func(t *testing.T) {
+			display := kvFirstWritten(set)
+			// Every member adds one value, so a later add in another casing
+			// is made after the creating one.
+			for i, m := range set.Members {
+				kvAddOn(t, ctx, d, capSurface(i), topicAddReq(m.Input, values[i%len(values)]))
+			}
+			var want []string
+			seen := map[string]bool{}
+			for i := range set.Members {
+				if v := values[i%len(values)]; !seen[v] {
+					seen[v] = true
+					want = append(want, v)
+				}
+			}
+			for _, m := range set.Members {
+				pages := kvChain(t, ctx, d, kvGetReq(m.Input), bot)
+				kvRequireItems(t, "get through "+m.Name, pages, want)
+				if g := pages[0].Get; g == nil || !g.Found || g.DisplayKey != display {
+					t.Errorf("get through %s: %+v; want the display key %q", m.Name, g, display)
+				}
+			}
+		})
+	}
+	// List shows each Topic once, under its creating write.
+	var wantList []string
+	for _, set := range testkit.TopicKeyFoldSets {
+		seen := map[string]bool{}
+		for i := range set.Members {
+			seen[values[i%len(values)]] = true
+		}
+		wantList = append(wantList, fmt.Sprintf("%q %q %d", kvFirstWritten(set), []string(nil), len(seen)))
+	}
+	got := testkit.TopicChainItems(kvChain(t, ctx, d, testkit.TopicRequest{Op: testkit.TopicOpList}, bot))
+	slices.Sort(got)
+	slices.Sort(wantList)
+	if !slices.Equal(got, wantList) {
+		t.Errorf("list: %q; want %q", got, wantList)
+	}
+}
+
+func TestTopicReadBack_ListIsInFoldedKeyOrder(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	bot := kvBot(d)
+	written := testkit.TopicReadOrderKeyWritten()
+	// Created in the reverse of the read order: neither the creation order
+	// nor the written keys' byte order is the read order.
+	for i := len(written) - 1; i >= 0; i-- {
+		kvAddOn(t, ctx, d, capSurface(i), topicAddReq(written[i], testkit.TopicAddValueFirst))
+	}
+	var want []string
+	for _, k := range written {
+		want = append(want, testkit.TopicListItem(k, nil, 1))
+	}
+	kvRequireItems(t, "list", kvChain(t, ctx, d, testkit.TopicRequest{Op: testkit.TopicOpList}, bot), want)
+}
+
+func TestTopicReadBack_StagedAddIsInvisibleUntilPublish(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	d, pause := startHeldDeployment(t, testkit.TopicBulkLongLeasePeriod)
+	bot := d.Caller(testkit.RosterBotFresh)
+	caps := testkit.TopicsConfigDefaults()
+	existing := testkit.TopicAddKeys(1)[0]
+	stored := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
+	staged := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
+	key := testkit.TopicKeyPlaceholder
+	kvWantAdd(t, "the existing Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(existing, stored...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(stored)))
+
+	list := testkit.TopicRequest{Op: testkit.TopicOpList}
+	wantBefore := []string{testkit.TopicListItem(existing, nil, int64(len(stored)))}
+	usage := testkit.TopicBulkUsage(caps)
+	usage.TopicsUsed, usage.ValuesUsed, usage.BytesUsed = 1, int64(len(stored)), int64(len(existing)+len(stored[0])+len(stored[1]))
+
+	call := bulkHold(t, ctx, d, bot, key, staged)
+	// While the stage is held: the new Topic is not found and not listed,
+	// the existing one is whole, and usage counts neither.
+	notFound := d.Topic(t, ctx, kvGetReq(key), bot)
+	if err := testkit.CheckTopicEquivalence(notFound); err != nil {
+		t.Errorf("get of the staged key: %v", err)
+	}
+	for surface, r := range notFound {
+		if r.Rejected() || r.Get == nil || r.Get.Found || len(r.Get.Results) != 0 {
+			t.Errorf("get of the staged key on %s: rejected %v (%q), %+v; want Topic not found", surface, r.Rejected(), r.ErrorText, r.Get)
+		}
+	}
+	kvRequireItems(t, "list during the hold", kvChain(t, ctx, d, list, bot), wantBefore)
+	kvRequireItems(t, "get of the existing Topic during the hold", kvChain(t, ctx, d, kvGetReq(existing), bot), stored)
+	requireUsage(t, ctx, d, bot, "usage during the hold", usage)
+
+	testkit.ReleaseTopicPause(t, pause)
+	out := testkit.WaitTopicCall(t, call)
+	if out.Err != nil || out.Result.Rejected() {
+		t.Fatalf("the held add after release: err %v, rejected %v (%q)", out.Err, out.Result.Rejected(), out.Result.ErrorText)
+	}
+
+	// After the publish every value is there, in the order sent.
+	var want []string
+	for _, v := range staged {
+		want = append(want, string(v))
+	}
+	kvRequireItems(t, "get after the publish", kvChain(t, ctx, d, kvGetReq(key), bot), want)
+	// The list is sorted by folded key: the placeholder key, then the numbered.
+	kvRequireItems(t, "list after the publish", kvChain(t, ctx, d, list, bot),
+		[]string{testkit.TopicListItem(key, nil, int64(len(staged))), testkit.TopicListItem(existing, nil, int64(len(stored)))})
+}
+
+// A staged add to a Topic that already exists is as invisible as one that
+// creates it: until the publish a get and a list show only the old values,
+// after it the old values and then the appended ones in the order sent.
+func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	d, pause := startHeldDeployment(t, testkit.TopicBulkLongLeasePeriod)
+	bot := d.Caller(testkit.RosterBotFresh)
+	key := testkit.TopicAddKeys(1)[0]
+	stored := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
+	staged := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
+	kvWantAdd(t, "the existing Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, stored...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(stored)))
+	list := testkit.TopicRequest{Op: testkit.TopicOpList}
+
+	call := bulkHold(t, ctx, d, bot, key, staged)
+	kvRequireItems(t, "get during the hold", kvChain(t, ctx, d, kvGetReq(key), bot), stored)
+	kvRequireItems(t, "list during the hold", kvChain(t, ctx, d, list, bot), []string{testkit.TopicListItem(key, nil, int64(len(stored)))})
+
+	testkit.ReleaseTopicPause(t, pause)
+	out := testkit.WaitTopicCall(t, call)
+	if out.Err != nil || out.Result.Rejected() {
+		t.Fatalf("the held append after release: err %v, rejected %v (%q)", out.Err, out.Result.Rejected(), out.Result.ErrorText)
+	}
+
+	want := slices.Clone(stored)
+	for _, v := range staged {
+		want = append(want, string(v))
+	}
+	kvRequireItems(t, "get after the publish", kvChain(t, ctx, d, kvGetReq(key), bot), want)
+	kvRequireItems(t, "list after the publish", kvChain(t, ctx, d, list, bot), []string{testkit.TopicListItem(key, nil, int64(len(want)))})
 }

@@ -524,6 +524,43 @@ func TestTopicAddClosurePanicAnsweredWithoutArgumentText(t *testing.T) {
 	assertInvariants(t, topicAddToolName, res, err, false)
 }
 
+// TestTopicReadClosurePanicAnsweredWithoutArgumentText: a panic in the get,
+// list or owners closure is answered with the fixed internal-error text and
+// recorded in diagnostics without the cursor or intent, and the next call is
+// served.
+func TestTopicReadClosurePanicAnsweredWithoutArgumentText(t *testing.T) {
+	for _, tool := range topicReadTools {
+		t.Run(tool.name, func(t *testing.T) {
+			cursor := fmt.Sprintf("cursor-%d", time.Now().UnixNano())
+			intent := fmt.Sprintf("intent-%d", time.Now().UnixNano())
+			rec := &enforcementDeps{}
+			tool.panicOn(rec, func() { panic(injectedPanic) })
+			diag := &diagWrites{}
+			deps := rec.baseDeps()
+			deps.Diagnostics = diag
+			session := newSessionFromDeps(t, deps)
+			args := map[string]any{"cursor": cursor, "intent": intent}
+
+			got, err := callToolRaw(t, session, tool.name, args)
+			assertInvariants(t, tool.name, got, err, true)
+			if g, w := textOfResult(got), tool.name+": "+internalErrorText; g != w {
+				t.Errorf("client text = %q, want %q", g, w)
+			}
+			assertOnePanicEntry(t, diag, injectedPanic, tool.name)
+			for _, entry := range diag.entries() {
+				for _, text := range []string{cursor, intent} {
+					if strings.Contains(entry, text) {
+						t.Errorf("diagnostics entry holds argument text %q:\n%s", text, entry)
+					}
+				}
+			}
+
+			res, err := callToolRaw(t, session, tool.name, args)
+			assertInvariants(t, tool.name, res, err, false)
+		})
+	}
+}
+
 // newSessionFromDeps wires NewInProcess over deps through the real server
 // and registers cleanup.
 func newSessionFromDeps(t *testing.T, deps Deps) *InProcessSession {

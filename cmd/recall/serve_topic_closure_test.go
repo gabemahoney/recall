@@ -29,6 +29,13 @@ package main
 // same holds against a real serve with a chunker that is down is the
 // acceptance suites'.
 //
+// The read closures (buildTopicGetClosure, buildTopicListClosure and
+// buildTopicOwnersClosure) hold the same footing, pinned by
+// TestServeTopicClosure_Reads: probe down, every caller gets exactly
+// "database unavailable" from each; probe up, each reads what an add wrote,
+// with a model upgrade recorded and none of the other probes built; the probe
+// is read once per call.
+//
 // The two surfaces' equivalence over a real serve, and the caller's header,
 // are the acceptance suites'.
 
@@ -306,6 +313,84 @@ func TestServeTopicClosure_Add(t *testing.T) {
 		}
 		if !res.IsError || toolText(res) != core.ErrTopicCallerIdentityRequired.Text() {
 			t.Errorf("IsError=%v text %q; want the bare %q", res.IsError, toolText(res), core.ErrTopicCallerIdentityRequired.Text())
+		}
+	})
+}
+
+// readCalls are the three read closures called as caller, with owner named
+// when supplied: each returns the error and whether the call delivered.
+func (r *topicClosureRig) readCalls(caller core.CallerDeclaration, owner string, named bool) map[testkit.TopicOp]func(context.Context) (bool, error) {
+	base := core.TopicRequest{Caller: caller, Owner: owner, OwnerSupplied: named}
+	return map[testkit.TopicOp]func(context.Context) (bool, error){
+		testkit.TopicOpGet: func(ctx context.Context) (bool, error) {
+			res, err := r.deps.TopicGet(ctx, core.TopicGetRequest{TopicRequest: base, Key: testkit.TopicAddKeys(1)[0], KeySupplied: true})
+			return res.Found, err
+		},
+		testkit.TopicOpList: func(ctx context.Context) (bool, error) {
+			res, err := r.deps.TopicList(ctx, core.TopicListRequest{TopicRequest: base})
+			return len(res.Results) > 0, err
+		},
+		testkit.TopicOpOwners: func(ctx context.Context) (bool, error) {
+			res, err := r.deps.TopicOwners(ctx, core.TopicOwnersRequest{TopicRequest: core.TopicRequest{Caller: caller}})
+			return len(res.Results) > 0, err
+		},
+	}
+}
+
+// TestServeTopicClosure_Reads: get, list and owners consult only the database
+// probe, once per call.
+func TestServeTopicClosure_Reads(t *testing.T) {
+	first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
+	owner := testkit.TopicUsageBotOne.Owner
+	ctx := context.Background()
+	ops := []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners}
+
+	t.Run("probe down", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		rig.fault.SetDown(true)
+		admin := core.DeclareCaller(rig.admin.Reveal())
+		for name, calls := range map[string]map[testkit.TopicOp]func(context.Context) (bool, error){
+			"admin naming an owner": rig.readCalls(admin, owner, true),
+			"owner":                 rig.readCalls(core.DeclareCaller(owner), "", false),
+			"undeclared caller":     rig.readCalls(core.CallerDeclaration{}, "", false),
+		} {
+			for _, op := range ops {
+				if _, err := calls[op](ctx); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+					t.Errorf("%s %s: err = %v; want core.ErrTopicDatabaseUnavailable", name, op, err)
+				}
+			}
+		}
+	})
+
+	t.Run("probe up, an upgrade recorded, no other probe", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		if _, err := rig.deps.TopicAdd(ctx, rig.addAs(owner, first, second)); err != nil {
+			t.Fatalf("seed add: %v", err)
+		}
+		testkit.SeedUpgradeState(t, rig.store.DB(), 1, 3)
+		admin := core.DeclareCaller(rig.admin.Reveal())
+		for _, op := range ops {
+			calls := rig.readCalls(admin, owner, true)
+			if op == testkit.TopicOpOwners {
+				calls = rig.readCalls(admin, "", false)
+			}
+			before := rig.probes
+			delivered, err := calls[op](ctx)
+			if err != nil || !delivered {
+				t.Errorf("%s: delivered %v, err %v; want what the add wrote", op, delivered, err)
+			}
+			if rig.probes != before+1 {
+				t.Errorf("%s: the database probe ran %d time(s); want once", op, rig.probes-before)
+			}
+		}
+	})
+
+	t.Run("an undeclared caller gets the bare identity refusal", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		for op, call := range rig.readCalls(core.CallerDeclaration{}, "", false) {
+			if _, err := call(ctx); !errors.Is(err, core.ErrTopicCallerIdentityRequired) {
+				t.Errorf("%s: err = %v; want core.ErrTopicCallerIdentityRequired", op, err)
+			}
 		}
 	})
 }

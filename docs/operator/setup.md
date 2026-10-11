@@ -1528,7 +1528,8 @@ covers the mark and the refusal order). In a connector deployment:
   to every caller, whatever it declares (see
   [Privacy and limits](#3b-privacy-and-limits));
 - the Topic commands (`recall topic usage`, `recall topic add`,
-  `recall_topic_usage`, `recall_topic_add`) identify
+  `recall topic get`, `recall topic list`, `recall topic owners` and their
+  `recall_topic_*` tools) identify
   the caller as an owner or admin in enforced and disabled mode and without
   `visibility.yaml` alike, and any other caller gets
   `accepted caller identity required`. They resolve the deployment
@@ -1841,8 +1842,8 @@ recall supervise restart serve
 - `recall serve`, at start, in a connector deployment, and again each time a
   Slack connector instance authenticates (to read its `token_key`).
 - `recall query`, `recall annotate`, `recall status`,
-  `recall poster conversations`, `recall conversation members` and
-  `recall topic usage`, on every invocation, in a connector deployment or
+  `recall poster conversations`, `recall conversation members` and every
+  `recall topic` command (`usage`, `add`, `get`, `list`, `owners`), on every invocation, in a connector deployment or
   under a [config problem](#invalid-or-missing-file).
 - `recall secrets check-exposure`, the one documented exception, in any
   deployment (see [Secrets-exposure check](#secrets-exposure-check)).
@@ -3429,6 +3430,7 @@ First, if `<serve.state_dir>` already holds a database that recorded an
 bare name `Qwen3-Embedding-0.6B` without the `<org>/` prefix, the
 first supervised start treats this as a model change and re-embeds
 everything (see the [upgrade runbook](upgrade-and-availability.md#what-a-model-upgrade-does)).
+If the old database holds Topics (admin `recall topic owners` lists any), keep it and accept the model upgrade, which keeps them.
 Use a fresh state directory, or accept that upgrade knowingly. To keep the
 same state directory but start with a fresh database, move the old one
 aside before the first start, while no recall process runs: rename
