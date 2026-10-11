@@ -15,9 +15,29 @@ package store
 // applies one owner's internal number in the statement itself, and none
 // reads another owner's lease. A taker that finds its own owner's lease held
 // gets ErrTopicLeaseHeld at once and its caller waits (re-reading the lease
-// with ReadTopicLease in a read snapshot, never holding the write lock);
-// the waiting loop and the staged-write flow built on these primitives are
-// elsewhere, as is serve's expired-lease sweep.
+// with ReadTopicLease in a read snapshot, never holding the write lock):
+// RetryTopicWrite, below, is that one waiting mechanism, used by every Topic
+// write of an owner. The staged add built on these primitives is in
+// topic_add.go and runs in core (internal/core/topics_staged.go), which owns
+// the renewal routine. A write abandons an expired lease itself (see
+// "Abandonment"), so no write depends on serve's expired-lease sweep, which
+// is elsewhere.
+//
+// # Waiting
+//
+// A Topic write of an owner checks the owner's lease inside its own
+// transaction (checkTopicLease, or TakeTopicLease for a staged write). When
+// another stage holds an unexpired lease it rolls back with ErrTopicLeaseHeld
+// and RetryTopicWrite takes over: holding no transaction it reads the lease in
+// a read snapshot (ReadTopicLease), sleeps TopicLeasePollInterval while it is
+// held, and runs the write again once it is free or expired (an expired one
+// the write's own transaction then abandons). There is no time limit; only
+// the context ends the wait, with nothing written. The polling sleep is
+// Store.sleep and the expiry judgment is Store.now, the store's sleep and
+// Clock seams, so an in-process test drives the wait with a fake clock and
+// no real sleep, and a subprocess follows RECALL_TOPIC_LEASE_TTL_MS. Reads
+// never call it and no write waits for another owner's lease: the lease read
+// names one owner.
 //
 // # Take, renewal, confirmation and release
 //
@@ -330,6 +350,47 @@ func (s *Store) ReleaseTopicLease(ctx context.Context, lease TopicLease) error {
 		return fmt.Errorf("store.ReleaseTopicLease: %w", err)
 	}
 	return nil
+}
+
+// TopicLeasePollInterval is how often a waiting write re-reads its owner's
+// lease (SR-8.3).
+const TopicLeasePollInterval = 100 * time.Millisecond
+
+// RetryTopicWrite is the one waiting mechanism of every Topic write of an
+// owner. It runs fn, a write that checks owner's lease in its own
+// transaction; when fn returns an error wrapping ErrTopicLeaseHeld (the
+// transaction rolled back, having changed nothing) it waits, holding no
+// transaction, until the lease is no longer held, then runs fn again, and so
+// on without a time limit. Any other result, nil included, is returned as is.
+// A done ctx ends the wait with its error. See the file comment, "Waiting".
+func (s *Store) RetryTopicWrite(ctx context.Context, owner string, fn func() error) error {
+	for {
+		err := fn()
+		if !errors.Is(err, ErrTopicLeaseHeld) {
+			return err
+		}
+		if err := s.waitTopicLease(ctx, owner); err != nil {
+			return err
+		}
+	}
+}
+
+// waitTopicLease polls owner's lease in read snapshots every
+// TopicLeasePollInterval until it is not held (free, or expired and so
+// abandoned by the retrying write).
+func (s *Store) waitTopicLease(ctx context.Context, owner string) error {
+	for {
+		state, err := s.ReadTopicLease(ctx, owner)
+		if err != nil {
+			return err
+		}
+		if state != TopicLeaseHeld {
+			return nil
+		}
+		if err := s.sleep(ctx, TopicLeasePollInterval); err != nil {
+			return fmt.Errorf("store: wait for topic owner lease: %w", err)
+		}
+	}
 }
 
 // ReadTopicLease reads owner's lease state in one read snapshot, taking no

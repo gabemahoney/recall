@@ -389,6 +389,38 @@ func TopicStoreValues(count, size int) [][]byte {
 	return out
 }
 
+// The single-transaction threshold's named counts (SR-8.2, SR-17.4): an add
+// of at most TopicStoreAtThreshold distinct values is one visible commit, one
+// of TopicStoreOverThreshold or more runs staged. A call's items may exceed
+// the threshold while its distinct values do not (TopicStoreRepeatedItems).
+const (
+	// TopicStoreBulkValueSize is the size of every bulk value
+	// (TopicStoreBulkValues).
+	TopicStoreBulkValueSize = 2 * TopicStoreValueMinSize
+	// TopicStoreAtThreshold is the most distinct values a visible commit
+	// carries.
+	TopicStoreAtThreshold = store.TopicInlineAddValues
+	// TopicStoreOverThreshold is the least distinct values that run staged.
+	TopicStoreOverThreshold = store.TopicInlineAddValues + 1
+	// TopicStoreRepeatedTail is how many items TopicStoreRepeatedItems
+	// repeats past its distinct values.
+	TopicStoreRepeatedTail = 5
+)
+
+// TopicStoreBulkValues builds count pairwise distinct values of
+// TopicStoreBulkValueSize bytes.
+func TopicStoreBulkValues(count int) [][]byte {
+	return TopicStoreValues(count, TopicStoreBulkValueSize)
+}
+
+// TopicStoreRepeatedItems builds an add's items that number more than the
+// threshold and hold exactly TopicStoreAtThreshold distinct values: that
+// many distinct values, then the first TopicStoreRepeatedTail of them again.
+func TopicStoreRepeatedItems() [][]byte {
+	items := TopicStoreBulkValues(TopicStoreAtThreshold)
+	return append(items, items[:TopicStoreRepeatedTail]...)
+}
+
 const (
 	// TopicStoreValueDiacritic is a value carrying a diacritic (U+00E7);
 	// TopicStoreValueDiacriticQuery is its unaccented spelling, which the

@@ -67,17 +67,20 @@ package core
 //	  a created key's bytes).
 //
 // A database failure at any point, a constraint failure, a lock wait past
-// store.BusyTimeout and a cancelled context are the tier-2 error and leave
-// nothing visible. No error, diagnostic or panic text holds a key, value or
-// owner byte (SR-13.2): a store error is dropped, never wrapped.
+// store.BusyTimeout, a cancelled context and, for a staged add, a lost lease
+// or an abandoned stage are the tier-2 error and leave nothing visible. No
+// error, diagnostic or panic text holds a key, value or owner byte (SR-13.2):
+// a store error is dropped, never wrapped.
 //
 // # Staging
 //
 // An add of more than store.TopicInlineAddValues (500) distinct values, and
 // one the store reports must stage (its reads would pass a read bound),
-// cannot commit in one visible commit. This file has no staged path:
-// topicAddMustStage is its one stand-in, which answers both with the tier-2
-// error. It is a placeholder, not the final must-stage report.
+// cannot commit in one visible commit. It runs the staged flow
+// (topics_staged.go) on the owner's write lease, with results, outcomes,
+// positions and errors identical to a single visible commit's. While another
+// write of the owner holds the lease, either form waits for it
+// (store.RetryTopicWrite).
 //
 // # Liveness
 //
@@ -217,7 +220,7 @@ func topicAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending Pend
 	items := req.Values.Items()
 	add := newTopicAddValues(items)
 	if len(add.distinct) > store.TopicInlineAddValues {
-		return TopicAddResult{}, topicAddMustStage()
+		return topicAddStaged(ctx, s, cfg, target.Owner(), key, add)
 	}
 
 	var refusal error
@@ -234,7 +237,7 @@ func topicAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending Pend
 	case errors.Is(err, store.ErrTopicAddRefused) && refusal != nil:
 		return TopicAddResult{}, refusal
 	case errors.Is(err, store.ErrTopicMustStage):
-		return TopicAddResult{}, topicAddMustStage()
+		return topicAddStaged(ctx, s, cfg, target.Owner(), key, add)
 	default:
 		// A database failure, a constraint failure, a lock wait past the
 		// busy timeout, a cancelled context: nothing is visible, and the
@@ -243,11 +246,6 @@ func topicAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending Pend
 	}
 	return TopicAddResult{Created: res.Created, Outcomes: add.outcomes(res.Present)}, nil
 }
-
-// topicAddMustStage is the answer to an add that cannot commit in one
-// visible commit. The staged path is a later Task's; until it lands the
-// call fails as a store failure (tier 2), with no stand-in text.
-func topicAddMustStage() error { return ErrTopicDatabaseUnavailable }
 
 // topicAddValues is a call's items reduced to its distinct values, by exact
 // bytes, in first-occurrence order.

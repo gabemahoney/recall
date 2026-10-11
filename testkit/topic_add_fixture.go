@@ -566,3 +566,26 @@ func SeedTopicsThroughCoreStateDir(tb testing.TB, stateDir string, d core.Deploy
 		checkTopicCoreSeed(tb, seed, res, err)
 	}
 }
+
+// SeedTopicReadBoundSplit seeds owner's Topic of key with each of values and,
+// under each one's hash, enough other values that the buckets together pass
+// the read bound while each alone stays within it: a single-transaction add
+// of all of values must stage, and a staged add's check reads them in smaller
+// snapshots and still finds every value present.
+func SeedTopicReadBoundSplit(tb testing.TB, s *store.Store, owner string, key store.TopicSeedKey, values [][]byte) {
+	tb.Helper()
+	pad := TopicStoreValues(store.TopicValueReadBound/len(values), TopicStoreValueMinSize)
+	var seed []store.TopicSeedValue
+	for _, value := range values {
+		hash := store.TopicValueHash(value)
+		seed = append(seed, store.TopicSeedValue{Bytes: value})
+		for _, p := range pad {
+			seed = append(seed, store.TopicSeedValue{Bytes: append(value[:len(value):len(value)], p...), Hash: &hash})
+		}
+	}
+	if _, err := s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{
+		Owner: owner, Keys: []store.TopicSeedKey{key}, Values: seed,
+	}); err != nil {
+		tb.Fatalf("seed the split read-bound buckets: %v", err)
+	}
+}

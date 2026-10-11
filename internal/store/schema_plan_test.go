@@ -655,6 +655,25 @@ var topicStorePlanCases = []topicPlanCase{
 	{"add: a stage's state, for a value's liveness", "Epic 6b", readTopicStageStateSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 
+	// The staged add (Epic 6b: topic_add.go). Inserts read no Topic table, so
+	// the Topic, the staged value rows and the stage have no plan case.
+	{"staged add: take an existing Topic's positions", "Epic 6b", advanceTopicPositionsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: take the created Topic's number", "Epic 6b", bumpOwnerTopicCounterSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: record the stage's deltas", "Epic 6b", recordStageDeltasSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: read the stage's deltas at publish", "Epic 6b", readStageDeltasSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: publish the stage", "Epic 6b", publishStageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: publish a created Topic", "Epic 6b", publishCreatedTopicSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: publish an existing Topic's counts", "Epic 6b", publishExistingTopicSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: publish the owner's usage", "Epic 6b", publishOwnerUsageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+
 	// The owner lease and stage statements (topic_lease.go). Each applies
 	// the owner's internal number in the statement. Inserting a stage reads
 	// no Topic table, so it has no plan case.

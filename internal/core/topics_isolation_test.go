@@ -55,6 +55,12 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 			case res.Created != step.WantCreated || !slices.Equal(res.Outcomes, step.WantOutcomes):
 				t.Errorf("%s: created %v outcomes %v, want %v and %v", step.Name, res.Created, res.Outcomes, step.WantCreated, step.WantOutcomes)
 			}
+			// A staged add settles before the next step is read (see the
+			// script's header): no stage may still be staging.
+			testkit.WaitTopicCondition(t, "no stage in staging after "+step.Name, func() (bool, string) {
+				staged := testkit.TopicStagedWrite(t, fx.h.StateDir)
+				return !staged, fmt.Sprintf("a stage in staging: %v", staged)
+			})
 			if err != nil {
 				tier, _ := core.TopicErrorTier(err)
 				line = fmt.Sprintf("refused tier=%d text=%q", tier, err.Error())

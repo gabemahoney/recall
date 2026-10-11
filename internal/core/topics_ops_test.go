@@ -68,8 +68,8 @@ package core_test
 // The call has no embedder parameter (core.TopicAdd, core.TopicAddStateDir),
 // so "no embedder call" holds by construction; the values' pending embedding
 // state is the store tests'. The must-stage routing (more than the inline
-// limit of distinct values, a read-bound bucket) is the store's signals
-// only (internal/store/topics_test.go): core's answer is a later Task's.
+// limit of distinct values, a read-bound bucket) and the staged flow over it
+// are topics_staging_test.go's.
 // Which tier orders which refusal (tier 5 key, values, owner; tier 7
 // before tier 9; the order inside the commit) is topics_errors_test.go's.
 //
@@ -575,6 +575,8 @@ type addEnvTO struct {
 	// txLog is the file the transactions of every store handle opened after
 	// the fixture are appended to (testkit.LogTopicTxToFile).
 	txLog string
+	// rec records the fixture handle's transactions.
+	rec *testkit.TopicTxRecorder
 }
 
 func newAddEnvTO(t *testing.T) *addEnvTO {
@@ -583,8 +585,8 @@ func newAddEnvTO(t *testing.T) *addEnvTO {
 	// The open-store form's transactions are recorded and checked against
 	// SR-17.6 at cleanup; the state-directory form opens its own handle per
 	// call, so its transactions come from the log file, checked the same way.
-	testkit.RecordTopicTx(t, fx.h.Store)
-	return &addEnvTO{fx: fx, d: fx.enforcedTI(t), txLog: testkit.LogTopicTxToFile(t)}
+	rec := testkit.RecordTopicTx(t, fx.h.Store)
+	return &addEnvTO{fx: fx, d: fx.enforcedTI(t), txLog: testkit.LogTopicTxToFile(t), rec: rec}
 }
 
 // addFormTO is one core form of the add operation: serve's open-store form

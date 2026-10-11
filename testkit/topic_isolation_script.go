@@ -32,10 +32,11 @@ package testkit
 // another owner) in the order the run must execute it; give it its expected
 // response through the Want fields and, for an operation this file does not name
 // yet, a new TopicIsolationOp. Keep bot A's expectations independent of bot B's
-// data: that is what the comparison asserts. A step that stages (the staged add)
-// is a write that finishes asynchronously: the runner must wait for bot A's
-// staged writes to finish before the next read (every usage step), so the read
-// sees a settled owner, and must do so identically in both runs.
+// data: that is what the comparison asserts. The staged add step (more
+// distinct values than the inline limit) returns once its publish has
+// committed, but the runner still waits for the state directory to hold no
+// stage in staging (TopicStagedWrite) before the next read, identically in
+// both runs, so a read sees a settled owner.
 //
 // Values are the placeholders of topic_add_fixture.go, never a real person's
 // text (REQ-0).
@@ -96,7 +97,8 @@ func isoCaps(key string, n int64) *TopicsCaps {
 // TopicIsolationBotAScript is bot A's steps: a Topic created, appended to
 // (with an already-present value and a duplicate in the call), written through
 // a fold-equal key, a refusal at tier 5, two refusals at lowered caps, and a
-// usage read after each write. Bot A ends with one Topic and four values.
+// usage read after each write, and last a staged add (Epic 6b). Bot A ends
+// with one Topic and 4 + TopicStoreOverThreshold values.
 func TopicIsolationBotAScript() []TopicIsolationStep {
 	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
 	capKeys := TopicAddCapKeys()
@@ -120,7 +122,27 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 		{Name: "refused at the value cap", Op: TopicIsolationAdd, Key: keyA, Items: [][]byte{isoValue7},
 			Caps: isoCaps(TopicsConfigKeyMaxValues, 4), WantRefusal: core.TopicCapValuesError(4, 4)},
 		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4},
+		{Name: "staged add (more distinct values than the inline limit, one already present)", Op: TopicIsolationAdd, Key: keyA,
+			Items:        isoStagedItems(),
+			WantOutcomes: isoStagedOutcomes()},
+		{Name: "usage after the staged add", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4 + TopicStoreOverThreshold},
 	}
+}
+
+// isoStagedItems is the staged step's items: bot A's first value, already
+// present, then more new distinct values than the single-transaction limit
+// holds, so the call stages.
+func isoStagedItems() [][]byte {
+	return append([][]byte{isoValue1}, TopicStoreBulkValues(TopicStoreOverThreshold)...)
+}
+
+// isoStagedOutcomes is the outcomes isoStagedItems must get.
+func isoStagedOutcomes() []string {
+	out := []string{core.TopicOutcomeAlreadyPresent}
+	for range TopicStoreOverThreshold {
+		out = append(out, core.TopicOutcomeAdded)
+	}
+	return out
 }
 
 // TopicIsolationBotBScript is bot B's data: the key whose spelling folds equal

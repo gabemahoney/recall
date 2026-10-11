@@ -1132,6 +1132,23 @@ repeat them.
   `TopicStoreLeaseTTLValue`) and the test polls for the expiry. The rules
   and the seam are in the doc comment of `internal/store/topic_lease.go` and
   in [setup.md](../operator/setup.md#test-seams).
+- **Staged-add tests hold and observe through `testkit/topic_pause.go`.**
+  `SetTopicPause` arms the pause seam for the process (a test that sets it
+  cannot run in parallel), `ReleaseTopicPause` lets the call publish, and
+  `TopicPauseEnv` gives a subprocess's environment entries. Wait with
+  `WaitTopicStageHeld` (a stage in staging and its batches recorded) or
+  `WaitTopicCondition`; both poll under `TopicPauseWaitDeadline` and name what
+  they last saw, so no test sleeps a fixed time. `TopicOffsetClock` is the
+  store clock for a core-level test that must move a lease's expiry: it keeps
+  following the wall clock, which the call's spacing retries need, and `Step`
+  moves it. The file's header comment lists each helper; the seam's design is
+  in the doc comment of `internal/core/topics_staged.go`.
+- **Staged-add inputs are named counts.** `TopicStoreAtThreshold`,
+  `TopicStoreOverThreshold`, `TopicStoreBulkValues` and
+  `TopicStoreRepeatedItems` (`testkit/topics_fixture.go`) give the add sizes
+  either side of the single-transaction limit, so a test never writes the
+  figure; `SeedTopicReadBoundSplit` (`testkit/topic_add_fixture.go`) seeds a
+  Topic whose single-commit reads pass the read bound.
 - **Read stage and lease state through `testkit/topic_state.go`.**
   `TopicStagedWrite`, `TopicLeaseUnexpired` and `TopicStageStates` read a
   state directory read-only and never wait on the write lock, so they are

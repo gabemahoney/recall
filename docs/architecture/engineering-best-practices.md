@@ -314,6 +314,11 @@ actionable.
   request path that runs code that can panic must recover for itself. The
   `Status` fan-out goroutines deliberately have none: every dependency call
   they make runs inside a recovering probe goroutine.
+- A staged Topic add's lease-renewal routine (`internal/core/topics_staged.go`)
+  is such a goroutine and recovers for itself. A recovered panic is not logged
+  and its value is dropped (SR-13.2); the routine cancels the call's context,
+  and the call fails with the tier-2 database-unavailable error and abandons
+  its stage. A failed renewal does the same.
 - The one exception off the request path is serve's per-instance connector
   cycle loop (`internal/serve/connectors.go`). A recovered panic is logged
   once with its stack; the instance's connector and runner are rebuilt after
@@ -771,7 +776,7 @@ substitute for the stable-dir pattern above.
 Review-time rules for code that reads or writes the Topic tables. The
 store's design for them is in the doc comments of `internal/store/topic_*.go`
 (the transaction wrapper, the owner record, the lookups, batch spacing, the
-owner lease, the single-transaction add, the liveness definition, the
+owner lease, the single-transaction add, the staged add, the liveness definition, the
 seeding entry point).
 
 ### Why Topic transactions are bounded by design
@@ -845,6 +850,27 @@ figure.
 
 Details are in the doc comments of `internal/store/topic_spacing.go` and
 `internal/store/topic_txrecord.go`.
+
+### The owner lease and staged writes
+
+- **Every Topic write of an owner waits for that owner's lease through
+  `Store.RetryTopicWrite`,** never a loop of its own, and never while holding
+  a transaction. Reads never wait and no write waits for another owner's
+  lease. Flag a write that does not check the lease in its own transaction.
+- **A staged add reserves no cap usage.** The lease serialises the owner's
+  writes, and publish applies recorded deltas without reading a value. Flag a
+  staged step that decides a refusal after the checks, or one that reads a
+  whole Topic.
+- **Results do not depend on the threshold.** The staged flow reuses the
+  visible commit's check function, so results, positions and errors match
+  across it. A test of a new add check covers both sides.
+- **Waits and holds go through seams.** The lease period is
+  `RECALL_TOPIC_LEASE_TTL_MS` and the hold before publish is
+  `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`, both test seams (see
+  [setup.md](../operator/setup.md#test-seams) for the first). The flow's
+  design, including who renews, when the lease is released and what a killed
+  process leaves, is in the doc comments of `internal/core/topics_staged.go`,
+  `internal/store/topic_add.go` and `internal/store/topic_lease.go`.
 
 ### vec0 deletes
 
