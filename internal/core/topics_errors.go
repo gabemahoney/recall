@@ -61,17 +61,20 @@ package core
 // # Where later Epics add texts
 //
 // Each operation Epic appends its own texts to this catalogue, in tier
-// order: the key, alias and value rule texts (referencing
-// internal/topickey's constants) and the bound, per-call limit, conflict
-// and cap texts with add; the `k`, `max_total`, cursor and `owners` texts
-// with get, list and owners; the search texts and tier 6 with search.
+// order. Add's are in place: the key and value rule texts (the key texts
+// reference internal/topickey's constants) and the per-call limit, size,
+// bound and cap texts. Still to come: the alias and conflict texts; the
+// `k`, `max_total`, cursor and `owners` texts with get, list and owners;
+// the search texts and tier 6 with search.
 // Each text is defined once, here, and every description quoting it
 // (topics_describe.go) uses the constant.
 
 import (
 	"errors"
+	"strconv"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/topickey"
 )
 
 // TopicTier is a Topic error's tier, 1 to 9 (SR-7.2). A lower tier is
@@ -206,4 +209,142 @@ func TopicErrorTier(err error) (TopicTier, bool) {
 		return 0, false
 	}
 	return te.tier, true
+}
+
+// Add's texts (SR-3.1, SR-3.4, SR-4.3 to SR-4.5, SR-5.1). Numbers in a
+// text are figures recall writes itself: the call's own counts and sizes,
+// the configured limits, B and the per-call limit. Positions are 0-based.
+// A text never holds a submitted byte.
+//
+// Tier 5, in add's documented parameter order (key, values, owner, intent).
+const (
+	// TopicTextKeyRequired: the key was not supplied.
+	TopicTextKeyRequired = topickey.ParamKey + ": required"
+
+	// The three key rule texts, under the label `key`, in check order. The
+	// rule texts are internal/topickey's constants: never copied.
+	TopicTextKeyEmpty           = topickey.ParamKey + ": " + topickey.RuleTextEmpty
+	TopicTextKeyInvalidUTF8     = topickey.ParamKey + ": " + topickey.RuleTextInvalidUTF8
+	TopicTextKeyControlOrFormat = topickey.ParamKey + ": " + topickey.RuleTextControlOrFormat
+
+	// TopicTextValuesNoneGiven: an add with no value items.
+	TopicTextValuesNoneGiven = "values: none given"
+)
+
+// TopicValueRule is a value rule a tier-5 value error names (SR-3.4), in
+// check order: empty, then not valid UTF-8, then contains U+0000.
+type TopicValueRule int
+
+// The value rules.
+const (
+	TopicValueEmpty TopicValueRule = iota + 1
+	TopicValueInvalidUTF8
+	TopicValueHasNUL
+)
+
+// The value rule texts: the part after "values[<i>]: ".
+const (
+	TopicValueRuleTextEmpty       = "empty"
+	TopicValueRuleTextInvalidUTF8 = "not valid UTF-8"
+	TopicValueRuleTextHasNUL      = "contains U+0000"
+)
+
+// Text returns the rule's text, "" for an unknown rule.
+func (r TopicValueRule) Text() string {
+	switch r {
+	case TopicValueEmpty:
+		return TopicValueRuleTextEmpty
+	case TopicValueInvalidUTF8:
+		return TopicValueRuleTextInvalidUTF8
+	case TopicValueHasNUL:
+		return TopicValueRuleTextHasNUL
+	}
+	return ""
+}
+
+// The tier-5 errors with a fixed text.
+var (
+	ErrTopicKeyRequired        = newTopicError(TopicTierValidation, TopicTextKeyRequired)
+	ErrTopicKeyEmpty           = newTopicError(TopicTierValidation, TopicTextKeyEmpty)
+	ErrTopicKeyInvalidUTF8     = newTopicError(TopicTierValidation, TopicTextKeyInvalidUTF8)
+	ErrTopicKeyControlOrFormat = newTopicError(TopicTierValidation, TopicTextKeyControlOrFormat)
+	ErrTopicValuesNoneGiven    = newTopicError(TopicTierValidation, TopicTextValuesNoneGiven)
+)
+
+// TopicKeyError returns the tier-5 error of a key that broke rule r under
+// the label `key`: `key: <rule text>`. An unknown rule returns nil.
+func TopicKeyError(r topickey.Rule) *TopicError {
+	switch r {
+	case topickey.RuleEmpty:
+		return ErrTopicKeyEmpty
+	case topickey.RuleInvalidUTF8:
+		return ErrTopicKeyInvalidUTF8
+	case topickey.RuleControlOrFormat:
+		return ErrTopicKeyControlOrFormat
+	}
+	return nil
+}
+
+// TopicValueError returns the tier-5 error of the value at position i that
+// broke rule r: `values[<i>]: <rule text>`.
+func TopicValueError(i int64, r TopicValueRule) *TopicError {
+	return newTopicError(TopicTierValidation, topicValuePos(i)+": "+r.Text())
+}
+
+// topicValuePos is `values[<i>]`.
+func topicValuePos(i int64) string { return "values[" + strconv.FormatInt(i, 10) + "]" }
+
+// TopicValuesOverCallLimitError returns the tier-7 error of a call whose
+// values total n bytes: `values: <n> bytes in this call exceeds the
+// 1048576-byte per-call limit`.
+func TopicValuesOverCallLimitError(n int64) *TopicError {
+	return newTopicError(TopicTierLimit, "values: "+strconv.FormatInt(n, 10)+
+		" bytes in this call exceeds the "+strconv.Itoa(TopicPerCallLimit)+"-byte per-call limit")
+}
+
+// TopicKeyTooLargeError returns the tier-7 error of a created Topic's key
+// of n bytes over the key-size cap limit: `key: <n> bytes exceeds the
+// <limit>-byte key limit`.
+func TopicKeyTooLargeError(n, limit int64) *TopicError {
+	return newTopicError(TopicTierLimit, "key: "+strconv.FormatInt(n, 10)+
+		" bytes exceeds the "+strconv.FormatInt(limit, 10)+"-byte key limit")
+}
+
+// TopicValueTooLargeError returns the tier-7 error of the value at position
+// i, n bytes over the value-size cap limit: `values[<i>]: <n> bytes exceeds
+// the <limit>-byte value limit`.
+func TopicValueTooLargeError(i, n, limit int64) *TopicError {
+	return newTopicError(TopicTierLimit, topicValuePos(i)+": "+strconv.FormatInt(n, 10)+
+		" bytes exceeds the "+strconv.FormatInt(limit, 10)+"-byte value limit")
+}
+
+// TopicValueBoundError returns the tier-7 error of the value at position i
+// whose size (its bytes plus the Topic's key size plus
+// TopicEmbeddingOverhead) is over TopicEmbeddingBound: `values[<i>]:
+// <size> bytes with the Topic's keys exceeds the 8000-byte embedding bound`.
+func TopicValueBoundError(i, size int64) *TopicError {
+	return newTopicError(TopicTierLimit, topicValuePos(i)+": "+strconv.FormatInt(size, 10)+
+		" bytes with the Topic's keys exceeds the "+strconv.Itoa(TopicEmbeddingBound)+"-byte embedding bound")
+}
+
+// The tier-9 caps (SR-4.3), each reporting current usage and the limit,
+// in check order.
+
+// TopicCapTopicsError returns `Topic cap reached: <n> of <limit> Topics;
+// delete or merge Topics to make room`.
+func TopicCapTopicsError(n, limit int64) *TopicError {
+	return newTopicError(TopicTierCap, "Topic cap reached: "+strconv.FormatInt(n, 10)+" of "+
+		strconv.FormatInt(limit, 10)+" Topics; delete or merge Topics to make room")
+}
+
+// TopicCapValuesError returns `value cap reached: <n> of <limit> values`.
+func TopicCapValuesError(n, limit int64) *TopicError {
+	return newTopicError(TopicTierCap, "value cap reached: "+strconv.FormatInt(n, 10)+" of "+
+		strconv.FormatInt(limit, 10)+" values")
+}
+
+// TopicCapStorageError returns `storage cap reached: <n> of <limit> bytes`.
+func TopicCapStorageError(n, limit int64) *TopicError {
+	return newTopicError(TopicTierCap, "storage cap reached: "+strconv.FormatInt(n, 10)+" of "+
+		strconv.FormatInt(limit, 10)+" bytes")
 }

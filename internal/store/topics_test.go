@@ -18,6 +18,11 @@ package store_test
 // transaction, recorded, unrecorded and re-seeded vectors, the
 // refusals), each checked against totals recomputed from the rows.
 //
+// Epic 6b adds the single-transaction add (topic_add.go): see the TopicAdd
+// tests at the end of this file (outcomes, atomicity, the read-bound and
+// inline-limit signals, owner scoping, liveness, recorded transactions).
+// The liveness definition itself is topic_live_test.go's.
+//
 // Not here: the schema (schema_test.go), statement plans
 // (schema_plan_test.go), the owner usage read (topic_read_test.go), the
 // operations' index rows and the transaction-record check of later
@@ -2273,4 +2278,603 @@ func TestTopicBusyHandler_VersionPin(t *testing.T) {
 				pin.module, got, replaced[pin.module], pin.version)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------
+// The single-transaction add (Epic 6b: topic_add.go, topic_live.go)
+// ---------------------------------------------------------------------
+
+// tpFactsLog is a check callback that records the facts it is given and
+// proceeds, or refuses when refuse is set.
+type tpFactsLog struct {
+	refuse bool
+	got    []store.TopicAddFacts
+}
+
+func (l *tpFactsLog) check(f store.TopicAddFacts) bool {
+	l.got = append(l.got, f)
+	return !l.refuse
+}
+
+func tpAddReq(owner string, key store.TopicSeedKey, vals [][]byte) store.TopicAddRequest {
+	return store.TopicAddRequest{Owner: owner, Key: store.TopicAddKey(key), Values: vals}
+}
+
+// tpAdd runs one add that must commit, with no check.
+func tpAdd(t *testing.T, s *store.Store, owner string, key store.TopicSeedKey, vals [][]byte) store.TopicAddResult {
+	t.Helper()
+	res, err := s.AddTopicValues(context.Background(), tpAddReq(owner, key, vals), nil)
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	return res
+}
+
+// tpDBState is a count of everything an add can write, to compare before
+// and after a call that must change nothing.
+type tpDBState struct {
+	Owners, Topics, Keys, Values, Stages, IndexTables int64
+	KeyVersion, ValueSeq, TopicSums, OwnerSums        int64
+}
+
+func tpState(t *testing.T, db *sql.DB) tpDBState {
+	t.Helper()
+	return tpDBState{
+		Owners:      tpInt(t, db, `SELECT COUNT(*) FROM topic_owners`),
+		Topics:      tpInt(t, db, `SELECT COUNT(*) FROM topics`),
+		Keys:        tpInt(t, db, `SELECT COUNT(*) FROM topic_keys`),
+		Values:      tpInt(t, db, `SELECT COUNT(*) FROM topic_values`),
+		Stages:      tpInt(t, db, `SELECT COUNT(*) FROM topic_stages`),
+		IndexTables: int64(len(tpIndexTables(t, db))),
+		KeyVersion:  tpInt(t, db, `SELECT last_value FROM topic_key_version_counter WHERE id = 1`),
+		ValueSeq:    tpInt(t, db, `SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'topic_values'`),
+		TopicSums:   tpInt(t, db, `SELECT COALESCE(SUM(position_counter + live_values + live_bytes + key_version), 0) FROM topics`),
+		OwnerSums: tpInt(t, db, `SELECT COALESCE(SUM(topics_used + values_used + bytes_used + topic_counter), 0)
+			FROM topic_owners`),
+	}
+}
+
+func tpBytesOf(vals [][]byte) int64 {
+	var n int64
+	for _, v := range vals {
+		n += int64(len(v))
+	}
+	return n
+}
+
+const tpNoPending = `vector_model IS NULL AND vector_key_version IS NULL AND failed = 0 AND charged_failures = 0
+	AND failed_retries = 0 AND retry_due_ms IS NULL AND first_outcome_phase IS NULL AND latest_attempt_phase IS NULL
+	AND staged_by IS NULL AND removed = 0 AND collapsed = 0`
+
+// TestTopicAdd_CreatesOwnerTopicKeyAndValues: an add for an owner with no
+// record and a key no Topic has creates, in one visible commit, the owner
+// record with its two indexes, the Topic, its key row (the written form
+// byte for byte) and key document, and every value in call order with its
+// hash, its value-index row and its pending embedding state; the owner's
+// usage and the Topic's counts match the rows; the call never embeds.
+func TestTopicAdd_CreatesOwnerTopicKeyAndValues(t *testing.T) {
+	s, rec := tpOpenRecorded(t)
+	db := s.DB()
+	vals := append(testkit.TopicStoreValues(2, testkit.TopicStoreValueMinSize), []byte(testkit.TopicStoreValueDiacritic))
+	var facts tpFactsLog
+	res, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, tpKeyOne, vals), facts.check)
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if !res.Created || !slices.Equal(res.Present, []bool{false, false, false}) {
+		t.Errorf("result = created %v, present %v, want created and nothing present", res.Created, res.Present)
+	}
+	wantFacts := store.TopicAddFacts{Created: true, TopicKeySize: int64(len(tpKeyOne.Written)), NewValues: []int{0, 1, 2}}
+	if !reflect.DeepEqual(facts.got, []store.TopicAddFacts{wantFacts}) {
+		t.Errorf("check facts = %+v, want %+v", facts.got, wantFacts)
+	}
+
+	// The transaction: one visible commit, one set statement per table.
+	tx := res.Tx
+	if tx.Kind != store.TopicTxVisibleCommit || !tx.VisibleCommit || tx.Batch || !tx.Committed {
+		t.Errorf("record = kind %q, visible %v, batch %v, committed %v", tx.Kind, tx.VisibleCommit, tx.Batch, tx.Committed)
+	}
+	for _, table := range []store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex, store.TopicTableKeyIndex} {
+		if n := tx.StatementCount(table); n != 1 {
+			t.Errorf("%s statements = %d, want 1", table, n)
+		}
+	}
+	if tx.BudgetRows() != int64(2*len(vals)) {
+		t.Errorf("budgeted rows = %d, want %d (a value and its index row each)", tx.BudgetRows(), 2*len(vals))
+	}
+	if recs := rec.Records(); len(recs) != 1 || recs[0].Kind != store.TopicTxVisibleCommit {
+		t.Errorf("recorded transactions = %+v, want the one visible commit", recs)
+	}
+
+	// The owner record and its indexes.
+	ownerID := tpOwnerID(t, s, tpOwnerA)
+	if n := len(tpIndexTables(t, db)); n != 2 {
+		t.Errorf("per-owner index tables = %d, want 2", n)
+	}
+	valueIdx, keyIdx := store.TopicIndexNames(ownerID)
+
+	// The Topic and its key.
+	topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+	var state string
+	var number, version, counter, live, liveBytes int64
+	if err := db.QueryRow(`SELECT state, topic_number, key_version, position_counter, live_values, live_bytes
+		FROM topics WHERE topic_id = ?`, topic).Scan(&state, &number, &version, &counter, &live, &liveBytes); err != nil {
+		t.Fatalf("read the Topic: %v", err)
+	}
+	if state != "live" || number != 1 || counter != int64(len(vals)) || live != int64(len(vals)) || liveBytes != tpBytesOf(vals) {
+		t.Errorf("Topic = state %q, number %d, counter %d, live %d, bytes %d", state, number, counter, live, liveBytes)
+	}
+	if want := tpInt(t, db, `SELECT last_value FROM topic_key_version_counter WHERE id = 1`); version != want {
+		t.Errorf("Topic key version = %d, want the counter's %d", version, want)
+	}
+	var written, folded string
+	var place, keyBytes int64
+	if err := db.QueryRow(`SELECT written, folded, place, key_bytes FROM topic_keys WHERE topic_id = ?`, topic).
+		Scan(&written, &folded, &place, &keyBytes); err != nil {
+		t.Fatalf("read the key row: %v", err)
+	}
+	if written != tpKeyOne.Written || folded != tpKeyOne.Folded || place != 0 || keyBytes != int64(len(tpKeyOne.Written)) {
+		t.Errorf("key row = (%q, %q, place %d, %d bytes), want the written form byte for byte at place 0", written, folded, place, keyBytes)
+	}
+	firstWord := strings.Fields(tpKeyOne.Written)[0]
+	if got := tpInt(t, db, `SELECT rowid FROM `+keyIdx+` WHERE `+keyIdx+` MATCH ?`, firstWord); got != topic {
+		t.Errorf("key document found as row %d, want the Topic's %d", got, topic)
+	}
+
+	// The values: call order, exact bytes, hashes, pending state, index rows.
+	rows := tpValueRows(t, db, topic)
+	if len(rows) != len(vals) {
+		t.Fatalf("value rows = %d, want %d", len(rows), len(vals))
+	}
+	for i, r := range rows {
+		if r.Position != int64(i) || !bytes.Equal(r.Bytes, vals[i]) || r.Length != int64(len(vals[i])) || r.Hash != store.TopicValueHash(vals[i]) {
+			t.Errorf("value %d row = %+v, want its position, bytes, length and hash", i, r)
+		}
+		if got := tpInt(t, db, `SELECT COUNT(*) FROM `+valueIdx+` WHERE rowid = ? AND text = ?`, r.Number, string(vals[i])); got != 1 {
+			t.Errorf("value %d has %d index rows under its number, want 1", i, got)
+		}
+	}
+	if got := tpInt(t, db, `SELECT COUNT(*) FROM topic_values WHERE topic_id = ? AND `+tpNoPending, topic); got != int64(len(vals)) {
+		t.Errorf("%d of %d values are in the pending embedding state", got, len(vals))
+	}
+	if got := tpInt(t, db, `SELECT rowid FROM `+valueIdx+` WHERE `+valueIdx+` MATCH ?`, testkit.TopicStoreValueDiacriticQuery); got != rows[2].Number {
+		t.Errorf("an unaccented query found value number %d, want the diacritic value's %d", got, rows[2].Number)
+	}
+	if n := tpVectorCount(t, db); n != 0 {
+		t.Errorf("%d vectors after an add, want none: it never embeds", n)
+	}
+
+	// Usage and counts.
+	tpCheckCounters(t, s, tpOwnerA)
+	u, err := s.TopicUsage(context.Background(), tpOwnerA)
+	if want := (store.TopicUsage{TopicsUsed: 1, ValuesUsed: int64(len(vals)), BytesUsed: tpBytesOf(vals) + int64(len(tpKeyOne.Written))}); err != nil || u != want {
+		t.Errorf("usage = (%+v, %v), want %+v", u, err, want)
+	}
+}
+
+// TestTopicAdd_ExistingTopicByAnyFoldEqualKey: an add under a key that
+// folds to a live Topic's adds to that Topic: no second Topic, the display
+// key never rewritten, positions continuing from the counter, values
+// already live reported present and not written, the Topic's key size (not
+// the call's spelling) in the facts and the owner's usage advancing by the
+// new values alone; an add of only present values writes nothing.
+func TestTopicAdd_ExistingTopicByAnyFoldEqualKey(t *testing.T) {
+	s := tpOpen(t)
+	db := s.DB()
+	all := testkit.TopicStoreValues(5, testkit.TopicStoreValueMinSize)
+	first := tpAdd(t, s, tpOwnerA, tpKeyOne, all[:3])
+	topic := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+	oldNumbers := tpValueRows(t, db, topic)
+	before := tpState(t, db)
+	usageBefore, _ := s.TopicUsage(context.Background(), tpOwnerA)
+
+	other := store.TopicSeedKey{Written: testkit.TopicKeyPlaceholderUpper, Folded: tpKeyOne.Folded}
+	var facts tpFactsLog
+	res, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, other, [][]byte{all[1], all[3], all[4]}), facts.check)
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if res.Created || !slices.Equal(res.Present, []bool{true, false, false}) {
+		t.Errorf("result = created %v, present %v, want existing with the first present", res.Created, res.Present)
+	}
+	wantFacts := store.TopicAddFacts{TopicKeySize: int64(len(tpKeyOne.Written)), NewValues: []int{1, 2}, Usage: usageBefore}
+	if !reflect.DeepEqual(facts.got, []store.TopicAddFacts{wantFacts}) {
+		t.Errorf("check facts = %+v, want %+v", facts.got, wantFacts)
+	}
+	if first.Tx.Kind != res.Tx.Kind {
+		t.Errorf("kinds differ: %q and %q", first.Tx.Kind, res.Tx.Kind)
+	}
+	if got := tpInt(t, db, `SELECT COUNT(*) FROM topics`); got != 1 {
+		t.Errorf("Topics = %d, want the one", got)
+	}
+	if got := tpStrings(t, db, `SELECT written FROM topic_keys WHERE topic_id = ?`, topic); !slices.Equal(got, []string{tpKeyOne.Written}) {
+		t.Errorf("key rows = %q, want the display key only, unchanged", got)
+	}
+	rows := tpValueRows(t, db, topic)
+	if len(rows) != 5 {
+		t.Fatalf("value rows = %d, want 5", len(rows))
+	}
+	for i, r := range rows {
+		if r.Position != int64(i) || !bytes.Equal(r.Bytes, all[i]) {
+			t.Errorf("row %d = position %d, bytes %q, want position %d holding value %d", i, r.Position, r.Bytes, i, i)
+		}
+		if i >= 3 && r.Number <= oldNumbers[2].Number {
+			t.Errorf("new value number %d does not follow the existing %d", r.Number, oldNumbers[2].Number)
+		}
+	}
+	tpCheckCounters(t, s, tpOwnerA)
+	usage, _ := s.TopicUsage(context.Background(), tpOwnerA)
+	if want := (store.TopicUsage{TopicsUsed: 1, ValuesUsed: 5, BytesUsed: tpBytesOf(all) + int64(len(tpKeyOne.Written))}); usage != want {
+		t.Errorf("usage = %+v, want %+v (no key bytes added)", usage, want)
+	}
+
+	// Only present values: nothing written, and the check sees no new value.
+	after := tpState(t, db)
+	var again tpFactsLog
+	res, err = s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, other, [][]byte{all[0], all[4]}), again.check)
+	if err != nil || !slices.Equal(res.Present, []bool{true, true}) || res.Created {
+		t.Fatalf("add of present values = (%+v, %v), want both present", res, err)
+	}
+	if len(again.got) != 1 || len(again.got[0].NewValues) != 0 {
+		t.Errorf("check facts = %+v, want one call with no new value", again.got)
+	}
+	if !res.Tx.Committed || res.Tx.BudgetRows() != 0 || res.Tx.StatementCount(store.TopicTableValues) != 0 {
+		t.Errorf("record of an add of present values = %+v, want an empty commit", res.Tx)
+	}
+	if got := tpState(t, db); got != after || before == after {
+		t.Errorf("state after an add of only present values = %+v, want %+v unchanged (and unlike %+v)", got, after, before)
+	}
+}
+
+// TestTopicAdd_TopicKeySizeCountsEveryKey: for a Topic with more than one
+// key, an add under any of them reports the Topic's whole key size: every
+// key's bytes plus one per key after the first.
+func TestTopicAdd_TopicKeySizeCountsEveryKey(t *testing.T) {
+	s := tpOpen(t)
+	vals := testkit.TopicStoreValues(3, testkit.TopicStoreValueMinSize)
+	if _, err := s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{
+		Owner: tpOwnerA, Keys: []store.TopicSeedKey{tpKeyOne, tpKeyTwo}, Values: tpSeedValues(vals[:1])}); err != nil {
+		t.Fatalf("seed a Topic with two keys: %v", err)
+	}
+	wantSize := int64(len(tpKeyOne.Written) + len(tpKeyTwo.Written) + 1)
+	for i, key := range []store.TopicSeedKey{tpKeyOne, tpKeyTwo} {
+		var facts tpFactsLog
+		res, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, key, [][]byte{vals[1+i]}), facts.check)
+		if err != nil || res.Created {
+			t.Fatalf("add under %q = (%+v, %v), want the existing Topic", key.Written, res, err)
+		}
+		if len(facts.got) != 1 || facts.got[0].TopicKeySize != wantSize {
+			t.Errorf("add under %q: facts %+v, want key size %d", key.Written, facts.got, wantSize)
+		}
+	}
+	if got := tpInt(t, s.DB(), `SELECT COUNT(*) FROM topics`); got != 1 {
+		t.Errorf("Topics = %d, want 1", got)
+	}
+}
+
+// TestTopicAdd_RefusalRollsBackEverything: when the check refuses, the
+// call returns ErrTopicAddRefused having changed nothing: for an add that
+// would create, no owner record, index, Topic, key, value, key version or
+// value number; for an add to an existing Topic, no row and no counter.
+func TestTopicAdd_RefusalRollsBackEverything(t *testing.T) {
+	s := tpOpen(t)
+	db := s.DB()
+	vals := testkit.TopicStoreValues(4, testkit.TopicStoreValueMinSize)
+	zero := tpState(t, db)
+
+	refuse := tpFactsLog{refuse: true}
+	res, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, tpKeyOne, vals[:2]), refuse.check)
+	if !errors.Is(err, store.ErrTopicAddRefused) {
+		t.Fatalf("refused create err = %v, want ErrTopicAddRefused", err)
+	}
+	if res.Tx.Committed || res.Tx.Kind != store.TopicTxVisibleCommit {
+		t.Errorf("record of the refusal = %+v, want a rolled-back visible commit", res.Tx)
+	}
+	if got := tpState(t, db); got != zero {
+		t.Errorf("state after a refused create = %+v, want %+v", got, zero)
+	}
+	if _, found, err := s.LookupTopicOwner(context.Background(), tpOwnerA); found || err != nil {
+		t.Errorf("owner record after a refused create: found %v, err %v", found, err)
+	}
+
+	tpAdd(t, s, tpOwnerA, tpKeyOne, vals[:2])
+	before := tpState(t, db)
+	if _, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, tpKeyOne, vals[2:]), refuse.check); !errors.Is(err, store.ErrTopicAddRefused) {
+		t.Fatalf("refused extension err = %v, want ErrTopicAddRefused", err)
+	}
+	if got := tpState(t, db); got != before {
+		t.Errorf("state after a refused extension = %+v, want %+v", got, before)
+	}
+	// Another owner's create is refused the same way and leaves the first owner alone.
+	if _, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerB, tpKeyOne, vals), refuse.check); !errors.Is(err, store.ErrTopicAddRefused) {
+		t.Fatalf("second owner refused err = %v", err)
+	}
+	if got := tpState(t, db); got != before {
+		t.Errorf("state after another owner's refused create = %+v, want %+v", got, before)
+	}
+	tpCheckCounters(t, s, tpOwnerA)
+}
+
+// TestTopicAdd_LivenessDecidesPresence: a value is present when it is live
+// by the one liveness definition (SR-2.5): a visibly removed or collapsed
+// value, and one staged by a stage that is not published, is not present
+// and is stored again at a new position; a value a still-staging stage
+// marks removed, and one a published stage staged, is.
+func TestTopicAdd_LivenessDecidesPresence(t *testing.T) {
+	s := tpOpen(t)
+	db := s.DB()
+	vals := testkit.TopicStoreValues(5, testkit.TopicStoreValueMinSize)
+	tpAdd(t, s, tpOwnerA, tpKeyOne, vals)
+	topic, owner := tpTopicID(t, s, tpOwnerA, tpKeyOne), tpOwnerID(t, s, tpOwnerA)
+	stage := func(state store.TopicStageState) int64 {
+		res, err := db.Exec(`INSERT INTO topic_stages (owner_id, kind, state) VALUES (?, 'add', ?)`, owner, string(state))
+		if err != nil {
+			t.Fatalf("insert a stage: %v", err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	mark := func(position int, set string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE topic_values SET `+set+` WHERE topic_id = ? AND position = ?`, append(args, topic, position)...); err != nil {
+			t.Fatalf("mark position %d: %v", position, err)
+		}
+	}
+	mark(0, `removed = 1`)
+	mark(1, `removed = 1, removed_by = ?`, stage(store.TopicStageStaging))
+	mark(2, `collapsed = 1`)
+	mark(3, `staged_by = ?`, stage(store.TopicStagePublished))
+	mark(4, `staged_by = ?`, stage(store.TopicStageAbandoned))
+
+	res := tpAdd(t, s, tpOwnerA, tpKeyOne, vals)
+	if want := []bool{false, true, false, true, false}; !slices.Equal(res.Present, want) {
+		t.Fatalf("present = %v, want %v", res.Present, want)
+	}
+	rows := tpValueRows(t, db, topic)
+	if len(rows) != 8 {
+		t.Fatalf("value rows = %d, want the five and three stored again", len(rows))
+	}
+	for i, from := range []int{0, 2, 4} {
+		if r := rows[5+i]; r.Position != int64(5+i) || !bytes.Equal(r.Bytes, vals[from]) {
+			t.Errorf("stored-again row %d = position %d, bytes %q, want value %d at position %d", i, r.Position, r.Bytes, from, 5+i)
+		}
+	}
+}
+
+// TestTopicAdd_OwnerAndTopicScoping: an owner's add reads and writes only
+// its own rows (the same key and values under another owner make another
+// Topic and are not present there), and a value is present only in the
+// Topic the add resolved, not in another Topic of the same owner.
+func TestTopicAdd_OwnerAndTopicScoping(t *testing.T) {
+	s := tpOpen(t)
+	db := s.DB()
+	vals := testkit.TopicStoreValues(3, testkit.TopicStoreValueMinSize)
+	tpAdd(t, s, tpOwnerA, tpKeyOne, vals)
+	usageA, _ := s.TopicUsage(context.Background(), tpOwnerA)
+
+	res := tpAdd(t, s, tpOwnerB, tpKeyOne, vals)
+	if !res.Created || !slices.Equal(res.Present, []bool{false, false, false}) {
+		t.Errorf("same key and values under another owner: created %v, present %v, want a new Topic with nothing present", res.Created, res.Present)
+	}
+	if got, again := tpInt(t, db, `SELECT COUNT(*) FROM topic_owners`), tpInt(t, db, `SELECT COUNT(*) FROM topics`); got != 2 || again != 2 {
+		t.Errorf("owners %d, Topics %d, want 2 and 2", got, again)
+	}
+	if n := len(tpIndexTables(t, db)); n != 4 {
+		t.Errorf("per-owner index tables = %d, want a pair for each of two owners", n)
+	}
+	if got, _ := s.TopicUsage(context.Background(), tpOwnerA); got != usageA {
+		t.Errorf("owner A's usage = %+v after owner B's add, want %+v", got, usageA)
+	}
+
+	// Another Topic of the same owner does not see the first's values.
+	other := tpAdd(t, s, tpOwnerA, tpKeyTwo, vals[:1])
+	if !other.Created || other.Present[0] {
+		t.Errorf("same value under another Topic: created %v, present %v, want a new Topic with nothing present", other.Created, other.Present)
+	}
+	tpCheckCounters(t, s, tpOwnerA)
+	tpCheckCounters(t, s, tpOwnerB)
+}
+
+// TestTopicAdd_InlineLimit: exactly TopicInlineAddValues distinct values
+// commit in one visible commit within the row budget, with one set statement
+// per table; one more is refused before any transaction begins, and nothing
+// is created.
+func TestTopicAdd_InlineLimit(t *testing.T) {
+	t.Run("exactly the inline limit commits within the budget", func(t *testing.T) {
+		s, rec := tpOpenRecorded(t)
+		vals := testkit.TopicStoreValues(store.TopicInlineAddValues, testkit.TopicStoreValueMinSize)
+		res := tpAdd(t, s, tpOwnerA, tpKeyOne, vals)
+		if res.Tx.BudgetRows() != store.TopicRowBudget {
+			t.Errorf("budgeted rows = %d, want exactly the budget %d", res.Tx.BudgetRows(), store.TopicRowBudget)
+		}
+		if res.Tx.StatementCount(store.TopicTableValues) != 1 || res.Tx.StatementCount(store.TopicTableValueIndex) != 1 {
+			t.Errorf("statements on values %d, value index %d, want one each",
+				res.Tx.StatementCount(store.TopicTableValues), res.Tx.StatementCount(store.TopicTableValueIndex))
+		}
+		tpCheckCounters(t, s, tpOwnerA)
+		if recs := rec.Records(); len(recs) != 1 {
+			t.Errorf("recorded transactions = %d, want 1", len(recs))
+		}
+	})
+	t.Run("one more is refused before a transaction", func(t *testing.T) {
+		s, rec := tpOpenRecorded(t)
+		vals := testkit.TopicStoreValues(store.TopicInlineAddValues+1, testkit.TopicStoreValueMinSize)
+		var facts tpFactsLog
+		_, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, tpKeyOne, vals), facts.check)
+		if !errors.Is(err, store.ErrTopicAddTooManyValues) {
+			t.Fatalf("err = %v, want ErrTopicAddTooManyValues", err)
+		}
+		if len(facts.got) != 0 || len(rec.Records()) != 0 {
+			t.Errorf("check calls %d, transactions %d, want none of either", len(facts.got), len(rec.Records()))
+		}
+		if got := tpState(t, s.DB()); got != (tpDBState{}) {
+			t.Errorf("state after the refusal = %+v, want empty", got)
+		}
+	})
+}
+
+// TestTopicAdd_ReadBoundMustStage: a by-bytes lookup whose reads would pass
+// the read bound rolls the transaction back, changes nothing and returns
+// ErrTopicMustStage; one at exactly the bound still commits.
+func TestTopicAdd_ReadBoundMustStage(t *testing.T) {
+	value := []byte(testkit.TopicAddValueFirst)
+	t.Run("exactly the bound commits", func(t *testing.T) {
+		s := tpOpen(t)
+		testkit.SeedTopicReadBoundBucket(t, s, tpOwnerA, tpKeyOne, value, 0)
+		res, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, tpKeyOne, [][]byte{value}), nil)
+		if err != nil || !slices.Equal(res.Present, []bool{true}) {
+			t.Fatalf("add at the bound = (%+v, %v), want the value present", res, err)
+		}
+		if res.Tx.ValueRowsRead != store.TopicValueReadBound {
+			t.Errorf("read %d entries, want exactly the bound %d", res.Tx.ValueRowsRead, store.TopicValueReadBound)
+		}
+	})
+	t.Run("one past the bound must stage", func(t *testing.T) {
+		s := tpOpen(t)
+		testkit.SeedTopicReadBoundBucket(t, s, tpOwnerA, tpKeyOne, value, 1)
+		before := tpState(t, s.DB())
+		var facts tpFactsLog
+		res, err := s.AddTopicValues(context.Background(), tpAddReq(tpOwnerA, tpKeyOne, [][]byte{value, []byte(testkit.TopicAddValueSecond)}), facts.check)
+		if !errors.Is(err, store.ErrTopicMustStage) {
+			t.Fatalf("err = %v, want ErrTopicMustStage", err)
+		}
+		if len(facts.got) != 0 || res.Tx.Committed {
+			t.Errorf("check calls %d, committed %v, want the check never run and a rollback", len(facts.got), res.Tx.Committed)
+		}
+		if got := tpState(t, s.DB()); got != before {
+			t.Errorf("state after the read-bound rollback = %+v, want %+v", got, before)
+		}
+	})
+}
+
+// TestTopicAdd_MalformedRequestsAreProgrammerErrors: a request no core
+// caller builds is refused before any transaction, writes nothing and holds
+// no key, value or owner byte in its error.
+func TestTopicAdd_MalformedRequestsAreProgrammerErrors(t *testing.T) {
+	value := []byte(testkit.TopicAddValueFirst)
+	good := store.TopicAddRequest{Owner: tpOwnerA, Key: store.TopicAddKey(tpKeyOne), Values: [][]byte{value}}
+	cases := []struct {
+		name string
+		edit func(r *store.TopicAddRequest)
+	}{
+		{"no owner", func(r *store.TopicAddRequest) { r.Owner = "" }},
+		{"no written key", func(r *store.TopicAddRequest) { r.Key.Written = "" }},
+		{"no folded key", func(r *store.TopicAddRequest) { r.Key.Folded = "" }},
+		{"no values", func(r *store.TopicAddRequest) { r.Values = nil }},
+		{"an empty value", func(r *store.TopicAddRequest) { r.Values = [][]byte{value, {}} }},
+		{"a value holding U+0000", func(r *store.TopicAddRequest) { r.Values = [][]byte{append([]byte("a"), 0)} }},
+		{"a repeated value", func(r *store.TopicAddRequest) { r.Values = [][]byte{value, value} }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, rec := tpOpenRecorded(t)
+			req := good
+			c.edit(&req)
+			_, err := s.AddTopicValues(context.Background(), req, nil)
+			if err == nil || errors.Is(err, store.ErrTopicAddRefused) {
+				t.Fatalf("err = %v, want a refusal of the request itself", err)
+			}
+			if len(rec.Records()) != 0 || tpState(t, s.DB()) != (tpDBState{}) {
+				t.Errorf("a malformed request began a transaction or wrote")
+			}
+			for _, secret := range []string{string(value), tpKeyOne.Written, tpOwnerA} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("the error text holds a submitted byte string")
+				}
+			}
+		})
+	}
+}
+
+// TestTopicAdd_FailuresChangeNothing: a cancelled context, and a write
+// lock another connection holds past the caller's deadline, fail the call
+// without writing and without Topic bytes in the error text.
+func TestTopicAdd_FailuresChangeNothing(t *testing.T) {
+	vals := testkit.TopicStoreValues(2, testkit.TopicStoreValueMinSize)
+	check := func(t *testing.T, s *store.Store, err error) {
+		t.Helper()
+		if err == nil || errors.Is(err, store.ErrTopicAddRefused) || errors.Is(err, store.ErrTopicMustStage) {
+			t.Fatalf("err = %v, want a database failure", err)
+		}
+		for _, secret := range []string{string(vals[0]), tpKeyOne.Written, tpOwnerA} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("the error text holds a submitted byte string")
+			}
+		}
+		if _, found, _ := s.LookupTopicOwner(context.Background(), tpOwnerA); found {
+			t.Errorf("an owner record exists after a failed add")
+		}
+		if got := tpState(t, s.DB()); got != (tpDBState{}) {
+			t.Errorf("state after a failed add = %+v, want empty", got)
+		}
+	}
+	t.Run("cancelled context", func(t *testing.T) {
+		s := tpOpen(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := s.AddTopicValues(ctx, tpAddReq(tpOwnerA, tpKeyOne, vals), nil)
+		check(t, s, err)
+	})
+	t.Run("write lock held past the deadline", func(t *testing.T) {
+		dir := t.TempDir()
+		s, _ := tpOpenIn(t, dir)
+		testkit.HoldStoreWriteLock(t, dir)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err := s.AddTopicValues(ctx, tpAddReq(tpOwnerA, tpKeyOne, vals), nil)
+		check(t, s, err)
+	})
+}
+
+// TestTopicAdd_TwoHandlesCreateOneTopic: two handles adding under one new
+// key at once serialize on the write lock: exactly one call creates the
+// Topic and the other adds to it, seeing the first's usage in its checks;
+// positions are disjoint and the counters match the rows.
+func TestTopicAdd_TwoHandlesCreateOneTopic(t *testing.T) {
+	dir := t.TempDir()
+	s1, _ := tpOpenIn(t, dir)
+	s2, _ := tpOpenIn(t, dir)
+	all := testkit.TopicStoreValues(10, testkit.TopicStoreValueMinSize)
+	type outcome struct {
+		res   store.TopicAddResult
+		err   error
+		facts tpFactsLog
+	}
+	out := make([]*outcome, 2)
+	var wg sync.WaitGroup
+	for i, s := range []*store.Store{s1, s2} {
+		out[i] = &outcome{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i].res, out[i].err = s.AddTopicValues(context.Background(),
+				tpAddReq(tpOwnerA, tpKeyOne, all[i*5:i*5+5]), out[i].facts.check)
+		}()
+	}
+	wg.Wait()
+	created := 0
+	for i, o := range out {
+		if o.err != nil || len(o.facts.got) != 1 {
+			t.Fatalf("call %d: err %v, %d check calls", i, o.err, len(o.facts.got))
+		}
+		if o.res.Created {
+			created++
+			if o.facts.got[0].Usage.ValuesUsed != 0 {
+				t.Errorf("the creating call saw %d values already used", o.facts.got[0].Usage.ValuesUsed)
+			}
+		} else if o.facts.got[0].Usage.ValuesUsed != 5 || o.facts.got[0].Created {
+			t.Errorf("the second call's facts = %+v, want the first call's five values and an existing Topic", o.facts.got[0])
+		}
+	}
+	if created != 1 {
+		t.Errorf("%d calls created the Topic, want exactly 1", created)
+	}
+	db := s1.DB()
+	if got := tpInt(t, db, `SELECT COUNT(*) FROM topics`); got != 1 {
+		t.Errorf("Topics = %d, want 1", got)
+	}
+	if rows := tpValueRows(t, db, tpTopicID(t, s1, tpOwnerA, tpKeyOne)); len(rows) != 10 {
+		t.Errorf("value rows = %d, want the ten at positions 0 to 9", len(rows))
+	}
+	tpCheckCounters(t, s1, tpOwnerA)
 }

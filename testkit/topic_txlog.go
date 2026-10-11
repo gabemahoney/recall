@@ -30,7 +30,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -447,6 +449,32 @@ func RecordTopicTx(t testing.TB, s *store.Store) *TopicTxRecorder {
 	r := newTopicTxRecorder(t)
 	s.SetTopicTxObserver(r.add)
 	return r
+}
+
+// LogTopicTxToFile points store.TopicTxLogEnvVar at a fresh file for the test
+// and, at cleanup, reads the file and fails the test on any SR-17.6
+// violation (CheckTopicTxLimits). Every store handle opened after the call
+// appends to it, so it sees what RecordTopicTx cannot: the transactions of a
+// state-directory (CLI-style) call, which opens its own handle. It returns
+// the file's path. The test cannot run in parallel (t.Setenv).
+func LogTopicTxToFile(t testing.TB) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "topic-tx.log")
+	t.Setenv(store.TopicTxLogEnvVar, path)
+	t.Cleanup(func() {
+		recs, err := ReadTopicTxLog(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return // no handle opened after the call ran a Topic transaction
+		}
+		if err != nil {
+			t.Errorf("Topic transaction log: %v", err)
+			return
+		}
+		if err := CheckTopicTxLimits(recs); err != nil {
+			t.Errorf("Topic transaction log check (SR-17.6): %v", err)
+		}
+	})
+	return path
 }
 
 func (r *TopicTxRecorder) add(rec store.TopicTxStats) {

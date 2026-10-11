@@ -643,6 +643,18 @@ var topicStorePlanCases = []topicPlanCase{
 	{"seed: an owner's usage", "Epic 6a", seedUpdateOwnerUsageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 
+	// The single-transaction add (Epic 6b: topic_add.go, topic_live.go).
+	{"add: the live Topic of an owner's folded key", "Epic 6b", findLiveTopicByKeySQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"add: a Topic's key size", "Epic 6b", readTopicKeySizeSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
+	{"add: advance an existing Topic", "Epic 6b", advanceTopicForAddSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"add: advance the owner's counters and usage", "Epic 6b", updateOwnerForAddSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"add: a stage's state, for a value's liveness", "Epic 6b", readTopicStageStateSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+
 	// The owner lease and stage statements (topic_lease.go). Each applies
 	// the owner's internal number in the statement. Inserting a stage reads
 	// no Topic table, so it has no plan case.

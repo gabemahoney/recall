@@ -46,6 +46,11 @@ package core_test
 //     return only their own tiers, and a refused or zero pending target
 //     fails closed.
 //   - TestTopicsIdentity_RefusalIsOneTextForEveryCause: SR-1.2.
+//   - TestTopicsIdentity_AddByDeploymentStateAndRoster: Epic 6b, add joins
+//     the matrix: the same states x roster x forms, over unseeded
+//     fixtures, with an add as the probe (an owner writes its own record,
+//     admin with `owner` each seed owner's, anything else is refused and
+//     writes nothing, and no add changes a non-target owner's usage).
 //
 // Not here: the catalogue texts, the tier table and pairs, and no-echo
 // of `owner` and `intent` (topics_errors_test.go); the usage result's
@@ -836,6 +841,168 @@ func TestTopicsIdentity_RefusalIsOneTextForEveryCause(t *testing.T) {
 		lower := strings.ToLower(text)
 		if strings.Contains(lower, "admin") || strings.Contains(lower, "owner") {
 			t.Errorf("the refusal %q mentions admin or an owner", text)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Add joins the matrix (Epic 6b)
+// ---------------------------------------------------------------------------
+
+// addIdentityTI is the add matrix's state: the next fresh value index, so no
+// call ever meets a value an earlier call stored.
+type addIdentityTI struct {
+	next int
+}
+
+// freshTI is the next distinct value.
+func (m *addIdentityTI) freshTI() []byte {
+	v := addValueTO(m.next)
+	m.next++
+	return v
+}
+
+// usageSnapshotTI is the usage of every seed owner and extra, on fx's store.
+func usageSnapshotTI(t *testing.T, fx *topicFixtureTI, extra ...string) map[string]store.TopicUsage {
+	t.Helper()
+	out := map[string]store.TopicUsage{}
+	owners := extra
+	for _, s := range testkit.TopicUsageSeeds {
+		owners = append(owners, s.Owner)
+	}
+	for _, o := range owners {
+		u, err := fx.h.Store.TopicUsage(context.Background(), o)
+		if err != nil {
+			t.Fatalf("TopicUsage: %v", err)
+		}
+		out[o] = u
+	}
+	return out
+}
+
+// topicRowCountsTI is how many owner records and Topic rows fx's database
+// holds, of any state.
+type topicRowCountsTI struct{ owners, topics int }
+
+func readTopicRowCountsTI(t *testing.T, fx *topicFixtureTI) topicRowCountsTI {
+	t.Helper()
+	var c topicRowCountsTI
+	db := fx.h.Store.DB()
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM topic_owners`).Scan(&c.owners); err != nil {
+		t.Fatalf("count owner records: %v", err)
+	}
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM topics`).Scan(&c.topics); err != nil {
+		t.Fatalf("count Topic rows: %v", err)
+	}
+	return c
+}
+
+// checkAddExpectationTI runs entry e's add on form f and checks it against
+// exp, the way checkExpectationTI checks usage: an owner adds to its own
+// record, admin with `owner` to each seed owner's, anything else gets
+// exactly the tier-3 refusal; and in every case no other owner's usage
+// changes (an add that reached another owner's record would show).
+func (m *addIdentityTI) checkAddExpectationTI(t *testing.T, fx *topicFixtureTI, f addFormTO, d core.Deployment, e testkit.CallerRosterEntry, exp testkit.TopicExpectation) {
+	t.Helper()
+	ctx := context.Background()
+	decl := fx.secrets.declareCV(e)
+	before := usageSnapshotTI(t, fx, exp.Owner)
+	// assertOnly checks that the owners named grew by exactly one value and
+	// every other owner's usage is as it was.
+	assertOnly := func(what string, grew ...string) {
+		t.Helper()
+		after := usageSnapshotTI(t, fx, exp.Owner)
+		for o, b := range before {
+			if slices.Contains(grew, o) {
+				if after[o].ValuesUsed != b.ValuesUsed+1 || after[o].BytesUsed <= b.BytesUsed {
+					t.Errorf("%s: usage of the target %+v -> %+v, want one more value", what, b, after[o])
+				}
+			} else if after[o] != b {
+				t.Errorf("%s: usage of a non-target owner %+v -> %+v, want unchanged", what, b, after[o])
+			}
+		}
+		before = after
+	}
+	addAs := func(owner string, supplied bool) {
+		t.Helper()
+		req := testkit.CoreTopicAddRequest(decl, testkit.TopicKeyPlaceholder, m.freshTI())
+		req.Owner, req.OwnerSupplied = owner, supplied
+		res, err := f.add(ctx, fx, d, req)
+		if err != nil {
+			t.Errorf("add as %s: %v, want it accepted", e.Name, err)
+			return
+		}
+		if !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
+			t.Errorf("add as %s: outcomes %v, want one %s", e.Name, res.Outcomes, core.TopicOutcomeAdded)
+		}
+		target := owner
+		if !supplied {
+			target = exp.Owner
+		}
+		assertOnly("add as "+e.Name, target)
+	}
+	switch exp.Outcome {
+	case testkit.TopicOwner:
+		addAs("", false)
+	case testkit.TopicAdmin:
+		for _, seed := range testkit.TopicUsageSeeds {
+			addAs(seed.Owner, true)
+		}
+	case testkit.TopicRefused:
+		if exp.Refusal != core.ErrTopicCallerIdentityRequired.Error() {
+			t.Fatalf("premise: the roster's refusal text is not the core tier-3 constant")
+		}
+		var submitted []string
+		if e.Declares == testkit.RosterDeclaresPoster {
+			submitted = []string{e.Poster}
+		}
+		req := testkit.CoreTopicAddRequest(decl, testkit.TopicKeyPlaceholder, m.freshTI())
+		rowsBefore := readTopicRowCountsTI(t, fx)
+		res, err := f.add(ctx, fx, d, req)
+		assertAddErrorTO(t, "refused add", res, err, core.ErrTopicCallerIdentityRequired, submitted, fx.secrets.admin, fx.secrets.wrong)
+		assertOnly("refused add")
+		// Refused means nothing written for anyone: no owner record and no
+		// Topic row appears (usage alone would read an unwritten owner as zeros).
+		if after := readTopicRowCountsTI(t, fx); after != rowsBefore {
+			t.Errorf("refused add: owner records and Topic rows %+v -> %+v, want unchanged", rowsBefore, after)
+		}
+	default:
+		t.Fatalf("unknown Topic outcome %v", exp.Outcome)
+	}
+}
+
+// TestTopicsIdentity_AddByDeploymentStateAndRoster: add joins the identity
+// matrix. Every SR-1.1 deployment state x every roster entry x both forms
+// matches the roster's computed Topic expectation, as usage does: an owner
+// adds to its own record, admin with `owner` to each seed owner's, anything
+// else gets exactly the tier-3 refusal and writes nothing; and no add changes
+// any owner's usage but its target's. The fixtures are unseeded (an owner
+// with seeded usage has no value indexes, which an add needs). Rows run in
+// sequence, as the usage matrix's do.
+func TestTopicsIdentity_AddByDeploymentStateAndRoster(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := &topicFixtureTI{h: testkit.Load(t), secrets: secrets}
+	testkit.RecordTopicTx(t, fx.h.Store)
+	testkit.RecordTopicTx(t, open.h.Store)
+	// The state-directory form's handles are its own: their transactions come
+	// from the log file.
+	testkit.LogTopicTxToFile(t)
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+	m := &addIdentityTI{}
+
+	for _, s := range testkit.TopicDeploymentStates {
+		for _, e := range entries {
+			sfx, d := fx.stateTI(t, s, e, open)
+			exp := e.TopicExpectation(s)
+			for _, f := range addFormsTO {
+				if f.name == addFormsTO[1].name && s == testkit.TopicStateUnresolved {
+					continue // the CLI always resolves its deployment
+				}
+				t.Run(s.String()+"/"+e.Name+"/"+f.name, func(t *testing.T) {
+					m.checkAddExpectationTI(t, sfx, f, d, e, exp)
+				})
+			}
 		}
 	}
 }

@@ -533,4 +533,5 @@ var AllTopicFixtureLiterals = []string{
 	TopicStoreValueDiacritic,
 	topicStoreGoldenValueAlpha,
 	topicStoreGoldenValueBeta,
+	TopicAddValueThird,
 }

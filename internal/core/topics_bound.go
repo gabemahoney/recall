@@ -22,3 +22,10 @@ const TopicEmbeddingBound = 8000
 // plus room for the embedder's special tokens. It is the same for every
 // model and deployment.
 const TopicEmbeddingOverhead = 64
+
+// TopicPerCallLimit is the most bytes of value text (or alias text) one
+// add, remove, alias add or alias remove carries in total (SR-4.5): the
+// sum of every item's bytes as received, duplicates included. It is the
+// single source for the bindings, the value-input accumulator
+// (TopicValueInput) and testkit's size builders.
+const TopicPerCallLimit = 1048576

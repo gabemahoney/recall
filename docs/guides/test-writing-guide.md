@@ -1093,6 +1093,18 @@ repeat them.
   `testkit/topics_fixture.go` (`TopicStoreKeys`, `TopicStoreValues`,
   `TopicStoreVector`, and the hash and derived-key golden tables), not from
   literals.
+- **Add tests take their inputs from `testkit/topic_add_fixture.go`:** the
+  value-rule refusals, the exact-size key, value and per-call builders, the
+  embedding-bound and read-bound scenarios, `TopicsCaps.Config`, and
+  `CoreTopicValues` / `CoreTopicAddRequest` to build a core add request.
+  Only `testkit/topic_add_texts_test.go` spells the add texts and figures;
+  other tests compare against the core constants. The file's header comment
+  lists each helper.
+- **The isolation script is data in `testkit/topic_isolation_script.go`.**
+  `TopicIsolationBotAScript` and `TopicIsolationBotBScript` define the
+  steps once, so the in-process and acceptance isolation tests run the same
+  requests; extend the script, never copy a step into a test. Its header
+  comment says how to append steps.
 - **Every Topic store test installs the record hook.** Call
   `testkit.RecordTopicTx(t, s)` right after opening the store (the
   `topics_test.go` setup helper does). It records the store's Topic

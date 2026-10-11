@@ -771,7 +771,8 @@ substitute for the stable-dir pattern above.
 Review-time rules for code that reads or writes the Topic tables. The
 store's design for them is in the doc comments of `internal/store/topic_*.go`
 (the transaction wrapper, the owner record, the lookups, batch spacing, the
-owner lease, the seeding entry point).
+owner lease, the single-transaction add, the liveness definition, the
+seeding entry point).
 
 ### Why Topic transactions are bounded by design
 
@@ -798,6 +799,10 @@ figure.
   (it invalidates every stored hash).
 - **Owner scoping is part of each statement,** never a filter applied after
   the read.
+- **Liveness is decided in one place.** Which Topics and values a read,
+  check or count covers is defined once, in `internal/store/topic_live.go`,
+  in a set form and a row form that a test pins equal. Flag a Topic read
+  that spells its own liveness predicate.
 
 ### The row budget
 

@@ -22,8 +22,9 @@ the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
-`topics_describe.go`, `topics_usage.go`), `internal/store`
-(`topic_read.go`), `internal/config` (`topicsconfig.go`), the CLI
+`topics_describe.go`, `topics_usage.go`, `topics_add.go`,
+`topics_add_input.go`), `internal/store` (`topic_read.go`,
+`topic_add.go`, `topic_live.go`), `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
 and serve's closure in `cmd/recall/serve.go`. Each file's header comment states its
 part of this design at code level.
@@ -211,8 +212,10 @@ order:
 8. **Conflict.** The key conflict and the last-key refusal.
 9. **Caps.** Topic, then value, then storage.
 
-The catalogue holds the texts of tiers 2 to 5 that usage needs; each
-operation adds its own texts, in tier order, as it is built.
+The catalogue holds the texts of tiers 2 to 5 that usage needs and the
+texts add needs (tier 5 key and value rules, tier 7 limits, tier 9
+caps); each operation adds its own texts, in tier order, as it is
+built.
 
 ### The tier-3 refusal
 

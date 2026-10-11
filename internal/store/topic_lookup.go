@@ -25,7 +25,8 @@ package store
 // bytes of every candidate, so two values with one hash are told apart
 // and a collision never reports a value that is not there. It returns
 // each byte-equal row with the row facts liveness depends on (its stage
-// and marks); deciding liveness (SR-2.5) is the caller's.
+// and marks); deciding liveness (SR-2.5) is the caller's, by the definition
+// in topic_live.go.
 //
 // Every index entry a lookup reads counts toward the read bound
 // (TopicValueReadBound, 1,000 value rows per transaction or read
