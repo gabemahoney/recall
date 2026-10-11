@@ -58,6 +58,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -802,6 +803,90 @@ func kvGetReq(key string) testkit.TopicRequest {
 	return testkit.TopicRequest{Op: testkit.TopicOpGet, Key: testkit.TopicKeyArg(key)}
 }
 
+// kvSearchHits runs the whole lexical search chain of text as the bot, within
+// the Topic addressed by within when it is not empty, on both surfaces (page
+// by page equivalent), at the largest page and with no budget; the hits come
+// back in a fixed order. Within one Topic a hit carries no display key.
+func kvSearchHits(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, text, within string) []testkit.TopicSearchHit {
+	t.Helper()
+	req := tsLexical(text)
+	if within != "" {
+		req = tsIn(req, within)
+	}
+	req.K, req.MaxTotal = testkit.TopicKArg(core.MaxK), testkit.TopicMaxTotalArg(math.MaxInt64)
+	var hits []testkit.TopicSearchHit
+	for _, p := range kvChain(t, ctx, d, req, kvBot(d)) {
+		hits = append(hits, testkit.TopicSearchHits(p)...)
+	}
+	slices.SortFunc(hits, tsHitOrder)
+	return hits
+}
+
+// kvHits is the hits of one Topic holding values, in the fixed order.
+func kvHits(displayKey string, values ...string) []testkit.TopicSearchHit {
+	var out []testkit.TopicSearchHit
+	for _, v := range values {
+		out = append(out, testkit.TopicSearchHit{DisplayKey: displayKey, Value: v})
+	}
+	return out
+}
+
+// kvRequireSearch requires the lexical search of text (within one Topic when
+// within is not empty) to find exactly want.
+func kvRequireSearch(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, label, text, within string, want ...testkit.TopicSearchHit) {
+	t.Helper()
+	want = slices.Clone(want)
+	if within != "" {
+		for i := range want {
+			want[i].DisplayKey = ""
+		}
+	}
+	slices.SortFunc(want, tsHitOrder)
+	if got := kvSearchHits(t, ctx, d, text, within); !slices.Equal(got, want) {
+		t.Errorf("%s: search of %q (within %q) found %d hits %q; want %d hits %q", label, text, within, len(got), clipStrings(got), len(want), clipStrings(want))
+	}
+}
+
+// clipStrings is hits cut to a handful for a failure message.
+func clipStrings(hits []testkit.TopicSearchHit) []testkit.TopicSearchHit {
+	const shown = 5
+	return hits[:min(len(hits), shown)]
+}
+
+// RS-11: a value is searchable as soon as the add that stored it returns,
+// whichever surface added it, across Topics and within its Topic, and
+// whichever Topic of the owner it joined.
+func TestTopicSearch_AddedValuesAreFoundAtOnce(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	first, second := topicAddKey(t), topicAddKey(t)
+	steps := []struct {
+		surface, key, prefix string
+	}{
+		{testkit.StatusSurfaceMCP, first, testkit.TopicValuePrefixFourth},
+		{testkit.StatusSurfaceCLI, first, testkit.TopicValuePrefixKept},
+		{testkit.StatusSurfaceCLI, second, testkit.TopicValuePrefixFourth},
+		{testkit.StatusSurfaceMCP, second, testkit.TopicValuePrefixKept},
+	}
+	type stored struct{ key, value string }
+	var added []stored
+	for i, s := range steps {
+		v := topicRuntimeValue(t, s.prefix)
+		kvWantAdd(t, fmt.Sprintf("add %d", i+1), kvAddOn(t, ctx, d, s.surface, topicAddReq(s.key, v)), i%2 == 0, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		added = append(added, stored{s.key, v})
+		// The value just added, and every one added before it, is found now.
+		for _, a := range added {
+			label := fmt.Sprintf("after add %d", i+1)
+			kvRequireSearch(t, ctx, d, label, a.value, "", kvHits(a.key, a.value)...)
+			kvRequireSearch(t, ctx, d, label, a.value, a.key, kvHits(a.key, a.value)...)
+		}
+	}
+	// Nothing was found that was not added: the other Topic holds none of
+	// the first Topic's values.
+	kvRequireSearch(t, ctx, d, "the other Topic", added[0].value, second)
+}
+
 func TestTopicReadBack_ValuesByteForByteInCallOrder(t *testing.T) {
 	t.Parallel()
 	ctx := topicStepCtx(t)
@@ -937,6 +1022,11 @@ func TestTopicReadBack_StagedAddIsInvisibleUntilPublish(t *testing.T) {
 	kvRequireItems(t, "list during the hold", kvChain(t, ctx, d, list, bot), wantBefore)
 	kvRequireItems(t, "get of the existing Topic during the hold", kvChain(t, ctx, d, kvGetReq(existing), bot), stored)
 	requireUsage(t, ctx, d, bot, "usage during the hold", usage)
+	// Search sees the same: none of the staged values, the stored ones whole.
+	word := testkit.TopicStoreValueWord()
+	kvRequireSearch(t, ctx, d, "search of the staged values during the hold", word, "")
+	kvRequireSearch(t, ctx, d, "search within the staged key during the hold", word, key)
+	kvRequireSearch(t, ctx, d, "search of a stored value during the hold", stored[0], "", kvHits(existing, stored[0])...)
 
 	testkit.ReleaseTopicPause(t, pause)
 	out := testkit.WaitTopicCall(t, call)
@@ -950,6 +1040,9 @@ func TestTopicReadBack_StagedAddIsInvisibleUntilPublish(t *testing.T) {
 		want = append(want, string(v))
 	}
 	kvRequireItems(t, "get after the publish", kvChain(t, ctx, d, kvGetReq(key), bot), want)
+	kvRequireSearch(t, ctx, d, "search after the publish", word, "", kvHits(key, want...)...)
+	kvRequireSearch(t, ctx, d, "search within the key after the publish", word, key, kvHits(key, want...)...)
+	kvRequireSearch(t, ctx, d, "search of a stored value after the publish", stored[0], "", kvHits(existing, stored[0])...)
 	// The list is sorted by folded key: the placeholder key, then the numbered.
 	kvRequireItems(t, "list after the publish", kvChain(t, ctx, d, list, bot),
 		[]string{testkit.TopicListItem(key, nil, int64(len(staged))), testkit.TopicListItem(existing, nil, int64(len(stored)))})
@@ -972,6 +1065,9 @@ func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
 	call := bulkHold(t, ctx, d, bot, key, staged)
 	kvRequireItems(t, "get during the hold", kvChain(t, ctx, d, kvGetReq(key), bot), stored)
 	kvRequireItems(t, "list during the hold", kvChain(t, ctx, d, list, bot), []string{testkit.TopicListItem(key, nil, int64(len(stored)))})
+	word := testkit.TopicStoreValueWord()
+	kvRequireSearch(t, ctx, d, "search of the staged values during the hold", word, "")
+	kvRequireSearch(t, ctx, d, "search of a stored value during the hold", stored[0], key, kvHits(key, stored[0])...)
 
 	testkit.ReleaseTopicPause(t, pause)
 	out := testkit.WaitTopicCall(t, call)
@@ -985,6 +1081,8 @@ func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
 	}
 	kvRequireItems(t, "get after the publish", kvChain(t, ctx, d, kvGetReq(key), bot), want)
 	kvRequireItems(t, "list after the publish", kvChain(t, ctx, d, list, bot), []string{testkit.TopicListItem(key, nil, int64(len(want)))})
+	kvRequireSearch(t, ctx, d, "search of the staged values after the publish", word, "", kvHits(key, want[len(stored):]...)...)
+	kvRequireSearch(t, ctx, d, "search of a stored value after the publish", stored[0], "", kvHits(key, stored[0])...)
 }
 
 // Remove and delete (Epic 6c; KV-3, KV-8, KV-9, KV-10, RS-10), end to end on
@@ -1238,6 +1336,8 @@ func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 	kvWantRemove(t, "first value", res, true, false, testkit.TopicRemovedOutcomes(1))
 	kvRequireItems(t, "get", kvChain(t, ctx, d, kvGetReq(set.Members[2].Input), kvBot(d)), []string{v2})
 	kvWantUsage(t, ctx, d, 2, 2, keyBytes+kvValueBytes(v2, otherValue))
+	kvRequireSearch(t, ctx, d, "the removed value", v1, "")
+	kvRequireSearch(t, ctx, d, "the value left", v2, "", kvHits(set.Members[0].Written, v2)...)
 
 	// The last value, through yet another member of the set: the Topic is
 	// deleted with it, and at once absent from get and list, under every key.
@@ -1250,6 +1350,9 @@ func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 	kvWantGone(t, ctx, d, inputs...)
 	kvWantList(t, ctx, d, testkit.TopicListItem(other, nil, 1))
 	kvWantUsage(t, ctx, d, 1, 1, int64(len(other))+kvValueBytes(otherValue))
+	kvRequireSearch(t, ctx, d, "the last value", v2, "")
+	kvRequireSearch(t, ctx, d, "the last value, within the gone Topic", v2, set.Members[1].Input)
+	kvRequireSearch(t, ctx, d, "the other Topic", otherValue, "", kvHits(other, otherValue)...)
 
 	// Its former keys address nothing: a remove and a delete find no Topic.
 	for i, surface := range []string{testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI} {
@@ -1269,6 +1372,7 @@ func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 		t.Errorf("get after re-create: %+v; want the display key %q", g, re.Written)
 	}
 	kvRequireItems(t, "get after re-create", pages, []string{v1})
+	kvRequireSearch(t, ctx, d, "the re-created Topic", v1, "", kvHits(re.Written, v1)...)
 	kvWantList(t, ctx, d, testkit.TopicListItem(other, nil, 1), testkit.TopicListItem(re.Written, nil, 1))
 	kvWantUsage(t, ctx, d, 2, 2, int64(len(other))+int64(len(re.Written))+kvValueBytes(otherValue, v1))
 }
@@ -1285,6 +1389,9 @@ func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(set.Members[1].Input, vals[2:]...))
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keep, keepValue))
 	keepBytes := int64(len(keep)) + kvValueBytes(keepValue)
+	for _, v := range vals {
+		kvRequireSearch(t, ctx, d, "before the delete", v, "", kvHits(set.Members[0].Written, v)...)
+	}
 	kvWantUsage(t, ctx, d, 2, 5, int64(len(set.Members[0].Written))+kvValueBytes(vals...)+keepBytes)
 
 	// Missing key: not found, nothing changes.
@@ -1307,6 +1414,10 @@ func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
 	}
 	kvWantGone(t, ctx, d, inputs...)
 	kvWantList(t, ctx, d, testkit.TopicListItem(keep, nil, 1))
+	for _, v := range vals {
+		kvRequireSearch(t, ctx, d, "after the delete", v, "")
+	}
+	kvRequireSearch(t, ctx, d, "the kept Topic after the delete", keepValue, "", kvHits(keep, keepValue)...)
 
 	// A second delete, from the other surface, finds nothing.
 	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(set.Members[0].Input)); got.Found || got.ValuesRemoved != 0 {

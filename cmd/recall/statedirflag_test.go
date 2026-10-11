@@ -166,6 +166,7 @@ func commandsSDF(port int) []commandSDF {
 		{name: "topic get", args: testkit.TopicCommand(testkit.TopicOpGet)},
 		{name: "topic list", args: testkit.TopicCommand(testkit.TopicOpList)},
 		{name: "topic owners", args: testkit.TopicCommand(testkit.TopicOpOwners)},
+		{name: "topic search", args: testkit.TopicCommand(testkit.TopicOpSearch)},
 	}
 }
 

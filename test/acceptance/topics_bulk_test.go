@@ -1368,11 +1368,28 @@ func TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld(t *testing.T) {
 			bulkNoBatchFor(t, txLog, bulkHoldWindow)
 			held := bulkSnapshot(t, ctx, d, bot, keys...)
 
+			// Search is as final: it finds exactly the values left, none of
+			// the removed (the rows are still there) and none of a deleted
+			// Topic's. Scores are compared only once clean-up has run.
+			var left []string
+			if !kind.del {
+				left = testkit.TopicItemStrings(vals[kind.removed:])
+			}
+			var wantHits []testkit.TopicSearchHit
+			for _, k := range keys {
+				wantHits = append(wantHits, kvHits(k, left...)...)
+			}
+			word := testkit.TopicStoreValueWord()
+			kvRequireSearch(t, ctx, d, "search with clean-up held", word, "", wantHits...)
+			kvRequireSearch(t, ctx, d, "search within a Topic with clean-up held", word, keys[0], kvHits(keys[0], left...)...)
+
 			// Released: clean-up finishes and not one read changes.
 			testkit.ReleaseTopicCleanupHold(t, hold)
 			testkit.WaitTopicCleanupDone(t, d.StateDir)
 			testkit.CheckTopicConsistency(t, d.StateDir)
 			requireSnapshot(t, "reads after clean-up", bulkSnapshot(t, ctx, d, bot, keys...), held)
+			kvRequireSearch(t, ctx, d, "search after clean-up", word, "", wantHits...)
+			kvRequireSearch(t, ctx, d, "search within a Topic after clean-up", word, keys[0], kvHits(keys[0], left...)...)
 			bulkRead(t, ctx, d, bot, "after clean-up", final, list...)
 			requireCleanupRecord(t, txLog, 0)
 			if kind.del {

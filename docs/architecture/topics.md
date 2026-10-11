@@ -361,7 +361,7 @@ constant, never retyped. Examples use placeholders only.
 ## 7. The CLI binding
 
 `recall topic` is a command group with the subcommands `add`, `remove`,
-`delete`, `get`, `list`, `usage` and `owners`, in that order (the
+`delete`, `get`, `search`, `list`, `usage` and `owners`, in that order (the
 unknown-subcommand text's), and each later operation joins at its place in it. The binding (`cmd/recall/topic.go`)
 parses, calls core's state-directory forms and renders. It checks no
 identity, emptiness or well-formedness: every rule from tier 2 down is
@@ -482,7 +482,7 @@ clean-up: the rows a remove or delete leaves are reclaimed by a serve (§20).
 
 ### The reads' flags
 
-`get`, `list` and `owners` share `--k`, `--max-total`, `--cursor`, `--owner`,
+`get`, `list` and `owners` (and `search`, below) share `--k`, `--max-total`, `--cursor`, `--owner`,
 `--intent` and `--json`; `get` also takes its one positional, the key. `owners`
 parses `--owner` only so that core refuses it (admin: `owner: not accepted by
 this operation`; anyone else: `admin caller required`, as owners is admin
@@ -513,6 +513,21 @@ only). The binding decides nothing about them:
 - **`--json`.** The page's `core.EncodeTopicResult` bytes plus one newline,
   as for every other Topic command (below).
 
+`search` (`newTopicSearchCmd`) is a read that shares those paging flags and
+presence tracking (`--k`, `--max-total`, `--cursor`, `--owner`, `--intent`,
+`--json`) and adds `--key` and `--mode`. Its `<text>` is the one optional
+positional (absent with a cursor; core refuses a fresh call without it), so a
+second is `topic search: too many arguments`. `--key` is search's spelling of
+the Topic scope; `get` takes the key as its positional. The binding passes
+`--mode` through unjudged, `--mode ""` included: the mode rules, the 8,000-byte
+text limit and the tier-6 refusal are core's (§21), so both surfaces give the
+same texts. Its tables are `SCORE` and `VALUE` within one Topic (`--key`) and
+`SCORE`, `DISPLAY KEY` and `VALUE` across Topics, scores printed to four
+decimals as `recall query` does, then the pagination trailer; a `--key` that
+names no Topic prints only `--- Topic not found` and exits 0
+(`renderTopicSearchTable`). The exact forms are in
+[surfaces.md](../reference/surfaces.md#recall-topic-search).
+
 ### Parse texts and rendering
 
 No Topic parse text holds an argv token. The group replaces pflag's prose
@@ -520,8 +535,8 @@ with fixed texts that name the command, the defined flag where one is
 involved, and the problem class: an unknown flag (with the hint that a
 value beginning with `-` goes after `--`), a flag that needs a value, an
 invalid flag value, and unparsable flags. A command's positional maximum
-(zero for `usage`, `list` and `owners`; one for `get` and `delete`; `add` and
-`remove` take any number) gives `<command>: too many arguments`. A stray name
+(zero for `usage`, `list` and `owners`; one for `get`, `delete` and `search`;
+`add` and `remove` take any number) gives `<command>: too many arguments`. A stray name
 under the group gives `topic: unknown subcommand (want one of: <names>)`,
 which lists the subcommands the group has, in the documented operation
 order, and never the name given, whether the parse otherwise succeeded or
@@ -549,8 +564,9 @@ beside the unknown-name rule it runs ahead of.
 
 `recall_topic_usage` is the MCP tool for the usage read, `recall_topic_add`
 the one for an add, `recall_topic_remove` and `recall_topic_delete` the ones
-for the two removing writes, and `recall_topic_get`, `recall_topic_list` and
-`recall_topic_owners` the ones for the three paged reads. The binding
+for the two removing writes, and `recall_topic_get`, `recall_topic_search`,
+`recall_topic_list` and `recall_topic_owners` the ones for the four paged
+reads. The binding
 (`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
 the caller from the request header, calls the closure and renders. Like
 the CLI binding it checks no identity, emptiness or well-formedness:
@@ -561,7 +577,7 @@ every rule from tier 2 down is core's.
 The tool is registered through the canonical tool list (`toolNames`), the
 one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
 is appended after the message and poster tools, in operation order (usage,
-add, remove, delete, get, list, owners), which makes fifteen tools in all. Its description is
+add, remove, delete, get, list, owners, search), which makes sixteen tools in all. Its description is
 core's usage description (§6), byte for byte, and its input schema is
 hand-written: an object with `additionalProperties: false` and the string
 properties `owner` and `intent`, types only (no required, enum, length or
@@ -572,10 +588,15 @@ add's schema (the same constant) and `recall_topic_delete` has `key`, `owner`
 and `intent`. `recall_topic_get` has `key`
 (string), `k` and `max_total` (integers), `cursor`, `owner` and `intent`
 (strings); `recall_topic_list` and `recall_topic_owners` have the same without
-`key`. Each description is core's, byte for byte (the `Topic*Description`
+`key`. `recall_topic_search` (`topicSearchInputSchema`) has `text`, `key`
+and `mode` (strings), `k` and `max_total` (integers), then `cursor`, `owner`
+and `intent` (strings), in documented order and types only: no `required`,
+so a missing or blank `text` is core's tier-5 text, never a schema error, and
+no `enum` on `mode`. Its `text`, `key`, `mode` and `cursor` are decoded raw like
+every string argument. Each description is core's, byte for byte (the `Topic*Description`
 helpers), the one the CLI's long help shows. The closures
 (`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicRemove`, `Deps.TopicDelete`,
-`Deps.TopicGet`, `Deps.TopicList`, `Deps.TopicOwners`) are required like every other closure,
+`Deps.TopicGet`, `Deps.TopicSearch`, `Deps.TopicList`, `Deps.TopicOwners`) are required like every other closure,
 so an assembler that omits one fails at construction. The handler runs behind the same panic guard as every tool.
 
 A call runs in this order: the schema check, the raw decode, the caller
@@ -675,18 +696,20 @@ handlers, reads the token from the request's header map and ties the call
 context to the recorded one. A client header can neither trigger nor suppress
 the tie. Every other tool is untouched, and a
 call that arrives with no token (an in-memory transport) is not tied. The
-reads (`recall_topic_usage`, `recall_topic_get`, `recall_topic_list` and
-`recall_topic_owners`) are not Topic write tools: they change nothing and
-hold no lease, so a dropped request leaves nothing to abandon, and they are
-not in `topicWriteToolNames`.
+reads (`recall_topic_usage`, `recall_topic_get`, `recall_topic_search`,
+`recall_topic_list` and `recall_topic_owners`) are not Topic write tools: they
+change nothing and hold no lease, so a dropped request leaves nothing to
+abandon, and they are not in `topicWriteToolNames`. Search in particular is a
+read, not a Topic write tool: request end does not cancel it, and the bridge
+retries it.
 
 The `recall mcp-stdio` bridge cancels its forwarded call when its client
 closes stdin, and a killed bridge drops its HTTP connection, which this tie
 notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`: add,
 remove or delete) after
 serve dies mid-call: the earlier attempt may or may not have taken effect, so
-its caller gets the bridge's unavailable tool error. Reads, the three paged
-Topic reads included, keep the one retry: repeating a read is safe, and a
+its caller gets the bridge's unavailable tool error. Reads, the four paged
+Topic reads (search included) keep the one retry: repeating a read is safe, and a
 cursor is stateless, so the retried page is the same page.
 
 ### Classification and the snapshot
@@ -702,9 +725,9 @@ same state; the difference is when a change is seen.
 ### Availability
 
 Serve builds each Topic closure (`buildTopicUsageClosure`,
-`buildTopicAddClosure`, `buildTopicRemoveClosure`, `buildTopicDeleteClosure`, `buildTopicGetClosure`, `buildTopicListClosure` and
+`buildTopicAddClosure`, `buildTopicRemoveClosure`, `buildTopicDeleteClosure`, `buildTopicGetClosure`, `buildTopicSearchClosure`, `buildTopicListClosure` and
 `buildTopicOwnersClosure`, beside the query closure) with the store, the start-time deployment, the Topics snapshot
-and the database probe, and nothing else. It never attaches the message
+and the database probe, and nothing else (search resolves no embedder: its tier 6 is core's, §21). It never attaches the message
 availability gate, the ingest gate or the embedder gate (§4). With the
 database probe down every Topic call gets exactly `database unavailable`;
 no other probe is consulted. Topic data is in the same database but no
@@ -1209,7 +1232,20 @@ its sleep seam, which a test replaces beside the clock.
   items give the same facts, positions and the per-call limit counted to the
   true total, and nothing retained past the limit.
 - **`internal/core/cursor_test.go`**: each Topic cursor's round trip, every other
-  decoder refusing it, the binding rules and the unchanged message cursors.
+  decoder refusing it, the binding rules and the unchanged message cursors; the
+  `topic_search` rows hold the frozen mode, text and scope and the score's
+  exact bits.
+- **`internal/core/topics_search_test.go`**: search in core (§21): matching
+  cases, tokenless queries, scores equal to message lexical search's, the score
+  additive over the key document, the total order, `found` and the result
+  shape, chains resuming strictly after the cursor's place, a Topic deleted
+  mid-chain, and the default budget and a spent-budget cursor.
+- **`internal/store/topic_lexical_test.go`**, **`topic_tokenizer_test.go`**: the
+  lexical read: owner scoping, scope by number, all-words and any-word
+  matching, tokenless words, depth and order, the statistics, reads changing
+  nothing, the state-directory form matching an open store, a scale guard and a
+  cancelled context leaving later searches working; and the tokenizer check
+  healing a lost connection.
 - **`internal/core/topics_staging_test.go`**: the staged add in core: the
   threshold being invisible, refusals under the lease, a paused stage that
   reads never wait for, the owner's other write waiting while another owner
@@ -1261,6 +1297,12 @@ its sleep seam, which a test replaces beside the clock.
   the true total, the unreadable-file text `topic remove: --values-file: cannot
   read the input` and its place in the pre-tier-2 order, the parse and
   positional texts of both commands, and their tables and `--json`.
+- **`cmd/recall/topic_search_test.go`**: the `search` binding: the within-Topic
+  and across-Topics tables and `--json`, a missing Topic being a result, the
+  budget and the continuation, edge results given to the renderer, the flags and
+  the optional positional (each counting as supplied whenever given), the help
+  being the tool description, and the search rows of the Topic rejection
+  keep-rule.
 - **`cmd/recall/topic_order_test.go`**: the pre-tier-2 order (the first
   error wins, an unreadable `--values-file` included), that an edit to `topics.yaml` shows on the next call, and
   the state directory's effects (latch unset, no database created).
@@ -1286,22 +1328,27 @@ its sleep seam, which a test replaces beside the clock.
   (wrong type, fraction, exponent, out of range), the extreme `int64` values
   reaching the closure exactly, raw decoding of `key`, `cursor`, `owner` and
   `intent`, and the rendering: text equal to core's encoding with `<`, `>` and
-  `&` literal, and structured content built from those bytes.
+  `&` literal, and structured content built from those bytes; the search rows
+  there hold `recall_topic_search`'s schema and description, its raw decoding of
+  `text`, `key` and `mode`, and the closure's request.
 - **`internal/mcp/topics_schema_test.go`** and the `internal/mcp`
   registration, enforcement, recording and panic tests: the advertised
   schema and description, the schema texts and their choice order, the
   raw decoding byte for byte, bare rendering, the redacted `mcp_schema`
   rows and the absent `mcp_handler` rows, the tool list's order and the
-  panic guard.
+  panic guard; search's rows are in the same tests, and `requestend_test.go`
+  and `cmd/recall/mcpstdio_retry_test.go` hold that search is not a Topic write
+  tool (not cancelled at request end, retried by the bridge).
 - **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the remove,
-  delete and three read closures included, over a real store with only the database probe
+  delete and four read closures included, over a real store with only the database probe
   bound, and the stdio bridge's tool list in
   `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
   real binary and the served tool, in an enforced deployment and in every
   other state; that every refusal cause returns the same bytes; that
   message-visibility settings change no outcome; the admin secret as
-  an owner and across a rotation; and the three reads joining each roster
+  an owner and across a rotation; search over a seeded world for every
+  accepted roster entry (a bot never reading another's Topics); and the three reads joining each roster
   entry's row (the same refusal as usage, and `admin caller required` from
   owners and from `owner` for an accepted bot); and the remove and delete rows
   inside the add roster's entries (a refused entry changes nothing, an accepted
@@ -1316,9 +1363,15 @@ its sleep seam, which a test replaces beside the clock.
   flag-before-positionals order); the remove and delete rows (refusals at
   tiers 3 to 5 with one text on both surfaces, nothing changed, and the raw key
   and value bytes of MCP matching the CLI over Streamable HTTP and the bridge);
-  the fifteen-tool list; and the read rows (get found, missing and a
-  middle page, list, owners, each with an `intent`, and an unreadable
+  the sixteen-tool list; and the read rows (get found, missing and a
+  middle page, search, list, owners, each with an `intent`, and an unreadable
   database).
+- **`test/acceptance/topics_search_test.go`**: search over the real binaries
+  and the served tool, each compared across the surfaces: lexical matches, the
+  `key` limiting the search, a missing Topic, the order, the tables, the text
+  and mode refusals, the tier-6 refusal and the 8,000-byte limit (by effective
+  mode), raw text bytes (`testkit/topic_accept_search.go`), and that a message
+  corpus and Topic values never find each other.
 - **`test/acceptance/topics_keys_values_test.go`**: key folding and the
   accent pair, the key and value rule texts, values kept byte for byte, invalid
   UTF-8 and unpaired surrogates over MCP matching the CLI, the input forms
@@ -1329,7 +1382,9 @@ its sleep seam, which a test replaces beside the clock.
   the display key is the creating add's written form, list is in folded key
   order, and a staged add shows nowhere until it publishes; and remove and
   delete: exact text from every input form, the tables as documented, the last
-  value deleting the Topic, and a delete's values and bytes leaving usage.
+  value deleting the Topic, and a delete's values and bytes leaving usage; and
+  the search rows: an added value found at once, and a staged add found nowhere
+  during the hold and everywhere after the publish.
 - **`test/acceptance/topics_caps_test.go`**: the Topic, value and storage caps
   at the cap, a lowered cap deleting nothing, lowered size caps, the caps read
   from the file only, the per-call limit with its true total and just under it
@@ -1338,7 +1393,7 @@ its sleep seam, which a test replaces beside the clock.
   (no cap text, the per-call limit alone, usage staying exact under concurrent
   adds and deletes); and get and list delivering everything, to the bot
   and to admin naming it, over caps lowered below what is stored (a read never
-  checks a cap).
+  checks a cap), and lexical search finding every value over the lowered caps.
 - **`test/acceptance/topics_bulk_test.go`**: staged adds across processes: an
   add just over the threshold giving the results of a smaller one on both
   surfaces; a killed CLI add leaving nothing visible and the owner's writes
@@ -1358,24 +1413,31 @@ its sleep seam, which a test replaces beside the clock.
   hold a Topic in identity order, a chain continues from its cursor alone, and
   an unknown well-formed target reads as a bot with no Topics; and remove and
   delete acting on the target alone, delete reclaiming a mistyped target's
-  Topics, a retired bot keeping its Topics, and no call echoing its target.
+  Topics, a retired bot keeping its Topics, and no call echoing its target;
+  and admin's search naming a bot giving that bot's own page, with no search
+  echoing its target.
 - **`test/acceptance/topics_pagination_test.go`**: the pagination contract
-  of the three reads over the real binaries, every page compared across the
+  of the paged reads over the real binaries, every page compared across the
   surfaces: the default page and whole chains, the largest page, budgets
   ending a chain, additions between pages, and a cursor serving only the
   caller it was issued to, and a chain over removes and deletes (a removed
   value gone from a later page, a deleted Topic not found on a get's next
-  page). Populations come from
+  page); search chains too (page sizes, the default budget, a budget ending a
+  chain, alternating surfaces, a chain following its Topic, cursor
+  exclusivity) over the over-budget seed. Read populations come from
   `testkit/topic_read_fixture.go`.
 - **`test/acceptance/cross_surface_cursor_test.go`**: the Topic cursors'
-  hand-off between surfaces page by page in both directions, their survival
-  across a serve restart, and the Topic operations as issuers and targets in
+  hand-off between surfaces page by page in both directions (search chains
+  included), their survival across a serve restart, and the Topic operations as issuers and targets in
   the operation-binding table (§17).
 - **`test/acceptance/topics_isolation_test.go`**: the isolation script over
   the real binaries, its get and list chains included. It is now the core
   script (`testkit.TopicIsolationBotACoreScript`), whose steps include removes
   and deletes of keys and values bot B holds too; over MCP each write step
-  also waits for serve's clean-up to finish.
+  also waits for serve's clean-up to finish. Search chains join the script
+  (`testkit.TopicIsolationBotACoreSearchScript`), with lexical words bot B's
+  rows hold too; a search step waits for staged writes and clean-up first, as
+  scores depend on the owner's statistics (§21).
 - **`test/acceptance/invocation_log_cli_rows_test.go`**,
   **`mcp_invocation_log_test.go`**, **`mcp_stdio_dispatch_test.go`**,
   **`mcp_stdio_test.go`** and **`secrets_never_exposed_test.go`**: the
@@ -1383,16 +1445,26 @@ its sleep seam, which a test replaces beside the clock.
   refusal row, the stdio dispatch and the never-exposed sweep, which
   follows each accepted read through its cursors and sweeps every token and
   its decoded payload, and sweeps the remove and delete calls' tables, errors
-  and rejection rows for the values and owners they named.
+  and rejection rows for the values and owners they named, and likewise the
+  search calls' tables, errors, cursors and rejection rows for the text and
+  owners they named.
 - **`testkit/topic_read_order_test.go`**: the read-order keys fold to their
   stated order and agree with the key pipeline, and the owner identities are
   well formed, distinct and bytewise ordered.
 - **`testkit/topicrunner_test.go`**: the Topic runners' MCP argument
-  mapping and the cross-surface equivalence check.
+  mapping (search's `text` positional and `--key` flag included) and the
+  cross-surface equivalence check.
 - **`testkit/topic_accept_remove.go`**: the CLI request equivalent to each raw
   remove and delete payload, with the decoded bytes written out by hand; a
   helper file with no test of its own. The runner rows for remove and delete
   are in `testkit/topicrunner.go`
+  ([test-writing guide](../guides/test-writing-guide.md#topics)).
+- **`testkit/topic_accept_search.go`**: the exact argument bytes of a raw
+  search (`TopicRawArgsSearch`) and the raw text cases (`TopicRawSearchCases`,
+  with `TopicRawSearchCLIRequests` giving each its CLI equivalent), the
+  message-corpus item of the separation test, and the shared words of the add
+  and bulk values; a helper file with no test of its own. The runner rows for
+  search are in `testkit/topicrunner.go`
   ([test-writing guide](../guides/test-writing-guide.md#topics)).
 - **`testkit/topic_read_fixture.go`**: the populations the read suites seed
   (sizes derived from core's `DefaultK` and `MaxK`); it is a helper file and
@@ -2026,16 +2098,21 @@ contacts no embedder.
 
 ### The read bound
 
-Search is not under §14's 1,000-value-row bound. It is bounded by the index matches
-of its words: the statement ranks every live value that matches (a word in a
-Topic's keys matches all of that Topic's values) and returns only the top
-`max_total` + 1. It is a read snapshot that writes nothing, and it is not a
-by-bytes lookup, so it charges no read counter.
+Search is not under §14's 1,000-value-row bound. The lexical statement is driven
+from the owner's key set and reads the owner's live values linearly, so it is
+bounded by the per-bot value cap, not by the matches alone: it ranks every live
+value that matches (a word in a Topic's keys matches all of that Topic's values)
+and returns only the top `max_total` + 1. Scoring runs once per statement, one
+`bm25()` pass over each of the owner's two indexes, never once per candidate
+(which would rescan every posting list for each candidate). Measured on this
+build the statement takes about 100 ms at 25,000 values. It is a read snapshot
+that writes nothing, and it is not a by-bytes lookup, so it charges no read
+counter.
 
 ### Cost
 
 Two rows per value, rather than one document per value holding its keys and its
 text, keep a key change cheap at the price of a heavier read. The measured cost of
 the all-words form with key documents, over a population of tens of thousands of
-values, stays well inside the 200 ms search budget, and the any-word form costs
+values (about 100 ms at 25,000), stays well inside the 200 ms search budget, and the any-word form costs
 somewhat more than message-style search over one combined document.

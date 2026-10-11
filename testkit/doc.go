@@ -529,6 +529,15 @@
 // bound; TopicPageItems and TopicChainItems flatten pages into comparable
 // strings.
 //
+// Search (Epic 9) joins the same tables: TopicOpSearch, with `text` as the
+// CLI's one positional and `key` as --key there (TopicParamSpelling.CLIFor,
+// TopicFlagFor), TopicRequest.Text and Mode (TopicTextArg, TopicModeArg),
+// TopicResult.Search, and its rows in TopicPageItems as TopicSearchItem
+// renders them (display key, value and the score at full precision), so
+// TopicPages walks a search chain like any other. The raw text bytes of
+// SR-14.4 are topic_accept_search.go's TopicRawSearchCases, each with the
+// CLI request that carries the same decoded bytes.
+//
 // # The fake Slack Web API and run-time tokens
 //
 // The fake Slack Web API (SR-18.4) is the leaf package

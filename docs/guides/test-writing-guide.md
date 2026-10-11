@@ -1067,6 +1067,22 @@ repeat them.
   (`TopicRawRemoveCLIRequests`, `TopicRawDeleteCLIRequests`), with the decoded
   bytes written out by hand; the raw cases themselves are in
   `testkit/topic_raw_args.go`.
+- **Search through the same runners.** `TopicOperations` has a row for search
+  (`TopicOpSearch`, tool `recall_topic_search`). `TopicRequest.Text` and `Mode`
+  (`TopicTextArg`, `TopicModeArg`) carry `text` and `mode`; search's `text` is the
+  CLI's one positional and its `key` is `--key`, which `TopicParamSpelling.CLIFor`
+  and `TopicFlagFor` spell, so build argv from them as for any operation. A
+  success decodes into `TopicResult.Search`; `TopicPages` and `TopicPageItems`
+  walk a search chain like any read (an item is `TopicSearchItem`: display key,
+  value and the score at full precision), and `TopicSearchValues`,
+  `TopicSearchHits` and `TopicSearchHitItem` read a page.
+- **Raw search payloads and the search helpers.** `testkit/topic_accept_search.go`
+  holds `TopicRawArgsSearch` and `TopicRawSearchCases` (the raw `text` bytes and
+  what core must make of each), `TopicRawSearchCLIRequests` (each case's
+  equivalent CLI request, with the decoded bytes written out by hand), the
+  message-corpus item of the separation test (`TopicSearchSeparationScript`) and
+  the shared words `TopicStoreValueWord` and `TopicAddValueSharedWord`, which let
+  a lexical search find the values the add and bulk fixtures write.
 - **Roster and matrix.** Each `testkit.CallerRosterEntry` carries its Topic
   expectation per deployment state (`TopicExpectation`, over
   `TopicDeploymentStates`: open, enforced, disabled, `visibility.yaml`
@@ -1323,7 +1339,16 @@ repeat them.
   byte over, plain and escape-heavy, derived from core's constant) and the mode
   strings. Each member's doc comment names the case it serves, and its literals
   are in `AllTopicFixtureLiterals`; a search test holds no query word, key,
-  value or size of its own.
+  value or size of its own. The same file holds the refusal fixtures of the
+  shared tables: `TopicSearchBadModes` (a message-search mode, the empty mode, a
+  mode with a quote and a control byte, another casing, each with its refusal),
+  `TopicSearchTextInvalidUTF8`, `TopicSearchTextBlank`, the want-texts
+  `TopicSearchWantTextRequired`, `TopicSearchWantTextInvalidUTF8` and
+  `TopicSearchWantEmbedderDown`, and the per-owner data of the identity matrix
+  and the isolation script (`TopicSearchOwnerKey`, `TopicSearchOwnerMarker`,
+  `TopicSearchOwnerValue`, `TopicSearchOwnerSeeds`), where each owner's one value
+  holds a marker no other owner's holds, so a search that reached another
+  owner's data shows.
 - **A test that compares lexical scores waits first.** Staged values and
   purge-pending rows count in the owner's statistics until they are published
   or purged ([topics.md §21](../architecture/topics.md#21-lexical-matching-and-scoring)),
@@ -1340,7 +1365,11 @@ repeat them.
   `topics_parity_test.go`), the error-tier table, rejection redaction
   (`invocation_log_cli_rows_test.go`, `mcp_invocation_log_test.go`,
   `mcp_stdio_dispatch_test.go`), the never-exposed sweep
-  (`secrets_never_exposed_test.go`) and every loop over `mcp.Tools()`.
+  (`secrets_never_exposed_test.go`) and every loop over `mcp.Tools()`. Search
+  has rows in each of them, in the pagination, cross-surface cursor, admin,
+  caps, keys-and-values, bulk and isolation tests as well, and its own
+  acceptance file, `topics_search_test.go`; the list is in
+  [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
 
 ## Running
 

@@ -323,7 +323,7 @@ func TestServeTopicClosure_Add(t *testing.T) {
 	})
 }
 
-// readCalls are the three read closures called as caller, with owner named
+// readCalls are the four read closures called as caller, with owner named
 // when supplied: each returns the error and whether the call delivered.
 func (r *topicClosureRig) readCalls(caller core.CallerDeclaration, owner string, named bool) map[testkit.TopicOp]func(context.Context) (bool, error) {
 	base := core.TopicRequest{Caller: caller, Owner: owner, OwnerSupplied: named}
@@ -340,6 +340,15 @@ func (r *topicClosureRig) readCalls(caller core.CallerDeclaration, owner string,
 			res, err := r.deps.TopicOwners(ctx, core.TopicOwnersRequest{TopicRequest: core.TopicRequest{Caller: caller}})
 			return len(res.Results) > 0, err
 		},
+		testkit.TopicOpSearch: func(ctx context.Context) (bool, error) {
+			// A lexical search needs no embedder: only the probe is consulted.
+			res, err := r.deps.TopicSearch(ctx, core.TopicSearchRequest{
+				TopicRequest: base,
+				Text:         testkit.TopicAddValueFirst, TextSupplied: true,
+				Mode: core.TopicSearchModeLexical, ModeSupplied: true,
+			})
+			return len(res.Results) > 0, err
+		},
 	}
 }
 
@@ -349,7 +358,7 @@ func TestServeTopicClosure_Reads(t *testing.T) {
 	first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
 	owner := testkit.TopicUsageBotOne.Owner
 	ctx := context.Background()
-	ops := []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners}
+	ops := []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners, testkit.TopicOpSearch}
 
 	t.Run("probe down", func(t *testing.T) {
 		rig := newTopicClosureRigSeed(t, false)
@@ -365,6 +374,16 @@ func TestServeTopicClosure_Reads(t *testing.T) {
 					t.Errorf("%s %s: err = %v; want core.ErrTopicDatabaseUnavailable", name, op, err)
 				}
 			}
+		}
+		// Tier 2 precedes tier-5 mode validation: a browse-mode search with
+		// the database down is the database refusal, as on the CLI.
+		_, err := rig.deps.TopicSearch(ctx, core.TopicSearchRequest{
+			TopicRequest: core.TopicRequest{Caller: admin, Owner: owner, OwnerSupplied: true},
+			Text:         testkit.TopicAddValueFirst, TextSupplied: true,
+			Mode: "browse", ModeSupplied: true,
+		})
+		if !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+			t.Errorf("browse-mode search: err = %v; want core.ErrTopicDatabaseUnavailable", err)
 		}
 	})
 

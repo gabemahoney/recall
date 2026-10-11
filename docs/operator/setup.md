@@ -1531,7 +1531,7 @@ covers the mark and the refusal order). In a connector deployment:
   [Privacy and limits](#3b-privacy-and-limits));
 - the Topic commands (`recall topic usage`, `recall topic add`,
   `recall topic remove`, `recall topic delete`, `recall topic get`,
-  `recall topic list`, `recall topic owners` and their
+  `recall topic search`, `recall topic list`, `recall topic owners` and their
   `recall_topic_*` tools) identify
   the caller as an owner or admin in enforced and disabled mode and without
   `visibility.yaml` alike, and any other caller gets
@@ -1846,7 +1846,7 @@ recall supervise restart serve
   Slack connector instance authenticates (to read its `token_key`).
 - `recall query`, `recall annotate`, `recall status`,
   `recall poster conversations`, `recall conversation members` and every
-  `recall topic` command (`usage`, `add`, `get`, `list`, `owners`), on every invocation, in a connector deployment or
+  `recall topic` command, on every invocation, in a connector deployment or
   under a [config problem](#invalid-or-missing-file).
 - `recall secrets check-exposure`, the one documented exception, in any
   deployment (see [Secrets-exposure check](#secrets-exposure-check)).
@@ -1957,8 +1957,8 @@ The value never appears on a command line, on screen or in your shell
 history, and the variable is set only in that one `recall` process. The same
 form works for `recall annotate`, `recall status`,
 `recall poster conversations`, `recall conversation members` and
-`recall topic usage`. Admin names the bot whose Topics it reads with
-`--owner`:
+every `recall topic` command. Admin names the bot whose Topics it acts on with
+`--owner`, which every `recall topic` command takes except `owners`:
 
 ```
 f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"

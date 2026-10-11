@@ -79,7 +79,16 @@ package acceptance
 //     one tier-1 rejection per surface (a CLI parse error, an MCP schema
 //     error) carries a run-time owner as an argument value, and its
 //     invocation_log row must not hold it; the log tables are swept at
-//     the end with the rest;
+//     the end with the rest; `topic search` (SR-7.4, SR-13.2, SP-3, AD-6)
+//     is in the same read sweep (tables, --json and MCP results, and every
+//     search cursor token and its payload, decoded with core's search
+//     decoder, under every caller; the accepted chains follow their
+//     cursors), then in a sweep of its own: a run-time query text is
+//     searched and refused (no hit, tiers 4 to 6 including the default,
+//     semantic and hybrid modes, every declaration) and no output, error
+//     text, table or cursor holds it, nor the admin secret, the wrong
+//     secret or any declaration; one tier-1 rejection per surface carries
+//     the query text, and its invocation_log row must not hold it;
 //   - the Slack token (SR-15.2): a served Slack instance pointed at the
 //     fake, started with a wrong-prefix token, then through serve
 //     restarts over the same state and secrets file the token the fake
@@ -1402,6 +1411,185 @@ func driveTopicRemoveDelete(t *testing.T, sw *neverExposedSweep, v neverExposedV
 	return rsw
 }
 
+// driveTopicSearch runs `topic search` on both surfaces of d and returns the
+// sweep it used, which looks for sw's values and for the calls' own: the query
+// text (a run-time value, so any echo of what was submitted shows) and the
+// malformed owner and the admin's target owner. As driveTopicAdd's, the sweep
+// is for the printed and logged locations, never the state directory's tree,
+// which holds the target owner by design. The accepted reads over the
+// placeholder words, under every caller and followed through their cursors,
+// are in driveTopicRead.
+//
+// Rows, each on both surfaces: the accepted bot and admin naming an owner
+// search the run-time query text (no hit, so a page that echoed it would
+// hold it) and, within the Topic made for each, the stored placeholders'
+// shared word (both hits); refusals at
+// tier 4 (a bot's owner, admin without one), tier 5 (a malformed owner) and
+// tier 6 (the default mode, semantic and hybrid, all carrying the query
+// text), no declaration, d's wrong secret and every declaration of v, each
+// without and with the owner; a table for an accepted and a refused search;
+// then one tier-1 rejection per surface carrying the query text, each writing
+// an invocation_log row that must not hold it. No output, error text or
+// runner error holds a swept value.
+func driveTopicSearch(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *testkit.MatrixDeployment) *neverExposedSweep {
+	t.Helper()
+	text := func() testkit.TestSecret { return testkit.NewWrongSecret(t, d.Secrets.AdminSecret) }
+	query, malformed := text(), text()
+	owner := testkit.NewWeakSecret(t, testkit.WeakSecretPosterID)
+	ssw := &neverExposedSweep{values: append(slices.Clone(sw.values), query, malformed, owner)}
+	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
+	ctx := membershipStepCtx(t)
+	invBefore := invocationRows(t, ctx, d.StateDir)
+	lexical := testkit.TopicModeArg(core.TopicSearchModeLexical)
+	named := testkit.TopicOwnerArg(owner.Reveal())
+
+	runners := map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
+		testkit.StatusSurfaceCLI: testkit.RunCLITopic,
+		testkit.StatusSurfaceMCP: testkit.RunMCPTopic,
+	}
+	// swept runs req on surface and sweeps everything it printed.
+	swept := func(where, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller) testkit.TopicResult {
+		t.Helper()
+		r, err := runners[surface](ctx, d.Serve, req, c)
+		if err != nil {
+			ssw.text(t, where+" runner error", err.Error())
+			t.Fatalf("%s: runner failed (its text is swept, not shown)", where)
+		}
+		ssw.bytes(t, where+" output", r.Output)
+		ssw.text(t, where+" error text", r.ErrorText)
+		return r
+	}
+	search := func(text string, mode, owner *string) testkit.TopicRequest {
+		return testkit.TopicRequest{Op: testkit.TopicOpSearch, Text: testkit.TopicTextArg(text), Mode: mode, Owner: owner}
+	}
+
+	// The Topics searched: the bot's, and the one admin makes for the owner.
+	key := topicAddKey(t)
+	for _, w := range []struct {
+		name   string
+		caller testkit.SurfaceCaller
+		owner  *string
+	}{{"accepted bot", bot, nil}, {"admin naming the owner", admin, named}} {
+		if r := swept(w.name+" topic add", testkit.StatusSurfaceCLI, topicNaming(topicAddReq(key, testkit.TopicAddValueFirst, testkit.TopicAddValueSecond), w.owner), w.caller); r.Rejected() || r.Add == nil {
+			t.Fatalf("%s: seeding the Topic failed (error text swept, not shown)", w.name)
+		}
+	}
+
+	// The accepted calls.
+	for surface := range runners {
+		for _, w := range []struct {
+			name   string
+			caller testkit.SurfaceCaller
+			owner  *string
+		}{{"accepted bot", bot, nil}, {"admin naming the owner", admin, named}} {
+			where := surface + " (" + w.name + ")"
+			for _, q := range []struct {
+				name string
+				text string
+				hits int
+				in   *string
+			}{{"the query text", query.Reveal(), 0, nil}, {"the shared word within the Topic", testkit.TopicAddValueSharedWord(), 2, testkit.TopicKeyArg(key)}} {
+				req := search(q.text, lexical, w.owner)
+				req.Key = q.in
+				r := swept(where+" topic search of "+q.name, surface, req, w.caller)
+				if r.Rejected() || r.Search == nil || len(r.Search.Results) != q.hits {
+					t.Errorf("%s: search of %s: rejected %v, result %+v; want a page of %d hits (error text swept, not shown)", where, q.name, r.Rejected(), r.Search, q.hits)
+				}
+			}
+		}
+	}
+
+	// The refusals: the same calls by every caller that cannot make them, and
+	// every call the mode refuses.
+	type refusal struct {
+		name   string
+		caller testkit.SurfaceCaller
+		owner  *string
+		mode   *string
+		// want is the refusal text, when it is a known one.
+		want string
+	}
+	unavailable := core.ErrTopicEmbedderUnavailable.Error()
+	refusals := []refusal{
+		{"tier 4: a bot naming the owner", bot, named, lexical, core.TopicTextAdminCallerRequired},
+		{"tier 4: admin without an owner", admin, nil, lexical, core.TopicTextOwnerRequired},
+		{"tier 5: a malformed owner", admin, testkit.TopicOwnerArg(malformed.Reveal()), lexical, core.TopicTextOwnerMalformed},
+		{"tier 6: the default mode", bot, nil, nil, unavailable},
+		{"tier 6: semantic", bot, nil, testkit.TopicModeArg(core.TopicSearchModeSemantic), unavailable},
+		{"tier 6: hybrid", bot, nil, testkit.TopicModeArg(core.TopicSearchModeHybrid), unavailable},
+		{"tier 6: the default mode, admin naming the owner", admin, named, nil, unavailable},
+		{"no declaration", testkit.SurfaceCaller{}, nil, lexical, ""},
+		{"deployment's wrong secret", d.WrongSecret(), nil, lexical, ""},
+		{"deployment's wrong secret naming the owner", d.WrongSecret(), named, lexical, ""},
+	}
+	for _, c := range neverExposedCallers(v, v.admin, false) {
+		refusals = append(refusals,
+			refusal{c.name, c.caller, nil, lexical, ""},
+			refusal{c.name + " naming the owner", c.caller, named, lexical, ""})
+	}
+	for _, c := range refusals {
+		for surface := range runners {
+			where := surface + " topic search (" + c.name + ")"
+			r := swept(where, surface, search(query.Reveal(), c.mode, c.owner), c.caller)
+			switch {
+			case !r.Rejected():
+				t.Errorf("%s: accepted; want a refusal", where)
+			case c.want != "" && !strings.Contains(r.ErrorText, c.want):
+				t.Errorf("%s: refused with a text that is not %q (swept, not shown)", where, c.want)
+			}
+		}
+	}
+
+	// The tables a person reads, accepted and refused, for the bot.
+	for _, tb := range []struct {
+		name string
+		req  testkit.TopicRequest
+	}{
+		{"accepted", func() testkit.TopicRequest {
+			req := search(testkit.TopicAddValueSharedWord(), lexical, nil)
+			req.Key = testkit.TopicKeyArg(key)
+			return req
+		}()},
+		{"refused", search(query.Reveal(), nil, nil)},
+	} {
+		table, err := testkit.RunCLITopicTable(ctx, d.Serve, tb.req, bot)
+		if err != nil {
+			ssw.text(t, "topic search "+tb.name+" table runner error", err.Error())
+			t.Fatalf("topic search %s table runner failed (its text is swept, not shown)", tb.name)
+		}
+		ssw.text(t, "topic search "+tb.name+" table stdout", table.Stdout)
+		ssw.text(t, "topic search "+tb.name+" table stderr", table.Stderr)
+		if (table.ExitCode == 0) != (tb.name == "accepted") {
+			t.Errorf("topic search %s table: exit %d", tb.name, table.ExitCode)
+		}
+	}
+
+	// The tier-1 rejections, each carrying the query text: a CLI parse error
+	// and an MCP schema error. Each writes an invocation_log row.
+	propName, flagName := topicRuntimeValue(t, "p"), topicRuntimeValue(t, "f")
+	cli := runRecallCLI(t, d.StateDir, append(testkit.TopicCommand(testkit.TopicOpSearch), query.Reveal(), "--"+flagName))
+	ssw.text(t, "topic search rejection CLI stdout", cli.stdout)
+	ssw.text(t, "topic search rejection CLI stderr", cli.stderr)
+	raw, err := json.Marshal(map[string]any{string(testkit.TopicParamText): query.Reveal(), propName: 1})
+	if err != nil {
+		t.Fatalf("marshal arguments: %v", err)
+	}
+	res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpSearch, raw, bot)
+	if err != nil {
+		ssw.text(t, "topic search rejection MCP runner error", err.Error())
+		t.Fatalf("topic search rejection MCP runner failed (its text is swept, not shown)")
+	}
+	ssw.bytes(t, "topic search rejection MCP output", res.Output)
+	ssw.text(t, "topic search rejection MCP error text", res.ErrorText)
+	if cli.exitCode == 0 || !res.Rejected() {
+		t.Errorf("the Topic search rejections were accepted: CLI exit %d, MCP rejected %v", cli.exitCode, res.Rejected())
+	}
+	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 2 {
+		t.Errorf("the Topic search rejections wrote %d invocation_log rows; want 2 (one per surface, the refusals none)", got)
+	}
+	return ssw
+}
+
 // neverExposedReadPages is how many pages of each accepted read chain the
 // topic read sweep follows: the first and one continuation.
 const neverExposedReadPages = 2
@@ -1417,8 +1605,8 @@ const (
 )
 
 // topicReadAccepted reports whether a caller of kind (naming an owner or
-// not) is accepted for op: get and list by the bot's own call and by admin
-// naming an owner, owners by admin alone.
+// not) is accepted for op: get, list and search by the bot's own call and by
+// admin naming an owner, owners by admin alone.
 func topicReadAccepted(op testkit.TopicOp, kind neverExposedReadKind) bool {
 	if op == testkit.TopicOpOwners {
 		return kind == readAdmin
@@ -1444,6 +1632,11 @@ func (s *neverExposedSweep) topicCursor(t *testing.T, where string, op testkit.T
 	case testkit.TopicOpList:
 		var c *core.TopicListCursor
 		if c, err = core.DecodeTopicListCursor(token); err == nil {
+			payload, binding = c, c.TopicCursorBinding
+		}
+	case testkit.TopicOpSearch:
+		var c *core.TopicSearchCursor
+		if c, err = core.DecodeTopicSearchCursor(token); err == nil {
 			payload, binding = c, c.TopicCursorBinding
 		}
 	default:
@@ -1523,6 +1716,10 @@ func driveTopicRead(t *testing.T, sw, osw *neverExposedSweep, v neverExposedValu
 		if op == testkit.TopicOpGet {
 			req.Key = testkit.TopicKeyArg(key)
 		}
+		if op == testkit.TopicOpSearch {
+			// A word both stored values hold: two pages at page size one.
+			req.Text, req.Mode = testkit.TopicTextArg(testkit.TopicAddValueSharedWord()), testkit.TopicModeArg(core.TopicSearchModeLexical)
+		}
 		if named {
 			req.Owner = testkit.TopicOwnerArg(botOwner)
 		}
@@ -1531,7 +1728,7 @@ func driveTopicRead(t *testing.T, sw, osw *neverExposedSweep, v neverExposedValu
 
 	t.Run("topic read declarations", func(t *testing.T) {
 		for _, c := range callers {
-			for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+			for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners, testkit.TopicOpSearch} {
 				t.Run(c.name+" "+string(op), func(t *testing.T) {
 					t.Parallel()
 					ctx := membershipStepCtx(t)
@@ -2096,6 +2293,8 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		rsw := driveTopicRemoveDelete(t, msw, v, d)
 		defer func() { sw.locations.Add(rsw.locations.Load()) }()
 		driveTopicRead(t, msw, asw, v, d)
+		ssw := driveTopicSearch(t, msw, v, d)
+		defer func() { sw.locations.Add(ssw.locations.Load()) }()
 		positiveControl(t, "membership reads secrets file", d.Secrets.Path, d.Secrets.AdminSecret)
 		msw.process(t, "membership reads serve", d.Serve.Cmd.Process.Pid, true)
 		msw.text(t, "membership reads serve output", d.Serve.Output.String())
@@ -2110,6 +2309,9 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		rsw.process(t, "membership reads serve (Topic remove and delete values)", d.Serve.Cmd.Process.Pid, true)
 		rsw.text(t, "membership reads serve output (Topic remove and delete values)", d.Serve.Output.String())
 		rsw.logTables(t, membershipStepCtx(t), d.StateDir)
+		ssw.process(t, "membership reads serve (Topic search texts)", d.Serve.Cmd.Process.Pid, true)
+		ssw.text(t, "membership reads serve output (Topic search texts)", d.Serve.Output.String())
+		ssw.logTables(t, membershipStepCtx(t), d.StateDir)
 		if inv == 0 {
 			t.Errorf("membership reads: %d invocation_log rows; want non-zero so the table sweep is not vacuous", inv)
 		}

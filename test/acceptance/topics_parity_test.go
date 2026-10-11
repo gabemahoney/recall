@@ -20,7 +20,7 @@ package acceptance
 //   - TestTopicParity_HelpAndSchema: SD-4, each Topic CLI long help is
 //     the MCP tool description, which says Topics are unrelated to
 //     topic_summary and the group help is reachable; tools/list
-//     of serve and of the bridge both equal mcp.Tools(), fifteen tools with
+//     of serve and of the bridge both equal mcp.Tools(), sixteen tools with
 //     the Topic tools last, in testkit.TopicOperations order; SD-2, each Topic tool's
 //     advertised schema's properties are exactly its operation's
 //     parameters (testkit.TopicOperations over TopicParamSpellings), an
@@ -61,6 +61,18 @@ package acceptance
 //   - TestTopicParity_ReadDatabaseUnavailable (EA-15): the CLI's get, list
 //     and owners with an unreadable database, whoever calls and however the
 //     call is malformed.
+//   - TestTopicParity_SearchRows (SD-1, RS-9, II-1, AD-4; Epic 9): search
+//     within one Topic and across Topics, found false, a middle page and the
+//     final page of a chain give the same result on both surfaces, each
+//     first-page row also with an `intent` (which changes nothing) and each
+//     continuation with one (refused alike); the caller-identity and admin
+//     refusals of tiers 3 and 4, which come before the text's.
+//   - TestTopicParity_SearchDatabaseUnavailable (EA-15, CE-23): the CLI's
+//     search with an unreadable database, whoever calls, however the call is
+//     malformed and whatever its mode, `browse` included.
+//   - TestTopicParity_SearchEmbedderDown (CE-23, SR-7.5): with the embedder
+//     down, a supplied empty key in a semantic search gets the key's text, a
+//     well-formed one the embedding backend's, and lexical search answers.
 //
 // Not covered here: the identity matrix, refusal bytes and the secrets
 // file's handling (topics_identity_test.go); the rejection rows
@@ -92,8 +104,8 @@ import (
 
 // topicToolCount is how many tools serve and the bridge list: the eight
 // earlier tools and the Topic tools, in testkit.TopicOperations order
-// (usage, add, remove, delete, get, list, owners), last.
-const topicToolCount = 15
+// (usage, add, remove, delete, get, list, owners, search), last.
+const topicToolCount = 16
 
 // startTopicDeployment starts a static connector deployment, with caps
 // written first when given, and seeds the owners after serve started. env
@@ -458,6 +470,14 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 				t.Errorf("%s owners: rejected %v (%q); want the owner just added listed", surface, r.Rejected(), r.ErrorText)
 			}
 		}
+		// Lexical search is served the same way (the availability rule: it
+		// needs neither the chunker nor a finished upgrade) and finds what the
+		// add wrote, as soon as it returned.
+		lexical := tsLexical(testkit.TopicAddValueFirst)
+		lexical.Owner = testkit.TopicOwnerArg(owner)
+		if found := tsSearch(t, ctx, tg, lexical, admin); len(found.Search.Results) == 0 {
+			t.Errorf("lexical search found nothing of the values just added")
+		}
 	}
 	// The upgrade's progress detail varies by surface, and an MCP refusal
 	// carries a request_id line, so the first line is compared by prefix.
@@ -801,6 +821,179 @@ func TestTopicParity_ReadRows(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTopicParity_SearchRows (SD-1, RS-9, II-1, AD-4): over a deployment
+// whose bot holds the search world, lexical search within one Topic and across
+// Topics, a Topic that is not there, and a middle page and the final page of a
+// chain, answer the same on both surfaces; each first-page row also with an
+// `intent`, which changes nothing, and each continuation with one, which both
+// refuse alike. The caller-identity and admin refusals come before the text's.
+func TestTopicParity_SearchRows(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	longKey := testkit.TopicAddKeys(1)[0]
+	seeds := append(testkit.TopicSearchSeeds(), testkit.TopicSearchOverBudgetSeeds(longKey)...)
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: seeds})
+	d.Start(t)
+	tg := matrixTopicTarget(d)
+	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
+
+	// A key-only word within its Topic, and a word across every Topic.
+	within, across := testkit.TopicSearchCases[3], testkit.TopicSearchCases[1]
+	if within.Key == "" || across.Key != "" {
+		t.Fatalf("test-setup: search cases %q and %q are not the within-Topic and across-Topics shapes", within.Name, across.Name)
+	}
+	chain := psFirst(longKey)
+	chain.K = testkit.TopicKArg(core.DefaultK)
+	chainPages := d.TopicPages(t, ctx, chain, bot, 0, testkit.StatusSurfaceCLI)
+	if want := core.DefaultMaxTotal / core.DefaultK; len(chainPages) != want {
+		t.Fatalf("test-setup: the chain has %d pages; want %d", len(chainPages), want)
+	}
+	resume := func(i int) testkit.TopicRequest {
+		return testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(chainPages[i-1].NextCursor())}
+	}
+	missing := tsIn(tsLexical(testkit.TopicSearchWordA), testkit.TopicKeyPlaceholder)
+	rows := []struct {
+		name   string
+		req    testkit.TopicRequest
+		caller testkit.SurfaceCaller
+	}{
+		{"within one Topic", tsIn(tsLexical(within.Text), within.Key), bot},
+		{"across Topics", tsLexical(across.Text), bot},
+		{"Topic not found", missing, bot},
+		{"middle page", resume(2), bot},
+		{"final page", resume(len(chainPages) - 1), bot},
+		{"admin naming the owner", func() testkit.TopicRequest {
+			r := tsLexical(across.Text)
+			r.Owner = testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
+			return r
+		}(), admin},
+	}
+	for _, row := range rows {
+		t.Run(strings.ReplaceAll(row.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			plain := tg.results(t, ctx, row.req, row.caller)
+			for surface, r := range plain {
+				if r.Rejected() || r.Search == nil {
+					t.Fatalf("%s: rejected %v (%q), %+v; want a search page", surface, r.Rejected(), r.ErrorText, r.Search)
+				}
+			}
+			withIntent := row.req
+			withIntent.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+			if row.req.Cursor != nil {
+				tg.refusal(t, ctx, withIntent, row.caller, core.TopicCursorExclusiveError([]string{"intent"}).Error())
+				if err := testkit.CheckTopicEquivalence(plainLabelled(plain)); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			all := plainLabelled(plain)
+			for surface, r := range tg.results(t, ctx, withIntent, row.caller) {
+				all[surface+" with intent"] = r
+			}
+			if err := testkit.CheckTopicEquivalence(all); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+
+	// Tiers 3 and 4 come before the text's tier 5, whatever the text.
+	owner := testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
+	blank := tsLexical("")
+	named := tsLexical(testkit.TopicSearchWordA)
+	named.Owner = owner
+	refusals := []struct {
+		name   string
+		req    testkit.TopicRequest
+		caller testkit.SurfaceCaller
+		want   string
+	}{
+		{"not an accepted caller", tsLexical(testkit.TopicSearchWordA), d.Caller(testkit.RosterUnknownPoster), core.RefusalAcceptedCallerIdentityRequired},
+		{"not an accepted caller, no text", blank, d.Caller(testkit.RosterUnknownPoster), core.RefusalAcceptedCallerIdentityRequired},
+		{"an owner from a bot", named, bot, core.TopicTextAdminCallerRequired},
+		{"an owner from a bot, no text", func() testkit.TopicRequest { r := blank; r.Owner = owner; return r }(), bot, core.TopicTextAdminCallerRequired},
+		{"admin without an owner", tsLexical(testkit.TopicSearchWordA), admin, core.TopicTextOwnerRequired},
+		{"admin without an owner, no text", blank, admin, core.TopicTextOwnerRequired},
+	}
+	for _, row := range refusals {
+		t.Run("refused: "+strings.ReplaceAll(row.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			tg.refusal(t, topicStepCtx(t), row.req, row.caller, row.want)
+		})
+	}
+}
+
+// TestTopicParity_SearchDatabaseUnavailable (EA-15, CE-23, the CLI side): with
+// the database unreadable the CLI's search reports `database unavailable` for a
+// bot, for admin and for a caller that would otherwise be refused at a later
+// tier, however the call is malformed, and in every mode, `browse` (which is
+// no Topic mode) included: tier 2 comes before tier 5. Serve's probe going
+// down is covered in process by cmd/recall/serve_topic_closure_test.go.
+func TestTopicParity_SearchDatabaseUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	dbPath := config.DBPath(d.StateDir)
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.RemoveAll(dbPath + suffix); err != nil {
+			t.Fatalf("remove %s: %v", dbPath+suffix, err)
+		}
+	}
+	if err := os.Mkdir(dbPath, 0o700); err != nil {
+		t.Fatalf("make the database path unreadable: %v", err)
+	}
+	tg := matrixTopicTarget(d)
+	word := testkit.TopicSearchWordA
+	named := tsLexical(word)
+	named.Owner = testkit.TopicOwnerArg(topicFreshOwner(t))
+	for name, row := range map[string]struct {
+		req testkit.TopicRequest
+		c   testkit.SurfaceCaller
+	}{
+		"bot":                    {tsLexical(word), d.Caller(testkit.RosterBotFresh)},
+		"admin":                  {named, d.Admin()},
+		"unaccepted caller":      {tsLexical(word), d.Caller(testkit.RosterUnknownPoster)},
+		"an owner from a bot":    {named, d.Caller(testkit.RosterBotFresh)},
+		"admin without an owner": {tsLexical(word), d.Admin()},
+		"no text":                {tsLexical(""), d.Caller(testkit.RosterBotFresh)},
+		"the default mode":       {tsInMode(word, nil), d.Caller(testkit.RosterBotFresh)},
+		"semantic":               {tsInMode(word, testkit.TopicModeArg(core.TopicSearchModeSemantic)), d.Caller(testkit.RosterBotFresh)},
+		"browse":                 {tsInMode(word, testkit.TopicModeArg("browse")), d.Caller(testkit.RosterBotFresh)},
+		"browse and an empty key": {func() testkit.TopicRequest {
+			r := tsInMode(word, testkit.TopicModeArg("browse"))
+			r.Key = testkit.TopicKeyArg("")
+			return r
+		}(), d.Caller(testkit.RosterBotFresh)},
+		"a cursor nobody issued": {testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(topicRuntimeValue(t, ""))}, d.Caller(testkit.RosterBotFresh)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tg.refusal(t, ctx, row.req, row.c, core.TopicTextDatabaseUnavailable)
+		})
+	}
+}
+
+// TestTopicParity_SearchEmbedderDown (CE-23, SR-7.5): with the embedder down,
+// a semantic search with a supplied empty key gets the key's text (tier 5
+// before tier 6), one with a well-formed key gets `embedding backend
+// unavailable`, and lexical search answers all the while.
+func TestTopicParity_SearchEmbedderDown(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	tei := testkit.StartFakeTEIServer(t)
+	tei.SetHealthy(false)
+	d, bot := tsStart(t, config.EmbedderEnvVar+"=", config.TEIEndpointEnvVar+"="+tei.URL)
+	tg := matrixTopicTarget(d)
+	semantic := testkit.TopicModeArg(core.TopicSearchModeSemantic)
+
+	emptyKey := tsInMode(testkit.TopicSearchWordA, semantic)
+	emptyKey.Key = testkit.TopicKeyArg("")
+	tg.refusal(t, ctx, emptyKey, bot, core.ErrTopicKeyEmpty.Error())
+	tg.refusal(t, ctx, tsIn(tsInMode(testkit.TopicSearchWordA, semantic), testkit.TopicSearchKeyHarbor), bot, core.TopicTextEmbedderUnavailable)
+	tg.refusal(t, ctx, tsInMode(testkit.TopicSearchWordA, nil), bot, core.TopicTextEmbedderUnavailable)
+	tsRequireHits(t, "lexical", tsSearch(t, ctx, tg, tsLexical(testkit.TopicSearchWordC), bot), false, testkit.TopicSearchCases[2].Want)
 }
 
 // plainLabelled labels each surface's result, failing nothing: a rejected

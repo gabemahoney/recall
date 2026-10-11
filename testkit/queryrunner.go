@@ -1170,6 +1170,9 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		TopicOwners: func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
 			return core.TopicOwnersResult{}, nil
 		},
+		TopicSearch: func(context.Context, core.TopicSearchRequest) (core.TopicSearchResult, error) {
+			return core.TopicSearchResult{}, nil
+		},
 	}
 	session, closeFn, err := mcp.NewInProcess(ctx, deps)
 	if err != nil {

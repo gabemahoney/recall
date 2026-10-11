@@ -464,8 +464,10 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   the `recall_topic_remove` and `recall_topic_delete` tools) remove values and
   delete a Topic, and `recall topic usage` and `recall_topic_usage`
   read its Topic usage and limits; `recall topic get` and `list` (and the
-  `recall_topic_get` and `recall_topic_list` tools) read its Topics back, and
-  `recall topic owners` lets admin list the bots that hold Topics. A bot sees
+  `recall_topic_get` and `recall_topic_list` tools) read its Topics back,
+  `recall topic search` (and the `recall_topic_search` tool) finds its values
+  by words (pass `--mode lexical`), and `recall topic owners` lets admin list
+  the bots that hold Topics. A bot sees
   only its own Topics. Except for `owners`, admin must
   name one bot with `--owner` (MCP `owner`). Every caller that is neither an
   accepted bot nor admin, and every call in open mode, gets

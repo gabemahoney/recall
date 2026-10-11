@@ -130,7 +130,7 @@ func waitTokenCount(t *testing.T, n int) []string {
 
 // gatedServer serves deps whose recall_topic_add, recall_topic_remove and
 // recall_topic_delete block on the gate named by their key, whose recall_topic_usage blocks on the "usage" gate, and whose
-// get, list and owners reads block on the "get", "list" and "owners" gates.
+// get, list, owners and search reads block on the "get", "list", "owners" and "search" gates.
 type gatedServer struct {
 	addr  string
 	gates map[string]*gate
@@ -138,7 +138,7 @@ type gatedServer struct {
 
 func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 	t.Helper()
-	gs := &gatedServer{gates: map[string]*gate{"usage": newGate(), "get": newGate(), "list": newGate(), "owners": newGate()}}
+	gs := &gatedServer{gates: map[string]*gate{"usage": newGate(), "get": newGate(), "list": newGate(), "owners": newGate(), "search": newGate()}}
 	for _, k := range keys {
 		gs.gates[k] = newGate()
 	}
@@ -171,6 +171,10 @@ func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 	deps.TopicOwners = func(ctx context.Context, _ core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
 		gs.gates["owners"].run(ctx)
 		return core.TopicOwnersResult{}, nil
+	}
+	deps.TopicSearch = func(ctx context.Context, _ core.TopicSearchRequest) (core.TopicSearchResult, error) {
+		gs.gates["search"].run(ctx)
+		return core.TopicSearchResult{}, nil
 	}
 	srv := New(0, deps)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -298,6 +302,7 @@ func TestRequestEnd_DroppedTopicReadIsNotCancelled(t *testing.T) {
 		{topicGetToolName, "get", `{"key":"k"}`},
 		{topicListToolName, "list", `{}`},
 		{topicOwnersToolName, "owners", `{}`},
+		{topicSearchToolName, "search", `{}`},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			gs := startGatedHTTP(t)
@@ -424,6 +429,7 @@ func TestRequestEnd_IsTopicWriteTool(t *testing.T) {
 		topicGetToolName:    false,
 		topicListToolName:   false,
 		topicOwnersToolName: false,
+		topicSearchToolName: false,
 		"recall_query":      false,
 		"":                  false,
 	} {

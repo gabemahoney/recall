@@ -193,7 +193,7 @@ Invariants an engineer must preserve:
     `mcp_handler` rows still store the submitted arguments verbatim.
   - **The MCP Topic rule.** A rejection of a Topic tool
     (`recall_topic_usage`, `recall_topic_add`, `recall_topic_remove`,
-    `recall_topic_delete`, and the three paged reads) at the schema check writes an `mcp_schema` row that keeps the argument
+    `recall_topic_delete`, and the four paged reads, search included) at the schema check writes an `mcp_schema` row that keeps the argument
     object's property names, in object order, and replaces every value
     with `core.CallerPlaceholder`; arguments that are not an object
     record the placeholder alone. The error text is the fixed schema text,

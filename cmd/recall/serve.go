@@ -1002,14 +1002,15 @@ func buildTopicDeleteClosure(rt *serve.Runtime) mcp.TopicDeleteFunc {
 	}
 }
 
-// buildTopicGetClosure, buildTopicListClosure and buildTopicOwnersClosure
-// bind the Runtime into the core.TopicGet, core.TopicList and
-// core.TopicOwners closures the Topic read tools consume, on the same
+// buildTopicGetClosure, buildTopicListClosure, buildTopicOwnersClosure and
+// buildTopicSearchClosure bind the Runtime into the core.TopicGet,
+// core.TopicList, core.TopicOwners and core.TopicSearch closures the Topic read tools consume, on the same
 // footing as buildTopicUsageClosure: the runtime's store, the start-time
 // deployment and topics.yaml snapshot (list's usage limits come from it),
 // and only the database probe. They attach no message availability gate,
 // no ingest gate and no embedder gate; cursors are core's, and serve holds no
-// state for them.
+// state for them. Search resolves no embedder here: tier 6 (the embedding-backend
+// refusal for semantic and hybrid) is core's.
 func buildTopicGetClosure(rt *serve.Runtime) mcp.TopicGetFunc {
 	return func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
 		return core.TopicGet(ctx, rt.Store, req, topicReadOptions(rt)...)
@@ -1019,6 +1020,12 @@ func buildTopicGetClosure(rt *serve.Runtime) mcp.TopicGetFunc {
 func buildTopicListClosure(rt *serve.Runtime) mcp.TopicListFunc {
 	return func(ctx context.Context, req core.TopicListRequest) (core.TopicListResult, error) {
 		return core.TopicList(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+func buildTopicSearchClosure(rt *serve.Runtime) mcp.TopicSearchFunc {
+	return func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error) {
+		return core.TopicSearch(ctx, rt.Store, req, topicReadOptions(rt)...)
 	}
 }
 
@@ -1065,6 +1072,7 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		TopicGet:            buildTopicGetClosure(rt),
 		TopicList:           buildTopicListClosure(rt),
 		TopicOwners:         buildTopicOwnersClosure(rt),
+		TopicSearch:         buildTopicSearchClosure(rt),
 		RecordRejection:     recordRejection,
 		Diagnostics:         diag,
 	}

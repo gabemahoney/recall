@@ -81,12 +81,15 @@ package store
 // # Reads
 //
 // The read runs in one read-only transaction (the read_snapshot.go idiom),
-// resolving the single-Topic scope and ranking in one snapshot. It reads the
-// index matches of its words and ranks them, never a whole Topic or owner
-// beyond them. It is bounded by those matches, not by the 1,000-row read
-// bound of Topic transactions (topics.md, "The read bounds and the hash
-// index"): a word in a Topic's keys makes each of that Topic's live values a
-// match, and the statement ranks them all and returns only the top Depth.
+// resolving the single-Topic scope and ranking in one snapshot. The statement
+// is driven from the owner's key set and reads the owner's live values
+// linearly, so it is bounded by the per-bot value cap, not by the matches
+// alone and not by the 1,000-row read bound of Topic transactions (topics.md,
+// "The read bounds and the hash index"): measured, about 100 ms at 25,000
+// values on this build. Scoring is once per statement (the two materialized
+// CTEs below), never per candidate. A word in a Topic's keys makes each of
+// that Topic's live values a match, and the statement ranks them all and
+// returns only the top Depth.
 // No merge write exists yet: a value is read under its stored Topic, as
 // get reads it, and Epic 11 extends the Topic a value belongs to (and its
 // position) in one place, topicLexicalSQL, as it extends get's.

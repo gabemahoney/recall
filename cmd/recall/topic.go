@@ -144,6 +144,10 @@ const (
 	topicMaxTotalFlagName = "max-total"
 	topicCursorFlagName   = "cursor"
 
+	// search's own flags.
+	topicKeyFlagName  = "key"
+	topicModeFlagName = "mode"
+
 	// topicValuesFileFlagName is add's --values-file flag.
 	topicValuesFileFlagName = "values-file"
 )
@@ -192,6 +196,7 @@ func topicSubcommands(flags *rootFlags, stdout, stderr io.Writer) []*cobra.Comma
 		newTopicRemoveCmd(flags, stdout, stderr),
 		newTopicDeleteCmd(flags, stdout, stderr),
 		newTopicGetCmd(flags, stdout, stderr),
+		newTopicSearchCmd(flags, stdout, stderr),
 		newTopicListCmd(flags, stdout, stderr),
 		newTopicUsageCmd(flags, stdout, stderr),
 		newTopicOwnersCmd(flags, stdout, stderr),
@@ -1039,6 +1044,112 @@ func renderTopicOwnersTable(w io.Writer, res core.TopicOwnersResult) error {
 	}
 	for _, r := range res.Results {
 		if _, err := fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", r.Owner, r.Topics, r.ValuesUsed, r.BytesUsed); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return renderPaginationTrailer(w, res.HasMore, topicCursorPtr(res.Cursor), res.MoreBeyondBudget)
+}
+
+// newTopicSearchCmd registers `recall topic search [<text>]` (SR-5.1,
+// SR-14.2). The binding validates nothing beyond tier 1: a blank text, an
+// unknown mode and --k 0 all reach core, and no embedder is resolved (tier 6
+// is core's).
+//
+// Flag surface (CLI → MCP recall_topic_search):
+//
+//	<text>       text (the one positional; supplied whenever given, the
+//	             empty string included)
+//	--key        key (supplied whenever given, --key "" included)
+//	--mode       mode (supplied whenever given, --mode= included)
+//	--k          k (supplied whenever given)
+//	--max-total  max_total (supplied whenever given)
+//	--cursor     cursor (supplied whenever given, --cursor "" included)
+//	--owner      owner (admin only; supplied whenever given)
+//	--intent     intent (supplied whenever given; no effect)
+//	--json       CLI rendering only
+//
+// The global --state-dir, --principal and --principal-env flags are
+// inherited from the root command.
+func newTopicSearchCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		c    topicReadCommon
+		key  string
+		mode string
+	)
+	cmd := &cobra.Command{
+		Use:           "search [<text>]",
+		Short:         core.TopicSearchShort,
+		Long:          core.TopicSearchDescription(),
+		Args:          topicMaxArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			if err != nil {
+				return err
+			}
+			f := cmd.Flags()
+			req := core.TopicSearchRequest{
+				TopicRequest:    c.request(cmd, flags),
+				TopicPageParams: c.page.params(f),
+				Key:             key,
+				KeySupplied:     f.Changed(topicKeyFlagName),
+				Mode:            mode,
+				ModeSupplied:    f.Changed(topicModeFlagName),
+			}
+			if len(args) > 0 {
+				req.Text, req.TextSupplied = args[0], true
+			}
+			res, err := core.TopicSearchStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if c.asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicSearchTable(stdout, res)
+		},
+	}
+	cmd.SetContext(context.Background())
+	c.define(cmd, "admin only, and then required unless a cursor is given: the bot whose Topics to search (a poster ID)")
+	f := cmd.Flags()
+	f.StringVar(&key, topicKeyFlagName, "", "search only the Topic this key names (default: every Topic)")
+	f.StringVar(&mode, topicModeFlagName, "", "lexical, semantic or hybrid (default semantic)")
+	return cmd
+}
+
+// renderTopicSearchTable writes the search table: columns SCORE and VALUE
+// within one Topic (found is present), SCORE, DISPLAY KEY and VALUE across
+// Topics. Scores print with four decimals as `recall query` prints them;
+// values and display keys are Go-quoted. The shared pagination trailer
+// follows. A Topic that was not found prints only `--- Topic not found`.
+func renderTopicSearchTable(w io.Writer, res core.TopicSearchResult) error {
+	if res.Found != nil && !*res.Found {
+		_, err := fmt.Fprintln(w, "--- Topic not found")
+		return err
+	}
+	within := res.Found != nil
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	header := "SCORE\tDISPLAY KEY\tVALUE"
+	if within {
+		header = "SCORE\tVALUE"
+	}
+	if _, err := fmt.Fprintln(tw, header); err != nil {
+		return err
+	}
+	for _, r := range res.Results {
+		var err error
+		if within {
+			_, err = fmt.Fprintf(tw, "%.4f\t%s\n", r.Score, strconv.Quote(r.Value))
+		} else {
+			_, err = fmt.Fprintf(tw, "%.4f\t%s\t%s\n", r.Score, strconv.Quote(r.DisplayKey), strconv.Quote(r.Value))
+		}
+		if err != nil {
 			return err
 		}
 	}

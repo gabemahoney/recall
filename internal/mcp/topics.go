@@ -214,6 +214,31 @@ const topicListInputSchema = `{
 
 const topicOwnersInputSchema = topicListInputSchema
 
+// TopicSearchFunc is the Topic search closure (see TopicGetFunc). It
+// resolves no embedder: tier 6 is core's.
+type TopicSearchFunc func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error)
+
+// topicSearchToolName is the wire name of the Topic search tool, a read.
+const topicSearchToolName = "recall_topic_search"
+
+// topicSearchInputSchema is recall_topic_search's hand-written schema:
+// types only, no required, enum, length or format (SR-14.3). The properties
+// are in documented order.
+const topicSearchInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "text":      {"type": "string"},
+    "key":       {"type": "string"},
+    "mode":      {"type": "string"},
+    "k":         {"type": "integer"},
+    "max_total": {"type": "integer"},
+    "cursor":    {"type": "string"},
+    "owner":     {"type": "string"},
+    "intent":    {"type": "string"}
+  }
+}`
+
 // topicKind is the JSON type of an argument member's value.
 type topicKind string
 
@@ -293,6 +318,14 @@ var topicPagingProperties = []topicProperty{
 // topicGetProperties are recall_topic_get's properties in documented
 // order: key first.
 var topicGetProperties = append([]topicProperty{{name: "key", kind: topicKindString}}, topicPagingProperties...)
+
+// topicSearchProperties are recall_topic_search's properties in documented
+// order: text, key and mode, then the paging and common properties.
+var topicSearchProperties = append([]topicProperty{
+	{name: "text", kind: topicKindString},
+	{name: "key", kind: topicKindString},
+	{name: "mode", kind: topicKindString},
+}, topicPagingProperties...)
 
 // topicMember is one member of an argument object, in object order.
 type topicMember struct {
@@ -901,6 +934,26 @@ func handleTopicOwners(ctx context.Context, req *sdk.CallToolRequest, fn TopicOw
 		return renderTopicError(err), nil
 	}
 	return renderTopicResult(topicOwnersToolName, res)
+}
+
+// handleTopicSearch serves one recall_topic_search call (see
+// handleTopicUsage): text, key and mode decode raw, unrepaired, beside the
+// paging and common properties.
+func handleTopicSearch(ctx context.Context, req *sdk.CallToolRequest, fn TopicSearchFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		return toolError(topicSearchToolName + ": " + internalErrorText), nil
+	}
+	sreq := core.TopicSearchRequest{}
+	sreq.TopicRequest, sreq.TopicPageParams = topicPageFrom(args, req)
+	sreq.Text, sreq.TextSupplied = args.str("text")
+	sreq.Key, sreq.KeySupplied = args.str("key")
+	sreq.Mode, sreq.ModeSupplied = args.str("mode")
+	res, err := fn(ctx, sreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicSearchToolName, res)
 }
 
 // renderTopicError renders a closure error: a Topic error as its bare

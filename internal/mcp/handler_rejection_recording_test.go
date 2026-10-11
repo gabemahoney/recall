@@ -591,10 +591,12 @@ type boundaryDeps struct {
 	topicGet            TopicGetFunc
 	topicList           TopicListFunc
 	topicOwners         TopicOwnersFunc
+	topicSearch         TopicSearchFunc
 
 	topicGetCalls     int
 	topicListCalls    int
 	topicOwnersCalls  int
+	topicSearchCalls  int
 	topicUsageCalls   int
 	topicAddCalls     int
 	topicRemoveCalls  int
@@ -689,6 +691,13 @@ func (d *boundaryDeps) deps() Deps {
 				return d.topicOwners(ctx, req)
 			}
 			return core.TopicOwnersResult{}, nil
+		},
+		TopicSearch: func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error) {
+			d.topicSearchCalls++
+			if d.topicSearch != nil {
+				return d.topicSearch(ctx, req)
+			}
+			return core.TopicSearchResult{}, nil
 		},
 		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
@@ -1290,6 +1299,10 @@ func TestMCPHandlerBoundaryRule_TopicReadRefusalsNoRow(t *testing.T) {
 		{core.ErrTopicOwnerRequired, core.TopicTextOwnerRequired},
 		{core.ErrTopicOwnerMalformed, core.TopicTextOwnerMalformed},
 		{errString("store closed"), core.TopicTextDatabaseUnavailable},
+		{core.ErrTopicTextRequired, core.TopicTextTextRequired},
+		{core.TopicModeError("m"), core.TopicModeError("m").Text()},
+		{core.TopicSearchTextTooLargeError(9000), core.TopicSearchTextTooLargeError(9000).Text()},
+		{core.ErrTopicEmbedderUnavailable, core.TopicTextEmbedderUnavailable},
 	}
 	tools := []struct {
 		name  string
@@ -1311,6 +1324,11 @@ func TestMCPHandlerBoundaryRule_TopicReadRefusalsNoRow(t *testing.T) {
 				return core.TopicOwnersResult{}, err
 			}
 		}, func(d *boundaryDeps) int { return d.topicOwnersCalls }},
+		{topicSearchToolName, func(d *boundaryDeps, err error) {
+			d.topicSearch = func(context.Context, core.TopicSearchRequest) (core.TopicSearchResult, error) {
+				return core.TopicSearchResult{}, err
+			}
+		}, func(d *boundaryDeps) int { return d.topicSearchCalls }},
 	}
 	for _, tool := range tools {
 		for _, r := range refusals {

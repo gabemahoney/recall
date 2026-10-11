@@ -5,7 +5,7 @@ package main
 // (mcp.IsTopicWriteTool: recall_topic_add, recall_topic_remove and
 // recall_topic_delete) is forwarded exactly once and
 // returns the upstream-unavailable tool error, and the dropped session is
-// redialled for the next call; a read, recall_topic_usage included, is
+// redialled for the next call; a read, recall_topic_usage and the Topic search included, is
 // retried once on a fresh session and is served. The no-attached-session
 // and closed-session cases are mcpstdio_test.go's.
 
@@ -29,6 +29,17 @@ import (
 )
 
 const retryTopicUsageTool = "recall_topic_usage"
+
+// retryTopicSearchTool is the Topic search tool's MCP name, from testkit's
+// table: a read, so the bridge keeps its retry.
+func retryTopicSearchTool() string {
+	for _, op := range testkit.TopicOperations {
+		if op.Op == testkit.TopicOpSearch {
+			return op.Tool
+		}
+	}
+	return ""
+}
 
 // retryTopicWriteTools are the Topic writes' MCP names, from testkit's table.
 func retryTopicWriteTools() []string {
@@ -60,7 +71,7 @@ func startDyingUpstream(t *testing.T) *dyingUpstream {
 	d := &dyingUpstream{kill: map[string]int{}, calls: map[string]int{}}
 	server := sdk.NewServer(&sdk.Implementation{Name: "dying-upstream", Version: "1"}, nil)
 	anyArgs := &jsonschema.Schema{Type: "object"}
-	for _, name := range append([]string{fakeResidentTool, retryTopicUsageTool}, retryTopicWriteTools()...) {
+	for _, name := range append([]string{fakeResidentTool, retryTopicUsageTool, retryTopicSearchTool()}, retryTopicWriteTools()...) {
 		server.AddTool(&sdk.Tool{Name: name, InputSchema: anyArgs}, func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 			return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: generationText(1)}}}, nil
 		})
@@ -218,9 +229,12 @@ func TestMCPStdio_TopicWriteNotRetriedAfterUpstreamDies(t *testing.T) {
 
 // TestMCPStdio_ReadRetriedOnceAfterUpstreamDies: a read cut mid-call is
 // retried once on a fresh session and the caller gets the answer.
-// recall_topic_usage is a read, so it keeps the retry.
+// recall_topic_usage and the Topic search are reads, so they keep the retry.
 func TestMCPStdio_ReadRetriedOnceAfterUpstreamDies(t *testing.T) {
-	for _, tool := range []string{fakeResidentTool, retryTopicUsageTool} {
+	if retryTopicSearchTool() == "" {
+		t.Fatal("test-setup: testkit's table has no search tool")
+	}
+	for _, tool := range []string{fakeResidentTool, retryTopicUsageTool, retryTopicSearchTool()} {
 		t.Run(tool, func(t *testing.T) {
 			d := startDyingUpstream(t)
 			up, ctx := attachedUpstream(t, d)

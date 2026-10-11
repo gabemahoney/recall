@@ -29,7 +29,9 @@ package acceptance
 // list still deliver everything, byte for byte, to the bot and to admin
 // naming it, and the list's usage is the usage read's own answer:
 // TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps (count and storage caps)
-// and TestTopicCaps_ReadsDeliverOverSizeKeysAndValues (the size caps).
+// and TestTopicCaps_ReadsDeliverOverSizeKeysAndValues (the size caps); both
+// also run lexical search over the lowered caps, which finds every value
+// (CE-3, CE-11; Task t2.f43.6i.uz).
 //
 // Remove and delete over the caps (Epic 8, Task t2.f43.6i.3j; PRD CE-2, CE-3,
 // CE-6, CE-10, CE-11, CE-14): neither operation checks a count, storage or
@@ -552,6 +554,14 @@ func capRequireListUsage(t *testing.T, ctx context.Context, d *testkit.MatrixDep
 	}
 }
 
+// capRequireSearch requires the lexical search of text, across the bot's
+// Topics, to find exactly want on both surfaces for the reader as makes it.
+func capRequireSearch(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, as func(testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller), label, text string, want []testkit.TopicSearchHit) {
+	t.Helper()
+	req, c := as(tsLexical(text))
+	tsRequireHits(t, label, tsSearch(t, ctx, matrixTopicTarget(d), req, c), false, want)
+}
+
 func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
 	t.Parallel()
 	ctx := topicStepCtx(t)
@@ -593,6 +603,17 @@ func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
 			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
 			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), wantList)
 			capRequireListUsage(t, ctx, d, "over lowered counts", listReq, c, want)
+			// Search checks no cap either (CE-3): every value is found, by its
+			// own words and by its Topic's key.
+			var onKey []testkit.TopicSearchHit
+			for _, v := range first {
+				onKey = append(onKey, testkit.TopicSearchHit{DisplayKey: keys[0], Value: v})
+			}
+			capRequireSearch(t, ctx, d, as, "key of the first Topic", keys[0], onKey)
+			capRequireSearch(t, ctx, d, as, "first value", first[0], []testkit.TopicSearchHit{{DisplayKey: keys[0], Value: first[0]}, {DisplayKey: keys[1], Value: first[0]}, {DisplayKey: keys[2], Value: first[0]}})
+			for _, v := range first[1:] {
+				capRequireSearch(t, ctx, d, as, "value "+v, v, []testkit.TopicSearchHit{{DisplayKey: keys[0], Value: v}})
+			}
 		})
 	}
 }
@@ -623,6 +644,11 @@ func TestTopicCaps_ReadsDeliverOverSizeKeysAndValues(t *testing.T) {
 			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
 			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), []string{testkit.TopicListItem(s.Key, nil, 1)})
 			capRequireListUsage(t, ctx, d, "over lowered sizes", listReq, c, want)
+			// Search checks no size cap either (CE-11): the over-size value is
+			// found by its own text and by the over-size key's.
+			hit := []testkit.TopicSearchHit{{DisplayKey: s.Key, Value: s.FirstValue}}
+			capRequireSearch(t, ctx, d, as, "over-size value", s.FirstValue, hit)
+			capRequireSearch(t, ctx, d, as, "over-size key", s.Key, hit)
 		})
 	}
 }

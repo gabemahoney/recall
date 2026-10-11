@@ -541,8 +541,9 @@ func TestMCPSchemaRecording_TopicReadRowsAreRedacted(t *testing.T) {
 		{"repeated name recorded once", `{"k":1,"k":2.5}`, obj("k")},
 		{"array body", `["` + secret + `"]`, string(ph)},
 		{"string body", `"` + secret + `"`, string(ph)},
+		{"search text and mode wrong type", `{"text":7,"mode":"` + secret + `","key":"` + secret + `"}`, obj("text", "mode", "key")},
 	}
-	for _, tool := range []string{topicGetToolName, topicListToolName, topicOwnersToolName} {
+	for _, tool := range []string{topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName} {
 		for _, tc := range cases {
 			t.Run(tool+"/"+tc.name, func(t *testing.T) {
 				session, rec := newEnforcementSessionRecording(t)

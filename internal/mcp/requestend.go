@@ -49,7 +49,7 @@ const RequestEndHeader = "X-Recall-Request-End"
 
 // topicWriteToolNames are the tools whose call is cancelled when its POST
 // ends before the result is written. Every Topic write tool joins here by
-// name; the Topic reads (recall_topic_usage, get, list, owners) do not.
+// name; the Topic reads (recall_topic_usage, get, search, list, owners) do not.
 var topicWriteToolNames = map[string]bool{
 	topicAddToolName:    true,
 	topicRemoveToolName: true,

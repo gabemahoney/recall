@@ -51,6 +51,10 @@ package mcp
 //                       core.TopicRemove and core.TopicDelete (same file);
 //                       remove's values decode as add's do.
 //
+//   - recall_topic_search — thin wrapper around core.TopicSearch (same
+//                       file), a read: text, key and mode decode raw and
+//                       unrepaired. The closure resolves no embedder.
+//
 // # Binding discipline
 //
 // This file imports internal/core + internal/coretype + the
@@ -243,6 +247,11 @@ type Deps struct {
 	TopicGet    TopicGetFunc
 	TopicList   TopicListFunc
 	TopicOwners TopicOwnersFunc
+	// TopicSearch invokes core.TopicSearch against the assembled store with
+	// the start-time deployment and Topics config and only the database
+	// probe: no availability, ingest or embedder gate (tier 6 is core's).
+	// Must not be nil.
+	TopicSearch TopicSearchFunc
 	// RecordRejection captures a pre-core rejection for the invocation
 	// log (SR-5.1). Unlike the closures above, nil is PERMITTED and
 	// means NOT INSTALLED: newSDKServer does NOT panic on a nil
@@ -288,8 +297,8 @@ const (
 	// topicUsageToolName (topics.go) is the Topic usage read,
 	// topicRemoveToolName and topicDeleteToolName the Topic remove and
 	// delete writes, and topicGetToolName, topicListToolName and topicOwnersToolName the Topic
-	// get, list and owners reads; Topic tools
-	// are appended after the message and poster tools.
+	// get, list and owners reads, and topicSearchToolName the Topic search
+	// read; Topic tools are appended after the message and poster tools.
 )
 
 // StatusToolName is statusToolName for callers outside this package: the
@@ -321,6 +330,7 @@ var toolNames = []string{
 	topicGetToolName,
 	topicListToolName,
 	topicOwnersToolName,
+	topicSearchToolName,
 }
 
 // isRegisteredTool reports whether name is a member of the canonical
@@ -442,6 +452,11 @@ func toolDescriptors() map[string]*sdk.Tool {
 			Description: core.TopicOwnersDescription(),
 			InputSchema: json.RawMessage(topicOwnersInputSchema),
 		},
+		topicSearchToolName: {
+			Name:        topicSearchToolName,
+			Description: core.TopicSearchDescription(),
+			InputSchema: json.RawMessage(topicSearchInputSchema),
+		},
 	}
 }
 
@@ -502,6 +517,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.TopicOwners == nil {
 		panic("mcp.newSDKServer: Deps.TopicOwners is nil")
 	}
+	if deps.TopicSearch == nil {
+		panic("mcp.newSDKServer: Deps.TopicSearch is nil")
+	}
 
 	// Resolve each hand-written schema ONCE at construction. The SDK's
 	// method-form AddTool (used below) does NOT validate arguments — its
@@ -526,6 +544,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	topicGetValidator := mustResolveTopicSchema(topicGetToolName, topicGetInputSchema, topicGetProperties)
 	topicListValidator := mustResolveTopicSchema(topicListToolName, topicListInputSchema, topicPagingProperties)
 	topicOwnersValidator := mustResolveTopicSchema(topicOwnersToolName, topicOwnersInputSchema, topicPagingProperties)
+	topicSearchValidator := mustResolveTopicSchema(topicSearchToolName, topicSearchInputSchema, topicSearchProperties)
 
 	// recall_query gets a per-tool reshape hook so a mode-enum violation
 	// carries the established shared wording ("mode %q: not a valid
@@ -560,6 +579,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	topicGetValidator.record = record
 	topicListValidator.record = record
 	topicOwnersValidator.record = record
+	topicSearchValidator.record = record
 
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
@@ -664,6 +684,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 				return res, nil
 			}
 			return handleTopicOwners(ctx, req, deps.TopicOwners)
+		},
+		topicSearchToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := topicSearchValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleTopicSearch(ctx, req, deps.TopicSearch)
 		},
 	}
 

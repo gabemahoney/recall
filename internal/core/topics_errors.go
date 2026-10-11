@@ -65,8 +65,8 @@ package core
 // reference internal/topickey's constants) and the per-call limit, size,
 // bound and cap texts, and so are get, list and owners' (the `k`,
 // `max_total`, cursor and `owners` texts), and so are search's (the `text`
-// and `mode` texts and the tier-6 refusal). Still to come: the alias and
-// conflict texts.
+// and `mode` texts and the tier-6 refusal). The alias and conflict texts
+// (tier 8) are not here yet; the operation that raises them adds them.
 // Each text is defined once, here, and every description quoting it
 // (topics_describe.go) uses the constant.
 

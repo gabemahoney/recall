@@ -19,7 +19,7 @@ package main
 //   - Connector deployment (Epic 10's connector fixture over instance
 //     data): the readers, `query` (browse, --json, lexical), `annotate`,
 //     `status` (table and --json), the membership reads `poster
-//     conversations` and `conversation members`, `topic usage`, `topic add`, `topic get`, `topic list` and `topic owners`
+//     conversations` and `conversation members`, `topic usage`, `topic add`, `topic get`, `topic list`, `topic owners` and `topic search`
 //     (table and --json, refused as tier 3 when undeclared), write exactly one line,
 //     `recall: <fixed message>`, ahead of their unchanged stderr, so the
 //     read comes before the access gate's or the admin gate's refusal
@@ -216,12 +216,15 @@ func topicRemoveDeleteRowsSR() []invocationSR {
 	}
 }
 
-// topicReadArgsSR is `topic get <key>`, `topic list` or `topic owners`, a
-// fresh slice each call.
+// topicReadArgsSR is `topic get <key>`, `topic list`, `topic owners` or
+// `topic search <text> --mode lexical`, a fresh slice each call.
 func topicReadArgsSR(op testkit.TopicOp) []string {
 	args := testkit.TopicCommand(op)
-	if op == testkit.TopicOpGet {
+	switch op {
+	case testkit.TopicOpGet:
 		args = append(args, testkit.TopicKeyPlaceholder)
+	case testkit.TopicOpSearch:
+		args = append(args, testkit.TopicAddValueFirst, testkit.TopicFlag(testkit.TopicParamMode), core.TopicSearchModeLexical)
 	}
 	return args
 }
@@ -230,7 +233,7 @@ func topicReadArgsSR(op testkit.TopicOp) []string {
 // so each is the tier-3 refusal.
 func topicReadRowsSR() []invocationSR {
 	var rows []invocationSR
-	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners, testkit.TopicOpSearch} {
 		name := strings.Join(testkit.TopicCommand(op), " ")
 		rows = append(rows, invocationSR{name, topicReadArgsSR(op)},
 			invocationSR{name + " json", append(topicReadArgsSR(op), testkit.TopicJSONFlag)})
@@ -519,6 +522,7 @@ func TestSecretsReaders_OpenModeByteIdentical(t *testing.T) {
 		{"topic get", topicReadArgsSR(testkit.TopicOpGet)},
 		{"topic list", topicReadArgsSR(testkit.TopicOpList)},
 		{"topic owners", topicReadArgsSR(testkit.TopicOpOwners)},
+		{"topic search", topicReadArgsSR(testkit.TopicOpSearch)},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
 	}
 	invs = append(invs, topicRemoveDeleteRowsSR()...)

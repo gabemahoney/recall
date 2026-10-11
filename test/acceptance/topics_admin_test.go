@@ -629,3 +629,208 @@ func TestTopicAdmin_NoCallEchoesItsTarget(t *testing.T) {
 		}
 	}
 }
+
+// Search rows (AD-1, AD-4, AD-6; Epic 3 E3). Admin's search is wanted with an
+// owner on its first page and continues from its cursor alone, like get and
+// list.
+//
+//   - TestTopicAdmin_Search: admin's lexical search naming a bot, within one
+//     Topic and across Topics, gives exactly the page the bot's own identical
+//     search gives, scores included, and none of another bot's values; a
+//     fresh search naming no owner or a malformed one is refused; a chain
+//     continues from its cursor alone, page for page what the bot's own chain
+//     gives, and is refused with `owner` beside the cursor.
+//   - TestTopicAdmin_SearchNoCallEchoesItsTarget (AD-6): no search naming a
+//     target, read or refusal, leaves its text in an output, an error, a
+//     query_log row or an invocation_log row.
+
+// taSearchEnv is a deployment holding the search world for bot A, and one
+// Topic under a key of that world, matching the same word, for bot B.
+type taSearchEnv struct {
+	d          *testkit.MatrixDeployment
+	tg         topicTarget
+	admin      testkit.SurfaceCaller
+	botA, botB testkit.SurfaceCaller
+	ownerA     string
+	ownerB     string
+	// bHit is bot B's one hit of the across search, and bot B's Topic's key.
+	bHit testkit.TopicSearchHit
+}
+
+func taStartSearch(t *testing.T, queryLog bool) *taSearchEnv {
+	t.Helper()
+	e := &taSearchEnv{ownerA: testkit.TopicUsageBotOne.Owner, ownerB: testkit.TopicUsageBotTwo.Owner}
+	e.bHit = testkit.TopicSearchHit{DisplayKey: testkit.TopicSearchKeyKestrel, Value: testkit.TopicAddValueFirst}
+	e.d = testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: queryLog})
+	e.d.SeedTopics(t, testkit.TopicsConfigDefaults(),
+		testkit.TopicOwnerSeed{Owner: e.ownerA, Seeds: testkit.TopicSearchSeeds()},
+		testkit.TopicOwnerSeed{Owner: e.ownerB, Seeds: []testkit.TopicCoreSeed{{Key: e.bHit.DisplayKey, Values: [][]byte{[]byte(e.bHit.Value)}}}})
+	e.d.Start(t)
+	e.tg = matrixTopicTarget(e.d)
+	e.admin = e.d.Admin()
+	e.botA, e.botB = testkit.CallerLiteral(e.ownerA), testkit.CallerLiteral(e.ownerB)
+	return e
+}
+
+// taSearchNaming is req naming owner.
+func taSearchNaming(req testkit.TopicRequest, owner string) testkit.TopicRequest {
+	req.Owner = testkit.TopicOwnerArg(owner)
+	return req
+}
+
+// taRequireSameSearch requires admin's page and the bot's own to be the same
+// but for the cursor, which carries the admin marker and the target in one
+// and the owner in the other: the same rows with the same scores in the same
+// order, and the same flags.
+func taRequireSameSearch(t *testing.T, label string, admin, own testkit.TopicResult) {
+	t.Helper()
+	if admin.Rejected() || own.Rejected() || admin.Search == nil || own.Search == nil {
+		t.Fatalf("%s: admin rejected %v (%q), bot rejected %v (%q); want pages", label, admin.Rejected(), admin.ErrorText, own.Rejected(), own.ErrorText)
+	}
+	a, b := *admin.Search, *own.Search
+	a.Cursor, b.Cursor = "", ""
+	if !slices.Equal(a.Results, b.Results) || a.HasMore != b.HasMore || a.MoreBeyondBudget != b.MoreBeyondBudget ||
+		(a.Found == nil) != (b.Found == nil) || (a.Found != nil && *a.Found != *b.Found) || (admin.NextCursor() == "") != (own.NextCursor() == "") {
+		t.Errorf("%s: admin's page %+v differs from the bot's own %+v", label, admin.Search, own.Search)
+	}
+}
+
+func TestTopicAdmin_Search(t *testing.T) {
+	t.Parallel()
+	e := taStartSearch(t, false)
+	across := testkit.TopicSearchCases[1]
+	within := testkit.TopicSearchCases[3]
+	acrossReq := tsLexical(across.Text)
+	withinReq := tsIn(tsLexical(within.Text), within.Key)
+
+	t.Run("acts on the target only and gives the target's own page", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for label, req := range map[string]testkit.TopicRequest{"across Topics": acrossReq, "within one Topic": withinReq} {
+			asAdmin := e.tg.results(t, ctx, taSearchNaming(req, e.ownerA), e.admin)
+			own := e.tg.results(t, ctx, req, e.botA)
+			for surface, r := range asAdmin {
+				taRequireSameSearch(t, surface+" "+label+" naming bot A", r, own[surface])
+				// The same bytes, the scores as written included.
+				if string(r.Output) != string(own[surface].Output) {
+					t.Errorf("%s %s naming bot A: output %q; want the bot's own %q", surface, label, r.Output, own[surface].Output)
+				}
+				if len(r.Search.Results) == 0 {
+					t.Errorf("%s %s naming bot A: no hit; want the world's", surface, label)
+				}
+			}
+			// Bot B's Topic holds only bot B's value.
+			other := e.tg.results(t, ctx, taSearchNaming(req, e.ownerB), e.admin)
+			ownB := e.tg.results(t, ctx, req, e.botB)
+			for surface, r := range other {
+				taRequireSameSearch(t, surface+" "+label+" naming bot B", r, ownB[surface])
+				if string(r.Output) == string(asAdmin[surface].Output) {
+					t.Errorf("%s %s naming bot B gives bot A's output", surface, label)
+				}
+			}
+		}
+		for surface, r := range e.tg.results(t, ctx, taSearchNaming(acrossReq, e.ownerB), e.admin) {
+			if got := testkit.TopicSearchHits(r); !slices.Equal(got, []testkit.TopicSearchHit{e.bHit}) {
+				t.Errorf("%s naming bot B: hits %q; want exactly bot B's %q", surface, got, e.bHit)
+			}
+		}
+	})
+
+	t.Run("a fresh search names a valid owner", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for _, req := range []testkit.TopicRequest{acrossReq, withinReq} {
+			e.tg.refusal(t, ctx, req, e.admin, core.TopicTextOwnerRequired)
+			e.tg.refusal(t, ctx, taSearchNaming(req, testkit.CallerMalformedPosterID), e.admin, core.TopicTextOwnerMalformed)
+		}
+	})
+
+	t.Run("an unknown target is a bot with no Topics", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		target := topicFreshOwner(t)
+		tsRequireHits(t, "across", tsSearch(t, ctx, e.tg, taSearchNaming(acrossReq, target), e.admin), false, nil)
+		for surface, r := range e.tg.results(t, ctx, taSearchNaming(withinReq, target), e.admin) {
+			if r.Rejected() || r.Search == nil || r.Search.Found == nil || *r.Search.Found || len(r.Search.Results) != 0 || r.NextCursor() != "" {
+				t.Errorf("%s: rejected %v (%q), page %+v; want found false and an empty page", surface, r.Rejected(), r.ErrorText, r.Search)
+			}
+		}
+	})
+
+	t.Run("a chain continues from its cursor alone", func(t *testing.T) {
+		t.Parallel()
+		ctx := topicStepCtx(t)
+		for _, c := range []struct {
+			req  testkit.TopicRequest
+			want []testkit.TopicSearchHit
+		}{{acrossReq, across.Want}, {withinReq, within.Want}} {
+			// One short of the hits, so the chain has two pages at least.
+			small := c.req
+			small.K = testkit.TopicKArg(int64(len(c.want) - 1))
+			for _, surface := range pgSurfaces {
+				viaAdmin := e.d.TopicPages(t, ctx, taSearchNaming(small, e.ownerA), e.admin, 0, surface)
+				viaBot := e.d.TopicPages(t, ctx, small, e.botA, 0, surface)
+				if len(viaAdmin) < 2 || len(viaAdmin) != len(viaBot) {
+					t.Fatalf("%s: %d pages via admin and %d via the bot; want equal chains of several pages", surface, len(viaAdmin), len(viaBot))
+				}
+				for i := range viaAdmin {
+					taRequireSameSearch(t, fmt.Sprintf("%s page %d", surface, i+1), viaAdmin[i], viaBot[i])
+				}
+				// `owner` beside the cursor is the offender.
+				beside := testkit.TopicRequest{Op: testkit.TopicOpSearch, Owner: testkit.TopicOwnerArg(e.ownerA), Cursor: testkit.TopicCursorArg(viaAdmin[0].NextCursor())}
+				e.tg.refusal(t, ctx, beside, e.admin, core.TopicCursorExclusiveError([]string{"owner"}).Error())
+			}
+		}
+	})
+}
+
+func TestTopicAdmin_SearchNoCallEchoesItsTarget(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	e := taStartSearch(t, true)
+	targets := []string{topicFreshOwner(t), testkit.CallerMalformedPosterID}
+	invBefore := invocationRows(t, ctx, e.d.StateDir)
+	across := testkit.TopicSearchCases[1]
+	within := testkit.TopicSearchCases[3]
+	semantic := tsInMode(across.Text, testkit.TopicModeArg(core.TopicSearchModeSemantic))
+	for _, target := range targets {
+		for _, req := range []testkit.TopicRequest{
+			tsLexical(across.Text),
+			tsIn(tsLexical(within.Text), within.Key),
+			tsIn(tsLexical(within.Text), topicFreshOwner(t)),
+			semantic,
+			tsLexical(""),
+			{Op: testkit.TopicOpSearch},
+		} {
+			// Another caller naming the target is refused, and says nothing of it.
+			for _, c := range []testkit.SurfaceCaller{e.admin, e.botA} {
+				for _, surface := range e.tg.names {
+					taRequireNoEcho(t, target, map[string]testkit.TopicResult{surface: e.tg.on(t, ctx, surface, taSearchNaming(req, target), c)})
+				}
+			}
+		}
+	}
+	rows, err := testkit.ReadInvocationLogStateDir(ctx, e.d.StateDir)
+	if err != nil {
+		t.Fatalf("read invocation_log: %v", err)
+	}
+	if len(rows) != invBefore {
+		t.Errorf("invocation_log rows %d; want the %d before the calls", len(rows), invBefore)
+	}
+	log, err := testkit.ReadQueryLogStateDir(ctx, e.d.StateDir)
+	if err != nil {
+		t.Fatalf("read query_log: %v", err)
+	}
+	for _, target := range targets {
+		for _, row := range rows {
+			if strings.Contains(fmt.Sprintf("%+v", row), target) {
+				t.Errorf("an invocation_log row holds the target %q: %+v", target, row)
+			}
+		}
+		for _, row := range log {
+			if strings.Contains(fmt.Sprintf("%+v", row), target) {
+				t.Errorf("a query_log row holds the target %q: %+v", target, row)
+			}
+		}
+	}
+}
