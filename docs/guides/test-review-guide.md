@@ -189,6 +189,20 @@ meaningful. Coverage comes from cases, not test count.
       never `prepareStateDir` or a bare `testkit.Load`: queued work lets
       serve write into `search_fts` between the reads and shift BM25
       scores; see [test-writing-guide.md](test-writing-guide.md).
+- [ ] **Topic tests follow the Topics section.** A Topic test runs both
+      surfaces through `testkit.RunTopic` and compares them with
+      `testkit.CheckTopicEquivalence`; builds argv and tool names from
+      `TopicOperations` and `TopicParamSpellings`; holds no key, alias,
+      value, owner, size or limit literal and no inline YAML or JSON
+      outside `testkit/`; waits on an observable state, never a fixed
+      sleep; starts its availability fixture from
+      `testkit.StartStatusDeployment` (never `testkit.Load`, which is open
+      mode) and seeds an upgrade after serve started; keeps
+      `human_callers` fixed in a visibility-settings test; and adds each
+      new Topic operation to the shared tables (identity matrix, parity,
+      error tiers, rejection redaction, the never-exposed sweep, the
+      `mcp.Tools()` loops). See
+      [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.
@@ -198,7 +212,10 @@ meaningful. Coverage comes from cases, not test count.
 - A new test file duplicating the scope of an existing one.
 - Copy-pasted multi-line setup blocks across tests.
 - Assertions on exact error-message text (assert type/sentinel or a
-  stable substring instead).
+  stable substring instead). The exception is a Topic catalogue text:
+  it is asserted byte for byte through core's constants (never a retyped
+  string), because both surfaces must return the same bytes and the parity
+  checks compare them.
 - `t.Skip` without a linked bee/issue.
 - Tests that pass with the code change reverted (test the fix, not the
   scaffolding).

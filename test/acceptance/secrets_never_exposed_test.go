@@ -47,8 +47,15 @@ package acceptance
 //     with the deployment's wrong secret and with every declaration of
 //     the test (each refused), and the admin's cursor presented
 //     declaring the unknown ID (refused); the k=0 rejections write
-//     invocation_log rows. This deployment's sweep also looks for its
-//     own two secrets;
+//     invocation_log rows; then `topic usage` on both surfaces with no
+//     declaration, as the admin without and with an owner, as the
+//     accepted bot without and with that owner, with the deployment's
+//     wrong secret and with every declaration of the test, each without
+//     and with the owner (a run-time poster ID, swept too): the two
+//     accepted reads succeed, every other is refused, and one Topic
+//     rejection per surface carrying the owner as an argument value
+//     writes an invocation_log row that must not hold it. This
+//     deployment's sweep also looks for its own two secrets and the owner;
 //   - the Slack token (SR-15.2): a served Slack instance pointed at the
 //     fake, started with a wrong-prefix token, then through serve
 //     restarts over the same state and secrets file the token the fake
@@ -974,6 +981,91 @@ func driveMembership(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 	}
 }
 
+// driveTopic runs `topic usage` on both surfaces of d: with no
+// declaration, as d's admin without and with an owner (owner, a run-time
+// poster ID), as d's accepted bot without and with that owner, with d's
+// wrong secret, and with every declaration of v, each without and with
+// the owner. Each result's output, error text and runner error is swept
+// for every value of sw and owner, and the two accepted reads (the admin
+// naming the owner, the bot reading its own figures) must succeed, so the
+// sweep reads real output too. Then one Topic rejection per surface
+// carries the owner as an argument value (the CLI as the flag's value,
+// the MCP call as a property of the arguments object next to an unknown
+// property): each writes an invocation_log row, which the table sweep
+// reads afterwards, and which must not hold the owner.
+func driveTopic(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *testkit.MatrixDeployment, owner testkit.TestSecret) {
+	t.Helper()
+	usage, named := topicUsageReq(), topicOwnerReq(owner.Reveal())
+	type topicCaller struct {
+		name     string
+		caller   testkit.SurfaceCaller
+		req      testkit.TopicRequest
+		accepted bool
+	}
+	callers := []topicCaller{
+		{"no declaration", testkit.SurfaceCaller{}, usage, false},
+		{"admin", d.Admin(), usage, false},
+		{"admin naming the owner", d.Admin(), named, true},
+		{"accepted bot", d.Caller(testkit.RosterBotFresh), usage, true},
+		{"accepted bot naming the owner", d.Caller(testkit.RosterBotFresh), named, false},
+		{"deployment's wrong secret", d.WrongSecret(), usage, false},
+		{"deployment's wrong secret naming the owner", d.WrongSecret(), named, false},
+	}
+	for _, c := range neverExposedCallers(v, v.admin, false) {
+		callers = append(callers, topicCaller{c.name, c.caller, usage, false}, topicCaller{c.name + " naming the owner", c.caller, named, false})
+	}
+	sw.values = append(sw.values, owner)
+	invBefore := invocationRows(t, membershipStepCtx(t), d.StateDir)
+
+	t.Run("topic usage declarations", func(t *testing.T) {
+		for _, c := range callers {
+			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
+				ctx := membershipStepCtx(t)
+				for surface, run := range map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
+					testkit.StatusSurfaceCLI: testkit.RunCLITopic,
+					testkit.StatusSurfaceMCP: testkit.RunMCPTopic,
+				} {
+					where := surface + " topic usage (" + c.name + ")"
+					r, err := run(ctx, d.Serve, c.req, c.caller)
+					if err != nil {
+						sw.text(t, where+" runner error", err.Error())
+						t.Fatalf("%s: runner failed (its text is swept, not shown)", where)
+					}
+					sw.bytes(t, where+" output", r.Output)
+					sw.text(t, where+" error text", r.ErrorText)
+					if r.Rejected() == c.accepted {
+						t.Errorf("%s: rejected %v; want %v", where, r.Rejected(), !c.accepted)
+					}
+				}
+			})
+		}
+	})
+
+	ctx := membershipStepCtx(t)
+	flagName, propName := topicRuntimeValue(t, "f"), topicRuntimeValue(t, "p")
+	cli := runRecallCLI(t, d.StateDir, append(testkit.TopicCommand(testkit.TopicOpUsage), testkit.TopicFlag(testkit.TopicParamOwner), owner.Reveal(), "--"+flagName))
+	sw.text(t, "topic rejection CLI stdout", cli.stdout)
+	sw.text(t, "topic rejection CLI stderr", cli.stderr)
+	raw, err := json.Marshal(map[string]any{string(testkit.TopicParamOwner): owner.Reveal(), propName: 1})
+	if err != nil {
+		t.Fatalf("marshal arguments: %v", err)
+	}
+	res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpUsage, raw, d.Admin())
+	if err != nil {
+		sw.text(t, "topic rejection MCP runner error", err.Error())
+		t.Fatalf("topic rejection MCP runner failed (its text is swept, not shown)")
+	}
+	sw.bytes(t, "topic rejection MCP output", res.Output)
+	sw.text(t, "topic rejection MCP error text", res.ErrorText)
+	if cli.exitCode == 0 || !res.Rejected() {
+		t.Errorf("the Topic rejections were accepted: CLI exit %d, MCP rejected %v", cli.exitCode, res.Rejected())
+	}
+	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 2 {
+		t.Errorf("the Topic rejections wrote %d invocation_log rows; want 2 (one per surface, the refusals none)", got)
+	}
+}
+
 // driveBridge declares through the stdio bridge: the present secret via
 // its named variable (accepted) and the unknown ID as a literal
 // (refused), each against the serve and against a port nothing listens
@@ -1445,6 +1537,7 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		msw := &neverExposedSweep{values: append(v.all(), d.Secrets.AdminSecret, d.WrongSecretValue())}
 		defer func() { sw.locations.Add(msw.locations.Load()) }()
 		driveMembership(t, msw, v, d)
+		driveTopic(t, msw, v, d, testkit.NewWeakSecret(t, testkit.WeakSecretPosterID))
 		positiveControl(t, "membership reads secrets file", d.Secrets.Path, d.Secrets.AdminSecret)
 		msw.process(t, "membership reads serve", d.Serve.Cmd.Process.Pid, true)
 		msw.text(t, "membership reads serve output", d.Serve.Output.String())

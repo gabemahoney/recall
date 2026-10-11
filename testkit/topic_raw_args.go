@@ -16,6 +16,8 @@ package testkit
 import (
 	"encoding/json"
 	"strconv"
+
+	"github.com/gabemahoney/recall/internal/core"
 )
 
 // TopicRawOwnerCase is one raw argument payload carrying `owner`, with
@@ -80,4 +82,38 @@ var TopicRawNonObjectArgs = map[string]json.RawMessage{
 // is a property no Topic tool declares, with a string value.
 func TopicRawArgsUnknownProperty(name, value string) json.RawMessage {
 	return json.RawMessage(`{` + strconv.Quote(name) + `:` + strconv.Quote(value) + `}`)
+}
+
+// TopicRawArgsOwnerThenUnknown returns an argument object whose first member
+// is a well-typed `owner` and whose second is a property no Topic tool
+// declares, both with string values.
+func TopicRawArgsOwnerThenUnknown(owner, name, value string) json.RawMessage {
+	return json.RawMessage(`{` + strconv.Quote(string(TopicParamOwner)) + `:` + strconv.Quote(owner) + `,` + strconv.Quote(name) + `:` + strconv.Quote(value) + `}`)
+}
+
+// TopicRawArgsOwnerWrongType returns an argument object whose only member is
+// `owner` holding a number, a tier-1 wrong-type rejection.
+func TopicRawArgsOwnerWrongType() json.RawMessage {
+	return json.RawMessage(`{` + strconv.Quote(string(TopicParamOwner)) + `:7}`)
+}
+
+// TopicRedactedRawInput returns the raw_input a Topic schema rejection row
+// holds for an object argument: the property names in order, each value
+// core.CallerPlaceholder (SR-13.3).
+func TopicRedactedRawInput(names ...string) string {
+	ph := strconv.Quote(core.CallerPlaceholder)
+	out := "{"
+	for i, n := range names {
+		if i > 0 {
+			out += ","
+		}
+		out += strconv.Quote(n) + ":" + ph
+	}
+	return out + "}"
+}
+
+// TopicRedactedRawInputNonObject returns the raw_input a row holds when the
+// arguments are not an object: the placeholder alone, as a JSON string.
+func TopicRedactedRawInputNonObject() string {
+	return strconv.Quote(core.CallerPlaceholder)
 }

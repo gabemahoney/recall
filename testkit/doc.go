@@ -502,8 +502,9 @@
 // runs `recall topic <op> --json` with a SurfaceCaller declaration and
 // returns a TopicResult (output bytes, the decoded usage result on
 // success, stderr text and exit code on a refusal); RunCLITopicHelp
-// reads --help. Both refuse an environment that could reach a live
-// sidecar. RunMCPTopic calls the tool over serve's loopback HTTP with the
+// reads --help; RunCLITopicTable returns the table a person reads and
+// ParseTopicUsageTable parses it. All refuse an environment that could
+// reach a live sidecar. RunMCPTopic calls the tool over serve's loopback HTTP with the
 // caller's header; RunMCPTopicRaw sends exact argument bytes (the
 // builders of topic_raw_args.go: TopicRawOwnerCases with the decoded
 // bytes each must reach the closure as, TopicRawArgsOwner,

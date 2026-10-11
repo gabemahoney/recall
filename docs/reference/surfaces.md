@@ -3,7 +3,7 @@
 Complete caller-facing reference for the two `recall` surfaces: the CLI and the
 MCP tools (served over two transports — the stdio bridge and Streamable HTTP).
 Both surfaces share one implementation (SR-7.1): every operation — query,
-annotate, status, the poster reads and the membership reads — executes
+annotate, status, the poster reads, the membership reads and Topic usage — executes
 through one core package; the bindings only parse arguments and render
 results.
 
@@ -42,8 +42,8 @@ with the exceptions noted:
 A caller declares who it is with `--principal <id>` or `--principal-env <VAR>`.
 These commands use the declaration: `recall query`, `recall annotate`,
 `recall status`, the membership reads `recall poster conversations` and
-`recall conversation members`, and `recall mcp-stdio`, which forwards it.
-Every other command that accepts the flags ignores them.
+`recall conversation members`, `recall topic usage`, and `recall mcp-stdio`,
+which forwards it. Every other command that accepts the flags ignores them.
 
 ```
 recall query "release status" --principal work:U0EXAMPLE01
@@ -75,7 +75,8 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   [`recall install visibility-config`](#recall-install-visibility-config-cli-only-install-step)
   rejects them with the same text.
 - **Open mode ignores them.** Without connectors the flags are accepted and
-  have no effect on any command.
+  have no effect on any command, except that every `recall topic` call is
+  refused in open mode, whatever the declaration (see [Topics](#topics)).
 - **In a connector deployment** the declaration decides:
   - whether a message read or a membership read proceeds and what it sees,
     when enforcement is on (see [The access gate](#the-access-gate),
@@ -85,7 +86,10 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   - what `recall status` shows, in either mode and under a config problem
     (see [Caller-scoped status](#caller-scoped-status));
   - whether an annotate runs, in either mode and under a config problem:
-    only admin may annotate (see [`recall annotate`](#recall-annotate)).
+    only admin may annotate (see [`recall annotate`](#recall-annotate));
+  - whether a Topic call acts for an owner or for admin, or is refused, in
+    every mode, with `visibility.yaml` missing included, and under a config
+    problem for admin only (see [Topics](#topics)).
 
 On MCP the same declaration travels as a request header, never as a tool
 argument (see [MCP tools](#mcp-tools)). This carrier difference is a recorded
@@ -99,7 +103,7 @@ Two environment variables affect query behavior across every surface:
 | Variable | Values | Default | Invalid value |
 |----------|--------|---------|---------------|
 | `RECALL_STATE_DIR` | path | See operator setup guide | — |
-| `RECALL_QUERY_LOG` | `on`, `off` (trimmed, case-insensitive) | `on` (unset or empty = enabled) | `RECALL_QUERY_LOG="<raw>": unknown value (want "on" or "off")` — `recall serve` fails at startup; a one-shot `recall query` fails at invocation. |
+| `RECALL_QUERY_LOG` | `on`, `off` (trimmed, case-insensitive) | `on` (unset or empty = enabled) | `RECALL_QUERY_LOG="<raw>": unknown value (want "on" or "off")` — `recall serve` fails at startup; a one-shot `recall query` fails at invocation, and so does a one-shot `recall topic` command, after an invalid `topics.yaml`. |
 
 `RECALL_QUERY_LOG` gates the query log: every executed query (and every
 fresh-query refusal, apart from a
@@ -129,6 +133,10 @@ and `off` suppresses those rows too. The two surfaces are at parity here:
   handler-validation class only. These are deliberate surface differences under
   the parity rule — each names a gate that has no counterpart on the other
   surface — not gaps.
+- **Topic rows keep names only.** A Topic rejection records recall's own
+  command, flag and property names and replaces every other token or value
+  with `[redacted]`; the Topic refusals write no row (see
+  [Topics](#topics) and the evidence contract above).
 
 The `invocation_log` row schema, the closed set of rejection classes, and the
 per-surface column semantics are the
@@ -224,7 +232,7 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 Bridge a stdio MCP client to the `recall serve` MCP surface at
 `127.0.0.1:<--mcp-port>`. The bridge serves the MCP surface over its own
 stdin/stdout and forwards tool calls to the resident process, so a
-standard stdio MCP client drives the same eight tools against live resident
+standard stdio MCP client drives the same nine tools against live resident
 state. The bridge carries no tool logic of its own:
 
 - **`initialize`, `server/discover` and `tools/list` are answered by the
@@ -2142,6 +2150,144 @@ Rejections and refusals are in [Membership errors](#membership-errors).
 
 ---
 
+### `recall topic`
+
+```
+recall topic usage
+```
+
+The group for a bot's Topics (see [Topics](#topics)). `recall topic` with no
+subcommand prints the group help and exits 0. A name that is not a
+subcommand, with or without arguments or a flag error after it, is the
+`cli_parse` rejection
+
+```
+recall: topic: unknown subcommand (want one of: usage)
+```
+
+which lists the subcommands the group has, never the name given. The
+subcommands so far: [`usage`](#recall-topic-usage).
+
+---
+
+### `recall topic usage`
+
+```
+recall topic usage [--owner <id>] [--intent <text>] [--json]
+                   [--state-dir <path>]
+                   [--principal <id> | --principal-env <VAR>]
+```
+
+Show the Topic usage and limits of one owner: how many Topics, values and
+bytes its Topics hold, beside the limits in
+[`topics.yaml`](../operator/setup.md#3g-topicsyaml). A bot reads its own
+figures. Admin must name the owner with `--owner`. The command takes no
+positional argument.
+
+| Flag | MCP parameter | Default | Notes |
+|------|---------------|---------|-------|
+| `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose usage to show, for example `work:U0EXAMPLE01`. It need not be known to recall: an owner with no Topics reads as zeros. Any other caller that supplies it, empty or its own identity included, is refused. |
+| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
+
+A flag given with an empty value counts as supplied: `--owner ""` is a
+supplied `owner`.
+
+The table has the columns `USAGE`, `USED` and `LIMIT` and the rows `topics`,
+`values` and `bytes`. With the default limits and no Topics:
+
+```
+$ recall --principal work:U0EXAMPLE01 topic usage
+USAGE   USED  LIMIT
+topics  0     100
+values  0     25000
+bytes   0     26214400
+```
+
+`--json` prints the six figures as one object, exactly the text
+[`recall_topic_usage`](#recall_topic_usage) returns, plus one final newline:
+
+```
+{
+  "topics_used": 0,
+  "topics_limit": 100,
+  "values_used": 0,
+  "values_limit": 25000,
+  "bytes_used": 0,
+  "bytes_limit": 26214400
+}
+```
+
+`topics` counts the owner's Topics, `values` its values, and `bytes` the
+bytes of its values plus its Topic keys. The limits are `topics.yaml`'s
+`max_topics`, `max_values` and `max_storage_bytes`, or their defaults
+`100`, `25000` and `26214400`. All six figures come from one database
+state. The result carries no request id, timestamp or internal ID.
+
+Exit codes: `0` on success; `1` on any error, which prints
+`recall: <text>` on stderr and nothing on stdout.
+
+An admin call names the owner, and gets that owner's figures:
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+  recall topic usage --principal-env ADMIN_CALLER --owner work:U0EXAMPLE01
+```
+
+**Parse errors.** Each is a `cli_parse` rejection with a fixed text that
+never holds a token from the command line:
+
+```
+recall: topic usage: unknown flag; a value that begins with "-" goes after "--"
+recall: topic usage: flag --owner needs a value
+recall: topic usage: invalid value for flag --json
+recall: topic usage: cannot parse the flags
+recall: topic usage: too many arguments
+```
+
+The flag named is the defined one (`--owner`, `--intent` or `--json`). The
+global caller-flag rules and an empty `--state-dir` refuse as they do for
+every command (see [Caller declaration](#caller-declaration) and the
+global flags).
+
+**Refusals, earliest first.** A call reports one error. After the parse
+errors above, the first of these that applies:
+
+| Condition | Text (after `recall: `) |
+|-----------|-------------------------|
+| `topics.yaml` is invalid (read on every call; CLI only) | The `topics config "<state-dir>/topics.yaml" invalid: …` line (see [`topics.yaml`](../operator/setup.md#3g-topicsyaml)) |
+| `RECALL_QUERY_LOG` has an invalid value (CLI only) | The [`RECALL_QUERY_LOG`](#caller-declaration) message |
+| An existing database cannot be opened or read | `database unavailable` |
+| The caller is neither an accepted owner nor admin, in any state, open mode included | `accepted caller identity required` |
+| A non-admin supplied `--owner`, whatever its value | `admin caller required` |
+| Admin supplied no `--owner` | `owner required: name the bot whose Topics this admin call acts on` |
+| Admin's `--owner` is not a well-formed poster ID, the empty value included | `owner: not a well-formed caller identity` |
+
+No text repeats what was submitted: not the owner, the declaration or any
+argument. The refusals are the same bytes on both surfaces (see
+[Topics](#topics)). They are not rejections and write no `invocation_log`
+row; only the parse errors do, with names and `[redacted]` only (see the
+[evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)).
+In a connector deployment or under a config problem the command reads the
+secrets file on every call,
+and a rejected or insecure file writes its one line first on stderr, with
+admin disabled and the outcome otherwise unchanged (see
+[Secrets file states](../operator/setup.md#secrets-file-states)).
+
+**Availability.** The only availability refusal is `database unavailable`.
+A model upgrade, a down chunker, a missing ingest source, unhealthy
+connectors and a down embedder never refuse the command, and it never
+embeds. A missing database reads as zeros; the call never creates,
+migrates or writes the database, never marks a state directory a
+connector deployment, and never prints the disabled-mode warning. Opening an
+existing database read-only may leave empty `-shm` and `-wal` files beside
+it.
+
+---
+
 ### `recall supervise` (CLI-only)
 
 ```
@@ -2340,11 +2486,12 @@ The MCP surface is served over two transports:
   the request size limit above, which it answers itself (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
-Both transports carry the same eight tools via the official
+Both transports carry the same nine tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
-both. Eight tools: `recall_query`, `recall_annotate`, `recall_status`,
+both. Nine tools: `recall_query`, `recall_annotate`, `recall_status`,
 `recall_poster_list`, `recall_poster_get`, `recall_poster_lookup`,
-`recall_poster_conversations` and `recall_conversation_members`.
+`recall_poster_conversations`, `recall_conversation_members` and
+`recall_topic_usage`.
 
 **Caller declaration.** An MCP caller declares who it is with the
 `X-Recall-Principal` HTTP request header, never with a tool argument: no tool
@@ -2356,8 +2503,9 @@ directly sets the same header itself. `recall serve` reads the header of the
 HTTP request that carries each tool call, per request, and never caches it on
 the session or the server, so two calls on one session can declare different
 callers. An absent or empty header declares nothing. `recall_query`,
-`recall_annotate`, `recall_status` and the membership tools
-(`recall_poster_conversations`, `recall_conversation_members`) read it; the
+`recall_annotate`, `recall_status`, the membership tools
+(`recall_poster_conversations`, `recall_conversation_members`) and
+`recall_topic_usage` read it; the
 poster record tools (`recall_poster_list`, `recall_poster_get`,
 `recall_poster_lookup`) accept and ignore it. The
 declaration's meaning is the CLI's ([Caller declaration](#caller-declaration))
@@ -2611,6 +2759,52 @@ malformed ID is an error, the empty-page rules, the page shape with the `k`
 and `max_total` defaults, the cursor rules and that conversation membership
 is protected, as the commands' `--help` does.
 
+### `recall_topic_usage`
+
+Show a bot's Topic usage and limits. The parameters mirror
+[`recall topic usage`](#recall-topic-usage) one to one, and the semantics
+(owner and admin rules, the six figures, the refusals in tier order,
+availability) are the CLI section's. There is no identity parameter: the
+caller is declared through the `X-Recall-Principal` header (see
+[MCP tools](#mcp-tools)).
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `owner` | string | — | `--owner` | Admin only, and then required. |
+| `intent` | string | — | `--intent` | Accepted, no effect. |
+
+Both parameters are optional in the schema, which declares types only; the
+rules above are enforced by the call, not the schema.
+
+Response: the six figures as JSON, in `structuredContent` and as the text of
+one `TextContent`, byte-identical to `recall topic usage --json` without its
+final newline:
+
+```json
+{
+  "topics_used": 0,
+  "topics_limit": 100,
+  "values_used": 0,
+  "values_limit": 25000,
+  "bytes_used": 0,
+  "bytes_limit": 26214400
+}
+```
+
+A refusal is a tool error (`isError`) whose text is the bare catalogue text,
+with no tool-name prefix and no request id, for example
+`accepted caller identity required`: the CLI's text without `recall: `.
+Arguments that fail the schema get the texts in
+[Argument validation](#argument-validation). Serve classifies the caller
+against the deployment, admin secret and `topics.yaml` it read at start,
+where the CLI loads them on every call (see
+[Topics](#topics)).
+
+The tool description is the command's long help: it states the
+parameters, the result, the refusals in tier order, that Topics are private
+to their owner and readable by admin, and that Topics are unrelated to the
+`topic_summary` field.
+
 Pagination for `recall_query`, `recall_poster_list`, `recall_poster_lookup`,
 `recall_poster_conversations` and `recall_conversation_members` is a `cursor`
 parameter on the tool itself, not a separate tool.
@@ -2645,6 +2839,27 @@ the MCP boundary, before the handler runs. This holds for every tool:
   wording so the model sees one consistent message across surfaces.
 - **Type and `required` constraints are enforced here** as generic
   `<tool>: invalid arguments: …` tool errors.
+- **Topic schema errors are fixed texts.** `recall_topic_usage` declares
+  property types only, and its errors name the tool, `invalid arguments`,
+  the property and a fixed violation class, never a value:
+
+  ```
+  recall_topic_usage: invalid arguments: owner: wrong type (want string)
+  recall_topic_usage: invalid arguments: "bogus": unknown property
+  recall_topic_usage: invalid arguments: arguments must be a JSON object
+  ```
+
+  One violation is reported: a wrong-typed documented property first, in
+  documented order, then an unknown property, in the order of the object.
+  The unknown property's name is quoted, as it is the caller's spelling;
+  its value is never included. Absent, empty and `null` arguments are the
+  empty object.
+- **Topic string arguments are decoded raw.** `recall_topic_usage` reads
+  its strings from the argument bytes without repair: invalid UTF-8 and an
+  unpaired surrogate escape reach validation as sent, and get the CLI's
+  error for the same bytes (a malformed `owner` from admin is
+  `owner: not a well-formed caller identity` on both surfaces), never a
+  silently replaced character.
 
 ### Internal errors
 
@@ -2664,6 +2879,10 @@ stack, to its stderr (see the
 [operator setup guide](../operator/setup.md#6-starting-recall-serve)). The
 resident process keeps serving every other call. An internal error is not a
 rejection and writes no `invocation_log` row.
+
+`recall_topic_usage` is behind the same guard, and its internal error
+carries the tool-name prefix like the one above
+(`recall_topic_usage: internal error: …`), unlike its bare refusals.
 
 The CLI has no counterpart text, by design: each CLI invocation is its own
 process, so a fault there already fails only that invocation (Go's panic trace
@@ -2853,6 +3072,9 @@ Elsewhere in a connector deployment:
 - **Annotate needs admin**: `recall annotate` and `recall_annotate` refuse
   every caller but admin with `admin caller required`, in either
   mode and under a config problem ([`recall annotate`](#recall-annotate)).
+- **Topic calls have their own refusals**: `recall topic usage` and
+  `recall_topic_usage` never return the texts above. Their refusals are in
+  [Topics](#topics).
 
 ---
 
@@ -2864,9 +3086,11 @@ on every surface.
 ### Poster records are not private
 
 Poster existence, poster IDs, names, name history and the bot and gone flags
-are not private. Visibility protects only message content and conversation
-membership: the membership reads answer only within the caller's visible
-conversations ([Membership filtering](#membership-filtering)). The poster
+are not private: visibility protects only message content and conversation
+membership, and Topics are private to their owner ([Topics](#topics)).
+Topics are readable, modifiable and deletable by admin. The membership reads
+answer only within the caller's visible conversations
+([Membership filtering](#membership-filtering)). The poster
 operations (`recall poster list`, `recall poster get`,
 `recall poster lookup`, `recall_poster_list`, `recall_poster_get`,
 `recall_poster_lookup`) ignore any caller declaration, so every caller gets
@@ -2884,7 +3108,8 @@ member of. It is not a defence against a hostile bot. recall trusts the
 declaration it is given (the flag on the CLI, the `X-Recall-Principal`
 header on MCP) and does not authenticate it, so a process that can choose
 its own declaration, or read the operator's config, can claim another
-poster's identity and read what that poster sees.
+poster's identity, read what that poster sees, and read, write and delete
+that poster's Topics.
 
 ### Name lookup chains can skip or repeat a poster
 
@@ -3409,6 +3634,85 @@ except where a row says otherwise.
 - A cursor that cannot be decoded at all gets the other
   [malformed-cursor](#malformed-or-version-mismatched-cursor) texts in the
   same `--cursor: cursor: …` / `<tool>: cursor: cursor: …` form.
+
+---
+
+## Topics
+
+A Topic is a named list of text values that one bot keeps in recall. Topics
+are separate from messages: no message read, message write or message
+worker touches them. They are unrelated to the `topic_summary` field of
+message results, which is a chunk's summary. The commands so far are
+[`recall topic usage`](#recall-topic-usage) and
+[`recall_topic_usage`](#recall_topic_usage).
+
+### Owners
+
+Every Topic belongs to exactly one owner: the caller's poster ID, as
+declared (see [Caller declaration](#caller-declaration)). Owners never
+interact. Two callers that declare the same identity share one owner, and a
+bot that runs on two connector instances is two owners, one per poster ID.
+Admin owns no Topics.
+
+Topics are private to their owner: a bot reads only its own. Admin reads
+and acts on one owner's Topics at a time, and must name that owner with
+`owner` (`--owner` on the CLI). The parameter is admin only, and every
+other caller that supplies it is refused, whatever the value. Admin can
+read, modify and delete any owner's Topics (see
+[Privacy and limits](#privacy-and-limits)).
+
+### Who the caller is
+
+The same classification applies on both surfaces:
+
+| Deployment state | Admin secret | Accepted bot | Anyone else, or no declaration |
+|------------------|--------------|--------------|--------------------------------|
+| Open mode (no connectors) | refused | refused | refused |
+| Connector deployment, enforced | admin | owner | refused |
+| Connector deployment, disabled (`enforce: false`) | admin | owner | refused |
+| Connector deployment, `visibility.yaml` missing | admin | owner | refused |
+| Config problem (one-shot CLI only; serve does not start) | admin | refused | refused |
+
+An accepted bot is a well-formed poster ID of a configured instance that is
+a known poster, not gone, and a bot or listed in `human_callers`. Topics are
+scoped by owner, not by message visibility, so grants, denies, memberships,
+`membership_max_age` and `enforce` change no outcome, and a missing
+`visibility.yaml` does not refuse an accepted bot, unlike a message read.
+Open mode refuses every caller because it does not tell callers apart. A
+wrong admin secret is an unknown caller, refused like any other.
+
+### Errors
+
+A refused call reports one error, the earliest that applies. The tier 1 texts
+differ by surface; the texts of tiers 2 to 5 are the same bytes on both
+surfaces. The CLI prints them after `recall: ` and exits 1, and MCP returns
+them bare as a tool error. No text repeats what was submitted: the same text
+answers every owner, and the declaration is never echoed.
+
+| Order | Text | When |
+|-------|------|------|
+| 1 | The CLI parse texts and MCP [schema texts](#argument-validation) | Arguments or flags are invalid |
+| After 1 (CLI only) | The `topics.yaml` and `RECALL_QUERY_LOG` errors; they write no `invocation_log` row | The configuration is invalid |
+| 2 | `database unavailable` | An existing database cannot be opened or read |
+| 3 | `accepted caller identity required` | The caller is neither an accepted owner nor admin, for every cause: nothing declared, an unknown poster, a wrong secret, open mode, a config problem |
+| 4 | `admin caller required` | A non-admin supplied `owner` |
+| 4 | `owner required: name the bot whose Topics this admin call acts on` | Admin supplied no `owner` |
+| 5 | `owner: not a well-formed caller identity` | Admin's `owner` is not a poster ID, the empty value and the admin secret included |
+
+`accepted caller identity required` mentions neither admin nor any owner and
+is byte-identical for every cause. Topic calls never use the message
+gate's `caller identity missing`, `caller not recognized` or
+`visibility config missing`. A Topic call is never refused for a model
+upgrade, a down chunker, a missing ingest source or connector health.
+
+### Who reads what, and when
+
+`recall serve` classifies MCP callers against the deployment, admin secret
+and `topics.yaml` it read at start, so a change to `connectors.yaml`,
+`visibility.yaml`, the secrets file or `topics.yaml` reaches
+`recall_topic_usage` at serve's next start. A one-shot `recall topic` call
+resolves all of them on every invocation. Both give the same outcome for the
+same state; they differ in when a change is seen.
 
 ---
 

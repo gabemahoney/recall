@@ -591,6 +591,21 @@ safe. The probe is the one signal that the read cannot be answered.
 - **`cmd/recall/serve_topic_closure_test.go`**: serve's closure over a
   real store with only the database probe bound, and the stdio bridge's
   tool list in `cmd/recall/mcpstdio_protocol_test.go`.
+- **`test/acceptance/topics_identity_test.go`**: the caller roster on the
+  real binary and the served tool, in an enforced deployment and in every
+  other state; that every refusal cause returns the same bytes; that
+  message-visibility settings change no outcome; and the admin secret as
+  an owner and across a rotation.
+- **`test/acceptance/topics_parity_test.go`**: the usage figures, the
+  `--help` text against the tool description and the advertised schema,
+  raw owner decoding, the stdio bridge's tool list, and that Topic calls
+  are served while queries are not, over serve's Streamable HTTP and the
+  stdio bridge as well as the CLI.
+- **`test/acceptance/invocation_log_cli_rows_test.go`**,
+  **`mcp_invocation_log_test.go`**, **`mcp_stdio_dispatch_test.go`**,
+  **`mcp_stdio_test.go`** and **`secrets_never_exposed_test.go`**: the
+  Topic rows of the rejection records, the bridge's no-declaration
+  refusal row, the stdio dispatch and the never-exposed sweep.
 - **`testkit/topicrunner_test.go`**: the Topic runners' MCP argument
   mapping and the cross-surface equivalence check.
 

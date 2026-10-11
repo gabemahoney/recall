@@ -49,6 +49,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -320,6 +321,58 @@ func RunCLITopicHelp(ctx context.Context, h *ServeHarness, op TopicOp) (string, 
 		return "", fmt.Errorf("recall %s --help: exit %d\n--- stderr ---\n%s", strings.Join(o.Command, " "), out.ExitCode, out.Stderr)
 	}
 	return out.Stdout, nil
+}
+
+// RunCLITopicTable runs req as a one-shot `recall topic <op>` (no --json)
+// declaring caller and returns the raw outcome: the table a person reads.
+// A non-zero exit is an outcome, not an error.
+func RunCLITopicTable(ctx context.Context, h *ServeHarness, req TopicRequest, caller SurfaceCaller) (CLIOutcome, error) {
+	if h == nil {
+		return CLIOutcome{}, errors.New("testkit.RunCLITopicTable: nil harness")
+	}
+	args, err := TopicCLIArgs(h.StateDir, req, false)
+	if err != nil {
+		return CLIOutcome{}, err
+	}
+	return runCLIOutcome(ctx, h, topicCommandName(req.Op), withCallerArgs(args, caller), caller)
+}
+
+// topicUsageTableHeader and topicUsageTableRows are the usage table's
+// header cells and its rows' names, in order.
+var (
+	topicUsageTableHeader = []string{"USAGE", "USED", "LIMIT"}
+	topicUsageTableRows   = []string{"topics", "values", "bytes"}
+)
+
+// ParseTopicUsageTable reads the usage table `recall topic usage` prints
+// without --json: a header line and one line per resource (topics, values,
+// bytes), each of used and limit, whitespace separated. It fails on any
+// other shape.
+func ParseTopicUsageTable(out string) (core.TopicUsageResult, error) {
+	var zero core.TopicUsageResult
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != 1+len(topicUsageTableRows) || !slices.Equal(strings.Fields(lines[0]), topicUsageTableHeader) {
+		return zero, fmt.Errorf("usage table has the wrong shape:\n%s", out)
+	}
+	var figures [3][2]int64
+	for i, name := range topicUsageTableRows {
+		f := strings.Fields(lines[1+i])
+		if len(f) != 3 || f[0] != name {
+			return zero, fmt.Errorf("usage table row %d is %q; want %q, used and limit", i+1, lines[1+i], name)
+		}
+		for j := range figures[i] {
+			n, err := strconv.ParseInt(f[1+j], 10, 64)
+			if err != nil {
+				return zero, fmt.Errorf("usage table row %q: %w", lines[1+i], err)
+			}
+			figures[i][j] = n
+		}
+	}
+	return core.TopicUsageResult{
+		TopicsUsed: figures[0][0], TopicsLimit: figures[0][1],
+		ValuesUsed: figures[1][0], ValuesLimit: figures[1][1],
+		BytesUsed: figures[2][0], BytesLimit: figures[2][1],
+	}, nil
 }
 
 // topicMCPArgs maps req onto the tool's arguments: every set parameter

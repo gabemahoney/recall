@@ -44,6 +44,12 @@ package acceptance
 // cross-transport RESPONSE non-suppression (the upstream tool-error still
 // reaches the stdio client, in parity with HTTP).
 //
+// Case 4 (TestMCPStdioDispatch_TopicSchemaRejectionRowsInResidentLog) is the
+// Topic counterpart: a recall_topic_usage schema rejection sent through the
+// bridge records, in the resident's log, property names with placeholder
+// values only (SR-13.3), the same rows as over HTTP
+// (topicRejectionCases, mcp_invocation_log_test.go).
+//
 // Deliberately NOT asserted here:
 //   - transport frames, _meta propagation, retry counts, or JSON-RPC
 //     session-ID / error-framing envelope fields.
@@ -316,5 +322,40 @@ func assertSingleDispatchRow(ctx context.Context, t *testing.T, leg, stateDir st
 	}
 	if rows[0].RejectionClass != core.RejectionMCPDispatch {
 		t.Errorf("%s: row rejection_class = %q, want %q", leg, rows[0].RejectionClass, core.RejectionMCPDispatch)
+	}
+}
+
+// TestMCPStdioDispatch_TopicSchemaRejectionRowsInResidentLog sends each
+// Topic schema rejection of topicRejectionCases through the bridge to a
+// logging-on resident: the client gets the tool error, and the resident's
+// rows hold property names with placeholder values, no argument value.
+func TestMCPStdioDispatch_TopicSchemaRejectionRowsInResidentLog(t *testing.T) {
+	t.Parallel()
+	op, err := testkit.TopicOperationFor(testkit.TopicOpUsage)
+	if err != nil {
+		t.Fatalf("testkit.TopicOperationFor: %v", err)
+	}
+	_, bridgeSession, stateDir := startLoggingOnBridgeLeg(t)
+	cases := topicRejectionCases(t)
+	wire := make([]string, len(cases))
+	for i, c := range cases {
+		res, err := bridgeSession.CallTool(topicStepCtx(t), &sdk.CallToolParams{Name: op.Tool, Arguments: c.raw})
+		if err != nil {
+			t.Fatalf("%s: bridge CallTool: %v", c.name, err)
+		}
+		if !res.IsError {
+			t.Fatalf("%s: IsError=false; want the resident's schema rejection (%s)", c.name, textOf(res))
+		}
+		wire[i] = textOf(res)
+	}
+	rows, err := testkit.ReadInvocationLogStateDir(context.Background(), stateDir)
+	if err != nil {
+		t.Fatalf("ReadInvocationLogStateDir: %v", err)
+	}
+	if len(rows) != len(cases) {
+		t.Fatalf("resident invocation_log has %d row(s); want %d, one per forwarded rejection", len(rows), len(cases))
+	}
+	for i, c := range cases {
+		assertTopicRejectionRow(t, rows[i], op.Tool, c, wire[i])
 	}
 }

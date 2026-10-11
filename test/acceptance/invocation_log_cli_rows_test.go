@@ -79,6 +79,19 @@ package acceptance
 // error_text form, the no-row paths) is unit-tested in
 // cmd/recall/rejection_unknown_name_test.go.
 //
+// # Topic rejections (SR-13.3, SR-15.2)
+//
+// A rejection of a `recall topic` command is recorded by the Topic keep-rule:
+// recall's own names (the command path, defined flags) are kept and every
+// other token, --state-dir's value included, is core.CallerPlaceholder.
+// TestInvocationLogCLI_TopicRejectionRows runs an undefined flag after the
+// owner, and an unknown subcommand with an argument (its row stops at the
+// placeholder), with run-time tokens asserted absent from the row;
+// TestInvocationLogCLI_TopicRefusalsWriteNoRow runs the identity refusal, the
+// admin-required refusal and the malformed-owner refusal, which are outcomes
+// of a parsed command and leave no row. The topic_missing_flag_value case of
+// the parse table above is the keep-rule's third shape.
+//
 // # Where the row lands (b.gqy)
 //
 // TestInvocationLogCLI_RowOnlyInFlagStateDir pins the row's state dir: a
@@ -881,5 +894,110 @@ func TestInvocationLogCLI_UnknownNameDemo(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// topicCLIRowRaw is the raw_input a Topic rejection records for kept, the
+// argv after the harness's --state-dir pair: the pair itself, its value
+// replaced like every Topic value, then kept as the Topic keep-rule left it.
+func topicCLIRowRaw(t *testing.T, kept ...string) string {
+	t.Helper()
+	b, err := json.Marshal(append([]string{"--state-dir", core.CallerPlaceholder}, kept...))
+	if err != nil {
+		t.Fatalf("marshal argv: %v", err)
+	}
+	return string(b)
+}
+
+// TestInvocationLogCLI_TopicRejectionRows (SR-13.3, SR-15.2; sprint-demo
+// item 2) over the real binary: a Topic parse rejection writes one
+// cli_parse row of recall's own names and placeholders, whatever the
+// operator typed. An undefined flag and the owner given before it, and an
+// unrecognised subcommand with an argument after it, are each recorded with
+// every typed text replaced; the subcommand's row stops at its placeholder.
+// Flag, subcommand and argument texts are generated at run time and asserted
+// absent from the row. Each case has its own state dir.
+func TestInvocationLogCLI_TopicRejectionRows(t *testing.T) {
+	t.Parallel()
+	ph := core.CallerPlaceholder
+	owner, flag, sub, arg := topicRuntimeValue(t, ""), topicRuntimeValue(t, "f"), topicRuntimeValue(t, "s"), topicRuntimeValue(t, "a")
+	usage := testkit.TopicCommand(testkit.TopicOpUsage)
+	ownerFlag := testkit.TopicFlag(testkit.TopicParamOwner)
+	cases := []struct {
+		name string
+		argv []string
+		kept []string
+	}{
+		{
+			name: "undefined flag after the owner",
+			argv: append(slices.Clone(usage), ownerFlag, owner, "--"+flag),
+			kept: append(slices.Clone(usage), ownerFlag, ph, ph),
+		},
+		{
+			name: "unknown subcommand and an argument",
+			argv: append(testkit.TopicGroupCommand(), sub, arg),
+			kept: []string{testkit.TopicGroupCommand()[0], ph},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := prepareStateDir(t)
+			res := runRecallCLI(t, stateDir, tc.argv)
+			if res.exitCode == 0 {
+				t.Fatalf("exit code = 0; want non-zero\n--- stderr ---\n%s", res.stderr)
+			}
+			row := assertOneCLIRowRaw(t, stateDir, topicCLIRowRaw(t, tc.kept...), res, core.RejectionCLIParse)
+			for _, s := range []string{owner, flag, sub, arg, stateDir} {
+				if strings.Contains(row.RawInput, s) || strings.Contains(row.ErrorText, s) {
+					t.Errorf("a row column holds %q, typed by the operator:\n%s\n%s", s, row.RawInput, row.ErrorText)
+				}
+			}
+		})
+	}
+}
+
+// TestInvocationLogCLI_TopicRefusalsWriteNoRow: a Topic refusal is a
+// parsed command's outcome, not a rejection (SR-13.3), so with the log on
+// an undeclared caller, a bot naming an owner and an admin naming a
+// malformed owner each get their refusal on both surfaces and leave the
+// invocation log empty.
+func TestInvocationLogCLI_TopicRefusalsWriteNoRow(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{QueryLog: true})
+	for _, c := range []struct {
+		name   string
+		caller testkit.SurfaceCaller
+		req    testkit.TopicRequest
+		want   string
+	}{
+		{"undeclared caller", testkit.SurfaceCaller{}, topicUsageReq(), core.RefusalAcceptedCallerIdentityRequired},
+		{"bot naming an owner", d.Caller(testkit.RosterBotFresh), topicOwnerReq(testkit.TopicUsageBotTwo.Owner), core.RefusalAdminCallerRequired},
+		{"admin naming a malformed owner", d.Admin(), topicOwnerReq(testkit.CallerMalformedPosterID), core.TopicTextOwnerMalformed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for surface, r := range d.Topic(t, ctx, c.req, c.caller) {
+				if text, rejected, _, err := testkit.TopicCanonical(r); err != nil || !rejected || text != c.want {
+					t.Errorf("%s: %q, rejected %v, err %v; want the refusal %q", surface, text, rejected, err, c.want)
+				}
+			}
+			rows, err := testkit.ReadInvocationLogStateDir(ctx, d.StateDir)
+			if err != nil {
+				t.Fatalf("ReadInvocationLogStateDir: %v", err)
+			}
+			if len(rows) != 0 {
+				t.Errorf("invocation_log has %d row(s) after a refusal; want none: %+v", len(rows), rows)
+			}
+		})
+	}
+	// Control: a parse rejection lands a row in this state directory, so the
+	// empty reads above are not a missing table.
+	runRecallCLI(t, d.StateDir, append(testkit.TopicCommand(testkit.TopicOpUsage), "--"+topicRuntimeValue(t, "f")))
+	rows, err := testkit.ReadInvocationLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("ReadInvocationLogStateDir: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Errorf("control: invocation_log has %d row(s) after one parse rejection; want 1", len(rows))
 	}
 }

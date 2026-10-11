@@ -174,3 +174,27 @@ func TestCheckTopicEquivalence_Rejects(t *testing.T) {
 		})
 	}
 }
+
+// TestParseTopicUsageTable reads the table the CLI prints and rejects
+// every other shape.
+func TestParseTopicUsageTable(t *testing.T) {
+	want := core.TopicUsageResult{TopicsUsed: 1, TopicsLimit: 2, ValuesUsed: 3, ValuesLimit: 4, BytesUsed: 5, BytesLimit: 6}
+	good := "USAGE   USED  LIMIT\ntopics  1     2\nvalues  3     4\nbytes   5     6\n"
+	got, err := ParseTopicUsageTable(good)
+	if err != nil || got != want {
+		t.Fatalf("ParseTopicUsageTable(good) = %+v, %v; want %+v", got, err, want)
+	}
+	for name, bad := range map[string]string{
+		"empty":         "",
+		"header only":   "USAGE USED LIMIT\n",
+		"wrong header":  strings.Replace(good, "USAGE", "NAME", 1),
+		"wrong row":     strings.Replace(good, "values", "keys", 1),
+		"non-numeric":   strings.Replace(good, "3", "x", 1),
+		"extra row":     good + "topics 1 2\n",
+		"missing limit": strings.Replace(good, "  2\n", "\n", 1),
+	} {
+		if _, err := ParseTopicUsageTable(bad); err == nil {
+			t.Errorf("%s: ParseTopicUsageTable accepted %q", name, bad)
+		}
+	}
+}

@@ -1007,6 +1007,86 @@ binds or dials port 8080 or 8081.
   through a closure the parent built, or one used after a `t.Run` whose
   subtests are parallel; review checks those.
 
+### Topics
+
+Topic tests (`recall topic ...` and the `recall_topic_*` tools; the design
+is in [topics.md](../architecture/topics.md), section 9 lists the suites)
+follow the rules below. The `topics.yaml` fixture family and the Topic
+store query plans are covered by the bullets above; this section does not
+repeat them.
+
+- **Both surfaces go through `RunTopic` and `CheckTopicEquivalence`.**
+  `testkit/topicrunner.go` holds the runners. `TopicOperations` and
+  `TopicParamSpellings` are the one place a Topic command, tool or
+  parameter is spelled per surface; build every argv from them
+  (`TopicCommand`, `TopicGroupCommand`, `TopicFlag`, `TopicCLIArgs`).
+  `TopicRequest` is the surface-neutral request (a pointer field keeps an
+  absent parameter apart from an explicit empty one). `RunCLITopic` runs
+  the real binary with `--json`, `RunMCPTopic` calls the tool over serve's
+  Streamable HTTP, and `RunTopic` runs one request on both. A refusal is a
+  `TopicResult`, not a Go error. `CheckTopicEquivalence` compares the
+  results: the CLI's stdout minus its newline equals the MCP text, the
+  CLI's stderr after `recall: ` equals the MCP error text, and the one
+  extra thing allowed is a secrets reader's fixed admin-secret line, first
+  on stderr. A tier-1 MCP schema error compares by outcome only, because
+  its text is surface-specific by design. The launchers refuse a child
+  environment that could reach a live sidecar (`CheckSidecarEnv`) and
+  declare callers only as a `SurfaceCaller`, so a secret never reaches
+  argv.
+- **Other runners.** `RunMCPTopicRaw` sends exact argument bytes, for a
+  payload no Go map can carry (invalid UTF-8, a lone surrogate escape);
+  the raw builders in `testkit/topic_raw_args.go` assemble each escape
+  with an escape helper and are the only place such bytes are written.
+  `RunCLITopicHelp` reads a command's `--help` (compare it with the tool
+  description), `RunCLITopicTable` returns the table a person reads and
+  `ParseTopicUsageTable` parses it, and `TopicToolSchema` reads the
+  advertised input schema.
+- **Roster and matrix.** Each `testkit.CallerRosterEntry` carries its Topic
+  expectation per deployment state (`TopicExpectation`, over
+  `TopicDeploymentStates`: open, enforced, disabled, `visibility.yaml`
+  missing, config error, unresolved), computed from fixture constants, so a
+  test compares a row's outcome with the roster, never with a literal.
+  `MatrixDeployment.Topic` runs a request on both surfaces and `TopicOn` on
+  one, with roster callers and `Admin`.
+- **Seed usage with the usage-only owner seed.** `SeedTopicUsage`,
+  `SeedTopicUsageStateDir` and `SeedTopicUsageOwners`
+  (`testkit/topic_usage_seed.go`) give each fixture owner a distinct figure
+  set (`TopicUsageSeeds`: bot A, bot B and the accepted human), so reading
+  its own record differs from reading another's. The seed writes the
+  owner record's counters alone. Seed a served deployment through the
+  state-directory form, after serve started.
+- **The availability fixture is a connector deployment.** Start it with
+  `testkit.StartStatusDeployment`, never `testkit.Load`, which is open
+  mode, where every Topic call is refused. The chunker is down by default.
+  Call `MatrixDeployment.SeedUpgrade` after serve has started, since a row
+  present at start is cancelled. Run `recall query` as an accepted caller
+  or admin: in a connector deployment the caller gate runs before the
+  availability gate.
+- **Fixed choices.** Owners are the named fixture owners above and the
+  placeholder roster; refused callers are the roster's not-recognized
+  entries and an undeclared caller; deployments are the states of
+  `TopicDeploymentStates`; the database probe going down is tested where a
+  fault can be injected (serve's closure and the store), because the real
+  binary has no seam for it; a test that reads the invocation log starts
+  its deployment with `MatrixOptions.QueryLog`; every call and wait runs
+  under a bounded context.
+- **No literals outside `testkit/` (SR-17.6).** No Topic key, alias,
+  value, owner, size or limit literal in a test file: take them from the
+  testkit constants and generators, and use `testkit.TopicsConfig*` for
+  `topics.yaml`. Run-time values (an owner or flag name to prove an
+  absence from a log) come from a generator, never a constant. No inline
+  YAML or JSON. Waits poll an observable state under a deadline, never a
+  fixed sleep. A visibility-settings test keeps `human_callers` fixed,
+  since changing it changes who is accepted.
+- **Keep Topic fixtures apart** from `testkit/topic_summary_fixture.go`: a
+  Topic is unrelated to a chunk's `topic_summary`.
+- **Every new Topic operation joins the shared tables:** the identity
+  matrix and the parity test (`test/acceptance/topics_identity_test.go`,
+  `topics_parity_test.go`), the error-tier table, rejection redaction
+  (`invocation_log_cli_rows_test.go`, `mcp_invocation_log_test.go`,
+  `mcp_stdio_dispatch_test.go`), the never-exposed sweep
+  (`secrets_never_exposed_test.go`) and every loop over `mcp.Tools()`.
+
 ## Running
 
 ```

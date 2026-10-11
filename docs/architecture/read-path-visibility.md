@@ -873,7 +873,10 @@ delivers every visible envelope, and a budget one short ends with
 
 Annotate is the one message write, and it is admin only: bots are
 read-only on messages (what a bot wants to remember later belongs in
-Topics, a later feature). Both entry points (`Annotate`,
+Topics, which sit outside the message read gate: no visible set, no
+grants, denies or memberships; see [topics.md](topics.md) and the
+[Topics chapter](../reference/surfaces.md#topics) of the surface
+reference). Both entry points (`Annotate`,
 `AnnotateStateDir`) run the admin check,
 `core.Deployment.AuthorizeOperator`
 ([The admin check](#the-admin-check)), first of all, on every
