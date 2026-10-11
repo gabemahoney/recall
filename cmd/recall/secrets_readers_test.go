@@ -19,7 +19,7 @@ package main
 //   - Connector deployment (Epic 10's connector fixture over instance
 //     data): the readers, `query` (browse, --json, lexical), `annotate`,
 //     `status` (table and --json), the membership reads `poster
-//     conversations` and `conversation members` and `topic usage`
+//     conversations` and `conversation members`, `topic usage` and `topic add`
 //     (table and --json, refused as tier 3 when undeclared), write exactly one line,
 //     `recall: <fixed message>`, ahead of their unchanged stderr, so the
 //     read comes before the access gate's or the admin gate's refusal
@@ -41,8 +41,8 @@ package main
 //     fixed line first, then their unchanged config-error refusal, with
 //     the refusal's exit code and empty stdout; `annotate` (admin only,
 //     b.hat) writes it ahead of its unchanged "admin caller required"
-//     refusal; `topic usage` (table and --json) writes it ahead of its
-//     tier-3 refusal.
+//     refusal; `topic usage` and `topic add` (table and --json) write it ahead of
+//     their tier-3 refusal.
 //   - Open mode (a loaded legacy corpus, no connectors.yaml): with a
 //     rejected file (default location and override), an insecure file
 //     and a valid one, every command's exit code, stdout and stderr are
@@ -196,12 +196,17 @@ func secretsProbesSR() []secretsProbeSR {
 // topicUsageArgsSR is `topic usage`, a fresh slice each call.
 func topicUsageArgsSR() []string { return testkit.TopicCommand(testkit.TopicOpUsage) }
 
+// topicAddArgsSR is `topic add <key> <value>`, a fresh slice each call.
+func topicAddArgsSR() []string {
+	return append(testkit.TopicCommand(testkit.TopicOpAdd), testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst)
+}
+
 // annotateTagSR is the tag the annotate invocations attach; generic.
 const annotateTagSR = "secrets-readers"
 
 // TestSecretsReaders_ConnectorDeployment: in a connector deployment
 // exactly query, annotate, status, poster conversations, conversation
-// members and topic usage react to a rejected or insecure secrets
+// members, topic usage and topic add react to a rejected or insecure secrets
 // file, each with one fixed line ahead of its unchanged output; poster
 // list, poster get, poster lookup and mcp-stdio start-up do not.
 func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
@@ -225,6 +230,8 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 		// Undeclared, so tier 3's refusal.
 		{"topic usage", topicUsageArgsSR()},
 		{"topic usage json", append(topicUsageArgsSR(), testkit.TopicJSONFlag)},
+		{"topic add", topicAddArgsSR()},
+		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 	}
 	// statusSR names the readers whose stdout reports the admin-secret
 	// state, so it legitimately changes with the file.
@@ -314,6 +321,8 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 	topics := []invocationSR{
 		{"topic usage", topicUsageArgsSR()},
 		{"topic usage json", append(topicUsageArgsSR(), testkit.TopicJSONFlag)},
+		{"topic add", topicAddArgsSR()},
+		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 	}
 	// Undeclared, so the admin gate's refusal rather than the config
 	// error's: annotate, admin only (b.hat).
@@ -456,6 +465,8 @@ func TestSecretsReaders_OpenModeByteIdentical(t *testing.T) {
 		{"conversation members json", []string{"conversation", "members", testkit.ContractConversationRef, "--json"}},
 		{"topic usage", topicUsageArgsSR()},
 		{"topic usage json", append(topicUsageArgsSR(), testkit.TopicJSONFlag)},
+		{"topic add", topicAddArgsSR()},
+		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
 	}
 	base := baselineSR(t, h.StateDir, invs)

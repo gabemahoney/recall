@@ -535,6 +535,10 @@ func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) 
 	if secrets != nil {
 		env = append(env, secrets.Env...)
 	}
+	// Registered before any launch, so it runs after the serve's stop.
+	if !topicTxLogSet(env) {
+		env = append(env, topicTxLogEntry(tb))
+	}
 
 	attempts := ServeStartAttempts
 	if opts.MCPPort != 0 {

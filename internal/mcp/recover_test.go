@@ -487,6 +487,43 @@ func TestTopicClosurePanicAnsweredWithoutArgumentText(t *testing.T) {
 	assertInvariants(t, topicUsageToolName, res, err, false)
 }
 
+// TestTopicAddClosurePanicAnsweredWithoutArgumentText: a panic in the add
+// closure is answered with the fixed internal-error text and recorded in
+// diagnostics without the key or a value, and the next call is served.
+func TestTopicAddClosurePanicAnsweredWithoutArgumentText(t *testing.T) {
+	key := fmt.Sprintf("key-%d", time.Now().UnixNano())
+	value := fmt.Sprintf("value-%d", time.Now().UnixNano())
+	rec := &enforcementDeps{}
+	rec.topicAdd = func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+		if rec.topicAddCalls == 1 {
+			raisePanic(func() { panic(injectedPanic) })
+		}
+		return core.TopicAddResult{}, nil
+	}
+	diag := &diagWrites{}
+	deps := rec.baseDeps()
+	deps.Diagnostics = diag
+	session := newSessionFromDeps(t, deps)
+	args := map[string]any{"key": key, "values": []any{value}}
+
+	got, err := callToolRaw(t, session, topicAddToolName, args)
+	assertInvariants(t, topicAddToolName, got, err, true)
+	if g, w := textOfResult(got), topicAddToolName+": "+internalErrorText; g != w {
+		t.Errorf("client text = %q, want %q", g, w)
+	}
+	assertOnePanicEntry(t, diag, injectedPanic, topicAddToolName)
+	for _, entry := range diag.entries() {
+		for _, text := range []string{key, value} {
+			if strings.Contains(entry, text) {
+				t.Errorf("diagnostics entry holds argument text %q:\n%s", text, entry)
+			}
+		}
+	}
+
+	res, err := callToolRaw(t, session, topicAddToolName, args)
+	assertInvariants(t, topicAddToolName, res, err, false)
+}
+
 // newSessionFromDeps wires NewInProcess over deps through the real server
 // and registers cleanup.
 func newSessionFromDeps(t *testing.T, deps Deps) *InProcessSession {

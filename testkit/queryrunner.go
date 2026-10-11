@@ -1152,6 +1152,9 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		TopicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
 			return core.TopicUsageResult{}, nil
 		},
+		TopicAdd: func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+			return core.TopicAddResult{}, nil
+		},
 	}
 	session, closeFn, err := mcp.NewInProcess(ctx, deps)
 	if err != nil {

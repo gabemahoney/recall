@@ -439,6 +439,9 @@ func newMatrixDeployment(tb testing.TB, tmpl *matrixTemplate, queryLog, sourceGo
 		config.QueryLogEnvVar + "=" + queryLogValue,
 	}
 	env = append(env, secrets.Env...)
+	if !topicTxLogSet(env) {
+		env = append(env, topicTxLogEntry(tb))
+	}
 	cli, err := NewCLIOnlyHarness(stateDir, env)
 	if err != nil {
 		tb.Fatalf("testkit: visibility matrix: %v", err)

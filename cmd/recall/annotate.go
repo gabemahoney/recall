@@ -65,7 +65,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"\n" +
 			"In a connector deployment only admin may annotate: every other caller gets " +
 			"\"admin caller required\". Bots are read-only on messages; they keep what they " +
-			"want to remember in Topics (coming later). In open mode every call proceeds.\n" +
+			"want to remember in Topics (the recall topic commands and the recall_topic_* tools). In open mode every call proceeds.\n" +
 			"\n" +
 			"Tags (--tag) and entries (--set key=value) are repeatable and additive: " +
 			"re-attaching an identical tag or an exact (key,value) pair is an idempotent " +

@@ -160,6 +160,7 @@ func commandsSDF(port int) []commandSDF {
 		// The topic group has a body too (it prints help).
 		{name: "topic", args: testkit.TopicGroupCommand()},
 		{name: "topic usage", args: testkit.TopicCommand(testkit.TopicOpUsage)},
+		{name: "topic add", args: testkit.TopicCommand(testkit.TopicOpAdd)},
 	}
 }
 

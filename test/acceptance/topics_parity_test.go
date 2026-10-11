@@ -19,11 +19,14 @@ package acceptance
 //     `intent` changes nothing.
 //   - TestTopicParity_HelpAndSchema: SD-4, the CLI long help of usage is
 //     the MCP tool description and the group help is reachable; tools/list
-//     of serve and of the bridge both equal mcp.Tools(), nine tools with
-//     recall_topic_usage last; SD-2, the advertised schema's properties
-//     are exactly testkit.TopicParamSpellings, an unknown property and a
-//     non-object argument get their tier-1 schema error, and a well-typed
-//     but malformed `owner` reaches core's tier-5 text.
+//     of serve and of the bridge both equal mcp.Tools(), ten tools with
+//     the Topic tools last, usage then add; SD-2, each Topic tool's
+//     advertised schema's properties are exactly its operation's
+//     parameters (testkit.TopicOperations over TopicParamSpellings), an
+//     unknown property and a non-object argument get their tier-1 schema
+//     error, and a well-typed but malformed `owner` reaches core's
+//     tier-5 text. The add operation's own behaviour over the real
+//     binaries is the add acceptance tests'.
 //   - TestTopicParity_RawOwnerDecoding (KV-5): every raw owner builder of
 //     testkit.TopicRawOwnerCases, invalid UTF-8 and lone surrogate
 //     escapes included, sent over Streamable HTTP and through the bridge
@@ -61,8 +64,9 @@ import (
 )
 
 // topicToolCount is how many tools serve and the bridge list: the eight
-// earlier tools and recall_topic_usage, last.
-const topicToolCount = 9
+// earlier tools and the Topic tools, recall_topic_usage then
+// recall_topic_add, last.
+const topicToolCount = 10
 
 // startTopicDeployment starts a static connector deployment, with caps
 // written first when given, and seeds the owners after serve started. env
@@ -171,21 +175,38 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 	t.Parallel()
 	ctx := topicStepCtx(t)
 	d := startTopicDeployment(t, nil)
-	op, err := testkit.TopicOperationFor(testkit.TopicOpUsage)
-	if err != nil {
-		t.Fatalf("testkit.TopicOperationFor: %v", err)
-	}
 	httpSession, bridgeSession := dialBothTransports(t, d.Serve)
 
 	t.Run("tools/list on serve and the bridge", func(t *testing.T) {
 		want := mcp.Tools()
-		if len(want) != topicToolCount || want[len(want)-1].Name != op.Tool {
-			t.Fatalf("mcp.Tools() has %d tools, last %q; want %d with %q last", len(want), want[len(want)-1].Name, topicToolCount, op.Tool)
+		var topicTools []string
+		for _, o := range testkit.TopicOperations {
+			topicTools = append(topicTools, o.Tool)
+		}
+		lastNames := func(tools []*sdk.Tool) []string {
+			var names []string
+			for _, tool := range tools[max(0, len(tools)-len(topicTools)):] {
+				names = append(names, tool.Name)
+			}
+			return names
+		}
+		if len(want) != topicToolCount || !slices.Equal(lastNames(want), topicTools) {
+			t.Fatalf("mcp.Tools() has %d tools, last %q; want %d with %q last", len(want), lastNames(want), topicToolCount, topicTools)
 		}
 		for name, session := range map[string]*sdk.ClientSession{"serve": httpSession, "bridge": bridgeSession} {
 			got := listTools(t, name, session)
-			if len(got) != topicToolCount || got[len(got)-1].Name != op.Tool {
-				t.Errorf("%s lists %d tools; want %d with %q last", name, len(got), topicToolCount, op.Tool)
+			if len(got) != topicToolCount {
+				t.Errorf("%s lists %d tools; want %d", name, len(got), topicToolCount)
+			}
+			// The list is name-ordered: membership, not position.
+			listed := map[string]bool{}
+			for _, tool := range got {
+				listed[tool.Name] = true
+			}
+			for _, tn := range topicTools {
+				if !listed[tn] {
+					t.Errorf("%s does not list %s", name, tn)
+				}
 			}
 			// Matched by name: the list is name-ordered, mcp.Tools() is
 			// in registration order.
@@ -202,21 +223,23 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 	})
 
 	t.Run("CLI long help is the MCP description", func(t *testing.T) {
-		var description string
-		for _, tool := range listTools(t, "serve", httpSession) {
-			if tool.Name == op.Tool {
-				description = tool.Description
+		for _, o := range testkit.TopicOperations {
+			var description string
+			for _, tool := range listTools(t, "serve", httpSession) {
+				if tool.Name == o.Tool {
+					description = tool.Description
+				}
 			}
-		}
-		if description == "" {
-			t.Fatalf("serve lists no description for %s", op.Tool)
-		}
-		help, err := testkit.RunCLITopicHelp(ctx, d.CLI, testkit.TopicOpUsage)
-		if err != nil {
-			t.Fatalf("RunCLITopicHelp: %v", err)
-		}
-		if !strings.HasPrefix(help, description+"\n") {
-			t.Errorf("CLI help does not begin with the MCP description.\n--- description ---\n%s\n--- help ---\n%s", description, help)
+			if description == "" {
+				t.Fatalf("serve lists no description for %s", o.Tool)
+			}
+			help, err := testkit.RunCLITopicHelp(ctx, d.CLI, o.Op)
+			if err != nil {
+				t.Fatalf("RunCLITopicHelp %s: %v", o.Op, err)
+			}
+			if !strings.HasPrefix(help, description+"\n") {
+				t.Errorf("%s CLI help does not begin with the MCP description.\n--- description ---\n%s\n--- help ---\n%s", o.Op, description, help)
+			}
 		}
 	})
 
@@ -226,26 +249,45 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 		if err != nil {
 			t.Fatalf("group help: %v", err)
 		}
-		if out.ExitCode != 0 || !strings.HasPrefix(out.Stdout, core.TopicGroupHelp) || !strings.Contains(out.Stdout, op.Command[len(op.Command)-1]) {
-			t.Errorf("group help: exit %d, stdout %q; want the group help naming the usage command", out.ExitCode, out.Stdout)
+		if out.ExitCode != 0 || !strings.HasPrefix(out.Stdout, core.TopicGroupHelp) {
+			t.Errorf("group help: exit %d, stdout %q; want the group help", out.ExitCode, out.Stdout)
+		}
+		for _, o := range testkit.TopicOperations {
+			if !strings.Contains(out.Stdout, o.Command[len(o.Command)-1]) {
+				t.Errorf("group help does not name the %s command", o.Op)
+			}
 		}
 	})
 
-	t.Run("schema properties are the parameter table", func(t *testing.T) {
-		schema, err := testkit.TopicToolSchema(ctx, d.Serve, testkit.TopicOpUsage)
-		if err != nil {
-			t.Fatalf("TopicToolSchema: %v", err)
+	t.Run("schema properties are the operation's parameters", func(t *testing.T) {
+		for _, o := range testkit.TopicOperations {
+			schema, err := testkit.TopicToolSchema(ctx, d.Serve, o.Op)
+			if err != nil {
+				t.Fatalf("TopicToolSchema %s: %v", o.Op, err)
+			}
+			var want []string
+			for _, p := range o.Params {
+				want = append(want, string(p))
+			}
+			slices.Sort(want)
+			if !slices.Equal(schema.Properties, want) {
+				t.Errorf("%s schema properties %q; want %q", o.Op, schema.Properties, want)
+			}
+			if len(schema.Required) != 0 || schema.AdditionalProperties == nil || *schema.AdditionalProperties {
+				t.Errorf("%s schema required %q, additionalProperties %v; want none required and extra properties refused", o.Op, schema.Required, schema.AdditionalProperties)
+			}
 		}
-		var want []string
+		// Together the operations use exactly the parameter table.
+		used := map[testkit.TopicParam]bool{}
+		for _, o := range testkit.TopicOperations {
+			for _, p := range o.Params {
+				used[p] = true
+			}
+		}
 		for _, s := range testkit.TopicParamSpellings {
-			want = append(want, string(s.MCP))
-		}
-		slices.Sort(want)
-		if !slices.Equal(schema.Properties, want) {
-			t.Errorf("schema properties %q; want %q", schema.Properties, want)
-		}
-		if len(schema.Required) != 0 || schema.AdditionalProperties == nil || *schema.AdditionalProperties {
-			t.Errorf("schema required %q, additionalProperties %v; want none required and extra properties refused", schema.Required, schema.AdditionalProperties)
+			if !used[s.MCP] {
+				t.Errorf("parameter %q is in TopicParamSpellings but no operation takes it", s.MCP)
+			}
 		}
 	})
 

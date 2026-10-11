@@ -1,7 +1,8 @@
 package core
 
 // The staged Topic add (SR-7.1, SR-7.2, SR-7.5, SR-8.2, SR-8.3, SR-17.3;
-// Resolutions 19 and 53). Design: this comment; the store's steps are in
+// Resolutions 19 and 53). Design: docs/architecture/topics.md, "Staged writes
+// and the owner lease"; this comment holds the code-level facts. The store's steps are in
 // internal/store/topic_add.go and the lease in topic_lease.go.
 //
 // # When an add is staged
@@ -32,16 +33,13 @@ package core
 //
 // # Renewal
 //
-// From the lease step until the publish, a renewal routine renews the lease
-// every store.TopicLeaseRenewalInterval (a third of the period) on its own
-// goroutine, so the lease survives a long checks step and any hold before
-// publish; every staging batch renews it as well. The routine recovers its own
-// panics (a request-path goroutine must) and, on a panic or a renewal that
-// fails, fails the call: it cancels the call's context, and the flow
-// returns the tier-2 error. It is stopped, and waited for, just before the
-// publish, which confirms the lease itself, so a stopped routine can never
-// renew a lease the publish cleared. The routine's ticker is a real timer;
-// the lease's expiry is judged on the store's clock.
+// From the lease step until the publish, startTopicLeaseRenewal renews the
+// lease every store.TopicLeaseRenewalInterval on its own goroutine (every
+// staging batch renews it too). The routine recovers its own panics (a
+// request-path goroutine must) and, on a panic or a failed renewal, cancels the
+// call's context, and the flow returns the tier-2 error. It is stopped and
+// waited for just before the publish, which confirms the lease itself. Its
+// ticker is a real timer; the lease's expiry is judged on the store's clock.
 //
 // # Failure
 //
@@ -51,12 +49,13 @@ package core
 // (ErrTopicDatabaseUnavailable, exactly) and nothing staged becomes visible.
 // A call that fails or is cancelled before its publish commits abandons its
 // stage and releases its lease at once, on a short context detached from the
-// call's own (a cancelled call's context cannot do it), so the owner's next
-// write need not wait for expiry. "The caller goes away" is the call's
-// context being cancelled (an MCP call cancelled, a session closed, serve
-// shutting down); a bare dropped connection and a killed one-shot CLI are
-// not seen, and the lease expires instead. A take whose context ends while
-// it commits is the same: its lease expires.
+// call's own (topicReleaseTimeout), so the owner's next write need not wait
+// for expiry. "The caller goes away" is the call's context being cancelled: an
+// MCP call cancelled, a session closed, serve shutting down, or (for a Topic
+// write, tied by internal/mcp) the call's HTTP request ending before its
+// result is written. A killed one-shot CLI is not seen, and its lease expires
+// instead. A take whose context ends while it commits is the
+// same: its lease expires.
 //
 // # TopicPauseBeforePublishEnvVar (test seam)
 //

@@ -585,8 +585,10 @@ type boundaryDeps struct {
 	posterConversations PosterConversationsFunc
 	conversationMembers ConversationMembersFunc
 	topicUsage          TopicUsageFunc
+	topicAdd            TopicAddFunc
 
 	topicUsageCalls   int
+	topicAddCalls     int
 	queryCalls        int
 	annotateCalls     int
 	posterListCalls   int
@@ -635,6 +637,13 @@ func (d *boundaryDeps) deps() Deps {
 				return d.topicUsage(ctx, req)
 			}
 			return core.TopicUsageResult{}, nil
+		},
+		TopicAdd: func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error) {
+			d.topicAddCalls++
+			if d.topicAdd != nil {
+				return d.topicAdd(ctx, req)
+			}
+			return core.TopicAddResult{}, nil
 		},
 		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
@@ -725,6 +734,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 		wantPosterConversations int
 		wantConversationMembers int
 		wantTopicUsage          int
+		wantTopicAdd            int
 	}{
 		{
 			// Query closure returns a plain error → reshapeQueryError wraps it.
@@ -1065,6 +1075,35 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantMsg:        core.TopicTextDatabaseUnavailable,
 			wantTopicUsage: 1,
 		},
+		{
+			// Topic add refusals after the closure ran: bare text, no row.
+			name: "topic-add/value-position-error",
+			tool: topicAddToolName,
+			raw:  json.RawMessage(`{"key":"k","values":["a",""]}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicAdd: func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+						return core.TopicAddResult{}, core.TopicValueError(1, core.TopicValueEmpty)
+					},
+				}
+			},
+			wantMsg:      core.TopicValueError(1, core.TopicValueEmpty).Text(),
+			wantTopicAdd: 1,
+		},
+		{
+			name: "topic-add/plain-error",
+			tool: topicAddToolName,
+			raw:  json.RawMessage(`{"key":"k","values":["a"]}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicAdd: func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+						return core.TopicAddResult{}, errString("store closed")
+					},
+				}
+			},
+			wantMsg:      core.TopicTextDatabaseUnavailable,
+			wantTopicAdd: 1,
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -1119,6 +1158,9 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			}
 			if d.topicUsageCalls != tc.wantTopicUsage {
 				t.Fatalf("%s: topicUsageCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.topicUsageCalls, tc.wantTopicUsage)
+			}
+			if d.topicAddCalls != tc.wantTopicAdd {
+				t.Fatalf("%s: topicAddCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.topicAddCalls, tc.wantTopicAdd)
 			}
 		})
 	}

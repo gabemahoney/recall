@@ -43,6 +43,10 @@ package mcp
 //                       and rendering). The closure carries no
 //                       availability or ingest gate.
 //
+//   - recall_topic_add — thin wrapper around core.TopicAdd (same file);
+//                       its values decode raw and unrepaired and feed
+//                       core's value accumulator.
+//
 // # Binding discipline
 //
 // This file imports internal/core + internal/coretype + the
@@ -218,6 +222,10 @@ type Deps struct {
 	// the start-time deployment and Topics config and only the database
 	// probe: no availability or ingest gate. Must not be nil.
 	TopicUsage TopicUsageFunc
+	// TopicAdd invokes core.TopicAdd against the assembled store with the
+	// start-time deployment and Topics config and only the database
+	// probe: no availability or ingest gate. Must not be nil.
+	TopicAdd TopicAddFunc
 	// RecordRejection captures a pre-core rejection for the invocation
 	// log (SR-5.1). Unlike the closures above, nil is PERMITTED and
 	// means NOT INSTALLED: newSDKServer does NOT panic on a nil
@@ -287,6 +295,7 @@ var toolNames = []string{
 	posterConversationsToolName,
 	conversationMembersToolName,
 	topicUsageToolName,
+	topicAddToolName,
 }
 
 // isRegisteredTool reports whether name is a member of the canonical
@@ -378,6 +387,11 @@ func toolDescriptors() map[string]*sdk.Tool {
 			Description: core.TopicUsageDescription,
 			InputSchema: json.RawMessage(topicUsageInputSchema),
 		},
+		topicAddToolName: {
+			Name:        topicAddToolName,
+			Description: core.TopicAddDescription(),
+			InputSchema: json.RawMessage(topicAddInputSchema),
+		},
 	}
 }
 
@@ -420,6 +434,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.TopicUsage == nil {
 		panic("mcp.newSDKServer: Deps.TopicUsage is nil")
 	}
+	if deps.TopicAdd == nil {
+		panic("mcp.newSDKServer: Deps.TopicAdd is nil")
+	}
 
 	// Resolve each hand-written schema ONCE at construction. The SDK's
 	// method-form AddTool (used below) does NOT validate arguments — its
@@ -438,6 +455,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	posterConversationsValidator := mustResolveSchema(posterConversationsToolName, posterConversationsInputSchema)
 	conversationMembersValidator := mustResolveSchema(conversationMembersToolName, conversationMembersInputSchema)
 	topicUsageValidator := mustResolveTopicSchema(topicUsageToolName, topicUsageInputSchema, topicUsageProperties)
+	topicAddValidator := mustResolveTopicSchema(topicAddToolName, topicAddInputSchema, topicAddProperties)
 
 	// recall_query gets a per-tool reshape hook so a mode-enum violation
 	// carries the established shared wording ("mode %q: not a valid
@@ -466,6 +484,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	posterConversationsValidator.record = record
 	conversationMembersValidator.record = record
 	topicUsageValidator.record = record
+	topicAddValidator.record = record
 
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
@@ -535,6 +554,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 			}
 			return handleTopicUsage(ctx, req, deps.TopicUsage)
 		},
+		topicAddToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := topicAddValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleTopicAdd(ctx, req, deps.TopicAdd)
+		},
 	}
 
 	// Register by iterating the canonical collection (Tools walks
@@ -574,6 +599,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 		handler, ok := handlers[tool.Name]
 		if !ok {
 			panic(fmt.Sprintf("mcp.newSDKServer: tool %q is in toolNames but has no handler", tool.Name))
+		}
+		if topicWriteToolNames[tool.Name] {
+			handler = cancelOnRequestEnd(handler)
 		}
 		s.AddTool(tool, recoverToolPanics(tool.Name, deps.Diagnostics, handler))
 	}
@@ -796,7 +824,7 @@ const queryToolDescription = "Browse or search items in the recall index (browse
 
 const annotateToolDescription = "Attach tags and key/value entries to an item identified either by item_id (internal ID) or by source + external_id. " +
 	"Admin only in a connector deployment: every other caller gets \"admin caller required\". " +
-	"Bots are read-only on messages and cannot annotate; they keep what they want to remember in Topics (coming later). " +
+	"Bots are read-only on messages and cannot annotate; they keep what they want to remember in Topics (the recall topic commands and the recall_topic_* tools). " +
 	"Tags and entries are additive and idempotent; re-attaching an identical tag or (key,value) pair is a no-op reported in the result. " +
 	"No remove-flavored operation exists on this surface by design."
 

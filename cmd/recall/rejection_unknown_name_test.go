@@ -436,7 +436,7 @@ func TestRejectionRow_UnknownName(t *testing.T) {
 			name:     "topic/unknown_subcommand_name_replaced",
 			args:     []string{topicName, markA, markB},
 			wantRaw:  []string{topicName, ph},
-			wantText: topicName + ": unknown subcommand (want one of: " + testkit.TopicCommand(testkit.TopicOpUsage)[1] + ")",
+			wantText: testkit.TopicUnknownSubcommandText(),
 			absent:   []string{markA, markB},
 		},
 		// --- Runnable groups: the group and the name, printed text ---

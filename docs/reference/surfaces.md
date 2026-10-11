@@ -3,7 +3,7 @@
 Complete caller-facing reference for the two `recall` surfaces: the CLI and the
 MCP tools (served over two transports — the stdio bridge and Streamable HTTP).
 Both surfaces share one implementation (SR-7.1): every operation — query,
-annotate, status, the poster reads, the membership reads and Topic usage — executes
+annotate, status, the poster reads, the membership reads and the Topic operations — executes
 through one core package; the bindings only parse arguments and render
 results.
 
@@ -42,7 +42,8 @@ with the exceptions noted:
 A caller declares who it is with `--principal <id>` or `--principal-env <VAR>`.
 These commands use the declaration: `recall query`, `recall annotate`,
 `recall status`, the membership reads `recall poster conversations` and
-`recall conversation members`, `recall topic usage`, and `recall mcp-stdio`,
+`recall conversation members`, `recall topic usage`, `recall topic add`, and
+`recall mcp-stdio`,
 which forwards it. Every other command that accepts the flags ignores them.
 
 ```
@@ -232,7 +233,7 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 Bridge a stdio MCP client to the `recall serve` MCP surface at
 `127.0.0.1:<--mcp-port>`. The bridge serves the MCP surface over its own
 stdin/stdout and forwards tool calls to the resident process, so a
-standard stdio MCP client drives the same nine tools against live resident
+standard stdio MCP client drives the same ten tools against live resident
 state. The bridge carries no tool logic of its own:
 
 - **`initialize`, `server/discover` and `tools/list` are answered by the
@@ -330,10 +331,15 @@ restarts, and its stdio client never has to reconnect.
   redialled at once, and the retry wait starts again at 250 ms. One lost
   sooner is redialled only after the retry wait, which keeps doubling, so a
   serve that drops every session soon after accepting it is not redialled in
-  a tight loop; a tool call cuts the wait short. A call that fails at the
-  connection level is retried once on a fresh session; every recall tool is a
-  read or the idempotent annotate, but a `recall_query` that serve was running
-  when it died may run twice and appear twice in `query_log`.
+  a tight loop; a tool call cuts the wait short. A read, `recall_topic_usage`
+  included, and the idempotent annotate that fails at the connection level is
+  retried once on a fresh session; a `recall_query` that serve was running
+  when it died may run twice and appear twice in `query_log`. A Topic write
+  (`recall_topic_add`) is not retried: if serve dies while it is running, its
+  caller gets the unavailable tool error above instead, whose text says to
+  call the tool again shortly. The earlier attempt may or may not have taken
+  effect, so read back first (for example with `recall_topic_usage`) before
+  adding again.
 - **Exit.** The bridge exits 0 when its stdio client disconnects (stdin
   closes). It does not wait for an attempt still under way, so a process
   that accepts TCP on the port but never answers does not hold the exit up.
@@ -997,7 +1003,8 @@ Attach tags and key/value entries to an existing item. At least one `--tag`
 or `--set` is required.
 
 **Admin only in connector deployments.** Bots are read-only on messages:
-what a bot wants to remember later belongs in Topics, a later feature. In a
+what a bot wants to remember belongs in Topics (`recall topic` and the
+`recall_topic_*` tools). In a
 [connector deployment](#connector-deployments), with enforcement on or off,
 and under a config problem, only [admin](#admin) may annotate, declared with
 `--principal-env` as in
@@ -2153,6 +2160,7 @@ Rejections and refusals are in [Membership errors](#membership-errors).
 ### `recall topic`
 
 ```
+recall topic add
 recall topic usage
 ```
 
@@ -2162,11 +2170,11 @@ subcommand, with or without arguments or a flag error after it, is the
 `cli_parse` rejection
 
 ```
-recall: topic: unknown subcommand (want one of: usage)
+recall: topic: unknown subcommand (want one of: add, usage)
 ```
 
 which lists the subcommands the group has, never the name given. The
-subcommands so far: [`usage`](#recall-topic-usage).
+subcommands so far: `add` and [`usage`](#recall-topic-usage).
 
 ---
 
@@ -2486,12 +2494,12 @@ The MCP surface is served over two transports:
   the request size limit above, which it answers itself (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
-Both transports carry the same nine tools via the official
+Both transports carry the same ten tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
-both. Nine tools: `recall_query`, `recall_annotate`, `recall_status`,
+both. Ten tools: `recall_query`, `recall_annotate`, `recall_status`,
 `recall_poster_list`, `recall_poster_get`, `recall_poster_lookup`,
-`recall_poster_conversations`, `recall_conversation_members` and
-`recall_topic_usage`.
+`recall_poster_conversations`, `recall_conversation_members`,
+`recall_topic_usage` and `recall_topic_add`.
 
 **Caller declaration.** An MCP caller declares who it is with the
 `X-Recall-Principal` HTTP request header, never with a tool argument: no tool
@@ -2505,7 +2513,7 @@ the session or the server, so two calls on one session can declare different
 callers. An absent or empty header declares nothing. `recall_query`,
 `recall_annotate`, `recall_status`, the membership tools
 (`recall_poster_conversations`, `recall_conversation_members`) and
-`recall_topic_usage` read it; the
+the Topic tools (`recall_topic_usage`, `recall_topic_add`) read it; the
 poster record tools (`recall_poster_list`, `recall_poster_get`,
 `recall_poster_lookup`) accept and ignore it. The
 declaration's meaning is the CLI's ([Caller declaration](#caller-declaration))
@@ -3644,7 +3652,8 @@ are separate from messages: no message read, message write or message
 worker touches them. They are unrelated to the `topic_summary` field of
 message results, which is a chunk's summary. The commands so far are
 [`recall topic usage`](#recall-topic-usage) and
-[`recall_topic_usage`](#recall_topic_usage).
+[`recall_topic_usage`](#recall_topic_usage), and `recall topic add` and
+`recall_topic_add`.
 
 ### Owners
 
@@ -3713,6 +3722,36 @@ and `topics.yaml` it read at start, so a change to `connectors.yaml`,
 `recall_topic_usage` at serve's next start. A one-shot `recall topic` call
 resolves all of them on every invocation. Both give the same outcome for the
 same state; they differ in when a change is seen.
+
+### Large adds
+
+An add of more than 500 distinct values is staged: it makes the bot's other
+Topic writes wait until it finishes, with no time limit. A 25,000-value add
+takes about 8 seconds or more, and a write behind several such calls waits for
+all of them. Reads never wait, other bots' writes never wait, and message
+search keeps answering. A waiting write is not refused: it runs when the add
+finishes and answers as it would have without the wait. An add of 500 distinct
+values or fewer is staged only when its checks would read more than one
+transaction may (rare), and otherwise makes no write wait.
+
+A staged add answers exactly as a smaller add does: the same result, the same
+positions, and the same errors in the same order. Nothing it stores is visible
+until it finishes. An add that is interrupted before it finishes leaves
+nothing visible:
+
+- A `recall topic add` process that is killed holds the bot's other writes for
+  about 30 seconds after the add's last renewal of its claim, then they
+  proceed.
+- An MCP caller that cancels its call, closes its session or drops its HTTP
+  connection before the result is written releases them at once. Serve
+  cancels a Topic write the moment the call's HTTP request ends, and a client
+  header cannot trigger or suppress that. A `recall mcp-stdio` bridge does the
+  same when its client closes stdin, and a bridge that is killed drops its
+  connection, which serve notices. Other tools, `recall_topic_usage`
+  included, are unaffected.
+
+Waiting is per bot. How the waiting is built and bounded is in
+[setup.md](../operator/setup.md#how-topic-writes-are-bounded).
 
 ---
 

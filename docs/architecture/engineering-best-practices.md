@@ -23,7 +23,13 @@ Concretely:
   (e.g. the `*core.Page` envelope returned by query on every surface).
 - Surface bindings only parse arguments and render results; all behavior
   lives in one core implementation. A surface binding is the wrong place for
-  logic — the bindings parse, the core executes.
+  logic — the bindings parse, the core executes. A binding may read the
+  caller's input (a file or standard input) and stream it into core's
+  accumulator (`core.TopicValueInput`), which computes every fact about it,
+  so both surfaces judge the same bytes the same way; it does not hold a
+  whole large input, and reports an unreadable file with one fixed text that
+  names only the flag, never the path or any content
+  ([topics.md §7](topics.md#7-the-cli-binding)).
 - Deliberate exceptions (e.g. `recall secrets check-exposure` being
   CLI-only because it reads the secrets file) must be documented with
   rationale in [docs/reference/surfaces.md](../reference/surfaces.md), not
@@ -181,8 +187,8 @@ Invariants an engineer must preserve:
     input into `{}`. The error text and every caller-visible byte are
     unchanged. For every tool except the Topic tools, `mcp_schema` and
     `mcp_handler` rows still store the submitted arguments verbatim.
-  - **The MCP Topic rule.** A rejection of `recall_topic_usage` at the
-    schema check writes an `mcp_schema` row that keeps the argument
+  - **The MCP Topic rule.** A rejection of a Topic tool
+    (`recall_topic_usage`, `recall_topic_add`) at the schema check writes an `mcp_schema` row that keeps the argument
     object's property names, in object order, and replaces every value
     with `core.CallerPlaceholder`; arguments that are not an object
     record the placeholder alone. The error text is the fixed schema text,
@@ -867,10 +873,11 @@ Details are in the doc comments of `internal/store/topic_spacing.go` and
 - **Waits and holds go through seams.** The lease period is
   `RECALL_TOPIC_LEASE_TTL_MS` and the hold before publish is
   `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`, both test seams (see
-  [setup.md](../operator/setup.md#test-seams) for the first). The flow's
-  design, including who renews, when the lease is released and what a killed
-  process leaves, is in the doc comments of `internal/core/topics_staged.go`,
-  `internal/store/topic_add.go` and `internal/store/topic_lease.go`.
+  [setup.md](../operator/setup.md#test-seams)). The flow's design, including
+  who renews, when the lease is released and what a killed process leaves, is
+  [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease); the doc
+  comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`
+  and `internal/store/topic_lease.go` hold the code-level facts.
 
 ### vec0 deletes
 

@@ -17,9 +17,9 @@ package mcp
 //   - the collection holds exactly the current tools, named through the
 //     queryToolName/annotateToolName/statusToolName/posterListToolName/
 //     posterGetToolName/posterLookupToolName/posterConversationsToolName/
-//     conversationMembersToolName/topicUsageToolName constants, the Topic
-//     tool last (Topic tools are appended after the message and poster
-//     tools).
+//     conversationMembersToolName/topicUsageToolName/topicAddToolName
+//     constants, the Topic add tool last (Topic tools are appended after
+//     the message and poster tools, add after usage).
 //
 // It deliberately references tool names ONLY through those constants — no
 // tool-name string literal appears anywhere in this file, so the test
@@ -64,9 +64,9 @@ func TestToolset_MembershipPredicateMatchesCollection(t *testing.T) {
 
 // TestToolset_CollectionIsExactlyTheToolConstants pins the collection's
 // contents to exactly the current tools (SR-8.1 added the poster reads and
-// the membership reads; the Topic usage read is the ninth and last),
-// named through the existing constants — no tool-name literals and no
-// count literal. If a constant is added to the collection (or one is
+// the membership reads; the Topic usage read and then the Topic add are
+// the last two), named through the existing constants — no tool-name
+// literals and no count literal. If a constant is added to the collection (or one is
 // dropped) without updating this expectation, the set-equality assertion
 // fails, forcing the change to be deliberate.
 func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
@@ -74,7 +74,7 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 		queryToolName, annotateToolName, statusToolName,
 		posterListToolName, posterGetToolName, posterLookupToolName,
 		posterConversationsToolName, conversationMembersToolName,
-		topicUsageToolName,
+		topicUsageToolName, topicAddToolName,
 	}
 
 	if !equalStringSets(toolNames, expected) {
@@ -82,9 +82,10 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 			sorted(toolNames), sorted(expected))
 	}
 
-	// Topic tools are appended after every message and poster tool.
-	if last := toolNames[len(toolNames)-1]; last != topicUsageToolName {
-		t.Errorf("last tool is %q; the Topic tool %q must come last", last, topicUsageToolName)
+	// Topic tools are appended after every message and poster tool, add
+	// after usage.
+	if n := len(toolNames); toolNames[n-1] != topicAddToolName || toolNames[n-2] != topicUsageToolName {
+		t.Errorf("last two tools are %q; want %q then %q", toolNames[n-2:], topicUsageToolName, topicAddToolName)
 	}
 
 	// The constants must themselves be distinct — a collection built from

@@ -295,6 +295,10 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 			t.Errorf("Deps.TopicUsage invoked from a status-only test")
 			return core.TopicUsageResult{}, errStatusOnlyStubInvoked
 		},
+		TopicAdd: func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+			t.Errorf("Deps.TopicAdd invoked from a status-only test")
+			return core.TopicAddResult{}, errStatusOnlyStubInvoked
+		},
 	}
 	mcpSrv := mcp.New(0, mcpDeps)
 	mcpReady := make(chan struct{})

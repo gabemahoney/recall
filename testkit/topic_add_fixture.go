@@ -159,6 +159,32 @@ func TopicAddRepeated(size, times int) [][]byte {
 	return out
 }
 
+// TopicAddStream describes a generated input of many newline-free items,
+// far over the per-call limit, for a reader that repeats Pattern until Total
+// bytes (Items copies of it, separator included) have been produced.
+type TopicAddStream struct {
+	// Pattern is one item followed by its NUL separator.
+	Pattern []byte
+	// Items is how many copies of Pattern the input holds.
+	Items int64
+	// ItemSize is the size of one item, separator excluded.
+	ItemSize int
+	// Bytes is the input's full length: len(Pattern) * Items.
+	Bytes int64
+}
+
+// TopicAddLargeStream returns the large generated input: about 122 times the
+// per-call limit in valid items, so a streaming reader is counted to its true
+// total without any buffer holding it.
+func TopicAddLargeStream() TopicAddStream {
+	const (
+		itemSize = 1000
+		items    = 128 * 1024
+	)
+	pattern := append(bytes.Repeat([]byte{topicAddFiller}, itemSize), 0)
+	return TopicAddStream{Pattern: pattern, Items: items, ItemSize: itemSize, Bytes: int64(len(pattern)) * items}
+}
+
 // TopicAddSplitBytes returns parts valid items whose sizes sum to total.
 func TopicAddSplitBytes(total int64, parts int) [][]byte {
 	out := make([][]byte, parts)
@@ -588,4 +614,45 @@ func SeedTopicReadBoundSplit(tb testing.TB, s *store.Store, owner string, key st
 	}); err != nil {
 		tb.Fatalf("seed the split read-bound buckets: %v", err)
 	}
+}
+
+// TopicInputFileCase is one input-file content (a --values-file or standard
+// input) with the items SR-5.1's splitting rule gives it: split on U+0000,
+// one trailing U+0000 dropped, bytes exact.
+type TopicInputFileCase struct {
+	Name    string
+	Content []byte
+	// Items are the expected items, 0-based, in order.
+	Items []string
+	// WantText is the refusal an add of Items gets (an empty item, or none
+	// at all); empty when Items are distinct valid values that all store.
+	WantText string
+}
+
+// TopicInputFileCases lists the contents the splitting rule distinguishes:
+// empty, no U+0000, a trailing U+0000, a doubled U+0000, a single U+0000,
+// items with CR, LF and trailing whitespace kept, and a leading U+0000.
+func TopicInputFileCases() []TopicInputFileCase {
+	first, second, third := TopicAddValueFirst, TopicAddValueSecond, TopicAddValueThird
+	empty := func(i int64) string { return core.TopicValueError(i, core.TopicValueEmpty).Error() }
+	return []TopicInputFileCase{
+		{Name: "empty content", Content: []byte{}, Items: nil, WantText: core.ErrTopicValuesNoneGiven.Error()},
+		{Name: "no U+0000 is one item", Content: []byte(first), Items: []string{first}},
+		{Name: "a trailing U+0000 ends the last item", Content: []byte(first + "\x00"), Items: []string{first}},
+		{Name: "U+0000 separates items", Content: []byte(first + "\x00" + second + "\x00" + third), Items: []string{first, second, third}},
+		{Name: "a doubled U+0000 makes an empty item", Content: []byte(first + "\x00\x00"), Items: []string{first, ""}, WantText: empty(1)},
+		{Name: "a doubled U+0000 between items", Content: []byte(first + "\x00\x00" + second), Items: []string{first, "", second}, WantText: empty(1)},
+		{Name: "a single U+0000 is one empty item", Content: []byte("\x00"), Items: []string{""}, WantText: empty(0)},
+		{Name: "a leading U+0000 makes an empty first item", Content: []byte("\x00" + first), Items: []string{"", first}, WantText: empty(0)},
+		{Name: "CR, LF and trailing whitespace are kept", Content: []byte(first + "\r\n\x00" + second + " \t\n"), Items: []string{first + "\r\n", second + " \t\n"}},
+	}
+}
+
+// TopicAddedOutcomes returns n outcomes, each TopicOutcomeAdded.
+func TopicAddedOutcomes(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = core.TopicOutcomeAdded
+	}
+	return out
 }

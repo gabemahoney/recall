@@ -15,16 +15,16 @@ This document covers the Topic design shared by every Topic operation:
 how a call's caller becomes an owner (§1), how admin names the owner it
 acts on (§2), the error tiers and catalogue (§3), what a Topic call
 never consults (§4), the usage read (§5), the shared descriptions
-(§6), the CLI binding (§7) and the MCP binding (§8). Each section
-covers one concern; sections for Topic storage, writes, search and
+(§6), the CLI binding (§7), the MCP binding (§8) and staged writes and
+the owner lease (§9). Each section covers one concern; sections for Topic storage, writes, search and
 embedding join it as they are built. The embedder gate is documented in
 the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_add.go`,
-`topics_add_input.go`), `internal/store` (`topic_read.go`,
-`topic_add.go`, `topic_live.go`), `internal/config` (`topicsconfig.go`), the CLI
+`topics_add_input.go`, `topics_staged.go`), `internal/store` (`topic_read.go`,
+`topic_add.go`, `topic_lease.go`, `topic_live.go`), `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
 and serve's closure in `cmd/recall/serve.go`. Each file's header comment states its
 part of this design at code level.
@@ -350,9 +350,9 @@ constant, never retyped. Examples use placeholders only.
 
 ## 7. The CLI binding
 
-`recall topic` is a command group; `recall topic usage` is its one
-subcommand so far, and each later operation joins at its place in the
-unknown-subcommand text's order. The binding (`cmd/recall/topic.go`)
+`recall topic` is a command group with the subcommands `add` and `usage`,
+and each later operation joins at its place in the unknown-subcommand
+text's order. The binding (`cmd/recall/topic.go`)
 parses, calls core's state-directory forms and renders. It checks no
 identity, emptiness or well-formedness: every rule from tier 2 down is
 core's, so the CLI and MCP texts cannot differ. `recall topic` alone
@@ -372,10 +372,11 @@ error:
 6. core's tiers 3 to 5 and the operation (§1 to §3);
 7. render.
 
+`recall topic add` reads its `--values-file` between steps 3 and 4 (below).
 So with several faults at once the caller sees the earliest: a parse
 error, then an invalid `topics.yaml`, then an invalid `RECALL_QUERY_LOG`,
-then a database that cannot be read, then the caller-identity and
-targeting refusals. A refusal at any step leaves the state directory
+then an unreadable `--values-file`, then a database that cannot be read,
+then the caller-identity and targeting refusals. A refusal at any step leaves the state directory
 unchanged: the enforcement latch stays unset and no database is created
 (opening an existing one read-only may leave empty `-shm`/`-wal` files).
 
@@ -430,6 +431,33 @@ on stderr, ahead of any refusal, and admin stays disabled; stdout and the
 exit code are what they would be without it. A Topic call never writes
 the disabled-mode warning.
 
+### Add's value input
+
+`recall topic add <key> [<value>...]` feeds core's one value accumulator
+(`core.TopicValueInput`) with the positionals after the key, then the
+content of `--values-file <path>` (`-` is standard input). Positions are
+0-based over that combined list. Core's accumulator, not the binding,
+computes every value fact, so the CLI and MCP agree on the same bytes.
+
+- **Streaming.** The file is read in fixed-size chunks and handed to the
+  accumulator as it goes; the binding never holds the whole input, and the
+  accumulator retains nothing past the per-call limit, so memory does not
+  grow with the input. The total is still counted to the true size, so a
+  refusal past the limit names the real total.
+- **NUL splitting.** Items are separated by U+0000. One trailing U+0000 is
+  dropped, so empty content adds nothing, content with no U+0000 is one
+  item, and a lone U+0000 is one empty item (core refuses it by position).
+  A multi-byte rune cut by a chunk end is judged whole.
+- **The unreadable-file order.** A file that cannot be opened or read is
+  one fixed text, `topic add: --values-file: cannot read the input`: it
+  names the flag, never the path, whether the input was `-`, or any
+  content. It is reported after an invalid `topics.yaml` and an invalid
+  `RECALL_QUERY_LOG` and before tier 2, so a run with no readable input never
+  reaches the database. It carries no rejection class and writes no
+  invocation-log row, like every error from step 1 on.
+- **No signal handling.** The command installs no handler: an add killed
+  mid-way leaves its lease to expire (§9).
+
 ### Parse texts and rendering
 
 No Topic parse text holds an argv token. The group replaces pflag's prose
@@ -437,7 +465,7 @@ with fixed texts that name the command, the defined flag where one is
 involved, and the problem class: an unknown flag (with the hint that a
 value beginning with `-` goes after `--`), a flag that needs a value, an
 invalid flag value, and unparsable flags. A command's positional maximum
-(zero for `usage`) gives `<command>: too many arguments`. A stray name
+(zero for `usage`; `add` takes any number) gives `<command>: too many arguments`. A stray name
 under the group gives `topic: unknown subcommand (want one of: <names>)`,
 which lists the subcommands the group has, in the documented operation
 order, and never the name given, whether the parse otherwise succeeded or
@@ -445,8 +473,10 @@ met a flag error after the name. All of these are `cli_parse` rejections.
 
 Errors print as `recall: <text>` on stderr and exit 1, with nothing on
 stdout. Success prints the usage table (columns `USAGE`, `USED`, `LIMIT`;
-rows `topics`, `values`, `bytes`), or with `--json` `core.EncodeTopicResult`'s
-bytes plus one newline, the text `recall_topic_usage` returns.
+rows `topics`, `values`, `bytes`), or for add a `created: yes|no` line and a
+table (columns `POSITION`, `OUTCOME`, one row per call position), or with
+`--json` `core.EncodeTopicResult`'s bytes plus one newline, the text the
+matching MCP tool returns.
 
 ### Rejection records
 
@@ -458,7 +488,8 @@ beside the unknown-name rule it runs ahead of.
 
 ## 8. The MCP binding
 
-`recall_topic_usage` is the MCP tool for the usage read. The binding
+`recall_topic_usage` is the MCP tool for the usage read, and
+`recall_topic_add` the one for an add. The binding
 (`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
 the caller from the request header, calls the closure and renders. Like
 the CLI binding it checks no identity, emptiness or well-formedness:
@@ -468,13 +499,16 @@ every rule from tier 2 down is core's.
 
 The tool is registered through the canonical tool list (`toolNames`), the
 one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
-is appended after the message and poster tools. Its description is
+is appended after the message and poster tools, in operation order (usage,
+then add). Its description is
 core's usage description (§6), byte for byte, and its input schema is
 hand-written: an object with `additionalProperties: false` and the string
 properties `owner` and `intent`, types only (no required, enum, length or
-format), in documented order. The usage closure (`Deps.TopicUsage`) is
-required like every other closure, so an assembler that omits it fails at
-construction. The handler runs behind the same panic guard as every tool.
+format), in documented order. `recall_topic_add`'s description is core's add description, and its schema
+has `key` (string), `values` (array of strings), `owner` and `intent`
+(strings), in documented order and types only. The closures
+(`Deps.TopicUsage`, `Deps.TopicAdd`) are required like every other closure,
+so an assembler that omits one fails at construction. The handler runs behind the same panic guard as every tool.
 
 A call runs in this order: the schema check, the raw decode, the caller
 from the request header (never an argument, as for every tool), the
@@ -486,7 +520,11 @@ Every string argument is decoded from the raw argument bytes by a scanner
 in `topics.go`, without repair: invalid UTF-8 inside a string reaches core
 as received, an unpaired surrogate escape becomes its three generalized
 UTF-8 bytes, a valid surrogate pair and every other escape decode as
-usual, and U+FFFD is never introduced. A property is supplied whenever it
+usual, and U+FFFD is never introduced. An array of strings, `values`, is decoded the
+same way, element by element, in order: each element is exact bytes, and an
+element that is not a string is the wrong type, so no element is dropped or
+coerced. The elements feed the same accumulator the CLI feeds, so positions,
+the per-call limit and every value rule are core's. A property is supplied whenever it
 is present, the empty string included; absent, empty or `null` arguments
 are the empty object.
 
@@ -506,6 +544,7 @@ wrong type, then unknown properties in object order. The texts are fixed
 and name a property and a violation class, never a value:
 
 - `recall_topic_usage: invalid arguments: <property>: wrong type (want string)`
+  (for an array property, `want array of string`)
 - `recall_topic_usage: invalid arguments: "<property>": unknown property`
   (the name quoted, as it is a caller's spelling)
 - `recall_topic_usage: invalid arguments: arguments must be a JSON object`
@@ -529,6 +568,30 @@ renders as `database unavailable`, never with its own prose. A success is
 `core.EncodeTopicResult`'s bytes as the one text content, beside the same
 result as structured content.
 
+### The request-end tie
+
+go-sdk runs a tool call on a context detached from the HTTP request, so a
+dropped POST would not cancel it, and serve has no event store to resume a
+result written to a request that has ended. For the Topic write tools
+(`topicWriteToolNames` in `internal/mcp/requestend.go`, today
+`recall_topic_add`) serve therefore ties the call's context to the POST's
+own: the moment the request ends before the result is written, the call is
+cancelled and a staged add abandons its stage and releases its lease (§9).
+The mechanism has two halves. `trackRequestEnd` wraps serve's HTTP handler:
+it first deletes any `X-Recall-Request-End` header the client sent, then for
+a POST sets it to a fresh random token and records the request context under
+it until the handler returns. `cancelOnRequestEnd` wraps the Topic write
+handlers, reads the token from the request's header map and ties the call
+context to the recorded one. A client header can neither trigger nor suppress
+the tie. Every other tool, `recall_topic_usage` included, is untouched, and a
+call that arrives with no token (an in-memory transport) is not tied.
+
+The `recall mcp-stdio` bridge cancels its forwarded call when its client
+closes stdin, and a killed bridge drops its HTTP connection, which this tie
+notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`) after
+serve dies mid-call: the earlier attempt may or may not have taken effect, so
+its caller gets the bridge's unavailable tool error. Reads keep the one retry.
+
 ### Classification and the snapshot
 
 Serve classifies MCP callers against the deployment and admin secret it
@@ -541,8 +604,8 @@ same state; the difference is when a change is seen.
 
 ### Availability
 
-Serve builds the closure (`buildTopicUsageClosure`, beside the query
-closure) with the store, the start-time deployment, the Topics snapshot
+Serve builds each Topic closure (`buildTopicUsageClosure` and
+`buildTopicAddClosure`, beside the query closure) with the store, the start-time deployment, the Topics snapshot
 and the database probe, and nothing else. It never attaches the message
 availability gate, the ingest gate or the embedder gate (§4). With the
 database probe down every Topic call gets exactly `database unavailable`;
@@ -552,7 +615,122 @@ chunker or a missing ingest source says nothing about whether a bot's
 Topics can be read, and refusing on one would take away a read that is
 safe. The probe is the one signal that the read cannot be answered.
 
-## 9. How it is verified
+## 9. Staged writes and the owner lease
+
+A write too big for one transaction is staged. Staging keeps every
+transaction inside the row budget and the write-lock hold, and keeps a
+large write invisible until it is whole. The code is
+[`internal/core/topics_staged.go`](../../internal/core/topics_staged.go) (the
+flow and the renewal routine),
+[`internal/store/topic_add.go`](../../internal/store/topic_add.go) (the steps)
+and [`internal/store/topic_lease.go`](../../internal/store/topic_lease.go)
+(the lease); their comments hold the code-level facts, and this section holds
+the design. Add is the only staged operation so far.
+
+### The four steps
+
+1. **Lease.** The call takes its owner's write lease and records a stage.
+2. **Checks.** Every database-dependent check (tiers 7 and 9) runs under the
+   lease, on facts read in read snapshots, each within the read bounds. The
+   checks are the same function the single-transaction add runs, so the
+   verdict, text and position are identical.
+3. **Staging.** The new values are written in spaced batches, each within the
+   row budget, each renewing the lease. They carry the stage's id, so the
+   shared liveness definition keeps them invisible, and a created Topic is
+   written in state `staged`.
+4. **Publish.** One small spaced transaction is the visible commit: it makes
+   a created Topic live and applies the Topic's counts and the owner's usage
+   from deltas recorded on the stage, without reading a value, and clears the
+   lease.
+
+No cap usage is reserved. The lease makes one owner's writes serial, so the
+facts the checks read still hold at publish. Reads of the owner's Topics see
+nothing of the stage until the publish commits, then all of it at once.
+
+### When an add is staged
+
+An add runs staged when it carries more than 500 distinct values, or when its
+single-transaction attempt rolls back because its by-bytes reads would pass the
+read bound (`store.ErrTopicMustStage`). Tier 5 and the per-call limit have
+passed before the choice. The caller cannot tell which side fell where:
+results, outcomes, positions and errors, and their order, are identical.
+The 500-value threshold is the row budget (1,000) over the two rows a value
+costs.
+
+A known limit: one value's hash bucket is read whole under the 1,000-entry read
+bound, and the by-bytes lookup reads every row stored under the Topic with that
+hash, live or not. A bucket passes the bound by deliberate 64-bit hash
+collisions, or by more than 1,000 not-yet-cleaned rows of the same bytes left by
+abandoned stages. That add fails with `database unavailable`. Supporting it
+would mean reading the bucket in pages across snapshots under the lease.
+
+### The owner lease
+
+The owner record holds at most one lease holder, its stage and the expiry of
+the holder's claim. Leases are per owner: every statement applies one owner's
+internal number, and none reads another owner's lease, so other owners never
+wait.
+
+- **Period and renewal.** A lease lasts 30 seconds after its last renewal.
+  The holder renews at least every third of the period, from its own
+  goroutine started when the lease is taken until just before the publish, so
+  the lease survives a long checks step and any hold before publish; every
+  staging batch renews it as well. The routine recovers its own panics; a panic
+  or a failed renewal fails the call. It is stopped, and waited for, before the
+  publish, so it cannot renew a lease the publish cleared.
+- **Confirmation.** Each holder transaction first confirms that the lease is
+  still its own and unexpired and that its stage is still staging. A holder
+  that finds otherwise has lost its lease and fails with `database unavailable`
+  (tier 2), with nothing it staged visible.
+- **Waiting.** Every Topic write of an owner checks the owner's lease inside
+  its own transaction. When another stage holds an unexpired lease the write
+  rolls back having changed nothing, and then waits holding no transaction: it
+  re-reads the lease in a read snapshot every 100 ms and runs again once the
+  lease is free or expired. There is no time limit; only the call's context
+  ends the wait, with nothing written. Reads never take part and never wait,
+  and neither does any other owner's write. The wait follows the store's clock
+  and sleep, so an in-process test drives it with a fake clock.
+- **Abandonment.** A write that finds an expired lease abandons it in its own
+  transaction and proceeds: it records the stage abandoned, deletes a created
+  staged Topic's key rows (so its key is free) and records that Topic deleted,
+  and clears the lease. The stage's value rows stay, without effect: they are
+  never live and never counted. No write depends on a sweep to find an expired lease; a serve-side
+  sweep of expired leases is not part of this design yet.
+- **Release.** A refusal, a failure, or a caller that goes away abandons the
+  stage the same way and releases the lease at once, on a short context
+  detached from the call's own. "The caller goes away" is the call's context
+  being cancelled: an MCP call cancelled, a session closed, serve shutting
+  down, or the call's HTTP request ending before its result is written (§8,
+  The request-end tie). A killed one-shot CLI process is not seen; its lease
+  expires instead.
+- **Crash.** A crash before the publish leaves nothing visible, and the lease
+  holds the owner's writes until it expires, about 30 seconds after the last
+  renewal; then the owner's next write abandons it. A crash after the publish
+  leaves everything visible.
+
+### The clock
+
+Expiry times are wall-clock milliseconds on the store's clock, comparable
+across processes: whichever process looks judges the lease. A lease is expired
+when its expiry is at or before now, or more than two lease periods after now.
+The second rule is for a clock stepped back: a holder that recorded its expiry
+on a clock later set back would otherwise hold the lease for as long as the
+step, so an expiry further ahead than any renewal could have set it counts as
+expired. A clock stepped forward can only fail a holder (its lease reads as
+expired and the owner's next write abandons it), and the old holder's next
+transaction then finds its lease gone.
+
+### Test seams
+
+`RECALL_TOPIC_LEASE_TTL_MS` replaces the lease period, and with it the renewal
+interval, so a test can expire a lease in milliseconds.
+`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; a staged add that has staged
+everything holds before its publish, renewing its lease, until the file exists,
+its call ends or the lease is lost, so a test can observe a written, unpublished
+stage. Both are read where the add runs and are documented for operators in
+[setup.md](../operator/setup.md#test-seams).
+
+## 10. How it is verified
 
 - **`internal/core/topics_identity_test.go`**: every SR-1.1 deployment
   state against the whole caller roster (`testkit.CallerRosterEntry`'s
@@ -569,29 +747,45 @@ safe. The probe is the one signal that the read cannot be answered.
   never refusing usage, and the state-directory form reading only.
 - **`internal/core/topics_describe_test.go`**: the descriptions and
   group help.
+- **`internal/core/topics_input_test.go`**, **`topics_input_internal_test.go`**:
+  the value accumulator, which both surfaces feed: chunk splits and whole
+  items give the same facts, positions and the per-call limit counted to the
+  true total, and nothing retained past the limit.
+- **`internal/core/topics_staging_test.go`**: the staged add in core: the
+  threshold being invisible, refusals under the lease, a paused stage that
+  reads never wait for, the owner's other write waiting while another owner
+  never does, renewal through a long hold, a lost lease, and cancellation
+  releasing the lease at once.
+- **`internal/store/topics_test.go`**, **`topic_lease_test.go`**,
+  **`topic_live_test.go`**: the store's staging, publish and lease primitives,
+  waiting, abandonment and the clock rules, and the liveness of staged rows.
 - **`internal/store/topic_read_test.go`**: owner scoping, the usage
   statement's plan, the one snapshot, the read-only form against an
   absent, pre-015 and unreadable database, and that errors never hold
   the owner.
 
-- **`cmd/recall/topic_test.go`**: the table and `--json` renderings, the
+- **`cmd/recall/topic_test.go`**: add's positionals, `--values-file` and
+  standard input, NUL splitting and the add table; the table and `--json` renderings, the
   errors on stderr with nothing on stdout, the fixed parse texts, the
   group help and the absent disabled-mode warning.
 - **`cmd/recall/topic_order_test.go`**: the pre-tier-2 order (the first
-  error wins), that an edit to `topics.yaml` shows on the next call, and
+  error wins, an unreadable `--values-file` included), that an edit to `topics.yaml` shows on the next call, and
   the state directory's effects (latch unset, no database created).
 - **`cmd/recall/rejection_topic_test.go`**: the Topic keep-rule's rows
   for tier-1 rejections and that later errors and successes write none.
 - **`cmd/recall/secrets_readers_test.go`**: the Topic commands as secrets
   readers in a connector deployment and under a config error, and as
   non-readers in open mode.
+- **`internal/mcp/topics_add_test.go`**: `recall_topic_add`'s schema and
+  description, the array-of-strings decoding byte for byte, the wrong-type
+  text for `values`, success JSON, and the caller header over HTTP.
 - **`internal/mcp/topics_schema_test.go`** and the `internal/mcp`
   registration, enforcement, recording and panic tests: the advertised
   schema and description, the schema texts and their choice order, the
   raw decoding byte for byte, bare rendering, the redacted `mcp_schema`
   rows and the absent `mcp_handler` rows, the tool list's order and the
   panic guard.
-- **`cmd/recall/serve_topic_closure_test.go`**: serve's closure over a
+- **`cmd/recall/serve_topic_closure_test.go`**: serve's closures over a
   real store with only the database probe bound, and the stdio bridge's
   tool list in `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
@@ -611,6 +805,9 @@ safe. The probe is the one signal that the read cannot be answered.
   refusal row, the stdio dispatch and the never-exposed sweep.
 - **`testkit/topicrunner_test.go`**: the Topic runners' MCP argument
   mapping and the cross-surface equivalence check.
+- **`testkit/topic_launch.go`**: every Topic process testkit launches writes
+  `RECALL_TOPIC_TX_LOG`, and the launching test's cleanup checks the merged
+  record against the row budget, the vector limits and the 150 ms spacing.
 
 Usage figures are set in tests by `testkit`'s usage-only owner seed
 (`testkit/topic_usage_seed.go`), which writes an owner record's

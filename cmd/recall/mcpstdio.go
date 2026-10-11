@@ -144,11 +144,18 @@ package main
 //
 // A tools/call made with no attached session asks the loop to dial now
 // and waits at most upstreamCallDialWait for that attempt. A call that
-// fails at the connection level is retried once on a fresh session. A
-// call can therefore run twice when the resident process dies mid-call;
-// every recall tool is a read or the idempotent annotate, so the only
-// effect is one more query_log row. When no session can be had, the
-// call returns a tool result with IsError set whose text begins
+// fails at the connection level is retried once on a fresh session, except
+// a Topic write (mcp.IsTopicWriteTool: today recall_topic_add), which is
+// never retried. A read can therefore run twice when the resident process
+// dies mid-call, and so can the idempotent annotate; the only effect is
+// one more query_log row. A Topic write is not idempotent in its result:
+// if serve died after publishing the add, a retry would find the values
+// already present and report created: no and already_present for values
+// the first run added, so the caller could not tell from that result that
+// its own call added them. Its caller gets the unavailable error instead,
+// and the session is still dropped so the next call redials. When no
+// session can be had, and for a Topic write that failed mid-call, the call
+// returns a tool result with IsError set whose text begins
 // upstreamUnavailableText and names the endpoint. It
 // is a tool error rather than a JSON-RPC error so that the model sees
 // it and can call again — the convention the recall tools follow for
@@ -820,8 +827,9 @@ func (u *upstream) acquire(ctx context.Context) *upstreamConn {
 // forwarded, and the check runs before any session is acquired, so it
 // starts no dial, waits for none and never reaches the resident process.
 // A call that fails at the connection level drops the session and is
-// retried once on a fresh one. With no session to be had it returns the
-// upstreamUnavailableText tool error. Only the caller's own cancellation
+// retried once on a fresh one, except a Topic write, which is not retried
+// and returns the upstreamUnavailableText tool error at once. With no
+// session to be had it returns that tool error too. Only the caller's own cancellation
 // returns any other error.
 func (u *upstream) callTool(ctx context.Context, name string, args json.RawMessage) (*sdk.CallToolResult, error) {
 	// A measure that cannot be taken (arguments the SDK cannot encode)
@@ -852,6 +860,11 @@ func (u *upstream) callTool(ctx context.Context, name string, args json.RawMessa
 		}
 		u.drop(conn, err)
 		cause = err
+		if mcp.IsTopicWriteTool(name) {
+			// Never run a Topic write twice: the first run may have
+			// published (see the file comment).
+			break
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

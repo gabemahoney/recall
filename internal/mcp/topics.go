@@ -31,11 +31,10 @@ package mcp
 // programmer error and never produces caller-visible text holding
 // argument bytes.
 //
-// Array-of-string properties (values, aliases and the like) arrive with
-// the first operation that takes them: topicKindArray members are
-// scanned and skipped today, and their elements are decoded by a
-// decodeTopicStrings step that joins this file then, using the same
-// string decoder.
+// An array-of-string property (values, and the like) is decoded the same
+// way, element by element, with the same string decoder: its elements
+// keep their order, and an element is exact bytes, unrepaired. An array
+// holding an element that is not a string is the wrong type.
 //
 // # The Topic schema mode
 //
@@ -104,6 +103,31 @@ const topicUsageInputSchema = `{
   }
 }`
 
+// TopicAddFunc is the Topic add closure the assembler binds
+// (cmd/recall/serve.go): core.TopicAdd over the open store with serve's
+// start-time deployment, admin secret and Topics config, and only the
+// database probe. It returns the add result, or a *core.TopicError of the
+// earliest tier that applies. It carries no availability or ingest gate,
+// and the call's context reaches core unchanged.
+type TopicAddFunc func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error)
+
+// topicAddToolName is the wire name of the Topic add tool.
+const topicAddToolName = "recall_topic_add"
+
+// topicAddInputSchema is recall_topic_add's hand-written schema: types
+// only, no required, enum, length or format (SR-14.3). The properties are
+// in documented order.
+const topicAddInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "key":    {"type": "string"},
+    "values": {"type": "array", "items": {"type": "string"}},
+    "owner":  {"type": "string"},
+    "intent": {"type": "string"}
+  }
+}`
+
 // topicKind is the JSON type of an argument member's value.
 type topicKind string
 
@@ -121,13 +145,32 @@ const (
 type topicProperty struct {
 	name string
 	kind topicKind
+	// elem is the element type of an array property ("" for any other).
+	elem topicKind
+}
+
+// want is the type named in a wrong-type violation.
+func (p topicProperty) want() string {
+	if p.elem != "" {
+		return string(p.kind) + " of " + string(p.elem)
+	}
+	return string(p.kind)
 }
 
 // topicUsageProperties are recall_topic_usage's properties in documented
 // order (SR-5.1). mustResolveTopicSchema checks them against the schema.
 var topicUsageProperties = []topicProperty{
-	{"owner", topicKindString},
-	{"intent", topicKindString},
+	{name: "owner", kind: topicKindString},
+	{name: "intent", kind: topicKindString},
+}
+
+// topicAddProperties are recall_topic_add's properties in documented
+// order (SR-5.1).
+var topicAddProperties = []topicProperty{
+	{name: "key", kind: topicKindString},
+	{name: "values", kind: topicKindArray, elem: topicKindString},
+	{name: "owner", kind: topicKindString},
+	{name: "intent", kind: topicKindString},
 }
 
 // topicMember is one member of an argument object, in object order.
@@ -137,6 +180,11 @@ type topicMember struct {
 	// str is the exact decoded bytes of a string value (see the file
 	// comment); nil for any other kind.
 	str []byte
+	// items are the exact decoded bytes of an array's elements, in order;
+	// nil for any other kind. badItems reports an element that is not a
+	// string.
+	items    [][]byte
+	badItems bool
 }
 
 // topicArgs is a decoded Topic argument object.
@@ -177,6 +225,22 @@ func (a topicArgs) str(name string) (string, bool) {
 	for _, m := range a.members {
 		if string(m.name) == name && m.kind == topicKindString {
 			out, found = string(m.str), true
+		}
+	}
+	return out, found
+}
+
+// strs returns an array-of-string property's exact decoded elements, in
+// order, and whether it was supplied as an array of strings (an empty
+// array included). A repeated property takes its last occurrence.
+func (a topicArgs) strs(name string) ([][]byte, bool) {
+	var (
+		out   [][]byte
+		found bool
+	)
+	for _, m := range a.members {
+		if string(m.name) == name && m.kind == topicKindArray && !m.badItems {
+			out, found = m.items, true
 		}
 	}
 	return out, found
@@ -258,7 +322,7 @@ func (s *topicScanner) value() (topicMember, bool) {
 	case c == '{':
 		return topicMember{kind: topicKindObject}, s.skipContainer('{', '}')
 	case c == '[':
-		return topicMember{kind: topicKindArray}, s.skipContainer('[', ']')
+		return s.array()
 	case c == 't':
 		return topicMember{kind: topicKindBoolean}, s.literal("true")
 	case c == 'f':
@@ -273,6 +337,42 @@ func (s *topicScanner) value() (topicMember, bool) {
 		return topicMember{kind: topicKindNumber}, s.i > start
 	}
 	return topicMember{}, false
+}
+
+// array reads one JSON array at the cursor, decoding the elements that
+// are strings and noting any that is not.
+func (s *topicScanner) array() (topicMember, bool) {
+	m := topicMember{kind: topicKindArray, items: [][]byte{}}
+	s.i++ // the '['
+	s.space()
+	if s.i < len(s.b) && s.b[s.i] == ']' {
+		s.i++
+		return m, true
+	}
+	for {
+		e, ok := s.value()
+		if !ok {
+			return topicMember{}, false
+		}
+		if e.kind == topicKindString {
+			m.items = append(m.items, e.str)
+		} else {
+			m.badItems = true
+		}
+		s.space()
+		if s.i >= len(s.b) {
+			return topicMember{}, false
+		}
+		switch s.b[s.i] {
+		case ',':
+			s.i++
+		case ']':
+			s.i++
+			return m, true
+		default:
+			return topicMember{}, false
+		}
+	}
 }
 
 func (s *topicScanner) literal(lit string) bool {
@@ -401,8 +501,11 @@ func (s *topicScanner) hex4() (rune, bool) {
 func mustResolveTopicSchema(toolName, schema string, props []topicProperty) schemaValidator {
 	v := mustResolveSchema(toolName, schema)
 	var decl struct {
-		Properties           map[string]struct{ Type string } `json:"properties"`
-		AdditionalProperties *bool                            `json:"additionalProperties"`
+		Properties map[string]struct {
+			Type  string
+			Items struct{ Type string }
+		} `json:"properties"`
+		AdditionalProperties *bool `json:"additionalProperties"`
 	}
 	if err := json.Unmarshal([]byte(schema), &decl); err != nil {
 		panic(fmt.Sprintf("mcp: %s input schema: %v", toolName, err))
@@ -411,7 +514,7 @@ func mustResolveTopicSchema(toolName, schema string, props []topicProperty) sche
 		panic(fmt.Sprintf("mcp: %s input schema disagrees with its Topic property list", toolName))
 	}
 	for _, p := range props {
-		if d, ok := decl.Properties[p.name]; !ok || d.Type != string(p.kind) {
+		if d, ok := decl.Properties[p.name]; !ok || d.Type != string(p.kind) || (p.elem != "" && d.Items.Type != string(p.elem)) {
 			panic(fmt.Sprintf("mcp: %s input schema disagrees with its Topic property list", toolName))
 		}
 	}
@@ -436,14 +539,17 @@ func (v schemaValidator) validateTopic(args json.RawMessage, reject func(rawArgs
 		return reject(redactedTopicRow(nil, false), text(topicNotObjectText))
 	}
 	for _, p := range v.topic {
-		var got topicKind
+		var (
+			got topicKind
+			bad bool
+		)
 		for _, m := range decoded.members {
 			if string(m.name) == p.name {
-				got = m.kind
+				got, bad = m.kind, m.badItems
 			}
 		}
-		if got != "" && got != p.kind {
-			return reject(redactedTopicRow(decoded.members, true), text(fmt.Sprintf("%s: wrong type (want %s)", p.name, p.kind)))
+		if got != "" && got != p.kind || bad {
+			return reject(redactedTopicRow(decoded.members, true), text(fmt.Sprintf("%s: wrong type (want %s)", p.name, p.want())))
 		}
 	}
 	for _, m := range decoded.members {
@@ -508,7 +614,36 @@ func handleTopicUsage(ctx context.Context, req *sdk.CallToolRequest, fn TopicUsa
 	if err != nil {
 		return renderTopicError(err), nil
 	}
-	return renderTopicResult(res)
+	return renderTopicResult(topicUsageToolName, res)
+}
+
+// handleTopicAdd serves one recall_topic_add call: raw decoding of key,
+// values, owner and intent with their supplied flags, the caller from the
+// request header, the closure with the call's context unchanged, then
+// render. The values feed core's accumulator in order, so positions and
+// every value rule are core's. The Topic schema check has already
+// accepted the payload's shape.
+func handleTopicAdd(ctx context.Context, req *sdk.CallToolRequest, fn TopicAddFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		// Unreachable after the schema check; never echo arguments.
+		return toolError(topicAddToolName + ": " + internalErrorText), nil
+	}
+	areq := core.TopicAddRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	areq.Key, areq.KeySupplied = args.str("key")
+	areq.Owner, areq.OwnerSupplied = args.str("owner")
+	areq.Intent, areq.IntentSupplied = args.str("intent")
+	items, _ := args.strs("values")
+	areq.Values = &core.TopicValueInput{}
+	for _, it := range items {
+		areq.Values.AddItem(it)
+	}
+
+	res, err := fn(ctx, areq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicAddToolName, res)
 }
 
 // renderTopicError renders a closure error: a Topic error as its bare
@@ -523,10 +658,10 @@ func renderTopicError(err error) *sdk.CallToolResult {
 
 // renderTopicResult marshals a Topic result once, through core's encoder,
 // and attaches it as structured content and as the one TextContent.
-func renderTopicResult(res core.TopicResult) (*sdk.CallToolResult, error) {
+func renderTopicResult(toolName string, res core.TopicResult) (*sdk.CallToolResult, error) {
 	buf, err := core.EncodeTopicResult(res)
 	if err != nil {
-		return toolError(topicUsageToolName + ": " + internalErrorText), nil
+		return toolError(toolName + ": " + internalErrorText), nil
 	}
 	return &sdk.CallToolResult{
 		Content: []sdk.Content{

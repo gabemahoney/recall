@@ -74,18 +74,19 @@ package store
 // The visible commit first checks the owner's write lease in its own
 // transaction (checkTopicLeaseRec): while another stage holds an unexpired
 // one it rolls back, changed nothing, with ErrTopicLeaseHeld, and
-// AddTopicValues, through RetryTopicWrite (topic_lease.go, "Waiting"), polls
-// the lease in read snapshots every 100 ms with no time limit and runs the
-// commit again against the state the publish left; an expired lease is
-// abandoned in the commit's own transaction and the commit proceeds.
+// AddTopicValues waits through RetryTopicWrite (topic_lease.go) and runs the
+// commit again; an expired lease is abandoned in the commit's own
+// transaction. The rules are docs/architecture/topics.md, "Staged writes and
+// the owner lease".
 //
 // # The staged add
 //
-// An add of more than TopicInlineAddValues distinct values, or one whose
-// visible commit reports ErrTopicMustStage, runs as a StagedTopicAdd on the
-// owner's lease (SR-8.3), in four steps, none of which refuses a call
-// (SR-7.5) and none of which changes a read, count or check before publish
-// (SR-2.5):
+// Design: docs/architecture/topics.md, "Staged writes and the owner lease". An
+// add of more than
+// TopicInlineAddValues distinct values, or one whose visible commit reports
+// ErrTopicMustStage, runs as a StagedTopicAdd on the owner's lease (SR-8.3),
+// in four steps, none of which refuses a call (SR-7.5) and none of which
+// changes a read, count or check before publish (SR-2.5):
 //
 //  1. BeginStagedTopicAdd takes the lease (TakeTopicLease, a spaced lease
 //     batch), waiting through RetryTopicWrite while it is held, and records
@@ -122,7 +123,7 @@ package store
 // A refusal, a failure or a caller that went away ends in Release: the stage
 // is abandoned as an expired lease is, a created staged Topic loses its key
 // row and is recorded deleted, and the lease is cleared. The stage's value
-// rows stay without effect until clean-up. A crash before publish leaves the
+// rows stay, without effect (never live, never counted). A crash before publish leaves the
 // lease to expire; a crash after leaves everything visible.
 //
 // # Errors

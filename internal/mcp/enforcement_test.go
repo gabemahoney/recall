@@ -109,9 +109,12 @@ type enforcementDeps struct {
 	posterConversationsCalls int
 	conversationMembersCalls int
 	topicUsageCalls          int
+	topicAddCalls            int
 
 	topicUsageReqs          []core.TopicRequest
 	topicUsage              TopicUsageFunc
+	topicAddReqs            []core.TopicAddRequest
+	topicAdd                TopicAddFunc
 	posterListReqs          []core.PosterListRequest
 	posterGetIDs            []string
 	posterLookupReqs        []core.PosterLookupRequest
@@ -131,14 +134,14 @@ type enforcementDeps struct {
 // tool: a schema- or handler-boundary rejection must leave it at zero.
 func (d *enforcementDeps) coreCalls() int {
 	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
-		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls
+		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls + d.topicAddCalls
 }
 
 // describeCoreCalls names every closure counter, for failure messages.
 func (d *enforcementDeps) describeCoreCalls() string {
-	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d",
+	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d",
 		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls,
-		d.posterConversationsCalls, d.conversationMembersCalls, d.topicUsageCalls)
+		d.posterConversationsCalls, d.conversationMembersCalls, d.topicUsageCalls, d.topicAddCalls)
 }
 
 // baseDeps builds the always-non-nil handler closures shared by both the
@@ -210,6 +213,14 @@ func (d *enforcementDeps) baseDeps() Deps {
 				return d.topicUsage(ctx, req)
 			}
 			return core.TopicUsageResult{}, nil
+		},
+		TopicAdd: func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error) {
+			d.topicAddCalls++
+			d.topicAddReqs = append(d.topicAddReqs, req)
+			if d.topicAdd != nil {
+				return d.topicAdd(ctx, req)
+			}
+			return core.TopicAddResult{}, nil
 		},
 	}
 }
@@ -491,6 +502,36 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 			args:     map[string]any{"intent": true},
 			property: "intent",
 		},
+		{
+			name:     "recall_topic_add/unknown-property",
+			tool:     topicAddToolName,
+			args:     map[string]any{"key": "k", "bogus": true},
+			property: "bogus",
+		},
+		{
+			name:     "recall_topic_add/identity-argument",
+			tool:     topicAddToolName,
+			args:     map[string]any{"key": "k", "caller": mcpTestPosterIDOther},
+			property: "caller",
+		},
+		{
+			name:     "recall_topic_add/key-number",
+			tool:     topicAddToolName,
+			args:     map[string]any{"key": 7},
+			property: "key",
+		},
+		{
+			name:     "recall_topic_add/values-string",
+			tool:     topicAddToolName,
+			args:     map[string]any{"key": "k", "values": "v"},
+			property: "values",
+		},
+		{
+			name:     "recall_topic_add/values-element-number",
+			tool:     topicAddToolName,
+			args:     map[string]any{"key": "k", "values": []any{"a", 1}},
+			property: "values",
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -630,6 +671,34 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 			if rec.topicUsageCalls != 1 || rec.coreCalls() != 1 {
 				t.Fatalf("TopicUsageFunc invoked %d times on a valid call (all closures: %s); want exactly its own, once",
 					rec.topicUsageCalls, rec.describeCoreCalls())
+			}
+		})
+	}
+
+	// The schema accepts every shape of a valid-typed call, an empty
+	// values array and an absent key included: those are the closure's
+	// tiered refusals, never the schema's.
+	topicAdd := []struct {
+		name string
+		args map[string]any
+	}{
+		{"recall_topic_add/absent-arguments", nil},
+		{"recall_topic_add/empty-object", map[string]any{}},
+		{"recall_topic_add/key-only", map[string]any{"key": "k"}},
+		{"recall_topic_add/empty-values-array", map[string]any{"key": "k", "values": []any{}}},
+		{"recall_topic_add/every-parameter", map[string]any{"key": "k", "values": []any{"a", "b"}, "owner": mcpTestPosterID, "intent": "add"}},
+		{"recall_topic_add/empty-strings-are-valid", map[string]any{"key": "", "values": []any{""}, "owner": "", "intent": ""}},
+	}
+	for _, tc := range topicAdd {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			res := callTool(t, session, topicAddToolName, tc.args)
+			if res.IsError {
+				t.Fatalf("valid recall_topic_add must reach the closure and succeed; got IsError=true payload=%s", textOfResult(res))
+			}
+			if rec.topicAddCalls != 1 || rec.coreCalls() != 1 {
+				t.Fatalf("TopicAddFunc invoked %d times on a valid call (all closures: %s); want exactly its own, once",
+					rec.topicAddCalls, rec.describeCoreCalls())
 			}
 		})
 	}
