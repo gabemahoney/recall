@@ -37,7 +37,8 @@ package testkit
 // then the caller
 // block, such as caller.visible_conversations, and the conversation rows
 // down to one row's column, named by its reference, such as
-// conversations[ref=work:C0EXAMPLE01].snapshot.age_seconds)
+// conversations[ref=work:C0EXAMPLE01].snapshot.age_seconds; then the Topic
+// block, compared exactly, such as topics.values_used)
 // — the SR-10.2
 // acceptance rule "reports which surface diverged" answered concretely.
 //
@@ -258,7 +259,7 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 // Field-identical semantics: reflect.DeepEqual over the two structs
 // (Query, Ingest, QueryModesServed, Upgrade, Supervisor, Mode,
 // ModeWarnings, ConfigProblem, AdminSecret, Connectors, Caller,
-// Conversations), after
+// Conversations, Topics), after
 // the now-relative row values (lag, snapshot age) within
 // StatusAgeTolerance of the baseline's are taken as the baseline's. The
 // diff walker below refines a DeepEqual=false verdict into the first
@@ -270,7 +271,9 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 // "supervisor.children[0].device.mig_device_index"), inside the
 // config problem (for example "config_problem.key"), and down to one
 // conversation row's column, named by the row's reference (for example
-// "conversations[ref=work:C0EXAMPLE01].stored_count") — so the
+// "conversations[ref=work:C0EXAMPLE01].stored_count"), and the Topic
+// block (compared exactly, with no tolerance; for example
+// "topics.not_yet_searchable") — so the
 // diagnostic tells the operator exactly what to fix.
 func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 	if len(statuses) == 0 {
@@ -317,7 +320,7 @@ type statusDiff struct {
 // firstStatusDiff walks the availability.Status shape in JSON
 // serialization order (query, ingest, query_modes_served, upgrade, supervisor, mode,
 // mode_warnings, config_problem, admin_secret, connectors, caller,
-// conversations) and returns the first diverging field. Optional
+// conversations, topics) and returns the first diverging field. Optional
 // sub-objects are checked for presence before their fields; a presence
 // difference reports "nil" / "present". A withheld upgrade count reads
 // "withheld"; a null value reads "null".
@@ -353,6 +356,9 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 	}
 	if w.presence(StatusFieldConversations, a.Conversations != nil, b.Conversations != nil) {
 		w.conversations(StatusFieldConversations, a.Conversations, b.Conversations)
+	}
+	if w.presence(StatusFieldTopics, a.Topics != nil, b.Topics != nil) {
+		w.topics(StatusFieldTopics, a.Topics, b.Topics)
 	}
 	if w.found != nil {
 		return *w.found
@@ -514,6 +520,44 @@ func (w *statusDiffWalker) requestCounts(path string, a, b []availability.Connec
 		p := fmt.Sprintf("%s[%s=%s].", path, RequestCountFieldMethod, a[i].Method)
 		w.str(p+RequestCountFieldLast60Minutes, fmt.Sprint(a[i].Last60Minutes), fmt.Sprint(b[i].Last60Minutes))
 		w.str(p+RequestCountFieldBusiestMinute, fmt.Sprint(a[i].BusiestMinute), fmt.Sprint(b[i].BusiestMinute))
+	}
+}
+
+// topics walks the Topic block, compared exactly (no age tolerance): the
+// block's form first (an owner shape against an admin shape, or a block
+// holding neither, is a difference at the block's own path), then each
+// figure of the shared form by its JSON path, in SR-12's order (for
+// example "topics.not_yet_searchable").
+func (w *statusDiffWalker) topics(path string, a, b *availability.TopicsStatus) {
+	form := func(t *availability.TopicsStatus) string {
+		switch {
+		case t.Owner != nil && t.Admin == nil:
+			return "owner"
+		case t.Admin != nil && t.Owner == nil:
+			return "admin"
+		case t.Owner == nil:
+			return "empty"
+		}
+		return "both"
+	}
+	w.str(path, form(a), form(b))
+	if w.found != nil {
+		return
+	}
+	p := path + "."
+	if a.Owner != nil {
+		x, y := a.Owner, b.Owner
+		w.str(p+TopicsFieldTopicsUsed, fmt.Sprint(x.TopicsUsed), fmt.Sprint(y.TopicsUsed))
+		w.str(p+TopicsFieldValuesUsed, fmt.Sprint(x.ValuesUsed), fmt.Sprint(y.ValuesUsed))
+		w.str(p+TopicsFieldBytesUsed, fmt.Sprint(x.BytesUsed), fmt.Sprint(y.BytesUsed))
+		w.str(p+TopicsFieldNotYetSearchable, fmt.Sprint(x.NotYetSearchable), fmt.Sprint(y.NotYetSearchable))
+		w.str(p+TopicsFieldAwaitingReembed, fmt.Sprint(x.AwaitingReembed), fmt.Sprint(y.AwaitingReembed))
+	}
+	if a.Admin != nil {
+		x, y := a.Admin, b.Admin
+		w.str(p+TopicsFieldPending, fmt.Sprint(x.Pending), fmt.Sprint(y.Pending))
+		w.str(p+TopicsFieldFailed, fmt.Sprint(x.Failed), fmt.Sprint(y.Failed))
+		w.str(p+TopicsFieldAwaitingReembed, fmt.Sprint(x.AwaitingReembed), fmt.Sprint(y.AwaitingReembed))
 	}
 }
 

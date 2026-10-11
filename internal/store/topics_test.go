@@ -34,6 +34,13 @@ package store_test
 // failure mapping, cancellation, renewal) is internal/core's
 // topics_staging_test.go.
 //
+// Epic 12 adds the status counts (topic_status.go) at the end of this file:
+// the owner and admin figures, scoping, a read-only store, only live values
+// counted (against an oracle restating the liveness rule), the current model
+// and recorded vectors, staged and abandoned stages, and the time of the
+// reads at a large seeded size. The failed and awaiting predicates have no
+// behavioural proof here: they move to Epics 15b and 18.
+//
 // Not here: the schema (schema_test.go), statement plans
 // (schema_plan_test.go), the owner usage read (topic_read_test.go), the
 // operations' index rows and the transaction-record check of later
@@ -52,6 +59,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -64,6 +72,7 @@ import (
 
 	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -4233,5 +4242,519 @@ func TestTopicRead_StateDirFormsReadReadOnly(t *testing.T) {
 	}
 	if p, err := store.ReadTopicOwnersStateDir(ctx, dir, store.TopicOwnersQuery{Limit: 2}); err != nil || len(p.Owners) != 1 || p.Owners[0].Owner != tpOwnerA {
 		t.Errorf("state-directory owners = %+v, err %v", p, err)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Status counts (Epic 12; topic_status.go: ReadTopicOwnerStatus and
+// ReadTopicAdminStatus; SR-12, SR-2.3, SR-10.2). Pending figures only: the
+// failed and awaiting predicates are written there, and their behavioural
+// proofs belong to the Epics that can make those states. The statements'
+// plans are schema_plan_test.go's.
+// ---------------------------------------------------------------------
+
+// tstRead reads owner's status figures, which must succeed.
+func tstRead(t *testing.T, s *store.Store, owner string) store.TopicOwnerStatus {
+	t.Helper()
+	st, err := s.ReadTopicOwnerStatus(context.Background(), owner)
+	if err != nil {
+		t.Fatalf("owner status of %q: %v", owner, err)
+	}
+	return st
+}
+
+// tstAdmin reads admin's totals, which must succeed.
+func tstAdmin(t *testing.T, s *store.Store) store.TopicAdminStatus {
+	t.Helper()
+	st, err := s.ReadTopicAdminStatus(context.Background())
+	if err != nil {
+		t.Fatalf("admin status: %v", err)
+	}
+	return st
+}
+
+// tstWantOwner fails unless owner's usage equals its counters (TopicUsage)
+// and its not-yet-searchable count is wantNotYet, with nothing awaiting.
+func tstWantOwner(t *testing.T, what string, s *store.Store, owner string, wantNotYet int64) {
+	t.Helper()
+	usage, err := s.TopicUsage(context.Background(), owner)
+	if err != nil {
+		t.Fatalf("usage of %q: %v", owner, err)
+	}
+	if got, want := tstRead(t, s, owner), (store.TopicOwnerStatus{Usage: usage, NotYetSearchable: wantNotYet}); got != want {
+		t.Errorf("%s: owner status of %q = %+v, want %+v", what, owner, got, want)
+	}
+}
+
+// tstWantAdmin fails unless admin's totals are wantPending, 0 failed, 0 awaiting.
+func tstWantAdmin(t *testing.T, what string, s *store.Store, wantPending int64) {
+	t.Helper()
+	if got, want := tstAdmin(t, s), (store.TopicAdminStatus{Pending: wantPending}); got != want {
+		t.Errorf("%s: admin status = %+v, want %+v", what, got, want)
+	}
+}
+
+// tstSetModel records the Topic embedding state's current model.
+func tstSetModel(t *testing.T, db *sql.DB, model string) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE topic_embedding_state SET current_model = ? WHERE id = 1`, model); err != nil {
+		t.Fatalf("record the current model: %v", err)
+	}
+}
+
+// tstNotCurrent is the oracle: per owner number, the live values with no
+// vector of model current (every live value when current is ""), by the
+// liveness rule restated here from the rows (staged_by, the two marks and the
+// stored Topic), independent of the store's SQL.
+func tstNotCurrent(t *testing.T, db *sql.DB, current string) map[int64]int64 {
+	t.Helper()
+	rows, err := db.Query(`SELECT v.owner_id, v.vector_model, v.removed, v.removed_by IS NOT NULL, rs.state,
+			v.collapsed, v.collapsed_by IS NOT NULL, cs.state, v.staged_by IS NOT NULL, ss.state, tp.state, m.state
+		FROM topic_values v JOIN topics tp ON tp.topic_id = v.topic_id
+		LEFT JOIN topic_stages ss ON ss.stage_id = v.staged_by
+		LEFT JOIN topic_stages rs ON rs.stage_id = v.removed_by
+		LEFT JOIN topic_stages cs ON cs.stage_id = v.collapsed_by
+		LEFT JOIN topics m ON m.topic_id = tp.merged_into`)
+	if err != nil {
+		t.Fatalf("oracle read: %v", err)
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var owner int64
+		var model, rState, cState, sState, tState, mState sql.NullString
+		var removed, collapsed, rBy, cBy, staged bool
+		if err := rows.Scan(&owner, &model, &removed, &rBy, &rState, &collapsed, &cBy, &cState, &staged, &sState, &tState, &mState); err != nil {
+			t.Fatalf("oracle scan: %v", err)
+		}
+		inForce := func(set, by bool, state sql.NullString) bool { return set && (!by || state.String == "published") }
+		live := (!staged || sState.String == "published") && !inForce(removed, rBy, rState) && !inForce(collapsed, cBy, cState) &&
+			(tState.String == "live" || (tState.String == "merged" && mState.String == "live"))
+		if live && (current == "" || model.String != current) {
+			out[owner]++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("oracle rows: %v", err)
+	}
+	return out
+}
+
+// TestTopicStatus_OwnerAndAdminFigures: two owners with different Topic,
+// value and byte totals, written by the add path. Each owner's figures are
+// its own usage counters (after every add) and its own live values, all not
+// yet searchable; adding to the other owner changes neither the first
+// owner's figures nor its figures' value; admin's pending is every owner's
+// live values, with nothing failed or awaiting.
+func TestTopicStatus_OwnerAndAdminFigures(t *testing.T) {
+	s := tpOpen(t)
+	vals := testkit.TopicStoreValues(7, testkit.TopicStoreValueMinSize)
+
+	tpAdd(t, s, tpOwnerA, tpKeyOne, vals[:2])
+	tstWantOwner(t, "A, first add", s, tpOwnerA, 2)
+	tstWantAdmin(t, "A alone", s, 2)
+	aAlone := tstRead(t, s, tpOwnerA)
+
+	tpAdd(t, s, tpOwnerB, tpKeyTwo, vals[:5])
+	tstWantOwner(t, "B, first add", s, tpOwnerB, 5)
+	if got := tstRead(t, s, tpOwnerA); got != aAlone {
+		t.Errorf("owner A's figures changed when B added: %+v, was %+v", got, aAlone)
+	}
+	tstWantAdmin(t, "A and B", s, 7)
+
+	tpAdd(t, s, tpOwnerA, tpKeyOne, vals[1:4]) // one already present
+	tpAdd(t, s, tpOwnerA, tpKeys3, vals[:1])   // a second Topic
+	tstWantOwner(t, "A, more adds", s, tpOwnerA, 5)
+	if got := tstRead(t, s, tpOwnerA).Usage; got.TopicsUsed != 2 || got.ValuesUsed != 5 {
+		t.Errorf("owner A's usage = %+v, want 2 Topics and 5 values", got)
+	}
+	tstWantOwner(t, "B, unchanged by A's adds", s, tpOwnerB, 5)
+	tstWantAdmin(t, "after A's adds", s, 10)
+	tpCheckCounters(t, s, tpOwnerA)
+	tpCheckCounters(t, s, tpOwnerB)
+}
+
+// TestTopicStatus_UnknownOwnerReadsZerosAndCreatesNothing: an identity with
+// no owner record (also on a store with other owners, and by a near
+// spelling of one that has a record) reads all zero and writes nothing;
+// admin's totals over an empty store are zero.
+func TestTopicStatus_UnknownOwnerReadsZerosAndCreatesNothing(t *testing.T) {
+	s := tpOpen(t)
+	db := s.DB()
+	tstWantAdmin(t, "empty store", s, 0)
+	tpAdd(t, s, tpOwnerA, tpKeyOne, testkit.TopicStoreValues(2, testkit.TopicStoreValueMinSize))
+	before := tpState(t, db)
+	for _, owner := range []string{tpOwnerB, strings.ToUpper(tpOwnerA), ""} {
+		if got := tstRead(t, s, owner); got != (store.TopicOwnerStatus{}) {
+			t.Errorf("owner status of unknown %q = %+v, want zeros", owner, got)
+		}
+	}
+	tstWantAdmin(t, "owner A's values only", s, 2)
+	if after := tpState(t, db); after != before {
+		t.Errorf("status reads changed the database: %+v, was %+v", after, before)
+	}
+}
+
+// TestTopicStatus_ReadOnlyStoreAndCancelledContext: both reads work on a
+// store opened read-only, with the same figures as the open store and
+// nothing written; a cancelled context gives an error and no figures.
+func TestTopicStatus_ReadOnlyStoreAndCancelledContext(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	tpAdd(t, s, tpOwnerA, tpKeyOne, testkit.TopicStoreValues(3, testkit.TopicStoreValueMinSize))
+	tpAdd(t, s, tpOwnerB, tpKeyOne, testkit.TopicStoreValues(1, testkit.TopicStoreValueMinSize))
+	wantA, wantAdmin := tstRead(t, s, tpOwnerA), tstAdmin(t, s)
+	before := tpState(t, s.DB())
+
+	ro, err := store.OpenReadOnly(dir)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+	if got, err := ro.ReadTopicOwnerStatus(context.Background(), tpOwnerA); err != nil || got != wantA {
+		t.Errorf("read-only owner status = (%+v, %v), want (%+v, nil)", got, err, wantA)
+	}
+	if got, err := ro.ReadTopicOwnerStatus(context.Background(), "nobody"); err != nil || got != (store.TopicOwnerStatus{}) {
+		t.Errorf("read-only unknown owner status = (%+v, %v), want zeros", got, err)
+	}
+	if got, err := ro.ReadTopicAdminStatus(context.Background()); err != nil || got != wantAdmin {
+		t.Errorf("read-only admin status = (%+v, %v), want (%+v, nil)", got, err, wantAdmin)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, st := range map[string]*store.Store{"open": s, "read-only": ro} {
+		if got, err := st.ReadTopicOwnerStatus(cancelled, tpOwnerA); err == nil || got != (store.TopicOwnerStatus{}) {
+			t.Errorf("%s store, cancelled owner status = (%+v, %v), want an error and no figures", name, got, err)
+		}
+		if got, err := st.ReadTopicAdminStatus(cancelled); err == nil || got != (store.TopicAdminStatus{}) {
+			t.Errorf("%s store, cancelled admin status = (%+v, %v), want an error and no figures", name, got, err)
+		}
+	}
+	if after := tpState(t, s.DB()); after != before {
+		t.Errorf("status reads changed the database: %+v, was %+v", after, before)
+	}
+}
+
+// tstWorld is the mixed population of TestTopicStatus_OnlyLiveValuesCount.
+type tstWorld struct {
+	liveA, liveB int64 // live values of each owner
+	numbers      []int64
+	heldB        *store.StagedTopicAdd // owner B's staged add, held before its publish
+}
+
+// tstBuildWorld writes owner A's Topics (a live one with marked values, one
+// deleted, one merged into the live one, one merged into the deleted one and
+// one whose staged add was abandoned by an expired lease) and owner B's (a
+// live one and one staged add held, unpublished), and returns the live
+// figures worked out from what was written.
+func tstBuildWorld(t *testing.T, s *store.Store, clock *tpFakeTime) tstWorld {
+	t.Helper()
+	ctx, db := context.Background(), s.DB()
+	keys := make([]store.TopicSeedKey, 5)
+	for i := range keys { // derived from the fixture's key, so none is a literal here
+		written := fmt.Sprintf("%s %d", testkit.TopicStoreKeys[0].Written, i)
+		keys[i] = store.TopicSeedKey{Written: written, Folded: strings.ToLower(written)}
+	}
+	v := testkit.TopicStoreValues(10, testkit.TopicStoreValueMinSize)
+	exec := func(q string, args ...any) {
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	stage := func(owner, state string) int64 {
+		res, err := db.Exec(`INSERT INTO topic_stages (owner_id, kind, state) VALUES (?, 'remove', ?)`, tpOwnerID(t, s, owner), state)
+		if err != nil {
+			t.Fatalf("insert a %s stage: %v", state, err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+
+	// Owner A: five Topics of values, then marks, states and an abandoned stage.
+	for i := 0; i < 5; i++ {
+		tpAdd(t, s, tpOwnerA, keys[i], v[:[]int{8, 4, 3, 3, 2}[i]])
+	}
+	topics := make([]int64, 5)
+	nums := make([][]int64, 5)
+	for i := range topics {
+		topics[i] = tpTopicID(t, s, tpOwnerA, keys[i])
+		for _, r := range tpValueRows(t, db, topics[i]) {
+			nums[i] = append(nums[i], r.Number)
+		}
+	}
+	setMark := func(col string, number int64, by any) {
+		exec(`UPDATE topic_values SET `+col+` = 1, `+col+`_by = ? WHERE value_number = ?`, by, number)
+	}
+	setMark("removed", nums[0][0], nil)                        // removed by a visible commit: not live
+	setMark("collapsed", nums[0][1], nil)                      // collapsed: not live
+	setMark("removed", nums[0][2], stage(tpOwnerA, "staging")) // a mark not in force: live
+	setMark("removed", nums[0][3], stage(tpOwnerA, "published"))
+	setMark("collapsed", nums[0][4], stage(tpOwnerA, "abandoned")) // a mark not in force: live
+	exec(`UPDATE topics SET state = 'deleted' WHERE topic_id = ?`, topics[2])
+	exec(`UPDATE topics SET state = 'merged', merged_into = ?, merge_offset = 0 WHERE topic_id = ?`, topics[0], topics[3])
+	exec(`UPDATE topics SET state = 'merged', merged_into = ?, merge_offset = 0 WHERE topic_id = ?`, topics[2], topics[4])
+	// 8 values less 3 not in force, 4, nothing, 3 under a live merge target, nothing.
+	liveA := int64(8 - 3 + 4 + 0 + 3 + 0)
+
+	// A staged add of owner A, abandoned by an expired lease at A's next write.
+	a, err := s.BeginStagedTopicAdd(ctx, tpAddReq(tpOwnerA, keys[1], v[4:7]))
+	if err != nil {
+		t.Fatalf("begin A's staged add: %v", err)
+	}
+	tsReady(t, a)
+	abandoned := tsStageID(t, db)
+	if got := tpInt(t, db, `SELECT COUNT(*) FROM topic_values WHERE staged_by = ?`, abandoned); got != 3 {
+		t.Fatalf("premise: %d staged rows, want 3", got)
+	}
+	clock.Advance(s.TopicLeasePeriod())
+	tpAdd(t, s, tpOwnerA, keys[1], v[7:8]) // abandons the stage
+	liveA++
+	if got := tlStageState(t, db, abandoned); got != store.TopicStageAbandoned {
+		t.Fatalf("premise: stage state %q, want abandoned", got)
+	}
+
+	// Owner B: a live Topic and a held staged add of three more values.
+	tpAdd(t, s, tpOwnerB, keys[0], v[:6])
+	b, err := s.BeginStagedTopicAdd(ctx, tpAddReq(tpOwnerB, keys[0], v[6:9]))
+	if err != nil {
+		t.Fatalf("begin B's staged add: %v", err)
+	}
+	tsReady(t, b)
+	if got := tpInt(t, db, `SELECT COUNT(*) FROM topic_stages WHERE state = 'staging' AND owner_id = ? AND kind = 'add'`, tpOwnerID(t, s, tpOwnerB)); got != 1 {
+		t.Fatalf("premise: owner B holds %d staging add stages, want 1", got)
+	}
+	var all []int64
+	for _, n := range nums {
+		all = append(all, n...)
+	}
+	return tstWorld{liveA: liveA, liveB: 6, numbers: all, heldB: b}
+}
+
+// TestTopicStatus_OnlyLiveValuesCount: removed, collapsed, deleted-Topic,
+// merged-into-a-deleted-Topic, held-stage and abandoned-stage values are
+// never counted, while a mark of a stage that is not published, and a
+// Topic merged into a live one, leave their values live. With no current
+// model every live value is pending and not yet searchable, whatever
+// vectors are recorded; the figures equal an independent restatement of
+// the liveness rule over the rows, per owner and in total, and the held
+// stage's three values join B's only at publish.
+func TestTopicStatus_OnlyLiveValuesCount(t *testing.T) {
+	s, _, clock := tpOpenTimed(t)
+	db, ctx := s.DB(), context.Background()
+	w := tstBuildWorld(t, s, clock)
+	idA, idB := tpOwnerID(t, s, tpOwnerA), tpOwnerID(t, s, tpOwnerB)
+
+	oracle := tstNotCurrent(t, db, "")
+	if oracle[idA] != w.liveA || oracle[idB] != w.liveB {
+		t.Fatalf("premise: the oracle counts (%d, %d) live values, the world was built with (%d, %d)", oracle[idA], oracle[idB], w.liveA, w.liveB)
+	}
+	tstWantAdmin(t, "no model recorded", s, w.liveA+w.liveB)
+	if got := tstRead(t, s, tpOwnerA).NotYetSearchable; got != w.liveA {
+		t.Errorf("owner A not yet searchable = %d, want its %d live values", got, w.liveA)
+	}
+	if got := tstRead(t, s, tpOwnerB); got.NotYetSearchable != w.liveB || got.AwaitingReembed != 0 {
+		t.Errorf("owner B status = %+v, want %d not yet searchable and nothing awaiting", got, w.liveB)
+	}
+
+	// Recorded vectors count for nothing while no model is recorded: every
+	// live value stays pending, and the removed value's vector changes nothing.
+	alpha := testkit.UpgradeFakeModelIDAlpha
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, w.numbers[:6], tpVectorOf)); err != nil {
+		t.Fatalf("seed recorded vectors: %v", err)
+	}
+	tstWantAdmin(t, "vectors recorded, no model", s, w.liveA+w.liveB)
+	if got := tstRead(t, s, tpOwnerA).NotYetSearchable; got != w.liveA {
+		t.Errorf("owner A not yet searchable with recorded vectors and no model = %d, want %d", got, w.liveA)
+	}
+
+	// Publishing B's held stage makes its three values live in one step.
+	if _, err := w.heldB.Publish(ctx); err != nil {
+		t.Fatalf("publish B's held stage: %v", err)
+	}
+	if got := tstRead(t, s, tpOwnerB).NotYetSearchable; got != w.liveB+3 {
+		t.Errorf("owner B not yet searchable after publish = %d, want %d", got, w.liveB+3)
+	}
+	tstWantAdmin(t, "after B's publish", s, w.liveA+w.liveB+3)
+	tstWantOwner(t, "B after publish", s, tpOwnerB, w.liveB+3)
+}
+
+// TestTopicStatus_CurrentModelMakesRecordedVectorsSearchable: once a current
+// Topic model is recorded, a live value whose row records a vector of that
+// model is searchable and the others (another model's vector, none, and a
+// vector in vec0 that its row does not record) are not yet searchable and
+// pending; a non-live value's vector moves nothing. The figures equal the
+// oracle over the mixed population for each current model.
+func TestTopicStatus_CurrentModelMakesRecordedVectorsSearchable(t *testing.T) {
+	s, _, clock := tpOpenTimed(t)
+	db, ctx := s.DB(), context.Background()
+	w := tstBuildWorld(t, s, clock)
+	idA, idB := tpOwnerID(t, s, tpOwnerA), tpOwnerID(t, s, tpOwnerB)
+	alpha, beta := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+
+	// A's first Topic (positions 0 to 7: the first four are not live, the
+	// rest are) is recorded under alpha; two of its live values also under
+	// beta in vec0 only (unrecorded); the next Topic's first value under beta.
+	first := w.numbers[:8]
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, first, tpVectorOf)); err != nil {
+		t.Fatalf("seed alpha vectors: %v", err)
+	}
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, beta, first[5:7], tpVectorOf)); err != nil {
+		t.Fatalf("seed unrecorded vectors: %v", err)
+	}
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, beta, w.numbers[8:9], tpVectorOf)); err != nil {
+		t.Fatalf("seed a beta vector: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name, model string
+		searchable  int64 // live values of A recorded under the current model
+	}{
+		{"alpha", alpha, 5}, // the live ones among the eight: positions 2 and 4 (marks not in force) and 5 to 7
+		{"beta", beta, 1},   // the one recorded; the two in vec0 only are not
+		{"no recorded vectors of this model", "model-without-vectors", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tstSetModel(t, db, tc.model)
+			oracle := tstNotCurrent(t, db, tc.model)
+			wantA, wantB := oracle[idA], oracle[idB]
+			if got := tstRead(t, s, tpOwnerA).NotYetSearchable; got != wantA {
+				t.Errorf("owner A not yet searchable = %d, oracle %d", got, wantA)
+			}
+			if got := tstRead(t, s, tpOwnerB).NotYetSearchable; got != wantB {
+				t.Errorf("owner B not yet searchable = %d, oracle %d", got, wantB)
+			}
+			if wantB != w.liveB {
+				t.Errorf("owner B has no vectors, oracle %d, want all %d live values pending", wantB, w.liveB)
+			}
+			if got, want := tstAdmin(t, s), (store.TopicAdminStatus{Pending: wantA + wantB}); got != want {
+				t.Errorf("admin status = %+v, want %+v", got, want)
+			}
+			if got := w.liveA - tstRead(t, s, tpOwnerA).NotYetSearchable; got != tc.searchable {
+				t.Errorf("owner A searchable values = %d, want %d", got, tc.searchable)
+			}
+		})
+	}
+}
+
+// TestTopicStatus_StagedCreatedTopicCountsOnlyAtPublish: the values of a
+// staged add that creates a Topic (state staged, every value carrying the
+// stage) are not counted while the stage is held, nor after its lease expires
+// and the owner's next write abandons it (the Topic is then deleted); a
+// second such add counts all of its values at its publish and in one step.
+func TestTopicStatus_StagedCreatedTopicCountsOnlyAtPublish(t *testing.T) {
+	s, _, clock := tpOpenTimed(t)
+	db, ctx := s.DB(), context.Background()
+	vals := testkit.TopicStoreValues(6, testkit.TopicStoreValueMinSize)
+	tpAdd(t, s, tpOwnerA, tpKeyOne, vals[:2])
+	tpAdd(t, s, tpOwnerB, tpKeyOne, vals[:1])
+	assertFigures := func(what string, wantA, wantB int64) {
+		t.Helper()
+		tstWantOwner(t, what, s, tpOwnerA, wantA)
+		tstWantOwner(t, what, s, tpOwnerB, wantB)
+		tstWantAdmin(t, what, s, wantA+wantB)
+	}
+	assertFigures("before", 2, 1)
+
+	// Held, then abandoned by B's own next write once the lease has expired.
+	held, err := s.BeginStagedTopicAdd(ctx, tpAddReq(tpOwnerB, tpKeyTwo, vals[:4]))
+	if err != nil {
+		t.Fatalf("begin the staged add: %v", err)
+	}
+	tsReady(t, held)
+	stage := tsStageID(t, db)
+	if got := tsStagedRows(t, db, tpTopicID(t, s, tpOwnerB, tpKeyTwo), stage); got != 4 {
+		t.Fatalf("premise: %d staged rows, want 4", got)
+	}
+	assertFigures("held", 2, 1)
+	clock.Advance(s.TopicLeasePeriod())
+	assertFigures("lease expired, not yet abandoned", 2, 1)
+	tpAdd(t, s, tpOwnerB, tpKeys3, vals[:1])
+	if got := tlStageState(t, db, stage); got != store.TopicStageAbandoned {
+		t.Fatalf("premise: stage state %q, want abandoned", got)
+	}
+	if got := tpInt(t, db, `SELECT COUNT(*) FROM topic_values WHERE staged_by = ?`, stage); got != 4 {
+		t.Fatalf("premise: the abandoned stage's %d rows are gone, want them left for clean-up", got)
+	}
+	assertFigures("abandoned", 2, 2)
+
+	// Held, then published: every value at once.
+	next, err := s.BeginStagedTopicAdd(ctx, tpAddReq(tpOwnerB, tpKeyTwo, vals[:5]))
+	if err != nil {
+		t.Fatalf("begin the second staged add: %v", err)
+	}
+	tsReady(t, next)
+	assertFigures("second held", 2, 2)
+	if _, err := next.Publish(ctx); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	assertFigures("published", 2, 7)
+}
+
+// tstSeedBulk seeds count distinct values into the Topic of key for owner, and
+// returns how long the seed took.
+func tstSeedBulk(t *testing.T, s *store.Store, owner string, key store.TopicSeedKey, count int) time.Duration {
+	t.Helper()
+	begin := time.Now()
+	tpSeed(t, s, owner, key, tpSeedValues(testkit.TopicStoreBulkValues(count)))
+	return time.Since(begin)
+}
+
+// TestTopicStatus_BulkReadsStayInsideTheProbeDeadline: at a large seeded size
+// (value rows seeded in bulk through the test-only entry point, a share of
+// them marked removed or collapsed or recorded under the current model, one
+// owner small and one large) the owner and admin reads each answer well
+// inside the 500 ms probe deadline, so they count from the indexes and
+// subtract the sparse non-live sets (the plans are schema_plan_test.go's).
+// The figures are logged; the assertion is loose, against load on the host.
+func TestTopicStatus_BulkReadsStayInsideTheProbeDeadline(t *testing.T) {
+	const bulk, small = 50_000, 100
+	s := tpOpen(t)
+	db := s.DB()
+	seedTime := tstSeedBulk(t, s, tpOwnerA, tpKeyOne, bulk)
+	tstSeedBulk(t, s, tpOwnerB, tpKeyOne, small)
+	const model = "bulk-model"
+	tstSetModel(t, db, model)
+	// Every 10th value is recorded under the current model, every 100th
+	// removed, every 250th collapsed (raw marks, as the Epics that make them
+	// will leave them).
+	for _, q := range []string{
+		`UPDATE topic_values SET vector_model = ?, vector_key_version = (SELECT key_version FROM topics t WHERE t.topic_id = topic_values.topic_id) WHERE value_number % 10 = 0`,
+		`UPDATE topic_values SET removed = 1 WHERE value_number % 100 = 0 AND ? <> ''`,
+		`UPDATE topic_values SET collapsed = 1 WHERE value_number % 250 = 0 AND ? <> ''`,
+	} {
+		if _, err := db.Exec(q, model); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	idA, idB := tpOwnerID(t, s, tpOwnerA), tpOwnerID(t, s, tpOwnerB)
+	oracle := tstNotCurrent(t, db, model)
+
+	median := func(read func()) (time.Duration, []time.Duration) {
+		var runs []time.Duration
+		for i := 0; i < 3; i++ {
+			begin := time.Now()
+			read()
+			runs = append(runs, time.Since(begin))
+		}
+		sorted := slices.Clone(runs)
+		slices.Sort(sorted)
+		return sorted[1], runs
+	}
+	var gotA, gotB store.TopicOwnerStatus
+	var gotAdmin store.TopicAdminStatus
+	ownerMed, ownerRuns := median(func() { gotA = tstRead(t, s, tpOwnerA); gotB = tstRead(t, s, tpOwnerB) })
+	adminMed, adminRuns := median(func() { gotAdmin = tstAdmin(t, s) })
+	t.Logf("%d + %d values seeded in %v; owner reads (A and B) %v, admin reads %v", bulk, small, seedTime, ownerRuns, adminRuns)
+
+	if gotA.NotYetSearchable != oracle[idA] || gotB.NotYetSearchable != oracle[idB] {
+		t.Errorf("not yet searchable = (%d, %d), oracle (%d, %d)", gotA.NotYetSearchable, gotB.NotYetSearchable, oracle[idA], oracle[idB])
+	}
+	if want := (store.TopicAdminStatus{Pending: oracle[idA] + oracle[idB]}); gotAdmin != want {
+		t.Errorf("admin status = %+v, want %+v", gotAdmin, want)
+	}
+	if ownerMed > availability.DefaultProbeTimeout || adminMed > availability.DefaultProbeTimeout {
+		t.Errorf("median owner reads of two owners %v, admin reads %v: not inside the %v probe deadline",
+			ownerMed, adminMed, availability.DefaultProbeTimeout)
 	}
 }

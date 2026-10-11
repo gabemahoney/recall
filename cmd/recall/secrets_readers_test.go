@@ -36,7 +36,8 @@ package main
 //     --json the admin_secret block comes right after config_problem, in
 //     the table "admin secret: <state>" comes right after the
 //     config-problem line, the undeclared caller's block reads
-//     `missing`, and stderr is the fixed line for rejected and insecure
+//     `missing`, no Topic block or topics line (an undeclared caller is
+//     refused by the Topic classification, SR-12), and stderr is the fixed line for rejected and insecure
 //     and empty otherwise. `query` and the membership reads write the
 //     fixed line first, then their unchanged config-error refusal, with
 //     the refusal's exit code and empty stdout; `annotate` (admin only,
@@ -438,6 +439,11 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 			if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing {
 				t.Errorf("status --json %s = %+v, want state %q", testkit.StatusFieldCaller, st.Caller, testkit.StatusCallerMissing)
 			}
+			// An undeclared caller is refused by the Topic classification:
+			// no Topic block, whatever the admin secret's state (SR-12).
+			if st.Topics != nil {
+				t.Errorf("status --json carries a Topic block %+v for an undeclared caller", st.Topics)
+			}
 			keys := topLevelKeysInOrderSR(t, js.stdout)
 			if got, want := slices.Sorted(slices.Values(keys)), slices.Sorted(slices.Values(testkit.StatusTopLevelKeysConfigProblemCaller)); !reflect.DeepEqual(got, want) {
 				t.Errorf("status --json top-level keys = %v, want %v", got, want)
@@ -452,6 +458,9 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 				t.Fatalf("status: exit %d stderr %q, want 0 and %q", tb.code, tb.stderr, line)
 			}
 			lines := strings.Split(tb.stdout, "\n")
+			if strings.Contains(tb.stdout, testkit.StatusTableTopicsPrefix) {
+				t.Errorf("status table has a topics line for an undeclared caller:\n%s", tb.stdout)
+			}
 			i := slices.Index(lines, testkit.StatusTableConfigProblemPrefix+st.ConfigProblem.Message)
 			if want := testkit.StatusTableAdminSecretPrefix + c.state; i < 0 || i+1 >= len(lines) || lines[i+1] != want {
 				t.Errorf("status table has no %q right after the config-problem line:\n%s", want, tb.stdout)

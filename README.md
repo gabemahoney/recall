@@ -430,8 +430,8 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   ignored.
 - In a connector deployment, a declared bot's query, membership reads and
   status see only the conversations its poster is currently a member of,
-  plus the grants and minus the denies in `visibility.yaml`. The admin caller
-  sees everything.
+  plus the grants and minus the denies in `visibility.yaml`; its status also
+  shows its own Topic figures. The admin caller sees everything.
   No declaration is refused with `caller identity missing`. A declaration
   is refused with `caller not recognized` when it is none of these:
   - the poster ID of a known bot of a configured instance that is not gone;
@@ -455,7 +455,8 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   who is asking.
 - The operator acts as admin with `--principal-env`, naming a variable that
   holds the admin secret from recall's secrets file, to read everything, to
-  see every conversation and the upgrade progress in `recall status`, and to
+  see every conversation, the upgrade progress and the Topic totals in
+  `recall status`, and to
   annotate. The admin secret
   never goes on the command line, so never use `--principal` for it.
 - Topics: `recall topic add` and `recall_topic_add` store values under a key

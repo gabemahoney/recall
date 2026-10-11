@@ -53,10 +53,25 @@ package testkit
 // after bot A's, so a read that reaches another owner's rows delivers an item
 // or a cursor position bot A's responses cannot hold.
 //
+// # The status step
+//
+// Bot A's script ends with a status read (TopicIsolationStatusOwner): the
+// owner block of status's `topics` element (SR-12) for bot A, which must be
+// the step's WantTopicsStatus (bot A's own Topics, values and bytes, none
+// searchable yet because no model is recorded, none awaiting re-embedding)
+// and, like every other response, the same whether or not bot B's data is
+// there: a figure that counted another owner's rows would differ. A run's
+// transcript line holds the block as the run's surface returns it; the
+// acceptance run also compares the CLI's table line and, with serve, MCP's
+// block with the CLI's.
+//
 // Values are the placeholders of topic_add_fixture.go, never a real person's
 // text (REQ-0).
 
-import "github.com/gabemahoney/recall/internal/core"
+import (
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/core"
+)
 
 // TopicIsolationOp is the operation of a step.
 type TopicIsolationOp int
@@ -73,6 +88,9 @@ const (
 	// TopicIsolationListChain lists the caller's Topics at page size K and
 	// follows every cursor.
 	TopicIsolationListChain
+	// TopicIsolationStatusOwner reads status as the caller and checks the
+	// `topics` block it carries (an owner's).
+	TopicIsolationStatusOwner
 )
 
 // TopicIsolationStep is one request and the response it must get.
@@ -104,6 +122,9 @@ type TopicIsolationStep struct {
 	WantPages int
 	WantFound bool
 	WantItems []string
+
+	// Status: the owner block the caller's status must carry.
+	WantTopicsStatus *availability.TopicsOwnerStatus
 }
 
 // The values and keys of the script, named by role.
@@ -180,7 +201,23 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 				TopicListItem(keyA, nil, 4+TopicStoreOverThreshold),
 				TopicListItem(capKeys[2], nil, 1),
 			}},
+		{Name: "status owner block", Op: TopicIsolationStatusOwner, WantTopicsStatus: isoAStatus()},
 	}
+}
+
+// isoAStatus is bot A's owner block at the end of its script: three Topics,
+// every value (none has a vector, no model being recorded: all not yet
+// searchable) and the storage bytes SR-3.5 counts, the live values' bytes
+// plus each live Topic's keys (one each: the fold-equal spelling adds none).
+func isoAStatus() *availability.TopicsOwnerStatus {
+	capKeys := TopicAddCapKeys()
+	bytes := int64(len(TopicKeyAccented) + len(capKeys[1]) + len(capKeys[2]) + len(isoValue1) + len(isoValue5))
+	values := int64(2)
+	for _, v := range isoAValues() {
+		bytes += int64(len(v))
+		values++
+	}
+	return &availability.TopicsOwnerStatus{TopicsUsed: 3, ValuesUsed: values, BytesUsed: bytes, NotYetSearchable: values}
 }
 
 // isoAValues is bot A's values under its Topic, in add order: the four

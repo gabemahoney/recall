@@ -52,6 +52,12 @@ package core_test
 //     (an unreadable table, a closed store) answers with no row for every
 //     audience, never more, and a declared caller whose resolution cannot
 //     complete reads not_recognized.
+//   - TestStatusScoping_TopicsBlockByStateAndRoster, _TopicsBlockIndependentOfCallerBlock
+//     and _TopicsBlockReadFailure (Epic 12, SR-12): the Topic block, over a
+//     Topic fixture (topics_identity_test.go's), per Topic deployment state
+//     x roster caller, its independence from the caller block, and a failed,
+//     panicking, overrunning or cancelled read omitting it while the status
+//     answers (the seam, core.SetTopicsStatusHook).
 //
 // Not here: the zero audience, audiences built with no store and the
 // provider-shape variants of the upgrade redaction
@@ -70,6 +76,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -850,7 +857,9 @@ func rowJSONSS(t *testing.T, c availability.ConversationStatus) string {
 // count of the rows shown (0) and the zero-count warning. With the store
 // closed, resolution fails too, so a declared non-admin reads
 // not_recognized (in disabled mode as in enforced mode) and only admin and
-// the undeclared caller keep their own block.
+// the undeclared caller keep their own block. The Topic block follows: a
+// closed store gives none, while a row-read failure alone keeps admin's and
+// the accepted bot's (a caller that declares nothing has none).
 func TestStatusScoping_RowReadFailure(t *testing.T) {
 	ctx := context.Background()
 	fx := loadStatusFixtureSS(t)
@@ -876,6 +885,8 @@ func TestStatusScoping_RowReadFailure(t *testing.T) {
 		d      core.Deployment
 		decl   core.CallerDeclaration
 		caller availability.CallerState
+		// topics is the block the caller keeps: "" for none, "admin", "owner".
+		topics string
 	}
 	run := func(t *testing.T, s *store.Store, cases []caseSS) {
 		t.Helper()
@@ -891,6 +902,14 @@ func TestStatusScoping_RowReadFailure(t *testing.T) {
 				if p := got.Caller.CallerPoster; p != nil && (p.VisibleConversations != 0 || p.Warning != availability.ZeroVisibleConversationsWarning) {
 					t.Errorf("caller poster part %+v, want count 0 with the zero-count warning", *p)
 				}
+				switch {
+				case c.topics == "" && got.Topics != nil:
+					t.Errorf("topics block %+v, want none", got.Topics)
+				case c.topics == "admin" && (got.Topics == nil || got.Topics.Admin == nil || got.Topics.Owner != nil):
+					t.Errorf("topics block %+v, want admin's block", got.Topics)
+				case c.topics == "owner" && (got.Topics == nil || got.Topics.Owner == nil || got.Topics.Admin != nil):
+					t.Errorf("topics block %+v, want the owner block", got.Topics)
+				}
 				if c.caller != availability.CallerAdmin && (got.Upgrade == nil || !got.Upgrade.CountsWithheld) {
 					t.Errorf("upgrade %+v, want the counts withheld", got.Upgrade)
 				}
@@ -900,10 +919,10 @@ func TestStatusScoping_RowReadFailure(t *testing.T) {
 
 	t.Run("closed store", func(t *testing.T) {
 		run(t, closed, []caseSS{
-			{"enforced/admin", enforced.d, admin, availability.CallerAdmin},
-			{"enforced/accepted bot", enforced.d, bot, availability.CallerNotRecognized},
-			{"disabled/nothing declared", disabled.d, core.CallerDeclaration{}, availability.CallerMissing},
-			{"disabled/accepted bot", disabled.d, bot, availability.CallerNotRecognized},
+			{"enforced/admin", enforced.d, admin, availability.CallerAdmin, ""},
+			{"enforced/accepted bot", enforced.d, bot, availability.CallerNotRecognized, ""},
+			{"disabled/nothing declared", disabled.d, core.CallerDeclaration{}, availability.CallerMissing, ""},
+			{"disabled/accepted bot", disabled.d, bot, availability.CallerNotRecognized, ""},
 		})
 	})
 
@@ -917,10 +936,318 @@ func TestStatusScoping_RowReadFailure(t *testing.T) {
 	}
 	t.Run("ingest-state table unreadable", func(t *testing.T) {
 		run(t, fx.h.Store, []caseSS{
-			{"enforced/admin", enforced.d, admin, availability.CallerAdmin},
-			{"enforced/accepted bot", enforced.d, bot, availability.CallerAccepted},
-			{"disabled/nothing declared", disabled.d, core.CallerDeclaration{}, availability.CallerMissing},
-			{"disabled/accepted bot", disabled.d, bot, availability.CallerAccepted},
+			{"enforced/admin", enforced.d, admin, availability.CallerAdmin, "admin"},
+			{"enforced/accepted bot", enforced.d, bot, availability.CallerAccepted, "owner"},
+			{"disabled/nothing declared", disabled.d, core.CallerDeclaration{}, availability.CallerMissing, ""},
+			{"disabled/accepted bot", disabled.d, bot, availability.CallerAccepted, "owner"},
 		})
 	})
+}
+
+// ---------------------------------------------------------------------------
+// The Topic block (Epic 12, SR-12; status_topics.go)
+// ---------------------------------------------------------------------------
+
+// topicsWorldSS is a Topic fixture whose owners hold values through core's
+// add: figures are each seeded owner's expected owner block, pending admin's
+// expected total. No embedding model is recorded, so every live value is
+// pending and not yet searchable, and none awaits a re-embed.
+type topicsWorldSS struct {
+	fx      *topicFixtureTI
+	figures map[string]availability.TopicsOwnerStatus
+	pending int64
+}
+
+// seedTopicsWorldSS seeds every named owner (seedReadsTI: each with its own
+// number of Topics and values) and states its figures from the store's usage
+// read, which the status block's usage figures must equal.
+func seedTopicsWorldSS(t *testing.T, fx *topicFixtureTI) topicsWorldSS {
+	t.Helper()
+	w := topicsWorldSS{fx: fx, figures: map[string]availability.TopicsOwnerStatus{}}
+	seen := map[availability.TopicsOwnerStatus]bool{}
+	for _, rs := range seedReadsTI(t, fx, fx.enforcedTI(t)) {
+		u, err := fx.h.Store.TopicUsage(context.Background(), rs.owner)
+		if err != nil {
+			t.Fatalf("TopicUsage(%s): %v", rs.owner, err)
+		}
+		var values int64
+		for _, vs := range rs.values {
+			values += int64(len(vs))
+		}
+		if u.TopicsUsed != int64(len(rs.keys)) || u.ValuesUsed != values {
+			t.Fatalf("premise: owner %s holds %+v, seeded %d Topics and %d values", rs.owner, u, len(rs.keys), values)
+		}
+		f := availability.TopicsOwnerStatus{TopicsUsed: u.TopicsUsed, ValuesUsed: u.ValuesUsed, BytesUsed: u.BytesUsed, NotYetSearchable: u.ValuesUsed}
+		if seen[f] {
+			t.Fatalf("premise: two owners hold the figures %+v, so a block of another owner would pass", f)
+		}
+		seen[f] = true
+		w.figures[rs.owner] = f
+		w.pending += u.ValuesUsed
+	}
+	return w
+}
+
+// topicsProviderSS is a provider status with the blocks every caller sees.
+func topicsProviderSS() *visStatusProviderV {
+	return &visStatusProviderV{st: visStatusBlocksV(availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateOperational},
+	})}
+}
+
+// wantTopicsSS is the Topic block exp earns in state s: an owner's own
+// figures (zero for an owner with no record) or admin's totals, in a
+// connector deployment, and admin's alone under a config error; nothing in
+// open mode, for the unresolved deployment, or for a refused caller.
+func (w topicsWorldSS) wantTopicsSS(s testkit.TopicDeploymentState, exp testkit.TopicExpectation) *availability.TopicsStatus {
+	if s == testkit.TopicStateOpen || s == testkit.TopicStateUnresolved {
+		return nil
+	}
+	switch exp.Outcome {
+	case testkit.TopicOwner:
+		f := w.figures[exp.Owner]
+		return &availability.TopicsStatus{Owner: &f}
+	case testkit.TopicAdmin:
+		return &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{Pending: w.pending}}
+	}
+	return nil
+}
+
+// topicsStatusFailingSS is the status under aud's deployment with the Topic
+// block's read made to fail: everything but the block.
+func topicsStatusFailingSS(ctx context.Context, p *visStatusProviderV, d core.Deployment, s *store.Store, decl core.CallerDeclaration) availability.Status {
+	restore := core.SetTopicsStatusHook(func(context.Context) error { return errors.New("injected Topic status failure") })
+	defer restore()
+	return core.Status(ctx, p, d.StatusAudience(ctx, s, decl))
+}
+
+// TestStatusScoping_TopicsBlockByStateAndRoster: every Topic deployment
+// state x every caller of the read-path roster, over owners that hold values
+// through core: an accepted owner's status carries its own figures (usage
+// counters from the store's read; every value not yet searchable), admin's
+// the totals (under a config error too), and open mode, the unresolved
+// deployment and every refused or undeclared caller no block. An accepted
+// owner with no record reads zeros and the status creates no owner. Beyond the
+// block, the status equals the one with the block's read failed (the block
+// is the only difference, so it never changes another element), no secret
+// reaches it, and open mode's status is the provider's exactly.
+func TestStatusScoping_TopicsBlockByStateAndRoster(t *testing.T) {
+	ctx := context.Background()
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := loadOpenTopicFixtureTI(t, secrets)
+	w := seedTopicsWorldSS(t, fx)
+	ownersBefore := fx.h.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM topic_owners`)
+	var before int64
+	if err := ownersBefore.Scan(&before); err != nil || before != int64(len(w.figures)) {
+		t.Fatalf("premise: %d owner record(s) (%v), want the %d seeded", before, err, len(w.figures))
+	}
+
+	for _, s := range testkit.TopicDeploymentStates {
+		for _, e := range slices.Concat(testkit.CallerRoster, testkit.CallerRosterNotRecognized) {
+			t.Run(s.String()+"/"+e.Name, func(t *testing.T) {
+				sfx, d := fx.stateTI(t, s, e, open)
+				decl := secrets.declareCV(e)
+				prov := topicsProviderSS()
+				got := core.Status(ctx, prov, d.StatusAudience(ctx, sfx.h.Store, decl))
+				want := w.wantTopicsSS(s, e.TopicExpectation(s))
+				if !reflect.DeepEqual(got.Topics, want) {
+					t.Errorf("topics block %s, want %s", statusJSONV(t, availability.Status{Topics: got.Topics}), statusJSONV(t, availability.Status{Topics: want}))
+				}
+				testkit.AssertNoSecrets(t, "status", []byte(statusJSONV(t, got)), secrets.admin, secrets.wrong)
+
+				without := got
+				without.Topics = nil
+				if failed := topicsStatusFailingSS(ctx, topicsProviderSS(), d, sfx.h.Store, decl); !reflect.DeepEqual(without, failed) {
+					t.Errorf("the status beyond the block\n got: %s\nwant: %s", statusJSONV(t, without), statusJSONV(t, failed))
+				}
+				if s == testkit.TopicStateOpen && !reflect.DeepEqual(got, topicsProviderSS().st) {
+					t.Errorf("open-mode status differs from the provider's\n got: %s", statusJSONV(t, got))
+				}
+			})
+		}
+	}
+
+	var after int64
+	if err := fx.h.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM topic_owners`).Scan(&after); err != nil || after != before {
+		t.Errorf("owner records after every status: %d (%v), want the %d seeded: status creates none", after, err, before)
+	}
+}
+
+// TestStatusScoping_TopicsBlockIndependentOfCallerBlock: the Topic block
+// follows the Topic classification and the caller block the personas one,
+// and neither changes the other. Without visibility.yaml the caller block
+// says not_recognized for the accepted bot, which still reads its own
+// figures; a bot whose snapshots went stale is accepted with no visible
+// conversation (the zero-count warning) and still reads them; and under a
+// config error admin reads the totals beside the config problem.
+func TestStatusScoping_TopicsBlockIndependentOfCallerBlock(t *testing.T) {
+	ctx := context.Background()
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	w := seedTopicsWorldSS(t, fx)
+	bot := testkit.RosterBotFresh
+	own := w.figures[bot.Poster]
+
+	status := func(t *testing.T, s testkit.TopicDeploymentState, e testkit.CallerRosterEntry) availability.Status {
+		t.Helper()
+		sfx, d := fx.stateTI(t, s, e, nil)
+		return core.Status(ctx, topicsProviderSS(), d.StatusAudience(ctx, sfx.h.Store, secrets.declareCV(e)))
+	}
+	wantOwner := &availability.TopicsStatus{Owner: &own}
+
+	t.Run("visibility.yaml missing: not_recognized and its own figures", func(t *testing.T) {
+		got := status(t, testkit.TopicStateVisibilityMissing, bot)
+		if got.Caller == nil || got.Caller.State != availability.CallerNotRecognized {
+			t.Fatalf("caller block %+v, want not_recognized", got.Caller)
+		}
+		if !reflect.DeepEqual(got.Topics, wantOwner) {
+			t.Errorf("topics block %+v, want %+v", got.Topics, wantOwner)
+		}
+	})
+	t.Run("stale snapshots: accepted with no visible conversation and its own figures", func(t *testing.T) {
+		got := status(t, testkit.TopicStateEnforced, testkit.RosterBotStale)
+		if got.Caller == nil || got.Caller.State != availability.CallerAccepted || got.Caller.CallerPoster == nil ||
+			got.Caller.CallerPoster.VisibleConversations != 0 || got.Caller.CallerPoster.Warning != availability.ZeroVisibleConversationsWarning {
+			t.Fatalf("caller block %+v, want accepted with the zero-count warning", got.Caller)
+		}
+		if !reflect.DeepEqual(got.Topics, wantOwner) {
+			t.Errorf("topics block %+v, want %+v", got.Topics, wantOwner)
+		}
+	})
+	t.Run("config error: admin's totals beside the config problem", func(t *testing.T) {
+		got := status(t, testkit.TopicStateConfigError, testkit.RosterAdmin)
+		if got.Caller == nil || got.Caller.State != availability.CallerAdmin || got.ConfigProblem == nil || got.Mode != availability.ModeUndetermined {
+			t.Fatalf("status caller %+v, config problem %+v, mode %q, want admin under an undetermined config error", got.Caller, got.ConfigProblem, got.Mode)
+		}
+		if want := (&availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{Pending: w.pending}}); !reflect.DeepEqual(got.Topics, want) {
+			t.Errorf("topics block %+v, want %+v", got.Topics, want)
+		}
+	})
+}
+
+// TestStatusScoping_TopicsBlockReadFailure: a Topic block whose read fails
+// (an error, a panic, a read that outlives the probe deadline whether it
+// honours its context or not, a cancelled caller, and a Topic table that
+// cannot be read) is omitted, for the owner and for admin alike: the status
+// still answers, with every other element what it is when the read succeeds,
+// and an overrunning read ends the call at the probe deadline.
+func TestStatusScoping_TopicsBlockReadFailure(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	seedTopicsWorldSS(t, fx)
+	timeout := availability.DefaultProbeTimeout
+
+	audiences := []testkit.CallerRosterEntry{testkit.RosterBotFresh, testkit.RosterAdmin}
+	type faultSS struct {
+		name string
+		// hook is the read hook; nil leaves the read alone.
+		hook func(t *testing.T) func(ctx context.Context) error
+		// overrun: the call ends at the probe deadline, not before it.
+		overrun bool
+		// cancelled: the caller's context is cancelled, so the rest of the
+		// status (its rows) is not compared.
+		cancelled bool
+	}
+	faults := []faultSS{
+		{name: "error", hook: func(*testing.T) func(context.Context) error {
+			return func(context.Context) error { return errors.New("injected Topic status failure") }
+		}},
+		{name: "panic", hook: func(*testing.T) func(context.Context) error {
+			return func(context.Context) error { panic("injected Topic status panic") }
+		}},
+		{name: "overrun honouring its context", overrun: true, hook: func(*testing.T) func(context.Context) error {
+			return func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+		}},
+		{name: "overrun ignoring its context", overrun: true, hook: func(t *testing.T) func(context.Context) error {
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			return func(context.Context) error { <-release; return nil }
+		}},
+		{name: "caller cancelled", cancelled: true, hook: func(*testing.T) func(context.Context) error {
+			return func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+		}},
+	}
+
+	for _, e := range audiences {
+		sfx, d := fx.stateTI(t, testkit.TopicStateEnforced, e, nil)
+		decl := secrets.declareCV(e)
+		base := core.Status(context.Background(), topicsProviderSS(), d.StatusAudience(context.Background(), sfx.h.Store, decl))
+		if base.Topics == nil {
+			t.Fatalf("premise: %s reads no Topic block with the read succeeding", e.Name)
+		}
+		wantRest := base
+		wantRest.Topics = nil
+
+		for _, f := range faults {
+			t.Run(e.Name+"/"+f.name, func(t *testing.T) {
+				hook := f.hook(t)
+				var mu sync.Mutex
+				var deadline, hookAt time.Time
+				var hasDeadline bool
+				defer core.SetTopicsStatusHook(func(c context.Context) error {
+					mu.Lock()
+					hookAt = time.Now()
+					deadline, hasDeadline = c.Deadline()
+					mu.Unlock()
+					return hook(c)
+				})()
+				ctx := context.Background()
+				if f.cancelled {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					cancel()
+				}
+				start := time.Now()
+				got := core.Status(ctx, topicsProviderSS(), d.StatusAudience(ctx, sfx.h.Store, decl))
+				elapsed := time.Since(start)
+				mu.Lock()
+				// The bound is taken where the read begins: the deadline is
+				// set before the seam runs, so it is at most the probe
+				// timeout after that, and after the call's start. (A
+				// cancelled caller may end the call before the read runs.)
+				if !f.cancelled && (!hasDeadline || deadline.After(hookAt.Add(timeout)) || !deadline.After(start)) {
+					t.Errorf("the read's context deadline %v (set %v), want one in (%v, read start + %s]", deadline, hasDeadline, start, timeout)
+				}
+				mu.Unlock()
+				if got.Topics != nil {
+					t.Errorf("topics block %+v, want it omitted", got.Topics)
+				}
+				if f.cancelled {
+					if got.Query.State != base.Query.State || got.Ingest.State != base.Ingest.State {
+						t.Errorf("path states {%q, %q}, want the provider's", got.Query.State, got.Ingest.State)
+					}
+				} else if !reflect.DeepEqual(got, wantRest) {
+					t.Errorf("the status beyond the block\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, wantRest))
+				}
+				switch {
+				case f.overrun && elapsed < timeout:
+					t.Errorf("the status answered in %s, before the probe deadline %s", elapsed, timeout)
+				case elapsed >= testkit.TopicPauseWaitDeadline:
+					t.Errorf("the status took %s, want it bounded by the probe deadline %s", elapsed, timeout)
+				}
+			})
+		}
+	}
+
+	// The last case breaks the fixture: a Topic table that cannot be read
+	// fails the real read, with no hook.
+	if _, err := fx.h.Store.DB().ExecContext(context.Background(), `ALTER TABLE topic_values RENAME TO topic_values_hidden`); err != nil {
+		t.Fatalf("rename the Topic value table: %v", err)
+	}
+	for _, e := range audiences {
+		t.Run(e.Name+"/unreadable Topic table", func(t *testing.T) {
+			ctx := context.Background()
+			sfx, d := fx.stateTI(t, testkit.TopicStateEnforced, e, nil)
+			decl := secrets.declareCV(e)
+			got := core.Status(ctx, topicsProviderSS(), d.StatusAudience(ctx, sfx.h.Store, decl))
+			if got.Topics != nil {
+				t.Errorf("topics block %+v, want it omitted", got.Topics)
+			}
+			if want := topicsStatusFailingSS(ctx, topicsProviderSS(), d, sfx.h.Store, decl); !reflect.DeepEqual(got, want) {
+				t.Errorf("the status beyond the block\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, want))
+			}
+		})
+	}
 }

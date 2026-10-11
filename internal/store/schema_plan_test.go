@@ -711,6 +711,14 @@ var topicStorePlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=? AND place>?)"}, ordered: true}},
 	{"read: owners with a live Topic after an identity", "Epic 7", topicOwnersSQL,
 		topicPlanWant{uses: []string{"topic_owners_with_topics (owner>?)"}, ordered: true}},
+	// The owner status counts (Epic 12: topic_status.go), from the owner's
+	// covering indexes and the sparse partial ones, never value rows one by
+	// one. Admin's totals are TestTopicPlan_AdminStatusCountsFromIndexes.
+	{"status: an owner's not-yet-searchable and awaiting figures", "Epic 12", topicOwnerStatusSQL,
+		topicPlanWant{uses: []string{
+			"sqlite_autoindex_topics_1", "topic_values_removed (owner_id=?)", "topic_values_collapsed (owner_id=?)",
+			"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)",
+			"topics_deleted (owner_id=?)"}}},
 	// Test support (a read-only reader of testkit/topic_state.go, never a
 	// production path): any unexpired lease, by the sweep's expiry index.
 	{"test support: any unexpired lease", "Epic 6a", anyUnexpiredTopicLeaseSQL,
@@ -776,6 +784,43 @@ func TestTopicPlan_VectorPointDelete(t *testing.T) {
 	} {
 		if got := vecPlan(stmt); !strings.HasPrefix(got, "0:") {
 			t.Errorf("%s plans INDEX %s, want vec0's whole-table scan (INDEX 0:...)", name, got)
+		}
+	}
+}
+
+// TestTopicPlan_AdminStatusCountsFromIndexes asserts the plan of admin's
+// status totals (topicAdminStatusSQL), the one cross-owner count (SR-2.3).
+// It counts every value row, so its plan holds two whole-index reads
+// assertTopicPlan refuses on a non-partial index: a covering scan of the
+// value table's narrowest index (the count of all value rows) and of the
+// owners' identity index (the start of the staged-value candidates, one
+// entry per owner). Both are accepted here, honestly, and only as covering
+// scans; every other loop must use its index, and the sparse sets must come
+// from their partial indexes, so a plan that reads value rows one by one
+// (the 500 ms probe deadline at 175,000 values) fails.
+func TestTopicPlan_AdminStatusCountsFromIndexes(t *testing.T) {
+	db := cs015SeededStore(t)
+	want := topicPlanWant{uses: []string{
+		"topic_values_failed_by_owner", "topic_values_removed", "topic_values_collapsed",
+		"topic_stages_by_owner_state", "topic_values_by_staging_stage (staged_by=?)",
+		"topics_deleted", "topics_by_merged_into", "topic_values_by_model (vector_model=?)"}}
+	plan, problems := topicPlanProblems(t, db, topicAdminStatusSQL, want)
+	accepted := []string{
+		"reads the whole non-partial index sqlite_autoindex_topic_owners_1 without an in-order LIMIT: SCAN o USING COVERING INDEX sqlite_autoindex_topic_owners_1",
+		"reads the whole non-partial index topic_values_by_length without an in-order LIMIT: SCAN topic_values USING COVERING INDEX topic_values_by_length",
+	}
+	var rest []string
+	for _, p := range problems {
+		if !slices.Contains(accepted, p) {
+			rest = append(rest, p)
+		}
+	}
+	if len(rest) > 0 {
+		t.Errorf("access path %q:\n  %s\nplan:\n  %s", "admin status totals", strings.Join(rest, "\n  "), strings.Join(plan, "\n  "))
+	}
+	for _, a := range accepted {
+		if !slices.Contains(problems, a) {
+			t.Errorf("the accepted covering scan %q is gone from the plan; revisit the acceptance\nplan:\n  %s", a, strings.Join(plan, "\n  "))
 		}
 	}
 }

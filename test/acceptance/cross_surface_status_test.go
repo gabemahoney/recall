@@ -35,7 +35,9 @@ package acceptance
 // Open mode ignores every declaration (SR-14.1): undeclared, a literal
 // poster ID and the admin secret (through its named variable, with the
 // secrets file holding it) each give the healthy goldens byte for byte on
-// every surface, so none of the caller-scoped elements appears.
+// every surface, so none of the caller-scoped elements appears; so does a
+// store that holds Topic rows (open mode refuses Topics, and its status
+// carries no Topic block or line).
 //
 // Caller-scoped status (SR-14.2, Epic 14), over the testkit status
 // fixture (testkit.StartStatusDeployment: fresh, stale, never
@@ -59,10 +61,21 @@ package acceptance
 // conversations each caller state sees across every read path is the
 // visibility matrix's job; the audience rules case by case are core's.
 //
+// Topic block (SR-12, SR-17.3): bot one's one Topic of two values, added
+// through core before each state's files change, shows as the owner block
+// (1 Topic, 2 values, the values' and the key's bytes, both not yet
+// searchable, none awaiting re-embedding) to each accepted bot, bot two's
+// being all zero, and as admin's totals (2 pending, none failed or awaiting
+// re-embedding) to admin: in enforced and disabled mode and with
+// visibility.yaml missing for the bots (beside caller not_recognized in
+// the last), and in every state for admin, under the
+// tier key sets with the Topic block's own key set, equal on both surfaces
+// and as a topics line in the CLI table; no other caller gets either.
+//
 // Durability (SR-14.3): with the fixture's instance enabled, serve's
-// first cycle writes the conversation state; admin's rows are equal on
-// both surfaces while serve runs, and after serve stops the one-shot CLI
-// reports the same rows.
+// first cycle writes the conversation state; admin's rows and Topic block
+// are equal on both surfaces while serve runs, and after serve stops the
+// one-shot CLI reports the same.
 //
 // Slack health (SR-14.2, SR-14.3, SR-5.2; Epic 19): a served Slack
 // instance pointed at the fake (testkit.StartSlackServe), held still in
@@ -139,6 +152,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -149,6 +163,7 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
@@ -178,6 +193,13 @@ func startFakeLlamaServer(t *testing.T) *httptest.Server {
 // TEI probe.
 func startStatusHarness(t *testing.T, extraEnv []string) *testkit.ServeHarness {
 	t.Helper()
+	return startStatusHarnessSeeded(t, extraEnv, nil)
+}
+
+// startStatusHarnessSeeded is startStatusHarness with seed run on the
+// state directory's open store before serve starts (nil for none).
+func startStatusHarnessSeeded(t *testing.T, extraEnv []string, seed func(s *store.Store)) *testkit.ServeHarness {
+	t.Helper()
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
 		t.Fatalf("testkit.NewFakeConceptTable: %v", err)
@@ -193,6 +215,16 @@ func startStatusHarness(t *testing.T, extraEnv []string) *testkit.ServeHarness {
 		t.Fatalf("testkit.Handle.Close: %v", err)
 	}
 	stateDir := h.StateDir
+	if seed != nil {
+		s, err := store.Open(stateDir)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		seed(s)
+		if err := s.Close(); err != nil {
+			t.Fatalf("store.Close: %v", err)
+		}
+	}
 
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir: stateDir,
@@ -498,6 +530,44 @@ func TestStatus_CrossSurfaceOpenModeIgnoresDeclaration(t *testing.T) {
 	}
 }
 
+// TestStatus_CrossSurfaceOpenModeIgnoresTopicData: Topics are refused in
+// open mode, but the store may hold Topic rows (a deployment that ran as a
+// connector deployment first). Status there is still byte-identical to the
+// healthy 237ea59 goldens for undeclared and admin callers on every
+// surface, and carries no Topic block or line.
+func TestStatus_CrossSurfaceOpenModeIgnoresTopicData(t *testing.T) {
+	t.Parallel()
+	llmSrv := startFakeLlamaServer(t)
+	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	h := startStatusHarnessSeeded(t, append([]string{config.LLMEndpointEnvVar + "=" + llmSrv.URL}, w.Env...), func(s *store.Store) {
+		var vals []store.TopicSeedValue
+		for _, v := range scopedSeedValues() {
+			vals = append(vals, store.TopicSeedValue{Bytes: v})
+		}
+		if _, err := s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{
+			Owner: testkit.JSONLPosterID(testkit.JSONLBotOne), Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[0]}, Values: vals,
+		}); err != nil {
+			t.Fatalf("seed the Topic: %v", err)
+		}
+	})
+	for _, c := range []struct {
+		name   string
+		caller testkit.SurfaceCaller
+	}{
+		{"undeclared", testkit.SurfaceCaller{}},
+		{"bot one", testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLBotOne))},
+		{"admin secret", testkit.CallerEnv(callerVarName(t), w.AdminSecret.Reveal())},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
+			defer cancel()
+			outs := captureStatusOutputsUntilProbesAnswer(ctx, t, h, c.caller)
+			assertStatusGoldens(t, testkit.StatusScenarioHealthy, outs, false)
+			assertJSONKeys(t, "CLI status --json", outs[testkit.StatusGoldenCLIJSON], "", testkit.StatusTopLevelKeysOpenMode)
+		})
+	}
+}
+
 // scopedCaller is one caller of the caller-scoped scenarios: its
 // declaration and its enforced-mode view (caller state and rows).
 type scopedCaller struct {
@@ -529,6 +599,53 @@ type scopedView struct {
 	rows  []string
 	lag   bool
 	top   []string
+	// topics is the Topic block the caller must see, nil for none
+	// (SR-12, SR-17.3).
+	topics *availability.TopicsStatus
+}
+
+// scopedSeedValues are the two values bot one's one Topic holds in every
+// caller-scoped state, added through core before the state's files are
+// changed.
+func scopedSeedValues() [][]byte {
+	return testkit.TopicStoreValues(2, testkit.TopicStoreValueMinSize)
+}
+
+// scopedTopics is the Topic block c sees where Topic callers get one:
+// admin's totals over the seeded values, which are all pending (no model is
+// recorded) and none failed or awaiting re-embedding; with owners, an
+// accepted bot's own figures (bot one's Topic, bot two's none). Nil for
+// every other caller.
+func scopedTopics(c scopedCaller, owners bool) *availability.TopicsStatus {
+	// bytes_used is the values' bytes plus the Topic's key (SR-3.5).
+	total := int64(len(testkit.TopicKeyPlaceholder))
+	for _, v := range scopedSeedValues() {
+		total += int64(len(v))
+	}
+	n := int64(len(scopedSeedValues()))
+	switch {
+	case c.admin:
+		return &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{Pending: n}}
+	case owners && c.state == testkit.StatusCallerAccepted && len(c.rows) > 0:
+		return &availability.TopicsStatus{Owner: &availability.TopicsOwnerStatus{TopicsUsed: 1, ValuesUsed: n, BytesUsed: total, NotYetSearchable: n}}
+	case owners && c.state == testkit.StatusCallerAccepted:
+		return &availability.TopicsStatus{Owner: &availability.TopicsOwnerStatus{}}
+	}
+	return nil
+}
+
+// scopedTopicsLine is the CLI table line for t: the owner or admin line,
+// "" for no block.
+func scopedTopicsLine(t *availability.TopicsStatus) string {
+	switch {
+	case t == nil:
+		return ""
+	case t.Owner != nil:
+		o := t.Owner
+		return fmt.Sprintf(testkit.StatusTableTopicsOwnerFormat, o.TopicsUsed, o.ValuesUsed, o.BytesUsed, o.NotYetSearchable, o.AwaitingReembed)
+	}
+	a := t.Admin
+	return fmt.Sprintf(testkit.StatusTableTopicsAdminFormat, a.Pending, a.Failed, a.AwaitingReembed)
 }
 
 // scopedState is one deployment state: how to prepare it, whether serve
@@ -542,16 +659,24 @@ type scopedState struct {
 
 // refusedUnlessAdmin is the view under a config problem or with
 // visibility.yaml missing: admin every row, every other declaration not
-// recognized and nothing declared missing, no row.
-func refusedUnlessAdmin(top []string) func(c scopedCaller) scopedView {
+// recognized and nothing declared missing, no row. Admin carries the Topic
+// block; where owners is set (visibility.yaml missing, a connector
+// deployment with no human callers listed) so does each accepted bot, whose
+// caller state there is not_recognized, beside it.
+func refusedUnlessAdmin(top []string, owners bool) func(c scopedCaller) scopedView {
 	return func(c scopedCaller) scopedView {
+		t := scopedTopics(c, owners)
+		keys := top
+		if t != nil {
+			keys = testkit.StatusKeysWith(top, testkit.StatusFieldTopics)
+		}
 		switch {
 		case c.admin:
-			return scopedView{state: testkit.StatusCallerAdmin, rows: testkit.StatusFixtureRefs, lag: true, top: testkit.StatusKeysWith(top, testkit.StatusFieldConversations)}
+			return scopedView{state: testkit.StatusCallerAdmin, rows: testkit.StatusFixtureRefs, lag: true, top: testkit.StatusKeysWith(keys, testkit.StatusFieldConversations), topics: t}
 		case c.caller.IsZero():
 			return scopedView{state: testkit.StatusCallerMissing, top: top}
 		}
-		return scopedView{state: testkit.StatusCallerNotRecognized, top: top}
+		return scopedView{state: testkit.StatusCallerNotRecognized, top: keys, topics: t}
 	}
 }
 
@@ -560,9 +685,14 @@ func scopedStates() []scopedState {
 		{
 			name: "enforced", served: true,
 			view: func(c scopedCaller) scopedView {
-				v := scopedView{state: c.state, rows: c.rows, lag: c.admin, top: testkit.StatusTopLevelKeysEveryCaller}
-				if len(c.rows) > 0 {
-					v.top = testkit.StatusTopLevelKeysAccepted
+				v := scopedView{state: c.state, rows: c.rows, lag: c.admin, top: testkit.StatusTopLevelKeysEveryCaller, topics: scopedTopics(c, true)}
+				switch {
+				case c.admin:
+					v.top = testkit.StatusTopLevelKeysAdminTopics
+				case v.topics != nil && len(c.rows) > 0:
+					v.top = testkit.StatusTopLevelKeysOwner
+				case v.topics != nil:
+					v.top = testkit.StatusTopLevelKeysOwnerNoRows
 				}
 				return v
 			},
@@ -571,32 +701,36 @@ func scopedStates() []scopedState {
 			name: "disabled", served: true,
 			prepare: func(t *testing.T, d *testkit.MatrixDeployment) { d.SetVisibility(t, testkit.VisibilityDisabled()) },
 			view: func(c scopedCaller) scopedView {
-				return scopedView{state: c.state, rows: testkit.StatusFixtureRefs, lag: c.admin, top: testkit.StatusTopLevelKeysDisabledRows}
+				v := scopedView{state: c.state, rows: testkit.StatusFixtureRefs, lag: c.admin, top: testkit.StatusTopLevelKeysDisabledRows, topics: scopedTopics(c, true)}
+				if v.topics != nil {
+					v.top = testkit.StatusTopLevelKeysDisabledOwner
+				}
+				return v
 			},
 		},
 		{
 			name: "visibility.yaml missing", served: true,
 			prepare: func(t *testing.T, d *testkit.MatrixDeployment) { d.SetVisibility(t, testkit.VisibilityAbsent()) },
-			view:    refusedUnlessAdmin(testkit.StatusTopLevelKeysVisibilityConfigMissingCaller),
+			view:    refusedUnlessAdmin(testkit.StatusTopLevelKeysVisibilityConfigMissingCaller, true),
 		},
 		{
 			name: "visibility.yaml invalid",
 			prepare: func(t *testing.T, d *testkit.MatrixDeployment) {
 				d.SetVisibility(t, testkit.VisibilityInvalidUnknownKey())
 			},
-			view: refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller),
+			view: refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller, false),
 		},
 		{
 			name: "connectors.yaml invalid",
 			prepare: func(t *testing.T, d *testkit.MatrixDeployment) {
 				d.SetConnectors(t, testkit.ConnectorsInvalidUnknownKey())
 			},
-			view: refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller),
+			view: refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller, false),
 		},
 		{
 			name:    "connectors.yaml missing over instance data",
 			prepare: func(t *testing.T, d *testkit.MatrixDeployment) { d.SetConnectors(t, testkit.ConnectorsAbsent()) },
-			view:    refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller),
+			view:    refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller, false),
 		},
 	}
 }
@@ -669,6 +803,7 @@ func assertScopedView(t *testing.T, what string, raw []byte, st availability.Sta
 		}
 	}
 	assertJSONKeys(t, what, raw, testkit.StatusFieldCaller, callerKeys)
+	assertTopicsBlock(t, what, raw, st.Topics, v.topics)
 	if st.Caller == nil || st.Caller.State.String() != v.state {
 		t.Errorf("%s: %s %+v; want state %q", what, testkit.StatusFieldCaller, st.Caller, v.state)
 		return
@@ -705,6 +840,27 @@ func assertScopedView(t *testing.T, what string, raw []byte, st availability.Sta
 	for i, row := range rows {
 		assertJSONKeys(t, fmt.Sprintf("%s %s[%d]", what, testkit.StatusFieldConversations, i), row, "", rowKeys)
 		assertJSONKeys(t, fmt.Sprintf("%s %s[%d]", what, testkit.StatusFieldConversations, i), row, testkit.ConversationFieldSnapshot, testkit.ConversationSnapshotKeys)
+	}
+}
+
+// assertTopicsBlock checks that one surface's raw status and decoded
+// status hold exactly the Topic block want (nil for none): the block's key
+// set is its tier's and its figures are want's.
+func assertTopicsBlock(t *testing.T, what string, raw []byte, got, want *availability.TopicsStatus) {
+	t.Helper()
+	switch {
+	case want == nil:
+		if got != nil {
+			t.Errorf("%s: %s %+v; want none", what, testkit.StatusFieldTopics, got)
+		}
+		return
+	case want.Owner != nil:
+		assertJSONKeys(t, what, raw, testkit.StatusFieldTopics, testkit.TopicsStatusKeysOwner)
+	default:
+		assertJSONKeys(t, what, raw, testkit.StatusFieldTopics, testkit.TopicsStatusKeysAdmin)
+	}
+	if got == nil || !reflect.DeepEqual(*got, *want) {
+		t.Errorf("%s: %s %s; want %s", what, testkit.StatusFieldTopics, scopedTopicsLine(got), scopedTopicsLine(want))
 	}
 }
 
@@ -749,7 +905,9 @@ func assertFixtureRows(t *testing.T, what string, rows []availability.Conversati
 // every deployment state (see the file comment): status always answers,
 // both surfaces agree, each caller gets its tier's shape and rows, a
 // wrong admin secret is byte-identical to an unknown ID, and no refused
-// or undeclared output names a fixture conversation.
+// or undeclared output names a fixture conversation. No output of any
+// caller (JSON on both surfaces, the CLI table) holds the seeded Topic's key
+// or values.
 func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 	t.Parallel()
 	for _, sc := range scopedStates() {
@@ -758,6 +916,12 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 			defer cancel()
 			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+			// Bot one's one Topic, added in the fixture's own connector
+			// deployment, before the state's files change.
+			d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{
+				Owner: testkit.JSONLPosterID(testkit.JSONLBotOne),
+				Seeds: []testkit.TopicCoreSeed{{Key: testkit.TopicKeyPlaceholder, Values: scopedSeedValues()}},
+			})
 			if sc.prepare != nil {
 				sc.prepare(t, d)
 			}
@@ -766,6 +930,12 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 			}
 			secrets := []testkit.TestSecret{d.Secrets.AdminSecret, d.WrongSecretValue()}
 			forbidden := append(append([]string(nil), testkit.StatusFixtureRefs...), testkit.StatusFixtureConversationNames...)
+			// The seeded Topic's key and values appear in no output of any
+			// caller, whether or not it sees rows.
+			topicLeaks := []string{testkit.TopicKeyPlaceholder}
+			for _, v := range scopedSeedValues() {
+				topicLeaks = append(topicLeaks, string(v))
+			}
 			reads := map[string]scopedRead{}
 			for _, c := range scopedCallers(d) {
 				r := readScoped(t, ctx, d, c)
@@ -774,6 +944,7 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 				for surface, raw := range r.raw {
 					what := fmt.Sprintf("%s status (%s)", surface, c.name)
 					testkit.AssertNoSecrets(t, what, raw, secrets...)
+					assertNoneOf(t, what, string(raw), topicLeaks)
 					assertScopedView(t, what, raw, r.statuses[surface], v)
 					if len(v.rows) == 0 {
 						assertNoneOf(t, what, string(raw), forbidden)
@@ -782,6 +953,7 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 						assertFixtureRows(t, what, r.statuses[surface].Conversations)
 					}
 				}
+				assertTopicsTableLine(t, ctx, d, c, sc.view(c).topics, topicLeaks)
 			}
 			if sc.name != "disabled" {
 				// No rows on either side, so no now-relative value: the
@@ -806,6 +978,34 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 	}
 }
 
+// assertTopicsTableLine checks the CLI table c reads holds the Topic line
+// of want (nil for none) exactly once, between the conversation table and
+// the supervisor table, and no other line of either form. The table also
+// holds none of leaks.
+func assertTopicsTableLine(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, c scopedCaller, want *availability.TopicsStatus, leaks []string) {
+	t.Helper()
+	table, err := testkit.RunCLIStatusOutputCaller(ctx, d.CLI, false, c.caller)
+	if err != nil {
+		t.Fatalf("recall status (%s): %v", c.name, err)
+	}
+	assertNoneOf(t, "CLI status table ("+c.name+")", string(table), leaks)
+	got, wantN := 0, 0
+	for _, l := range strings.Split(string(table), "\n") {
+		if strings.HasPrefix(l, testkit.StatusTableTopicsPrefix) {
+			got++
+		}
+	}
+	if want != nil {
+		wantN = 1
+	}
+	if got != wantN {
+		t.Errorf("CLI status table (%s): %d topics lines; want %d:\n%s", c.name, got, wantN, table)
+	}
+	if line := scopedTopicsLine(want); line != "" && countLines(string(table), line) != 1 {
+		t.Errorf("CLI status table (%s) lacks one %q line:\n%s", c.name, line, table)
+	}
+}
+
 // TestStatus_CrossSurfaceConversationRowsDurable pins SR-14.3: the
 // conversation rows come from the durable state serve writes. With the
 // status fixture's instance enabled, serve's first cycle re-snapshots the
@@ -817,6 +1017,10 @@ func TestStatus_CrossSurfaceConversationRowsDurable(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{
+		Owner: testkit.JSONLPosterID(testkit.JSONLBotOne),
+		Seeds: []testkit.TopicCoreSeed{{Key: testkit.TopicKeyPlaceholder, Values: scopedSeedValues()}},
+	})
 	// The default cycle interval: one cycle at start, the next minutes
 	// later, so both surfaces read the state that cycle wrote.
 	d.SetConnectors(t, testkit.ConnectorsSingle(d.SourcePath))
@@ -854,10 +1058,13 @@ func TestStatus_CrossSurfaceConversationRowsDurable(t *testing.T) {
 	}
 	before := running[testkit.StatusSurfaceMCP]
 	if err := testkit.CheckStatusEquivalence(map[string]availability.Status{
-		testkit.StatusSurfaceCLI: {Caller: after.Caller, Conversations: after.Conversations},
-		testkit.StatusSurfaceMCP: {Caller: before.Caller, Conversations: before.Conversations},
+		testkit.StatusSurfaceCLI: {Caller: after.Caller, Conversations: after.Conversations, Topics: after.Topics},
+		testkit.StatusSurfaceMCP: {Caller: before.Caller, Conversations: before.Conversations, Topics: before.Topics},
 	}); err != nil {
-		t.Fatalf("CLI rows with serve stopped differ from the rows serve reported: %v", err)
+		t.Fatalf("CLI rows and Topic block with serve stopped differ from what serve reported: %v", err)
+	}
+	if want := scopedTopics(scopedCaller{admin: true}, false); !reflect.DeepEqual(after.Topics, want) {
+		t.Errorf("Topic block with serve stopped %s; want %s", scopedTopicsLine(after.Topics), scopedTopicsLine(want))
 	}
 	t.Logf("%d rows written by serve, equal on both surfaces and after serve stopped", len(rows))
 }

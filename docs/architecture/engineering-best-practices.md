@@ -329,6 +329,11 @@ actionable.
   request path that runs code that can panic must recover for itself. The
   `Status` fan-out goroutines deliberately have none: every dependency call
   they make runs inside a recovering probe goroutine.
+- The Topic block of status (`internal/core/status_topics.go`) is one such
+  goroutine: its classification and store read run in one probe under the
+  per-probe deadline and recover for themselves. A recovered panic, a failed
+  read and an overrun all omit the block and never fail the status. See
+  [topics.md §18](topics.md#18-status-figures).
 - A staged Topic add's lease-renewal routine (`internal/core/topics_staged.go`)
   is such a goroutine and recovers for itself. A recovered panic is not logged
   and its value is dropped (SR-13.2); the routine cancels the call's context,
@@ -814,7 +819,10 @@ figure.
   single-record reads, a Topic transaction or read snapshot reads at most
   `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
   stops and returns `ErrTopicReadBound`; the operation rolls back and runs
-  staged.
+  staged. Status figures are the one whole-owner (and, for admin, whole-table)
+  read: they count from covering indexes and subtract the sparse non-live
+  sets, reading no value rows one by one, and are bounded by the probe
+  deadline instead ([topics.md §18](topics.md#18-status-figures)).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -823,8 +831,9 @@ figure.
   `topic_values_by_hash` or the counter, and any change to the hash function
   (it invalidates every stored hash).
 - **Owner scoping is part of each statement,** never a filter applied after
-  the read. The one exception is the owners read, which crosses owners by
-  design and is admin only.
+  the read. The exceptions are admin's cross-owner reads: the owners read,
+  and the status totals, which name no owner
+  ([topics.md §18](topics.md#18-status-figures)).
 - **Topic reads page by keyset, never offset,** over an index the schema
   already holds, and a Topic cursor is bound to the caller it was issued to
   and holds only that caller's own data. Flag a Topic page read that uses

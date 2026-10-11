@@ -20,7 +20,9 @@ package main
 // only in a connector deployment with an enabled instance, the
 // connector health table, then, in a connector deployment or under a
 // config problem, the caller line (and its zero-count warning) and the
-// conversation rows the caller may see, then, only when a supervisor has
+// conversation rows the caller may see, then, only when the status carries
+// a Topic block (an owner's figures or admin's totals), the topics line,
+// then, only when a supervisor has
 // written state to the state directory, the supervisor block (verdict
 // line and one row per child). The --json mode emits the shared
 // availability.Status struct verbatim (SR-5.5 single serialization
@@ -72,7 +74,8 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"and whether it is being rate limited; admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute. " +
 			"When a configured DM list leaves out bots whose DM would otherwise be included, every caller sees that instance's DM-list warning " +
 			"with the number of bots; only admin sees their poster IDs. " +
-			"For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period.",
+			"For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period. " +
+			"An accepted Topic owner, or admin, also sees a topics line: an owner sees its own Topic figures (Topics, values and bytes used, not yet searchable, awaiting re-embedding), and admin sees the pending, failed and awaiting re-embedding totals across every owner, with no limits shown. Open mode and a refused caller see none.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -211,7 +214,35 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 	if err := renderConversationTable(w, s.Conversations); err != nil {
 		return err
 	}
+	if err := renderTopicsLine(w, s.Topics); err != nil {
+		return err
+	}
 	return renderSupervisorTable(w, s.Supervisor)
+}
+
+// renderTopicsLine appends the Topic block (SR-12) after the conversation
+// rows: one line, owner "topics: <n> Topics, <n> values, <n> bytes; not yet
+// searchable <n>; awaiting re-embedding <n>" or admin "topics: pending <n>,
+// failed <n>, awaiting re-embedding <n>", in plain decimals. A nil
+// block (open mode, a refused caller, a failed read) writes nothing, so
+// those tables are unchanged.
+func renderTopicsLine(w io.Writer, t *availability.TopicsStatus) error {
+	var line string
+	switch {
+	case t == nil:
+		return nil
+	case t.Owner != nil:
+		o := t.Owner
+		line = fmt.Sprintf("topics: %d Topics, %d values, %d bytes; not yet searchable %d; awaiting re-embedding %d",
+			o.TopicsUsed, o.ValuesUsed, o.BytesUsed, o.NotYetSearchable, o.AwaitingReembed)
+	case t.Admin != nil:
+		a := t.Admin
+		line = fmt.Sprintf("topics: pending %d, failed %d, awaiting re-embedding %d", a.Pending, a.Failed, a.AwaitingReembed)
+	default:
+		return nil
+	}
+	_, err := fmt.Fprintln(w, line)
+	return err
 }
 
 // renderCallerLines appends the caller block (SR-14.2) after the

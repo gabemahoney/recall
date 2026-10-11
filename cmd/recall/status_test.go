@@ -94,6 +94,12 @@ package main
 // `recall status` per caller is covered in
 // test/acceptance/cross_surface_status_test.go.
 //
+// Topic block (SR-12): an owner's or admin's block renders as exactly one
+// table line built from the testkit formats, after the conversation rows
+// (after the caller lines when there are none) and before the supervisor
+// block; with no block there is no line and the table is unchanged;
+// --json decodes to the same struct with the testkit block key sets.
+//
 // Served-modes element (SR-14.4): a degraded connector-deployment status
 // (the embedder alone down, plain or probe-timeout reason) carrying the
 // element, for a refused, an accepted, an admin and a disabled-mode
@@ -2693,6 +2699,258 @@ func TestStatusCLI_OpenModeEmbedderDownNoServedModes(t *testing.T) {
 				if wordRE(mode).MatchString(out) {
 					t.Fatalf("open-mode table names mode %q:\n%s", mode, out)
 				}
+			}
+		})
+	}
+}
+
+// statusHelpTopicsSentence is the sentence the Topic block appended to
+// `recall status --help`.
+const statusHelpTopicsSentence = "An accepted Topic owner, or admin, also sees a topics line: an owner sees its own Topic figures " +
+	"(Topics, values and bytes used, not yet searchable, awaiting re-embedding), and admin sees the pending, failed " +
+	"and awaiting re-embedding totals across every owner, with no limits shown. Open mode and a refused caller see none."
+
+// TestStatusCLI_HelpAddsTopicsSentence pins that `recall status --help`
+// appends the topics sentence right after the rescan sentence, once.
+func TestStatusCLI_HelpAddsTopicsSentence(t *testing.T) {
+	isolate(t)
+	code, stdout, stderr := run(t, "status", "--help")
+	if code != 0 {
+		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
+	}
+	flat := strings.Join(strings.Fields(stdout), " ")
+	if !strings.Contains(flat, statusHelpRescanSentence+" "+statusHelpTopicsSentence) {
+		t.Fatalf("recall status --help lacks the topics sentence right after the rescan sentence:\n%s", stdout)
+	}
+	if strings.Count(flat, statusHelpTopicsSentence) != 1 {
+		t.Fatalf("recall status --help carries the topics sentence %d times; want once:\n%s", strings.Count(flat, statusHelpTopicsSentence), stdout)
+	}
+}
+
+// topicsStatusCase is one status with a Topic block (or none), the line
+// the table must carry for it ("" for none) and the top-level and block
+// key sets --json must emit.
+type topicsStatusCase struct {
+	name      string
+	in        availability.Status
+	wantLine  string
+	wantKeys  []string
+	blockKeys []string
+}
+
+func topicsStatusCases() []topicsStatusCase {
+	up := availability.PathStatus{State: availability.StateOperational}
+	bare := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonUpgradeInProgress}
+	prog := availability.UpgradeProgress{InProgress: true, Done: 5, Total: 8}
+	counted := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)}
+	present := &availability.AdminSecretStatus{State: availability.AdminSecretPresent}
+	beat := supervisorBlockTime
+	last := connectorCycleAt
+	sup := &availability.SupervisorStatus{
+		Heartbeat: availability.SupervisorRunning, LastHeartbeatAt: &beat,
+		Children: []availability.SupervisorChild{{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning}},
+	}
+	botName := testkit.JSONLBotOneName
+	owner := &availability.TopicsStatus{Owner: &availability.TopicsOwnerStatus{
+		TopicsUsed: 1, ValuesUsed: 2, BytesUsed: 12345678901, NotYetSearchable: 2, AwaitingReembed: 0,
+	}}
+	ownerLine := fmt.Sprintf(testkit.StatusTableTopicsOwnerFormat, 1, 2, int64(12345678901), 2, 0)
+	admin := &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{Pending: 7, Failed: 0, AwaitingReembed: 0}}
+	adminLine := fmt.Sprintf(testkit.StatusTableTopicsAdminFormat, 7, 0, 0)
+	acceptedCaller := func(n int) *availability.CallerStatus {
+		p := &availability.CallerPoster{PosterID: testkit.JSONLPosterID(testkit.JSONLBotOne), Name: &botName, VisibleConversations: n}
+		if n == 0 {
+			p.Warning = availability.ZeroVisibleConversationsWarning
+		}
+		return &availability.CallerStatus{State: availability.CallerAccepted, CallerPoster: p}
+	}
+	lagSecs := int64(3_000_000_000)
+	return []topicsStatusCase{
+		{
+			name: "owner_with_rows",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present, Caller: acceptedCaller(1), Topics: owner,
+				Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLDM, false, nil)},
+			},
+			wantLine: ownerLine, wantKeys: testkit.StatusTopLevelKeysOwner, blockKeys: testkit.TopicsStatusKeysOwner,
+		},
+		{
+			// No rows: the line follows the caller lines directly.
+			name: "owner_zero_visible_caller_lines_only",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present, Caller: acceptedCaller(0), Topics: owner,
+			},
+			wantLine: ownerLine, wantKeys: testkit.StatusTopLevelKeysOwnerNoRows, blockKeys: testkit.TopicsStatusKeysOwner,
+		},
+		{
+			// An owner without visibility.yaml: not_recognized beside the block.
+			name: "owner_beside_not_recognized_caller",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeUndetermined, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerNotRecognized}, Topics: owner,
+			},
+			wantLine: ownerLine, wantKeys: testkit.StatusTopLevelKeysOwnerNoRows, blockKeys: testkit.TopicsStatusKeysOwner,
+		},
+		{
+			name: "owner_all_zero_still_a_line",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present, Caller: acceptedCaller(0),
+				Topics: &availability.TopicsStatus{Owner: &availability.TopicsOwnerStatus{}},
+			},
+			wantLine: fmt.Sprintf(testkit.StatusTableTopicsOwnerFormat, 0, 0, 0, 0, 0), wantKeys: testkit.StatusTopLevelKeysOwnerNoRows, blockKeys: testkit.TopicsStatusKeysOwner,
+		},
+		{
+			name: "admin_no_rows",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerAdmin}, Topics: admin,
+			},
+			wantLine: adminLine, wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysEveryCaller, testkit.StatusFieldTopics), blockKeys: testkit.TopicsStatusKeysAdmin,
+		},
+		{
+			// The order: block, rows, upgrade line, connector table and
+			// supervisor block together; the line sits after the last row
+			// and before the supervisor block.
+			name: "admin_rows_upgrade_connectors_supervisor_together",
+			in: availability.Status{
+				Query: counted, Ingest: counted, Upgrade: &prog, Supervisor: sup, Mode: availability.ModeEnforced, AdminSecret: present,
+				Connectors: []availability.ConnectorStatus{{Name: testkit.ConnectorsInstanceWork, State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: &last}},
+				Caller:     &availability.CallerStatus{State: availability.CallerAdmin}, Topics: admin,
+				Conversations: []availability.ConversationStatus{
+					scopedRenderRow(testkit.JSONLChannelOne, true, &availability.ConversationLag{Seconds: &lagSecs}),
+					scopedRenderRow(testkit.JSONLDM, false, &availability.ConversationLag{}),
+				},
+			},
+			wantLine:  adminLine,
+			wantKeys:  testkit.StatusKeysWith(testkit.StatusTopLevelKeysAdminTopics, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor, testkit.StatusFieldConnectors),
+			blockKeys: testkit.TopicsStatusKeysAdmin,
+		},
+		{
+			name: "owner_upgrade_withheld",
+			in: availability.Status{
+				Query: bare, Ingest: bare, Upgrade: &availability.UpgradeProgress{InProgress: true, CountsWithheld: true},
+				Mode: availability.ModeEnforced, AdminSecret: present, Caller: acceptedCaller(1), Topics: owner,
+				Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLDM, false, nil)},
+			},
+			wantLine: ownerLine, wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysOwner, testkit.StatusFieldUpgrade), blockKeys: testkit.TopicsStatusKeysOwner,
+		},
+		{
+			// A refused caller, no block: no line and no key.
+			name: "no_block_refused",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerNotRecognized},
+			},
+			wantKeys: testkit.StatusTopLevelKeysRefused,
+		},
+		{
+			// Open mode, no block: the plain table.
+			name:     "no_block_open_mode",
+			in:       availability.Status{Query: up, Ingest: up},
+			wantKeys: testkit.StatusTopLevelKeysOpenMode,
+		},
+	}
+}
+
+// TestStatusCLI_TopicsJSONRoundTripsWithTestkitKeys proves --json carries
+// the Topic block verbatim (round-trip DeepEqual) with exactly the testkit
+// top-level and block key sets, and no key without a block.
+func TestStatusCLI_TopicsJSONRoundTripsWithTestkitKeys(t *testing.T) {
+	for _, tc := range topicsStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusJSON(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusJSON: %v", err)
+			}
+			var got availability.Status
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("decode --json output: %v\n%s", err, buf.String())
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("--json did not round-trip\nwant: %+v\n got: %+v\nraw: %s", tc.in, got, buf.String())
+			}
+			var m map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+				t.Fatalf("decode --json into map: %v", err)
+			}
+			if gotKeys, want := sortedKeys(m), sortedCopy(tc.wantKeys); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json top-level keys = %v, want %v", gotKeys, want)
+			}
+			block, present := m[testkit.StatusFieldTopics].(map[string]any)
+			if present != (tc.blockKeys != nil) {
+				t.Fatalf("--json %s present = %v, want %v", testkit.StatusFieldTopics, present, tc.blockKeys != nil)
+			}
+			if present {
+				if gotKeys, want := sortedKeys(block), sortedCopy(tc.blockKeys); !reflect.DeepEqual(gotKeys, want) {
+					t.Fatalf("--json %s keys = %v, want %v", testkit.StatusFieldTopics, gotKeys, want)
+				}
+			}
+		})
+	}
+}
+
+// TestStatusCLI_TopicsTable pins the topics line: exactly one, the testkit
+// format, directly after the last conversation row (or the caller lines
+// without rows) and before the supervisor block when there is one, and the
+// table is otherwise byte-identical to the same status without the block.
+// A status without a block has no topics line at all.
+func TestStatusCLI_TopicsTable(t *testing.T) {
+	for _, tc := range topicsStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			out := buf.String()
+			lines := strings.SplitAfter(out, "\n")
+			var at []int
+			for i, l := range lines {
+				if strings.HasPrefix(l, testkit.StatusTableTopicsPrefix) {
+					at = append(at, i)
+				}
+			}
+			if tc.wantLine == "" {
+				if len(at) != 0 {
+					t.Fatalf("a status without the block has a topics line:\n%s", out)
+				}
+				return
+			}
+			if len(at) != 1 || lines[at[0]] != tc.wantLine+"\n" {
+				t.Fatalf("want exactly one line %q, got lines %v:\n%s", tc.wantLine, at, out)
+			}
+			i := at[0]
+
+			// After the last conversation row (or the caller lines).
+			prev := strings.TrimSuffix(lines[i-1], "\n")
+			if n := len(tc.in.Conversations); n > 0 {
+				withLag := false
+				for _, r := range tc.in.Conversations {
+					withLag = withLag || r.Lag != nil
+				}
+				want := scopedRowCells(tc.in.Conversations[n-1], withLag)
+				if got := strings.Fields(prev); !reflect.DeepEqual(got, want) {
+					t.Fatalf("line before the topics line = %q, want the last conversation row %q:\n%s", got, want, out)
+				}
+			} else if !strings.HasPrefix(prev, testkit.StatusTableCallerPrefix) && !strings.HasPrefix(prev, testkit.StatusTableCallerWarningPrefix) {
+				t.Fatalf("line before the topics line = %q, want a caller line:\n%s", prev, out)
+			}
+			// Before the supervisor block, or last.
+			if tc.in.Supervisor != nil {
+				if !strings.HasPrefix(lines[i+1], testkit.SupervisorTableLinePrefix) {
+					t.Fatalf("line after the topics line = %q, want the supervisor block:\n%s", lines[i+1], out)
+				}
+			} else if i+2 != len(lines) || lines[i+1] != "" {
+				t.Fatalf("the topics line is not the table's last line:\n%s", out)
+			}
+
+			noBlock := tc.in
+			noBlock.Topics = nil
+			var plain bytes.Buffer
+			if err := renderStatusTable(&plain, noBlock); err != nil {
+				t.Fatalf("renderStatusTable(without block): %v", err)
+			}
+			if cut := strings.Join(lines[:i], "") + strings.Join(lines[i+1:], ""); cut != plain.String() {
+				t.Fatalf("table differs beyond the topics line\n--- cut ---\n%s\n--- without block ---\n%s", cut, plain.String())
 			}
 		})
 	}

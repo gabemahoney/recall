@@ -19,11 +19,16 @@ package core_test
 // every page, cursor bytes included, is in the transcript, so a cursor that
 // differs once bot B's data is there fails the comparison.
 //
+// Bot A's status owner block (SR-12) is in the transcript after every add step,
+// so the runs compare it at each write; the last step reads it again and it
+// must be the script's.
+//
 // Not here: the per-operation behaviour of add and usage
 // (topics_ops_test.go) and the store's own owner scoping (internal/store).
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -82,12 +87,48 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 			line = fmt.Sprintf("%+v err=%v", res, err)
 		case testkit.TopicIsolationGetChain, testkit.TopicIsolationListChain:
 			line = isoChainTIS(t, fx, d, form, caller, step, opts)
+		case testkit.TopicIsolationStatusOwner:
+			line = isoStatusTIS(t, fx, d, caller, step)
 		default:
 			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
 		}
 		transcript = append(transcript, step.Name+": "+line)
 	}
 	return transcript
+}
+
+// isoOwnerBlockJSONTIS is the caller's status owner block as JSON, read over
+// the fixture's store; a missing block is an error and reads "no owner block".
+func isoOwnerBlockJSONTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, caller core.CallerDeclaration, name string) string {
+	t.Helper()
+	ctx := context.Background()
+	st := core.Status(ctx, nil, d.StatusAudience(ctx, fx.h.Store, caller))
+	if st.Topics == nil || st.Topics.Owner == nil {
+		t.Errorf("%s: status carries topics %+v, want an owner block", name, st.Topics)
+		return "no owner block"
+	}
+	b, err := json.Marshal(st.Topics.Owner)
+	if err != nil {
+		t.Fatalf("%s: marshal the owner block: %v", name, err)
+	}
+	return string(b)
+}
+
+// isoStatusTIS reads the caller's status over the fixture's store (no
+// provider: the Topic block does not depend on one) and returns the owner
+// block as the transcript line, which must be the step's.
+func isoStatusTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, caller core.CallerDeclaration, step testkit.TopicIsolationStep) string {
+	t.Helper()
+	ctx := context.Background()
+	st := core.Status(ctx, nil, d.StatusAudience(ctx, fx.h.Store, caller))
+	if st.Topics == nil || st.Topics.Owner == nil {
+		t.Errorf("%s: status carries topics %+v, want an owner block", step.Name, st.Topics)
+		return "no owner block"
+	}
+	if *st.Topics.Owner != *step.WantTopicsStatus {
+		t.Errorf("%s: owner block %+v, want %+v", step.Name, *st.Topics.Owner, *step.WantTopicsStatus)
+	}
+	return fmt.Sprintf("%+v", *st.Topics.Owner)
 }
 
 // isoChainTIS runs a get or list chain step on form index form: the first

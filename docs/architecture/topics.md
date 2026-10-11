@@ -19,16 +19,16 @@ never consults (§4), the usage read (§5), the shared descriptions
 the owner lease (§9), storage and isolation (§10), liveness (§11), the
 key pipeline and the Unicode freeze (§12), the row budget (§13), the read
 bounds and the hash index (§14), batch spacing (§15), how it is verified
-(§16) and the reads and Topic cursors (§17). Each section covers one concern. The embedder gate is documented in
+(§16), the reads and Topic cursors (§17) and the status figures (§18). Each section covers one concern. The embedder gate is documented in
 the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `cursor.go`'s Topic
-cursors), `internal/store` (`topic_read.go`,
+`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `status_topics.go`,
+`cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
 `topic_add.go`, `topic_lease.go`, `topic_live.go`, `topic_owner.go`,
-`topic_lookup.go`, `topic_txrecord.go`, `topic_spacing.go`), `internal/topickey`,
+`topic_lookup.go`, `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
 and serve's closure in `cmd/recall/serve.go`. Each file's header comment states its
@@ -832,8 +832,9 @@ internal number and applies it in the same statement as any match, count or
 `LIMIT`, never as a filter after the read. The number is resolved from the
 identity by one lookup, is never exposed in a response, cursor or error, and
 names the owner's indexes. The identity is only ever a statement argument, so no
-error text holds it. No Topic read or write spans owners: the batch-spacing
-record is the only Topic row owners share.
+error text holds it. No Topic read or write spans owners, except admin's two cross-owner reads
+(the owners listing and status's totals, §18): the batch-spacing record is the
+only Topic row owners share.
 
 **Two lexical indexes per owner.** bm25 statistics are table-wide, so each
 owner has its own value index and its own key index, both FTS5 tables with the
@@ -853,7 +854,8 @@ carries an identity. They are never shared between owners, and never dropped
 while the owner record exists. Two handles creating one owner at once serialize
 on the write lock: the second finds the record and creates nothing.
 
-**Who touches the tables.** Only the Topic operations do. Edit and delete
+**Who touches the tables.** Only the Topic operations and status's Topic
+figures (§18) do. Edit and delete
 propagation, connector cycles, the model upgrade engine and orphan clean-up
 never read or write a Topic table, and the chunk and summary workers never read
 one.
@@ -1117,14 +1119,21 @@ its sleep seam, which a test replaces beside the clock.
   waiting, abandonment and the clock rules, and the liveness of staged rows;
   `topics_test.go` also holds the get, list and owners page reads (keysets, the
   extra row, owner scoping, staged rows invisible) and
-  `schema_plan_test.go` their plans.
+  `schema_plan_test.go` their plans; `topics_test.go` also holds the status
+  figures (§18): owner scoping, staged, removed and collapsed values never
+  counted, the pending, failed and awaiting states, and the statements' plans.
 - **`internal/store/topic_read_test.go`**: owner scoping, the usage
   statement's plan, the one snapshot, the read-only form against an
   absent, pre-015 and unreadable database, and that errors never hold
   the owner.
 - **`internal/core/topics_isolation_test.go`**: the isolation script
-  (`testkit/topic_isolation_script.go`) in process: bot A's responses are the
-  same whatever bot B holds.
+  (`testkit/topic_isolation_script.go`) in process: bot A's responses, its
+  status owner block included, are the same whatever bot B holds.
+- **`internal/core/status_scoping_test.go`**: the status Topic block for every
+  audience (owner, admin under a config error too, refused, undeclared, open
+  mode, an owner without `visibility.yaml`), and a read that fails, overruns
+  the probe deadline or panics omitting the block while status answers, through
+  the core seam `SetTopicsStatusHook`.
 - **`cmd/recall/topic_test.go`**: add's positionals, `--values-file` and
   standard input, NUL splitting and the add table; the table and `--json` renderings, the
   errors on stderr with nothing on stdout, the fixed parse texts, the
@@ -1373,3 +1382,89 @@ No read follows a merge: a merged-away Topic is not read through its survivor.
 The get keyset is built so that reading through a merge changes neither the
 cursor nor the key. Reads write no query-log row and never consult the
 message availability gate, the ingest gate or the embedder.
+
+## 18. Status figures
+
+`recall status` and `recall_status` carry an optional `topics` block with the
+caller's Topic figures. The shapes and table lines are in
+[Caller-scoped status](../reference/surfaces.md#caller-scoped-status). This
+section records how the block is scoped and read. The code is
+`internal/core/status_topics.go` (scoping and the bounded read) and
+`internal/store/topic_status.go` (the figures); each file's header states its
+part at code level.
+
+### Who gets a block
+
+The block follows the Topic caller classification (§1), not the personas
+audience and not the message read gate, so it is independent of the caller
+block:
+
+- **An accepted owner** gets its own figures, in enforced and disabled modes
+  alike. With `visibility.yaml` missing the caller block reads
+  `not_recognized` (the message gate refuses every non-admin there) and the
+  owner still gets its block, because Topic calls resolve the owner anyway
+  (§1).
+- **Admin** gets totals across every owner, under a config error too, because
+  the config-error row of the Topic outcome table admits admin.
+- **Open mode, a refused caller and an undeclared caller** get no block. Open
+  mode stays byte-identical, and a refused caller learns nothing it was not
+  told. A classification that cannot complete gives no block.
+
+The block never goes through `withholdAdminOnly`: admin and owner differ by
+shape (admin's totals have no owner figures and an owner's block no totals),
+not by withholding.
+
+### The count-and-subtract method
+
+Status answers within the 500 ms probe deadline at 175,000 values, so no
+statement reads value rows one by one. Each figure is the wide set counted from
+covering indexes (a Topic's or the table's value rows, and those with a
+current-model vector), less the sparse sets: failed values, counted through the
+partial failed indexes, and the non-live values among the rest. The non-live
+candidates come from the places a value stops being live (a removed or
+collapsed mark, a stage still staging or abandoned, a deleted or merged-away
+Topic) and each candidate goes through the one liveness rule (§11), negated,
+so only a value the rule rejects is subtracted. A value in several sets is
+counted once. The awaiting count is small by nature and applies the rule row
+by row.
+
+- **States.** A live value is in at most one of pending, failed and awaiting
+  re-embedding. The current model is compared inside the statement with the
+  Topic embedding state record, so while no model is recorded every live value
+  is pending and not yet searchable. An owner's not-yet-searchable figure
+  counts failed values too.
+- **Never vec0.** The searchable fact is the value row's recorded vector
+  model; the vector table is never read.
+- **Usage from the counters.** An owner's Topics, values and bytes are its
+  usage counters, which change only in visible commits (§11), so they are
+  live-only without a count.
+- **Staged and removed values** are never counted: liveness is the rule of
+  §11, not a second spelling of it.
+- **Backlog membership** is not subtracted from pending yet; the epic that
+  adds the backlog removes it in the same statements.
+
+### Owner scoping and the cross-owner read
+
+An owner's statement binds its internal owner number to every part, so no
+count reaches another owner's rows (§10). Admin's totals have no owner term:
+they are one of the sanctioned cross-owner reads, with the owners listing, the
+worker's selection and the sweeps. A total names no owner, and no owner's
+figure can be told apart in it. Both reads run in one read snapshot on an open
+store or one opened read-only, and an owner with no owner record reads as all
+zeros without creating one.
+
+### Failure omits the block
+
+Status always answers. The classification and the read run together as one
+probe, in a goroutine that recovers its own panics, under the per-probe
+deadline. A read that fails, overruns the deadline or panics omits the block;
+it is never partial, never an error and never a reason to refuse the status.
+The recovery is one of the recovering paths listed in
+[engineering-best-practices.md](engineering-best-practices.md). A test seam in
+core (`SetTopicsStatusHook`) makes the read fail, overrun or panic.
+
+### What status never reads
+
+Status never reads `topics.yaml`: the block holds counts from the store alone,
+no key, alias, value or limit. No Topic call's availability rules apply to it
+(§4); the probe's deadline is the only bound.

@@ -23,7 +23,14 @@ package core_test
 //     periods ahead) or whose stage is abandoned fails with exactly the
 //     tier-2 error, with nothing it staged visible and its created key free;
 //   - a call cancelled before the publish, held at the pause gate or in the
-//     checks step, abandons its stage and releases its lease at once.
+//     checks step, abandons its stage and releases its lease at once;
+//   - Epic 12: status joins the readers of a held stage: the Topic block's
+//     owner figures and admin's totals, polled through a held stage, show
+//     none of it until the publish, then all of it in one step, and show
+//     none of an abandoned stage's values. Epics 8 and 11 (removed, deleted
+//     and collapsed values) are not on this branch, so status joins no
+//     liveness row of theirs here; the store's liveness rule is exercised
+//     by status in internal/store/topics_test.go.
 //
 // Not here: the store's staging, publish and lease primitives and their
 // transaction records (internal/store/topics_test.go, topic_lease_test.go);
@@ -44,6 +51,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
@@ -1119,4 +1127,177 @@ func TestTopicsStaging_AbandonedStageIsAbsentFromReads(t *testing.T) {
 	call.wait(t, "the holder")
 	assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
 	check("abandoned, holder failed")
+}
+
+// ---------------------------------------------------------------------------
+// Status beside a staged add (Epic 12): the Topic block's owner figures and
+// admin's totals never count a stage that is not published.
+// ---------------------------------------------------------------------------
+
+// stFiguresTS is the Topic block of status as the owner and admin read it.
+type stFiguresTS struct {
+	owner availability.TopicsOwnerStatus
+	admin availability.TopicsAdminStatus
+}
+
+// stFiguresOfTS is the figures of the only owner with values, holding usage u
+// with every value pending (no embedding model is recorded here): the usage
+// counters the add keeps, every value not yet searchable, and admin's pending
+// total over that owner alone.
+func stFiguresOfTS(u store.TopicUsage) stFiguresTS {
+	return stFiguresTS{
+		owner: availability.TopicsOwnerStatus{TopicsUsed: u.TopicsUsed, ValuesUsed: u.ValuesUsed, BytesUsed: u.BytesUsed, NotYetSearchable: u.ValuesUsed},
+		admin: availability.TopicsAdminStatus{Pending: u.ValuesUsed},
+	}
+}
+
+// statusErrTS reads owner's own block as the accepted owner and admin's block
+// through core's status, each under the read bound, and reports a block that
+// is absent.
+func (e *addEnvTO) statusErrTS(owner string) (f stFiguresTS, err error) {
+	ctx, cancel := readCtxTS()
+	defer cancel()
+	own := core.Status(ctx, nil, e.d.StatusAudience(ctx, e.fx.h.Store, core.DeclareCaller(owner))).Topics
+	adm := core.Status(ctx, nil, e.d.StatusAudience(ctx, e.fx.h.Store, core.DeclareCaller(e.fx.secrets.admin.Reveal()))).Topics
+	if own == nil || own.Owner == nil || adm == nil || adm.Admin == nil {
+		return f, fmt.Errorf("status blocks: owner %+v, admin %+v, want the owner's and admin's", own, adm)
+	}
+	return stFiguresTS{owner: *own.Owner, admin: *adm.Admin}, nil
+}
+
+// statusTS is statusErrTS failing the test on an error.
+func (e *addEnvTO) statusTS(t *testing.T, owner string) stFiguresTS {
+	t.Helper()
+	f, err := e.statusErrTS(owner)
+	if err != nil {
+		t.Fatalf("status beside a held stage: %v", err)
+	}
+	return f
+}
+
+// TestTopicsStaging_StatusSeesNoPartOfAHeldStageAndAllOfItAtPublish: while a
+// staged add that creates its Topic is held with every value written, the
+// owner's figures and admin's totals are the empty state, from reads that did
+// not wait (a status read that waited would omit its block). Reads of each
+// block polled across the publish see either that or every value, never a part, and after
+// it the figures equal the usage the add kept, every value pending.
+func TestTopicsStaging_StatusSeesNoPartOfAHeldStageAndAllOfItAtPublish(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	owner, _, vals, call, release := stPausedOwnerTS(t, e, context.Background(), testkit.TopicUsageBotOne.Owner)
+	if got := e.statusTS(t, owner); got != (stFiguresTS{}) {
+		t.Fatalf("held: figures %+v, want none of the stage", got)
+	}
+	if call.finished() {
+		t.Fatalf("the call returned while held at its gate")
+	}
+
+	var mu sync.Mutex
+	var seen []stFiguresTS
+	var errs []error
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			f, err := e.statusErrTS(owner)
+			mu.Lock()
+			seen, errs = append(seen, f), append(errs, err)
+			mu.Unlock()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	release()
+	call.wait(t, "publish")
+	close(stop)
+	wg.Wait()
+
+	if call.err != nil || !call.res.Created {
+		t.Fatalf("staged add = (%+v, %v), want it created", call.res, call.err)
+	}
+	after := stFiguresOfTS(e.usageTO(t, owner))
+	if after.owner.ValuesUsed != int64(len(vals)) || after.owner.TopicsUsed != 1 {
+		t.Fatalf("premise: usage after the publish %+v, want one Topic of %d values", after.owner, len(vals))
+	}
+	for i, f := range seen {
+		if errs[i] != nil {
+			t.Fatalf("a status read beside the publish failed: %v", errs[i])
+		}
+		// The owner's block and admin's are two reads, so each is checked
+		// alone against the empty state and the whole.
+		if f.owner != (availability.TopicsOwnerStatus{}) && f.owner != after.owner {
+			t.Fatalf("an owner block read %+v, want the empty state or every value (%+v)", f.owner, after.owner)
+		}
+		if f.admin != (availability.TopicsAdminStatus{}) && f.admin != after.admin {
+			t.Fatalf("an admin block read %+v, want the empty state or every value (%+v)", f.admin, after.admin)
+		}
+	}
+	if got := e.statusTS(t, owner); got != after {
+		t.Errorf("after the publish: figures %+v, want %+v", got, after)
+	}
+}
+
+// TestTopicsStaging_StatusOfAnExistingTopicCountsOnlyPublishedValuesWhileHeld:
+// a staged add to a Topic that already holds values leaves the owner's
+// figures and admin's totals at the published values while held; after the
+// publish they cover every value.
+func TestTopicsStaging_StatusOfAnExistingTopicCountsOnlyPublishedValuesWhileHeld(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	owner := testkit.TopicUsageBotOne.Owner
+	seed := stSeedTS(0, 2)
+	_, vals, call, release := stPausedExistingTS(t, e, owner, seed)
+	held := stFiguresOfTS(e.usageTO(t, owner))
+	if held.owner.ValuesUsed != int64(len(seed)) || held.owner.TopicsUsed != 1 {
+		t.Fatalf("premise: usage while held %+v, want one Topic of the %d seeded values", held.owner, len(seed))
+	}
+	if got := e.statusTS(t, owner); got != held {
+		t.Errorf("held: figures %+v, want the published values' %+v", got, held)
+	}
+	release()
+	call.wait(t, "publish")
+	if call.err != nil || call.res.Created {
+		t.Fatalf("staged add = (%+v, %v), want it into the existing Topic", call.res, call.err)
+	}
+	after := stFiguresOfTS(e.usageTO(t, owner))
+	if after.owner.ValuesUsed != int64(len(seed)+len(vals)) {
+		t.Fatalf("premise: usage after the publish %+v, want %d values", after.owner, len(seed)+len(vals))
+	}
+	if got := e.statusTS(t, owner); got != after {
+		t.Errorf("after the publish: figures %+v, want %+v", got, after)
+	}
+}
+
+// TestTopicsStaging_AbandonedStageIsAbsentFromStatus: once the held stage's
+// lease expires and the owner's next write (a value into another Topic)
+// abandons it, the owner's figures and admin's totals cover only that write,
+// and still only that after the holder is released and fails.
+func TestTopicsStaging_AbandonedStageIsAbsentFromStatus(t *testing.T) {
+	e, clock := stEnvTS(t, 0)
+	owner, _, _, call, release := stPausedOwnerTS(t, e, context.Background(), testkit.TopicUsageBotOne.Owner)
+	clock.Step(e.fx.h.Store.TopicLeasePeriod())
+
+	otherKey := testkit.TopicStoreKeys[1].Written
+	extra := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+3)
+	ctx, cancel := readCtxTS()
+	defer cancel()
+	if res, err := core.TopicAdd(ctx, e.fx.h.Store, e.adminReqTO(owner, otherKey, extra...), core.WithTopicDeployment(e.d)); err != nil || !res.Created {
+		t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and run", res, err)
+	}
+	want := stFiguresOfTS(e.usageTO(t, owner))
+	if want.owner.TopicsUsed != 1 || want.owner.ValuesUsed != int64(len(extra)) {
+		t.Fatalf("premise: usage %+v, want only the written Topic of %d value(s)", want.owner, len(extra))
+	}
+	if got := e.statusTS(t, owner); got != want {
+		t.Errorf("abandoned, holder held: figures %+v, want only the written Topic's %+v", got, want)
+	}
+	release()
+	call.wait(t, "the holder")
+	assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
+	if got := e.statusTS(t, owner); got != want {
+		t.Errorf("abandoned, holder failed: figures %+v, want only the written Topic's %+v", got, want)
+	}
 }

@@ -24,6 +24,11 @@ package acceptance
 // The script ends with get and list chains that follow every cursor; each
 // page's whole response, cursor included, is in the transcript.
 //
+// The script's last step reads bot A's status: its owner block (SR-12) on
+// the run's surface (the CLI's --json, or MCP's recall_status, equal to the
+// CLI's) and the CLI table's topics line, which are bot A's own figures in
+// every run.
+//
 // Bot B's usage is read again after bot A's run: it is still its own six
 // Topics and its values.
 //
@@ -32,13 +37,16 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -127,6 +135,9 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 		case testkit.TopicIsolationGetChain, testkit.TopicIsolationListChain:
 			transcript = append(transcript, r.chain(t, ctx, c, step))
 			continue
+		case testkit.TopicIsolationStatusOwner:
+			transcript = append(transcript, r.status(t, ctx, c, step))
+			continue
 		default:
 			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
 		}
@@ -185,6 +196,61 @@ func (r *isolationRun) chain(t *testing.T, ctx context.Context, c testkit.Surfac
 		t.Errorf("%s: %s: %d items, want %d", r.surface, step.Name, len(items), len(step.WantItems))
 	}
 	return step.Name + ": " + strings.Join(lines, "\n")
+}
+
+// status reads the caller's status: the owner block on the run's surface,
+// which must be the step's, and the CLI's topics line from the table. With
+// serve running, MCP's block must equal the CLI's. The transcript line is
+// the surface's block as JSON and the table line, so it is the same on both
+// surfaces.
+func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
+	t.Helper()
+	read := func(surface string) (string, availability.Status) {
+		t.Helper()
+		var raw []byte
+		if surface == testkit.StatusSurfaceMCP {
+			text, err := testkit.RunMCPStatusTextCaller(ctx, r.d.Serve, c)
+			if err != nil {
+				t.Fatalf("%s: %s: recall_status: %v", r.surface, step.Name, err)
+			}
+			raw = []byte(text)
+		} else {
+			var err error
+			if raw, err = testkit.RunCLIStatusOutputCaller(ctx, r.d.CLI, true, c); err != nil {
+				t.Fatalf("%s: %s: recall status --json: %v", r.surface, step.Name, err)
+			}
+		}
+		var st availability.Status
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("%s: %s: decode %s status: %v\n%s", r.surface, step.Name, surface, err, raw)
+		}
+		assertJSONKeys(t, r.surface+" "+step.Name+" ("+surface+")", raw, testkit.StatusFieldTopics, testkit.TopicsStatusKeysOwner)
+		if st.Topics == nil || st.Topics.Owner == nil || *st.Topics.Owner != *step.WantTopicsStatus {
+			t.Errorf("%s: %s: %s block %+v; want the owner block %+v", r.surface, step.Name, surface, st.Topics, *step.WantTopicsStatus)
+		}
+		return string(raw), st
+	}
+	_, cli := read(testkit.StatusSurfaceCLI)
+	if r.surface == testkit.StatusSurfaceMCP {
+		_, mcp := read(testkit.StatusSurfaceMCP)
+		if !reflect.DeepEqual(mcp.Topics, cli.Topics) {
+			t.Errorf("%s: %s: MCP block %+v differs from the CLI's %+v", r.surface, step.Name, mcp.Topics, cli.Topics)
+		}
+	}
+	table, err := testkit.RunCLIStatusOutputCaller(ctx, r.d.CLI, false, c)
+	if err != nil {
+		t.Fatalf("%s: %s: recall status: %v", r.surface, step.Name, err)
+	}
+	o := step.WantTopicsStatus
+	line := fmt.Sprintf(testkit.StatusTableTopicsOwnerFormat, o.TopicsUsed, o.ValuesUsed, o.BytesUsed, o.NotYetSearchable, o.AwaitingReembed)
+	if countLines(string(table), line) != 1 {
+		t.Errorf("%s: %s: the CLI table lacks one %q line:\n%s", r.surface, step.Name, line, table)
+	}
+	block, err := json.Marshal(cli.Topics)
+	if err != nil {
+		t.Fatalf("%s: %s: marshal the block: %v", r.surface, step.Name, err)
+	}
+	return step.Name + ": " + string(block) + "\n" + line
 }
 
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.

@@ -1080,7 +1080,8 @@ config problem, and reports both
 ([Connector deployment status](#connector-deployment-status)). There, what it
 shows also depends on the [declared caller](#caller-declaration)
 ([Caller-scoped status](#caller-scoped-status)); in open mode the
-declaration is ignored.
+declaration is ignored. An accepted Topic owner, and admin, also see a Topic
+block, in the same deployments ([Topic block](#topic-block)).
 
 Output (table mode), in open mode with no upgrade in progress:
 
@@ -1165,8 +1166,8 @@ In open mode none of them appears and the output is exactly as described
 above. They carry no conversation, poster or member identity and no secret,
 so every caller sees the same, apart from the connector request counts and
 the poster IDs behind a DM-list warning, which only admin sees. Status also adds a caller block and the
-conversation rows that caller may see, described in
-[Caller-scoped status](#caller-scoped-status). Status never writes the
+conversation rows that caller may see, and for some callers a Topic block,
+described in [Caller-scoped status](#caller-scoped-status). Status never writes the
 disabled-mode warning on stderr; it carries it in its output.
 
 - **Mode.** `enforced` or `disabled` in a connector deployment;
@@ -1407,7 +1408,7 @@ and the JSON excerpt:
 | `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query and membership-read refusals show (`visibility config missing` for that condition); an annotate shows a config-file problem's text to admin only. |
 | `admin_secret` | Present in a connector deployment and under a config problem; absent in open mode. |
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. The CLI reads the secrets file on every invocation; `recall_status` reports what `recall serve` read at start. |
-| `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. Followed only by `caller` and `conversations` ([Caller-scoped status](#caller-scoped-status)). |
+| `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. Followed only by `caller`, `conversations` and `topics` ([Caller-scoped status](#caller-scoped-status)). |
 | `connectors[].name` | The instance name. |
 | `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until the instance's first cycle finishes, or its first rate limit. `auth`: the source refused the instance's credentials; the instance stops reading and retries at most every 5 minutes, recovering on its own once the credentials are fixed ([Connector health and backfilling](../operator/upgrade-and-availability.md#connector-health-and-backfilling)). `conversation_unavailable`: a configured conversation could not be read; the others are read and the cycle still succeeds. While any of the instance's conversations is backfilling, `backfilling` is shown instead of `conversation_unavailable` or `rate_limited`; only a failure of the whole instance (such as `auth`) outranks it. |
 | `connectors[].line` | For `malformed_source` only: the 1-based line of the bad record. |
@@ -1482,16 +1483,20 @@ any [`query_modes_served`](#recall-status) element, whether an upgrade is
 in progress, the
 [supervisor block](#supervisor-block), and the five elements of
 [Connector deployment status](#connector-deployment-status). Status then
-adds a caller block for every caller, and conversation rows for some:
+adds a caller block for every caller, conversation rows for some, and a
+[Topic block](#topic-block) for some:
 
-| Caller | Caller block (`caller.state`) | Conversation rows | Admin-only fields |
-|--------|-------------------------------|-------------------|-------------------|
-| Declares nothing | `missing` | None | Withheld |
-| Declares anything that is not admin or an accepted caller | `not_recognized` | None | Withheld |
-| An [accepted caller](#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Withheld |
-| [Admin](#admin) | `admin` | Every row, also under a config problem | Shown: `lag`, the [upgrade counts](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only) and each connector instance's `request_counts` and `dm_list_warning.poster_ids` |
+| Caller | Caller block (`caller.state`) | Conversation rows | Topic block | Admin-only fields |
+|--------|-------------------------------|-------------------|-------------|-------------------|
+| Declares nothing | `missing` | None | None | Withheld |
+| Declares anything that is not admin or an accepted caller | `not_recognized` | None | None | Withheld |
+| An [accepted caller](#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Its own figures (owner shape), except under a config problem | Withheld |
+| [Admin](#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only) and each connector instance's `request_counts` and `dm_list_warning.poster_ids` |
 
-- **Refused or undeclared callers see service-level health only.** A
+- **Refused or undeclared callers see service-level health only**, with no
+  Topic block; the one exception is an accepted Topic owner in a deployment
+  without `visibility.yaml`, which also gets its owner figures
+  ([Topic block](#topic-block)). A
   declaration reads `not_recognized` when it is not an accepted caller
   (step 5 of [The access gate](#the-access-gate)), when `visibility.yaml`
   is missing, and under a config problem. A wrong admin secret reads
@@ -1501,9 +1506,9 @@ adds a caller block for every caller, and conversation rows for some:
   declared or not, sees every row, with the columns an accepted caller
   sees. Its caller block reports what its declaration would be with
   enforcement on: `missing`, `not_recognized`, or `accepted` with the
-  number of rows shown.
-- **Open mode:** status ignores the declaration and adds no caller block
-  and no row. Open-mode status is unchanged apart from the
+  number of rows shown. Enforcement does not change the Topic block.
+- **Open mode:** status ignores the declaration and adds no caller block,
+  no row and no Topic block. Open-mode status is unchanged apart from the
   [supervisor block](#supervisor-block).
 - **Status always answers.** It exits 0 for every caller and never refuses
   on identity or configuration; the caller decides only what it shows.
@@ -1515,10 +1520,13 @@ poster with no current name), and then `caller warning: <warning>` when the
 block carries the warning. The conversation table follows: one row per
 conversation, with `-` for an absent value, times in RFC 3339 and ages as
 whole seconds (`120s`). `LAST_SNAPSHOT` is the last successful snapshot.
-The `LAG` column appears only for admin.
+The `LAG` column appears only for admin. A caller with a Topic block gets one
+more line after the conversation rows and before the supervisor block
+([Topic block](#topic-block)).
 
 For accepted caller `work:U0EXAMPLE01`, a member of three conversations, one
-of them still backfilling, the table adds after the connector table:
+of them still backfilling, and owner of two Topics, the table adds after the
+connector table:
 
 ```
 caller: accepted, poster work:U0EXAMPLE01, name Example Bot, visible conversations 3
@@ -1526,6 +1534,7 @@ CONVERSATION      NAME             KIND             SNAPSHOT  SNAPSHOT_ERROR  CO
 work:C0EXAMPLE01  example-channel  public_channel   ok        -               true      2026-10-05T11:58:00Z  120s          complete     2026-10-05T11:59:30Z  -      120      120
 work:C0EXAMPLE02  example-private  private_channel  ok        -               true      2026-10-05T11:58:00Z  120s          in_progress  -                     -      0        0
 work:C0EXAMPLE03  -                dm               ok        -               true      2026-10-05T11:58:00Z  120s          complete     2026-10-05T11:59:30Z  -      14       14
+topics: 2 Topics, 5 values, 321 bytes; not yet searchable 5; awaiting re-embedding 0
 ```
 
 The same status in JSON:
@@ -1610,7 +1619,14 @@ The same status in JSON:
       "fetched_count": 14,
       "stored_count": 14
     }
-  ]
+  ],
+  "topics": {
+    "topics_used": 2,
+    "values_used": 5,
+    "bytes_used": 321,
+    "not_yet_searchable": 5,
+    "awaiting_reembed": 0
+  }
 }
 ```
 
@@ -1632,10 +1648,10 @@ caller warning: this caller sees no conversation
 }
 ```
 
-Admin's view of the same deployment differs in its caller block and in
-having a row for every included conversation, each with `lag`. Fragments of
-admin's JSON: the caller block, then the end of the `work:C0EXAMPLE01` and
-`work:C0EXAMPLE02` rows:
+Admin's view of the same deployment differs in its caller block, in having a
+row for every included conversation, each with `lag`, and in its Topic block.
+Fragments of admin's JSON: the caller block, then the end of the
+`work:C0EXAMPLE01` and `work:C0EXAMPLE02` rows, then the Topic block:
 
 ```json
 "caller": {
@@ -1653,6 +1669,20 @@ admin's JSON: the caller block, then the end of the `work:C0EXAMPLE01` and
 "fetched_count": 0,
 "stored_count": 0,
 "lag": null
+```
+
+```json
+"topics": {
+  "pending": 12,
+  "failed": 0,
+  "awaiting_reembed": 0
+}
+```
+
+Its table line, after admin's conversation rows:
+
+```
+topics: pending 12, failed 0, awaiting re-embedding 0
 ```
 
 | Field | Meaning |
@@ -1679,6 +1709,7 @@ admin's JSON: the caller block, then the end of the `work:C0EXAMPLE01` and
 | `conversations[].fetched_count` | Distinct messages fetched from the source and not since seen deleted. |
 | `conversations[].stored_count` | Items stored for the conversation. Once backfill is complete it equals `fetched_count` unless something was lost. |
 | `conversations[].lag` | Admin only: seconds from the conversation's newest stored item's timestamp to the status call, never capped; `null` when nothing is stored. Absent for every other caller. |
+| `topics` | The [Topic block](#topic-block): an owner's figures or admin's totals. Absent in open mode, for every caller the Topic classification refuses, and when its read fails. |
 
 - **Which conversations have rows.** Only conversations a connector
   instance currently includes, sorted bytewise by reference. A grant for a
@@ -1691,6 +1722,90 @@ admin's JSON: the caller block, then the end of the `work:C0EXAMPLE01` and
   while serve is down. `recall_status` resolves the caller against serve's
   start-time `visibility.yaml` and admin secret, the CLI against the files
   at that invocation.
+
+#### Topic block
+
+The `topics` block shows Topic figures. It follows the Topic classification
+of the declaration ([Owners](#owners)), not the caller block, so the two are
+independent:
+
+- **An accepted Topic owner** sees its own figures, over its own Topics only.
+  A bot never sees another bot's figure, or any total.
+- **Admin** sees totals across every owner's values, in a connector
+  deployment and under a config problem, and no figure of one owner can be
+  told from another's.
+- **No block** for open mode, for a caller that declares nothing, and for a
+  declaration the classification refuses: a wrong admin secret, an unknown
+  poster ID, and any non-admin caller under a config problem. Open-mode
+  status is byte-identical to a status without Topics.
+- **A connector deployment without `visibility.yaml`:** the message gate
+  refuses every caller but admin there, so an owner's `caller.state` reads
+  `not_recognized`, yet Topic calls still accept that owner, and its `topics`
+  block is present beside the `not_recognized` caller block. For example,
+  `work:U0EXAMPLE01` gets `caller: not_recognized` and then its `topics:`
+  line.
+- **Disabled mode** (`enforce: false`) changes nothing: an accepted owner
+  and admin get a block, every other caller none.
+
+The owner block:
+
+| Key | Meaning |
+|-----|---------|
+| `topics_used`, `values_used`, `bytes_used` | The caller's Topic usage, as [`recall topic usage`](#recall-topic-usage) reports it, without the limits. |
+| `not_yet_searchable` | The caller's values that have no embedding from the current Topic model yet, whether or not they failed. |
+| `awaiting_reembed` | The caller's values that have a current-model embedding made before a Topic key change and await a new one. |
+
+Admin's block:
+
+| Key | Meaning |
+|-----|---------|
+| `pending` | Values, across every owner, with no embedding from the current Topic model that have not failed. |
+| `failed` | Values, across every owner, in the failed state. |
+| `awaiting_reembed` | Values, across every owner, awaiting re-embedding after a Topic key change: the sum of every owner's `awaiting_reembed`. |
+
+- **The states exclude each other.** A value is in at most one of
+  `pending`, `failed` and `awaiting_reembed`, and an owner's
+  `not_yet_searchable` and `awaiting_reembed` never share a value. Each
+  figure is counted from value rows.
+- **Only live values count.** A value staged by a write that has not
+  published, a value removed but not yet purged, and a collapsed value are
+  never counted. Usage is the counters that visible commits keep, so a
+  figure moves when a write publishes.
+- **No limit and no name.** No figure is a Topic key, alias, value or limit,
+  and status never reads `topics.yaml`; the limits are in
+  [`topics.yaml`](../operator/setup.md#3g-topicsyaml) and in
+  [`recall topic usage`](#recall-topic-usage).
+- **The block is omitted, never partial,** when the Topic read fails, panics
+  or does not finish within the probe timeout; status still answers and
+  every other element is unaffected
+  ([Status is always responsive](../operator/upgrade-and-availability.md#status-is-always-responsive)).
+- **Both surfaces.** `recall_status` returns an equal block for the same
+  state. Over MCP the caller comes from the `X-Recall-Principal` header.
+
+The CLI prints one line after the conversation rows and before the
+supervisor block: an owner's
+`topics: <n> Topics, <n> values, <n> bytes; not yet searchable <n>; awaiting re-embedding <n>`,
+admin's `topics: pending <n>, failed <n>, awaiting re-embedding <n>`, in plain
+decimals. The line is absent whenever the block is. For owner
+`work:U0EXAMPLE01` without `visibility.yaml`:
+
+```
+caller: not_recognized
+topics: 2 Topics, 5 values, 321 bytes; not yet searchable 5; awaiting re-embedding 0
+```
+
+```json
+"caller": {
+  "state": "not_recognized"
+},
+"topics": {
+  "topics_used": 2,
+  "values_used": 5,
+  "bytes_used": 321,
+  "not_yet_searchable": 5,
+  "awaiting_reembed": 0
+}
+```
 
 #### Supervisor block
 
@@ -2989,8 +3104,9 @@ differ until serve restarts.
 In a connector deployment the struct is scoped to the caller exactly as
 `recall status` is: the same caller block, conversation rows, admin-only
 `lag`, admin-only connector `request_counts` and DM-list warning
-`poster_ids` (the warning and its `bot_count` reach every caller), and
-upgrade-count redaction
+`poster_ids` (the warning and its `bot_count` reach every caller),
+upgrade-count redaction, and the same [Topic block](#topic-block) for the
+same state
 ([Caller-scoped status](#caller-scoped-status)). The caller is declared
 through the `X-Recall-Principal` header, never a tool argument (see
 [MCP tools](#mcp-tools)); `recall_status` takes no arguments, never
@@ -4226,7 +4342,8 @@ message results, which is a chunk's summary. The commands are
 [`recall_topic_usage`](#recall_topic_usage), which read the usage; and
 [`recall topic owners`](#recall-topic-owners) and
 [`recall_topic_owners`](#recall_topic_owners), which list the owners that hold
-Topics, for admin.
+Topics, for admin. What `recall status` and `recall_status` show of Topics is
+in [Topic block](#topic-block).
 
 ### Owners
 

@@ -405,6 +405,11 @@ ingest availability gate runs the same probes, except `supervisor` and
 probe panic there does not stop ingest: it proceeds, as it does after a probe
 read error or timeout.
 
+The [Topic block](../reference/surfaces.md#topic-block) of status is read the
+same way: a Topic read that fails, panics or does not finish within the probe
+timeout omits the `topics` block, writes no `recovered panic` line, and leaves
+the paths and every other element unaffected.
+
 Status answers every caller and never refuses; in a connector deployment
 and under a config problem, what it shows depends on the caller. The tiers
 and fields are in
@@ -717,9 +722,9 @@ examples.) `reason` is omitted from the JSON when the path is `operational`
 `supervisor` is present only when a supervisor has written its state to the
 queried state directory; its fields are in the
 [surface reference](../reference/surfaces.md#supervisor-block). `mode`,
-`mode_warnings`, `config_problem`, `admin_secret`, `connectors`, `caller` and
-`conversations` are present only in a connector deployment or under a config
-problem; see
+`mode_warnings`, `config_problem`, `admin_secret`, `connectors`, `caller`,
+`conversations` and `topics` are present only in a connector deployment or
+under a config problem; see
 [Connector deployment status](../reference/surfaces.md#connector-deployment-status)
 and [Caller-scoped status](../reference/surfaces.md#caller-scoped-status).
 

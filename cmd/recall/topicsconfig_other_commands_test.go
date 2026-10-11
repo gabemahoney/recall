@@ -48,6 +48,13 @@ package main
 //   - install runs `install visibility-config`, which reads and writes
 //     only the state directory.
 //
+// The connector deployment holds Topic data (the accepted caller's two
+// values under one Topic, seeded through core add before every state), so
+// the status rows' Topic blocks are non-zero: an owner's figures for the
+// accepted caller and admin's totals. They are compared with the rest of
+// the status, equal with the file absent, unreadable and invalid (status
+// never reads topics.yaml, SR-12, Resolution 18).
+//
 // Declarations are argv built here, because the in-process seam has no
 // surface runner; the admin secret reaches the CLI only through
 // `--principal-env`, and no output holds it (testkit.AssertNoSecrets).
@@ -57,6 +64,7 @@ package main
 // topics.yaml on every call (topic_order_test.go).
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +78,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -120,6 +129,9 @@ type rowOC struct {
 	// (testkit.StatusCaller*); empty in open mode, which has no caller
 	// block.
 	caller string
+	// topics is the Topic block form the baseline status must carry:
+	// "owner" or "admin", empty for none (open mode).
+	topics string
 	// requestID marks a `query --json` row: its stdout is compared
 	// without the request_id, which is new on every call.
 	requestID bool
@@ -155,10 +167,10 @@ func rowsOC(t *testing.T, st testkit.PosterFilterState, mcpPort int, noSecretsFi
 		{name: "status open mode table", dep: openOC, args: withStateDirOC("status")},
 		{name: "status connector deployment as admin", dep: connectorOC,
 			args:       withStateDirOC(append([]string{"status", "--json"}, admin...)...),
-			statusKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysAdmin, testkit.StatusFieldConnectors), caller: testkit.StatusCallerAdmin},
+			statusKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysAdminTopics, testkit.StatusFieldConnectors), caller: testkit.StatusCallerAdmin, topics: "admin"},
 		{name: "status connector deployment as accepted caller", dep: connectorOC,
 			args:       withStateDirOC(append([]string{"status", "--json"}, caller...)...),
-			statusKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysAccepted, testkit.StatusFieldConnectors), caller: testkit.StatusCallerAccepted},
+			statusKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysOwner, testkit.StatusFieldConnectors), caller: testkit.StatusCallerAccepted, topics: "owner"},
 		{name: "query open mode", dep: openOC, args: withStateDirOC("query", "--json"), requestID: true},
 		{name: "query connector deployment as accepted caller", dep: connectorOC,
 			args: withStateDirOC(append([]string{"query", testkit.PosterFilterTokenAll, "--mode", "lexical", "--json"}, caller...)...), requestID: true},
@@ -259,7 +271,7 @@ func readTopicsFileOC(t *testing.T, stateDir string) topicsFileOC {
 // mode (one corpus channel) and the connector deployment (with its
 // connectors.yaml and visibility.yaml). It returns their paths and the
 // connector deployment's fixture state.
-func prepareOC(t *testing.T) (openTpl, connTpl string, st testkit.PosterFilterState) {
+func prepareOC(t *testing.T, adminSecret testkit.TestSecret) (openTpl, connTpl string, st testkit.PosterFilterState) {
 	t.Helper()
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
@@ -275,6 +287,13 @@ func prepareOC(t *testing.T) (openTpl, connTpl string, st testkit.PosterFilterSt
 	st = testkit.PreparePosterFilterState(t)
 	st.Connectors.Write(t, st.StateDir)
 	st.Visibility.Write(t, st.StateDir)
+	dep, err := core.ResolveTopicDeploymentStateDir(context.Background(), st.StateDir)
+	if err != nil {
+		t.Fatalf("test-setup: resolve the connector deployment: %v", err)
+	}
+	dep.AdminSecret = config.ClassifyAdminSecret(adminSecret.Reveal())
+	testkit.SeedTopicsThroughCoreStateDir(t, st.StateDir, dep, adminSecret.Reveal(), testkit.PosterFilterCallerOneID,
+		[]testkit.TopicCoreSeed{{Key: testkit.TopicKeyPlaceholder, Values: testkit.TopicStoreValues(2, testkit.TopicStoreValueMinSize)}})
 	return h.StateDir, st.StateDir, st
 }
 
@@ -370,7 +389,7 @@ func TestTopicsConfig_OtherCommandsIgnoreIt(t *testing.T) {
 	t.Setenv(adminVarOC, w.AdminSecret.Reveal())
 	t.Setenv(callerVarOC, testkit.PosterFilterCallerOneID)
 
-	openTpl, connTpl, st := prepareOC(t)
+	openTpl, connTpl, st := prepareOC(t, w.AdminSecret)
 	base := t.TempDir()
 	openDir, connDir := filepath.Join(base, "open"), filepath.Join(base, "connector")
 	rows := rowsOC(t, st, testkit.ReserveClosedPort(t), filepath.Join(base, "no-secrets-file"))
@@ -435,6 +454,20 @@ func TestTopicsConfig_OtherCommandsIgnoreIt(t *testing.T) {
 				}
 				if got := callerStateOC(s); got != r.caller {
 					t.Fatalf("test-setup: baseline status caller state %q, want %q", got, r.caller)
+				}
+				switch tb := s.Topics; r.topics {
+				case "owner":
+					if tb == nil || tb.Owner == nil || tb.Owner.TopicsUsed != 1 || tb.Owner.ValuesUsed != 2 || tb.Owner.BytesUsed == 0 || tb.Owner.NotYetSearchable != 2 {
+						t.Fatalf("test-setup: baseline owner status Topic block %+v, want the seeded Topic's non-zero figures", tb)
+					}
+				case "admin":
+					if tb == nil || tb.Admin == nil || tb.Admin.Pending != 2 || tb.Admin.Failed != 0 {
+						t.Fatalf("test-setup: baseline admin status Topic block %+v, want the seeded values pending", tb)
+					}
+				default:
+					if tb != nil {
+						t.Fatalf("test-setup: baseline status carries a Topic block %+v, want none", tb)
+					}
 				}
 			}
 			for i, f := range states[1:] {

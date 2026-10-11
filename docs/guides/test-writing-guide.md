@@ -332,7 +332,25 @@ binds or dials port 8080 or 8081.
   `ConversationKeysAdmin`, `ConversationSnapshotKeys`) and the upgrade
   object's (`UpgradeProgressKeys`, `UpgradeProgressKeysRedacted`);
   compose a deployment's extra blocks with `StatusKeysWith`, never by
-  hand. Caller-scoped status is asserted per tier through the status
+  hand. The Topic block (`StatusFieldTopics`) is one of them: a tier whose
+  callers get it composes it with `StatusKeysWith`, and `testkit` names the
+  tiers that do (`StatusTopLevelKeysOwner`, `...OwnerNoRows`,
+  `...AdminTopics`, the `...DisabledOwner` and `...DisabledAdmin` sets, the
+  `...VisibilityConfigMissingOwner` and `...VisibilityConfigMissingAdmin`
+  sets and `...ConfigProblemAdminTopics`, each with a NoRows form where it
+  has rows). They are owners in enforced and disabled modes, an owner
+  without `visibility.yaml`, and admin, under a config error too. Open
+  mode, refused callers and undeclared callers never carry the block, so
+  their sets are unchanged, and `StatusScopedKeys` includes it. The block's
+  own keys are `TopicsStatusKeysOwner` and `TopicsStatusKeysAdmin` (the
+  `TopicsField*` constants), and its table lines are the formats
+  `StatusTableTopicsOwnerFormat` and `StatusTableTopicsAdminFormat`
+  (`StatusTableTopicsPrefix` starts either). `CheckStatusEquivalence`
+  compares the block exactly, with no age tolerance, and names a
+  divergence by its path (`topics.not_yet_searchable`). A test that needs
+  the Topic status read to fail, overrun the probe deadline or panic uses
+  core's seam `core.SetTopicsStatusHook` (`internal/core/export_test.go`)
+  and adds no hook of its own. Caller-scoped status is asserted per tier through the status
   runners' caller siblings (below), usually over the connector-deployment
   status fixture (`testkit.StartStatusDeployment`). Admin-only fields
   (row `lag`, upgrade done and total) are asserted present for admin and
@@ -1127,7 +1145,11 @@ repeat them.
   and `TopicIsolationListChain`) read a get or list at their own page size
   and follow every cursor, and the run checks the page count and the items
   delivered together, so a chain that leaks across owners fails on both
-  runners.
+  runners. The script's last step for bot A is `TopicIsolationStatusOwner`,
+  which reads status as the caller and checks the owner block against the
+  step's `WantTopicsStatus`; the key sets, table lines and walker rule for
+  that block are in the status-shapes rule under
+  [Repo-specific contracts](#repo-specific-contracts).
 - **Every Topic store test installs the record hook.** Call
   `testkit.RecordTopicTx(t, s)` right after opening the store (the
   `topics_test.go` setup helper does). It records the store's Topic

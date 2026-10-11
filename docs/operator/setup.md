@@ -1522,7 +1522,9 @@ covers the mark and the refusal order). In a connector deployment:
   rules, within the conversations the caller can see;
 - `recall status` and `recall_status` keep working and report the mode and
   the admin secret's state, and show each caller only the conversations it
-  can see (admin: every conversation, with its lag);
+  can see (admin: every conversation, with its lag), plus a
+  [Topic block](../reference/surfaces.md#topic-block): an accepted bot's own
+  Topic figures, admin's totals;
 - the poster reads (`recall poster list|get|lookup`,
   `recall_poster_list|get|lookup`) keep working and return the same records
   to every caller, whatever it declares (see
