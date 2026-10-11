@@ -128,6 +128,40 @@ const topicAddInputSchema = `{
   }
 }`
 
+// TopicRemoveFunc is the Topic remove closure the assembler binds
+// (cmd/recall/serve.go): core.TopicRemove over the open store with serve's
+// start-time deployment, admin secret and Topics config, and only the
+// database probe. It returns the remove result, or a *core.TopicError of the
+// earliest tier that applies. It carries no availability or ingest gate, and
+// the call's context reaches core unchanged, so a client that goes away
+// during a staged remove abandons its stage.
+type TopicRemoveFunc func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error)
+
+// TopicDeleteFunc is the Topic delete closure (see TopicRemoveFunc).
+type TopicDeleteFunc func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error)
+
+// The wire names of the Topic remove and delete tools.
+const (
+	topicRemoveToolName = "recall_topic_remove"
+	topicDeleteToolName = "recall_topic_delete"
+)
+
+// topicRemoveInputSchema is recall_topic_remove's hand-written schema: add's
+// (types only, properties in documented order).
+const topicRemoveInputSchema = topicAddInputSchema
+
+// topicDeleteInputSchema is recall_topic_delete's hand-written schema: types
+// only, properties in documented order.
+const topicDeleteInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "key":    {"type": "string"},
+    "owner":  {"type": "string"},
+    "intent": {"type": "string"}
+  }
+}`
+
 // TopicGetFunc is the Topic get closure the assembler binds
 // (cmd/recall/serve.go): core.TopicGet over the open store with serve's
 // start-time deployment, admin secret and Topics config, and only the
@@ -234,6 +268,14 @@ var topicUsageProperties = []topicProperty{
 var topicAddProperties = []topicProperty{
 	{name: "key", kind: topicKindString},
 	{name: "values", kind: topicKindArray, elem: topicKindString},
+	{name: "owner", kind: topicKindString},
+	{name: "intent", kind: topicKindString},
+}
+
+// topicDeleteProperties are recall_topic_delete's properties in documented
+// order (SR-5.1).
+var topicDeleteProperties = []topicProperty{
+	{name: "key", kind: topicKindString},
 	{name: "owner", kind: topicKindString},
 	{name: "intent", kind: topicKindString},
 }
@@ -755,6 +797,50 @@ func handleTopicAdd(ctx context.Context, req *sdk.CallToolRequest, fn TopicAddFu
 		return renderTopicError(err), nil
 	}
 	return renderTopicResult(topicAddToolName, res)
+}
+
+// handleTopicRemove serves one recall_topic_remove call (see handleTopicAdd):
+// key, values, owner and intent decode raw, the values feed core's
+// accumulator in order, and the closure gets the call's context unchanged.
+func handleTopicRemove(ctx context.Context, req *sdk.CallToolRequest, fn TopicRemoveFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		// Unreachable after the schema check; never echo arguments.
+		return toolError(topicRemoveToolName + ": " + internalErrorText), nil
+	}
+	rreq := core.TopicRemoveRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	rreq.Key, rreq.KeySupplied = args.str("key")
+	rreq.Owner, rreq.OwnerSupplied = args.str("owner")
+	rreq.Intent, rreq.IntentSupplied = args.str("intent")
+	items, _ := args.strs("values")
+	rreq.Values = &core.TopicValueInput{}
+	for _, it := range items {
+		rreq.Values.AddItem(it)
+	}
+
+	res, err := fn(ctx, rreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicRemoveToolName, res)
+}
+
+// handleTopicDelete serves one recall_topic_delete call (see handleTopicAdd).
+func handleTopicDelete(ctx context.Context, req *sdk.CallToolRequest, fn TopicDeleteFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		return toolError(topicDeleteToolName + ": " + internalErrorText), nil
+	}
+	dreq := core.TopicDeleteRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	dreq.Key, dreq.KeySupplied = args.str("key")
+	dreq.Owner, dreq.OwnerSupplied = args.str("owner")
+	dreq.Intent, dreq.IntentSupplied = args.str("intent")
+
+	res, err := fn(ctx, dreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicDeleteToolName, res)
 }
 
 // topicPageFrom decodes the paging and common properties get, list and

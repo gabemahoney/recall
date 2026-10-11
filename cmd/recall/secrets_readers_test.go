@@ -202,6 +202,20 @@ func topicAddArgsSR() []string {
 	return append(testkit.TopicCommand(testkit.TopicOpAdd), testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst)
 }
 
+// topicRemoveDeleteRowsSR are `topic remove <key> <value>` and `topic delete
+// <key>`, table and --json: undeclared, so each is the tier-3 refusal.
+func topicRemoveDeleteRowsSR() []invocationSR {
+	key, value := testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst
+	remove := append(testkit.TopicCommand(testkit.TopicOpRemove), key, value)
+	del := append(testkit.TopicCommand(testkit.TopicOpDelete), key)
+	return []invocationSR{
+		{"topic remove", remove},
+		{"topic remove json", append(slices.Clone(remove), testkit.TopicJSONFlag)},
+		{"topic delete", del},
+		{"topic delete json", append(slices.Clone(del), testkit.TopicJSONFlag)},
+	}
+}
+
 // topicReadArgsSR is `topic get <key>`, `topic list` or `topic owners`, a
 // fresh slice each call.
 func topicReadArgsSR(op testkit.TopicOp) []string {
@@ -229,7 +243,7 @@ const annotateTagSR = "secrets-readers"
 
 // TestSecretsReaders_ConnectorDeployment: in a connector deployment
 // exactly query, annotate, status, poster conversations, conversation
-// members, topic usage, topic add and the topic reads react to a rejected or insecure secrets
+// members, topic usage, topic add, remove and delete and the topic reads react to a rejected or insecure secrets
 // file, each with one fixed line ahead of its unchanged output; poster
 // list, poster get, poster lookup and mcp-stdio start-up do not.
 func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
@@ -256,6 +270,7 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 		{"topic add", topicAddArgsSR()},
 		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 	}
+	readers = append(readers, topicRemoveDeleteRowsSR()...)
 	readers = append(readers, topicReadRowsSR()...)
 	// statusSR names the readers whose stdout reports the admin-secret
 	// state, so it legitimately changes with the file.
@@ -348,6 +363,7 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 		{"topic add", topicAddArgsSR()},
 		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 	}
+	topics = append(topics, topicRemoveDeleteRowsSR()...)
 	topics = append(topics, topicReadRowsSR()...)
 	// Undeclared, so the admin gate's refusal rather than the config
 	// error's: annotate, admin only (b.hat).
@@ -505,6 +521,7 @@ func TestSecretsReaders_OpenModeByteIdentical(t *testing.T) {
 		{"topic owners", topicReadArgsSR(testkit.TopicOpOwners)},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
 	}
+	invs = append(invs, topicRemoveDeleteRowsSR()...)
 	base := baselineSR(t, h.StateDir, invs)
 
 	files := []struct {

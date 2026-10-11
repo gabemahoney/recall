@@ -1230,6 +1230,178 @@ func driveTopicAdd(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d 
 	return asw
 }
 
+// driveTopicRemoveDelete runs `topic remove` and `topic delete` on both
+// surfaces of d and returns the sweep it used, which looks for sw's values and
+// for the calls' own: the value texts, the malformed-owner text and the
+// admin's target owner. Like driveTopicAdd's, the sweep is for the printed and
+// logged locations, never the state directory's tree: the Topics the calls
+// make and unmake hold those texts while they exist. A key or value that is a
+// run-time secret appears only in the Topic tables themselves.
+//
+// Rows, each on both surfaces: the accepted bot removes values from a Topic
+// of its own and deletes it, admin does both naming an owner (each outcome
+// read back: found, deleted, the values removed); refusals at tier 4 (a bot's
+// owner, admin without one) and tier 5 (an empty value, a malformed owner);
+// no declaration, d's wrong secret and every declaration of v, each without
+// and with the owner; a table for each operation; then one tier-1 rejection
+// per surface and operation carrying a value text, each writing an
+// invocation_log row that must not hold it. A refusal never repeats what was
+// submitted, and no output, error text or runner error holds a swept value.
+func driveTopicRemoveDelete(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *testkit.MatrixDeployment) *neverExposedSweep {
+	t.Helper()
+	text := func() testkit.TestSecret { return testkit.NewWrongSecret(t, d.Secrets.AdminSecret) }
+	first, second, malformed := text(), text(), text()
+	owner := testkit.NewWeakSecret(t, testkit.WeakSecretPosterID)
+	rsw := &neverExposedSweep{values: append(slices.Clone(sw.values), first, second, malformed, owner)}
+	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
+	ctx := membershipStepCtx(t)
+	invBefore := invocationRows(t, ctx, d.StateDir)
+
+	runners := map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
+		testkit.StatusSurfaceCLI: testkit.RunCLITopic,
+		testkit.StatusSurfaceMCP: testkit.RunMCPTopic,
+	}
+	// swept runs req on surface and sweeps everything it printed.
+	swept := func(where, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller) testkit.TopicResult {
+		t.Helper()
+		r, err := runners[surface](ctx, d.Serve, req, c)
+		if err != nil {
+			rsw.text(t, where+" runner error", err.Error())
+			t.Fatalf("%s: runner failed (its text is swept, not shown)", where)
+		}
+		rsw.bytes(t, where+" output", r.Output)
+		rsw.text(t, where+" error text", r.ErrorText)
+		return r
+	}
+
+	// The accepted calls: a Topic made by an add, then a remove of one value
+	// and a delete, for the bot and for admin naming the owner.
+	for surface := range runners {
+		for _, w := range []struct {
+			name   string
+			caller testkit.SurfaceCaller
+			owner  *string
+		}{
+			{"accepted bot", bot, nil},
+			{"admin naming the owner", admin, testkit.TopicOwnerArg(owner.Reveal())},
+		} {
+			where := surface + " (" + w.name + ")"
+			key := topicAddKey(t)
+			if r := swept(where+" topic add", surface, topicNaming(topicAddReq(key, first.Reveal(), second.Reveal()), w.owner), w.caller); r.Rejected() || r.Add == nil {
+				t.Fatalf("%s: seeding the Topic failed (error text swept, not shown)", where)
+			}
+			r := swept(where+" topic remove", surface, topicNaming(topicRemoveReq(key, first.Reveal()), w.owner), w.caller)
+			if r.Rejected() || r.Remove == nil || !r.Remove.Found || r.Remove.Deleted || !slices.Equal(r.Remove.Outcomes, testkit.TopicRemovedOutcomes(1)) {
+				t.Errorf("%s: remove: rejected %v, result %+v; want found, not deleted, removed (error text swept, not shown)", where, r.Rejected(), r.Remove)
+			}
+			r = swept(where+" topic delete", surface, topicNaming(topicDeleteReq(key), w.owner), w.caller)
+			if r.Rejected() || r.Delete == nil || !r.Delete.Found || r.Delete.ValuesRemoved != 1 {
+				t.Errorf("%s: delete: rejected %v, result %+v; want found with one value removed (error text swept, not shown)", where, r.Rejected(), r.Delete)
+			}
+		}
+	}
+
+	// The refusals: the same calls by every caller that cannot make them.
+	type refusal struct {
+		name   string
+		caller testkit.SurfaceCaller
+		owner  *string
+		values []string
+		// want is the refusal text, when it is a known one.
+		want string
+	}
+	named := testkit.TopicOwnerArg(owner.Reveal())
+	refusals := []refusal{
+		{"tier 4: a bot naming the owner", bot, named, []string{first.Reveal()}, core.TopicTextAdminCallerRequired},
+		{"tier 4: admin without an owner", admin, nil, []string{first.Reveal()}, core.TopicTextOwnerRequired},
+		{"tier 5: an empty value", bot, nil, []string{first.Reveal(), ""}, core.TopicValueError(1, core.TopicValueEmpty).Error()},
+		{"tier 5: a malformed owner", admin, testkit.TopicOwnerArg(malformed.Reveal()), []string{first.Reveal()}, core.TopicTextOwnerMalformed},
+		{"no declaration", testkit.SurfaceCaller{}, nil, []string{first.Reveal()}, ""},
+		{"deployment's wrong secret", d.WrongSecret(), nil, []string{first.Reveal()}, ""},
+		{"deployment's wrong secret naming the owner", d.WrongSecret(), named, []string{first.Reveal()}, ""},
+	}
+	for _, c := range neverExposedCallers(v, v.admin, false) {
+		refusals = append(refusals,
+			refusal{c.name, c.caller, nil, []string{first.Reveal()}, ""},
+			refusal{c.name + " naming the owner", c.caller, named, []string{first.Reveal()}, ""})
+	}
+	for _, c := range refusals {
+		for surface := range runners {
+			for _, req := range []testkit.TopicRequest{
+				topicNaming(topicRemoveReq(topicAddKey(t), c.values...), c.owner),
+				topicNaming(topicDeleteReq(topicAddKey(t)), c.owner),
+			} {
+				if req.Op == testkit.TopicOpDelete && c.name == "tier 5: an empty value" {
+					continue // delete takes no values
+				}
+				where := surface + " topic " + string(req.Op) + " (" + c.name + ")"
+				r := swept(where, surface, req, c.caller)
+				switch {
+				case !r.Rejected():
+					t.Errorf("%s: accepted; want a refusal", where)
+				case c.want != "" && !strings.Contains(r.ErrorText, c.want):
+					t.Errorf("%s: refused with a text that is not %q (swept, not shown)", where, c.want)
+				}
+			}
+		}
+	}
+
+	// The tables a person reads, for the accepted bot.
+	for _, op := range []testkit.TopicOp{testkit.TopicOpRemove, testkit.TopicOpDelete} {
+		key := topicAddKey(t)
+		if r := swept("topic add (seeding the "+string(op)+" table)", testkit.StatusSurfaceCLI, topicAddReq(key, first.Reveal(), second.Reveal()), bot); r.Rejected() {
+			t.Fatalf("seeding the %s table's Topic failed (error text swept, not shown)", op)
+		}
+		req := topicDeleteReq(key)
+		if op == testkit.TopicOpRemove {
+			req = topicRemoveReq(key, first.Reveal())
+		}
+		table, err := testkit.RunCLITopicTable(ctx, d.Serve, req, bot)
+		if err != nil {
+			rsw.text(t, "topic "+string(op)+" table runner error", err.Error())
+			t.Fatalf("topic %s table runner failed (its text is swept, not shown)", op)
+		}
+		rsw.text(t, "topic "+string(op)+" table stdout", table.Stdout)
+		rsw.text(t, "topic "+string(op)+" table stderr", table.Stderr)
+		if table.ExitCode != 0 {
+			t.Errorf("topic %s table: exit %d; want 0", op, table.ExitCode)
+		}
+	}
+
+	// The tier-1 rejections, each carrying a value text: a CLI parse error
+	// and an MCP schema error per operation. Each writes an invocation_log row.
+	propName, flagName := topicRuntimeValue(t, "p"), topicRuntimeValue(t, "f")
+	for _, op := range []testkit.TopicOp{testkit.TopicOpRemove, testkit.TopicOpDelete} {
+		args := append(testkit.TopicCommand(op), topicAddKey(t))
+		members := map[string]any{string(testkit.TopicParamKey): topicAddKey(t), propName: 1}
+		if op == testkit.TopicOpRemove {
+			args = append(args, first.Reveal())
+			members[string(testkit.TopicParamValues)] = []string{first.Reveal()}
+		}
+		cli := runRecallCLI(t, d.StateDir, append(args, "--"+flagName))
+		rsw.text(t, "topic "+string(op)+" rejection CLI stdout", cli.stdout)
+		rsw.text(t, "topic "+string(op)+" rejection CLI stderr", cli.stderr)
+		raw, err := json.Marshal(members)
+		if err != nil {
+			t.Fatalf("marshal arguments: %v", err)
+		}
+		res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, op, raw, bot)
+		if err != nil {
+			rsw.text(t, "topic "+string(op)+" rejection MCP runner error", err.Error())
+			t.Fatalf("topic %s rejection MCP runner failed (its text is swept, not shown)", op)
+		}
+		rsw.bytes(t, "topic "+string(op)+" rejection MCP output", res.Output)
+		rsw.text(t, "topic "+string(op)+" rejection MCP error text", res.ErrorText)
+		if cli.exitCode == 0 || !res.Rejected() {
+			t.Errorf("the Topic %s rejections were accepted: CLI exit %d, MCP rejected %v", op, cli.exitCode, res.Rejected())
+		}
+	}
+	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 4 {
+		t.Errorf("the Topic remove and delete rejections wrote %d invocation_log rows; want 4 (one per surface and operation, the refusals none)", got)
+	}
+	return rsw
+}
+
 // neverExposedReadPages is how many pages of each accepted read chain the
 // topic read sweep follows: the first and one continuation.
 const neverExposedReadPages = 2
@@ -1921,6 +2093,8 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		driveTopic(t, msw, v, d, testkit.NewWeakSecret(t, testkit.WeakSecretPosterID))
 		asw := driveTopicAdd(t, msw, v, d)
 		defer func() { sw.locations.Add(asw.locations.Load()) }()
+		rsw := driveTopicRemoveDelete(t, msw, v, d)
+		defer func() { sw.locations.Add(rsw.locations.Load()) }()
 		driveTopicRead(t, msw, asw, v, d)
 		positiveControl(t, "membership reads secrets file", d.Secrets.Path, d.Secrets.AdminSecret)
 		msw.process(t, "membership reads serve", d.Serve.Cmd.Process.Pid, true)
@@ -1933,6 +2107,9 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		asw.process(t, "membership reads serve (Topic add values)", d.Serve.Cmd.Process.Pid, true)
 		asw.text(t, "membership reads serve output (Topic add values)", d.Serve.Output.String())
 		asw.logTables(t, membershipStepCtx(t), d.StateDir)
+		rsw.process(t, "membership reads serve (Topic remove and delete values)", d.Serve.Cmd.Process.Pid, true)
+		rsw.text(t, "membership reads serve output (Topic remove and delete values)", d.Serve.Output.String())
+		rsw.logTables(t, membershipStepCtx(t), d.StateDir)
 		if inv == 0 {
 			t.Errorf("membership reads: %d invocation_log rows; want non-zero so the table sweep is not vacuous", inv)
 		}

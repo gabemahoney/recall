@@ -983,6 +983,25 @@ func buildTopicAddClosure(rt *serve.Runtime) mcp.TopicAddFunc {
 	}
 }
 
+// buildTopicRemoveClosure and buildTopicDeleteClosure bind the Runtime into
+// the core.TopicRemove and core.TopicDelete closures recall_topic_remove and
+// recall_topic_delete consume, on the same footing as buildTopicAddClosure:
+// the runtime's store, the start-time deployment and topics.yaml snapshot,
+// and only the database probe; no availability, ingest or embedder gate. The
+// request's context reaches core unchanged, so a client that goes away during
+// a staged remove abandons its stage.
+func buildTopicRemoveClosure(rt *serve.Runtime) mcp.TopicRemoveFunc {
+	return func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+		return core.TopicRemove(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+func buildTopicDeleteClosure(rt *serve.Runtime) mcp.TopicDeleteFunc {
+	return func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+		return core.TopicDelete(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
 // buildTopicGetClosure, buildTopicListClosure and buildTopicOwnersClosure
 // bind the Runtime into the core.TopicGet, core.TopicList and
 // core.TopicOwners closures the Topic read tools consume, on the same
@@ -1041,6 +1060,8 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		ConversationMembers: buildConversationMembersClosure(rt),
 		TopicUsage:          buildTopicUsageClosure(rt),
 		TopicAdd:            buildTopicAddClosure(rt),
+		TopicRemove:         buildTopicRemoveClosure(rt),
+		TopicDelete:         buildTopicDeleteClosure(rt),
 		TopicGet:            buildTopicGetClosure(rt),
 		TopicList:           buildTopicListClosure(rt),
 		TopicOwners:         buildTopicOwnersClosure(rt),

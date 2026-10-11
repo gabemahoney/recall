@@ -22,11 +22,17 @@ package main
 // its path (or - for standard input) and --owner with its target to those
 // shapes: each defined flag's name is kept and its value is the placeholder.
 //
+// `topic remove` and `topic delete` follow the same rule: remove's key, values,
+// --values-file (its path or -), --owner and --intent targets and delete's key
+// and targets are the placeholder, with each flag's name kept; delete has no
+// --values-file, so that name is an undefined flag.
+//
 // Every later error (the topics.yaml, deployment, identity, admin and
 // validation tiers) is unstamped and writes no row, and neither does a
 // success. For add that covers an invalid topics.yaml, an invalid
 // RECALL_QUERY_LOG and an unreadable --values-file (all before tier 2) and
-// tiers 2 to 9 (TestRejectionTopic_AddLaterErrorsWriteNoRow).
+// tiers 2 to 9 (TestRejectionTopic_AddLaterErrorsWriteNoRow); remove and
+// delete are covered in TestRejectionTopic_RemoveDeleteLaterErrorsWriteNoRow.
 //
 // Not here: the unknown-name rows of the other commands
 // (rejection_unknown_name_test.go), the printed texts (topic_test.go) and
@@ -68,6 +74,10 @@ func TestRejectionTopic_Tier1RowsAreKeepRuled(t *testing.T) {
 	c := runToken(t)
 	addUnknown := addS + `: unknown flag; a value that begins with "-" goes after "--"`
 	addNeeds := func(flag string) string { return addS + ": flag " + flag + " needs a value" }
+	rmOp, delOp := testkit.TopicCommand(testkit.TopicOpRemove), testkit.TopicCommand(testkit.TopicOpDelete)
+	rmS, delS := strings.Join(rmOp, " "), strings.Join(delOp, " ")
+	rmUnknown := rmS + `: unknown flag; a value that begins with "-" goes after "--"`
+	intentFlag := testkit.TopicFlag(testkit.TopicParamIntent)
 
 	cases := []struct {
 		name string
@@ -129,6 +139,34 @@ func TestRejectionTopic_Tier1RowsAreKeepRuled(t *testing.T) {
 			raw: join(stateDir, ph, addOp, owner, ph, asJSON+"="+ph), text: addS + ": invalid value for flag " + asJSON},
 		{name: "add: a flag value spelled like a flag name", args: join(addOp, valuesFlag, valuesFlag, "--"+a),
 			raw: join(stateDir, ph, addOp, valuesFlag, ph, ph), text: addUnknown},
+		// --- topic remove and delete: the same keep-rule ---
+		{name: "remove: positionals, an unknown flag and the token after it", args: join(rmOp, a, b, "--"+c, a),
+			raw: join(stateDir, ph, rmOp, ph, ph, ph, ph), text: rmUnknown},
+		{name: "remove: --values-file spaced keeps the flag and drops the path", args: join(rmOp, a, valuesFlag, b, "--"+c),
+			raw: join(stateDir, ph, rmOp, ph, valuesFlag, ph, ph), text: rmUnknown},
+		{name: "remove: --values-file= keeps the flag and drops the path", args: join(rmOp, a, valuesFlag+"="+b, "--"+c),
+			raw: join(stateDir, ph, rmOp, ph, valuesFlag+"="+ph, ph), text: rmUnknown},
+		{name: "remove: --values-file with no value", args: join(rmOp, a, valuesFlag),
+			raw: join(stateDir, ph, rmOp, ph, valuesFlag), text: rmS + ": flag " + valuesFlag + " needs a value"},
+		{name: "remove: --owner and --intent targets", args: join(rmOp, a, owner, b, intentFlag, c, valuesFlag),
+			raw:  join(stateDir, ph, rmOp, ph, owner, ph, intentFlag, ph, valuesFlag),
+			text: rmS + ": flag " + valuesFlag + " needs a value"},
+		{name: "remove: tokens after --", args: join(rmOp, asJSON+"="+a, "--", b, c),
+			raw: join(stateDir, ph, rmOp, asJSON+"="+ph, "--", ph, ph), text: rmS + ": invalid value for flag " + asJSON},
+		{name: "remove: a value spelled like a command name", args: join(rmOp, rmOp[1], valuesFlag),
+			raw: join(stateDir, ph, rmOp, ph, valuesFlag), text: rmS + ": flag " + valuesFlag + " needs a value"},
+		{name: "delete: two positionals", args: join(delOp, a, b),
+			raw: join(stateDir, ph, delOp, ph, ph), text: delS + ": too many arguments"},
+		{name: "delete: a positional after --", args: join(delOp, a, "--", b),
+			raw: join(stateDir, ph, delOp, ph, "--", ph), text: delS + ": too many arguments"},
+		{name: "delete: an unknown flag and the token after it", args: join(delOp, a, "--"+b, c),
+			raw: join(stateDir, ph, delOp, ph, ph, ph), text: delS + `: unknown flag; a value that begins with "-" goes after "--"`},
+		{name: "delete: --values-file is not defined", args: join(delOp, a, valuesFlag, b),
+			raw: join(stateDir, ph, delOp, ph, ph, ph), text: delS + `: unknown flag; a value that begins with "-" goes after "--"`},
+		{name: "delete: --owner with no value", args: join(delOp, a, owner),
+			raw: join(stateDir, ph, delOp, ph, owner), text: delS + ": flag " + owner + " needs a value"},
+		{name: "delete: --intent= keeps the flag and drops the text", args: join(delOp, a, intentFlag+"="+b, asJSON+"="+c),
+			raw: join(stateDir, ph, delOp, ph, intentFlag+"="+ph, asJSON+"="+ph), text: delS + ": invalid value for flag " + asJSON},
 		{name: "a root flag after the command path",
 			raw:  join(op, ph, stateDir, ph),
 			text: tooMany,
@@ -304,6 +342,92 @@ func TestRejectionTopic_AddLaterErrorsWriteNoRow(t *testing.T) {
 			}
 			before := snapTT(t, dir)
 			code, _, stderr := runBounded(t, addArgvTT(dir, tc.decl, args...)...)
+			if code != tc.code {
+				t.Fatalf("exit %d, want %d (stderr %q)", code, tc.code, stderr)
+			}
+			if tc.dbDown {
+				// No log can be read, and none could be written: the
+				// directory is unchanged.
+				if diff := before.Diff(snapTT(t, dir)); len(diff) != 0 {
+					t.Errorf("the state directory changed: %v", diff)
+				}
+				return
+			}
+			if rows := rowsIn(t, dir); len(rows) != 0 {
+				t.Errorf("%d rows, want none: %+v", len(rows), rows)
+			}
+		})
+	}
+}
+
+// TestRejectionTopic_RemoveDeleteLaterErrorsWriteNoRow: every refusal of
+// `topic remove` and `topic delete` past tier 1 is unstamped and writes no
+// row (the topics.yaml, the RECALL_QUERY_LOG and remove's unreadable
+// --values-file, all read before tier 2, then tiers 2 to 5 and remove's tier
+// 7), and a success writes none.
+func TestRejectionTopic_RemoveDeleteLaterErrorsWriteNoRow(t *testing.T) {
+	topicSecretsTT(t)
+	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+	owner := testkit.TopicFlag(testkit.TopicParamOwner)
+	valuesFlag := testkit.TopicFlag(testkit.TopicParamValues)
+	key, value := testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst
+	limits := testkit.TopicAddCallLimitCases()
+	invalid := testkit.TopicsConfigInvalidNotPositive()
+	missing := filepath.Join(t.TempDir(), "no-such-input")
+	rm, del := testkit.TopicOpRemove, testkit.TopicOpDelete
+
+	cases := []struct {
+		name   string
+		op     testkit.TopicOp
+		topics *testkit.TopicsConfigFixture
+		qlog   bool // an invalid RECALL_QUERY_LOG (the query log stays on otherwise)
+		dbDown bool
+		decl   []string
+		args   []string
+		file   []byte // written to a file and passed to --values-file
+		code   int
+	}{
+		{name: "remove: an invalid topics.yaml", op: rm, topics: &invalid, decl: declBotTT, args: []string{key, value}, code: 1},
+		{name: "remove: an invalid RECALL_QUERY_LOG", op: rm, qlog: true, decl: declBotTT, args: []string{key, value}, code: 1},
+		{name: "remove: an unreadable --values-file", op: rm, decl: declBotTT, args: []string{key, valuesFlag, missing}, code: 1},
+		{name: "remove: tier 2, the database is down", op: rm, dbDown: true, decl: declBotTT, args: []string{key, value}, code: 1},
+		{name: "remove: tier 3, no caller", op: rm, args: []string{key, value}, code: 1},
+		{name: "remove: tier 4, a bot supplies an owner", op: rm, decl: declBotTT, args: []string{key, value, owner, runToken(t)}, code: 1},
+		{name: "remove: tier 4, admin names no owner", op: rm, decl: declAdminTT, args: []string{key, value}, code: 1},
+		{name: "remove: tier 5, no key", op: rm, decl: declBotTT, code: 1},
+		{name: "remove: tier 5, no values", op: rm, decl: declBotTT, args: []string{key}, code: 1},
+		{name: "remove: tier 5, an invalid value", op: rm, decl: declBotTT, args: []string{key, "a\xffb"}, code: 1},
+		{name: "remove: tier 7, past the per-call limit", op: rm, decl: declBotTT, args: []string{key}, file: joinItemsTT(limits.OverByOne), code: 1},
+		{name: "remove: a success", op: rm, decl: declBotTT, args: []string{key, value}, code: 0},
+		{name: "delete: an invalid topics.yaml", op: del, topics: &invalid, decl: declBotTT, args: []string{key}, code: 1},
+		{name: "delete: an invalid RECALL_QUERY_LOG", op: del, qlog: true, decl: declBotTT, args: []string{key}, code: 1},
+		{name: "delete: tier 2, the database is down", op: del, dbDown: true, decl: declBotTT, args: []string{key}, code: 1},
+		{name: "delete: tier 3, no caller", op: del, args: []string{key}, code: 1},
+		{name: "delete: tier 4, a bot supplies an owner", op: del, decl: declBotTT, args: []string{key, owner, runToken(t)}, code: 1},
+		{name: "delete: tier 4, admin names no owner", op: del, decl: declAdminTT, args: []string{key}, code: 1},
+		{name: "delete: tier 5, no key", op: del, decl: declBotTT, code: 1},
+		{name: "delete: tier 5, an invalid key", op: del, decl: declBotTT, args: []string{"a\xffb"}, code: 1},
+		{name: "delete: a success", op: del, decl: declBotTT, args: []string{key}, code: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := copyStateTT(t, tpl)
+			if tc.topics != nil {
+				tc.topics.Write(t, dir)
+			}
+			if tc.dbDown {
+				dbDownTT(t, dir)
+			}
+			t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+			if tc.qlog {
+				t.Setenv(config.QueryLogEnvVar, runToken(t))
+			}
+			args := tc.args
+			if tc.file != nil {
+				args = append(append([]string(nil), args...), valuesFlag, valuesFileTT(t, tc.file))
+			}
+			before := snapTT(t, dir)
+			code, _, stderr := runBounded(t, opArgvTT(tc.op, dir, tc.decl, args...)...)
 			if code != tc.code {
 				t.Fatalf("exit %d, want %d (stderr %q)", code, tc.code, stderr)
 			}

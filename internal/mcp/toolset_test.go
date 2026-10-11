@@ -18,7 +18,7 @@ package mcp
 //     queryToolName/annotateToolName/statusToolName/posterListToolName/
 //     posterGetToolName/posterLookupToolName/posterConversationsToolName/
 //     conversationMembersToolName/topicUsageToolName/topicAddToolName/
-//     topicGetToolName/topicListToolName/topicOwnersToolName constants, the
+//     topicRemoveToolName/topicDeleteToolName/topicGetToolName/topicListToolName/topicOwnersToolName constants, the
 //     Topic tools last in that order (appended after the message and poster
 //     tools).
 //
@@ -75,7 +75,7 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 		queryToolName, annotateToolName, statusToolName,
 		posterListToolName, posterGetToolName, posterLookupToolName,
 		posterConversationsToolName, conversationMembersToolName,
-		topicUsageToolName, topicAddToolName,
+		topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName,
 		topicGetToolName, topicListToolName, topicOwnersToolName,
 	}
 
@@ -86,7 +86,7 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 
 	// Topic tools are appended after every message and poster tool, in
 	// this order.
-	topicTools := []string{topicUsageToolName, topicAddToolName, topicGetToolName, topicListToolName, topicOwnersToolName}
+	topicTools := []string{topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicGetToolName, topicListToolName, topicOwnersToolName}
 	if got := toolNames[len(toolNames)-len(topicTools):]; !slices.Equal(got, topicTools) {
 		t.Errorf("last %d tools are %q; want %q", len(topicTools), got, topicTools)
 	}

@@ -5,8 +5,8 @@ package acceptance
 // the reads): `recall topic add`, `get`, `list` and `owners` as one-shot CLI
 // children and the recall_topic_ tools over a real `recall serve`, the admin
 // secret generated at run time and declared only through testkit.CallerEnv
-// (MatrixDeployment.Admin). Later Epics add the admin rows of remove, delete,
-// alias and merge here.
+// (MatrixDeployment.Admin). Later Epics add the admin rows of alias and merge
+// here.
 //
 //   - TestTopicAdmin_AddActsOnTheTargetOnly (AD-2): an admin add with `owner`
 //     naming bot A creates and appends in bot A's Topics alone (bot B's, which
@@ -31,6 +31,24 @@ package acceptance
 //     read of a target echoes its text. The reads change nothing, so one
 //     deployment serves every row, each on both surfaces.
 //
+// The remove and delete rows (Epic 6c; AD-2, AD-5, AD-6, AD-7):
+//
+//   - TestTopicAdmin_RemoveDeleteActOnTheTargetOnly (AD-2): an admin remove or
+//     delete with `owner` naming bot A works on bot A's Topics alone (bot B
+//     holds the same key and is unchanged) and gives, step for step, exactly
+//     the result or error bot A's own identical call gives on a twin
+//     deployment.
+//   - TestTopicAdmin_DeleteReclaimsAMistypedTarget (AD-5): an admin add to a
+//     well-formed mistyped owner creates a Topic under it, admin deletes it,
+//     and `owners` lists the target while it holds one and not after.
+//   - TestTopicAdmin_RetiredBotKeepsItsTopics (AD-7): a bot reported gone is
+//     refused, keeps its Topics and its usage; admin lists, gets and deletes
+//     them one at a time, each delete freeing the usage at once, and `owners`
+//     drops the bot after the last.
+//   - TestTopicAdmin_NoCallEchoesItsTarget (AD-6): no remove or delete naming
+//     a target leaves its text in an output, an error, a query_log row or an
+//     invocation_log row.
+//
 // Each write case runs once per surface, on its own deployment (a state-changing
 // add run on both surfaces of one deployment would find the first call's
 // Topic). The CLI deployment is never started as a server.
@@ -42,6 +60,7 @@ package acceptance
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -362,4 +381,251 @@ func TestTopicAdmin_Reads(t *testing.T) {
 			}
 		}
 	})
+}
+
+// taRequireSameCall requires admin's call naming a target and the target's own
+// identical call to have given one result: the same text, rejection and bytes.
+func taRequireSameCall(t *testing.T, label string, admin, own testkit.TopicResult) {
+	t.Helper()
+	if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{"admin naming the target": admin, "the target itself": own}); err != nil {
+		t.Errorf("%s: %v", label, err)
+	}
+	if string(admin.Output) != string(own.Output) || admin.ErrorText != own.ErrorText {
+		t.Errorf("%s: admin's output %q and error %q differ from the target's own %q and %q", label, admin.Output, admin.ErrorText, own.Output, own.ErrorText)
+	}
+}
+
+func TestTopicAdmin_RemoveDeleteActOnTheTargetOnly(t *testing.T) {
+	t.Parallel()
+	for _, surface := range topicAdminSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			first, second, third := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
+			botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+			botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+			key, missing := topicAddKey(t), topicAddKey(t)
+
+			d := startTopicAdminDeployment(t, surface, testkit.TopicsConfigAbsent())
+			tg := matrixTopicTarget(d)
+			admin := d.Admin()
+			twin := startTopicAdminDeployment(t, surface, testkit.TopicsConfigAbsent())
+			ttg := matrixTopicTarget(twin)
+
+			// Bot B holds the same key and must be left alone by every step.
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(key, first, second, third), botB, true, testkit.TopicAddedOutcomes(3))
+			bFigures := topicUsageAfter(tg.caps, []string{key, first, second, third})
+			tg.usage(t, ctx, topicUsageReq(), botB, bFigures)
+
+			steps := []struct {
+				name     string
+				req      testkit.TopicRequest
+				rejected bool
+				// a, when set, is bot A's usage after the step.
+				a *core.TopicUsageResult
+			}{
+				{name: "create", req: topicAddReq(key, first, second, third), a: ptr(topicUsageAfter(tg.caps, []string{key, first, second, third}))},
+				{name: "remove one value, one absent", req: topicRemoveReq(key, first, topicRuntimeValue(t, testkit.TopicValuePrefixAbsent)), a: ptr(topicUsageAfter(tg.caps, []string{key, second, third}))},
+				{name: "remove an empty value", req: topicRemoveReq(key, ""), rejected: true},
+				{name: "remove with an empty key", req: topicRemoveReq("", first), rejected: true},
+				{name: "remove from a missing Topic", req: topicRemoveReq(missing, first)},
+				{name: "delete a missing Topic", req: topicDeleteReq(missing)},
+				{name: "remove the last values", req: topicRemoveReq(key, second, third), a: ptr(topicUsageAfter(tg.caps))},
+				{name: "re-create", req: topicAddReq(key, first), a: ptr(topicUsageAfter(tg.caps, []string{key, first}))},
+				{name: "delete", req: topicDeleteReq(key), a: ptr(topicUsageAfter(tg.caps))},
+				{name: "delete again", req: topicDeleteReq(key)},
+			}
+			for _, st := range steps {
+				asAdmin := tg.on(t, ctx, surface, topicNaming(st.req, testkit.TopicOwnerArg(testkit.TopicUsageBotOne.Owner)), admin)
+				own := ttg.on(t, ctx, surface, st.req, botA)
+				taRequireSameCall(t, st.name, asAdmin, own)
+				if asAdmin.Rejected() != st.rejected {
+					t.Errorf("%s: rejected %v (%q); want %v", st.name, asAdmin.Rejected(), asAdmin.ErrorText, st.rejected)
+				}
+				if st.a != nil {
+					tg.usage(t, ctx, topicUsageReq(), botA, *st.a)
+					tg.usage(t, ctx, topicOwnerReq(testkit.TopicUsageBotOne.Owner), admin, *st.a)
+				}
+				tg.usage(t, ctx, topicUsageReq(), botB, bFigures)
+			}
+			// Bot B's Topic still holds all three values.
+			pages := d.TopicPages(t, ctx, kvGetReq(key), botB, 0, surface)
+			kvRequireItems(t, "bot B's Topic", pages, []string{first, second, third})
+		})
+	}
+}
+
+func TestTopicAdmin_DeleteReclaimsAMistypedTarget(t *testing.T) {
+	t.Parallel()
+	for _, surface := range topicAdminSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
+			botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+			// One character off bot A's identity: well-formed, and nobody's.
+			target := testkit.TopicMistypedBotOneOwner
+			d := startTopicAdminDeployment(t, surface, testkit.TopicsConfigAbsent())
+			tg := matrixTopicTarget(d)
+			admin := d.Admin()
+			key, ownKey := topicAddKey(t), topicAddKey(t)
+
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(ownKey, first), botA, true, testkit.TopicAddedOutcomes(1))
+			aFigures := topicUsageAfter(tg.caps, []string{ownKey, first})
+			listsTarget := func() bool {
+				r := tg.on(t, ctx, surface, testkit.TopicRequest{Op: testkit.TopicOpOwners}, admin)
+				if r.Rejected() || r.Owners == nil {
+					t.Fatalf("owners: rejected %v (%q)", r.Rejected(), r.ErrorText)
+				}
+				return slices.ContainsFunc(r.Owners.Results, func(row core.TopicOwnerRow) bool { return row.Owner == target })
+			}
+			if listsTarget() {
+				t.Fatalf("premise: owners lists %q before anything is written under it", target)
+			}
+
+			requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, target, first, second), admin, true, testkit.TopicAddedOutcomes(2))
+			if !listsTarget() {
+				t.Errorf("owners does not list the target holding a Topic")
+			}
+			tg.usage(t, ctx, topicOwnerReq(target), admin, topicUsageAfter(tg.caps, []string{key, first, second}))
+
+			del := tg.on(t, ctx, surface, topicNaming(topicDeleteReq(key), testkit.TopicOwnerArg(target)), admin)
+			if del.Rejected() || del.Delete == nil || !del.Delete.Found || del.Delete.ValuesRemoved != 2 {
+				t.Errorf("admin delete: rejected %v (%q), result %+v; want found with 2 values removed", del.Rejected(), del.ErrorText, del.Delete)
+			}
+			if listsTarget() {
+				t.Errorf("owners still lists the target after its last Topic was deleted")
+			}
+			tg.usage(t, ctx, topicOwnerReq(target), admin, topicUsageAfter(tg.caps))
+			tg.usage(t, ctx, topicUsageReq(), botA, aFigures)
+		})
+	}
+}
+
+func TestTopicAdmin_RetiredBotKeepsItsTopics(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := startTopicAdminDeployment(t, testkit.StatusSurfaceMCP, testkit.TopicsConfigAbsent())
+	tg := matrixTopicTarget(d)
+	admin := d.Admin()
+	retiring := testkit.JSONLPosterID(testkit.JSONLBotTwo)
+	bot := testkit.CallerLiteral(retiring)
+	keys := testkit.TopicAddKeys(3)
+	values := [][]string{
+		{testkit.TopicAddValueFirst},
+		{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond},
+		{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird},
+	}
+	var topics [][]string
+	for i, k := range keys {
+		requireAddOutcome(t, ctx, tg, capSurface(i), topicAddReq(k, values[i]...), bot, true, testkit.TopicAddedOutcomes(len(values[i])))
+		topics = append(topics, append([]string{k}, values[i]...))
+	}
+	tg.usage(t, ctx, topicUsageReq(), bot, topicUsageAfter(tg.caps, topics...))
+
+	// The bot is reported gone: its next call is refused, its Topics remain.
+	d.AppendScript(t, ctx, testkit.JSONLScriptGoingGone)
+	for _, req := range []testkit.TopicRequest{topicUsageReq(), kvGetReq(keys[0]), {Op: testkit.TopicOpList}, topicAddReq(keys[0], testkit.TopicAddValueSecond), topicRemoveReq(keys[0], testkit.TopicAddValueFirst), topicDeleteReq(keys[0])} {
+		tg.refusal(t, ctx, req, bot, core.RefusalAcceptedCallerIdentityRequired)
+	}
+	tg.usage(t, ctx, topicOwnerReq(retiring), admin, topicUsageAfter(tg.caps, topics...))
+
+	// Admin lists and gets them, then deletes them one at a time, the usage
+	// freed by each delete at once.
+	listed := testkit.TopicChainItems(d.TopicPages(t, ctx, taNamed(testkit.TopicOpList, retiring, 0), admin, 0, testkit.StatusSurfaceCLI))
+	var wantList []string
+	for i, k := range keys {
+		wantList = append(wantList, testkit.TopicListItem(k, nil, int64(len(values[i]))))
+	}
+	slices.Sort(listed)
+	slices.Sort(wantList)
+	if !slices.Equal(listed, wantList) {
+		t.Errorf("admin list of the retired bot: %q; want %q", listed, wantList)
+	}
+	owners := func() []string {
+		r := tg.on(t, ctx, testkit.StatusSurfaceMCP, testkit.TopicRequest{Op: testkit.TopicOpOwners}, admin)
+		if r.Rejected() || r.Owners == nil {
+			t.Fatalf("owners: rejected %v (%q)", r.Rejected(), r.ErrorText)
+		}
+		var out []string
+		for _, row := range r.Owners.Results {
+			out = append(out, row.Owner)
+		}
+		return out
+	}
+	for i, k := range keys {
+		get := taNamed(testkit.TopicOpGet, retiring, 0)
+		get.Key = testkit.TopicKeyArg(k)
+		kvRequireItems(t, "admin get of "+k, d.TopicPages(t, ctx, get, admin, 0, capSurface(i)), values[i])
+		if !slices.Contains(owners(), retiring) {
+			t.Errorf("owners drops the retired bot before its last Topic is deleted (%d left)", len(keys)-i)
+		}
+		del := tg.on(t, ctx, capSurface(i), topicNaming(topicDeleteReq(k), testkit.TopicOwnerArg(retiring)), admin)
+		if del.Rejected() || del.Delete == nil || !del.Delete.Found || del.Delete.ValuesRemoved != int64(len(values[i])) {
+			t.Errorf("admin delete of %s: rejected %v (%q), result %+v; want %d values removed", k, del.Rejected(), del.ErrorText, del.Delete, len(values[i]))
+		}
+		tg.usage(t, ctx, topicOwnerReq(retiring), admin, topicUsageAfter(tg.caps, topics[i+1:]...))
+	}
+	if slices.Contains(owners(), retiring) {
+		t.Errorf("owners still lists the retired bot after its last Topic was deleted")
+	}
+}
+
+func TestTopicAdmin_NoCallEchoesItsTarget(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true})
+	tg := matrixTopicTarget(d)
+	admin := d.Admin()
+	bot := d.Caller(testkit.RosterBotFresh)
+	targets := []string{topicFreshOwner(t), testkit.CallerMalformedPosterID}
+	invBefore := invocationRows(t, ctx, d.StateDir)
+
+	// A well-formed target nobody has written under gets a Topic, a remove
+	// and a delete; the malformed one is refused at every operation. Writes
+	// are not repeatable across the surfaces of one deployment, so each
+	// surface has a Topic of its own.
+	for _, surface := range tg.names {
+		key := topicAddKey(t)
+		for _, target := range targets {
+			for _, req := range []testkit.TopicRequest{
+				topicAddOwnerReq(key, target, testkit.TopicAddValueFirst, testkit.TopicAddValueSecond),
+				topicNaming(topicRemoveReq(key, testkit.TopicAddValueFirst, testkit.TopicAddValueThird), testkit.TopicOwnerArg(target)),
+				topicNaming(topicRemoveReq(key, ""), testkit.TopicOwnerArg(target)),
+				topicNaming(topicRemoveReq(key, testkit.TopicAddValueSecond), testkit.TopicOwnerArg(target)),
+				topicNaming(topicDeleteReq(key), testkit.TopicOwnerArg(target)),
+				topicNaming(topicDeleteReq(key), testkit.TopicOwnerArg(target)),
+			} {
+				// Another caller naming the target is refused, and says nothing of it.
+				for _, c := range []testkit.SurfaceCaller{admin, bot} {
+					taRequireNoEcho(t, target, map[string]testkit.TopicResult{surface: tg.on(t, ctx, surface, req, c)})
+				}
+			}
+		}
+	}
+	// Neither a refusal nor a read wrote an invocation_log row: only tier-1
+	// rejections do, and none of these is one.
+	rows, err := testkit.ReadInvocationLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("read invocation_log: %v", err)
+	}
+	if len(rows) != invBefore {
+		t.Errorf("invocation_log rows %d; want the %d before the calls", len(rows), invBefore)
+	}
+	log, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("read query_log: %v", err)
+	}
+	for _, target := range targets {
+		for _, row := range rows {
+			if strings.Contains(fmt.Sprintf("%+v", row), target) {
+				t.Errorf("an invocation_log row holds the target %q: %+v", target, row)
+			}
+		}
+		for _, row := range log {
+			if strings.Contains(fmt.Sprintf("%+v", row), target) {
+				t.Errorf("a query_log row holds the target %q: %+v", target, row)
+			}
+		}
+	}
 }

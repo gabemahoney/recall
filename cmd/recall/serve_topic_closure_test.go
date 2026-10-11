@@ -36,6 +36,12 @@ package main
 // with a model upgrade recorded and none of the other probes built; the probe
 // is read once per call.
 //
+// The remove and delete closures (buildTopicRemoveClosure and
+// buildTopicDeleteClosure) hold the same footing, pinned by
+// TestServeTopicClosure_RemoveDelete: probe down, exactly "database
+// unavailable"; probe up with an upgrade recorded, a remove and a delete are
+// served, the probe read once per call.
+//
 // The two surfaces' equivalence over a real serve, and the caller's header,
 // are the acceptance suites'.
 
@@ -429,4 +435,95 @@ func toolText(res *sdk.CallToolResult) string {
 		return tc.Text
 	}
 	return ""
+}
+
+// TestServeTopicClosure_RemoveDelete: the remove and delete closures consult
+// only the database probe. Down, every caller gets exactly "database
+// unavailable"; up, with a model upgrade recorded and none of the other probes
+// built, a remove takes the value away (the last one deleting the Topic) and a
+// delete takes the Topic, each reading the probe once per call; an undeclared
+// caller gets the bare identity refusal.
+func TestServeTopicClosure_RemoveDelete(t *testing.T) {
+	first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
+	owner := testkit.TopicUsageBotOne.Owner
+	key := testkit.TopicAddKeys(1)[0]
+	ctx := context.Background()
+	asAdmin := func(r *topicClosureRig) core.TopicRequest {
+		return core.TopicRequest{Caller: core.DeclareCaller(r.admin.Reveal()), Owner: owner, OwnerSupplied: true}
+	}
+	removeReq := func(r *topicClosureRig, items ...string) core.TopicRemoveRequest {
+		req := testkit.CoreTopicRemoveRequest(core.DeclareCaller(r.admin.Reveal()), key, testkit.TopicAddBytes(items...)...)
+		req.TopicRequest = asAdmin(r)
+		return req
+	}
+	deleteReq := func(r *topicClosureRig) core.TopicDeleteRequest {
+		req := testkit.CoreTopicDeleteRequest(core.DeclareCaller(r.admin.Reveal()), key)
+		req.TopicRequest = asAdmin(r)
+		return req
+	}
+
+	t.Run("probe down", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		rig.fault.SetDown(true)
+		undeclaredRemove := testkit.CoreTopicRemoveRequest(core.CallerDeclaration{}, key, testkit.TopicAddBytes(first)...)
+		undeclaredDelete := testkit.CoreTopicDeleteRequest(core.CallerDeclaration{}, key)
+		if res, err := rig.deps.TopicRemove(ctx, removeReq(rig, first)); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+			t.Errorf("admin remove: err = %v, result %+v; want core.ErrTopicDatabaseUnavailable", err, res)
+		}
+		if res, err := rig.deps.TopicDelete(ctx, deleteReq(rig)); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+			t.Errorf("admin delete: err = %v, result %+v; want core.ErrTopicDatabaseUnavailable", err, res)
+		}
+		if _, err := rig.deps.TopicRemove(ctx, undeclaredRemove); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+			t.Errorf("undeclared remove: err = %v; want core.ErrTopicDatabaseUnavailable", err)
+		}
+		if _, err := rig.deps.TopicDelete(ctx, undeclaredDelete); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+			t.Errorf("undeclared delete: err = %v; want core.ErrTopicDatabaseUnavailable", err)
+		}
+	})
+
+	t.Run("probe up, an upgrade recorded, no other probe", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		if _, err := rig.deps.TopicAdd(ctx, rig.addAs(owner, first, second)); err != nil {
+			t.Fatalf("seed add: %v", err)
+		}
+		testkit.SeedUpgradeState(t, rig.store.DB(), 1, 3)
+
+		before := rig.probes
+		res, err := rig.deps.TopicRemove(ctx, removeReq(rig, first))
+		if err != nil || !res.Found || res.Deleted || !slices.Equal(res.Outcomes, testkit.TopicRemovedOutcomes(1)) {
+			t.Fatalf("remove one of two: %+v, %v; want found, not deleted, one removed", res, err)
+		}
+		if rig.probes != before+1 {
+			t.Errorf("remove: the database probe ran %d time(s); want once", rig.probes-before)
+		}
+		res, err = rig.deps.TopicRemove(ctx, removeReq(rig, second))
+		if err != nil || !res.Found || !res.Deleted {
+			t.Fatalf("remove the last value: %+v, %v; want the Topic deleted", res, err)
+		}
+
+		if _, err := rig.deps.TopicAdd(ctx, rig.addAs(owner, first, second)); err != nil {
+			t.Fatalf("re-add: %v", err)
+		}
+		before = rig.probes
+		del, err := rig.deps.TopicDelete(ctx, deleteReq(rig))
+		if err != nil || !del.Found || del.ValuesRemoved != 2 {
+			t.Fatalf("delete: %+v, %v; want found with two values removed", del, err)
+		}
+		if rig.probes != before+1 {
+			t.Errorf("delete: the database probe ran %d time(s); want once", rig.probes-before)
+		}
+		if del, err = rig.deps.TopicDelete(ctx, deleteReq(rig)); err != nil || del.Found {
+			t.Errorf("second delete: %+v, %v; want not found", del, err)
+		}
+	})
+
+	t.Run("an undeclared caller gets the bare identity refusal", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		if _, err := rig.deps.TopicRemove(ctx, testkit.CoreTopicRemoveRequest(core.CallerDeclaration{}, key, testkit.TopicAddBytes(first)...)); !errors.Is(err, core.ErrTopicCallerIdentityRequired) {
+			t.Errorf("remove: err = %v; want core.ErrTopicCallerIdentityRequired", err)
+		}
+		if _, err := rig.deps.TopicDelete(ctx, testkit.CoreTopicDeleteRequest(core.CallerDeclaration{}, key)); !errors.Is(err, core.ErrTopicCallerIdentityRequired) {
+			t.Errorf("delete: err = %v; want core.ErrTopicCallerIdentityRequired", err)
+		}
+	})
 }

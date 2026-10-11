@@ -1,9 +1,11 @@
 package acceptance
 
-// Scope: Topic isolation over the real binaries (PRD II-7 for add and usage,
-// SR-17.6; Epic 6b): bot A's responses to the shared script
-// (testkit.TopicIsolationBotAScript) are byte for byte the same whether or
-// not bot B's data (testkit.TopicIsolationBotBScript) was written first.
+// Scope: Topic isolation over the real binaries (PRD II-7 for add, remove,
+// delete and usage, SR-17.6; Epics 6b and 8): bot A's responses to the shared
+// script (testkit.TopicIsolationBotACoreScript: bot A's adds, reads and status,
+// then removes and deletes of keys and values bot B holds too) are byte for
+// byte the same whether or not bot B's data (testkit.TopicIsolationBotBScript)
+// was written first.
 //
 // The script is run, not copied: each step's request is built from the
 // script's data, and each response is checked against what the script states
@@ -18,7 +20,10 @@ package acceptance
 // (the CLI reads it on every call; serve reads it at start, so an MCP run
 // restarts serve when the caps change) and the following steps run against
 // the defaults again. A write waits for the state directory to hold no
-// staged write before the next step reads (TopicStagedWrite). The
+// staged write before the next step reads (TopicStagedWrite), and over MCP,
+// where serve's loop does the physical clean-up of a remove or delete, for no
+// clean-up to be outstanding (the one-shot CLI does none beyond a call's own
+// inline work, which these small steps never exceed). The
 // in-process form of the same script is internal/core/topics_isolation_test.go.
 //
 // The script ends with get and list chains that follow every cursor; each
@@ -32,7 +37,7 @@ package acceptance
 // Bot B's usage is read again after bot A's run: it is still its own six
 // Topics and its values.
 //
-// Not here: the per-operation behaviour of add and usage (topics_keys_values_
+// Not here: the per-operation behaviour of add, remove, delete and usage (topics_keys_values_
 // test.go, topics_caps_test.go, topics_identity_test.go).
 
 import (
@@ -98,6 +103,20 @@ func (r *isolationRun) run(t *testing.T, ctx context.Context, req testkit.TopicR
 	return r.d.TopicOn(t, ctx, r.surface, req, c)
 }
 
+// settle waits, after a write step, for the state directory to hold no staged
+// write and, over MCP, no clean-up outstanding, so the next step reads a
+// settled database.
+func (r *isolationRun) settle(t *testing.T, step testkit.TopicIsolationStep) {
+	t.Helper()
+	testkit.WaitTopicCondition(t, "no stage in staging after "+step.Name, func() (bool, string) {
+		staged := testkit.TopicStagedWrite(t, r.d.StateDir)
+		return !staged, fmt.Sprintf("a stage in staging: %v", staged)
+	})
+	if r.surface == testkit.StatusSurfaceMCP {
+		testkit.WaitTopicCleanupDone(t, r.d.StateDir)
+	}
+}
+
 // script runs steps as c and returns the transcript, a line per step,
 // checking each response against the step's stated one.
 func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, steps []testkit.TopicIsolationStep) []string {
@@ -115,10 +134,7 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 				req.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: strs}
 			}
 			res = r.run(t, ctx, req, c, !utf8.ValidString(step.Key))
-			testkit.WaitTopicCondition(t, "no stage in staging after "+step.Name, func() (bool, string) {
-				staged := testkit.TopicStagedWrite(t, r.d.StateDir)
-				return !staged, fmt.Sprintf("a stage in staging: %v", staged)
-			})
+			r.settle(t, step)
 			switch {
 			case step.WantRefusal != nil:
 				if !res.Rejected() || res.ErrorText == "" || !strings.HasSuffix(res.ErrorText, step.WantRefusal.Error()) {
@@ -126,6 +142,18 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 				}
 			case res.Rejected() || res.Add == nil || res.Add.Created != step.WantCreated || !slices.Equal(res.Add.Outcomes, step.WantOutcomes):
 				t.Errorf("%s: %s: rejected %v (%q), add %+v; want created %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Add, step.WantCreated, step.WantOutcomes)
+			}
+		case testkit.TopicIsolationRemove:
+			res = r.run(t, ctx, topicRemoveReq(step.Key, testkit.TopicItemStrings(step.Items)...), c, false)
+			r.settle(t, step)
+			if res.Rejected() || res.Remove == nil || res.Remove.Found != step.WantFound || res.Remove.Deleted != step.WantDeleted || !slices.Equal(res.Remove.Outcomes, step.WantOutcomes) {
+				t.Errorf("%s: %s: rejected %v (%q), remove %+v; want found %v, deleted %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Remove, step.WantFound, step.WantDeleted, step.WantOutcomes)
+			}
+		case testkit.TopicIsolationDelete:
+			res = r.run(t, ctx, topicDeleteReq(step.Key), c, false)
+			r.settle(t, step)
+			if res.Rejected() || res.Delete == nil || res.Delete.Found != step.WantFound || res.Delete.ValuesRemoved != step.WantValuesRemoved {
+				t.Errorf("%s: %s: rejected %v (%q), delete %+v; want found %v, %d values removed", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Delete, step.WantFound, step.WantValuesRemoved)
 			}
 		case testkit.TopicIsolationUsage:
 			res = r.run(t, ctx, topicUsageReq(), c, false)
@@ -256,7 +284,7 @@ func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.Surfa
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.
 func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	t.Parallel()
-	scriptA, scriptB := testkit.TopicIsolationBotAScript(), testkit.TopicIsolationBotBScript()
+	scriptA, scriptB := testkit.TopicIsolationBotACoreScript(), testkit.TopicIsolationBotBScript()
 	surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
 
 	var mu sync.Mutex

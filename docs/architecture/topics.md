@@ -360,9 +360,9 @@ constant, never retyped. Examples use placeholders only.
 
 ## 7. The CLI binding
 
-`recall topic` is a command group with the subcommands `add`, `get`, `list`,
-`usage` and `owners`, and each later operation joins at its place in the
-unknown-subcommand text's order. The binding (`cmd/recall/topic.go`)
+`recall topic` is a command group with the subcommands `add`, `remove`,
+`delete`, `get`, `list`, `usage` and `owners`, in that order (the
+unknown-subcommand text's), and each later operation joins at its place in it. The binding (`cmd/recall/topic.go`)
 parses, calls core's state-directory forms and renders. It checks no
 identity, emptiness or well-formedness: every rule from tier 2 down is
 core's, so the CLI and MCP texts cannot differ. `recall topic` alone
@@ -382,7 +382,8 @@ error:
 6. core's tiers 3 to 5 and the operation (§1 to §3);
 7. render.
 
-`recall topic add` reads its `--values-file` between steps 3 and 4 (below).
+`recall topic add` and `recall topic remove` read their `--values-file`
+between steps 3 and 4 (below); `delete` has no such step.
 So with several faults at once the caller sees the earliest: a parse
 error, then an invalid `topics.yaml`, then an invalid `RECALL_QUERY_LOG`,
 then an unreadable `--values-file`, then a database that cannot be read,
@@ -441,11 +442,14 @@ on stderr, ahead of any refusal, and admin stays disabled; stdout and the
 exit code are what they would be without it. A Topic call never writes
 the disabled-mode warning.
 
-### Add's value input
+### Add's and remove's value input
 
-`recall topic add <key> [<value>...]` feeds core's one value accumulator
-(`core.TopicValueInput`) with the positionals after the key, then the
-content of `--values-file <path>` (`-` is standard input). Positions are
+`recall topic add <key> [<value>...]` and `recall topic remove <key>
+[<value>...]` feed core's one value accumulator (`core.TopicValueInput`) with
+the positionals after the key, then the content of `--values-file <path>` (`-`
+is standard input). Both use one reader and one counting, so what follows
+holds for each; they differ only in the command named in the unreadable-file
+text. Positions are
 0-based over that combined list. Core's accumulator, not the binding,
 computes every value fact, so the CLI and MCP agree on the same bytes.
 
@@ -459,14 +463,22 @@ computes every value fact, so the CLI and MCP agree on the same bytes.
   item, and a lone U+0000 is one empty item (core refuses it by position).
   A multi-byte rune cut by a chunk end is judged whole.
 - **The unreadable-file order.** A file that cannot be opened or read is
-  one fixed text, `topic add: --values-file: cannot read the input`: it
+  one fixed text, `topic add: --values-file: cannot read the input` (for
+  remove, `topic remove: --values-file: cannot read the input`): it
   names the flag, never the path, whether the input was `-`, or any
   content. It is reported after an invalid `topics.yaml` and an invalid
   `RECALL_QUERY_LOG` and before tier 2, so a run with no readable input never
   reaches the database. It carries no rejection class and writes no
   invocation-log row, like every error from step 1 on.
-- **No signal handling.** The command installs no handler: an add killed
-  mid-way leaves its lease to expire (§9).
+- **No signal handling.** The command installs no handler: an add or a
+  staged remove killed mid-way leaves its lease to expire (§9). A killed
+  remove leaves every value live.
+
+`recall topic delete <key>` takes the key alone (one positional at most, so a
+second is `topic delete: too many arguments`), reads no input and has no step
+between 3 and 4. Remove, delete and add take `--owner`, `--intent` and `--json`
+as core's presence tracking counts them (below). The one-shot CLI runs no
+clean-up: the rows a remove or delete leaves are reclaimed by a serve (§20).
 
 ### The reads' flags
 
@@ -499,7 +511,7 @@ only). The binding decides nothing about them:
   get's `aliases:` line. The exact forms are in
   [surfaces.md](../reference/surfaces.md#recall-topic-get).
 - **`--json`.** The page's `core.EncodeTopicResult` bytes plus one newline,
-  as for add and usage (below).
+  as for every other Topic command (below).
 
 ### Parse texts and rendering
 
@@ -508,7 +520,8 @@ with fixed texts that name the command, the defined flag where one is
 involved, and the problem class: an unknown flag (with the hint that a
 value beginning with `-` goes after `--`), a flag that needs a value, an
 invalid flag value, and unparsable flags. A command's positional maximum
-(zero for `usage`, `list` and `owners`; one for `get`; `add` takes any number) gives `<command>: too many arguments`. A stray name
+(zero for `usage`, `list` and `owners`; one for `get` and `delete`; `add` and
+`remove` take any number) gives `<command>: too many arguments`. A stray name
 under the group gives `topic: unknown subcommand (want one of: <names>)`,
 which lists the subcommands the group has, in the documented operation
 order, and never the name given, whether the parse otherwise succeeded or
@@ -517,7 +530,9 @@ met a flag error after the name. All of these are `cli_parse` rejections.
 Errors print as `recall: <text>` on stderr and exit 1, with nothing on
 stdout. Success prints the usage table (columns `USAGE`, `USED`, `LIMIT`;
 rows `topics`, `values`, `bytes`), or for add a `created: yes|no` line and a
-table (columns `POSITION`, `OUTCOME`, one row per call position), or a read's
+table (columns `POSITION`, `OUTCOME`, one row per call position), or for remove
+the lines `found: yes|no` and `deleted: yes|no` and the same table, or for
+delete the lines `found: yes|no` and `values removed: <n>`, or a read's
 table (above), or with
 `--json` `core.EncodeTopicResult`'s bytes plus one newline, the text the
 matching MCP tool returns.
@@ -533,7 +548,8 @@ beside the unknown-name rule it runs ahead of.
 ## 8. The MCP binding
 
 `recall_topic_usage` is the MCP tool for the usage read, `recall_topic_add`
-the one for an add, and `recall_topic_get`, `recall_topic_list` and
+the one for an add, `recall_topic_remove` and `recall_topic_delete` the ones
+for the two removing writes, and `recall_topic_get`, `recall_topic_list` and
 `recall_topic_owners` the ones for the three paged reads. The binding
 (`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
 the caller from the request header, calls the closure and renders. Like
@@ -545,19 +561,21 @@ every rule from tier 2 down is core's.
 The tool is registered through the canonical tool list (`toolNames`), the
 one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
 is appended after the message and poster tools, in operation order (usage,
-add, get, list, owners). Its description is
+add, remove, delete, get, list, owners), which makes fifteen tools in all. Its description is
 core's usage description (§6), byte for byte, and its input schema is
 hand-written: an object with `additionalProperties: false` and the string
 properties `owner` and `intent`, types only (no required, enum, length or
 format), in documented order. `recall_topic_add`'s description is core's add description, and its schema
 has `key` (string), `values` (array of strings), `owner` and `intent`
-(strings), in documented order and types only. `recall_topic_get` has `key`
+(strings), in documented order and types only. `recall_topic_remove` has
+add's schema (the same constant) and `recall_topic_delete` has `key`, `owner`
+and `intent`. `recall_topic_get` has `key`
 (string), `k` and `max_total` (integers), `cursor`, `owner` and `intent`
 (strings); `recall_topic_list` and `recall_topic_owners` have the same without
 `key`. Each description is core's, byte for byte (the `Topic*Description`
 helpers), the one the CLI's long help shows. The closures
-(`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicGet`, `Deps.TopicList`,
-`Deps.TopicOwners`) are required like every other closure,
+(`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicRemove`, `Deps.TopicDelete`,
+`Deps.TopicGet`, `Deps.TopicList`, `Deps.TopicOwners`) are required like every other closure,
 so an assembler that omits one fails at construction. The handler runs behind the same panic guard as every tool.
 
 A call runs in this order: the schema check, the raw decode, the caller
@@ -573,7 +591,7 @@ UTF-8 bytes, a valid surrogate pair and every other escape decode as
 usual, and U+FFFD is never introduced. An array of strings, `values`, is decoded the
 same way, element by element, in order: each element is exact bytes, and an
 element that is not a string is the wrong type, so no element is dropped or
-coerced. The elements feed the same accumulator the CLI feeds, so positions,
+coerced (remove's `values` decode the same way). The elements feed the same accumulator the CLI feeds, so positions,
 the per-call limit and every value rule are core's. A property is supplied whenever it
 is present, the empty string included; absent, empty or `null` arguments
 are the empty object.
@@ -643,9 +661,12 @@ go-sdk runs a tool call on a context detached from the HTTP request, so a
 dropped POST would not cancel it, and serve has no event store to resume a
 result written to a request that has ended. For the Topic write tools
 (`topicWriteToolNames` in `internal/mcp/requestend.go`, today
-`recall_topic_add`) serve therefore ties the call's context to the POST's
+`recall_topic_add`, `recall_topic_remove` and `recall_topic_delete`) serve therefore ties the call's context to the POST's
 own: the moment the request ends before the result is written, the call is
-cancelled and a staged write abandons its stage and releases its lease (§9).
+cancelled and a staged write (an add or a remove) abandons its stage and
+releases its lease (§9). A delete is one transaction and holds no lease; it
+is in the same set, so its context is tied the same way, but there is no stage
+to abandon.
 The mechanism has two halves. `trackRequestEnd` wraps serve's HTTP handler:
 it first deletes any `X-Recall-Request-End` header the client sent, then for
 a POST sets it to a fresh random token and records the request context under
@@ -661,7 +682,8 @@ not in `topicWriteToolNames`.
 
 The `recall mcp-stdio` bridge cancels its forwarded call when its client
 closes stdin, and a killed bridge drops its HTTP connection, which this tie
-notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`) after
+notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`: add,
+remove or delete) after
 serve dies mid-call: the earlier attempt may or may not have taken effect, so
 its caller gets the bridge's unavailable tool error. Reads, the three paged
 Topic reads included, keep the one retry: repeating a read is safe, and a
@@ -680,7 +702,7 @@ same state; the difference is when a change is seen.
 ### Availability
 
 Serve builds each Topic closure (`buildTopicUsageClosure`,
-`buildTopicAddClosure`, `buildTopicGetClosure`, `buildTopicListClosure` and
+`buildTopicAddClosure`, `buildTopicRemoveClosure`, `buildTopicDeleteClosure`, `buildTopicGetClosure`, `buildTopicListClosure` and
 `buildTopicOwnersClosure`, beside the query closure) with the store, the start-time deployment, the Topics snapshot
 and the database probe, and nothing else. It never attaches the message
 availability gate, the ingest gate or the embedder gate (§4). With the
@@ -1230,6 +1252,12 @@ its sleep seam, which a test replaces beside the clock.
   supplied whenever given (an empty `--cursor` included), the tier-1
   invalid-value text for an integer past 64 bits and the largest value
   accepted, the positional rules, and the help being the tool description.
+- **`cmd/recall/topic_remove_test.go`**: the `remove` and `delete` bindings:
+  remove's input forms (positionals, `--values-file`, standard input, NUL
+  contents) feeding the same accumulator as add, the per-call limit counted to
+  the true total, the unreadable-file text `topic remove: --values-file: cannot
+  read the input` and its place in the pre-tier-2 order, the parse and
+  positional texts of both commands, and their tables and `--json`.
 - **`cmd/recall/topic_order_test.go`**: the pre-tier-2 order (the first
   error wins, an unreadable `--values-file` included), that an edit to `topics.yaml` shows on the next call, and
   the state directory's effects (latch unset, no database created).
@@ -1241,6 +1269,15 @@ its sleep seam, which a test replaces beside the clock.
 - **`internal/mcp/topics_add_test.go`**: `recall_topic_add`'s schema and
   description, the array-of-strings decoding byte for byte, the wrong-type
   text for `values`, success JSON, and the caller header over HTTP.
+- **`internal/mcp/topics_remove_test.go`**: `recall_topic_remove` and
+  `recall_topic_delete`: the advertised schemas and descriptions (core's,
+  byte for byte), the schema error texts, raw decoding, `values` feeding the
+  accumulator in order, bare rendering with the structured content built from
+  core's bytes, a Deps without either closure refused at construction, the
+  caller taken from the header and never an argument, and raw bytes surviving
+  the HTTP path. The Topic write set (add, remove, delete: cancelled when the
+  request ends, never retried by the bridge) is held by `requestend_test.go`
+  and `cmd/recall/mcpstdio_retry_test.go`.
 - **`internal/mcp/topics_read_test.go`**: `recall_topic_get`, `_list` and
   `_owners`: the advertised schemas and descriptions, the integer schema texts
   (wrong type, fraction, exponent, out of range), the extreme `int64` values
@@ -1253,8 +1290,8 @@ its sleep seam, which a test replaces beside the clock.
   raw decoding byte for byte, bare rendering, the redacted `mcp_schema`
   rows and the absent `mcp_handler` rows, the tool list's order and the
   panic guard.
-- **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the three
-  read closures included, over a real store with only the database probe
+- **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the remove,
+  delete and three read closures included, over a real store with only the database probe
   bound, and the stdio bridge's tool list in
   `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
@@ -1263,14 +1300,20 @@ its sleep seam, which a test replaces beside the clock.
   message-visibility settings change no outcome; the admin secret as
   an owner and across a rotation; and the three reads joining each roster
   entry's row (the same refusal as usage, and `admin caller required` from
-  owners and from `owner` for an accepted bot).
+  owners and from `owner` for an accepted bot); and the remove and delete rows
+  inside the add roster's entries (a refused entry changes nothing, an accepted
+  bot writes only its own Topics and is refused `owner`, admin needs a
+  well-formed `owner`).
 - **`test/acceptance/topics_parity_test.go`**: the usage figures, the
   `--help` text against the tool description and the advertised schema,
   raw owner decoding, the stdio bridge's tool list, and that Topic calls
   are served while queries are not, over serve's Streamable HTTP and the
   stdio bridge as well as the CLI; the add rows (identical results and
   errors on both surfaces, the oversize and lowered-cap refusals, and the
-  flag-before-positionals order); and the read rows (get found, missing and a
+  flag-before-positionals order); the remove and delete rows (refusals at
+  tiers 3 to 5 with one text on both surfaces, nothing changed, and the raw key
+  and value bytes of MCP matching the CLI over Streamable HTTP and the bridge);
+  the fifteen-tool list; and the read rows (get found, missing and a
   middle page, list, owners, each with an `intent`, and an unreadable
   database).
 - **`test/acceptance/topics_keys_values_test.go`**: key folding and the
@@ -1281,12 +1324,16 @@ its sleep seam, which a test replaces beside the clock.
   completed model upgrade, and that message search never sees a Topic; and the
   read-back groups, where get returns every value byte for byte in add order,
   the display key is the creating add's written form, list is in folded key
-  order, and a staged add shows nowhere until it publishes.
+  order, and a staged add shows nowhere until it publishes; and remove and
+  delete: exact text from every input form, the tables as documented, the last
+  value deleting the Topic, and a delete's values and bytes leaving usage.
 - **`test/acceptance/topics_caps_test.go`**: the Topic, value and storage caps
   at the cap, a lowered cap deleting nothing, lowered size caps, the caps read
   from the file only, the per-call limit with its true total and just under it
   on every transport, the embedding bound after the caps change, and concurrent
-  adds never passing a cap; and get and list delivering everything, to the bot
+  adds never passing a cap; remove and delete over lowered caps and size caps
+  (no cap text, the per-call limit alone, usage staying exact under concurrent
+  adds and deletes); and get and list delivering everything, to the bot
   and to admin naming it, over caps lowered below what is stored (a read never
   checks a cap).
 - **`test/acceptance/topics_bulk_test.go`**: staged adds across processes: an
@@ -1296,37 +1343,54 @@ its sleep seam, which a test replaces beside the clock.
   abandoning its stage and releasing its lease at once; message search
   answering during a held stage; and a crash after the publish keeping every
   value. Every process records its transactions (`RECALL_TOPIC_TX_LOG`); the
-  250 ms hold is recorded, not asserted.
+  250 ms hold is recorded, not asserted. It also holds the remove rows: a
+  remove just over the threshold giving a smaller one's results on both
+  surfaces and invisible until it publishes, a killed CLI remove leaving every
+  value live, and the deferred rows of removes and deletes left to the next
+  serve by the one-shot CLI and final while clean-up is held.
 - **`test/acceptance/topics_admin_test.go`**: an admin add acting on the
   target alone and counting against its caps, an add to an unknown
   well-formed target creating the Topic under it, and admin's reads: get and
   list naming a bot give that bot's own result, owners lists the owners that
   hold a Topic in identity order, a chain continues from its cursor alone, and
-  an unknown well-formed target reads as a bot with no Topics.
+  an unknown well-formed target reads as a bot with no Topics; and remove and
+  delete acting on the target alone, delete reclaiming a mistyped target's
+  Topics, a retired bot keeping its Topics, and no call echoing its target.
 - **`test/acceptance/topics_pagination_test.go`**: the pagination contract
   of the three reads over the real binaries, every page compared across the
   surfaces: the default page and whole chains, the largest page, budgets
   ending a chain, additions between pages, and a cursor serving only the
-  caller it was issued to. Populations come from
+  caller it was issued to, and a chain over removes and deletes (a removed
+  value gone from a later page, a deleted Topic not found on a get's next
+  page). Populations come from
   `testkit/topic_read_fixture.go`.
 - **`test/acceptance/cross_surface_cursor_test.go`**: the Topic cursors'
   hand-off between surfaces page by page in both directions, their survival
   across a serve restart, and the Topic operations as issuers and targets in
   the operation-binding table (§17).
 - **`test/acceptance/topics_isolation_test.go`**: the isolation script over
-  the real binaries, its get and list chains included.
+  the real binaries, its get and list chains included. It is now the core
+  script (`testkit.TopicIsolationBotACoreScript`), whose steps include removes
+  and deletes of keys and values bot B holds too; over MCP each write step
+  also waits for serve's clean-up to finish.
 - **`test/acceptance/invocation_log_cli_rows_test.go`**,
   **`mcp_invocation_log_test.go`**, **`mcp_stdio_dispatch_test.go`**,
   **`mcp_stdio_test.go`** and **`secrets_never_exposed_test.go`**: the
   Topic rows of the rejection records, the bridge's no-declaration
   refusal row, the stdio dispatch and the never-exposed sweep, which
   follows each accepted read through its cursors and sweeps every token and
-  its decoded payload.
+  its decoded payload, and sweeps the remove and delete calls' tables, errors
+  and rejection rows for the values and owners they named.
 - **`testkit/topic_read_order_test.go`**: the read-order keys fold to their
   stated order and agree with the key pipeline, and the owner identities are
   well formed, distinct and bytewise ordered.
 - **`testkit/topicrunner_test.go`**: the Topic runners' MCP argument
   mapping and the cross-surface equivalence check.
+- **`testkit/topic_accept_remove.go`**: the CLI request equivalent to each raw
+  remove and delete payload, with the decoded bytes written out by hand; a
+  helper file with no test of its own. The runner rows for remove and delete
+  are in `testkit/topicrunner.go`
+  ([test-writing guide](../guides/test-writing-guide.md#topics)).
 - **`testkit/topic_read_fixture.go`**: the populations the read suites seed
   (sizes derived from core's `DefaultK` and `MaxK`); it is a helper file and
   has no test of its own.
@@ -1566,7 +1630,9 @@ no key, alias, value or limit. No Topic call's availability rules apply to it
 
 remove and delete take values out of one of the acting owner's live Topics and
 delete a Topic. The caller contract (parameters, results, refusal texts) is in
-[surfaces.md](../reference/surfaces.md) once the surfaces carry them. The code
+[surfaces.md](../reference/surfaces.md) ([`recall topic remove`](../reference/surfaces.md#recall-topic-remove),
+[`recall topic delete`](../reference/surfaces.md#recall-topic-delete)), and the
+bindings are §7 and §8. The code
 is `internal/core/topics_remove.go` and, in `internal/store`, `topic_remove.go`
 (each write kind's visible commit), `topic_purge.go` (the row count and the one
 row-deletion function) and `topic_embedstate.go` (the read of the current Topic

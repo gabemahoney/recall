@@ -1039,7 +1039,10 @@ repeat them.
   parameter is spelled per surface; build every argv from them
   (`TopicCommand`, `TopicGroupCommand`, `TopicFlag`, `TopicCLIArgs`).
   `TopicRequest` is the surface-neutral request (a pointer field keeps an
-  absent parameter apart from an explicit empty one). `RunCLITopic` runs
+  absent parameter apart from an explicit empty one). `TopicOperations` has a
+  row for each of `remove` and `delete` (`TopicOpRemove` and `TopicOpDelete`,
+  with remove's `values` and delete's key alone), and `TopicResult` decodes a
+  success into `Remove` or `Delete`. `RunCLITopic` runs
   the real binary with `--json`, `RunMCPTopic` calls the tool over serve's
   Streamable HTTP, and `RunTopic` runs one request on both. A refusal is a
   `TopicResult`, not a Go error. `CheckTopicEquivalence` compares the
@@ -1059,6 +1062,11 @@ repeat them.
   description), `RunCLITopicTable` returns the table a person reads and
   `ParseTopicUsageTable` parses it, and `TopicToolSchema` reads the
   advertised input schema.
+- **Raw remove and delete payloads.** `testkit/topic_accept_remove.go` maps
+  each raw remove and delete payload to its equivalent CLI request
+  (`TopicRawRemoveCLIRequests`, `TopicRawDeleteCLIRequests`), with the decoded
+  bytes written out by hand; the raw cases themselves are in
+  `testkit/topic_raw_args.go`.
 - **Roster and matrix.** Each `testkit.CallerRosterEntry` carries its Topic
   expectation per deployment state (`TopicExpectation`, over
   `TopicDeploymentStates`: open, enforced, disabled, `visibility.yaml`
@@ -1142,8 +1150,8 @@ repeat them.
   steps once, so the in-process and acceptance isolation tests run the same
   requests; extend the script, never copy a step into a test. The in-process test also runs
   `TopicIsolationBotACoreScript`, bot A's script followed by remove and delete
-  steps over keys and values bot B holds too; the acceptance test keeps the
-  shorter script until the surfaces carry remove and delete. Its header
+  steps over keys and values bot B holds too, and the acceptance test runs it
+  too, so both isolation tests cover remove and delete. Its header
   comment says how to append steps. Its read steps (`TopicIsolationGetChain`
   and `TopicIsolationListChain`) read a get or list at their own page size
   and follow every cursor, and the run checks the page count and the items

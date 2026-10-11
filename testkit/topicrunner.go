@@ -2,10 +2,11 @@ package testkit
 
 // Cross-surface Topic runners (SR-17.4, SR-14.1; Epic 5b): sibling of
 // posterrunner.go, for the Topic operations `recall topic <op>` and
-// recall_topic_<op>. The tables hold usage and add; each later operation
-// Epic appends its rows. An add request carries the key, the values passed
-// as arguments and the items a file or standard input supplies on the CLI
-// (TopicInput), which MCP receives as array elements.
+// recall_topic_<op>. The tables hold every Topic operation so far; each later
+// operation Epic appends its rows. An add or remove request carries the key,
+// the values passed as arguments and the items a file or standard input
+// supplies on the CLI (TopicInput), which MCP receives as array elements; a
+// delete request carries the key only.
 //
 // # Scope
 //
@@ -74,6 +75,10 @@ const (
 	TopicOpUsage TopicOp = "usage"
 	// TopicOpAdd is `recall topic add` / recall_topic_add.
 	TopicOpAdd TopicOp = "add"
+	// TopicOpRemove is `recall topic remove` / recall_topic_remove.
+	TopicOpRemove TopicOp = "remove"
+	// TopicOpDelete is `recall topic delete` / recall_topic_delete.
+	TopicOpDelete TopicOp = "delete"
 	// TopicOpGet is `recall topic get` / recall_topic_get.
 	TopicOpGet TopicOp = "get"
 	// TopicOpList is `recall topic list` / recall_topic_list.
@@ -192,6 +197,18 @@ var TopicOperations = []TopicOperation{
 		Command: []string{topicGroupName, "add"},
 		Tool:    "recall_topic_add",
 		Params:  []TopicParam{TopicParamKey, TopicParamValues, TopicParamOwner, TopicParamIntent},
+	},
+	{
+		Op:      TopicOpRemove,
+		Command: []string{topicGroupName, "remove"},
+		Tool:    "recall_topic_remove",
+		Params:  []TopicParam{TopicParamKey, TopicParamValues, TopicParamOwner, TopicParamIntent},
+	},
+	{
+		Op:      TopicOpDelete,
+		Command: []string{topicGroupName, "delete"},
+		Tool:    "recall_topic_delete",
+		Params:  []TopicParam{TopicParamKey, TopicParamOwner, TopicParamIntent},
 	},
 	{
 		Op:      TopicOpGet,
@@ -423,6 +440,10 @@ type TopicResult struct {
 	// Add is the decoded add result, on success.
 	Add *core.TopicAddResult
 
+	// Remove and Delete are the decoded remove and delete results, on success.
+	Remove *core.TopicRemoveResult
+	Delete *core.TopicDeleteResult
+
 	// Get, List and Owners are the decoded read pages, on success.
 	Get    *core.TopicGetResult
 	List   *core.TopicListResult
@@ -468,6 +489,18 @@ func decodeTopicOutput(res *TopicResult) error {
 			return fmt.Errorf("decode recall %s output: %w", topicCommandName(res.Op), err)
 		}
 		res.Add = &a
+	case TopicOpRemove:
+		var r core.TopicRemoveResult
+		if err := decodeTopicStrict(res, &r); err != nil {
+			return err
+		}
+		res.Remove = &r
+	case TopicOpDelete:
+		var d core.TopicDeleteResult
+		if err := decodeTopicStrict(res, &d); err != nil {
+			return err
+		}
+		res.Delete = &d
 	case TopicOpGet:
 		var g core.TopicGetResult
 		if err := decodeTopicStrict(res, &g); err != nil {

@@ -161,6 +161,8 @@ func commandsSDF(port int) []commandSDF {
 		{name: "topic", args: testkit.TopicGroupCommand()},
 		{name: "topic usage", args: testkit.TopicCommand(testkit.TopicOpUsage)},
 		{name: "topic add", args: testkit.TopicCommand(testkit.TopicOpAdd)},
+		{name: "topic remove", args: testkit.TopicCommand(testkit.TopicOpRemove)},
+		{name: "topic delete", args: testkit.TopicCommand(testkit.TopicOpDelete)},
 		{name: "topic get", args: testkit.TopicCommand(testkit.TopicOpGet)},
 		{name: "topic list", args: testkit.TopicCommand(testkit.TopicOpList)},
 		{name: "topic owners", args: testkit.TopicCommand(testkit.TopicOpOwners)},

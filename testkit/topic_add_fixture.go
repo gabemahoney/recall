@@ -56,6 +56,19 @@ const (
 	TopicAddValueThird  = "Example value gamma"
 )
 
+// Prefixes for run-time values a test makes distinctive by appending a random
+// suffix (the acceptance package's topicRuntimeValue); each ends in a space.
+const (
+	TopicValuePrefixAbsent      = "absent "
+	TopicValuePrefixNeverStored = "never stored "
+	TopicValuePrefixFourth      = "fourth "
+	TopicValuePrefixKept        = "kept "
+)
+
+// TopicMistypedBotOneOwner is one character off bot A's identity: well-formed,
+// and nobody's.
+var TopicMistypedBotOneOwner = TopicUsageBotOne.Owner + "X"
+
 // TopicAddResultKeys are the add result's keys in SR-5.2's order: the whole
 // object, nothing else.
 var TopicAddResultKeys = []string{"created", "outcomes"}
@@ -694,6 +707,31 @@ func TopicAddedOutcomes(n int) []string {
 	out := make([]string, n)
 	for i := range out {
 		out[i] = core.TopicOutcomeAdded
+	}
+	return out
+}
+
+// TopicRemoveResultKeys and TopicDeleteResultKeys are the remove and delete
+// results' keys in SR-5.2's order: the whole of each result.
+var (
+	TopicRemoveResultKeys = []string{"found", "deleted", "outcomes"}
+	TopicDeleteResultKeys = []string{"found", "values_removed"}
+)
+
+// TopicRemovedOutcomes returns n outcomes, each TopicOutcomeRemoved.
+func TopicRemovedOutcomes(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = core.TopicOutcomeRemoved
+	}
+	return out
+}
+
+// TopicNotPresentOutcomes returns n outcomes, each TopicOutcomeNotPresent.
+func TopicNotPresentOutcomes(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = core.TopicOutcomeNotPresent
 	}
 	return out
 }

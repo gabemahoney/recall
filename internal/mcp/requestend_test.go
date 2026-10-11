@@ -128,8 +128,8 @@ func waitTokenCount(t *testing.T, n int) []string {
 	return nil
 }
 
-// gatedServer serves deps whose recall_topic_add blocks on the gate named by
-// its key, whose recall_topic_usage blocks on the "usage" gate, and whose
+// gatedServer serves deps whose recall_topic_add, recall_topic_remove and
+// recall_topic_delete block on the gate named by their key, whose recall_topic_usage blocks on the "usage" gate, and whose
 // get, list and owners reads block on the "get", "list" and "owners" gates.
 type gatedServer struct {
 	addr  string
@@ -147,6 +147,14 @@ func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 	deps.TopicAdd = func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error) {
 		gs.gates[req.Key].run(ctx)
 		return core.TopicAddResult{}, nil
+	}
+	deps.TopicRemove = func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+		gs.gates[req.Key].run(ctx)
+		return core.TopicRemoveResult{}, nil
+	}
+	deps.TopicDelete = func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+		gs.gates[req.Key].run(ctx)
+		return core.TopicDeleteResult{}, nil
 	}
 	deps.TopicUsage = func(ctx context.Context, _ core.TopicRequest) (core.TopicUsageResult, error) {
 		gs.gates["usage"].run(ctx)
@@ -264,16 +272,24 @@ func (gs *gatedServer) call(t *testing.T, session, tool, args string, hdr http.H
 }
 
 func TestRequestEnd_DroppedTopicWriteCancelsItsContext(t *testing.T) {
-	gs := startGatedHTTP(t, "k")
-	session := gs.rawSession(t)
-	g := gs.gates["k"]
-	f := gs.call(t, session, topicAddToolName, `{"key":"k","values":["v"]}`, nil)
-	waitClosed(t, g.started, "the add closure to start")
-	assertStillOpen(t, g.ctxDone, "the add closure's context ended before its request did")
-	f.cancel()
-	waitClosed(t, g.ctxDone, "the add closure's context to end after its request was dropped")
-	waitClosed(t, g.ended, "the add closure to return")
-	waitNoRequestEnds(t)
+	for _, tc := range []struct{ tool, args string }{
+		{topicAddToolName, `{"key":"k","values":["v"]}`},
+		{topicRemoveToolName, `{"key":"k","values":["v"]}`},
+		{topicDeleteToolName, `{"key":"k"}`},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			gs := startGatedHTTP(t, "k")
+			session := gs.rawSession(t)
+			g := gs.gates["k"]
+			f := gs.call(t, session, tc.tool, tc.args, nil)
+			waitClosed(t, g.started, "the closure to start")
+			assertStillOpen(t, g.ctxDone, "the closure's context ended before its request did")
+			f.cancel()
+			waitClosed(t, g.ctxDone, "the closure's context to end after its request was dropped")
+			waitClosed(t, g.ended, "the closure to return")
+			waitNoRequestEnds(t)
+		})
+	}
 }
 
 func TestRequestEnd_DroppedTopicReadIsNotCancelled(t *testing.T) {
@@ -402,6 +418,8 @@ func TestRequestEnd_TrackStripsOrReplacesTheHeader(t *testing.T) {
 func TestRequestEnd_IsTopicWriteTool(t *testing.T) {
 	for name, want := range map[string]bool{
 		topicAddToolName:    true,
+		topicRemoveToolName: true,
+		topicDeleteToolName: true,
 		topicUsageToolName:  false,
 		topicGetToolName:    false,
 		topicListToolName:   false,

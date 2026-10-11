@@ -21,7 +21,7 @@ package main
 //     with nothing else read or opened (SR-4.2);
 //  3. resolve RECALL_QUERY_LOG (config.ResolveQueryLogging): an invalid
 //     value is its existing message;
-//     (add only: between steps 3 and 4 it reads --values-file, see below);
+//     (add and remove: between steps 3 and 4 they read --values-file, see below);
 //  4. tier 2: resolve the deployment read-only
 //     (core.ResolveTopicDeploymentStateDir), which never sets the
 //     enforcement latch and never opens the database for writing;
@@ -189,6 +189,8 @@ func newTopicCmd(flags *rootFlags, marker *invocationMarker, stdout, stderr io.W
 func topicSubcommands(flags *rootFlags, stdout, stderr io.Writer) []*cobra.Command {
 	return []*cobra.Command{
 		newTopicAddCmd(flags, stdout, stderr),
+		newTopicRemoveCmd(flags, stdout, stderr),
+		newTopicDeleteCmd(flags, stdout, stderr),
 		newTopicGetCmd(flags, stdout, stderr),
 		newTopicListCmd(flags, stdout, stderr),
 		newTopicUsageCmd(flags, stdout, stderr),
@@ -283,6 +285,9 @@ func topicFlagError(c *cobra.Command, err error) error {
 // path, whether it was "-", or any content.
 const topicValuesFileUnreadable = "topic add: --values-file: cannot read the input"
 
+// topicRemoveValuesFileUnreadable is the same fixed text for remove.
+const topicRemoveValuesFileUnreadable = "topic remove: --values-file: cannot read the input"
+
 // topicValuesChunk is the read size of a streamed values input.
 const topicValuesChunk = 32 * 1024
 
@@ -370,16 +375,168 @@ func newTopicAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
+// newTopicRemoveCmd registers `recall topic remove <key> [<value>...]`
+// (SR-5.1, SR-14.2). Its flags are add's; the value input is add's reader and
+// counting, and the call is core's state-directory form. The one-shot CLI does
+// no clean-up beyond its own calls (SR-8.4).
+//
+// Flag surface (CLI → MCP recall_topic_remove):
+//
+//	<key>            key (the first positional; supplied whenever given)
+//	<value>...       values (the positionals after the key), then the items
+//	                 of --values-file, one 0-based list
+//	--values-file    values (a path, or - for standard input)
+//	--owner          owner (admin only; supplied whenever given)
+//	--intent         intent (supplied whenever given; no effect)
+//	--json           CLI rendering only
+func newTopicRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner      string
+		intent     string
+		valuesFile string
+		asJSON     bool
+	)
+
+	cmd := &cobra.Command{
+		Use:           "remove <key> [<value>...]",
+		Short:         core.TopicRemoveShort,
+		Long:          core.TopicRemoveDescription(),
+		Args:          cobra.ArbitraryArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			f := cmd.Flags()
+			req := core.TopicRemoveRequest{
+				TopicRequest: core.TopicRequest{
+					Caller:         flags.callerDeclaration(),
+					Owner:          owner,
+					OwnerSupplied:  f.Changed(topicOwnerFlagName),
+					Intent:         intent,
+					IntentSupplied: f.Changed(topicIntentFlagName),
+				},
+				Values: &core.TopicValueInput{},
+			}
+			if len(args) > 0 {
+				req.Key, req.KeySupplied = args[0], true
+				for _, v := range args[1:] {
+					req.Values.AddItem([]byte(v))
+				}
+			}
+			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+				if !f.Changed(topicValuesFileFlagName) {
+					return nil
+				}
+				return feedTopicValuesFileAs(req.Values, valuesFile, cmd.InOrStdin(), topicRemoveValuesFileUnreadable)
+			})
+			if err != nil {
+				return err
+			}
+			res, err := core.TopicRemoveStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicRemoveTable(stdout, res)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topic to remove from (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.StringVar(&valuesFile, topicValuesFileFlagName, "",
+		"read values from this file, separated by U+0000 (- for standard input)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
+// newTopicDeleteCmd registers `recall topic delete <key>` (SR-5.1, SR-14.2).
+//
+// Flag surface (CLI → MCP recall_topic_delete):
+//
+//	<key>      key (the one positional; supplied whenever given)
+//	--owner    owner (admin only; supplied whenever given)
+//	--intent   intent (supplied whenever given; no effect)
+//	--json     CLI rendering only
+func newTopicDeleteCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner  string
+		intent string
+		asJSON bool
+	)
+
+	cmd := &cobra.Command{
+		Use:           "delete <key>",
+		Short:         core.TopicDeleteShort,
+		Long:          core.TopicDeleteDescription(),
+		Args:          topicMaxArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			if err != nil {
+				return err
+			}
+			f := cmd.Flags()
+			req := core.TopicDeleteRequest{
+				TopicRequest: core.TopicRequest{
+					Caller:         flags.callerDeclaration(),
+					Owner:          owner,
+					OwnerSupplied:  f.Changed(topicOwnerFlagName),
+					Intent:         intent,
+					IntentSupplied: f.Changed(topicIntentFlagName),
+				},
+			}
+			if len(args) > 0 {
+				req.Key, req.KeySupplied = args[0], true
+			}
+			res, err := core.TopicDeleteStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicDeleteTable(stdout, res)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topic to delete (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
 // feedTopicValuesFile streams the content of path (or stdin when path is
 // "-") into in, split on U+0000 with one trailing U+0000 dropped (see the
 // file comment). Any open or read failure is topicValuesFileUnreadable.
 // Only one chunk is held at a time.
 func feedTopicValuesFile(in *core.TopicValueInput, path string, stdin io.Reader) error {
+	return feedTopicValuesFileAs(in, path, stdin, topicValuesFileUnreadable)
+}
+
+// feedTopicValuesFileAs is feedTopicValuesFile with the command's own fixed
+// unreadable-input text.
+func feedTopicValuesFileAs(in *core.TopicValueInput, path string, stdin io.Reader, unreadable string) error {
 	r := stdin
 	if path != "-" {
 		f, err := os.Open(path)
 		if err != nil {
-			return errors.New(topicValuesFileUnreadable)
+			return errors.New(unreadable)
 		}
 		defer func() { _ = f.Close() }()
 		r = f
@@ -412,7 +569,7 @@ func feedTopicValuesFile(in *core.TopicValueInput, path string, stdin io.Reader)
 			break
 		}
 		if err != nil {
-			return errors.New(topicValuesFileUnreadable)
+			return errors.New(unreadable)
 		}
 	}
 	if inItem {
@@ -442,6 +599,40 @@ func renderTopicAddTable(w io.Writer, res core.TopicAddResult) error {
 		}
 	}
 	return tw.Flush()
+}
+
+// topicYesNo is the yes/no word of the remove and delete lines.
+func topicYesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+// renderTopicRemoveTable writes the remove table: the lines `found: yes|no`
+// and `deleted: yes|no`, then columns POSITION and OUTCOME with one row per
+// call position.
+func renderTopicRemoveTable(w io.Writer, res core.TopicRemoveResult) error {
+	if _, err := fmt.Fprintf(w, "found: %s\ndeleted: %s\n", topicYesNo(res.Found), topicYesNo(res.Deleted)); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "POSITION\tOUTCOME"); err != nil {
+		return err
+	}
+	for i, o := range res.Outcomes {
+		if _, err := fmt.Fprintf(tw, "%d\t%s\n", i, o); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
+// renderTopicDeleteTable writes the delete table: the lines `found: yes|no`
+// and `values removed: <n>`.
+func renderTopicDeleteTable(w io.Writer, res core.TopicDeleteResult) error {
+	_, err := fmt.Fprintf(w, "found: %s\nvalues removed: %d\n", topicYesNo(res.Found), res.ValuesRemoved)
+	return err
 }
 
 // newTopicUsageCmd registers `recall topic usage` (SR-5.9).

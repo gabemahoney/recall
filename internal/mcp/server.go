@@ -47,6 +47,10 @@ package mcp
 //                       its values decode raw and unrepaired and feed
 //                       core's value accumulator.
 //
+//   - recall_topic_remove and recall_topic_delete — thin wrappers around
+//                       core.TopicRemove and core.TopicDelete (same file);
+//                       remove's values decode as add's do.
+//
 // # Binding discipline
 //
 // This file imports internal/core + internal/coretype + the
@@ -226,6 +230,12 @@ type Deps struct {
 	// start-time deployment and Topics config and only the database
 	// probe: no availability or ingest gate. Must not be nil.
 	TopicAdd TopicAddFunc
+	// TopicRemove and TopicDelete invoke core.TopicRemove and
+	// core.TopicDelete against the assembled store with the start-time
+	// deployment and Topics config and only the database probe: no
+	// availability or ingest gate. Must not be nil.
+	TopicRemove TopicRemoveFunc
+	TopicDelete TopicDeleteFunc
 	// TopicGet, TopicList and TopicOwners invoke core.TopicGet,
 	// core.TopicList and core.TopicOwners against the assembled store with
 	// the start-time deployment and Topics config and only the database
@@ -275,8 +285,9 @@ const (
 	// the SR-8.7 membership reads.
 	posterConversationsToolName = "recall_poster_conversations"
 	conversationMembersToolName = "recall_conversation_members"
-	// topicUsageToolName (topics.go) is the Topic usage read, and
-	// topicGetToolName, topicListToolName and topicOwnersToolName the Topic
+	// topicUsageToolName (topics.go) is the Topic usage read,
+	// topicRemoveToolName and topicDeleteToolName the Topic remove and
+	// delete writes, and topicGetToolName, topicListToolName and topicOwnersToolName the Topic
 	// get, list and owners reads; Topic tools
 	// are appended after the message and poster tools.
 )
@@ -305,6 +316,8 @@ var toolNames = []string{
 	conversationMembersToolName,
 	topicUsageToolName,
 	topicAddToolName,
+	topicRemoveToolName,
+	topicDeleteToolName,
 	topicGetToolName,
 	topicListToolName,
 	topicOwnersToolName,
@@ -404,6 +417,16 @@ func toolDescriptors() map[string]*sdk.Tool {
 			Description: core.TopicAddDescription(),
 			InputSchema: json.RawMessage(topicAddInputSchema),
 		},
+		topicRemoveToolName: {
+			Name:        topicRemoveToolName,
+			Description: core.TopicRemoveDescription(),
+			InputSchema: json.RawMessage(topicRemoveInputSchema),
+		},
+		topicDeleteToolName: {
+			Name:        topicDeleteToolName,
+			Description: core.TopicDeleteDescription(),
+			InputSchema: json.RawMessage(topicDeleteInputSchema),
+		},
 		topicGetToolName: {
 			Name:        topicGetToolName,
 			Description: core.TopicGetDescription(),
@@ -464,6 +487,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.TopicAdd == nil {
 		panic("mcp.newSDKServer: Deps.TopicAdd is nil")
 	}
+	if deps.TopicRemove == nil {
+		panic("mcp.newSDKServer: Deps.TopicRemove is nil")
+	}
+	if deps.TopicDelete == nil {
+		panic("mcp.newSDKServer: Deps.TopicDelete is nil")
+	}
 	if deps.TopicGet == nil {
 		panic("mcp.newSDKServer: Deps.TopicGet is nil")
 	}
@@ -492,6 +521,8 @@ func newSDKServer(deps Deps) *sdk.Server {
 	conversationMembersValidator := mustResolveSchema(conversationMembersToolName, conversationMembersInputSchema)
 	topicUsageValidator := mustResolveTopicSchema(topicUsageToolName, topicUsageInputSchema, topicUsageProperties)
 	topicAddValidator := mustResolveTopicSchema(topicAddToolName, topicAddInputSchema, topicAddProperties)
+	topicRemoveValidator := mustResolveTopicSchema(topicRemoveToolName, topicRemoveInputSchema, topicAddProperties)
+	topicDeleteValidator := mustResolveTopicSchema(topicDeleteToolName, topicDeleteInputSchema, topicDeleteProperties)
 	topicGetValidator := mustResolveTopicSchema(topicGetToolName, topicGetInputSchema, topicGetProperties)
 	topicListValidator := mustResolveTopicSchema(topicListToolName, topicListInputSchema, topicPagingProperties)
 	topicOwnersValidator := mustResolveTopicSchema(topicOwnersToolName, topicOwnersInputSchema, topicPagingProperties)
@@ -524,6 +555,8 @@ func newSDKServer(deps Deps) *sdk.Server {
 	conversationMembersValidator.record = record
 	topicUsageValidator.record = record
 	topicAddValidator.record = record
+	topicRemoveValidator.record = record
+	topicDeleteValidator.record = record
 	topicGetValidator.record = record
 	topicListValidator.record = record
 	topicOwnersValidator.record = record
@@ -601,6 +634,18 @@ func newSDKServer(deps Deps) *sdk.Server {
 				return res, nil
 			}
 			return handleTopicAdd(ctx, req, deps.TopicAdd)
+		},
+		topicRemoveToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := topicRemoveValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleTopicRemove(ctx, req, deps.TopicRemove)
+		},
+		topicDeleteToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := topicDeleteValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleTopicDelete(ctx, req, deps.TopicDelete)
 		},
 		topicGetToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 			if res := topicGetValidator.validate(req.Params.Arguments); res != nil {

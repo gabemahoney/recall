@@ -67,10 +67,28 @@ package acceptance
 // are on the clean-up reads, the transaction record and the stage records
 // only, and no test asserts what is inside a batch or the loop's schedule.
 //
+// Staged remove and the deferred physical work of remove and delete (Epic 8,
+// Task t2.f43.6i.3j; SR-8.2, SR-8.3, SR-8.4, SR-5.4, SR-5.5, RS-10), in the
+// section at the end of the file:
+//
+//   - TestTopicsBulk_RemoveMatchesSingleTransactionOnBothSurfaces: removes of
+//     just under, at and just over the 1,000-distinct-value limit, on the CLI
+//     and over MCP, give one result, the one worked out by hand, whether they
+//     run as one visible commit or staged (the transaction record says which).
+//   - TestTopicsBulk_StagedRemoveIsInvisibleUntilPublished: a staged remove
+//     held before publish changes nothing a get, a list, usage or status
+//     reads; after the release everything reads final.
+//   - TestTopicsBulk_KilledCLIStagedRemoveLeavesEveryValueLive.
+//   - TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld: a delete past the
+//     inline limit, a remove past it of at most 1,000 values and a staged
+//     remove read final (get, list, usage, status) while the clean-up hold
+//     keeps their rows outstanding, and the release changes no read.
+//   - TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe (SR-8.4).
+//
 // Not covered here: the in-process visibility and waiting rules (core and
 // store tests), the clean-up loop's own schedule and failure handling (the
-// worker tests), the add's keys, values and caps (topics_keys_values_test.go,
-// topics_caps_test.go), and staged remove and delete (a later Epic).
+// worker tests), and the add's keys, values and caps
+// (topics_keys_values_test.go, topics_caps_test.go).
 
 import (
 	"context"
@@ -81,12 +99,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -944,4 +964,469 @@ func TestTopicsBulk_CleanupHoldFileHoldsBatchesUntilItExists(t *testing.T) {
 	requireNoStages(t, d, "after clean-up")
 	testkit.CheckTopicConsistency(t, d.StateDir)
 	requireCleanupRecord(t, txLog, 1)
+}
+
+// ---------------------------------------------------------------------
+// Staged remove and deferred physical work (Epic 8)
+// ---------------------------------------------------------------------
+
+// bulkAbsent is a value no Topic of these tests stores.
+const bulkAbsent = "a value no Topic of these tests stores"
+
+// bulkSeeded starts a deployment whose accepted bot already holds seeds,
+// written through core while serve is stopped, with env in the environment of
+// serve and of the CLI.
+func bulkSeeded(t *testing.T, seeds []testkit.TopicCoreSeed, env ...string) *testkit.MatrixDeployment {
+	t.Helper()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: seeds})
+	if len(env) > 0 {
+		d.SetEnv(t, env...)
+	}
+	d.Start(t)
+	return d
+}
+
+// bulkRemoveReq is a remove of vals from key, read by the CLI from a file and
+// sent over MCP as array elements.
+func bulkRemoveReq(key string, vals []string) testkit.TopicRequest {
+	req := topicRemoveReq(key)
+	req.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: vals}
+	return req
+}
+
+// requireCanonical fails t unless r is a success whose canonical form is the
+// bytes of want.
+func requireCanonical(t *testing.T, what string, r testkit.TopicResult, want core.TopicResult) {
+	t.Helper()
+	encoded, err := core.EncodeTopicResult(want)
+	if err != nil {
+		t.Fatalf("core.EncodeTopicResult: %v", err)
+	}
+	text, rejected, _, err := testkit.TopicCanonical(r)
+	if err != nil || rejected || text != string(encoded) {
+		t.Fatalf("%s on %s: rejected %v, err %v, text %q; want %q", what, r.Surface, rejected, err, text, encoded)
+	}
+}
+
+// bulkRemovedOf is the result of a remove that found its Topic and left it
+// live: n values removed.
+func bulkRemovedOf(n int) core.TopicRemoveResult {
+	return core.TopicRemoveResult{Found: true, Outcomes: testkit.TopicOutcomes(core.TopicOutcomeRemoved, n)}
+}
+
+// bulkSnapshot is the canonical text of every page of a get of each key, of
+// the list and of usage, as the bot reads them, after requiring the two
+// surfaces to agree page by page.
+func bulkSnapshot(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, keys ...string) []string {
+	t.Helper()
+	var out []string
+	add := func(what string, pages []testkit.TopicResult) {
+		for i, p := range pages {
+			text, rejected, _, err := testkit.TopicCanonical(p)
+			if err != nil || rejected {
+				t.Errorf("%s page %d: rejected %v, err %v, text %q", what, i+1, rejected, err, text)
+			}
+			out = append(out, fmt.Sprintf("%s page %d: %s", what, i+1, text))
+		}
+	}
+	for _, k := range keys {
+		add("get "+k, kvChain(t, ctx, d, kvGetReq(k), bot))
+	}
+	add("list", kvChain(t, ctx, d, testkit.TopicRequest{Op: testkit.TopicOpList}, bot))
+	usage := d.Topic(t, ctx, topicUsageReq(), bot)
+	if err := testkit.CheckTopicEquivalence(usage); err != nil {
+		t.Errorf("usage: %v", err)
+	}
+	add("usage", []testkit.TopicResult{usage[testkit.StatusSurfaceCLI]})
+	return out
+}
+
+// requireSnapshot fails t unless got is exactly want.
+func requireSnapshot(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if slices.Equal(got, want) {
+		return
+	}
+	for i := range max(len(got), len(want)) {
+		var g, w string
+		if i < len(got) {
+			g = got[i]
+		}
+		if i < len(want) {
+			w = want[i]
+		}
+		if g != w {
+			t.Errorf("%s: read %d differs (%d reads, want %d)\n got: %.300s\nwant: %.300s", what, i, len(got), len(want), g, w)
+			return
+		}
+	}
+}
+
+// bulkOwnerStatus requires the bot's status Topics block on both surfaces to
+// give want's three figures (Topics, values and bytes of the owner block).
+func bulkOwnerStatus(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, what string, want core.TopicUsageResult) {
+	t.Helper()
+	for surface, st := range d.Status(t, ctx, bot) {
+		var o *availability.TopicsOwnerStatus
+		if st.Topics != nil {
+			o = st.Topics.Owner
+		}
+		if o == nil {
+			t.Errorf("%s: status on %s has no owner Topics block (%+v)", what, surface, st.Topics)
+			continue
+		}
+		if o.TopicsUsed != want.TopicsUsed || o.ValuesUsed != want.ValuesUsed || o.BytesUsed != want.BytesUsed {
+			t.Errorf("%s: status on %s reads %d Topics, %d values, %d bytes; want %d, %d, %d", what, surface,
+				o.TopicsUsed, o.ValuesUsed, o.BytesUsed, want.TopicsUsed, want.ValuesUsed, want.BytesUsed)
+		}
+	}
+}
+
+// bulkRead requires every read of the bot to be final at want: usage and the
+// status block on both surfaces, and the list's Topics.
+func bulkRead(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, what string, want core.TopicUsageResult, list ...string) {
+	t.Helper()
+	requireUsage(t, ctx, d, bot, what+": usage", want)
+	bulkOwnerStatus(t, ctx, d, bot, what, want)
+	kvWantList(t, ctx, d, list...)
+}
+
+// bulkTxCounts is how many committed records of each kind the merged record
+// at path holds, after the launchers' limit and spacing checks.
+func bulkTxCounts(t *testing.T, path string) map[store.TopicTxKind]int {
+	t.Helper()
+	recs, err := testkit.ReadTopicTxLog(path)
+	if err != nil {
+		t.Fatalf("read the Topic transaction record: %v", err)
+	}
+	bulkCheckRecord(t, recs)
+	counts := map[store.TopicTxKind]int{}
+	for _, rec := range recs {
+		if rec.Committed {
+			counts[rec.Kind]++
+		}
+	}
+	return counts
+}
+
+func TestTopicsBulk_RemoveMatchesSingleTransactionOnBothSurfaces(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		n      int
+		staged bool
+	}{
+		{"just under the limit", testkit.TopicStoreRemoveUnderLimit, false},
+		{"at the limit", testkit.TopicStoreRemoveAtLimit, false},
+		{"just over the limit", testkit.TopicStoreRemoveOverLimit, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := bulkCtx(t)
+			const kept = 5
+			// n distinct values: n-1 stored ones, one absent, and a repeat of
+			// the first, which is a duplicate and not a new distinct value.
+			m := c.n - 1
+			keys := testkit.TopicAddKeys(2)
+			vals := testkit.TopicReadValues(m + kept)
+			strs := testkit.TopicItemStrings(vals)
+			items := append(slices.Clone(strs[:m]), bulkAbsent, strs[0])
+			d := bulkSeeded(t, append(testkit.TopicReadValueSeeds(keys[0], m+kept), testkit.TopicReadValueSeeds(keys[1], m+kept)...))
+			bot := d.Caller(testkit.RosterBotFresh)
+
+			want := bulkRemovedOf(m)
+			want.Outcomes = append(want.Outcomes, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent)
+			viaCLI := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, bulkRemoveReq(keys[0], items), bot)
+			viaMCP := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, bulkRemoveReq(keys[1], items), bot)
+			if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: viaCLI, testkit.StatusSurfaceMCP: viaMCP}); err != nil {
+				t.Errorf("the two surfaces differ: %v", err)
+			}
+			requireCanonical(t, "the remove", viaCLI, want)
+			requireCanonical(t, "the remove", viaMCP, want)
+
+			left := vals[m:]
+			rest := testkit.TopicItemStrings(left)
+			for _, k := range keys {
+				kvRequireItems(t, "get "+k, kvChain(t, ctx, d, kvGetReq(k), bot), rest)
+			}
+			final := testkit.TopicBulkUsage(testkit.TopicsConfigDefaults(), testkit.TopicBulkAdd{Key: keys[0], Values: left}, testkit.TopicBulkAdd{Key: keys[1], Values: left})
+			bulkRead(t, ctx, d, bot, "after the removes", final, testkit.TopicListItem(keys[0], nil, kept), testkit.TopicListItem(keys[1], nil, kept))
+			read := bulkSnapshot(t, ctx, d, bot, keys...)
+
+			// Over the limit the call ran staged: staging batches and a
+			// publish in the record; at or under it, visible commits only.
+			counts := bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
+			if c.staged {
+				if counts[store.TopicTxStaging] < 2 || counts[store.TopicTxPublish] != 2 {
+					t.Errorf("record: %d staging batches and %d publishes; want at least 2 and 2 for two staged removes", counts[store.TopicTxStaging], counts[store.TopicTxPublish])
+				}
+			} else if counts[store.TopicTxStaging] != 0 || counts[store.TopicTxPublish] != 0 || counts[store.TopicTxVisibleCommit] < 2 {
+				t.Errorf("record: %d staging batches, %d publishes, %d visible commits; want none, none and at least 2", counts[store.TopicTxStaging], counts[store.TopicTxPublish], counts[store.TopicTxVisibleCommit])
+			}
+
+			// The removed rows go away in the background without changing a read.
+			testkit.WaitTopicCleanupDone(t, d.StateDir)
+			testkit.CheckTopicConsistency(t, d.StateDir)
+			requireSnapshot(t, "reads after clean-up", bulkSnapshot(t, ctx, d, bot, keys...), read)
+			bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
+		})
+	}
+}
+
+// bulkStartHeldRemove seeds one Topic of n+kept values and starts serve with
+// its staged writes held before publish until the returned file exists, then
+// starts the staged remove of the first n values over MCP and waits until its
+// stage is held.
+func bulkStartHeldRemove(t *testing.T, ctx context.Context, key string, n, kept int) (d *testkit.MatrixDeployment, vals [][]byte, pause string, call <-chan testkit.TopicCallOutcome) {
+	t.Helper()
+	vals = testkit.TopicReadValues(n + kept)
+	pause = testkit.TopicPauseFile(t)
+	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
+	d = bulkSeeded(t, testkit.TopicReadValueSeeds(key, n+kept), testkit.TopicPauseEnv(pause, testkit.TopicBulkLongLeasePeriod)...)
+	bot := d.Caller(testkit.RosterBotFresh)
+	s, err := testkit.DialMCPHTTPCaller(ctx, d.Serve.MCPURL, bot)
+	if err != nil {
+		t.Fatalf("dial serve: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	call = testkit.StartTopicMCPCall(ctx, s.ClientSession, bulkRemoveReq(key, testkit.TopicItemStrings(vals[:n])))
+	testkit.WaitTopicStageHeld(t, d.StateDir, 1, testkit.TopicTxLogSource(testkit.TopicTxLogPath(d.Env)))
+	return d, vals, pause, call
+}
+
+func TestTopicsBulk_StagedRemoveIsInvisibleUntilPublished(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	const kept = 3
+	n := testkit.TopicStoreRemoveOverLimit
+	key := testkit.TopicKeyPlaceholder
+	d, vals, pause, call := bulkStartHeldRemove(t, ctx, key, n, kept)
+	bot := d.Caller(testkit.RosterBotFresh)
+	caps := testkit.TopicsConfigDefaults()
+	whole := testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: vals})
+
+	// Held before publish: the stage marks values, and no read shows it.
+	if stages := bulkStages(t, d); len(stages) != 1 || stages[0].Kind != store.TopicStageRemove || stages[0].State != store.TopicStageStaging {
+		t.Errorf("stages while held: %+v; want exactly one remove stage in staging", stages)
+	}
+	kvRequireItems(t, "get while held", kvChain(t, ctx, d, kvGetReq(key), bot), testkit.TopicItemStrings(vals))
+	bulkRead(t, ctx, d, bot, "while held", whole, testkit.TopicListItem(key, nil, int64(len(vals))))
+	held := bulkSnapshot(t, ctx, d, bot, key)
+
+	// A second read, now that the stage has been held a while, is the same.
+	requireSnapshot(t, "a second read while held", bulkSnapshot(t, ctx, d, bot, key), held)
+
+	// Released: the publish makes the whole effect visible at once.
+	testkit.ReleaseTopicPause(t, pause)
+	out := testkit.WaitTopicCall(t, call)
+	if out.Err != nil {
+		t.Fatalf("the held remove after release: %v", out.Err)
+	}
+	requireCanonical(t, "the held remove", out.Result, bulkRemovedOf(n))
+	left := vals[n:]
+	kvRequireItems(t, "get after publish", kvChain(t, ctx, d, kvGetReq(key), bot), testkit.TopicItemStrings(left))
+	final := testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: left})
+	bulkRead(t, ctx, d, bot, "after publish", final, testkit.TopicListItem(key, nil, kept))
+	if stages := bulkStages(t, d); len(stages) > 1 || (len(stages) == 1 && stages[0].State != store.TopicStagePublished) {
+		t.Errorf("stages after publish: %+v; want one published remove stage or none", stages)
+	}
+	read := bulkSnapshot(t, ctx, d, bot, key)
+
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	testkit.CheckTopicConsistency(t, d.StateDir)
+	requireSnapshot(t, "reads after clean-up", bulkSnapshot(t, ctx, d, bot, key), read)
+	if counts := bulkTxCounts(t, testkit.TopicTxLogPath(d.Env)); counts[store.TopicTxStaging] < 1 || counts[store.TopicTxPublish] != 1 {
+		t.Errorf("record: %d staging batches and %d publishes; want at least 1 and 1", counts[store.TopicTxStaging], counts[store.TopicTxPublish])
+	}
+}
+
+func TestTopicsBulk_KilledCLIStagedRemoveLeavesEveryValueLive(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	period := testkit.TopicBulkKilledLeasePeriod
+	const kept = 3
+	n := testkit.TopicStoreRemoveOverLimit
+	key := testkit.TopicKeyPlaceholder
+	vals := testkit.TopicReadValues(n + kept)
+	d := bulkSeeded(t, testkit.TopicReadValueSeeds(key, n+kept), bulkLeaseEnv(period))
+	bot := d.Caller(testkit.RosterBotFresh)
+	caps := testkit.TopicsConfigDefaults()
+	whole := testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: vals})
+	allItems := testkit.TopicItemStrings(vals)
+	before := bulkSnapshot(t, ctx, d, bot, key)
+
+	pause := testkit.TopicPauseFile(t)
+	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
+	req := topicRemoveReq(key)
+	req.Input = testkit.TopicInput{Mode: testkit.TopicInputStdin, Items: allItems[:n]}
+	proc := testkit.StartTopicCLI(ctx, t, d.CLI, req, bot, testkit.TopicPauseEnv(pause, period))
+	testkit.WaitTopicStageHeld(t, d.StateDir, 1, testkit.TopicTxLogSource(testkit.TopicTxLogPath(d.Env)))
+	proc.Kill(t)
+
+	// The dead process's stage is still staging, and every value is live.
+	if !testkit.TopicStagedWrite(t, d.StateDir) {
+		t.Errorf("the killed process's stage is not still staging")
+	}
+	kvRequireItems(t, "get after the kill", kvChain(t, ctx, d, kvGetReq(key), bot), allItems)
+	bulkRead(t, ctx, d, bot, "after the kill", whole, testkit.TopicListItem(key, nil, int64(len(vals))))
+	requireSnapshot(t, "reads after the kill", bulkSnapshot(t, ctx, d, bot, key), before)
+
+	// Serve's sweep abandons the stage once its lease expires and clean-up
+	// unmarks the values; no read moves, and the owner's next remove works.
+	testkit.WaitTopicCondition(t, "the killed remove swept and cleaned up", func() (bool, string) {
+		stages := bulkStages(t, d)
+		kind, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir)
+		return len(stages) == 0 && !outstanding, fmt.Sprintf("stages %+v, clean-up outstanding %v (%q)", stages, outstanding, kind)
+	})
+	testkit.CheckTopicConsistency(t, d.StateDir)
+	requireSnapshot(t, "reads after the sweep", bulkSnapshot(t, ctx, d, bot, key), before)
+	res := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, topicRemoveReq(key, allItems[0], allItems[1]), bot)
+	requireCanonical(t, "the next remove", res, bulkRemovedOf(2))
+	bulkRead(t, ctx, d, bot, "after the next remove", testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: vals[2:]}), testkit.TopicListItem(key, nil, int64(len(vals)-2)))
+	bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
+}
+
+// bulkDeferredKind is one write whose physical work is deferred: Topics of
+// stored values each, then write(key) on one surface of each Topic.
+type bulkDeferredKind struct {
+	name   string
+	stored int
+	// removed is how many of the first values the write removes (all of them
+	// for a delete).
+	removed int
+	del     bool
+}
+
+func bulkDeferredKinds() []bulkDeferredKind {
+	return []bulkDeferredKind{
+		{name: "delete past the inline limit", stored: testkit.TopicStoreDeleteDeferredValues, removed: testkit.TopicStoreDeleteDeferredValues, del: true},
+		{name: "remove past the inline limit", stored: testkit.TopicStoreRemoveDeferredValues + 3, removed: testkit.TopicStoreRemoveDeferredValues},
+		{name: "staged remove", stored: testkit.TopicStoreRemoveOverLimit + 3, removed: testkit.TopicStoreRemoveOverLimit},
+	}
+}
+
+// bulkWrite is the kind's write to key.
+func (k bulkDeferredKind) request(key string, vals [][]byte) testkit.TopicRequest {
+	if k.del {
+		return topicDeleteReq(key)
+	}
+	return bulkRemoveReq(key, testkit.TopicItemStrings(vals[:k.removed]))
+}
+
+// want is the result of the kind's write.
+func (k bulkDeferredKind) want() core.TopicResult {
+	if k.del {
+		return core.TopicDeleteResult{Found: true, ValuesRemoved: int64(k.stored)}
+	}
+	return bulkRemovedOf(k.removed)
+}
+
+func TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld(t *testing.T) {
+	t.Parallel()
+	for _, kind := range bulkDeferredKinds() {
+		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := bulkCtx(t)
+			keys := testkit.TopicAddKeys(2)
+			vals := testkit.TopicReadValues(kind.stored)
+			hold := testkit.TopicCleanupHoldFile(t)
+			t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+			d := bulkSeeded(t, append(testkit.TopicReadValueSeeds(keys[0], kind.stored), testkit.TopicReadValueSeeds(keys[1], kind.stored)...), testkit.TopicCleanupHoldEnv(hold))
+			bot := d.Caller(testkit.RosterBotFresh)
+			txLog := testkit.TopicTxLogPath(d.Env)
+			caps := testkit.TopicsConfigDefaults()
+
+			// The write on each surface, in its own Topic.
+			viaCLI := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, kind.request(keys[0], vals), bot)
+			viaMCP := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, kind.request(keys[1], vals), bot)
+			if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: viaCLI, testkit.StatusSurfaceMCP: viaMCP}); err != nil {
+				t.Errorf("the two surfaces differ: %v", err)
+			}
+			requireCanonical(t, kind.name, viaCLI, kind.want())
+			requireCanonical(t, kind.name, viaMCP, kind.want())
+
+			// Final at once: what remains is all a read finds, and the rows
+			// are still there for clean-up.
+			var final core.TopicUsageResult
+			var list []string
+			if kind.del {
+				kvWantGone(t, ctx, d, keys...)
+				final = testkit.TopicBulkUsage(caps)
+			} else {
+				left := vals[kind.removed:]
+				for _, k := range keys {
+					kvRequireItems(t, "get "+k, kvChain(t, ctx, d, kvGetReq(k), bot), testkit.TopicItemStrings(left))
+					list = append(list, testkit.TopicListItem(k, nil, int64(len(left))))
+				}
+				final = testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: keys[0], Values: left}, testkit.TopicBulkAdd{Key: keys[1], Values: left})
+			}
+			bulkRead(t, ctx, d, bot, "with clean-up held", final, list...)
+			if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
+				t.Errorf("no clean-up outstanding after a %s with clean-up held", kind.name)
+			}
+			bulkNoBatchFor(t, txLog, bulkHoldWindow)
+			held := bulkSnapshot(t, ctx, d, bot, keys...)
+
+			// Released: clean-up finishes and not one read changes.
+			testkit.ReleaseTopicCleanupHold(t, hold)
+			testkit.WaitTopicCleanupDone(t, d.StateDir)
+			testkit.CheckTopicConsistency(t, d.StateDir)
+			requireSnapshot(t, "reads after clean-up", bulkSnapshot(t, ctx, d, bot, keys...), held)
+			bulkRead(t, ctx, d, bot, "after clean-up", final, list...)
+			requireCleanupRecord(t, txLog, 0)
+			if kind.del {
+				requireKeyFree(t, ctx, d, bot, keys[0])
+			}
+		})
+	}
+}
+
+func TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe(t *testing.T) {
+	t.Parallel()
+	for _, kind := range bulkDeferredKinds()[:2] {
+		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := bulkCtx(t)
+			key := testkit.TopicKeyPlaceholder
+			vals := testkit.TopicReadValues(kind.stored)
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+			d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicReadValueSeeds(key, kind.stored)})
+			bot := d.Caller(testkit.RosterBotFresh)
+			txLog := testkit.TopicTxLogPath(d.Env)
+			caps := testkit.TopicsConfigDefaults()
+
+			// No serve runs: the call's own commit is all that happens.
+			res, err := testkit.RunCLITopic(ctx, d.CLI, kind.request(key, vals), bot)
+			if err != nil {
+				t.Fatalf("the one-shot %s: %v", kind.name, err)
+			}
+			requireCanonical(t, kind.name, res, kind.want())
+			if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
+				t.Errorf("no clean-up outstanding after the one-shot %s returned", kind.name)
+			}
+			if n := bulkCommitted(bulkRecords(txLog), store.TopicTxCleanup); n != 0 {
+				t.Errorf("the one-shot CLI committed %d clean-up batches; want none", n)
+			}
+			var final core.TopicUsageResult
+			var list []string
+			if kind.del {
+				final = testkit.TopicBulkUsage(caps)
+			} else {
+				left := vals[kind.removed:]
+				final = testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: left})
+				list = append(list, testkit.TopicListItem(key, nil, int64(len(left))))
+			}
+			requireUsageOn(t, ctx, d, testkit.StatusSurfaceCLI, bot, "usage with the rows outstanding", final)
+
+			// A later serve removes the rows, and the reads do not move.
+			d.Start(t)
+			bulkRead(t, ctx, d, bot, "at serve start", final, list...)
+			read := bulkSnapshot(t, ctx, d, bot, key)
+			testkit.WaitTopicCleanupDone(t, d.StateDir)
+			testkit.CheckTopicConsistency(t, d.StateDir)
+			requireSnapshot(t, "reads after serve's clean-up", bulkSnapshot(t, ctx, d, bot, key), read)
+			requireCleanupRecord(t, txLog, 0)
+		})
+	}
 }

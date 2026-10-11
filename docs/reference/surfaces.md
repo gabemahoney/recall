@@ -42,8 +42,8 @@ with the exceptions noted:
 A caller declares who it is with `--principal <id>` or `--principal-env <VAR>`.
 These commands use the declaration: `recall query`, `recall annotate`,
 `recall status`, the membership reads `recall poster conversations` and
-`recall conversation members`, `recall topic usage`, `recall topic add`, and
-`recall mcp-stdio`,
+`recall conversation members`, `recall topic usage`, `recall topic add`,
+`recall topic remove`, `recall topic delete`, and `recall mcp-stdio`,
 which forwards it. Every other command that accepts the flags ignores them.
 
 ```
@@ -233,7 +233,7 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 Bridge a stdio MCP client to the `recall serve` MCP surface at
 `127.0.0.1:<--mcp-port>`. The bridge serves the MCP surface over its own
 stdin/stdout and forwards tool calls to the resident process, so a
-standard stdio MCP client drives the same thirteen tools against live resident
+standard stdio MCP client drives the same fifteen tools against live resident
 state. The bridge carries no tool logic of its own:
 
 - **`initialize`, `server/discover` and `tools/list` are answered by the
@@ -335,11 +335,11 @@ restarts, and its stdio client never has to reconnect.
   included, and the idempotent annotate that fails at the connection level is
   retried once on a fresh session; a `recall_query` that serve was running
   when it died may run twice and appear twice in `query_log`. A Topic write
-  (`recall_topic_add`) is not retried: if serve dies while it is running, its
+  (`recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`) is not retried: if serve dies while it is running, its
   caller gets the unavailable tool error above instead, whose text says to
   call the tool again shortly. The earlier attempt may or may not have taken
-  effect, so read back first (for example with `recall_topic_usage`) before
-  adding again.
+  effect, so read back first (for example with `recall_topic_usage` or
+  `recall_topic_get`) before calling the write again.
 - **Exit.** The bridge exits 0 when its stdio client disconnects (stdin
   closes). It does not wait for an attempt still under way, so a process
   that accepts TCP on the port but never answers does not hold the exit up.
@@ -2276,6 +2276,8 @@ Rejections and refusals are in [Membership errors](#membership-errors).
 
 ```
 recall topic add
+recall topic remove
+recall topic delete
 recall topic get
 recall topic list
 recall topic usage
@@ -2288,11 +2290,12 @@ subcommand, with or without arguments or a flag error after it, is the
 `cli_parse` rejection
 
 ```
-recall: topic: unknown subcommand (want one of: add, get, list, usage, owners)
+recall: topic: unknown subcommand (want one of: add, remove, delete, get, list, usage, owners)
 ```
 
 which lists the subcommands the group has, never the name given. The
-subcommands are [`add`](#recall-topic-add), [`get`](#recall-topic-get),
+subcommands are [`add`](#recall-topic-add), [`remove`](#recall-topic-remove),
+[`delete`](#recall-topic-delete), [`get`](#recall-topic-get),
 [`list`](#recall-topic-list), [`usage`](#recall-topic-usage) and
 [`owners`](#recall-topic-owners).
 
@@ -2420,6 +2423,190 @@ only. The secrets-file lines and
 the availability rules are those of [`recall topic usage`](#recall-topic-usage):
 no model upgrade, down chunker, missing ingest source, unhealthy connector or
 down embedder refuses an add.
+
+---
+
+### `recall topic remove`
+
+```
+recall topic remove <key> [<value>...] [--values-file <path>]
+                    [--owner <id>] [--intent <text>] [--json]
+                    [--state-dir <path>]
+                    [--principal <id> | --principal-env <VAR>]
+```
+
+Remove values from one of the caller's [Topics](#topics), named by `key`. Each
+value is matched by its exact bytes against the Topic's values: there is no
+removal by position, and no trimming or case folding. Removing the Topic's last
+value deletes the Topic, with its keys. A key that names no Topic is not an
+error: the call reports `found: no`, writes nothing, and never creates
+anything.
+
+| Argument or flag | MCP parameter | Default | Notes |
+|------------------|---------------|---------|-------|
+| `<key>` | `key` | — | Required, the first argument. Any key of the Topic, in any case. |
+| `<value>...` | `values` | — | The arguments after the key. |
+| `--values-file <path>` | `values` | — | More values, after the arguments, with `add`'s [Topic input](#topic-input) rules. At least one value must come from the arguments and the file together. |
+| `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topic to remove from, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
+| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
+
+A flag given with an empty value counts as supplied. Positions are 0-based
+over the arguments, then the file's items. Every position gets one outcome:
+
+| Outcome | Meaning |
+|---------|---------|
+| `removed` | The Topic held the value, and this is its first position in the call: it is removed. |
+| `not_present` | The Topic did not hold the value; or an earlier position of this call already named it; or the key named no Topic. |
+
+A value repeated in the call is removed at its first position and reads
+`not_present` after. A remove is all or nothing, and the removed values are
+gone from every read and from [usage](#recall-topic-usage) the moment the call
+returns. Remove checks no Topic, value, storage or key cap and no embedding
+bound, so a bot over every limit can remove; only the per-call limit applies
+(see [Topic input](#topic-input)). A remove of more than 1,000 distinct values
+is [staged](#removing-values-and-deleting-topics): it makes the bot's other
+Topic writes wait for it, and reads never wait. The command is unrelated to the
+`topic_summary` field of message results.
+
+The table is the lines `found: yes` or `found: no` (`yes` when the key named
+one of the owner's Topics) and `deleted: yes` or `deleted: no` (`yes` exactly
+when this call removed the last value and so deleted the Topic), then the
+columns `POSITION` and `OUTCOME`, one row per position. `--json` prints the
+object [`recall_topic_remove`](#recall_topic_remove) returns, `{"found",
+"deleted", "outcomes"}`, plus one final newline.
+
+Worked example, a remove, its repeat, and a remove of the last value (the Topic
+held `likes tea`, `likes cats` and `likes dogs`):
+
+```
+$ recall --principal work:U0EXAMPLE01 topic remove "Example Person" "likes tea" "likes cats"
+found: yes
+deleted: no
+POSITION  OUTCOME
+0         removed
+1         removed
+$ recall --principal work:U0EXAMPLE01 topic remove "example person" "likes tea" "likes cats"
+found: yes
+deleted: no
+POSITION  OUTCOME
+0         not_present
+1         not_present
+$ recall --principal work:U0EXAMPLE01 topic remove "Example Person" "likes dogs"
+found: yes
+deleted: yes
+POSITION  OUTCOME
+0         removed
+```
+
+Exit codes: `0` on success; `1` on any error, which prints `recall: <text>` on
+stderr and nothing on stdout.
+
+**Parse errors** are `add`'s, with `topic remove:` as the command:
+
+```
+recall: topic remove: unknown flag; a value that begins with "-" goes after "--"
+recall: topic remove: flag --values-file needs a value
+recall: topic remove: invalid value for flag --json
+recall: topic remove: cannot parse the flags
+```
+
+The command takes any number of arguments. **Refusals, earliest first** are
+[`add`'s](#recall-topic-add) through tier 7, with these differences: the
+unreadable `--values-file` text is `topic remove: --values-file: cannot read
+the input`, and tiers 7 (apart from the per-call limit) and 9 do not apply, so
+no cap or bound text is ever returned. In order:
+
+| Order | Condition | Text (after `recall: `) |
+|-------|-----------|-------------------------|
+| After 1 (CLI only) | `topics.yaml` is invalid; `RECALL_QUERY_LOG` has an invalid value | The `topics config … invalid: …` line; the [`RECALL_QUERY_LOG`](#caller-declaration) message |
+| After 1 (CLI only) | `--values-file` cannot be opened or read | `topic remove: --values-file: cannot read the input` |
+| 2 | An existing database cannot be opened or read | `database unavailable` |
+| 3 | The caller is neither an accepted owner nor admin | `accepted caller identity required` |
+| 4 | A non-admin supplied `--owner` | `admin caller required` |
+| 4 | Admin supplied no `--owner` | `owner required: name the bot whose Topics this admin call acts on` |
+| 5 | No key | `key: required` |
+| 5 | The key, in check order | `key: empty after trimming whitespace`; `key: not valid UTF-8`; `key: contains a control or format character` |
+| 5 | No value from arguments and file | `values: none given` |
+| 5 | The lowest position with a bad value, in check order | `values[<i>]: empty`; `values[<i>]: not valid UTF-8`; `values[<i>]: contains U+0000` |
+| 5 | Admin's `--owner` is not a poster ID | `owner: not a well-formed caller identity` |
+| 7 | The values total more than the per-call limit | `values: <n> bytes in this call exceeds the 1048576-byte per-call limit` |
+
+`<i>` is 0-based. A value that is not valid is refused even though it could not
+be in any Topic. No text repeats what was submitted. The refusals are not
+rejections and write no `invocation_log` row; only the parse errors do. The
+secrets-file lines and the availability rules are those of
+[`recall topic usage`](#recall-topic-usage): no model upgrade, down chunker,
+missing ingest source, unhealthy connector or down embedder refuses a remove.
+
+---
+
+### `recall topic delete`
+
+```
+recall topic delete <key> [--owner <id>] [--intent <text>] [--json]
+                    [--state-dir <path>]
+                    [--principal <id> | --principal-env <VAR>]
+```
+
+Delete one of the caller's [Topics](#topics), named by any of its keys, with
+every key and value it holds. It is one transaction however large the Topic,
+and it never makes the bot's other writes wait. The values are gone from every
+read and from [usage](#recall-topic-usage) the moment the call returns: usage
+drops by the Topic's values, its value bytes and its key bytes. A key that names
+no Topic gives `found: no` and writes nothing, so deleting twice ends in the
+same state. The deleted Topic's keys are free: a later `add` creates a new
+Topic and its first written form becomes the display key. Delete checks no cap
+or bound.
+
+| Argument or flag | MCP parameter | Default | Notes |
+|------------------|---------------|---------|-------|
+| `<key>` | `key` | — | Required, the one argument. Any key of the Topic, in any case. |
+| `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topic to delete, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
+| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
+
+A flag given with an empty value counts as supplied. The table is the lines
+`found: yes` or `found: no` and `values removed: <n>` (the number of values the
+Topic held; `0` when not found). `--json` prints the object
+[`recall_topic_delete`](#recall_topic_delete) returns, `{"found",
+"values_removed"}`, plus one final newline.
+
+```
+$ recall --principal work:U0EXAMPLE01 topic delete "example person"
+found: yes
+values removed: 3
+$ recall --principal work:U0EXAMPLE01 topic delete "example person"
+found: no
+values removed: 0
+```
+
+Exit codes and parse errors (with `topic delete:` as the command, and no
+`--values-file` among the flags it names, so `recall: topic delete: flag --owner
+needs a value`) are `remove`'s, except that a second argument is `recall: topic
+delete: too many arguments`. Admin reclaims a
+retired bot's space by deleting its Topics one at a time, each with `--owner`;
+there is no bulk delete (see
+[Removing values and deleting Topics](#removing-values-and-deleting-topics)).
+Refusals, earliest first:
+
+| Order | Condition | Text (after `recall: `) |
+|-------|-----------|-------------------------|
+| After 1 (CLI only) | `topics.yaml` is invalid; `RECALL_QUERY_LOG` has an invalid value | The `topics config … invalid: …` line; the [`RECALL_QUERY_LOG`](#caller-declaration) message |
+| 2 | An existing database cannot be opened or read | `database unavailable` |
+| 3 | The caller is neither an accepted owner nor admin | `accepted caller identity required` |
+| 4 | A non-admin supplied `--owner` | `admin caller required` |
+| 4 | Admin supplied no `--owner` | `owner required: name the bot whose Topics this admin call acts on` |
+| 5 | No key | `key: required` |
+| 5 | The key, in check order | `key: empty after trimming whitespace`; `key: not valid UTF-8`; `key: contains a control or format character` |
+| 5 | Admin's `--owner` is not a poster ID | `owner: not a well-formed caller identity` |
+
+No text repeats what was submitted, and the refusals write no `invocation_log`
+row.
 
 ---
 
@@ -2963,13 +3150,14 @@ The MCP surface is served over two transports:
   the request size limit above, which it answers itself (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
-Both transports carry the same thirteen tools via the official
+Both transports carry the same fifteen tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
-both. Thirteen tools: `recall_query`, `recall_annotate`, `recall_status`,
+both. Fifteen tools: `recall_query`, `recall_annotate`, `recall_status`,
 `recall_poster_list`, `recall_poster_get`, `recall_poster_lookup`,
 `recall_poster_conversations`, `recall_conversation_members`,
-`recall_topic_usage`, `recall_topic_add`, `recall_topic_get`,
-`recall_topic_list` and `recall_topic_owners`.
+`recall_topic_usage`, `recall_topic_add`, `recall_topic_remove`,
+`recall_topic_delete`, `recall_topic_get`, `recall_topic_list` and
+`recall_topic_owners`.
 
 **Caller declaration.** An MCP caller declares who it is with the
 `X-Recall-Principal` HTTP request header, never with a tool argument: no tool
@@ -2984,7 +3172,8 @@ callers. An absent or empty header declares nothing. `recall_query`,
 `recall_annotate`, `recall_status`, the membership tools
 (`recall_poster_conversations`, `recall_conversation_members`) and
 the Topic tools (`recall_topic_usage`, `recall_topic_add`,
-`recall_topic_get`, `recall_topic_list`, `recall_topic_owners`) read it; the
+`recall_topic_remove`, `recall_topic_delete`, `recall_topic_get`,
+`recall_topic_list`, `recall_topic_owners`) read it; the
 poster record tools (`recall_poster_list`, `recall_poster_get`,
 `recall_poster_lookup`) accept and ignore it. The
 declaration's meaning is the CLI's ([Caller declaration](#caller-declaration))
@@ -3291,6 +3480,87 @@ The tool description is the command's long help: it states the parameters, the
 outcomes, the result, the value-input rules that apply, the refusals in tier
 order, the large-add note, that Topics are private to their owner and readable
 by admin, and that Topics are unrelated to the `topic_summary` field.
+
+### `recall_topic_remove`
+
+Remove values from one of the caller's Topics. The semantics are those of
+[`recall topic remove`](#recall-topic-remove): exact-bytes matching, a value
+repeated in the call removed at its first position and `not_present` after, the
+last value deleting the Topic, the outcomes and their 0-based positions,
+all-or-nothing, and the refusals in tier order. There is no identity parameter:
+the caller is declared through the `X-Recall-Principal` header (see
+[MCP tools](#mcp-tools)).
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic. |
+| `values` | array of strings | — | arguments after the key, then `--values-file` | At least one is required by the call. Each element is one value, matched by its exact bytes. |
+| `owner` | string | — | `--owner` | Admin only, and then required. |
+| `intent` | string | — | `--intent` | Accepted, no effect. |
+
+The schema is hand-written and declares types only, as for
+[`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
+conveniences and the per-call limit apply here.
+
+Response: `{"found", "deleted", "outcomes"}` as JSON, in `structuredContent` and
+as the text of one `TextContent`, byte-identical to `recall topic remove --json`
+without its final newline:
+
+```json
+{
+  "found": true,
+  "deleted": false,
+  "outcomes": [
+    "removed",
+    "not_present"
+  ]
+}
+```
+
+A key that names no Topic gives `"found": false`, `"deleted": false` and
+`not_present` at every position. Refusals are tool errors with the bare
+catalogue text, as for `recall_topic_add`, with no cap or bound text among them.
+Remove is a Topic write: serve cancels it when the call's HTTP request ends, and
+the stdio bridge does not retry it (see
+[Removing values and deleting Topics](#removing-values-and-deleting-topics)).
+
+The tool description is the command's long help: it states the parameters, the
+outcomes, the result, the value-input rules, the refusals in tier order, the
+staged-remove note, that Topics are private to their owner and readable by
+admin, and that Topics are unrelated to the `topic_summary` field.
+
+### `recall_topic_delete`
+
+Delete one of the caller's Topics, named by any of its keys, with its keys and
+values. The semantics are those of
+[`recall topic delete`](#recall-topic-delete): the immediate effect on reads and
+usage, `found: false` for a key that names no Topic, so a repeat ends in the
+same state, and the refusals in tier order. There is no identity parameter.
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `key` | string | — | the argument | Required by the call, not the schema. |
+| `owner` | string | — | `--owner` | Admin only, and then required. |
+| `intent` | string | — | `--intent` | Accepted, no effect. |
+
+Response: `{"found", "values_removed"}` as JSON, in `structuredContent` and as
+the text of one `TextContent`, byte-identical to `recall topic delete --json`
+without its final newline:
+
+```json
+{
+  "found": true,
+  "values_removed": 3
+}
+```
+
+`values_removed` is the number of values the Topic held, `0` when not found.
+Refusals, the schema rules, the write cancelling and the bridge's no-retry rule
+are as for `recall_topic_remove`. The tool description states the parameters,
+the result, the refusals in tier order, that a delete is one transaction and
+never makes the bot's other writes wait, that Topics are private to their owner
+and readable by admin, and that Topics are unrelated to the `topic_summary`
+field.
 
 ### `recall_topic_usage`
 
@@ -3777,7 +4047,9 @@ on every surface.
 Poster existence, poster IDs, names, name history and the bot and gone flags
 are not private: visibility protects only message content and conversation
 membership, and Topics are private to their owner ([Topics](#topics)).
-Topics are readable, modifiable and deletable by admin. The membership reads
+Topics are readable, modifiable and deletable by admin: admin deletes a bot's
+Topics one at a time with [`recall topic delete`](#recall-topic-delete) and
+`--owner`, including those a mistyped target created. The membership reads
 answer only within the caller's visible conversations
 ([Membership filtering](#membership-filtering)). The poster
 operations (`recall poster list`, `recall poster get`,
@@ -4334,6 +4606,10 @@ worker touches them. They are unrelated to the `topic_summary` field of
 message results, which is a chunk's summary. The commands are
 [`recall topic add`](#recall-topic-add) and
 [`recall_topic_add`](#recall_topic_add), which store values;
+[`recall topic remove`](#recall-topic-remove) and
+[`recall_topic_remove`](#recall_topic_remove), which remove values;
+[`recall topic delete`](#recall-topic-delete) and
+[`recall_topic_delete`](#recall_topic_delete), which delete a Topic;
 [`recall topic get`](#recall-topic-get) and
 [`recall_topic_get`](#recall_topic_get), which read a Topic's values back;
 [`recall topic list`](#recall-topic-list) and
@@ -4413,7 +4689,9 @@ answers every owner, and the declaration is never echoed.
 
 The tier 5 key and value texts, the tier 7 limit and bound texts and the tier 9
 cap texts of an add are in the
-[`recall topic add` refusals](#recall-topic-add). A fresh read checks, in
+[`recall topic add` refusals](#recall-topic-add); those of a remove and a delete
+are in [`recall topic remove`](#recall-topic-remove) and
+[`recall topic delete`](#recall-topic-delete), and hold no cap or bound text. A fresh read checks, in
 documented order, `key` (`get`), `k`, `max_total` and `owner`. A `k` or
 `max_total` beyond the signed 64-bit range is a tier 1 error with each
 surface's own text (see [Defaults and limits](#defaults-and-limits)).
@@ -4475,11 +4753,13 @@ in [Topic input](#topic-input).
 
 ### Topic input
 
-Values for `recall topic add` come from its arguments after the key, then from
+Values for `recall topic add` and `recall topic remove` come from their
+arguments after the key, then from
 `--values-file <path>`, where `-` means standard input. The two are combined in
 that order and numbered from 0. Pass a few values as arguments; pass large
 input through a file or standard input. The same rules serve every Topic
-command that takes values from a file.
+command that takes values from a file; the unreadable-file text of
+`recall topic remove` names `topic remove:` instead of `topic add:`.
 
 Items in a file or on standard input are separated by U+0000, and bytes are
 taken exactly:
@@ -4558,7 +4838,43 @@ An admin add names the owner with `owner`. It counts against the target's caps,
 and its result and its errors are identical to the owner's own add. A target
 that is well formed but mistyped is not refused: the add creates its first Topic
 under that identity, which a bot of that identity would own, so check the poster
-ID before adding.
+ID before adding. Admin can delete the Topics a mistyped target created, one at
+a time, with [`recall topic delete`](#recall-topic-delete) and `--owner`.
+Admin's remove and delete name the target the same way and have the owner's own
+results and errors.
+
+### Removing values and deleting Topics
+
+A remove takes values out of a Topic, matched by exact bytes. Removing the last
+value deletes the Topic, with its keys, and the result says so (`deleted`). A
+delete takes a whole Topic out through any one of its keys. Both are
+all-or-nothing, and neither is checked against a cap or the embedding bound;
+only the per-call limit of a remove applies.
+
+The effect is immediate: removed values and deleted Topics vanish from every
+`get`, `list` and `owners` result and from [usage](#recall-topic-usage) the
+moment the call returns, and usage drops by the values, their bytes and, for a
+delete, the Topic's key bytes. The rows are reclaimed afterwards by background
+clean-up in `recall serve`, which changes nothing a caller sees (see
+[setup.md](../operator/setup.md#how-topic-writes-are-bounded)). A key freed by
+a delete can name a new Topic: its first add takes the written form it used as
+the display key, whatever the deleted Topic's was.
+
+A delete is one transaction, however large the Topic, and never makes a write
+wait. A remove of more than 1,000 distinct values is staged like a
+[large add](#large-adds): it makes the bot's other Topic writes wait until it
+finishes, with no time limit, while reads never wait and other bots' writes
+never wait. A waiting write is not refused: it runs when the remove finishes
+and answers as it would have without the wait. A staged remove changes nothing
+visible until it finishes, and one that is interrupted leaves every value in
+place, with the cancelling and holding rules of [large adds](#large-adds). A
+remove of 1,000 distinct values or fewer is staged only when its checks would
+read more than one transaction may (rare), and otherwise makes no write wait.
+The results are the same either way.
+
+Admin removes and deletes for one owner at a time, naming it with `owner`. To
+reclaim a retired bot's space, admin lists the bot's Topics (`recall topic list`
+with `--owner`) and deletes them one at a time; there is no bulk delete.
 
 ### Large adds
 
@@ -4606,11 +4922,22 @@ guarantees:
 - **Staged writes:** a [staged add](#large-adds)'s Topics and values appear in
   no read until it publishes, and a read never waits for it. A page read after
   the publish shows them, wherever the chain's position allows.
+- **Staged removes:** a staged remove's values stay in every read until it
+  publishes, then leave every read at once; a read never waits for it.
 
 Each page is read from one snapshot of the database. A Topic or value added
 during a chain appears if it sorts after the chain's position (a value's
 position for `get`, the folded display key for `list`, the identity for
 `owners`) and is otherwise not shown to that chain.
+
+Removes and deletes during a chain:
+
+- A value [removed](#removing-values-and-deleting-topics) during a `get` chain
+  is not shown on a page read after the remove.
+- A `get` chain whose Topic is deleted reports not found on its next page.
+- A `list` chain keeps its place when a Topic is deleted and re-created under
+  the same folded display key: the new Topic is listed in the old one's place,
+  with the display key of its first add.
 
 ---
 

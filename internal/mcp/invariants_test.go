@@ -100,9 +100,13 @@ type invariantDeps struct {
 	conversationMembers ConversationMembersFunc
 	topicUsage          TopicUsageFunc
 	topicAdd            TopicAddFunc
+	topicRemove         TopicRemoveFunc
+	topicDelete         TopicDeleteFunc
 
 	topicUsageCalls          int
 	topicAddCalls            int
+	topicRemoveCalls         int
+	topicDeleteCalls         int
 	posterLookupCalls        int
 	posterConversationsCalls int
 	conversationMembersCalls int
@@ -185,6 +189,20 @@ func (d *invariantDeps) deps() Deps {
 			}
 			return core.TopicAddResult{}, nil
 		},
+		TopicRemove: func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+			d.topicRemoveCalls++
+			if d.topicRemove != nil {
+				return d.topicRemove(ctx, req)
+			}
+			return core.TopicRemoveResult{}, nil
+		},
+		TopicDelete: func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+			d.topicDeleteCalls++
+			if d.topicDelete != nil {
+				return d.topicDelete(ctx, req)
+			}
+			return core.TopicDeleteResult{}, nil
+		},
 		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
 			return core.TopicGetResult{}, nil
 		},
@@ -219,6 +237,10 @@ func (d *invariantDeps) countedCalls(tool string) (n int, counted bool) {
 		return d.topicUsageCalls, true
 	case topicAddToolName:
 		return d.topicAddCalls, true
+	case topicRemoveToolName:
+		return d.topicRemoveCalls, true
+	case topicDeleteToolName:
+		return d.topicDeleteCalls, true
 	}
 	return 0, false
 }
@@ -394,6 +416,21 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 			args: map[string]any{"key": "k", "values": "v"},
 		},
 		{
+			name: "recall_topic_remove/unknown-property",
+			tool: topicRemoveToolName,
+			args: map[string]any{"key": "k", "bogus": true},
+		},
+		{
+			name: "recall_topic_remove/values-wrong-type",
+			tool: topicRemoveToolName,
+			args: map[string]any{"key": "k", "values": "v"},
+		},
+		{
+			name: "recall_topic_delete/values-is-unknown",
+			tool: topicDeleteToolName,
+			args: map[string]any{"key": "k", "values": []any{"v"}},
+		},
+		{
 			name: "recall_topic_get/k-wrong-type",
 			tool: topicGetToolName,
 			args: map[string]any{"key": "k", "k": "5"},
@@ -424,7 +461,7 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 					tc.tool, got, rec.rejections)
 			}
 			// The rejection is the handler's: no counted closure ran.
-			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName} {
+			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName} {
 				if n, _ := rec.countedCalls(counted); n != 0 {
 					t.Fatalf("%s validation rejection invoked the %s closure %d time(s); want 0", tc.tool, counted, n)
 				}
@@ -632,6 +669,39 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 			}
 		},
 	})
+	cases = append(cases, struct {
+		name string
+		tool string
+		args map[string]any
+		rec  func() *invariantDeps
+	}{
+		name: "recall_topic_remove/plain-error",
+		tool: topicRemoveToolName,
+		args: map[string]any{"key": "k", "values": []any{"v"}},
+		rec: func() *invariantDeps {
+			return &invariantDeps{
+				topicRemove: func(context.Context, core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+					return core.TopicRemoveResult{}, execErr
+				},
+			}
+		},
+	}, struct {
+		name string
+		tool string
+		args map[string]any
+		rec  func() *invariantDeps
+	}{
+		name: "recall_topic_delete/plain-error",
+		tool: topicDeleteToolName,
+		args: map[string]any{"key": "k"},
+		rec: func() *invariantDeps {
+			return &invariantDeps{
+				topicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+					return core.TopicDeleteResult{}, execErr
+				},
+			}
+		},
+	})
 	// Every Topic refusal the closure can return is an execution failure
 	// of the tool, not a rejection of any class.
 	for name, refusal := range map[string]error{
@@ -742,6 +812,16 @@ func TestSR43Invariants_Success(t *testing.T) {
 			name: "recall_topic_add/key-and-values",
 			tool: topicAddToolName,
 			args: map[string]any{"key": "k", "values": []any{"v"}},
+		},
+		{
+			name: "recall_topic_remove/key-and-values",
+			tool: topicRemoveToolName,
+			args: map[string]any{"key": "k", "values": []any{"v"}},
+		},
+		{
+			name: "recall_topic_delete/key",
+			tool: topicDeleteToolName,
+			args: map[string]any{"key": "k"},
 		},
 		{
 			name: "recall_topic_get/key",

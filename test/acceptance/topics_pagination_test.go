@@ -24,6 +24,14 @@ package acceptance
 //     and Topics added, between pages of a chain: everything present
 //     throughout is delivered exactly once, in order, and nothing is
 //     delivered twice.
+//   - TestTopicPagination_DeletedAndRemovedWhileChaining (PC-5, PC-6; Epic
+//     6c): the removals of the above, with the cursors crossing surfaces on
+//     every page. A get chain whose Topic is deleted reports not found on its
+//     next page; values removed between pages are not delivered after, while
+//     the values present throughout are delivered once each, in order, and a
+//     value removed and added again may come again; a list chain keeps its
+//     place across a Topic deleted and created again under the same folded
+//     display key and never repeats it.
 //   - TestTopicPagination_CursorBinding (PC-8, PC-9): a cursor serves only
 //     the caller that got it, and an empty cursor is invalid.
 //
@@ -434,5 +442,191 @@ func TestTopicPagination_CursorBinding(t *testing.T) {
 		if r := res[testkit.StatusSurfaceCLI]; r.Rejected() || len(testkit.TopicPageItems(r)) == 0 {
 			t.Errorf("%s: its own cursor is refused or empty: %q", name, r.ErrorText)
 		}
+	}
+}
+
+// pgChainAcross reads req's chain page by page, each page on the next of
+// surfaces in turn (so every cursor crosses surfaces), calling between after
+// each page but the last with the page's number. It returns every page.
+func pgChainAcross(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surfaces []string, req testkit.TopicRequest, c testkit.SurfaceCaller, between func(page int)) []testkit.TopicResult {
+	t.Helper()
+	var pages []testkit.TopicResult
+	for len(pages) < 64 {
+		r := d.TopicOn(t, ctx, surfaces[len(pages)%len(surfaces)], req, c)
+		if r.Rejected() {
+			t.Fatalf("page %d rejected: %q", len(pages)+1, r.ErrorText)
+		}
+		pages = append(pages, r)
+		if r.NextCursor() == "" {
+			return pages
+		}
+		between(len(pages))
+		req = testkit.TopicRequest{Op: req.Op, Cursor: testkit.TopicCursorArg(r.NextCursor())}
+	}
+	t.Fatal("a chain of more than 64 pages")
+	return pages
+}
+
+// pgOrders are the surface orders a crossing chain starts from.
+var pgOrders = [][]string{
+	{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP},
+	{testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI},
+}
+
+func TestTopicPagination_DeletedAndRemovedWhileChaining(t *testing.T) {
+	t.Parallel()
+	n := testkit.TopicReadChainSize()
+	for _, order := range pgOrders {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			t.Parallel()
+			// The writes between pages run on the surface the second page is
+			// read on, so writes and reads cross surfaces too.
+			other := order[1]
+			t.Run("get chain whose Topic is deleted", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				var deleted bool
+				var pages []testkit.TopicResult
+				var req = pgFirst(testkit.TopicOpGet)
+				for i := 0; i < 2; i++ {
+					r := e.d.TopicOn(t, ctx, order[i%2], req, e.bot)
+					if r.Rejected() {
+						t.Fatalf("page %d rejected: %q", i+1, r.ErrorText)
+					}
+					if i == 0 {
+						if r.Get == nil || !r.Get.Found || r.NextCursor() == "" {
+							t.Fatalf("premise: page 1 %+v; want a found Topic with a cursor", r.Get)
+						}
+						del := e.tg.on(t, ctx, other, topicDeleteReq(testkit.TopicKeyPlaceholder), e.bot)
+						if del.Rejected() || del.Delete == nil || !del.Delete.Found || del.Delete.ValuesRemoved != int64(n) {
+							t.Fatalf("delete: rejected %v (%q), result %+v; want found with %d values removed", del.Rejected(), del.ErrorText, del.Delete, n)
+						}
+						deleted = true
+						req = testkit.TopicRequest{Op: testkit.TopicOpGet, Cursor: testkit.TopicCursorArg(r.NextCursor())}
+					}
+					pages = append(pages, r)
+				}
+				if !deleted {
+					t.Fatal("premise: nothing deleted")
+				}
+				next := pages[1]
+				if next.Get == nil || next.Get.Found || len(next.Get.Results) != 0 || next.Get.HasMore || next.NextCursor() != "" {
+					t.Errorf("the page after the delete: %+v; want not found, no values and no cursor", next.Get)
+				}
+				// The same page on the other surface reads the same.
+				again := e.d.TopicOn(t, ctx, order[0], req, e.bot)
+				if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{order[1]: next, order[0]: again}); err != nil {
+					t.Error(err)
+				}
+				// Created again under the same key it is a new Topic: the old
+				// chain still finds nothing.
+				e.tg.on(t, ctx, other, topicAddReq(testkit.TopicKeyPlaceholder, testkit.TopicAddValueFirst), e.bot)
+				re := e.d.TopicOn(t, ctx, order[0], req, e.bot)
+				if re.Rejected() || re.Get == nil || re.Get.Found || len(re.Get.Results) != 0 {
+					t.Errorf("the old chain after the Topic is created again: rejected %v (%q), %+v; want not found", re.Rejected(), re.ErrorText, re.Get)
+				}
+			})
+
+			t.Run("get chain with values removed", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				all := e.want(testkit.TopicOpGet)
+				k := core.DefaultK
+				// By position: gone before it is delivered, delivered then
+				// removed, delivered then removed and added again, and removed
+				// and added again before it is delivered.
+				undelivered, delivered, readded, readdedEarly := all[k+5], all[2], all[3], all[k+9]
+				run := func(surface string, req testkit.TopicRequest) {
+					t.Helper()
+					r := e.tg.on(t, ctx, surface, req, e.bot)
+					if r.Rejected() {
+						t.Fatalf("%s %s: %q", surface, req.Op, r.ErrorText)
+					}
+				}
+				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpGet), e.bot, func(page int) {
+					if page != 1 {
+						return
+					}
+					run(other, topicRemoveReq(testkit.TopicKeyPlaceholder, undelivered, delivered, readded, readdedEarly))
+					run(order[0], topicAddReq(testkit.TopicKeyPlaceholder, readded, readdedEarly))
+				})
+				got := testkit.TopicChainItems(pages)
+				count := map[string]int{}
+				for _, g := range got {
+					count[g]++
+				}
+				touched := []string{undelivered, delivered, readded, readdedEarly}
+				var stable, present []string
+				for _, v := range all {
+					if !slices.Contains(touched, v) {
+						stable = append(stable, v)
+					}
+				}
+				for _, g := range got {
+					if !slices.Contains(touched, g) {
+						present = append(present, g)
+					}
+				}
+				if !slices.Equal(present, stable) {
+					t.Errorf("the values present throughout are not each delivered once, in order: %d delivered of %d", len(present), len(stable))
+				}
+				if count[undelivered] != 0 {
+					t.Errorf("a value removed before it was delivered came %d times", count[undelivered])
+				}
+				if count[delivered] != 1 {
+					t.Errorf("a value delivered then removed came %d times; want once", count[delivered])
+				}
+				if c := count[readded]; c < 1 || c > 2 {
+					t.Errorf("a value delivered, removed and added again came %d times; want once or twice", c)
+				}
+				if c := count[readdedEarly]; c > 1 {
+					t.Errorf("a value removed and added again before it was delivered came %d times; want at most once", c)
+				}
+			})
+
+			t.Run("list chain with a Topic deleted and created again", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				keys := testkit.TopicAddKeys(n)
+				k := core.DefaultK
+				// A Topic after the first page, created again in another
+				// casing (the same folded key, a new display key), and one
+				// already delivered, created again as it was.
+				later, earlier := keys[k+4], keys[2]
+				laterUpper := strings.ToUpper(later)
+				if laterUpper == later {
+					t.Fatalf("premise: %q has no cased letter", later)
+				}
+				wantItems := e.want(testkit.TopicOpList)
+				for i, it := range wantItems {
+					if it == testkit.TopicListItem(later, nil, 1) {
+						wantItems[i] = testkit.TopicListItem(laterUpper, nil, 1)
+					}
+				}
+				run := func(surface string, req testkit.TopicRequest) {
+					t.Helper()
+					r := e.tg.on(t, ctx, surface, req, e.bot)
+					if r.Rejected() {
+						t.Fatalf("%s %s: %q", surface, req.Op, r.ErrorText)
+					}
+				}
+				one := string(testkit.TopicReadValues(1)[0])
+				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
+					if page != 1 {
+						return
+					}
+					run(other, topicDeleteReq(later))
+					run(order[0], topicAddReq(laterUpper, one))
+					run(other, topicDeleteReq(earlier))
+					run(order[0], topicAddReq(earlier, one))
+				})
+				if got := testkit.TopicChainItems(pages); !slices.Equal(got, wantItems) {
+					t.Errorf("list chain: %d items; want %d, the re-created Topic once in its place and no Topic twice\n got %q\nwant %q", len(got), len(wantItems), clip(got), clip(wantItems))
+				}
+			})
+		})
 	}
 }

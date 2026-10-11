@@ -586,6 +586,8 @@ type boundaryDeps struct {
 	conversationMembers ConversationMembersFunc
 	topicUsage          TopicUsageFunc
 	topicAdd            TopicAddFunc
+	topicRemove         TopicRemoveFunc
+	topicDelete         TopicDeleteFunc
 	topicGet            TopicGetFunc
 	topicList           TopicListFunc
 	topicOwners         TopicOwnersFunc
@@ -595,6 +597,8 @@ type boundaryDeps struct {
 	topicOwnersCalls  int
 	topicUsageCalls   int
 	topicAddCalls     int
+	topicRemoveCalls  int
+	topicDeleteCalls  int
 	queryCalls        int
 	annotateCalls     int
 	posterListCalls   int
@@ -650,6 +654,20 @@ func (d *boundaryDeps) deps() Deps {
 				return d.topicAdd(ctx, req)
 			}
 			return core.TopicAddResult{}, nil
+		},
+		TopicRemove: func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+			d.topicRemoveCalls++
+			if d.topicRemove != nil {
+				return d.topicRemove(ctx, req)
+			}
+			return core.TopicRemoveResult{}, nil
+		},
+		TopicDelete: func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+			d.topicDeleteCalls++
+			if d.topicDelete != nil {
+				return d.topicDelete(ctx, req)
+			}
+			return core.TopicDeleteResult{}, nil
 		},
 		TopicGet: func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
 			d.topicGetCalls++
@@ -762,6 +780,8 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 		wantConversationMembers int
 		wantTopicUsage          int
 		wantTopicAdd            int
+		wantTopicRemove         int
+		wantTopicDelete         int
 	}{
 		{
 			// Query closure returns a plain error → reshapeQueryError wraps it.
@@ -1131,6 +1151,64 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantMsg:      core.TopicTextDatabaseUnavailable,
 			wantTopicAdd: 1,
 		},
+		{
+			// Topic remove and delete refusals after the closure ran: bare
+			// text, no row.
+			name: "topic-remove/value-position-error",
+			tool: topicRemoveToolName,
+			raw:  json.RawMessage(`{"key":"k","values":["a",""]}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicRemove: func(context.Context, core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+						return core.TopicRemoveResult{}, core.TopicValueError(1, core.TopicValueEmpty)
+					},
+				}
+			},
+			wantMsg:         core.TopicValueError(1, core.TopicValueEmpty).Text(),
+			wantTopicRemove: 1,
+		},
+		{
+			name: "topic-remove/plain-error",
+			tool: topicRemoveToolName,
+			raw:  json.RawMessage(`{"key":"k","values":["a"]}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicRemove: func(context.Context, core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+						return core.TopicRemoveResult{}, errString("store closed")
+					},
+				}
+			},
+			wantMsg:         core.TopicTextDatabaseUnavailable,
+			wantTopicRemove: 1,
+		},
+		{
+			name: "topic-delete/key-error",
+			tool: topicDeleteToolName,
+			raw:  json.RawMessage(`{}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+						return core.TopicDeleteResult{}, core.ErrTopicKeyRequired
+					},
+				}
+			},
+			wantMsg:         core.ErrTopicKeyRequired.Text(),
+			wantTopicDelete: 1,
+		},
+		{
+			name: "topic-delete/plain-error",
+			tool: topicDeleteToolName,
+			raw:  json.RawMessage(`{"key":"k"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+						return core.TopicDeleteResult{}, errString("store closed")
+					},
+				}
+			},
+			wantMsg:         core.TopicTextDatabaseUnavailable,
+			wantTopicDelete: 1,
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -1188,6 +1266,10 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			}
 			if d.topicAddCalls != tc.wantTopicAdd {
 				t.Fatalf("%s: topicAddCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.topicAddCalls, tc.wantTopicAdd)
+			}
+			if d.topicRemoveCalls != tc.wantTopicRemove || d.topicDeleteCalls != tc.wantTopicDelete {
+				t.Fatalf("%s: topicRemoveCalls = %d, topicDeleteCalls = %d, want %d and %d (the closure must be demonstrably invoked)",
+					tc.tool, d.topicRemoveCalls, d.topicDeleteCalls, tc.wantTopicRemove, tc.wantTopicDelete)
 			}
 		})
 	}

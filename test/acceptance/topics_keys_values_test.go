@@ -986,3 +986,337 @@ func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
 	kvRequireItems(t, "get after the publish", kvChain(t, ctx, d, kvGetReq(key), bot), want)
 	kvRequireItems(t, "list after the publish", kvChain(t, ctx, d, list, bot), []string{testkit.TopicListItem(key, nil, int64(len(want)))})
 }
+
+// Remove and delete (Epic 6c; KV-3, KV-8, KV-9, KV-10, RS-10), end to end on
+// both surfaces. Every row is compared with testkit.CheckTopicEquivalence
+// and then with the figure worked out by hand:
+//
+//   - TestTopicRemove_ExactTextFromEveryInputForm (KV-8): a remove matches a
+//     value by its exact text, whether it came from arguments, a
+//     NUL-separated file, standard input or MCP; outcomes are by position; a
+//     repeat is `not_present`; the values a --json get reads back remove
+//     exactly.
+//   - TestTopicRemove_TablesReadAsDocumented: the documented tables.
+//   - TestTopicRemove_LastValueDeletesTheTopic (KV-9, KV-3, RS-10).
+//   - TestTopicDelete_ReportsValuesAndFreesUsage (KV-10, RS-10).
+
+// kvRemoveOn runs req on surface and requires a remove result.
+func kvRemoveOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surface string, req testkit.TopicRequest) core.TopicRemoveResult {
+	t.Helper()
+	r := d.TopicOn(t, ctx, surface, req, kvBot(d))
+	if r.Rejected() || r.Remove == nil {
+		t.Fatalf("%s remove: rejected %v (%q), result %+v; want a remove result", surface, r.Rejected(), r.ErrorText, r.Remove)
+	}
+	return *r.Remove
+}
+
+// kvWantRemove requires res to be the remove result found, deleted, outcomes.
+func kvWantRemove(t *testing.T, label string, res core.TopicRemoveResult, found, deleted bool, outcomes []string) {
+	t.Helper()
+	if res.Found != found || res.Deleted != deleted || !slices.Equal(res.Outcomes, outcomes) {
+		t.Errorf("%s: %+v; want found %v, deleted %v, outcomes %v", label, res, found, deleted, outcomes)
+	}
+}
+
+// kvDeleteOn runs req on surface and requires a delete result.
+func kvDeleteOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surface string, req testkit.TopicRequest) core.TopicDeleteResult {
+	t.Helper()
+	r := d.TopicOn(t, ctx, surface, req, kvBot(d))
+	if r.Rejected() || r.Delete == nil {
+		t.Fatalf("%s delete: rejected %v (%q), result %+v; want a delete result", surface, r.Rejected(), r.ErrorText, r.Delete)
+	}
+	return *r.Delete
+}
+
+// kvWantGone requires a get of every key to find no Topic, on both surfaces.
+func kvWantGone(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		res := d.Topic(t, ctx, kvGetReq(k), kvBot(d))
+		if err := testkit.CheckTopicEquivalence(res); err != nil {
+			t.Errorf("get %q: %v", k, err)
+		}
+		for surface, r := range res {
+			if r.Rejected() || r.Get == nil || r.Get.Found || len(r.Get.Results) != 0 {
+				t.Errorf("%s get %q: rejected %v (%q), result %+v; want found false and no values", surface, k, r.Rejected(), r.ErrorText, r.Get)
+			}
+		}
+	}
+}
+
+// kvWantList requires the bot's list to hold exactly want (as
+// testkit.TopicListItem strings), in any order.
+func kvWantList(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, want ...string) {
+	t.Helper()
+	got := testkit.TopicChainItems(kvChain(t, ctx, d, testkit.TopicRequest{Op: testkit.TopicOpList}, kvBot(d)))
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("list: %q; want %q", got, want)
+	}
+}
+
+// kvValueBytes is the bytes of values.
+func kvValueBytes(values ...string) int64 {
+	var n int64
+	for _, v := range values {
+		n += int64(len(v))
+	}
+	return n
+}
+
+func TestTopicRemove_ExactTextFromEveryInputForm(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	bot := kvBot(d)
+	keeper := "keeper " + topicRuntimeValue(t, "")
+	var stored, nearMisses []string
+	for _, c := range testkit.TopicAddValidValueCases() {
+		stored = append(stored, string(c.Value))
+		if c.Trimmed != nil {
+			nearMisses = append(nearMisses, string(c.Trimmed))
+		}
+	}
+	if len(nearMisses) == 0 {
+		t.Fatal("premise: no value whose trimmed form differs")
+	}
+	absent := "never added " + topicRuntimeValue(t, "")
+	// Positions: every stored value exactly, then each trimmed form (a
+	// different text), a value never added, and the first value again.
+	call := slices.Concat(stored, nearMisses, []string{absent, stored[0]})
+	wantOutcomes := slices.Concat(testkit.TopicRemovedOutcomes(len(stored)),
+		testkit.TopicNotPresentOutcomes(len(nearMisses)+2))
+	wantAfter := testkit.TopicNotPresentOutcomes(len(call))
+
+	forms := []struct {
+		name string
+		req  func(key string) testkit.TopicRequest
+		cli  bool
+	}{
+		{"arguments", func(k string) testkit.TopicRequest { return topicRemoveReq(k, call...) }, true},
+		{"--values-file", func(k string) testkit.TopicRequest {
+			r := topicRemoveReq(k, call[0])
+			r.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: call[1:]}
+			return r
+		}, true},
+		{"standard input", func(k string) testkit.TopicRequest {
+			r := topicRemoveReq(k, call[0])
+			r.Input = testkit.TopicInput{Mode: testkit.TopicInputStdin, Items: call[1:]}
+			return r
+		}, true},
+		{"standard input alone", func(k string) testkit.TopicRequest {
+			r := topicRemoveReq(k)
+			r.Input = testkit.TopicInput{Mode: testkit.TopicInputStdin, Items: call}
+			return r
+		}, true},
+		{"MCP", func(k string) testkit.TopicRequest { return topicRemoveReq(k, call...) }, false},
+	}
+	first := map[string]testkit.TopicResult{}
+	again := map[string]testkit.TopicResult{}
+	keys := map[string]string{}
+	for _, f := range forms {
+		key := topicAddKey(t)
+		keys[f.name] = key
+		kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, slices.Concat([]string{keeper}, stored)...))
+		run := func(into map[string]testkit.TopicResult) {
+			var r testkit.TopicResult
+			var err error
+			if f.cli {
+				r, err = testkit.RunCLITopic(ctx, d.CLI, f.req(key), bot)
+			} else {
+				r, err = testkit.RunMCPTopic(ctx, d.Serve, f.req(key), bot)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", f.name, err)
+			}
+			into[f.name] = r
+		}
+		run(first)
+		// The values a remove removed are gone and the keeper is not.
+		kvRequireItems(t, f.name+" get after", kvChain(t, ctx, d, kvGetReq(key), bot), []string{keeper})
+		run(again)
+	}
+	for _, set := range []struct {
+		label string
+		res   map[string]testkit.TopicResult
+		want  []string
+	}{{"first remove", first, wantOutcomes}, {"repeat", again, wantAfter}} {
+		if err := testkit.CheckTopicEquivalence(set.res); err != nil {
+			t.Errorf("%s: %v", set.label, err)
+		}
+		for name, r := range set.res {
+			if r.Rejected() || r.Remove == nil {
+				t.Errorf("%s %s: rejected %v (%q), result %+v", set.label, name, r.Rejected(), r.ErrorText, r.Remove)
+				continue
+			}
+			kvWantRemove(t, set.label+" "+name, *r.Remove, true, false, set.want)
+		}
+	}
+	// Every Topic keeps exactly its keeper: the near-miss texts removed
+	// nothing.
+	n := int64(len(forms))
+	kvWantUsage(t, ctx, d, n, n, kvKeyBytes(slices.Collect(func(yield func(string) bool) {
+		for _, k := range keys {
+			if !yield(k) {
+				return
+			}
+		}
+	}))+n*kvValueBytes(keeper))
+
+	// --json read-back: the values a get prints, fed back to remove, remove
+	// exactly those and delete the Topic.
+	key := topicAddKey(t)
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, slices.Concat([]string{keeper}, stored)...))
+	items := testkit.TopicChainItems(d.TopicPages(t, ctx, kvGetReq(key), bot, 0, testkit.StatusSurfaceCLI))
+	if len(items) != 1+len(stored) {
+		t.Fatalf("read-back: %d values %q; want %d", len(items), items, 1+len(stored))
+	}
+	res := kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, topicRemoveReq(key, items...))
+	kvWantRemove(t, "read-back remove", res, true, true, testkit.TopicRemovedOutcomes(len(items)))
+	kvWantGone(t, ctx, d, key)
+}
+
+func TestTopicRemove_TablesReadAsDocumented(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	key := topicAddKey(t)
+	vals := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, vals...))
+
+	table := func(req testkit.TopicRequest) []string {
+		t.Helper()
+		out, err := testkit.RunCLITopicTable(ctx, d.CLI, req, kvBot(d))
+		if err != nil || out.ExitCode != 0 {
+			t.Fatalf("table: exit %d, err %v, stderr %q", out.ExitCode, err, out.Stderr)
+		}
+		var lines []string
+		for _, l := range strings.Split(strings.TrimSuffix(out.Stdout, "\n"), "\n") {
+			lines = append(lines, strings.Join(strings.Fields(l), " "))
+		}
+		return lines
+	}
+	wantTable := func(label string, got []string, want ...string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("%s:\n%q\nwant\n%q", label, got, want)
+		}
+	}
+	// One of three removed, one absent: found yes, deleted no.
+	wantTable("remove", table(topicRemoveReq(key, vals[0], topicRuntimeValue(t, testkit.TopicValuePrefixAbsent))),
+		"found: yes", "deleted: no", "POSITION OUTCOME", "0 "+core.TopicOutcomeRemoved, "1 "+core.TopicOutcomeNotPresent)
+	// The same call again: nothing left to remove, the Topic still found.
+	wantTable("repeat", table(topicRemoveReq(key, vals[0])),
+		"found: yes", "deleted: no", "POSITION OUTCOME", "0 "+core.TopicOutcomeNotPresent)
+	// The last two: the Topic is deleted.
+	wantTable("last values", table(topicRemoveReq(key, vals[1], vals[2])),
+		"found: yes", "deleted: yes", "POSITION OUTCOME", "0 "+core.TopicOutcomeRemoved, "1 "+core.TopicOutcomeRemoved)
+	// A Topic that is gone: found no, every position not present.
+	wantTable("gone", table(topicRemoveReq(key, vals[1])),
+		"found: no", "deleted: no", "POSITION OUTCOME", "0 "+core.TopicOutcomeNotPresent)
+
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, vals...))
+	wantTable("delete", table(topicDeleteReq(key)), "found: yes", "values removed: 3")
+	wantTable("delete again", table(topicDeleteReq(key)), "found: no", "values removed: 0")
+}
+
+func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	set := testkit.TopicKeyFoldSets[0]
+	other := topicAddKey(t)
+	v1, v2, otherValue := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(set.Members[0].Input, v1, v2))
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(other, otherValue))
+	keyBytes := int64(len(set.Members[0].Written)) + int64(len(other))
+	kvWantUsage(t, ctx, d, 2, 3, keyBytes+kvValueBytes(v1, v2, otherValue))
+
+	// One of two values: the Topic stays, and usage drops by that value.
+	res := kvRemoveOn(t, ctx, d, testkit.StatusSurfaceMCP, topicRemoveReq(set.Members[1].Input, v1))
+	kvWantRemove(t, "first value", res, true, false, testkit.TopicRemovedOutcomes(1))
+	kvRequireItems(t, "get", kvChain(t, ctx, d, kvGetReq(set.Members[2].Input), kvBot(d)), []string{v2})
+	kvWantUsage(t, ctx, d, 2, 2, keyBytes+kvValueBytes(v2, otherValue))
+
+	// The last value, through yet another member of the set: the Topic is
+	// deleted with it, and at once absent from get and list, under every key.
+	res = kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, topicRemoveReq(set.Members[2].Input, v2))
+	kvWantRemove(t, "last value", res, true, true, testkit.TopicRemovedOutcomes(1))
+	var inputs []string
+	for _, m := range set.Members {
+		inputs = append(inputs, m.Input)
+	}
+	kvWantGone(t, ctx, d, inputs...)
+	kvWantList(t, ctx, d, testkit.TopicListItem(other, nil, 1))
+	kvWantUsage(t, ctx, d, 1, 1, int64(len(other))+kvValueBytes(otherValue))
+
+	// Its former keys address nothing: a remove and a delete find no Topic.
+	for i, surface := range []string{testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI} {
+		kvWantRemove(t, "remove on a gone key", kvRemoveOn(t, ctx, d, surface, topicRemoveReq(set.Members[i].Input, v1)),
+			false, false, testkit.TopicNotPresentOutcomes(1))
+		if got := kvDeleteOn(t, ctx, d, surface, topicDeleteReq(set.Members[i].Input)); got.Found || got.ValuesRemoved != 0 {
+			t.Errorf("%s delete on a gone key: %+v; want not found, 0 values", surface, got)
+		}
+	}
+
+	// KV-3: created again under another casing, the Topic is new and that
+	// casing is its display key.
+	re := set.Members[2]
+	kvWantAdd(t, "re-create", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(re.Input, v1)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	pages := kvChain(t, ctx, d, kvGetReq(set.Members[0].Input), kvBot(d))
+	if g := pages[0].Get; g == nil || !g.Found || g.DisplayKey != re.Written {
+		t.Errorf("get after re-create: %+v; want the display key %q", g, re.Written)
+	}
+	kvRequireItems(t, "get after re-create", pages, []string{v1})
+	kvWantList(t, ctx, d, testkit.TopicListItem(other, nil, 1), testkit.TopicListItem(re.Written, nil, 1))
+	kvWantUsage(t, ctx, d, 2, 2, int64(len(other))+int64(len(re.Written))+kvValueBytes(otherValue, v1))
+}
+
+func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	set := testkit.TopicKeyFoldSets[0]
+	keep := topicAddKey(t)
+	vals := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird, topicRuntimeValue(t, testkit.TopicValuePrefixFourth)}
+	keepValue := topicRuntimeValue(t, testkit.TopicValuePrefixKept)
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(set.Members[0].Input, vals[:2]...))
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(set.Members[1].Input, vals[2:]...))
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keep, keepValue))
+	keepBytes := int64(len(keep)) + kvValueBytes(keepValue)
+	kvWantUsage(t, ctx, d, 2, 5, int64(len(set.Members[0].Written))+kvValueBytes(vals...)+keepBytes)
+
+	// Missing key: not found, nothing changes.
+	for _, surface := range []string{testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI} {
+		if got := kvDeleteOn(t, ctx, d, surface, topicDeleteReq(topicAddKey(t))); got.Found || got.ValuesRemoved != 0 {
+			t.Errorf("%s delete of a missing key: %+v; want not found", surface, got)
+		}
+	}
+	kvWantUsage(t, ctx, d, 2, 5, int64(len(set.Members[0].Written))+kvValueBytes(vals...)+keepBytes)
+
+	// Delete through another casing: every value reported, usage drops by
+	// the Topic's values and key bytes at once, and the Topic is gone.
+	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceMCP, topicDeleteReq(set.Members[3].Input)); !got.Found || got.ValuesRemoved != int64(len(vals)) {
+		t.Errorf("delete: %+v; want found, %d values removed", got, len(vals))
+	}
+	kvWantUsage(t, ctx, d, 1, 1, keepBytes)
+	var inputs []string
+	for _, m := range set.Members {
+		inputs = append(inputs, m.Input)
+	}
+	kvWantGone(t, ctx, d, inputs...)
+	kvWantList(t, ctx, d, testkit.TopicListItem(keep, nil, 1))
+
+	// A second delete, from the other surface, finds nothing.
+	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(set.Members[0].Input)); got.Found || got.ValuesRemoved != 0 {
+		t.Errorf("second delete: %+v; want not found", got)
+	}
+	// The other Topic is untouched and, deleted, leaves the owner at zero.
+	kvRequireItems(t, "kept Topic", kvChain(t, ctx, d, kvGetReq(keep), kvBot(d)), []string{keepValue})
+	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(keep)); !got.Found || got.ValuesRemoved != 1 {
+		t.Errorf("delete of the kept Topic: %+v", got)
+	}
+	kvWantUsage(t, ctx, d, 0, 0, 0)
+	kvWantList(t, ctx, d)
+}
