@@ -708,3 +708,415 @@ func TestTopicsStaging_CancelledCallAbandonsItsStageAtOnce(t *testing.T) {
 		t.Errorf("next add = (%+v, %v), want the freed key created with the value new", next, err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Reads beside a staged add (Part 7): get, list and owners never see a stage
+// that is not published, and never wait for it.
+// ---------------------------------------------------------------------------
+
+// stViewTS is what get, list and owners show of one owner and Topic.
+type stViewTS struct {
+	found  bool
+	values []string
+	rows   []core.TopicListRow
+	usage  core.TopicUsageResult
+	// owner is the owner's owners row, nil when the owner is not listed.
+	owner *core.TopicOwnerRow
+}
+
+// stFullTS asks for every row of a Topic in one page.
+func stFullTS() core.TopicPageParams {
+	return core.TopicPageParams{K: store.TopicRowBudget, KSupplied: true, MaxTotal: 2 * store.TopicRowBudget, MaxTotalSupplied: true}
+}
+
+// adminReadTS is the common request of admin reading owner's data.
+func (e *addEnvTO) adminReadTS(owner string) core.TopicRequest {
+	return core.TopicRequest{Caller: core.DeclareCaller(e.fx.secrets.admin.Reveal()), Owner: owner, OwnerSupplied: owner != ""}
+}
+
+// readCtxTS bounds a read: a read that waited on the held writer would run
+// out of it and fail.
+func readCtxTS() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
+}
+
+// getPageTS is one get page of owner's Topic key, a fresh call with pg or the
+// page pg's cursor names.
+func (e *addEnvTO) getPageTS(owner, key string, pg core.TopicPageParams) (core.TopicGetResult, error) {
+	ctx, cancel := readCtxTS()
+	defer cancel()
+	req := core.TopicGetRequest{TopicRequest: e.adminReadTS(owner), TopicPageParams: pg}
+	if pg.CursorSupplied {
+		req.Owner, req.OwnerSupplied = "", false
+	} else {
+		req.Key, req.KeySupplied = key, true
+	}
+	return core.TopicGet(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+}
+
+// listPageTS is one list page of owner's Topics.
+func (e *addEnvTO) listPageTS(owner string, pg core.TopicPageParams) (core.TopicListResult, error) {
+	ctx, cancel := readCtxTS()
+	defer cancel()
+	req := core.TopicListRequest{TopicRequest: e.adminReadTS(owner), TopicPageParams: pg}
+	if pg.CursorSupplied {
+		req.Owner, req.OwnerSupplied = "", false
+	}
+	return core.TopicList(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+}
+
+// ownersPageTS is one owners page.
+func (e *addEnvTO) ownersPageTS(pg core.TopicPageParams) (core.TopicOwnersResult, error) {
+	ctx, cancel := readCtxTS()
+	defer cancel()
+	req := core.TopicOwnersRequest{TopicRequest: e.adminReadTS(""), TopicPageParams: pg}
+	return core.TopicOwners(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+}
+
+// viewErrTS reads owner's Topic key through all three reads, each to its last
+// page, and reports the first error.
+func (e *addEnvTO) viewErrTS(owner, key string) (v stViewTS, err error) {
+	for pg := stFullTS(); ; {
+		res, err := e.getPageTS(owner, key, pg)
+		if err != nil {
+			return v, fmt.Errorf("get: %w", err)
+		}
+		v.found = res.Found
+		for _, r := range res.Results {
+			v.values = append(v.values, r.Value)
+		}
+		if !res.HasMore {
+			break
+		}
+		pg = core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true}
+	}
+	for pg, first := stFullTS(), true; ; {
+		res, err := e.listPageTS(owner, pg)
+		if err != nil {
+			return v, fmt.Errorf("list: %w", err)
+		}
+		if first {
+			v.usage = res.Usage
+		}
+		v.rows = append(v.rows, res.Results...)
+		if first = false; !res.HasMore {
+			break
+		}
+		pg = core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true}
+	}
+	for pg := stFullTS(); ; {
+		res, err := e.ownersPageTS(pg)
+		if err != nil {
+			return v, fmt.Errorf("owners: %w", err)
+		}
+		for i := range res.Results {
+			if res.Results[i].Owner == owner {
+				v.owner = &res.Results[i]
+			}
+		}
+		if !res.HasMore {
+			break
+		}
+		pg = core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true}
+	}
+	return v, nil
+}
+
+// viewTS is viewErrTS failing the test on an error.
+func (e *addEnvTO) viewTS(t *testing.T, owner, key string) stViewTS {
+	t.Helper()
+	v, err := e.viewErrTS(owner, key)
+	if err != nil {
+		t.Fatalf("reads beside a held stage: %v", err)
+	}
+	return v
+}
+
+// stringsTS is vals as strings.
+func stringsTS(vals [][]byte) []string {
+	out := make([]string, len(vals))
+	for i, v := range vals {
+		out[i] = string(v)
+	}
+	return out
+}
+
+// checkViewTS fails unless v is the view of an owner holding exactly the one
+// Topic key with the values want (none: the owner holds no Topic).
+func checkViewTS(t *testing.T, what string, v stViewTS, key string, want []string) {
+	t.Helper()
+	if len(want) == 0 {
+		if v.found || len(v.values) != 0 || len(v.rows) != 0 || v.usage.TopicsUsed != 0 || v.usage.ValuesUsed != 0 || v.usage.BytesUsed != 0 || v.owner != nil {
+			t.Errorf("%s: view = %+v, want nothing of the Topic in get, list, usage or owners", what, v)
+		}
+		return
+	}
+	if !v.found || !slices.Equal(v.values, want) {
+		t.Errorf("%s: get = (found %v, %d values), want found with the %d values in order", what, v.found, len(v.values), len(want))
+	}
+	if len(v.rows) != 1 || v.rows[0].Values != int64(len(want)) {
+		t.Errorf("%s: list rows = %+v, want one Topic of %d values", what, v.rows, len(want))
+	}
+	if v.usage.TopicsUsed != 1 || v.usage.ValuesUsed != int64(len(want)) {
+		t.Errorf("%s: list usage = %+v, want one Topic of %d values", what, v.usage, len(want))
+	}
+	if v.owner == nil || v.owner.Topics != 1 || v.owner.ValuesUsed != int64(len(want)) {
+		t.Errorf("%s: owners row = %+v, want one Topic of %d values", what, v.owner, len(want))
+	}
+}
+
+// stPausedExistingTS is stPausedOwnerTS for an owner whose Topic key already
+// holds seed (stored through core): the held add stages more values to it.
+func stPausedExistingTS(t *testing.T, e *addEnvTO, owner string, seed [][]byte) (key string, vals [][]byte, call *stCallTS, release func()) {
+	t.Helper()
+	key = testkit.TopicStoreKeys[0].Written
+	testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, []testkit.TopicCoreSeed{{Key: key, Values: seed}})
+	pause := testkit.SetTopicPause(t)
+	vals = testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
+	call = e.startTS(context.Background(), owner, key, vals)
+	e.waitHeldTS(t, owner, int64(len(seed)+len(vals)))
+	return key, vals, call, func() { testkit.ReleaseTopicPause(t, pause) }
+}
+
+// stSeedTS is n small seed values from index from up.
+func stSeedTS(from, n int) [][]byte {
+	var out [][]byte
+	for i := range n {
+		out = append(out, testkit.TopicAddValueOfSize(from+i, testkit.TopicStoreValueMinSize))
+	}
+	return out
+}
+
+// TestTopicsStaging_ReadsDoNotSeeAHeldNewTopicAndSeeItWholeAfterPublish:
+// while a staged add that creates its Topic is held with every value
+// written, get finds nothing, list and the usage in it hold nothing, and
+// owners does not list the owner (its first Topic), each read returning
+// within its deadline. Reads polled across the publish see either nothing or
+// all of the Topic, and after it every value is in call order.
+func TestTopicsStaging_ReadsDoNotSeeAHeldNewTopicAndSeeItWholeAfterPublish(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	owner, key, vals, call, release := stPausedTS(t, e, context.Background())
+	checkViewTS(t, "held", e.viewTS(t, owner, key), key, nil)
+	if call.finished() {
+		t.Fatalf("the call returned while held at its gate")
+	}
+
+	var mu sync.Mutex
+	var seen []stViewTS
+	var errs []error
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			v, err := e.viewErrTS(owner, key)
+			mu.Lock()
+			seen, errs = append(seen, v), append(errs, err)
+			mu.Unlock()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	release()
+	call.wait(t, "publish")
+	close(stop)
+	wg.Wait()
+
+	if call.err != nil || !call.res.Created {
+		t.Fatalf("staged add = (%+v, %v), want it created", call.res, call.err)
+	}
+	n := len(vals)
+	for i, v := range seen {
+		if errs[i] != nil {
+			t.Fatalf("a read beside the publish failed: %v", errs[i])
+		}
+		if c := len(v.values); c != 0 && c != n {
+			t.Fatalf("get saw %d of %d values, want none or all", c, n)
+		}
+		if len(v.rows) > 1 || (len(v.rows) == 1 && v.rows[0].Values != int64(n)) {
+			t.Fatalf("list saw %+v, want no Topic or one of %d values", v.rows, n)
+		}
+		if v.owner != nil && (v.owner.Topics != 1 || v.owner.ValuesUsed != int64(n)) {
+			t.Fatalf("owners saw %+v, want no row or one Topic of %d values", v.owner, n)
+		}
+	}
+	checkViewTS(t, "after the publish", e.viewTS(t, owner, key), key, stringsTS(vals))
+}
+
+// TestTopicsStaging_ReadsOfAnExistingTopicSeeOnlyPublishedValuesWhileHeld:
+// a staged add to a Topic that already holds values leaves get at the
+// published values and list's count, usage and owners' row unchanged while
+// held; after the publish get has the old values then the new in call order
+// and the counts cover them all.
+func TestTopicsStaging_ReadsOfAnExistingTopicSeeOnlyPublishedValuesWhileHeld(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	owner := distinctPosterTE(t)
+	seed := stSeedTS(0, 2)
+	key, vals, call, release := stPausedExistingTS(t, e, owner, seed)
+	checkViewTS(t, "held", e.viewTS(t, owner, key), key, stringsTS(seed))
+	release()
+	call.wait(t, "publish")
+	if call.err != nil || call.res.Created {
+		t.Fatalf("staged add = (%+v, %v), want it into the existing Topic", call.res, call.err)
+	}
+	checkViewTS(t, "after the publish", e.viewTS(t, owner, key), key, append(stringsTS(seed), stringsTS(vals)...))
+}
+
+// stWalkListTS reads list pages from first (k=1) to the last, calling
+// between after each page that has more, and returns the Topics read in order.
+func stWalkListTS(t *testing.T, e *addEnvTO, owner string, between func(page int)) []string {
+	t.Helper()
+	var keys []string
+	pg := core.TopicPageParams{K: 1, KSupplied: true}
+	for page := 1; page <= 2*len(testkit.TopicReadOrderKeys)+2; page++ {
+		res, err := e.listPageTS(owner, pg)
+		if err != nil {
+			t.Fatalf("list page %d: %v", page, err)
+		}
+		for _, r := range res.Results {
+			keys = append(keys, r.DisplayKey)
+		}
+		if !res.HasMore {
+			return keys
+		}
+		if between != nil {
+			between(page)
+		}
+		pg = core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true}
+	}
+	t.Fatalf("the list chain does not end")
+	return nil
+}
+
+// TestTopicsStaging_ListChainAcrossAPublish: a list chain begun while a
+// staged add to a new Topic is held reads every Topic that existed exactly
+// once, in read order, across the publish. The staged Topic reads once when
+// its place in the order is after the cursor the publish found, and not at
+// all when it is before: its page was read before it was published.
+func TestTopicsStaging_ListChainAcrossAPublish(t *testing.T) {
+	staged := testkit.TopicStoreKeys[0].Written
+	for _, tc := range []struct {
+		name string
+		// publishAfter is the page after which the stage publishes.
+		publishAfter int
+		want         []string
+	}{
+		{"staged Topic after the cursor", 1, []string{
+			testkit.TopicReadOrderKeys[0].Written, testkit.TopicReadOrderKeys[1].Written, staged,
+			testkit.TopicReadOrderKeys[2].Written, testkit.TopicReadOrderKeys[3].Written}},
+		{"staged Topic before the cursor", 3, []string{
+			testkit.TopicReadOrderKeys[0].Written, testkit.TopicReadOrderKeys[1].Written,
+			testkit.TopicReadOrderKeys[2].Written, testkit.TopicReadOrderKeys[3].Written}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			owner := distinctPosterTE(t)
+			var seeds []testkit.TopicCoreSeed
+			for i, k := range testkit.TopicReadOrderKeyWritten() {
+				seeds = append(seeds, testkit.TopicCoreSeed{Key: k, Values: stSeedTS(i, 1)})
+			}
+			testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, seeds)
+			pause := testkit.SetTopicPause(t)
+			vals := testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
+			call := e.startTS(context.Background(), owner, staged, vals)
+			e.waitHeldTS(t, owner, int64(len(seeds)+len(vals)))
+
+			got := stWalkListTS(t, e, owner, func(page int) {
+				if page == tc.publishAfter {
+					testkit.ReleaseTopicPause(t, pause)
+					call.wait(t, "publish")
+				}
+			})
+			if call.err != nil || !call.res.Created {
+				t.Fatalf("staged add = (%+v, %v), want it created", call.res, call.err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("chain read %q, want %q", got, tc.want)
+			}
+			if rows := e.viewTS(t, owner, staged).rows; len(rows) != len(seeds)+1 {
+				t.Errorf("a fresh list after the publish holds %d Topics, want %d", len(rows), len(seeds)+1)
+			}
+		})
+	}
+}
+
+// TestTopicsStaging_GetChainAcrossAPublish: a get chain begun on a Topic
+// while a staged add to it is held reads the values it held exactly once and
+// in order, then the staged values in call order, as the publish put them
+// after the cursor.
+func TestTopicsStaging_GetChainAcrossAPublish(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	owner := distinctPosterTE(t)
+	seed := stSeedTS(0, 2)
+	key, vals, call, release := stPausedExistingTS(t, e, owner, seed)
+
+	var got []string
+	pg := stFullTS()
+	pg.K = 1
+	for page := 1; ; page++ {
+		res, err := e.getPageTS(owner, key, pg)
+		if err != nil {
+			t.Fatalf("get page %d: %v", page, err)
+		}
+		for _, r := range res.Results {
+			got = append(got, r.Value)
+		}
+		if !res.HasMore {
+			break
+		}
+		if page == 1 {
+			release()
+			call.wait(t, "publish")
+		}
+		pg = core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true}
+	}
+	if call.err != nil || call.res.Created {
+		t.Fatalf("staged add = (%+v, %v), want it into the existing Topic", call.res, call.err)
+	}
+	if want := append(stringsTS(seed), stringsTS(vals)...); !slices.Equal(got, want) {
+		t.Errorf("chain read %d values, want the %d published in order, each once", len(got), len(want))
+	}
+}
+
+// TestTopicsStaging_AbandonedStageIsAbsentFromReads: once the held stage's
+// lease expires and the owner's next write (a value into another Topic)
+// abandons it, get, list and owners show only that write, and still only that
+// after the holder is released and fails.
+func TestTopicsStaging_AbandonedStageIsAbsentFromReads(t *testing.T) {
+	e, clock := stEnvTS(t, 0)
+	owner, key, _, call, release := stPausedTS(t, e, context.Background())
+	clock.Step(e.fx.h.Store.TopicLeasePeriod())
+
+	otherKey := testkit.TopicStoreKeys[1].Written
+	extra := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+3)
+	ctx, cancel := readCtxTS()
+	defer cancel()
+	if res, err := core.TopicAdd(ctx, e.fx.h.Store, e.adminReqTO(owner, otherKey, extra...), core.WithTopicDeployment(e.d)); err != nil || !res.Created {
+		t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and run", res, err)
+	}
+	if got := stagesTS(t, e, store.TopicStageAbandoned); got != 1 {
+		t.Fatalf("abandoned stages = %d, want 1", got)
+	}
+	check := func(what string) {
+		t.Helper()
+		v := e.viewTS(t, owner, key)
+		if v.found || len(v.values) != 0 {
+			t.Errorf("%s: get of the stage's Topic = (found %v, %d values), want not found", what, v.found, len(v.values))
+		}
+		if len(v.rows) != 1 || v.rows[0].DisplayKey != otherKey || v.rows[0].Values != 1 || v.usage.TopicsUsed != 1 || v.usage.ValuesUsed != 1 {
+			t.Errorf("%s: list = %+v with usage %+v, want only the written Topic of one value", what, v.rows, v.usage)
+		}
+		if v.owner == nil || v.owner.Topics != 1 || v.owner.ValuesUsed != 1 {
+			t.Errorf("%s: owners row = %+v, want one Topic of one value", what, v.owner)
+		}
+	}
+	check("abandoned, holder held")
+	release()
+	call.wait(t, "the holder")
+	assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
+	check("abandoned, holder failed")
+}

@@ -135,3 +135,130 @@ var topicAddDescription = "Add values to one of the caller's Topics, named by ke
 	"with no time limit, while reads never wait. Smaller adds do not.\n\n" +
 	"Topics are private to their owner and readable by admin. " +
 	"Topics are unrelated to the topic_summary field of message search results."
+
+// topicPageRules is the paging paragraph get, list and owners share: the
+// defaults and bounds of k and max_total, the flags, the cursor and the
+// two continuation flags.
+var topicPageRules = "Paging: a page holds at most k results; k defaults to " + strconv.Itoa(DefaultK) +
+	" and must be at most " + strconv.Itoa(MaxK) + ". " +
+	"max_total (--max-total) caps the results of a whole chain and defaults to no cap, so a default chain " +
+	"delivers everything. has_more says another page follows and cursor continues the chain; " +
+	"more_beyond_budget says max_total ended the chain with more results left. " +
+	"The cursor works on the CLI (--cursor) and over MCP alike and is bound to the caller it was issued to: " +
+	"pass it alone, with no other parameter except --json, --state-dir and the caller flags " +
+	"(\"" + TopicTextCursorInvalid + "\" refuses any cursor that cannot continue this call)."
+
+// topicReadRefusals is the refusal list shared by get and list (owners has
+// its own): tiers 2 to 4, then the paging checks, in tier order.
+var topicReadRefusals = "\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity, " +
+	"or presented an admin's cursor); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave neither owner nor cursor); " +
+	"then, with a cursor, \"" + topicTextCursorExclusivePrefix + "<names>\" and \"" +
+	TopicTextCursorInvalid + "\"; without one, in parameter order, "
+
+// topicReadClosing ends every read description: privacy and the unrelated
+// topic_summary field.
+const topicReadClosing = "Topics are private to their owner and readable by admin. " +
+	"Topics are unrelated to the topic_summary field of message search results."
+
+// TopicGetShort is `recall topic get`'s one-line summary.
+const TopicGetShort = "Read a Topic's values back, in order"
+
+// TopicGetDescription is the get operation's description: the
+// recall_topic_get tool description and `recall topic get`'s long help.
+// TopicGetDescription returns the description above. It is built once, at
+// package initialisation, from the figures it quotes (DefaultK and MaxK); an
+// accessor so no caller can reassign it.
+func TopicGetDescription() string { return topicGetDescription }
+
+var topicGetDescription = "Read one of the caller's Topics back: its display key, its aliases and every value, " +
+	"byte for byte, in the order the values were added, one page at a time. An admin call reads the one bot it names.\n\n" +
+	"Parameters, in order:\n" +
+	"- key (the first argument): required without a cursor. Any key of the Topic, in any case.\n" +
+	"- k (--k): page size. Default " + strconv.Itoa(DefaultK) + ", at most " + strconv.Itoa(MaxK) + ".\n" +
+	"- max_total (--max-total): the most values the whole chain delivers. Default: no cap.\n" +
+	"- cursor (--cursor): continues a chain. Exclusive with key, k, max_total, owner and intent.\n" +
+	"- owner (--owner): admin only, and then required unless a cursor is given: the bot whose Topic to read, " +
+	"a poster ID such as work:U0EXAMPLE01. A cursor an admin was given already names it. No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	topicPageRules + "\n\n" +
+	topicValueInputRules + "\n\n" +
+	"Result: {\"found\", \"display_key\", \"aliases\", \"results\": [{\"value\"}], \"has_more\", " +
+	"\"more_beyond_budget\", \"cursor\"}. display_key and aliases are on every page, as read at that page. " +
+	"A key that names no Topic gives found false, no display_key or aliases, no results and no cursor, not an error. " +
+	"Values are exact: with --json the CLI prints exactly this object, and --json is the way to read values back " +
+	"to remove them. Otherwise it prints the display key, the aliases, a VALUE table of Go-quoted values " +
+	"and the paging lines.\n\n" +
+	"Refusals, earliest first: " + topicReadRefusals +
+	"\"" + TopicTextKeyRequired + "\", \"" + TopicTextKeyEmpty + "\", \"" + TopicTextKeyInvalidUTF8 + "\", \"" +
+	TopicTextKeyControlOrFormat + "\" (the key), \"k: must be >= 1 (got <n>)\", \"k: must be <= " +
+	strconv.Itoa(MaxK) + " (got <n>)\", \"max_total: must be >= 1 (got <n>)\", \"" +
+	TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID). No refusal repeats what was submitted.\n\n" +
+	topicReadClosing
+
+// TopicListShort is `recall topic list`'s one-line summary.
+const TopicListShort = "List a bot's Topics with their value counts"
+
+// TopicListDescription is the list operation's description: the
+// recall_topic_list tool description and `recall topic list`'s long help.
+// TopicListDescription returns the description above. It is built once, at
+// package initialisation, from the figures it quotes (DefaultK and MaxK); an
+// accessor so no caller can reassign it.
+func TopicListDescription() string { return topicListDescription }
+
+var topicListDescription = "List the caller's Topics sorted by folded display key (Unicode code-point order), " +
+	"each with its aliases and its number of values, one page at a time, with the caller's usage on every page. " +
+	"An admin call lists the one bot it names.\n\n" +
+	"Parameters, in order (all optional except as noted):\n" +
+	"- k (--k): page size. Default " + strconv.Itoa(DefaultK) + ", at most " + strconv.Itoa(MaxK) + ".\n" +
+	"- max_total (--max-total): the most Topics the whole chain delivers. Default: no cap.\n" +
+	"- cursor (--cursor): continues a chain. Exclusive with k, max_total, owner and intent.\n" +
+	"- owner (--owner): admin only, and then required unless a cursor is given: the bot whose Topics to list, " +
+	"a poster ID such as work:U0EXAMPLE01, which need not be known to recall (an unknown bot lists no Topics). No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	topicPageRules + "\n\n" +
+	topicValueInputRules + "\n\n" +
+	"Result: {\"results\": [{\"display_key\", \"aliases\", \"values\"}], \"usage\", \"has_more\", " +
+	"\"more_beyond_budget\", \"cursor\"}. usage is the object recall_topic_usage returns, read with the page. " +
+	"With --json the CLI prints exactly this object; otherwise a table with columns DISPLAY KEY, ALIASES and VALUES, " +
+	"a usage line and the paging lines. Use --json when reading keys back to act on them.\n\n" +
+	"Refusals, earliest first: " + topicReadRefusals +
+	"\"k: must be >= 1 (got <n>)\", \"k: must be <= " + strconv.Itoa(MaxK) + " (got <n>)\", " +
+	"\"max_total: must be >= 1 (got <n>)\", \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID). " +
+	"No refusal repeats what was submitted.\n\n" +
+	topicReadClosing
+
+// TopicOwnersShort is `recall topic owners`'s one-line summary.
+const TopicOwnersShort = "List the bots that own Topics (admin only)"
+
+// TopicOwnersDescription is the owners operation's description: the
+// recall_topic_owners tool description and `recall topic owners`'s long help.
+// TopicOwnersDescription returns the description above. It is built once, at
+// package initialisation, from the figures it quotes (DefaultK and MaxK); an
+// accessor so no caller can reassign it.
+func TopicOwnersDescription() string { return topicOwnersDescription }
+
+var topicOwnersDescription = "Admin only. List every bot that owns at least one Topic, sorted by identity, " +
+	"each with its Topic, value and byte counts, one page at a time. It takes no owner.\n\n" +
+	"Parameters, in order (all optional):\n" +
+	"- k (--k): page size. Default " + strconv.Itoa(DefaultK) + ", at most " + strconv.Itoa(MaxK) + ".\n" +
+	"- max_total (--max-total): the most owners the whole chain delivers. Default: no cap.\n" +
+	"- cursor (--cursor): continues a chain. Exclusive with k, max_total, owner and intent.\n" +
+	"- owner (--owner): not accepted; an admin that supplies it is refused.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	topicPageRules + "\n\n" +
+	topicValueInputRules + "\n\n" +
+	"Result: {\"results\": [{\"owner\", \"topics\", \"values_used\", \"bytes_used\"}], \"has_more\", " +
+	"\"more_beyond_budget\", \"cursor\"}. With --json the CLI prints exactly this object; otherwise a table " +
+	"with columns OWNER, TOPICS, VALUES and BYTES and the paging lines.\n\n" +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (any non-admin call, with or without a cursor); " +
+	"then, with a cursor, \"" + topicTextCursorExclusivePrefix + "<names>\" and \"" +
+	TopicTextCursorInvalid + "\"; without one, in parameter order, \"k: must be >= 1 (got <n>)\", \"k: must be <= " +
+	strconv.Itoa(MaxK) + " (got <n>)\", \"max_total: must be >= 1 (got <n>)\", \"" + TopicTextOwnerNotAccepted +
+	"\". No refusal repeats what was submitted.\n\n" +
+	topicReadClosing

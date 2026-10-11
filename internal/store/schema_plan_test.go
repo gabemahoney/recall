@@ -695,6 +695,22 @@ var topicStorePlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
 	{"abandoned add: record the staged Topic deleted", "Epic 6a", deleteStagedTopicSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	// The page reads (Epic 7: topic_read.go): the production statements,
+	// each owner-scoped but the owners keyset (the one cross-owner read).
+	{"read: a live Topic by owner-local number", "Epic 7", findLiveTopicByNumberSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=? AND topic_number=?)"}}},
+	{"read: a live Topic by folded key", "Epic 7", findLiveTopicNumberByKeySQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"read: a Topic's keys in key order", "Epic 7", readTopicKeysSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}, ordered: true}},
+	{"read: a Topic's live values after a position", "Epic 7", topicGetValuesSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
+	{"read: an owner's live Topics after a folded display key", "Epic 7", topicListSQL,
+		topicPlanWant{uses: []string{"topic_keys_display (owner_id=? AND folded>?)"}, ordered: true}},
+	{"read: a listed Topic's aliases", "Epic 7", topicListAliasesSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=? AND place>?)"}, ordered: true}},
+	{"read: owners with a live Topic after an identity", "Epic 7", topicOwnersSQL,
+		topicPlanWant{uses: []string{"topic_owners_with_topics (owner>?)"}, ordered: true}},
 	// Test support (a read-only reader of testkit/topic_state.go, never a
 	// production path): any unexpired lease, by the sweep's expiry index.
 	{"test support: any unexpired lease", "Epic 6a", anyUnexpiredTopicLeaseSQL,

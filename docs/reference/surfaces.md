@@ -4213,7 +4213,7 @@ recall_poster_list: cursor: cursor: issued by a different operation; re-issue th
 ```
 
 Every query cursor, whenever it was issued, resumes on `recall query` and
-`recall_query`. No cursor carries visibility or caller identity.
+`recall_query`. No message cursor carries visibility or caller identity.
 
 ### Cursors while the embedder is down
 

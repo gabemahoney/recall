@@ -18,14 +18,15 @@ never consults (§4), the usage read (§5), the shared descriptions
 (§6), the CLI binding (§7), the MCP binding (§8) and staged writes and
 the owner lease (§9), storage and isolation (§10), liveness (§11), the
 key pipeline and the Unicode freeze (§12), the row budget (§13), the read
-bounds and the hash index (§14), batch spacing (§15) and how it is verified
-(§16). Each section covers one concern. The embedder gate is documented in
+bounds and the hash index (§14), batch spacing (§15), how it is verified
+(§16) and the reads and Topic cursors (§17). Each section covers one concern. The embedder gate is documented in
 the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_staged.go`), `internal/store` (`topic_read.go`,
+`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `cursor.go`'s Topic
+cursors), `internal/store` (`topic_read.go`,
 `topic_add.go`, `topic_lease.go`, `topic_live.go`, `topic_owner.go`,
 `topic_lookup.go`, `topic_txrecord.go`, `topic_spacing.go`), `internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
@@ -1029,13 +1030,17 @@ its sleep seam, which a test replaces beside the clock.
   distinctness, key resolution by folded form and owner scoping; the usage
   result's shape and limits, an owner reading only its own figures, an unknown owner
   reading as zeros, `intent` having no effect, message availability
-  never refusing usage, and the state-directory form reading only.
+  never refusing usage, and the state-directory form reading only; and get, list and
+  owners (page shapes, order, paging and budget, cursor chains, the encoder's
+  literal text).
 - **`internal/core/topics_describe_test.go`**: the descriptions and
   group help.
 - **`internal/core/topics_input_test.go`**, **`topics_input_internal_test.go`**:
   the value accumulator, which both surfaces feed: chunk splits and whole
   items give the same facts, positions and the per-call limit counted to the
   true total, and nothing retained past the limit.
+- **`internal/core/cursor_test.go`**: each Topic cursor's round trip, every other
+  decoder refusing it, the binding rules and the unchanged message cursors.
 - **`internal/core/topics_staging_test.go`**: the staged add in core: the
   threshold being invisible, refusals under the lease, a paused stage that
   reads never wait for, the owner's other write waiting while another owner
@@ -1043,7 +1048,10 @@ its sleep seam, which a test replaces beside the clock.
   releasing the lease at once.
 - **`internal/store/topics_test.go`**, **`topic_lease_test.go`**,
   **`topic_live_test.go`**: the store's staging, publish and lease primitives,
-  waiting, abandonment and the clock rules, and the liveness of staged rows.
+  waiting, abandonment and the clock rules, and the liveness of staged rows;
+  `topics_test.go` also holds the get, list and owners page reads (keysets, the
+  extra row, owner scoping, staged rows invisible) and
+  `schema_plan_test.go` their plans.
 - **`internal/store/topic_read_test.go`**: owner scoping, the usage
   statement's plan, the one snapshot, the read-only form against an
   absent, pre-015 and unreadable database, and that errors never hold
@@ -1116,6 +1124,9 @@ its sleep seam, which a test replaces beside the clock.
   **`mcp_stdio_test.go`** and **`secrets_never_exposed_test.go`**: the
   Topic rows of the rejection records, the bridge's no-declaration
   refusal row, the stdio dispatch and the never-exposed sweep.
+- **`testkit/topic_read_order_test.go`**: the read-order keys fold to their
+  stated order and agree with the key pipeline, and the owner identities are
+  well formed, distinct and bytewise ordered.
 - **`testkit/topicrunner_test.go`**: the Topic runners' MCP argument
   mapping and the cross-surface equivalence check.
 - **`testkit/topic_launch.go`**: every Topic process testkit launches writes
@@ -1125,3 +1136,134 @@ its sleep seam, which a test replaces beside the clock.
 Usage figures are set in tests by `testkit`'s usage-only owner seed
 (`testkit/topic_usage_seed.go`), which writes an owner record's
 counters directly.
+
+## 17. Reads and Topic cursors
+
+get, list and owners are the Topic reads; the caller contract (parameters,
+result shapes, refusal texts) is in [surfaces.md](../reference/surfaces.md)
+and is not restated here. Their code is `internal/core/topics_read.go`, the
+page reads in `internal/store/topic_read.go` and the cursor codecs in
+`internal/core/cursor.go`; each file's header states its part at code level.
+
+### The binding
+
+Topic cursors are the one place the cursor codec carries caller identity;
+every other operation's payload still carries none
+([read-path-visibility.md](read-path-visibility.md) §11 is about the message
+cursors and is unchanged). A Topic cursor is bound to the caller the call was
+answered for: an owner's cursor holds that owner's identity; an admin's holds
+a fixed admin marker, which is a flag and never the admin secret or any
+declaration text, and on get and list the target owner admin named. An owners
+cursor holds the marker and no target, because owners is admin only and has no
+target. The tags are `topic_get`, `topic_list` and `topic_owners`, each with
+its own decode entry point, and a decoder refuses every other operation's
+token.
+
+A presented cursor is usable only when its binding fits the presenter: an
+owner continues only a cursor bound to its own identity (compared bytewise),
+admin only one that carries the marker. A cursor never widens or changes who
+the call acts for. The acting owner of a chain is the one its binding names,
+and owner scoping is applied again on every page, from the classified caller
+or admin's target, never from the position.
+
+### What a payload holds
+
+A payload holds the binding, the resolved `k` and `max_total`, the delivered
+count and one position, and the position is the caller's own data: the
+owner-local Topic number and last value position (get), the last folded display
+key (list), the last owner identity (owners). It never holds an internal row
+ID, value number, internal owner number, key version, stage, phase number, global
+counter or request ID. So a token read or altered on its way reveals only what its bearer
+already holds, and a position is meaningful only inside the owner it is bound
+to.
+
+### One invalid-cursor text
+
+Every unusable cursor gets one text, byte for byte, on both surfaces: an empty
+or malformed token, a wrong version, an inconsistent payload (a `k` or budget out
+of range, a delivered count past the budget, a binding that does not fit its
+operation), another operation's tag, another bot's cursor, and a bot-issued or
+malformed cursor presented by admin. The text names no cause and holds no part
+of the token, so the refusal of a cursor cannot tell its presenter whether
+another owner exists, holds Topics or issued it. Admin presenting a bot's cursor
+gets this text and never the missing-owner refusal; a cursor, an empty one
+included, stands in for the target.
+
+The one exception is tier 4. A non-admin presenting a well-formed cursor that
+carries the admin marker, of any Topic tag, gets `admin caller required`, as it
+would for supplying `owner`: the marker says the cursor was issued to admin, and
+the refusal says what the call lacks, not who issued it. A malformed token is
+not recognized as admin-marked, so it gets the invalid-cursor text. The check
+runs before cursor exclusivity, so fresh parameters beside such a cursor do not
+change it.
+
+### Keysets
+
+Each read pages strictly after a position, never by offset, so a chain neither
+repeats nor skips what is present throughout it. Each uses an index the schema
+already holds (the plan tests pin them):
+
+- get follows the Topic by its owner-local number, then its values by position.
+  Display key and aliases are re-read on every page, as they stand at that page,
+  and a Topic no longer live reads as not found. A chain reads no value through
+  a merge.
+- list follows the folded display key, bytewise, which is code-point order. A
+  Topic deleted and re-created under the same folded display key keeps its place
+  in a chain.
+- owners follows the owner identity, bytewise, over owners with at least one live
+  Topic. Bytewise is not numeric: native IDs that differ only in a decimal suffix
+  order as text.
+
+owners is deliberately the one read that crosses owners: it lists every owner
+that has a live Topic with its counts, to admin alone, and returns no key or
+value. It is the only read without an owner in its statement.
+
+### One snapshot per page
+
+Each page is read in one read-only transaction, which returns everything the
+page needs: the Topic with its keys and values, the list rows with the owner's
+usage, the owner rows. Display key, aliases, values and usage on a page are
+therefore from one database state, and a write that commits meanwhile shows on
+the next page or not at all. A read takes no lease and never waits for one: a
+staged add's Topics and values are not live until its publish (§9, §11), so
+they appear in no page before it.
+
+### Liveness
+
+The get and list statements decide liveness through the shared forms (§11), the
+Topic form for Topics and the set form for values, never their own predicate. A
+staged, removed, collapsed or deleted row is invisible to a read for the same
+reason it is invisible to a count.
+
+The owners read is the exception. It decides liveness from the owner record's
+live-Topic counter (`topics_used > 0`) through the partial index
+`topic_owners_with_topics`. The counter changes only in visible commits, so a
+staged write leaves it untouched and stays invisible to owners as to the others.
+
+### The budget rule
+
+A page holds at most the lesser of `k` and the budget still left
+(`max_total` less the delivered count), and the default budget is the largest
+signed 64-bit integer, so arithmetic never overflows and a default chain
+delivers everything. Each read takes one row more than its limit to learn
+whether items remain. `has_more` is true when items remain and the budget
+allows another page; `more_beyond_budget` is true when items remain and the
+budget is spent. A Topic cursor whose delivered count equals its `max_total` is
+consistent and answers an empty final page: it reads with a limit of zero, which
+still reports whether items remain after its position. This is Topic cursors
+only; message cursors keep their stricter rule.
+
+### The encoder
+
+A get result carries value text that must read back byte for byte, so Topic
+results are encoded by `core.EncodeTopicResult` without HTML escaping: `<`, `>`
+and `&` are written as they are. Only what JSON requires, and U+2028 and U+2029,
+is escaped, all losslessly. The MCP text and the CLI's `--json` bytes are the same
+encoding, the CLI's with one added newline.
+
+### Not here
+
+No read follows a merge: a merged-away Topic is not read through its survivor.
+The get keyset is built so that reading through a merge changes neither the
+cursor nor the key. Reads write no query-log row and never consult the
+message availability gate, the ingest gate or the embedder.

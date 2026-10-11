@@ -1195,6 +1195,18 @@ repeat them.
   bound. A caller that already sets the variable keeps its own file
   (`TopicTxLogPath` finds it). `testkit.StartStatusDeployment` honours
   `MatrixOptions.TopicsConfig` as `StartVisibilityMatrix` does.
+- **Read tests take their order and identities from the read-order
+  fixtures** in `testkit/topics_fixture.go` ([topics.md §17](../architecture/topics.md#17-reads-and-topic-cursors)
+  gives the design). `TopicReadOrderKeys` (and `TopicReadOrderKeyWritten`
+  for a call through core) are keys whose folded order differs from their
+  written order, the order list reads them; `TopicOwnerIdentityOf` and
+  `TopicOwnerIdentities(n)` build distinct well-formed owner identities in
+  the bytewise order owners reads them (from n = 10 that differs from index
+  order). `TopicGetResultKeys`, `TopicListResultKeys`, `TopicOwnersResultKeys`
+  and their row lists give each result's JSON keys in order, and
+  `TopicMarkupKey` and `TopicMarkupValue` give the `<`, `>` and `&` text for
+  the encoder's literal-text rule. Their literals are in
+  `AllTopicFixtureLiterals`.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).

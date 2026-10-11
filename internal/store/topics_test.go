@@ -3747,3 +3747,491 @@ func TestTopicLeaseCheck_AnotherOwnersLeaseNeverAffectsAnAdd(t *testing.T) {
 		t.Errorf("owner B's lease no longer confirms: %v", err)
 	}
 }
+
+// ---------------------------------------------------------------------
+// The page reads (Epic 7: ReadTopicGet, ReadTopicList, ReadTopicOwners and
+// their state-directory forms; topic_read.go). Helpers are tq-prefixed.
+// ---------------------------------------------------------------------
+
+// The shapes the read tests walk: values in a long Topic, the page size
+// that leaves a remainder, and how many owners the owners walk seeds.
+const (
+	tqLongTopicValues = 5
+	tqRemainderLimit  = 2
+	tqOwnerCount      = 5
+)
+
+// tqSeedReadOrder seeds the read-order Topics of owner, the last in read
+// order first so Topic numbers run opposite to the read order, Topic i
+// holding i+1 values.
+func tqSeedReadOrder(t *testing.T, s *store.Store, owner string) {
+	t.Helper()
+	for i := len(testkit.TopicReadOrderKeys) - 1; i >= 0; i-- {
+		tpDistinct(t, s, owner, testkit.TopicReadOrderKeys[i], i+1)
+	}
+}
+
+// tqDeleteTopic records the Topic of key as deleted as the delete pass
+// leaves it: state deleted, its key rows freed, its counts out of the
+// owner's usage.
+func tqDeleteTopic(t *testing.T, s *store.Store, owner string, key store.TopicSeedKey) {
+	t.Helper()
+	db, id := s.DB(), tpTopicID(t, s, owner, key)
+	if _, err := db.Exec(`UPDATE topic_owners SET topics_used = topics_used - 1,
+		   values_used = values_used - (SELECT live_values FROM topics WHERE topic_id = ?1),
+		   bytes_used = bytes_used - (SELECT live_bytes FROM topics WHERE topic_id = ?1) WHERE owner = ?2`, id, owner); err != nil {
+		t.Fatalf("adjust usage: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE topics SET state = 'deleted' WHERE topic_id = ?`, id); err != nil {
+		t.Fatalf("delete Topic: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM topic_keys WHERE topic_id = ?`, id); err != nil {
+		t.Fatalf("free keys: %v", err)
+	}
+}
+
+// tqGetAll walks a get across pages of limit values from the first, with the
+// position the previous page ended at, and returns the values in order and
+// the number of pages.
+func tqGetAll(t *testing.T, s *store.Store, q store.TopicGetQuery, limit int64) (vals [][]byte, pages int) {
+	t.Helper()
+	q.AfterPosition, q.Limit = -1, limit
+	for {
+		page, err := s.ReadTopicGet(context.Background(), q)
+		if err != nil || !page.Found {
+			t.Fatalf("get: found %v, err %v", page.Found, err)
+		}
+		pages++
+		for _, v := range page.Values {
+			vals = append(vals, v.Bytes)
+			q.AfterPosition = v.Position
+		}
+		if !page.More {
+			return vals, pages
+		}
+		if len(page.Values) == 0 {
+			t.Fatalf("a page with no values reports more")
+		}
+	}
+}
+
+// tqListAll walks a list across pages of limit Topics from the first and
+// returns every row in order.
+func tqListAll(t *testing.T, s *store.Store, owner string, limit int64) []store.TopicListRow {
+	t.Helper()
+	var out []store.TopicListRow
+	q := store.TopicListQuery{Owner: owner, Limit: limit}
+	for {
+		page, err := s.ReadTopicList(context.Background(), q)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		out = append(out, page.Topics...)
+		if !page.More {
+			return out
+		}
+		q.AfterKey = page.Topics[len(page.Topics)-1].FoldedKey
+	}
+}
+
+// tqWrittenKeys is the display keys of rows.
+func tqWrittenKeys(rows []store.TopicListRow) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.DisplayKey
+	}
+	return out
+}
+
+func tqOwnersAll(t *testing.T, s *store.Store, limit int64) []store.TopicOwnerRow {
+	t.Helper()
+	var out []store.TopicOwnerRow
+	q := store.TopicOwnersQuery{Limit: limit}
+	for {
+		page, err := s.ReadTopicOwners(context.Background(), q)
+		if err != nil {
+			t.Fatalf("owners: %v", err)
+		}
+		out = append(out, page.Owners...)
+		if !page.More {
+			return out
+		}
+		q.AfterOwner = page.Owners[len(page.Owners)-1].Owner
+	}
+}
+
+// TestTopicRead_GetKeysetByNumberAndKey: a get walks a Topic's values in
+// position order, k at a time from a position, by number or by folded key; a
+// number the owner does not hold is not found; a limit of zero still reports
+// whether values follow.
+func TestTopicRead_GetKeysetByNumberAndKey(t *testing.T) {
+	s := tpOpen(t)
+	ctx := context.Background()
+	want := testkit.TopicStoreValues(tqLongTopicValues, testkit.TopicStoreValueMinSize)
+	tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(want))
+	number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id = ?`, tpTopicID(t, s, tpOwnerA, tpKeyOne))
+
+	byNumber := store.TopicGetQuery{Owner: tpOwnerA, ByNumber: true, TopicNumber: number}
+	byKey := store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded}
+	for name, q := range map[string]store.TopicGetQuery{"by number": byNumber, "by folded key": byKey} {
+		for _, limit := range []int64{1, tqRemainderLimit, tqLongTopicValues, tqLongTopicValues + 1} {
+			got, pages := tqGetAll(t, s, q, limit)
+			if !slices.EqualFunc(got, want, slices.Equal[[]byte]) {
+				t.Errorf("%s, limit %d: values differ from the seeded order", name, limit)
+			}
+			if wantPages := (tqLongTopicValues + int(limit) - 1) / int(limit); pages != wantPages {
+				t.Errorf("%s, limit %d: %d pages, want %d", name, limit, pages, wantPages)
+			}
+		}
+		page, err := s.ReadTopicGet(ctx, tqWithGet(q, -1, tqRemainderLimit))
+		if err != nil || !page.Found || page.TopicNumber != number || page.DisplayKey != tpKeyOne.Written ||
+			len(page.Aliases) != 0 || !page.More || len(page.Values) != tqRemainderLimit {
+			t.Errorf("%s: first page = %+v, err %v", name, page, err)
+		}
+		if page, _ := s.ReadTopicGet(ctx, tqWithGet(q, -1, 0)); !page.Found || !page.More || len(page.Values) != 0 {
+			t.Errorf("%s: limit 0 = %+v, want found, more, no values", name, page)
+		}
+		pos := tpInt(t, s.DB(), `SELECT MAX(position) FROM topic_values`)
+		if page, _ := s.ReadTopicGet(ctx, tqWithGet(q, pos, 0)); !page.Found || page.More {
+			t.Errorf("%s: limit 0 after the last position = %+v, want found and no more", name, page)
+		}
+		if page, _ := s.ReadTopicGet(ctx, tqWithGet(q, pos, tqRemainderLimit)); !page.Found || page.More || page.Values == nil || len(page.Values) != 0 {
+			t.Errorf("%s: after the last position = %+v, want an empty non-nil page", name, page)
+		}
+	}
+	for name, q := range map[string]store.TopicGetQuery{
+		"a number the owner does not hold": {Owner: tpOwnerA, ByNumber: true, TopicNumber: number + 1},
+		"an unknown key":                   {Owner: tpOwnerA, FoldedKey: tpKeyTwo.Folded},
+		"another owner's number":           {Owner: tpOwnerB, ByNumber: true, TopicNumber: number},
+		"another owner's key":              {Owner: tpOwnerB, FoldedKey: tpKeyOne.Folded},
+	} {
+		q.AfterPosition, q.Limit = -1, tqLongTopicValues
+		page, err := s.ReadTopicGet(ctx, q)
+		if err != nil || page.Found || page.TopicNumber != 0 || page.DisplayKey != "" || len(page.Values) != 0 || page.More {
+			t.Errorf("%s: page = %+v, err %v, want not found and nothing else", name, page, err)
+		}
+	}
+}
+
+func tqWithGet(q store.TopicGetQuery, after, limit int64) store.TopicGetQuery {
+	q.AfterPosition, q.Limit = after, limit
+	return q
+}
+
+// TestTopicRead_GetShowsKeysInKeyOrder: the display key first, then the
+// aliases in key order.
+func TestTopicRead_GetShowsKeysInKeyOrder(t *testing.T) {
+	s := tpOpen(t)
+	_, err := s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{
+		Owner: tpOwnerA, Keys: []store.TopicSeedKey{tpKeyOne, tpKeyTwo, tpKeys3}, Values: tpSeedValues(testkit.TopicStoreValues(1, testkit.TopicStoreValueMinSize))})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	for _, folded := range []string{tpKeyOne.Folded, tpKeyTwo.Folded, tpKeys3.Folded} {
+		page, err := s.ReadTopicGet(context.Background(), store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: folded, AfterPosition: -1, Limit: 1})
+		if err != nil || !page.Found || page.DisplayKey != tpKeyOne.Written || !slices.Equal(page.Aliases, []string{tpKeyTwo.Written, tpKeys3.Written}) {
+			t.Errorf("get by %q: display %q, aliases %q, err %v", folded, page.DisplayKey, page.Aliases, err)
+		}
+	}
+	list := tqListAll(t, s, tpOwnerA, 1)
+	if len(list) != 1 || !slices.Equal(list[0].Aliases, []string{tpKeyTwo.Written, tpKeys3.Written}) {
+		t.Errorf("list rows = %+v, want one Topic with both aliases", list)
+	}
+}
+
+// TestTopicRead_ListKeysetOrdersByFoldedDisplayKey: a list reads an owner's
+// Topics in folded code-point order (not creation, number or written order),
+// at any page size, with each Topic's live count and the owner's usage from
+// the same snapshot; an unknown owner reads as empty with zero usage.
+func TestTopicRead_ListKeysetOrdersByFoldedDisplayKey(t *testing.T) {
+	s := tpOpen(t)
+	ctx := context.Background()
+	tqSeedReadOrder(t, s, tpOwnerA)
+	var wantKeys []string
+	var wantFolded []string
+	for _, k := range testkit.TopicReadOrderKeys {
+		wantKeys, wantFolded = append(wantKeys, k.Written), append(wantFolded, k.Folded)
+	}
+	usage, err := s.TopicUsage(ctx, tpOwnerA)
+	if err != nil {
+		t.Fatalf("usage: %v", err)
+	}
+	for _, limit := range []int64{1, tqRemainderLimit, int64(len(wantKeys)), int64(len(wantKeys)) + 1} {
+		rows := tqListAll(t, s, tpOwnerA, limit)
+		if got := tqWrittenKeys(rows); !slices.Equal(got, wantKeys) {
+			t.Errorf("limit %d: keys %q, want %q", limit, got, wantKeys)
+		}
+		for i, r := range rows {
+			if r.FoldedKey != wantFolded[i] || r.Values != int64(i+1) || r.Aliases == nil || len(r.Aliases) != 0 {
+				t.Errorf("limit %d: row %d = %+v, want folded %q, %d values, no aliases (non-nil)", limit, i, r, wantFolded[i], i+1)
+			}
+		}
+	}
+	page, err := s.ReadTopicList(ctx, store.TopicListQuery{Owner: tpOwnerA, Limit: tqRemainderLimit})
+	if err != nil || !page.More || len(page.Topics) != tqRemainderLimit || page.Usage != usage {
+		t.Errorf("first page = %+v (usage %+v), err %v, want %d rows, more, the owner's usage", page, usage, err, tqRemainderLimit)
+	}
+	if page, _ := s.ReadTopicList(ctx, store.TopicListQuery{Owner: tpOwnerA, Limit: 0}); !page.More || len(page.Topics) != 0 || page.Topics == nil || page.Usage != usage {
+		t.Errorf("limit 0 = %+v, want more, no rows (non-nil) and usage", page)
+	}
+	if page, _ := s.ReadTopicList(ctx, store.TopicListQuery{Owner: tpOwnerA, AfterKey: wantFolded[len(wantFolded)-1], Limit: 0}); page.More {
+		t.Errorf("limit 0 after the last key reports more")
+	}
+	page, err = s.ReadTopicList(ctx, store.TopicListQuery{Owner: tpOwnerB, Limit: tqRemainderLimit})
+	if err != nil || page.More || page.Topics == nil || len(page.Topics) != 0 || page.Usage != (store.TopicUsage{}) {
+		t.Errorf("unknown owner = %+v, err %v, want empty, non-nil, zero usage", page, err)
+	}
+}
+
+// TestTopicRead_ListAfterADeletedAndRecreatedKey: a Topic deleted and then
+// recreated under the same folded key is listed once, as the new Topic, in
+// its key's place, and the old number reads as not found.
+func TestTopicRead_ListAfterADeletedAndRecreatedKey(t *testing.T) {
+	s := tpOpen(t)
+	ctx := context.Background()
+	tqSeedReadOrder(t, s, tpOwnerA)
+	key := testkit.TopicReadOrderKeys[1]
+	oldNumber := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id = ?`, tpTopicID(t, s, tpOwnerA, key))
+	tqDeleteTopic(t, s, tpOwnerA, key)
+
+	if got := len(tqListAll(t, s, tpOwnerA, 1)); got != len(testkit.TopicReadOrderKeys)-1 {
+		t.Errorf("after the delete %d Topics listed, want %d", got, len(testkit.TopicReadOrderKeys)-1)
+	}
+	if page, _ := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: tpOwnerA, ByNumber: true, TopicNumber: oldNumber, AfterPosition: -1, Limit: 1}); page.Found {
+		t.Errorf("a deleted Topic's number reads as found")
+	}
+	tpDistinct(t, s, tpOwnerA, key, tqLongTopicValues)
+
+	rows := tqListAll(t, s, tpOwnerA, 1)
+	var wantKeys []string
+	for _, k := range testkit.TopicReadOrderKeys {
+		wantKeys = append(wantKeys, k.Written)
+	}
+	if !slices.Equal(tqWrittenKeys(rows), wantKeys) {
+		t.Errorf("keys after recreation = %q, want %q", tqWrittenKeys(rows), wantKeys)
+	}
+	if rows[1].Values != tqLongTopicValues {
+		t.Errorf("recreated Topic lists %d values, want %d", rows[1].Values, tqLongTopicValues)
+	}
+	page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: key.Folded, AfterPosition: -1, Limit: tqLongTopicValues + 1})
+	if err != nil || !page.Found || page.TopicNumber == oldNumber || len(page.Values) != tqLongTopicValues {
+		t.Errorf("get of the recreated key = number %d (old %d), %d values, err %v", page.TopicNumber, oldNumber, len(page.Values), err)
+	}
+}
+
+// TestTopicRead_OwnersKeysetOrdersByIdentityWithUsage: owners lists the
+// owners with a live Topic in ascending bytewise identity order (which
+// differs from creation order), each with its usage, at any page size; an
+// owner with no Topic, or only a deleted one, is not listed.
+func TestTopicRead_OwnersKeysetOrdersByIdentityWithUsage(t *testing.T) {
+	s := tpOpen(t)
+	ctx := context.Background()
+	idents := testkit.TopicOwnerIdentities(tqOwnerCount)
+	for i := tqOwnerCount - 1; i >= 0; i-- {
+		tpDistinct(t, s, testkit.TopicOwnerIdentityOf(i), tpKeyOne, i+1)
+	}
+	noTopic, deleted := testkit.TopicOwnerIdentityOf(tqOwnerCount), testkit.TopicOwnerIdentityOf(tqOwnerCount+1)
+	tpEnsure(t, s, noTopic)
+	tpDistinct(t, s, deleted, tpKeyOne, 1)
+	tqDeleteTopic(t, s, deleted, tpKeyOne)
+
+	for _, limit := range []int64{1, tqRemainderLimit, tqOwnerCount, tqOwnerCount + 1} {
+		rows := tqOwnersAll(t, s, limit)
+		if len(rows) != len(idents) {
+			t.Fatalf("limit %d: %d owners, want %d", limit, len(rows), len(idents))
+		}
+		for i, r := range rows {
+			usage, err := s.TopicUsage(ctx, idents[i])
+			if err != nil || r.Owner != idents[i] || r.Usage != usage || usage.TopicsUsed != 1 {
+				t.Errorf("limit %d: row %d = %+v, want %q with usage %+v (err %v)", limit, i, r, idents[i], usage, err)
+			}
+		}
+	}
+	page, err := s.ReadTopicOwners(ctx, store.TopicOwnersQuery{Limit: 0})
+	if err != nil || !page.More || page.Owners == nil || len(page.Owners) != 0 {
+		t.Errorf("limit 0 = %+v, err %v, want more and no owners (non-nil)", page, err)
+	}
+	if page, _ := s.ReadTopicOwners(ctx, store.TopicOwnersQuery{AfterOwner: idents[len(idents)-1], Limit: 0}); page.More {
+		t.Errorf("limit 0 after the last owner reports more")
+	}
+	if page, _ := s.ReadTopicOwners(ctx, store.TopicOwnersQuery{AfterOwner: idents[len(idents)-1], Limit: 1}); page.Owners == nil || len(page.Owners) != 0 {
+		t.Errorf("after the last owner = %+v, want an empty non-nil page", page)
+	}
+}
+
+// TestTopicRead_OnlyLiveIsRead: a staged, an abandoned and a deleted Topic,
+// and a value that is staged, removed or collapsed, read as absent by every
+// read, and an owner whose only Topic is not live is not listed by owners.
+func TestTopicRead_OnlyLiveIsRead(t *testing.T) {
+	s := tpOpen(t)
+	ctx := context.Background()
+	db := s.DB()
+	vals := testkit.TopicStoreValues(tqLongTopicValues, testkit.TopicStoreValueMinSize)
+
+	// A published Topic of owner B whose values are staged in a second add
+	// and then marked removed and collapsed (as the later write Epics will).
+	tpSeed(t, s, tpOwnerB, tpKeyOne, tpSeedValues(vals[:3]))
+
+	// Owner A's only Topic is staged, then abandoned.
+	a := tsBegin(t, s, tpKeyOne, vals)
+	tsReady(t, a)
+	hidden := func(what string) {
+		t.Helper()
+		page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, AfterPosition: -1, Limit: tqLongTopicValues})
+		if err != nil || page.Found {
+			t.Errorf("%s: get found the Topic (err %v)", what, err)
+		}
+		if page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: tpOwnerA, ByNumber: true, TopicNumber: 1, AfterPosition: -1, Limit: tqLongTopicValues}); err != nil || page.Found {
+			t.Errorf("%s: get by number found the Topic (err %v)", what, err)
+		}
+		if rows := tqListAll(t, s, tpOwnerA, 1); len(rows) != 0 {
+			t.Errorf("%s: list shows %+v", what, rows)
+		}
+		for _, r := range tqOwnersAll(t, s, tqLongTopicValues) {
+			if r.Owner == tpOwnerA {
+				t.Errorf("%s: owners lists the owner of only a non-live Topic", what)
+			}
+		}
+	}
+	hidden("staged")
+	if err := a.Release(ctx); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	hidden("abandoned")
+
+	// A deleted Topic of owner A, then values of owner B's Topic.
+	tpDistinct(t, s, tpOwnerA, tpKeyTwo, 1)
+	tqDeleteTopic(t, s, tpOwnerA, tpKeyTwo)
+	hidden("deleted")
+
+	idB := tpTopicID(t, s, tpOwnerB, tpKeyOne)
+	get := store.TopicGetQuery{Owner: tpOwnerB, FoldedKey: tpKeyOne.Folded, AfterPosition: -1, Limit: tqLongTopicValues}
+	if page, _ := s.ReadTopicGet(ctx, get); len(page.Values) != 3 {
+		t.Fatalf("owner B reads %d values, want 3", len(page.Values))
+	}
+	for i, set := range []string{"removed = 1", "collapsed = 1"} {
+		if _, err := db.Exec(`UPDATE topic_values SET `+set+` WHERE topic_id = ? AND position = (SELECT MIN(position) + ? FROM topic_values WHERE topic_id = ?)`, idB, i, idB); err != nil {
+			t.Fatalf("mark a value: %v", err)
+		}
+	}
+	page, err := s.ReadTopicGet(ctx, get)
+	if err != nil || len(page.Values) != 1 || !slices.Equal(page.Values[0].Bytes, vals[2]) {
+		t.Errorf("get after marking two values = %+v, err %v, want only the third", page.Values, err)
+	}
+}
+
+// TestTopicRead_StagedValuesOfAnExistingTopicAreInvisible: values a staged
+// add holds for a published Topic are not read until its publish, and the
+// Topic's list count and the usage are unchanged; after the publish they are.
+func TestTopicRead_StagedValuesOfAnExistingTopicAreInvisible(t *testing.T) {
+	s := tpOpen(t)
+	ctx := context.Background()
+	vals := testkit.TopicStoreValues(tqLongTopicValues, testkit.TopicStoreValueMinSize)
+	tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(vals[:2]))
+	before, _ := s.TopicUsage(ctx, tpOwnerA)
+
+	a := tsBegin(t, s, tpKeyOne, vals[2:])
+	tsReady(t, a)
+	get := store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded}
+	got, _ := tqGetAll(t, s, get, tqLongTopicValues)
+	if len(got) != 2 {
+		t.Errorf("while staged, get reads %d values, want 2", len(got))
+	}
+	if rows := tqListAll(t, s, tpOwnerA, 1); len(rows) != 1 || rows[0].Values != 2 {
+		t.Errorf("while staged, list = %+v, want one Topic of 2 values", rows)
+	}
+	if page, _ := s.ReadTopicList(ctx, store.TopicListQuery{Owner: tpOwnerA, Limit: 1}); page.Usage != before {
+		t.Errorf("while staged, usage = %+v, want %+v", page.Usage, before)
+	}
+	if _, err := a.Publish(ctx); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	got, _ = tqGetAll(t, s, get, 1)
+	if !slices.EqualFunc(got, vals, slices.Equal[[]byte]) {
+		t.Errorf("after publish get reads %d values, want all %d in call order", len(got), len(vals))
+	}
+	if rows := tqListAll(t, s, tpOwnerA, 1); rows[0].Values != tqLongTopicValues {
+		t.Errorf("after publish list = %+v, want %d values", rows, tqLongTopicValues)
+	}
+}
+
+// TestTopicRead_ReadsAreScopedToTheirOwner: two owners with the same folded
+// key, and so the same owner-local number, read only their own values and
+// Topics.
+func TestTopicRead_ReadsAreScopedToTheirOwner(t *testing.T) {
+	s := tpOpen(t)
+	ctx := context.Background()
+	valsA := testkit.TopicStoreValues(tqLongTopicValues, testkit.TopicStoreValueMinSize)
+	valsB := testkit.TopicStoreValues(tqRemainderLimit, testkit.TopicStoreValueMinSize+1)
+	tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(valsA))
+	tpSeed(t, s, tpOwnerB, tpKeyOne, tpSeedValues(valsB))
+	tpDistinct(t, s, tpOwnerB, tpKeyTwo, 1)
+
+	for owner, want := range map[string][][]byte{tpOwnerA: valsA, tpOwnerB: valsB} {
+		byNumber, _ := tqGetAll(t, s, store.TopicGetQuery{Owner: owner, ByNumber: true, TopicNumber: 1}, tqLongTopicValues)
+		byKey, _ := tqGetAll(t, s, store.TopicGetQuery{Owner: owner, FoldedKey: tpKeyOne.Folded}, tqLongTopicValues)
+		for name, got := range map[string][][]byte{"by number": byNumber, "by key": byKey} {
+			if !slices.EqualFunc(got, want, slices.Equal[[]byte]) {
+				t.Errorf("%s reads %d values for its owner, want %d", name, len(got), len(want))
+			}
+		}
+	}
+	if rows := tqListAll(t, s, tpOwnerA, 1); len(rows) != 1 {
+		t.Errorf("owner A lists %d Topics, want its 1", len(rows))
+	}
+	if rows := tqListAll(t, s, tpOwnerB, 1); len(rows) != 2 {
+		t.Errorf("owner B lists %d Topics, want its 2", len(rows))
+	}
+	if page, _ := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: tpOwnerA, ByNumber: true, TopicNumber: 2, Limit: 1, AfterPosition: -1}); page.Found {
+		t.Errorf("owner A reads owner B's second Topic by number")
+	}
+}
+
+// TestTopicRead_StateDirFormsReadReadOnly: the state-directory forms answer
+// as the open store does, read nothing from a directory with no database
+// (and create none), and take no lease.
+func TestTopicRead_StateDirFormsReadReadOnly(t *testing.T) {
+	ctx := context.Background()
+	empty := t.TempDir()
+	if p, err := store.ReadTopicGetStateDir(ctx, empty, store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, AfterPosition: -1, Limit: 1}); err != nil || p.Found {
+		t.Errorf("get with no database = %+v, err %v", p, err)
+	}
+	if p, err := store.ReadTopicListStateDir(ctx, empty, store.TopicListQuery{Owner: tpOwnerA, Limit: 1}); err != nil || p.Topics == nil || len(p.Topics) != 0 || p.More || p.Usage != (store.TopicUsage{}) {
+		t.Errorf("list with no database = %+v, err %v", p, err)
+	}
+	if p, err := store.ReadTopicOwnersStateDir(ctx, empty, store.TopicOwnersQuery{Limit: 1}); err != nil || p.Owners == nil || len(p.Owners) != 0 || p.More {
+		t.Errorf("owners with no database = %+v, err %v", p, err)
+	}
+	if entries, _ := os.ReadDir(empty); len(entries) != 0 {
+		t.Errorf("a read created %d files in the state directory", len(entries))
+	}
+
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	tqSeedReadOrder(t, s, tpOwnerA)
+	want := tqListAll(t, s, tpOwnerA, 1)
+	var got []store.TopicListRow
+	q := store.TopicListQuery{Owner: tpOwnerA, Limit: 1}
+	for {
+		p, err := store.ReadTopicListStateDir(ctx, dir, q)
+		if err != nil {
+			t.Fatalf("list from the state directory: %v", err)
+		}
+		got = append(got, p.Topics...)
+		if !p.More {
+			break
+		}
+		q.AfterKey = p.Topics[len(p.Topics)-1].FoldedKey
+	}
+	if !slices.EqualFunc(got, want, func(a, b store.TopicListRow) bool {
+		return a.FoldedKey == b.FoldedKey && a.DisplayKey == b.DisplayKey && a.Values == b.Values
+	}) {
+		t.Errorf("state-directory list = %+v, want %+v", got, want)
+	}
+	if p, err := store.ReadTopicGetStateDir(ctx, dir, store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: testkit.TopicReadOrderKeys[0].Folded, AfterPosition: -1, Limit: 2}); err != nil || !p.Found || len(p.Values) != 1 {
+		t.Errorf("state-directory get = %+v, err %v", p, err)
+	}
+	if p, err := store.ReadTopicOwnersStateDir(ctx, dir, store.TopicOwnersQuery{Limit: 2}); err != nil || len(p.Owners) != 1 || p.Owners[0].Owner != tpOwnerA {
+		t.Errorf("state-directory owners = %+v, err %v", p, err)
+	}
+}

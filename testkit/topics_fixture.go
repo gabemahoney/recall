@@ -3,10 +3,12 @@ package testkit
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -540,6 +542,93 @@ var TopicStoreLeaseTTLInvalid = []struct{ Name, Value string }{
 }
 
 // ---------------------------------------------------------------------
+// Read-order fixtures (Epic 7: get, list and owners)
+// ---------------------------------------------------------------------
+
+// TopicReadOrderKeys are four store-test keys in the order list reads them:
+// ascending folded form, bytewise (which is code-point order). The written
+// byte order differs: "Example Zebra" sorts before every other written key
+// (upper-case Z, 0x5A, before lower-case a, 0x61) yet folds last of the
+// ASCII keys, and the multi-byte key (U+00C9 folds to U+00E9, both encoded as
+// 0xC3 then a second byte) folds after them all. Each folded form is its
+// lower case, worked out by hand (CaseFolding.txt: 00C9; C; 00E9).
+var TopicReadOrderKeys = [...]store.TopicSeedKey{
+	{Written: "Example apple", Folded: "example apple"},
+	{Written: "Example banana", Folded: "example banana"},
+	{Written: "Example Zebra", Folded: "example zebra"},
+	{Written: "Example \u00c9clair", Folded: "example \u00e9clair"},
+}
+
+// TopicReadOrderKeyWritten returns the written forms of TopicReadOrderKeys,
+// in the same (read) order, for a call through core.
+func TopicReadOrderKeyWritten() []string {
+	out := make([]string, len(TopicReadOrderKeys))
+	for i, k := range TopicReadOrderKeys {
+		out[i] = k.Written
+	}
+	return out
+}
+
+// The page results' JSON keys in SR-5.9's order, each the whole object.
+var (
+	// TopicGetResultKeys: a found get page. A page of a Topic with no
+	// alias still holds `aliases` (empty).
+	TopicGetResultKeys = []string{"found", "display_key", "aliases", "results", "has_more", "more_beyond_budget"}
+	// TopicGetNotFoundKeys: a get of a Topic the owner does not hold.
+	TopicGetNotFoundKeys = []string{"found", "results", "has_more", "more_beyond_budget"}
+	// TopicGetValueKeys: one get value.
+	TopicGetValueKeys = []string{"value"}
+	// TopicListResultKeys: a list page.
+	TopicListResultKeys = []string{"results", "usage", "has_more", "more_beyond_budget"}
+	// TopicListRowKeys: one Topic of a list page.
+	TopicListRowKeys = []string{"display_key", "aliases", "values"}
+	// TopicOwnersResultKeys: an owners page.
+	TopicOwnersResultKeys = []string{"results", "has_more", "more_beyond_budget"}
+	// TopicOwnerRowKeys: one owner of an owners page.
+	TopicOwnerRowKeys = []string{"owner", "topics", "values_used", "bytes_used"}
+)
+
+// TopicMarkupKey and TopicMarkupValue hold the three characters Go's JSON
+// encoder escapes unless told not to (<, > and &), for the encoder's
+// literal-text rule.
+const (
+	TopicMarkupKey   = "Example <key> & Co"
+	TopicMarkupValue = "Example <b>value</b> & more"
+)
+
+// topicOwnerNativePrefix starts every native ID TopicOwnerIdentityOf builds.
+const topicOwnerNativePrefix = "U0EXAMPLEOWNER"
+
+// topicOwnerOtherInstance is the second instance TopicOwnerIdentityOf uses;
+// the first is JSONLInstance. It sorts before it.
+const topicOwnerOtherInstance = "side"
+
+// TopicOwnerIdentityOf returns the i-th (from 0) distinct, well-formed
+// placeholder poster ID: even i on JSONLInstance, odd i on a second instance,
+// the native ID a fixed prefix then the decimal i+1. Decimal suffixes sort
+// bytewise differently from numerically (suffix 10 before 2), and the second
+// instance sorts before the first.
+func TopicOwnerIdentityOf(i int) string {
+	instance := JSONLInstance
+	if i%2 == 1 {
+		instance = topicOwnerOtherInstance
+	}
+	return instance + ident.Separator + topicOwnerNativePrefix + strconv.Itoa(i+1)
+}
+
+// TopicOwnerIdentities returns TopicOwnerIdentityOf(0) to (n-1) in ascending
+// bytewise order, the order owners reads them. From n = 10 up, that order
+// differs from index order.
+func TopicOwnerIdentities(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = TopicOwnerIdentityOf(i)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ---------------------------------------------------------------------
 // Deny-set literals
 // ---------------------------------------------------------------------
 
@@ -566,4 +655,14 @@ var AllTopicFixtureLiterals = []string{
 	topicStoreGoldenValueAlpha,
 	topicStoreGoldenValueBeta,
 	TopicAddValueThird,
+	TopicReadOrderKeys[0].Written,
+	TopicReadOrderKeys[1].Written,
+	TopicReadOrderKeys[2].Written,
+	TopicReadOrderKeys[3].Written,
+	TopicReadOrderKeys[0].Folded,
+	TopicReadOrderKeys[1].Folded,
+	TopicReadOrderKeys[2].Folded,
+	TopicReadOrderKeys[3].Folded,
+	topicOwnerNativePrefix,
+	TopicMarkupKey,
 }

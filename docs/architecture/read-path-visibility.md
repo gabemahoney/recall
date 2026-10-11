@@ -1195,7 +1195,9 @@ open mode; every other caller in a connector deployment gets the bare
 Cursors carry no visibility (SR-12.5). A decision holds no caller
 identity and is never serialised: `Visibility.MarshalJSON` always
 returns an error. A resumed page is evaluated under the decision passed
-with that call, whoever presents the cursor.
+with that call, whoever presents the cursor. This section concerns the
+message cursors; Topic cursors are bound to a caller and are described in
+[topics.md](topics.md) §17.
 
 A poster-filtered chain freezes its resolved poster set in the cursor
 (the normalized query's matched posters). That set comes from the open

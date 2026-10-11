@@ -63,15 +63,16 @@ package core
 // Each operation Epic appends its own texts to this catalogue, in tier
 // order. Add's are in place: the key and value rule texts (the key texts
 // reference internal/topickey's constants) and the per-call limit, size,
-// bound and cap texts. Still to come: the alias and conflict texts; the
-// `k`, `max_total`, cursor and `owners` texts with get, list and owners;
-// the search texts and tier 6 with search.
+// bound and cap texts, and so are get, list and owners' (the `k`,
+// `max_total`, cursor and `owners` texts). Still to come: the alias and
+// conflict texts; the search texts and tier 6 with search.
 // Each text is defined once, here, and every description quoting it
 // (topics_describe.go) uses the constant.
 
 import (
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/topickey"
@@ -348,3 +349,68 @@ func TopicCapStorageError(n, limit int64) *TopicError {
 	return newTopicError(TopicTierCap, "storage cap reached: "+strconv.FormatInt(n, 10)+" of "+
 		strconv.FormatInt(limit, 10)+" bytes")
 }
+
+// The paging texts of get, list and owners (SR-7.3, SR-9.1, SR-9.4, SR-1.4),
+// all tier 5. Numbers are the call's own k and max_total. A text never holds
+// a cursor, an owner, a key or any submitted text.
+const (
+	// TopicTextCursorInvalid: every unusable Topic cursor, whatever the
+	// cause (an empty or malformed one, a wrong version, an inconsistent
+	// payload, another operation's tag, another bot's cursor, a bot-issued
+	// or malformed cursor presented by admin), on both surfaces.
+	TopicTextCursorInvalid = "cursor: not valid for this call; re-issue the call without a cursor"
+
+	// TopicTextOwnerNotAccepted: admin supplied `owner` to owners, which
+	// takes none.
+	TopicTextOwnerNotAccepted = "owner: not accepted by this operation"
+
+	// topicTextCursorExclusivePrefix starts the cursor-exclusivity text;
+	// the offenders, joined with ", ", follow.
+	topicTextCursorExclusivePrefix = "cursor is exclusive with fresh-query parameters; remove: "
+)
+
+// ErrTopicCursorInvalid is the one invalid-cursor error (tier 5).
+var ErrTopicCursorInvalid = newTopicError(TopicTierValidation, TopicTextCursorInvalid)
+
+// ErrTopicOwnerNotAccepted is owners' tier-5 refusal of an `owner`.
+var ErrTopicOwnerNotAccepted = newTopicError(TopicTierValidation, TopicTextOwnerNotAccepted)
+
+// TopicKTooSmallError is `k: must be >= 1 (got <n>)`.
+func TopicKTooSmallError(n int64) *TopicError {
+	return newTopicError(TopicTierValidation, "k: must be >= 1 (got "+strconv.FormatInt(n, 10)+")")
+}
+
+// TopicKTooLargeError is `k: must be <= 1000 (got <n>)`.
+func TopicKTooLargeError(n int64) *TopicError {
+	return newTopicError(TopicTierValidation, "k: must be <= "+strconv.Itoa(MaxK)+" (got "+strconv.FormatInt(n, 10)+")")
+}
+
+// TopicMaxTotalTooSmallError is `max_total: must be >= 1 (got <n>)`.
+func TopicMaxTotalTooSmallError(n int64) *TopicError {
+	return newTopicError(TopicTierValidation, "max_total: must be >= 1 (got "+strconv.FormatInt(n, 10)+")")
+}
+
+// TopicCursorExclusiveError is `cursor is exclusive with fresh-query
+// parameters; remove: <names>`, the names (MCP spellings, in documented
+// order) joined with ", " as message search joins them.
+func TopicCursorExclusiveError(names []string) *TopicError {
+	return newTopicError(TopicTierValidation, topicTextCursorExclusivePrefix+strings.Join(names, ", "))
+}
+
+// The documented parameter orders of get, list and owners (SR-5.1) and
+// their fresh-query parameters (SR-9.1): the orders include `cursor`; the
+// fresh lists are what a cursor refuses. Each call returns a new slice.
+
+// TopicGetParams is get's parameters in documented order.
+func TopicGetParams() []string {
+	return []string{"key", "k", "max_total", "cursor", "owner", "intent"}
+}
+
+// TopicGetFreshParams is get's fresh-query parameters.
+func TopicGetFreshParams() []string { return []string{"key", "k", "max_total", "owner", "intent"} }
+
+// TopicListParams is list's and owners' parameters in documented order.
+func TopicListParams() []string { return []string{"k", "max_total", "cursor", "owner", "intent"} }
+
+// TopicListFreshParams is list's and owners' fresh-query parameters.
+func TopicListFreshParams() []string { return []string{"k", "max_total", "owner", "intent"} }

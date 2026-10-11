@@ -28,7 +28,9 @@ package core
 //     DecodePosterListCursor for the poster list,
 //     DecodePosterLookupCursor for poster name lookup,
 //     DecodePosterConversationsCursor and DecodeConversationMembersCursor
-//     for the two membership reads); it reads the tag
+//     for the two membership reads, DecodeTopicGetCursor,
+//     DecodeTopicListCursor and DecodeTopicOwnersCursor for the Topic
+//     reads); it reads the tag
 //     before anything else and rejects a token whose tag is not its
 //     own — another operation's, a future one's, or (for every
 //     non-query operation) an absent one — as a CursorErrMalformed
@@ -36,8 +38,29 @@ package core
 //     guidance as every other decode failure and no per-operation
 //     wording. A new cursor-bearing operation adds a CursorOp constant,
 //     its payload type and one decode entry point over decodeCursorAs;
-//     no existing caller changes. No payload carries visibility, caller
-//     identity or any other per-caller data (SR-12.5).
+//     no existing caller changes. No payload of an existing operation
+//     carries visibility, caller identity or any other per-caller data
+//     (SR-12.5).
+//   - The Topic-cursor exception (SR-9.2, SR-9.3). Topic cursors
+//     (topic_get, topic_list, topic_owners, and Epic 9's topic_search)
+//     are the one place a payload carries caller identity: it carries the
+//     identity it is bound to (TopicCursorBinding) — the presenting
+//     owner's own identity, or, for admin, a fixed admin marker (a flag:
+//     never the admin secret or any declaration text) and, on a
+//     single-owner operation, the target owner the admin named. An owners
+//     cursor carries the marker and no target. Every other payload above
+//     is unchanged and still carries none. A Topic payload holds only the
+//     caller's own data and positions (owner-local Topic number, last
+//     folded display key, last position, last owner identity): never an
+//     internal row ID, value number, internal owner number, key version,
+//     stage, phase number, global counter or request ID. Topic decoders
+//     report every unusable token as a *CursorError; core turns every one
+//     of them into the single Topic invalid-cursor text, and tells an
+//     admin-marked token apart (TopicCursorCarriesAdminMarker) only to
+//     refuse it from a non-admin. A Topic payload whose delivered count
+//     equals its max_total is consistent (message cursors keep their
+//     stricter rule). The set of Topic tags is registered in one place,
+//     topicCursorBindingDecoders, so Epic 9 adds topic_search there.
 //   - Typed errors carry re-issue guidance. Every decode failure mode —
 //     empty input, malformed base64, empty payload after the version
 //     byte, version mismatch, unparseable payload, wrong operation,
@@ -59,6 +82,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/gabemahoney/recall/internal/ident"
 )
 
 // cursorVersionV1 is the current wire version. Bumping this is how a
@@ -144,6 +169,11 @@ const (
 	// CursorOpConversationMembers tags conversation-members cursors
 	// (SR-8.7).
 	CursorOpConversationMembers CursorOp = "conversation_members"
+	// CursorOpTopicGet, CursorOpTopicList and CursorOpTopicOwners tag the
+	// Topic read cursors (SR-9.2). Epic 9 adds topic_search beside them.
+	CursorOpTopicGet    CursorOp = "topic_get"
+	CursorOpTopicList   CursorOp = "topic_list"
+	CursorOpTopicOwners CursorOp = "topic_owners"
 )
 
 // ErrCursorOperation is wrapped (as CursorError.Err) by the decode
@@ -470,6 +500,232 @@ func errMembershipCursorPayload() *CursorError {
 		Kind: CursorErrMalformed,
 		Msg:  "cursor: invalid payload" + reIssueSuffix,
 	}
+}
+
+// TopicCursorBinding is the identity a Topic cursor is bound to (SR-9.3),
+// the codec's one exception to "no payload carries caller identity". A
+// cursor issued to an owner carries Owner, the owner's identity. A cursor
+// issued to admin carries Admin, the admin marker, and on a single-owner
+// operation (get, list) Target, the owner the admin named; an owners
+// cursor carries the marker and no Target. Exactly one of Owner and Admin
+// is set. The marker is a flag: it never holds the admin secret or any
+// declaration text.
+type TopicCursorBinding struct {
+	Owner  string `json:",omitempty"`
+	Admin  bool   `json:",omitempty"`
+	Target string `json:",omitempty"`
+}
+
+// fits reports whether the binding is one a page of a single-owner
+// operation (singleOwner) or of owners could have issued: an owner alone;
+// or the admin marker with, on a single-owner operation, a well-formed
+// target and, on owners, none. An owners cursor is never bot-issued
+// (owners is admin only).
+func (b TopicCursorBinding) fits(singleOwner bool) bool {
+	if b.Admin == (b.Owner != "") {
+		return false // both, or neither
+	}
+	if !b.Admin {
+		return singleOwner && b.Target == ""
+	}
+	if !singleOwner {
+		return b.Target == ""
+	}
+	_, err := ident.ParsePosterID(b.Target)
+	return err == nil
+}
+
+// topicCursorBoundsOK reports whether a Topic payload's page size, budget
+// and delivered count are values a page could have issued. Unlike a
+// message cursor, a delivered count equal to the budget is consistent: it
+// answers an empty final page.
+func topicCursorBoundsOK(k int, maxTotal, delivered int64) bool {
+	return k >= 1 && k <= MaxK && maxTotal >= 1 && delivered >= 0 && delivered <= maxTotal
+}
+
+// errTopicCursorPayload is the decode error for a Topic payload no page
+// could have issued.
+func errTopicCursorPayload() *CursorError {
+	return &CursorError{Kind: CursorErrMalformed, Msg: "cursor: invalid payload" + reIssueSuffix}
+}
+
+// TopicGetCursor is the Topic get cursor payload (SR-9.3): the binding,
+// the Topic by its owner-local number, the resolved k and max_total, the
+// delivered count and the last delivered position, which the next page
+// follows strictly.
+type TopicGetCursor struct {
+	TopicCursorBinding
+	// TopicNumber is the owner-local Topic number the chain follows.
+	TopicNumber int64
+	K           int
+	MaxTotal    int64
+	Delivered   int64
+	// AfterPosition is the last delivered value's position.
+	AfterPosition int64
+}
+
+type topicGetCursorWire struct {
+	Op CursorOp
+	TopicGetCursor
+}
+
+// EncodeTopicGetCursor serializes a Topic get payload, tagged CursorOpTopicGet.
+func EncodeTopicGetCursor(p *TopicGetCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodeTopicGetCursor: nil payload")
+	}
+	tok, err := encodeCursorBody(topicGetCursorWire{Op: CursorOpTopicGet, TopicGetCursor: *p})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodeTopicGetCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodeTopicGetCursor is the Topic get operation's decode entry point.
+// Besides the shared failure modes it rejects, as a *CursorError, another
+// operation's token (the absent query tag included), an inconsistent
+// payload (k outside 1..MaxK, a budget below 1, a delivered count outside
+// 0..budget, a negative Topic number or position) and a binding that does
+// not fit (see TopicCursorBinding).
+func DecodeTopicGetCursor(token string) (*TopicGetCursor, error) {
+	var w topicGetCursorWire
+	if err := decodeCursorAs(token, CursorOpTopicGet, &w); err != nil {
+		return nil, err
+	}
+	p := w.TopicGetCursor
+	if !topicCursorBoundsOK(p.K, p.MaxTotal, p.Delivered) || p.TopicNumber < 0 || p.AfterPosition < 0 || !p.fits(true) {
+		return nil, errTopicCursorPayload()
+	}
+	return &p, nil
+}
+
+// TopicListCursor is the Topic list cursor payload (SR-9.3): the binding,
+// the resolved k and max_total, the delivered count and the last
+// delivered folded display key.
+type TopicListCursor struct {
+	TopicCursorBinding
+	K         int
+	MaxTotal  int64
+	Delivered int64
+	// AfterKey is the last delivered Topic's folded display key; the next
+	// page starts strictly after it, bytewise.
+	AfterKey string
+}
+
+type topicListCursorWire struct {
+	Op CursorOp
+	TopicListCursor
+}
+
+// EncodeTopicListCursor serializes a Topic list payload, tagged CursorOpTopicList.
+func EncodeTopicListCursor(p *TopicListCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodeTopicListCursor: nil payload")
+	}
+	tok, err := encodeCursorBody(topicListCursorWire{Op: CursorOpTopicList, TopicListCursor: *p})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodeTopicListCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodeTopicListCursor is the Topic list operation's decode entry point,
+// with DecodeTopicGetCursor's rejections and an empty last folded key.
+func DecodeTopicListCursor(token string) (*TopicListCursor, error) {
+	var w topicListCursorWire
+	if err := decodeCursorAs(token, CursorOpTopicList, &w); err != nil {
+		return nil, err
+	}
+	p := w.TopicListCursor
+	if !topicCursorBoundsOK(p.K, p.MaxTotal, p.Delivered) || p.AfterKey == "" || !p.fits(true) {
+		return nil, errTopicCursorPayload()
+	}
+	return &p, nil
+}
+
+// TopicOwnersCursor is the Topic owners cursor payload (SR-9.3): the
+// binding (the admin marker alone), the resolved k and max_total, the
+// delivered count and the last delivered owner identity.
+type TopicOwnersCursor struct {
+	TopicCursorBinding
+	K         int
+	MaxTotal  int64
+	Delivered int64
+	// AfterOwner is the last delivered owner identity; the next page
+	// starts strictly after it, bytewise.
+	AfterOwner string
+}
+
+type topicOwnersCursorWire struct {
+	Op CursorOp
+	TopicOwnersCursor
+}
+
+// EncodeTopicOwnersCursor serializes a Topic owners payload, tagged CursorOpTopicOwners.
+func EncodeTopicOwnersCursor(p *TopicOwnersCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodeTopicOwnersCursor: nil payload")
+	}
+	tok, err := encodeCursorBody(topicOwnersCursorWire{Op: CursorOpTopicOwners, TopicOwnersCursor: *p})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodeTopicOwnersCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodeTopicOwnersCursor is the Topic owners operation's decode entry
+// point, with DecodeTopicGetCursor's rejections, an empty last owner
+// identity, and a binding that is not the admin marker alone.
+func DecodeTopicOwnersCursor(token string) (*TopicOwnersCursor, error) {
+	var w topicOwnersCursorWire
+	if err := decodeCursorAs(token, CursorOpTopicOwners, &w); err != nil {
+		return nil, err
+	}
+	p := w.TopicOwnersCursor
+	if !topicCursorBoundsOK(p.K, p.MaxTotal, p.Delivered) || p.AfterOwner == "" || !p.fits(false) {
+		return nil, errTopicCursorPayload()
+	}
+	return &p, nil
+}
+
+// topicCursorBindingDecoders is the one registry of Topic cursor tags: each
+// entry decodes a token through its own operation's entry point and returns
+// its binding. Epic 9 adds topic_search's decoder here.
+var topicCursorBindingDecoders = []func(token string) (TopicCursorBinding, error){
+	func(t string) (TopicCursorBinding, error) {
+		p, err := DecodeTopicGetCursor(t)
+		if err != nil {
+			return TopicCursorBinding{}, err
+		}
+		return p.TopicCursorBinding, nil
+	},
+	func(t string) (TopicCursorBinding, error) {
+		p, err := DecodeTopicListCursor(t)
+		if err != nil {
+			return TopicCursorBinding{}, err
+		}
+		return p.TopicCursorBinding, nil
+	},
+	func(t string) (TopicCursorBinding, error) {
+		p, err := DecodeTopicOwnersCursor(t)
+		if err != nil {
+			return TopicCursorBinding{}, err
+		}
+		return p.TopicCursorBinding, nil
+	},
+}
+
+// TopicCursorCarriesAdminMarker reports whether token is a well-formed
+// Topic cursor, of any Topic tag (it passes its own tag's decode entry),
+// that carries the admin marker. Core's tier-4 check uses it to refuse
+// such a cursor from a non-admin (SR-9.4); bindings never call it.
+func TopicCursorCarriesAdminMarker(token string) bool {
+	for _, dec := range topicCursorBindingDecoders {
+		if b, err := dec(token); err == nil && b.Admin {
+			return true
+		}
+	}
+	return false
 }
 
 // encodeCursorBody marshals v and frames it as a v1 token.

@@ -1,7 +1,8 @@
 package core_test
 
 // Scope: Topic operation semantics and results (Topics SRD SR-17.5).
-// The file starts with usage (Epic 1); Epic 6b adds add (below).
+// The file starts with usage (Epic 1); Epic 6b adds add (below); Epic 7 adds
+// get, list and owners (the last section, TestTopicsOps_Read...).
 //
 // Covers SR-5.9 (the usage shape), SR-5.1 (`intent`), SR-4.2 (limits
 // come from the topics.yaml passed in), SR-1.4 (a well-formed unknown
@@ -90,7 +91,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -1416,3 +1419,801 @@ func TestTopicsOps_AddTwoHandlesCreateTheSameTopic(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Get, list and owners (Epic 7: SR-1.2, SR-1.4, SR-5.9, SR-7.1 to SR-7.3,
+// SR-9.1 to SR-9.5; PRD CE-2 to CE-4 at unit level)
+//
+// Every case runs on both core forms, for an owner caller and for admin
+// targeting that owner (owners: admin only), over one enforced deployment
+// seeded through core add: bot one holds one long Topic (get), bot two the
+// read-order Topics (list), and further owners one Topic each (owners).
+//
+//   - ..._ReadPagesWalkInOrderAcrossBudgets: each operation's chain, at the
+//     default k, k at 1 and at MaxK, and every budget shape (equal to the
+//     population, smaller, not a multiple of k, one, above), each page's
+//     size, has_more, more_beyond_budget and cursor.
+//   - ..._ReadResultShapes: exactly SR-5.9's keys in order, no position,
+//     timestamp, internal ID or request id; the not-found shape; the final
+//     page carries no cursor.
+//   - ..._ReadListUsageAndOwnersRowsMatchTheUsageRead.
+//   - ..._ReadBudgetSpentCursorAnswersAnEmptyFinalPage: a cursor whose
+//     delivered count equals max_total, minted through the encoder.
+//   - ..._ReadCursorPagesAreOwnerScoped: a Topic number the presenter does
+//     not hold reads as not found; a number it holds reads its own values.
+//   - ..._ReadPageIsOneSnapshot: pages read beside a concurrent writer are
+//     each a consistent state.
+//   - ..._ReadEncoderKeepsMarkupLiteral: <, > and & are written as they are.
+//   - ..._ReadIntentHasNoEffect.
+// ---------------------------------------------------------------------------
+
+// toOtherOwners is how many further owners the read fixture seeds.
+const toOtherOwners = 3
+
+// readEnvTO is the seeded read fixture.
+type readEnvTO struct {
+	*addEnvTO
+	getOwner, listOwner string
+	// getValues are getOwner's one Topic's values in call order; listValues
+	// are listOwner's Topics' (read order, the Topic numbers 1 up).
+	getValues  [][]byte
+	listValues [][][]byte
+	// owners is every owner holding a Topic, bytewise ascending.
+	owners []string
+}
+
+func newReadEnvTO(t *testing.T) *readEnvTO {
+	t.Helper()
+	e := newAddEnvTO(t)
+	re := &readEnvTO{addEnvTO: e, getOwner: testkit.TopicUsageBotOne.Owner, listOwner: testkit.TopicUsageBotTwo.Owner}
+	admin, s := e.fx.secrets.admin.Reveal(), e.fx.h.Store
+	for i := 0; i < core.DefaultK+2; i++ {
+		re.getValues = append(re.getValues, addValueTO(i))
+	}
+	testkit.SeedTopicsThroughCore(t, s, e.d, admin, re.getOwner, []testkit.TopicCoreSeed{{Key: testkit.TopicKeyPlaceholder, Values: re.getValues}})
+	var seeds []testkit.TopicCoreSeed
+	next := 0
+	for j, key := range testkit.TopicReadOrderKeyWritten() {
+		var vals [][]byte
+		for range j + 1 {
+			vals = append(vals, testkit.TopicAddValueOfSize(next, testkit.TopicStoreValueMinSize))
+			next++
+		}
+		re.listValues = append(re.listValues, vals)
+		seeds = append(seeds, testkit.TopicCoreSeed{Key: key, Values: vals})
+	}
+	testkit.SeedTopicsThroughCore(t, s, e.d, admin, re.listOwner, seeds)
+	re.owners = []string{re.getOwner, re.listOwner}
+	for i, owner := range testkit.TopicOwnerIdentities(toOtherOwners) {
+		var vals [][]byte
+		for range i + 1 {
+			vals = append(vals, testkit.TopicAddValueOfSize(next, testkit.TopicStoreValueMinSize))
+			next++
+		}
+		testkit.SeedTopicsThroughCore(t, s, e.d, admin, owner, []testkit.TopicCoreSeed{{Key: testkit.TopicKeyPlaceholder, Values: vals}})
+		re.owners = append(re.owners, owner)
+	}
+	slices.Sort(re.owners)
+	return re
+}
+
+// readCallerTO is how a read is made: as the owner, or as admin naming it.
+type readCallerTO struct {
+	name  string
+	admin bool
+}
+
+var readCallersTO = []readCallerTO{{"owner", false}, {"admin for the owner", true}}
+
+// readCommonTO is the common request of c reading owner's data. A cursor
+// call names no owner (the cursor does).
+func (e *addEnvTO) readCommonTO(c readCallerTO, owner string, cursor bool) core.TopicRequest {
+	if !c.admin {
+		return core.TopicRequest{Caller: core.DeclareCaller(owner)}
+	}
+	r := core.TopicRequest{Caller: core.DeclareCaller(e.fx.secrets.admin.Reveal())}
+	if !cursor {
+		r.Owner, r.OwnerSupplied = owner, true
+	}
+	return r
+}
+
+// readFormTO is one core form of the three reads (and usage, to compare).
+type readFormTO struct {
+	name   string
+	get    func(e *readEnvTO, req core.TopicGetRequest) (core.TopicGetResult, error)
+	list   func(e *readEnvTO, req core.TopicListRequest) (core.TopicListResult, error)
+	owners func(e *readEnvTO, req core.TopicOwnersRequest) (core.TopicOwnersResult, error)
+	usage  func(e *readEnvTO, req core.TopicRequest) (core.TopicUsageResult, error)
+}
+
+var readFormsTO = []readFormTO{
+	{"open store",
+		func(e *readEnvTO, req core.TopicGetRequest) (core.TopicGetResult, error) {
+			return core.TopicGet(context.Background(), e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+		},
+		func(e *readEnvTO, req core.TopicListRequest) (core.TopicListResult, error) {
+			return core.TopicList(context.Background(), e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+		},
+		func(e *readEnvTO, req core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+			return core.TopicOwners(context.Background(), e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+		},
+		func(e *readEnvTO, req core.TopicRequest) (core.TopicUsageResult, error) {
+			return core.TopicUsage(context.Background(), e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+		}},
+	{"state directory",
+		func(e *readEnvTO, req core.TopicGetRequest) (core.TopicGetResult, error) {
+			return core.TopicGetStateDir(context.Background(), e.fx.h.StateDir, req, core.WithTopicDeployment(e.d))
+		},
+		func(e *readEnvTO, req core.TopicListRequest) (core.TopicListResult, error) {
+			return core.TopicListStateDir(context.Background(), e.fx.h.StateDir, req, core.WithTopicDeployment(e.d))
+		},
+		func(e *readEnvTO, req core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+			return core.TopicOwnersStateDir(context.Background(), e.fx.h.StateDir, req, core.WithTopicDeployment(e.d))
+		},
+		func(e *readEnvTO, req core.TopicRequest) (core.TopicUsageResult, error) {
+			return core.TopicUsageStateDir(context.Background(), e.fx.h.StateDir, req, core.WithTopicDeployment(e.d))
+		}},
+}
+
+// pageTO is one page of any of the three reads, normalised.
+type pageTO struct {
+	items   []string
+	hasMore bool
+	beyond  bool
+	cursor  string
+}
+
+// readOpTO is one read operation: who it reads, what a full read holds, and
+// one page call (a fresh call with pg, or the cursor pg carries).
+type readOpTO struct {
+	name      string
+	adminOnly bool
+	want      func(e *readEnvTO) []string
+	call      func(t *testing.T, e *readEnvTO, f readFormTO, c readCallerTO, pg core.TopicPageParams, intent *string) pageTO
+}
+
+func (c readCallerTO) skips(op readOpTO) bool { return op.adminOnly && !c.admin }
+
+var readOpsTO = []readOpTO{
+	{"get", false,
+		func(e *readEnvTO) []string {
+			var out []string
+			for _, v := range e.getValues {
+				out = append(out, string(v))
+			}
+			return out
+		},
+		func(t *testing.T, e *readEnvTO, f readFormTO, c readCallerTO, pg core.TopicPageParams, intent *string) pageTO {
+			t.Helper()
+			req := core.TopicGetRequest{TopicRequest: e.readCommonTO(c, e.getOwner, pg.CursorSupplied), TopicPageParams: pg}
+			if !pg.CursorSupplied {
+				req.Key, req.KeySupplied = testkit.TopicKeyPlaceholder, true
+			}
+			if intent != nil {
+				req.Intent, req.IntentSupplied = *intent, true
+			}
+			res, err := f.get(e, req)
+			if err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			p := pageTO{hasMore: res.HasMore, beyond: res.MoreBeyondBudget, cursor: res.Cursor}
+			for _, v := range res.Results {
+				p.items = append(p.items, v.Value)
+			}
+			return p
+		}},
+	{"list", false,
+		func(e *readEnvTO) []string { return testkit.TopicReadOrderKeyWritten() },
+		func(t *testing.T, e *readEnvTO, f readFormTO, c readCallerTO, pg core.TopicPageParams, intent *string) pageTO {
+			t.Helper()
+			req := core.TopicListRequest{TopicRequest: e.readCommonTO(c, e.listOwner, pg.CursorSupplied), TopicPageParams: pg}
+			if intent != nil {
+				req.Intent, req.IntentSupplied = *intent, true
+			}
+			res, err := f.list(e, req)
+			if err != nil {
+				t.Fatalf("list: %v", err)
+			}
+			p := pageTO{hasMore: res.HasMore, beyond: res.MoreBeyondBudget, cursor: res.Cursor}
+			for _, r := range res.Results {
+				p.items = append(p.items, r.DisplayKey)
+			}
+			return p
+		}},
+	{"owners", true,
+		func(e *readEnvTO) []string { return e.owners },
+		func(t *testing.T, e *readEnvTO, f readFormTO, c readCallerTO, pg core.TopicPageParams, intent *string) pageTO {
+			t.Helper()
+			req := core.TopicOwnersRequest{TopicRequest: e.readCommonTO(c, "", true), TopicPageParams: pg}
+			if intent != nil {
+				req.Intent, req.IntentSupplied = *intent, true
+			}
+			res, err := f.owners(e, req)
+			if err != nil {
+				t.Fatalf("owners: %v", err)
+			}
+			p := pageTO{hasMore: res.HasMore, beyond: res.MoreBeyondBudget, cursor: res.Cursor}
+			for _, r := range res.Results {
+				p.items = append(p.items, r.Owner)
+			}
+			return p
+		}},
+}
+
+// walkTO reads op's chain from a fresh call with pg to its last page.
+func walkTO(t *testing.T, e *readEnvTO, op readOpTO, f readFormTO, c readCallerTO, pg core.TopicPageParams) []pageTO {
+	t.Helper()
+	limit := len(op.want(e)) + 1
+	var pages []pageTO
+	for p := pg; len(pages) <= limit; {
+		page := op.call(t, e, f, c, p, nil)
+		pages = append(pages, page)
+		if !page.hasMore {
+			return pages
+		}
+		if page.cursor == "" {
+			t.Fatalf("page %d has more but no cursor", len(pages))
+		}
+		p = core.TopicPageParams{Cursor: page.cursor, CursorSupplied: true}
+	}
+	t.Fatalf("the chain does not end within %d pages", limit)
+	return nil
+}
+
+// wantPagesTO is the page sizes of a chain over n items at page size k and
+// budget maxTotal, and whether the last page reports more beyond the budget.
+func wantPagesTO(n, k int, maxTotal int64) (sizes []int, beyond bool) {
+	take := n
+	if maxTotal < int64(take) {
+		take = int(maxTotal)
+	}
+	for rem := take; rem > 0; rem -= k {
+		sizes = append(sizes, min(k, rem))
+	}
+	return sizes, take < n
+}
+
+// TestTopicsOps_ReadPagesWalkInOrderAcrossBudgets: each operation, on both
+// forms and for each caller, returns its population in read order (list in
+// folded code-point order, owners in bytewise identity order), each page at
+// most k long, with has_more and the cursor exactly while items remain and
+// the budget allows another page, more_beyond_budget exactly when the budget
+// ends the chain short.
+func TestTopicsOps_ReadPagesWalkInOrderAcrossBudgets(t *testing.T) {
+	e := newReadEnvTO(t)
+	type budget struct {
+		name     string
+		k, total func(n int) int64 // 0: not supplied
+	}
+	fixed := func(v int64) func(int) int64 { return func(int) int64 { return v } }
+	budgets := []budget{
+		{"defaults", fixed(0), fixed(0)},
+		{"k of one", fixed(1), fixed(0)},
+		{"k at MaxK", fixed(core.MaxK), fixed(0)},
+		{"max_total equals the population", fixed(3), func(n int) int64 { return int64(n) }},
+		{"max_total one short of the population", fixed(3), func(n int) int64 { return int64(n - 1) }},
+		{"max_total below the population, not a multiple of k", fixed(2), fixed(3)},
+		{"max_total of one", fixed(3), fixed(1)},
+		{"max_total above the population", fixed(2), func(n int) int64 { return int64(n + 1) }},
+	}
+	for _, op := range readOpsTO {
+		want := op.want(e)
+		for _, c := range readCallersTO {
+			if c.skips(op) {
+				continue
+			}
+			for _, f := range readFormsTO {
+				for _, b := range budgets {
+					t.Run(op.name+"/"+c.name+"/"+f.name+"/"+b.name, func(t *testing.T) {
+						pg := core.TopicPageParams{}
+						k, total := int(b.k(len(want))), b.total(len(want))
+						if k > 0 {
+							pg.K, pg.KSupplied = int64(k), true
+						} else {
+							k = core.DefaultK
+						}
+						if total > 0 {
+							pg.MaxTotal, pg.MaxTotalSupplied = total, true
+						} else {
+							total = math.MaxInt64
+						}
+						sizes, beyond := wantPagesTO(len(want), k, total)
+						pages := walkTO(t, e, op, f, c, pg)
+						if len(pages) != len(sizes) {
+							t.Fatalf("%d pages, want %d (sizes %v)", len(pages), len(sizes), sizes)
+						}
+						var got []string
+						for i, p := range pages {
+							last := i == len(pages)-1
+							if len(p.items) != sizes[i] || p.hasMore == last || p.beyond != (last && beyond) || (p.cursor != "") != p.hasMore {
+								t.Errorf("page %d = %d items, has_more %v, beyond %v, cursor %v; want %d items, has_more %v, beyond %v",
+									i, len(p.items), p.hasMore, p.beyond, p.cursor != "", sizes[i], !last, last && beyond)
+							}
+							got = append(got, p.items...)
+						}
+						if wantItems := want[:min(int64(len(want)), total)]; !slices.Equal(got, wantItems) {
+							t.Errorf("items differ from the first %d of the population in read order", len(wantItems))
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// topKeysTO returns the keys of the JSON object raw, in written order.
+func topKeysTO(t *testing.T, raw []byte) []string {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		t.Fatalf("first token = (%v, %v), want an object", tok, err)
+	}
+	var keys []string
+	for dec.More() {
+		k, err := dec.Token()
+		if err != nil {
+			t.Fatalf("key: %v", err)
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			t.Fatalf("value of %v: %v", k, err)
+		}
+		keys = append(keys, k.(string))
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		t.Fatalf("last token = (%v, %v), want the object's end", tok, err)
+	}
+	if _, err := dec.Token(); err == nil {
+		t.Errorf("bytes follow the object")
+	}
+	return keys
+}
+
+// fieldTO returns the raw value of one top-level field of the object raw.
+func fieldTO(t *testing.T, raw []byte, name string) json.RawMessage {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return m[name]
+}
+
+// elementsTO returns the raw elements of the JSON array raw.
+func elementsTO(t *testing.T, raw json.RawMessage) []json.RawMessage {
+	t.Helper()
+	var out []json.RawMessage
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode array: %v", err)
+	}
+	return out
+}
+
+func encodeResultTO(t *testing.T, r core.TopicResult) []byte {
+	t.Helper()
+	raw, err := core.EncodeTopicResult(r)
+	if err != nil {
+		t.Fatalf("EncodeTopicResult: %v", err)
+	}
+	return raw
+}
+
+// TestTopicsOps_ReadResultShapes: each page's encoded keys are exactly
+// SR-5.9's, in order, with `cursor` last and only on a page that has more;
+// no row carries a position, timestamp, internal ID or request id; a get of a
+// Topic the owner does not hold has the not-found shape.
+func TestTopicsOps_ReadResultShapes(t *testing.T) {
+	e := newReadEnvTO(t)
+	withCursor := func(keys []string) []string { return append(slices.Clone(keys), "cursor") }
+	small := core.TopicPageParams{K: 1, KSupplied: true}
+	for _, c := range readCallersTO {
+		for _, f := range readFormsTO {
+			t.Run(c.name+"/"+f.name, func(t *testing.T) {
+				// get: a first page with more, the last page, not found.
+				first := core.TopicGetRequest{TopicRequest: e.readCommonTO(c, e.getOwner, false), TopicPageParams: small, Key: testkit.TopicKeyPlaceholder, KeySupplied: true}
+				res, err := f.get(e, first)
+				if err != nil || !res.HasMore {
+					t.Fatalf("get: %+v, %v", res, err)
+				}
+				raw := encodeResultTO(t, res)
+				if got := topKeysTO(t, raw); !slices.Equal(got, withCursor(testkit.TopicGetResultKeys)) {
+					t.Errorf("get page keys = %v, want %v", got, withCursor(testkit.TopicGetResultKeys))
+				}
+				for _, el := range elementsTO(t, fieldTO(t, raw, "results")) {
+					if got := topKeysTO(t, el); !slices.Equal(got, testkit.TopicGetValueKeys) {
+						t.Errorf("get value keys = %v, want %v", got, testkit.TopicGetValueKeys)
+					}
+				}
+				if string(fieldTO(t, raw, "aliases")) != "[]" {
+					t.Errorf("aliases = %s, want []", fieldTO(t, raw, "aliases"))
+				}
+				whole := first
+				whole.TopicPageParams = core.TopicPageParams{K: core.MaxK, KSupplied: true}
+				if res, err = f.get(e, whole); err != nil || res.HasMore {
+					t.Fatalf("get of the whole: %+v, %v", res, err)
+				}
+				if got := topKeysTO(t, encodeResultTO(t, res)); !slices.Equal(got, testkit.TopicGetResultKeys) {
+					t.Errorf("get final page keys = %v, want %v", got, testkit.TopicGetResultKeys)
+				}
+				missing := core.TopicGetRequest{TopicRequest: e.readCommonTO(c, e.listOwner, false), Key: testkit.TopicKeyPlaceholder, KeySupplied: true}
+				if res, err = f.get(e, missing); err != nil || res.Found {
+					t.Fatalf("get of a Topic the owner does not hold: %+v, %v", res, err)
+				}
+				if got := topKeysTO(t, encodeResultTO(t, res)); !slices.Equal(got, testkit.TopicGetNotFoundKeys) {
+					t.Errorf("not-found keys = %v, want %v", got, testkit.TopicGetNotFoundKeys)
+				}
+
+				// list.
+				lres, err := f.list(e, core.TopicListRequest{TopicRequest: e.readCommonTO(c, e.listOwner, false), TopicPageParams: small})
+				if err != nil || !lres.HasMore {
+					t.Fatalf("list: %+v, %v", lres, err)
+				}
+				raw = encodeResultTO(t, lres)
+				if got := topKeysTO(t, raw); !slices.Equal(got, withCursor(testkit.TopicListResultKeys)) {
+					t.Errorf("list page keys = %v, want %v", got, withCursor(testkit.TopicListResultKeys))
+				}
+				if got := topKeysTO(t, fieldTO(t, raw, "usage")); !slices.Equal(got, testkit.TopicUsageResultKeys) {
+					t.Errorf("list usage keys = %v, want %v", got, testkit.TopicUsageResultKeys)
+				}
+				for _, el := range elementsTO(t, fieldTO(t, raw, "results")) {
+					if got := topKeysTO(t, el); !slices.Equal(got, testkit.TopicListRowKeys) {
+						t.Errorf("list row keys = %v, want %v", got, testkit.TopicListRowKeys)
+					}
+				}
+				if lres, err = f.list(e, core.TopicListRequest{TopicRequest: e.readCommonTO(c, e.listOwner, false)}); err != nil || lres.HasMore {
+					t.Fatalf("list of the whole: %+v, %v", lres, err)
+				}
+				if got := topKeysTO(t, encodeResultTO(t, lres)); !slices.Equal(got, testkit.TopicListResultKeys) {
+					t.Errorf("list final page keys = %v, want %v", got, testkit.TopicListResultKeys)
+				}
+				if !c.admin {
+					return
+				}
+
+				// owners (admin only).
+				ores, err := f.owners(e, core.TopicOwnersRequest{TopicRequest: e.readCommonTO(c, "", true), TopicPageParams: small})
+				if err != nil || !ores.HasMore {
+					t.Fatalf("owners: %+v, %v", ores, err)
+				}
+				raw = encodeResultTO(t, ores)
+				if got := topKeysTO(t, raw); !slices.Equal(got, withCursor(testkit.TopicOwnersResultKeys)) {
+					t.Errorf("owners page keys = %v, want %v", got, withCursor(testkit.TopicOwnersResultKeys))
+				}
+				for _, el := range elementsTO(t, fieldTO(t, raw, "results")) {
+					if got := topKeysTO(t, el); !slices.Equal(got, testkit.TopicOwnerRowKeys) {
+						t.Errorf("owners row keys = %v, want %v", got, testkit.TopicOwnerRowKeys)
+					}
+				}
+				if ores, err = f.owners(e, core.TopicOwnersRequest{TopicRequest: e.readCommonTO(c, "", true)}); err != nil || ores.HasMore {
+					t.Fatalf("owners of the whole: %+v, %v", ores, err)
+				}
+				if got := topKeysTO(t, encodeResultTO(t, ores)); !slices.Equal(got, testkit.TopicOwnersResultKeys) {
+					t.Errorf("owners final page keys = %v, want %v", got, testkit.TopicOwnersResultKeys)
+				}
+			})
+		}
+	}
+}
+
+// TestTopicsOps_ReadListUsageAndOwnersRowsMatchTheUsageRead: every list page's
+// `usage` is exactly what the usage read returns for the acting owner (the
+// caller itself, or admin's target), the Topic rows carry their value counts
+// and no alias, and each owners row is that owner's usage figures.
+func TestTopicsOps_ReadListUsageAndOwnersRowsMatchTheUsageRead(t *testing.T) {
+	e := newReadEnvTO(t)
+	for _, c := range readCallersTO {
+		for _, f := range readFormsTO {
+			t.Run(c.name+"/"+f.name, func(t *testing.T) {
+				want, err := f.usage(e, e.readCommonTO(c, e.listOwner, false))
+				if err != nil {
+					t.Fatalf("usage: %v", err)
+				}
+				res, err := f.list(e, core.TopicListRequest{TopicRequest: e.readCommonTO(c, e.listOwner, false), TopicPageParams: core.TopicPageParams{K: 1, KSupplied: true}})
+				if err != nil || res.Usage != want {
+					t.Fatalf("first page usage = %+v (%v), want %+v", res.Usage, err, want)
+				}
+				// A cursor page repeats the usage.
+				next, err := f.list(e, core.TopicListRequest{TopicRequest: e.readCommonTO(c, e.listOwner, true), TopicPageParams: core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true}})
+				if err != nil || next.Usage != want {
+					t.Errorf("cursor page usage = %+v (%v), want %+v", next.Usage, err, want)
+				}
+				all, err := f.list(e, core.TopicListRequest{TopicRequest: e.readCommonTO(c, e.listOwner, false)})
+				if err != nil || len(all.Results) != len(e.listValues) {
+					t.Fatalf("list: %+v, %v", all, err)
+				}
+				for i, row := range all.Results {
+					if row.Values != int64(len(e.listValues[i])) || row.Aliases == nil || len(row.Aliases) != 0 {
+						t.Errorf("row %d = %+v, want %d values and an empty alias list", i, row, len(e.listValues[i]))
+					}
+				}
+				if !c.admin {
+					return
+				}
+				owners, err := f.owners(e, core.TopicOwnersRequest{TopicRequest: e.readCommonTO(c, "", true)})
+				if err != nil || len(owners.Results) != len(e.owners) {
+					t.Fatalf("owners: %+v, %v", owners, err)
+				}
+				for i, row := range owners.Results {
+					u, err := f.usage(e, e.readCommonTO(c, e.owners[i], false))
+					if err != nil || row != (core.TopicOwnerRow{Owner: e.owners[i], Topics: u.TopicsUsed, ValuesUsed: u.ValuesUsed, BytesUsed: u.BytesUsed}) {
+						t.Errorf("owners row %d = %+v, want %s's usage %+v (%v)", i, row, e.owners[i], u, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// mintTO encodes a Topic cursor of op for c over e: bound to the owner
+// caller, or to admin (with the target for get and list), delivered equal to
+// max_total, positioned after the first item (items remain) or after the last
+// (none remain).
+func mintTO(t *testing.T, e *readEnvTO, op string, c readCallerTO, remaining bool) string {
+	t.Helper()
+	const k, budget = 1, 2
+	bind := func(owner string) core.TopicCursorBinding {
+		if !c.admin {
+			return core.TopicCursorBinding{Owner: owner}
+		}
+		return core.TopicCursorBinding{Admin: true, Target: owner}
+	}
+	var tok string
+	var err error
+	switch op {
+	case "get":
+		// The long Topic is the owner's Topic number 1; positions run from 0.
+		after := int64(math.MaxInt64)
+		if remaining {
+			after = 0
+		}
+		tok, err = core.EncodeTopicGetCursor(&core.TopicGetCursor{TopicCursorBinding: bind(e.getOwner), TopicNumber: 1, K: k, MaxTotal: budget, Delivered: budget, AfterPosition: after})
+	case "list":
+		folded := testkit.TopicReadOrderKeys
+		after := folded[len(folded)-1].Folded
+		if remaining {
+			after = folded[0].Folded
+		}
+		tok, err = core.EncodeTopicListCursor(&core.TopicListCursor{TopicCursorBinding: bind(e.listOwner), K: k, MaxTotal: budget, Delivered: budget, AfterKey: after})
+	default:
+		after := e.owners[len(e.owners)-1]
+		if remaining {
+			after = e.owners[0]
+		}
+		tok, err = core.EncodeTopicOwnersCursor(&core.TopicOwnersCursor{TopicCursorBinding: core.TopicCursorBinding{Admin: true}, K: k, MaxTotal: budget, Delivered: budget, AfterOwner: after})
+	}
+	if err != nil {
+		t.Fatalf("mint a %s cursor: %v", op, err)
+	}
+	return tok
+}
+
+// TestTopicsOps_ReadBudgetSpentCursorAnswersAnEmptyFinalPage: a cursor whose
+// delivered count equals its max_total is consistent: it answers an empty
+// final page, with no cursor, more_beyond_budget true exactly when items
+// remain after its position.
+func TestTopicsOps_ReadBudgetSpentCursorAnswersAnEmptyFinalPage(t *testing.T) {
+	e := newReadEnvTO(t)
+	for _, op := range readOpsTO {
+		for _, c := range readCallersTO {
+			if c.skips(op) {
+				continue
+			}
+			for _, f := range readFormsTO {
+				for _, remaining := range []bool{true, false} {
+					t.Run(op.name+"/"+c.name+"/"+f.name, func(t *testing.T) {
+						pg := core.TopicPageParams{Cursor: mintTO(t, e, op.name, c, remaining), CursorSupplied: true}
+						p := op.call(t, e, f, c, pg, nil)
+						if len(p.items) != 0 || p.hasMore || p.cursor != "" || p.beyond != remaining {
+							t.Errorf("page = %+v, want empty, no more, no cursor, beyond %v", p, remaining)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestTopicsOps_ReadCursorPagesAreOwnerScoped: a get cursor is scoped to its
+// owner on every page. A Topic number the presenter does not hold reads as
+// not found whatever another owner holds under it; a number it holds reads
+// its own values, never another owner's under the same number.
+func TestTopicsOps_ReadCursorPagesAreOwnerScoped(t *testing.T) {
+	e := newReadEnvTO(t)
+	last := len(e.listValues)
+	lastValues := e.listValues[last-1]
+	// getOwner holds only Topic number 1, with many values; listOwner holds
+	// numbers 1 to last, the last with several.
+	mint := func(c readCallerTO, owner string, number int64) string {
+		b := core.TopicCursorBinding{Owner: owner}
+		if c.admin {
+			b = core.TopicCursorBinding{Admin: true, Target: owner}
+		}
+		tok, err := core.EncodeTopicGetCursor(&core.TopicGetCursor{TopicCursorBinding: b, TopicNumber: number, K: core.MaxK, MaxTotal: math.MaxInt64, Delivered: 1})
+		if err != nil {
+			t.Fatalf("mint: %v", err)
+		}
+		return tok
+	}
+	for _, c := range readCallersTO {
+		for _, f := range readFormsTO {
+			t.Run(c.name+"/"+f.name, func(t *testing.T) {
+				read := func(owner string, number int64) core.TopicGetResult {
+					req := core.TopicGetRequest{
+						TopicRequest:    e.readCommonTO(c, owner, true),
+						TopicPageParams: core.TopicPageParams{Cursor: mint(c, owner, number), CursorSupplied: true},
+					}
+					res, err := f.get(e, req)
+					if err != nil {
+						t.Fatalf("get: %v", err)
+					}
+					return res
+				}
+				if res := read(e.getOwner, int64(last)); res.Found || len(res.Results) != 0 || res.HasMore || res.Cursor != "" {
+					t.Errorf("a number the owner does not hold = %+v, want the not-found page", res)
+				}
+				res := read(e.listOwner, int64(last))
+				if !res.Found || len(res.Results) != len(lastValues)-1 {
+					t.Fatalf("the owner's own Topic = %+v, want its %d later values", res, len(lastValues)-1)
+				}
+				for i, v := range res.Results {
+					if v.Value != string(lastValues[i+1]) {
+						t.Errorf("value %d is not the owner's own", i)
+					}
+				}
+				if res := read(e.listOwner, 1); !res.Found || len(res.Results) != 0 {
+					t.Errorf("the owner's Topic 1 = %+v, want found, nothing after its first value, not the other owner's Topic 1", res)
+				}
+			})
+		}
+	}
+}
+
+// TestTopicsOps_ReadPageIsOneSnapshot: pages read beside a concurrent writer
+// are each one consistent state: a get page is a gap-free prefix of the
+// values in the order they were added, and a list page's Topic counts and
+// values sum to the same page's usage. No sleeps: the reader starts once the
+// writer's first add has returned, and stops the writer when it is done.
+func TestTopicsOps_ReadPageIsOneSnapshot(t *testing.T) {
+	const reads, writes = 40, 200
+	e := newReadEnvTO(t)
+	admin, s := e.fx.secrets.admin.Reveal(), e.fx.h.Store
+	keys := testkit.TopicAddKeys(writes)
+	stop, started := make(chan struct{}), make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < writes; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for _, w := range []struct {
+				owner, key string
+				v          []byte
+			}{
+				{e.getOwner, testkit.TopicKeyPlaceholder, addValueTO(len(e.getValues) + i)},
+				{e.listOwner, keys[i], addValueTO(len(e.getValues) + writes + i)},
+			} {
+				req := testkit.CoreTopicAddRequest(core.DeclareCaller(admin), w.key, w.v)
+				req.Owner, req.OwnerSupplied = w.owner, true
+				if _, err := core.TopicAdd(context.Background(), s, req, core.WithTopicDeployment(e.d)); err != nil {
+					t.Errorf("concurrent add: %v", err)
+					return
+				}
+			}
+			if i == 0 {
+				close(started)
+			}
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+	<-started
+
+	all := core.TopicPageParams{K: core.MaxK, KSupplied: true}
+	admin1 := readCallerTO{"admin for the owner", true}
+	for i := 0; i < reads; i++ {
+		got, err := core.TopicGet(context.Background(), s, core.TopicGetRequest{
+			TopicRequest: e.readCommonTO(admin1, e.getOwner, false), TopicPageParams: all,
+			Key: testkit.TopicKeyPlaceholder, KeySupplied: true,
+		}, core.WithTopicDeployment(e.d))
+		if err != nil || !got.Found || len(got.Results) < len(e.getValues) {
+			t.Fatalf("get: %+v, %v", got, err)
+		}
+		for j, v := range got.Results {
+			// The seeded values are the first len(getValues) of addValueTO's
+			// sequence and the writer continues it.
+			if v.Value != string(addValueTO(j)) {
+				t.Fatalf("get read %d, position %d is not the %d-th value added (a gap or a torn page)", len(got.Results), j, j)
+			}
+		}
+
+		page, err := core.TopicList(context.Background(), s, core.TopicListRequest{
+			TopicRequest: e.readCommonTO(admin1, e.listOwner, false), TopicPageParams: all,
+		}, core.WithTopicDeployment(e.d))
+		if err != nil || page.HasMore {
+			t.Fatalf("list: %+v, %v", page, err)
+		}
+		var values int64
+		for _, r := range page.Results {
+			values += r.Values
+		}
+		if int64(len(page.Results)) != page.Usage.TopicsUsed || values != page.Usage.ValuesUsed {
+			t.Fatalf("list page holds %d Topics of %d values, its usage says %d and %d (a torn page)",
+				len(page.Results), values, page.Usage.TopicsUsed, page.Usage.ValuesUsed)
+		}
+	}
+}
+
+// TestTopicsOps_ReadEncoderKeepsMarkupLiteral: <, > and & in a Topic's key and
+// value are written as they are, never as <, > or &, and the
+// value reads back byte for byte.
+func TestTopicsOps_ReadEncoderKeepsMarkupLiteral(t *testing.T) {
+	e := newReadEnvTO(t)
+	owner := distinctPosterTE(t)
+	testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner,
+		[]testkit.TopicCoreSeed{{Key: testkit.TopicMarkupKey, Values: [][]byte{[]byte(testkit.TopicMarkupValue)}}})
+	for _, f := range readFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			common := e.readCommonTO(readCallersTO[1], owner, false)
+			get, err := f.get(e, core.TopicGetRequest{TopicRequest: common, Key: testkit.TopicMarkupKey, KeySupplied: true})
+			if err != nil || !get.Found {
+				t.Fatalf("get: %+v, %v", get, err)
+			}
+			list, err := f.list(e, core.TopicListRequest{TopicRequest: common})
+			if err != nil || len(list.Results) != 1 {
+				t.Fatalf("list: %+v, %v", list, err)
+			}
+			for what, raw := range map[string][]byte{"get": encodeResultTO(t, get), "list": encodeResultTO(t, list)} {
+				for _, r := range "<>&" {
+					// The escape Go's encoder writes by default: a backslash,
+					// u and the four-digit code point.
+					escaped := fmt.Sprintf("%cu%04x", '\\', r)
+					if bytes.Contains(raw, []byte(escaped)) {
+						t.Errorf("%s result escapes markup as %s", what, escaped)
+					}
+				}
+				if !bytes.Contains(raw, []byte(testkit.TopicMarkupKey)) {
+					t.Errorf("%s result lacks the display key literally", what)
+				}
+			}
+			if raw := encodeResultTO(t, get); !bytes.Contains(raw, []byte(testkit.TopicMarkupValue)) {
+				t.Errorf("get result lacks the value literally")
+			}
+			var back struct{ Results []struct{ Value string } }
+			if err := json.Unmarshal(encodeResultTO(t, get), &back); err != nil || len(back.Results) != 1 || back.Results[0].Value != testkit.TopicMarkupValue {
+				t.Errorf("the value does not read back byte for byte: %+v (%v)", back, err)
+			}
+		})
+	}
+}
+
+// TestTopicsOps_ReadIntentHasNoEffect: `intent` supplied, supplied empty or
+// absent gives byte-identical first pages.
+func TestTopicsOps_ReadIntentHasNoEffect(t *testing.T) {
+	e := newReadEnvTO(t)
+	intents := map[string]*string{"absent": nil, "empty": new(string), "set": ptrTO(testkit.TopicKeyPlaceholder)}
+	pg := core.TopicPageParams{K: 2, KSupplied: true}
+	for _, op := range readOpsTO {
+		for _, c := range readCallersTO {
+			if c.skips(op) {
+				continue
+			}
+			for _, f := range readFormsTO {
+				t.Run(op.name+"/"+c.name+"/"+f.name, func(t *testing.T) {
+					base := op.call(t, e, f, c, pg, nil)
+					for name, in := range intents {
+						got := op.call(t, e, f, c, pg, in)
+						if !slices.Equal(got.items, base.items) || got.hasMore != base.hasMore || got.beyond != base.beyond || (got.cursor == "") != (base.cursor == "") {
+							t.Errorf("intent %s: page %+v, want %+v", name, got, base)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func ptrTO(s string) *string { return &s }

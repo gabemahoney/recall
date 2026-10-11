@@ -38,16 +38,23 @@ package core_test
 //   - TestTopicsErrors_AddBoundUsesTheTopicsStoredKeys, _AddTier2MidCall,
 //     _AddPairsReportTheEarlierTier, _AddNoSubmittedTextInErrors.
 //
+// Epic 7 (get, list, owners) joins with the "Read rows" section at the end:
+// TestTopicsErrors_ReadTexts, _ReadCursorExclusivity, _ReadInvalidCursor,
+// _ReadCursorBinding and _ReadTierRows, and the catalogue gains the
+// invalid-cursor and owner-not-accepted texts.
+//
 // Helpers use the TE suffix; the fixture, forms and assertTopicErrorTI
 // are topics_identity_test.go's.
 
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -146,6 +153,9 @@ func catalogueTE() []struct {
 		{"key invalid UTF-8", core.ErrTopicKeyInvalidUTF8, core.TopicTierValidation, topickey.ParamKey + ": " + topickey.RuleTextInvalidUTF8},
 		{"key control or format", core.ErrTopicKeyControlOrFormat, core.TopicTierValidation, topickey.ParamKey + ": " + topickey.RuleTextControlOrFormat},
 		{"values none given", core.ErrTopicValuesNoneGiven, core.TopicTierValidation, core.TopicTextValuesNoneGiven},
+		// Get, list and owners (Epic 7): the fixed tier-5 texts.
+		{"cursor invalid", core.ErrTopicCursorInvalid, core.TopicTierValidation, core.TopicTextCursorInvalid},
+		{"owner not accepted", core.ErrTopicOwnerNotAccepted, core.TopicTierValidation, core.TopicTextOwnerNotAccepted},
 	}
 }
 
@@ -956,5 +966,602 @@ func TestTopicsErrors_AddNoSubmittedTextInErrors(t *testing.T) {
 				assertAddErrorTO(t, row.name, res, err, row.want, submitted, secrets.admin, secrets.wrong)
 			})
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read rows (Epic 7: get, list and owners)
+//
+//   - TestTopicsErrors_ReadCursorExclusivity: a cursor with fresh-query
+//     parameters beside it names them, in documented order, whatever the
+//     cursor and whatever the parameters' values.
+//   - TestTopicsErrors_ReadInvalidCursor: every unusable cursor is the one
+//     invalid-cursor text, for an owner and for admin.
+//   - TestTopicsErrors_ReadCursorBinding: a cursor works only for the caller
+//     it was issued to; a non-admin meeting an admin cursor, or owners, is
+//     refused as a non-admin.
+//   - TestTopicsErrors_ReadTierRows: tiers 2 to 5 and the order within and
+//     between them, on both forms.
+// ---------------------------------------------------------------------------
+
+// readCallTE is one read call: who makes it and each parameter supplied (nil
+// is not supplied).
+type readCallTE struct {
+	caller             core.CallerDeclaration
+	key, owner, intent *string
+	cursor             *string
+	k, maxTotal        *int64
+	opts               []core.TopicOption
+}
+
+func i64TE(n int64) *int64 { return &n }
+
+// readFormTE is a core form of the three reads.
+type readFormTE struct {
+	name     string
+	stateDir bool
+}
+
+var readFormsTE = []readFormTE{{"open store", false}, {"state directory", true}}
+
+var readOpNamesTE = []string{"get", "list", "owners"}
+
+// run makes the read op of r on form f.
+func (f readFormTE) run(e *readEnvTO, op string, r readCallTE) (any, error) {
+	ctx := context.Background()
+	common := core.TopicRequest{Caller: r.caller}
+	if r.owner != nil {
+		common.Owner, common.OwnerSupplied = *r.owner, true
+	}
+	if r.intent != nil {
+		common.Intent, common.IntentSupplied = *r.intent, true
+	}
+	var pg core.TopicPageParams
+	if r.k != nil {
+		pg.K, pg.KSupplied = *r.k, true
+	}
+	if r.maxTotal != nil {
+		pg.MaxTotal, pg.MaxTotalSupplied = *r.maxTotal, true
+	}
+	if r.cursor != nil {
+		pg.Cursor, pg.CursorSupplied = *r.cursor, true
+	}
+	opts := append([]core.TopicOption{core.WithTopicDeployment(e.d)}, r.opts...)
+	switch op {
+	case "get":
+		req := core.TopicGetRequest{TopicRequest: common, TopicPageParams: pg}
+		if r.key != nil {
+			req.Key, req.KeySupplied = *r.key, true
+		}
+		if f.stateDir {
+			return core.TopicGetStateDir(ctx, e.fx.h.StateDir, req, opts...)
+		}
+		return core.TopicGet(ctx, e.fx.h.Store, req, opts...)
+	case "list":
+		req := core.TopicListRequest{TopicRequest: common, TopicPageParams: pg}
+		if f.stateDir {
+			return core.TopicListStateDir(ctx, e.fx.h.StateDir, req, opts...)
+		}
+		return core.TopicList(ctx, e.fx.h.Store, req, opts...)
+	default:
+		req := core.TopicOwnersRequest{TopicRequest: common, TopicPageParams: pg}
+		if f.stateDir {
+			return core.TopicOwnersStateDir(ctx, e.fx.h.StateDir, req, opts...)
+		}
+		return core.TopicOwners(ctx, e.fx.h.Store, req, opts...)
+	}
+}
+
+// submittedTE is every submitted string of r, for the no-echo check.
+func (r readCallTE) submittedTE() []string {
+	var out []string
+	for _, p := range []*string{r.key, r.owner, r.intent, r.cursor} {
+		if p != nil {
+			out = append(out, *p)
+		}
+	}
+	return out
+}
+
+// assertReadRefusedTE: the call is refused with exactly want (same error,
+// same text, same tier), returns no result, and echoes nothing submitted and
+// no secret.
+func assertReadRefusedTE(t *testing.T, what string, res any, err error, want *core.TopicError, submitted []string, secrets ...testkit.TestSecret) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s: no error (result %+v), want %q", what, res, want.Error())
+		return
+	}
+	if !errors.Is(err, want) || err.Error() != want.Error() {
+		t.Errorf("%s: error %q, want exactly %q", what, err.Error(), want.Error())
+	}
+	if tier, ok := core.TopicErrorTier(err); !ok || tier != want.Tier() {
+		t.Errorf("%s: tier (%d, %v), want %d", what, tier, ok, want.Tier())
+	}
+	if !reflect.ValueOf(res).IsZero() {
+		t.Errorf("%s: a refused call returned %+v", what, res)
+	}
+	for _, s := range submitted {
+		if s != "" && strings.Contains(err.Error(), s) {
+			t.Errorf("%s: the error text echoes a submitted value", what)
+		}
+	}
+	testkit.AssertNoSecrets(t, what+" error", []byte(err.Error()), secrets...)
+}
+
+// ownerOfTE is the bot whose Topics op's cursors are minted over (mintTO).
+func ownerOfTE(e *readEnvTO, op string) string {
+	if op == "get" {
+		return e.getOwner
+	}
+	return e.listOwner
+}
+
+// otherOwnerOfTE is the bot that does not hold op's minted cursor.
+func otherOwnerOfTE(e *readEnvTO, op string) string {
+	if op == "get" {
+		return e.listOwner
+	}
+	return e.getOwner
+}
+
+// callerTE is who's declaration for op: the bot the cursors of op belong to,
+// the other bot, admin, a well-formed poster that is no accepted caller, or
+// a wrong secret.
+func callerTE(t *testing.T, e *readEnvTO, who, op string) core.CallerDeclaration {
+	t.Helper()
+	switch who {
+	case "bot":
+		return core.DeclareCaller(ownerOfTE(e, op))
+	case "other bot":
+		return core.DeclareCaller(otherOwnerOfTE(e, op))
+	case "admin":
+		return core.DeclareCaller(e.fx.secrets.admin.Reveal())
+	case "unaccepted":
+		return core.DeclareCaller(distinctPosterTE(t))
+	case "wrong secret":
+		return core.DeclareCaller(e.fx.secrets.wrong.Reveal())
+	}
+	t.Fatalf("premise: no caller %q", who)
+	return core.CallerDeclaration{}
+}
+
+func inOpsTE(ops []string, op string) bool { return ops == nil || slices.Contains(ops, op) }
+
+func topicTagOfTE(op string) string { return "topic_" + op }
+
+// mintedTE is a cursor of op as minted over e: for admin (the marker, and the
+// target for get and list) or bound to the owner. The owners cursor is
+// always admin's.
+func mintedTE(t *testing.T, e *readEnvTO, op string, admin bool) string {
+	t.Helper()
+	return mintTO(t, e, op, readCallerTO{admin: admin}, true)
+}
+
+// freshValueTE is the value supplied for the fresh-query parameter name: out
+// of range where it has a range, to show a cursor call does not check it.
+func freshValueTE(t *testing.T, e *readEnvTO, name string, r *readCallTE) {
+	t.Helper()
+	switch name {
+	case "key":
+		r.key = ptrTO(testkit.TopicKeyPlaceholder)
+	case "k":
+		r.k = i64TE(0)
+	case "max_total":
+		r.maxTotal = i64TE(0)
+	case "owner":
+		r.owner = ptrTO(e.getOwner)
+	case "intent":
+		r.intent = ptrTO(distinctTE(t))
+	}
+}
+
+// freshParamsTE are op's fresh-query parameters in documented order.
+func freshParamsTE(op string) []string {
+	if op == "get" {
+		return core.TopicGetFreshParams()
+	}
+	return core.TopicListFreshParams()
+}
+
+// TestTopicsErrors_ReadCursorExclusivity: a cursor call that also supplies
+// fresh-query parameters is refused naming exactly those supplied (empty
+// strings and out-of-range numbers included, not otherwise checked), in
+// documented order, for the bot (no `owner`, which is its own tier-4 row) and
+// for admin; a malformed or unusable cursor is not looked at.
+func TestTopicsErrors_ReadCursorExclusivity(t *testing.T) {
+	e := newReadEnvTO(t)
+	for _, f := range readFormsTE {
+		for _, op := range readOpNamesTE {
+			for _, who := range []string{"bot", "admin"} {
+				if who == "bot" && op == "owners" {
+					continue
+				}
+				var subsets [][]string
+				var supplied []string
+				for _, n := range freshParamsTE(op) {
+					if who == "bot" && n == "owner" {
+						continue
+					}
+					subsets = append(subsets, []string{n})
+					supplied = append(supplied, n)
+				}
+				subsets = append(subsets, supplied)
+				for _, names := range subsets {
+					for _, cur := range []string{"valid", "malformed", "empty"} {
+						t.Run(f.name+"/"+op+"/"+who+"/"+strings.Join(names, "+")+"/"+cur+" cursor", func(t *testing.T) {
+							r := readCallTE{caller: callerTE(t, e, who, op)}
+							switch cur {
+							case "valid":
+								r.cursor = ptrTO(mintedTE(t, e, op, who == "admin"))
+							case "malformed":
+								r.cursor = ptrTO("not*valid*base64!")
+							default:
+								r.cursor = ptrTO("")
+							}
+							for _, n := range names {
+								freshValueTE(t, e, n, &r)
+							}
+							res, err := f.run(e, op, r)
+							assertReadRefusedTE(t, "cursor with "+strings.Join(names, ", "), res, err, core.TopicCursorExclusiveError(names), r.submittedTE(), e.fx.secrets.admin, e.fx.secrets.wrong)
+						})
+					}
+				}
+				// Empty strings are supplied: they are named, not skipped.
+				t.Run(f.name+"/"+op+"/"+who+"/empty strings", func(t *testing.T) {
+					r := readCallTE{caller: callerTE(t, e, who, op), cursor: ptrTO(mintedTE(t, e, op, who == "admin")), intent: new(string)}
+					names := []string{"intent"}
+					if who == "admin" {
+						r.owner = new(string)
+						names = []string{"owner", "intent"}
+					}
+					if op == "get" {
+						r.key = new(string)
+						names = append([]string{"key"}, names...)
+					}
+					res, err := f.run(e, op, r)
+					assertReadRefusedTE(t, "cursor with empty strings", res, err, core.TopicCursorExclusiveError(names), r.submittedTE(), e.fx.secrets.admin, e.fx.secrets.wrong)
+				})
+			}
+		}
+	}
+}
+
+// invalidCauseTE is one way a cursor is unusable for a call: tok mints it for
+// op as presented by an owner or by admin.
+type invalidCauseTE struct {
+	name string
+	tok  func(t *testing.T, e *readEnvTO, op string, admin bool) string
+}
+
+func invalidCausesTE() []invalidCauseTE {
+	mutated := func(mutate func(f topicCursorFields)) func(*testing.T, *readEnvTO, string, bool) string {
+		return func(t *testing.T, _ *readEnvTO, op string, _ bool) string {
+			return topicCursorMinters()[topicTagOfTE(op)](t, mutate)
+		}
+	}
+	fixed := func(tok string) func(*testing.T, *readEnvTO, string, bool) string {
+		return func(*testing.T, *readEnvTO, string, bool) string { return tok }
+	}
+	// otherOp is a Topic operation other than op.
+	otherOp := func(op string) string {
+		if op == "get" {
+			return "list"
+		}
+		return "get"
+	}
+	return []invalidCauseTE{
+		{"empty", fixed("")},
+		{"not base64", fixed("not*valid*base64!")},
+		{"wrong version", fixed(base64.RawURLEncoding.EncodeToString(append([]byte{0x02}, `{"Delivered":0}`...)))},
+		{"version byte only", fixed(base64.RawURLEncoding.EncodeToString([]byte{0x01}))},
+		{"k below 1", mutated(func(f topicCursorFields) { *f.k = 0 })},
+		{"k above the largest", mutated(func(f topicCursorFields) { *f.k = core.MaxK + 1 })},
+		{"delivered above max_total", mutated(func(f topicCursorFields) { *f.delivered = *f.maxTotal + 1 })},
+		{"admin marker with a malformed target", mutated(func(f topicCursorFields) { *f.binding = core.TopicCursorBinding{Admin: true, Target: "no-separator"} })},
+		{"owner binding naming no owner", mutated(func(f topicCursorFields) { *f.binding = core.TopicCursorBinding{} })},
+		{"untagged", func(t *testing.T, _ *readEnvTO, op string, _ bool) string {
+			return topicCursorSampleTokens(t)[topicTagOfTE(op)+"_untagged"]
+		}},
+		{"unowned tag", func(t *testing.T, _ *readEnvTO, op string, _ bool) string {
+			return topicCursorSampleTokens(t)[topicTagOfTE(op)+"_unowned"]
+		}},
+		{"another operation's Topic tag", func(t *testing.T, e *readEnvTO, op string, admin bool) string {
+			return mintedTE(t, e, otherOp(op), admin)
+		}},
+		{"a message cursor", func(t *testing.T, _ *readEnvTO, _ string, _ bool) string {
+			tok, err := core.EncodeCursor(samplePayload())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		}},
+		{"a poster cursor", func(t *testing.T, _ *readEnvTO, _ string, _ bool) string {
+			tok, err := core.EncodePosterListCursor(&core.PosterListCursor{K: 1, MaxTotal: 2, After: distinctTE(t)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		}},
+		{"another bot's cursor, or a bot-issued cursor presented by admin", func(t *testing.T, e *readEnvTO, op string, admin bool) string {
+			return mintedTE(t, e, op, false)
+		}},
+	}
+}
+
+// TestTopicsErrors_ReadInvalidCursor: every unusable cursor, presented by an
+// owner or by admin, on both forms, is the one invalid-cursor error, with no
+// result, never the missing-owner refusal for admin. The presenting owner
+// holds the Topics of every cause that names one; for the cause that is
+// another bot's cursor, the presenter is that other bot.
+func TestTopicsErrors_ReadInvalidCursor(t *testing.T) {
+	e := newReadEnvTO(t)
+	for _, f := range readFormsTE {
+		for _, op := range readOpNamesTE {
+			for _, who := range []string{"bot", "admin"} {
+				if who == "bot" && op == "owners" {
+					continue
+				}
+				for _, c := range invalidCausesTE() {
+					if op == "owners" && strings.HasPrefix(c.name, "another bot's") {
+						continue // owners cursors are admin's alone: no bot-issued one exists
+					}
+					t.Run(f.name+"/"+op+"/"+who+"/"+c.name, func(t *testing.T) {
+						presenter := who
+						if who == "bot" && strings.HasPrefix(c.name, "another bot's") {
+							presenter = "other bot"
+						}
+						r := readCallTE{caller: callerTE(t, e, presenter, op), cursor: ptrTO(c.tok(t, e, op, who == "admin"))}
+						res, err := f.run(e, op, r)
+						assertReadRefusedTE(t, c.name, res, err, core.ErrTopicCursorInvalid, r.submittedTE(), e.fx.secrets.admin, e.fx.secrets.wrong)
+					})
+				}
+			}
+		}
+	}
+}
+
+// bindRowTE is one binding row of a cursor call: the presenter, the cursor
+// (nil: none) and extra parameters, and the error it gets (nil: accepted).
+type bindRowTE struct {
+	name   string
+	ops    []string
+	who    string
+	cursor func(t *testing.T, e *readEnvTO, op string) string
+	extra  func(t *testing.T, e *readEnvTO, r *readCallTE)
+	want   *core.TopicError
+}
+
+func bindRowsTE() []bindRowTE {
+	own := func(t *testing.T, e *readEnvTO, op string) string { return mintedTE(t, e, op, false) }
+	admin := func(t *testing.T, e *readEnvTO, op string) string { return mintedTE(t, e, op, true) }
+	rows := []bindRowTE{
+		{"a bot continues its own cursor", []string{"get", "list"}, "bot", own, nil, nil},
+		{"admin continues an admin cursor", nil, "admin", admin, nil, nil},
+		{"a bot presents the other bot's cursor", []string{"get", "list"}, "other bot", own, nil, core.ErrTopicCursorInvalid},
+		{"admin presents a bot-issued cursor", []string{"get", "list"}, "admin", own, nil, core.ErrTopicCursorInvalid},
+		{"a bot presents a malformed admin-marked cursor", []string{"get", "list"}, "bot", func(t *testing.T, _ *readEnvTO, op string) string {
+			return topicCursorMinters()[topicTagOfTE(op)](t, func(f topicCursorFields) {
+				*f.binding = core.TopicCursorBinding{Admin: true, Target: "no-separator"}
+			})
+		}, nil, core.ErrTopicCursorInvalid},
+		{"a bot calls owners with no cursor", []string{"owners"}, "bot", nil, nil, core.ErrTopicAdminCallerRequired},
+		{"a bot calls owners with an owners cursor", []string{"owners"}, "bot", admin, nil, core.ErrTopicAdminCallerRequired},
+		{"a bot calls owners with a malformed cursor", []string{"owners"}, "bot", func(*testing.T, *readEnvTO, string) string { return "not*valid*base64!" }, nil, core.ErrTopicAdminCallerRequired},
+	}
+	// A bot meeting a well-formed admin cursor of any Topic tag, whichever
+	// operation it calls and whatever else it supplies, is not admin.
+	for _, tag := range readOpNamesTE {
+		cur := func(t *testing.T, e *readEnvTO, _ string) string { return mintedTE(t, e, tag, true) }
+		rows = append(rows,
+			bindRowTE{"a bot presents an admin " + tag + " cursor", []string{"get", "list"}, "bot", cur, nil, core.ErrTopicAdminCallerRequired},
+			bindRowTE{"a bot presents an admin " + tag + " cursor beside fresh parameters", []string{"get", "list"}, "bot", cur,
+				func(t *testing.T, e *readEnvTO, r *readCallTE) {
+					for _, n := range freshParamsTE("get") {
+						freshValueTE(t, e, n, r)
+					}
+				}, core.ErrTopicAdminCallerRequired})
+	}
+	return rows
+}
+
+// TestTopicsErrors_ReadCursorBinding: a cursor works only for the caller it
+// was issued to. An owner's must carry the presenter's identity; admin's must
+// carry the marker. Another bot's cursor, or a bot-issued one at admin, is the
+// invalid-cursor text byte for byte; a non-admin with a well-formed admin
+// cursor of any Topic tag (before exclusivity), or calling owners, is refused
+// as a non-admin; a malformed admin-marked cursor is just unusable.
+func TestTopicsErrors_ReadCursorBinding(t *testing.T) {
+	e := newReadEnvTO(t)
+	for _, f := range readFormsTE {
+		for _, row := range bindRowsTE() {
+			for _, op := range readOpNamesTE {
+				if !inOpsTE(row.ops, op) {
+					continue
+				}
+				t.Run(f.name+"/"+op+"/"+row.name, func(t *testing.T) {
+					r := readCallTE{caller: callerTE(t, e, row.who, op)}
+					if row.cursor != nil {
+						r.cursor = ptrTO(row.cursor(t, e, op))
+					}
+					if row.extra != nil {
+						row.extra(t, e, &r)
+					}
+					res, err := f.run(e, op, r)
+					if row.want == nil {
+						if err != nil {
+							t.Fatalf("refused: %v", err)
+						}
+						return
+					}
+					assertReadRefusedTE(t, row.name, res, err, row.want, r.submittedTE(), e.fx.secrets.admin, e.fx.secrets.wrong)
+				})
+			}
+		}
+	}
+}
+
+// tierRowTE is one fresh call and the one error it gets, on each form.
+type tierRowTE struct {
+	name string
+	ops  []string // nil: all three
+	who  string
+	mod  func(t *testing.T, e *readEnvTO, r *readCallTE)
+	// want is the error for op.
+	want func(op string) *core.TopicError
+}
+
+func sameTE(err *core.TopicError) func(string) *core.TopicError {
+	return func(string) *core.TopicError { return err }
+}
+
+func tierRowsTE() []tierRowTE {
+	badKey := map[string]string{
+		"empty": "", "invalid UTF-8": string([]byte{0xff}), "a control character": string(rune(7)),
+	}
+	badKeyErr := map[string]*core.TopicError{
+		"empty": core.ErrTopicKeyEmpty, "invalid UTF-8": core.ErrTopicKeyInvalidUTF8, "a control character": core.ErrTopicKeyControlOrFormat,
+	}
+	badNumbers := func(r *readCallTE) { r.k, r.maxTotal = i64TE(0), i64TE(0) }
+	rows := []tierRowTE{
+		// Tier 2 before every other tier.
+		{"database down, an unaccepted caller supplying owner and a bad k", nil, "unaccepted",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) {
+				r.owner = ptrTO(e.getOwner)
+				r.k = i64TE(0)
+				r.opts = []core.TopicOption{probeDownTE()}
+			},
+			sameTE(core.ErrTopicDatabaseUnavailable)},
+		{"database down, admin naming no owner", nil, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) {
+				r.owner = nil
+				r.opts = []core.TopicOption{probeDownTE()}
+			},
+			sameTE(core.ErrTopicDatabaseUnavailable)},
+		{"database down, a bot calling owners", []string{"owners"}, "bot",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.opts = []core.TopicOption{probeDownTE()} },
+			sameTE(core.ErrTopicDatabaseUnavailable)},
+		// Tier 3 before tier 4 and 5.
+		{"unaccepted poster supplying owner and a bad k", nil, "unaccepted",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(e.getOwner); r.k = i64TE(0) }, sameTE(core.ErrTopicCallerIdentityRequired)},
+		{"wrong secret supplying owner", nil, "wrong secret",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(e.getOwner) }, sameTE(core.ErrTopicCallerIdentityRequired)},
+		{"unaccepted poster calling owners", []string{"owners"}, "unaccepted", nil, sameTE(core.ErrTopicCallerIdentityRequired)},
+		{"unaccepted poster with an admin cursor", nil, "unaccepted",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) {
+				r.cursor = ptrTO(mintedTE(t, e, "owners", true))
+			}, sameTE(core.ErrTopicCallerIdentityRequired)},
+		// Tier 4 before tier 5, and its own rows.
+		{"a bot supplying its own identity as owner, with a bad k", nil, "bot",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(e.getOwner); r.k = i64TE(0) }, nil},
+		{"a bot supplying another owner, with a bad k", nil, "bot",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(e.listOwner); r.k = i64TE(0) }, nil},
+		{"a bot supplying an empty owner", nil, "bot", func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = new(string) }, nil},
+		{"a bot calling owners with a bad k", []string{"owners"}, "bot", func(t *testing.T, e *readEnvTO, r *readCallTE) { r.k = i64TE(0) }, nil},
+		{"admin naming no owner, with no key and bad numbers", []string{"get", "list"}, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.key, r.owner = nil, nil; badNumbers(r) }, sameTE(core.ErrTopicOwnerRequired)},
+		{"admin naming no owner calling owners, with a bad k", []string{"owners"}, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.k = i64TE(0) }, sameTE(core.TopicKTooSmallError(0))},
+		// Tier 5 in documented order: key, k, max_total, owner.
+		{"get with no key, a bad k and a malformed owner", []string{"get"}, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) {
+				r.key, r.k, r.owner = nil, i64TE(0), ptrTO(distinctTE(t))
+			}, sameTE(core.ErrTopicKeyRequired)},
+		{"get with no key as a bot", []string{"get"}, "bot", func(t *testing.T, e *readEnvTO, r *readCallTE) { r.key = nil; badNumbers(r) }, sameTE(core.ErrTopicKeyRequired)},
+		{"k below 1 beside a bad budget and a malformed owner", []string{"get", "list"}, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(distinctTE(t)); badNumbers(r) }, sameTE(core.TopicKTooSmallError(0))},
+		{"k negative", nil, "admin", func(t *testing.T, e *readEnvTO, r *readCallTE) { r.k = i64TE(-testkit.TopicAddFigureSize) }, sameTE(core.TopicKTooSmallError(-testkit.TopicAddFigureSize))},
+		{"k above the largest", nil, "admin", func(t *testing.T, e *readEnvTO, r *readCallTE) { r.k = i64TE(core.MaxK + 1) }, sameTE(core.TopicKTooLargeError(core.MaxK + 1))},
+		{"max_total below 1 with a valid k", nil, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.k, r.maxTotal = i64TE(core.MaxK), i64TE(0) }, sameTE(core.TopicMaxTotalTooSmallError(0))},
+		{"max_total negative", []string{"get", "list"}, "bot",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.maxTotal = i64TE(-testkit.TopicAddFigureSize) }, sameTE(core.TopicMaxTotalTooSmallError(-testkit.TopicAddFigureSize))},
+		{"malformed owner (no separator)", []string{"get", "list"}, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(distinctTE(t)) }, sameTE(core.ErrTopicOwnerMalformed)},
+		{"empty owner", []string{"get", "list"}, "admin", func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = new(string) }, sameTE(core.ErrTopicOwnerMalformed)},
+		{"owners with a well-formed owner", []string{"owners"}, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(e.getOwner) }, sameTE(core.ErrTopicOwnerNotAccepted)},
+		{"owners with a malformed owner", []string{"owners"}, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(distinctTE(t)) }, sameTE(core.ErrTopicOwnerNotAccepted)},
+		{"owners with an owner and a bad k", []string{"owners"}, "admin",
+			func(t *testing.T, e *readEnvTO, r *readCallTE) { r.owner = ptrTO(e.getOwner); r.k = i64TE(0) }, sameTE(core.TopicKTooSmallError(0))},
+	}
+	// Tier 4 rows' wants (a non-admin supplying owner or calling owners).
+	for i := range rows {
+		if rows[i].want == nil {
+			rows[i].want = sameTE(core.ErrTopicAdminCallerRequired)
+		}
+	}
+	for _, name := range []string{"empty", "invalid UTF-8", "a control character"} {
+		k := badKey[name]
+		rows = append(rows,
+			tierRowTE{"get with a key that is " + name, []string{"get"}, "bot",
+				func(t *testing.T, e *readEnvTO, r *readCallTE) { r.key = ptrTO(k) }, sameTE(badKeyErr[name])},
+			tierRowTE{"get with a key that is " + name + " beside a bad k", []string{"get"}, "admin",
+				func(t *testing.T, e *readEnvTO, r *readCallTE) { r.key, r.k = ptrTO(k), i64TE(0) }, sameTE(badKeyErr[name])})
+	}
+	return rows
+}
+
+// TestTopicsErrors_ReadTierRows: each tier a fresh read reaches, and the
+// earlier tier winning a pair, on both forms, with the error exact and no
+// submitted text, cursor or secret in it. Tier 2 comes before identity; 3
+// before 4; 4 before 5; within 5 the order is key, k, max_total, owner.
+func TestTopicsErrors_ReadTierRows(t *testing.T) {
+	e := newReadEnvTO(t)
+	for _, f := range readFormsTE {
+		for _, row := range tierRowsTE() {
+			for _, op := range readOpNamesTE {
+				if !inOpsTE(row.ops, op) {
+					continue
+				}
+				t.Run(f.name+"/"+op+"/"+row.name, func(t *testing.T) {
+					r := readCallTE{caller: callerTE(t, e, row.who, op)}
+					if op == "get" {
+						r.key = ptrTO(testkit.TopicKeyPlaceholder) // a mod that tests the key replaces or drops it
+					}
+					if row.who == "admin" && op != "owners" {
+						r.owner = ptrTO(e.getOwner) // a mod that tests the owner replaces or drops it
+					}
+					if row.mod != nil {
+						row.mod(t, e, &r)
+					}
+					res, err := f.run(e, op, r)
+					assertReadRefusedTE(t, row.name, res, err, row.want(op), r.submittedTE(), e.fx.secrets.admin, e.fx.secrets.wrong)
+				})
+			}
+		}
+	}
+}
+
+// TestTopicsErrors_ReadTexts: the texts the paging checks add, each at tier
+// 5 and equal to its frame with the call's own figures; the same call on
+// other figures is not the same error.
+func TestTopicsErrors_ReadTexts(t *testing.T) {
+	const n = testkit.TopicAddFigureSize
+	rows := []struct {
+		name string
+		got  *core.TopicError
+		text string
+	}{
+		{"k below 1", core.TopicKTooSmallError(n), fmt.Sprintf("k: must be >= 1 (got %d)", n)},
+		{"k above the largest", core.TopicKTooLargeError(n), fmt.Sprintf("k: must be <= %d (got %d)", core.MaxK, n)},
+		{"max_total below 1", core.TopicMaxTotalTooSmallError(n), fmt.Sprintf("max_total: must be >= 1 (got %d)", n)},
+		{"cursor exclusive, one name", core.TopicCursorExclusiveError([]string{"k"}), "cursor is exclusive with fresh-query parameters; remove: k"},
+		{"cursor exclusive, names joined in order", core.TopicCursorExclusiveError([]string{"key", "k", "owner"}), "cursor is exclusive with fresh-query parameters; remove: key, k, owner"},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			if r.got.Error() != r.text || r.got.Text() != r.text || r.got.Tier() != core.TopicTierValidation {
+				t.Errorf("got (%d, %q), want (%d, %q)", r.got.Tier(), r.got.Error(), core.TopicTierValidation, r.text)
+			}
+			if !errors.Is(r.got, core.ErrTopicRefused) {
+				t.Errorf("the error does not match ErrTopicRefused")
+			}
+		})
+	}
+	if errors.Is(core.TopicKTooSmallError(n), core.TopicKTooSmallError(n+1)) ||
+		errors.Is(core.TopicCursorExclusiveError([]string{"k"}), core.TopicCursorExclusiveError([]string{"max_total"})) {
+		t.Errorf("errors of different figures or names match")
 	}
 }
