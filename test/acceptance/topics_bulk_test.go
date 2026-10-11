@@ -40,24 +40,60 @@ package acceptance
 //     returns success after release, killing serve and starting it again
 //     keeps every value; the values re-add as already_present.
 //
+//   - TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedAtServeStart: a CLI
+//     staged add killed with SIGKILL, its lease left to expire, is abandoned
+//     by the sweep serve runs at start; nothing of it was ever visible, its
+//     rows are cleaned up once the clean-up hold file (the pause seam,
+//     RECALL_TOPIC_CLEANUP_PAUSE) is created, and its key is free.
+//   - TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedWhileServeRuns: the
+//     same kill while serve runs, with no write after it: the periodic sweep
+//     abandons the stage and clean-up removes its rows.
+//   - TestTopicsBulk_KilledServeMidCleanupIsFinishedByTheNextServe: serve
+//     killed after at least one clean-up batch and while clean-up is still
+//     outstanding leaves every read unchanged; a restarted serve finishes
+//     clean-up, with no orphan rows and usage equal to the stored data.
+//   - TestTopicsBulk_UpgradeHoldsCleanupButNotTheSweep: a serve on the
+//     message-upgrade route, parked before the flip, records no clean-up
+//     batch, still abandons an expired stage, and cleans up once the upgrade
+//     completes.
+//   - TestTopicsBulk_CleanupHoldFileHoldsBatchesUntilItExists: with the
+//     clean-up hold file absent, serve records no clean-up batch whatever is
+//     outstanding; creating the file lets clean-up complete.
+//
+// Every process of these tests writes the Topic transaction record
+// (RECALL_TOPIC_TX_LOG); the clean-up tests check the merged record against
+// the limits and the 150 ms spacing across processes (the lock holds are
+// logged, not asserted: the untagged tier asserts no latency). The waits
+// are on the clean-up reads, the transaction record and the stage records
+// only, and no test asserts what is inside a batch or the loop's schedule.
+//
 // Not covered here: the in-process visibility and waiting rules (core and
-// store tests), serve-start abandonment and clean-up (a later Epic), and
-// the add's keys, values and caps (topics_keys_values_test.go,
-// topics_caps_test.go).
+// store tests), the clean-up loop's own schedule and failure handling (the
+// worker tests), the add's keys, values and caps (topics_keys_values_test.go,
+// topics_caps_test.go), and staged remove and delete (a later Epic).
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/upgrade"
+	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -531,4 +567,381 @@ func TestTopicsBulk_CrashAfterPublishKeepsEveryValue(t *testing.T) {
 		requireAddResult(t, "re-adding after the crash", r, bulkAddWant(false, core.TopicOutcomeAlreadyPresent, len(vals)))
 	}
 	requireBulkRecord(t, d, testkit.TopicBulkBatches(len(vals)))
+}
+
+// ---------------------------------------------------------------------
+// Abandonment and clean-up across processes (Epic 3)
+// ---------------------------------------------------------------------
+
+// bulkCleanupBatches is how many clean-up batches' worth of values the stage
+// of the mid-clean-up test holds: enough that clean-up takes several spaced
+// batches, so a kill can land between the first and the last.
+const bulkCleanupBatches = 10
+
+// bulkRecords reads the transaction record at path as it stands (nothing
+// when the file does not exist yet).
+func bulkRecords(path string) []store.TopicTxStats {
+	return testkit.TopicTxLogSource(path)()
+}
+
+// bulkCommitted counts the committed records of kind in recs.
+func bulkCommitted(recs []store.TopicTxStats, kind store.TopicTxKind) int {
+	n := 0
+	for _, rec := range recs {
+		if rec.Kind == kind && rec.Committed {
+			n++
+		}
+	}
+	return n
+}
+
+// bulkWaitCommitted waits until the record at path holds at least n committed
+// records of kind.
+func bulkWaitCommitted(t *testing.T, path string, kind store.TopicTxKind, n int) {
+	t.Helper()
+	testkit.WaitTopicCondition(t, fmt.Sprintf("%d committed %s record(s)", n, kind), func() (bool, string) {
+		got := bulkCommitted(bulkRecords(path), kind)
+		return got >= n, fmt.Sprintf("%d committed", got)
+	})
+}
+
+// bulkNoBatchFor fails t if the record at path gains a committed clean-up
+// batch within window. The record is the only signal there is for "did not
+// happen", so the check is a bounded observation: it polls until the window
+// ends.
+func bulkNoBatchFor(t *testing.T, path string, window time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(window)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for time.Now().Before(deadline) {
+		if n := bulkCommitted(bulkRecords(path), store.TopicTxCleanup); n != 0 {
+			t.Fatalf("%d clean-up batch(es) committed while clean-up was held", n)
+		}
+		<-tick.C
+	}
+}
+
+// bulkHoldWindow is how long a "held" observation lasts: past one idle poll
+// of the clean-up loop and one batch spacing, so a loop that ignored its hold
+// would have committed a batch inside it.
+const bulkHoldWindow = worker.DefaultTopicCleanupPollInterval + store.TopicBatchSpacing
+
+// bulkCheckRecord requires the row budget and the rest of the limits and the
+// 150 ms spacing across every process to hold over recs. The write-lock hold
+// is logged, not asserted: the untagged tier asserts no latency.
+func bulkCheckRecord(t *testing.T, recs []store.TopicTxStats) {
+	t.Helper()
+	if err := testkit.CheckTopicTxLimits(recs); err != nil {
+		t.Errorf("row budget and limits over the merged record: %v", err)
+	}
+	if err := testkit.CheckTopicTxSpacing(recs); err != nil {
+		t.Errorf("batch spacing over the merged record: %v", err)
+	}
+	t.Logf("Topic transaction record: %d records, CheckTopicTxHolds: %v", len(recs), testkit.CheckTopicTxHolds(recs))
+}
+
+// requireCleanupRecord reads the merged record at path and requires the
+// launchers' checks (limits and spacing across every process) to pass and
+// at least sweeps committed expired-lease sweeps and one committed clean-up
+// batch in it. It returns the record.
+func requireCleanupRecord(t *testing.T, path string, sweeps int) []store.TopicTxStats {
+	t.Helper()
+	recs, err := testkit.ReadTopicTxLog(path)
+	if err != nil {
+		t.Fatalf("read the Topic transaction record: %v", err)
+	}
+	bulkCheckRecord(t, recs)
+	if got := bulkCommitted(recs, store.TopicTxCleanup); got < 1 {
+		t.Errorf("the merged record holds %d committed clean-up batches; want at least 1", got)
+	}
+	if got := bulkCommitted(recs, store.TopicTxLeaseSweep); got < sweeps {
+		t.Errorf("the merged record holds %d committed expired-lease sweeps; want at least %d", got, sweeps)
+	}
+	return recs
+}
+
+// requireUsageOn reads usage on one surface as c and requires exactly want.
+func requireUsageOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surface string, c testkit.SurfaceCaller, what string, want core.TopicUsageResult) {
+	t.Helper()
+	r := d.TopicOn(t, ctx, surface, topicUsageReq(), c)
+	if r.Rejected() || r.Usage == nil || *r.Usage != want {
+		t.Errorf("%s on %s: rejected %v (%q), usage %+v; want %+v", what, surface, r.Rejected(), r.ErrorText, r.Usage, want)
+	}
+}
+
+// requireNoStages requires that d's database holds no stage record.
+func requireNoStages(t *testing.T, d *testkit.MatrixDeployment, what string) {
+	t.Helper()
+	if stages := bulkStages(t, d); len(stages) != 0 {
+		t.Errorf("%s: stages %+v; want none", what, stages)
+	}
+}
+
+// requireKeyFree requires that key can be created over MCP with a few values
+// and that usage then equals exactly those values: nothing of a cleaned-up
+// stage is left to collide with it or to count against the owner.
+func requireKeyFree(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string) {
+	t.Helper()
+	add := testkit.TopicBulkAdd{Key: key, Values: testkit.TopicBulkValues(testkit.TopicStoreAtThreshold/100, 1)}
+	res := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(add.Key, testkit.TopicItemStrings(add.Values)...), bot)
+	requireAddResult(t, "the add of the freed key", res, bulkAddWant(true, core.TopicOutcomeAdded, len(add.Values)))
+	requireUsage(t, ctx, d, bot, "usage after the add of the freed key", testkit.TopicBulkUsage(testkit.TopicsConfigDefaults(), add))
+}
+
+// bulkLeaseEnv is the entry that gives a process lease period period.
+func bulkLeaseEnv(period time.Duration) string {
+	return store.TopicLeaseTTLEnvVar + "=" + testkit.TopicStoreLeaseTTLValue(period)
+}
+
+// bulkKillCLIStage starts a CLI staged add of the held values under key
+// held before its publish, waits for the stage, kills the process and
+// requires that the stage is still staging and that nothing is visible.
+func bulkKillCLIStage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string, period time.Duration) {
+	t.Helper()
+	held := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
+	pause := testkit.TopicPauseFile(t)
+	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
+	req := topicAddReq(key)
+	req.Input = testkit.TopicInput{Mode: testkit.TopicInputStdin, Items: testkit.TopicItemStrings(held)}
+	proc := testkit.StartTopicCLI(ctx, t, d.CLI, req, bot, testkit.TopicPauseEnv(pause, period))
+	testkit.WaitTopicStageHeld(t, d.StateDir, testkit.TopicBulkBatches(len(held)), testkit.TopicTxLogSource(testkit.TopicTxLogPath(d.Env)))
+	proc.Kill(t)
+	if !testkit.TopicStagedWrite(t, d.StateDir) {
+		t.Fatalf("the killed process's stage is not still staging")
+	}
+	requireUsageOn(t, ctx, d, testkit.StatusSurfaceCLI, bot, "usage after the kill", testkit.TopicBulkUsage(testkit.TopicsConfigDefaults()))
+}
+
+func TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedAtServeStart(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	period := testkit.TopicBulkKilledLeasePeriod
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	bot := d.Caller(testkit.RosterBotFresh)
+	caps := testkit.TopicsConfigDefaults()
+	key := testkit.TopicKeyPlaceholder
+
+	bulkKillCLIStage(t, ctx, d, bot, key, period)
+	testkit.WaitTopicCondition(t, "the killed stage's lease expired", func() (bool, string) {
+		held := testkit.TopicLeaseUnexpired(t, d.StateDir, time.Now(), period)
+		return !held, "the lease is still unexpired"
+	})
+
+	// Serve starts with its clean-up held, so the abandoned stage and the
+	// work it leaves can be read before any of it is removed.
+	hold := testkit.TopicCleanupHoldFile(t)
+	t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+	d.SetEnv(t, bulkLeaseEnv(period), testkit.TopicCleanupHoldEnv(hold))
+	d.Start(t)
+	testkit.WaitTopicStageAbandoned(t, d.StateDir, period)
+	stages := bulkStages(t, d)
+	if len(stages) != 1 || stages[0].Kind != store.TopicStageAdd || stages[0].State != store.TopicStageAbandoned {
+		t.Errorf("stages after serve started: %+v; want exactly one abandoned add stage", stages)
+	}
+	if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
+		t.Errorf("no clean-up outstanding for the abandoned stage")
+	}
+	requireUsage(t, ctx, d, bot, "usage with the abandoned stage not yet cleaned up", testkit.TopicBulkUsage(caps))
+
+	testkit.ReleaseTopicCleanupHold(t, hold)
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	requireNoStages(t, d, "after clean-up")
+	testkit.CheckTopicConsistency(t, d.StateDir)
+	requireKeyFree(t, ctx, d, bot, key)
+	requireCleanupRecord(t, testkit.TopicTxLogPath(d.Env), 1)
+}
+
+func TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedWhileServeRuns(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	period := testkit.TopicBulkKilledLeasePeriod
+	d := startUnseededTopicDeployment(t, nil, bulkLeaseEnv(period))
+	bot := d.Caller(testkit.RosterBotFresh)
+	caps := testkit.TopicsConfigDefaults()
+	key := testkit.TopicKeyPlaceholder
+
+	bulkKillCLIStage(t, ctx, d, bot, key, period)
+
+	// No write follows the kill: the sweep alone abandons the stage once its
+	// lease expires, and clean-up removes the rows.
+	testkit.WaitTopicCondition(t, "the killed stage swept and cleaned up", func() (bool, string) {
+		stages := bulkStages(t, d)
+		kind, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir)
+		return len(stages) == 0 && !outstanding, fmt.Sprintf("stages %+v, clean-up outstanding %v (%q)", stages, outstanding, kind)
+	})
+	testkit.CheckTopicConsistency(t, d.StateDir)
+	requireUsage(t, ctx, d, bot, "usage after clean-up", testkit.TopicBulkUsage(caps))
+	requireKeyFree(t, ctx, d, bot, key)
+	requireCleanupRecord(t, testkit.TopicTxLogPath(d.Env), 1)
+}
+
+func TestTopicsBulk_KilledServeMidCleanupIsFinishedByTheNextServe(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	period := testkit.TopicBulkLongLeasePeriod
+	pause := testkit.TopicPauseFile(t)
+	hold := testkit.TopicCleanupHoldFile(t)
+	d := startUnseededTopicDeployment(t, nil, append(testkit.TopicPauseEnv(pause, period), testkit.TopicCleanupHoldEnv(hold))...)
+	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
+	t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+	bot := d.Caller(testkit.RosterBotFresh)
+	caps := testkit.TopicsConfigDefaults()
+	key := testkit.TopicKeyPlaceholder
+	vals := testkit.TopicBulkValues(bulkCleanupBatches*testkit.TopicStoreAtThreshold, 0)
+	txLog := testkit.TopicTxLogPath(d.Env)
+
+	// A stage big enough for several clean-up batches, abandoned at once by
+	// its caller going away, with clean-up held until the test is ready.
+	s := testkit.DialTopicDroppable(ctx, t, d.Serve, bot)
+	call := testkit.StartTopicMCPCall(ctx, s.Session, topicAddReq(key, testkit.TopicItemStrings(vals)...))
+	testkit.WaitTopicStageHeld(t, d.StateDir, testkit.TopicBulkBatches(len(vals)), testkit.TopicTxLogSource(txLog))
+	if n := s.Drop(); n == 0 {
+		t.Fatalf("the session had no connection to drop")
+	}
+	testkit.WaitTopicStageAbandoned(t, d.StateDir, period)
+	_ = testkit.WaitTopicCall(t, call)
+	want := testkit.TopicBulkUsage(caps)
+	requireUsage(t, ctx, d, bot, "usage before clean-up", want)
+
+	// Release clean-up and kill serve after its first batch, while work is
+	// still outstanding.
+	testkit.ReleaseTopicCleanupHold(t, hold)
+	bulkWaitCommitted(t, txLog, store.TopicTxCleanup, 1)
+	if err := d.Serve.Cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill serve: %v", err)
+	}
+	_ = d.Serve.Close()
+	d.Serve = nil
+	killedAfter := bulkCommitted(bulkRecords(txLog), store.TopicTxCleanup)
+	if kind, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
+		t.Fatalf("clean-up was already finished (%d batches) when serve was killed; the stage is too small for the kill to land mid-clean-up", killedAfter)
+	} else {
+		t.Logf("serve killed after %d clean-up batch(es), first outstanding kind %q", killedAfter, kind)
+	}
+	requireUsageOn(t, ctx, d, testkit.StatusSurfaceCLI, bot, "usage after the kill", want)
+
+	// A restarted serve finishes the work from what the first one committed.
+	d.Start(t)
+	requireUsage(t, ctx, d, bot, "usage after the restart", want)
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	requireNoStages(t, d, "after the restarted serve's clean-up")
+	testkit.CheckTopicConsistency(t, d.StateDir)
+	requireUsage(t, ctx, d, bot, "usage after clean-up", want)
+	requireKeyFree(t, ctx, d, bot, key)
+	recs := requireCleanupRecord(t, txLog, 0)
+	if got := bulkCommitted(recs, store.TopicTxCleanup); got <= killedAfter {
+		t.Errorf("the restarted serve committed no clean-up batch: %d in all, %d before the kill", got, killedAfter)
+	}
+}
+
+func TestTopicsBulk_UpgradeHoldsCleanupButNotTheSweep(t *testing.T) {
+	t.Parallel()
+	const oldModel = testkit.UpgradeFakeModelIDAlpha
+	const newModel = testkit.UpgradeFakeModelIDBeta
+	const newSeed = testkit.UpgradeFakeSeedBeta
+	expiredOwner := testkit.JSONLPosterID(testkit.JSONLBotTwo)
+
+	dir := t.TempDir()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	testkit.WithActiveModelInDB(t, dir, oldModel)
+	seed := testkit.SeedUpgradeCorpus(t, dir, ct, oldModel, buildDurableProgressCorpus(atomicFlipCorpusSize))
+	wantTotal := seed.EmbeddingCount
+	// Clean-up outstanding for one owner and an expired stage for another.
+	testkit.SeedTopicBackgroundWork(t, dir)
+	testkit.WithConfigModel(t, dir, newModel)
+	llmSrv := startFakeLlamaServer(t)
+
+	gate := filepath.Join(t.TempDir(), "pause-before-flip.gate")
+	txLog := filepath.Join(t.TempDir(), "topic-tx.log")
+	t.Cleanup(func() {
+		recs, err := testkit.ReadTopicTxLog(txLog)
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		if err != nil {
+			t.Errorf("Topic transaction record: %v", err)
+			return
+		}
+		bulkCheckRecord(t, recs)
+	})
+	env := []string{
+		fake.EnvFakeModelID + "=" + newModel,
+		fake.EnvFakeBasisSeed + "=" + fmt.Sprintf("0x%016x", newSeed),
+		upgrade.PauseBeforeFlipEnvVar + "=" + gate,
+		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
+		store.TopicTxLogEnvVar + "=" + txLog,
+	}
+	runCtx, runCancel := context.WithTimeout(t.Context(), atomicFlipCompleteBudget)
+	defer runCancel()
+	cmd, buf, _, _ := startServe(t, runCtx, dir, env...)
+	subprocessDone := make(chan error, 1)
+	go func() { subprocessDone <- cmd.Wait() }()
+	t.Cleanup(func() {
+		runCancel()
+		select {
+		case <-subprocessDone:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	insp := testkit.OpenStateForInspection(t, dir)
+
+	// Parked before the flip: the upgrade is in progress and not finished.
+	readyCtx, readyCancel := context.WithTimeout(runCtx, atomicFlipReadyBudget)
+	defer readyCancel()
+	waitForDurableDone(t, readyCtx, insp.DB(), wantTotal, wantTotal, subprocessDone, buf)
+
+	// The sweep is not held: the expired stage is abandoned.
+	testkit.WaitTopicStageAbandoned(t, dir, 0)
+	bulkWaitCommitted(t, txLog, store.TopicTxLeaseSweep, 1)
+	// Clean-up is: nothing outstanding is worked while the upgrade runs.
+	bulkNoBatchFor(t, txLog, bulkHoldWindow)
+	if row := testkit.ReadUpgradeStateRow(t, insp.DB()); !row.InProgress {
+		t.Fatalf("the upgrade finished during the observation window: %+v; the hold was not observed", row)
+	}
+	if _, outstanding := testkit.TopicCleanupOutstanding(t, dir); !outstanding {
+		t.Fatalf("no clean-up outstanding during the hold; the held work was not observed")
+	}
+
+	// The upgrade completes and clean-up with it.
+	if err := os.WriteFile(gate, []byte("go\n"), 0o600); err != nil {
+		t.Fatalf("create the pause-before-flip gate: %v", err)
+	}
+	testkit.WaitTopicCleanupDone(t, dir)
+	if stages := testkit.TopicStageStates(t, dir); len(stages) != 0 {
+		t.Errorf("stages after clean-up: %+v; want none", stages)
+	}
+	if n := testkit.TopicCountOf(t, dir, expiredOwner); n != 0 {
+		t.Errorf("the owner of the abandoned stage has %d Topic(s); want none, so its key is free", n)
+	}
+	testkit.CheckTopicConsistency(t, dir)
+	requireCleanupRecord(t, txLog, 1)
+}
+
+func TestTopicsBulk_CleanupHoldFileHoldsBatchesUntilItExists(t *testing.T) {
+	t.Parallel()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	testkit.SeedTopicBackgroundWork(t, d.StateDir)
+	hold := testkit.TopicCleanupHoldFile(t)
+	t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+	d.SetEnv(t, testkit.TopicCleanupHoldEnv(hold))
+	d.Start(t)
+	txLog := testkit.TopicTxLogPath(d.Env)
+
+	// The loop is up once it has swept the expired stage; held, it commits no
+	// clean-up batch whatever is outstanding.
+	bulkWaitCommitted(t, txLog, store.TopicTxLeaseSweep, 1)
+	bulkNoBatchFor(t, txLog, bulkHoldWindow)
+	if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
+		t.Fatalf("no clean-up outstanding while held; the held work was not observed")
+	}
+
+	testkit.ReleaseTopicCleanupHold(t, hold)
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	requireNoStages(t, d, "after clean-up")
+	testkit.CheckTopicConsistency(t, d.StateDir)
+	requireCleanupRecord(t, txLog, 1)
 }

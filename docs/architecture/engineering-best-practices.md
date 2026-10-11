@@ -350,7 +350,12 @@ actionable.
   cleanup, the serve host and the transport shutdown watcher. Do not add
   `recover` there: a panic
   in those paths is a process-level fault, and crashing is the intended
-  posture. The one overlap is the ingest availability gate: every ingest
+  posture. The Topic clean-up worker (`internal/worker/topic_cleanup.go`) is
+  one of those background workers: its clean-up loop and its expired-lease
+  sweep recover nothing. A batch or sweep that returns an error is not a
+  panic: it is logged once per streak with fixed text and retried, and stops
+  nothing ([topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)).
+  The one overlap is the ingest availability gate: every ingest
   `Emit` runs the `Status` probe fan-out (via `IngestRefusalReason`, which
   skips the supervisor read), so probe recovery covers that call too. After a recovered probe panic, ingest proceeds, exactly as
   after a probe read error or timeout — the gate refuses only on a successful
@@ -940,8 +945,10 @@ commit at most `TopicInlineVectorLimit` (64), because it writes the rest of its
 change in the same transaction while the caller waits. A visible commit counts
 every vector its values may have (one per value per model, whether or not it
 exists) before it deletes, and deletes none of the rows when the count passes
-either inline limit. Flag a deletion that counts only the vectors it finds, and
-one that deletes part of the rows. The design is
+either inline limit. A clean-up purge batch counts the same way and sizes its
+values so the row budget and `TopicVectorCap` both hold. Both limits are
+ceilings: a batch may take fewer rows or vectors, never more. Flag a deletion
+that counts only the vectors it finds, and one that deletes part of the rows. The design is
 [topics.md §19](topics.md#19-remove-delete-and-deferred-physical-work).
 A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
 catches a form that loses its index or point plan.

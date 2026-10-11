@@ -16,11 +16,17 @@ package store_test
 // an unexpired lease never abandoned, owner scoping); two handles on one
 // state directory; the readers while another connection holds the write
 // lock and on a directory with no database; and the seam (the period and
-// both derived intervals, each invalid form, read once per store).
+// both derived intervals, each invalid form, read once per store); and the
+// expired-lease sweep function (SweepExpiredTopicLeases, Epic 8): every
+// expired lease across owners abandoned, including one recorded more than
+// two periods ahead, an add's Topic recorded deleted and its key freed,
+// unexpired leases and a lease renewed after the snapshot left alone, one
+// spaced transaction per abandoned owner, nothing written when none is
+// expired, and a cancelled context abandoning nothing.
 //
-// Not here: the staged-write flow and waiting writers (Epic 6b), serve's
-// sweep (Epic 8), the owner indexes' details (topics_test.go), the
-// statements' plans (schema_plan_test.go).
+// Not here: the staged-write flow and waiting writers (Epic 6b), the sweep's
+// schedule (internal/worker), the owner indexes' details (topics_test.go),
+// the statements' plans (schema_plan_test.go).
 //
 // Time moves only on the store's Clock (tpFakeTime): there is no real wait.
 // Boundaries are probed through unspaced reads and seeding-kind
@@ -889,4 +895,146 @@ func TestTopicLeaseSeam_IsReadOnceAtOpenAndNotByReadOnlyStores(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ro.Close() })
 	tlWantPeriod(t, ro, store.TopicLeasePeriod)
+}
+
+// ---------------------------------------------------------------------
+// The expired-lease sweep
+// ---------------------------------------------------------------------
+
+// tlSweepStaged takes owner's lease and stages an add Topic under it.
+func tlSweepStaged(t *testing.T, s *store.Store, owner string) (store.TopicLease, int64) {
+	t.Helper()
+	lease := tlTake(t, s, owner, store.TopicStageAdd)
+	return lease, tlStageTopic(t, s, lease)
+}
+
+// tlSweepRecords is the committed expired-lease sweep transactions recorded.
+func tlSweepRecords(rec *testkit.TopicTxRecorder) int {
+	n := 0
+	for _, r := range rec.Records() {
+		if r.Kind == store.TopicTxLeaseSweep && r.Committed {
+			n++
+		}
+	}
+	return n
+}
+
+// TestTopicLeaseSweep_AbandonsEveryExpiredLeaseAcrossOwnersAndOnlyThose: of
+// three owners with a staged add, the one whose lease period has passed and
+// the one whose lease is recorded more than two periods ahead are abandoned
+// (stage abandoned, Topic recorded deleted, key freed, lease cleared) in one
+// spaced sweep transaction each, and the owner whose lease is unexpired is
+// left whole. A second sweep finds nothing, runs no transaction and changes
+// nothing. The abandoned stages' records stay for clean-up.
+func TestTopicLeaseSweep_AbandonsEveryExpiredLeaseAcrossOwnersAndOnlyThose(t *testing.T) {
+	ctx := context.Background()
+	dir, s, rec, clock := tlOpen(t)
+	period := store.TopicLeasePeriod
+	expired, ahead, live := tpOwnerA, tpOwnerB, testkit.CallerUnconfiguredInstancePosterID
+
+	expiredLease, expiredTopic := tlSweepStaged(t, s, expired)
+	aheadLease, aheadTopic := tlSweepStaged(t, s, ahead)
+	clock.Advance(period)
+	farAhead := clock.Now().Add(store.TopicLeaseExpiryAheadFactor*period + period).UnixMilli()
+	if _, err := s.DB().Exec(`UPDATE topic_owners SET lease_expires_ms = ? WHERE owner = ?`, farAhead, ahead); err != nil {
+		t.Fatalf("record the far-ahead expiry: %v", err)
+	}
+	liveLease, liveTopic := tlSweepStaged(t, s, live)
+	_, liveExpiry := tlLeaseRow(t, s, live)
+
+	abandoned, err := s.SweepExpiredTopicLeases(ctx)
+	if err != nil || abandoned != 2 {
+		t.Fatalf("sweep = %d abandoned, err %v, want the two expired leases", abandoned, err)
+	}
+	for name, c := range map[string]struct {
+		owner string
+		lease store.TopicLease
+		topic int64
+	}{"the expired lease": {expired, expiredLease, expiredTopic}, "the lease recorded far ahead": {ahead, aheadLease, aheadTopic}} {
+		if got := tlStageState(t, s.DB(), c.lease.StageID()); got != store.TopicStageAbandoned {
+			t.Errorf("%s: stage state %q, want abandoned", name, got)
+		}
+		if got := tlTopicState(t, s.DB(), c.topic); got != tlTopicDeleted {
+			t.Errorf("%s: Topic state %q, want deleted", name, got)
+		}
+		if got := tlKeyRows(t, s.DB(), c.topic); got != 0 {
+			t.Errorf("%s: %d key rows, want the key freed", name, got)
+		}
+		tlWantNoLease(t, s, c.owner)
+	}
+	if got := tlStageState(t, s.DB(), liveLease.StageID()); got != store.TopicStageStaging {
+		t.Errorf("unexpired lease: stage state %q, want staging", got)
+	}
+	if tlTopicState(t, s.DB(), liveTopic) != tlTopicStaged || tlKeyRows(t, s.DB(), liveTopic) != 1 {
+		t.Errorf("unexpired lease: its staged Topic or key row was touched")
+	}
+	tlWantLease(t, s, live, liveLease.StageID(), liveExpiry.Int64)
+	tlWantStages(t, dir,
+		store.TopicStageRecord{StageID: expiredLease.StageID(), Kind: store.TopicStageAdd, State: store.TopicStageAbandoned},
+		store.TopicStageRecord{StageID: aheadLease.StageID(), Kind: store.TopicStageAdd, State: store.TopicStageAbandoned},
+		store.TopicStageRecord{StageID: liveLease.StageID(), Kind: store.TopicStageAdd, State: store.TopicStageStaging})
+	if n := tlSweepRecords(rec); n != 2 {
+		t.Errorf("%d sweep transactions, want one per abandoned owner", n)
+	}
+
+	again, err := s.SweepExpiredTopicLeases(ctx)
+	if err != nil || again != 0 || tlSweepRecords(rec) != 2 {
+		t.Errorf("second sweep = %d abandoned (err %v), %d sweep transactions; want none and no new transaction", again, err, tlSweepRecords(rec))
+	}
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+// TestTopicLeaseSweep_LeavesALeaseRenewedAfterItsSnapshot: an owner found
+// expired in the sweep's read snapshot whose lease is renewed before the
+// sweep's own transaction reads it again is left alone: its stage still
+// staging, its lease the renewed one.
+func TestTopicLeaseSweep_LeavesALeaseRenewedAfterItsSnapshot(t *testing.T) {
+	ctx := context.Background()
+	_, s, _, clock := tlOpen(t)
+	lease, topic := tlSweepStaged(t, s, tpOwnerA)
+	clock.Advance(store.TopicLeasePeriod)
+	// A spaced batch just ended, so the sweep's transaction waits out the
+	// spacing, after its snapshot has found the lease expired.
+	if _, err := tpBatch(ctx, s, store.TopicTxCleanup, nil); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	var renewed int64
+	clock.onSleep = func(context.Context, time.Duration) {
+		renewed = tlExpiryAfter(clock.Now(), store.TopicLeasePeriod)
+		if _, err := s.DB().Exec(`UPDATE topic_owners SET lease_expires_ms = ? WHERE owner = ?`, renewed, tpOwnerA); err != nil {
+			t.Errorf("renew the lease: %v", err)
+		}
+	}
+
+	abandoned, err := s.SweepExpiredTopicLeases(ctx)
+	if err != nil || abandoned != 0 {
+		t.Fatalf("sweep = %d abandoned, err %v, want none", abandoned, err)
+	}
+	if renewed == 0 {
+		t.Fatalf("the renewal never ran: the sweep did not wait out the spacing after its snapshot")
+	}
+	if got := tlStageState(t, s.DB(), lease.StageID()); got != store.TopicStageStaging {
+		t.Errorf("stage state %q, want staging", got)
+	}
+	if tlTopicState(t, s.DB(), topic) != tlTopicStaged || tlKeyRows(t, s.DB(), topic) != 1 {
+		t.Errorf("the renewed lease's staged Topic or key row was touched")
+	}
+	tlWantLease(t, s, tpOwnerA, lease.StageID(), renewed)
+}
+
+// TestTopicLeaseSweep_ACancelledContextAbandonsNothing: a sweep whose
+// context is done returns an error and leaves the expired lease as it was.
+func TestTopicLeaseSweep_ACancelledContextAbandonsNothing(t *testing.T) {
+	_, s, _, clock := tlOpen(t)
+	lease, _ := tlSweepStaged(t, s, tpOwnerA)
+	clock.Advance(store.TopicLeasePeriod)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if abandoned, err := s.SweepExpiredTopicLeases(ctx); err == nil || abandoned != 0 {
+		t.Errorf("sweep = %d abandoned, err %v, want an error and none abandoned", abandoned, err)
+	}
+	if got := tlStageState(t, s.DB(), lease.StageID()); got != store.TopicStageStaging {
+		t.Errorf("stage state %q, want staging", got)
+	}
 }

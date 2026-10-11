@@ -3010,6 +3010,17 @@ Topic writes never hold up message search, and the bounds need no setting:
 What a caller sees while a write waits, and how an interrupted add ends, is
 in [Large adds](../reference/surfaces.md#large-adds).
 
+**Space is reclaimed after the call returns.** A remove, a delete or an
+abandoned staged write takes the values out of every result at once. A remove
+within the inline limits deletes its rows at once; the rows of larger removes,
+of deletes and of abandoned stages are reclaimed afterwards by background
+clean-up in `recall serve`, in small spaced batches. Clean-up pauses while a
+message upgrade runs and continues when it completes. It never changes a result
+or a usage figure. Freed pages go to SQLite's free list and later writes reuse
+them; the database file does not shrink unless it is vacuumed. A deployment that
+only runs the one-shot `recall` commands, with no `recall serve`, never reclaims
+these rows.
+
 ---
 
 ## 4. Embedding sidecar (embedder)
@@ -4569,6 +4580,7 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add` run | File path; empty counts as unset | A staged Topic add that has staged all its values holds before it publishes, with its lease still renewed, until a file exists at this path, so a test can observe a written, unpublished stage. The add polls for the file every 50 ms and reads the variable at each call, in the process that runs the add. Unset, an add publishes at once. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics and abandoned stages runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
 
 The fake tier is described in
 [Embedder tier selection](#embedder-tier-selection); the full rules for the
@@ -4579,7 +4591,8 @@ its line format included, are in the comments of
 `internal/store/topic_txrecord.go`, those for `RECALL_TOPIC_LEASE_TTL_MS` are
 in the comments of `internal/store/topic_lease.go`, and those for
 `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` are in the comments of
-`internal/core/topics_staged.go`.
+`internal/core/topics_staged.go`, and those for `RECALL_TOPIC_CLEANUP_PAUSE`
+are in the comments of `internal/worker/topic_cleanup.go`.
 
 ---
 

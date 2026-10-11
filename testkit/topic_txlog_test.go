@@ -129,6 +129,12 @@ func TestTopicTxLogChecks_Limits(t *testing.T) {
 			rows(store.TopicTableValues, store.TopicStmtDelete, 1), rows(store.TopicTableValues, store.TopicStmtDelete, 1)), TopicRuleOneSetStatement},
 		{"an update and a delete on one table in one batch", txOf(store.TopicTxCleanup,
 			rows(store.TopicTableValueIndex, store.TopicStmtUpdate, 1), rows(store.TopicTableValueIndex, store.TopicStmtDelete, 1)), TopicRuleOneSetStatement},
+		{"three Topic records deleted in one clean-up batch", txOf(store.TopicTxCleanup,
+			store.TopicStmt{Table: store.TopicTableBookkeeping, Bookkeeping: store.TopicBookTopic, Kind: store.TopicStmtDelete, Rows: TopicRecordDeleteLimit + 1}), TopicRuleTopicRecords},
+		{"two Topic records deleted in one clean-up batch", txOf(store.TopicTxCleanup,
+			store.TopicStmt{Table: store.TopicTableBookkeeping, Bookkeeping: store.TopicBookTopic, Kind: store.TopicStmtDelete, Rows: TopicRecordDeleteLimit}), pass},
+		{"three Topic records deleted in a transaction that rolled back", rolledBack(txOf(store.TopicTxCleanup,
+			store.TopicStmt{Table: store.TopicTableBookkeeping, Bookkeeping: store.TopicBookTopic, Kind: store.TopicStmtDelete, Rows: TopicRecordDeleteLimit + 1})), pass},
 		{"a hold over the limit", func() store.TopicTxStats {
 			r := txOf(store.TopicTxVisibleCommit)
 			r.LockHold = store.TopicHoldLimit + time.Nanosecond

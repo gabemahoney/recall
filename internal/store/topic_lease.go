@@ -45,6 +45,9 @@ package store
 // after now (a clock stepped back). The period is TopicLeasePeriod (30 s)
 // unless RECALL_TOPIC_LEASE_TTL_MS replaces it (TopicLeaseTTLEnvVar).
 //
+// The sweep (SweepExpiredTopicLeases) abandons every owner's expired lease
+// across owners, at TopicLeaseSweepInterval.
+//
 // The last section holds readers over a state directory, read-only: for
 // testkit alone, never called by production code.
 
@@ -462,6 +465,92 @@ func abandonTopicLease(ctx context.Context, t *topicTx, ownerID, stageID int64) 
 	return clearTopicLease(ctx, t, TopicLease{ownerID: ownerID, stageID: stageID})
 }
 
+// findExpiredTopicLeasesSQL finds the owners whose lease the expiry rule
+// (leaseExpired) judges expired, through topic_owners_by_lease_expiry (args:
+// now ms, now ms plus TopicLeaseExpiryAheadFactor periods).
+const findExpiredTopicLeasesSQL = `
+	SELECT owner_id FROM topic_owners
+	WHERE lease_expires_ms IS NOT NULL AND (lease_expires_ms <= ? OR lease_expires_ms > ?)`
+
+// SweepExpiredTopicLeases is serve's expired-lease sweep (SR-8.3), run at
+// start and every TopicLeaseSweepInterval, across owners (a permitted
+// cross-owner read, SR-2.3). It finds the owners with an expired lease in a
+// read snapshot and abandons each one's stage through abandonTopicLease, the
+// primitive a take, a check and a release share: the stage recorded
+// abandoned, the Topic an abandoned add created recorded deleted with its keys
+// freed, the lease cleared. The worker runs it at start and every
+// TopicLeaseSweepInterval, whatever clean-up is held for (design:
+// docs/architecture/topics.md, section 20). Each owner is one spaced batch transaction
+// (TopicTxLeaseSweep) that reads the lease again and abandons it only if it
+// is still expired under the rule, so a lease renewed since the snapshot, or
+// taken afresh, is left alone. The stage's rows and marks stay for clean-up
+// (topic_purge.go). It returns the leases abandoned; a failure on one owner
+// does not stop the others, and the first error is returned beside the count.
+func (s *Store) SweepExpiredTopicLeases(ctx context.Context) (abandoned int, err error) {
+	owners, err := s.findExpiredTopicLeaseOwners(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var first error
+	for _, ownerID := range owners {
+		did := false
+		_, err := s.runTopicTx(ctx, TopicTxLeaseSweep, func(t *topicTx) error {
+			did = false
+			var rec topicOwnerRecord
+			rec.OwnerID = ownerID
+			if err := t.QueryRowContext(ctx, readOwnerLeaseSQL, ownerID).Scan(&rec.LeaseStageID, &rec.LeaseExpiresMs); err != nil {
+				return fmt.Errorf("read lease: %w", err)
+			}
+			if !rec.LeaseStageID.Valid || !leaseExpired(rec.LeaseExpiresMs.Int64, s.now(), s.TopicLeasePeriod()) {
+				return nil
+			}
+			did = true
+			return abandonTopicLease(ctx, t, ownerID, rec.LeaseStageID.Int64)
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return abandoned, fmt.Errorf("store.SweepExpiredTopicLeases: %w", err)
+			}
+			if first == nil {
+				first = fmt.Errorf("store.SweepExpiredTopicLeases: %w", err)
+			}
+			continue
+		}
+		if did {
+			abandoned++
+		}
+	}
+	return abandoned, first
+}
+
+// findExpiredTopicLeaseOwners reads the owners whose lease is expired now.
+func (s *Store) findExpiredTopicLeaseOwners(ctx context.Context) ([]int64, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("store.SweepExpiredTopicLeases: begin read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	nowMs := s.now().UnixMilli()
+	rows, err := tx.QueryContext(ctx, findExpiredTopicLeasesSQL,
+		nowMs, nowMs+TopicLeaseExpiryAheadFactor*s.TopicLeasePeriod().Milliseconds())
+	if err != nil {
+		return nil, fmt.Errorf("store.SweepExpiredTopicLeases: find expired leases: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var owners []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store.SweepExpiredTopicLeases: scan: %w", err)
+		}
+		owners = append(owners, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.SweepExpiredTopicLeases: find expired leases: %w", err)
+	}
+	return owners, nil
+}
+
 // Test support: read-only readers over a state directory. They are used
 // only by testkit (testkit/topic_state.go), never by production code. They
 // open the existing database read-only (withReadOnlyDB), so they never
@@ -536,6 +625,78 @@ func AnyTopicLeaseUnexpired(ctx context.Context, stateDir string, now time.Time,
 	nowMs := now.UnixMilli()
 	return readTopicExists(ctx, stateDir, "store.AnyTopicLeaseUnexpired", anyUnexpiredTopicLeaseSQL,
 		nowMs, nowMs+TopicLeaseExpiryAheadFactor*period.Milliseconds())
+}
+
+// TopicIndexOrphans is one owner's index rows that point at nothing, as
+// ReadTopicIndexOrphans returns them. Owner is the internal owner number, the
+// suffix of the owner's index tables (never an owner name).
+type TopicIndexOrphans struct {
+	Owner int64
+	// ValueIndexRows counts rows of the owner's value index
+	// (topic_value_fts_<n>) whose rowid has no value row of the owner.
+	ValueIndexRows int64
+	// KeyDocuments counts rows of the owner's key index (topic_key_fts_<n>)
+	// whose rowid has no Topic of the owner that exists, that is one not
+	// recorded deleted. A deleted Topic's key document is removed with its
+	// retirement, so a document that outlives its Topic is a leak.
+	KeyDocuments int64
+}
+
+// readTopicOwnerNumbersSQL lists the owners that have index tables.
+const readTopicOwnerNumbersSQL = `SELECT owner_id FROM topic_owners ORDER BY owner_id`
+
+// ReadTopicIndexOrphans counts, per owner, the value-index rows with no value
+// row and the key-document rows with no existing Topic (see
+// TopicIndexOrphans), from the database of stateDir. One entry per owner, in
+// owner-number order; empty when there is no database or no Topic tables.
+// Test support.
+func ReadTopicIndexOrphans(ctx context.Context, stateDir string) ([]TopicIndexOrphans, error) {
+	out := []TopicIndexOrphans{}
+	_, err := withReadOnlyDB(ctx, stateDir, func(ctx context.Context, db *sql.DB, version int) error {
+		if version < topicSchemaVersion {
+			return nil
+		}
+		rows, err := db.QueryContext(ctx, readTopicOwnerNumbersSQL)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var owners []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return fmt.Errorf("scan: %w", err)
+			}
+			owners = append(owners, id)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, id := range owners {
+			names := topicIndexTables(id)
+			o := TopicIndexOrphans{Owner: id}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+names.Value+` f
+				WHERE NOT EXISTS (SELECT 1 FROM topic_values v WHERE v.owner_id = ? AND v.value_number = f.rowid)`,
+				id).Scan(&o.ValueIndexRows); err != nil {
+				return fmt.Errorf("count value index orphans: %w", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+names.Key+` f
+				WHERE NOT EXISTS (SELECT 1 FROM topics t
+				                  WHERE t.owner_id = ? AND t.topic_id = f.rowid AND t.state <> 'deleted')`,
+				id).Scan(&o.KeyDocuments); err != nil {
+				return fmt.Errorf("count key document orphans: %w", err)
+			}
+			out = append(out, o)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store.ReadTopicIndexOrphans: %w", err)
+	}
+	return out, nil
 }
 
 // readTopicExists runs a one-value EXISTS query read-only; false when there

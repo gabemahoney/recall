@@ -256,6 +256,13 @@ type ServeOptions struct {
 	// sanitisedServeEnv's pins: no secrets file.
 	Secrets *SecretsFixture
 
+	// TopicCleanupHold, when non-empty, is a test-owned path (from
+	// TopicCleanupHoldFile) that StartServe names in serve's
+	// RECALL_TOPIC_CLEANUP_PAUSE, after Env: serve runs no Topic clean-up
+	// batch until the file exists (ReleaseTopicCleanupHold creates it).
+	// The expired-lease sweep is not held. Empty leaves the seam unset.
+	TopicCleanupHold string
+
 	// ConnectorBaseURL, when non-empty, is the loopback URL of a fake
 	// source's web API (a fake's URL, such as the fake Slack Web API's):
 	// StartServe sets config.ConnectorBaseURLEnvVar to it, after Env, in
@@ -534,6 +541,9 @@ func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) 
 	env := append([]string(nil), opts.Env...)
 	if secrets != nil {
 		env = append(env, secrets.Env...)
+	}
+	if opts.TopicCleanupHold != "" {
+		env = append(env, TopicCleanupHoldEnv(opts.TopicCleanupHold))
 	}
 	// Registered before any launch, so it runs after the serve's stop.
 	if !topicTxLogSet(env) {

@@ -133,6 +133,11 @@ While the upgrade is running:
   with no restart.
 - **Poster and membership reads** keep answering
   ([Poster and membership reads keep answering](#poster-and-membership-reads-keep-answering)).
+- **Topic clean-up pauses.** The background clean-up of removed values and
+  deleted Topics (see
+  [How Topic writes are bounded](setup.md#how-topic-writes-are-bounded)) runs
+  no batch for the whole upgrade, a resumed one included, and continues once
+  the upgrade completes. Topic results and usage are unaffected.
 - **Standalone CLI** — a `recall query` or `recall annotate` launched in
   a separate terminal while `recall serve` is running the upgrade in another
   process will also refuse with the upgrade reason. The upgrade gate is

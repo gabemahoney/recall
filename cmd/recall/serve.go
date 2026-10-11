@@ -557,6 +557,18 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			// Topic background work (SR-8.3, SR-8.4): the expired-lease
+			// sweep and the clean-up loop, in every serve with or without
+			// an embedder. They start here, after routing has finished its
+			// work (a cancelled upgrade's row is cleared, the normal
+			// route's orphan cleanup has run) and never from OpenRuntime.
+			// An upgrade or resume decision holds clean-up batches until
+			// the engine returns successfully (released below). The
+			// runtime stops them before the store closes.
+			if err := rt.StartTopicBackground(runCtx, decision, stderr); err != nil {
+				return err
+			}
+
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
 				mcp.New(mcpPort, buildMCPDeps(rt, availProbes, stderr, queryLoggingEnabled, recordRejection)),
@@ -641,6 +653,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 						// flip — and the durable row was cleared.
 						// Serving continues.
 						fmt.Fprintln(stderr, "recall serve: upgrade complete")
+						// The message upgrade is over: release the
+						// Topic clean-up hold. A failure (below) keeps
+						// it; serve shuts down.
+						rt.ReleaseTopicUpgradeHold()
 						continue
 					}
 					// Upgrade failure: log, capture as the exit cause,

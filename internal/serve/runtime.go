@@ -54,6 +54,16 @@ package serve
 // semantic and hybrid queries, and every availability probe stay on the
 // raw, ungated embedder. With no embedder the gate exists but stays
 // idle. Close closes the log sink after every worker has stopped.
+//
+// # Two-phase start
+//
+// The runtime starts in two phases. OpenRuntime is phase one and runs
+// before startup routing: it opens the store and builds the runtime. It
+// cannot start the Topic background work, because the routing decision,
+// and so the upgrade hold, is not known yet. StartTopicBackground is
+// phase two and runs after routing, with the decision, so the hold is
+// known before the Topic clean-up worker starts. Close stops the workers
+// in reverse start order, before the store closes.
 
 import (
 	"context"
@@ -63,6 +73,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
@@ -73,6 +84,7 @@ import (
 	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/llm"
 	"github.com/gabemahoney/recall/internal/propagate"
+	"github.com/gabemahoney/recall/internal/startup"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
 )
@@ -199,6 +211,13 @@ type Runtime struct {
 	// supervisor's durable state below it.
 	stateDir string
 
+	// topicUpgradeHold is the message-upgrade signal the Topic clean-up
+	// worker reads (and Epic 17's passes will): true while a message upgrade
+	// runs. StartTopicBackground sets it from the routing decision (an
+	// upgrade or a resume) and ReleaseTopicUpgradeHold clears it. It is
+	// never set on a normal, first-run or cancelled-upgrade start.
+	topicUpgradeHold atomic.Bool
+
 	closed bool
 }
 
@@ -299,6 +318,81 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 	}
 	rt.Deployment = dep
 	return dep, nil
+}
+
+// StartTopicBackground is phase two of the runtime's start (see "Two-phase
+// start" in the file comment): it starts the Topic background work that
+// follows startup routing. decision is the routing decision DecideStartup
+// returned; ctx is the runtime context, whose cancellation ends the work
+// (Close then stops it, before the store closes); logSink receives the
+// worker's fixed-text lines (nil is io.Discard). It is called once, by
+// serve; it is never called from OpenRuntime or by a one-shot command. Design:
+// docs/architecture/topics.md, section 20 "Clean-up and the expired-lease
+// sweep".
+//
+// The sequence, in order:
+//
+//  1. The message-upgrade hold is set for an upgrade or a resume decision and
+//     for no other (a fresh upgrade's durable upgrade-state row is written
+//     inside the engine's goroutine, after this call, so the hold comes from
+//     the decision and not from that row). It stays set until
+//     ReleaseTopicUpgradeHold.
+//  2. (Reserved: the start-up reconciliation of Epics 15a and 15c runs
+//     here, after the hold is set and before any clean-up batch.)
+//  3. The clean-up worker (worker.TopicCleanup) starts: its expired-lease
+//     sweep runs at once and every third of the lease period, never held;
+//     its clean-up batches wait while the hold is set (and for the
+//     RECALL_TOPIC_CLEANUP_PAUSE seam). It is registered with rt.workers.
+func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.Decision, logSink io.Writer) error {
+	if rt == nil || rt.Store == nil {
+		return errors.New("serve.Runtime.StartTopicBackground: runtime has no open store")
+	}
+	if logSink == nil {
+		logSink = io.Discard
+	}
+	rt.topicUpgradeHold.Store(decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade)
+
+	// Step 2 (Epics 15a and 15c) goes here.
+
+	w, err := worker.NewTopicCleanup(worker.TopicCleanupOptions{
+		Store:       rt.Store,
+		UpgradeHold: rt.topicUpgradeHold.Load,
+		Log:         prefixWriter{w: logSink, prefix: "recall serve: "},
+	})
+	if err != nil {
+		return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
+	}
+	if err := w.Start(ctx); err != nil {
+		return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
+	}
+	rt.workers = append(rt.workers, w)
+	return nil
+}
+
+// ReleaseTopicUpgradeHold clears the message-upgrade hold
+// StartTopicBackground set, so clean-up batches may run. serve calls it where
+// the upgrade engine's successful return is handled, after the flip has
+// committed. On an engine failure serve shuts down and the hold stays until
+// exit. It is safe on a runtime that never held, and more than once.
+func (rt *Runtime) ReleaseTopicUpgradeHold() {
+	if rt == nil {
+		return
+	}
+	rt.topicUpgradeHold.Store(false)
+}
+
+// prefixWriter writes each Write (one whole line) to w behind a prefix, in
+// one Write call, so concurrent lines stay whole.
+type prefixWriter struct {
+	w      io.Writer
+	prefix string
+}
+
+func (p prefixWriter) Write(b []byte) (int, error) {
+	if _, err := p.w.Write(append([]byte(p.prefix), b...)); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 // EmbedGate returns the process's one embedder gate (SR-10.5), created

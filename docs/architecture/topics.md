@@ -20,7 +20,8 @@ the owner lease (§9), storage and isolation (§10), liveness (§11), the
 key pipeline and the Unicode freeze (§12), the row budget (§13), the read
 bounds and the hash index (§14), batch spacing (§15), how it is verified
 (§16), the reads and Topic cursors (§17), the status figures (§18) and remove,
-delete and deferred physical work (§19). Each section covers one concern. The
+delete and deferred physical work (§19) and clean-up with the expired-lease
+sweep (§20). Each section covers one concern. The
 embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
@@ -30,7 +31,9 @@ The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
 `topic_add.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
-`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/topickey`,
+`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/worker`
+(`topic_cleanup.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
+`internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
 and serve's closure in `cmd/recall/serve.go`. Each file's header comment states its
@@ -787,7 +790,7 @@ Until the publish, no read, count or check sees any of the marks. The same
 holds for good if the stage is abandoned (below): a failure, a lost lease or
 a caller that goes away leaves every value live and every count
 and usage unchanged. Its marks stay, without effect, until clean-up clears
-them. A holder that lost its lease fails with `database unavailable`, as an
+them (§20). A holder that lost its lease fails with `database unavailable`, as an
 add does.
 
 The known limit above applies to a remove too: a remove of a value whose own
@@ -825,8 +828,9 @@ wait.
   staged Topic's key rows (so its key is free) and records that Topic deleted,
   and clears the lease. An add stage's value rows stay, without effect: they are
   never live and never counted. A remove stage's marks stay too, and are not in
-  force (§11): its values remain live. No write depends on a sweep to find an expired lease; a serve-side
-  sweep of expired leases is not part of this design yet.
+  force (§11): its values remain live. No write depends on a sweep to find an
+  expired lease; serve's expired-lease sweep (§20, The expired-lease sweep)
+  abandons the ones no write meets.
 - **Release.** A refusal, a failure, or a caller that goes away abandons the
   stage the same way and releases the lease at once, on a short context
   detached from the call's own. "The caller goes away" is the call's context
@@ -836,7 +840,8 @@ wait.
   expires instead.
 - **Crash.** A crash before the publish leaves nothing visible, and the lease
   holds the owner's writes until it expires, about 30 seconds after the last
-  renewal; then the owner's next write abandons it. A crash after the publish
+  renewal; then the owner's next write abandons it, or serve's sweep does first
+  (§20). A crash after the publish
   leaves everything visible.
 
 ### The clock
@@ -915,8 +920,8 @@ carries an identity. They are never shared between owners, and never dropped
 while the owner record exists. Two handles creating one owner at once serialize
 on the write lock: the second finds the record and creates nothing.
 
-**Who touches the tables.** Only the Topic operations and status's Topic
-figures (§18) do. Edit and delete
+**Who touches the tables.** Only the Topic operations, status's Topic
+figures (§18) and serve's clean-up and expired-lease sweep (§20) do. Edit and delete
 propagation, connector cycles, the model upgrade engine and orphan clean-up
 never read or write a Topic table, and the chunk and summary workers never read
 one.
@@ -1144,8 +1149,9 @@ only. If another batch wrote a newer end meanwhile, the rules apply afresh.
 
 **The batch kinds.** The closed set of transaction kinds, and which of them are
 batches, is in `internal/store/topic_txrecord.go` (`TopicTxKind.IsBatch`). This
-document names only the kinds the staged writes use: their lease, renewal, staging
-and publish transactions are batches.
+document names only the kinds the staged writes use, whose lease, renewal, staging
+and publish transactions are batches, and the two serve's background work uses
+(§20): the clean-up batch and the expired-lease sweep's one transaction per owner.
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
 lease releases and seeding are not spaced and never wait. The transaction runner
@@ -1671,7 +1677,7 @@ value-index rows of a marked or left value stay until purged, which is the
 exception for lexical statistics in §11.
 
 **Where rows wait.** Rows a visible commit does not delete are not live, and no
-read, lookup or count sees them. They wait for the Topic clean-up, which deletes
+read, lookup or count sees them. They wait for the Topic clean-up (§20), which deletes
 them in spaced batches; until it has, they can still count toward a later
 by-bytes bucket's read bound (§9, When an add is staged).
 
@@ -1705,3 +1711,131 @@ rows and the key document and frees the owner's usage, reading no value. A
 Topic is never deleted automatically: only an explicit delete, a remove of its
 last value or the abandonment of the stage that created it (§9) records one
 deleted.
+
+## 20. Clean-up and the expired-lease sweep
+
+Clean-up is the physical work that never changes what a caller sees: it
+reclaims the rows and records the visible commits and the abandoned stages leave
+behind (§19, Inline or deferred; §9). It runs in `recall serve` only, in the one
+Topic worker (`internal/worker/topic_cleanup.go`) whose other job is the
+expired-lease sweep. The batches are in `internal/store/topic_purge.go` and the
+sweep in `internal/store/topic_lease.go`; each file's header states its part at
+code level.
+
+### The kinds
+
+Discovery reports the first kind with work, in this order, so each kind makes
+the next possible:
+
+1. **Purge** deletes the rows of values that are not live (§11): removed by a
+   visible commit or a published remove stage, stored under a deleted Topic, or
+   staged by an abandoned stage. It uses the one row-deletion function (§19, The
+   purge primitive), so a purge batch deletes the value, index and vector rows
+   exactly as an inline commit does.
+2. **Abandoned removes' marks** are cleared (`removed` and `removed_by`): the
+   values were live all along and stay live.
+3. **A published add's stage references** (`staged_by`) are cleared, which
+   liveness already reads as no stage.
+4. **Finished stages** (published or abandoned) that no value mark and no lease
+   references are deleted.
+5. **Deleted Topics** that no value, stage, merge or key references are deleted.
+
+Never touched: a stage still staging (its lease may be unexpired; an expired one
+is abandoned by the sweep or a write before any of its rows qualifies), owner
+records and their indexes, merged Topics and vector space.
+
+### Batches
+
+Discovery is one read snapshot across owners, outside any write transaction. It
+finds the first kind with work and one owner it is outstanding for. The batch
+then runs as one transaction of the clean-up kind under that owner, and re-selects
+its rows inside the transaction from the same statement parts discovery used, so
+a candidate that stopped qualifying meanwhile is not touched and a batch with
+nothing left changes nothing.
+
+- **Within the limits.** A batch changes at most 1,000 budgeted rows (§13) and
+  deletes at most 250 existing vectors (`TopicVectorCap`), by point deletes
+  (§19). A purge batch counts every vector a value may have, whether or not it
+  exists, and takes as many values as fit both limits (at least one). Both are
+  ceilings: a batch may take fewer. A stage-deleting batch deletes at most 1,000
+  records; a Topic-deleting batch deletes at most two Topic records.
+- **Spaced.** Each batch is a batch transaction (§15): one at a time across
+  owners, at least 150 ms after the previous one ended, in any process.
+- **Idempotent.** Run twice, or stopped by a crash at any point, a batch leaves
+  the same state: a transaction that did not commit changed nothing, and the next
+  discovery finds the rest. The worker keeps nothing between passes.
+- **Never changing a read.** Every batch acts only on rows that liveness already
+  treats as not there, or on marks and references that have no effect, so no
+  read, count, usage figure or check returns anything different before and
+  after, with the one exception in §11: the value-index statistics count rows
+  awaiting purge, so lexical search scores can shift as purge deletes them. Only
+  the cost of a read otherwise changes: the by-bytes read bound (§9, When an
+  add is staged) and the status read (§18) get cheaper as rows go.
+- **Never touching an unexpired stage.** A stage that is staging is never
+  finished, and a value it staged is never a purge candidate while it stages.
+
+Freed pages go to SQLite's freelist and later writes reuse them; the file does
+not shrink without VACUUM.
+
+### The loop
+
+The worker loops until nothing is outstanding, running the next batch at once
+after each, and then polls every 2 seconds. It checks the sweep's due time
+between batches, so a long drain cannot starve the sweep. A failed batch or
+discovery is logged once per streak, with fixed text and the clean-up kind
+(`topic clean-up: <kind> batch failed, retrying`), and retried on a later pass;
+a success ends the streak. The worker has no `recover`: a bug crashes the
+process, as every background worker does (engineering-best-practices.md, Error
+handling).
+
+### The upgrade hold
+
+No clean-up batch runs while a message upgrade runs: the upgrade engine
+rewrites message state in the same store and should not compete with
+clean-up for the write lock. `Runtime.StartTopicBackground` sets the hold
+from the routing decision (an upgrade or a resume of one, and no other), so it
+is set before the engine begins, and serve calls `ReleaseTopicUpgradeHold`
+when the engine returns successfully. After an engine failure serve shuts down
+and the hold stays. The hold pauses batches only; the sweep keeps running.
+Topic results and usage are unaffected.
+
+A test seam holds the batches too, named only through the setup.md seam list
+([setup.md](../operator/setup.md#test-seams)): while it is unset nothing pauses.
+While it is set and its file is missing, batches hold, and they run once the
+file exists. The sweep ignores it.
+
+### The expired-lease sweep
+
+A write that finds an expired lease abandons it in its own transaction (§9,
+Abandonment), but an owner that never writes again would keep a dead stage
+forever. The sweep is serve's answer: it runs once at start and then every third
+of the lease period, across owners (a permitted cross-owner read), and is never
+held by the upgrade or the test seam.
+
+It finds the owners whose lease the expiry rule (§9, The clock) judges expired,
+in a read snapshot, and abandons each in its own spaced transaction that reads
+the lease again first: a lease renewed or taken afresh since the snapshot is
+left alone. The effect is the one abandonment always has: the stage recorded
+abandoned, an abandoned add's created Topic recorded deleted with its key rows
+deleted, the lease cleared. The stage's rows and marks stay, without effect, for
+clean-up. A failure on one owner does not stop the others.
+
+### Where it starts and stops
+
+`serve.Runtime.StartTopicBackground(ctx, decision, log)` starts the worker. serve
+calls it once, in `cmd/recall/serve.go`, after startup routing has finished its
+work (a cancelled upgrade's row cleared, the normal route's orphan cleanup run)
+and after the connectors start. It is never called from `OpenRuntime`: that
+runs before routing, when the upgrade hold is not yet known, and it is also what
+every command that opens a runtime calls, so none of them starts background
+writes. It runs in every serve,
+with or without an embedder, because it needs only the store.
+
+The worker is a runtime worker started with serve's run context. On shutdown serve
+cancels that context, which ends an in-flight transaction (rolled back), waits
+for the upgrade engine, and closes the runtime, which stops its workers
+before the store closes (ingester.md, Serve posture).
+
+The one-shot CLI runs neither the sweep nor clean-up. A CLI-only deployment
+never reclaims deferred rows; until a serve runs, they stay without effect on
+any result, only costing reads (§18).

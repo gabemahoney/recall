@@ -1191,6 +1191,21 @@ repeat them.
   following the wall clock, which the call's spacing retries need, and `Step`
   moves it. The file's header comment lists each helper; the seam's design is
   in the doc comment of `internal/core/topics_staged.go`.
+- **Clean-up tests read, wait and hold through `testkit/topic_state.go`; they
+  never sleep.** `TopicCleanupOutstanding` reports whether any owner has
+  clean-up outstanding, and the first kind, over a state directory (the
+  loop's own discovery, across owners). `WaitTopicCleanupDone` polls it under
+  `TopicPauseWaitDeadline` and names the kind still outstanding on the
+  deadline. `CheckTopicConsistency` is the consistency read: it fails unless
+  each owner's usage equals the totals recomputed from its live values and
+  keys, no row lacks its Topic record and no clean-up is outstanding; call it
+  after the wait, with no writer running. A test that must see the rows before
+  they are reclaimed holds clean-up: `TopicCleanupHoldFile` makes the path,
+  `ServeOptions.TopicCleanupHold` names it in the launched serve (or
+  `TopicCleanupHoldEnv` gives the entry for another launcher), and
+  `ReleaseTopicCleanupHold` lets the batches run. The sweep is never held. The
+  seam is in the [setup.md seam list](../operator/setup.md#test-seams); the
+  design is [topics.md §20](../architecture/topics.md#20-clean-up-and-the-expired-lease-sweep).
 - **Staged-add inputs are named counts.** `TopicStoreAtThreshold`,
   `TopicStoreOverThreshold`, `TopicStoreBulkValues` and
   `TopicStoreRepeatedItems` (`testkit/topics_fixture.go`) give the add sizes
