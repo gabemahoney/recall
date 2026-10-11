@@ -1,5 +1,12 @@
 package testkit
 
+import (
+	"fmt"
+	"strings"
+
+	"github.com/gabemahoney/recall/internal/store"
+)
+
 // The Topic key fixture (SR-17.4, part; SR-17.6): the one source of
 // Topic key test literals. Every key input the key-pipeline test
 // (internal/topickey) feeds in, and every outcome it expects, lives
@@ -339,6 +346,124 @@ func topicKeyControlOrFormatRefusals() []TopicKeyRefusal {
 }
 
 // ---------------------------------------------------------------------
+// Store-test placeholders (Epic 6a: internal/store topics_test.go)
+// ---------------------------------------------------------------------
+//
+// The placeholders the Topic store's tests use for keys, values, hashes,
+// derived vector keys, vectors and numbers, so no store test holds a
+// key, value, owner, size or limit literal (SR-17.6). Owners are
+// JSONLPosterID(JSONLBotOne) and JSONLBotTwo, models are
+// UpgradeFakeModelIDAlpha and UpgradeFakeModelIDBeta, and limits are the
+// store's exported constants.
+
+// TopicStoreKeys are store-test keys in written and folded form. The
+// folded form of each is its ASCII lower case, so it is known without
+// any Unicode folding: the store takes both forms as inputs.
+var TopicStoreKeys = [...]store.TopicSeedKey{
+	{Written: TopicKeyPlaceholder, Folded: TopicKeyPlaceholderFolded},
+	{Written: "Example Companion", Folded: "example companion"},
+	{Written: "Example Sidekick", Folded: "example sidekick"},
+}
+
+// TopicStoreValueMinSize is the least size TopicStoreValues builds: the
+// width of its distinguishing prefix.
+const TopicStoreValueMinSize = 12
+
+// TopicStoreValues builds count values of exactly size bytes each,
+// pairwise distinct by construction: value i starts with the fixed-width
+// decimal i, padded with a filler byte. It holds no zero byte (the value
+// table refuses one) and panics for a size below TopicStoreValueMinSize
+// or a count above the prefix's range.
+func TopicStoreValues(count, size int) [][]byte {
+	const prefixDigits = 8
+	if size < TopicStoreValueMinSize || count > 100_000_000 {
+		panic(fmt.Sprintf("testkit.TopicStoreValues(%d, %d): out of range", count, size))
+	}
+	out := make([][]byte, count)
+	for i := range out {
+		out[i] = []byte(fmt.Sprintf("val-%0*d", prefixDigits, i) + strings.Repeat("x", size-TopicStoreValueMinSize))
+	}
+	return out
+}
+
+const (
+	// TopicStoreValueDiacritic is a value carrying a diacritic (U+00E7);
+	// TopicStoreValueDiacriticQuery is its unaccented spelling, which the
+	// value index's remove_diacritics 2 tokenizer matches.
+	TopicStoreValueDiacritic      = "Fa\u00e7ade fixture entry"
+	TopicStoreValueDiacriticQuery = "facade"
+
+	// Phase numbers: the embedding state's current phase number a test
+	// sets, and two first-outcome phase numbers a recorded seed names.
+	TopicStoreStatePhase        = 7
+	TopicStoreFirstOutcomePhase = 3
+	TopicStoreOtherOutcomePhase = 5
+
+	// TopicStoreModelWithColons is a model id holding the derived key
+	// format's separator; TopicStoreModelLooksNumeric looks like a value
+	// number.
+	TopicStoreModelWithColons    = "model:with:colons"
+	TopicStoreModelLooksNumeric  = "8:alpha"
+	topicStoreGoldenValueAlpha   = "Example value alpha"
+	topicStoreGoldenValueBeta    = "Example value beta"
+	topicStoreGoldenValueFoobar  = "foobar"
+	topicStoreGoldenValueOneByte = "a"
+)
+
+// TopicStoreHashGolden pins one value's bytes to its hash under the
+// store's fixed 64-bit function (FNV-1a over the bytes, read as signed).
+// The one-byte and "foobar" entries are the published FNV-1a 64-bit test
+// vectors (0xaf63dc4c8601ec8c and 0x85944171f73967e8); the others were
+// computed independently of the store.
+type TopicStoreHashGolden struct {
+	Name  string
+	Value []byte
+	Hash  int64
+}
+
+// TopicStoreHashGoldens is the golden table of value bytes to hash. Its
+// values are pairwise distinct.
+var TopicStoreHashGoldens = []TopicStoreHashGolden{
+	{"one byte", []byte(topicStoreGoldenValueOneByte), -5808556873153909620},
+	{"published vector", []byte(topicStoreGoldenValueFoobar), -8821353812377114648},
+	{"placeholder alpha", []byte(topicStoreGoldenValueAlpha), 3959264153212903396},
+	{"placeholder beta", []byte(topicStoreGoldenValueBeta), -150189660303919694},
+	{"value with a diacritic", []byte(TopicStoreValueDiacritic), -2959408000353334933},
+}
+
+// TopicStoreKeyGolden pins a (value number, model) pair to its derived
+// vector key: the value number in decimal, a colon, the model id.
+type TopicStoreKeyGolden struct {
+	Name        string
+	ValueNumber int64
+	Model       string
+	Key         string
+}
+
+// TopicStoreKeyGoldens is the golden table of derived vector keys. The
+// last three pairs hold the format's separator in the model id or look
+// like a value number, and each still derives a key no other pair does.
+var TopicStoreKeyGoldens = []TopicStoreKeyGolden{
+	{"alpha", 1, UpgradeFakeModelIDAlpha, "1:recall-fake-upgrade-alpha"},
+	{"beta", 42, UpgradeFakeModelIDBeta, "42:recall-fake-upgrade-beta"},
+	{"same value, other model", 1, UpgradeFakeModelIDBeta, "1:recall-fake-upgrade-beta"},
+	{"model with separators", 7, TopicStoreModelWithColons, "7:model:with:colons"},
+	{"model that looks like a value number", 7, TopicStoreModelLooksNumeric, "7:8:alpha"},
+	{"value number the model looks like", 78, "alpha", "78:alpha"},
+}
+
+// TopicStoreVector builds a vector of store.EmbeddingDim floats that
+// differs for every seed: its first component is the seed itself (exact
+// for seeds below 2^24) and the rest follow from it.
+func TopicStoreVector(seed int) []float32 {
+	v := make([]float32, store.EmbeddingDim)
+	for j := range v {
+		v[j] = float32(seed) + float32(j)/store.EmbeddingDim
+	}
+	return v
+}
+
+// ---------------------------------------------------------------------
 // Deny-set literals
 // ---------------------------------------------------------------------
 
@@ -359,4 +484,9 @@ var AllTopicFixtureLiterals = []string{
 	TopicKeySharpS,
 	TopicKeySharpSUpper,
 	TopicKeySharpSCapital,
+	TopicStoreKeys[1].Written,
+	TopicStoreKeys[2].Written,
+	TopicStoreValueDiacritic,
+	topicStoreGoldenValueAlpha,
+	topicStoreGoldenValueBeta,
 }

@@ -16,9 +16,11 @@ package testkit
 // record alone: no Topic, key or value rows, and it bypasses the owner's
 // lexical-index creation (SR-2.2), which only the store's own owner
 // creation does. A seeded owner therefore holds counters no Topic
-// backs; every other seeding need goes through Epic 6a's test-only store
-// seeding entry point, which supersedes this seed (whichever of Epics 5b
-// and 6a merges second converges it onto that entry point).
+// backs; every other seeding need goes through the store's test-only
+// seeding entry point. Converging this seed onto that entry point is
+// Epic 6b's; until then SeedTopicUsage creates an owner record without
+// its two per-owner indexes, so it must never share an owner with
+// store.TestOnlySeedTopicValues.
 //
 // # Figures
 //

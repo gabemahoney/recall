@@ -622,3 +622,63 @@ func TestTopicPlan_HelperRejectsBadPlans(t *testing.T) {
 		})
 	}
 }
+
+// The Topic store's own statements (Epic 6a: topic_lookup.go,
+// topic_owner.go, topic_seed.go), each asserted with assertTopicPlan on
+// the same seeded store as topicPlanCases. Every statement is the
+// store's own constant, so a change to one is checked here.
+var topicStorePlanCases = []topicPlanCase{
+	{"by-bytes lookup (stored Topic, hash): the store's statement", "Epic 6a", lookupByBytesSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=? AND hash=?)"}}},
+	{"owner record by identity: the store's statement", "Epic 6a", lookupTopicOwnerSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_owners_1 (owner=?)"}}},
+	{"seed: the live Topic of an owner's folded key", "Epic 6a", seedFindTopicSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"seed: recording a batch of vectors on value rows", "Epic 6a", seedRecordVectorsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"seed: the ownership count of a batch of value numbers", "Epic 6a", seedCountOwnedValuesSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"seed: a Topic's counters", "Epic 6a", seedUpdateTopicCountsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"seed: an owner's usage", "Epic 6a", seedUpdateOwnerUsageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+}
+
+// TestTopicPlan_TopicStoreStatements asserts the plan of every statement
+// the Topic store runs on a Topic table.
+func TestTopicPlan_TopicStoreStatements(t *testing.T) {
+	db := cs015SeededStore(t)
+	for _, tc := range topicStorePlanCases {
+		t.Run(tc.path, func(t *testing.T) {
+			assertTopicPlan(t, db, tc.path, tc.stmt, tc.want)
+		})
+	}
+}
+
+// vec0 prints a primary-key equality delete as one point lookup ("INDEX
+// 1:") and every other predicate as a whole-table scan ("INDEX 0:"),
+// which at Topic scale reads every vector (SRD "vec0 deletes at Topic
+// scale"). The point-delete form is asserted from that plan line, and
+// the key-set and partition-filter forms are shown to scan, so the
+// assertion would notice a change in vec0's printing or in the form.
+func TestTopicPlan_VectorPointDelete(t *testing.T) {
+	db := cs015SeededStore(t)
+	vecPlan := func(stmt string) string {
+		plan := topicPlan(t, db, stmt)
+		if len(plan) != 1 || !strings.HasPrefix(plan[0], "SCAN topic_vectors VIRTUAL TABLE INDEX ") {
+			t.Fatalf("plan of %s = %q, want one vec0 line", stmt, plan)
+		}
+		return strings.TrimPrefix(plan[0], "SCAN topic_vectors VIRTUAL TABLE INDEX ")
+	}
+	if got := vecPlan(deleteTopicVectorSQL); !strings.HasPrefix(got, "1:") {
+		t.Errorf("access path %q: the delete by derived key plans INDEX %s, want vec0's point lookup (INDEX 1:...)", "vector delete by primary key", got)
+	}
+	for name, stmt := range map[string]string{
+		"key-set delete":          `DELETE FROM topic_vectors WHERE vector_key IN (?, ?)`,
+		"partition-filter delete": `DELETE FROM topic_vectors WHERE owner = ? AND model_id = ?`,
+	} {
+		if got := vecPlan(stmt); !strings.HasPrefix(got, "0:") {
+			t.Errorf("%s plans INDEX %s, want vec0's whole-table scan (INDEX 0:...)", name, got)
+		}
+	}
+}

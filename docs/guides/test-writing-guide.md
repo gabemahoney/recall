@@ -1080,6 +1080,22 @@ repeat them.
   since changing it changes who is accepted.
 - **Keep Topic fixtures apart** from `testkit/topic_summary_fixture.go`: a
   Topic is unrelated to a chunk's `topic_summary`.
+- **Store tests seed through the `TestOnly` entry points.**
+  `Store.TestOnlySeedTopicValues` seeds values into a Topic, creating the
+  owner and Topic records as the production writers do;
+  `TestOnlySeedTopicVectors` writes vectors and records them on their value
+  rows, `TestOnlySeedUnrecordedTopicVectors` writes them and leaves the
+  value rows unchanged (replaced-model and stale vectors), and
+  `TestOnlyReseedTopicVectors` replaces a value's vector (churn). They are
+  test-only: no production code calls them. Forms and limits are in the
+  doc comment of `internal/store/topic_seed.go`.
+- **Store tests take placeholders from the `TopicStore*` fixtures** in
+  `testkit/topics_fixture.go` (`TopicStoreKeys`, `TopicStoreValues`,
+  `TopicStoreVector`, and the hash and derived-key golden tables), not from
+  literals.
+- **A new Topic statement gets a plan case** in
+  `internal/store/schema_plan_test.go` that references the production SQL
+  constant, never a copy of the text (see the plan rule above).
 - **Every new Topic operation joins the shared tables:** the identity
   matrix and the parity test (`test/acceptance/topics_identity_test.go`,
   `topics_parity_test.go`), the error-tier table, rejection redaction

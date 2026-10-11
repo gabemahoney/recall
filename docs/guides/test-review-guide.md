@@ -201,7 +201,11 @@ meaningful. Coverage comes from cases, not test count.
       `human_callers` fixed in a visibility-settings test; and adds each
       new Topic operation to the shared tables (identity matrix, parity,
       error tiers, rejection redaction, the never-exposed sweep, the
-      `mcp.Tools()` loops). See
+      `mcp.Tools()` loops). A store test seeds through the `TestOnly`
+      entry points (test-only, no production caller), takes placeholders
+      from the `TopicStore*` fixtures, and gives each new Topic statement a
+      plan case in `internal/store/schema_plan_test.go` that references the
+      production SQL constant, not a copy. See
       [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left

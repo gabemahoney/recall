@@ -766,6 +766,52 @@ substitute for the stable-dir pattern above.
 
 ---
 
+## Database notes: Topics
+
+Review-time rules for code that reads or writes the Topic tables. The
+store's design for them is in the doc comments of `internal/store/topic_*.go`
+(the transaction wrapper, the owner record, the lookups, the seeding entry
+point).
+
+### Why Topic transactions are bounded by design
+
+SQLite has one write lock. A Topic write that holds it for long delays every
+other writer, so Topic work is split into bounded transactions and never
+holds up message search. The bounds are constants in
+`internal/store/topic_txrecord.go`, the only place they are defined: reuse
+them, never restate a figure.
+
+### The read bounds
+
+- **No Topic transaction scans a whole Topic or a whole owner.** Beyond
+  single-record reads, a Topic transaction or read snapshot reads at most
+  `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
+  stops and returns `ErrTopicReadBound`; the operation rolls back and runs
+  staged.
+- **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
+  `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
+  reads the entries of one hash under the owner, compares the bytes in Go
+  (a hash match is only a candidate) and counts every entry it reads against
+  the bound, matching or not. Flag any by-bytes read that bypasses
+  `topic_values_by_hash` or the counter, and any change to the hash function
+  (it invalidates every stored hash).
+- **Owner scoping is part of each statement,** never a filter applied after
+  the read.
+
+### vec0 deletes
+
+Vector rows are deleted by primary key only: one prepared point delete per
+derived key (`DELETE FROM topic_vectors WHERE vector_key = ?`). Flag any
+vector delete by a key set (`IN (...)`) or a partition filter, because vec0
+v0.1.6 answers those with a scan of the whole table whatever the set's size.
+The point delete carries no owner predicate; owner scoping comes from
+deriving the keys only from owner-scoped value reads, so do not flag its
+absence.
+A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
+catches a form that loses its index or point plan.
+
+---
+
 ## Review prioritization
 
 Not all findings are equal. Review passes report in this order:
