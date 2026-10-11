@@ -19,16 +19,18 @@ never consults (§4), the usage read (§5), the shared descriptions
 the owner lease (§9), storage and isolation (§10), liveness (§11), the
 key pipeline and the Unicode freeze (§12), the row budget (§13), the read
 bounds and the hash index (§14), batch spacing (§15), how it is verified
-(§16), the reads and Topic cursors (§17) and the status figures (§18). Each section covers one concern. The embedder gate is documented in
-the [`internal/embedgate`](../../internal/embedgate/doc.go) package
+(§16), the reads and Topic cursors (§17), the status figures (§18) and remove,
+delete and deferred physical work (§19). Each section covers one concern. The
+embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `status_topics.go`,
-`cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
-`topic_add.go`, `topic_lease.go`, `topic_live.go`, `topic_owner.go`,
-`topic_lookup.go`, `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/topickey`,
+`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `topics_remove.go`,
+`status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
+`topic_add.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
+`topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
+`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
 and serve's closure in `cmd/recall/serve.go`. Each file's header comment states its
@@ -845,7 +847,8 @@ tokenizer of `search_fts` (`unicode61 remove_diacritics 2`).
   that stores or stages the value.
 - The key index holds one row per live Topic, its row id the Topic's internal
   number and its text the Topic's keys in key order, written form, separated by
-  a line feed. A created Topic's row is written in its visible commit.
+  a line feed. A created Topic's row is written in its visible commit and deleted
+in the one that deletes the Topic (§19).
 
 Both are created in the transaction that creates the owner record, so an owner
 record never exists without them and a rolled-back creation leaves neither. They
@@ -860,8 +863,8 @@ propagation, connector cycles, the model upgrade engine and orphan clean-up
 never read or write a Topic table, and the chunk and summary workers never read
 one.
 
-**Durability.** An add that has returned is committed: a crash of the recall
-process afterwards loses nothing. A crash of a staged add before its publish
+**Durability.** An add, remove or delete that has returned is committed: a crash
+of the recall process afterwards loses nothing. A crash of a staged add before its publish
 leaves nothing visible (§9).
 
 ## 11. Liveness
@@ -872,18 +875,20 @@ predicate for statements that filter rows) and a row form (for a caller that
 holds a row), which a test pins equal over every combination of stage state,
 marks and Topic state.
 
-- A Topic is live when its state is live.
+- A Topic is live when its state is live. A deleted Topic is not, so no value
+  stored under it is, whatever its own marks.
 - A value is live when no unpublished or abandoned stage staged it, no
-  published stage removed or collapsed it, and its stored Topic is live or is
-  merged into one that is. Only a published stage's marks count; a mark of a
-  stage still staging or abandoned is not in force.
+  published stage removed or collapsed it, no visible commit marked it removed
+  (a mark with no stage), and its stored Topic is live or is merged into one that
+  is. Only a published stage's marks count; a mark of a stage still staging or
+  abandoned is not in force, and a visible commit's mark is in force at once.
 - So a staged write's rows are not live until its publish, and the rows of an
   abandoned stage never become live. A created Topic is not live while staged.
 - The value-index statistics are the one exception: bm25 counts every row in the
   index, live or not.
 - The usage counters change only in visible commits (a single-transaction
-  add's commit and a publish) and always equal the totals recomputed from live
-  rows.
+  add's commit, a remove's, a delete's and a publish) and always equal the totals
+  recomputed from live rows. Remove and delete are in §19.
 
 ## 12. The key pipeline and the Unicode freeze
 
@@ -974,9 +979,9 @@ holds the lock longer than 250 ms (`TopicHoldLimit`), measured at the
 because a value costs two budgeted rows; more is staged (§9).
 
 **Vectors.** Vector rows are deleted only by primary key, so a transaction
-removes at most 250 vectors that exist, and a visible commit at most 64 because
-it does the rest of its write in the same transaction. A single add never writes
-a vector.
+removes at most 250 vectors that exist, and a visible commit at most 64 (the
+inline vector limit, §19) because it does the rest of its write in the same
+transaction. A single add never writes a vector.
 
 **The wrapper.** Every Topic table is touched only through the transaction
 wrapper, so every statement declares its table class (value table, the owner's
@@ -998,8 +1003,8 @@ spacing from the record, never from counts they compute themselves.
 
 The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
 a write's effect visible to callers; a publish is both. A single-transaction add
-is a visible commit and not a batch. A lease release and test seeding are
-neither.
+is a visible commit and not a batch, as are a single-transaction remove and a
+delete (§19). A lease release and test seeding are neither.
 
 The store hands each record to an observer when one is set (a test's hook) and
 appends it to the file named by `RECALL_TOPIC_TX_LOG` when that variable is
@@ -1024,18 +1029,19 @@ computed by one function (FNV-1a, written out in the store, not seeded and the
 same in every process and run). It is never changed in place, because a by-bytes
 lookup finds a value only through the hash it was stored with.
 
-**By-bytes lookups.** An add's already-present check reads through the index on
-(stored Topic, hash), with the owner in the same statement. A hash match is only
-a candidate: the lookup compares the bytes of every candidate in Go, so two
+**By-bytes lookups.** An add's already-present check and a remove's matching of
+its values read through the index on (stored Topic, hash), with the owner in the
+same statement. A hash match is only a candidate: the lookup compares the bytes of every candidate in Go, so two
 values with one hash are told apart and a collision never reports a value that
 is not there. Each match is returned with the row facts liveness depends on, and
 liveness is decided by the shared definition (§11).
 
 **The bound.** Every index entry a lookup reads counts toward the bound, whether
 or not its bytes match. A lookup that would read the 1,001st entry stops and
-returns `ErrTopicReadBound`. A single-transaction add that meets it rolls back,
-having changed nothing, and runs staged, where its checks make the same lookups
-in read snapshots within the same bound per snapshot (§9). So a lookup never
+returns `ErrTopicReadBound`. A single-transaction add that meets it rolls
+back, having changed nothing, and runs staged, where its checks make the same
+lookups in read snapshots within the same bound per snapshot (§9). A remove that
+meets it rolls back and reports that it must stage (§19). So a lookup never
 reads a whole Topic. The one known limit of this design is in §9, When an add is
 staged.
 
@@ -1122,6 +1128,17 @@ its sleep seam, which a test replaces beside the clock.
   `schema_plan_test.go` their plans; `topics_test.go` also holds the status
   figures (§18): owner scoping, staged, removed and collapsed values never
   counted, the pending, failed and awaiting states, and the statements' plans.
+- **`internal/store/topic_remove_test.go`**: the remove and delete visible
+  commits against the transaction record: inline deletion exactly at the row
+  budget and none one value over, marks otherwise, the last value deleting the
+  Topic, a delete far over every limit still being one transaction, the read
+  bound rolling a remove back as must-stage while a delete leaves its rows,
+  exact-bytes matching over a hash-collision set, removed values and a deleted
+  Topic vanishing from every read, and malformed requests being programmer
+  errors. The remove and delete rows of `core`'s shared tables
+  (`topics_ops_test.go`, `topics_errors_test.go`, `topics_identity_test.go`,
+  `topics_staging_test.go` and the core isolation script) cover results per
+  position, the tier order, the roster and the lease wait.
 - **`internal/store/topic_read_test.go`**: owner scoping, the usage
   statement's plan, the one snapshot, the read-only form against an
   absent, pre-015 and unreadable database, and that errors never hold
@@ -1428,6 +1445,12 @@ so only a value the rule rejects is subtracted. A value in several sets is
 counted once. The awaiting count is small by nature and applies the rule row
 by row.
 
+The read's cost grows with the number of value rows awaiting clean-up (rows of
+deleted Topics and removed values not yet purged), measured at about 1.5 ms per
+1,000 such rows, so serve's clean-up keeps it small. A CLI-only deployment that
+deletes very large Topics without ever running serve can push it toward the
+probe deadline, which then omits the block.
+
 - **States.** A live value is in at most one of pending, failed and awaiting
   re-embedding. The current model is compared inside the statement with the
   Topic embedding state record, so while no model is recorded every live value
@@ -1468,3 +1491,145 @@ core (`SetTopicsStatusHook`) makes the read fail, overrun or panic.
 Status never reads `topics.yaml`: the block holds counts from the store alone,
 no key, alias, value or limit. No Topic call's availability rules apply to it
 (§4); the probe's deadline is the only bound.
+
+## 19. Remove, delete and deferred physical work
+
+remove and delete take values out of one of the acting owner's live Topics and
+delete a Topic. The caller contract (parameters, results, refusal texts) is in
+[surfaces.md](../reference/surfaces.md) once the surfaces carry them. The code
+is `internal/core/topics_remove.go` and, in `internal/store`, `topic_remove.go`
+(each write kind's visible commit), `topic_purge.go` (the row count and the one
+row-deletion function) and `topic_embedstate.go` (the read of the current Topic
+model and the model list); each file's header states its part at code level.
+
+### What the caller sees at once
+
+A visible commit changes what callers see before it returns, whatever became of
+the rows:
+
+- **A removed value** is marked removed, or has its rows deleted, by the commit.
+  The mark is `removed = 1` with `removed_by` cleared (no removing stage), and a
+  mark of a visible commit is in force at once (§11), so every read, lookup,
+  count and check stops seeing the value in that commit.
+- **A deleted Topic** is recorded in state `deleted` and its key rows and key
+  document are deleted, so none of its keys addresses anything. Every value
+  stored under it is not live (§11), whatever its own marks.
+- **Usage** falls by exactly the values, value bytes and key bytes freed, in the
+  same commit (§11).
+- **Re-creation.** A key a delete freed can be created again by an add. That is
+  a new Topic, never the deleted one revived: it holds none of the old values,
+  and its display key is the written form of its first add (§12).
+
+Results never depend on whether rows were deleted or left behind: the same
+outcomes, counts and usage come back either way.
+
+### Remove
+
+Remove matches each value by exact bytes among the Topic's live values, through
+the by-bytes lookup (§14): the hash narrows to candidates, the bytes of every
+candidate are compared in Go, and liveness is the shared definition. A byte that
+differs, a repeat of a value after its first position and a value the Topic does
+not hold are all not present, and a key that resolves to no live Topic finds
+nothing. Neither remove nor delete ever creates an owner record or a Topic.
+
+- **The last value deletes the Topic.** When the values removed are every live
+  value of the Topic, the commit deletes the Topic exactly as a delete does, so
+  a Topic never stays live with no value.
+- **One transaction, at most 1,000 distinct values,** because marking costs a
+  budgeted row each (§13). Beyond that, or when the by-bytes lookups (or the
+  liveness checks of their matches) would pass the read bound, the commit rolls
+  back having changed nothing and reports that it must stage. A last-value
+  remove also reads the stored values for the inline decision (below); if that
+  read meets the bound it does not stage, but leaves the rows to clean-up, as
+  delete does, and the Topic is still deleted. Core has no staged remove yet: it
+  returns an internal error that no surface can reach.
+- **Only the per-call limit applies.** Remove checks no size cap, Topic cap,
+  value cap, storage cap or embedding bound, so an owner over every lowered cap
+  can still remove and delete.
+
+### Delete
+
+Delete resolves any key of a live Topic and is always one transaction, whatever
+the Topic holds. It never reads values to compute what it frees: the usage it
+frees is the live value count and bytes the Topic record holds, plus the Topic's
+key bytes. It never stages, so a read bound met by its one bounded read of the
+stored values is not a refusal: the rows are left to clean-up and the Topic is
+still deleted.
+
+### Inline or deferred
+
+Deleting a value's rows is physical work, and a visible commit does it inline
+only when a short transaction can hold it; otherwise it deletes none and the
+rows wait. The values whose rows are in question are the matched values of a
+remove, and every value stored under a deleted Topic, live or not (removed
+values and the rows of abandoned stages not yet cleaned included).
+
+**The count comes before the delete.** A value has a value row, a value-index
+row and up to one vector per model: the current Topic model, when one is
+recorded, and each model on the model list (§10). Which vectors exist is never
+read; the count assumes every one may, so it is an upper bound read from the
+embedding-state record alone. With no model recorded no value has a vector and
+the count is the two rows per value.
+
+**Three conditions, all of which must hold.**
+
+- **At most 1,000 rows** (the row budget, §13), the value rows, index rows and
+  vectors together. With no model recorded 500 values land exactly at the budget
+  and delete inline, and 501 delete nothing.
+- **At most 64 vectors** (`TopicInlineVectorLimit`). vec0 reads a vector before
+  it deletes it, so vector deletes are the slow rows, and a visible commit also
+  writes the rest of its change (counts, usage, the key rows of a deleted Topic)
+  in the same transaction while the caller waits. The limit is below the 250
+  vectors a transaction may delete at most (§13, `TopicVectorCap`), which only a
+  transaction that does nothing else may approach.
+- **Within the read bounds.** The stored values are found through the Topic's
+  index entries, charged to the bound (§14). A set larger than the limits allow
+  could never be inline, so the read stops one entry past the most that could
+  be (501 with no model recorded) and decides without reading further.
+
+A commit that is not inline deletes no value, index or vector row at all, never
+a part of them.
+
+**Marks versus deletion.** A remove whose values are not inline marks them
+removed; one that is inline deletes their rows and marks nothing. Both lower
+the Topic's counts and the owner's usage by exactly the values and bytes
+removed, so the caller-visible result is the same. A delete or last-value remove
+that is not inline leaves the rows stored under a Topic recorded deleted. The
+value-index rows of a marked or left value stay until purged, which is the
+exception for lexical statistics in §11.
+
+**Where rows wait.** Rows a visible commit does not delete are not live, and no
+read, lookup or count sees them. They wait for the Topic clean-up, which deletes
+them in spaced batches; until it has, they can still count toward a later
+by-bytes bucket's read bound (§9, When an add is staged).
+
+### The purge primitive
+
+One function deletes the rows of a set of one owner's value numbers, whoever
+calls it (a visible commit or a clean-up batch), so bookkeeping added to the
+deleting commits lands in the callers and never in a second copy of the
+deletion:
+
+- the value rows by one set statement and the value-index rows by one set
+  statement, whatever the number of values; one statement per table, never one
+  per row, and the numbers travel as one JSON array argument, so no number of SQL
+  variables bounds a batch;
+- each vector by one prepared point delete on its derived key, built from the
+  value number and the model.
+
+**Vectors are deleted only by primary key.** vec0 answers a delete by a set of
+keys or by a partition filter with a scan of the whole vector table, whatever the
+set's size, so no such delete exists in the store. A point delete carries no
+owner predicate: the value numbers are the owner's because the caller read them
+under the owner, and the keys are derived from them. Every statement is in the
+transaction record (§13) with its table class, kind and rows, so the tests prove
+the limits from the record.
+
+### Who deletes a Topic
+
+The Topic deletion step is one function shared by delete and a last-value remove:
+it records the state `deleted`, deletes the key
+rows and the key document and frees the owner's usage, reading no value. A
+Topic is never deleted automatically: only an explicit delete, a remove of its
+last value or the abandonment of the stage that created it (§9) records one
+deleted.

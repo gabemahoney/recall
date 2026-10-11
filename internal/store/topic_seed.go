@@ -156,7 +156,7 @@ const (
 	seedFindTopicSQL = `
 		SELECT t.topic_id, t.position_counter
 		FROM topic_keys k JOIN topics t ON t.topic_id = k.topic_id AND t.owner_id = k.owner_id
-		WHERE k.owner_id = ? AND k.folded = ? AND t.state = 'live'`
+		WHERE k.owner_id = ? AND k.folded = ? AND t.` + topicLiveCond
 	// seedUpdateTopicCountsSQL advances a Topic's position counter, live
 	// count and live bytes by the seeded values.
 	seedUpdateTopicCountsSQL = `

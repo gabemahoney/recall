@@ -800,9 +800,11 @@ store's design for them is in [topics.md](topics.md): storage and isolation
 ([§12](topics.md#12-the-key-pipeline-and-the-unicode-freeze)), the row budget
 ([§13](topics.md#13-the-row-budget)), the read bounds and the hash index
 ([§14](topics.md#14-the-read-bounds-and-the-hash-index)), batch spacing
-([§15](topics.md#15-batch-spacing)) and the staged writes and owner lease
-([§9](topics.md#9-staged-writes-and-the-owner-lease)). The doc comments of
-`internal/store/topic_*.go` hold the code-level facts.
+([§15](topics.md#15-batch-spacing)), the staged writes and owner lease
+([§9](topics.md#9-staged-writes-and-the-owner-lease)) and remove, delete and
+deferred physical work
+([§19](topics.md#19-remove-delete-and-deferred-physical-work)). The doc
+comments of `internal/store/topic_*.go` hold the code-level facts.
 
 ### Why Topic transactions are bounded by design
 
@@ -819,10 +821,11 @@ figure.
   single-record reads, a Topic transaction or read snapshot reads at most
   `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
   stops and returns `ErrTopicReadBound`; the operation rolls back and runs
-  staged. Status figures are the one whole-owner (and, for admin, whole-table)
-  read: they count from covering indexes and subtract the sparse non-live
-  sets, reading no value rows one by one, and are bounded by the probe
-  deadline instead ([topics.md §18](topics.md#18-status-figures)).
+  staged (a delete, which never stages, leaves its rows to clean-up instead).
+  Status figures are the one whole-owner (and, for admin, whole-table) read:
+  they count from covering indexes and subtract the sparse non-live sets,
+  reading no value rows one by one, and are bounded by the probe deadline
+  instead ([topics.md §18](topics.md#18-status-figures)).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -926,6 +929,20 @@ v0.1.6 answers those with a scan of the whole table whatever the set's size.
 The point delete carries no owner predicate; owner scoping comes from
 deriving the keys only from owner-scoped value reads, so do not flag its
 absence.
+Row deletion has one function (`deleteTopicValueRows`,
+`internal/store/topic_purge.go`): one set statement per table per batch for the
+value rows and the value-index rows, and the point deletes for the vectors.
+Flag a second copy of it, and a per-row delete of a value or index row.
+
+Two vector limits, both constants in `internal/store/topic_txrecord.go`: a
+transaction deletes at most `TopicVectorCap` (250) vectors, and a visible
+commit at most `TopicInlineVectorLimit` (64), because it writes the rest of its
+change in the same transaction while the caller waits. A visible commit counts
+every vector its values may have (one per value per model, whether or not it
+exists) before it deletes, and deletes none of the rows when the count passes
+either inline limit. Flag a deletion that counts only the vectors it finds, and
+one that deletes part of the rows. The design is
+[topics.md §19](topics.md#19-remove-delete-and-deferred-physical-work).
 A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
 catches a form that loses its index or point plan.
 

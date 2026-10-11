@@ -545,7 +545,7 @@ const (
 	// values, bytes, topic, owner).
 	publishExistingTopicSQL = `
 		UPDATE topics SET live_values = live_values + ?, live_bytes = live_bytes + ?
-		WHERE topic_id = ? AND owner_id = ? AND state = 'live'`
+		WHERE topic_id = ? AND owner_id = ? AND ` + topicLiveCond
 	// publishOwnerUsageSQL applies the owner's usage (args: topics, values,
 	// bytes, owner).
 	publishOwnerUsageSQL = `

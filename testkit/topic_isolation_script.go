@@ -65,6 +65,18 @@ package testkit
 // acceptance run also compares the CLI's table line and, with serve, MCP's
 // block with the CLI's.
 //
+// # The core script (remove and delete, Epic 8)
+//
+// TopicIsolationBotACoreScript is bot A's script followed by remove and delete
+// steps. The surfaces have no remove or delete yet, so the acceptance isolation
+// test keeps running TopicIsolationBotAScript; the in-process test runs the
+// core script. The steps act on keys and values bot B holds too (the same key
+// and value as bot A's second Topic, a key only bot B has), so a remove or a
+// delete that reached another owner's rows, or a by-value lookup that crossed
+// owners, makes a response differ; bot B's usage, read after bot A's run, must
+// be bot B's. When the surfaces gain remove and delete, the acceptance runner
+// takes the new operations and this script replaces the old one there.
+//
 // Values are the placeholders of topic_add_fixture.go, never a real person's
 // text (REQ-0).
 
@@ -91,6 +103,10 @@ const (
 	// TopicIsolationStatusOwner reads status as the caller and checks the
 	// `topics` block it carries (an owner's).
 	TopicIsolationStatusOwner
+	// TopicIsolationRemove removes Items from the Topic of Key.
+	TopicIsolationRemove
+	// TopicIsolationDelete deletes the Topic of Key.
+	TopicIsolationDelete
 )
 
 // TopicIsolationStep is one request and the response it must get.
@@ -111,6 +127,12 @@ type TopicIsolationStep struct {
 
 	// Add refusal: the exact error; nil when the step succeeds.
 	WantRefusal *core.TopicError
+
+	// Remove: whether the key found a Topic (WantFound, below), whether the
+	// call deleted it, and the outcomes (WantOutcomes). Delete: WantFound and
+	// the live values the Topic held.
+	WantDeleted       bool
+	WantValuesRemoved int64
 
 	// Usage: the counts of Topics and values the caller must read.
 	WantTopics, WantValues int64
@@ -203,6 +225,71 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 			}},
 		{Name: "status owner block", Op: TopicIsolationStatusOwner, WantTopicsStatus: isoAStatus()},
 	}
+}
+
+// TopicIsolationBotACoreScript is bot A's script and then: a remove of a
+// value, a repeat of it and an absent value; the removal of the last value of
+// the second Topic (which bot B holds under the same key with the same value),
+// deleting it; a remove and a delete of keys only bot B holds; the freed key
+// created again; a delete of the third Topic, and again; usage, and the reads
+// and status over what is left: two Topics.
+func TopicIsolationBotACoreScript() []TopicIsolationStep {
+	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
+	capKeys := TopicAddCapKeys()
+	over := int64(TopicStoreOverThreshold)
+	left := isoACoreValues()
+	k := isoGetK()
+	return append(TopicIsolationBotAScript(), []TopicIsolationStep{
+		{Name: "remove a value, its repeat and an absent value", Op: TopicIsolationRemove, Key: keyFold,
+			Items: [][]byte{isoValue3, isoValue3, isoValue7}, WantFound: true,
+			WantOutcomes: []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent}},
+		{Name: "usage after the remove", Op: TopicIsolationUsage, WantTopics: 3, WantValues: 5 + over},
+		{Name: "remove the last value of the second Topic, which bot B holds too", Op: TopicIsolationRemove, Key: capKeys[1],
+			Items: [][]byte{isoValue1}, WantFound: true, WantDeleted: true, WantOutcomes: []string{core.TopicOutcomeRemoved}},
+		{Name: "usage after the Topic went", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
+		{Name: "remove from a key only bot B has", Op: TopicIsolationRemove, Key: isoKeyAfter,
+			Items: [][]byte{isoValue1}, WantOutcomes: []string{core.TopicOutcomeNotPresent}},
+		{Name: "delete a key only bot B has", Op: TopicIsolationDelete, Key: isoKeyBefore},
+		{Name: "create the freed key again", Op: TopicIsolationAdd, Key: capKeys[1], Items: [][]byte{isoValue1},
+			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+		{Name: "delete the third Topic", Op: TopicIsolationDelete, Key: capKeys[2], WantFound: true, WantValuesRemoved: 1},
+		{Name: "delete it again", Op: TopicIsolationDelete, Key: capKeys[2]},
+		{Name: "usage after the delete", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
+		{Name: "get chain over the Topic after the remove", Op: TopicIsolationGetChain, Key: keyFold, K: k,
+			WantPages: int((int64(len(left)) + k - 1) / k), WantFound: true, WantItems: left},
+		{Name: "get of the deleted Topic", Op: TopicIsolationGetChain, Key: capKeys[2], K: k, WantPages: 1},
+		{Name: "list chain after the delete, one Topic a page", Op: TopicIsolationListChain, K: 1, WantPages: 2,
+			WantItems: []string{
+				TopicListItem(capKeys[1], nil, 1),
+				TopicListItem(keyA, nil, int64(len(left))),
+			}},
+		{Name: "status owner block after the delete", Op: TopicIsolationStatusOwner, WantTopicsStatus: isoACoreStatus()},
+	}...)
+}
+
+// isoACoreValues is bot A's values under its multi-value Topic at the end of
+// the core script: isoAValues without the removed third value.
+func isoACoreValues() []string {
+	var out []string
+	for _, v := range isoAValues() {
+		if v != string(isoValue3) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// isoACoreStatus is bot A's owner block at the end of the core script: two
+// Topics, the multi-value Topic's values and the re-created Topic's one.
+func isoACoreStatus() *availability.TopicsOwnerStatus {
+	capKeys := TopicAddCapKeys()
+	bytes := int64(len(TopicKeyAccented) + len(capKeys[1]) + len(isoValue1))
+	values := int64(1)
+	for _, v := range isoACoreValues() {
+		bytes += int64(len(v))
+		values++
+	}
+	return &availability.TopicsOwnerStatus{TopicsUsed: 2, ValuesUsed: values, BytesUsed: bytes, NotYetSearchable: values}
 }
 
 // isoAStatus is bot A's owner block at the end of its script: three Topics,

@@ -1,8 +1,9 @@
 package core_test
 
 // Scope: the in-process isolation script (SR-17.6's isolation rule, II-7,
-// SR-2.3; the script starts with add and usage). Bot A runs the shared script
-// (testkit.TopicIsolationBotAScript) in two fresh deployments, as itself: one
+// SR-2.3; the script starts with add and usage). Bot A runs the shared core
+// script (testkit.TopicIsolationBotACoreScript: bot A's script, then remove and
+// delete steps over keys and values bot B holds too) in two fresh deployments, as itself: one
 // where bot B's data (testkit.TopicIsolationBotBScript) was written first,
 // through core add, and one without it. Every response is recorded and the two
 // transcripts must be byte for byte the same (results, usage and error texts;
@@ -76,6 +77,19 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 			} else {
 				line = fmt.Sprintf("created=%v outcomes=%v", res.Created, res.Outcomes)
 			}
+		case testkit.TopicIsolationRemove:
+			req := testkit.CoreTopicRemoveRequest(caller, step.Key, step.Items...)
+			res, err := rmFormsTO[form].remove(ctx, fx, d, req, opts...)
+			if err != nil || res.Found != step.WantFound || res.Deleted != step.WantDeleted || !slices.Equal(res.Outcomes, step.WantOutcomes) {
+				t.Errorf("%s: (%+v, %v), want found %v deleted %v outcomes %v", step.Name, res, err, step.WantFound, step.WantDeleted, step.WantOutcomes)
+			}
+			line = fmt.Sprintf("%+v err=%v", res, err)
+		case testkit.TopicIsolationDelete:
+			res, err := rmFormsTO[form].del(ctx, fx, d, testkit.CoreTopicDeleteRequest(caller, step.Key), opts...)
+			if err != nil || res.Found != step.WantFound || res.ValuesRemoved != step.WantValuesRemoved {
+				t.Errorf("%s: (%+v, %v), want found %v with %d values removed", step.Name, res, err, step.WantFound, step.WantValuesRemoved)
+			}
+			line = fmt.Sprintf("%+v err=%v", res, err)
 		case testkit.TopicIsolationUsage:
 			res, err := topicFormsTI[form].usage(ctx, fx, d, core.TopicRequest{Caller: caller}, opts...)
 			switch {
@@ -229,7 +243,7 @@ func errorsIsTopicTIS(err error, want *core.TopicError) bool {
 func TestTopicsIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	secrets := topicSecretsTI(t)
 	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
-	scriptA, scriptB := testkit.TopicIsolationBotAScript(), testkit.TopicIsolationBotBScript()
+	scriptA, scriptB := testkit.TopicIsolationBotACoreScript(), testkit.TopicIsolationBotBScript()
 	if botA == botB {
 		t.Fatalf("premise: the two bots are one owner")
 	}

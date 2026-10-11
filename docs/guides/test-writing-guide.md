@@ -1140,7 +1140,10 @@ repeat them.
 - **The isolation script is data in `testkit/topic_isolation_script.go`.**
   `TopicIsolationBotAScript` and `TopicIsolationBotBScript` define the
   steps once, so the in-process and acceptance isolation tests run the same
-  requests; extend the script, never copy a step into a test. Its header
+  requests; extend the script, never copy a step into a test. The in-process test also runs
+  `TopicIsolationBotACoreScript`, bot A's script followed by remove and delete
+  steps over keys and values bot B holds too; the acceptance test keeps the
+  shorter script until the surfaces carry remove and delete. Its header
   comment says how to append steps. Its read steps (`TopicIsolationGetChain`
   and `TopicIsolationListChain`) read a get or list at their own page size
   and follow every cursor, and the run checks the page count and the items
@@ -1194,6 +1197,23 @@ repeat them.
   either side of the single-transaction limit, so a test never writes the
   figure; `SeedTopicReadBoundSplit` (`testkit/topic_add_fixture.go`) seeds a
   Topic whose single-commit reads pass the read bound.
+- **Remove and delete inputs are named counts and a collision set.**
+  `TopicStoreRemoveInlineValues` and `TopicStoreRemoveDeferredValues` (the most
+  values a remove's visible commit deletes inline, with no model listed, and
+  one more), `TopicStoreDeleteInlineValues` and `TopicStoreDeleteDeferredValues`
+  (the same for the stored values of a delete, removed-but-unpurged ones
+  included) and `TopicStoreRemoveAtLimit` / `TopicStoreRemoveOverLimit` (the
+  most distinct values a single-transaction remove carries, and one more)
+  derive from the store's limits in `testkit/topics_fixture.go`, so a test never
+  writes the figure; assert the outcome from the transaction record (rows
+  deleted, marks, one transaction), not from counts the test computes.
+  `TopicStoreHashCollisions` builds a value set that reaches the read bound
+  through one hash, and `SeedTopicHashCollisions`
+  (`testkit/topic_add_fixture.go`) seeds it, so a remove's or delete's
+  by-bytes read passes the bound. `CoreTopicRemoveRequest` and
+  `CoreTopicDeleteRequest` build the core requests. The design is
+  [topics.md §19](../architecture/topics.md#19-remove-delete-and-deferred-physical-work).
+  With no Topic model recorded these counts carry no vectors.
 - **Read stage and lease state through `testkit/topic_state.go`.**
   `TopicStagedWrite`, `TopicLeaseUnexpired` and `TopicStageStates` read a
   state directory read-only and never wait on the write lock, so they are

@@ -28,6 +28,8 @@ package testkit
 //   - TopicsCaps.Config: caps as a config.TopicsConfig without the loader.
 //   - SeedTopicReadBoundBucket: a Topic whose by-bytes lookup of one value
 //     passes the read bound.
+//   - SeedTopicHashCollisions: the same for a whole set of values colliding
+//     under one hash (TopicStoreHashCollisions), as remove's lookup reads it.
 //
 // Identifiers name roles, never a fixture word: the deny-set matches
 // identifiers in test files too (AllTopicFixtureLiterals).
@@ -88,6 +90,25 @@ func CoreTopicAddRequest(caller core.CallerDeclaration, key string, items ...[]b
 		TopicRequest: core.TopicRequest{Caller: caller},
 		Key:          key, KeySupplied: true,
 		Values: CoreTopicValues(items...),
+	}
+}
+
+// CoreTopicRemoveRequest is a remove request by caller for key (supplied, the
+// empty string included) with items.
+func CoreTopicRemoveRequest(caller core.CallerDeclaration, key string, items ...[]byte) core.TopicRemoveRequest {
+	return core.TopicRemoveRequest{
+		TopicRequest: core.TopicRequest{Caller: caller},
+		Key:          key, KeySupplied: true,
+		Values: CoreTopicValues(items...),
+	}
+}
+
+// CoreTopicDeleteRequest is a delete request by caller for key (supplied, the
+// empty string included).
+func CoreTopicDeleteRequest(caller core.CallerDeclaration, key string) core.TopicDeleteRequest {
+	return core.TopicDeleteRequest{
+		TopicRequest: core.TopicRequest{Caller: caller},
+		Key:          key, KeySupplied: true,
 	}
 }
 
@@ -309,6 +330,26 @@ func SeedTopicReadBoundBucket(tb testing.TB, s *store.Store, owner string, key s
 		Owner: owner, Keys: []store.TopicSeedKey{key}, Values: vals,
 	}); err != nil {
 		tb.Fatalf("seed the read-bound bucket: %v", err)
+	}
+}
+
+// SeedTopicHashCollisions seeds owner's Topic of key with the collision set:
+// Target under its own hash and every other value under Target's hash, so a
+// by-bytes lookup of Target reads one entry more than the read bound.
+func SeedTopicHashCollisions(tb testing.TB, s *store.Store, owner string, key store.TopicSeedKey, c TopicStoreCollision) {
+	tb.Helper()
+	vals := make([]store.TopicSeedValue, len(c.Values))
+	for i, v := range c.Values {
+		vals[i] = store.TopicSeedValue{Bytes: v}
+		if i > 0 {
+			hash := c.Hash
+			vals[i].Hash = &hash
+		}
+	}
+	if _, err := s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{
+		Owner: owner, Keys: []store.TopicSeedKey{key}, Values: vals,
+	}); err != nil {
+		tb.Fatalf("seed the hash-collision set: %v", err)
 	}
 }
 

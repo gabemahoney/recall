@@ -423,6 +423,60 @@ func TopicStoreRepeatedItems() [][]byte {
 	return append(items, items[:TopicStoreRepeatedTail]...)
 }
 
+// The inline limit's named counts (SR-8.1, SR-17.4), with no model listed, so
+// no vector counts: a value costs a value row and a value-index row, and a
+// visible commit deletes rows inline only when they fit TopicRowBudget. The
+// vector-count variants arrive with the Epics that record models.
+const (
+	// topicStoreRowsPerValue is the rows one value has when no model is
+	// listed: its value row and its value-index row.
+	topicStoreRowsPerValue = 2
+
+	// TopicStoreRemoveInlineValues is the most values a remove's visible
+	// commit deletes inline: their rows land exactly at the row budget.
+	TopicStoreRemoveInlineValues = store.TopicRowBudget / topicStoreRowsPerValue
+	// TopicStoreRemoveDeferredValues is one value over it: the commit deletes
+	// no row and marks the values removed, leaving the rows to clean-up.
+	TopicStoreRemoveDeferredValues = TopicStoreRemoveInlineValues + 1
+
+	// TopicStoreDeleteInlineValues is the most stored values (live or removed
+	// but not yet purged) a delete's visible commit deletes inline: their rows
+	// land exactly at the row budget.
+	TopicStoreDeleteInlineValues = store.TopicRowBudget / topicStoreRowsPerValue
+	// TopicStoreDeleteDeferredValues is one stored value over it: the commit
+	// deletes no value, index or vector row.
+	TopicStoreDeleteDeferredValues = TopicStoreDeleteInlineValues + 1
+
+	// TopicStoreRemoveAtLimit is the most distinct values a single-transaction
+	// remove carries.
+	TopicStoreRemoveAtLimit = store.TopicInlineRemoveValues
+	// TopicStoreRemoveOverLimit is one more: the remove needs staging.
+	TopicStoreRemoveOverLimit = store.TopicInlineRemoveValues + 1
+)
+
+// TopicStoreCollision is a value set that reaches the read bound through hash
+// collisions: Target is looked up by bytes, and Values (Target first, then
+// others each seeded under Target's hash) holds one entry more than
+// TopicValueReadBound, so a by-bytes lookup of Target reads past the bound.
+// Seed it with SeedTopicHashCollisions.
+type TopicStoreCollision struct {
+	Target []byte
+	Hash   int64
+	Values [][]byte
+}
+
+// TopicStoreHashCollisions builds the collision set: TopicValueReadBound + 1
+// pairwise distinct values, each beyond Target being Target's bytes followed
+// by a distinct suffix.
+func TopicStoreHashCollisions() TopicStoreCollision {
+	target := []byte(TopicAddValueFirst)
+	vals := [][]byte{target}
+	for _, suffix := range TopicStoreValues(store.TopicValueReadBound, TopicStoreValueMinSize) {
+		vals = append(vals, append(target[:len(target):len(target)], suffix...))
+	}
+	return TopicStoreCollision{Target: target, Hash: store.TopicValueHash(target), Values: vals}
+}
+
 const (
 	// TopicStoreValueDiacritic is a value carrying a diacritic (U+00E7);
 	// TopicStoreValueDiacriticQuery is its unaccented spelling, which the

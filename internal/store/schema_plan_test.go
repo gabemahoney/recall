@@ -719,6 +719,29 @@ var topicStorePlanCases = []topicPlanCase{
 			"sqlite_autoindex_topics_1", "topic_values_removed (owner_id=?)", "topic_values_collapsed (owner_id=?)",
 			"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)",
 			"topics_deleted (owner_id=?)"}}},
+	// The remove and delete (Epic 8: topic_remove.go, topic_purge.go,
+	// topic_embedstate.go): the production statements. The two index
+	// deletes are asserted in TestTopicPlan_RemoveIndexDeletesAreRowidWrites.
+	{"remove: the live Topic of an owner's folded key, for a write", "Epic 8", findLiveTopicForWriteSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"delete: the stored values of a Topic, up to a limit", "Epic 8", readTopicStoredValuesSQL,
+		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}}},
+	{"delete: a Topic's key rows", "Epic 8", deleteTopicKeysSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
+	{"delete: record the Topic deleted", "Epic 8", recordTopicDeletedSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"delete: free the owner's usage", "Epic 8", freeOwnerUsageForDeleteSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"remove: mark values removed by number", "Epic 8", markTopicValuesRemovedSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"remove: lower a Topic's counts", "Epic 8", lowerTopicCountsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"remove: lower the owner's usage", "Epic 8", lowerOwnerUsageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"purge: delete value rows by number", "Epic 8", deleteTopicValueRowsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"model upgrade: the embedding state record", "Epic 8", readTopicEmbeddingStateSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	// Test support (a read-only reader of testkit/topic_state.go, never a
 	// production path): any unexpired lease, by the sweep's expiry index.
 	{"test support: any unexpired lease", "Epic 6a", anyUnexpiredTopicLeaseSQL,
@@ -822,5 +845,42 @@ func TestTopicPlan_AdminStatusCountsFromIndexes(t *testing.T) {
 		if !slices.Contains(problems, a) {
 			t.Errorf("the accepted covering scan %q is gone from the plan; revisit the acceptance\nplan:\n  %s", a, strings.Join(plan, "\n  "))
 		}
+	}
+}
+
+// TestTopicPlan_RemoveIndexDeletesAreRowidWrites: the remove's and delete's
+// two deletes on an owner's FTS5 indexes (topic_remove.go, topic_purge.go)
+// are rowid deletes, never a scan of an index's documents: the plan names
+// the virtual table's rowid lookup. The index tables exist only once an owner
+// does, so the statements run on an opened store with one owner record.
+func TestTopicPlan_RemoveIndexDeletesAreRowidWrites(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	const owner = "plan-owner"
+	key := TopicSeedKey{Written: "Plan Key", Folded: "plan key"}
+	if _, err := s.TestOnlySeedTopicValues(context.Background(), TopicSeed{
+		Owner: owner, Keys: []TopicSeedKey{key}, Values: []TopicSeedValue{{Bytes: []byte("a value")}}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	rec, found, err := s.LookupTopicOwner(context.Background(), owner)
+	if err != nil || !found {
+		t.Fatalf("owner record: found %v, err %v", found, err)
+	}
+	names := topicIndexTables(rec.OwnerID)
+	for name, stmt := range map[string]string{
+		"delete the key document of a Topic":      deleteTopicKeyDocumentSQL(names),
+		"delete value-index rows by value number": deleteTopicValueIndexSQL(names),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := topicPlan(t, s.DB(), stmt)
+			if !slices.ContainsFunc(plan, func(l string) bool {
+				return strings.Contains(l, "VIRTUAL TABLE INDEX") && strings.HasSuffix(l, ":=")
+			}) {
+				t.Errorf("access path %q: plan %q is not an indexed rowid lookup of the FTS5 table", name, plan)
+			}
+		})
 	}
 }

@@ -2217,3 +2217,372 @@ func TestTopicsOps_ReadIntentHasNoEffect(t *testing.T) {
 }
 
 func ptrTO(s string) *string { return &s }
+
+// ---------------------------------------------------------------------------
+// Remove and delete (SR-1.3, SR-1.4, SR-5.1, SR-5.2, SR-5.4, SR-5.5, SR-7).
+// ---------------------------------------------------------------------------
+
+// rmFormTO is one core form of remove and delete, paired by index with
+// addFormsTO: serve's open-store form and the CLI's state-directory form.
+type rmFormTO struct {
+	name   string
+	remove func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicRemoveRequest, opts ...core.TopicOption) (core.TopicRemoveResult, error)
+	del    func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicDeleteRequest, opts ...core.TopicOption) (core.TopicDeleteResult, error)
+}
+
+var rmFormsTO = []rmFormTO{
+	{"open store",
+		func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicRemoveRequest, opts ...core.TopicOption) (core.TopicRemoveResult, error) {
+			return core.TopicRemove(ctx, fx.h.Store, req, append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)...)
+		},
+		func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicDeleteRequest, opts ...core.TopicOption) (core.TopicDeleteResult, error) {
+			return core.TopicDelete(ctx, fx.h.Store, req, append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)...)
+		}},
+	{"state directory",
+		func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicRemoveRequest, opts ...core.TopicOption) (core.TopicRemoveResult, error) {
+			return core.TopicRemoveStateDir(ctx, fx.h.StateDir, req, append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)...)
+		},
+		func(ctx context.Context, fx *topicFixtureTI, d core.Deployment, req core.TopicDeleteRequest, opts ...core.TopicOption) (core.TopicDeleteResult, error) {
+			return core.TopicDeleteStateDir(ctx, fx.h.StateDir, req, append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)...)
+		}},
+}
+
+// rmRemoveReqTO and rmDeleteReqTO are a remove and a delete by admin for owner.
+func (e *addEnvTO) rmRemoveReqTO(owner, key string, items ...[]byte) core.TopicRemoveRequest {
+	req := testkit.CoreTopicRemoveRequest(core.DeclareCaller(e.fx.secrets.admin.Reveal()), key, items...)
+	req.Owner, req.OwnerSupplied = owner, true
+	return req
+}
+
+func (e *addEnvTO) rmDeleteReqTO(owner, key string) core.TopicDeleteRequest {
+	req := testkit.CoreTopicDeleteRequest(core.DeclareCaller(e.fx.secrets.admin.Reveal()), key)
+	req.Owner, req.OwnerSupplied = owner, true
+	return req
+}
+
+// rmSeedTO adds items under key for owner through core add, as every seed.
+func (e *addEnvTO) rmSeedTO(t *testing.T, owner, key string, items ...[]byte) {
+	t.Helper()
+	res := e.okTO(t, "seed", addFormsTO[0], owner, key, items)
+	if !res.Created {
+		t.Fatalf("premise: the seed add did not create the Topic: %+v", res)
+	}
+}
+
+// rmUsageWantTO is the usage of one Topic created as keyWritten that holds
+// values.
+func rmUsageWantTO(keyWritten string, values ...[]byte) store.TopicUsage {
+	u := store.TopicUsage{TopicsUsed: 1, ValuesUsed: int64(len(values)), BytesUsed: int64(len(keyWritten))}
+	for _, v := range values {
+		u.BytesUsed += int64(len(v))
+	}
+	return u
+}
+
+// rmWantRemoveTO checks a remove's result and that it holds no other error.
+func rmWantRemoveTO(t *testing.T, what string, res core.TopicRemoveResult, err error, found, deleted bool, outcomes ...string) {
+	t.Helper()
+	if err != nil || res.Found != found || res.Deleted != deleted || !slices.Equal(res.Outcomes, outcomes) {
+		t.Fatalf("%s: (%+v, %v), want found %v deleted %v outcomes %v", what, res, err, found, deleted, outcomes)
+	}
+}
+
+// TestTopicsOps_RemoveMatchesExactBytesAndReportsEachPosition: on both forms,
+// remove finds its Topic through any key that folds equal, takes out only the
+// values whose bytes match exactly (a differing case or a trailing space
+// matches nothing), reports `removed` at a value's first position and
+// `not_present` at its repeats and at values the Topic does not hold, and
+// drops usage by exactly the removed value's bytes. The value then adds again
+// as `added` while the one it was not confused with stays `already_present`.
+func TestTopicsOps_RemoveMatchesExactBytesAndReportsEachPosition(t *testing.T) {
+	e := newAddEnvTO(t)
+	first, second, third := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond), []byte(testkit.TopicAddValueThird)
+	spaced := append(slices.Clone(second), ' ')
+	upper := []byte(strings.ToUpper(testkit.TopicAddValueFirst))
+	if bytes.Equal(upper, first) {
+		t.Fatalf("premise: the upper-cased value equals the value")
+	}
+	missing := addValueTO(9)
+	key, other := testkit.TopicKeyAccented, testkit.TopicKeyAccentedDecomposed
+	for i, f := range rmFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			owner := distinctPosterTE(t)
+			e.rmSeedTO(t, owner, key, first, second, third, spaced)
+			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, first, second, third, spaced); got != want {
+				t.Fatalf("premise: usage %+v, want %+v", got, want)
+			}
+			res, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, other, second, missing, second, upper))
+			rmWantRemoveTO(t, "remove through a fold-equal key", res, err, true, false,
+				core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent)
+			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, first, third, spaced); got != want {
+				t.Errorf("usage %+v after the remove, want %+v", got, want)
+			}
+			// Nothing matches: nothing changes.
+			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, second, upper, missing))
+			rmWantRemoveTO(t, "remove of values the Topic does not hold", res, err, true, false,
+				core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent)
+			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, first, third, spaced); got != want {
+				t.Errorf("usage %+v after a remove matching nothing, want %+v", got, want)
+			}
+			add := e.okTO(t, "re-add", addFormsTO[i], owner, key, [][]byte{second, spaced, first})
+			if add.Created || !slices.Equal(add.Outcomes, []string{core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAlreadyPresent}) {
+				t.Errorf("re-add: %+v, want added, already_present, already_present in the same Topic", add)
+			}
+			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, first, second, third, spaced); got != want {
+				t.Errorf("usage %+v after the re-add, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic: removing every live
+// value (in one call or over several) deletes the Topic in the same commit
+// (`deleted: true`), usage drops to nothing, and the key is free: the next add
+// creates a new Topic and keeps the new written form of the key (SR-3.3). A
+// remove for the Topic afterwards finds nothing.
+func TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic(t *testing.T) {
+	e := newAddEnvTO(t)
+	first, second := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond)
+	key, rewritten := testkit.TopicKeyAccented, testkit.TopicKeyAccentedDecomposed
+	for i, f := range rmFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			owner := distinctPosterTE(t)
+			other := distinctPosterTE(t)
+			e.rmSeedTO(t, owner, key, first, second)
+			e.rmSeedTO(t, other, key, first, second)
+
+			res, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, first))
+			rmWantRemoveTO(t, "remove one of two", res, err, true, false, core.TopicOutcomeRemoved)
+			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, second, second, first))
+			rmWantRemoveTO(t, "remove the last value, with a repeat and an absent value", res, err, true, true,
+				core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent)
+			if got := e.usageTO(t, owner); got != (store.TopicUsage{}) {
+				t.Errorf("usage %+v after the Topic's last value went, want none", got)
+			}
+			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, second))
+			rmWantRemoveTO(t, "remove from the deleted Topic", res, err, false, false, core.TopicOutcomeNotPresent)
+
+			// Another owner's Topic under the same key is untouched.
+			if got, want := e.usageTO(t, other), rmUsageWantTO(key, first, second); got != want {
+				t.Errorf("the other owner's usage %+v, want %+v", got, want)
+			}
+
+			add := e.okTO(t, "create under the freed key", addFormsTO[i], owner, rewritten, [][]byte{first})
+			if !add.Created {
+				t.Errorf("add under the freed key: %+v, want a created Topic", add)
+			}
+			if got, want := e.usageTO(t, owner), rmUsageWantTO(rewritten, first); got != want {
+				t.Errorf("usage %+v after re-creating, want %+v (the new written form's bytes)", got, want)
+			}
+		})
+	}
+}
+
+// TestTopicsOps_DeleteFoundMissingAndTwice: delete through any folding key
+// reports `found` and the live values the Topic held (`values_removed`),
+// frees the owner's whole usage for it, touches no other owner's Topic under
+// the same key, and a second delete (or a delete of a key with no Topic, or
+// of an owner with no record) finds nothing and writes nothing.
+func TestTopicsOps_DeleteFoundMissingAndTwice(t *testing.T) {
+	e := newAddEnvTO(t)
+	vals := [][]byte{[]byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond), []byte(testkit.TopicAddValueThird)}
+	key, folded := testkit.TopicKeyAccented, testkit.TopicKeyAccentedDecomposed
+	for i, f := range rmFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			owner, other := distinctPosterTE(t), distinctPosterTE(t)
+			e.rmSeedTO(t, owner, key, vals...)
+			e.rmSeedTO(t, other, key, vals...)
+			// One value removed first: the count is of live values.
+			if _, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, vals[0])); err != nil {
+				t.Fatalf("premise: remove: %v", err)
+			}
+			res, err := f.del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, folded))
+			if err != nil || res != (core.TopicDeleteResult{Found: true, ValuesRemoved: 2}) {
+				t.Fatalf("delete: (%+v, %v), want found with 2 values removed", res, err)
+			}
+			if got := e.usageTO(t, owner); got != (store.TopicUsage{}) {
+				t.Errorf("usage %+v after delete, want none", got)
+			}
+			for _, k := range []string{key, folded, testkit.TopicKeyPlaceholder} {
+				res, err = f.del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, k))
+				if err != nil || res != (core.TopicDeleteResult{}) {
+					t.Errorf("delete of %q again: (%+v, %v), want found false and no values", k, res, err)
+				}
+			}
+			res, err = f.del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(distinctPosterTE(t), key))
+			if err != nil || res != (core.TopicDeleteResult{}) {
+				t.Errorf("delete for an owner with no record: (%+v, %v), want found false", res, err)
+			}
+			if got, want := e.usageTO(t, other), rmUsageWantTO(key, vals...); got != want {
+				t.Errorf("the other owner's usage %+v, want %+v", got, want)
+			}
+			if add := e.okTO(t, "create under the deleted key", addFormsTO[i], owner, folded, [][]byte{vals[0]}); !add.Created {
+				t.Errorf("add under the deleted key: %+v, want a created Topic", add)
+			}
+			if got, want := e.usageTO(t, owner), rmUsageWantTO(folded, vals[0]); got != want {
+				t.Errorf("usage %+v after re-creating, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// TestTopicsOps_RemoveAndDeleteResultShapes: the results are exactly the
+// documented members in order (SR-5.2): `found`, `deleted`, `outcomes` for
+// remove and `found`, `values_removed` for delete; also for a key that is not
+// found.
+func TestTopicsOps_RemoveAndDeleteResultShapes(t *testing.T) {
+	e := newAddEnvTO(t)
+	first, second := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond)
+	enc := func(t *testing.T, r core.TopicResult) string {
+		t.Helper()
+		raw, err := core.EncodeTopicResult(r)
+		if err != nil {
+			t.Fatalf("EncodeTopicResult: %v", err)
+		}
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, raw); err != nil {
+			t.Fatalf("compact %s: %v", raw, err)
+		}
+		return buf.String()
+	}
+	for _, f := range rmFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			owner, key := distinctPosterTE(t), testkit.TopicKeyPlaceholder
+			e.rmSeedTO(t, owner, key, first, second)
+			ctx := context.Background()
+			rm, err := f.remove(ctx, e.fx, e.d, e.rmRemoveReqTO(owner, key, first, first))
+			if err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			if got, want := enc(t, rm), `{"found":true,"deleted":false,"outcomes":["removed","not_present"]}`; got != want {
+				t.Errorf("remove result %s, want %s", got, want)
+			}
+			rm, err = f.remove(ctx, e.fx, e.d, e.rmRemoveReqTO(owner, key, second))
+			if err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			if got, want := enc(t, rm), `{"found":true,"deleted":true,"outcomes":["removed"]}`; got != want {
+				t.Errorf("last-value remove result %s, want %s", got, want)
+			}
+			rm, err = f.remove(ctx, e.fx, e.d, e.rmRemoveReqTO(owner, key, first, second))
+			if err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			if got, want := enc(t, rm), `{"found":false,"deleted":false,"outcomes":["not_present","not_present"]}`; got != want {
+				t.Errorf("remove result for a missing key %s, want %s", got, want)
+			}
+			e.rmSeedTO(t, owner, key, first, second)
+			del, err := f.del(ctx, e.fx, e.d, e.rmDeleteReqTO(owner, key))
+			if err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if got, want := enc(t, del), `{"found":true,"values_removed":2}`; got != want {
+				t.Errorf("delete result %s, want %s", got, want)
+			}
+			del, err = f.del(ctx, e.fx, e.d, e.rmDeleteReqTO(owner, key))
+			if err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if got, want := enc(t, del), `{"found":false,"values_removed":0}`; got != want {
+				t.Errorf("delete result for a missing key %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// TestTopicsOps_RemoveAndDeleteIntentHasNoEffect: `intent` supplied, empty or
+// absent gives the same result and the same change for both operations.
+func TestTopicsOps_RemoveAndDeleteIntentHasNoEffect(t *testing.T) {
+	e := newAddEnvTO(t)
+	first, second := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond)
+	variants := []struct {
+		name     string
+		intent   string
+		supplied bool
+	}{{"absent", "", false}, {"empty", "", true}, {"given", distinctTE(t), true}}
+	for _, f := range rmFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			var firstRemove, firstDelete []byte
+			for _, v := range variants {
+				owner, key := distinctPosterTE(t), testkit.TopicKeyPlaceholder
+				e.rmSeedTO(t, owner, key, first, second)
+				rreq := e.rmRemoveReqTO(owner, key, first, first)
+				rreq.Intent, rreq.IntentSupplied = v.intent, v.supplied
+				rres, err := f.remove(context.Background(), e.fx, e.d, rreq)
+				if err != nil {
+					t.Fatalf("%s: remove: %v", v.name, err)
+				}
+				raw, _ := core.EncodeTopicResult(rres)
+				if firstRemove == nil {
+					firstRemove = raw
+				} else if !bytes.Equal(raw, firstRemove) {
+					t.Errorf("%s: remove result %s, want %s as with intent absent", v.name, raw, firstRemove)
+				}
+				if got, want := e.usageTO(t, owner), rmUsageWantTO(key, second); got != want {
+					t.Errorf("%s: usage %+v after remove, want %+v", v.name, got, want)
+				}
+				dreq := e.rmDeleteReqTO(owner, key)
+				dreq.Intent, dreq.IntentSupplied = v.intent, v.supplied
+				dres, err := f.del(context.Background(), e.fx, e.d, dreq)
+				if err != nil {
+					t.Fatalf("%s: delete: %v", v.name, err)
+				}
+				raw, _ = core.EncodeTopicResult(dres)
+				if firstDelete == nil {
+					firstDelete = raw
+				} else if !bytes.Equal(raw, firstDelete) {
+					t.Errorf("%s: delete result %s, want %s as with intent absent", v.name, raw, firstDelete)
+				}
+				if got := e.usageTO(t, owner); got != (store.TopicUsage{}) {
+					t.Errorf("%s: usage %+v after delete, want none", v.name, got)
+				}
+			}
+		})
+	}
+}
+
+// TestTopicsOps_RemovePerCallLimitIsTheOnlyLimit: the per-call limit applies
+// to remove as to add (one byte over is refused at tier 7 with the true
+// total, before any change; exactly the limit, duplicates counted, is taken),
+// and no cap does: an owner at every lowered cap still removes and deletes.
+func TestTopicsOps_RemovePerCallLimitIsTheOnlyLimit(t *testing.T) {
+	e := newAddEnvTO(t)
+	lim := testkit.TopicAddCallLimitCases()
+	key := testkit.TopicKeyPlaceholder
+	for i, f := range rmFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			owner := distinctPosterTE(t)
+			e.rmSeedTO(t, owner, key, lim.Distinct...)
+			before := e.usageTO(t, owner)
+			res, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, lim.OverByOne...))
+			want := core.TopicValuesOverCallLimitError(lim.OverByOneTotal)
+			if err == nil || !errors.Is(err, want) || err.Error() != want.Error() {
+				t.Fatalf("one byte over: (%+v, %v), want exactly %q", res, err, want.Error())
+			}
+			if tier, _ := core.TopicErrorTier(err); tier != want.Tier() {
+				t.Errorf("tier %d, want %d", tier, want.Tier())
+			}
+			if got := e.usageTO(t, owner); got != before {
+				t.Errorf("usage %+v after the refusal, want %+v", got, before)
+			}
+			// Every cap lowered to what the owner already holds or below.
+			caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxTopics, 1).
+				With(testkit.TopicsConfigKeyMaxValues, 1)
+			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, lim.Distinct...), capOptTO(caps))
+			if err != nil || !res.Found || !res.Deleted || len(res.Outcomes) != len(lim.Distinct) {
+				t.Fatalf("exactly the limit under lowered caps: (found %v deleted %v, %d outcomes, %v), want every value removed and the Topic deleted",
+					res.Found, res.Deleted, len(res.Outcomes), err)
+			}
+			for _, o := range res.Outcomes {
+				if o != core.TopicOutcomeRemoved {
+					t.Fatalf("outcome %q, want %q at every position", o, core.TopicOutcomeRemoved)
+				}
+			}
+			e.rmSeedTO(t, owner, key, lim.Distinct[0])
+			dres, err := rmFormsTO[i].del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, key), capOptTO(caps))
+			if err != nil || dres != (core.TopicDeleteResult{Found: true, ValuesRemoved: 1}) {
+				t.Errorf("delete under lowered caps: (%+v, %v), want found with 1 value", dres, err)
+			}
+		})
+	}
+}

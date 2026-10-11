@@ -1307,8 +1307,8 @@ they take no decision and read through the unrestricted zero value:
   `ClassifyTopicCallerStateDir`, through `store.GetPoster` or
   `store.WithReadOnlyRecords`) and the Topic usage read (`TopicUsage` /
   `TopicUsageStateDir` → `store.Store.TopicUsage` /
-  `store.ReadTopicUsage`) and the Topic add (`TopicAdd` /
-  `TopicAddStateDir`), which touch only poster records and Topic tables,
+  `store.ReadTopicUsage`) and the Topic writes (`TopicAdd`, `TopicRemove`
+  and `TopicDelete`, each with its `...StateDir` form), which touch only poster records and Topic tables,
   never messages. Topics are scoped by owner, not by message
   visibility, and Topic calls never pass this gate
   ([topics.md](topics.md)).

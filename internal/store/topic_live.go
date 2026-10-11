@@ -26,6 +26,17 @@ package store
 // Every stage state (staging, published, abandoned) is covered: only a
 // published stage's marks count.
 //
+// # What the remove and delete writes set
+//
+// A single-transaction remove (topic_remove.go) marks a value removed = 1
+// with removed_by NULL: in force at once, by the rule above. A delete (and a
+// remove of a Topic's last value) records the Topic's state 'deleted': not
+// live, so every value stored under it is not live either, whatever its own
+// marks, and its keys are gone. Rows left behind by either wait for clean-up;
+// no read, lookup or count sees them, because every one decides liveness
+// through the two forms below. The one other test of a Topic's state is the
+// transition guard of a staged add's publish, which uses topicLiveCond.
+//
 // # Two forms of one rule
 //
 // topicValueLiveSQL is the set form: a predicate over a topic_values row
