@@ -15,16 +15,17 @@ This document covers the Topic design shared by every Topic operation:
 how a call's caller becomes an owner (§1), how admin names the owner it
 acts on (§2), the error tiers and catalogue (§3), what a Topic call
 never consults (§4), the usage read (§5), the shared descriptions
-(§6) and the CLI binding (§7). Each section covers one concern;
-sections for the MCP binding and for Topic storage, writes, search and
+(§6), the CLI binding (§7) and the MCP binding (§8). Each section
+covers one concern; sections for Topic storage, writes, search and
 embedding join it as they are built. The embedder gate is documented in
 the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`), `internal/store`
-(`topic_read.go`), `internal/config` (`topicsconfig.go`) and the CLI
-binding `cmd/recall/topic.go`. Each file's header comment states its
+(`topic_read.go`), `internal/config` (`topicsconfig.go`), the CLI
+binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
+and serve's closure in `cmd/recall/serve.go`. Each file's header comment states its
 part of this design at code level.
 
 ## 1. Caller identity
@@ -452,7 +453,103 @@ unknown-subcommand row and the tiers that write no row are in
 [Recorded deviation: caller declaration](engineering-best-practices.md#recorded-deviation-caller-declaration),
 beside the unknown-name rule it runs ahead of.
 
-## 8. How it is verified
+## 8. The MCP binding
+
+`recall_topic_usage` is the MCP tool for the usage read. The binding
+(`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
+the caller from the request header, calls the closure and renders. Like
+the CLI binding it checks no identity, emptiness or well-formedness:
+every rule from tier 2 down is core's.
+
+### Registration
+
+The tool is registered through the canonical tool list (`toolNames`), the
+one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
+is appended after the message and poster tools. Its description is
+core's usage description (§6), byte for byte, and its input schema is
+hand-written: an object with `additionalProperties: false` and the string
+properties `owner` and `intent`, types only (no required, enum, length or
+format), in documented order. The usage closure (`Deps.TopicUsage`) is
+required like every other closure, so an assembler that omits it fails at
+construction. The handler runs behind the same panic guard as every tool.
+
+A call runs in this order: the schema check, the raw decode, the caller
+from the request header (never an argument, as for every tool), the
+closure, the render.
+
+### Raw decoding
+
+Every string argument is decoded from the raw argument bytes by a scanner
+in `topics.go`, without repair: invalid UTF-8 inside a string reaches core
+as received, an unpaired surrogate escape becomes its three generalized
+UTF-8 bytes, a valid surrogate pair and every other escape decode as
+usual, and U+FFFD is never introduced. A property is supplied whenever it
+is present, the empty string included; absent, empty or `null` arguments
+are the empty object.
+
+The reason is parity. Core rejects the same bytes with the same tier-5
+error at the same position whichever surface carried them, and the CLI
+receives bytes unrepaired. `encoding/json` replaces both kinds of bad
+input with U+FFFD, which would let a malformed value through as a
+different, valid one on MCP only.
+
+### Schema errors
+
+The schema check is the existing validator in a Topic mode: it decides
+each violation from the structure of the argument object, never from the
+schema library's prose, which can quote values. It reports one violation,
+in this choice order: documented properties in documented order for a
+wrong type, then unknown properties in object order. The texts are fixed
+and name a property and a violation class, never a value:
+
+- `recall_topic_usage: invalid arguments: <property>: wrong type (want string)`
+- `recall_topic_usage: invalid arguments: "<property>": unknown property`
+  (the name quoted, as it is a caller's spelling)
+- `recall_topic_usage: invalid arguments: arguments must be a JSON object`
+
+These are tier 1: they belong to the binding, not the catalogue, and no
+closure runs on one. They are `mcp_schema` rejections; the row keeps the
+argument object's property names in object order and replaces every value
+with `core.CallerPlaceholder`, or is the placeholder alone when the
+arguments are not an object. A Topic tool has no handler-stage raise site
+before its closure, so it writes no `mcp_handler` row, and as a
+registered name it never writes an `mcp_dispatch` row. The invocation-log
+rule is in
+[engineering-best-practices.md](engineering-best-practices.md#recorded-deviation-caller-declaration).
+
+### Rendering
+
+A Topic error from tier 2 down renders bare: its catalogue text as the
+tool error, with no tool-name prefix and no request id, so it is the
+text the CLI prints after `recall: `. An error that is not a Topic error
+renders as `database unavailable`, never with its own prose. A success is
+`core.EncodeTopicResult`'s bytes as the one text content, beside the same
+result as structured content.
+
+### Classification and the snapshot
+
+Serve classifies MCP callers against the deployment and admin secret it
+resolved and loaded at start, and reads the `topics.yaml` snapshot it
+took at start, so an edit to `connectors.yaml`, `visibility.yaml`, the
+secrets file or `topics.yaml` reaches Topic calls at the next start. A
+one-shot CLI call resolves the deployment and loads the secret and
+`topics.yaml` on every call (§1, §7). Both give the same outcome for the
+same state; the difference is when a change is seen.
+
+### Availability
+
+Serve builds the closure (`buildTopicUsageClosure`, beside the query
+closure) with the store, the start-time deployment, the Topics snapshot
+and the database probe, and nothing else. It never attaches the message
+availability gate, the ingest gate or the embedder gate (§4). With the
+database probe down every Topic call gets exactly `database unavailable`;
+no other probe is consulted. Topic data is in the same database but no
+message-side condition bears on it: a model upgrade in progress, a down
+chunker or a missing ingest source says nothing about whether a bot's
+Topics can be read, and refusing on one would take away a read that is
+safe. The probe is the one signal that the read cannot be answered.
+
+## 9. How it is verified
 
 - **`internal/core/topics_identity_test.go`**: every SR-1.1 deployment
   state against the whole caller roster (`testkit.CallerRosterEntry`'s
@@ -485,6 +582,17 @@ beside the unknown-name rule it runs ahead of.
 - **`cmd/recall/secrets_readers_test.go`**: the Topic commands as secrets
   readers in a connector deployment and under a config error, and as
   non-readers in open mode.
+- **`internal/mcp/topics_schema_test.go`** and the `internal/mcp`
+  registration, enforcement, recording and panic tests: the advertised
+  schema and description, the schema texts and their choice order, the
+  raw decoding byte for byte, bare rendering, the redacted `mcp_schema`
+  rows and the absent `mcp_handler` rows, the tool list's order and the
+  panic guard.
+- **`cmd/recall/serve_topic_closure_test.go`**: serve's closure over a
+  real store with only the database probe bound, and the stdio bridge's
+  tool list in `cmd/recall/mcpstdio_protocol_test.go`.
+- **`testkit/topicrunner_test.go`**: the Topic runners' MCP argument
+  mapping and the cross-surface equivalence check.
 
 Usage figures are set in tests by `testkit`'s usage-only owner seed
 (`testkit/topic_usage_seed.go`), which writes an owner record's

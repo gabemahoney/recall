@@ -10,7 +10,7 @@ package mcp
 //
 // The MCP no-record set is defined by whether the bound CORE CLOSURE
 // (Query / Annotate / Status / PosterList / PosterGet / PosterLookup /
-// PosterConversations / ConversationMembers) was INVOKED — NOT by whether a core call
+// PosterConversations / ConversationMembers / TopicUsage) was INVOKED — NOT by whether a core call
 // conceptually happened. This is the deliberate asymmetry with the CLI's
 // SR-3.3 rule (which keys on the core CALL). Concretely:
 //
@@ -584,7 +584,9 @@ type boundaryDeps struct {
 
 	posterConversations PosterConversationsFunc
 	conversationMembers ConversationMembersFunc
+	topicUsage          TopicUsageFunc
 
+	topicUsageCalls   int
 	queryCalls        int
 	annotateCalls     int
 	posterListCalls   int
@@ -626,6 +628,13 @@ func (d *boundaryDeps) deps() Deps {
 		ConversationMembers: func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
 			d.conversationMembersCalls++
 			return d.conversationMembers(ctx, req)
+		},
+		TopicUsage: func(ctx context.Context, req core.TopicRequest) (core.TopicUsageResult, error) {
+			d.topicUsageCalls++
+			if d.topicUsage != nil {
+				return d.topicUsage(ctx, req)
+			}
+			return core.TopicUsageResult{}, nil
 		},
 		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
@@ -715,6 +724,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 
 		wantPosterConversations int
 		wantConversationMembers int
+		wantTopicUsage          int
 	}{
 		{
 			// Query closure returns a plain error → reshapeQueryError wraps it.
@@ -982,6 +992,79 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantMsg:                 "recall_conversation_members: cursor: cursor: issued by a different operation; re-issue the query from page 1",
 			wantConversationMembers: 1,
 		},
+		{
+			// A Topic refusal after the closure ran: bare catalogue text, no
+			// row (a Topic tool has no pre-closure raise site, so it has no
+			// mcp_handler row at all).
+			name: "topic-usage/admin-required",
+			tool: topicUsageToolName,
+			raw:  json.RawMessage(`{}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+						return core.TopicUsageResult{}, core.ErrTopicAdminCallerRequired
+					},
+				}
+			},
+			wantMsg:        core.TopicTextAdminCallerRequired,
+			wantTopicUsage: 1,
+		},
+		{
+			name: "topic-usage/owner-required",
+			tool: topicUsageToolName,
+			raw:  json.RawMessage(`{}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+						return core.TopicUsageResult{}, core.ErrTopicOwnerRequired
+					},
+				}
+			},
+			wantMsg:        core.TopicTextOwnerRequired,
+			wantTopicUsage: 1,
+		},
+		{
+			name: "topic-usage/owner-malformed",
+			tool: topicUsageToolName,
+			raw:  json.RawMessage(`{}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+						return core.TopicUsageResult{}, core.ErrTopicOwnerMalformed
+					},
+				}
+			},
+			wantMsg:        core.TopicTextOwnerMalformed,
+			wantTopicUsage: 1,
+		},
+		{
+			name: "topic-usage/database-unavailable",
+			tool: topicUsageToolName,
+			raw:  json.RawMessage(`{}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+						return core.TopicUsageResult{}, core.ErrTopicDatabaseUnavailable
+					},
+				}
+			},
+			wantMsg:        core.TopicTextDatabaseUnavailable,
+			wantTopicUsage: 1,
+		},
+		{
+			name: "topic-usage/plain-error",
+			tool: topicUsageToolName,
+			raw:  json.RawMessage(`{}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+						return core.TopicUsageResult{}, errString("store closed")
+					},
+				}
+			},
+			wantMsg:        core.TopicTextDatabaseUnavailable,
+			wantTopicUsage: 1,
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -1033,6 +1116,9 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			}
 			if d.conversationMembersCalls != tc.wantConversationMembers {
 				t.Fatalf("%s: conversationMembersCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.conversationMembersCalls, tc.wantConversationMembers)
+			}
+			if d.topicUsageCalls != tc.wantTopicUsage {
+				t.Fatalf("%s: topicUsageCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.topicUsageCalls, tc.wantTopicUsage)
 			}
 		})
 	}

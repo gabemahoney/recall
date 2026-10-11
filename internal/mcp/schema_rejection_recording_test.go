@@ -34,10 +34,15 @@ package mcp
 // newEnforcementSession, callTool, enforcementDeps, textOfResult). Class and
 // tool comparisons go through internal/core (RejectionClass) and the
 // queryToolName/… constants; no string literals for classes or tool names.
+//
+// The Topic tool's rows differ in one way: redacted raw arguments (property
+// names kept, values replaced by core.CallerPlaceholder), pinned by
+// TestMCPSchemaRecording_TopicRowsAreRedacted rather than the verbatim table.
 
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -301,5 +306,89 @@ func TestMCPSchemaRecording_ResponseUnchangedByRecording(t *testing.T) {
 				t.Errorf("nil-recorder control recorded %d rejections; want 0", controlRec.rejectionCalls)
 			}
 		})
+	}
+}
+
+// TestMCPSchemaRecording_TopicRowsAreRedacted pins the Topic tool's recording
+// (Resolution 29 / SR-7.4): one mcp_schema row per rejection under the Topic
+// tool name, error_text byte-equal to the returned text, and raw arguments
+// that keep the submitted property names in object order (each once) with
+// every value replaced by core.CallerPlaceholder, or the placeholder alone
+// when the body is not an object. No submitted value reaches the row.
+func TestMCPSchemaRecording_TopicRowsAreRedacted(t *testing.T) {
+	const secret = "VALUE-NOT-TO-BE-RECORDED"
+	ph, err := json.Marshal(core.CallerPlaceholder)
+	if err != nil {
+		t.Fatalf("marshal placeholder: %v", err)
+	}
+	obj := func(names ...string) string {
+		parts := make([]string, len(names))
+		for i, n := range names {
+			k, _ := json.Marshal(n)
+			parts[i] = string(k) + ":" + string(ph)
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"unknown property", `{"bogus":"` + secret + `"}`, obj("bogus")},
+		{"wrong type keeps the other names", `{"owner":7,"intent":"` + secret + `"}`, obj("owner", "intent")},
+		{"object order kept", `{"zzz":1,"owner":"` + secret + `","aaa":2}`, obj("zzz", "owner", "aaa")},
+		{"repeated name recorded once", `{"owner":"` + secret + `","owner":1}`, obj("owner")},
+		{"nested value redacted whole", `{"owner":{"k":"` + secret + `"}}`, obj("owner")},
+		{"array body", `["` + secret + `"]`, string(ph)},
+		{"string body", `"` + secret + `"`, string(ph)},
+		{"number body", `7`, string(ph)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSessionRecording(t)
+			res := callSchemaTool(t, session, topicUsageToolName, json.RawMessage(tc.args))
+			if !res.IsError {
+				t.Fatalf("IsError=false; want a schema rejection. payload=%q", textOfResult(res))
+			}
+			if rec.rejectionCalls != 1 || len(rec.rejections) != 1 {
+				t.Fatalf("recorded %d rejection calls (%d rows); want exactly 1", rec.rejectionCalls, len(rec.rejections))
+			}
+			row := rec.rejections[0]
+			if row.class != core.RejectionMCPSchema {
+				t.Errorf("row class = %q; want %q", row.class, core.RejectionMCPSchema)
+			}
+			if row.attempted != topicUsageToolName {
+				t.Errorf("row attempted = %q; want %q", row.attempted, topicUsageToolName)
+			}
+			if string(row.rawArgs) != tc.want {
+				t.Errorf("row rawArgs = %s; want %s", row.rawArgs, tc.want)
+			}
+			if body := textOfResult(res); row.errText != body {
+				t.Errorf("row errText = %q; want byte-equal to returned text %q", row.errText, body)
+			}
+			if strings.Contains(string(row.rawArgs), secret) || strings.Contains(row.errText, secret) {
+				t.Errorf("the row carries a submitted value: args %s, text %q", row.rawArgs, row.errText)
+			}
+			if rec.coreCalls() != 0 {
+				t.Errorf("a closure ran on a recorded Topic rejection: %s", rec.describeCoreCalls())
+			}
+		})
+	}
+}
+
+// TestMCPSchemaRecording_TopicNilRecorderControl: with no recorder the Topic
+// rejection's returned text is identical and nothing is recorded.
+func TestMCPSchemaRecording_TopicNilRecorderControl(t *testing.T) {
+	args := json.RawMessage(`{"owner":7}`)
+	recSession, rec := newEnforcementSessionRecording(t)
+	recRes := callSchemaTool(t, recSession, topicUsageToolName, args)
+	nilSession, nilRec := newEnforcementSession(t)
+	nilRes := callSchemaTool(t, nilSession, topicUsageToolName, args)
+	if rec.rejectionCalls != 1 || nilRec.rejectionCalls != 0 {
+		t.Fatalf("recorded rows: recording session %d (want 1), nil-recorder session %d (want 0)", rec.rejectionCalls, nilRec.rejectionCalls)
+	}
+	if !recRes.IsError || !nilRes.IsError || textOfResult(recRes) != textOfResult(nilRes) {
+		t.Errorf("recording result %q (IsError=%v) differs from nil-recorder result %q (IsError=%v)",
+			textOfResult(recRes), recRes.IsError, textOfResult(nilRes), nilRes.IsError)
 	}
 }

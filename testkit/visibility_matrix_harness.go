@@ -1002,6 +1002,49 @@ func (d *MatrixDeployment) PosterPages(tb testing.TB, ctx context.Context, req P
 	return out
 }
 
+// Topic runs Topic request req declaring c on the CLI and, while serve
+// runs, over MCP. A rejection is a result (TopicResult.Rejected); the two
+// compare with CheckTopicEquivalence.
+func (d *MatrixDeployment) Topic(tb testing.TB, ctx context.Context, req TopicRequest, c SurfaceCaller) map[string]TopicResult {
+	tb.Helper()
+	cli, err := RunCLITopic(ctx, d.CLI, req, c)
+	if err != nil {
+		tb.Fatalf("testkit: visibility matrix: CLI Topic %s: %v", req.Op, err)
+	}
+	out := map[string]TopicResult{StatusSurfaceCLI: cli}
+	if d.Serve != nil {
+		mcp, err := RunMCPTopic(ctx, d.Serve, req, c)
+		if err != nil {
+			tb.Fatalf("testkit: visibility matrix: MCP Topic %s: %v", req.Op, err)
+		}
+		out[StatusSurfaceMCP] = mcp
+	}
+	return out
+}
+
+// TopicOn runs Topic request req declaring c on surface
+// (StatusSurfaceCLI, or StatusSurfaceMCP while serve runs). A rejection is
+// a result.
+func (d *MatrixDeployment) TopicOn(tb testing.TB, ctx context.Context, surface string, req TopicRequest, c SurfaceCaller) TopicResult {
+	tb.Helper()
+	var (
+		r   TopicResult
+		err error
+	)
+	switch surface {
+	case StatusSurfaceCLI:
+		r, err = RunCLITopic(ctx, d.CLI, req, c)
+	case StatusSurfaceMCP:
+		r, err = RunMCPTopic(ctx, d.running(tb, "TopicOn"), req, c)
+	default:
+		tb.Fatalf("testkit: visibility matrix: TopicOn: unknown surface %q", surface)
+	}
+	if err != nil {
+		tb.Fatalf("testkit: visibility matrix: %s Topic %s: %v", surface, req.Op, err)
+	}
+	return r
+}
+
 // SetEnv adds entries to Env, for serve's next start and every CLI child
 // from now on (a later entry for a name wins over the harness's own). It
 // fails tb while serve runs.

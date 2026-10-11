@@ -128,14 +128,13 @@ func posterCLICoreError(err error) error {
 
 // posterPrivacyClause is the one wording of the privacy clause every
 // poster help text carries (SR-8.3, SR-15.2): what visibility protects,
-// and that Topics are private to their owner. The poster tool
-// descriptions (internal/mcp) carry the same words.
-const posterPrivacyClause = "visibility protects only message content and conversation membership, " +
-	"and Topics are private to their owner"
+// and that Topics are private to their owner. It is core's constant, which
+// the poster tool descriptions (internal/mcp) carry too.
+const posterPrivacyClause = core.PosterPrivacyClause
 
 // posterNotPrivateSentence is the closing sentence of the poster list,
 // get and lookup help texts.
-const posterNotPrivateSentence = "Poster records are not private: " + posterPrivacyClause + "."
+const posterNotPrivateSentence = core.PosterNotPrivateSentence
 
 // newPosterCmd registers the non-runnable `poster` parent. It defines
 // no hook of its own: only the root has a persistent pre-run hook

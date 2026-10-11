@@ -19,7 +19,9 @@ package mcp
 //     A recorder that panics at the schema or handler hook site leaves the
 //     caller's rejection response exactly as it is with a quiet recorder,
 //     and the session keeps serving.
-//   - The tool guard around the SR-8.1 poster tools (the record reads and
+//   - The tool guard around the Topic usage tool (a panicking Topic
+//     closure through the real server; the diagnostics entry holds none
+//     of the call's argument text) and around the SR-8.1 poster tools (the record reads and
 //     the membership reads) through the REAL server. A panicking poster
 //     closure is answered with the generic
 //     internal-error tool result under that tool's name, and the same
@@ -51,6 +53,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -441,6 +444,47 @@ func TestPosterClosurePanicAnsweredAndSessionKeepsServing(t *testing.T) {
 			assertInvariants(t, tc.tool, res, err, false)
 		})
 	}
+}
+
+// TestTopicClosurePanicAnsweredWithoutArgumentText pins the tool guard on
+// recall_topic_usage through the real server: a panicking Topic closure is
+// answered with the generic internal-error tool result under the tool's
+// name, the same session keeps serving, and the diagnostics entry (one
+// Write naming the tool) holds none of the call's argument text (SR-13.2).
+// The owner and intent are distinctive and made at run time, so no fixed
+// literal can agree with them by accident.
+func TestTopicClosurePanicAnsweredWithoutArgumentText(t *testing.T) {
+	owner := fmt.Sprintf("work:U%d", time.Now().UnixNano())
+	intent := fmt.Sprintf("intent-%d", time.Now().UnixNano())
+	rec := &enforcementDeps{}
+	rec.topicUsage = func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+		if rec.topicUsageCalls == 1 {
+			raisePanic(func() { panic(injectedPanic) })
+		}
+		return core.TopicUsageResult{}, nil
+	}
+	diag := &diagWrites{}
+	deps := rec.baseDeps()
+	deps.Diagnostics = diag
+	session := newSessionFromDeps(t, deps)
+	args := map[string]any{"owner": owner, "intent": intent}
+
+	got, err := callToolRaw(t, session, topicUsageToolName, args)
+	assertInvariants(t, topicUsageToolName, got, err, true)
+	if g, w := textOfResult(got), topicUsageToolName+": "+internalErrorText; g != w {
+		t.Errorf("client text = %q, want %q", g, w)
+	}
+	assertOnePanicEntry(t, diag, injectedPanic, topicUsageToolName)
+	for _, entry := range diag.entries() {
+		for _, text := range []string{owner, intent} {
+			if strings.Contains(entry, text) {
+				t.Errorf("diagnostics entry holds argument text %q:\n%s", text, entry)
+			}
+		}
+	}
+
+	res, err := callToolRaw(t, session, topicUsageToolName, args)
+	assertInvariants(t, topicUsageToolName, res, err, false)
 }
 
 // newSessionFromDeps wires NewInProcess over deps through the real server

@@ -423,7 +423,7 @@
 // each, started from the group's Options. A MatrixDeployment declares callers
 // (Caller, Admin, WrongSecret), reads on the CLI and, while serve runs,
 // MCP (Query, QueryCLI, QueryMCP, QueryPages, Annotate with
-// AnnotateByID or AnnotateByExternalID, Posters, Status, each result a
+// AnnotateByID or AnnotateByExternalID, Posters, Topic, Status, each result a
 // MatrixOutcome or the runner's own), maps pages to roster tokens
 // (Tokens), and changes the deployment between reads with bounded
 // status polling: AppendScript, AppendMalformedRecord, RepairSource
@@ -494,8 +494,8 @@
 //
 // # The Topic runners
 //
-// topicrunner.go is the CLI half of the cross-surface Topic runners
-// (Epic 5b): TopicOperations and TopicParamSpellings are the one name
+// topicrunner.go holds the cross-surface Topic runners (Epic 5b):
+// TopicOperations and TopicParamSpellings are the one name
 // table (command path, MCP tool, parameter order, flags), so no test
 // spells a Topic command or flag; TopicCLIArgs, TopicCommand,
 // TopicGroupCommand and TopicFlag build every argv from it. RunCLITopic
@@ -503,7 +503,18 @@
 // returns a TopicResult (output bytes, the decoded usage result on
 // success, stderr text and exit code on a refusal); RunCLITopicHelp
 // reads --help. Both refuse an environment that could reach a live
-// sidecar. The MCP half arrives with the MCP binding.
+// sidecar. RunMCPTopic calls the tool over serve's loopback HTTP with the
+// caller's header; RunMCPTopicRaw sends exact argument bytes (the
+// builders of topic_raw_args.go: TopicRawOwnerCases with the decoded
+// bytes each must reach the closure as, TopicRawArgsOwner,
+// TopicRawNonObjectArgs, TopicRawArgsUnknownProperty); RunTopic runs one
+// request on both surfaces and CheckTopicEquivalence compares the results
+// (CLI stdout minus its newline equals the MCP text, CLI stderr after
+// "recall: " equals the MCP error text, only a leading admin-secret line
+// may be extra, a tier-1 MCP schema error compares by outcome only);
+// TopicToolSchema reads the advertised schema. A MatrixDeployment runs
+// Topic requests with Topic and TopicOn, usable with roster callers and
+// Admin.
 //
 // # The fake Slack Web API and run-time tokens
 //

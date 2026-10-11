@@ -38,6 +38,11 @@ package mcp
 //                       per request; this package only passes the
 //                       declaration through.
 //
+//   - recall_topic_usage — thin wrapper around core.TopicUsage (topics.go
+//                       holds its schema, raw argument decoding, handler
+//                       and rendering). The closure carries no
+//                       availability or ingest gate.
+//
 // # Binding discipline
 //
 // This file imports internal/core + internal/coretype + the
@@ -166,7 +171,10 @@ type ConversationMembersFunc func(ctx context.Context, req core.ConversationMemb
 // (json.RawMessage so schemaValidator.validate and the handlers can pass
 // the untouched payload), while the dispatch middleware passes none (nil)
 // for an unknown tool name, so its row records the name only and core's
-// invocation-log builder stores {} (SR-13.3).
+// invocation-log builder stores {} (SR-13.3). A Topic tool is the
+// exception to the verbatim rule: its schema hook passes the redacted
+// row (property names, every value the placeholder; topics.go) and it
+// has no handler hook.
 //
 // The signature carries NO timestamp and NO store handle by design: the
 // serve-built closure stamps the time and the surface (surface=mcp) and
@@ -206,6 +214,10 @@ type Deps struct {
 	// assembled store under the deployment's caller gate. Must not be
 	// nil.
 	ConversationMembers ConversationMembersFunc
+	// TopicUsage invokes core.TopicUsage against the assembled store with
+	// the start-time deployment and Topics config and only the database
+	// probe: no availability or ingest gate. Must not be nil.
+	TopicUsage TopicUsageFunc
 	// RecordRejection captures a pre-core rejection for the invocation
 	// log (SR-5.1). Unlike the closures above, nil is PERMITTED and
 	// means NOT INSTALLED: newSDKServer does NOT panic on a nil
@@ -248,6 +260,8 @@ const (
 	// the SR-8.7 membership reads.
 	posterConversationsToolName = "recall_poster_conversations"
 	conversationMembersToolName = "recall_conversation_members"
+	// topicUsageToolName (topics.go) is the Topic usage read; Topic tools
+	// are appended after the message and poster tools.
 )
 
 // StatusToolName is statusToolName for callers outside this package: the
@@ -272,6 +286,7 @@ var toolNames = []string{
 	posterLookupToolName,
 	posterConversationsToolName,
 	conversationMembersToolName,
+	topicUsageToolName,
 }
 
 // isRegisteredTool reports whether name is a member of the canonical
@@ -358,6 +373,11 @@ func toolDescriptors() map[string]*sdk.Tool {
 			Description: conversationMembersToolDescription,
 			InputSchema: json.RawMessage(conversationMembersInputSchema),
 		},
+		topicUsageToolName: {
+			Name:        topicUsageToolName,
+			Description: core.TopicUsageDescription,
+			InputSchema: json.RawMessage(topicUsageInputSchema),
+		},
 	}
 }
 
@@ -397,6 +417,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.ConversationMembers == nil {
 		panic("mcp.newSDKServer: Deps.ConversationMembers is nil")
 	}
+	if deps.TopicUsage == nil {
+		panic("mcp.newSDKServer: Deps.TopicUsage is nil")
+	}
 
 	// Resolve each hand-written schema ONCE at construction. The SDK's
 	// method-form AddTool (used below) does NOT validate arguments — its
@@ -414,6 +437,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	posterLookupValidator := mustResolveSchema(posterLookupToolName, posterLookupInputSchema)
 	posterConversationsValidator := mustResolveSchema(posterConversationsToolName, posterConversationsInputSchema)
 	conversationMembersValidator := mustResolveSchema(conversationMembersToolName, conversationMembersInputSchema)
+	topicUsageValidator := mustResolveTopicSchema(topicUsageToolName, topicUsageInputSchema, topicUsageProperties)
 
 	// recall_query gets a per-tool reshape hook so a mode-enum violation
 	// carries the established shared wording ("mode %q: not a valid
@@ -441,6 +465,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	posterLookupValidator.record = record
 	posterConversationsValidator.record = record
 	conversationMembersValidator.record = record
+	topicUsageValidator.record = record
 
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
@@ -503,6 +528,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 				return res, nil
 			}
 			return handleConversationMembers(ctx, req, deps.ConversationMembers, record)
+		},
+		topicUsageToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := topicUsageValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleTopicUsage(ctx, req, deps.TopicUsage)
 		},
 	}
 
@@ -578,12 +609,19 @@ type schemaValidator struct {
 	// record, when non-nil, captures each schema-boundary rejection as an
 	// mcp_schema row (SR-5.2). Threaded from Deps.RecordRejection at
 	// construction so the single toolError funnel inside validate stamps
-	// exactly one row per rejection with the verbatim raw arguments and the
+	// exactly one row per rejection with the verbatim raw arguments (a
+	// Topic tool's row is redacted instead, see topic below) and the
 	// SAME message string it hands to the caller — no second spelling, no
 	// re-extraction from the CallToolResult. Nil means NOT INSTALLED: validate
 	// skips recording and behaves bit-for-bit as the pre-feature validator
 	// (SR-5.1).
 	record RejectionRecorderFunc
+	// topic, when non-nil, puts the validator in Topic mode: the tool's
+	// properties in documented order. Violations are then decided from
+	// the argument object's structure into fixed texts, and the
+	// mcp_schema row is redacted (topics.go). Nil for every other tool,
+	// whose validation, texts and rows are unchanged.
+	topic []topicProperty
 }
 
 // mustResolveSchema unmarshals a hand-written JSON schema string and
@@ -617,15 +655,22 @@ func (v schemaValidator) validate(args json.RawMessage) *sdk.CallToolResult {
 	// mcp_schema, this tool's name, the VERBATIM raw arguments (args
 	// unmodified; no {} normalization here — the core rejection builder owns
 	// that), and error_text equal to the SAME msg string it hands to
-	// toolError — then returns the tool-error result. A nil recorder skips
+	// toolError — then returns the tool-error result. (A Topic tool's
+	// validator diverts to validateTopic below, which stamps the same way
+	// with a redacted row.) A nil recorder skips
 	// recording (SR-5.1: bit-for-bit the pre-feature validator). Funnelling
 	// through one point means no raise site can drift the recorded text from
 	// the returned text or skip stamping.
-	reject := func(msg string) *sdk.CallToolResult {
+	recordRow := func(rawArgs json.RawMessage, msg string) *sdk.CallToolResult {
 		if v.record != nil {
-			v.record(core.RejectionMCPSchema, v.toolName, args, msg)
+			v.record(core.RejectionMCPSchema, v.toolName, rawArgs, msg)
 		}
 		return toolError(msg)
+	}
+	reject := func(msg string) *sdk.CallToolResult { return recordRow(args, msg) }
+
+	if v.topic != nil {
+		return v.validateTopic(args, recordRow)
 	}
 
 	instance := make(map[string]any)
@@ -890,7 +935,8 @@ type annotateArgs struct {
 // handlerRejection is the structural mcp_handler stamp-and-return funnel
 // (SR-5.3) shared by every handler. Every PRE-CLOSURE tool-error raise
 // site returns handlerRejection(...) so a future site cannot silently skip
-// stamping: it records exactly one row — class mcp_handler, the attempted
+// stamping (no Topic tool has a pre-closure site, so none ever reaches
+// this funnel): it records exactly one row — class mcp_handler, the attempted
 // tool name, the VERBATIM raw arguments (rawArgs pass-through; no
 // normalization — the core rejection builder owns {}), and error_text equal
 // to the SAME msg string it hands to toolError — then returns the
@@ -1371,12 +1417,12 @@ const posterListToolDescription = "List poster records sorted by poster ID ascen
 	"Results are the shared paginated page {results, has_more, more_beyond_budget, cursor}: " +
 	"k is the page size (default 25, max 1000), max_total the delivery budget across the chain (default 100). " +
 	"A returned cursor resumes the same list and is exclusive with every other parameter; it resumes only this tool. " +
-	"Poster records are not private: visibility protects only message content and conversation membership."
+	core.PosterNotPrivateSentence
 
 const posterGetToolDescription = "Get one poster's record by poster_id (<instance>:<native-id>): its current name, " +
 	"every known name with first- and last-seen observation times (RFC 3339 UTC), its bot and gone flags (null when unknown) " +
 	"and its linked source identities. An unknown poster_id is a not-found tool error naming the ID. " +
-	"Poster records are not private: visibility protects only message content and conversation membership."
+	core.PosterNotPrivateSentence
 
 // posterListInputSchema mirrors `recall poster list`'s flag surface
 // (SR-8.1). Every parameter is optional; bot, k and max_total are
@@ -1537,7 +1583,7 @@ const posterLookupToolDescription = "Look up posters by name. name is matched ag
 	"A returned cursor resumes the same lookup (same name and mode), is exclusive with every other parameter " +
 	"and resumes only this tool. Each page re-ranks the current data, so a lookup chain may skip or repeat " +
 	"a poster whose names change while the chain is being paged. " +
-	"Poster records are not private: visibility protects only message content and conversation membership."
+	core.PosterNotPrivateSentence
 
 // posterLookupInputSchema mirrors `recall poster lookup <name>`'s
 // surface (SR-8.1): the positional is the CLI form of name. name is

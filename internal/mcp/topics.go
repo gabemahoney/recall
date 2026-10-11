@@ -1,0 +1,537 @@
+package mcp
+
+// The MCP binding of the Topic operations (SR-14.3, SR-14.4, SR-14.6,
+// SR-7.2 to SR-7.4, SR-13.2, SR-13.3; Resolutions 8, 29, 32, 35 and 38).
+// Design: docs/architecture/topics.md.
+//
+// # Raw, unrepaired argument decoding
+//
+// Topic handlers decode every string argument from the raw argument
+// bytes, without repair, so that the MCP surface and the CLI reject the
+// same bytes the same way (core gives the same tier-5 error, at the same
+// position, for the same bytes):
+//
+//   - invalid UTF-8 bytes inside a string pass through as received;
+//   - an unpaired surrogate escape (\ud800 to \udfff not completing a
+//     pair) decodes to its generalized UTF-8 bytes, three bytes beginning
+//     0xED;
+//   - every other escape, a valid surrogate pair included, decodes as
+//     encoding/json decodes it;
+//   - U+FFFD is never introduced.
+//
+// encoding/json repairs both cases (invalid bytes and lone surrogates
+// become U+FFFD), so it cannot be used for a Topic string value. The
+// scanner below reads the object's members itself and reports, for each,
+// its decoded name, its JSON kind and, for a string, its exact decoded
+// bytes. A property is supplied whenever it is present, the empty string
+// included (SR-5.1).
+//
+// The decoder runs after the Topic schema check has accepted the payload
+// (schemaValidator in Topic mode, below), so a failure here is a
+// programmer error and never produces caller-visible text holding
+// argument bytes.
+//
+// Array-of-string properties (values, aliases and the like) arrive with
+// the first operation that takes them: topicKindArray members are
+// scanned and skipped today, and their elements are decoded by a
+// decodeTopicStrings step that joins this file then, using the same
+// string decoder.
+//
+// # The Topic schema mode
+//
+// A Topic tool's schemaValidator carries its properties in documented
+// order (topicProperty) and decides each violation from the argument
+// object's structure, never from the schema library's prose, which can
+// quote values: a property of a different JSON type is the wrong type,
+// a property not in the schema is an unknown property. With several
+// violations the choice is deterministic: documented properties in
+// their documented order, then unknown ones in their order in the
+// object. Texts are fixed: "<tool>: invalid arguments: <property>:
+// <violation>", the property named and no value ever included.
+// Arguments that do not decode to an object get one fixed text with no
+// argument content. The mcp_schema row keeps the argument object's
+// property names and replaces every value with core.CallerPlaceholder
+// (the placeholder alone when the arguments are not an object). Topic
+// handlers have no pre-closure raise site, so no mcp_handler row is
+// ever written for a Topic tool, and the dispatch middleware records
+// only unregistered names, so a registered Topic tool never gets an
+// mcp_dispatch row.
+//
+// # Errors and availability
+//
+// A Topic error from tier 2 down renders bare: its catalogue text, with
+// no tool-name prefix and no request_id line. Any other closure error
+// renders as the tier-2 text, never its own prose. The caller's
+// declaration comes only from the request header (callerFrom). Serve's
+// Topic closures consult only the database probe (cmd/recall/serve.go),
+// so this package has no availability notion for Topic calls.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/internal/core"
+)
+
+// TopicUsageFunc is the Topic usage closure the assembler binds
+// (cmd/recall/serve.go): core.TopicUsage over the open store with serve's
+// start-time deployment, admin secret and Topics config, and only the
+// database probe. It returns the usage result, or a *core.TopicError of
+// the earliest tier that applies. It carries no availability or ingest
+// gate.
+type TopicUsageFunc func(ctx context.Context, req core.TopicRequest) (core.TopicUsageResult, error)
+
+// topicUsageToolName is the wire name of the Topic usage tool.
+const topicUsageToolName = "recall_topic_usage"
+
+// topicUsageInputSchema is recall_topic_usage's hand-written schema:
+// types only, no required, enum, length or format (SR-14.3). The
+// properties are in documented order.
+const topicUsageInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "owner":  {"type": "string"},
+    "intent": {"type": "string"}
+  }
+}`
+
+// topicKind is the JSON type of an argument member's value.
+type topicKind string
+
+const (
+	topicKindString  topicKind = "string"
+	topicKindNumber  topicKind = "number"
+	topicKindBoolean topicKind = "boolean"
+	topicKindNull    topicKind = "null"
+	topicKindObject  topicKind = "object"
+	topicKindArray   topicKind = "array"
+)
+
+// topicProperty is one documented property of a Topic tool's schema: its
+// name and JSON type.
+type topicProperty struct {
+	name string
+	kind topicKind
+}
+
+// topicUsageProperties are recall_topic_usage's properties in documented
+// order (SR-5.1). mustResolveTopicSchema checks them against the schema.
+var topicUsageProperties = []topicProperty{
+	{"owner", topicKindString},
+	{"intent", topicKindString},
+}
+
+// topicMember is one member of an argument object, in object order.
+type topicMember struct {
+	name []byte
+	kind topicKind
+	// str is the exact decoded bytes of a string value (see the file
+	// comment); nil for any other kind.
+	str []byte
+}
+
+// topicArgs is a decoded Topic argument object.
+type topicArgs struct {
+	members []topicMember
+}
+
+// decodeTopicArgs reads a raw argument object. Absent or empty arguments
+// (and a JSON null, as for every tool) are the empty object. Anything
+// that is not a well-formed JSON object is an error.
+func decodeTopicArgs(raw json.RawMessage) (topicArgs, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return topicArgs{}, nil
+	}
+	sc := topicScanner{b: raw}
+	members, ok := sc.object()
+	if !ok {
+		return topicArgs{}, errNotTopicObject
+	}
+	sc.space()
+	if sc.i != len(sc.b) {
+		return topicArgs{}, errNotTopicObject
+	}
+	return topicArgs{members: members}, nil
+}
+
+// errNotTopicObject carries no argument content.
+var errNotTopicObject = errors.New("mcp: Topic arguments are not a JSON object")
+
+// str returns a string property's exact decoded bytes and whether it was
+// supplied (present, the empty string included). A repeated property
+// takes its last occurrence, as encoding/json does.
+func (a topicArgs) str(name string) (string, bool) {
+	var (
+		out   string
+		found bool
+	)
+	for _, m := range a.members {
+		if string(m.name) == name && m.kind == topicKindString {
+			out, found = string(m.str), true
+		}
+	}
+	return out, found
+}
+
+// topicScanner is a minimal JSON reader over one argument object.
+type topicScanner struct {
+	b []byte
+	i int
+}
+
+func (s *topicScanner) space() {
+	for s.i < len(s.b) {
+		switch s.b[s.i] {
+		case ' ', '\t', '\n', '\r':
+			s.i++
+		default:
+			return
+		}
+	}
+}
+
+// object reads one JSON object at the cursor.
+func (s *topicScanner) object() ([]topicMember, bool) {
+	s.space()
+	if s.i >= len(s.b) || s.b[s.i] != '{' {
+		return nil, false
+	}
+	s.i++
+	members := []topicMember{}
+	s.space()
+	if s.i < len(s.b) && s.b[s.i] == '}' {
+		s.i++
+		return members, true
+	}
+	for {
+		s.space()
+		name, ok := s.str()
+		if !ok {
+			return nil, false
+		}
+		s.space()
+		if s.i >= len(s.b) || s.b[s.i] != ':' {
+			return nil, false
+		}
+		s.i++
+		m, ok := s.value()
+		if !ok {
+			return nil, false
+		}
+		m.name = name
+		members = append(members, m)
+		s.space()
+		if s.i >= len(s.b) {
+			return nil, false
+		}
+		switch s.b[s.i] {
+		case ',':
+			s.i++
+		case '}':
+			s.i++
+			return members, true
+		default:
+			return nil, false
+		}
+	}
+}
+
+// value reads one value, decoding it only when it is a string.
+func (s *topicScanner) value() (topicMember, bool) {
+	s.space()
+	if s.i >= len(s.b) {
+		return topicMember{}, false
+	}
+	switch c := s.b[s.i]; {
+	case c == '"':
+		str, ok := s.str()
+		return topicMember{kind: topicKindString, str: str}, ok
+	case c == '{':
+		return topicMember{kind: topicKindObject}, s.skipContainer('{', '}')
+	case c == '[':
+		return topicMember{kind: topicKindArray}, s.skipContainer('[', ']')
+	case c == 't':
+		return topicMember{kind: topicKindBoolean}, s.literal("true")
+	case c == 'f':
+		return topicMember{kind: topicKindBoolean}, s.literal("false")
+	case c == 'n':
+		return topicMember{kind: topicKindNull}, s.literal("null")
+	case c == '-' || (c >= '0' && c <= '9'):
+		start := s.i
+		for s.i < len(s.b) && strings.IndexByte("+-.eE0123456789", s.b[s.i]) >= 0 {
+			s.i++
+		}
+		return topicMember{kind: topicKindNumber}, s.i > start
+	}
+	return topicMember{}, false
+}
+
+func (s *topicScanner) literal(lit string) bool {
+	if !bytes.HasPrefix(s.b[s.i:], []byte(lit)) {
+		return false
+	}
+	s.i += len(lit)
+	return true
+}
+
+// skipContainer skips a balanced object or array, string aware.
+func (s *topicScanner) skipContainer(open, closer byte) bool {
+	depth := 0
+	for s.i < len(s.b) {
+		switch c := s.b[s.i]; c {
+		case '"':
+			if _, ok := s.str(); !ok {
+				return false
+			}
+			continue
+		case open:
+			depth++
+		case closer:
+			depth--
+			if depth == 0 {
+				s.i++
+				return true
+			}
+		}
+		s.i++
+	}
+	return false
+}
+
+// str reads one JSON string at the cursor and returns its decoded bytes
+// (see the file comment). A raw control character below U+0020, a bad
+// escape or an unterminated string is a failure.
+func (s *topicScanner) str() ([]byte, bool) {
+	if s.i >= len(s.b) || s.b[s.i] != '"' {
+		return nil, false
+	}
+	s.i++
+	out := []byte{}
+	for s.i < len(s.b) {
+		c := s.b[s.i]
+		switch {
+		case c == '"':
+			s.i++
+			return out, true
+		case c < 0x20:
+			return nil, false
+		case c != '\\':
+			out = append(out, c)
+			s.i++
+			continue
+		}
+		s.i++
+		if s.i >= len(s.b) {
+			return nil, false
+		}
+		e := s.b[s.i]
+		s.i++
+		switch e {
+		case '"', '\\', '/':
+			out = append(out, e)
+		case 'b':
+			out = append(out, '\b')
+		case 'f':
+			out = append(out, '\f')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		case 'u':
+			r, ok := s.hex4()
+			if !ok {
+				return nil, false
+			}
+			if r >= 0xD800 && r <= 0xDBFF {
+				// A high surrogate pairs only with an immediately
+				// following low-surrogate escape.
+				if s.i+1 < len(s.b) && s.b[s.i] == '\\' && s.b[s.i+1] == 'u' {
+					save := s.i
+					s.i += 2
+					if r2, ok := s.hex4(); ok && r2 >= 0xDC00 && r2 <= 0xDFFF {
+						r = 0x10000 + (r-0xD800)<<10 + (r2 - 0xDC00)
+						out = utf8.AppendRune(out, r)
+						continue
+					}
+					s.i = save
+				}
+			}
+			if r >= 0xD800 && r <= 0xDFFF {
+				// Unpaired surrogate: its generalized UTF-8 bytes.
+				out = append(out, 0xE0|byte(r>>12), 0x80|byte(r>>6)&0x3F, 0x80|byte(r)&0x3F)
+				continue
+			}
+			out = utf8.AppendRune(out, r)
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+// hex4 reads four hex digits at the cursor.
+func (s *topicScanner) hex4() (rune, bool) {
+	if s.i+4 > len(s.b) {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(string(s.b[s.i:s.i+4]), 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	s.i += 4
+	return rune(v), true
+}
+
+// mustResolveTopicSchema resolves a Topic tool's hand-written schema and
+// arms its validator's Topic mode with the properties in documented
+// order. The list must agree with the schema (same names, same types,
+// additionalProperties false); a disagreement is a programmer error in
+// this package's own constants, so it panics at construction.
+func mustResolveTopicSchema(toolName, schema string, props []topicProperty) schemaValidator {
+	v := mustResolveSchema(toolName, schema)
+	var decl struct {
+		Properties           map[string]struct{ Type string } `json:"properties"`
+		AdditionalProperties *bool                            `json:"additionalProperties"`
+	}
+	if err := json.Unmarshal([]byte(schema), &decl); err != nil {
+		panic(fmt.Sprintf("mcp: %s input schema: %v", toolName, err))
+	}
+	if decl.AdditionalProperties == nil || *decl.AdditionalProperties || len(decl.Properties) != len(props) {
+		panic(fmt.Sprintf("mcp: %s input schema disagrees with its Topic property list", toolName))
+	}
+	for _, p := range props {
+		if d, ok := decl.Properties[p.name]; !ok || d.Type != string(p.kind) {
+			panic(fmt.Sprintf("mcp: %s input schema disagrees with its Topic property list", toolName))
+		}
+	}
+	v.topic = props
+	return v
+}
+
+// topicNotObjectText is the fixed text for arguments that do not decode
+// to an object; it holds no argument content.
+const topicNotObjectText = "arguments must be a JSON object"
+
+// validateTopic is schemaValidator.validate's Topic mode (see the file
+// comment): one violation, decided from the object's structure, in a
+// fixed text, recorded through the same funnel as every other schema
+// rejection with a redacted row.
+func (v schemaValidator) validateTopic(args json.RawMessage, reject func(rawArgs json.RawMessage, msg string) *sdk.CallToolResult) *sdk.CallToolResult {
+	text := func(violation string) string {
+		return v.toolName + ": invalid arguments: " + violation
+	}
+	decoded, err := decodeTopicArgs(args)
+	if err != nil {
+		return reject(redactedTopicRow(nil, false), text(topicNotObjectText))
+	}
+	for _, p := range v.topic {
+		var got topicKind
+		for _, m := range decoded.members {
+			if string(m.name) == p.name {
+				got = m.kind
+			}
+		}
+		if got != "" && got != p.kind {
+			return reject(redactedTopicRow(decoded.members, true), text(fmt.Sprintf("%s: wrong type (want %s)", p.name, p.kind)))
+		}
+	}
+	for _, m := range decoded.members {
+		known := false
+		for _, p := range v.topic {
+			if string(m.name) == p.name {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return reject(redactedTopicRow(decoded.members, true), text(fmt.Sprintf("%s: unknown property", strconv.Quote(string(m.name)))))
+		}
+	}
+	return nil
+}
+
+// redactedTopicRow builds an mcp_schema row's arguments for a Topic
+// tool: the object's property names, in object order, each value
+// replaced by core.CallerPlaceholder; or the placeholder alone when the
+// arguments are not an object.
+func redactedTopicRow(members []topicMember, isObject bool) json.RawMessage {
+	ph, _ := json.Marshal(core.CallerPlaceholder)
+	if !isObject {
+		return ph
+	}
+	var b strings.Builder
+	b.WriteByte('{')
+	seen := map[string]bool{}
+	for _, m := range members {
+		if seen[string(m.name)] {
+			continue
+		}
+		seen[string(m.name)] = true
+		if b.Len() > 1 {
+			b.WriteByte(',')
+		}
+		k, _ := json.Marshal(string(m.name))
+		b.Write(k)
+		b.WriteByte(':')
+		b.Write(ph)
+	}
+	b.WriteByte('}')
+	return json.RawMessage(b.String())
+}
+
+// handleTopicUsage serves one recall_topic_usage call: raw decoding of
+// owner and intent with their supplied flags, the caller from the request
+// header, the closure, then render. The Topic schema check has already
+// accepted the payload's shape.
+func handleTopicUsage(ctx context.Context, req *sdk.CallToolRequest, fn TopicUsageFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		// Unreachable after the schema check; never echo arguments.
+		return toolError(topicUsageToolName + ": " + internalErrorText), nil
+	}
+	treq := core.TopicRequest{Caller: callerFrom(req)}
+	treq.Owner, treq.OwnerSupplied = args.str("owner")
+	treq.Intent, treq.IntentSupplied = args.str("intent")
+
+	res, err := fn(ctx, treq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(res)
+}
+
+// renderTopicError renders a closure error: a Topic error as its bare
+// catalogue text, anything else as the tier-2 text, never its own prose.
+func renderTopicError(err error) *sdk.CallToolResult {
+	var te *core.TopicError
+	if errors.As(err, &te) {
+		return toolError(te.Error())
+	}
+	return toolError(core.TopicTextDatabaseUnavailable)
+}
+
+// renderTopicResult marshals a Topic result once, through core's encoder,
+// and attaches it as structured content and as the one TextContent.
+func renderTopicResult(res core.TopicResult) (*sdk.CallToolResult, error) {
+	buf, err := core.EncodeTopicResult(res)
+	if err != nil {
+		return toolError(topicUsageToolName + ": " + internalErrorText), nil
+	}
+	return &sdk.CallToolResult{
+		Content: []sdk.Content{
+			&sdk.TextContent{Text: string(buf)},
+		},
+		StructuredContent: res,
+	}, nil
+}

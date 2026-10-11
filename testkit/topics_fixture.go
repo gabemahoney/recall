@@ -19,8 +19,8 @@ package testkit
 //   - The SR-3.2 golden table (TopicKeyGoldenTable).
 //
 // Later Epics add the rest of SR-17.4 to this file: aliases, values,
-// query words, input-file contents, raw MCP builders, size builders,
-// seeds and bulk builders. topics.yaml states live in
+// query words, input-file contents, size builders, seeds and bulk
+// builders. The raw MCP argument builders live in topic_raw_args.go. topics.yaml states live in
 // topics_config_fixture.go and message results' topic_summary in
 // topic_summary_fixture.go.
 //

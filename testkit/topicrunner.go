@@ -27,17 +27,35 @@ package testkit
 //   - TopicResult: the output bytes unmodified, the decoded usage result
 //     on success, the stderr text and exit code on a refusal.
 //
-// The MCP half (RunMCPTopic, RunTopic, RunMCPTopicRaw,
-// CheckTopicEquivalence, TopicToolSchema) arrives with the MCP binding.
+// The MCP half:
+//
+//   - RunMCPTopic calls the tool over serve's loopback Streamable HTTP
+//     transport on a fresh session sending the caller's header;
+//     RunMCPTopicRaw sends exact argument bytes (the builders of
+//     topic_raw_args.go) so a payload no map can carry reaches serve
+//     untouched; RunTopic runs one request on both surfaces.
+//   - TopicCanonical reduces a result to the form both surfaces share:
+//     the CLI's stdout minus its one newline equals the MCP text, the
+//     CLI's stderr after "recall: " equals the MCP error text. The CLI's
+//     admin-secret line (a secrets reader's fixed message, first on
+//     stderr) is the one extra thing allowed; any other extra stderr
+//     line is a violation. A tier-1 rejection (an MCP schema error)
+//     compares by outcome only: its text is surface-specific by design.
+//   - CheckTopicEquivalence applies TopicCanonical to a set of results.
+//   - TopicToolSchema reads the advertised input schema.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 )
 
@@ -302,4 +320,222 @@ func RunCLITopicHelp(ctx context.Context, h *ServeHarness, op TopicOp) (string, 
 		return "", fmt.Errorf("recall %s --help: exit %d\n--- stderr ---\n%s", strings.Join(o.Command, " "), out.ExitCode, out.Stderr)
 	}
 	return out.Stdout, nil
+}
+
+// topicMCPArgs maps req onto the tool's arguments: every set parameter
+// under its MCP name, so tests drive the real validation.
+func topicMCPArgs(req TopicRequest) (map[string]any, error) {
+	args := map[string]any{}
+	for _, p := range TopicParamSpellings {
+		if v, ok := p.value(req); ok {
+			args[string(p.MCP)] = v
+		}
+	}
+	return args, nil
+}
+
+// RunMCPTopic calls req's tool over h's loopback Streamable HTTP
+// transport on a fresh session sending caller's header (the zero
+// SurfaceCaller sends none) and returns what came back. A tool error is a
+// result, not an error; the error is for a failure to call or a success
+// text that does not decode.
+func RunMCPTopic(ctx context.Context, h *ServeHarness, req TopicRequest, caller SurfaceCaller) (TopicResult, error) {
+	if h == nil {
+		return TopicResult{}, errors.New("testkit.RunMCPTopic: nil harness")
+	}
+	args, err := topicMCPArgs(req)
+	if err != nil {
+		return TopicResult{}, err
+	}
+	return runMCPTopicArgs(ctx, h, req.Op, args, caller)
+}
+
+// RunMCPTopicRaw is RunMCPTopic with the exact argument bytes raw (see
+// topic_raw_args.go), sent as the request's arguments member unmodified.
+func RunMCPTopicRaw(ctx context.Context, h *ServeHarness, op TopicOp, raw json.RawMessage, caller SurfaceCaller) (TopicResult, error) {
+	if h == nil {
+		return TopicResult{}, errors.New("testkit.RunMCPTopicRaw: nil harness")
+	}
+	return runMCPTopicArgs(ctx, h, op, raw, caller)
+}
+
+// runMCPTopicArgs calls op's tool with args (a map or raw bytes).
+func runMCPTopicArgs(ctx context.Context, h *ServeHarness, op TopicOp, args any, caller SurfaceCaller) (TopicResult, error) {
+	if h.MCPURL == "" {
+		return TopicResult{}, errors.New("testkit: Topic MCP call: harness has no MCP surface (CLI-only harness)")
+	}
+	o, err := TopicOperationFor(op)
+	if err != nil {
+		return TopicResult{}, err
+	}
+	session, err := dialForCaller(ctx, h, caller)
+	if err != nil {
+		return TopicResult{}, err
+	}
+	defer func() { _ = session.Close() }()
+	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
+	defer cancel()
+	callRes, err := session.CallTool(callCtx, &sdk.CallToolParams{Name: o.Tool, Arguments: args})
+	if err != nil {
+		return TopicResult{}, caller.redactErr(fmt.Errorf("%s CallTool: %w", o.Tool, err))
+	}
+	text := mcpTextOf(callRes)
+	res := TopicResult{Surface: StatusSurfaceMCP, Op: op, IsError: callRes.IsError}
+	if callRes.IsError {
+		res.ErrorText = text
+		return res, nil
+	}
+	res.Output = []byte(text)
+	return res, caller.redactErr(decodeTopicOutput(&res))
+}
+
+// RunTopic runs req on both surfaces of h declaring caller and returns
+// the results keyed by StatusSurfaceCLI and StatusSurfaceMCP, for
+// CheckTopicEquivalence.
+func RunTopic(ctx context.Context, h *ServeHarness, req TopicRequest, caller SurfaceCaller) (map[string]TopicResult, error) {
+	cli, err := RunCLITopic(ctx, h, req, caller)
+	if err != nil {
+		return nil, fmt.Errorf("surface %q: %w", StatusSurfaceCLI, err)
+	}
+	mcp, err := RunMCPTopic(ctx, h, req, caller)
+	if err != nil {
+		return nil, fmt.Errorf("surface %q: %w", StatusSurfaceMCP, err)
+	}
+	return map[string]TopicResult{StatusSurfaceCLI: cli, StatusSurfaceMCP: mcp}, nil
+}
+
+// isAdminSecretLine reports whether stderr line is a secrets reader's
+// fixed admin-secret message: the CLI prefix then the insecure-secret
+// message or a secrets-file load failure.
+func isAdminSecretLine(line string) bool {
+	msg, ok := strings.CutPrefix(line, CLIRefusalPrefix)
+	if !ok {
+		return false
+	}
+	return msg == config.AdminSecretInsecureMessage ||
+		(strings.HasPrefix(msg, "secrets file ") && strings.Contains(msg, " not loaded: "))
+}
+
+// TopicCanonical returns r's success output or rejection text in the form
+// both surfaces reduce to, whether r is a rejection and whether it is a
+// tier-1 rejection (an MCP schema error, whose text is exempt from the
+// comparison). The error names the convention r breaks: a CLI success
+// without exactly one trailing newline, any stderr line beyond a leading
+// admin-secret line, a CLI rejection with stdout output or without the
+// "recall: " prefix, an MCP success with a trailing newline.
+func TopicCanonical(r TopicResult) (canonical string, rejected, tier1 bool, err error) {
+	switch r.Surface {
+	case StatusSurfaceMCP:
+		if r.IsError {
+			return r.ErrorText, true, topicSchemaErrorText(r), nil
+		}
+		if strings.HasSuffix(string(r.Output), "\n") {
+			return "", false, false, errors.New("MCP success text has a trailing newline")
+		}
+		return string(r.Output), false, false, nil
+	case StatusSurfaceCLI:
+	default:
+		return "", false, false, fmt.Errorf("unknown surface %q", r.Surface)
+	}
+	lines := []string{}
+	if r.ErrorText != "" {
+		lines = strings.Split(r.ErrorText, "\n")
+	}
+	if len(lines) > 0 && isAdminSecretLine(lines[0]) {
+		lines = lines[1:]
+	}
+	if r.ExitCode == 0 {
+		if len(lines) != 0 {
+			return "", false, false, fmt.Errorf("CLI success wrote stderr beyond the admin-secret line: %q", strings.Join(lines, "\n"))
+		}
+		out := string(r.Output)
+		body, ok := strings.CutSuffix(out, "\n")
+		if !ok || strings.HasSuffix(body, "\n") {
+			return "", false, false, fmt.Errorf("CLI success output does not end in exactly one newline: %q", out)
+		}
+		return body, false, false, nil
+	}
+	if len(r.Output) != 0 {
+		return "", true, false, fmt.Errorf("CLI rejection wrote stdout: %q", r.Output)
+	}
+	if len(lines) != 1 {
+		return "", true, false, fmt.Errorf("CLI rejection stderr is not exactly one line after the admin-secret line: %q", strings.Join(lines, "\n"))
+	}
+	text, ok := strings.CutPrefix(lines[0], CLIRefusalPrefix)
+	if !ok {
+		return "", true, false, fmt.Errorf("CLI rejection line lacks the %q prefix: %q", CLIRefusalPrefix, lines[0])
+	}
+	return text, true, false, nil
+}
+
+// topicSchemaErrorText reports whether an MCP rejection is the tool's
+// tier-1 schema error ("<tool>: invalid arguments: ...").
+func topicSchemaErrorText(r TopicResult) bool {
+	o, err := TopicOperationFor(r.Op)
+	return err == nil && strings.HasPrefix(r.ErrorText, o.Tool+": invalid arguments: ")
+}
+
+// CheckTopicEquivalence returns nil when every result has the same
+// outcome and the same canonical form (TopicCanonical): byte-identical
+// outputs or identical rejection texts under the per-surface conventions
+// and nothing else. A tier-1 rejection on any result compares by outcome
+// only. Keys are labels for the diagnostic; an empty map is an error and
+// one result is checked against the conventions only.
+func CheckTopicEquivalence(results map[string]TopicResult) error {
+	if len(results) == 0 {
+		return errors.New("testkit.CheckTopicEquivalence: no results supplied")
+	}
+	labels := make([]string, 0, len(results))
+	for label := range results {
+		labels = append(labels, label)
+	}
+	sort.Strings(labels)
+
+	var lines []string
+	canon := map[string]string{}
+	rejected := map[string]bool{}
+	tier1 := map[string]bool{}
+	for _, label := range labels {
+		c, rej, t1, err := TopicCanonical(results[label])
+		if err != nil {
+			lines = append(lines, fmt.Sprintf("%q (%s): %v", label, results[label].Surface, err))
+		}
+		canon[label], rejected[label], tier1[label] = c, rej, t1
+	}
+	base := labels[0]
+	for _, label := range labels[1:] {
+		if rejected[label] != rejected[base] {
+			lines = append(lines, fmt.Sprintf("%q %s but %q %s: %q vs %q", label, outcome(rejected[label]),
+				base, outcome(rejected[base]), canon[label], canon[base]))
+			continue
+		}
+		if rejected[label] && (tier1[label] || tier1[base]) {
+			continue
+		}
+		if canon[label] != canon[base] {
+			lines = append(lines, fmt.Sprintf("%q diverges from %q: %s", label, base, firstDifference(canon[base], canon[label])))
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return fmt.Errorf("Topic equivalence failed:\n  %s", strings.Join(lines, "\n  "))
+}
+
+// TopicToolInputSchema is the part of the Topic tool's input schema the
+// name pins read.
+type TopicToolInputSchema = PosterToolInputSchema
+
+// TopicToolSchema lists the tools of h's MCP surface and returns op's
+// tool's input schema.
+func TopicToolSchema(ctx context.Context, h *ServeHarness, op TopicOp) (TopicToolInputSchema, error) {
+	var zero TopicToolInputSchema
+	if h == nil {
+		return zero, errors.New("testkit.TopicToolSchema: nil harness")
+	}
+	o, err := TopicOperationFor(op)
+	if err != nil {
+		return zero, err
+	}
+	return mcpToolSchema(ctx, h, o.Tool)
 }

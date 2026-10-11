@@ -337,6 +337,19 @@ func decodeResult(t *testing.T, what string, result json.RawMessage, v any) {
 	}
 }
 
+// topicToolName is the Topic usage tool's MCP name, from testkit's name
+// table, the one place a Topic tool is spelled for a test.
+func topicToolName(t *testing.T) string {
+	t.Helper()
+	for _, op := range testkit.TopicOperations {
+		if op.Op == testkit.TopicOpUsage {
+			return op.Tool
+		}
+	}
+	t.Fatalf("testkit.TopicOperations has no usage operation")
+	return ""
+}
+
 // startRecallSurface runs recall serve's MCP surface in process on an
 // ephemeral loopback port, assembled as serve's RunE assembles it: a
 // serve.Runtime on a fresh state directory with its deployment resolved
@@ -438,6 +451,9 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 			if got, want := toolNamesOf(listed.Tools), toolNamesOf(mcp.Tools()); len(want) == 0 || !slices.Equal(got, want) {
 				t.Errorf("tools/list names %v; want mcp.Tools %v", got, want)
 			}
+			if got := toolNamesOf(listed.Tools); len(got) == 0 || got[len(got)-1] != topicToolName(t) {
+				t.Errorf("tools/list names %v; want the Topic tool %q listed last", got, topicToolName(t))
+			}
 
 			if tc.up {
 				c.waitServed(t)
@@ -453,6 +469,9 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 						t.Errorf("%s %v with serve up: the bridge's unavailable tool error %q; want serve's answer", tool.Name, args, res.text())
 					case tc.up && len(args) > 0 && (!res.IsError || !strings.HasPrefix(res.text(), tool.Name+": ")):
 						t.Errorf("%s with an undeclared argument: result (is_error %v) %q; want %s's schema error", tool.Name, res.IsError, res.text(), tool.Name)
+					}
+					if tc.up && tool.Name == topicToolName(t) && len(args) == 0 && (!res.IsError || res.text() != core.ErrTopicCallerIdentityRequired.Text()) {
+						t.Errorf("%s with no arguments and no declared caller: result (is_error %v) %q; want serve's bare identity refusal %q", tool.Name, res.IsError, res.text(), core.ErrTopicCallerIdentityRequired.Text())
 					}
 				}
 			}

@@ -868,6 +868,13 @@ func PosterToolSchema(ctx context.Context, h *ServeHarness, op PosterOp) (Poster
 	if err != nil {
 		return zero, err
 	}
+	return mcpToolSchema(ctx, h, o.Tool)
+}
+
+// mcpToolSchema lists the tools of h's MCP surface and returns the named
+// tool's input schema.
+func mcpToolSchema(ctx context.Context, h *ServeHarness, name string) (PosterToolInputSchema, error) {
+	var zero PosterToolInputSchema
 	session, err := DialMCPHTTP(ctx, h.MCPURL)
 	if err != nil {
 		return zero, err
@@ -880,12 +887,12 @@ func PosterToolSchema(ctx context.Context, h *ServeHarness, op PosterOp) (Poster
 		return zero, fmt.Errorf("tools/list: %w", err)
 	}
 	for _, tool := range list.Tools {
-		if tool.Name != o.Tool {
+		if tool.Name != name {
 			continue
 		}
 		raw, err := json.Marshal(tool.InputSchema)
 		if err != nil {
-			return zero, fmt.Errorf("%s input schema: %w", o.Tool, err)
+			return zero, fmt.Errorf("%s input schema: %w", name, err)
 		}
 		var s struct {
 			Properties           map[string]json.RawMessage `json:"properties"`
@@ -893,17 +900,17 @@ func PosterToolSchema(ctx context.Context, h *ServeHarness, op PosterOp) (Poster
 			AdditionalProperties *bool                      `json:"additionalProperties"`
 		}
 		if err := json.Unmarshal(raw, &s); err != nil {
-			return zero, fmt.Errorf("%s input schema: %w\n%s", o.Tool, err, raw)
+			return zero, fmt.Errorf("%s input schema: %w\n%s", name, err, raw)
 		}
 		out := PosterToolInputSchema{Required: append([]string(nil), s.Required...), AdditionalProperties: s.AdditionalProperties}
-		for name := range s.Properties {
-			out.Properties = append(out.Properties, name)
+		for prop := range s.Properties {
+			out.Properties = append(out.Properties, prop)
 		}
 		sort.Strings(out.Properties)
 		sort.Strings(out.Required)
 		return out, nil
 	}
-	return zero, fmt.Errorf("tools/list has no %s", o.Tool)
+	return zero, fmt.Errorf("tools/list has no %s", name)
 }
 
 // PosterPagingState is a state directory holding the base poster-paging

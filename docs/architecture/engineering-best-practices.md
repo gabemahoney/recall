@@ -28,6 +28,14 @@ Concretely:
   CLI-only because it reads the secrets file) must be documented with
   rationale in [docs/reference/surfaces.md](../reference/surfaces.md), not
   left implicit.
+- Topic operations show the rule in two places. One description per
+  operation, defined once in core (`internal/core/topics_describe.go`), is
+  both the MCP tool description and the CLI command's long help. A Topic
+  error from tier 2 down is one catalogue text that renders bare on MCP
+  (no tool-name prefix, no request id) and as `recall: <text>` on the CLI.
+  The tier-1 texts (parse and schema) belong to each binding and are the
+  one permitted difference. The poster tools' privacy sentence is shared
+  the same way (`core.PosterNotPrivateSentence`).
 
 This generalizes the SR-7.1 principle documented in
 [docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
@@ -171,8 +179,19 @@ Invariants an engineer must preserve:
     (`internal/mcp/middleware.go`) passes no argument bytes, and core's
     `buildInvocationLogRecord` stays the single point that turns empty raw
     input into `{}`. The error text and every caller-visible byte are
-    unchanged. `mcp_schema` and `mcp_handler` rows still store the
-    submitted arguments verbatim.
+    unchanged. For every tool except the Topic tools, `mcp_schema` and
+    `mcp_handler` rows still store the submitted arguments verbatim.
+  - **The MCP Topic rule.** A rejection of `recall_topic_usage` at the
+    schema check writes an `mcp_schema` row that keeps the argument
+    object's property names, in object order, and replaces every value
+    with `core.CallerPlaceholder`; arguments that are not an object
+    record the placeholder alone. The error text is the fixed schema text,
+    which names a property and a violation class and never a value. A
+    Topic tool writes no `mcp_handler` row at all, and as a registered
+    name no `mcp_dispatch` row. Like the CLI keep-rule above, the row
+    holds only recall's own names, never submitted text. Errors from
+    tier 2 down write no row on either surface. See
+    [topics.md §8](topics.md#8-the-mcp-binding).
   - The full column contract is the operator guide's
     [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract).
 - Serve never logs or records a request header.

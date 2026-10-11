@@ -466,14 +466,13 @@ type Server struct {
 var _ serve.Server = (*Server)(nil)
 
 // New constructs an MCP transport Server bound to LoopbackHost:port
-// whose SDK server exposes the three recall tools (recall_query,
-// recall_annotate, recall_status) implemented against deps. Port 0
-// is a legitimate "pick an ephemeral port" value that tests use; the
-// caller retrieves the resolved address via [Server.Addr] after
-// readiness.
+// whose SDK server exposes every tool in the canonical toolNames
+// collection implemented against deps. Port 0 is a legitimate "pick an
+// ephemeral port" value that tests use; the caller retrieves the
+// resolved address via [Server.Addr] after readiness.
 //
-// deps.Query, deps.Annotate, and deps.Status must be non-nil — the
-// underlying registration panics otherwise; a wiring bug should fail
+// Every required Deps closure (all but RecordRejection) must be non-nil
+// — the underlying registration panics otherwise; a wiring bug should fail
 // loud at construction rather than mid-request. The bind host stays
 // hard-coded to LoopbackHost — no configuration path can move the
 // bind off loopback.
