@@ -332,7 +332,25 @@ binds or dials port 8080 or 8081.
   `ConversationKeysAdmin`, `ConversationSnapshotKeys`) and the upgrade
   object's (`UpgradeProgressKeys`, `UpgradeProgressKeysRedacted`);
   compose a deployment's extra blocks with `StatusKeysWith`, never by
-  hand. Caller-scoped status is asserted per tier through the status
+  hand. The Topic block (`StatusFieldTopics`) is one of them: a tier whose
+  callers get it composes it with `StatusKeysWith`, and `testkit` names the
+  tiers that do (`StatusTopLevelKeysOwner`, `...OwnerNoRows`,
+  `...AdminTopics`, the `...DisabledOwner` and `...DisabledAdmin` sets, the
+  `...VisibilityConfigMissingOwner` and `...VisibilityConfigMissingAdmin`
+  sets and `...ConfigProblemAdminTopics`, each with a NoRows form where it
+  has rows). They are owners in enforced and disabled modes, an owner
+  without `visibility.yaml`, and admin, under a config error too. Open
+  mode, refused callers and undeclared callers never carry the block, so
+  their sets are unchanged, and `StatusScopedKeys` includes it. The block's
+  own keys are `TopicsStatusKeysOwner` and `TopicsStatusKeysAdmin` (the
+  `TopicsField*` constants), and its table lines are the formats
+  `StatusTableTopicsOwnerFormat` and `StatusTableTopicsAdminFormat`
+  (`StatusTableTopicsPrefix` starts either). `CheckStatusEquivalence`
+  compares the block exactly, with no age tolerance, and names a
+  divergence by its path (`topics.not_yet_searchable`). A test that needs
+  the Topic status read to fail, overrun the probe deadline or panic uses
+  core's seam `core.SetTopicsStatusHook` (`internal/core/export_test.go`)
+  and adds no hook of its own. Caller-scoped status is asserted per tier through the status
   runners' caller siblings (below), usually over the connector-deployment
   status fixture (`testkit.StartStatusDeployment`). Admin-only fields
   (row `lag`, upgrade done and total) are asserted present for admin and
@@ -1010,7 +1028,7 @@ binds or dials port 8080 or 8081.
 ### Topics
 
 Topic tests (`recall topic ...` and the `recall_topic_*` tools; the design
-is in [topics.md](../architecture/topics.md), section 9 lists the suites)
+is in [topics.md](../architecture/topics.md), [section 16](../architecture/topics.md#16-how-it-is-verified) lists the suites)
 follow the rules below. The `topics.yaml` fixture family and the Topic
 store query plans are covered by the bullets above; this section does not
 repeat them.
@@ -1048,6 +1066,25 @@ repeat them.
   test compares a row's outcome with the roster, never with a literal.
   `MatrixDeployment.Topic` runs a request on both surfaces and `TopicOn` on
   one, with roster callers and `Admin`.
+- **Paged reads (get, list, owners) go through the paging helpers.**
+  `TopicRequest` carries `K`, `MaxTotal` and `Cursor` as pointers (build them
+  with `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`), so an absent
+  paging parameter differs from an explicit or empty one. A successful read's
+  `TopicResult` decodes into `Get`, `List` or `Owners`; read a page through
+  `NextCursor`, `TopicPageMeta` (`has_more`, `more_beyond_budget`) and
+  `TopicPageItems`, or a whole chain through `TopicChainItems`, and render an
+  expected row with `TopicListItem` or `TopicOwnerItem`, never a literal.
+  `MatrixDeployment.TopicPages` runs a read and replays each cursor (a request
+  holding only the cursor, with the same declaration) until a page has none,
+  on one surface or alternating between surfaces, so a hand-off test compares
+  a chain with no loop of its own. Compare each page's two surfaces with
+  `CheckTopicEquivalence`.
+- **Read populations come from `testkit/topic_read_fixture.go`.** Its sizes
+  derive from core's `DefaultK` and `MaxK` (`TopicReadChainSize`,
+  `TopicReadLargeSize`, `TopicReadBudget`), and `MatrixDeployment.SeedTopics`
+  writes a population through core add as admin before serve starts, so a
+  test holds no count of its own. The file's header comment lists each
+  helper.
 - **Seed usage with the usage-only owner seed.** `SeedTopicUsage`,
   `SeedTopicUsageStateDir` and `SeedTopicUsageOwners`
   (`testkit/topic_usage_seed.go`) give each fixture owner a distinct figure
@@ -1093,6 +1130,26 @@ repeat them.
   `testkit/topics_fixture.go` (`TopicStoreKeys`, `TopicStoreValues`,
   `TopicStoreVector`, and the hash and derived-key golden tables), not from
   literals.
+- **Add tests take their inputs from `testkit/topic_add_fixture.go`:** the
+  value-rule refusals, the exact-size key, value and per-call builders, the
+  embedding-bound and read-bound scenarios, `TopicsCaps.Config`, and
+  `CoreTopicValues` / `CoreTopicAddRequest` to build a core add request.
+  Only `testkit/topic_add_texts_test.go` spells the add texts and figures;
+  other tests compare against the core constants. The file's header comment
+  lists each helper.
+- **The isolation script is data in `testkit/topic_isolation_script.go`.**
+  `TopicIsolationBotAScript` and `TopicIsolationBotBScript` define the
+  steps once, so the in-process and acceptance isolation tests run the same
+  requests; extend the script, never copy a step into a test. Its header
+  comment says how to append steps. Its read steps (`TopicIsolationGetChain`
+  and `TopicIsolationListChain`) read a get or list at their own page size
+  and follow every cursor, and the run checks the page count and the items
+  delivered together, so a chain that leaks across owners fails on both
+  runners. The script's last step for bot A is `TopicIsolationStatusOwner`,
+  which reads status as the caller and checks the owner block against the
+  step's `WantTopicsStatus`; the key sets, table lines and walker rule for
+  that block are in the status-shapes rule under
+  [Repo-specific contracts](#repo-specific-contracts).
 - **Every Topic store test installs the record hook.** Call
   `testkit.RecordTopicTx(t, s)` right after opening the store (the
   `topics_test.go` setup helper does). It records the store's Topic
@@ -1111,7 +1168,7 @@ repeat them.
   `SetClock` and replace the store's sleep seam beside it (`SetSleep`, in the shim
   `internal/store/export_test.go`), so the test steps time and reads the
   waits the runner asked for. Start the clock from `TopicStoreClockBase`.
-  The design is in the doc comment of `internal/store/topic_spacing.go`.
+  The design is [topics.md §15](../architecture/topics.md#15-batch-spacing).
 - **Lease-expiry tests never sleep for real.** In process, step the store's
   fake `Clock` (`SetClock`, as above) past the lease period, or back more than
   two periods for the clock-stepped-back rule. A launched process takes a
@@ -1120,6 +1177,23 @@ repeat them.
   `TopicStoreLeaseTTLValue`) and the test polls for the expiry. The rules
   and the seam are in the doc comment of `internal/store/topic_lease.go` and
   in [setup.md](../operator/setup.md#test-seams).
+- **Staged-add tests hold and observe through `testkit/topic_pause.go`.**
+  `SetTopicPause` arms the pause seam for the process (a test that sets it
+  cannot run in parallel), `ReleaseTopicPause` lets the call publish, and
+  `TopicPauseEnv` gives a subprocess's environment entries. Wait with
+  `WaitTopicStageHeld` (a stage in staging and its batches recorded) or
+  `WaitTopicCondition`; both poll under `TopicPauseWaitDeadline` and name what
+  they last saw, so no test sleeps a fixed time. `TopicOffsetClock` is the
+  store clock for a core-level test that must move a lease's expiry: it keeps
+  following the wall clock, which the call's spacing retries need, and `Step`
+  moves it. The file's header comment lists each helper; the seam's design is
+  in the doc comment of `internal/core/topics_staged.go`.
+- **Staged-add inputs are named counts.** `TopicStoreAtThreshold`,
+  `TopicStoreOverThreshold`, `TopicStoreBulkValues` and
+  `TopicStoreRepeatedItems` (`testkit/topics_fixture.go`) give the add sizes
+  either side of the single-transaction limit, so a test never writes the
+  figure; `SeedTopicReadBoundSplit` (`testkit/topic_add_fixture.go`) seeds a
+  Topic whose single-commit reads pass the read bound.
 - **Read stage and lease state through `testkit/topic_state.go`.**
   `TopicStagedWrite`, `TopicLeaseUnexpired` and `TopicStageStates` read a
   state directory read-only and never wait on the write lock, so they are
@@ -1129,6 +1203,55 @@ repeat them.
   `testkit.TopicStoreShortLeasePeriod`. Outside `internal/store`, never
   query the stage or owner tables from a test; the store's own tests query
   them directly.
+- **Acceptance tests of keys, values and input forms take their inputs from
+  `testkit/topic_accept_values.go` and `testkit/topic_parity_add.go`.**
+  `TopicRawArgsAddBytes` builds the exact argument bytes of an add (invalid
+  UTF-8 and U+0000 included) for `RunMCPTopicRaw`, and
+  `TopicRawAddCLIRequests` gives the CLI request equivalent to each failing
+  raw payload. `TopicsConfigOfCaps` writes every cap of a `TopicsCaps`;
+  `TopicSizeScenarioOf` is the lowered-size-cap scenario; `TopicRaceTopics`,
+  `TopicRaceValues` and `TopicRaceStorage` are the concurrent-add scenarios;
+  `TopicSeparationScriptNew` and `TopicSeparationScriptEditDelete` are the
+  message-side scripts of the durability and separation tests.
+  `TopicAddOversizeOfDefaults` and `TopicAddCapCases` give the over-limit
+  inputs and the one-refusal-per-cap cases of the parity rows, and
+  `TopicCLIArgsFlagsAround` the argument order that puts a flag before the
+  positionals. Sizes are computed from core's constants, never written. The
+  header comments list each helper.
+- **Staged-add tests across processes use `testkit/topic_bulk.go`.**
+  `TopicBulkValues`, `TopicBulkBatches`, `TopicOutcomes` and
+  `TopicBulkUsage` build a bulk add and the results and usage it must give.
+  `StartTopicCLI` starts `recall topic add` as a child the test can kill
+  (`TopicCLIProc.Kill`) while its stage is held; `StartTopicMCPCall` runs an
+  MCP add without waiting and `WaitTopicCall` collects it;
+  `DialTopicDroppable` gives an MCP session over Streamable HTTP whose
+  connections `Drop` resets mid-call, the real dropped client; and
+  `WaitTopicStageAbandoned` polls until a stage is abandoned and no lease is
+  unexpired. Pair them with the pause seam above and a lease period from
+  `TopicBulkLongLeasePeriod` (nothing waits it out) or
+  `TopicBulkKilledLeasePeriod` (a test waits it out). Every wait polls under
+  a deadline.
+- **Every launched Topic process records `RECALL_TOPIC_TX_LOG`.**
+  `testkit/topic_launch.go` gives each serve and each CLI child of a harness
+  one test-owned record file; at the launching test's cleanup the merged
+  record is read and the test fails on any row-budget, vector-cap,
+  inline-limit, point-delete, chunk or batch-spacing violation. The 250 ms
+  lock hold is recorded, not asserted: no untagged test asserts a latency
+  bound. A caller that already sets the variable keeps its own file
+  (`TopicTxLogPath` finds it). `testkit.StartStatusDeployment` honours
+  `MatrixOptions.TopicsConfig` as `StartVisibilityMatrix` does.
+- **Read tests take their order and identities from the read-order
+  fixtures** in `testkit/topics_fixture.go` ([topics.md §17](../architecture/topics.md#17-reads-and-topic-cursors)
+  gives the design). `TopicReadOrderKeys` (and `TopicReadOrderKeyWritten`
+  for a call through core) are keys whose folded order differs from their
+  written order, the order list reads them; `TopicOwnerIdentityOf` and
+  `TopicOwnerIdentities(n)` build distinct well-formed owner identities in
+  the bytewise order owners reads them (from n = 10 that differs from index
+  order). `TopicGetResultKeys`, `TopicListResultKeys`, `TopicOwnersResultKeys`
+  and their row lists give each result's JSON keys in order, and
+  `TopicMarkupKey` and `TopicMarkupValue` give the `<`, `>` and `&` text for
+  the encoder's literal-text rule. Their literals are in
+  `AllTopicFixtureLiterals`.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).

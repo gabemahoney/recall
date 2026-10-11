@@ -3,8 +3,12 @@ package core_test
 // Content of the shared Topic help texts (SR-14.6, Resolution 38, PRD
 // SD-4): the usage operation's description (TopicUsageDescription, both
 // the recall_topic_usage tool description and `recall topic usage`'s long
-// help), the `recall topic` group help (TopicGroupHelp) and the two
-// one-line summaries.
+// help), the add operation's description (TopicAddDescription(), likewise),
+// the `recall topic` group help (TopicGroupHelp) and the one-line
+// summaries. For add, every catalogue text the description quotes is
+// matched against the catalogue constants and constructors (a text with a
+// number is built by its constructor from sentinels, which are then named
+// as the description names them), so a drifted or retyped text fails.
 //
 // Every check is a stable substring or an order of substrings, never the
 // whole prose, so rewording a sentence passes while dropping a required
@@ -15,9 +19,7 @@ package core_test
 //
 // Not here: byte equality between the MCP tool description and the CLI
 // long help, pinned once over the real binaries in the surface tests; the
-// catalogue's own texts and tiers (topics_errors_test.go). The value-input
-// guidance of SR-14.6 arrives with the first value-taking operation and is
-// not checked yet.
+// catalogue's own texts and tiers (topics_errors_test.go).
 
 import (
 	"fmt"
@@ -285,6 +287,143 @@ func TestTopicsDescribe_UsageDescription(t *testing.T) {
 	})
 }
 
+// describeAddParams is add's parameters in SR-5.1's documented order, by
+// MCP property name.
+var describeAddParams = []string{"key", "values", "owner", "intent"}
+
+// describeAddQuoted is every catalogue text TopicAddDescription quotes, in
+// the order it quotes them (tier order, then SR-7.2's order within a
+// tier). A text that carries numbers is the constructor's output over
+// sentinel numbers, with each sentinel renamed to the placeholder the
+// description uses.
+func describeAddQuoted() []string {
+	const i, n, limit, size = 1111, 2222, 3333, 4444
+	names := strings.NewReplacer("1111", "<i>", "2222", "<n>", "3333", "<limit>", "4444", "<size>")
+	return []string{
+		core.TopicTextDatabaseUnavailable,
+		core.RefusalAcceptedCallerIdentityRequired,
+		core.TopicTextAdminCallerRequired,
+		core.TopicTextOwnerRequired,
+		core.ErrTopicKeyRequired.Text(),
+		core.ErrTopicKeyEmpty.Text(),
+		core.ErrTopicKeyInvalidUTF8.Text(),
+		core.ErrTopicKeyControlOrFormat.Text(),
+		core.ErrTopicValuesNoneGiven.Text(),
+		names.Replace(core.TopicValueError(i, core.TopicValueEmpty).Text()),
+		names.Replace(core.TopicValueError(i, core.TopicValueInvalidUTF8).Text()),
+		names.Replace(core.TopicValueError(i, core.TopicValueHasNUL).Text()),
+		core.TopicTextOwnerMalformed,
+		names.Replace(core.TopicValuesOverCallLimitError(n).Text()),
+		names.Replace(core.TopicKeyTooLargeError(n, limit).Text()),
+		names.Replace(core.TopicValueTooLargeError(i, n, limit).Text()),
+		names.Replace(core.TopicValueBoundError(i, size).Text()),
+		names.Replace(core.TopicCapTopicsError(n, limit).Text()),
+		names.Replace(core.TopicCapValuesError(n, limit).Text()),
+		names.Replace(core.TopicCapStorageError(n, limit).Text()),
+	}
+}
+
+// TestTopicsDescribe_AddDescription pins what SR-14.6 requires of the add
+// operation's description.
+func TestTopicsDescribe_AddDescription(t *testing.T) {
+	desc := core.TopicAddDescription()
+	quoted := describeAddQuoted()
+
+	var quotedWrapped, allowedQuotes []string
+	for _, q := range quoted {
+		quotedWrapped = append(quotedWrapped, describeQuoted(q))
+		allowedQuotes = append(allowedQuotes, q)
+	}
+	rt := reflect.TypeOf(core.TopicAddResult{})
+	var keysQuoted []string
+	for f := 0; f < rt.NumField(); f++ {
+		tag, _, _ := strings.Cut(rt.Field(f).Tag.Get("json"), ",")
+		keysQuoted = append(keysQuoted, describeQuoted(tag))
+		allowedQuotes = append(allowedQuotes, tag)
+	}
+	outcomes := []string{core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent, core.TopicOutcomeDuplicateInCall}
+	var outcomesQuoted []string
+	for _, o := range outcomes {
+		outcomesQuoted = append(outcomesQuoted, describeQuoted(o))
+		allowedQuotes = append(allowedQuotes, o)
+	}
+
+	runDescribeCases(t, desc, []describeCase{
+		{"states what add does and that the first add creates the Topic", func(s string) error {
+			return describeContainsFold(s, "add values", "creates the Topic", "display key", "exact bytes")
+		}},
+		{"names parameters by MCP name in documented order", func(s string) error {
+			_, err := describeParamSegments(s, describeAddParams)
+			return err
+		}},
+		{"key is required", func(s string) error {
+			segs, err := describeParamSegments(s, describeAddParams)
+			if err != nil {
+				return err
+			}
+			return describeContainsFold(segs["key"], "required")
+		}},
+		{"values: at least one, an array of strings on MCP, a file on the CLI", func(s string) error {
+			segs, err := describeParamSegments(s, describeAddParams)
+			if err != nil {
+				return err
+			}
+			if err := describeContainsFold(segs["values"], "at least one", "array of strings"); err != nil {
+				return err
+			}
+			return describeContainsExact(segs["values"], "--values-file")
+		}},
+		{"owner rule: admin only, required of admin, no default", func(s string) error {
+			segs, err := describeParamSegments(s, describeAddParams)
+			if err != nil {
+				return err
+			}
+			return describeContainsFold(segs["owner"], "admin only", "required", "no default")
+		}},
+		{"intent has no default and no effect on the result", func(s string) error {
+			segs, err := describeParamSegments(s, describeAddParams)
+			if err != nil {
+				return err
+			}
+			return describeContainsFold(segs["intent"], "no default", "no effect")
+		}},
+		{"value input: exact bytes, file and standard input, U+0000 separators, dash-dash, 0-based positions", func(s string) error {
+			return describeContainsExact(s, "--values-file", "U+0000", "--", "0-based", "trailing")
+		}},
+		{"result keys in order", func(s string) error {
+			return describeInOrder(s, keysQuoted...)
+		}},
+		{"outcome words in order, from the constants", func(s string) error {
+			return describeInOrder(s, outcomesQuoted...)
+		}},
+		{"output forms: --json is the object, else created and a table", func(s string) error {
+			return describeContainsExact(s, "--json", "created: yes", "created: no", "POSITION", "OUTCOME")
+		}},
+		{"all or nothing", func(s string) error {
+			return describeContainsFold(s, "all or nothing", "stores nothing")
+		}},
+		{"refusals quoted verbatim from the catalogue, in tier order", func(s string) error {
+			return describeInOrder(s, quotedWrapped...)
+		}},
+		{"every quoted text is a catalogue text, a result key or an outcome", func(s string) error {
+			return describeQuotedTextsAllowed(s, allowedQuotes)
+		}},
+		{"names the per-call limit and the embedding bound figures", func(s string) error {
+			return describeContainsExact(s, "1048576-byte per-call limit", "8000-byte embedding bound")
+		}},
+		{"a staged add makes other writes wait, reads never", func(s string) error {
+			return describeContainsFold(s, "staged", "wait", "reads never wait")
+		}},
+		{"Topics are private to their owner", func(s string) error {
+			return describeContainsFold(s, "private to their owner")
+		}},
+		{"Topics are unrelated to topic_summary", func(s string) error {
+			return describeContainsFold(s, "unrelated", "topic_summary")
+		}},
+		{"example owners are the placeholder", describeExamplesArePlaceholder},
+	})
+}
+
 // TestTopicsDescribe_GroupHelp pins what SR-14.6 and the Subtask require
 // of the `recall topic` group help.
 func TestTopicsDescribe_GroupHelp(t *testing.T) {
@@ -336,6 +475,9 @@ func TestTopicsDescribe_GroupHelp(t *testing.T) {
 			return describeContainsFold(s, "unrelated", "topic_summary")
 		}},
 		{"example owners are the placeholder", describeExamplesArePlaceholder},
+		{"value-input guidance: exact text, file and standard input, U+0000, printf, dash-dash, --json", func(s string) error {
+			return describeContainsExact(s, "byte for byte", "--values-file", "U+0000", "printf", "after --", "--json")
+		}},
 	})
 }
 
@@ -347,6 +489,7 @@ func TestTopicsDescribe_ShortSummaries(t *testing.T) {
 	}{
 		{"group", core.TopicGroupShort},
 		{"usage", core.TopicUsageShort},
+		{"add", core.TopicAddShort},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if strings.TrimSpace(tc.text) == "" {

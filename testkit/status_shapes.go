@@ -1248,11 +1248,12 @@ var (
 )
 
 // StatusScopedKeys lists every key the caller-scoped work added to the
-// status (the caller and conversations blocks): none may appear in open
-// mode.
+// status (the caller and conversations blocks and the Topic block): none
+// may appear in open mode.
 var StatusScopedKeys = []string{
 	StatusFieldCaller,
 	StatusFieldConversations,
+	StatusFieldTopics,
 }
 
 // Caller and conversation table rendering (`recall status` without
@@ -1290,3 +1291,102 @@ var ConversationTableColumns = []string{
 	"CONVERSATION", "NAME", "KIND", "SNAPSHOT", "SNAPSHOT_ERROR", "COMPLETE",
 	"LAST_SNAPSHOT", "SNAPSHOT_AGE", "BACKFILL", "LAST_SYNC", "ERROR", "FETCHED", "STORED",
 }
+
+// The Topic block (SR-12, SR-17.3). The `topics` top-level field is set
+// by core's status scoping from the Topic caller classification, not from
+// the personas caller block: an accepted Topic owner (a personas-accepted
+// caller in a connector deployment, disabled mode and a missing
+// visibility.yaml included) carries the owner form, admin the admin form
+// (under a config error too), and open mode, a refused caller and an
+// undeclared caller carry none. An owner's block sits beside its caller
+// block even where that says not_recognized (visibility.yaml missing).
+// The spellings match the json tags on internal/availability's
+// TopicsOwnerStatus and TopicsAdminStatus (pinned by
+// status_serialization_test.go). Tests outside testkit name these keys
+// and the table lines only through these constants.
+const (
+	StatusFieldTopics = "topics"
+
+	TopicsFieldTopicsUsed       = "topics_used"
+	TopicsFieldValuesUsed       = "values_used"
+	TopicsFieldBytesUsed        = "bytes_used"
+	TopicsFieldNotYetSearchable = "not_yet_searchable"
+	TopicsFieldAwaitingReembed  = "awaiting_reembed"
+
+	TopicsFieldPending = "pending"
+	TopicsFieldFailed  = "failed"
+
+	// Table rendering (`recall status` without --json): one line, after
+	// the conversation rows (after the caller lines when there are none)
+	// and before the supervisor block, only when the block is present. The
+	// figures are plain decimals.
+	StatusTableTopicsOwnerFormat = "topics: %d Topics, %d values, %d bytes; not yet searchable %d; awaiting re-embedding %d"
+	StatusTableTopicsAdminFormat = "topics: pending %d, failed %d, awaiting re-embedding %d"
+
+	// StatusTableTopicsPrefix starts either line.
+	StatusTableTopicsPrefix = "topics: "
+)
+
+// TopicsStatusKeysOwner is an owner's Topic block, in SR-12's order. The
+// five figures are always present, zeros included.
+var TopicsStatusKeysOwner = []string{
+	TopicsFieldTopicsUsed,
+	TopicsFieldValuesUsed,
+	TopicsFieldBytesUsed,
+	TopicsFieldNotYetSearchable,
+	TopicsFieldAwaitingReembed,
+}
+
+// TopicsStatusKeysAdmin is admin's Topic block, in SR-12's order. It has
+// no `reembed_phase` key (Epic 16 adds it) and never carries an owner key.
+var TopicsStatusKeysAdmin = []string{
+	TopicsFieldPending,
+	TopicsFieldFailed,
+	TopicsFieldAwaitingReembed,
+}
+
+// Per-tier top-level key sets that carry the Topic block, each composed
+// from the sets above with StatusKeysWith, for a deployment with no
+// enabled instance, no upgrade and no supervisor state (compose the rest
+// as before). "Owner" is an accepted Topic owner, "rows" means at least
+// one included conversation the caller may see. The refused, undeclared
+// and open-mode sets above carry no block and are unchanged.
+var (
+	// StatusTopLevelKeysOwner is an enforced-mode owner that sees at
+	// least one conversation; StatusTopLevelKeysOwnerNoRows one that sees
+	// none.
+	StatusTopLevelKeysOwner       = StatusKeysWith(StatusTopLevelKeysAccepted, StatusFieldTopics)
+	StatusTopLevelKeysOwnerNoRows = StatusKeysWith(StatusTopLevelKeysEveryCaller, StatusFieldTopics)
+
+	// StatusTopLevelKeysAdminTopics is enforced-mode admin with at least
+	// one included conversation.
+	StatusTopLevelKeysAdminTopics = StatusKeysWith(StatusTopLevelKeysAdmin, StatusFieldTopics)
+
+	// StatusTopLevelKeysDisabledOwner and StatusTopLevelKeysDisabledAdmin
+	// are a disabled-mode owner's and admin's sets with at least one
+	// included conversation (every disabled-mode caller sees every row);
+	// the NoRows forms with none. A disabled-mode refused caller sees the
+	// rows but carries no block (StatusTopLevelKeysDisabledRows).
+	StatusTopLevelKeysDisabledOwner       = StatusKeysWith(StatusTopLevelKeysDisabledRows, StatusFieldTopics)
+	StatusTopLevelKeysDisabledOwnerNoRows = StatusKeysWith(StatusTopLevelKeysDisabledEveryCaller, StatusFieldTopics)
+	StatusTopLevelKeysDisabledAdmin       = StatusKeysWith(StatusTopLevelKeysDisabledRows, StatusFieldTopics)
+	StatusTopLevelKeysDisabledAdminNoRows = StatusKeysWith(StatusTopLevelKeysDisabledEveryCaller, StatusFieldTopics)
+
+	// StatusTopLevelKeysVisibilityConfigMissingOwner is an owner's set
+	// with visibility.yaml missing: no rows, and its caller block says
+	// not_recognized beside the Topic block. Admin's set adds rows
+	// (StatusTopLevelKeysVisibilityConfigMissingAdmin) or has none
+	// (StatusTopLevelKeysVisibilityConfigMissingAdminNoRows).
+	StatusTopLevelKeysVisibilityConfigMissingOwner       = StatusKeysWith(StatusTopLevelKeysVisibilityConfigMissingCaller, StatusFieldTopics)
+	StatusTopLevelKeysVisibilityConfigMissingAdmin       = StatusKeysWith(StatusTopLevelKeysVisibilityConfigMissingCaller, StatusFieldConversations, StatusFieldTopics)
+	StatusTopLevelKeysVisibilityConfigMissingAdminNoRows = StatusKeysWith(StatusTopLevelKeysVisibilityConfigMissingCaller, StatusFieldTopics)
+
+	// StatusTopLevelKeysConfigProblemAdminTopics is admin's set under a
+	// config error with at least one included conversation, and the
+	// NoRows form with none. Admin under a config error carries the block
+	// because SR-1.1's config-error row admits admin, a small extension
+	// of SR-17.3's tier list. No other caller carries it under a config
+	// error (StatusTopLevelKeysConfigProblemCaller).
+	StatusTopLevelKeysConfigProblemAdminTopics       = StatusKeysWith(StatusTopLevelKeysConfigProblemCaller, StatusFieldConversations, StatusFieldTopics)
+	StatusTopLevelKeysConfigProblemAdminTopicsNoRows = StatusKeysWith(StatusTopLevelKeysConfigProblemCaller, StatusFieldTopics)
+)

@@ -46,6 +46,19 @@ package core_test
 //     return only their own tiers, and a refused or zero pending target
 //     fails closed.
 //   - TestTopicsIdentity_RefusalIsOneTextForEveryCause: SR-1.2.
+//   - TestTopicsIdentity_AddByDeploymentStateAndRoster: Epic 6b, add joins
+//     the matrix: the same states x roster x forms, over unseeded
+//     fixtures, with an add as the probe (an owner writes its own record,
+//     admin with `owner` each seed owner's, anything else is refused and
+//     writes nothing, and no add changes a non-target owner's usage).
+//   - TestTopicsIdentity_ReadByDeploymentStateAndRoster: Epic 7, get, list
+//     and owners join the matrix, over fixtures seeded through core (an owner
+//     reads its own Topics and is refused owners; admin reads each owner's and
+//     lists the owners; anything else gets the tier-3 refusal on all three).
+//   - TestTopicsIdentity_ReadSettingsChangeNoOutcome: II-3 for the reads.
+//
+// The II-3 variants are shared (iiThreeVariantsTI), as is assertReadRefusedTE
+// from topics_errors_test.go.
 //
 // Not here: the catalogue texts, the tier table and pairs, and no-echo
 // of `owner` and `intent` (topics_errors_test.go); the usage result's
@@ -356,36 +369,32 @@ func TestTopicsIdentity_DeploymentStateByRoster(t *testing.T) {
 // II-3: message-visibility settings change no outcome
 // ---------------------------------------------------------------------------
 
-// TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome: for bot A
-// and the human, with human_callers fixed (listing the human), varying
-// grants, denies, membership_max_age, enforce and the memberships
-// themselves (fresh, stale, and changed by a cycle) leaves each caller
-// reading exactly its own figures on both forms, byte for byte the same
-// result under every variant (Resolution 1, PRD II-3).
-func TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome(t *testing.T) {
-	assertSeedsDistinctTI(t)
-	secrets := topicSecretsTI(t)
-	fx := loadTopicFixtureTI(t, secrets, true)
-	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+// iiThreeCallersTI are the callers of the II-3 rows: bot A and the human, each
+// with its fixture owner.
+var iiThreeCallersTI = []struct {
+	name   string
+	native string
+	owner  string
+}{
+	{"bot A", testkit.JSONLBotOne, testkit.TopicUsageBotOne.Owner},
+	{"human", testkit.JSONLHuman, testkit.TopicUsageHuman.Owner},
+}
+
+// iiThreeVariantTI is one message-visibility setting of the II-3 rows: a
+// visibility.yaml with human_callers fixed, read at a fresh or stale clock.
+type iiThreeVariantTI struct {
+	name  string
+	spec  func(native string) testkit.VisibilitySpec
+	clock core.Clock
+}
+
+// iiThreeVariantsTI are the II-3 variants over fx (defaults, a grant, denies,
+// membership_max_age, enforce, stale memberships) and the base spec they
+// vary (only human_callers set).
+func iiThreeVariantsTI(fx *topicFixtureTI) ([]iiThreeVariantTI, func(string) testkit.VisibilitySpec) {
 	fresh := fx.h.JSONL.Clock
 	stale := testkit.NewTestClock(fresh.Now().Add(testkit.RosterStaleAfter))
 	humanID := testkit.JSONLPosterID(testkit.JSONLHuman)
-
-	callers := []struct {
-		name   string
-		native string
-		owner  string
-	}{
-		{"bot A", testkit.JSONLBotOne, testkit.TopicUsageBotOne.Owner},
-		{"human", testkit.JSONLHuman, testkit.TopicUsageHuman.Owner},
-	}
-	// variants: each a visibility.yaml with human_callers fixed, read at
-	// a fresh or stale clock.
-	type variantTI struct {
-		name  string
-		spec  func(native string) testkit.VisibilitySpec
-		clock core.Clock
-	}
 	base := func(string) testkit.VisibilitySpec { return testkit.VisibilitySpec{HumanCallers: []string{humanID}} }
 	with := func(mod func(native string, s *testkit.VisibilitySpec)) func(string) testkit.VisibilitySpec {
 		return func(native string) testkit.VisibilitySpec {
@@ -394,7 +403,7 @@ func TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome(t *testing.T) {
 			return s
 		}
 	}
-	variants := []variantTI{
+	return []iiThreeVariantTI{
 		{"defaults, fresh memberships", base, fresh},
 		{"defaults, stale memberships", base, stale},
 		{"a grant", with(func(n string, s *testkit.VisibilitySpec) {
@@ -412,7 +421,22 @@ func TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome(t *testing.T) {
 		}), stale},
 		{"enforce: true", with(func(_ string, s *testkit.VisibilitySpec) { s.Enforce = testkit.JSONLBool(true) }), fresh},
 		{"enforce: false", with(func(_ string, s *testkit.VisibilitySpec) { s.Enforce = testkit.JSONLBool(false) }), fresh},
-	}
+	}, base
+}
+
+// TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome: for bot A
+// and the human, with human_callers fixed (listing the human), varying
+// grants, denies, membership_max_age, enforce and the memberships
+// themselves (fresh, stale, and changed by a cycle) leaves each caller
+// reading exactly its own figures on both forms, byte for byte the same
+// result under every variant (Resolution 1, PRD II-3).
+func TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome(t *testing.T) {
+	assertSeedsDistinctTI(t)
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, true)
+	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+	callers := iiThreeCallersTI
+	variants, base := iiThreeVariantsTI(fx)
 
 	ctx := context.Background()
 	for _, c := range callers {
@@ -837,5 +861,468 @@ func TestTopicsIdentity_RefusalIsOneTextForEveryCause(t *testing.T) {
 		if strings.Contains(lower, "admin") || strings.Contains(lower, "owner") {
 			t.Errorf("the refusal %q mentions admin or an owner", text)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Add joins the matrix (Epic 6b)
+// ---------------------------------------------------------------------------
+
+// addIdentityTI is the add matrix's state: the next fresh value index, so no
+// call ever meets a value an earlier call stored.
+type addIdentityTI struct {
+	next int
+}
+
+// freshTI is the next distinct value.
+func (m *addIdentityTI) freshTI() []byte {
+	v := addValueTO(m.next)
+	m.next++
+	return v
+}
+
+// usageSnapshotTI is the usage of every seed owner and extra, on fx's store.
+func usageSnapshotTI(t *testing.T, fx *topicFixtureTI, extra ...string) map[string]store.TopicUsage {
+	t.Helper()
+	out := map[string]store.TopicUsage{}
+	owners := extra
+	for _, s := range testkit.TopicUsageSeeds {
+		owners = append(owners, s.Owner)
+	}
+	for _, o := range owners {
+		u, err := fx.h.Store.TopicUsage(context.Background(), o)
+		if err != nil {
+			t.Fatalf("TopicUsage: %v", err)
+		}
+		out[o] = u
+	}
+	return out
+}
+
+// topicRowCountsTI is how many owner records and Topic rows fx's database
+// holds, of any state.
+type topicRowCountsTI struct{ owners, topics int }
+
+func readTopicRowCountsTI(t *testing.T, fx *topicFixtureTI) topicRowCountsTI {
+	t.Helper()
+	var c topicRowCountsTI
+	db := fx.h.Store.DB()
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM topic_owners`).Scan(&c.owners); err != nil {
+		t.Fatalf("count owner records: %v", err)
+	}
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM topics`).Scan(&c.topics); err != nil {
+		t.Fatalf("count Topic rows: %v", err)
+	}
+	return c
+}
+
+// checkAddExpectationTI runs entry e's add on form f and checks it against
+// exp, the way checkExpectationTI checks usage: an owner adds to its own
+// record, admin with `owner` to each seed owner's, anything else gets
+// exactly the tier-3 refusal; and in every case no other owner's usage
+// changes (an add that reached another owner's record would show).
+func (m *addIdentityTI) checkAddExpectationTI(t *testing.T, fx *topicFixtureTI, f addFormTO, d core.Deployment, e testkit.CallerRosterEntry, exp testkit.TopicExpectation) {
+	t.Helper()
+	ctx := context.Background()
+	decl := fx.secrets.declareCV(e)
+	before := usageSnapshotTI(t, fx, exp.Owner)
+	// assertOnly checks that the owners named grew by exactly one value and
+	// every other owner's usage is as it was.
+	assertOnly := func(what string, grew ...string) {
+		t.Helper()
+		after := usageSnapshotTI(t, fx, exp.Owner)
+		for o, b := range before {
+			if slices.Contains(grew, o) {
+				if after[o].ValuesUsed != b.ValuesUsed+1 || after[o].BytesUsed <= b.BytesUsed {
+					t.Errorf("%s: usage of the target %+v -> %+v, want one more value", what, b, after[o])
+				}
+			} else if after[o] != b {
+				t.Errorf("%s: usage of a non-target owner %+v -> %+v, want unchanged", what, b, after[o])
+			}
+		}
+		before = after
+	}
+	addAs := func(owner string, supplied bool) {
+		t.Helper()
+		req := testkit.CoreTopicAddRequest(decl, testkit.TopicKeyPlaceholder, m.freshTI())
+		req.Owner, req.OwnerSupplied = owner, supplied
+		res, err := f.add(ctx, fx, d, req)
+		if err != nil {
+			t.Errorf("add as %s: %v, want it accepted", e.Name, err)
+			return
+		}
+		if !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
+			t.Errorf("add as %s: outcomes %v, want one %s", e.Name, res.Outcomes, core.TopicOutcomeAdded)
+		}
+		target := owner
+		if !supplied {
+			target = exp.Owner
+		}
+		assertOnly("add as "+e.Name, target)
+	}
+	switch exp.Outcome {
+	case testkit.TopicOwner:
+		addAs("", false)
+	case testkit.TopicAdmin:
+		for _, seed := range testkit.TopicUsageSeeds {
+			addAs(seed.Owner, true)
+		}
+	case testkit.TopicRefused:
+		if exp.Refusal != core.ErrTopicCallerIdentityRequired.Error() {
+			t.Fatalf("premise: the roster's refusal text is not the core tier-3 constant")
+		}
+		var submitted []string
+		if e.Declares == testkit.RosterDeclaresPoster {
+			submitted = []string{e.Poster}
+		}
+		req := testkit.CoreTopicAddRequest(decl, testkit.TopicKeyPlaceholder, m.freshTI())
+		rowsBefore := readTopicRowCountsTI(t, fx)
+		res, err := f.add(ctx, fx, d, req)
+		assertAddErrorTO(t, "refused add", res, err, core.ErrTopicCallerIdentityRequired, submitted, fx.secrets.admin, fx.secrets.wrong)
+		assertOnly("refused add")
+		// Refused means nothing written for anyone: no owner record and no
+		// Topic row appears (usage alone would read an unwritten owner as zeros).
+		if after := readTopicRowCountsTI(t, fx); after != rowsBefore {
+			t.Errorf("refused add: owner records and Topic rows %+v -> %+v, want unchanged", rowsBefore, after)
+		}
+	default:
+		t.Fatalf("unknown Topic outcome %v", exp.Outcome)
+	}
+}
+
+// TestTopicsIdentity_AddByDeploymentStateAndRoster: add joins the identity
+// matrix. Every SR-1.1 deployment state x every roster entry x both forms
+// matches the roster's computed Topic expectation, as usage does: an owner
+// adds to its own record, admin with `owner` to each seed owner's, anything
+// else gets exactly the tier-3 refusal and writes nothing; and no add changes
+// any owner's usage but its target's. The fixtures are unseeded (an owner
+// with seeded usage has no value indexes, which an add needs). Rows run in
+// sequence, as the usage matrix's do.
+func TestTopicsIdentity_AddByDeploymentStateAndRoster(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := &topicFixtureTI{h: testkit.Load(t), secrets: secrets}
+	testkit.RecordTopicTx(t, fx.h.Store)
+	testkit.RecordTopicTx(t, open.h.Store)
+	// The state-directory form's handles are its own: their transactions come
+	// from the log file.
+	testkit.LogTopicTxToFile(t)
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+	m := &addIdentityTI{}
+
+	for _, s := range testkit.TopicDeploymentStates {
+		for _, e := range entries {
+			sfx, d := fx.stateTI(t, s, e, open)
+			exp := e.TopicExpectation(s)
+			for _, f := range addFormsTO {
+				if f.name == addFormsTO[1].name && s == testkit.TopicStateUnresolved {
+					continue // the CLI always resolves its deployment
+				}
+				t.Run(s.String()+"/"+e.Name+"/"+f.name, func(t *testing.T) {
+					m.checkAddExpectationTI(t, sfx, f, d, e, exp)
+				})
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Epic 7: get, list and owners join the matrix
+// ---------------------------------------------------------------------------
+
+// readSeedTI is what one seed owner holds in the read matrix: its Topics'
+// keys in read order and each Topic's values in call order. Every owner's
+// keys and values differ from every other's, so a read of another owner's
+// data shows.
+type readSeedTI struct {
+	owner  string
+	keys   []string
+	values [][][]byte
+}
+
+// seedReadsTI seeds every seed owner's Topics through core, as admin on d,
+// and returns what each holds, in bytewise owner order.
+func seedReadsTI(t *testing.T, fx *topicFixtureTI, d core.Deployment) []readSeedTI {
+	t.Helper()
+	next := 0
+	var out []readSeedTI
+	for i, sd := range testkit.TopicUsageSeeds {
+		rs := readSeedTI{owner: sd.Owner, keys: testkit.TopicAddKeys(i + 1)}
+		var seeds []testkit.TopicCoreSeed
+		for j, key := range rs.keys {
+			var vals [][]byte
+			for range j + 1 {
+				vals = append(vals, testkit.TopicAddValueOfSize(next, testkit.TopicStoreValueMinSize))
+				next++
+			}
+			rs.values = append(rs.values, vals)
+			seeds = append(seeds, testkit.TopicCoreSeed{Key: key, Values: vals})
+		}
+		testkit.SeedTopicsThroughCore(t, fx.h.Store, d, fx.secrets.admin.Reveal(), sd.Owner, seeds)
+		out = append(out, rs)
+	}
+	slices.SortFunc(out, func(a, b readSeedTI) int { return strings.Compare(a.owner, b.owner) })
+	return out
+}
+
+// readSeedOfTI is the seed of owner.
+func readSeedOfTI(t *testing.T, seeds []readSeedTI, owner string) readSeedTI {
+	t.Helper()
+	for _, s := range seeds {
+		if s.owner == owner {
+			return s
+		}
+	}
+	t.Fatalf("premise: no seed for the owner %q", owner)
+	return readSeedTI{}
+}
+
+// readTI makes the read op ("get", "list" or "owners") on form f as decl,
+// with `owner` when supplied and `key` for get.
+func readTI(f topicFormTI, fx *topicFixtureTI, d core.Deployment, op string, decl core.CallerDeclaration, owner string, supplied bool, key string) (core.TopicResult, error) {
+	ctx := context.Background()
+	common := core.TopicRequest{Caller: decl, Owner: owner, OwnerSupplied: supplied}
+	opt := core.WithTopicDeployment(d)
+	switch op {
+	case "get":
+		req := core.TopicGetRequest{TopicRequest: common, Key: key, KeySupplied: true}
+		if f.stateDir {
+			return core.TopicGetStateDir(ctx, fx.h.StateDir, req, opt)
+		}
+		return core.TopicGet(ctx, fx.h.Store, req, opt)
+	case "list":
+		req := core.TopicListRequest{TopicRequest: common}
+		if f.stateDir {
+			return core.TopicListStateDir(ctx, fx.h.StateDir, req, opt)
+		}
+		return core.TopicList(ctx, fx.h.Store, req, opt)
+	default:
+		req := core.TopicOwnersRequest{TopicRequest: common}
+		if f.stateDir {
+			return core.TopicOwnersStateDir(ctx, fx.h.StateDir, req, opt)
+		}
+		return core.TopicOwners(ctx, fx.h.Store, req, opt)
+	}
+}
+
+// checkOwnReadsTI: get of each of s's keys returns exactly that Topic's
+// values, list returns exactly s's Topics with their value counts and the
+// usage read of the same caller, each as one final page.
+func checkOwnReadsTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.Deployment, decl core.CallerDeclaration, s readSeedTI, owner string, supplied bool) {
+	t.Helper()
+	for j, key := range s.keys {
+		res, err := readTI(f, fx, d, "get", decl, owner, supplied, key)
+		g, _ := res.(core.TopicGetResult)
+		var got, want []string
+		for _, v := range g.Results {
+			got = append(got, v.Value)
+		}
+		for _, v := range s.values[j] {
+			want = append(want, string(v))
+		}
+		if err != nil || !g.Found || g.DisplayKey != key || !slices.Equal(got, want) || g.HasMore || g.MoreBeyondBudget || g.Cursor != "" {
+			t.Errorf("get of %s's Topic %d = (%+v, %v), want its %d values as one final page", s.owner, j, g, err, len(want))
+		}
+	}
+	res, err := readTI(f, fx, d, "list", decl, owner, supplied, "")
+	l, _ := res.(core.TopicListResult)
+	usage, uerr := f.usage(context.Background(), fx, d, core.TopicRequest{Caller: decl, Owner: owner, OwnerSupplied: supplied})
+	if err != nil || uerr != nil || len(l.Results) != len(s.keys) || l.HasMore || l.MoreBeyondBudget || l.Cursor != "" || l.Usage != usage {
+		t.Errorf("list of %s = (%+v, %v), want %d Topics as one final page with usage %+v (%v)", s.owner, l, err, len(s.keys), usage, uerr)
+		return
+	}
+	for j, r := range l.Results {
+		if r.DisplayKey != s.keys[j] || r.Values != int64(len(s.values[j])) {
+			t.Errorf("list of %s: row %d = %+v, want key %q with %d values", s.owner, j, r, s.keys[j], len(s.values[j]))
+		}
+	}
+}
+
+// checkNothingReadsTI: an owner holding no Topic reads nothing: a key other
+// owners hold is not found, and its list is empty.
+func checkNothingReadsTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.Deployment, decl core.CallerDeclaration, othersKey string) {
+	t.Helper()
+	res, err := readTI(f, fx, d, "get", decl, "", false, othersKey)
+	if g, _ := res.(core.TopicGetResult); err != nil || g.Found || len(g.Results) != 0 || g.HasMore || g.Cursor != "" {
+		t.Errorf("get of a key only others hold = (%+v, %v), want not found", g, err)
+	}
+	res, err = readTI(f, fx, d, "list", decl, "", false, "")
+	if l, _ := res.(core.TopicListResult); err != nil || len(l.Results) != 0 || l.HasMore || l.Cursor != "" || l.Usage.TopicsUsed != 0 {
+		t.Errorf("list of an owner holding nothing = (%+v, %v), want empty", l, err)
+	}
+}
+
+// checkOwnersTI: owners, as admin, returns every seed owner once in bytewise
+// order, each with the figures of its own usage read.
+func checkOwnersTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.Deployment, decl core.CallerDeclaration, seeds []readSeedTI) {
+	t.Helper()
+	res, err := readTI(f, fx, d, "owners", decl, "", false, "")
+	o, _ := res.(core.TopicOwnersResult)
+	if err != nil || len(o.Results) != len(seeds) || o.HasMore || o.MoreBeyondBudget || o.Cursor != "" {
+		t.Errorf("owners = (%+v, %v), want %d owners as one final page", o, err, len(seeds))
+		return
+	}
+	for i, s := range seeds {
+		u, uerr := f.usage(context.Background(), fx, d, core.TopicRequest{Caller: decl, Owner: s.owner, OwnerSupplied: true})
+		want := core.TopicOwnerRow{Owner: s.owner, Topics: u.TopicsUsed, ValuesUsed: u.ValuesUsed, BytesUsed: u.BytesUsed}
+		if uerr != nil || o.Results[i] != want || want.Topics != int64(len(s.keys)) {
+			t.Errorf("owners row %d = %+v, want %+v (usage err %v, %d Topics seeded)", i, o.Results[i], want, uerr, len(s.keys))
+		}
+	}
+}
+
+// checkReadExpectationTI runs entry e's three reads on form f and checks
+// them against exp, the way checkExpectationTI checks usage: an owner reads
+// its own Topics and is refused owners as a non-admin; admin reads each seed
+// owner's with `owner` and lists the owners; anything else gets exactly the
+// tier-3 refusal on all three.
+func checkReadExpectationTI(t *testing.T, fx *topicFixtureTI, seeds []readSeedTI, f topicFormTI, d core.Deployment, e testkit.CallerRosterEntry, exp testkit.TopicExpectation) {
+	t.Helper()
+	decl := fx.secrets.declareCV(e)
+	switch exp.Outcome {
+	case testkit.TopicOwner:
+		if i := slices.IndexFunc(seeds, func(s readSeedTI) bool { return s.owner == exp.Owner }); i >= 0 {
+			checkOwnReadsTI(t, fx, f, d, decl, seeds[i], "", false)
+		} else {
+			checkNothingReadsTI(t, fx, f, d, decl, seeds[0].keys[0])
+		}
+		res, err := readTI(f, fx, d, "owners", decl, "", false, "")
+		assertReadRefusedTE(t, "owners as an owner", res, err, core.ErrTopicAdminCallerRequired, nil, fx.secrets.admin, fx.secrets.wrong)
+	case testkit.TopicAdmin:
+		for _, s := range seeds {
+			checkOwnReadsTI(t, fx, f, d, decl, s, s.owner, true)
+		}
+		checkOwnersTI(t, fx, f, d, decl, seeds)
+	case testkit.TopicRefused:
+		if exp.Refusal != core.ErrTopicCallerIdentityRequired.Error() {
+			t.Fatalf("premise: the roster's refusal text is not the core tier-3 constant")
+		}
+		var submitted []string
+		if e.Declares == testkit.RosterDeclaresPoster {
+			submitted = []string{e.Poster}
+		}
+		for _, op := range []string{"get", "list", "owners"} {
+			res, err := readTI(f, fx, d, op, decl, "", false, seeds[0].keys[0])
+			assertReadRefusedTE(t, "refused "+op, res, err, core.ErrTopicCallerIdentityRequired, submitted, fx.secrets.admin, fx.secrets.wrong)
+		}
+	default:
+		t.Fatalf("unknown Topic outcome %v", exp.Outcome)
+	}
+}
+
+// TestTopicsIdentity_ReadByDeploymentStateAndRoster: get, list and owners
+// join the identity matrix. Every SR-1.1 deployment state x every roster
+// entry x both forms matches the roster's computed Topic expectation: an
+// owner reads its own Topics through get and list (never another owner's) and
+// gets `admin caller required` on owners; admin with `owner` reads each seed
+// owner's and lists every owner; anything else gets exactly the tier-3
+// refusal on all three operations, byte for byte the same text in every
+// state and for every cause. Rows run in sequence, as the usage matrix's do.
+func TestTopicsIdentity_ReadByDeploymentStateAndRoster(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := &topicFixtureTI{h: testkit.Load(t), secrets: secrets}
+	seeds := seedReadsTI(t, fx, fx.enforcedTI(t))
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+
+	for _, s := range testkit.TopicDeploymentStates {
+		for _, e := range entries {
+			sfx, d := fx.stateTI(t, s, e, open)
+			exp := e.TopicExpectation(s)
+			for _, f := range topicFormsTI {
+				if f.stateDir && s == testkit.TopicStateUnresolved {
+					continue // the CLI always resolves its deployment
+				}
+				t.Run(s.String()+"/"+e.Name+"/"+f.name, func(t *testing.T) {
+					checkReadExpectationTI(t, sfx, seeds, f, d, e, exp)
+				})
+			}
+		}
+	}
+}
+
+// readSnapshotTI is the bytes of every read caller decl (holding s) makes: its
+// Topics' get results and its list result as the encoder writes them, and the
+// text its owners call is refused with.
+func readSnapshotTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.Deployment, decl core.CallerDeclaration, s readSeedTI) string {
+	t.Helper()
+	var b strings.Builder
+	write := func(op, key string) {
+		res, err := readTI(f, fx, d, op, decl, "", false, key)
+		if err != nil {
+			b.WriteString(err.Error() + "\n")
+			return
+		}
+		enc, encErr := core.EncodeTopicResult(res)
+		if encErr != nil {
+			t.Fatalf("EncodeTopicResult: %v", encErr)
+		}
+		b.Write(enc)
+	}
+	for _, key := range s.keys {
+		write("get", key)
+	}
+	write("list", "")
+	write("owners", "")
+	return b.String()
+}
+
+// TestTopicsIdentity_ReadSettingsChangeNoOutcome: II-3 for the reads. For bot A
+// and the human, with human_callers fixed (listing the human), varying
+// grants, denies, membership_max_age, enforce and the memberships themselves
+// (fresh, stale, and changed by a cycle) changes no get, list or owners
+// result or refusal: each caller reads exactly its own Topics and is refused
+// owners, on both forms, and the bytes of every result and refusal equal the
+// first variant's.
+func TestTopicsIdentity_ReadSettingsChangeNoOutcome(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+	seeds := seedReadsTI(t, fx, fx.enforcedTI(t))
+	variants, base := iiThreeVariantsTI(fx)
+
+	for _, c := range iiThreeCallersTI {
+		seed := readSeedOfTI(t, seeds, c.owner)
+		decl := core.DeclareCaller(c.owner)
+		var first string
+		check := func(t *testing.T, what string, d core.Deployment) {
+			t.Helper()
+			for _, f := range topicFormsTI {
+				checkOwnReadsTI(t, fx, f, d, decl, seed, "", false)
+				res, err := readTI(f, fx, d, "owners", decl, "", false, "")
+				assertReadRefusedTE(t, what+"/"+f.name+" owners", res, err, core.ErrTopicAdminCallerRequired, nil, fx.secrets.admin, fx.secrets.wrong)
+				got := readSnapshotTI(t, fx, f, d, decl, seed)
+				if first == "" {
+					first = got
+				} else if got != first {
+					t.Errorf("%s/%s: the reads' bytes differ from the first variant's", what, f.name)
+				}
+			}
+		}
+		for _, v := range variants {
+			t.Run(c.name+"/"+v.name, func(t *testing.T) {
+				d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-read-"+v.name, v.spec(c.native)), v.clock)
+				if d.Kind != core.DeploymentConnector || d.VisibilityConfigMissing {
+					t.Fatalf("premise: resolved to %q (missing %v)", d.Kind, d.VisibilityConfigMissing)
+				}
+				check(t, v.name, d)
+			})
+		}
+	}
+
+	// The memberships themselves change: bot A leaves channel one in a new
+	// cycle. Last, since it changes the fixture.
+	if len(testkit.JSONLScriptLeave.Records) == 0 {
+		t.Fatalf("premise: the leave script is empty")
+	}
+	fx.h.JSONL.AppendScript(t, testkit.JSONLScriptLeave)
+	fx.h.JSONL.Cycle(t)
+	for _, c := range iiThreeCallersTI {
+		t.Run(c.name+"/after a membership change", func(t *testing.T) {
+			d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-read-after-leave", base(c.native)), fx.h.JSONL.Clock)
+			for _, f := range topicFormsTI {
+				checkOwnReadsTI(t, fx, f, d, core.DeclareCaller(c.owner), readSeedOfTI(t, seeds, c.owner), "", false)
+			}
+		})
 	}
 }

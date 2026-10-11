@@ -16,11 +16,15 @@ package testkit
 // record alone: no Topic, key or value rows, and it bypasses the owner's
 // lexical-index creation (SR-2.2), which only the store's own owner
 // creation does. A seeded owner therefore holds counters no Topic
-// backs; every other seeding need goes through the store's test-only
-// seeding entry point. Converging this seed onto that entry point is
-// Epic 6b's; until then SeedTopicUsage creates an owner record without
-// its two per-owner indexes, so it must never share an owner with
-// store.TestOnlySeedTopicValues.
+// backs; every other seeding need goes through SeedTopicsThroughCore
+// (topic_add_fixture.go) or the store's test-only seeding entry point. This
+// seed is not converged onto core add: it writes figures no real Topics
+// back (the named sets are not what any key and value list would total), it
+// takes a bare database handle where core add needs a store, a deployment
+// and the admin secret, and acceptance tests call it into a served
+// deployment that holds none of those. SeedTopicUsage therefore creates an
+// owner record without its two per-owner indexes, so it must never share an
+// owner with store.TestOnlySeedTopicValues or core add.
 //
 // # Figures
 //

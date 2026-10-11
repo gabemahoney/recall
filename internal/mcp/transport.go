@@ -521,9 +521,14 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	// and CheckRequestSize enforces MaxRequestBytes in front of it, so an
 	// oversized body gets the JSON-RPC 413, never the SDK's plain-text
 	// one (see the file comment's "Request size").
-	handler := CheckRequestSize(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server {
+	//
+	// trackRequestEnd is outermost, so it strips a client's RequestEndHeader
+	// before anything else reads the request and gives each POST its token;
+	// the Topic write handlers use it to cancel a call whose POST ended
+	// (see requestend.go).
+	handler := trackRequestEnd(CheckRequestSize(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server {
 		return s.sdk
-	}, &sdk.StreamableHTTPOptions{MaxRequestBodyBytes: -1}))
+	}, &sdk.StreamableHTTPOptions{MaxRequestBodyBytes: -1})))
 	hs := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: DefaultReadHeaderTimeout,

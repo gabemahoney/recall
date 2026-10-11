@@ -1,81 +1,47 @@
 package store
 
 // The Topic owner write lease (SR-8.3, SR-2.3, SR-17.3; Resolution 53;
-// migration 015). Design: this comment.
+// migration 015). Design: docs/architecture/topics.md, "Staged writes and the
+// owner lease" (the four steps, renewal, waiting, abandonment and the clock
+// rules); this comment holds the code-level facts.
 //
-// # What the lease is for
+// The owner record (topic_owners) holds at most one holder, a stage
+// (topic_stages, whose ids are never reused) and the expiry of the holder's
+// claim. Every statement here applies one owner's internal number, so no
+// write reads or waits for another owner's lease. The staged add built on
+// these primitives is in topic_add.go and runs in core
+// (internal/core/topics_staged.go), which owns the renewal routine.
 //
-// A staged write (a write too big for one transaction) runs in four steps:
-// it takes the owner's lease and records its stage, it checks and stages its
-// work in batches, it publishes in one visible commit, and it releases. The
-// lease makes one owner's staged writes serial: the owner record
-// (topic_owners) holds at most one holder, a stage (topic_stages, whose ids
-// are never reused), and the expiry of the holder's claim. Leases are per
-// owner. No write waits for another owner's lease: every statement here
-// applies one owner's internal number in the statement itself, and none
-// reads another owner's lease. A taker that finds its own owner's lease held
-// gets ErrTopicLeaseHeld at once and its caller waits (re-reading the lease
-// with ReadTopicLease in a read snapshot, never holding the write lock);
-// the waiting loop and the staged-write flow built on these primitives are
-// elsewhere, as is serve's expired-lease sweep.
+// Waiting: a write checks the lease inside its own transaction
+// (checkTopicLease; TakeTopicLease for a staged write) and, on an unexpired
+// lease of another stage, rolls back with ErrTopicLeaseHeld. RetryTopicWrite
+// is the one waiting mechanism, used by every Topic write of an owner: it
+// reads the lease in read snapshots (ReadTopicLease), sleeps
+// TopicLeasePollInterval while it is held, and runs the write again; only the
+// context ends the wait. The sleep is Store.sleep and expiry is judged on
+// Store.now, the store's sleep and Clock seams.
 //
-// # Take, renewal, confirmation and release
+// The primitives: TakeTopicLease (TopicTxLease, spaced) abandons an expired
+// lease, returns ErrTopicLeaseHeld while another stage holds one, and
+// otherwise records a staging stage, makes it the holder and returns the
+// TopicLease token. RenewTopicLease (TopicTxRenewal, spaced) confirms and
+// extends the expiry to one period after now, at TopicLeaseRenewalInterval
+// (a third of the period). Each holder transaction confirms the lease and the
+// stage first (confirmTopicLease, or confirmAndRenewTopicLease for staging
+// and publish) and gets ErrTopicLeaseLost otherwise. ReleaseTopicLease
+// (TopicTxRelease, not spaced) abandons the caller's own stage like an
+// expired lease and is harmless when the lease was lost or the stage
+// published. abandonTopicLease, shared by take, check and release, records the
+// stage abandoned, deletes the key rows of a still-staged Topic an add created
+// (recording it deleted) and clears the lease; the stage's value and index
+// rows stay, without effect (never live, never counted). A publish clears the lease inside its own commit
+// (clearTopicLease). checkTopicLease reports TopicLeaseFree, TopicLeaseHeld
+// or TopicLeaseAbandoned and is not a transaction of its own or spaced.
 //
-// TakeTopicLease is one small batch transaction (TopicTxLease, spaced): it
-// gets or creates the owner (with its indexes), abandons an expired lease it
-// finds, returns ErrTopicLeaseHeld while another stage holds an unexpired
-// one, and otherwise records a new stage as staging, makes it the holder and
-// sets the expiry one lease period after now. It returns a TopicLease, the
-// holder token naming the stage. RenewTopicLease is a batch transaction
-// (TopicTxRenewal, spaced) that confirms the lease and extends the expiry to
-// one period after now; the renewal loop runs at TopicLeaseRenewalInterval,
-// a third of the period. Each holder transaction first confirms that the
-// lease is still its own and unexpired and that its stage is still staging
-// (confirmTopicLease, or confirmAndRenewTopicLease for the staging and
-// publish transactions); a holder that finds otherwise gets
-// ErrTopicLeaseLost, which its caller maps to database unavailable and
-// stops. ReleaseTopicLease (TopicTxRelease, not spaced) abandons the stage as
-// an expired lease is abandoned (abandonTopicLease: an add's staged Topic
-// loses its key rows, so the key is free), and so serves a refusal or a
-// departed caller; it touches only its own stage, still-staged Topic and
-// lease, and so is harmless when the lease was lost or the stage published.
-// A publish clears the lease inside its
-// own visible commit (clearTopicLease).
-//
-// # Expiry and the clock
-//
-// Times are wall-clock times on the store's Clock (Store.now), whole
-// milliseconds, comparable across processes: a lease is judged by whichever
-// process looks. A lease is expired when its expiry is at or before now, or
-// more than TopicLeaseExpiryAheadFactor (two) lease periods after now. The second
-// rule is for a clock stepped back: a holder that recorded an expiry on a
-// clock that was then set back would otherwise hold the lease for as long as
-// the step, so an expiry further ahead than any renewal could have set it
-// counts as expired. The period is TopicLeasePeriod (30 s) unless
-// RECALL_TOPIC_LEASE_TTL_MS replaces it; see TopicLeaseTTLEnvVar.
-//
-// # Abandonment
-//
-// A write that finds an expired lease abandons it, in its own transaction,
-// and proceeds (abandonTopicLease, shared by take and
-// checkTopicLease): it records the lease's stage abandoned; when the stage
-// is an add and the Topic it recorded is still staged, deletes that Topic's
-// key rows (so its keys are free) and records the Topic deleted; and clears
-// the lease. A take or check reaches it only for an expired lease; a release
-// reaches it as the holder. The old holder's next
-// confirm or renewal then finds its lease gone (ErrTopicLeaseLost). The
-// stage's values and index rows are left to clean-up, which is outside the
-// lease.
-//
-// # Check
-//
-// checkTopicLease is scoped to a transaction, for single-transaction writes
-// and the sweep: it reports TopicLeaseFree, TopicLeaseHeld (the caller
-// rolls back and waits) or TopicLeaseAbandoned (an expired lease was
-// abandoned in the caller's transaction; the caller proceeds). It is not a
-// transaction of its own and is not spaced.
-//
-// # Test support
+// Expiry: whole-millisecond wall-clock times on Store.now. A lease is expired
+// at or before now, or more than TopicLeaseExpiryAheadFactor (two) periods
+// after now (a clock stepped back). The period is TopicLeasePeriod (30 s)
+// unless RECALL_TOPIC_LEASE_TTL_MS replaces it (TopicLeaseTTLEnvVar).
 //
 // The last section holds readers over a state directory, read-only: for
 // testkit alone, never called by production code.
@@ -330,6 +296,47 @@ func (s *Store) ReleaseTopicLease(ctx context.Context, lease TopicLease) error {
 		return fmt.Errorf("store.ReleaseTopicLease: %w", err)
 	}
 	return nil
+}
+
+// TopicLeasePollInterval is how often a waiting write re-reads its owner's
+// lease (SR-8.3).
+const TopicLeasePollInterval = 100 * time.Millisecond
+
+// RetryTopicWrite is the one waiting mechanism of every Topic write of an
+// owner. It runs fn, a write that checks owner's lease in its own
+// transaction; when fn returns an error wrapping ErrTopicLeaseHeld (the
+// transaction rolled back, having changed nothing) it waits, holding no
+// transaction, until the lease is no longer held, then runs fn again, and so
+// on without a time limit. Any other result, nil included, is returned as is.
+// A done ctx ends the wait with its error. See the file comment, "Waiting".
+func (s *Store) RetryTopicWrite(ctx context.Context, owner string, fn func() error) error {
+	for {
+		err := fn()
+		if !errors.Is(err, ErrTopicLeaseHeld) {
+			return err
+		}
+		if err := s.waitTopicLease(ctx, owner); err != nil {
+			return err
+		}
+	}
+}
+
+// waitTopicLease polls owner's lease in read snapshots every
+// TopicLeasePollInterval until it is not held (free, or expired and so
+// abandoned by the retrying write).
+func (s *Store) waitTopicLease(ctx context.Context, owner string) error {
+	for {
+		state, err := s.ReadTopicLease(ctx, owner)
+		if err != nil {
+			return err
+		}
+		if state != TopicLeaseHeld {
+			return nil
+		}
+		if err := s.sleep(ctx, TopicLeasePollInterval); err != nil {
+			return fmt.Errorf("store: wait for topic owner lease: %w", err)
+		}
+	}
 }
 
 // ReadTopicLease reads owner's lease state in one read snapshot, taking no

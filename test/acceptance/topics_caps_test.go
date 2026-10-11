@@ -1,0 +1,586 @@
+package acceptance
+
+// The Topic caps and size limits over the real binaries (Topics PRD CE-2,
+// CE-3, CE-10, CE-11, CE-22 and, below them, CE-4, CE-6, CE-12 and CE-16;
+// Epic 6b): `recall topic add` as a one-shot CLI child and recall_topic_add
+// over a real `recall serve`, every refusal compared across the surfaces with
+// testkit.CheckTopicEquivalence and then with the catalogue text built from
+// core's constructors.
+//
+// Groups, by top-level test:
+//
+//   - TestTopicCaps_DefaultTopicCapRefusesTheNextTopic (CE-2).
+//   - TestTopicCaps_LoweredTopicCapDeletesNothing (CE-3, including the
+//     lowered `max_topics` below the Topics already stored).
+//   - TestTopicCaps_ValueCapAtTheCap and TestTopicCaps_StorageCapAtTheCap
+//     (CE-10): an add of only present values checks no cap, a new value at
+//     the cap is refused, and it works once the cap is raised.
+//   - TestTopicCaps_LoweredSizeCaps (CE-11).
+//   - TestTopicCaps_ConfigIsReadFromTheFileOnly (CE-22).
+//   - TestTopicCaps_PerCallLimitRefusesWithTheTrueTotal and
+//     TestTopicCaps_JustUnderThePerCallLimitOnEveryTransport (CE-6).
+//   - TestTopicCaps_EmbeddingBoundAfterTheCapsChange (CE-16, value parts).
+//   - TestTopicCapsConcurrent_* (CE-4, CE-12): concurrent adds from MCP
+//     sessions and CLI processes against a cap, repeated on fresh
+//     deployments, asserted per outcome (no timing).
+//
+// The reads over lowered caps (SR-4.3, SR-9.1, KV-6, CE-26; Epic 7): a read
+// never checks a cap, so with every cap lowered below what is stored get and
+// list still deliver everything, byte for byte, to the bot and to admin
+// naming it, and the list's usage is the usage read's own answer:
+// TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps (count and storage caps)
+// and TestTopicCaps_ReadsDeliverOverSizeKeysAndValues (the size caps).
+//
+// Every test starts its own deployment and calls t.Parallel().
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// capWantUsage requires the bot's usage to be topics Topics, values values
+// and bytes bytes under caps.
+func capWantUsage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, caps testkit.TopicsCaps, topics, values, bytes int64) {
+	t.Helper()
+	want := core.TopicUsageResult{
+		TopicsUsed: topics, TopicsLimit: caps.MaxTopics,
+		ValuesUsed: values, ValuesLimit: caps.MaxValues,
+		BytesUsed: bytes, BytesLimit: caps.MaxStorageBytes,
+	}
+	if got := kvUsage(t, ctx, d); got != want {
+		t.Errorf("usage %+v; want %+v", got, want)
+	}
+}
+
+// capRefused requires req to be refused on both surfaces with one text, want.
+func capRefused(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, label string, req testkit.TopicRequest, want *core.TopicError) {
+	t.Helper()
+	results := d.Topic(t, ctx, req, kvBot(d))
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Errorf("%s: %v", label, err)
+	}
+	for surface, r := range results {
+		if text, rejected, _, err := testkit.TopicCanonical(r); err != nil || !rejected || text != want.Error() {
+			t.Errorf("%s on %s: text %q, rejected %v, err %v; want the refusal %q", label, surface, text, rejected, err, want.Error())
+		}
+	}
+}
+
+// capRestart stops serve, writes caps to topics.yaml and starts it again.
+func capRestart(t *testing.T, d *testkit.MatrixDeployment, caps testkit.TopicsCaps) {
+	t.Helper()
+	d.Stop(t)
+	testkit.TopicsConfigOfCaps(caps).Write(t, d.StateDir)
+	d.Start(t)
+}
+
+// capSurface alternates the surface by index, so a loop's calls use both.
+func capSurface(i int) string {
+	if i%2 == 0 {
+		return testkit.StatusSurfaceMCP
+	}
+	return testkit.StatusSurfaceCLI
+}
+
+func TestTopicCaps_DefaultTopicCapRefusesTheNextTopic(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	caps := testkit.TopicsConfigDefaults()
+	keys := testkit.TopicAddDefaultCapKeys()
+	limit := int(caps.MaxTopics)
+	value := testkit.TopicAddValueFirst
+
+	var bytes int64
+	for i, key := range keys[:limit] {
+		kvWantAdd(t, "add "+key, kvAddOn(t, ctx, d, capSurface(i), topicAddReq(key, value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		bytes += int64(len(key) + len(value))
+	}
+	capWantUsage(t, ctx, d, caps, caps.MaxTopics, caps.MaxTopics, bytes)
+
+	// The Topic over the cap is refused with nothing written.
+	capRefused(t, ctx, d, "the Topic over the cap", topicAddReq(keys[limit], value), core.TopicCapTopicsError(caps.MaxTopics, caps.MaxTopics))
+	capWantUsage(t, ctx, d, caps, caps.MaxTopics, caps.MaxTopics, bytes)
+
+	// At the cap, existing values still report already_present and an
+	// existing Topic takes a new value, through its display key and through
+	// another form of it.
+	kvWantAdd(t, "present value over MCP", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[0], value)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+	kvWantAdd(t, "present value over the CLI", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[1], value)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+	kvWantAdd(t, "new value, display key", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[2], testkit.TopicAddValueSecond)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "new value, folded key", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(strings.ToUpper(keys[3]), testkit.TopicAddValueSecond)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capWantUsage(t, ctx, d, caps, caps.MaxTopics, caps.MaxTopics+2, bytes+2*int64(len(testkit.TopicAddValueSecond)))
+}
+
+func TestTopicCaps_LoweredTopicCapDeletesNothing(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	lowered := testkit.TopicAddLoweredTopicCap()
+	d := kvStart(t, &lowered.Caps)
+	keys, value := lowered.Keys, testkit.TopicAddValueFirst
+	var bytes int64
+	for i, key := range keys[:lowered.Limit] {
+		kvWantAdd(t, "add "+key, kvAddOn(t, ctx, d, capSurface(i), topicAddReq(key, value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		bytes += int64(len(key) + len(value))
+	}
+	capRefused(t, ctx, d, "the Topic over the lowered cap", topicAddReq(keys[lowered.Limit], value), core.TopicCapTopicsError(lowered.Limit, lowered.Limit))
+
+	// Lowered below the Topics already stored: nothing is deleted, adds to
+	// existing Topics keep working, creating is refused.
+	below := lowered.Caps.With(testkit.TopicsConfigKeyMaxTopics, lowered.Limit-1)
+	capRestart(t, d, below)
+	capWantUsage(t, ctx, d, below, lowered.Limit, lowered.Limit, bytes)
+	kvWantAdd(t, "present value", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[0], value)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+	kvWantAdd(t, "new value in an existing Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[1], testkit.TopicAddValueSecond)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	bytes += int64(len(testkit.TopicAddValueSecond))
+	capRefused(t, ctx, d, "creating over a lowered cap", topicAddReq(keys[lowered.Limit], value), core.TopicCapTopicsError(lowered.Limit, below.MaxTopics))
+	capWantUsage(t, ctx, d, below, lowered.Limit, lowered.Limit+1, bytes)
+
+	// Raising the cap lets the Topic be created.
+	raised := lowered.Caps.With(testkit.TopicsConfigKeyMaxTopics, lowered.Limit+1)
+	capRestart(t, d, raised)
+	kvWantAdd(t, "create after raising", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[lowered.Limit], value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "present after raising", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[lowered.Limit], value)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+	capWantUsage(t, ctx, d, raised, lowered.Limit+1, lowered.Limit+2, bytes+int64(len(keys[lowered.Limit])+len(value)))
+}
+
+// capFixed is the Topic and values of the value and storage cap tests: a key
+// holding three values, a fourth value the caps refuse and the bytes the
+// three hold with the key.
+type capFixed struct {
+	key        string
+	values     []string
+	extra      string
+	storedByte int64
+}
+
+func capFixedOf(lowered testkit.TopicAddLowered) capFixed {
+	f := capFixed{
+		key:    lowered.Keys[0],
+		values: []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird},
+		extra:  string(testkit.TopicAddValueOfSize(9, testkit.TopicStoreValueMinSize)),
+	}
+	f.storedByte = int64(len(f.key))
+	for _, v := range f.values {
+		f.storedByte += int64(len(v))
+	}
+	return f
+}
+
+// capHoldsAndRaises fills one Topic exactly to caps, requires the refusal of
+// one more value and of a mixed call, then raises the caps to raised and
+// requires the same calls to work.
+func capHoldsAndRaises(t *testing.T, f capFixed, caps, raised testkit.TopicsCaps, refusal *core.TopicError) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, &caps)
+	kvWantAdd(t, "fill to the cap", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(f.key, f.values...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(f.values)))
+	capWantUsage(t, ctx, d, caps, 1, int64(len(f.values)), f.storedByte)
+
+	// Only present values: no cap is checked.
+	kvWantAdd(t, "only present values", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(f.key, f.values...)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(f.values)))
+	kvWantAdd(t, "only present values over MCP", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(f.key, f.values[1])), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+
+	// One new value, alone or among present ones, is refused with nothing
+	// written.
+	capRefused(t, ctx, d, "a new value at the cap", topicAddReq(f.key, f.extra), refusal)
+	capRefused(t, ctx, d, "a mixed call at the cap", topicAddReq(f.key, f.values[0], f.extra), refusal)
+	capWantUsage(t, ctx, d, caps, 1, int64(len(f.values)), f.storedByte)
+
+	capRestart(t, d, raised)
+	kvWantAdd(t, "mixed call after raising", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(f.key, f.values[0], f.extra)), false, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded})
+	kvWantAdd(t, "repeat after raising", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(f.key, f.extra)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+	capWantUsage(t, ctx, d, raised, 1, int64(len(f.values))+1, f.storedByte+int64(len(f.extra)))
+}
+
+func TestTopicCaps_ValueCapAtTheCap(t *testing.T) {
+	t.Parallel()
+	lowered := testkit.TopicAddLoweredValueCap()
+	f := capFixedOf(lowered)
+	if int64(len(f.values)) != lowered.Limit {
+		t.Fatalf("the fixture's %d values do not fill the lowered value cap %d", len(f.values), lowered.Limit)
+	}
+	capHoldsAndRaises(t, f, lowered.Caps, lowered.Caps.With(testkit.TopicsConfigKeyMaxValues, lowered.Limit+1),
+		core.TopicCapValuesError(lowered.Limit, lowered.Limit))
+}
+
+func TestTopicCaps_StorageCapAtTheCap(t *testing.T) {
+	t.Parallel()
+	f := capFixedOf(testkit.TopicAddLoweredValueCap())
+	caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxStorageBytes, f.storedByte)
+	capHoldsAndRaises(t, f, caps, caps.With(testkit.TopicsConfigKeyMaxStorageBytes, f.storedByte+int64(len(f.extra))),
+		core.TopicCapStorageError(f.storedByte, f.storedByte))
+}
+
+func TestTopicCaps_LoweredSizeCaps(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	s := testkit.TopicSizeScenarioOf()
+	d := kvStart(t, nil)
+	kvWantAdd(t, "create under the default caps", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Key, s.FirstValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capRestart(t, d, s.Caps)
+
+	// The stored value is over the lowered value cap: re-adding it is no
+	// write and checks no cap. An existing Topic's key is over the lowered
+	// key cap: the key cap applies only to a Topic a call creates.
+	kvWantAdd(t, "over-cap stored value", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(s.Key, s.FirstValue)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+	kvWantAdd(t, "new value at the value cap", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Key, s.FitValue)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capRefused(t, ctx, d, "a new value over the value cap", topicAddReq(s.Key, s.FitValue, s.OverValue),
+		core.TopicValueTooLargeError(1, s.OverSize, s.Caps.MaxValueBytes))
+	capRefused(t, ctx, d, "a new Topic over the key cap", topicAddReq(s.OverKey, s.FitValue),
+		core.TopicKeyTooLargeError(s.OverKeySize, s.Caps.MaxKeyBytes))
+	kvWantAdd(t, "new Topic at the key cap", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(s.FitKey, s.FitValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+
+	want := int64(len(s.Key) + len(s.FirstValue) + len(s.FitValue) + len(s.FitKey) + len(s.FitValue))
+	capWantUsage(t, ctx, d, s.Caps, 2, 3, want)
+}
+
+func TestTopicCaps_ConfigIsReadFromTheFileOnly(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	lowered := testkit.TopicAddLoweredTopicCap()
+	keys := testkit.TopicAddKeys(int(lowered.Limit) + 2)
+	value := testkit.TopicAddValueFirst
+	d := kvStart(t, nil)
+	for i, key := range keys[:lowered.Limit] {
+		kvWantAdd(t, "add "+key, kvAddOn(t, ctx, d, capSurface(i), topicAddReq(key, value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	}
+
+	// A cap written while serve runs: the next CLI call enforces it.
+	testkit.TopicsConfigOfCaps(lowered.Caps).Write(t, d.StateDir)
+	next := keys[lowered.Limit]
+	r, err := testkit.RunCLITopic(ctx, d.CLI, topicAddReq(next, value), kvBot(d))
+	if err != nil {
+		t.Fatalf("RunCLITopic: %v", err)
+	}
+	if text, rejected, _, err := testkit.TopicCanonical(r); err != nil || !rejected || text != core.TopicCapTopicsError(lowered.Limit, lowered.Limit).Error() {
+		t.Errorf("the CLI after the file changed: text %q, rejected %v, err %v; want the Topic cap refusal", text, rejected, err)
+	}
+
+	// After a restart both surfaces enforce it.
+	capRestart(t, d, lowered.Caps)
+	capRefused(t, ctx, d, "both surfaces after the restart", topicAddReq(next, value), core.TopicCapTopicsError(lowered.Limit, lowered.Limit))
+
+	// With the defaults in the file and every spelling of the Topic cap in
+	// the environment, neither surface reads the environment.
+	d.Stop(t)
+	testkit.TopicsConfigOfCaps(testkit.TopicsConfigDefaults()).Write(t, d.StateDir)
+	var env []string
+	for _, name := range testkit.TopicsConfigEnvNames(testkit.TopicsConfigKeyMaxTopics) {
+		env = append(env, name+"="+strconv.FormatInt(lowered.Limit, 10))
+	}
+	d.SetEnv(t, env...)
+	d.Start(t)
+	kvWantAdd(t, "create over MCP with the environment set", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(next, value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "create over the CLI with the environment set", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[lowered.Limit+1], value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	if got := kvUsage(t, ctx, d); got.TopicsLimit != testkit.TopicsConfigDefaults().MaxTopics {
+		t.Errorf("topics_limit %d with the environment set; want the file's %d", got.TopicsLimit, testkit.TopicsConfigDefaults().MaxTopics)
+	}
+}
+
+// capInputReq is an add of items to key, read by the CLI from file or
+// standard input and sent over MCP as array elements.
+func capInputReq(key string, mode testkit.TopicInputMode, items [][]byte) testkit.TopicRequest {
+	req := topicAddReq(key)
+	req.Input = testkit.TopicInput{Mode: mode, Items: testkit.TopicItemStrings(items)}
+	return req
+}
+
+func TestTopicCaps_PerCallLimitRefusesWithTheTrueTotal(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	cases := testkit.TopicAddCallLimitCases()
+	key := testkit.TopicAddKeys(1)[0]
+
+	// Over by one byte, with duplicates counted, and far over: refused on
+	// both surfaces with the true total, nothing written.
+	capRefused(t, ctx, d, "over by one byte, from a file", capInputReq(key, testkit.TopicInputFile, cases.OverByOne),
+		core.TopicValuesOverCallLimitError(cases.OverByOneTotal))
+	capRefused(t, ctx, d, "far over, from standard input", capInputReq(key, testkit.TopicInputStdin, cases.FarOver),
+		core.TopicValuesOverCallLimitError(cases.FarOverTotal))
+	capWantUsage(t, ctx, d, testkit.TopicsConfigDefaults(), 0, 0, 0)
+
+	// Exactly at the limit with duplicates counted is within it.
+	kvWantAdd(t, "exactly at the limit", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, capInputReq(key, testkit.TopicInputStdin, cases.Repeated)), true, cases.RepeatedOutcomes)
+}
+
+func TestTopicCaps_JustUnderThePerCallLimitOnEveryTransport(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	items := testkit.TopicAddCallLimitCases().EscapeHeavy
+	values := testkit.TopicItemStrings(items)
+	if encoded := testkit.TopicAddEncodedSize(items); encoded <= core.TopicPerCallLimit {
+		t.Fatalf("the escape-heavy values encode to %d bytes; want more than the %d-byte limit so the test shows the limit counts decoded bytes", encoded, core.TopicPerCallLimit)
+	}
+	keys := testkit.TopicAddKeys(4)
+	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareNamedVar(testkit.RosterBotFresh.Poster))
+	want := testkit.TopicOutcomes(core.TopicOutcomeAdded, len(values))
+
+	kvWantAdd(t, "Streamable HTTP", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[0], values...)), true, want)
+	bridged := kvBridgeAdd(t, ctx, bridge.Session, testkit.TopicRawArgsAddBytes(keys[1], values))
+	if bridged.Add == nil {
+		t.Fatalf("over the mcp-stdio bridge: %+v; want an add result", bridged)
+	}
+	kvWantAdd(t, "mcp-stdio bridge", *bridged.Add, true, want)
+	kvWantAdd(t, "CLI from a file", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, capInputReq(keys[2], testkit.TopicInputFile, items)), true, want)
+	kvWantAdd(t, "CLI from standard input", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, capInputReq(keys[3], testkit.TopicInputStdin, items)), true, want)
+
+	var valueBytes, keyBytes int64
+	for _, v := range values {
+		valueBytes += int64(len(v))
+	}
+	for _, k := range keys {
+		keyBytes += int64(len(k))
+	}
+	n := int64(len(keys))
+	capWantUsage(t, ctx, d, testkit.TopicsConfigDefaults(), n, n*int64(len(values)), keyBytes+n*valueBytes)
+}
+
+func TestTopicCaps_EmbeddingBoundAfterTheCapsChange(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	s := testkit.TopicAddBypassScenario()
+	d := kvStart(t, &s.CreateCaps)
+	val := func(i, size int) string { return string(testkit.TopicAddValueOfSize(i, size)) }
+	first, accepted, refused, fit, over := val(0, s.FirstSize), val(1, s.AcceptedSize), val(2, s.RefusedSize), val(3, s.FitSize), val(4, s.OverSize)
+	kvWantAdd(t, "create under the first caps", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Key, first)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+
+	// Under the second caps the value passes its own size cap and not the
+	// bound against the long key: refused at tier 7 on both surfaces; a
+	// smaller value is accepted, and so is the largest one that fits.
+	capRestart(t, d, s.AddCaps)
+	capRefused(t, ctx, d, "a value over the bound", topicAddReq(s.Key, refused), core.TopicValueBoundError(0, s.RefusedBound))
+	kvWantAdd(t, "a smaller value", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(s.Key, accepted)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "the largest value that fits", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Key, fit)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capRefused(t, ctx, d, "one byte over the largest", topicAddReq(s.Key, accepted, over), core.TopicValueBoundError(1, s.OverBound))
+	capWantUsage(t, ctx, d, s.AddCaps, 1, 3, int64(len(s.Key)+len(first)+len(accepted)+len(fit)))
+}
+
+// capRaceOutcome is one concurrent call's result.
+type capRaceOutcome struct {
+	req testkit.TopicRequest
+	res testkit.TopicResult
+	err error
+}
+
+// capRaceRounds is how many times a concurrency scenario runs, each on its
+// own deployment.
+const capRaceRounds = 3
+
+// capRace runs every request of s at once, alternating Streamable HTTP
+// sessions and CLI processes, and requires each to be a success or the
+// scenario's refusal; then it requires the usage to equal what the successes
+// stored, within the caps, and every success to be stored and every refusal
+// still refused.
+func capRace(t *testing.T, s testkit.TopicRaceScenario) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, &s.Caps)
+	bot := kvBot(d)
+	out := make([]capRaceOutcome, len(s.Requests))
+	var wg sync.WaitGroup
+	for i, req := range s.Requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			o := capRaceOutcome{req: req}
+			if i%2 == 0 {
+				o.res, o.err = testkit.RunMCPTopic(ctx, d.Serve, req, bot)
+			} else {
+				o.res, o.err = testkit.RunCLITopic(ctx, d.CLI, req, bot)
+			}
+			out[i] = o
+		}()
+	}
+	wg.Wait()
+
+	var topics, values, bytes int64
+	for i, o := range out {
+		if o.err != nil {
+			t.Errorf("call %d: %v", i, o.err)
+			continue
+		}
+		if text, rejected, _, err := testkit.TopicCanonical(o.res); err != nil || (rejected && text != s.Refusal.Error()) {
+			t.Errorf("call %d: text %q, rejected %v, err %v; want a success or %q", i, text, rejected, err, s.Refusal.Error())
+			continue
+		}
+		if o.res.Rejected() {
+			continue
+		}
+		if o.res.Add == nil || strings.Join(o.res.Add.Outcomes, ",") != strings.Join(testkit.TopicOutcomes(core.TopicOutcomeAdded, len(o.req.Values)), ",") {
+			t.Errorf("call %d: result %+v; want every value added", i, o.res.Add)
+			continue
+		}
+		values += int64(len(o.req.Values))
+		for _, v := range o.req.Values {
+			bytes += int64(len(v))
+		}
+		if o.res.Add.Created {
+			topics++
+			bytes += int64(len(*o.req.Key))
+		}
+	}
+	// Every distinct add beyond the cap is refused, so the cap is reached
+	// exactly and never passed.
+	if topics != s.FitTopics || values != s.FitValues {
+		t.Errorf("%d Topics and %d values stored; want %d and %d", topics, values, s.FitTopics, s.FitValues)
+	}
+	capWantUsage(t, ctx, d, s.Caps, topics, values, bytes)
+
+	// Each success is stored (a repeat finds it present, and no cap is
+	// checked) and each refusal left nothing (a repeat is refused again).
+	for i, o := range out {
+		if o.err != nil {
+			continue
+		}
+		if o.res.Rejected() {
+			capRefused(t, ctx, d, "repeat of the refused call "+strconv.Itoa(i), o.req, s.Refusal)
+			continue
+		}
+		kvWantAdd(t, "repeat of call "+strconv.Itoa(i), kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, o.req), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(o.req.Values)))
+	}
+	capWantUsage(t, ctx, d, s.Caps, topics, values, bytes)
+}
+
+func TestTopicCapsConcurrent_TopicCapIsNeverPassed(t *testing.T) {
+	t.Parallel()
+	for round := range capRaceRounds {
+		t.Run("round "+strconv.Itoa(round), func(t *testing.T) {
+			t.Parallel()
+			capRace(t, testkit.TopicRaceTopics())
+		})
+	}
+}
+
+func TestTopicCapsConcurrent_ValueCapIsNeverPassed(t *testing.T) {
+	t.Parallel()
+	for round := range capRaceRounds {
+		t.Run("round "+strconv.Itoa(round), func(t *testing.T) {
+			t.Parallel()
+			capRace(t, testkit.TopicRaceValues())
+		})
+	}
+}
+
+func TestTopicCapsConcurrent_StorageCapIsNeverPassed(t *testing.T) {
+	t.Parallel()
+	for round := range capRaceRounds {
+		t.Run("round "+strconv.Itoa(round), func(t *testing.T) {
+			t.Parallel()
+			capRace(t, testkit.TopicRaceStorage())
+		})
+	}
+}
+
+// capReaders are the two callers that read the bot's Topics: the bot, and
+// admin naming the bot as `owner`.
+func capReaders(d *testkit.MatrixDeployment) map[string]func(testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller) {
+	return map[string]func(testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller){
+		"bot": func(r testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller) { return r, kvBot(d) },
+		"admin naming the bot": func(r testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller) {
+			r.Owner = testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
+			return r, d.Admin()
+		},
+	}
+}
+
+// capRequireListUsage requires every page of list's chain to carry want as
+// its usage, and the usage read of the same caller to answer the same.
+func capRequireListUsage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, label string, req testkit.TopicRequest, c testkit.SurfaceCaller, want core.TopicUsageResult) {
+	t.Helper()
+	for i, p := range kvChain(t, ctx, d, req, c) {
+		if p.List == nil || p.List.Usage != want {
+			t.Errorf("%s: list page %d usage %+v; want %+v", label, i+1, p.List, want)
+		}
+	}
+	usage := topicUsageReq()
+	usage.Owner = req.Owner
+	for surface, r := range d.Topic(t, ctx, usage, c) {
+		if r.Rejected() || r.Usage == nil || *r.Usage != want {
+			t.Errorf("%s: usage on %s: rejected %v (%q), %+v; want %+v", label, surface, r.Rejected(), r.ErrorText, r.Usage, want)
+		}
+	}
+}
+
+func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	keys := testkit.TopicAddKeys(3)
+	first := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
+	var bytes, values int64
+	for i, k := range keys {
+		vals := first[:1]
+		if i == 0 {
+			vals = first
+		}
+		kvAddOn(t, ctx, d, capSurface(i), topicAddReq(k, vals...))
+		bytes += int64(len(k))
+		for _, v := range vals {
+			bytes += int64(len(v))
+		}
+		values += int64(len(vals))
+	}
+	// Every count and storage cap is below what is stored.
+	caps := testkit.TopicsConfigDefaults().
+		With(testkit.TopicsConfigKeyMaxTopics, int64(len(keys)-1)).
+		With(testkit.TopicsConfigKeyMaxValues, values-1).
+		With(testkit.TopicsConfigKeyMaxStorageBytes, bytes-1)
+	capRestart(t, d, caps)
+	want := core.TopicUsageResult{
+		TopicsUsed: int64(len(keys)), TopicsLimit: caps.MaxTopics,
+		ValuesUsed: values, ValuesLimit: caps.MaxValues,
+		BytesUsed: bytes, BytesLimit: caps.MaxStorageBytes,
+	}
+	wantList := []string{testkit.TopicListItem(keys[0], nil, int64(len(first)))}
+	for _, k := range keys[1:] {
+		wantList = append(wantList, testkit.TopicListItem(k, nil, 1))
+	}
+	for name, as := range capReaders(d) {
+		t.Run(name, func(t *testing.T) {
+			getReq, c := as(kvGetReq(keys[0]))
+			kvRequireItems(t, "get", kvChain(t, ctx, d, getReq, c), first)
+			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
+			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), wantList)
+			capRequireListUsage(t, ctx, d, "over lowered counts", listReq, c, want)
+		})
+	}
+}
+
+func TestTopicCaps_ReadsDeliverOverSizeKeysAndValues(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	s := testkit.TopicSizeScenarioOf()
+	if int64(len(s.Key)) <= s.Caps.MaxKeyBytes || int64(len(s.FirstValue)) <= s.Caps.MaxValueBytes {
+		t.Fatalf("premise: the key (%d bytes) and first value (%d bytes) are not over the lowered caps %d and %d", len(s.Key), len(s.FirstValue), s.Caps.MaxKeyBytes, s.Caps.MaxValueBytes)
+	}
+	d := kvStart(t, nil)
+	kvWantAdd(t, "create under the default caps", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Key, s.FirstValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capRestart(t, d, s.Caps)
+	want := core.TopicUsageResult{
+		TopicsUsed: 1, TopicsLimit: s.Caps.MaxTopics,
+		ValuesUsed: 1, ValuesLimit: s.Caps.MaxValues,
+		BytesUsed: int64(len(s.Key) + len(s.FirstValue)), BytesLimit: s.Caps.MaxStorageBytes,
+	}
+	for name, as := range capReaders(d) {
+		t.Run(name, func(t *testing.T) {
+			getReq, c := as(kvGetReq(s.Key))
+			pages := kvChain(t, ctx, d, getReq, c)
+			kvRequireItems(t, "get", pages, []string{s.FirstValue})
+			if g := pages[0].Get; g == nil || g.DisplayKey != s.Key {
+				t.Errorf("get: %+v; want the over-size key %q byte for byte", g, s.Key)
+			}
+			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
+			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), []string{testkit.TopicListItem(s.Key, nil, 1)})
+			capRequireListUsage(t, ctx, d, "over lowered sizes", listReq, c, want)
+		})
+	}
+}

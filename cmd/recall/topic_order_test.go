@@ -18,6 +18,11 @@ package main
 // empty -shm and -wal files a reader of a WAL database creates): nothing
 // was opened for writing, and no rejection row was recorded.
 //
+// Add's input. TestTopicOrder_AddValuesFile places the --values-file read
+// after topics.yaml and RECALL_QUERY_LOG and before tier 2, and checks that
+// an invalid topics.yaml is reported ahead of `database unavailable` on add
+// (CE-23).
+//
 // Next call. An edit of topics.yaml between two calls changes the limits
 // the second call reports (CE-22); caps are read on every call.
 //
@@ -249,6 +254,81 @@ func TestTopicOrder_ReadOnlyEffects(t *testing.T) {
 				if _, err := os.Lstat(config.DBPath(dir)); (err == nil) != dbExisted {
 					t.Errorf("%s: database exists %v, want %v", c.name, err == nil, dbExisted)
 				}
+			}
+		})
+	}
+}
+
+// TestTopicOrder_AddValuesFile: add reads --values-file after topics.yaml
+// and RECALL_QUERY_LOG and before tier 2 (SR-7.1, SR-7.2): an unreadable
+// file is reported over a database that is down, an undeclared caller and
+// an invalid key, and after an invalid topics.yaml and an invalid
+// RECALL_QUERY_LOG. The rows with a readable input check CE-23: an invalid
+// topics.yaml is reported ahead of `database unavailable` on add. A row
+// whose error is not tier 1 leaves the state directory byte-identical.
+func TestTopicOrder_AddValuesFile(t *testing.T) {
+	topicSecretsTT(t)
+	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+	owner := testkit.TopicFlag(testkit.TopicParamOwner)
+	valuesFlag := testkit.TopicFlag(testkit.TopicParamValues)
+	add := strings.Join(testkit.TopicCommand(testkit.TopicOpAdd), " ")
+	unreadable, invalid := testkit.TopicsConfigInvalidUnreadable(), testkit.TopicsConfigInvalidNotPositive()
+	key, value := testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst
+	fixed := func(*testing.T, string) string { return add + ": " + valuesFlag + ": cannot read the input" }
+	missing := filepath.Join(t.TempDir(), "no-such-input")
+	readable := valuesFileTT(t, []byte(value))
+
+	rows := []struct {
+		name   string
+		topics *testkit.TopicsConfigFixture
+		qlog   bool
+		dbDown bool
+		decl   []string
+		args   []string
+		want   func(t *testing.T, dir string) string
+		writes bool
+	}{
+		{name: "tier 1 over an unreadable file", args: []string{key, valuesFlag, missing, owner},
+			want: func(*testing.T, string) string { return add + ": flag " + owner + " needs a value" }, writes: true},
+		{name: "an invalid topics.yaml over an unreadable file", topics: &invalid, args: []string{key, valuesFlag, missing}, want: loaderLineTT},
+		{name: "an unreadable topics.yaml over an unreadable file", topics: &unreadable, args: []string{key, valuesFlag, missing}, want: loaderLineTT},
+		{name: "an invalid RECALL_QUERY_LOG over an unreadable file", qlog: true, args: []string{key, valuesFlag, missing}, want: queryLogLineTT},
+		{name: "an unreadable file over a database that is down", dbDown: true, decl: declBotTT, args: []string{key, valuesFlag, missing}, want: fixed},
+		{name: "an unreadable file over tier 3", args: []string{key, valuesFlag, missing}, want: fixed},
+		{name: "an unreadable file over an invalid key", decl: declBotTT, args: []string{"a\xffb", valuesFlag, missing}, want: fixed},
+		{name: "an unreadable file over no key", decl: declBotTT, args: []string{valuesFlag, missing}, want: fixed},
+		{name: "CE-23: an invalid topics.yaml over a database that is down", topics: &invalid, dbDown: true, decl: declBotTT,
+			args: []string{key, valuesFlag, readable}, want: loaderLineTT},
+		{name: "an invalid RECALL_QUERY_LOG over a database that is down", qlog: true, dbDown: true, decl: declBotTT,
+			args: []string{key, value}, want: queryLogLineTT},
+		{name: "a database that is down over tier 3", dbDown: true, args: []string{key, valuesFlag, readable},
+			want: func(*testing.T, string) string { return core.ErrTopicDatabaseUnavailable.Error() }},
+		{name: "control: tier 3 alone", args: []string{key, valuesFlag, readable},
+			want: func(*testing.T, string) string { return core.ErrTopicCallerIdentityRequired.Error() }},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			dir := copyStateTT(t, tpl)
+			if r.topics != nil {
+				r.topics.Write(t, dir)
+			}
+			if r.dbDown {
+				dbDownTT(t, dir)
+			}
+			if r.qlog {
+				t.Setenv(config.QueryLogEnvVar, runToken(t))
+			}
+			want := r.want(t, dir)
+			before := snapTT(t, dir)
+			code, stdout, stderr := runBounded(t, addArgvTT(dir, r.decl, r.args...)...)
+			if code != 1 || stdout != "" || stderr != "recall: "+want+"\n" {
+				t.Errorf("exit %d, stdout %q, stderr %q; want exit 1, empty stdout and stderr %q", code, stdout, stderr, "recall: "+want+"\n")
+			}
+			if strings.Contains(stderr, missing) {
+				t.Errorf("stderr names the file path: %q", stderr)
+			}
+			if diff := before.Diff(snapTT(t, dir)); !r.writes && len(diff) != 0 {
+				t.Errorf("the state directory changed: %v", diff)
 			}
 		})
 	}

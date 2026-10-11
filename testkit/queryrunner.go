@@ -1152,6 +1152,18 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		TopicUsage: func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
 			return core.TopicUsageResult{}, nil
 		},
+		TopicAdd: func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+			return core.TopicAddResult{}, nil
+		},
+		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
+			return core.TopicGetResult{}, nil
+		},
+		TopicList: func(context.Context, core.TopicListRequest) (core.TopicListResult, error) {
+			return core.TopicListResult{}, nil
+		},
+		TopicOwners: func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+			return core.TopicOwnersResult{}, nil
+		},
 	}
 	session, closeFn, err := mcp.NewInProcess(ctx, deps)
 	if err != nil {

@@ -585,8 +585,16 @@ type boundaryDeps struct {
 	posterConversations PosterConversationsFunc
 	conversationMembers ConversationMembersFunc
 	topicUsage          TopicUsageFunc
+	topicAdd            TopicAddFunc
+	topicGet            TopicGetFunc
+	topicList           TopicListFunc
+	topicOwners         TopicOwnersFunc
 
+	topicGetCalls     int
+	topicListCalls    int
+	topicOwnersCalls  int
 	topicUsageCalls   int
+	topicAddCalls     int
 	queryCalls        int
 	annotateCalls     int
 	posterListCalls   int
@@ -635,6 +643,34 @@ func (d *boundaryDeps) deps() Deps {
 				return d.topicUsage(ctx, req)
 			}
 			return core.TopicUsageResult{}, nil
+		},
+		TopicAdd: func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error) {
+			d.topicAddCalls++
+			if d.topicAdd != nil {
+				return d.topicAdd(ctx, req)
+			}
+			return core.TopicAddResult{}, nil
+		},
+		TopicGet: func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
+			d.topicGetCalls++
+			if d.topicGet != nil {
+				return d.topicGet(ctx, req)
+			}
+			return core.TopicGetResult{}, nil
+		},
+		TopicList: func(ctx context.Context, req core.TopicListRequest) (core.TopicListResult, error) {
+			d.topicListCalls++
+			if d.topicList != nil {
+				return d.topicList(ctx, req)
+			}
+			return core.TopicListResult{}, nil
+		},
+		TopicOwners: func(ctx context.Context, req core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+			d.topicOwnersCalls++
+			if d.topicOwners != nil {
+				return d.topicOwners(ctx, req)
+			}
+			return core.TopicOwnersResult{}, nil
 		},
 		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
@@ -725,6 +761,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 		wantPosterConversations int
 		wantConversationMembers int
 		wantTopicUsage          int
+		wantTopicAdd            int
 	}{
 		{
 			// Query closure returns a plain error → reshapeQueryError wraps it.
@@ -1065,6 +1102,35 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantMsg:        core.TopicTextDatabaseUnavailable,
 			wantTopicUsage: 1,
 		},
+		{
+			// Topic add refusals after the closure ran: bare text, no row.
+			name: "topic-add/value-position-error",
+			tool: topicAddToolName,
+			raw:  json.RawMessage(`{"key":"k","values":["a",""]}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicAdd: func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+						return core.TopicAddResult{}, core.TopicValueError(1, core.TopicValueEmpty)
+					},
+				}
+			},
+			wantMsg:      core.TopicValueError(1, core.TopicValueEmpty).Text(),
+			wantTopicAdd: 1,
+		},
+		{
+			name: "topic-add/plain-error",
+			tool: topicAddToolName,
+			raw:  json.RawMessage(`{"key":"k","values":["a"]}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					topicAdd: func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+						return core.TopicAddResult{}, errString("store closed")
+					},
+				}
+			},
+			wantMsg:      core.TopicTextDatabaseUnavailable,
+			wantTopicAdd: 1,
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -1120,7 +1186,77 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			if d.topicUsageCalls != tc.wantTopicUsage {
 				t.Fatalf("%s: topicUsageCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.topicUsageCalls, tc.wantTopicUsage)
 			}
+			if d.topicAddCalls != tc.wantTopicAdd {
+				t.Fatalf("%s: topicAddCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.topicAddCalls, tc.wantTopicAdd)
+			}
 		})
+	}
+}
+
+// TestMCPHandlerBoundaryRule_TopicReadRefusalsNoRow: the get, list and owners
+// tools have no pre-closure raise site, so every refusal they return (the
+// tier 2 to 9 texts and a plain error) comes after the closure ran and
+// writes no row of any class.
+func TestMCPHandlerBoundaryRule_TopicReadRefusalsNoRow(t *testing.T) {
+	refusals := []struct {
+		err  error
+		want string
+	}{
+		{core.ErrTopicDatabaseUnavailable, core.TopicTextDatabaseUnavailable},
+		{core.ErrTopicCallerIdentityRequired, core.ErrTopicCallerIdentityRequired.Text()},
+		{core.ErrTopicAdminCallerRequired, core.TopicTextAdminCallerRequired},
+		{core.ErrTopicOwnerRequired, core.TopicTextOwnerRequired},
+		{core.ErrTopicOwnerMalformed, core.TopicTextOwnerMalformed},
+		{errString("store closed"), core.TopicTextDatabaseUnavailable},
+	}
+	tools := []struct {
+		name  string
+		arm   func(d *boundaryDeps, err error)
+		calls func(d *boundaryDeps) int
+	}{
+		{topicGetToolName, func(d *boundaryDeps, err error) {
+			d.topicGet = func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
+				return core.TopicGetResult{}, err
+			}
+		}, func(d *boundaryDeps) int { return d.topicGetCalls }},
+		{topicListToolName, func(d *boundaryDeps, err error) {
+			d.topicList = func(context.Context, core.TopicListRequest) (core.TopicListResult, error) {
+				return core.TopicListResult{}, err
+			}
+		}, func(d *boundaryDeps) int { return d.topicListCalls }},
+		{topicOwnersToolName, func(d *boundaryDeps, err error) {
+			d.topicOwners = func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+				return core.TopicOwnersResult{}, err
+			}
+		}, func(d *boundaryDeps) int { return d.topicOwnersCalls }},
+	}
+	for _, tool := range tools {
+		for _, r := range refusals {
+			t.Run(tool.name+"/"+r.want, func(t *testing.T) {
+				d := &boundaryDeps{}
+				tool.arm(d, r.err)
+				session, closeFn, err := NewInProcess(context.Background(), d.deps())
+				if err != nil {
+					t.Fatalf("NewInProcess: %v", err)
+				}
+				t.Cleanup(closeFn)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				res, cerr := session.CallTool(ctx, &sdk.CallToolParams{Name: tool.name, Arguments: json.RawMessage(`{"k":3,"intent":"i"}`)})
+				if cerr != nil {
+					t.Fatalf("CallTool transport error: %v", cerr)
+				}
+				if !res.IsError || textOfResult(res) != r.want {
+					t.Fatalf("IsError=%v text %q; want the bare %q", res.IsError, textOfResult(res), r.want)
+				}
+				if n := tool.calls(d); n != 1 {
+					t.Fatalf("closure ran %d times; want 1", n)
+				}
+				if len(d.rejections) != 0 {
+					t.Fatalf("a refusal after the closure recorded %d row(s); want 0: %+v", len(d.rejections), d.rejections)
+				}
+			})
+		}
 	}
 }
 

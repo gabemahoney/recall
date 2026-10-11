@@ -2867,7 +2867,8 @@ type visStatusAudienceV struct {
 // withheld: st itself for the zero audience and open mode; otherwise st
 // with the deployment's mode, warnings, config problem and admin-secret
 // state, and a's caller block. No audience here has a store, so none
-// gets a conversation row.
+// gets a conversation row, and an admin audience gets the zero admin
+// Topic block (SR-12: a nil store reads as zeroes).
 func (a visStatusAudienceV) base(st availability.Status) availability.Status {
 	if a.dep == nil || a.dep.Kind == core.DeploymentOpen {
 		return st
@@ -2875,6 +2876,9 @@ func (a visStatusAudienceV) base(st availability.Status) availability.Status {
 	st.Mode, st.ModeWarnings = a.dep.Mode(), a.dep.StatusModeWarnings()
 	st.ConfigProblem, st.AdminSecret = a.dep.StatusConfigProblem(), a.dep.StatusAdminSecret()
 	st.Caller = a.caller
+	if a.caller != nil && a.caller.State == availability.CallerAdmin {
+		st.Topics = &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{}}
+	}
 	return st
 }
 

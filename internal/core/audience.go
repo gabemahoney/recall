@@ -279,7 +279,8 @@ func (d Deployment) callerAudience(ctx context.Context, recs callerRecords, call
 
 // StatusAudience is who one status call answers and what it may show
 // (SR-14.2): the deployment, the caller's classification and the
-// conversation rows that caller may see, read when the audience was built.
+// conversation rows that caller may see and its Topic block, read when the
+// audience was built.
 // Build it with Deployment.StatusAudience; the zero value has no
 // deployment and is never read as open (Status then withholds every
 // admin-only field and adds nothing).
@@ -287,6 +288,9 @@ type StatusAudience struct {
 	deployment *Deployment
 	caller     CallerAudience
 	rows       []store.ConversationStatusRow
+	// topics is the Topic block (status_topics.go): nil for open mode, a
+	// refused caller and a failed, timed-out or panicking read.
+	topics *availability.TopicsStatus
 }
 
 // StatusAudience classifies caller for a status call in deployment d over
@@ -305,6 +309,11 @@ type StatusAudience struct {
 //
 // A failed row read gives no rows. Neither failure ever yields more.
 //
+// The Topic block follows the Topic caller classification, independent of
+// the above (statusTopics): an owner's figures, admin's totals (under a
+// config error too), nothing in open mode or for a refused caller. It is
+// read in one bounded recovering probe; a failed read omits the block.
+//
 // Serve passes its open store; the one-shot CLI passes its one-shot
 // store through serve.OneshotAvailability.StatusAudience.
 func (d Deployment) StatusAudience(ctx context.Context, s *store.Store, caller CallerDeclaration) StatusAudience {
@@ -321,7 +330,11 @@ func (d Deployment) StatusAudience(ctx context.Context, s *store.Store, caller C
 			a = refusedAudience(caller, nil)
 		}
 	}
-	return StatusAudience{deployment: &d, caller: a, rows: statusRows(ctx, s, a)}
+	var topics *availability.TopicsStatus
+	if a.kind != audienceOpen {
+		topics = d.statusTopics(ctx, s, caller)
+	}
+	return StatusAudience{deployment: &d, caller: a, rows: statusRows(ctx, s, a), topics: topics}
 }
 
 // statusRows reads the conversation rows audience a may see: every

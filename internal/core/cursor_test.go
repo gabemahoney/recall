@@ -43,9 +43,26 @@ package core_test
 //     poster set, and today's encoder reproduces the 237ea59 bytes
 //     exactly, so an unused poster filter adds nothing to the wire;
 //   - no payload carries visibility or caller data (SR-12.5): the wire
-//     keys of every payload are a closed set.
+//     keys of every payload are a closed set;
+//   - the Topic cursors (topic_get, topic_list, topic_owners; SR-9.2,
+//     SR-9.3, SR-9.4): the one place a payload carries caller identity,
+//     the TopicCursorBinding (an owner's identity, or the admin marker, a
+//     flag that holds no secret, with the target on a single-owner
+//     operation). Round trip field by field for every binding form, in
+//     process and in a fresh process; cross-operation rejection in both
+//     directions against every other cursor, the other Topic tags
+//     included; every payload no page could have issued (k and budget
+//     bounds, delivered count, a negative position, a missing last key,
+//     a binding that does not fit) as a typed cursor error; a delivered
+//     count equal to max_total, which a Topic cursor accepts and a
+//     message cursor does not; and the closed wire-key set of each
+//     binding form. Exempt from the rule above that no payload carries
+//     caller data: the exception is the binding and nothing else.
 //
-// Not here: cross-operation rejection through the CLI and MCP surfaces
+// Not here: how a Topic cursor's binding and causes render through the
+// get, list and owners operations (topics_errors_test.go), which caller
+// may present which cursor (topics_errors_test.go and the acceptance
+// suites), cross-operation rejection through the CLI and MCP surfaces
 // (the surface binding and acceptance tests), poster-list,
 // poster-lookup and membership-read chains through their core entry
 // points (the poster read, poster lookup and membership read tests), and
@@ -64,6 +81,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -707,6 +725,24 @@ func runCursorChild(token, op string) {
 			decoded = p
 			res.Reencoded, err = core.EncodeConversationMembersCursor(p)
 		}
+	case "topic_get":
+		var p *core.TopicGetCursor
+		if p, err = core.DecodeTopicGetCursor(token); err == nil {
+			decoded = p
+			res.Reencoded, err = core.EncodeTopicGetCursor(p)
+		}
+	case "topic_list":
+		var p *core.TopicListCursor
+		if p, err = core.DecodeTopicListCursor(token); err == nil {
+			decoded = p
+			res.Reencoded, err = core.EncodeTopicListCursor(p)
+		}
+	case "topic_owners":
+		var p *core.TopicOwnersCursor
+		if p, err = core.DecodeTopicOwnersCursor(token); err == nil {
+			decoded = p
+			res.Reencoded, err = core.EncodeTopicOwnersCursor(p)
+		}
 	default:
 		err = errors.New("unknown child op " + op)
 	}
@@ -860,6 +896,34 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 		)
 	}
 
+	for _, tc := range topicCursorGetCases() {
+		in := tc.in
+		tok, err := core.EncodeTopicGetCursor(in)
+		if err != nil {
+			t.Fatalf("EncodeTopicGetCursor(%s): %v", tc.name, err)
+		}
+		cases = append(cases, freshCase{name: "topic get/" + tc.name, op: "topic_get", token: tok,
+			check: func(t *testing.T, res cursorChildResult) { topicCursorAssertFresh(t, res, in) }})
+	}
+	for _, tc := range topicCursorListCases() {
+		in := tc.in
+		tok, err := core.EncodeTopicListCursor(in)
+		if err != nil {
+			t.Fatalf("EncodeTopicListCursor(%s): %v", tc.name, err)
+		}
+		cases = append(cases, freshCase{name: "topic list/" + tc.name, op: "topic_list", token: tok,
+			check: func(t *testing.T, res cursorChildResult) { topicCursorAssertFresh(t, res, in) }})
+	}
+	for _, tc := range topicCursorOwnersCases() {
+		in := tc.in
+		tok, err := core.EncodeTopicOwnersCursor(in)
+		if err != nil {
+			t.Fatalf("EncodeTopicOwnersCursor(%s): %v", tc.name, err)
+		}
+		cases = append(cases, freshCase{name: "topic owners/" + tc.name, op: "topic_owners", token: tok,
+			check: func(t *testing.T, res cursorChildResult) { topicCursorAssertFresh(t, res, in) }})
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -913,6 +977,9 @@ func TestCursorCodec_NilPayloadEncodeErrs(t *testing.T) {
 		"conversation members": func() (string, error) {
 			return core.EncodeConversationMembersCursor(nil)
 		},
+		"topic get":    func() (string, error) { return core.EncodeTopicGetCursor(nil) },
+		"topic list":   func() (string, error) { return core.EncodeTopicListCursor(nil) },
+		"topic owners": func() (string, error) { return core.EncodeTopicOwnersCursor(nil) },
 	}
 	for name, enc := range encoders {
 		t.Run(name, func(t *testing.T) {
@@ -977,6 +1044,27 @@ func cursorDecoders() []cursorDecoder {
 		}},
 		{"conversation_members", func(tok string) (any, error) {
 			p, err := core.DecodeConversationMembersCursor(tok)
+			if p == nil {
+				return nil, err
+			}
+			return p, err
+		}},
+		{"topic_get", func(tok string) (any, error) {
+			p, err := core.DecodeTopicGetCursor(tok)
+			if p == nil {
+				return nil, err
+			}
+			return p, err
+		}},
+		{"topic_list", func(tok string) (any, error) {
+			p, err := core.DecodeTopicListCursor(tok)
+			if p == nil {
+				return nil, err
+			}
+			return p, err
+		}},
+		{"topic_owners", func(tok string) (any, error) {
+			p, err := core.DecodeTopicOwnersCursor(tok)
 			if p == nil {
 				return nil, err
 			}
@@ -1246,6 +1334,29 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 		{"untagged poster-conversations payload at poster-conversations decode", "poster_conversations", untaggedConvs},
 		{"untagged conversation-members payload at conversation-members decode", "conversation_members", untaggedMembers},
 	}...)
+	// The Topic cursors: each one's token at every other entry point, and
+	// every other cursor's token (and an untagged and an unowned-tag
+	// payload of its own shape) at each one's.
+	topicToks := topicCursorSampleTokens(t)
+	for own, tok := range topicToks {
+		foreign[own] = tok
+	}
+	for _, own := range topicCursorOps {
+		cases = append(cases,
+			struct{ name, decode, token string }{"untagged " + own + " payload at " + own + " decode", own, topicToks[own+"_untagged"]},
+			struct{ name, decode, token string }{"unowned tag on a " + own + " payload at " + own + " decode", own, topicToks[own+"_unowned"]},
+		)
+		for _, other := range append([]string{"query", "poster_list", "poster_lookup", "poster_conversations", "conversation_members"}, topicCursorOps...) {
+			if other == own {
+				continue
+			}
+			cases = append(cases,
+				struct{ name, decode, token string }{own + " token at " + other + " decode", other, foreign[own]},
+				struct{ name, decode, token string }{other + " token at " + own + " decode", own, foreign[other]},
+			)
+		}
+		cases = append(cases, struct{ name, decode, token string }{"237ea59 query token at " + own + " decode", own, golden237ea59Cursors()[0].token})
+	}
 	decoders := map[string]func(string) (any, error){}
 	for _, d := range cursorDecoders() {
 		decoders[d.op] = d.decode
@@ -1690,6 +1801,16 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		{"poster-conversations payload", convsBody, []string{"After", "Delivered", "K", "MaxTotal", "Op", "PosterID"}},
 		{"conversation-members payload", membersBody, []string{"After", "Conversation", "Delivered", "K", "MaxTotal", "Op"}},
 	}
+	// The Topic payloads: each binding form's closed key set. The binding
+	// is the one caller identity a payload carries (SR-9.3): an owner's
+	// own identity, or the admin marker with, on get and list, the target.
+	for _, tc := range topicCursorWireCases(t) {
+		cases = append(cases, struct {
+			name string
+			obj  []byte
+			want []string
+		}{tc.name, tc.body, tc.keys})
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := cursorSortedKeys(t, tc.obj); !reflect.DeepEqual(got, tc.want) {
@@ -1708,6 +1829,13 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		{"poster-conversations", convsBody, core.CursorOpPosterConversations},
 		{"conversation-members", membersBody, core.CursorOpConversationMembers},
 	}
+	for _, tc := range topicCursorWireCases(t) {
+		tagged = append(tagged, struct {
+			name string
+			body []byte
+			want core.CursorOp
+		}{tc.name, tc.body, tc.op})
+	}
 	for _, tc := range tagged {
 		keys := cursorObjectKeys(t, tc.body)
 		if keys[0] != "Op" {
@@ -1720,5 +1848,442 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		if tag.Op != string(tc.want) || tag.Op == "" {
 			t.Errorf("%s tag: got %q want %q", tc.name, tag.Op, tc.want)
 		}
+	}
+}
+
+// --- Topic cursors (SR-9.2 to SR-9.4) ------------------------------------
+
+// topicCursorOps are the Topic operation tags, in the order the tables
+// below run them.
+var topicCursorOps = []string{"topic_get", "topic_list", "topic_owners"}
+
+// The three binding forms a Topic cursor takes: an owner's own identity,
+// admin's marker with the target it named (get and list), and admin's
+// marker alone (owners). The owner and target are the JSONL bot posters.
+func topicCursorOwnerBinding() core.TopicCursorBinding {
+	return core.TopicCursorBinding{Owner: testkit.JSONLPosterID(testkit.JSONLBotOne)}
+}
+
+func topicCursorAdminTargetBinding() core.TopicCursorBinding {
+	return core.TopicCursorBinding{Admin: true, Target: testkit.JSONLPosterID(testkit.JSONLBotTwo)}
+}
+
+func topicCursorAdminBinding() core.TopicCursorBinding { return core.TopicCursorBinding{Admin: true} }
+
+func topicCursorSampleGet(b core.TopicCursorBinding) *core.TopicGetCursor {
+	return &core.TopicGetCursor{TopicCursorBinding: b, TopicNumber: 3, K: 7, MaxTotal: 40, Delivered: 14, AfterPosition: 13}
+}
+
+func topicCursorSampleList(b core.TopicCursorBinding) *core.TopicListCursor {
+	return &core.TopicListCursor{TopicCursorBinding: b, K: 7, MaxTotal: 40, Delivered: 14, AfterKey: testkit.TopicReadOrderKeys[1].Folded}
+}
+
+func topicCursorSampleOwners() *core.TopicOwnersCursor {
+	return &core.TopicOwnersCursor{TopicCursorBinding: topicCursorAdminBinding(), K: 7, MaxTotal: 40, Delivered: 14, AfterOwner: testkit.TopicOwnerIdentityOf(2)}
+}
+
+// topicCursorGetCases are the get payloads the round trip carries: every
+// binding form, the budget at the largest signed 64-bit integer, a delivered
+// count equal to max_total (accepted for Topic cursors only), k at both
+// ends and the largest position.
+func topicCursorGetCases() []struct {
+	name string
+	in   *core.TopicGetCursor
+} {
+	return []struct {
+		name string
+		in   *core.TopicGetCursor
+	}{
+		{"owner binding, every field set", topicCursorSampleGet(topicCursorOwnerBinding())},
+		{"admin marker with the target", topicCursorSampleGet(topicCursorAdminTargetBinding())},
+		{"budget at the largest signed 64-bit integer", &core.TopicGetCursor{
+			TopicCursorBinding: topicCursorOwnerBinding(), TopicNumber: math.MaxInt64, K: core.MaxK,
+			MaxTotal: math.MaxInt64, Delivered: math.MaxInt64 - 1, AfterPosition: math.MaxInt64}},
+		{"delivered equal to max_total", &core.TopicGetCursor{
+			TopicCursorBinding: topicCursorAdminTargetBinding(), TopicNumber: 1, K: 1, MaxTotal: math.MaxInt64, Delivered: math.MaxInt64, AfterPosition: 0}},
+		{"k 1, budget 1, delivered 0", &core.TopicGetCursor{
+			TopicCursorBinding: topicCursorOwnerBinding(), TopicNumber: 1, K: 1, MaxTotal: 1, Delivered: 0, AfterPosition: 0}},
+	}
+}
+
+// topicCursorListCases are the list payloads: multi-byte folded keys are
+// kept byte for byte.
+func topicCursorListCases() []struct {
+	name string
+	in   *core.TopicListCursor
+} {
+	return []struct {
+		name string
+		in   *core.TopicListCursor
+	}{
+		{"owner binding, every field set", topicCursorSampleList(topicCursorOwnerBinding())},
+		{"admin marker with the target", topicCursorSampleList(topicCursorAdminTargetBinding())},
+		{"a multi-byte folded key", &core.TopicListCursor{
+			TopicCursorBinding: topicCursorOwnerBinding(), K: core.MaxK, MaxTotal: math.MaxInt64, Delivered: core.MaxK,
+			AfterKey: testkit.TopicReadOrderKeys[3].Folded}},
+		{"delivered equal to max_total", &core.TopicListCursor{
+			TopicCursorBinding: topicCursorAdminTargetBinding(), K: 1, MaxTotal: 5, Delivered: 5, AfterKey: testkit.TopicReadOrderKeys[0].Folded}},
+	}
+}
+
+// topicCursorOwnersCases are the owners payloads: the admin marker alone.
+func topicCursorOwnersCases() []struct {
+	name string
+	in   *core.TopicOwnersCursor
+} {
+	return []struct {
+		name string
+		in   *core.TopicOwnersCursor
+	}{
+		{"admin marker, every field set", topicCursorSampleOwners()},
+		{"budget at the largest signed 64-bit integer", &core.TopicOwnersCursor{
+			TopicCursorBinding: topicCursorAdminBinding(), K: core.MaxK, MaxTotal: math.MaxInt64, Delivered: core.MaxK,
+			AfterOwner: testkit.TopicOwnerIdentityOf(1)}},
+		{"delivered equal to max_total", &core.TopicOwnersCursor{
+			TopicCursorBinding: topicCursorAdminBinding(), K: 1, MaxTotal: 5, Delivered: 5, AfterOwner: testkit.TopicOwnerIdentityOf(0)}},
+	}
+}
+
+// topicCursorAssertFresh checks a fresh child's decode of in.
+func topicCursorAssertFresh[P any](t *testing.T, res cursorChildResult, in *P) {
+	t.Helper()
+	var got P
+	if err := json.Unmarshal(res.Decoded, &got); err != nil {
+		t.Fatalf("unmarshal child payload: %v", err)
+	}
+	if !reflect.DeepEqual(&got, in) {
+		t.Errorf("fresh-process decode drift:\ngot  %+v\nwant %+v", got, *in)
+	}
+}
+
+// topicCursorRoundTrip checks decode(encode(in)) is field-identical and that
+// re-encoding the result reproduces the token.
+func topicCursorRoundTrip[P any](t *testing.T, in *P, enc func(*P) (string, error), dec func(string) (*P, error)) {
+	t.Helper()
+	tok, err := enc(in)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	got, err := dec(tok)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !reflect.DeepEqual(got, in) {
+		t.Errorf("round trip drift:\ngot  %+v\nwant %+v", *got, *in)
+	}
+	if again, err := enc(got); err != nil || again != tok {
+		t.Errorf("re-encoding differs: %q (%v), want %q", again, err, tok)
+	}
+}
+
+func TestCursorCodec_TopicRoundTripFieldIdentity(t *testing.T) {
+	for _, tc := range topicCursorGetCases() {
+		t.Run("topic get/"+tc.name, func(t *testing.T) {
+			topicCursorRoundTrip(t, tc.in, core.EncodeTopicGetCursor, core.DecodeTopicGetCursor)
+		})
+	}
+	for _, tc := range topicCursorListCases() {
+		t.Run("topic list/"+tc.name, func(t *testing.T) {
+			topicCursorRoundTrip(t, tc.in, core.EncodeTopicListCursor, core.DecodeTopicListCursor)
+		})
+	}
+	for _, tc := range topicCursorOwnersCases() {
+		t.Run("topic owners/"+tc.name, func(t *testing.T) {
+			topicCursorRoundTrip(t, tc.in, core.EncodeTopicOwnersCursor, core.DecodeTopicOwnersCursor)
+		})
+	}
+}
+
+// topicCursorSampleTokens mints one token per Topic tag, plus, for each, the
+// same payload untagged and under a tag no operation owns.
+func topicCursorSampleTokens(t *testing.T) map[string]string {
+	t.Helper()
+	get, list, owners := topicCursorSampleGet(topicCursorOwnerBinding()), topicCursorSampleList(topicCursorOwnerBinding()), topicCursorSampleOwners()
+	getTok, err := core.EncodeTopicGetCursor(get)
+	if err != nil {
+		t.Fatalf("EncodeTopicGetCursor: %v", err)
+	}
+	listTok, err := core.EncodeTopicListCursor(list)
+	if err != nil {
+		t.Fatalf("EncodeTopicListCursor: %v", err)
+	}
+	ownersTok, err := core.EncodeTopicOwnersCursor(owners)
+	if err != nil {
+		t.Fatalf("EncodeTopicOwnersCursor: %v", err)
+	}
+	const unownedOp = "future_operation"
+	type taggedGet struct {
+		Op string
+		core.TopicGetCursor
+	}
+	type taggedList struct {
+		Op string
+		core.TopicListCursor
+	}
+	type taggedOwners struct {
+		Op string
+		core.TopicOwnersCursor
+	}
+	return map[string]string{
+		"topic_get": getTok, "topic_list": listTok, "topic_owners": ownersTok,
+		"topic_get_untagged": cursorV1Token(t, get), "topic_list_untagged": cursorV1Token(t, list), "topic_owners_untagged": cursorV1Token(t, owners),
+		"topic_get_unowned":    cursorV1Token(t, taggedGet{Op: unownedOp, TopicGetCursor: *get}),
+		"topic_list_unowned":   cursorV1Token(t, taggedList{Op: unownedOp, TopicListCursor: *list}),
+		"topic_owners_unowned": cursorV1Token(t, taggedOwners{Op: unownedOp, TopicOwnersCursor: *owners}),
+	}
+}
+
+// topicCursorWireCase is one binding form's wire body, its tag and its
+// closed key set.
+type topicCursorWireCase struct {
+	name string
+	body []byte
+	op   core.CursorOp
+	keys []string
+}
+
+// topicCursorWireCases mints every binding form of every Topic payload with
+// every field populated.
+func topicCursorWireCases(t *testing.T) []topicCursorWireCase {
+	t.Helper()
+	body := func(tok string, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		return cursorWireBody(t, tok)
+	}
+	getOwner, getAdmin := topicCursorSampleGet(topicCursorOwnerBinding()), topicCursorSampleGet(topicCursorAdminTargetBinding())
+	listOwner, listAdmin := topicCursorSampleList(topicCursorOwnerBinding()), topicCursorSampleList(topicCursorAdminTargetBinding())
+	var cases []topicCursorWireCase
+	add := func(name string, b []byte, op core.CursorOp, keys ...string) {
+		cases = append(cases, topicCursorWireCase{name: name, body: b, op: op, keys: keys})
+	}
+	tok, err := core.EncodeTopicGetCursor(getOwner)
+	add("topic-get payload, owner binding", body(tok, err), core.CursorOpTopicGet, "AfterPosition", "Delivered", "K", "MaxTotal", "Op", "Owner", "TopicNumber")
+	tok, err = core.EncodeTopicGetCursor(getAdmin)
+	add("topic-get payload, admin binding", body(tok, err), core.CursorOpTopicGet, "Admin", "AfterPosition", "Delivered", "K", "MaxTotal", "Op", "Target", "TopicNumber")
+	tok, err = core.EncodeTopicListCursor(listOwner)
+	add("topic-list payload, owner binding", body(tok, err), core.CursorOpTopicList, "AfterKey", "Delivered", "K", "MaxTotal", "Op", "Owner")
+	tok, err = core.EncodeTopicListCursor(listAdmin)
+	add("topic-list payload, admin binding", body(tok, err), core.CursorOpTopicList, "Admin", "AfterKey", "Delivered", "K", "MaxTotal", "Op", "Target")
+	tok, err = core.EncodeTopicOwnersCursor(topicCursorSampleOwners())
+	add("topic-owners payload", body(tok, err), core.CursorOpTopicOwners, "Admin", "AfterOwner", "Delivered", "K", "MaxTotal", "Op")
+	return cases
+}
+
+// TestCursorCodec_TopicAdminMarkerIsAFlag pins that the admin marker on the
+// wire is the JSON value true and nothing else: no secret, no declaration
+// text, in any Topic payload.
+func TestCursorCodec_TopicAdminMarkerIsAFlag(t *testing.T) {
+	var admin int
+	for _, tc := range topicCursorWireCases(t) {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(tc.body, &obj); err != nil {
+			t.Fatalf("%s: unmarshal: %v", tc.name, err)
+		}
+		marker, ok := obj["Admin"]
+		if !ok {
+			continue
+		}
+		admin++
+		if string(marker) != "true" {
+			t.Errorf("%s: admin marker is %s, want the flag true", tc.name, marker)
+		}
+		if _, owner := obj["Owner"]; owner {
+			t.Errorf("%s: an admin payload also carries an owner", tc.name)
+		}
+	}
+	if admin != 3 {
+		t.Errorf("%d admin-marked payloads checked, want 3", admin)
+	}
+}
+
+// topicCursorFields addresses the fields every Topic payload shares.
+type topicCursorFields struct {
+	binding             *core.TopicCursorBinding
+	k                   *int
+	maxTotal, delivered *int64
+}
+
+// topicCursorMint encodes one Topic operation's valid sample, shaped by
+// mutate, through the encoder (which validates nothing).
+type topicCursorMint func(t *testing.T, mutate func(topicCursorFields)) string
+
+func topicCursorMinters() map[string]topicCursorMint {
+	return map[string]topicCursorMint{
+		"topic_get": func(t *testing.T, mutate func(topicCursorFields)) string {
+			p := topicCursorSampleGet(topicCursorOwnerBinding())
+			mutate(topicCursorFields{&p.TopicCursorBinding, &p.K, &p.MaxTotal, &p.Delivered})
+			tok, err := core.EncodeTopicGetCursor(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		},
+		"topic_list": func(t *testing.T, mutate func(topicCursorFields)) string {
+			p := topicCursorSampleList(topicCursorOwnerBinding())
+			mutate(topicCursorFields{&p.TopicCursorBinding, &p.K, &p.MaxTotal, &p.Delivered})
+			tok, err := core.EncodeTopicListCursor(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		},
+		"topic_owners": func(t *testing.T, mutate func(topicCursorFields)) string {
+			p := topicCursorSampleOwners()
+			mutate(topicCursorFields{&p.TopicCursorBinding, &p.K, &p.MaxTotal, &p.Delivered})
+			tok, err := core.EncodeTopicOwnersCursor(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		},
+	}
+}
+
+// TestCursorCodec_TopicInvalidPayloadRejected pins that each Topic entry
+// point rejects a correctly tagged payload no page could have issued as a
+// malformed cursor (not an operation mismatch): k outside 1..MaxK, a budget
+// below 1, a delivered count outside 0..max_total (one above it included), a
+// missing last key, a negative position and a binding that does not fit.
+// Delivered equal to max_total is accepted (the round-trip tables).
+func TestCursorCodec_TopicInvalidPayloadRejected(t *testing.T) {
+	other := testkit.JSONLPosterID(testkit.JSONLBotTwo)
+	cases := []struct {
+		name string
+		// ops limits the case to those operations; empty means all three.
+		ops    []string
+		mutate func(f topicCursorFields)
+	}{
+		{"k zero", nil, func(f topicCursorFields) { *f.k = 0 }},
+		{"k negative", nil, func(f topicCursorFields) { *f.k = -1 }},
+		{"k above MaxK", nil, func(f topicCursorFields) { *f.k = core.MaxK + 1 }},
+		{"budget zero", nil, func(f topicCursorFields) { *f.maxTotal, *f.delivered = 0, 0 }},
+		{"budget negative", nil, func(f topicCursorFields) { *f.maxTotal, *f.delivered = -1, 0 }},
+		{"delivered negative", nil, func(f topicCursorFields) { *f.delivered = -1 }},
+		{"delivered one above the budget", nil, func(f topicCursorFields) { *f.maxTotal, *f.delivered = 5, 6 }},
+		{"no binding", nil, func(f topicCursorFields) { *f.binding = core.TopicCursorBinding{} }},
+		{"owner and admin marker", nil, func(f topicCursorFields) {
+			*f.binding = core.TopicCursorBinding{Owner: other, Admin: true, Target: other}
+		}},
+		{"owner with a target", []string{"topic_get", "topic_list"}, func(f topicCursorFields) {
+			*f.binding = core.TopicCursorBinding{Owner: other, Target: other}
+		}},
+		{"admin marker with no target", []string{"topic_get", "topic_list"}, func(f topicCursorFields) {
+			*f.binding = topicCursorAdminBinding()
+		}},
+		{"admin marker with a malformed target", []string{"topic_get", "topic_list"}, func(f topicCursorFields) {
+			*f.binding = core.TopicCursorBinding{Admin: true, Target: "no-separator"}
+		}},
+		{"owner binding on owners, which is admin only", []string{"topic_owners"}, func(f topicCursorFields) {
+			*f.binding = topicCursorOwnerBinding()
+		}},
+		{"admin marker with a target on owners", []string{"topic_owners"}, func(f topicCursorFields) {
+			*f.binding = topicCursorAdminTargetBinding()
+		}},
+	}
+	decoders := map[string]func(string) (any, error){}
+	for _, d := range cursorDecoders() {
+		decoders[d.op] = d.decode
+	}
+	minters := topicCursorMinters()
+	run := func(t *testing.T, op, tok string) {
+		t.Helper()
+		p, err := decoders[op](tok)
+		assertCursorDecodeError(t, p, err, core.CursorErrMalformed)
+		if errors.Is(err, core.ErrCursorOperation) {
+			t.Errorf("an invalid payload must not read as an operation mismatch: %v", err)
+		}
+	}
+	for _, op := range topicCursorOps {
+		for _, tc := range cases {
+			if len(tc.ops) > 0 && !slices.Contains(tc.ops, op) {
+				continue
+			}
+			t.Run(op+"/"+tc.name, func(t *testing.T) { run(t, op, minters[op](t, tc.mutate)) })
+		}
+	}
+	// Payload fields the shared table cannot reach.
+	get := func(mutate func(p *core.TopicGetCursor)) string {
+		p := topicCursorSampleGet(topicCursorOwnerBinding())
+		mutate(p)
+		tok, err := core.EncodeTopicGetCursor(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	t.Run("topic_get/negative Topic number", func(t *testing.T) {
+		run(t, "topic_get", get(func(p *core.TopicGetCursor) { p.TopicNumber = -1 }))
+	})
+	t.Run("topic_get/negative position", func(t *testing.T) {
+		run(t, "topic_get", get(func(p *core.TopicGetCursor) { p.AfterPosition = -1 }))
+	})
+	t.Run("topic_list/no last key", func(t *testing.T) {
+		p := topicCursorSampleList(topicCursorOwnerBinding())
+		p.AfterKey = ""
+		tok, err := core.EncodeTopicListCursor(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run(t, "topic_list", tok)
+	})
+	t.Run("topic_owners/no last owner", func(t *testing.T) {
+		p := topicCursorSampleOwners()
+		p.AfterOwner = ""
+		tok, err := core.EncodeTopicOwnersCursor(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run(t, "topic_owners", tok)
+	})
+	// Unparseable payloads: right tag, wrong shapes.
+	for _, op := range topicCursorOps {
+		t.Run(op+"/a wrong-typed field", func(t *testing.T) {
+			run(t, op, cursorV1Token(t, map[string]any{"Op": op, "K": "seven"}))
+		})
+		t.Run(op+"/only the tag", func(t *testing.T) {
+			run(t, op, cursorV1Token(t, map[string]any{"Op": op}))
+		})
+	}
+}
+
+// TestCursorCodec_TopicCursorCarriesAdminMarker pins the tier-4 probe: true
+// only for a well-formed Topic cursor of any Topic tag holding the admin
+// marker; false for an owner's, a malformed one and any other operation's.
+func TestCursorCodec_TopicCursorCarriesAdminMarker(t *testing.T) {
+	toks := topicCursorSampleTokens(t)
+	mint := topicCursorMinters()
+	malformedAdmin := mint["topic_get"](t, func(f topicCursorFields) { *f.binding = core.TopicCursorBinding{Admin: true, Target: "no-separator"} })
+	queryTok, err := core.EncodeCursor(samplePayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	getAdmin, _ := core.EncodeTopicGetCursor(topicCursorSampleGet(topicCursorAdminTargetBinding()))
+	listAdmin, _ := core.EncodeTopicListCursor(topicCursorSampleList(topicCursorAdminTargetBinding()))
+	cases := []struct {
+		name, token string
+		want        bool
+	}{
+		{"get cursor of admin", getAdmin, true},
+		{"list cursor of admin", listAdmin, true},
+		{"owners cursor", toks["topic_owners"], true},
+		{"get cursor of an owner", toks["topic_get"], false},
+		{"list cursor of an owner", toks["topic_list"], false},
+		{"admin marker with a malformed target", malformedAdmin, false},
+		{"admin-marked cursor with k out of range", mint["topic_owners"](t, func(f topicCursorFields) { *f.k = 0 }), false},
+		{"untagged payload", toks["topic_owners_untagged"], false},
+		{"unowned tag", toks["topic_owners_unowned"], false},
+		{"query cursor", queryTok, false},
+		{"empty", "", false},
+		{"not base64", "not*valid*base64!", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := core.TopicCursorCarriesAdminMarker(tc.token); got != tc.want {
+				t.Errorf("TopicCursorCarriesAdminMarker = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

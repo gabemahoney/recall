@@ -27,8 +27,9 @@ package main
 //     `undetermined`, the config problem (file, problem code, key or
 //     line or instance, and the same message the refusals show) and the
 //     admin secret `absent` (isolate() pins a config home with no
-//     secrets file), with the undeclared caller's block `missing` and no
-//     conversation row, and with no planted value.
+//     secrets file), with the undeclared caller's block `missing`, no
+//     conversation row and no Topic block (only admin carries one under a
+//     config error, SR-12: test/acceptance), and with no planted value.
 //
 // The re-read test proves the per-invocation re-read (SR-3.2) in both
 // directions: fixing the file turns the next query's refusal into
@@ -219,8 +220,12 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 			if got, want := sortedKeys(m), sortedCopy(testkit.StatusTopLevelKeysConfigProblemCaller); !reflect.DeepEqual(got, want) {
 				t.Fatalf("status --json top-level keys = %v, want %v", got, want)
 			}
-			// Undeclared under a config error: the caller block reads
-			// missing (SR-14.2).
+			// Undeclared under a config error: no Topic block (only admin
+			// carries one under a config error, SR-12), and the caller
+			// block reads missing (SR-14.2).
+			if st.Topics != nil {
+				t.Fatalf("status --json carries a Topic block %+v for an undeclared caller", st.Topics)
+			}
 			if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing {
 				t.Fatalf("status --json %s = %+v, want state %q", testkit.StatusFieldCaller, st.Caller, testkit.StatusCallerMissing)
 			}

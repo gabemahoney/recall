@@ -19,6 +19,9 @@ func TestTopicRawArgsBuilders(t *testing.T) {
 		{"redacted two names", TopicRedactedRawInput("owner", "p2"), `{"owner":"[redacted]","p2":"[redacted]"}`},
 		{"redacted one name", TopicRedactedRawInput("owner"), `{"owner":"[redacted]"}`},
 		{"redacted non-object", TopicRedactedRawInputNonObject(), `"[redacted]"`},
+		{"add key and values", string(TopicRawArgsAdd("k1", []string{"a", "b"})), `{"key":"k1","values":["a","b"]}`},
+		{"add an empty array", string(TopicRawArgsAdd("k1", []string{})), `{"key":"k1","values":[]}`},
+		{"add no values", string(TopicRawArgsAdd("k1", nil)), `{"key":"k1"}`},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s: got %s; want %s", c.name, c.got, c.want)

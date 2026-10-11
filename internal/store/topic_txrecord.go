@@ -1,88 +1,33 @@
 package store
 
 // The Topic transaction wrapper and the Topic limits (SR-8.1, SR-8.5;
-// Resolution 42). Design: this comment.
+// Resolution 42).
 //
-// # The wrapper
+// Every Topic table is touched only through topicTx, the wrapper runTopicTx
+// opens: each statement helper declares the statement's table class, its
+// kind and the rows it changed (vector statements their form, bookkeeping
+// statements what they change), and reads pass through unrecorded. The
+// wrapper keeps the transaction record (TopicTxStats, SR-8.5): the kind, the
+// statements in order, the vectors removed, the value rows read, the chunk
+// and compaction facts, the begin and end on the store's Clock, the lock
+// hold, whether it committed, whether it was an early spacing attempt and,
+// for a batch, the end written into the batch-spacing record. It holds no
+// key, alias, value, owner or cursor text: every field is a number, a time
+// or a member of a closed enumeration. Every transaction run through
+// runTopicTx yields exactly one record, a rolled-back one included, which is
+// returned, published to the observer (SetTopicTxObserver) and appended to
+// the RECALL_TOPIC_TX_LOG file when either is set.
 //
-// Every Topic table is touched only through topicTx, the wrapper
-// runTopicTx opens: no Topic primitive runs a statement on a raw
-// transaction. Each statement helper declares the statement's table
-// class (value table, the owner's value index, the owner's key index,
-// the vector table, or bookkeeping), its kind (insert, update or delete)
-// and returns the rows it affected. A vector-table statement declares
-// its form: delete by primary key, insert, chunk deletion by chunk id,
-// or other; a statement that declares none is classified "other".
-// Bookkeeping statements name what they change (owner record, Topic
-// record, key row, stage, lease, embedding state, batch spacing,
-// owner-index creation). Reads are not statements: they pass through
-// unrecorded.
+// The transaction kinds are a closed set, extended only when the SRD adds
+// one: batch kinds are spaced (topic_spacing.go), visible commits make a
+// write's effect visible, a publish is both, a lease release and seeding are
+// neither. The row budget, the vector cap and the inline vector limit are
+// enforced here and by the point delete (topic_lookup.go); the read bound is
+// a per-transaction counter that lookups charge.
 //
-// # The record
-//
-// The wrapper keeps what a Topic transaction record (TopicTxStats,
-// SR-8.5) holds, and tests prove the row budget, the vector cap, the
-// point-delete form, the chunk rules, the lock holds and the batch
-// spacing from it, so it holds everything those checks need and nothing
-// else: the kind with its batch and visible-commit flags; every
-// statement in order with its table class, kind, bookkeeping kind or
-// vector form and rows changed (from which the rows per table class, the
-// statements per table and each statement's kind follow); the vectors
-// removed; the value rows read; the chunks a chunk-deletion transaction
-// deleted, each with its valid-slot count and its partition's newest
-// chunk id as read in the transaction; a compaction batch's source chunk
-// and its partition's slot and valid-vector counts; when the transaction
-// began (the lock held), when it ended (commit or roll-back, the lock
-// release) and, for a batch, the end it wrote into the batch-spacing
-// record just before commit, all on the store's Clock; the write-lock
-// hold; whether it committed; and whether it was an early spacing
-// attempt (topic_spacing.go). It holds no key, alias, value, owner or
-// cursor text: every field is a number, a time or a member of a closed
-// enumeration, so no later code path can leak text through it.
-//
-// Every transaction run through runTopicTx yields exactly one record, a
-// rolled-back one (a body error, a read-bound rollback, a cap refusal)
-// included. runTopicTx returns it to its caller, and publishes it to the
-// store's observer (SetTopicTxObserver) and to the RECALL_TOPIC_TX_LOG
-// file, when either is set. With neither, nothing is kept, so a
-// long-running serve's records do not pile up.
-//
-// # The transaction kinds
-//
-// A runner takes a kind from the closed set below, SR-8.1's
-// transactions. Batch kinds are spaced 150 ms apart (SR-8.1); visible
-// commits are the transactions that make a write's caller-visible
-// effect; a publish is both. A single-transaction write is a visible
-// commit and not a batch. A lease release is neither: SR-8.1's batch
-// list does not name it. Seeding is neither (it is not production work).
-// The set is extended only when the SRD adds a transaction kind.
-//
-// # Row budget, vector cap and inline limit
-//
-// A Topic transaction changes at most TopicRowBudget (1,000) rows in
-// total across the value table, the owner's value lexical index and the
-// vector table. Bookkeeping rows are outside the budget: the owner
-// record, at most two Topic records and their key documents (the only
-// rows of the owner's key index), stage
-// and lease records, the Topic embedding state, the batch-spacing record
-// and the key rows of at most two Topics. The wrapper enforces the
-// budget as a backstop: a statement that takes a transaction past it
-// fails with ErrTopicRowBudget and the transaction rolls back.
-//
-// Vectors are deleted only by primary key, so a transaction removes at
-// most TopicVectorCap (250) vectors that exist; a visible commit removes
-// at most TopicInlineVectorLimit (64), because it does the rest of its
-// write in the same transaction. The cap is enforced by the point delete
-// (topic_lookup.go); the inline limit is the visible commit's own
-// pre-check, counting every vector its values may have.
-//
-// # Read bounds
-//
-// Beyond single-record reads a Topic transaction reads at most
-// TopicValueReadBound (1,000) value rows. The wrapper holds the
-// per-transaction counter that lookups charge; a read snapshot makes its
-// own with the same bound. No Topic transaction scans a whole Topic or a
-// whole owner.
+// The design, the record's contents and the log's file form are in
+// docs/architecture/topics.md, sections "The row budget" and "The read
+// bounds and the hash index".
 
 import (
 	"context"

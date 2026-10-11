@@ -307,8 +307,8 @@ in `file`, `key` and `line`, and `visibility.yaml` and
 `membership_max_age` in `pair_file`, `pair_key` and `pair_line`; a
 line is absent when its key is unset. In a connector deployment or
 under a config error, status also carries the caller block and the
-conversation rows the caller may see (§9). Open-mode status output is
-unchanged.
+conversation rows the caller may see (§9), and, for a Topic owner or
+admin, the Topic block (§9). Open-mode status output is unchanged.
 
 ### The refusal order
 
@@ -1075,6 +1075,19 @@ read with an empty set returns no row, never every row.
   nothing. A row's snapshot age, shown to every caller that sees the
   row, is measured the same way from its last successful snapshot. Both use the deployment's clock
   (`Deployment.Clock`), at the moment the status is built.
+- **The Topic block is decided by the Topic classification.** An accepted
+  owner or admin gets a `topics` block, in enforced and disabled modes and
+  with `visibility.yaml` missing (the caller block then reads
+  `not_recognized` beside an owner's block, because the message gate and the
+  Topic classification differ there), and admin gets it under a config error
+  too. Open mode, a refused caller and an undeclared caller get none.
+  The block is not an admin-only field: `withholdAdminOnly` never touches it,
+  and admin and owner differ by shape, an owner's own figures against
+  admin's totals across every owner (a sanctioned cross-owner read). It is
+  read in one bounded recovering probe and a failure omits it, so status
+  still answers. Fields and tiers are in
+  [Caller-scoped status](../reference/surfaces.md#caller-scoped-status), the
+  read in [topics.md §18](topics.md#18-status-figures).
 - **The provider's status is never mutated.** Scoping works on a copy,
   and every block it changes is replaced.
 
@@ -1195,7 +1208,9 @@ open mode; every other caller in a connector deployment gets the bare
 Cursors carry no visibility (SR-12.5). A decision holds no caller
 identity and is never serialised: `Visibility.MarshalJSON` always
 returns an error. A resumed page is evaluated under the decision passed
-with that call, whoever presents the cursor.
+with that call, whoever presents the cursor. This section concerns the
+message cursors; Topic cursors are bound to a caller and are described in
+[topics.md](topics.md) §17.
 
 A poster-filtered chain freezes its resolved poster set in the cursor
 (the normalized query's matched posters). That set comes from the open
@@ -1220,6 +1235,7 @@ either: every page filters by it under the presenter's decision.
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement; behind the admin-only check (§8) | Enforced; admin only in a connector deployment or under a config error |
 | `Status` conversation rows (`Deployment.StatusAudience` → `store.ConversationStatusRows`) | The caller's store restriction in the row read's WHERE; no read for a refused caller | Enforced |
+| `Status` Topic block (`Deployment.StatusAudience` → `statusTopics` → `store.ReadTopicOwnerStatus`, `store.ReadTopicAdminStatus`) | The owner number in every count of the owner read; admin's totals are the sanctioned cross-owner read; no block for open mode, a refused or an undeclared caller | Enforced in core |
 | `Status` admin-only fields (upgrade done and total, counted upgrade reasons, row `lag`, connector `request_counts`, DM-list warning `poster_ids`) | `withholdAdminOnly` in `core.Status`, for every audience but admin and open mode | Enforced |
 | Poster conversations (`PosterConversations` / `PosterConversationsStateDir` → `store.ListPosterConversations`) | The caller's store restriction on the conversation's (instance, native ID) in the read's WHERE, before the keyset `LIMIT` | Enforced |
 | Conversation members (`ConversationMembers` / `ConversationMembersStateDir` → `store.ListConversationMembers`) | The same restriction in the member read's WHERE, before the keyset `LIMIT`; one statement for invisible and nonexistent, no existence probe | Enforced |
@@ -1291,7 +1307,8 @@ they take no decision and read through the unrestricted zero value:
   `ClassifyTopicCallerStateDir`, through `store.GetPoster` or
   `store.WithReadOnlyRecords`) and the Topic usage read (`TopicUsage` /
   `TopicUsageStateDir` → `store.Store.TopicUsage` /
-  `store.ReadTopicUsage`), which read poster records and Topic tables,
+  `store.ReadTopicUsage`) and the Topic add (`TopicAdd` /
+  `TopicAddStateDir`), which touch only poster records and Topic tables,
   never messages. Topics are scoped by owner, not by message
   visibility, and Topic calls never pass this gate
   ([topics.md](topics.md)).
@@ -1342,7 +1359,8 @@ they take no decision and read through the unrestricted zero value:
   caller block, which rows and whether they carry `lag`, and the
   upgrade counts; admin row columns against durable state, `lag` and
   snapshot age on an injected clock, uncapped; a failed row read giving
-  no rows), `internal/store/conversation_status_test.go` (the row
+  no rows; the Topic block for every audience, and a failed, slow or
+  panicking Topic read omitting it), `internal/store/conversation_status_test.go` (the row
   read's restriction), `internal/core/upgrade_refusal_redaction_test.go`
   (refusal-text redaction per audience and under combined gates),
   `test/acceptance/cross_surface_status_test.go` (every caller in every

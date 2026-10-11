@@ -1217,6 +1217,12 @@ running WAL database is not a supported backup path. The database file is
 (`recall.db-wal`, `recall.db-shm`) must be captured in the same copy
 operation while the process is stopped.
 
+Topics cannot be rebuilt from any source, so a backup of the state directory
+is their only protection.
+Back up only by copying the stopped state directory, SQLite's backup API or `VACUUM INTO`; never by an SQL dump and restore.
+A message re-ingest, a connector cycle and a model upgrade leave Topics
+untouched.
+
 ---
 
 ## 2. `model_config.yaml`
@@ -1516,12 +1522,16 @@ covers the mark and the refusal order). In a connector deployment:
   rules, within the conversations the caller can see;
 - `recall status` and `recall_status` keep working and report the mode and
   the admin secret's state, and show each caller only the conversations it
-  can see (admin: every conversation, with its lag);
+  can see (admin: every conversation, with its lag), plus a
+  [Topic block](../reference/surfaces.md#topic-block): an accepted bot's own
+  Topic figures, admin's totals;
 - the poster reads (`recall poster list|get|lookup`,
   `recall_poster_list|get|lookup`) keep working and return the same records
   to every caller, whatever it declares (see
   [Privacy and limits](#3b-privacy-and-limits));
-- the Topic commands (`recall topic usage`, `recall_topic_usage`) identify
+- the Topic commands (`recall topic usage`, `recall topic add`,
+  `recall topic get`, `recall topic list`, `recall topic owners` and their
+  `recall_topic_*` tools) identify
   the caller as an owner or admin in enforced and disabled mode and without
   `visibility.yaml` alike, and any other caller gets
   `accepted caller identity required`. They resolve the deployment
@@ -1834,8 +1844,8 @@ recall supervise restart serve
 - `recall serve`, at start, in a connector deployment, and again each time a
   Slack connector instance authenticates (to read its `token_key`).
 - `recall query`, `recall annotate`, `recall status`,
-  `recall poster conversations`, `recall conversation members` and
-  `recall topic usage`, on every invocation, in a connector deployment or
+  `recall poster conversations`, `recall conversation members` and every
+  `recall topic` command (`usage`, `add`, `get`, `list`, `owners`), on every invocation, in a connector deployment or
   under a [config problem](#invalid-or-missing-file).
 - `recall secrets check-exposure`, the one documented exception, in any
   deployment (see [Secrets-exposure check](#secrets-exposure-check)).
@@ -2875,6 +2885,31 @@ underscores, and no hex, octal, float or tag.
 embedding bound, with a key the file does not set counted at its default.
 Beside the default `max_key_bytes` of 256, the largest valid
 `max_value_bytes` is 7680 (256 + 7,680 + 64 = 8,000); 7681 breaks the rule.
+The bound behind it is explained in [The embedding bound](#the-embedding-bound).
+
+### The embedding bound
+
+Every Topic value is embedded together with its Topic's keys. The bound B is
+8,000 bytes and the overhead is 64 bytes, the same for every model and
+deployment; neither is configured. An add stores a value only when
+
+```
+the value's bytes + the Topic's key size + 64 <= 8000
+```
+
+The Topic's key size is the bytes of all its keys, plus one per key after the
+first, and it counts whichever key the add used. The sum rule above keeps
+`max_key_bytes + max_value_bytes + 64` within B, but the caps can change after
+a Topic exists, so an add can be refused within every cap. For example, a
+Topic created under `max_key_bytes: 4096` and `max_value_bytes: 1024` can hold
+a 4,000-byte key. After the caps become `max_key_bytes: 256` and
+`max_value_bytes: 7000`, which also pass the sum rule, a 3,000-byte value added
+to that Topic is stored, but a 4,500-byte value passes `max_value_bytes` and is
+refused with `values[<i>]: 8564 bytes with the Topic's keys exceeds the
+8000-byte embedding bound` (4,500 + 4,000 + 64 = 8,564). The refusal changes
+nothing. The rules and texts are in
+[The embedding bound](../reference/surfaces.md#the-embedding-bound) of the
+Topics chapter.
 
 ### Example file
 
@@ -2954,6 +2989,26 @@ recall supervise restart serve
 The new caps (or, after a deletion, the defaults) take effect at that start.
 A `recall topic` command reads the file afresh on each call, so it shows an
 edit, or a deletion, on its next invocation without a restart.
+
+### How Topic writes are bounded
+
+Topic writes never hold up message search, and the bounds need no setting:
+
+- No Topic transaction changes more than 1,000 value, index and vector rows
+  or holds the database's write lock more than 250 ms.
+- Topic batch transactions leave at least 150 ms between them, across every
+  process that writes Topics.
+- An add of more than 500 distinct values is staged under the bot's write
+  lease: it runs in batches, then becomes visible in one small commit. That
+  bot's other Topic writes wait for it, with no time limit. A 25,000-value
+  add holds the lease for about 8 seconds or more. Reads never wait, other
+  bots' writes never wait, and message search keeps answering throughout.
+- A staged add that is interrupted leaves nothing visible. One that is
+  killed holds that bot's other writes for about 30 seconds after its last
+  renewal of the lease, then they proceed.
+
+What a caller sees while a write waits, and how an interrupted add ends, is
+in [Large adds](../reference/surfaces.md#large-adds).
 
 ---
 
@@ -3377,6 +3432,7 @@ First, if `<serve.state_dir>` already holds a database that recorded an
 bare name `Qwen3-Embedding-0.6B` without the `<org>/` prefix, the
 first supervised start treats this as a model change and re-embeds
 everything (see the [upgrade runbook](upgrade-and-availability.md#what-a-model-upgrade-does)).
+If the old database holds Topics (admin `recall topic owners` lists any), keep it and accept the model upgrade, which keeps them.
 Use a fresh state directory, or accept that upgrade knowingly. To keep the
 same state directory but start with a fresh database, move the old one
 aside before the first start, while no recall process runs: rename
@@ -4511,6 +4567,7 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_FAKE_INJECTION_RELEASE_FILE` | `RECALL_EMBEDDER=fake` | File path | Once a file exists at this path, both markers stop for good and marked inputs embed normally. |
 | `RECALL_EMBED_GATE_LOG` | `recall serve`, any embedder tier | File path | Serve appends one line to this file for each embed batch its embedder gate admitted, written when the batch's embed call returns, and one for each embedding stretch's start or end. A path that cannot be written gets no lines, and serve runs as normal. It changes nothing else. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add` run | File path; empty counts as unset | A staged Topic add that has staged all its values holds before it publishes, with its lease still renewed, until a file exists at this path, so a test can observe a written, unpublished stage. The add polls for the file every 50 ms and reads the variable at each call, in the process that runs the add. Unset, an add publishes at once. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
 
 The fake tier is described in
@@ -4519,8 +4576,10 @@ The fake tier is described in
 those for `RECALL_EMBED_GATE_LOG`, its line format included, are in the
 `internal/embedgate` package comment, and those for `RECALL_TOPIC_TX_LOG`,
 its line format included, are in the comments of
-`internal/store/topic_txrecord.go`, and those for `RECALL_TOPIC_LEASE_TTL_MS`
-are in the comments of `internal/store/topic_lease.go`.
+`internal/store/topic_txrecord.go`, those for `RECALL_TOPIC_LEASE_TTL_MS` are
+in the comments of `internal/store/topic_lease.go`, and those for
+`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` are in the comments of
+`internal/core/topics_staged.go`.
 
 ---
 

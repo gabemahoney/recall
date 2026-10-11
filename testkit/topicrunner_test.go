@@ -198,3 +198,79 @@ func TestParseTopicUsageTable(t *testing.T) {
 		}
 	}
 }
+
+// TestTopicCLIArgs_Add: the key and values are positionals, in order, then
+// the flags; a value that begins with "-" moves the positionals after "--";
+// file mode names the path and standard-input mode "-"; the MCP arguments
+// carry the combined array.
+func TestTopicCLIArgs_Add(t *testing.T) {
+	op := TopicCommand(TopicOpAdd)
+	valuesFlag := TopicFlag(TopicParamValues)
+	ownerFlag := TopicFlag(TopicParamOwner)
+	base := append([]string{"--state-dir", "d"}, op...)
+	req := TopicRequest{Op: TopicOpAdd, Key: TopicKeyArg("k"), Values: []string{"v1", "v2"}}
+	cases := []struct {
+		name string
+		req  func(TopicRequest) TopicRequest
+		json bool
+		want []string
+	}{
+		{"positionals", func(r TopicRequest) TopicRequest { return r }, false, append(slicesClone(base), "k", "v1", "v2")},
+		{"with --json and an owner", func(r TopicRequest) TopicRequest { r.Owner = TopicOwnerArg("o"); return r }, true,
+			append(slicesClone(base), "k", "v1", "v2", ownerFlag, "o", TopicJSONFlag)},
+		{"a dash-leading value", func(r TopicRequest) TopicRequest { r.Values = []string{"-v"}; return r }, true,
+			append(slicesClone(base), TopicJSONFlag, "--", "k", "-v")},
+		{"file mode", func(r TopicRequest) TopicRequest {
+			r.Input = TopicInput{Mode: TopicInputFile, Items: []string{"f"}}
+			return r
+		}, false,
+			append(slicesClone(base), "k", "v1", "v2", valuesFlag, "P")},
+		{"stdin mode", func(r TopicRequest) TopicRequest { r.Input = TopicInput{Mode: TopicInputStdin}; return r }, false,
+			append(slicesClone(base), "k", "v1", "v2", valuesFlag, "-")},
+		{"an empty key", func(r TopicRequest) TopicRequest { r.Key, r.Values = TopicKeyArg(""), nil; return r }, false,
+			append(slicesClone(base), "")},
+	}
+	for _, c := range cases {
+		got, err := TopicCLIArgsFile("d", c.req(req), c.json, "P")
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !slicesEqual(got, c.want) {
+			t.Errorf("%s: argv %q; want %q", c.name, got, c.want)
+		}
+	}
+	if _, err := TopicCLIArgsFile("d", TopicRequest{Op: TopicOpAdd, Values: []string{"v"}}, false, ""); err == nil {
+		t.Errorf("values without a key must be refused")
+	}
+	mcp, err := topicMCPArgs(TopicRequest{Op: TopicOpAdd, Key: TopicKeyArg("k"), Values: []string{"a"}, Input: TopicInput{Mode: TopicInputFile, Items: []string{"b"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mcp[string(TopicParamValues)].([]string); !slicesEqual(got, []string{"a", "b"}) {
+		t.Errorf("MCP values = %q; want the arguments then the streamed items", got)
+	}
+	if _, ok := mcp[string(TopicParamOwner)]; ok {
+		t.Errorf("an unset owner was sent")
+	}
+	if got, _ := topicMCPArgs(TopicRequest{Op: TopicOpAdd, Key: TopicKeyArg("k"), Values: []string{}}); got[string(TopicParamValues)] == nil {
+		t.Errorf("an empty non-nil Values must be sent as an empty array")
+	}
+}
+
+func slicesClone(s []string) []string { return append([]string(nil), s...) }
+
+func slicesEqual(a, b []string) bool {
+	return len(a) == len(b) && strings.Join(a, "\x00") == strings.Join(b, "\x00")
+}
+
+// TestTopicInputContent: items join with U+0000 and no trailing one; Raw is
+// the exact content.
+func TestTopicInputContent(t *testing.T) {
+	got := TopicInputContent(TopicRequest{Input: TopicInput{Items: []string{"a", "b"}}})
+	if string(got) != "a\x00b" {
+		t.Errorf("content %q; want a, U+0000, b", got)
+	}
+	if got := TopicInputContent(TopicRequest{Input: TopicInput{Items: []string{"a"}, Raw: []byte("r\x00")}}); string(got) != "r\x00" {
+		t.Errorf("raw content %q; want the raw bytes", got)
+	}
+}

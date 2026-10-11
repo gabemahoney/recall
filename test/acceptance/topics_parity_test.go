@@ -17,13 +17,17 @@ package acceptance
 //     equal core.EncodeTopicResult of the seeded figures against the
 //     file's limits, the CLI's table shows the same six figures, and an
 //     `intent` changes nothing.
-//   - TestTopicParity_HelpAndSchema: SD-4, the CLI long help of usage is
-//     the MCP tool description and the group help is reachable; tools/list
-//     of serve and of the bridge both equal mcp.Tools(), nine tools with
-//     recall_topic_usage last; SD-2, the advertised schema's properties
-//     are exactly testkit.TopicParamSpellings, an unknown property and a
-//     non-object argument get their tier-1 schema error, and a well-typed
-//     but malformed `owner` reaches core's tier-5 text.
+//   - TestTopicParity_HelpAndSchema: SD-4, each Topic CLI long help is
+//     the MCP tool description, which says Topics are unrelated to
+//     topic_summary and the group help is reachable; tools/list
+//     of serve and of the bridge both equal mcp.Tools(), thirteen tools with
+//     the Topic tools last, in testkit.TopicOperations order; SD-2, each Topic tool's
+//     advertised schema's properties are exactly its operation's
+//     parameters (testkit.TopicOperations over TopicParamSpellings), an
+//     unknown property and a non-object argument get their tier-1 schema
+//     error, and a well-typed but malformed `owner` reaches core's
+//     tier-5 text. The add operation's own behaviour over the real
+//     binaries is the add acceptance tests'.
 //   - TestTopicParity_RawOwnerDecoding (KV-5): every raw owner builder of
 //     testkit.TopicRawOwnerCases, invalid UTF-8 and lone surrogate
 //     escapes included, sent over Streamable HTTP and through the bridge
@@ -31,20 +35,46 @@ package acceptance
 //     one gets the well-formedness text.
 //   - TestTopicParity_ServedWhileQueriesAreNot (SR-8: served whenever the
 //     database is readable): with the chunker down, and then with an
-//     upgrade seeded after serve started, usage answers on both surfaces;
-//     while the upgrade runs, queries on both surfaces report it.
+//     upgrade seeded after serve started, usage and add answer on both
+//     surfaces (SR-7.5: serve's add closure carries neither the message
+//     availability gate nor the ingest gate); while the upgrade runs,
+//     queries on both surfaces report it.
+//   - TestTopicParity_AddOutcomesAndRefusals (SD-1, KV-7, CE-5, CE-7, CE-8,
+//     CE-23, CE-24, RS-9): a creating add, an appending add with every
+//     outcome word, and refusals at tiers 3, 4, 5 and 7 (an oversized key
+//     and an oversized value, the per-call limit before an oversized key, an
+//     oversized key before an oversized value) with identical text on both
+//     surfaces and the usage unchanged; a flag before the positionals gives
+//     MCP's error; an `intent` changes no result.
+//   - TestTopicParity_AddCapRefusals (CE-1, CE-7, CE-23, CE-24): each tier-9
+//     cap, and the Topic cap winning over the value and storage caps, the
+//     value cap over the storage cap, tier 7 over the Topic cap.
+//   - TestTopicParity_AddDatabaseUnavailable (EA-15): the CLI's add with an
+//     unreadable database.
+//
+//   - TestTopicParity_ReadRows (SD-1, RS-9; SR-14.1, SR-17.6): over a seeded
+//     deployment, get found, get not found and a middle page, list a middle
+//     and the final page, and owners as admin give the same result on both
+//     surfaces; each first-page row also with an `intent`, which changes
+//     nothing, and each continuation with one, which is refused alike on
+//     both (a cursor is exclusive with fresh-query parameters).
+//   - TestTopicParity_ReadDatabaseUnavailable (EA-15): the CLI's get, list
+//     and owners with an unreadable database, whoever calls and however the
+//     call is malformed.
 //
 // Not covered here: the identity matrix, refusal bytes and the secrets
 // file's handling (topics_identity_test.go); the rejection rows
 // (invocation_log_*_test.go, mcp_invocation_log_test.go,
-// mcp_stdio_dispatch_test.go); the database probe going down (serve's
-// closure, cmd/recall/serve_topic_closure_test.go: the real binary has no
+// mcp_stdio_dispatch_test.go); serve's database probe going down (serve's
+// closure, cmd/recall/serve_topic_closure_test.go, which covers the reads
+// too: the real binary has no
 // fault seam for it, so only the probe-up direction runs here, in every
-// served row).
+// served row, and the add's tier 2 is driven through the CLI alone).
 
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -61,23 +91,31 @@ import (
 )
 
 // topicToolCount is how many tools serve and the bridge list: the eight
-// earlier tools and recall_topic_usage, last.
-const topicToolCount = 9
+// earlier tools and the Topic tools, in testkit.TopicOperations order
+// (usage, add, get, list, owners), last.
+const topicToolCount = 13
 
 // startTopicDeployment starts a static connector deployment, with caps
 // written first when given, and seeds the owners after serve started. env
 // entries are set before serve starts.
 func startTopicDeployment(t *testing.T, caps *testkit.TopicsConfigFixture, env ...string) *testkit.MatrixDeployment {
 	t.Helper()
-	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d := startUnseededTopicDeployment(t, caps, env...)
+	seedTopicOwners(t, d.StateDir)
+	return d
+}
+
+// startUnseededTopicDeployment is startTopicDeployment with every owner
+// empty, for the add rows that count what they store. The caps file is
+// written before the first start; with env set, serve starts after the
+// environment is applied.
+func startUnseededTopicDeployment(t *testing.T, caps *testkit.TopicsConfigFixture, env ...string) *testkit.MatrixDeployment {
+	t.Helper()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{TopicsConfig: caps, NoStart: len(env) > 0})
 	if len(env) > 0 {
 		d.SetEnv(t, env...)
+		d.Start(t)
 	}
-	if caps != nil {
-		caps.Write(t, d.StateDir)
-	}
-	d.Start(t)
-	seedTopicOwners(t, d.StateDir)
 	return d
 }
 
@@ -171,21 +209,38 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 	t.Parallel()
 	ctx := topicStepCtx(t)
 	d := startTopicDeployment(t, nil)
-	op, err := testkit.TopicOperationFor(testkit.TopicOpUsage)
-	if err != nil {
-		t.Fatalf("testkit.TopicOperationFor: %v", err)
-	}
 	httpSession, bridgeSession := dialBothTransports(t, d.Serve)
 
 	t.Run("tools/list on serve and the bridge", func(t *testing.T) {
 		want := mcp.Tools()
-		if len(want) != topicToolCount || want[len(want)-1].Name != op.Tool {
-			t.Fatalf("mcp.Tools() has %d tools, last %q; want %d with %q last", len(want), want[len(want)-1].Name, topicToolCount, op.Tool)
+		var topicTools []string
+		for _, o := range testkit.TopicOperations {
+			topicTools = append(topicTools, o.Tool)
+		}
+		lastNames := func(tools []*sdk.Tool) []string {
+			var names []string
+			for _, tool := range tools[max(0, len(tools)-len(topicTools)):] {
+				names = append(names, tool.Name)
+			}
+			return names
+		}
+		if len(want) != topicToolCount || !slices.Equal(lastNames(want), topicTools) {
+			t.Fatalf("mcp.Tools() has %d tools, last %q; want %d with %q last", len(want), lastNames(want), topicToolCount, topicTools)
 		}
 		for name, session := range map[string]*sdk.ClientSession{"serve": httpSession, "bridge": bridgeSession} {
 			got := listTools(t, name, session)
-			if len(got) != topicToolCount || got[len(got)-1].Name != op.Tool {
-				t.Errorf("%s lists %d tools; want %d with %q last", name, len(got), topicToolCount, op.Tool)
+			if len(got) != topicToolCount {
+				t.Errorf("%s lists %d tools; want %d", name, len(got), topicToolCount)
+			}
+			// The list is name-ordered: membership, not position.
+			listed := map[string]bool{}
+			for _, tool := range got {
+				listed[tool.Name] = true
+			}
+			for _, tn := range topicTools {
+				if !listed[tn] {
+					t.Errorf("%s does not list %s", name, tn)
+				}
 			}
 			// Matched by name: the list is name-ordered, mcp.Tools() is
 			// in registration order.
@@ -202,21 +257,26 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 	})
 
 	t.Run("CLI long help is the MCP description", func(t *testing.T) {
-		var description string
-		for _, tool := range listTools(t, "serve", httpSession) {
-			if tool.Name == op.Tool {
-				description = tool.Description
+		for _, o := range testkit.TopicOperations {
+			var description string
+			for _, tool := range listTools(t, "serve", httpSession) {
+				if tool.Name == o.Tool {
+					description = tool.Description
+				}
 			}
-		}
-		if description == "" {
-			t.Fatalf("serve lists no description for %s", op.Tool)
-		}
-		help, err := testkit.RunCLITopicHelp(ctx, d.CLI, testkit.TopicOpUsage)
-		if err != nil {
-			t.Fatalf("RunCLITopicHelp: %v", err)
-		}
-		if !strings.HasPrefix(help, description+"\n") {
-			t.Errorf("CLI help does not begin with the MCP description.\n--- description ---\n%s\n--- help ---\n%s", description, help)
+			if description == "" {
+				t.Fatalf("serve lists no description for %s", o.Tool)
+			}
+			help, err := testkit.RunCLITopicHelp(ctx, d.CLI, o.Op)
+			if err != nil {
+				t.Fatalf("RunCLITopicHelp %s: %v", o.Op, err)
+			}
+			if !strings.Contains(description, "unrelated to the topic_summary") {
+				t.Errorf("%s description does not say Topics are unrelated to topic_summary: %s", o.Op, description)
+			}
+			if !strings.HasPrefix(help, description+"\n") {
+				t.Errorf("%s CLI help does not begin with the MCP description.\n--- description ---\n%s\n--- help ---\n%s", o.Op, description, help)
+			}
 		}
 	})
 
@@ -226,26 +286,45 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 		if err != nil {
 			t.Fatalf("group help: %v", err)
 		}
-		if out.ExitCode != 0 || !strings.HasPrefix(out.Stdout, core.TopicGroupHelp) || !strings.Contains(out.Stdout, op.Command[len(op.Command)-1]) {
-			t.Errorf("group help: exit %d, stdout %q; want the group help naming the usage command", out.ExitCode, out.Stdout)
+		if out.ExitCode != 0 || !strings.HasPrefix(out.Stdout, core.TopicGroupHelp) {
+			t.Errorf("group help: exit %d, stdout %q; want the group help", out.ExitCode, out.Stdout)
+		}
+		for _, o := range testkit.TopicOperations {
+			if !strings.Contains(out.Stdout, o.Command[len(o.Command)-1]) {
+				t.Errorf("group help does not name the %s command", o.Op)
+			}
 		}
 	})
 
-	t.Run("schema properties are the parameter table", func(t *testing.T) {
-		schema, err := testkit.TopicToolSchema(ctx, d.Serve, testkit.TopicOpUsage)
-		if err != nil {
-			t.Fatalf("TopicToolSchema: %v", err)
+	t.Run("schema properties are the operation's parameters", func(t *testing.T) {
+		for _, o := range testkit.TopicOperations {
+			schema, err := testkit.TopicToolSchema(ctx, d.Serve, o.Op)
+			if err != nil {
+				t.Fatalf("TopicToolSchema %s: %v", o.Op, err)
+			}
+			var want []string
+			for _, p := range o.Params {
+				want = append(want, string(p))
+			}
+			slices.Sort(want)
+			if !slices.Equal(schema.Properties, want) {
+				t.Errorf("%s schema properties %q; want %q", o.Op, schema.Properties, want)
+			}
+			if len(schema.Required) != 0 || schema.AdditionalProperties == nil || *schema.AdditionalProperties {
+				t.Errorf("%s schema required %q, additionalProperties %v; want none required and extra properties refused", o.Op, schema.Required, schema.AdditionalProperties)
+			}
 		}
-		var want []string
+		// Together the operations use exactly the parameter table.
+		used := map[testkit.TopicParam]bool{}
+		for _, o := range testkit.TopicOperations {
+			for _, p := range o.Params {
+				used[p] = true
+			}
+		}
 		for _, s := range testkit.TopicParamSpellings {
-			want = append(want, string(s.MCP))
-		}
-		slices.Sort(want)
-		if !slices.Equal(schema.Properties, want) {
-			t.Errorf("schema properties %q; want %q", schema.Properties, want)
-		}
-		if len(schema.Required) != 0 || schema.AdditionalProperties == nil || *schema.AdditionalProperties {
-			t.Errorf("schema required %q, additionalProperties %v; want none required and extra properties refused", schema.Required, schema.AdditionalProperties)
+			if !used[s.MCP] {
+				t.Errorf("parameter %q is in TopicParamSpellings but no operation takes it", s.MCP)
+			}
 		}
 	})
 
@@ -351,6 +430,31 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		t.Helper()
 		tg.usage(t, ctx, topicUsageReq(), bot, topicUsageOf(testkit.TopicUsageBotOne.Owner, tg.caps))
 		tg.usage(t, ctx, topicOwnerReq(testkit.TopicUsageBotTwo.Owner), admin, topicUsageOf(testkit.TopicUsageBotTwo.Owner, tg.caps))
+		// Add is served the same way: serve's add closure carries neither
+		// the message availability gate nor the ingest gate (SR-7.5). The
+		// adds go to an owner of their own, so the seeded figures above
+		// stay what they were.
+		owner := topicFreshOwner(t)
+		res, _ := tg.addEach(t, ctx, admin, testkit.TopicOwnerArg(owner), topicAddValues())
+		requireCreated(t, res, topicAddValues())
+		// The reads are served the same way, and read what the add wrote.
+		listed := tg.results(t, ctx, taNamed(testkit.TopicOpList, owner, 0), admin)
+		for surface, r := range listed {
+			if r.Rejected() || r.List == nil || len(r.List.Results) != len(tg.names) {
+				t.Fatalf("%s list: rejected %v (%q), result %+v; want the %d Topics just added", surface, r.Rejected(), r.ErrorText, r.List, len(tg.names))
+			}
+		}
+		get := testkit.TopicRequest{Op: testkit.TopicOpGet, Key: testkit.TopicKeyArg(listed[tg.names[0]].List.Results[0].DisplayKey), Owner: testkit.TopicOwnerArg(owner)}
+		for surface, r := range tg.results(t, ctx, get, admin) {
+			if r.Rejected() || r.Get == nil || !r.Get.Found {
+				t.Errorf("%s get: rejected %v (%q), result %+v; want the Topic found", surface, r.Rejected(), r.ErrorText, r.Get)
+			}
+		}
+		for surface, r := range tg.results(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpOwners}, admin) {
+			if r.Rejected() || r.Owners == nil || !slices.ContainsFunc(r.Owners.Results, func(row core.TopicOwnerRow) bool { return row.Owner == owner }) {
+				t.Errorf("%s owners: rejected %v (%q); want the owner just added listed", surface, r.Rejected(), r.ErrorText)
+			}
+		}
 	}
 	// The upgrade's progress detail varies by surface, and an MCP refusal
 	// carries a request_id line, so the first line is compared by prefix.
@@ -375,4 +479,363 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		served(t)
 		queryRefused(t)
 	})
+}
+
+// topicAddRefusal is one refused add of the parity table.
+type topicAddRefusal struct {
+	name   string
+	req    testkit.TopicRequest
+	caller testkit.SurfaceCaller
+	want   string
+}
+
+// topicCLIFromArgs runs the raw argument list args as a CLI child declaring
+// c and returns it as a Topic result.
+func topicCLIFromArgs(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, op testkit.TopicOp, c testkit.SurfaceCaller, args []string) testkit.TopicResult {
+	t.Helper()
+	out, err := testkit.RunCLICommandOutcome(ctx, d.CLI, c, args...)
+	if err != nil {
+		t.Fatalf("CLI %v: %v", args, err)
+	}
+	return testkit.TopicResult{Surface: testkit.StatusSurfaceCLI, Op: op, Output: []byte(out.Stdout), ErrorText: strings.TrimSuffix(out.Stderr, "\n"), ExitCode: out.ExitCode}
+}
+
+// TestTopicParity_AddOutcomesAndRefusals (SD-1, KV-7, CE-5, CE-7, CE-8,
+// CE-23, CE-24, RS-9): over the real CLI and serve, an add creates, appends
+// with every outcome word, and refuses at tiers 3, 4, 5 and 7 with the same
+// text on both surfaces and no change to the usage; the tier-7 pairs name
+// the first fault, a flag before the positionals changes nothing and an
+// `intent` changes nothing. The caps' tier-9 rows are
+// TestTopicParity_AddCapRefusals, tier 2 TestTopicParity_AddDatabaseUnavailable.
+func TestTopicParity_AddOutcomesAndRefusals(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := startUnseededTopicDeployment(t, nil)
+	tg := matrixTopicTarget(d)
+	bot := d.Caller(testkit.RosterBotFresh)
+	admin := d.Admin()
+	owner := testkit.RosterBotFresh.Poster
+	first, second, third := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
+
+	var topics [][]string
+	newKeys := func() map[string]string {
+		keys := map[string]string{}
+		for _, name := range tg.names {
+			keys[name] = topicAddKey(t)
+		}
+		return keys
+	}
+	addBoth := func(t *testing.T, keys map[string]string, req func(key string) testkit.TopicRequest, created bool, outcomes []string) {
+		t.Helper()
+		res := map[string]testkit.TopicResult{}
+		for _, name := range tg.names {
+			res[name] = tg.on(t, ctx, name, req(keys[name]), bot)
+		}
+		if err := testkit.CheckTopicEquivalence(res); err != nil {
+			t.Errorf("add: %v", err)
+		}
+		for surface, r := range res {
+			if r.Rejected() || r.Add == nil || r.Add.Created != created || !slices.Equal(r.Add.Outcomes, outcomes) {
+				t.Errorf("%s: rejected %v (%q), add %+v; want created %v, outcomes %v", surface, r.Rejected(), r.ErrorText, r.Add, created, outcomes)
+			}
+		}
+	}
+	values := func(vs ...string) func(string) testkit.TopicRequest {
+		return func(key string) testkit.TopicRequest { return topicAddReq(key, vs...) }
+	}
+	requireUsage := func(t *testing.T) {
+		t.Helper()
+		want := topicUsageAfter(tg.caps, topics...)
+		if got := tg.usageOf(t, ctx, owner); got == nil || *got != want {
+			t.Errorf("usage %+v; want %+v", got, want)
+		}
+	}
+
+	keys := newKeys()
+	t.Run("a creating add and an appending add", func(t *testing.T) {
+		addBoth(t, keys, values(first, second), true, testkit.TopicAddedOutcomes(2))
+		// A value already in the Topic at two positions, and a new value
+		// repeated in the call.
+		addBoth(t, keys, values(first, third, first, third), false,
+			[]string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent, core.TopicOutcomeDuplicateInCall})
+		addBoth(t, keys, values(second, first), false, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAlreadyPresent})
+		for _, name := range tg.names {
+			topics = append(topics, []string{keys[name], first, second, third})
+		}
+		requireUsage(t)
+	})
+	t.Run("a creating add with a repeated new value", func(t *testing.T) {
+		repeat := newKeys()
+		addBoth(t, repeat, values(first, first), true, []string{core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall})
+		for _, name := range tg.names {
+			topics = append(topics, []string{repeat[name], first})
+		}
+		requireUsage(t)
+	})
+
+	over := testkit.TopicAddOversizeOfDefaults()
+	callItems := func(key string) testkit.TopicRequest {
+		req := topicAddReq(key)
+		req.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: over.CallItems}
+		return req
+	}
+	rows := []topicAddRefusal{
+		{"tier 3: not an accepted caller", topicAddReq(topicAddKey(t), first), d.Caller(testkit.RosterUnknownPoster), core.RefusalAcceptedCallerIdentityRequired},
+		{"tier 4: owner from a bot", topicAddOwnerReq(topicAddKey(t), owner, first), bot, core.TopicTextAdminCallerRequired},
+		{"tier 4: admin without an owner", topicAddReq(topicAddKey(t), first), admin, core.TopicTextOwnerRequired},
+		{"tier 5: an empty value", topicAddReq(topicAddKey(t), first, ""), bot, core.TopicValueError(1, core.TopicValueEmpty).Error()},
+		{"tier 7: an oversized key", topicAddReq(over.Key, first), bot, over.KeyError.Error()},
+		{"tier 7: an oversized value", topicAddReq(topicAddKey(t), over.Value), bot, over.ValueError.Error()},
+		{"tier 7: the per-call limit", callItems(topicAddKey(t)), bot, over.CallError.Error()},
+		{"the per-call limit before an oversized key", callItems(over.Key), bot, over.CallError.Error()},
+		{"an oversized key before an oversized value", topicAddReq(over.Key, over.Value), bot, over.KeyError.Error()},
+	}
+	t.Run("refusals", func(t *testing.T) {
+		before := tg.snapshot(t, ctx, owner)
+		for _, row := range rows {
+			t.Run(row.name, func(t *testing.T) {
+				tg.refusal(t, ctx, row.req, row.caller, row.want)
+				tg.requireUnchanged(t, ctx, row.name, before)
+			})
+		}
+	})
+
+	t.Run("flags before and after the positionals", func(t *testing.T) {
+		req := topicAddReq(topicAddKey(t), first, "")
+		req.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+		args, err := testkit.TopicCLIArgsFlagsAround(req)
+		if err != nil {
+			t.Fatalf("TopicCLIArgsFlagsAround: %v", err)
+		}
+		around := topicCLIFromArgs(t, ctx, d, testkit.TopicOpAdd, bot, args)
+		mcp := tg.on(t, ctx, testkit.StatusSurfaceMCP, req, bot)
+		if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: around, testkit.StatusSurfaceMCP: mcp}); err != nil {
+			t.Errorf("flags around the positionals: %v", err)
+		}
+		want := core.TopicValueError(1, core.TopicValueEmpty).Error()
+		if text, rejected, _, err := testkit.TopicCanonical(around); err != nil || !rejected || text != want {
+			t.Errorf("CLI: %q, rejected %v, err %v; want the refusal %q", text, rejected, err, want)
+		}
+	})
+
+	t.Run("intent changes nothing", func(t *testing.T) {
+		intent := testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+		for _, name := range tg.names {
+			plainKey, intentKey := topicAddKey(t), topicAddKey(t)
+			run := func(key string, withIntent bool, vs ...string) testkit.TopicResult {
+				req := topicAddReq(key, vs...)
+				if withIntent {
+					req.Intent = intent
+				}
+				return tg.on(t, ctx, name, req, bot)
+			}
+			bytesOf := func(r testkit.TopicResult) string {
+				text, _, _, err := testkit.TopicCanonical(r)
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				return text
+			}
+			// Creating, then finding what is there, with the intent on
+			// either side; then a refusal.
+			if a, b := bytesOf(run(plainKey, false, first, second)), bytesOf(run(intentKey, true, first, second)); a != b {
+				t.Errorf("%s: creating add %q without intent, %q with", name, a, b)
+			}
+			if a, b := bytesOf(run(plainKey, true, first, second)), bytesOf(run(intentKey, false, first, second)); a != b {
+				t.Errorf("%s: repeated add %q with intent, %q without", name, a, b)
+			}
+			if a, b := bytesOf(run(plainKey, false, first, "")), bytesOf(run(plainKey, true, first, "")); a != b {
+				t.Errorf("%s: refusal %q without intent, %q with", name, a, b)
+			}
+			topics = append(topics, []string{plainKey, first, second}, []string{intentKey, first, second})
+		}
+		requireUsage(t)
+	})
+}
+
+// TestTopicParity_AddCapRefusals (CE-1, CE-7, CE-23, CE-24): each tier-9 cap
+// refuses an add on both surfaces naming the cap, the usage and the limit
+// and leaves the usage as it was; the Topic, value and storage caps broken
+// together report the Topic cap, the value and storage caps the value cap,
+// and a tier-7 value over a full Topic cap reports tier 7. Serve and the CLI
+// read the cap file, so each case starts its own deployment.
+func TestTopicParity_AddCapRefusals(t *testing.T) {
+	t.Parallel()
+	for _, c := range testkit.TopicAddCapCases() {
+		t.Run(c.Name, func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			cfg := testkit.TopicsConfigOfCaps(c.Caps)
+			d := startUnseededTopicDeployment(t, &cfg)
+			tg := matrixTopicTarget(d)
+			tg.caps = c.Caps
+			bot := d.Caller(testkit.RosterBotFresh)
+			owner := testkit.RosterBotFresh.Poster
+
+			var topics [][]string
+			for _, s := range c.Fill {
+				strs := testkit.TopicItemStrings(s.Values)
+				requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(s.Key, strs...), bot, true, testkit.TopicAddedOutcomes(len(strs)))
+				topics = append(topics, append([]string{s.Key}, strs...))
+			}
+			want := topicUsageAfter(c.Caps, topics...)
+			before := tg.snapshot(t, ctx, owner)
+			if got := before[owner]; got == nil || *got != want {
+				t.Fatalf("usage after the fill %+v; want %+v", got, want)
+			}
+			tg.refusal(t, ctx, topicAddReq(c.Last.Key, testkit.TopicItemStrings(c.Last.Values)...), bot, c.Want.Error())
+			tg.requireUnchanged(t, ctx, c.Name, before)
+		})
+	}
+}
+
+// TestTopicParity_AddDatabaseUnavailable (EA-15, the CLI side): with the
+// database unreadable the CLI's add reports `database unavailable` for a
+// bot, for admin and for a caller that would otherwise be refused at a later
+// tier. Serve's probe going down is covered in process by
+// cmd/recall/serve_topic_closure_test.go: the real binary has no fault seam
+// for it.
+func TestTopicParity_AddDatabaseUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	dbPath := config.DBPath(d.StateDir)
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.RemoveAll(dbPath + suffix); err != nil {
+			t.Fatalf("remove %s: %v", dbPath+suffix, err)
+		}
+	}
+	if err := os.Mkdir(dbPath, 0o700); err != nil {
+		t.Fatalf("make the database path unreadable: %v", err)
+	}
+	tg := matrixTopicTarget(d)
+	key := topicAddKey(t)
+	for name, row := range map[string]struct {
+		req testkit.TopicRequest
+		c   testkit.SurfaceCaller
+	}{
+		"bot":                    {topicAddReq(key, testkit.TopicAddValueFirst), d.Caller(testkit.RosterBotFresh)},
+		"admin":                  {topicAddOwnerReq(key, topicFreshOwner(t), testkit.TopicAddValueFirst), d.Admin()},
+		"unaccepted caller":      {topicAddReq(key, testkit.TopicAddValueFirst), d.Caller(testkit.RosterUnknownPoster)},
+		"an invalid value":       {topicAddReq(key, ""), d.Caller(testkit.RosterBotFresh)},
+		"an owner from a bot":    {topicAddOwnerReq(key, topicFreshOwner(t), testkit.TopicAddValueFirst), d.Caller(testkit.RosterBotFresh)},
+		"admin without an owner": {topicAddReq(key, testkit.TopicAddValueFirst), d.Admin()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tg.refusal(t, ctx, row.req, row.c, core.TopicTextDatabaseUnavailable)
+		})
+	}
+}
+
+func TestTopicParity_ReadRows(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	n := testkit.TopicReadChainSize()
+	set := testkit.TopicOwnerSeed{Owner: testkit.TopicUsageBotOne.Owner, Seeds: append(testkit.TopicReadTopicSeeds(n), testkit.TopicReadValueSeeds(testkit.TopicKeyPlaceholder, n)...)}
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), set)
+	d.Start(t)
+	tg := matrixTopicTarget(d)
+	bot, admin := testkit.CallerLiteral(set.Owner), d.Admin()
+
+	missing := pgFirst(testkit.TopicOpGet)
+	missing.Key = testkit.TopicKeyArg(testkit.TopicAddKeys(n + 1)[n])
+	// A middle page and a final page: the chains have three pages each.
+	pages := func(op testkit.TopicOp) []testkit.TopicResult {
+		return d.TopicPages(t, ctx, pgFirst(op), bot, 0, testkit.StatusSurfaceCLI)
+	}
+	getPages, listPages := pages(testkit.TopicOpGet), pages(testkit.TopicOpList)
+	if len(getPages) != 3 || len(listPages) != 3 {
+		t.Fatalf("test-setup: the get chain has %d pages and the list chain %d; want three each", len(getPages), len(listPages))
+	}
+	resume := func(op testkit.TopicOp, pages []testkit.TopicResult, i int) testkit.TopicRequest {
+		return testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(pages[i-1].NextCursor())}
+	}
+	rows := []struct {
+		name   string
+		req    testkit.TopicRequest
+		caller testkit.SurfaceCaller
+	}{
+		{"get found", pgFirst(testkit.TopicOpGet), bot},
+		{"get not found", missing, bot},
+		{"get middle page", resume(testkit.TopicOpGet, getPages, 1), bot},
+		{"list middle page", resume(testkit.TopicOpList, listPages, 1), bot},
+		{"list final page", resume(testkit.TopicOpList, listPages, 2), bot},
+		{"owners", testkit.TopicRequest{Op: testkit.TopicOpOwners}, admin},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			plain := tg.results(t, ctx, row.req, row.caller)
+			withIntent := row.req
+			withIntent.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+			if row.req.Cursor != nil {
+				// A continuation takes no fresh-query parameter, `intent`
+				// among them, on either surface.
+				tg.refusal(t, ctx, withIntent, row.caller, core.TopicCursorExclusiveError([]string{"intent"}).Error())
+				if err := testkit.CheckTopicEquivalence(plainLabelled(plain)); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			intent := tg.results(t, ctx, withIntent, row.caller)
+			all := plainLabelled(plain)
+			for surface, r := range intent {
+				all[surface+" with intent"] = r
+			}
+			if err := testkit.CheckTopicEquivalence(all); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// plainLabelled labels each surface's result, failing nothing: a rejected
+// one differs from the rest in CheckTopicEquivalence.
+func plainLabelled(results map[string]testkit.TopicResult) map[string]testkit.TopicResult {
+	out := map[string]testkit.TopicResult{}
+	for surface, r := range results {
+		out[surface+" plain"] = r
+	}
+	return out
+}
+
+// TestTopicParity_ReadDatabaseUnavailable (EA-15, the CLI side): with the
+// database unreadable the CLI's get, list and owners report `database
+// unavailable` for a bot, for admin and for a caller that would otherwise be
+// refused at a later tier. Serve's probe going down is covered in process by
+// cmd/recall/serve_topic_closure_test.go.
+func TestTopicParity_ReadDatabaseUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	dbPath := config.DBPath(d.StateDir)
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.RemoveAll(dbPath + suffix); err != nil {
+			t.Fatalf("remove %s: %v", dbPath+suffix, err)
+		}
+	}
+	if err := os.Mkdir(dbPath, 0o700); err != nil {
+		t.Fatalf("make the database path unreadable: %v", err)
+	}
+	tg := matrixTopicTarget(d)
+	named := func(op testkit.TopicOp) testkit.TopicRequest { return taNamed(op, topicFreshOwner(t), 0) }
+	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+		for name, row := range map[string]struct {
+			req testkit.TopicRequest
+			c   testkit.SurfaceCaller
+		}{
+			"bot":                    {pgFirst(op), d.Caller(testkit.RosterBotFresh)},
+			"admin":                  {named(op), d.Admin()},
+			"unaccepted caller":      {pgFirst(op), d.Caller(testkit.RosterUnknownPoster)},
+			"an owner from a bot":    {named(op), d.Caller(testkit.RosterBotFresh)},
+			"admin without an owner": {pgFirst(op), d.Admin()},
+			"a cursor nobody issued": {testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(topicRuntimeValue(t, ""))}, d.Caller(testkit.RosterBotFresh)},
+		} {
+			t.Run(string(op)+" "+name, func(t *testing.T) {
+				tg.refusal(t, ctx, row.req, row.c, core.TopicTextDatabaseUnavailable)
+			})
+		}
+	}
 }

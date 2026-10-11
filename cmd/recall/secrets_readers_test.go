@@ -19,7 +19,7 @@ package main
 //   - Connector deployment (Epic 10's connector fixture over instance
 //     data): the readers, `query` (browse, --json, lexical), `annotate`,
 //     `status` (table and --json), the membership reads `poster
-//     conversations` and `conversation members` and `topic usage`
+//     conversations` and `conversation members`, `topic usage`, `topic add`, `topic get`, `topic list` and `topic owners`
 //     (table and --json, refused as tier 3 when undeclared), write exactly one line,
 //     `recall: <fixed message>`, ahead of their unchanged stderr, so the
 //     read comes before the access gate's or the admin gate's refusal
@@ -36,13 +36,14 @@ package main
 //     --json the admin_secret block comes right after config_problem, in
 //     the table "admin secret: <state>" comes right after the
 //     config-problem line, the undeclared caller's block reads
-//     `missing`, and stderr is the fixed line for rejected and insecure
+//     `missing`, no Topic block or topics line (an undeclared caller is
+//     refused by the Topic classification, SR-12), and stderr is the fixed line for rejected and insecure
 //     and empty otherwise. `query` and the membership reads write the
 //     fixed line first, then their unchanged config-error refusal, with
 //     the refusal's exit code and empty stdout; `annotate` (admin only,
 //     b.hat) writes it ahead of its unchanged "admin caller required"
-//     refusal; `topic usage` (table and --json) writes it ahead of its
-//     tier-3 refusal.
+//     refusal; `topic usage`, `topic add` and the three reads (table and --json) write it ahead of
+//     their tier-3 refusal.
 //   - Open mode (a loaded legacy corpus, no connectors.yaml): with a
 //     rejected file (default location and override), an insecure file
 //     and a valid one, every command's exit code, stdout and stderr are
@@ -196,12 +197,39 @@ func secretsProbesSR() []secretsProbeSR {
 // topicUsageArgsSR is `topic usage`, a fresh slice each call.
 func topicUsageArgsSR() []string { return testkit.TopicCommand(testkit.TopicOpUsage) }
 
+// topicAddArgsSR is `topic add <key> <value>`, a fresh slice each call.
+func topicAddArgsSR() []string {
+	return append(testkit.TopicCommand(testkit.TopicOpAdd), testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst)
+}
+
+// topicReadArgsSR is `topic get <key>`, `topic list` or `topic owners`, a
+// fresh slice each call.
+func topicReadArgsSR(op testkit.TopicOp) []string {
+	args := testkit.TopicCommand(op)
+	if op == testkit.TopicOpGet {
+		args = append(args, testkit.TopicKeyPlaceholder)
+	}
+	return args
+}
+
+// topicReadRowsSR are the read commands' rows, table and --json: undeclared,
+// so each is the tier-3 refusal.
+func topicReadRowsSR() []invocationSR {
+	var rows []invocationSR
+	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
+		name := strings.Join(testkit.TopicCommand(op), " ")
+		rows = append(rows, invocationSR{name, topicReadArgsSR(op)},
+			invocationSR{name + " json", append(topicReadArgsSR(op), testkit.TopicJSONFlag)})
+	}
+	return rows
+}
+
 // annotateTagSR is the tag the annotate invocations attach; generic.
 const annotateTagSR = "secrets-readers"
 
 // TestSecretsReaders_ConnectorDeployment: in a connector deployment
 // exactly query, annotate, status, poster conversations, conversation
-// members and topic usage react to a rejected or insecure secrets
+// members, topic usage, topic add and the topic reads react to a rejected or insecure secrets
 // file, each with one fixed line ahead of its unchanged output; poster
 // list, poster get, poster lookup and mcp-stdio start-up do not.
 func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
@@ -225,7 +253,10 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 		// Undeclared, so tier 3's refusal.
 		{"topic usage", topicUsageArgsSR()},
 		{"topic usage json", append(topicUsageArgsSR(), testkit.TopicJSONFlag)},
+		{"topic add", topicAddArgsSR()},
+		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 	}
+	readers = append(readers, topicReadRowsSR()...)
 	// statusSR names the readers whose stdout reports the admin-secret
 	// state, so it legitimately changes with the file.
 	statusSR := map[string]bool{"status": true, "status json": true}
@@ -314,7 +345,10 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 	topics := []invocationSR{
 		{"topic usage", topicUsageArgsSR()},
 		{"topic usage json", append(topicUsageArgsSR(), testkit.TopicJSONFlag)},
+		{"topic add", topicAddArgsSR()},
+		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
 	}
+	topics = append(topics, topicReadRowsSR()...)
 	// Undeclared, so the admin gate's refusal rather than the config
 	// error's: annotate, admin only (b.hat).
 	operators := []invocationSR{
@@ -405,6 +439,11 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 			if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing {
 				t.Errorf("status --json %s = %+v, want state %q", testkit.StatusFieldCaller, st.Caller, testkit.StatusCallerMissing)
 			}
+			// An undeclared caller is refused by the Topic classification:
+			// no Topic block, whatever the admin secret's state (SR-12).
+			if st.Topics != nil {
+				t.Errorf("status --json carries a Topic block %+v for an undeclared caller", st.Topics)
+			}
 			keys := topLevelKeysInOrderSR(t, js.stdout)
 			if got, want := slices.Sorted(slices.Values(keys)), slices.Sorted(slices.Values(testkit.StatusTopLevelKeysConfigProblemCaller)); !reflect.DeepEqual(got, want) {
 				t.Errorf("status --json top-level keys = %v, want %v", got, want)
@@ -419,6 +458,9 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 				t.Fatalf("status: exit %d stderr %q, want 0 and %q", tb.code, tb.stderr, line)
 			}
 			lines := strings.Split(tb.stdout, "\n")
+			if strings.Contains(tb.stdout, testkit.StatusTableTopicsPrefix) {
+				t.Errorf("status table has a topics line for an undeclared caller:\n%s", tb.stdout)
+			}
 			i := slices.Index(lines, testkit.StatusTableConfigProblemPrefix+st.ConfigProblem.Message)
 			if want := testkit.StatusTableAdminSecretPrefix + c.state; i < 0 || i+1 >= len(lines) || lines[i+1] != want {
 				t.Errorf("status table has no %q right after the config-problem line:\n%s", want, tb.stdout)
@@ -456,6 +498,11 @@ func TestSecretsReaders_OpenModeByteIdentical(t *testing.T) {
 		{"conversation members json", []string{"conversation", "members", testkit.ContractConversationRef, "--json"}},
 		{"topic usage", topicUsageArgsSR()},
 		{"topic usage json", append(topicUsageArgsSR(), testkit.TopicJSONFlag)},
+		{"topic add", topicAddArgsSR()},
+		{"topic add json", append(topicAddArgsSR(), testkit.TopicJSONFlag)},
+		{"topic get", topicReadArgsSR(testkit.TopicOpGet)},
+		{"topic list", topicReadArgsSR(testkit.TopicOpList)},
+		{"topic owners", topicReadArgsSR(testkit.TopicOpOwners)},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
 	}
 	base := baselineSR(t, h.StateDir, invs)

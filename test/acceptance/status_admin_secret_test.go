@@ -14,7 +14,8 @@ package acceptance
 //     recall_status agree field for field and both show the expected
 //     admin_secret state (with the testkit admin_secret key set, and the
 //     undeclared caller's block reading missing with no conversation
-//     row); the CLI table shows "admin secret: <state>";
+//     row, and no Topic block or line); the CLI table shows
+//     "admin secret: <state>";
 //   - for rejected and insecure, serve's output carries its fixed
 //     message once ("recall serve: <message>": the file's path and
 //     problem, or the insecure text) and the CLI's stderr carries it
@@ -185,6 +186,11 @@ func assertAdminSecretStatus(t *testing.T, ctx context.Context, srv *testkit.Ser
 		if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing || len(st.Conversations) != 0 {
 			t.Errorf("%s: %s %+v with %d rows; want state %q and no row", surface, testkit.StatusFieldCaller, st.Caller, len(st.Conversations), testkit.StatusCallerMissing)
 		}
+		// Nor does an undeclared caller get a Topic block, whatever the
+		// admin secret's state (SR-12).
+		if st.Topics != nil {
+			t.Errorf("%s: %s %+v; want none for an undeclared caller", surface, testkit.StatusFieldTopics, st.Topics)
+		}
 	}
 	t.Logf("cli and mcp agree: admin_secret %s", adminSecretStateOf(statuses[testkit.StatusSurfaceCLI]))
 
@@ -218,6 +224,9 @@ func assertCLITable(t *testing.T, ctx context.Context, srv *testkit.ServeHarness
 		t.Errorf("CLI table has %d %q line(s); want 1:\n%s", n, line, out)
 	}
 	assertMessageLines(t, "CLI stderr", string(out), cliMessagePrefix, msg, srv.Secrets)
+	if strings.Contains(string(out), testkit.StatusTableTopicsPrefix) {
+		t.Errorf("CLI table for an undeclared caller carries a topics line:\n%s", out)
+	}
 	t.Logf("cli table: %q", line)
 }
 

@@ -376,6 +376,143 @@ func TestMCPSchemaRecording_TopicRowsAreRedacted(t *testing.T) {
 	}
 }
 
+// TestMCPSchemaRecording_TopicAddRowsAreRedacted: recall_topic_add's schema
+// rejections record one mcp_schema row holding the submitted property names
+// only (a values array is one redacted member, never its items), the
+// placeholder alone for a non-object body, and no mcp_handler row at any
+// tier: the add tool has no pre-closure raise site.
+func TestMCPSchemaRecording_TopicAddRowsAreRedacted(t *testing.T) {
+	const secret = "VALUE-NOT-TO-BE-RECORDED"
+	ph, err := json.Marshal(core.CallerPlaceholder)
+	if err != nil {
+		t.Fatalf("marshal placeholder: %v", err)
+	}
+	obj := func(names ...string) string {
+		parts := make([]string, len(names))
+		for i, n := range names {
+			k, _ := json.Marshal(n)
+			parts[i] = string(k) + ":" + string(ph)
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"unknown property", `{"key":"` + secret + `","bogus":1}`, obj("key", "bogus")},
+		{"values wrong type", `{"key":"k","values":"` + secret + `"}`, obj("key", "values")},
+		{"values element wrong type", `{"values":["` + secret + `",1],"key":"k"}`, obj("values", "key")},
+		{"values null", `{"values":null,"owner":"` + secret + `"}`, obj("values", "owner")},
+		{"repeated values recorded once", `{"values":["` + secret + `"],"values":2}`, obj("values")},
+		{"array body", `["` + secret + `"]`, string(ph)},
+		{"string body", `"` + secret + `"`, string(ph)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSessionRecording(t)
+			res := callSchemaTool(t, session, topicAddToolName, json.RawMessage(tc.args))
+			if !res.IsError {
+				t.Fatalf("IsError=false; want a schema rejection. payload=%q", textOfResult(res))
+			}
+			if rec.rejectionCalls != 1 || len(rec.rejections) != 1 {
+				t.Fatalf("recorded %d rejection calls (%d rows); want exactly 1", rec.rejectionCalls, len(rec.rejections))
+			}
+			row := rec.rejections[0]
+			if row.class != core.RejectionMCPSchema {
+				t.Errorf("row class = %q; want %q (no mcp_handler row at any tier)", row.class, core.RejectionMCPSchema)
+			}
+			if row.attempted != topicAddToolName {
+				t.Errorf("row attempted = %q; want %q", row.attempted, topicAddToolName)
+			}
+			if string(row.rawArgs) != tc.want {
+				t.Errorf("row rawArgs = %s; want %s", row.rawArgs, tc.want)
+			}
+			if body := textOfResult(res); row.errText != body {
+				t.Errorf("row errText = %q; want byte-equal to returned text %q", row.errText, body)
+			}
+			if strings.Contains(string(row.rawArgs), secret) || strings.Contains(row.errText, secret) {
+				t.Errorf("the row carries a submitted value: args %s, text %q", row.rawArgs, row.errText)
+			}
+			if rec.coreCalls() != 0 {
+				t.Errorf("a closure ran on a recorded Topic rejection: %s", rec.describeCoreCalls())
+			}
+		})
+	}
+}
+
+// TestMCPSchemaRecording_TopicReadRowsAreRedacted: the get, list and owners
+// schema rejections record one mcp_schema row holding the submitted property
+// names only (every value, the integer, cursor and owner included, is the
+// placeholder), the placeholder alone for a non-object body, and no
+// mcp_handler row: an over-range or non-integer number is a schema rejection
+// whose text and row hold no value.
+func TestMCPSchemaRecording_TopicReadRowsAreRedacted(t *testing.T) {
+	const secret = "VALUE-NOT-TO-BE-RECORDED"
+	ph, err := json.Marshal(core.CallerPlaceholder)
+	if err != nil {
+		t.Fatalf("marshal placeholder: %v", err)
+	}
+	obj := func(names ...string) string {
+		parts := make([]string, len(names))
+		for i, n := range names {
+			k, _ := json.Marshal(n)
+			parts[i] = string(k) + ":" + string(ph)
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"unknown property", `{"cursor":"` + secret + `","bogus":1}`, obj("cursor", "bogus")},
+		{"k wrong type", `{"k":"` + secret + `","owner":"` + secret + `"}`, obj("k", "owner")},
+		{"k over range", `{"k":9223372036854775808,"cursor":"` + secret + `"}`, obj("k", "cursor")},
+		{"max_total fraction", `{"intent":"` + secret + `","max_total":1.5}`, obj("intent", "max_total")},
+		{"max_total exponent", `{"max_total":1e30}`, obj("max_total")},
+		{"cursor wrong type", `{"cursor":7,"k":3}`, obj("cursor", "k")},
+		{"repeated name recorded once", `{"k":1,"k":2.5}`, obj("k")},
+		{"array body", `["` + secret + `"]`, string(ph)},
+		{"string body", `"` + secret + `"`, string(ph)},
+	}
+	for _, tool := range []string{topicGetToolName, topicListToolName, topicOwnersToolName} {
+		for _, tc := range cases {
+			t.Run(tool+"/"+tc.name, func(t *testing.T) {
+				session, rec := newEnforcementSessionRecording(t)
+				res := callSchemaTool(t, session, tool, json.RawMessage(tc.args))
+				if !res.IsError {
+					t.Fatalf("IsError=false; want a schema rejection. payload=%q", textOfResult(res))
+				}
+				if rec.rejectionCalls != 1 || len(rec.rejections) != 1 {
+					t.Fatalf("recorded %d rejection calls (%d rows); want exactly 1", rec.rejectionCalls, len(rec.rejections))
+				}
+				row := rec.rejections[0]
+				if row.class != core.RejectionMCPSchema {
+					t.Errorf("row class = %q; want %q (no mcp_handler row at any tier)", row.class, core.RejectionMCPSchema)
+				}
+				if row.attempted != tool {
+					t.Errorf("row attempted = %q; want %q", row.attempted, tool)
+				}
+				if string(row.rawArgs) != tc.want {
+					t.Errorf("row rawArgs = %s; want %s", row.rawArgs, tc.want)
+				}
+				if body := textOfResult(res); row.errText != body {
+					t.Errorf("row errText = %q; want byte-equal to returned text %q", row.errText, body)
+				}
+				for _, leak := range []string{secret, "9223372036854775808", "1.5", "2.5", "1e30"} {
+					if strings.Contains(string(row.rawArgs), leak) || strings.Contains(row.errText, leak) {
+						t.Errorf("the row carries a submitted value %q: args %s, text %q", leak, row.rawArgs, row.errText)
+					}
+				}
+				if rec.coreCalls() != 0 {
+					t.Errorf("a closure ran on a recorded Topic rejection: %s", rec.describeCoreCalls())
+				}
+			})
+		}
+	}
+}
+
 // TestMCPSchemaRecording_TopicNilRecorderControl: with no recorder the Topic
 // rejection's returned text is identical and nothing is recorded.
 func TestMCPSchemaRecording_TopicNilRecorderControl(t *testing.T) {

@@ -187,6 +187,15 @@ func (p *UpgradeProgress) UnmarshalJSON(b []byte) error {
 // declaration: an accepted caller's poster ID and name come from its
 // stored poster record.
 //
+// Topics is the Topic block (SR-12), set by core's status scoping from the
+// Topic caller classification and independent of the caller block: an
+// owner's figures for an accepted owner (beside caller not_recognized when
+// visibility.yaml is missing), admin's totals for admin (under a config
+// error too), and absent in open mode and for every caller the
+// classification refuses, so open-mode status stays byte-identical
+// (SR-14.1). A failed, timed-out or panicking read omits it. See
+// TopicsStatus.
+//
 // QueryModesServed is the served-modes element (SR-14.4, SR-14.2): the
 // retrieval modes a degraded query path still serves, as mode wire
 // strings in the fixed order browse, lexical, semantic, hybrid. Core's
@@ -217,8 +226,109 @@ type Status struct {
 	Connectors       []ConnectorStatus    `json:"connectors,omitempty"`
 	Caller           *CallerStatus        `json:"caller,omitempty"`
 	Conversations    []ConversationStatus `json:"conversations,omitempty"`
+	Topics           *TopicsStatus        `json:"topics,omitempty"`
 
 	EmbedderOnlyOutage bool `json:"-"`
+}
+
+// TopicsStatus is the Topic block of status (SR-12), in one of two audience
+// shapes. Exactly one of Owner and Admin is set on a block that core builds;
+// the block is absent (a nil *TopicsStatus) for open mode and for every
+// caller the Topic classification refuses, so open-mode status stays
+// byte-identical (SR-14.1).
+//
+//   - Owner: an accepted owner's own figures, over its own live Topics and
+//     values only. Core sets it beside the personas caller block, whatever
+//     that block says: with visibility.yaml missing an owner's caller block
+//     is not_recognized (the message gate's view) next to this block.
+//   - Admin: the totals across every owner's live values, one of SR-2.3's
+//     sanctioned cross-owner reads. Core sets it for admin under a config
+//     error too.
+//
+// No figure is a key, alias, value or limit. Every figure is counted from
+// value rows and records, never from the vector table.
+//
+// The block is a union, not two embedded structs: both shapes carry
+// "awaiting_reembed", and Go's encoder silently drops a key two embedded
+// structs at one depth both carry. It encodes exactly the keys of the shape
+// it holds, in SR-12's order, zeros included, and decodes back to an equal
+// value: a block with a "topics_used" key is an owner's, any other an
+// admin's. Epic 16 later adds admin's "reembed_phase" object to
+// TopicsAdminStatus, present only during the Topic re-embed phase; neither
+// shape emits it today, and adding it changes neither shape's other keys.
+type TopicsStatus struct {
+	Owner *TopicsOwnerStatus
+	Admin *TopicsAdminStatus
+}
+
+// TopicsOwnerStatus is an owner's Topic figures (SR-12).
+type TopicsOwnerStatus struct {
+	// TopicsUsed, ValuesUsed and BytesUsed are the usage counters visible
+	// commits keep.
+	TopicsUsed int64 `json:"topics_used"`
+	ValuesUsed int64 `json:"values_used"`
+	BytesUsed  int64 `json:"bytes_used"`
+
+	// NotYetSearchable is the owner's live values without a vector from the
+	// current Topic model.
+	NotYetSearchable int64 `json:"not_yet_searchable"`
+
+	// AwaitingReembed is the owner's live values awaiting re-embedding
+	// after a key change.
+	AwaitingReembed int64 `json:"awaiting_reembed"`
+}
+
+// TopicsAdminStatus is admin's Topic totals across every owner's live
+// values (SR-12). The states are SR-10.2's and mutually exclusive.
+type TopicsAdminStatus struct {
+	// Pending is the live values with no current-model vector, not failed.
+	Pending int64 `json:"pending"`
+
+	// Failed is the live values in the failed state.
+	Failed int64 `json:"failed"`
+
+	// AwaitingReembed is the live values awaiting re-embedding after a key
+	// change: the sum of every owner's AwaitingReembed.
+	AwaitingReembed int64 `json:"awaiting_reembed"`
+}
+
+// MarshalJSON writes the held shape's keys alone, or an empty object for a
+// block holding neither (core never builds one).
+func (t TopicsStatus) MarshalJSON() ([]byte, error) {
+	switch {
+	case t.Owner != nil:
+		return json.Marshal(*t.Owner)
+	case t.Admin != nil:
+		return json.Marshal(*t.Admin)
+	}
+	return []byte("{}"), nil
+}
+
+// UnmarshalJSON reads either shape: a block with a "topics_used" key is an
+// owner's, any other is an admin's.
+func (t *TopicsStatus) UnmarshalJSON(b []byte) error {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(b, &keys); err != nil {
+		return err
+	}
+	*t = TopicsStatus{}
+	if _, ok := keys["topics_used"]; ok {
+		var o TopicsOwnerStatus
+		if err := json.Unmarshal(b, &o); err != nil {
+			return err
+		}
+		t.Owner = &o
+		return nil
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	var a TopicsAdminStatus
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	t.Admin = &a
+	return nil
 }
 
 // CallerState is the caller block's state on the wire (SR-14.2).

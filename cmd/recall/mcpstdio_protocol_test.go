@@ -337,17 +337,27 @@ func decodeResult(t *testing.T, what string, result json.RawMessage, v any) {
 	}
 }
 
-// topicToolName is the Topic usage tool's MCP name, from testkit's name
-// table, the one place a Topic tool is spelled for a test.
-func topicToolName(t *testing.T) string {
+// topicToolName is the Topic usage tool's MCP name.
+func topicToolName(t *testing.T) string { return topicToolNameOf(t, testkit.TopicOpUsage) }
+
+// topicToolNameOf is op's MCP tool name, from testkit's name table.
+func topicToolNameOf(t *testing.T, op testkit.TopicOp) string {
 	t.Helper()
-	for _, op := range testkit.TopicOperations {
-		if op.Op == testkit.TopicOpUsage {
-			return op.Tool
-		}
+	o, err := testkit.TopicOperationFor(op)
+	if err != nil {
+		t.Fatalf("testkit.TopicOperationFor(%q): %v", op, err)
 	}
-	t.Fatalf("testkit.TopicOperations has no usage operation")
-	return ""
+	return o.Tool
+}
+
+// topicToolNames are the Topic tools' MCP names, from testkit's name
+// table, the one place a Topic tool is spelled for a test.
+func topicToolNames() []string {
+	var names []string
+	for _, op := range testkit.TopicOperations {
+		names = append(names, op.Tool)
+	}
+	return names
 }
 
 // startRecallSurface runs recall serve's MCP surface in process on an
@@ -451,8 +461,10 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 			if got, want := toolNamesOf(listed.Tools), toolNamesOf(mcp.Tools()); len(want) == 0 || !slices.Equal(got, want) {
 				t.Errorf("tools/list names %v; want mcp.Tools %v", got, want)
 			}
-			if got := toolNamesOf(listed.Tools); len(got) == 0 || got[len(got)-1] != topicToolName(t) {
-				t.Errorf("tools/list names %v; want the Topic tool %q listed last", got, topicToolName(t))
+			for _, name := range topicToolNames() {
+				if got := toolNamesOf(listed.Tools); !slices.Contains(got, name) {
+					t.Errorf("tools/list names %v; want the Topic tool %q listed", got, name)
+				}
 			}
 
 			if tc.up {
@@ -470,7 +482,7 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 					case tc.up && len(args) > 0 && (!res.IsError || !strings.HasPrefix(res.text(), tool.Name+": ")):
 						t.Errorf("%s with an undeclared argument: result (is_error %v) %q; want %s's schema error", tool.Name, res.IsError, res.text(), tool.Name)
 					}
-					if tc.up && tool.Name == topicToolName(t) && len(args) == 0 && (!res.IsError || res.text() != core.ErrTopicCallerIdentityRequired.Text()) {
+					if tc.up && slices.Contains(topicToolNames(), tool.Name) && len(args) == 0 && (!res.IsError || res.text() != core.ErrTopicCallerIdentityRequired.Text()) {
 						t.Errorf("%s with no arguments and no declared caller: result (is_error %v) %q; want serve's bare identity refusal %q", tool.Name, res.IsError, res.text(), core.ErrTopicCallerIdentityRequired.Text())
 					}
 				}

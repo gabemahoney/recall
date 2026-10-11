@@ -939,13 +939,66 @@ func buildConversationMembersClosure(rt *serve.Runtime) func(ctx context.Context
 // missing ingest source and connector health never refuse a Topic call:
 // with the probe down every call gets exactly "database unavailable" and
 // no other probe or gate is consulted. Later Topic operations add their
-// closures beside this one.
+// closures beside this one (buildTopicAddClosure and the read closures
+// follow).
 func buildTopicUsageClosure(rt *serve.Runtime) mcp.TopicUsageFunc {
 	return func(ctx context.Context, req core.TopicRequest) (core.TopicUsageResult, error) {
 		return core.TopicUsage(ctx, rt.Store, req,
 			core.WithTopicDeployment(rt.Deployment),
 			core.WithTopicsConfig(rt.TopicsConfig),
 			core.WithTopicDatabaseProbe(rt.TopicDatabaseProbe))
+	}
+}
+
+// buildTopicAddClosure binds the Runtime into the core.TopicAdd closure
+// recall_topic_add consumes, on the same footing as buildTopicUsageClosure:
+// the runtime's store, the start-time deployment and topics.yaml snapshot,
+// and only the database probe. It attaches no message availability gate,
+// no ingest gate and no embedder gate, so an add answers with the chunker
+// down and with a model upgrade recorded. The request's context reaches
+// core unchanged, so a cancelled call or a closed session reaches a staged
+// add's flow.
+func buildTopicAddClosure(rt *serve.Runtime) mcp.TopicAddFunc {
+	return func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error) {
+		return core.TopicAdd(ctx, rt.Store, req,
+			core.WithTopicDeployment(rt.Deployment),
+			core.WithTopicsConfig(rt.TopicsConfig),
+			core.WithTopicDatabaseProbe(rt.TopicDatabaseProbe))
+	}
+}
+
+// buildTopicGetClosure, buildTopicListClosure and buildTopicOwnersClosure
+// bind the Runtime into the core.TopicGet, core.TopicList and
+// core.TopicOwners closures the Topic read tools consume, on the same
+// footing as buildTopicUsageClosure: the runtime's store, the start-time
+// deployment and topics.yaml snapshot (list's usage limits come from it),
+// and only the database probe. They attach no message availability gate,
+// no ingest gate and no embedder gate; cursors are core's, and serve holds no
+// state for them.
+func buildTopicGetClosure(rt *serve.Runtime) mcp.TopicGetFunc {
+	return func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
+		return core.TopicGet(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+func buildTopicListClosure(rt *serve.Runtime) mcp.TopicListFunc {
+	return func(ctx context.Context, req core.TopicListRequest) (core.TopicListResult, error) {
+		return core.TopicList(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+func buildTopicOwnersClosure(rt *serve.Runtime) mcp.TopicOwnersFunc {
+	return func(ctx context.Context, req core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+		return core.TopicOwners(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+// topicReadOptions are the options every Topic read closure attaches.
+func topicReadOptions(rt *serve.Runtime) []core.TopicOption {
+	return []core.TopicOption{
+		core.WithTopicDeployment(rt.Deployment),
+		core.WithTopicsConfig(rt.TopicsConfig),
+		core.WithTopicDatabaseProbe(rt.TopicDatabaseProbe),
 	}
 }
 
@@ -971,6 +1024,10 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		PosterConversations: buildPosterConversationsClosure(rt),
 		ConversationMembers: buildConversationMembersClosure(rt),
 		TopicUsage:          buildTopicUsageClosure(rt),
+		TopicAdd:            buildTopicAddClosure(rt),
+		TopicGet:            buildTopicGetClosure(rt),
+		TopicList:           buildTopicListClosure(rt),
+		TopicOwners:         buildTopicOwnersClosure(rt),
 		RecordRejection:     recordRejection,
 		Diagnostics:         diag,
 	}

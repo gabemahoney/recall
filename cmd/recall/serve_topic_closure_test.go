@@ -1,7 +1,8 @@
 package main
 
-// Serve's recall_topic_usage binding (buildMCPDeps' TopicUsage, which wraps
-// buildTopicUsageClosure), run in process over a real store, the way
+// Serve's recall_topic_usage and recall_topic_add bindings (buildMCPDeps'
+// TopicUsage and TopicAdd, which wrap buildTopicUsageClosure and
+// buildTopicAddClosure), run in process over a real store, the way
 // serve's RunE assembles it: the deployment resolved and the admin secret
 // loaded, the topics.yaml snapshot read, and the database probe of the
 // availability probes bound to the runtime. Its database fault is
@@ -21,6 +22,20 @@ package main
 //     the same texts a real surface does for the one caller it can express,
 //     an undeclared one.
 //
+// For add the same footing holds: only the database probe is consulted, so a
+// call is served whatever the other probes would say. The rig builds none of
+// them, so the chunker, the embedder and the ingest source cannot refuse it,
+// and a model upgrade recorded in the database does not either; that the
+// same holds against a real serve with a chunker that is down is the
+// acceptance suites'.
+//
+// The read closures (buildTopicGetClosure, buildTopicListClosure and
+// buildTopicOwnersClosure) hold the same footing, pinned by
+// TestServeTopicClosure_Reads: probe down, every caller gets exactly
+// "database unavailable" from each; probe up, each reads what an add wrote,
+// with a model upgrade recorded and none of the other probes built; the probe
+// is read once per call.
+//
 // The two surfaces' equivalence over a real serve, and the caller's header,
 // are the acceptance suites'.
 
@@ -28,6 +43,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 	"time"
 
@@ -38,12 +54,14 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/serve"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
 // topicClosureRig is serve's Topic closure over a real store, with its
 // database probe behind a fault.
 type topicClosureRig struct {
+	store  *store.Store
 	deps   mcp.Deps
 	fault  *testkit.DBFault
 	admin  testkit.TestSecret
@@ -53,11 +71,21 @@ type topicClosureRig struct {
 
 func newTopicClosureRig(t *testing.T) *topicClosureRig {
 	t.Helper()
+	return newTopicClosureRigSeed(t, true)
+}
+
+// newTopicClosureRigSeed is newTopicClosureRig, seeding the usage figure sets
+// only when seed: an add needs an owner no direct seed has touched (the
+// seeds write rows without the indexes a real add keeps).
+func newTopicClosureRigSeed(t *testing.T, seed bool) *topicClosureRig {
+	t.Helper()
 	isolate(t)
 	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
 	w.Setenv(t)
 	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
-	testkit.SeedTopicUsageOwners(t, h.Store.DB())
+	if seed {
+		testkit.SeedTopicUsageOwners(t, h.Store.DB())
+	}
 	testkit.ConnectorsSingle(h.JSONL.Path).Write(t, h.StateDir)
 	testkit.VisibilityEmpty().Write(t, h.StateDir)
 	testkit.TopicsConfigAllPlanted().Write(t, h.StateDir)
@@ -77,7 +105,7 @@ func newTopicClosureRig(t *testing.T) *topicClosureRig {
 		t.Fatalf("premise: deployment kind %q, admin secret state %v; want a connector deployment with a present admin secret", dep.Kind, dep.AdminSecret.State())
 	}
 
-	rig := &topicClosureRig{fault: testkit.NewDBFault(t, h.Store.DB()), admin: w.AdminSecret, caps: testkit.TopicsConfigPlantedCaps()}
+	rig := &topicClosureRig{store: h.Store, fault: testkit.NewDBFault(t, h.Store.DB()), admin: w.AdminSecret, caps: testkit.TopicsConfigPlantedCaps()}
 	rt := &serve.Runtime{
 		Store:        h.Store,
 		Deployment:   dep,
@@ -213,6 +241,166 @@ func TestServeTopicClosure_ProbeConsultedOnEveryCall(t *testing.T) {
 	}
 }
 
+// TestServeTopicClosure_Add: the add closure consults only the database
+// probe. Down, every caller gets exactly "database unavailable"; up, an add
+// is served with a model upgrade recorded in the database and none of the
+// other probes built; the probe is read on every call; and an in-process
+// MCP session answers an undeclared add with the bare identity refusal.
+func TestServeTopicClosure_Add(t *testing.T) {
+	first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
+	owner := testkit.TopicUsageBotOne.Owner
+	ctx := context.Background()
+
+	t.Run("probe down", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		rig.fault.SetDown(true)
+		for _, c := range []struct {
+			name string
+			req  core.TopicAddRequest
+		}{
+			{"admin naming an owner", rig.addAs(owner, first)},
+			{"undeclared caller", testkit.CoreTopicAddRequest(core.CallerDeclaration{}, testkit.TopicAddKeys(1)[0], []byte(first))},
+		} {
+			res, err := rig.deps.TopicAdd(ctx, c.req)
+			if !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+				t.Errorf("%s: err = %v, result %+v; want core.ErrTopicDatabaseUnavailable", c.name, err, res)
+			}
+		}
+	})
+
+	t.Run("probe up, an upgrade recorded, no other probe", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		testkit.SeedUpgradeState(t, rig.store.DB(), 1, 3)
+		before := rig.probes
+		res, err := rig.deps.TopicAdd(ctx, rig.addAs(owner, first, second))
+		if err != nil {
+			t.Fatalf("TopicAdd: %v", err)
+		}
+		if want := testkit.TopicAddedOutcomes(2); !res.Created || !slices.Equal(res.Outcomes, want) {
+			t.Errorf("result = %+v; want created with outcomes %v", res, want)
+		}
+		if rig.probes != before+1 {
+			t.Errorf("the database probe ran %d time(s); want once", rig.probes-before)
+		}
+	})
+
+	t.Run("the probe is consulted on every call", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		for i, down := range []bool{false, true, false, true, false} {
+			rig.fault.SetDown(down)
+			before := rig.probes
+			_, err := rig.deps.TopicAdd(ctx, rig.addAs(owner, first))
+			if rig.probes != before+1 {
+				t.Errorf("call %d: the probe ran %d time(s); want once", i, rig.probes-before)
+			}
+			if down != errors.Is(err, core.ErrTopicDatabaseUnavailable) || (!down && err != nil) {
+				t.Errorf("call %d (down %v): err = %v", i, down, err)
+			}
+		}
+	})
+
+	t.Run("in-process MCP session, undeclared caller", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		session, closeFn, err := mcp.NewInProcess(ctx, rig.deps)
+		if err != nil {
+			t.Fatalf("NewInProcess: %v", err)
+		}
+		t.Cleanup(closeFn)
+		args := map[string]any{string(testkit.TopicParamKey): testkit.TopicAddKeys(1)[0], string(testkit.TopicParamValues): []string{first}}
+		res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: topicAddToolName(t), Arguments: args})
+		if err != nil {
+			t.Fatalf("CallTool transport error: %v", err)
+		}
+		if !res.IsError || toolText(res) != core.ErrTopicCallerIdentityRequired.Text() {
+			t.Errorf("IsError=%v text %q; want the bare %q", res.IsError, toolText(res), core.ErrTopicCallerIdentityRequired.Text())
+		}
+	})
+}
+
+// readCalls are the three read closures called as caller, with owner named
+// when supplied: each returns the error and whether the call delivered.
+func (r *topicClosureRig) readCalls(caller core.CallerDeclaration, owner string, named bool) map[testkit.TopicOp]func(context.Context) (bool, error) {
+	base := core.TopicRequest{Caller: caller, Owner: owner, OwnerSupplied: named}
+	return map[testkit.TopicOp]func(context.Context) (bool, error){
+		testkit.TopicOpGet: func(ctx context.Context) (bool, error) {
+			res, err := r.deps.TopicGet(ctx, core.TopicGetRequest{TopicRequest: base, Key: testkit.TopicAddKeys(1)[0], KeySupplied: true})
+			return res.Found, err
+		},
+		testkit.TopicOpList: func(ctx context.Context) (bool, error) {
+			res, err := r.deps.TopicList(ctx, core.TopicListRequest{TopicRequest: base})
+			return len(res.Results) > 0, err
+		},
+		testkit.TopicOpOwners: func(ctx context.Context) (bool, error) {
+			res, err := r.deps.TopicOwners(ctx, core.TopicOwnersRequest{TopicRequest: core.TopicRequest{Caller: caller}})
+			return len(res.Results) > 0, err
+		},
+	}
+}
+
+// TestServeTopicClosure_Reads: get, list and owners consult only the database
+// probe, once per call.
+func TestServeTopicClosure_Reads(t *testing.T) {
+	first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
+	owner := testkit.TopicUsageBotOne.Owner
+	ctx := context.Background()
+	ops := []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners}
+
+	t.Run("probe down", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		rig.fault.SetDown(true)
+		admin := core.DeclareCaller(rig.admin.Reveal())
+		for name, calls := range map[string]map[testkit.TopicOp]func(context.Context) (bool, error){
+			"admin naming an owner": rig.readCalls(admin, owner, true),
+			"owner":                 rig.readCalls(core.DeclareCaller(owner), "", false),
+			"undeclared caller":     rig.readCalls(core.CallerDeclaration{}, "", false),
+		} {
+			for _, op := range ops {
+				if _, err := calls[op](ctx); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+					t.Errorf("%s %s: err = %v; want core.ErrTopicDatabaseUnavailable", name, op, err)
+				}
+			}
+		}
+	})
+
+	t.Run("probe up, an upgrade recorded, no other probe", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		if _, err := rig.deps.TopicAdd(ctx, rig.addAs(owner, first, second)); err != nil {
+			t.Fatalf("seed add: %v", err)
+		}
+		testkit.SeedUpgradeState(t, rig.store.DB(), 1, 3)
+		admin := core.DeclareCaller(rig.admin.Reveal())
+		for _, op := range ops {
+			calls := rig.readCalls(admin, owner, true)
+			if op == testkit.TopicOpOwners {
+				calls = rig.readCalls(admin, "", false)
+			}
+			before := rig.probes
+			delivered, err := calls[op](ctx)
+			if err != nil || !delivered {
+				t.Errorf("%s: delivered %v, err %v; want what the add wrote", op, delivered, err)
+			}
+			if rig.probes != before+1 {
+				t.Errorf("%s: the database probe ran %d time(s); want once", op, rig.probes-before)
+			}
+		}
+	})
+
+	t.Run("an undeclared caller gets the bare identity refusal", func(t *testing.T) {
+		rig := newTopicClosureRigSeed(t, false)
+		for op, call := range rig.readCalls(core.CallerDeclaration{}, "", false) {
+			if _, err := call(ctx); !errors.Is(err, core.ErrTopicCallerIdentityRequired) {
+				t.Errorf("%s: err = %v; want core.ErrTopicCallerIdentityRequired", op, err)
+			}
+		}
+	})
+}
+
+// topicAddToolName is the add tool's MCP name, from testkit's name table.
+func topicAddToolName(t *testing.T) string {
+	t.Helper()
+	return topicToolNameOf(t, testkit.TopicOpAdd)
+}
+
 // callTopicTool calls the Topic tool with no arguments over session. The
 // tool's name is testkit's table's.
 func callTopicTool(t *testing.T, session *mcp.InProcessSession) *sdk.CallToolResult {
@@ -224,6 +412,13 @@ func callTopicTool(t *testing.T, session *mcp.InProcessSession) *sdk.CallToolRes
 		t.Fatalf("Topic CallTool transport error: %v", err)
 	}
 	return res
+}
+
+// addAs is an add request by admin as caller, to owner's Topic of key.
+func (r *topicClosureRig) addAs(owner string, items ...string) core.TopicAddRequest {
+	req := testkit.CoreTopicAddRequest(core.DeclareCaller(r.admin.Reveal()), testkit.TopicAddKeys(1)[0], testkit.TopicAddBytes(items...)...)
+	req.Owner, req.OwnerSupplied = owner, true
+	return req
 }
 
 func toolText(res *sdk.CallToolResult) string {

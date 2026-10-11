@@ -643,6 +643,37 @@ var topicStorePlanCases = []topicPlanCase{
 	{"seed: an owner's usage", "Epic 6a", seedUpdateOwnerUsageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 
+	// The single-transaction add (Epic 6b: topic_add.go, topic_live.go).
+	{"add: the live Topic of an owner's folded key", "Epic 6b", findLiveTopicByKeySQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"add: a Topic's key size", "Epic 6b", readTopicKeySizeSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
+	{"add: advance an existing Topic", "Epic 6b", advanceTopicForAddSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"add: advance the owner's counters and usage", "Epic 6b", updateOwnerForAddSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"add: a stage's state, for a value's liveness", "Epic 6b", readTopicStageStateSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+
+	// The staged add (Epic 6b: topic_add.go). Inserts read no Topic table, so
+	// the Topic, the staged value rows and the stage have no plan case.
+	{"staged add: take an existing Topic's positions", "Epic 6b", advanceTopicPositionsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: take the created Topic's number", "Epic 6b", bumpOwnerTopicCounterSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: record the stage's deltas", "Epic 6b", recordStageDeltasSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: read the stage's deltas at publish", "Epic 6b", readStageDeltasSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: publish the stage", "Epic 6b", publishStageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: publish a created Topic", "Epic 6b", publishCreatedTopicSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: publish an existing Topic's counts", "Epic 6b", publishExistingTopicSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged add: publish the owner's usage", "Epic 6b", publishOwnerUsageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+
 	// The owner lease and stage statements (topic_lease.go). Each applies
 	// the owner's internal number in the statement. Inserting a stage reads
 	// no Topic table, so it has no plan case.
@@ -664,6 +695,30 @@ var topicStorePlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
 	{"abandoned add: record the staged Topic deleted", "Epic 6a", deleteStagedTopicSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	// The page reads (Epic 7: topic_read.go): the production statements,
+	// each owner-scoped but the owners keyset (the one cross-owner read).
+	{"read: a live Topic by owner-local number", "Epic 7", findLiveTopicByNumberSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=? AND topic_number=?)"}}},
+	{"read: a live Topic by folded key", "Epic 7", findLiveTopicNumberByKeySQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"read: a Topic's keys in key order", "Epic 7", readTopicKeysSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}, ordered: true}},
+	{"read: a Topic's live values after a position", "Epic 7", topicGetValuesSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
+	{"read: an owner's live Topics after a folded display key", "Epic 7", topicListSQL,
+		topicPlanWant{uses: []string{"topic_keys_display (owner_id=? AND folded>?)"}, ordered: true}},
+	{"read: a listed Topic's aliases", "Epic 7", topicListAliasesSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=? AND place>?)"}, ordered: true}},
+	{"read: owners with a live Topic after an identity", "Epic 7", topicOwnersSQL,
+		topicPlanWant{uses: []string{"topic_owners_with_topics (owner>?)"}, ordered: true}},
+	// The owner status counts (Epic 12: topic_status.go), from the owner's
+	// covering indexes and the sparse partial ones, never value rows one by
+	// one. Admin's totals are TestTopicPlan_AdminStatusCountsFromIndexes.
+	{"status: an owner's not-yet-searchable and awaiting figures", "Epic 12", topicOwnerStatusSQL,
+		topicPlanWant{uses: []string{
+			"sqlite_autoindex_topics_1", "topic_values_removed (owner_id=?)", "topic_values_collapsed (owner_id=?)",
+			"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)",
+			"topics_deleted (owner_id=?)"}}},
 	// Test support (a read-only reader of testkit/topic_state.go, never a
 	// production path): any unexpired lease, by the sweep's expiry index.
 	{"test support: any unexpired lease", "Epic 6a", anyUnexpiredTopicLeaseSQL,
@@ -729,6 +784,43 @@ func TestTopicPlan_VectorPointDelete(t *testing.T) {
 	} {
 		if got := vecPlan(stmt); !strings.HasPrefix(got, "0:") {
 			t.Errorf("%s plans INDEX %s, want vec0's whole-table scan (INDEX 0:...)", name, got)
+		}
+	}
+}
+
+// TestTopicPlan_AdminStatusCountsFromIndexes asserts the plan of admin's
+// status totals (topicAdminStatusSQL), the one cross-owner count (SR-2.3).
+// It counts every value row, so its plan holds two whole-index reads
+// assertTopicPlan refuses on a non-partial index: a covering scan of the
+// value table's narrowest index (the count of all value rows) and of the
+// owners' identity index (the start of the staged-value candidates, one
+// entry per owner). Both are accepted here, honestly, and only as covering
+// scans; every other loop must use its index, and the sparse sets must come
+// from their partial indexes, so a plan that reads value rows one by one
+// (the 500 ms probe deadline at 175,000 values) fails.
+func TestTopicPlan_AdminStatusCountsFromIndexes(t *testing.T) {
+	db := cs015SeededStore(t)
+	want := topicPlanWant{uses: []string{
+		"topic_values_failed_by_owner", "topic_values_removed", "topic_values_collapsed",
+		"topic_stages_by_owner_state", "topic_values_by_staging_stage (staged_by=?)",
+		"topics_deleted", "topics_by_merged_into", "topic_values_by_model (vector_model=?)"}}
+	plan, problems := topicPlanProblems(t, db, topicAdminStatusSQL, want)
+	accepted := []string{
+		"reads the whole non-partial index sqlite_autoindex_topic_owners_1 without an in-order LIMIT: SCAN o USING COVERING INDEX sqlite_autoindex_topic_owners_1",
+		"reads the whole non-partial index topic_values_by_length without an in-order LIMIT: SCAN topic_values USING COVERING INDEX topic_values_by_length",
+	}
+	var rest []string
+	for _, p := range problems {
+		if !slices.Contains(accepted, p) {
+			rest = append(rest, p)
+		}
+	}
+	if len(rest) > 0 {
+		t.Errorf("access path %q:\n  %s\nplan:\n  %s", "admin status totals", strings.Join(rest, "\n  "), strings.Join(plan, "\n  "))
+	}
+	for _, a := range accepted {
+		if !slices.Contains(problems, a) {
+			t.Errorf("the accepted covering scan %q is gone from the plan; revisit the acceptance\nplan:\n  %s", a, strings.Join(plan, "\n  "))
 		}
 	}
 }

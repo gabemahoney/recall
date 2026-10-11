@@ -510,45 +510,61 @@ func bytesEqual(a, b json.RawMessage) bool {
 	return true
 }
 
-// TestDispatchTopicToolRecordsNothing pins that the registered Topic tool is
-// never an mcp_dispatch row: a Go error under its name at the stub level
-// records nothing with the error returned unchanged, and through the real
-// in-process server a Topic call that succeeds or is refused by the closure
-// records no row of any class.
+// TestDispatchTopicToolRecordsNothing pins that the registered Topic tools
+// are never an mcp_dispatch row: a Go error under a Topic name at the stub
+// level records nothing with the error returned unchanged, and through the
+// real in-process server a Topic call that succeeds or is refused by the
+// closure records no row of any class.
 func TestDispatchTopicToolRecordsNothing(t *testing.T) {
-	t.Run("stub/go-error-under-the-topic-name", func(t *testing.T) {
-		wrappedErr := errors.New("SDK-internal machinery error")
-		req := rawArgsRequest(topicUsageToolName, json.RawMessage(distinctiveArgs))
-		rec, _, gotErr := stubMiddlewareCall(methodCallTool, req, newStubResult(), wrappedErr)
-		if gotErr != wrappedErr {
-			t.Fatalf("error identity broken: got %v, want %v", gotErr, wrappedErr)
-		}
-		if len(rec.rows) != 0 {
-			t.Fatalf("Topic tool name + Go error recorded %d rows; want 0: %+v", len(rec.rows), rec.rows)
-		}
-	})
-
-	t.Run("real-server/success-and-refusal", func(t *testing.T) {
-		session, rec := newEnforcementSessionRecording(t)
-		ctx := context.Background()
-		call := func() *sdk.CallToolResult {
-			res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: topicUsageToolName, Arguments: json.RawMessage(`{}`)})
-			if err != nil {
-				t.Fatalf("Topic CallTool transport error: %v", err)
+	for _, tool := range []string{topicUsageToolName, topicAddToolName, topicGetToolName, topicListToolName, topicOwnersToolName} {
+		t.Run(tool+"/stub/go-error-under-the-topic-name", func(t *testing.T) {
+			wrappedErr := errors.New("SDK-internal machinery error")
+			req := rawArgsRequest(tool, json.RawMessage(distinctiveArgs))
+			rec, _, gotErr := stubMiddlewareCall(methodCallTool, req, newStubResult(), wrappedErr)
+			if gotErr != wrappedErr {
+				t.Fatalf("error identity broken: got %v, want %v", gotErr, wrappedErr)
 			}
-			return res
-		}
-		if res := call(); res.IsError {
-			t.Fatalf("success call: IsError=true payload=%s", textOfResult(res))
-		}
-		rec.topicUsage = func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
-			return core.TopicUsageResult{}, core.ErrTopicCallerIdentityRequired
-		}
-		if res := call(); !res.IsError || textOfResult(res) != core.ErrTopicCallerIdentityRequired.Text() {
-			t.Fatalf("refusal call: IsError=%v payload=%q; want the bare identity refusal", res.IsError, textOfResult(res))
-		}
-		if rec.rejectionCalls != 0 {
-			t.Fatalf("Topic success and closure refusal recorded %d rows; want 0: %+v", rec.rejectionCalls, rec.rejections)
-		}
-	})
+			if len(rec.rows) != 0 {
+				t.Fatalf("Topic tool name + Go error recorded %d rows; want 0: %+v", len(rec.rows), rec.rows)
+			}
+		})
+	}
+
+	for _, tool := range []string{topicUsageToolName, topicAddToolName, topicGetToolName, topicListToolName, topicOwnersToolName} {
+		t.Run(tool+"/real-server/success-and-refusal", func(t *testing.T) {
+			session, rec := newEnforcementSessionRecording(t)
+			ctx := context.Background()
+			call := func() *sdk.CallToolResult {
+				res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: tool, Arguments: json.RawMessage(`{}`)})
+				if err != nil {
+					t.Fatalf("Topic CallTool transport error: %v", err)
+				}
+				return res
+			}
+			if res := call(); res.IsError {
+				t.Fatalf("success call: IsError=true payload=%s", textOfResult(res))
+			}
+			rec.topicUsage = func(context.Context, core.TopicRequest) (core.TopicUsageResult, error) {
+				return core.TopicUsageResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			rec.topicAdd = func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+				return core.TopicAddResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			rec.topicGet = func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
+				return core.TopicGetResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			rec.topicList = func(context.Context, core.TopicListRequest) (core.TopicListResult, error) {
+				return core.TopicListResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			rec.topicOwners = func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+				return core.TopicOwnersResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			if res := call(); !res.IsError || textOfResult(res) != core.ErrTopicCallerIdentityRequired.Text() {
+				t.Fatalf("refusal call: IsError=%v payload=%q; want the bare identity refusal", res.IsError, textOfResult(res))
+			}
+			if rec.rejectionCalls != 0 {
+				t.Fatalf("Topic success and closure refusal recorded %d rows; want 0: %+v", rec.rejectionCalls, rec.rejections)
+			}
+		})
+	}
 }

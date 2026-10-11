@@ -3,44 +3,16 @@ package store
 // The owner record and its two lexical indexes (SR-2.2, SR-2.3;
 // Resolution 15; migration 015).
 //
-// # Storage and isolation
+// Owner scoping is structural: every Topic statement takes the owner's
+// internal number (resolved from the identity by lookupTopicOwner, the one
+// owner-record lookup) and applies it in the same statement as any match,
+// count or LIMIT. The number is never exposed and names the owner's two
+// FTS5 indexes (topicIndexTables, the one place that builds the names),
+// created in the transaction that creates the owner record and never
+// dropped while it exists.
 //
-// An owner is a caller identity with a record in topic_owners. Owner
-// scoping is structural: every Topic statement takes the owner (its
-// internal number, resolved from the identity by lookupTopicOwner, the
-// one owner-record lookup by identity) and applies it in the same
-// statement as any match, count or LIMIT. The internal owner number is
-// never exposed: it appears in no response, cursor or error, and it is
-// what names the owner's indexes. No error text holds the owner
-// identity, which is only ever bound as a statement argument. None of
-// the cross-owner reads SR-2.3 allows is in this file.
-//
-// # The two per-owner indexes
-//
-// bm25 statistics are table-wide, so each owner has its own value index
-// and its own key index, both FTS5 tables with the tokenizer
-// "unicode61 remove_diacritics 2", the tokenizer of search_fts
-// (001_initial.sql). They are created in the transaction that creates
-// the owner record, so an owner record never exists without them and a
-// rolled-back creation leaves neither. They are named only from the
-// internal owner number (topicIndexTables, the one place that builds the
-// names, so no name carries owner identity and no statement builds one
-// itself), are never shared between owners, and are never dropped while
-// the owner record exists: no code path drops one.
-//
-// Layout (the indexes hold content, as search_fts does, so a row is
-// deleted by its rowid):
-//   - the value index has one row per stored value (live, staged and not
-//     yet purged alike), its rowid the value number and its single text
-//     column the value's bytes;
-//   - the key index has one row per live Topic, its rowid the Topic's
-//     internal number and its single text column the key document: the
-//     Topic's keys in key order, in written form, separated by U+000A.
-//
-// Two handles creating the same owner concurrently serialize on the write
-// lock; the second finds the record and creates nothing, so there is one
-// record and one pair of indexes. Writing index rows belongs to the
-// writers that store values and change keys.
+// The record layout, the isolation rules and the two indexes' contents are
+// in docs/architecture/topics.md, section "Storage and isolation".
 
 import (
 	"context"

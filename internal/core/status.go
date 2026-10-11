@@ -85,6 +85,13 @@ type StatusProvider interface {
 //     (missing, or not_recognized for every other declaration) and
 //     nothing more.
 //
+// Independently of all of the above, the Topic block (availability.Status.Topics,
+// status_topics.go) follows the Topic caller classification: an accepted
+// owner's own figures (beside caller not_recognized when visibility.yaml is
+// missing), admin's totals (under a config error too), and nothing in open
+// mode or for a refused or undeclared caller. A read that fails, times out
+// or panics omits it.
+//
 // Every audience but admin and open mode goes through withholdAdminOnly,
 // so no upgrade count reaches it in any field or reason. Lag and the
 // snapshot age are measured on the deployment's clock (Deployment.Clock).
@@ -146,6 +153,10 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 		}
 	}
 	st.Caller = aud.caller.statusCaller(len(st.Conversations))
+	// The Topic block, for the audiences the Topic classification serves,
+	// beside the caller block and outside withholdAdminOnly, which never
+	// touches it.
+	st.Topics = aud.topics
 	if aud.caller.kind == audienceAdmin {
 		return st
 	}

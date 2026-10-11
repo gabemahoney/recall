@@ -201,7 +201,11 @@ meaningful. Coverage comes from cases, not test count.
       `human_callers` fixed in a visibility-settings test; and adds each
       new Topic operation to the shared tables (identity matrix, parity,
       error tiers, rejection redaction, the never-exposed sweep, the
-      `mcp.Tools()` loops). A store test seeds through the `TestOnly`
+      `mcp.Tools()` loops). A paged-read test builds paging parameters with
+      `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`, follows a chain
+      through `MatrixDeployment.TopicPages` or `TopicChainItems` and seeds its
+      population from `testkit/topic_read_fixture.go`, never a loop, count or
+      cursor of its own. A store test seeds through the `TestOnly`
       entry points (test-only, no production caller), takes placeholders
       from the `TopicStore*` fixtures, and gives each new Topic statement a
       plan case in `internal/store/schema_plan_test.go` that references the
@@ -216,8 +220,14 @@ meaningful. Coverage comes from cases, not test count.
       reads stage and lease state through `testkit/topic_state.go`
       (`TopicStagedWrite`, `TopicLeaseUnexpired`, `TopicStageStates`), never
       raw SQL, except in `internal/store`'s own tests, which query the stage
-      and owner tables directly. See
-      [test-writing-guide.md](test-writing-guide.md#topics).
+      and owner tables directly. An acceptance test of an add takes its
+      inputs from `testkit/topic_accept_values.go`, `topic_parity_add.go` and
+      `topic_bulk.go`, with sizes computed from core's constants; a staged
+      add held across processes uses `StartTopicCLI`, `StartTopicMCPCall`,
+      `DialTopicDroppable` and `WaitTopicStageAbandoned`, never a fixed
+      sleep; and a launched Topic process records `RECALL_TOPIC_TX_LOG`
+      through `testkit/topic_launch.go` (the 250 ms hold is recorded, not
+      asserted). See [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

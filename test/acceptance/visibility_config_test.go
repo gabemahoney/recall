@@ -38,7 +38,7 @@ package acceptance
 //     every invalid pair (CLI, since serve refuses to start), with the
 //     same status for an undeclared, a refused and an admin caller apart
 //     from the caller block each reads (missing, not_recognized, admin;
-//     SR-14.2), naming the file and key (both files and both keys for a
+//     SR-14.2) and admin's zero Topic block (SR-12), naming the file and key (both files and both keys for a
 //     pair), and
 //     no output holds a planted file value, the admin secret or the
 //     declared ID.
@@ -301,7 +301,16 @@ func visCLIStatusEveryCaller(t *testing.T, ctx context.Context, h *testkit.Serve
 		if want := visRefusedCallerState(c.name); st.Caller == nil || st.Caller.State.String() != want {
 			t.Errorf("CLI status --json (%s): %s %+v; want state %q", c.name, testkit.StatusFieldCaller, st.Caller, want)
 		}
-		st.Caller = nil
+		// Admin alone carries the Topic block here (the empty store's zero
+		// totals; the refused caller is no Topic owner): it is the one
+		// difference besides the caller block.
+		if wantTopics := visTopicsOf(c.name); !reflect.DeepEqual(st.Topics, wantTopics) {
+			t.Errorf("CLI status --json (%s): %s %+v; want %+v", c.name, testkit.StatusFieldTopics, st.Topics, wantTopics)
+		}
+		if c.name == "admin" {
+			assertJSONKeys(t, "CLI status --json (admin)", out, testkit.StatusFieldTopics, testkit.TopicsStatusKeysAdmin)
+		}
+		st.Caller, st.Topics = nil, nil
 		if raw == nil {
 			raw, first = out, st
 		} else if !reflect.DeepEqual(st, first) {
@@ -319,6 +328,16 @@ func visCLIStatusEveryCaller(t *testing.T, ctx context.Context, h *testkit.Serve
 		t.Fatalf("decode CLI status: %v\n%s", err, raw)
 	}
 	return st, raw, string(table)
+}
+
+// visTopicsOf is the Topic block a visCallers caller reads under a config
+// problem or with visibility.yaml missing over an empty store: admin's
+// zero totals, none for the others.
+func visTopicsOf(name string) *availability.TopicsStatus {
+	if name == "admin" {
+		return &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{}}
+	}
+	return nil
 }
 
 // visRefusedCallerState is the caller block a visCallers caller reads

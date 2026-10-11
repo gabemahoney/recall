@@ -147,3 +147,30 @@ func (s *Store) StageTopicForAdd(ctx context.Context, lease TopicLease, key Topi
 	})
 	return topicID, err
 }
+
+// FindLiveTopicByKeySQL is the add's key resolution: a folded key to a live
+// Topic of the owner (args: owner, folded). A test runs it to show a key is
+// addressed, or not.
+const FindLiveTopicByKeySQL = findLiveTopicByKeySQL
+
+// TopicValueLive looks value up by bytes in the stored Topic topicID of
+// ownerID (the hash lookup the add uses) and reports how many rows matched
+// and whether any is live by the shared row-form rule (topicValueLive), the
+// Topic itself taken as live as an add's lookup takes it. It is the check
+// behind "found by a by-bytes lookup as present".
+func (s *Store) TopicValueLive(ctx context.Context, ownerID, topicID int64, value []byte) (matches int, live bool, err error) {
+	var rc topicReadCounter
+	found, err := lookupTopicValuesByBytes(ctx, s.db, &rc, ownerID, []int64{topicID}, [][]byte{value})
+	if err != nil {
+		return 0, false, err
+	}
+	for _, m := range found[0] {
+		matches++
+		ok, err := topicValueLive(ctx, s.db, ownerID, m, true)
+		if err != nil {
+			return 0, false, err
+		}
+		live = live || ok
+	}
+	return matches, live, nil
+}

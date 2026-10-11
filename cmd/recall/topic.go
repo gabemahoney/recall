@@ -21,6 +21,7 @@ package main
 //     with nothing else read or opened (SR-4.2);
 //  3. resolve RECALL_QUERY_LOG (config.ResolveQueryLogging): an invalid
 //     value is its existing message;
+//     (add only: between steps 3 and 4 it reads --values-file, see below);
 //  4. tier 2: resolve the deployment read-only
 //     (core.ResolveTopicDeploymentStateDir), which never sets the
 //     enforcement latch and never opens the database for writing;
@@ -28,6 +29,22 @@ package main
 //  6. the operation's state-directory form in core (tiers 3 and on);
 //  7. render: --json prints core.EncodeTopicResult's bytes plus one
 //     newline; otherwise a table aligned as render.go's tables are.
+//
+// # Add's value input
+//
+// `recall topic add <key> [<value>...]` feeds core's value accumulator
+// (core.TopicValueInput) with the positionals after the key, then the
+// content of --values-file <path> (- is standard input), streamed in
+// chunks and split on U+0000, with one trailing U+0000 dropped: empty
+// content adds nothing, content with no U+0000 is one item, a lone U+0000
+// is one empty item. The binding never holds the whole input and checks
+// neither emptiness nor sizes; positions, the per-call limit (counted past
+// 1,048,576 bytes to the true total) and every value rule are core's. The
+// file is read after steps 2 and 3 and before tier 2, so an unreadable
+// file (topicValuesFileUnreadable, which names the flag and never the path
+// or any content) is reported after an invalid topics.yaml or
+// RECALL_QUERY_LOG and before tier 2. No signal handler is installed: a
+// killed add leaves its lease to expire.
 //
 // Every error from step 1 on is unstamped, so it carries no rejection
 // class and the funnel writes no invocation_log row for it (SR-13.3).
@@ -55,12 +72,13 @@ package main
 //	topic usage: unknown flag; a value that begins with "-" goes after "--"
 //	topic usage: flag --owner needs a value
 //	topic usage: invalid value for flag --json
+//	topic list: invalid value for flag --k
 //	topic usage: cannot parse the flags
 //
 // The hook keeps the root hook's duties: it records the flag error on
 // the per-invocation marker and stamps the error cli_parse. Every Topic
-// command takes zero positionals at parse time, and a command's maximum
-// (zero for usage) is enforced as `<command>: too many arguments`. A
+// command takes zero positionals at parse time (add takes any number), and a
+// command's maximum (zero for usage) is enforced as `<command>: too many arguments`. A
 // stray name under the group is `topic: unknown subcommand (want one of:
 // <names>)`, also cli_parse, whether the parse otherwise succeeded or met
 // a flag error after the name. `recall topic` with no arguments prints
@@ -82,10 +100,13 @@ package main
 // Examples use placeholders only (owner work:U0EXAMPLE01).
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -117,6 +138,14 @@ const (
 	topicOwnerFlagName  = "owner"
 	topicIntentFlagName = "intent"
 	topicJSONFlagName   = "json"
+
+	// The paging flags get, list and owners share.
+	topicKFlagName        = "k"
+	topicMaxTotalFlagName = "max-total"
+	topicCursorFlagName   = "cursor"
+
+	// topicValuesFileFlagName is add's --values-file flag.
+	topicValuesFileFlagName = "values-file"
 )
 
 // topicUnknownFlagClass is the problem class of an undefined flag, worded
@@ -159,7 +188,11 @@ func newTopicCmd(flags *rootFlags, marker *invocationMarker, stdout, stderr io.W
 // Each operation Epic inserts its constructor at its place.
 func topicSubcommands(flags *rootFlags, stdout, stderr io.Writer) []*cobra.Command {
 	return []*cobra.Command{
+		newTopicAddCmd(flags, stdout, stderr),
+		newTopicGetCmd(flags, stdout, stderr),
+		newTopicListCmd(flags, stdout, stderr),
 		newTopicUsageCmd(flags, stdout, stderr),
+		newTopicOwnersCmd(flags, stdout, stderr),
 	}
 }
 
@@ -245,6 +278,172 @@ func topicFlagError(c *cobra.Command, err error) error {
 	}
 }
 
+// topicValuesFileUnreadable is the one fixed text for a --values-file that
+// cannot be opened or read (SR-7.1). It names the flag only: never the
+// path, whether it was "-", or any content.
+const topicValuesFileUnreadable = "topic add: --values-file: cannot read the input"
+
+// topicValuesChunk is the read size of a streamed values input.
+const topicValuesChunk = 32 * 1024
+
+// newTopicAddCmd registers `recall topic add <key> [<value>...]` (SR-5.1).
+//
+// Flag surface (CLI → MCP recall_topic_add):
+//
+//	<key>            key (the first positional; supplied whenever given,
+//	                 the empty string included)
+//	<value>...       values (the positionals after the key), then the items
+//	                 of --values-file, one 0-based list
+//	--values-file    values (a path, or - for standard input; items are
+//	                 separated by U+0000)
+//	--owner          owner (admin only; supplied whenever given)
+//	--intent         intent (supplied whenever given; no effect)
+//	--json           CLI rendering only
+//
+// The global --state-dir, --principal and --principal-env flags are
+// inherited from the root command.
+func newTopicAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner      string
+		intent     string
+		valuesFile string
+		asJSON     bool
+	)
+
+	cmd := &cobra.Command{
+		Use:           "add <key> [<value>...]",
+		Short:         core.TopicAddShort,
+		Long:          core.TopicAddDescription(),
+		Args:          cobra.ArbitraryArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			f := cmd.Flags()
+			req := core.TopicAddRequest{
+				TopicRequest: core.TopicRequest{
+					Caller:         flags.callerDeclaration(),
+					Owner:          owner,
+					OwnerSupplied:  f.Changed(topicOwnerFlagName),
+					Intent:         intent,
+					IntentSupplied: f.Changed(topicIntentFlagName),
+				},
+				Values: &core.TopicValueInput{},
+			}
+			if len(args) > 0 {
+				req.Key, req.KeySupplied = args[0], true
+				for _, v := range args[1:] {
+					req.Values.AddItem([]byte(v))
+				}
+			}
+			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+				if !f.Changed(topicValuesFileFlagName) {
+					return nil
+				}
+				return feedTopicValuesFile(req.Values, valuesFile, cmd.InOrStdin())
+			})
+			if err != nil {
+				return err
+			}
+			res, err := core.TopicAddStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicAddTable(stdout, res)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topics to add to (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.StringVar(&valuesFile, topicValuesFileFlagName, "",
+		"read values from this file, separated by U+0000 (- for standard input)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
+// feedTopicValuesFile streams the content of path (or stdin when path is
+// "-") into in, split on U+0000 with one trailing U+0000 dropped (see the
+// file comment). Any open or read failure is topicValuesFileUnreadable.
+// Only one chunk is held at a time.
+func feedTopicValuesFile(in *core.TopicValueInput, path string, stdin io.Reader) error {
+	r := stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return errors.New(topicValuesFileUnreadable)
+		}
+		defer func() { _ = f.Close() }()
+		r = f
+	}
+	buf := make([]byte, topicValuesChunk)
+	inItem := false // an item has begun and not yet ended
+	for {
+		n, err := r.Read(buf)
+		for chunk := buf[:n]; len(chunk) > 0; {
+			end := bytes.IndexByte(chunk, 0)
+			seg := chunk
+			if end >= 0 {
+				seg = chunk[:end]
+			}
+			if !inItem {
+				in.BeginItem()
+				inItem = true
+			}
+			if len(seg) > 0 {
+				in.Write(seg)
+			}
+			if end < 0 {
+				break
+			}
+			in.EndItem()
+			inItem = false
+			chunk = chunk[end+1:]
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return errors.New(topicValuesFileUnreadable)
+		}
+	}
+	if inItem {
+		in.EndItem()
+	}
+	return nil
+}
+
+// renderTopicAddTable writes the add table: a line `created: yes` or
+// `created: no`, then columns POSITION and OUTCOME with one row per call
+// position, aligned as render.go's tables are.
+func renderTopicAddTable(w io.Writer, res core.TopicAddResult) error {
+	created := "no"
+	if res.Created {
+		created = "yes"
+	}
+	if _, err := fmt.Fprintf(w, "created: %s\n", created); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "POSITION\tOUTCOME"); err != nil {
+		return err
+	}
+	for i, o := range res.Outcomes {
+		if _, err := fmt.Fprintf(tw, "%d\t%s\n", i, o); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
 // newTopicUsageCmd registers `recall topic usage` (SR-5.9).
 //
 // Flag surface (CLI → MCP recall_topic_usage):
@@ -312,6 +511,13 @@ func newTopicUsageCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 // read-only deployment resolution (tier 2) and the admin secret, in that
 // order, returning the first error unwrapped.
 func topicPrepare(ctx context.Context, flags *rootFlags, stderr io.Writer) (string, config.TopicsConfig, core.Deployment, error) {
+	return topicPrepareReading(ctx, flags, stderr, nil)
+}
+
+// topicPrepareReading is topicPrepare with a step between RECALL_QUERY_LOG
+// and tier 2: read, when not nil, runs there and its error is returned
+// unwrapped (add reads --values-file in it).
+func topicPrepareReading(ctx context.Context, flags *rootFlags, stderr io.Writer, read func() error) (string, config.TopicsConfig, core.Deployment, error) {
 	stateDir, err := resolveStateDir(flags)
 	if err != nil {
 		return "", config.TopicsConfig{}, core.Deployment{}, err
@@ -322,6 +528,11 @@ func topicPrepare(ctx context.Context, flags *rootFlags, stderr io.Writer) (stri
 	}
 	if _, err := config.ResolveQueryLogging(); err != nil {
 		return "", config.TopicsConfig{}, core.Deployment{}, err
+	}
+	if read != nil {
+		if err := read(); err != nil {
+			return "", config.TopicsConfig{}, core.Deployment{}, err
+		}
 	}
 	dep, err := core.ResolveTopicDeploymentStateDir(ctx, stateDir)
 	if err != nil {
@@ -363,4 +574,285 @@ func renderTopicUsageTable(w io.Writer, res core.TopicUsageResult) error {
 		}
 	}
 	return tw.Flush()
+}
+
+// topicPageFlags are the paging flags get, list and owners share. Every one
+// counts as supplied whenever it is given (f.Changed), an empty --cursor
+// included; the binding checks none of them.
+type topicPageFlags struct {
+	k        int64
+	maxTotal int64
+	cursor   string
+}
+
+// define registers --k, --max-total and --cursor on f. A --k or --max-total
+// beyond the signed 64-bit range is pflag's invalid-value error, which the
+// group's flag-error hook words as `invalid value for flag --k` (tier 1).
+func (p *topicPageFlags) define(f *pflag.FlagSet) {
+	f.Int64Var(&p.k, topicKFlagName, 0, "page size")
+	f.Int64Var(&p.maxTotal, topicMaxTotalFlagName, 0, "the most results the whole chain delivers")
+	f.StringVar(&p.cursor, topicCursorFlagName, "", "continue a chain from a prior page's cursor")
+}
+
+// params builds core's presence-tracked paging parameters from f.
+func (p *topicPageFlags) params(f *pflag.FlagSet) core.TopicPageParams {
+	return core.TopicPageParams{
+		K:                p.k,
+		KSupplied:        f.Changed(topicKFlagName),
+		MaxTotal:         p.maxTotal,
+		MaxTotalSupplied: f.Changed(topicMaxTotalFlagName),
+		Cursor:           p.cursor,
+		CursorSupplied:   f.Changed(topicCursorFlagName),
+	}
+}
+
+// topicReadCommon is the state a Topic read command parses: the common
+// flags and the paging flags.
+type topicReadCommon struct {
+	owner  string
+	intent string
+	asJSON bool
+	page   topicPageFlags
+}
+
+// define registers --owner, --intent, --json and the paging flags on cmd.
+func (c *topicReadCommon) define(cmd *cobra.Command, ownerHelp string) {
+	f := cmd.Flags()
+	f.StringVar(&c.owner, topicOwnerFlagName, "", ownerHelp)
+	f.StringVar(&c.intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	c.page.define(f)
+	f.BoolVar(&c.asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+}
+
+// request builds the common request from cmd's flags.
+func (c *topicReadCommon) request(cmd *cobra.Command, flags *rootFlags) core.TopicRequest {
+	f := cmd.Flags()
+	return core.TopicRequest{
+		Caller:         flags.callerDeclaration(),
+		Owner:          c.owner,
+		OwnerSupplied:  f.Changed(topicOwnerFlagName),
+		Intent:         c.intent,
+		IntentSupplied: f.Changed(topicIntentFlagName),
+	}
+}
+
+// newTopicGetCmd registers `recall topic get [<key>]` (SR-5.1, SR-14.2).
+//
+// Flag surface (CLI → MCP recall_topic_get):
+//
+//	<key>        key (the one positional; supplied whenever given, the
+//	             empty string included)
+//	--k          k (supplied whenever given)
+//	--max-total  max_total (supplied whenever given)
+//	--cursor     cursor (supplied whenever given, --cursor "" included)
+//	--owner      owner (admin only; supplied whenever given)
+//	--intent     intent (supplied whenever given; no effect)
+//	--json       CLI rendering only
+//
+// The global --state-dir, --principal and --principal-env flags are
+// inherited from the root command.
+func newTopicGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var c topicReadCommon
+	cmd := &cobra.Command{
+		Use:           "get [<key>]",
+		Short:         core.TopicGetShort,
+		Long:          core.TopicGetDescription(),
+		Args:          topicMaxArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			if err != nil {
+				return err
+			}
+			req := core.TopicGetRequest{
+				TopicRequest:    c.request(cmd, flags),
+				TopicPageParams: c.page.params(cmd.Flags()),
+			}
+			if len(args) > 0 {
+				req.Key, req.KeySupplied = args[0], true
+			}
+			res, err := core.TopicGetStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if c.asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicGetTable(stdout, res)
+		},
+	}
+	cmd.SetContext(context.Background())
+	c.define(cmd, "admin only, and then required unless a cursor is given: the bot whose Topic to read (a poster ID)")
+	return cmd
+}
+
+// newTopicListCmd registers `recall topic list` (SR-5.1, SR-14.2). Its flags
+// are get's without the key.
+func newTopicListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var c topicReadCommon
+	cmd := &cobra.Command{
+		Use:           "list",
+		Short:         core.TopicListShort,
+		Long:          core.TopicListDescription(),
+		Args:          topicMaxArgs(0),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			if err != nil {
+				return err
+			}
+			req := core.TopicListRequest{
+				TopicRequest:    c.request(cmd, flags),
+				TopicPageParams: c.page.params(cmd.Flags()),
+			}
+			res, err := core.TopicListStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if c.asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicListTable(stdout, res)
+		},
+	}
+	cmd.SetContext(context.Background())
+	c.define(cmd, "admin only, and then required unless a cursor is given: the bot whose Topics to list (a poster ID)")
+	return cmd
+}
+
+// newTopicOwnersCmd registers `recall topic owners` (SR-5.1, SR-14.2). Its
+// flags are list's; --owner is accepted so core can refuse it as the
+// catalogue says.
+func newTopicOwnersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var c topicReadCommon
+	cmd := &cobra.Command{
+		Use:           "owners",
+		Short:         core.TopicOwnersShort,
+		Long:          core.TopicOwnersDescription(),
+		Args:          topicMaxArgs(0),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			if err != nil {
+				return err
+			}
+			req := core.TopicOwnersRequest{
+				TopicRequest:    c.request(cmd, flags),
+				TopicPageParams: c.page.params(cmd.Flags()),
+			}
+			res, err := core.TopicOwnersStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if c.asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicOwnersTable(stdout, res)
+		},
+	}
+	cmd.SetContext(context.Background())
+	c.define(cmd, "not accepted by this operation (admin's call is refused with the catalogue's text)")
+	return cmd
+}
+
+// topicQuotedAliases is the aliases cell shared by get and list: each alias
+// Go-quoted, comma-separated, or `-` when there are none.
+func topicQuotedAliases(aliases []string) string {
+	if len(aliases) == 0 {
+		return "-"
+	}
+	q := make([]string, len(aliases))
+	for i, a := range aliases {
+		q[i] = strconv.Quote(a)
+	}
+	return strings.Join(q, ", ")
+}
+
+// topicCursorPtr returns &c, or nil when c is empty (the trailer's form).
+func topicCursorPtr(c string) *string {
+	if c == "" {
+		return nil
+	}
+	return &c
+}
+
+// renderTopicGetTable writes the get table: the lines `display key: <Go-quoted>`
+// and `aliases: <Go-quoted, comma-separated>` (or `-`), a VALUE column of
+// Go-quoted values in add order and the shared pagination trailer. A Topic
+// that was not found prints only `--- Topic not found`.
+func renderTopicGetTable(w io.Writer, res core.TopicGetResult) error {
+	if !res.Found {
+		_, err := fmt.Fprintln(w, "--- Topic not found")
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "display key: %s\naliases: %s\n", strconv.Quote(res.DisplayKey),
+		topicQuotedAliases(res.Aliases)); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "VALUE"); err != nil {
+		return err
+	}
+	for _, v := range res.Results {
+		if _, err := fmt.Fprintln(tw, strconv.Quote(v.Value)); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return renderPaginationTrailer(w, res.HasMore, topicCursorPtr(res.Cursor), res.MoreBeyondBudget)
+}
+
+// renderTopicListTable writes the list table: columns DISPLAY KEY
+// (Go-quoted), ALIASES and VALUES, the usage line and the shared pagination
+// trailer.
+func renderTopicListTable(w io.Writer, res core.TopicListResult) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "DISPLAY KEY\tALIASES\tVALUES"); err != nil {
+		return err
+	}
+	for _, r := range res.Results {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%d\n", strconv.Quote(r.DisplayKey),
+			topicQuotedAliases(r.Aliases), r.Values); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	u := res.Usage
+	if _, err := fmt.Fprintf(w, "\n--- usage: %d of %d Topics, %d of %d values, %d of %d bytes\n",
+		u.TopicsUsed, u.TopicsLimit, u.ValuesUsed, u.ValuesLimit, u.BytesUsed, u.BytesLimit); err != nil {
+		return err
+	}
+	return renderPaginationTrailer(w, res.HasMore, topicCursorPtr(res.Cursor), res.MoreBeyondBudget)
+}
+
+// renderTopicOwnersTable writes the owners table: columns OWNER (as stored,
+// not quoted), TOPICS, VALUES and BYTES, then the shared pagination trailer.
+func renderTopicOwnersTable(w io.Writer, res core.TopicOwnersResult) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "OWNER\tTOPICS\tVALUES\tBYTES"); err != nil {
+		return err
+	}
+	for _, r := range res.Results {
+		if _, err := fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", r.Owner, r.Topics, r.ValuesUsed, r.BytesUsed); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return renderPaginationTrailer(w, res.HasMore, topicCursorPtr(res.Cursor), res.MoreBeyondBudget)
 }

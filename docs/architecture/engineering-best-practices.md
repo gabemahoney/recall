@@ -23,7 +23,13 @@ Concretely:
   (e.g. the `*core.Page` envelope returned by query on every surface).
 - Surface bindings only parse arguments and render results; all behavior
   lives in one core implementation. A surface binding is the wrong place for
-  logic — the bindings parse, the core executes.
+  logic — the bindings parse, the core executes. A binding may read the
+  caller's input (a file or standard input) and stream it into core's
+  accumulator (`core.TopicValueInput`), which computes every fact about it,
+  so both surfaces judge the same bytes the same way; it does not hold a
+  whole large input, and reports an unreadable file with one fixed text that
+  names only the flag, never the path or any content
+  ([topics.md §7](topics.md#7-the-cli-binding)).
 - Deliberate exceptions (e.g. `recall secrets check-exposure` being
   CLI-only because it reads the secrets file) must be documented with
   rationale in [docs/reference/surfaces.md](../reference/surfaces.md), not
@@ -34,7 +40,11 @@ Concretely:
   error from tier 2 down is one catalogue text that renders bare on MCP
   (no tool-name prefix, no request id) and as `recall: <text>` on the CLI.
   The tier-1 texts (parse and schema) belong to each binding and are the
-  one permitted difference. The poster tools' privacy sentence is shared
+  one permitted difference; the paged reads' `k` and `max_total` beyond 64 bits
+  are the example (a flag-parse text on the CLI, a schema text on MCP). Every
+  Topic tool's success text is `core.EncodeTopicResult`'s bytes, equal to the
+  CLI's `--json` minus its newline, and its structured content is those same
+  bytes, never a re-marshalled value. The poster tools' privacy sentence is shared
   the same way (`core.PosterNotPrivateSentence`).
 
 This generalizes the SR-7.1 principle documented in
@@ -181,8 +191,8 @@ Invariants an engineer must preserve:
     input into `{}`. The error text and every caller-visible byte are
     unchanged. For every tool except the Topic tools, `mcp_schema` and
     `mcp_handler` rows still store the submitted arguments verbatim.
-  - **The MCP Topic rule.** A rejection of `recall_topic_usage` at the
-    schema check writes an `mcp_schema` row that keeps the argument
+  - **The MCP Topic rule.** A rejection of a Topic tool
+    (`recall_topic_usage`, `recall_topic_add`) at the schema check writes an `mcp_schema` row that keeps the argument
     object's property names, in object order, and replaces every value
     with `core.CallerPlaceholder`; arguments that are not an object
     record the placeholder alone. The error text is the fixed schema text,
@@ -208,7 +218,9 @@ Invariants an engineer must preserve:
   placeholder; a reflective print of an unexported field holding one
   shows only an address, because the claim sits behind a pointer. Keep
   the claim behind that pointer. It is never part of a cursor or a
-  `query_log` input. A secret declaration is supplied only through the
+  `query_log` input. (A Topic cursor holds the owner's own identity or an
+  admin marker flag, never the declaration or the admin secret; see
+  [topics.md §17](topics.md#17-reads-and-topic-cursors).) A secret declaration is supplied only through the
   named-variable form, never on argv.
 
 The caller-facing statement of the flags, the header and their semantics is
@@ -294,7 +306,10 @@ actionable.
   refusal, byte-identical whatever was declared (nothing, an unknown
   poster ID, a wrong admin secret) and in every deployment state;
   `admin caller required` answers any non-admin that supplies `owner`,
-  whatever its value; an admin call naming no owner gets `owner
+  whatever its value, calls `owners` or presents an admin-marked cursor; every
+  unusable Topic cursor gets the one text `cursor: not valid for this call;
+  re-issue the call without a cursor`, which names no cause and so cannot say
+  whether another owner exists; an admin call naming no owner gets `owner
   required: name the bot whose Topics this admin call acts on`; and a
   malformed `owner` gets `owner: not a well-formed caller identity`,
   which never echoes the value. No Topic error text at any tier carries
@@ -314,6 +329,16 @@ actionable.
   request path that runs code that can panic must recover for itself. The
   `Status` fan-out goroutines deliberately have none: every dependency call
   they make runs inside a recovering probe goroutine.
+- The Topic block of status (`internal/core/status_topics.go`) is one such
+  goroutine: its classification and store read run in one probe under the
+  per-probe deadline and recover for themselves. A recovered panic, a failed
+  read and an overrun all omit the block and never fail the status. See
+  [topics.md §18](topics.md#18-status-figures).
+- A staged Topic add's lease-renewal routine (`internal/core/topics_staged.go`)
+  is such a goroutine and recovers for itself. A recovered panic is not logged
+  and its value is dropped (SR-13.2); the routine cancels the call's context,
+  and the call fails with the tier-2 database-unavailable error and abandons
+  its stage. A failed renewal does the same.
 - The one exception off the request path is serve's per-instance connector
   cycle loop (`internal/serve/connectors.go`). A recovered panic is logged
   once with its stack; the instance's connector and runner are rebuilt after
@@ -769,9 +794,15 @@ substitute for the stable-dir pattern above.
 ## Database notes: Topics
 
 Review-time rules for code that reads or writes the Topic tables. The
-store's design for them is in the doc comments of `internal/store/topic_*.go`
-(the transaction wrapper, the owner record, the lookups, batch spacing, the
-owner lease, the seeding entry point).
+store's design for them is in [topics.md](topics.md): storage and isolation
+([§10](topics.md#10-storage-and-isolation)), liveness
+([§11](topics.md#11-liveness)), the key pipeline
+([§12](topics.md#12-the-key-pipeline-and-the-unicode-freeze)), the row budget
+([§13](topics.md#13-the-row-budget)), the read bounds and the hash index
+([§14](topics.md#14-the-read-bounds-and-the-hash-index)), batch spacing
+([§15](topics.md#15-batch-spacing)) and the staged writes and owner lease
+([§9](topics.md#9-staged-writes-and-the-owner-lease)). The doc comments of
+`internal/store/topic_*.go` hold the code-level facts.
 
 ### Why Topic transactions are bounded by design
 
@@ -788,7 +819,10 @@ figure.
   single-record reads, a Topic transaction or read snapshot reads at most
   `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
   stops and returns `ErrTopicReadBound`; the operation rolls back and runs
-  staged.
+  staged. Status figures are the one whole-owner (and, for admin, whole-table)
+  read: they count from covering indexes and subtract the sparse non-live
+  sets, reading no value rows one by one, and are bounded by the probe
+  deadline instead ([topics.md §18](topics.md#18-status-figures)).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -797,7 +831,19 @@ figure.
   `topic_values_by_hash` or the counter, and any change to the hash function
   (it invalidates every stored hash).
 - **Owner scoping is part of each statement,** never a filter applied after
-  the read.
+  the read. The exceptions are admin's cross-owner reads: the owners read,
+  and the status totals, which name no owner
+  ([topics.md §18](topics.md#18-status-figures)).
+- **Topic reads page by keyset, never offset,** over an index the schema
+  already holds, and a Topic cursor is bound to the caller it was issued to
+  and holds only that caller's own data. Flag a Topic page read that uses
+  `OFFSET`, one that omits the owner from a get or list statement, or a
+  cursor payload that carries an internal ID
+  ([topics.md §17](topics.md#17-reads-and-topic-cursors)).
+- **Liveness is decided in one place.** Which Topics and values a read,
+  check or count covers is defined once, in `internal/store/topic_live.go`,
+  in a set form and a row form that a test pins equal. Flag a Topic read
+  that spells its own liveness predicate.
 
 ### The row budget
 
@@ -838,8 +884,38 @@ figure.
   reads `Store.now` too, so a test steps the fake `Clock` and never sleeps
   for real.
 
-Details are in the doc comments of `internal/store/topic_spacing.go` and
-`internal/store/topic_txrecord.go`.
+The design is [topics.md §15](topics.md#15-batch-spacing) and the record's
+contents [§13](topics.md#13-the-row-budget).
+
+### The owner lease and staged writes
+
+- **Every Topic write of an owner waits for that owner's lease through
+  `Store.RetryTopicWrite`,** never a loop of its own, and never while holding
+  a transaction. Reads never wait and no write waits for another owner's
+  lease. Flag a write that does not check the lease in its own transaction.
+- **A staged add reserves no cap usage.** The lease serialises the owner's
+  writes, and publish applies recorded deltas without reading a value. Flag a
+  staged step that decides a refusal after the checks, or one that reads a
+  whole Topic.
+- **Results do not depend on the threshold.** The staged flow reuses the
+  visible commit's check function, so results, positions and errors match
+  across it. A test of a new add check covers both sides.
+- **A Topic write tool is tied to its request and never retried by the
+  bridge.** Every Topic write tool is in `topicWriteToolNames`
+  (`internal/mcp/requestend.go`, which `mcp.IsTopicWriteTool` reads), so serve
+  cancels it when its HTTP request ends and the stdio bridge never retries it
+  after serve dies mid-call. Flag a new write tool missing from the set, and a
+  read (usage, get, list, owners) added to it: reads are not tied, and the
+  bridge retries them once. The
+  design is [topics.md §8](topics.md#8-the-mcp-binding), The request-end tie.
+- **Waits and holds go through seams.** The lease period is
+  `RECALL_TOPIC_LEASE_TTL_MS` and the hold before publish is
+  `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`, both test seams (see
+  [setup.md](../operator/setup.md#test-seams)). The flow's design, including
+  who renews, when the lease is released and what a killed process leaves, is
+  [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease); the doc
+  comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`
+  and `internal/store/topic_lease.go` hold the code-level facts.
 
 ### vec0 deletes
 

@@ -65,6 +65,13 @@ package availability_test
 //     degraded list match the testkit constants and core's rule. Which
 //     deployment and outage get the element is core's status tests'
 //     concern.
+//   - Topic block (SR-12): the `topics` key only when the block is set;
+//     an owner's form carries exactly the five owner keys and admin's
+//     exactly the three admin keys (no `reembed_phase`), every figure a
+//     JSON integer, zeros present, neither form ever carrying the
+//     other's keys; both forms round-trip, an all-zero one included; the
+//     json tags match the testkit constants. Which audience gets which
+//     form is core's status tests' concern.
 //
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
@@ -75,6 +82,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -2171,5 +2179,142 @@ func TestStatusJSON_QueryModesServedTagAndValuesMatchTestkit(t *testing.T) {
 	}
 	if !reflect.DeepEqual(served, testkit.StatusQueryModesServedDegraded) {
 		t.Fatalf("core serves %q in a degraded connector deployment, testkit %q", served, testkit.StatusQueryModesServedDegraded)
+	}
+}
+
+// Topic block (SR-12). Which audience gets which form is core's status
+// tests' concern.
+
+// topicsOwnerSerStatus and topicsAdminSerStatus are a status carrying an
+// owner's and admin's Topic block.
+func topicsOwnerSerStatus(o availability.TopicsOwnerStatus) availability.Status {
+	s := scopedStatus(acceptedCaller(nil, 1), scopedRow(nil))
+	s.Topics = &availability.TopicsStatus{Owner: &o}
+	return s
+}
+
+func topicsAdminSerStatus(a availability.TopicsAdminStatus) availability.Status {
+	s := scopedStatus(&availability.CallerStatus{State: availability.CallerAdmin}, scopedRow(&availability.ConversationLag{}))
+	s.Topics = &availability.TopicsStatus{Admin: &a}
+	return s
+}
+
+// assertTopicsSerIntegers fails unless every figure of the block is a JSON
+// integer (no fraction, no string, no null).
+func assertTopicsSerIntegers(t *testing.T, label, raw string, block map[string]any) {
+	t.Helper()
+	for k, v := range block {
+		f, ok := v.(float64)
+		if !ok || f != float64(int64(f)) {
+			t.Fatalf("%s: %q = %#v, want a JSON integer\nraw: %s", label, k, v, raw)
+		}
+	}
+}
+
+// TestStatusJSON_TopicsBlockShape pins the block's two forms: exactly the
+// testkit owner or admin key set, every figure an integer with zeros
+// present, no key of the other form, and no `topics` key without a block.
+func TestStatusJSON_TopicsBlockShape(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		s    availability.Status
+		want []string
+	}{
+		{"owner", topicsOwnerSerStatus(availability.TopicsOwnerStatus{TopicsUsed: 1, ValuesUsed: 2, BytesUsed: 3, NotYetSearchable: 4, AwaitingReembed: 5}), testkit.TopicsStatusKeysOwner},
+		{"owner all zero", topicsOwnerSerStatus(availability.TopicsOwnerStatus{}), testkit.TopicsStatusKeysOwner},
+		{"admin", topicsAdminSerStatus(availability.TopicsAdminStatus{Pending: 1, Failed: 2, AwaitingReembed: 3}), testkit.TopicsStatusKeysAdmin},
+		{"admin all zero", topicsAdminSerStatus(availability.TopicsAdminStatus{}), testkit.TopicsStatusKeysAdmin},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw, m := decode(t, c.s)
+			block := mustPath(t, c.name, m, testkit.StatusFieldTopics)
+			assertKeySet(t, c.name+" topics", block, c.want)
+			assertTopicsSerIntegers(t, c.name, raw, block)
+		})
+	}
+
+	t.Run("no block", func(t *testing.T) {
+		for name, s := range map[string]availability.Status{
+			"open":     {Query: availability.PathStatus{State: availability.StateOperational}, Ingest: availability.PathStatus{State: availability.StateOperational}},
+			"accepted": scopedStatus(acceptedCaller(nil, 1), scopedRow(nil)),
+			"empty":    {Topics: &availability.TopicsStatus{}},
+		} {
+			raw, m := decode(t, s)
+			if s.Topics == nil {
+				if _, ok := m[testkit.StatusFieldTopics]; ok {
+					t.Fatalf("%s: a status without the block emits %q: raw=%s", name, testkit.StatusFieldTopics, raw)
+				}
+				continue
+			}
+			// A block holding neither form (core never builds one) is an
+			// empty object, carrying no key of either form.
+			assertKeySet(t, name+" topics", mustPath(t, name, m, testkit.StatusFieldTopics), nil)
+		}
+	})
+}
+
+// TestStatusJSON_TopicsBlockRoundTrips: both forms, zeros included, come
+// back equal, and an owner never decodes as admin or the reverse.
+func TestStatusJSON_TopicsBlockRoundTrips(t *testing.T) {
+	for name, s := range map[string]availability.Status{
+		"owner":          topicsOwnerSerStatus(availability.TopicsOwnerStatus{TopicsUsed: 1, ValuesUsed: 2, BytesUsed: 3, NotYetSearchable: 4, AwaitingReembed: 5}),
+		"owner all zero": topicsOwnerSerStatus(availability.TopicsOwnerStatus{}),
+		"admin":          topicsAdminSerStatus(availability.TopicsAdminStatus{Pending: 1, Failed: 2, AwaitingReembed: 3}),
+		"admin all zero": topicsAdminSerStatus(availability.TopicsAdminStatus{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, _ := decode(t, s)
+			assertStatusRoundTrips(t, s, raw)
+			var back availability.Status
+			if err := json.Unmarshal([]byte(raw), &back); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if (back.Topics.Owner != nil) != (s.Topics.Owner != nil) || (back.Topics.Admin != nil) != (s.Topics.Admin != nil) {
+				t.Fatalf("form changed in the round trip: %+v -> %+v", s.Topics, back.Topics)
+			}
+		})
+	}
+}
+
+// TestStatusJSON_TopicsJSONTagsMatchTestkit guards the testkit spellings
+// against the production ones: Status's topics tag (with omitempty, so a
+// status without the block emits no key) and the json tags of the owner
+// and admin forms, so neither has a field beyond its testkit key set.
+func TestStatusJSON_TopicsJSONTagsMatchTestkit(t *testing.T) {
+	f, ok := reflect.TypeOf(availability.Status{}).FieldByName("Topics")
+	if !ok {
+		t.Fatal("availability.Status has no Topics field")
+	}
+	if got, want := f.Tag.Get("json"), testkit.StatusFieldTopics+",omitempty"; got != want {
+		t.Fatalf("Status.Topics json tag = %q, want %q", got, want)
+	}
+	tags := func(v any) []string {
+		var out []string
+		typ := reflect.TypeOf(v)
+		for i := 0; i < typ.NumField(); i++ {
+			out = append(out, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
+		}
+		sort.Strings(out)
+		return out
+	}
+	sorted := func(s []string) []string {
+		out := append([]string(nil), s...)
+		sort.Strings(out)
+		return out
+	}
+	for _, c := range []struct {
+		name string
+		got  []string
+		want []string
+	}{
+		{"TopicsOwnerStatus", tags(availability.TopicsOwnerStatus{}), sorted(testkit.TopicsStatusKeysOwner)},
+		{"TopicsAdminStatus", tags(availability.TopicsAdminStatus{}), sorted(testkit.TopicsStatusKeysAdmin)},
+	} {
+		if strings.Join(c.got, ",") != strings.Join(c.want, ",") {
+			t.Fatalf("%s json keys = %v, want %v", c.name, c.got, c.want)
+		}
+	}
+	if len(testkit.StatusScopedKeys) == 0 || !slices.Contains(testkit.StatusScopedKeys, testkit.StatusFieldTopics) {
+		t.Fatalf("testkit.StatusScopedKeys %v lacks %q", testkit.StatusScopedKeys, testkit.StatusFieldTopics)
 	}
 }

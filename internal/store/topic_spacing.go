@@ -2,61 +2,20 @@ package store
 
 // Batch spacing: 150 ms between Topic batch transactions, across
 // processes, on the store's Clock (SR-8.1, SR-2.3; Resolutions 42 and 62).
-// Design: this comment.
 //
-// # The rule and why
+// A batch kind (TopicTxKind.IsBatch) changes nothing unless TopicBatchSpacing
+// has passed since the previous batch, in any process, ended; each records its
+// end in the batch-spacing record (topic_batch_spacing.last_end_ms, unix
+// milliseconds) as its last write. runSpacedBatch reads the record under the
+// lock and rolls back an early attempt (TopicTxStats.EarlyAttempt) at once,
+// waits the remainder through Store.sleep with the lock released and tries
+// again. A recorded end a whole millisecond or more ahead of the clock is a
+// clock step, waited out once. Single-transaction writes, lease releases and
+// seeding are never spaced; runTopicTx sends exactly the batch kinds here.
 //
-// A Topic batch transaction (TopicTxKind.IsBatch: a staged write's lease,
-// renewal, staging and publish transactions, a merge's completion, clean-up
-// with its chunk deletions and compaction batches, the expired-lease sweep,
-// the vector-deletion and stale passes, the embed worker's writes) changes
-// nothing unless at least TopicBatchSpacing has passed since the previous
-// one, in any process, ended. Each records its end in the one
-// batch-spacing record (topic_batch_spacing.last_end_ms, unix
-// milliseconds) as its last write, just before commit. The point is the
-// gap: a writer waiting for the write lock (a message query's query-log
-// write included) must get a chance at it between Topic batches.
-//
-// recall's busy handler (ncruces/go-sqlite3 v0.20.0, the prebuilt WASM
-// build embedded by sqlite-vec-go-bindings v0.1.6; SRD "Verified behaviour
-// and measurements", SQLite's busy handler) re-polls a waiting writer
-// after 1, 2, 5, 10, 15, 20, 25, 25, 25, 50 and 50 ms and then every 100
-// ms, each wait cut short by the time left before the timeout. The gap is
-// longer than the longest interval, so every waiting writer tries for the
-// lock at least once in each gap; which waiter gets it is not determined.
-//
-// # Early attempts
-//
-// The runner begins the transaction, which takes the lock, and reads the
-// spacing record, and the time it compares with the recorded end is the
-// begin time the transaction record logs (Began). If the record's end is
-// less than the spacing before it, the attempt is early: it rolls back at
-// once, having read only that record and changed nothing, is recorded as
-// an early attempt (TopicTxStats.EarlyAttempt), waits until the spacing
-// after that end (the remainder, exactly, on the Clock) with the lock
-// released, and tries again. So, barring a clock step, every batch that
-// changed anything logs a Began at least the spacing after the previous
-// recorded end.
-//
-// # A clock step
-//
-// A recorded end a whole millisecond or more later than the current time
-// means the wall clock stepped back (an end less than a millisecond ahead is
-// the round-up of the previous batch's end, not a step, and is an ordinary
-// early attempt). The batch treats that end as the moment it read it: it releases the
-// lock, waits the spacing, once, and then proceeds if the record still
-// holds that end, without waiting again, because the clock is still behind
-// it. Its own end replaces the recorded one. If another batch wrote a newer
-// end meanwhile, the rules apply afresh.
-//
-// # Scope
-//
-// One record serves every owner: one owner's batches can delay another's
-// by the spacing (SR-2.3). Single-transaction writes (visible commits that
-// are not batches), lease releases and seeding are not spaced and never
-// wait; runTopicTx sends exactly the batch kinds through the runner, so a
-// batch kind cannot run unspaced. Every time is from Store.now, and the
-// wait goes through Store.sleep, which a test replaces beside SetClock.
+// The rule, why the gap matters (the busy handler's re-poll intervals), early
+// attempts, the clock step and the scope are in docs/architecture/topics.md,
+// section "Batch spacing".
 
 import (
 	"context"

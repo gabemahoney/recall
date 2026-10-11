@@ -1,0 +1,271 @@
+package core_test
+
+// Scope: the in-process isolation script (SR-17.6's isolation rule, II-7,
+// SR-2.3; the script starts with add and usage). Bot A runs the shared script
+// (testkit.TopicIsolationBotAScript) in two fresh deployments, as itself: one
+// where bot B's data (testkit.TopicIsolationBotBScript) was written first,
+// through core add, and one without it. Every response is recorded and the two
+// transcripts must be byte for byte the same (results, usage and error texts;
+// nothing is masked, Topic responses carry no request id); each response must
+// also be the one the script states, so a path that read another owner in both
+// runs the same way still fails. A core path that reads bot B's rows (a cap
+// check counting both owners, a by-value lookup or key fold across owners)
+// fails a step here.
+//
+// Both core forms run. The acceptance isolation test runs the same script
+// over the surfaces; the script lives in testkit so neither copies it.
+//
+// The script ends with get and list chains: each follows every cursor, and
+// every page, cursor bytes included, is in the transcript, so a cursor that
+// differs once bot B's data is there fails the comparison.
+//
+// Bot A's status owner block (SR-12) is in the transcript after every add step,
+// so the runs compare it at each write; the last step reads it again and it
+// must be the script's.
+//
+// Not here: the per-operation behaviour of add and usage
+// (topics_ops_test.go) and the store's own owner scoping (internal/store).
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// isoRunTIS runs script as owner on form index form of fx and returns the
+// transcript, a line per step, checking each response against the script.
+func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, owner string, script []testkit.TopicIsolationStep) []string {
+	t.Helper()
+	ctx := context.Background()
+	caller := core.DeclareCaller(owner)
+	var transcript []string
+	for _, step := range script {
+		var opts []core.TopicOption
+		if step.Caps != nil {
+			opts = append(opts, capOptTO(*step.Caps))
+		}
+		var line string
+		switch step.Op {
+		case testkit.TopicIsolationAdd:
+			res, err := addFormsTO[form].add(ctx, fx, d, testkit.CoreTopicAddRequest(caller, step.Key, step.Items...), opts...)
+			switch {
+			case step.WantRefusal != nil:
+				if err == nil || !errorsIsTopicTIS(err, step.WantRefusal) {
+					t.Errorf("%s: err %v, result %+v, want exactly %q", step.Name, err, res, step.WantRefusal.Error())
+				}
+			case err != nil:
+				t.Errorf("%s: %v, want it accepted", step.Name, err)
+			case res.Created != step.WantCreated || !slices.Equal(res.Outcomes, step.WantOutcomes):
+				t.Errorf("%s: created %v outcomes %v, want %v and %v", step.Name, res.Created, res.Outcomes, step.WantCreated, step.WantOutcomes)
+			}
+			// A staged add settles before the next step is read (see the
+			// script's header): no stage may still be staging.
+			testkit.WaitTopicCondition(t, "no stage in staging after "+step.Name, func() (bool, string) {
+				staged := testkit.TopicStagedWrite(t, fx.h.StateDir)
+				return !staged, fmt.Sprintf("a stage in staging: %v", staged)
+			})
+			if err != nil {
+				tier, _ := core.TopicErrorTier(err)
+				line = fmt.Sprintf("refused tier=%d text=%q", tier, err.Error())
+			} else {
+				line = fmt.Sprintf("created=%v outcomes=%v", res.Created, res.Outcomes)
+			}
+		case testkit.TopicIsolationUsage:
+			res, err := topicFormsTI[form].usage(ctx, fx, d, core.TopicRequest{Caller: caller}, opts...)
+			switch {
+			case err != nil:
+				t.Errorf("%s: %v", step.Name, err)
+			case res.TopicsUsed != step.WantTopics || res.ValuesUsed != step.WantValues:
+				t.Errorf("%s: usage %+v, want %d Topics and %d values", step.Name, res, step.WantTopics, step.WantValues)
+			}
+			line = fmt.Sprintf("%+v err=%v", res, err)
+		case testkit.TopicIsolationGetChain, testkit.TopicIsolationListChain:
+			line = isoChainTIS(t, fx, d, form, caller, step, opts)
+		case testkit.TopicIsolationStatusOwner:
+			line = isoStatusTIS(t, fx, d, caller, step)
+		default:
+			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
+		}
+		transcript = append(transcript, step.Name+": "+line)
+	}
+	return transcript
+}
+
+// isoOwnerBlockJSONTIS is the caller's status owner block as JSON, read over
+// the fixture's store; a missing block is an error and reads "no owner block".
+func isoOwnerBlockJSONTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, caller core.CallerDeclaration, name string) string {
+	t.Helper()
+	ctx := context.Background()
+	st := core.Status(ctx, nil, d.StatusAudience(ctx, fx.h.Store, caller))
+	if st.Topics == nil || st.Topics.Owner == nil {
+		t.Errorf("%s: status carries topics %+v, want an owner block", name, st.Topics)
+		return "no owner block"
+	}
+	b, err := json.Marshal(st.Topics.Owner)
+	if err != nil {
+		t.Fatalf("%s: marshal the owner block: %v", name, err)
+	}
+	return string(b)
+}
+
+// isoStatusTIS reads the caller's status over the fixture's store (no
+// provider: the Topic block does not depend on one) and returns the owner
+// block as the transcript line, which must be the step's.
+func isoStatusTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, caller core.CallerDeclaration, step testkit.TopicIsolationStep) string {
+	t.Helper()
+	ctx := context.Background()
+	st := core.Status(ctx, nil, d.StatusAudience(ctx, fx.h.Store, caller))
+	if st.Topics == nil || st.Topics.Owner == nil {
+		t.Errorf("%s: status carries topics %+v, want an owner block", step.Name, st.Topics)
+		return "no owner block"
+	}
+	if *st.Topics.Owner != *step.WantTopicsStatus {
+		t.Errorf("%s: owner block %+v, want %+v", step.Name, *st.Topics.Owner, *step.WantTopicsStatus)
+	}
+	return fmt.Sprintf("%+v", *st.Topics.Owner)
+}
+
+// isoChainTIS runs a get or list chain step on form index form: the first
+// page at the step's page size, then every cursor, until a page holds none.
+// Each page's whole result, cursor included, is the returned transcript line,
+// and the pages must be the step's: their count, whether a get finds its
+// Topic, and their items together, in order.
+func isoChainTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, caller core.CallerDeclaration, step testkit.TopicIsolationStep, opts []core.TopicOption) string {
+	t.Helper()
+	ctx := context.Background()
+	opts = append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)
+	req := core.TopicRequest{Caller: caller}
+	params := core.TopicPageParams{K: step.K, KSupplied: true}
+	var lines, items []string
+	found := false
+	for page := 1; ; page++ {
+		var cursor string
+		if step.Op == testkit.TopicIsolationGetChain {
+			greq := core.TopicGetRequest{TopicRequest: req, TopicPageParams: params}
+			if page == 1 {
+				greq.Key, greq.KeySupplied = step.Key, true
+			}
+			var res core.TopicGetResult
+			var err error
+			if form == 0 {
+				res, err = core.TopicGet(ctx, fx.h.Store, greq, opts...)
+			} else {
+				res, err = core.TopicGetStateDir(ctx, fx.h.StateDir, greq, opts...)
+			}
+			if err != nil {
+				t.Fatalf("%s: page %d: %v", step.Name, page, err)
+			}
+			found = found || res.Found
+			for _, v := range res.Results {
+				items = append(items, v.Value)
+			}
+			cursor = res.Cursor
+			lines = append(lines, fmt.Sprintf("%+v", res))
+		} else {
+			lreq := core.TopicListRequest{TopicRequest: req, TopicPageParams: params}
+			var res core.TopicListResult
+			var err error
+			if form == 0 {
+				res, err = core.TopicList(ctx, fx.h.Store, lreq, opts...)
+			} else {
+				res, err = core.TopicListStateDir(ctx, fx.h.StateDir, lreq, opts...)
+			}
+			if err != nil {
+				t.Fatalf("%s: page %d: %v", step.Name, page, err)
+			}
+			for _, row := range res.Results {
+				items = append(items, testkit.TopicListItem(row.DisplayKey, row.Aliases, row.Values))
+			}
+			cursor = res.Cursor
+			lines = append(lines, fmt.Sprintf("%+v", res))
+		}
+		if cursor == "" {
+			break
+		}
+		if page >= step.WantPages {
+			t.Errorf("%s: more than the %d pages the script states", step.Name, step.WantPages)
+			break
+		}
+		params = core.TopicPageParams{Cursor: cursor, CursorSupplied: true}
+	}
+	if len(lines) != step.WantPages {
+		t.Errorf("%s: %d pages, want %d", step.Name, len(lines), step.WantPages)
+	}
+	if step.Op == testkit.TopicIsolationGetChain && found != step.WantFound {
+		t.Errorf("%s: found %v, want %v", step.Name, found, step.WantFound)
+	}
+	if !slices.Equal(items, step.WantItems) {
+		t.Errorf("%s: %d items, want %d (first difference: %s)", step.Name, len(items), len(step.WantItems), isoFirstDiffTIS(items, step.WantItems))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// isoFirstDiffTIS names the first index at which a and b differ.
+func isoFirstDiffTIS(a, b []string) string {
+	for i := 0; i < min(len(a), len(b)); i++ {
+		if a[i] != b[i] {
+			return fmt.Sprintf("item %d is %q, want %q", i, a[i], b[i])
+		}
+	}
+	return "one is a prefix of the other"
+}
+
+// errorsIsTopicTIS is exact equality of a Topic error: tier and text.
+func errorsIsTopicTIS(err error, want *core.TopicError) bool {
+	tier, ok := core.TopicErrorTier(err)
+	return ok && tier == want.Tier() && err.Error() == want.Error()
+}
+
+// TestTopicsIsolation_BotAResponsesIgnoreBotB: see the file comment. Bot B's
+// own script is checked against its stated responses as it is written, and
+// bot B's usage is read again after bot A's run, so bot A's steps are shown
+// not to have touched bot B either.
+func TestTopicsIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
+	scriptA, scriptB := testkit.TopicIsolationBotAScript(), testkit.TopicIsolationBotBScript()
+	if botA == botB {
+		t.Fatalf("premise: the two bots are one owner")
+	}
+	fresh := func(t *testing.T) (*topicFixtureTI, core.Deployment) {
+		t.Helper()
+		fx := loadTopicFixtureTI(t, secrets, false)
+		testkit.RecordTopicTx(t, fx.h.Store)
+		testkit.LogTopicTxToFile(t) // the state-directory form's own handles
+		return fx, fx.enforcedTI(t)
+	}
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			withoutFx, withoutD := fresh(t)
+			without := isoRunTIS(t, withoutFx, withoutD, form, botA, scriptA)
+
+			withFx, withD := fresh(t)
+			isoRunTIS(t, withFx, withD, form, botB, scriptB)
+			with := isoRunTIS(t, withFx, withD, form, botA, scriptA)
+
+			if len(with) != len(scriptA) || len(without) != len(scriptA) {
+				t.Fatalf("transcripts have %d and %d lines, want %d each", len(with), len(without), len(scriptA))
+			}
+			for i := range scriptA {
+				if with[i] != without[i] {
+					t.Errorf("step %q differs with bot B's data written first:\n with:    %s\n without: %s", scriptA[i].Name, with[i], without[i])
+				}
+			}
+			if strings.Join(with, "\n") != strings.Join(without, "\n") {
+				t.Errorf("the transcripts are not byte for byte the same")
+			}
+
+			// Bot B's usage is still its own after bot A's run.
+			after := isoRunTIS(t, withFx, withD, form, botB, scriptB[len(scriptB)-1:])
+			if len(after) != 1 {
+				t.Fatalf("premise: bot B's usage step ran %d times", len(after))
+			}
+		})
+	}
+}

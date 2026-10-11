@@ -117,3 +117,62 @@ func TopicRedactedRawInput(names ...string) string {
 func TopicRedactedRawInputNonObject() string {
 	return strconv.Quote(core.CallerPlaceholder)
 }
+
+// ---------------------------------------------------------------------
+// recall_topic_add (SR-14.4)
+// ---------------------------------------------------------------------
+
+// TopicRawArgsAdd returns an argument object holding `key` and a `values`
+// array, each as the exact bytes between a string's quotes. A nil
+// valueBodies leaves out `values`; an empty non-nil one is an empty array.
+func TopicRawArgsAdd(keyBody string, valueBodies []string) json.RawMessage {
+	out := `{"` + string(TopicParamKey) + `":"` + keyBody + `"`
+	if valueBodies != nil {
+		out += `,"` + string(TopicParamValues) + `":[`
+		for i, b := range valueBodies {
+			if i > 0 {
+				out += ","
+			}
+			out += `"` + b + `"`
+		}
+		out += "]"
+	}
+	return json.RawMessage(out + "}")
+}
+
+// TopicRawAddCase is one raw add payload and what core must make of it: the
+// refusal text for a payload carrying invalid UTF-8 (a raw invalid byte or
+// an unpaired surrogate escape, which decodes to the generalized UTF-8
+// bytes of the code point and so is invalid UTF-8 too), or the outcomes of
+// storing valid text.
+type TopicRawAddCase struct {
+	Name string
+	Args json.RawMessage
+	// WantText is the refusal's text; empty when the add succeeds.
+	WantText string
+	// WantOutcomes are the outcomes of a successful add to a new Topic.
+	WantOutcomes []string
+}
+
+// TopicRawAddCases is the raw-decoding table for add: valid escapes in the
+// key and in values (a surrogate pair and a BMP escape included), invalid
+// UTF-8 bytes in the key and in a value at a position after valid ones, and
+// a lone high and a lone low surrogate escape in the key and in a value.
+func TopicRawAddCases() []TopicRawAddCase {
+	key := TopicKeyPlaceholder
+	keyInvalid := core.ErrTopicKeyInvalidUTF8.Error()
+	valueInvalid := func(i int64) string { return core.TopicValueError(i, core.TopicValueInvalidUTF8).Error() }
+	pair := rawUEsc("d83d") + rawUEsc("de00")
+	return []TopicRawAddCase{
+		{Name: "valid escapes", Args: TopicRawArgsAdd(key, []string{`a\n\t\"\\\/b`, "x" + rawUEsc("00e9") + "y", pair}),
+			WantOutcomes: []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeAdded}},
+		{Name: "invalid bytes in the key", Args: TopicRawArgsAdd("a\xff\xfeb", []string{TopicAddValueFirst}), WantText: keyInvalid},
+		{Name: "a lone high surrogate in the key", Args: TopicRawArgsAdd("x"+rawUEsc("d800")+"y", []string{TopicAddValueFirst}), WantText: keyInvalid},
+		{Name: "a lone low surrogate in the key", Args: TopicRawArgsAdd("x"+rawUEsc("dc00")+"y", []string{TopicAddValueFirst}), WantText: keyInvalid},
+		{Name: "invalid bytes in the second value", Args: TopicRawArgsAdd(key, []string{TopicAddValueFirst, "a\xff\xfeb"}), WantText: valueInvalid(1)},
+		{Name: "invalid bytes in the third value", Args: TopicRawArgsAdd(key, []string{TopicAddValueFirst, TopicAddValueSecond, "a\xc0\xafb"}), WantText: valueInvalid(2)},
+		{Name: "a lone high surrogate in a value", Args: TopicRawArgsAdd(key, []string{TopicAddValueFirst, "x" + rawUEsc("d800") + "y"}), WantText: valueInvalid(1)},
+		{Name: "a lone low surrogate in a value", Args: TopicRawArgsAdd(key, []string{"x" + rawUEsc("dc00") + "y"}), WantText: valueInvalid(0)},
+		{Name: "a reversed pair in a value", Args: TopicRawArgsAdd(key, []string{rawUEsc("de00") + rawUEsc("d83d")}), WantText: valueInvalid(0)},
+	}
+}

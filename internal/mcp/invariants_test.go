@@ -99,8 +99,10 @@ type invariantDeps struct {
 	posterConversations PosterConversationsFunc
 	conversationMembers ConversationMembersFunc
 	topicUsage          TopicUsageFunc
+	topicAdd            TopicAddFunc
 
 	topicUsageCalls          int
+	topicAddCalls            int
 	posterLookupCalls        int
 	posterConversationsCalls int
 	conversationMembersCalls int
@@ -176,6 +178,22 @@ func (d *invariantDeps) deps() Deps {
 			}
 			return core.TopicUsageResult{}, nil
 		},
+		TopicAdd: func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error) {
+			d.topicAddCalls++
+			if d.topicAdd != nil {
+				return d.topicAdd(ctx, req)
+			}
+			return core.TopicAddResult{}, nil
+		},
+		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
+			return core.TopicGetResult{}, nil
+		},
+		TopicList: func(context.Context, core.TopicListRequest) (core.TopicListResult, error) {
+			return core.TopicListResult{}, nil
+		},
+		TopicOwners: func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
+			return core.TopicOwnersResult{}, nil
+		},
 		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
 			d.rejections = append(d.rejections, rejectionRecord{
 				class:     class,
@@ -199,6 +217,8 @@ func (d *invariantDeps) countedCalls(tool string) (n int, counted bool) {
 		return d.conversationMembersCalls, true
 	case topicUsageToolName:
 		return d.topicUsageCalls, true
+	case topicAddToolName:
+		return d.topicAddCalls, true
 	}
 	return 0, false
 }
@@ -363,6 +383,31 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 			tool: topicUsageToolName,
 			args: map[string]any{"owner": 7},
 		},
+		{
+			name: "recall_topic_add/unknown-property",
+			tool: topicAddToolName,
+			args: map[string]any{"key": "k", "bogus": true},
+		},
+		{
+			name: "recall_topic_add/values-wrong-type",
+			tool: topicAddToolName,
+			args: map[string]any{"key": "k", "values": "v"},
+		},
+		{
+			name: "recall_topic_get/k-wrong-type",
+			tool: topicGetToolName,
+			args: map[string]any{"key": "k", "k": "5"},
+		},
+		{
+			name: "recall_topic_list/max-total-fraction",
+			tool: topicListToolName,
+			args: map[string]any{"max_total": 1.5},
+		},
+		{
+			name: "recall_topic_owners/unknown-property",
+			tool: topicOwnersToolName,
+			args: map[string]any{"bogus": true},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -379,7 +424,7 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 					tc.tool, got, rec.rejections)
 			}
 			// The rejection is the handler's: no counted closure ran.
-			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName} {
+			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName} {
 				if n, _ := rec.countedCalls(counted); n != 0 {
 					t.Fatalf("%s validation rejection invoked the %s closure %d time(s); want 0", tc.tool, counted, n)
 				}
@@ -570,6 +615,23 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 			},
 		},
 	}
+	cases = append(cases, struct {
+		name string
+		tool string
+		args map[string]any
+		rec  func() *invariantDeps
+	}{
+		name: "recall_topic_add/plain-error",
+		tool: topicAddToolName,
+		args: map[string]any{"key": "k", "values": []any{"v"}},
+		rec: func() *invariantDeps {
+			return &invariantDeps{
+				topicAdd: func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) {
+					return core.TopicAddResult{}, execErr
+				},
+			}
+		},
+	})
 	// Every Topic refusal the closure can return is an execution failure
 	// of the tool, not a rejection of any class.
 	for name, refusal := range map[string]error{
@@ -674,6 +736,26 @@ func TestSR43Invariants_Success(t *testing.T) {
 		{
 			name: "recall_topic_usage/empty",
 			tool: topicUsageToolName,
+			args: map[string]any{},
+		},
+		{
+			name: "recall_topic_add/key-and-values",
+			tool: topicAddToolName,
+			args: map[string]any{"key": "k", "values": []any{"v"}},
+		},
+		{
+			name: "recall_topic_get/key",
+			tool: topicGetToolName,
+			args: map[string]any{"key": "k", "k": 5},
+		},
+		{
+			name: "recall_topic_list/empty",
+			tool: topicListToolName,
+			args: map[string]any{},
+		},
+		{
+			name: "recall_topic_owners/empty",
+			tool: topicOwnersToolName,
 			args: map[string]any{},
 		},
 	}

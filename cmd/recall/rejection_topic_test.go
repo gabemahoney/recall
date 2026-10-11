@@ -18,9 +18,15 @@ package main
 // below is written out token by token from those rules, over run-time
 // tokens (runToken) whose absence from the row shows nothing typed leaked.
 //
+// `topic add` adds positionals (the key and the values), --values-file with
+// its path (or - for standard input) and --owner with its target to those
+// shapes: each defined flag's name is kept and its value is the placeholder.
+//
 // Every later error (the topics.yaml, deployment, identity, admin and
 // validation tiers) is unstamped and writes no row, and neither does a
-// success.
+// success. For add that covers an invalid topics.yaml, an invalid
+// RECALL_QUERY_LOG and an unreadable --values-file (all before tier 2) and
+// tiers 2 to 9 (TestRejectionTopic_AddLaterErrorsWriteNoRow).
 //
 // Not here: the unknown-name rows of the other commands
 // (rejection_unknown_name_test.go), the printed texts (topic_test.go) and
@@ -29,6 +35,7 @@ package main
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -51,10 +58,16 @@ func TestRejectionTopic_Tier1RowsAreKeepRuled(t *testing.T) {
 	principal, principalEnv := "--"+principalFlagName, "--"+principalEnvFlagName
 	a, b := runToken(t), runToken(t)
 	unknownFlag := usage + `: unknown flag; a value that begins with "-" goes after "--"`
-	unknownSub := group + ": unknown subcommand (want one of: " + op[1] + ")"
+	unknownSub := testkit.TopicUnknownSubcommandText()
 	stateDir := "--state-dir"
 	tooMany := usage + ": too many arguments"
 	flagLike, nameLike := asJSON, usage
+	addOp := testkit.TopicCommand(testkit.TopicOpAdd)
+	addS := strings.Join(addOp, " ")
+	valuesFlag := testkit.TopicFlag(testkit.TopicParamValues)
+	c := runToken(t)
+	addUnknown := addS + `: unknown flag; a value that begins with "-" goes after "--"`
+	addNeeds := func(flag string) string { return addS + ": flag " + flag + " needs a value" }
 
 	cases := []struct {
 		name string
@@ -93,6 +106,29 @@ func TestRejectionTopic_Tier1RowsAreKeepRuled(t *testing.T) {
 			raw: join(stateDir, ph, op, owner, ph, ph), text: tooMany},
 		{name: "a flag value spelled like a command, with =", args: join(op, owner+"="+nameLike, a),
 			raw: join(stateDir, ph, op, owner+"="+ph, ph), text: tooMany},
+		// --- topic add: its positionals, --values-file and the rest ---
+		{name: "add: positionals, an unknown flag and the token after it", args: join(addOp, a, b, "--"+c, a),
+			raw: join(stateDir, ph, addOp, ph, ph, ph, ph), text: addUnknown},
+		{name: "add: --values-file with no value", args: join(addOp, a, valuesFlag),
+			raw: join(stateDir, ph, addOp, ph, valuesFlag), text: addNeeds(valuesFlag)},
+		{name: "add: --values-file spaced keeps the flag and drops the path", args: join(addOp, a, valuesFlag, b, "--"+c),
+			raw: join(stateDir, ph, addOp, ph, valuesFlag, ph, ph), text: addUnknown},
+		{name: "add: --values-file= keeps the flag and drops the path", args: join(addOp, a, valuesFlag+"="+b, "--"+c),
+			raw: join(stateDir, ph, addOp, ph, valuesFlag+"="+ph, ph), text: addUnknown},
+		{name: "add: --values-file reading standard input", args: join(addOp, a, valuesFlag, "-", "--"+c),
+			raw: join(stateDir, ph, addOp, ph, valuesFlag, ph, ph), text: addUnknown},
+		{name: "add: an --owner target", args: join(addOp, a, owner, b, valuesFlag),
+			raw: join(stateDir, ph, addOp, ph, owner, ph, valuesFlag), text: addNeeds(valuesFlag)},
+		{name: "add: an --owner target with =", args: join(addOp, a, owner+"="+b, valuesFlag),
+			raw: join(stateDir, ph, addOp, ph, owner+"="+ph, valuesFlag), text: addNeeds(valuesFlag)},
+		{name: "add: tokens after --", args: join(addOp, asJSON+"="+a, "--", b, c),
+			raw: join(stateDir, ph, addOp, asJSON+"="+ph, "--", ph, ph), text: addS + ": invalid value for flag " + asJSON},
+		{name: "add: a value spelled like a command name", args: join(addOp, addOp[1], valuesFlag),
+			raw: join(stateDir, ph, addOp, ph, valuesFlag), text: addNeeds(valuesFlag)},
+		{name: "add: a flag value spelled like a command name", args: join(addOp, owner, addOp[1], asJSON+"="+a),
+			raw: join(stateDir, ph, addOp, owner, ph, asJSON+"="+ph), text: addS + ": invalid value for flag " + asJSON},
+		{name: "add: a flag value spelled like a flag name", args: join(addOp, valuesFlag, valuesFlag, "--"+a),
+			raw: join(stateDir, ph, addOp, valuesFlag, ph, ph), text: addUnknown},
 		{name: "a root flag after the command path",
 			raw:  join(op, ph, stateDir, ph),
 			text: tooMany,
@@ -191,6 +227,93 @@ func TestRejectionTopic_LaterErrorsAndSuccessWriteNoRow(t *testing.T) {
 			code, _, stderr := runBounded(t, topicArgvTT(dir, tc.decl, tc.extra...)...)
 			if code != tc.code {
 				t.Fatalf("exit %d, want %d (stderr %q)", code, tc.code, stderr)
+			}
+			if rows := rowsIn(t, dir); len(rows) != 0 {
+				t.Errorf("%d rows, want none: %+v", len(rows), rows)
+			}
+		})
+	}
+}
+
+// TestRejectionTopic_AddLaterErrorsWriteNoRow: every refusal of `topic add`
+// past tier 1 is unstamped and writes no row: the topics.yaml, the
+// RECALL_QUERY_LOG and an unreadable --values-file (all read before tier 2),
+// then tiers 2 to 5, 7 and 9; and a success writes none.
+func TestRejectionTopic_AddLaterErrorsWriteNoRow(t *testing.T) {
+	topicSecretsTT(t)
+	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+	owner := testkit.TopicFlag(testkit.TopicParamOwner)
+	valuesFlag := testkit.TopicFlag(testkit.TopicParamValues)
+	key, value := testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst
+	limits := testkit.TopicAddCallLimitCases()
+	lowered := testkit.TopicAddLoweredTopicCap()
+	loweredCap := testkit.TopicsConfigWith(testkit.TopicsCapsSpec{MaxTopics: testkit.TopicsCap(lowered.Limit)})
+	invalid := testkit.TopicsConfigInvalidNotPositive()
+	missing := filepath.Join(t.TempDir(), "no-such-input")
+
+	cases := []struct {
+		name   string
+		topics *testkit.TopicsConfigFixture
+		qlog   bool // an invalid RECALL_QUERY_LOG (the query log stays on otherwise)
+		dbDown bool
+		decl   []string
+		// args follow `topic add`; file, when set, is written under the
+		// state's temp directory and passed to --values-file.
+		args []string
+		file []byte
+		// priors are earlier adds of other keys, which must succeed.
+		priors [][]string
+		code   int
+	}{
+		{name: "an invalid topics.yaml", topics: &invalid, decl: declBotTT, args: []string{key, value}, code: 1},
+		{name: "an invalid RECALL_QUERY_LOG", qlog: true, decl: declBotTT, args: []string{key, value}, code: 1},
+		{name: "an unreadable --values-file", decl: declBotTT, args: []string{key, valuesFlag, missing}, code: 1},
+		{name: "tier 2, the database is down", dbDown: true, decl: declBotTT, args: []string{key, value}, code: 1},
+		{name: "tier 3, no caller", args: []string{key, value}, code: 1},
+		{name: "tier 4, a bot supplies an owner", decl: declBotTT, args: []string{key, value, owner, runToken(t)}, code: 1},
+		{name: "tier 4, admin names no owner", decl: declAdminTT, args: []string{key, value}, code: 1},
+		{name: "tier 5, no key", decl: declBotTT, args: nil, code: 1},
+		{name: "tier 5, no values", decl: declBotTT, args: []string{key}, code: 1},
+		{name: "tier 5, an invalid value", decl: declBotTT, args: []string{key, "a\xffb"}, code: 1},
+		{name: "tier 7, past the per-call limit", decl: declBotTT, args: []string{key}, file: joinItemsTT(limits.OverByOne), code: 1},
+		{name: "tier 9, past the Topic cap", topics: &loweredCap, decl: declBotTT, args: []string{lowered.Keys[lowered.Limit], value},
+			priors: [][]string{{lowered.Keys[0], value}, {lowered.Keys[1], value}}, code: 1},
+		{name: "a success", decl: declBotTT, args: []string{key, value}, code: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := copyStateTT(t, tpl)
+			if tc.topics != nil {
+				tc.topics.Write(t, dir)
+			}
+			for _, p := range tc.priors {
+				if code, _, stderr := runBounded(t, addArgvTT(dir, declBotTT, p...)...); code != 0 {
+					t.Fatalf("test-setup: add of %v: exit %d, stderr %q", p, code, stderr)
+				}
+			}
+			if tc.dbDown {
+				dbDownTT(t, dir)
+			}
+			t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+			if tc.qlog {
+				t.Setenv(config.QueryLogEnvVar, runToken(t))
+			}
+			args := tc.args
+			if tc.file != nil {
+				args = append(append([]string(nil), args...), valuesFlag, valuesFileTT(t, tc.file))
+			}
+			before := snapTT(t, dir)
+			code, _, stderr := runBounded(t, addArgvTT(dir, tc.decl, args...)...)
+			if code != tc.code {
+				t.Fatalf("exit %d, want %d (stderr %q)", code, tc.code, stderr)
+			}
+			if tc.dbDown {
+				// No log can be read, and none could be written: the
+				// directory is unchanged.
+				if diff := before.Diff(snapTT(t, dir)); len(diff) != 0 {
+					t.Errorf("the state directory changed: %v", diff)
+				}
+				return
 			}
 			if rows := rowsIn(t, dir); len(rows) != 0 {
 				t.Errorf("%d rows, want none: %+v", len(rows), rows)

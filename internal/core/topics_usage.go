@@ -71,6 +71,7 @@ package core
 // internal ID (SR-5.9).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -224,12 +225,22 @@ var errNilTopicResult = errors.New("recall: encode Topic result: nil result")
 // EncodeTopicResult is the one JSON encoding of a Topic result: the
 // bytes MCP returns as text content and the CLI's --json prints before
 // its one newline. Objects are indented two spaces, as every recall
-// result is, with no trailing newline.
+// result is, with no trailing newline. Strings are written as they are:
+// no HTML escaping of <, > and & (a get result carries value text that
+// must read back byte for byte); only the characters JSON requires, and
+// U+2028 and U+2029, are escaped, all losslessly.
 func EncodeTopicResult(r TopicResult) ([]byte, error) {
 	if r == nil {
 		return nil, errNilTopicResult
 	}
-	return json.MarshalIndent(r, "", "  ")
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(r); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // TopicUsage is the usage operation over the open store s, the form

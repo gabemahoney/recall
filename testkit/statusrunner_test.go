@@ -1,7 +1,10 @@
 package testkit
 
 // Self-test for CheckStatusEquivalence's caller-scoped blocks (SR-14.2,
-// SR-18.3): the diff walker names the caller block's fields, the
+// SR-18.3, SR-12): the diff walker compares the Topic block exactly, with
+// no tolerance, and names a presence difference, an owner shape against an
+// admin shape and each owner and admin figure by its JSON path; it names
+// the caller block's fields, the
 // conversation rows' columns (by the row's reference), the admin-only
 // lag and a withheld upgrade count by their JSON paths; it compares a
 // row's lag and snapshot age within StatusAgeTolerance, presence and null
@@ -365,6 +368,123 @@ func TestCheckStatusEquivalence_IdenticalScopedStatusesPass(t *testing.T) {
 			Query: availability.PathStatus{State: availability.StateOperational}, Ingest: availability.PathStatus{State: availability.StateOperational},
 			Mode: availability.ModeEnforced, Caller: &availability.CallerStatus{State: availability.CallerMissing},
 		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {
+				t.Fatalf("identical statuses reported divergent: %v", err)
+			}
+		})
+	}
+}
+
+// topicsOwnerWalkerFixture is an owner's status carrying a Topic block
+// whose five figures are distinct, so a mix-up of two is seen.
+func topicsOwnerWalkerFixture() availability.Status {
+	s := acceptedStatusFixture()
+	s.Topics = &availability.TopicsStatus{Owner: &availability.TopicsOwnerStatus{
+		TopicsUsed: 1, ValuesUsed: 2, BytesUsed: 3, NotYetSearchable: 4, AwaitingReembed: 5,
+	}}
+	return s
+}
+
+// topicsAdminWalkerFixture is admin's status carrying a Topic block whose
+// three figures are distinct.
+func topicsAdminWalkerFixture() availability.Status {
+	s := scopedStatusFixture()
+	s.Topics = &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{Pending: 1, Failed: 2, AwaitingReembed: 3}}
+	return s
+}
+
+// TestCheckStatusEquivalence_NamesTopicsFieldPath: the Topic block
+// present on one surface only, an owner shape against an admin shape and
+// each owner and admin figure differing alone are reported by their JSON
+// paths, compared exactly.
+func TestCheckStatusEquivalence_NamesTopicsFieldPath(t *testing.T) {
+	p := StatusFieldTopics + "."
+	owner := func(f func(*availability.TopicsOwnerStatus)) func(*availability.Status) {
+		return func(s *availability.Status) { f(s.Topics.Owner) }
+	}
+	admin := func(f func(*availability.TopicsAdminStatus)) func(*availability.Status) {
+		return func(s *availability.Status) { f(s.Topics.Admin) }
+	}
+	assertWalkerCases(t, []walkerCase{
+		{
+			name: "owner block absent on one surface", base: topicsOwnerWalkerFixture,
+			mutate:   func(s *availability.Status) { s.Topics = nil },
+			wantPath: StatusFieldTopics, wantVals: [2]string{"present", "nil"},
+		},
+		{
+			name: "admin block absent on one surface", base: topicsAdminWalkerFixture,
+			mutate:   func(s *availability.Status) { s.Topics = nil },
+			wantPath: StatusFieldTopics, wantVals: [2]string{"present", "nil"},
+		},
+		{
+			name: "block present on one surface only", base: acceptedStatusFixture,
+			mutate: func(s *availability.Status) {
+				s.Topics = &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{}}
+			},
+			wantPath: StatusFieldTopics, wantVals: [2]string{"nil", "present"},
+		},
+		{
+			name: "owner shape against admin shape", base: topicsOwnerWalkerFixture,
+			mutate: func(s *availability.Status) {
+				s.Topics = &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{AwaitingReembed: 5}}
+			},
+			wantPath: StatusFieldTopics, wantVals: [2]string{"owner", "admin"},
+		},
+		{
+			name: "owner topics_used", base: topicsOwnerWalkerFixture,
+			mutate:   owner(func(o *availability.TopicsOwnerStatus) { o.TopicsUsed++ }),
+			wantPath: p + TopicsFieldTopicsUsed, wantVals: [2]string{"1", "2"},
+		},
+		{
+			name: "owner values_used", base: topicsOwnerWalkerFixture,
+			mutate:   owner(func(o *availability.TopicsOwnerStatus) { o.ValuesUsed++ }),
+			wantPath: p + TopicsFieldValuesUsed, wantVals: [2]string{"2", "3"},
+		},
+		{
+			name: "owner bytes_used", base: topicsOwnerWalkerFixture,
+			mutate:   owner(func(o *availability.TopicsOwnerStatus) { o.BytesUsed++ }),
+			wantPath: p + TopicsFieldBytesUsed, wantVals: [2]string{"3", "4"},
+		},
+		{
+			name: "owner not_yet_searchable", base: topicsOwnerWalkerFixture,
+			mutate:   owner(func(o *availability.TopicsOwnerStatus) { o.NotYetSearchable++ }),
+			wantPath: p + TopicsFieldNotYetSearchable, wantVals: [2]string{"4", "5"},
+		},
+		{
+			name: "owner awaiting_reembed", base: topicsOwnerWalkerFixture,
+			mutate:   owner(func(o *availability.TopicsOwnerStatus) { o.AwaitingReembed++ }),
+			wantPath: p + TopicsFieldAwaitingReembed, wantVals: [2]string{"5", "6"},
+		},
+		{
+			name: "admin pending", base: topicsAdminWalkerFixture,
+			mutate:   admin(func(a *availability.TopicsAdminStatus) { a.Pending++ }),
+			wantPath: p + TopicsFieldPending, wantVals: [2]string{"1", "2"},
+		},
+		{
+			name: "admin failed", base: topicsAdminWalkerFixture,
+			mutate:   admin(func(a *availability.TopicsAdminStatus) { a.Failed++ }),
+			wantPath: p + TopicsFieldFailed, wantVals: [2]string{"2", "3"},
+		},
+		{
+			name: "admin awaiting_reembed", base: topicsAdminWalkerFixture,
+			mutate:   admin(func(a *availability.TopicsAdminStatus) { a.AwaitingReembed++ }),
+			wantPath: p + TopicsFieldAwaitingReembed, wantVals: [2]string{"3", "4"},
+		},
+	})
+}
+
+// TestCheckStatusEquivalence_IdenticalTopicsBlocksPass: identical owner
+// blocks pass, and so do identical admin blocks and all-zero blocks.
+func TestCheckStatusEquivalence_IdenticalTopicsBlocksPass(t *testing.T) {
+	zeroOwner := acceptedStatusFixture()
+	zeroOwner.Topics = &availability.TopicsStatus{Owner: &availability.TopicsOwnerStatus{}}
+	zeroAdmin := scopedStatusFixture()
+	zeroAdmin.Topics = &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{}}
+	for name, s := range map[string]availability.Status{
+		"owner": topicsOwnerWalkerFixture(), "admin": topicsAdminWalkerFixture(),
+		"zero owner": zeroOwner, "zero admin": zeroAdmin,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {

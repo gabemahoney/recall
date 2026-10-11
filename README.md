@@ -430,8 +430,8 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   ignored.
 - In a connector deployment, a declared bot's query, membership reads and
   status see only the conversations its poster is currently a member of,
-  plus the grants and minus the denies in `visibility.yaml`. The admin caller
-  sees everything.
+  plus the grants and minus the denies in `visibility.yaml`; its status also
+  shows its own Topic figures. The admin caller sees everything.
   No declaration is refused with `caller identity missing`. A declaration
   is refused with `caller not recognized` when it is none of these:
   - the poster ID of a known bot of a configured instance that is not gone;
@@ -455,16 +455,22 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   who is asking.
 - The operator acts as admin with `--principal-env`, naming a variable that
   holds the admin secret from recall's secrets file, to read everything, to
-  see every conversation and the upgrade progress in `recall status`, and to
+  see every conversation, the upgrade progress and the Topic totals in
+  `recall status`, and to
   annotate. The admin secret
   never goes on the command line, so never use `--principal` for it.
-- Topics: `recall topic usage` and `recall_topic_usage` read a bot's own Topic
-  usage and limits. A bot sees only its own Topics. Admin must name one bot
-  with `--owner` (MCP `owner`). Every caller that is neither an accepted bot
-  nor admin, and every call in open mode, gets
+- Topics: `recall topic add` and `recall_topic_add` store values under a key
+  in a bot's own Topics, and `recall topic usage` and `recall_topic_usage`
+  read its Topic usage and limits; `recall topic get` and `list` (and the
+  `recall_topic_get` and `recall_topic_list` tools) read its Topics back, and
+  `recall topic owners` lets admin list the bots that hold Topics. A bot sees
+  only its own Topics. Except for `owners`, admin must
+  name one bot with `--owner` (MCP `owner`). Every caller that is neither an
+  accepted bot nor admin, and every call in open mode, gets
   `accepted caller identity required`.
 
   ```
+  recall topic add "Example Person" "likes tea" --principal work:U0EXAMPLE01
   recall topic usage --principal work:U0EXAMPLE01
   f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
   ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
