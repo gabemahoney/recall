@@ -642,6 +642,56 @@ var topicStorePlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	{"seed: an owner's usage", "Epic 6a", seedUpdateOwnerUsageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+
+	// The owner lease and stage statements (topic_lease.go). Each applies
+	// the owner's internal number in the statement. Inserting a stage reads
+	// no Topic table, so it has no plan case.
+	{"lease: an owner's lease by owner number", "Epic 6a", readOwnerLeaseSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"lease: confirm (the holder's stage and the owner's lease)", "Epic 6a", confirmTopicLeaseSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"lease: take (set the holder and expiry)", "Epic 6a", setTopicLeaseSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"lease: renew", "Epic 6a", renewTopicLeaseSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"lease: clear", "Epic 6a", clearTopicLeaseSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"stage: by stage number (abandonment reads it)", "Epic 6a", readLeaseStageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"stage: record abandoned", "Epic 6a", abandonTopicStageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"abandoned add: delete the staged Topic's key rows", "Epic 6a", deleteStagedTopicKeysSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"abandoned add: record the staged Topic deleted", "Epic 6a", deleteStagedTopicSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	// Test support (a read-only reader of testkit/topic_state.go, never a
+	// production path): any unexpired lease, by the sweep's expiry index.
+	{"test support: any unexpired lease", "Epic 6a", anyUnexpiredTopicLeaseSQL,
+		topicPlanWant{uses: []string{"topic_owners_by_lease_expiry (lease_expires_ms>? AND lease_expires_ms<?)"}}},
+}
+
+// TestTopicPlan_StageReadersAreAcceptedTestSupportScans pins, honestly, the
+// plans of the two test-support stage readers (topic_lease.go), which read
+// the stage table whole: every stage's record, and any stage in staging (no
+// index leads with state alone; the covering scan of the owner-and-state
+// index is the cheapest read). They are test support, called only through
+// testkit/topic_state.go on test databases, which clean-up keeps small, and
+// never a production path, so the scan is accepted here rather than given an
+// index. The case fails if the plan stops being a scan of the stage table,
+// so a change to either statement or to the stage indexes is noticed.
+func TestTopicPlan_StageReadersAreAcceptedTestSupportScans(t *testing.T) {
+	db := cs015SeededStore(t)
+	for name, stmt := range map[string]string{
+		"every stage record":   readTopicStagesSQL,
+		"any stage in staging": anyStagingTopicStageSQL,
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := topicPlan(t, db, stmt)
+			if !slices.ContainsFunc(plan, func(l string) bool { return strings.HasPrefix(l, "SCAN "+cs015Stages) }) {
+				t.Errorf("access path %q: plan %q is no scan of %s; revisit the accepted test-support scan", name, plan, cs015Stages)
+			}
+		})
+	}
 }
 
 // TestTopicPlan_TopicStoreStatements asserts the plan of every statement

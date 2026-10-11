@@ -1112,6 +1112,23 @@ repeat them.
   `internal/store/export_test.go`), so the test steps time and reads the
   waits the runner asked for. Start the clock from `TopicStoreClockBase`.
   The design is in the doc comment of `internal/store/topic_spacing.go`.
+- **Lease-expiry tests never sleep for real.** In process, step the store's
+  fake `Clock` (`SetClock`, as above) past the lease period, or back more than
+  two periods for the clock-stepped-back rule. A launched process takes a
+  short period from the `RECALL_TOPIC_LEASE_TTL_MS` seam
+  (`testkit.TopicStoreShortLeasePeriod`, written with
+  `TopicStoreLeaseTTLValue`) and the test polls for the expiry. The rules
+  and the seam are in the doc comment of `internal/store/topic_lease.go` and
+  in [setup.md](../operator/setup.md#test-seams).
+- **Read stage and lease state through `testkit/topic_state.go`.**
+  `TopicStagedWrite`, `TopicLeaseUnexpired` and `TopicStageStates` read a
+  state directory read-only and never wait on the write lock, so they are
+  safe beside a running serve. `TopicLeaseUnexpired(tb, stateDir, now,
+  period)` takes the store clock's time in process; a subprocess test passes
+  the wall clock and the launched process's lease period,
+  `testkit.TopicStoreShortLeasePeriod`. Outside `internal/store`, never
+  query the stage or owner tables from a test; the store's own tests query
+  them directly.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).

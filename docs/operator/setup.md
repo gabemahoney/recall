@@ -4511,6 +4511,7 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_FAKE_INJECTION_RELEASE_FILE` | `RECALL_EMBEDDER=fake` | File path | Once a file exists at this path, both markers stop for good and marked inputs embed normally. |
 | `RECALL_EMBED_GATE_LOG` | `recall serve`, any embedder tier | File path | Serve appends one line to this file for each embed batch its embedder gate admitted, written when the batch's embed call returns, and one for each embedding stretch's start or end. A path that cannot be written gets no lines, and serve runs as normal. It changes nothing else. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
 
 The fake tier is described in
 [Embedder tier selection](#embedder-tier-selection); the full rules for the
@@ -4518,7 +4519,8 @@ The fake tier is described in
 those for `RECALL_EMBED_GATE_LOG`, its line format included, are in the
 `internal/embedgate` package comment, and those for `RECALL_TOPIC_TX_LOG`,
 its line format included, are in the comments of
-`internal/store/topic_txrecord.go`.
+`internal/store/topic_txrecord.go`, and those for `RECALL_TOPIC_LEASE_TTL_MS`
+are in the comments of `internal/store/topic_lease.go`.
 
 ---
 

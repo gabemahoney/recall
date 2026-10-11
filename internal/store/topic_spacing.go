@@ -40,8 +40,10 @@ package store
 //
 // # A clock step
 //
-// A recorded end later than the current time means the wall clock stepped
-// back. The batch treats that end as the moment it read it: it releases the
+// A recorded end a whole millisecond or more later than the current time
+// means the wall clock stepped back (an end less than a millisecond ahead is
+// the round-up of the previous batch's end, not a step, and is an ordinary
+// early attempt). The batch treats that end as the moment it read it: it releases the
 // lock, waits the spacing, once, and then proceeds if the record still
 // holds that end, without waiting again, because the clock is still behind
 // it. Its own end replaces the recorded one. If another batch wrote a newer
@@ -122,7 +124,13 @@ func (s *Store) runSpacedBatch(ctx context.Context, kind TopicTxKind, fn func(*t
 			if remainder <= 0 {
 				return false, nil
 			}
-			seen, future, wait = end.Int64, endAt.After(now), remainder
+			// The end is rounded up to the millisecond, so a previous batch
+			// that committed within that millisecond leaves an end up to (not
+			// including) 1 ms ahead of this Began without any clock step. Only
+			// an end a whole millisecond or more ahead is a step; anything
+			// less is an ordinary early attempt, whose retry compares its own
+			// Began again.
+			seen, future, wait = end.Int64, endAt.Sub(now) >= time.Millisecond, remainder
 			if future {
 				wait = TopicBatchSpacing
 			}

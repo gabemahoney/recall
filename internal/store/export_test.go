@@ -79,3 +79,71 @@ func (x *TopicTx) InsertKeyDocument(ctx context.Context, ownerID, rowid int64, t
 func (x *TopicTx) InsertVector(ctx context.Context, owner, modelID string, valueNumber int64, vec []float32) error {
 	return x.t.insertTopicVector(ctx, owner, modelID, valueNumber, vec)
 }
+
+// The owner-lease shims (topic_lease.go): the transaction-scoped lease
+// primitives, and the staged-add helper. Only topic_lease_test.go uses them.
+
+// TopicLeaseOwnerID is the internal owner number a lease token names.
+func TopicLeaseOwnerID(l TopicLease) int64 { return l.ownerID }
+
+// ConfirmTopicLease is confirmTopicLease in x's transaction.
+func (s *Store) ConfirmTopicLease(ctx context.Context, x *TopicTx, lease TopicLease) error {
+	return s.confirmTopicLease(ctx, x.t, lease)
+}
+
+// ConfirmAndRenewTopicLease is confirmAndRenewTopicLease in x's transaction.
+func (s *Store) ConfirmAndRenewTopicLease(ctx context.Context, x *TopicTx, lease TopicLease) error {
+	return s.confirmAndRenewTopicLease(ctx, x.t, lease)
+}
+
+// CheckTopicLease is checkTopicLease in x's transaction.
+func (s *Store) CheckTopicLease(ctx context.Context, x *TopicTx, ownerID int64) (TopicLeaseState, error) {
+	return s.checkTopicLease(ctx, x.t, ownerID)
+}
+
+// ClearTopicLease is clearTopicLease in x's transaction.
+func ClearTopicLease(ctx context.Context, x *TopicTx, lease TopicLease) error {
+	return clearTopicLease(ctx, x.t, lease)
+}
+
+// AbandonTopicLease is abandonTopicLease in x's transaction.
+func AbandonTopicLease(ctx context.Context, x *TopicTx, ownerID, stageID int64) error {
+	return abandonTopicLease(ctx, x.t, ownerID, stageID)
+}
+
+// StageTopicForAdd stands in for the staged add flow of a later Epic: in one
+// unspaced transaction it creates a staged Topic with key's key row and
+// records it on lease's stage (topic_stages.topic_id), as an add stage that
+// has staged its Topic would stand. It returns the Topic's internal number.
+// Test-only: no production API, and no new seeding form.
+func (s *Store) StageTopicForAdd(ctx context.Context, lease TopicLease, key TopicSeedKey) (int64, error) {
+	var topicID int64
+	_, err := s.runTopicTx(ctx, TopicTxSeeding, func(t *topicTx) error {
+		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate,
+			`UPDATE topic_key_version_counter SET last_value = last_value + 1 WHERE id = 1`); err != nil {
+			return err
+		}
+		if _, err := t.execBookkeeping(ctx, TopicBookOwner, TopicStmtUpdate,
+			`UPDATE topic_owners SET topic_counter = topic_counter + 1 WHERE owner_id = ?`, lease.ownerID); err != nil {
+			return err
+		}
+		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtInsert, `
+			INSERT INTO topics (owner_id, topic_number, state, key_version)
+			SELECT o.owner_id, o.topic_counter, 'staged', (SELECT last_value FROM topic_key_version_counter WHERE id = 1)
+			FROM topic_owners o WHERE o.owner_id = ?`, lease.ownerID); err != nil {
+			return err
+		}
+		topicID = t.lastInsertID
+		if _, err := t.execBookkeeping(ctx, TopicBookKey, TopicStmtInsert, `
+			INSERT INTO topic_keys (topic_id, owner_id, written, folded, place, key_bytes)
+			VALUES (?, ?, ?, ?, 0, ?)`,
+			topicID, lease.ownerID, key.Written, key.Folded, len(key.Written)); err != nil {
+			return err
+		}
+		_, err := t.execBookkeeping(ctx, TopicBookStage, TopicStmtUpdate,
+			`UPDATE topic_stages SET topic_id = ? WHERE stage_id = ? AND owner_id = ?`,
+			topicID, lease.stageID, lease.ownerID)
+		return err
+	})
+	return topicID, err
+}

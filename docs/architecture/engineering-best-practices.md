@@ -770,8 +770,8 @@ substitute for the stable-dir pattern above.
 
 Review-time rules for code that reads or writes the Topic tables. The
 store's design for them is in the doc comments of `internal/store/topic_*.go`
-(the transaction wrapper, the owner record, the lookups, the seeding entry
-point).
+(the transaction wrapper, the owner record, the lookups, batch spacing, the
+owner lease, the seeding entry point).
 
 ### Why Topic transactions are bounded by design
 
@@ -834,8 +834,9 @@ figure.
   needs no wiring of its own and a non-batch kind never waits. Flag a batch
   write that opens its own transaction around the wrapper.
 - **Time and waiting go through the store's seams.** The spacing reads
-  `Store.now` and waits through the store's sleep seam, so a test steps the
-  fake `Clock` and never sleeps for real.
+  `Store.now` and waits through the store's sleep seam, and lease expiry
+  reads `Store.now` too, so a test steps the fake `Clock` and never sleeps
+  for real.
 
 Details are in the doc comments of `internal/store/topic_spacing.go` and
 `internal/store/topic_txrecord.go`.

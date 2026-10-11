@@ -84,6 +84,10 @@ type Store struct {
 	// RECALL_TOPIC_TX_LOG file sink, nil when the seam is off.
 	txObserver atomic.Pointer[TopicTxObserver]
 	txLog      *topicTxLog
+
+	// leaseTTL is the owner lease period RECALL_TOPIC_LEASE_TTL_MS set at
+	// Open; zero means the default (topic_lease.go).
+	leaseTTL time.Duration
 }
 
 // Clock is the time source used by write paths that need attached-at,
@@ -95,7 +99,9 @@ type Store struct {
 // directly. Topic batch spacing (topic_spacing.go) is another consumer:
 // the recorded batch end, the comparison with it and the wait it
 // computes are all on this clock, and the Topic transaction record's
-// times too. Broader adoption (routing every timestamp through this
+// times too. Topic owner-lease expiry (topic_lease.go) is a third: the
+// expiry a take or renewal records and every comparison with it use this
+// clock. Broader adoption (routing every timestamp through this
 // clock) continues as callers need it.
 type Clock func() time.Time
 
@@ -201,7 +207,7 @@ func Open(stateDir string) (*Store, error) {
 		return nil, err
 	}
 
-	return &Store{db: db, dbPath: dbPath, txLog: openTopicTxLog()}, nil
+	return &Store{db: db, dbPath: dbPath, txLog: openTopicTxLog(), leaseTTL: leaseTTLFromEnv()}, nil
 }
 
 // lockContentionCodes are the SQLite result codes of lock contention,

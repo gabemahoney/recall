@@ -2040,6 +2040,19 @@ func TestTopicSpacing_FutureEndDelaysByTheSpacingOnly(t *testing.T) {
 			t.Errorf("%d early attempts, want 1", n)
 		}
 	})
+	t.Run("an end exactly a millisecond ahead is a step: the spacing once", func(t *testing.T) {
+		s, rec, clock, end := setup(t)
+		clock.Set(end.Add(-time.Millisecond))
+		if _, err := tpBatch(ctx, s, store.TopicTxCleanup, nil); err != nil {
+			t.Fatalf("batch: %v", err)
+		}
+		if want := []time.Duration{store.TopicBatchSpacing}; !slices.Equal(clock.Waits(), want) {
+			t.Errorf("waits %v, want exactly the spacing %v", clock.Waits(), want)
+		}
+		if n := tpEarlyCount(rec.Records()); n != 1 {
+			t.Errorf("%d early attempts, want 1", n)
+		}
+	})
 	t.Run("a newer end written meanwhile applies the rules afresh", func(t *testing.T) {
 		s, _, clock, end := setup(t)
 		newer := end.Add(store.TopicBatchSpacing)
@@ -2056,6 +2069,41 @@ func TestTopicSpacing_FutureEndDelaysByTheSpacingOnly(t *testing.T) {
 			t.Errorf("waits %v, want the spacing again for the newer end", clock.Waits())
 		}
 	})
+}
+
+// A batch that commits within a millisecond records its end rounded up, so the
+// next batch can begin before the recorded end without any clock step. That
+// is an ordinary early attempt: it waits the exact remainder and compares the
+// retry's own Began, instead of waiting a flat spacing and skipping the
+// comparison, which would begin short of the spacing.
+func TestTopicSpacing_RoundedUpEndIsNotAClockStep(t *testing.T) {
+	ctx := context.Background()
+	s, rec, clock := tpOpenTimed(t)
+	clock.Advance(300 * time.Microsecond) // the first batch commits at a sub-millisecond time
+	first := tpBatchOne(t, s, nil)
+	if want := testkit.TopicStoreClockBase.Add(time.Millisecond); !first.SpacingEnd.Equal(want) {
+		t.Fatalf("recorded end %v, want the real end rounded up to %v", first.SpacingEnd, want)
+	}
+	clock.Advance(500 * time.Microsecond) // 0.5 ms after the real end: before the recorded end
+	began := clock.Now()
+
+	second, err := tpBatch(ctx, s, store.TopicTxCleanup, nil)
+	if err != nil || !second.Committed {
+		t.Fatalf("second batch: err %v, committed %v", err, second.Committed)
+	}
+	if want := first.SpacingEnd.Add(store.TopicBatchSpacing).Sub(began); !slices.Equal(clock.Waits(), []time.Duration{want}) {
+		t.Errorf("waits %v, want the exact remainder %v, not a flat %v", clock.Waits(), want, store.TopicBatchSpacing)
+	}
+	recs := rec.Records()
+	if n := tpEarlyCount(recs); n != 1 {
+		t.Errorf("%d early attempts, want 1", n)
+	}
+	if want := first.SpacingEnd.Add(store.TopicBatchSpacing); second.Began.Before(want) {
+		t.Errorf("committed attempt began %v, short of the recorded end plus the spacing %v", second.Began, want)
+	}
+	if err := testkit.CheckTopicTxSpacing(recs); err != nil {
+		t.Errorf("spacing check: %v", err)
+	}
 }
 
 func TestTopicSpacing_SingleTransactionWritesAndSeedingAreNotSpaced(t *testing.T) {

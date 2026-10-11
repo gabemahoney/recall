@@ -2,7 +2,10 @@ package testkit
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/store"
 )
@@ -461,6 +464,47 @@ func TopicStoreVector(seed int) []float32 {
 		v[j] = float32(seed) + float32(j)/store.EmbeddingDim
 	}
 	return v
+}
+
+// ---------------------------------------------------------------------
+// Owner lease placeholders (Epic 6a: RECALL_TOPIC_LEASE_TTL_MS)
+// ---------------------------------------------------------------------
+
+// TopicStoreShortLeasePeriod is the short lease period a seam test sets
+// through store.TopicLeaseTTLEnvVar. It is a whole number of milliseconds
+// and divisible by three, so the renewal and sweep intervals (a third of
+// it) are exact, and it differs from store.TopicLeasePeriod.
+const TopicStoreShortLeasePeriod = 900 * time.Millisecond
+
+// TopicStoreLeaseIntervalDivisor is how many of the lease period's thirds
+// the renewal and sweep intervals are: each is the period divided by it.
+const TopicStoreLeaseIntervalDivisor = 3
+
+// TopicStoreLeaseTTLValue is d as the seam's value: whole milliseconds in
+// base 10.
+func TopicStoreLeaseTTLValue(d time.Duration) string {
+	return strconv.FormatInt(d.Milliseconds(), 10)
+}
+
+// TopicStoreLeaseTTLMaxMs is the greatest seam value the store accepts: the
+// period, times the expiry-ahead bound's periods plus one, must be a valid
+// duration. One more reads as unset.
+const TopicStoreLeaseTTLMaxMs = math.MaxInt64 / int64(time.Millisecond) / (store.TopicLeaseExpiryAheadFactor + 1)
+
+// TopicStoreLeaseTTLInvalid lists seam values the store reads as unset: not
+// a whole number in base 10 (empty, text, a fraction, a unit, hexadecimal,
+// padded), zero, negative, and too large to be a duration.
+var TopicStoreLeaseTTLInvalid = []struct{ Name, Value string }{
+	{"empty", ""},
+	{"text", "soon"},
+	{"a fraction", "1.5"},
+	{"a duration unit", "900ms"},
+	{"hexadecimal", "0x384"},
+	{"padded with a space", " 900"},
+	{"zero", "0"},
+	{"negative", "-900"},
+	{"one past the greatest valid value", strconv.FormatInt(TopicStoreLeaseTTLMaxMs+1, 10)},
+	{"beyond 64 bits", "99999999999999999999"},
 }
 
 // ---------------------------------------------------------------------

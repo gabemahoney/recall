@@ -210,7 +210,13 @@ meaningful. Coverage comes from cases, not test count.
       violation of the limit checks `topicTxLimitChecks` lists in
       `testkit/topic_txlog.go`),
       and a batch-spacing test steps a fake `Clock` and the store's sleep
-      seam instead of sleeping. See
+      seam instead of sleeping. A lease-expiry test steps the fake `Clock`
+      in process, or sets `RECALL_TOPIC_LEASE_TTL_MS` in a launched process
+      (`testkit.TopicStoreShortLeasePeriod`), never a fixed sleep, and
+      reads stage and lease state through `testkit/topic_state.go`
+      (`TopicStagedWrite`, `TopicLeaseUnexpired`, `TopicStageStates`), never
+      raw SQL, except in `internal/store`'s own tests, which query the stage
+      and owner tables directly. See
       [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
