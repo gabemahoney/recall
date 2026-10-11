@@ -126,6 +126,17 @@ func posterCLICoreError(err error) error {
 	return err
 }
 
+// posterPrivacyClause is the one wording of the privacy clause every
+// poster help text carries (SR-8.3, SR-15.2): what visibility protects,
+// and that Topics are private to their owner. The poster tool
+// descriptions (internal/mcp) carry the same words.
+const posterPrivacyClause = "visibility protects only message content and conversation membership, " +
+	"and Topics are private to their owner"
+
+// posterNotPrivateSentence is the closing sentence of the poster list,
+// get and lookup help texts.
+const posterNotPrivateSentence = "Poster records are not private: " + posterPrivacyClause + "."
+
 // newPosterCmd registers the non-runnable `poster` parent. It defines
 // no hook of its own: only the root has a persistent pre-run hook
 // (SR-17, persistentprerun_guard_test.go).
@@ -136,8 +147,8 @@ func newPosterCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Long: "Read poster records: who has posted, under which names, and their bot and gone flags.\n" +
 			"\n" +
 			"Poster records are not private. Poster existence, IDs, names, name history and flags " +
-			"are returned to every caller alike; visibility protects only message content and " +
-			"conversation membership. recall knows a past name only if it observed the name in use, " +
+			"are returned to every caller alike; " + posterPrivacyClause + ". " +
+			"recall knows a past name only if it observed the name in use, " +
 			"and name times are recall's observation times.\n" +
 			"\n" +
 			"poster conversations reads conversation membership, which is protected: it answers only " +
@@ -194,7 +205,7 @@ func newPosterListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 			"carries the filters, --k and --max-total of the chain (--json and --state-dir stay allowed). " +
 			"A cursor resumes only a poster list.\n" +
 			"\n" +
-			"Poster records are not private: visibility protects only message content and conversation membership.",
+			posterNotPrivateSentence,
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -286,7 +297,7 @@ func newPosterGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 			"<poster-id> is <instance>:<native-id>, for example work:U0EXAMPLE01. A malformed ID is " +
 			"rejected; an ID that names no poster exits non-zero with a not-found error naming it.\n" +
 			"\n" +
-			"Poster records are not private: visibility protects only message content and conversation membership.",
+			posterNotPrivateSentence,
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -369,7 +380,7 @@ func newPosterLookupCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comma
 			"allowed). A cursor resumes only a poster lookup. Each page re-ranks the current data, so a lookup " +
 			"chain may skip or repeat a poster whose names change while the chain is being paged.\n" +
 			"\n" +
-			"Poster records are not private: visibility protects only message content and conversation membership.",
+			posterNotPrivateSentence,
 		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,

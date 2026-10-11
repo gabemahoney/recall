@@ -492,6 +492,19 @@
 // put the filter on SurfaceRequest.Poster; CheckEquivalence compares
 // matched_posters.
 //
+// # The Topic runners
+//
+// topicrunner.go is the CLI half of the cross-surface Topic runners
+// (Epic 5b): TopicOperations and TopicParamSpellings are the one name
+// table (command path, MCP tool, parameter order, flags), so no test
+// spells a Topic command or flag; TopicCLIArgs, TopicCommand,
+// TopicGroupCommand and TopicFlag build every argv from it. RunCLITopic
+// runs `recall topic <op> --json` with a SurfaceCaller declaration and
+// returns a TopicResult (output bytes, the decoded usage result on
+// success, stderr text and exit code on a refusal); RunCLITopicHelp
+// reads --help. Both refuse an environment that could reach a live
+// sidecar. The MCP half arrives with the MCP binding.
+//
 // # The fake Slack Web API and run-time tokens
 //
 // The fake Slack Web API (SR-18.4) is the leaf package

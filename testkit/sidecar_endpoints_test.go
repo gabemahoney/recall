@@ -376,6 +376,18 @@ func TestLaunchers_RefuseAChildOffThePin(t *testing.T) {
 			_, err := RunCLIPosterHelp(ctx, h, PosterOpList)
 			return err
 		}, emptyRefusal},
+		{"RunCLITopic, harness env empties it", emptied, func(ctx context.Context, h *ServeHarness) error {
+			_, err := RunCLITopic(ctx, h, TopicRequest{Op: TopicOpUsage}, SurfaceCaller{})
+			return err
+		}, emptyRefusal},
+		{"RunCLITopic, caller variable unsets it", nil, func(ctx context.Context, h *ServeHarness) error {
+			_, err := RunCLITopic(ctx, h, TopicRequest{Op: TopicOpUsage}, CallerEnvUnset(llm))
+			return err
+		}, unsetRefusal},
+		{"RunCLITopicHelp, harness env empties it", emptied, func(ctx context.Context, h *ServeHarness) error {
+			_, err := RunCLITopicHelp(ctx, h, TopicOpUsage)
+			return err
+		}, emptyRefusal},
 	}
 	for _, r := range runners {
 		t.Run(r.name, func(t *testing.T) {

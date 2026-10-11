@@ -14,17 +14,18 @@ summary ([ingester.md](ingester.md)).
 This document covers the Topic design shared by every Topic operation:
 how a call's caller becomes an owner (§1), how admin names the owner it
 acts on (§2), the error tiers and catalogue (§3), what a Topic call
-never consults (§4), the usage read (§5) and the shared descriptions
-(§6). Each section covers one concern; sections for the surfaces'
-bindings and for Topic storage, writes, search and embedding join it
-as they are built. The embedder gate is documented in the
-[`internal/embedgate`](../../internal/embedgate/doc.go) package
+never consults (§4), the usage read (§5), the shared descriptions
+(§6) and the CLI binding (§7). Each section covers one concern;
+sections for the MCP binding and for Topic storage, writes, search and
+embedding join it as they are built. The embedder gate is documented in
+the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
-`topics_describe.go`, `topics_usage.go`) and `internal/store`
-(`topic_read.go`). Each file's header comment states its part of this
-design at code level.
+`topics_describe.go`, `topics_usage.go`), `internal/store`
+(`topic_read.go`), `internal/config` (`topicsconfig.go`) and the CLI
+binding `cmd/recall/topic.go`. Each file's header comment states its
+part of this design at code level.
 
 ## 1. Caller identity
 
@@ -343,7 +344,115 @@ are private to their owner, and that Topics are unrelated to the
 `topic_summary` field. Every refusal text it quotes is the catalogue's
 constant, never retyped. Examples use placeholders only.
 
-## 7. How it is verified
+## 7. The CLI binding
+
+`recall topic` is a command group; `recall topic usage` is its one
+subcommand so far, and each later operation joins at its place in the
+unknown-subcommand text's order. The binding (`cmd/recall/topic.go`)
+parses, calls core's state-directory forms and renders. It checks no
+identity, emptiness or well-formedness: every rule from tier 2 down is
+core's, so the CLI and MCP texts cannot differ. `recall topic` alone
+prints the group help and exits 0.
+
+### Order of a one-shot call
+
+After tier 1, a Topic call runs these steps and stops at the first
+error:
+
+1. resolve the state directory;
+2. load `topics.yaml` (below);
+3. resolve `RECALL_QUERY_LOG`: an invalid value is its existing message;
+4. resolve the deployment read-only (§1), where an unreadable existing
+   database is tier 2;
+5. load the admin secret (below);
+6. core's tiers 3 to 5 and the operation (§1 to §3);
+7. render.
+
+So with several faults at once the caller sees the earliest: a parse
+error, then an invalid `topics.yaml`, then an invalid `RECALL_QUERY_LOG`,
+then a database that cannot be read, then the caller-identity and
+targeting refusals. A refusal at any step leaves the state directory
+unchanged: the enforcement latch stays unset and no database is created
+(opening an existing one read-only may leave empty `-shm`/`-wal` files).
+
+### `topics.yaml`
+
+The Topic caps come from `topics.yaml` at the state-directory root.
+`recall serve` loads it once, at start. A one-shot Topic call loads it on
+every call, at step 2: after tier 1, before anything else it reads, and
+with nothing cached, so an edit or a deletion shows on the next call.
+The loader (`config.ReadTopicsConfig`) is pure: it reads only the file,
+never a database, an environment variable or the embedder. No other
+command reads the file, and status never reports it.
+
+- **Decoding.** The file is walked strictly as a YAML node tree in
+  `connectors.yaml`'s and `visibility.yaml`'s house style: one document,
+  aliases resolved, a repeated key refused. A whole number is decided
+  from the raw scalar text (an untagged plain scalar: an optional sign,
+  then `0` or decimal digits not starting with `0`), never from the YAML
+  tag, so a leading zero, hex, octal, underscores, a float, a boolean, a
+  quoted string, a list or a mapping is not one. Emptiness is checked
+  before type. Magnitudes are parsed without overflow.
+- **Defaults.** An absent, empty, whitespace-only, comment-only or
+  `null` file means every default; a key the file does not set keeps its
+  default. The five keys and their defaults are spelled only in
+  `internal/config`.
+- **Precedence.** Of the problems a file has, one is reported: the first
+  class that applies in this order (file unreadable, not parsable as
+  YAML, unknown key, value of the wrong type, empty value, whole number
+  too large, not positive, sum above the embedding bound), then the
+  earliest position. Its line is `topics config "<path>" invalid:
+  <problem>[ (key <key>, line <n>)]`, built from the schema and never
+  from a value in the file. The operator-facing texts are in
+  [setup.md §3g](../operator/setup.md#3g-topicsyaml).
+- **The bound.** `max_key_bytes + max_value_bytes + overhead` must not
+  exceed the embedding bound B. B and the overhead are core constants
+  (`core.TopicEmbeddingBound`, `core.TopicEmbeddingOverhead`); config
+  cannot import core, so it keeps a pinned copy
+  (`config.TopicsEmbeddingBound`, `config.TopicsEmbeddingOverhead`) and a
+  test holds the two equal.
+
+An invalid file on a Topic call is the typed error printed as `recall:
+<line>` with nothing else read, and, like every Topic error from step 1
+on, it carries no rejection class, so it writes no invocation-log row.
+
+### The admin secret
+
+The secret is loaded on every call, at step 5. A Topic command is a
+secrets-file reader in a connector deployment and under a config error,
+and reads nothing in open mode ([Secrets](engineering-best-practices.md#secrets),
+Readers). A rejected or insecure secret writes its one fixed line first
+on stderr, ahead of any refusal, and admin stays disabled; stdout and the
+exit code are what they would be without it. A Topic call never writes
+the disabled-mode warning.
+
+### Parse texts and rendering
+
+No Topic parse text holds an argv token. The group replaces pflag's prose
+with fixed texts that name the command, the defined flag where one is
+involved, and the problem class: an unknown flag (with the hint that a
+value beginning with `-` goes after `--`), a flag that needs a value, an
+invalid flag value, and unparsable flags. A command's positional maximum
+(zero for `usage`) gives `<command>: too many arguments`. A stray name
+under the group gives `topic: unknown subcommand (want one of: <names>)`,
+which lists the subcommands the group has, in the documented operation
+order, and never the name given, whether the parse otherwise succeeded or
+met a flag error after the name. All of these are `cli_parse` rejections.
+
+Errors print as `recall: <text>` on stderr and exit 1, with nothing on
+stdout. Success prints the usage table (columns `USAGE`, `USED`, `LIMIT`;
+rows `topics`, `values`, `bytes`), or with `--json` `core.EncodeTopicResult`'s
+bytes plus one newline, the text `recall_topic_usage` returns.
+
+### Rejection records
+
+A tier-1 Topic rejection is recorded under its own keep-rule, which keeps
+only recall's own names and never a token the caller typed. The rule, the
+unknown-subcommand row and the tiers that write no row are in
+[Recorded deviation: caller declaration](engineering-best-practices.md#recorded-deviation-caller-declaration),
+beside the unknown-name rule it runs ahead of.
+
+## 8. How it is verified
 
 - **`internal/core/topics_identity_test.go`**: every SR-1.1 deployment
   state against the whole caller roster (`testkit.CallerRosterEntry`'s
@@ -364,6 +473,18 @@ constant, never retyped. Examples use placeholders only.
   statement's plan, the one snapshot, the read-only form against an
   absent, pre-015 and unreadable database, and that errors never hold
   the owner.
+
+- **`cmd/recall/topic_test.go`**: the table and `--json` renderings, the
+  errors on stderr with nothing on stdout, the fixed parse texts, the
+  group help and the absent disabled-mode warning.
+- **`cmd/recall/topic_order_test.go`**: the pre-tier-2 order (the first
+  error wins), that an edit to `topics.yaml` shows on the next call, and
+  the state directory's effects (latch unset, no database created).
+- **`cmd/recall/rejection_topic_test.go`**: the Topic keep-rule's rows
+  for tier-1 rejections and that later errors and successes write none.
+- **`cmd/recall/secrets_readers_test.go`**: the Topic commands as secrets
+  readers in a connector deployment and under a config error, and as
+  non-readers in open mode.
 
 Usage figures are set in tests by `testkit`'s usage-only owner seed
 (`testkit/topic_usage_seed.go`), which writes an owner record's

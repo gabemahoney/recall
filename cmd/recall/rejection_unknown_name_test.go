@@ -62,15 +62,14 @@ const (
 	unknownRootName = "nosuchgroup"
 	// unknownSubName is a subcommand no recall group has.
 	unknownSubName = "nosuchsub"
-	// topicName is recall's Topic group name. EPIC-5B: until Epic 5b adds
-	// the group it is an unknown root command; the cases that use it pin
-	// that state and are replaced by Epic 5b.
-	topicName = "topic"
 	// callerVarName is a --principal-env variable name; names are kept.
 	callerVarName = "NO_SUCH_CALLER_VAR"
 	// printedText stands for the printed message in the direct table.
 	printedText = "printed message"
 )
+
+// topicName is recall's Topic group name.
+var topicName = testkit.TopicGroupCommand()[0]
 
 // unknownCommandText is cobra's unknown-command wording, which the fixed
 // form reuses.
@@ -431,12 +430,13 @@ func TestRejectionRow_UnknownName(t *testing.T) {
 		},
 		// --- topic ---
 		{
-			// EPIC-5B: `topic` is an unknown root command until Epic 5b adds
-			// the Topic group, whose own keep-rule replaces this case.
-			name:     "topic/before_epic_5b_records_topic_only",
-			args:     []string{topicName, "add", markA, markB},
-			wantRaw:  []string{topicName},
-			wantText: unknownCommandText(topicName, "recall"),
+			// The Topic group's keep-rule cuts after the unknown subcommand
+			// and replaces the name with the placeholder (rejection_topic_test.go
+			// owns the rest of its rules); the printed text is the one recorded.
+			name:     "topic/unknown_subcommand_name_replaced",
+			args:     []string{topicName, markA, markB},
+			wantRaw:  []string{topicName, ph},
+			wantText: topicName + ": unknown subcommand (want one of: " + testkit.TopicCommand(testkit.TopicOpUsage)[1] + ")",
 			absent:   []string{markA, markB},
 		},
 		// --- Runnable groups: the group and the name, printed text ---

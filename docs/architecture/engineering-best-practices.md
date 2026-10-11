@@ -145,6 +145,25 @@ Invariants an engineer must preserve:
     and printed message. One function, `rejectionRowInput`
     (`cmd/recall/principal.go`), derives both columns from parse data,
     never from error prose.
+  - **The Topic keep-rule.** A rejection of any command under `recall
+    topic` is recorded by a separate rule, called from inside
+    `rejectionRowInput` ahead of the unknown-name reading, which never
+    applies under `topic`. The row keeps only recall's own names: the
+    command path, the names of flags the command or the root defines
+    (wherever a flag can stand), and `--`. Every other token becomes
+    `core.CallerPlaceholder`: positionals, every flag value (`--name=value`
+    keeps `--name=` and the placeholder), every token after `--`, an
+    undefined flag's value-position token, and any token the parse
+    cannot read as a name. An undefined flag never swallows a following
+    `--`. `--principal` and `--principal-env` values are therefore
+    placeholders too, the redaction above subsumed. An unrecognized
+    subcommand under `topic` records `topic`, one placeholder and nothing
+    after it, as the unknown-name rule cuts after an unknown name. The
+    error text is the printed fixed tier-1 text, never an argv token
+    (see [topics.md §7](topics.md#7-the-cli-binding)). Only tier-1 Topic
+    rejections write a row: an invalid `topics.yaml`, an invalid
+    `RECALL_QUERY_LOG` and tiers 2 to 9 are unstamped and write none, and
+    no command outside `topic` changes its row.
   - The MCP half of the same rule: an `mcp_dispatch` (unknown tool) row
     stores the attempted name as given and `{}`, whatever arguments the
     call carried. A call of `recall_topic_ad` with an argument object
@@ -441,8 +460,12 @@ every authentication of a Slack connector instance, which reads its
 [ingester.md §1k](ingester.md#1k-the-slack-connector)), and `recall query`,
 `recall annotate`, `recall status`, and the membership reads
 `recall poster conversations` and `recall conversation members` on every
-invocation. Under a deployment config error the same CLI commands
-still read it (serve refuses to start then). `recall poster list`,
+invocation, as does every `recall topic` command, after its read-only
+deployment resolution and before it classifies the caller. Under a
+deployment config error the same CLI commands still read it (serve
+refuses to start then). A rejected or insecure secret writes its one
+fixed line first on a Topic call's stderr, ahead of any refusal, and the
+call otherwise proceeds with admin disabled. `recall poster list`,
 `get` and `lookup` and `recall mcp-stdio` never read it. In open mode,
 and before the deployment resolves, nothing reads it, so open-mode
 output is unchanged. No other command reads it, with one documented

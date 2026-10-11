@@ -2915,6 +2915,10 @@ With an invalid file:
   1, before it writes anything. Under the supervisor, serve is relaunched
   under the restart backoff until the file is fixed (see
   [Relaunch and adoption](#relaunch-and-adoption)).
+- Every `recall topic` command fails the same way: it prints the one line
+  on stderr, exits 1 and prints nothing on stdout. It reads the file on
+  every call, right after it parses its arguments and before it reads
+  anything else (the database included).
 - `recall status` and every other command behave exactly as without the
   file; status does not report it.
 - The check reads only the file: it never needs the embedder, so serve
@@ -2930,6 +2934,8 @@ recall supervise restart serve
 ```
 
 The new caps (or, after a deletion, the defaults) take effect at that start.
+A `recall topic` command reads the file afresh on each call, so it shows an
+edit, or a deletion, on its next invocation without a restart.
 
 ---
 

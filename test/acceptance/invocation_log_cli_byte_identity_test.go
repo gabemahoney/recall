@@ -41,7 +41,7 @@ package acceptance
 // table rather than shared: that file keeps its cases inline inside its test
 // function (no package-level table to import), so the shapes are restated here
 // as a documented constant table. The two tables must move together if a shape
-// changes; they exercise the SAME five cli_parse shapes plus the one
+// changes; they exercise the SAME five cli_parse shapes, a Topic parse shape and the one
 // cli_validation conflict. The unknown_command shape carries the
 // unknown-name fixture's argument texts after the name (testkit constants,
 // never typed here), which its row does not record (SR-13.3); no other
@@ -80,6 +80,7 @@ func cliRejectionCases() []cliRejectionCase {
 		{name: "missing_flag_value", argv: []string{"query", "--k"}},
 		{name: "invalid_int_flag_value", argv: []string{"query", "--k", "abc"}},
 		{name: "positional_arg_rejection", argv: []string{"query", "extra1", "extra2"}},
+		{name: "topic_missing_flag_value", argv: append(testkit.TopicCommand(testkit.TopicOpUsage), testkit.TopicFlag(testkit.TopicParamOwner))},
 		// --- The one cli_validation conflict: --cursor alongside a fresh-query
 		// flag trips the SR-5.4 cursor-exclusivity check in the run phase. ---
 		{name: "cursor_conflict", argv: []string{"query", "--cursor", "not-a-real-cursor", "--source", "somewhere"}},

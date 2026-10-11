@@ -11,7 +11,8 @@ package core
 // # Open records (SR-8.3)
 //
 // Poster records are not private: visibility protects only message
-// content and conversation membership. These entry points therefore
+// content and conversation membership, and Topics are private to their
+// owner. These entry points therefore
 // take no caller and no Visibility, and never refuse on identity or on
 // configuration state. They are deliberately off every gate the message
 // reads pass through: no access gate (access.go), no deployment

@@ -40,6 +40,10 @@ package main
 // redactPrincipalArgs is applied to argv before the invocation-log
 // funnel serializes it (recordCLIRejection in main.go), through
 // rejectionRowInput, which also cuts argv after an unknown command name.
+// A rejection of a Topic command is recorded by the Topic keep-rule
+// instead (topicRejectionArgs), called from inside rejectionRowInput,
+// which keeps only recall's own names and so replaces every --principal
+// and --principal-env value with the placeholder.
 
 import (
 	"errors"
@@ -184,6 +188,15 @@ func redactPrincipalArgs(args []string) []string {
 // printed after "recall: ". It reads only parse data, never error text,
 // and holds no state, so repeated in-process invocations stay independent.
 //
+// Topic commands (SR-13.3): when the resolved command is in the `topic`
+// subtree (isTopicCommand, topic.go's annotation read as data), the row's
+// argv is the Topic keep-rule's (topicRejectionArgs) and its error text
+// the printed message unchanged, which for a Topic command is one of the
+// fixed tier-1 texts (topic.go). This runs ahead of the unknown-name
+// reading below, which never applies under `topic`: an unrecognized
+// subcommand there is recorded as the placeholder, never as given, and
+// the `unknown command %q for %q` form is never used.
+//
 // Unknown name (SR-13.3): argv is replayed as cobra's resolver (Find) read
 // it, down the chain of commands it resolved. At each command a token is
 // read as a name when it is the first non-empty token not starting with
@@ -233,6 +246,11 @@ func rejectionRowInput(args []string, resolved *cobra.Command, flagError bool, p
 	for c := resolved; c != nil; c = c.Parent() {
 		chain = append([]*cobra.Command{c}, chain...)
 	}
+	// A Topic rejection is recorded by the Topic keep-rule alone, ahead of
+	// the unknown-name reading, with the printed fixed text unchanged.
+	if isTopicCommand(resolved) {
+		return topicRejectionArgs(args, chain), printed
+	}
 	// rest holds the argv positions the resolver still reads: argv less
 	// the command names matched so far.
 	rest := make([]int, len(args))
@@ -248,32 +266,7 @@ func rejectionRowInput(args []string, resolved *cobra.Command, flagError bool, p
 				return redactPrincipalArgs(args[:pos+1]), printed
 			}
 		}
-		fs := c.Flags()
-		name := -1
-	scan:
-		for j := 0; j < len(rest); j++ {
-			s := args[rest[j]]
-			takesValue := false
-			switch {
-			case s == "--":
-				break scan
-			case strings.HasPrefix(s, "--") && !strings.Contains(s, "="):
-				f := fs.Lookup(s[2:])
-				takesValue = f == nil || f.NoOptDefVal == "" || f.Annotations[cobra.FlagSetByCobraAnnotation] != nil
-			case strings.HasPrefix(s, "-") && !strings.Contains(s, "=") && len(s) == 2:
-				f := fs.ShorthandLookup(s[1:])
-				takesValue = f == nil || f.NoOptDefVal == "" || f.Annotations[cobra.FlagSetByCobraAnnotation] != nil
-			case s != "" && !strings.HasPrefix(s, "-"):
-				name = j
-				break scan
-			}
-			if takesValue {
-				if len(rest)-j-1 <= 1 {
-					break scan
-				}
-				j++
-			}
-		}
+		name := resolverName(args, rest, c)
 		if name < 0 {
 			break
 		}
@@ -292,6 +285,165 @@ func rejectionRowInput(args []string, resolved *cobra.Command, flagError bool, p
 		return kept, printed
 	}
 	return redactPrincipalArgs(args), printed
+}
+
+// resolverName returns the index in rest (argv positions the resolver
+// still reads) of the token cobra's resolver (Find) reads as c's next
+// command name, or -1 when it reads none. The reading is the one
+// rejectionRowInput's comment describes: the first non-empty token not
+// starting with "-", before any `--`, where a flag token without "="
+// takes the next token as its value unless c defines it with a no-option
+// default (help and version, which cobra adds only when a command runs,
+// take a value), and a flag token with at most one token after it ends
+// the reading.
+func resolverName(args []string, rest []int, c *cobra.Command) int {
+	fs := c.Flags()
+	for j := 0; j < len(rest); j++ {
+		s := args[rest[j]]
+		takesValue := false
+		switch {
+		case s == "--":
+			return -1
+		case strings.HasPrefix(s, "--") && !strings.Contains(s, "="):
+			f := fs.Lookup(s[2:])
+			takesValue = f == nil || f.NoOptDefVal == "" || f.Annotations[cobra.FlagSetByCobraAnnotation] != nil
+		case strings.HasPrefix(s, "-") && !strings.Contains(s, "=") && len(s) == 2:
+			f := fs.ShorthandLookup(s[1:])
+			takesValue = f == nil || f.NoOptDefVal == "" || f.Annotations[cobra.FlagSetByCobraAnnotation] != nil
+		case s != "" && !strings.HasPrefix(s, "-"):
+			return j
+		}
+		if takesValue {
+			if len(rest)-j-1 <= 1 {
+				return -1
+			}
+			j++
+		}
+	}
+	return -1
+}
+
+// topicRejectionArgs is the Topic keep-rule (SR-13.3): the argv a
+// rejection of a command in the `topic` subtree records, given the
+// invocation's argv and the chain of commands from the root to the one
+// cobra resolved. It reads argv left to right as the parser reads it and
+// keeps a token only where it is read as one of recall's own names; every
+// other token becomes core.CallerPlaceholder. It reads only parse data.
+//
+// Kept:
+//   - the command path (`topic` and a recognized subcommand), at the
+//     positions the resolver matched them (resolverName);
+//   - a flag name the resolved command or the root defines (parseFlag;
+//     the help flag included), wherever a flag can stand, before or after
+//     the command path: `--name` as given, `--name=value` as `--name=`
+//     followed by the placeholder;
+//   - a shorthand token made only of defined flags that take no value
+//     (`-h`), or whose last letter takes the next token as its value;
+//   - the `--` separator.
+//
+// Replaced: positionals (the empty token and "-" included); the token
+// after a value-taking flag, whatever it looks like; the part after "=";
+// every token after `--`; an undefined flag and, when it has no "=", the
+// token after it (the parse cannot tell whether that is its value or a
+// name); a flag token of invalid syntax; any other shorthand token.
+// Reading continues after a token the parse rejects, so later names are
+// still kept and later values still replaced.
+//
+// On the group itself (a stray name under `topic`), the first token the
+// group's parse reads as a positional, after `--` included, is the
+// unrecognized subcommand: it is replaced and argv is cut after it, so the
+// row records `topic`, the placeholder and nothing after it.
+//
+// `--principal` redaction (redactPrincipalArgs) is subsumed: a
+// --principal value is a flag value, so it becomes the placeholder, as
+// does a --principal-env variable name.
+func topicRejectionArgs(args []string, chain []*cobra.Command) []string {
+	resolved := chain[len(chain)-1]
+	out := make([]string, len(args))
+	for i := range out {
+		out[i] = core.CallerPlaceholder
+	}
+	rest := make([]int, len(args))
+	for i := range rest {
+		rest[i] = i
+	}
+	for _, c := range chain[:len(chain)-1] {
+		j := resolverName(args, rest, c)
+		if j < 0 {
+			break
+		}
+		out[rest[j]] = args[rest[j]]
+		rest = append(rest[:j], rest[j+1:]...)
+	}
+	group := resolved.HasSubCommands()
+	for j := 0; j < len(rest); j++ {
+		i := rest[j]
+		s := args[i]
+		switch {
+		case s == "--":
+			out[i] = s
+			if group && j+1 < len(rest) {
+				return out[:rest[j+1]+1]
+			}
+			return out
+		case len(s) < 2 || s[0] != '-':
+			if group {
+				return out[:i+1]
+			}
+		case s[1] == '-':
+			name, _, hasValue := strings.Cut(s[2:], "=")
+			if name == "" || name[0] == '-' {
+				continue
+			}
+			noOpt, found := parseFlag(resolved, name, false)
+			switch {
+			case !found:
+				if !hasValue && !nextIsSeparator(args, rest, j) {
+					j++
+				}
+			case hasValue:
+				out[i] = "--" + name + "=" + core.CallerPlaceholder
+			default:
+				out[i] = s
+				if noOpt == "" {
+					j++
+				}
+			}
+		default:
+			keep, takesNext := true, false
+			for sh := s[1:]; sh != ""; {
+				noOpt, found := parseFlag(resolved, sh[:1], true)
+				if !found {
+					keep, takesNext = false, len(s) == 2
+					break
+				}
+				if noOpt != "" {
+					sh = sh[1:]
+					continue
+				}
+				if len(sh) > 1 {
+					keep = false
+				} else {
+					takesNext = true
+				}
+				break
+			}
+			if keep {
+				out[i] = s
+			}
+			if takesNext && (keep || !nextIsSeparator(args, rest, j)) {
+				j++
+			}
+		}
+	}
+	return out
+}
+
+// nextIsSeparator reports whether the token after rest[j] is `--`, which
+// the Topic keep-rule never reads as the value of an undefined flag: it
+// stays a name, and what follows it is replaced.
+func nextIsSeparator(args []string, rest []int, j int) bool {
+	return j+1 < len(rest) && args[rest[j+1]] == "--"
 }
 
 // pflagFirstPositional returns the argv position of the first positional

@@ -41,7 +41,7 @@ import (
 // tree, flag set, or usage template is caught as a byte-identity regression.
 // The global --principal / --principal-env flags (SR-11.1), the
 // `conversation` command group (SR-8.1, whose name widens the command
-// column) and annotate's admin-only note (b.hat) are the extended --help
+// column), the `topic` group (SR-14.1) and annotate's admin-only note (b.hat) are the extended --help
 // SR-17 allows. The `ingest` group (`ingest slack forget`) was removed
 // with the legacy Slack tail (b.u26).
 const rootUsageBlock = "Usage:\n" +
@@ -59,6 +59,7 @@ const rootUsageBlock = "Usage:\n" +
 	"  serve        Run the recall service as a resident process\n" +
 	"  status       Report the query and ingest path availability\n" +
 	"  supervise    Keep recall serve and its sidecars running under recall's supervisor (CLI-only)\n" +
+	"  topic        Read and keep a bot's private Topics\n" +
 	"\n" +
 	"Flags:\n" +
 	"      --principal string       declare the caller's poster ID (<instance>:<native-id>); exclusive with --principal-env\n" +

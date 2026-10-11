@@ -15,9 +15,9 @@ package main
 // Covered:
 //   - every runnable command outside `supervise` (query, annotate,
 //     status, serve, mcp-stdio, the poster and conversation leaves,
-//     secrets check-exposure, the hidden install
-//     helper, and the secrets and install groups, whose body prints
-//     help), given --state-dir empty (an empty argument or the `=` form),
+//     secrets check-exposure, topic usage, the hidden install
+//     helper, and the secrets, install and topic groups, whose body
+//     prints help), given --state-dir empty (an empty argument or the `=` form),
 //     spaces only or a tab, before or after the command: exit 1, exactly
 //     the errStateDirFlagEmpty line on stderr, nothing on stdout
 //     (os.Stdout included, which the mcp-stdio transport binds), and
@@ -157,6 +157,9 @@ func commandsSDF(port int) []commandSDF {
 		{name: "secrets check-exposure", args: []string{"secrets", "check-exposure"}},
 		{name: "install", args: []string{installGroupCmdName}},
 		{name: "install visibility-config", args: []string{installGroupCmdName, installVisibilityCmdName}},
+		// The topic group has a body too (it prints help).
+		{name: "topic", args: testkit.TopicGroupCommand()},
+		{name: "topic usage", args: testkit.TopicCommand(testkit.TopicOpUsage)},
 	}
 }
 

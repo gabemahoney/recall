@@ -183,11 +183,13 @@ one stderr line and exit 1, and without contacting the embedder:
 recall: topics config "<state-dir>/topics.yaml" invalid: not positive (key max_topics, line 1)
 ```
 
-This line is not an access-gate config-problem text: only `recall serve`
-reads `topics.yaml`, `recall status` does not report it, and every other
-command behaves as without the file. Serve checks `topics.yaml` after
-`connectors.yaml` and `visibility.yaml` and before `model_config.yaml`, and
-prints only the first problem: with `connectors.yaml` or `visibility.yaml`
+This line is not an access-gate config-problem text. Two kinds of command
+read `topics.yaml`: `recall serve`, and the `recall topic` commands, which
+read it on every call and fail on an invalid file with this same line.
+`recall status` does not report it, and every other command behaves as
+without the file. Serve checks `topics.yaml` after `connectors.yaml` and
+`visibility.yaml` and before `model_config.yaml`, and prints only the first
+problem: with `connectors.yaml` or `visibility.yaml`
 also invalid it prints that file's line, and with `model_config.yaml` also
 invalid it prints the `topics.yaml` line. The caps, the problem texts and
 the line's rules are in the
@@ -207,7 +209,8 @@ one-shot CLI commands apply it on their next invocation. Serve reads both
 files once, at start, and keeps the deployment it resolved then until it
 stops. An edit to `topics.yaml`, or its deletion, likewise reaches
 `recall serve` only at its next start: serve reads the file once, at start,
-and keeps those caps until it stops.
+and keeps those caps until it stops. A `recall topic` command applies it on
+its next invocation.
 
 ---
 
