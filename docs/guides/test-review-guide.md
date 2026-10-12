@@ -227,7 +227,10 @@ meaningful. Coverage comes from cases, not test count.
       `DialTopicDroppable` and `WaitTopicStageAbandoned`, never a fixed
       sleep; and a launched Topic process records `RECALL_TOPIC_TX_LOG`
       through `testkit/topic_launch.go` (the 250 ms hold is recorded, not
-      asserted). See [test-writing-guide.md](test-writing-guide.md#topics).
+      asserted). A search test takes its query words, seeds, tie sets and sizes
+      from the search fixtures in `testkit/topics_fixture.go`, and a test that
+      compares lexical scores first waits for the owner's staged writes and
+      clean-up to finish. See [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

@@ -56,6 +56,9 @@ package core_test
 //     reads its own Topics and is refused owners; admin reads each owner's and
 //     lists the owners; anything else gets the tier-3 refusal on all three).
 //   - TestTopicsIdentity_ReadSettingsChangeNoOutcome: II-3 for the reads.
+//   - TestTopicsIdentity_SearchByDeploymentStateAndRoster: Epic 3, lexical
+//     search joins the matrix (an owner searches its own Topics, admin needs
+//     `owner`, anything else gets the one tier-3 refusal in every mode).
 //
 // The II-3 variants are shared (iiThreeVariantsTI), as is assertReadRefusedTE
 // from topics_errors_test.go.
@@ -1324,5 +1327,264 @@ func TestTopicsIdentity_ReadSettingsChangeNoOutcome(t *testing.T) {
 				checkOwnReadsTI(t, fx, f, d, core.DeclareCaller(c.owner), readSeedOfTI(t, seeds, c.owner), "", false)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Epic 3: search joins the matrix
+// ---------------------------------------------------------------------------
+
+// searchTI makes a lexical search of text on form f as decl, with `owner` when
+// supplied. A mode argument supplies `mode` instead (an empty list of modes
+// supplies none, so the default mode applies).
+func searchTI(f topicFormTI, fx *topicFixtureTI, d core.Deployment, decl core.CallerDeclaration, owner string, supplied bool, text string, mode ...string) (core.TopicSearchResult, error) {
+	ctx := context.Background()
+	req := core.TopicSearchRequest{
+		TopicRequest: core.TopicRequest{Caller: decl, Owner: owner, OwnerSupplied: supplied},
+		Text:         text, TextSupplied: true,
+		Mode: core.TopicSearchModeLexical, ModeSupplied: true,
+	}
+	if len(mode) > 0 {
+		req.Mode = mode[0]
+	}
+	opt := core.WithTopicDeployment(d)
+	if f.stateDir {
+		return core.TopicSearchStateDir(ctx, fx.h.StateDir, req, opt)
+	}
+	return core.TopicSearch(ctx, fx.h.Store, req, opt)
+}
+
+// seedSearchTI gives every seed owner its one searchable Topic through core.
+func seedSearchTI(t *testing.T, fx *topicFixtureTI, d core.Deployment) {
+	t.Helper()
+	for i, sd := range testkit.TopicUsageSeeds {
+		testkit.SeedTopicsThroughCore(t, fx.h.Store, d, fx.secrets.admin.Reveal(), sd.Owner, testkit.TopicSearchOwnerSeeds(i))
+	}
+}
+
+// checkSearchOfTI: owner i's data is exactly what a search of the query word
+// finds when acting for it (owner and supplied as for the call), and a search
+// of every other owner's marker finds nothing.
+func checkSearchOfTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.Deployment, decl core.CallerDeclaration, owner string, supplied bool, i int) {
+	t.Helper()
+	res, err := searchTI(f, fx, d, decl, owner, supplied, testkit.TopicSearchWordA)
+	if err != nil || res.Found != nil || len(res.Results) != 1 || res.HasMore || res.MoreBeyondBudget || res.Cursor != "" ||
+		res.Results[0].Value != testkit.TopicSearchOwnerValue(i) || res.Results[0].DisplayKey != testkit.TopicSearchOwnerKey(i) {
+		t.Errorf("search of owner %d's data = (%+v, %v), want its one value and key", i, res, err)
+	}
+	for j := range testkit.TopicUsageSeeds {
+		if j == i {
+			continue
+		}
+		res, err = searchTI(f, fx, d, decl, owner, supplied, testkit.TopicSearchOwnerMarker(j))
+		if err != nil || len(res.Results) != 0 || res.HasMore || res.Cursor != "" {
+			t.Errorf("search of owner %d's data for owner %d's marker = (%+v, %v), want an empty page", i, j, res, err)
+		}
+	}
+}
+
+// checkSearchExpectationTI runs entry e's searches on form f and checks them
+// against exp: an owner searches its own Topics (never another's, and `owner`
+// is refused as a non-admin), admin needs `owner` and searches each seed
+// owner's, anything else gets exactly the tier-3 refusal, in every mode.
+func checkSearchExpectationTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.Deployment, e testkit.CallerRosterEntry, exp testkit.TopicExpectation) {
+	t.Helper()
+	decl := fx.secrets.declareCV(e)
+	secrets := []testkit.TestSecret{fx.secrets.admin, fx.secrets.wrong}
+	switch exp.Outcome {
+	case testkit.TopicOwner:
+		if i := slices.IndexFunc(testkit.TopicUsageSeeds, func(s testkit.TopicUsageSeed) bool { return s.Owner == exp.Owner }); i >= 0 {
+			checkSearchOfTI(t, fx, f, d, decl, "", false, i)
+		} else if res, err := searchTI(f, fx, d, decl, "", false, testkit.TopicSearchWordA); err != nil || len(res.Results) != 0 || res.HasMore || res.Cursor != "" {
+			t.Errorf("search by an owner holding nothing = (%+v, %v), want an empty page", res, err)
+		}
+		owner := testkit.TopicUsageSeeds[0].Owner
+		res, err := searchTI(f, fx, d, decl, owner, true, testkit.TopicSearchWordA)
+		assertReadRefusedTE(t, "search with owner as an owner", res, err, core.ErrTopicAdminCallerRequired, []string{owner}, secrets...)
+	case testkit.TopicAdmin:
+		for i, sd := range testkit.TopicUsageSeeds {
+			checkSearchOfTI(t, fx, f, d, decl, sd.Owner, true, i)
+		}
+		res, err := searchTI(f, fx, d, decl, "", false, testkit.TopicSearchWordA)
+		assertReadRefusedTE(t, "admin search naming no owner", res, err, core.ErrTopicOwnerRequired, nil, secrets...)
+	case testkit.TopicRefused:
+		if exp.Refusal != core.ErrTopicCallerIdentityRequired.Error() {
+			t.Fatalf("premise: the roster's refusal text is not the core tier-3 constant")
+		}
+		var submitted []string
+		if e.Declares == testkit.RosterDeclaresPoster {
+			submitted = []string{e.Poster}
+		}
+		owner := testkit.TopicUsageSeeds[0].Owner
+		for _, c := range []struct {
+			name      string
+			owner     string
+			supplied  bool
+			mode      []string
+			submitted []string
+		}{
+			{"no owner", "", false, nil, submitted},
+			{"owner supplied", owner, true, nil, append([]string{owner}, submitted...)},
+			{"semantic", "", false, []string{core.TopicSearchModeSemantic}, submitted},
+			{"a bad mode", "", false, []string{testkit.TopicSearchBadModes[0].Mode}, submitted},
+		} {
+			res, err := searchTI(f, fx, d, decl, c.owner, c.supplied, testkit.TopicSearchWordA, c.mode...)
+			assertReadRefusedTE(t, "refused search, "+c.name, res, err, core.ErrTopicCallerIdentityRequired, c.submitted, secrets...)
+		}
+	default:
+		t.Fatalf("unknown Topic outcome %v", exp.Outcome)
+	}
+}
+
+// TestTopicsIdentity_SearchByDeploymentStateAndRoster: search joins the
+// identity matrix. Every SR-1.1 deployment state x every roster entry x both
+// forms matches the roster's Topic expectation: an owner searches its own
+// Topics and never another's, admin needs `owner` and searches each seed
+// owner's, and every other declaration gets the one byte-identical tier-3
+// refusal, before any mode, text or paging check. Rows run in sequence.
+func TestTopicsIdentity_SearchByDeploymentStateAndRoster(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := &topicFixtureTI{h: testkit.Load(t), secrets: secrets}
+	seedSearchTI(t, fx, fx.enforcedTI(t))
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+
+	for _, s := range testkit.TopicDeploymentStates {
+		for _, e := range entries {
+			sfx, d := fx.stateTI(t, s, e, open)
+			exp := e.TopicExpectation(s)
+			for _, f := range topicFormsTI {
+				if f.stateDir && s == testkit.TopicStateUnresolved {
+					continue // the CLI always resolves its deployment
+				}
+				t.Run(s.String()+"/"+e.Name+"/"+f.name, func(t *testing.T) {
+					checkSearchExpectationTI(t, sfx, f, d, e, exp)
+				})
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Epic 8: remove and delete join the matrix
+// ---------------------------------------------------------------------------
+
+// checkRemoveDeleteExpectationTI runs entry e's remove and delete on form
+// index form and checks them against exp, as the add matrix checks add: an
+// owner acts on its own record, admin with `owner` on each seed owner's,
+// anything else gets exactly the tier-3 refusal from both and writes nothing.
+// A target's cycle is a Topic created through core add with two values, one
+// value removed, then the Topic deleted; usage is checked after each step and
+// every other owner's usage never changes.
+func (m *addIdentityTI) checkRemoveDeleteExpectationTI(t *testing.T, fx *topicFixtureTI, form int, d core.Deployment, e testkit.CallerRosterEntry, exp testkit.TopicExpectation) {
+	t.Helper()
+	ctx := context.Background()
+	decl := fx.secrets.declareCV(e)
+	f, af := rmFormsTO[form], addFormsTO[form]
+	key := testkit.TopicKeyPlaceholder
+	before := usageSnapshotTI(t, fx, exp.Owner)
+	// assertTarget checks the target's usage is want and every other owner's
+	// is as it was before the cycle.
+	assertTarget := func(what, target string, want store.TopicUsage) {
+		t.Helper()
+		for o, u := range usageSnapshotTI(t, fx, exp.Owner) {
+			if o == target {
+				if u != want {
+					t.Errorf("%s: usage of the target %+v, want %+v", what, u, want)
+				}
+			} else if u != before[o] {
+				t.Errorf("%s: usage of a non-target owner %+v -> %+v, want unchanged", what, before[o], u)
+			}
+		}
+	}
+	cycle := func(owner string, supplied bool) {
+		t.Helper()
+		target := owner
+		if !supplied {
+			target = exp.Owner
+		}
+		v1, v2 := m.freshTI(), m.freshTI()
+		base := before[target]
+		areq := testkit.CoreTopicAddRequest(decl, key, v1, v2)
+		areq.Owner, areq.OwnerSupplied = owner, supplied
+		if res, err := af.add(ctx, fx, d, areq); err != nil || !res.Created {
+			t.Errorf("seed add as %s: (%+v, %v), want a created Topic", e.Name, res, err)
+			return
+		}
+		full := store.TopicUsage{TopicsUsed: base.TopicsUsed + 1, ValuesUsed: base.ValuesUsed + 2,
+			BytesUsed: base.BytesUsed + int64(len(key)+len(v1)+len(v2))}
+		assertTarget("after the seed add", target, full)
+
+		rreq := testkit.CoreTopicRemoveRequest(decl, key, v1)
+		rreq.Owner, rreq.OwnerSupplied = owner, supplied
+		res, err := f.remove(ctx, fx, d, rreq)
+		rmWantRemoveTO(t, "remove as "+e.Name, res, err, true, false, core.TopicOutcomeRemoved)
+		assertTarget("after the remove", target, store.TopicUsage{TopicsUsed: full.TopicsUsed, ValuesUsed: full.ValuesUsed - 1, BytesUsed: full.BytesUsed - int64(len(v1))})
+
+		dreq := testkit.CoreTopicDeleteRequest(decl, key)
+		dreq.Owner, dreq.OwnerSupplied = owner, supplied
+		if dres, err := f.del(ctx, fx, d, dreq); err != nil || dres != (core.TopicDeleteResult{Found: true, ValuesRemoved: 1}) {
+			t.Errorf("delete as %s: (%+v, %v), want found with 1 value", e.Name, dres, err)
+		}
+		assertTarget("after the delete", target, base)
+	}
+	switch exp.Outcome {
+	case testkit.TopicOwner:
+		cycle("", false)
+	case testkit.TopicAdmin:
+		for _, seed := range testkit.TopicUsageSeeds {
+			cycle(seed.Owner, true)
+		}
+	case testkit.TopicRefused:
+		if exp.Refusal != core.ErrTopicCallerIdentityRequired.Error() {
+			t.Fatalf("premise: the roster's refusal text is not the core tier-3 constant")
+		}
+		var submitted []string
+		if e.Declares == testkit.RosterDeclaresPoster {
+			submitted = []string{e.Poster}
+		}
+		rowsBefore := readTopicRowCountsTI(t, fx)
+		res, err := f.remove(ctx, fx, d, testkit.CoreTopicRemoveRequest(decl, key, m.freshTI()))
+		assertRmRefusedTE(t, "refused remove", res, err, core.ErrTopicCallerIdentityRequired, submitted, fx.secrets.admin, fx.secrets.wrong)
+		dres, err := f.del(ctx, fx, d, testkit.CoreTopicDeleteRequest(decl, key))
+		assertRmRefusedTE(t, "refused delete", dres, err, core.ErrTopicCallerIdentityRequired, submitted, fx.secrets.admin, fx.secrets.wrong)
+		assertTarget("refused calls", "", store.TopicUsage{})
+		if after := readTopicRowCountsTI(t, fx); after != rowsBefore {
+			t.Errorf("refused calls: owner records and Topic rows %+v -> %+v, want unchanged", rowsBefore, after)
+		}
+	default:
+		t.Fatalf("unknown Topic outcome %v", exp.Outcome)
+	}
+}
+
+// TestTopicsIdentity_RemoveDeleteByDeploymentStateAndRoster: remove and
+// delete join the identity matrix. Every SR-1.1 deployment state x every
+// roster entry x both forms matches the roster's Topic expectation: an owner
+// acts on its own Topic, admin with `owner` on each seed owner's, anything
+// else gets exactly the tier-3 refusal and writes nothing; and no call
+// changes any usage but its target's.
+func TestTopicsIdentity_RemoveDeleteByDeploymentStateAndRoster(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := &topicFixtureTI{h: testkit.Load(t), secrets: secrets}
+	testkit.RecordTopicTx(t, fx.h.Store)
+	testkit.RecordTopicTx(t, open.h.Store)
+	testkit.LogTopicTxToFile(t)
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+	m := &addIdentityTI{}
+
+	for _, s := range testkit.TopicDeploymentStates {
+		for _, e := range entries {
+			sfx, d := fx.stateTI(t, s, e, open)
+			exp := e.TopicExpectation(s)
+			for i, f := range rmFormsTO {
+				if i == 1 && s == testkit.TopicStateUnresolved {
+					continue // the CLI always resolves its deployment
+				}
+				t.Run(s.String()+"/"+e.Name+"/"+f.name, func(t *testing.T) {
+					m.checkRemoveDeleteExpectationTI(t, sfx, i, d, e, exp)
+				})
+			}
+		}
 	}
 }

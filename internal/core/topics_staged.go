@@ -5,6 +5,11 @@ package core
 // and the owner lease"; this comment holds the code-level facts. The store's steps are in
 // internal/store/topic_add.go and the lease in topic_lease.go.
 //
+// The staged remove (topicRemoveStaged, below) runs the same flow over the
+// store's StagedTopicRemove (internal/store/topic_remove.go): it shares the
+// renewal routine, the pause seam, the checks hook and the release on any
+// unpublished exit, and has no refusal step.
+//
 // # When an add is staged
 //
 // An add runs staged, on its owner's write lease, when it carries more than
@@ -217,4 +222,66 @@ func topicAddStaged(ctx context.Context, s *store.Store, cfg topicConfig, owner 
 	}
 	published = true
 	return TopicAddResult{Created: res.Created, Outcomes: add.outcomes(res.Present)}, nil
+}
+
+// topicRemoveStaged is the staged remove (see topics_remove.go, "One commit,
+// or staged"), the remove's counterpart of topicAddStaged and the same flow:
+// the lease with a remove stage, the renewal routine, the checks hook, the
+// check (the key's resolution and the by-bytes matches, in read snapshots,
+// computing every outcome; remove has no refusal), the staging batches, the
+// pause seam, and the publish. A key that resolves to nothing, or a remove that
+// matches nothing, stages nothing and returns the single-transaction result
+// with the lease released. Every failure, a lost lease and a cancelled context
+// are the tier-2 error, and any exit before the publish commits releases the
+// stage on a context detached from the call's.
+func topicRemoveStaged(ctx context.Context, s *store.Store, owner string, key topickey.Key, rem topicAddValues) (TopicRemoveResult, error) {
+	sr, err := s.BeginStagedTopicRemove(ctx, store.TopicRemoveRequest{
+		Owner:     owner,
+		FoldedKey: key.Folded,
+		Values:    rem.distinct,
+	})
+	if err != nil {
+		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
+	}
+	callCtx, failCall := context.WithCancel(ctx)
+	defer failCall()
+	renewer := startTopicLeaseRenewal(callCtx, failCall, s, sr.Lease())
+	published := false
+	defer func() {
+		renewer.stop()
+		if !published {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topicReleaseTimeout)
+			defer cancel()
+			_ = sr.Release(rctx) // best effort: an unreleased lease expires
+		}
+	}()
+
+	if topicStagedCheckHook != nil {
+		topicStagedCheckHook(callCtx)
+		if callCtx.Err() != nil {
+			return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
+		}
+	}
+	if err := sr.Check(callCtx); err != nil {
+		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
+	}
+	if sr.Nothing() {
+		res := sr.Result()
+		return TopicRemoveResult{Found: res.Found, Deleted: res.Deleted, Outcomes: rem.removeOutcomes(res.Removed)}, nil
+	}
+	if err := sr.Stage(callCtx); err != nil {
+		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
+	}
+	if err := waitTopicPauseGate(callCtx); err != nil {
+		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
+	}
+	// The publish confirms the lease itself; a routine still running could
+	// otherwise renew after the publish cleared the lease.
+	renewer.stop()
+	res, err := sr.Publish(callCtx)
+	if err != nil {
+		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
+	}
+	published = true
+	return TopicRemoveResult{Found: res.Found, Deleted: res.Deleted, Outcomes: rem.removeOutcomes(res.Removed)}, nil
 }

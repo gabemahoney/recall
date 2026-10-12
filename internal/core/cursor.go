@@ -29,8 +29,8 @@ package core
 //     DecodePosterLookupCursor for poster name lookup,
 //     DecodePosterConversationsCursor and DecodeConversationMembersCursor
 //     for the two membership reads, DecodeTopicGetCursor,
-//     DecodeTopicListCursor and DecodeTopicOwnersCursor for the Topic
-//     reads); it reads the tag
+//     DecodeTopicListCursor, DecodeTopicOwnersCursor and
+//     DecodeTopicSearchCursor for the Topic operations); it reads the tag
 //     before anything else and rejects a token whose tag is not its
 //     own — another operation's, a future one's, or (for every
 //     non-query operation) an absent one — as a CursorErrMalformed
@@ -42,7 +42,7 @@ package core
 //     carries visibility, caller identity or any other per-caller data
 //     (SR-12.5).
 //   - The Topic-cursor exception (SR-9.2, SR-9.3). Topic cursors
-//     (topic_get, topic_list, topic_owners, and Epic 9's topic_search)
+//     (topic_get, topic_list, topic_owners and topic_search)
 //     are the one place a payload carries caller identity: it carries the
 //     identity it is bound to (TopicCursorBinding) — the presenting
 //     owner's own identity, or, for admin, a fixed admin marker (a flag:
@@ -60,7 +60,12 @@ package core
 //     refuse it from a non-admin. A Topic payload whose delivered count
 //     equals its max_total is consistent (message cursors keep their
 //     stricter rule). The set of Topic tags is registered in one place,
-//     topicCursorBindingDecoders, so Epic 9 adds topic_search there.
+//     topicCursorBindingDecoders; its entry points are DecodeTopicGetCursor,
+//     DecodeTopicListCursor, DecodeTopicOwnersCursor and
+//     DecodeTopicSearchCursor. A topic_search payload also carries the
+//     query's mode and text (the caller's own query, as message cursors
+//     carry theirs) and its last result's score as the IEEE-754 bits of the
+//     float64, so the resume comparison is bit-exact.
 //   - Typed errors carry re-issue guidance. Every decode failure mode —
 //     empty input, malformed base64, empty payload after the version
 //     byte, version mismatch, unparseable payload, wrong operation,
@@ -82,6 +87,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/gabemahoney/recall/internal/ident"
 )
@@ -170,10 +176,11 @@ const (
 	// (SR-8.7).
 	CursorOpConversationMembers CursorOp = "conversation_members"
 	// CursorOpTopicGet, CursorOpTopicList and CursorOpTopicOwners tag the
-	// Topic read cursors (SR-9.2). Epic 9 adds topic_search beside them.
+	// Topic read cursors (SR-9.2); CursorOpTopicSearch tags Topic search.
 	CursorOpTopicGet    CursorOp = "topic_get"
 	CursorOpTopicList   CursorOp = "topic_list"
 	CursorOpTopicOwners CursorOp = "topic_owners"
+	CursorOpTopicSearch CursorOp = "topic_search"
 )
 
 // ErrCursorOperation is wrapped (as CursorError.Err) by the decode
@@ -688,10 +695,88 @@ func DecodeTopicOwnersCursor(token string) (*TopicOwnersCursor, error) {
 	return &p, nil
 }
 
+// TopicSearchCursor is the Topic search cursor payload (SR-9.3): the
+// binding, the scope, the frozen query (mode and text), the resolved k and
+// max_total, the delivered count and the last delivered result's place in
+// SR-6.5's order.
+type TopicSearchCursor struct {
+	TopicCursorBinding
+	// AllTopics says the chain searches every Topic of the owner; false, the
+	// one Topic TopicNumber (its owner-local number, at least 1). When
+	// AllTopics, TopicNumber is 0, so the two scopes cannot be confused.
+	AllTopics   bool
+	TopicNumber int64
+	// Mode is one of the TopicSearchMode names; Text is the query text.
+	Mode string
+	Text string
+
+	K         int
+	MaxTotal  int64
+	Delivered int64
+
+	// LastScoreBits is math.Float64bits of the last delivered result's
+	// score; LastKey its folded display key; LastPosition its position. The
+	// next page starts strictly after the three in SR-6.5's order.
+	LastScoreBits uint64
+	LastKey       string
+	LastPosition  int64
+}
+
+type topicSearchCursorWire struct {
+	Op CursorOp
+	TopicSearchCursor
+}
+
+// LastScore is the last delivered result's score, bit-exact.
+func (p *TopicSearchCursor) LastScore() float64 { return math.Float64frombits(p.LastScoreBits) }
+
+// EncodeTopicSearchCursor serializes a Topic search payload, tagged CursorOpTopicSearch.
+func EncodeTopicSearchCursor(p *TopicSearchCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodeTopicSearchCursor: nil payload")
+	}
+	tok, err := encodeCursorBody(topicSearchCursorWire{Op: CursorOpTopicSearch, TopicSearchCursor: *p})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodeTopicSearchCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodeTopicSearchCursor is the Topic search operation's decode entry
+// point. Besides DecodeTopicGetCursor's rejections it rejects a scope that
+// is neither all Topics (with Topic number 0) nor one Topic (number at least
+// 1), a mode that is not a Topic search mode, text a fresh search refuses
+// (blank, not valid UTF-8, or in semantic or hybrid mode over
+// TopicEmbeddingBound bytes), a last score that is not a finite number, an
+// empty last folded key and a negative last position. Semantic and hybrid
+// payloads are well-formed.
+func DecodeTopicSearchCursor(token string) (*TopicSearchCursor, error) {
+	var w topicSearchCursorWire
+	if err := decodeCursorAs(token, CursorOpTopicSearch, &w); err != nil {
+		return nil, err
+	}
+	p := w.TopicSearchCursor
+	score := p.LastScore()
+	scopeOK := (p.AllTopics && p.TopicNumber == 0) || (!p.AllTopics && p.TopicNumber >= 1)
+	if !topicCursorBoundsOK(p.K, p.MaxTotal, p.Delivered) || !scopeOK || !p.fits(true) ||
+		!TopicSearchModeValid(p.Mode) || !topicSearchTextUsable(p.Mode, p.Text) ||
+		math.IsNaN(score) || math.IsInf(score, 0) || p.LastKey == "" || p.LastPosition < 0 {
+		return nil, errTopicCursorPayload()
+	}
+	return &p, nil
+}
+
 // topicCursorBindingDecoders is the one registry of Topic cursor tags: each
 // entry decodes a token through its own operation's entry point and returns
-// its binding. Epic 9 adds topic_search's decoder here.
+// its binding.
 var topicCursorBindingDecoders = []func(token string) (TopicCursorBinding, error){
+	func(t string) (TopicCursorBinding, error) {
+		p, err := DecodeTopicSearchCursor(t)
+		if err != nil {
+			return TopicCursorBinding{}, err
+		}
+		return p.TopicCursorBinding, nil
+	},
 	func(t string) (TopicCursorBinding, error) {
 		p, err := DecodeTopicGetCursor(t)
 		if err != nil {

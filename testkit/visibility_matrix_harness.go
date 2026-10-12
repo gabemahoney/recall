@@ -1048,7 +1048,7 @@ func (d *MatrixDeployment) TopicOn(tb testing.TB, ctx context.Context, surface s
 	return r
 }
 
-// TopicPages runs paged Topic request req (get, list or owners) declaring c
+// TopicPages runs paged Topic request req (get, list, owners or search) declaring c
 // and replays each page's cursor (a request holding only the cursor, with
 // the same declaration) until a page carries no cursor or is rejected.
 // Reaching maxPages pages with a cursor still to come fails tb; a maxPages

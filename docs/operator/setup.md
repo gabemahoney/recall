@@ -1530,7 +1530,8 @@ covers the mark and the refusal order). In a connector deployment:
   to every caller, whatever it declares (see
   [Privacy and limits](#3b-privacy-and-limits));
 - the Topic commands (`recall topic usage`, `recall topic add`,
-  `recall topic get`, `recall topic list`, `recall topic owners` and their
+  `recall topic remove`, `recall topic delete`, `recall topic get`,
+  `recall topic search`, `recall topic list`, `recall topic owners` and their
   `recall_topic_*` tools) identify
   the caller as an owner or admin in enforced and disabled mode and without
   `visibility.yaml` alike, and any other caller gets
@@ -1845,7 +1846,7 @@ recall supervise restart serve
   Slack connector instance authenticates (to read its `token_key`).
 - `recall query`, `recall annotate`, `recall status`,
   `recall poster conversations`, `recall conversation members` and every
-  `recall topic` command (`usage`, `add`, `get`, `list`, `owners`), on every invocation, in a connector deployment or
+  `recall topic` command, on every invocation, in a connector deployment or
   under a [config problem](#invalid-or-missing-file).
 - `recall secrets check-exposure`, the one documented exception, in any
   deployment (see [Secrets-exposure check](#secrets-exposure-check)).
@@ -1956,8 +1957,8 @@ The value never appears on a command line, on screen or in your shell
 history, and the variable is set only in that one `recall` process. The same
 form works for `recall annotate`, `recall status`,
 `recall poster conversations`, `recall conversation members` and
-`recall topic usage`. Admin names the bot whose Topics it reads with
-`--owner`:
+every `recall topic` command. Admin names the bot whose Topics it acts on with
+`--owner`, which every `recall topic` command takes except `owners`:
 
 ```
 f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
@@ -2998,17 +2999,59 @@ Topic writes never hold up message search, and the bounds need no setting:
   or holds the database's write lock more than 250 ms.
 - Topic batch transactions leave at least 150 ms between them, across every
   process that writes Topics.
-- An add of more than 500 distinct values is staged under the bot's write
-  lease: it runs in batches, then becomes visible in one small commit. That
+- An add of more than 500 distinct values, and a remove of more than 1,000
+  distinct values, is staged under the bot's write lease: it runs in batches,
+  then becomes visible in one small commit. That
   bot's other Topic writes wait for it, with no time limit. A 25,000-value
-  add holds the lease for about 8 seconds or more. Reads never wait, other
+  add holds the lease for about 8 seconds or more. A delete is one
+  transaction and never makes another write wait. Reads never wait, other
   bots' writes never wait, and message search keeps answering throughout.
-- A staged add that is interrupted leaves nothing visible. One that is
+- A staged add or remove that is interrupted leaves nothing visible. One that is
   killed holds that bot's other writes for about 30 seconds after its last
   renewal of the lease, then they proceed.
 
 What a caller sees while a write waits, and how an interrupted add ends, is
-in [Large adds](../reference/surfaces.md#large-adds).
+in [Large adds](../reference/surfaces.md#large-adds); a staged remove behaves the
+same way, as
+[Removing values and deleting Topics](../reference/surfaces.md#removing-values-and-deleting-topics)
+says.
+
+**Space is reclaimed after the call returns.** A remove, a delete or an
+abandoned staged write takes the values out of every result at once. A remove
+within the inline limits deletes its rows at once; the rows of larger removes,
+of deletes and of abandoned stages are reclaimed afterwards by background
+clean-up in `recall serve`, in small spaced batches. Clean-up pauses while a
+message upgrade runs and continues when it completes. It never changes a result
+or a usage figure. Freed pages go to SQLite's free list and later writes reuse
+them; the database file does not shrink unless it is vacuumed. A deployment that
+only runs the one-shot `recall` commands, with no `recall serve`, never reclaims
+these rows.
+
+**Reclaiming a retired bot's space.** Admin deletes the bot's Topics one at a
+time; there is no bulk delete. Each delete frees that bot's usage at once, and
+clean-up reclaims the rows afterwards as described above. Load the admin secret
+as in [Admin through the CLI](#admin-through-the-cli), then list the bot's
+Topics, delete each one through its display key (`list --json` shows each key
+exactly), and check the usage:
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+  recall topic owners --principal-env ADMIN_CALLER --state-dir <serve.state_dir>
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+  recall topic list --principal-env ADMIN_CALLER --owner work:U0EXAMPLE01 --state-dir <serve.state_dir>
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+  recall topic delete "Example Person" --principal-env ADMIN_CALLER --owner work:U0EXAMPLE01 --state-dir <serve.state_dir>
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+  recall topic usage --principal-env ADMIN_CALLER --owner work:U0EXAMPLE01 --state-dir <serve.state_dir>
+```
+
+Repeat the `delete` for each Topic the `list` shows, and run `list` again until
+it returns no rows. A `list` page holds 25 Topics unless `--k` says otherwise,
+so a bot with more Topics needs the delete-and-list cycle more than once. A
+`delete` that finds no Topic reports `found: no` and changes nothing, so a
+repeat is safe. The commands are in
+[`recall topic delete`](../reference/surfaces.md#recall-topic-delete).
 
 ---
 
@@ -4569,6 +4612,7 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add` run | File path; empty counts as unset | A staged Topic add that has staged all its values holds before it publishes, with its lease still renewed, until a file exists at this path, so a test can observe a written, unpublished stage. The add polls for the file every 50 ms and reads the variable at each call, in the process that runs the add. Unset, an add publishes at once. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics and abandoned stages runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
 
 The fake tier is described in
 [Embedder tier selection](#embedder-tier-selection); the full rules for the
@@ -4579,7 +4623,8 @@ its line format included, are in the comments of
 `internal/store/topic_txrecord.go`, those for `RECALL_TOPIC_LEASE_TTL_MS` are
 in the comments of `internal/store/topic_lease.go`, and those for
 `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` are in the comments of
-`internal/core/topics_staged.go`.
+`internal/core/topics_staged.go`, and those for `RECALL_TOPIC_CLEANUP_PAUSE`
+are in the comments of `internal/worker/topic_cleanup.go`.
 
 ---
 

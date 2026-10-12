@@ -128,6 +128,40 @@ const topicAddInputSchema = `{
   }
 }`
 
+// TopicRemoveFunc is the Topic remove closure the assembler binds
+// (cmd/recall/serve.go): core.TopicRemove over the open store with serve's
+// start-time deployment, admin secret and Topics config, and only the
+// database probe. It returns the remove result, or a *core.TopicError of the
+// earliest tier that applies. It carries no availability or ingest gate, and
+// the call's context reaches core unchanged, so a client that goes away
+// during a staged remove abandons its stage.
+type TopicRemoveFunc func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error)
+
+// TopicDeleteFunc is the Topic delete closure (see TopicRemoveFunc).
+type TopicDeleteFunc func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error)
+
+// The wire names of the Topic remove and delete tools.
+const (
+	topicRemoveToolName = "recall_topic_remove"
+	topicDeleteToolName = "recall_topic_delete"
+)
+
+// topicRemoveInputSchema is recall_topic_remove's hand-written schema: add's
+// (types only, properties in documented order).
+const topicRemoveInputSchema = topicAddInputSchema
+
+// topicDeleteInputSchema is recall_topic_delete's hand-written schema: types
+// only, properties in documented order.
+const topicDeleteInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "key":    {"type": "string"},
+    "owner":  {"type": "string"},
+    "intent": {"type": "string"}
+  }
+}`
+
 // TopicGetFunc is the Topic get closure the assembler binds
 // (cmd/recall/serve.go): core.TopicGet over the open store with serve's
 // start-time deployment, admin secret and Topics config, and only the
@@ -179,6 +213,31 @@ const topicListInputSchema = `{
 }`
 
 const topicOwnersInputSchema = topicListInputSchema
+
+// TopicSearchFunc is the Topic search closure (see TopicGetFunc). It
+// resolves no embedder: tier 6 is core's.
+type TopicSearchFunc func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error)
+
+// topicSearchToolName is the wire name of the Topic search tool, a read.
+const topicSearchToolName = "recall_topic_search"
+
+// topicSearchInputSchema is recall_topic_search's hand-written schema:
+// types only, no required, enum, length or format (SR-14.3). The properties
+// are in documented order.
+const topicSearchInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "text":      {"type": "string"},
+    "key":       {"type": "string"},
+    "mode":      {"type": "string"},
+    "k":         {"type": "integer"},
+    "max_total": {"type": "integer"},
+    "cursor":    {"type": "string"},
+    "owner":     {"type": "string"},
+    "intent":    {"type": "string"}
+  }
+}`
 
 // topicKind is the JSON type of an argument member's value.
 type topicKind string
@@ -238,6 +297,14 @@ var topicAddProperties = []topicProperty{
 	{name: "intent", kind: topicKindString},
 }
 
+// topicDeleteProperties are recall_topic_delete's properties in documented
+// order (SR-5.1).
+var topicDeleteProperties = []topicProperty{
+	{name: "key", kind: topicKindString},
+	{name: "owner", kind: topicKindString},
+	{name: "intent", kind: topicKindString},
+}
+
 // topicPagingProperties are the paging and common properties get, list
 // and owners share, in documented order.
 var topicPagingProperties = []topicProperty{
@@ -251,6 +318,14 @@ var topicPagingProperties = []topicProperty{
 // topicGetProperties are recall_topic_get's properties in documented
 // order: key first.
 var topicGetProperties = append([]topicProperty{{name: "key", kind: topicKindString}}, topicPagingProperties...)
+
+// topicSearchProperties are recall_topic_search's properties in documented
+// order: text, key and mode, then the paging and common properties.
+var topicSearchProperties = append([]topicProperty{
+	{name: "text", kind: topicKindString},
+	{name: "key", kind: topicKindString},
+	{name: "mode", kind: topicKindString},
+}, topicPagingProperties...)
 
 // topicMember is one member of an argument object, in object order.
 type topicMember struct {
@@ -757,6 +832,50 @@ func handleTopicAdd(ctx context.Context, req *sdk.CallToolRequest, fn TopicAddFu
 	return renderTopicResult(topicAddToolName, res)
 }
 
+// handleTopicRemove serves one recall_topic_remove call (see handleTopicAdd):
+// key, values, owner and intent decode raw, the values feed core's
+// accumulator in order, and the closure gets the call's context unchanged.
+func handleTopicRemove(ctx context.Context, req *sdk.CallToolRequest, fn TopicRemoveFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		// Unreachable after the schema check; never echo arguments.
+		return toolError(topicRemoveToolName + ": " + internalErrorText), nil
+	}
+	rreq := core.TopicRemoveRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	rreq.Key, rreq.KeySupplied = args.str("key")
+	rreq.Owner, rreq.OwnerSupplied = args.str("owner")
+	rreq.Intent, rreq.IntentSupplied = args.str("intent")
+	items, _ := args.strs("values")
+	rreq.Values = &core.TopicValueInput{}
+	for _, it := range items {
+		rreq.Values.AddItem(it)
+	}
+
+	res, err := fn(ctx, rreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicRemoveToolName, res)
+}
+
+// handleTopicDelete serves one recall_topic_delete call (see handleTopicAdd).
+func handleTopicDelete(ctx context.Context, req *sdk.CallToolRequest, fn TopicDeleteFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		return toolError(topicDeleteToolName + ": " + internalErrorText), nil
+	}
+	dreq := core.TopicDeleteRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	dreq.Key, dreq.KeySupplied = args.str("key")
+	dreq.Owner, dreq.OwnerSupplied = args.str("owner")
+	dreq.Intent, dreq.IntentSupplied = args.str("intent")
+
+	res, err := fn(ctx, dreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicDeleteToolName, res)
+}
+
 // topicPageFrom decodes the paging and common properties get, list and
 // owners share, each with its supplied flag, from the raw arguments. The
 // schema check has already accepted each integer as a signed 64-bit value.
@@ -815,6 +934,26 @@ func handleTopicOwners(ctx context.Context, req *sdk.CallToolRequest, fn TopicOw
 		return renderTopicError(err), nil
 	}
 	return renderTopicResult(topicOwnersToolName, res)
+}
+
+// handleTopicSearch serves one recall_topic_search call (see
+// handleTopicUsage): text, key and mode decode raw, unrepaired, beside the
+// paging and common properties.
+func handleTopicSearch(ctx context.Context, req *sdk.CallToolRequest, fn TopicSearchFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		return toolError(topicSearchToolName + ": " + internalErrorText), nil
+	}
+	sreq := core.TopicSearchRequest{}
+	sreq.TopicRequest, sreq.TopicPageParams = topicPageFrom(args, req)
+	sreq.Text, sreq.TextSupplied = args.str("text")
+	sreq.Key, sreq.KeySupplied = args.str("key")
+	sreq.Mode, sreq.ModeSupplied = args.str("mode")
+	res, err := fn(ctx, sreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicSearchToolName, res)
 }
 
 // renderTopicError renders a closure error: a Topic error as its bare

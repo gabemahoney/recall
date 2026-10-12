@@ -52,7 +52,13 @@ const (
 	TopicRuleCompaction      = "compaction threshold"
 	TopicRuleLockHold        = "write-lock hold"
 	TopicRuleBatchSpacing    = "batch spacing"
+	TopicRuleTopicRecords    = "topic records per transaction"
 )
+
+// TopicRecordDeleteLimit is the most Topic records one transaction may
+// delete (SR-8.1: a Topic transaction changes at most two Topic records). The
+// store keeps its own copy unexported; the check restates it from the SR.
+const TopicRecordDeleteLimit = 2
 
 // TopicTxViolation is a record that breaks a rule. The text names the rule
 // and carries counts and times only, never Topic text.
@@ -315,6 +321,27 @@ func changesMoreThanSpacing(rec store.TopicTxStats) bool {
 	return false
 }
 
+// CheckTopicTxTopicRecords fails a committed transaction whose delete
+// statements on the Topic bookkeeping class removed more than
+// TopicRecordDeleteLimit rows. Only deletes are judged: the record does not
+// tell a Topic record's insert or update from an owner-counter update in the
+// same class, and only the clean-up's delete-Topics batch deletes Topic records.
+func CheckTopicTxTopicRecords(rec store.TopicTxStats) error {
+	if !rec.Committed {
+		return nil
+	}
+	var n int64
+	for _, st := range rec.Statements {
+		if st.Table == store.TopicTableBookkeeping && st.Bookkeeping == store.TopicBookTopic && st.Kind == store.TopicStmtDelete {
+			n += st.Rows
+		}
+	}
+	if n > TopicRecordDeleteLimit {
+		return violate(TopicRuleTopicRecords, "%d Topic records deleted, limit %d", n, TopicRecordDeleteLimit)
+	}
+	return nil
+}
+
 // CheckTopicTxHold fails a transaction that held the write lock longer than
 // store.TopicHoldLimit.
 func CheckTopicTxHold(rec store.TopicTxStats) error {
@@ -337,6 +364,7 @@ var topicTxLimitChecks = []func(store.TopicTxStats) error{
 	CheckTopicTxInlineLimit,
 	CheckTopicTxChunkRules,
 	CheckTopicTxCompaction,
+	CheckTopicTxTopicRecords,
 }
 
 func checkEach(recs []store.TopicTxStats, checks []func(store.TopicTxStats) error) error {
@@ -413,6 +441,23 @@ func TopicTxCommitGaps(recs []store.TopicTxStats) []time.Duration {
 		prev = &cur
 	}
 	return gaps
+}
+
+// CheckTopicTxUntagged is the assertion an untagged test makes: the limits and
+// the spacing fail it, the write-lock hold is only logged (an untagged test
+// asserts no latency bound, and a hold over TopicHoldLimit is seen under
+// load). Tests that measure holds use CheckTopicTxAll.
+func CheckTopicTxUntagged(tb testing.TB, recs []store.TopicTxStats) {
+	tb.Helper()
+	if err := CheckTopicTxLimits(recs); err != nil {
+		tb.Errorf("transaction record limits: %v", err)
+	}
+	if err := CheckTopicTxSpacing(recs); err != nil {
+		tb.Errorf("transaction record spacing: %v", err)
+	}
+	if err := CheckTopicTxHolds(recs); err != nil {
+		tb.Logf("transaction record holds (not asserted): %v", err)
+	}
 }
 
 // CheckTopicTxAll applies every check: the limits, the holds and the

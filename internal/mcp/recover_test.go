@@ -524,6 +524,58 @@ func TestTopicAddClosurePanicAnsweredWithoutArgumentText(t *testing.T) {
 	assertInvariants(t, topicAddToolName, res, err, false)
 }
 
+// TestTopicRemoveDeleteClosurePanicAnsweredWithoutArgumentText: a panic in the
+// remove or delete closure is answered with the fixed internal-error text and
+// recorded in diagnostics without the key, a value or the intent, and the next
+// call is served.
+func TestTopicRemoveDeleteClosurePanicAnsweredWithoutArgumentText(t *testing.T) {
+	key := fmt.Sprintf("key-%d", time.Now().UnixNano())
+	value := fmt.Sprintf("value-%d", time.Now().UnixNano())
+	intent := fmt.Sprintf("intent-%d", time.Now().UnixNano())
+	for _, tool := range []string{topicRemoveToolName, topicDeleteToolName} {
+		t.Run(tool, func(t *testing.T) {
+			rec := &enforcementDeps{}
+			rec.topicRemove = func(context.Context, core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+				if rec.topicRemoveCalls == 1 {
+					raisePanic(func() { panic(injectedPanic) })
+				}
+				return core.TopicRemoveResult{}, nil
+			}
+			rec.topicDelete = func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+				if rec.topicDeleteCalls == 1 {
+					raisePanic(func() { panic(injectedPanic) })
+				}
+				return core.TopicDeleteResult{}, nil
+			}
+			diag := &diagWrites{}
+			deps := rec.baseDeps()
+			deps.Diagnostics = diag
+			session := newSessionFromDeps(t, deps)
+			args := map[string]any{"key": key, "intent": intent}
+			if tool == topicRemoveToolName {
+				args["values"] = []any{value}
+			}
+
+			got, err := callToolRaw(t, session, tool, args)
+			assertInvariants(t, tool, got, err, true)
+			if g, w := textOfResult(got), tool+": "+internalErrorText; g != w {
+				t.Errorf("client text = %q, want %q", g, w)
+			}
+			assertOnePanicEntry(t, diag, injectedPanic, tool)
+			for _, entry := range diag.entries() {
+				for _, text := range []string{key, value, intent} {
+					if strings.Contains(entry, text) {
+						t.Errorf("diagnostics entry holds argument text %q:\n%s", text, entry)
+					}
+				}
+			}
+
+			res, err := callToolRaw(t, session, tool, args)
+			assertInvariants(t, tool, res, err, false)
+		})
+	}
+}
+
 // TestTopicReadClosurePanicAnsweredWithoutArgumentText: a panic in the get,
 // list or owners closure is answered with the fixed internal-error text and
 // recorded in diagnostics without the cursor or intent, and the next call is

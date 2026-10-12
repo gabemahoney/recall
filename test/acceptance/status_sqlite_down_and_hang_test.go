@@ -299,6 +299,14 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 			t.Errorf("Deps.TopicAdd invoked from a status-only test")
 			return core.TopicAddResult{}, errStatusOnlyStubInvoked
 		},
+		TopicRemove: func(context.Context, core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+			t.Errorf("Deps.TopicRemove invoked from a status-only test")
+			return core.TopicRemoveResult{}, errStatusOnlyStubInvoked
+		},
+		TopicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+			t.Errorf("Deps.TopicDelete invoked from a status-only test")
+			return core.TopicDeleteResult{}, errStatusOnlyStubInvoked
+		},
 		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
 			t.Errorf("Deps.TopicGet invoked from a status-only test")
 			return core.TopicGetResult{}, errStatusOnlyStubInvoked
@@ -310,6 +318,10 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 		TopicOwners: func(context.Context, core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
 			t.Errorf("Deps.TopicOwners invoked from a status-only test")
 			return core.TopicOwnersResult{}, errStatusOnlyStubInvoked
+		},
+		TopicSearch: func(context.Context, core.TopicSearchRequest) (core.TopicSearchResult, error) {
+			t.Errorf("Deps.TopicSearch invoked from a status-only test")
+			return core.TopicSearchResult{}, errStatusOnlyStubInvoked
 		},
 	}
 	mcpSrv := mcp.New(0, mcpDeps)

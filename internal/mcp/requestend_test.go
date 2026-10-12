@@ -128,9 +128,9 @@ func waitTokenCount(t *testing.T, n int) []string {
 	return nil
 }
 
-// gatedServer serves deps whose recall_topic_add blocks on the gate named by
-// its key, whose recall_topic_usage blocks on the "usage" gate, and whose
-// get, list and owners reads block on the "get", "list" and "owners" gates.
+// gatedServer serves deps whose recall_topic_add, recall_topic_remove and
+// recall_topic_delete block on the gate named by their key, whose recall_topic_usage blocks on the "usage" gate, and whose
+// get, list, owners and search reads block on the "get", "list", "owners" and "search" gates.
 type gatedServer struct {
 	addr  string
 	gates map[string]*gate
@@ -138,7 +138,7 @@ type gatedServer struct {
 
 func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 	t.Helper()
-	gs := &gatedServer{gates: map[string]*gate{"usage": newGate(), "get": newGate(), "list": newGate(), "owners": newGate()}}
+	gs := &gatedServer{gates: map[string]*gate{"usage": newGate(), "get": newGate(), "list": newGate(), "owners": newGate(), "search": newGate()}}
 	for _, k := range keys {
 		gs.gates[k] = newGate()
 	}
@@ -147,6 +147,14 @@ func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 	deps.TopicAdd = func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error) {
 		gs.gates[req.Key].run(ctx)
 		return core.TopicAddResult{}, nil
+	}
+	deps.TopicRemove = func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+		gs.gates[req.Key].run(ctx)
+		return core.TopicRemoveResult{}, nil
+	}
+	deps.TopicDelete = func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+		gs.gates[req.Key].run(ctx)
+		return core.TopicDeleteResult{}, nil
 	}
 	deps.TopicUsage = func(ctx context.Context, _ core.TopicRequest) (core.TopicUsageResult, error) {
 		gs.gates["usage"].run(ctx)
@@ -163,6 +171,10 @@ func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 	deps.TopicOwners = func(ctx context.Context, _ core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
 		gs.gates["owners"].run(ctx)
 		return core.TopicOwnersResult{}, nil
+	}
+	deps.TopicSearch = func(ctx context.Context, _ core.TopicSearchRequest) (core.TopicSearchResult, error) {
+		gs.gates["search"].run(ctx)
+		return core.TopicSearchResult{}, nil
 	}
 	srv := New(0, deps)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -264,16 +276,24 @@ func (gs *gatedServer) call(t *testing.T, session, tool, args string, hdr http.H
 }
 
 func TestRequestEnd_DroppedTopicWriteCancelsItsContext(t *testing.T) {
-	gs := startGatedHTTP(t, "k")
-	session := gs.rawSession(t)
-	g := gs.gates["k"]
-	f := gs.call(t, session, topicAddToolName, `{"key":"k","values":["v"]}`, nil)
-	waitClosed(t, g.started, "the add closure to start")
-	assertStillOpen(t, g.ctxDone, "the add closure's context ended before its request did")
-	f.cancel()
-	waitClosed(t, g.ctxDone, "the add closure's context to end after its request was dropped")
-	waitClosed(t, g.ended, "the add closure to return")
-	waitNoRequestEnds(t)
+	for _, tc := range []struct{ tool, args string }{
+		{topicAddToolName, `{"key":"k","values":["v"]}`},
+		{topicRemoveToolName, `{"key":"k","values":["v"]}`},
+		{topicDeleteToolName, `{"key":"k"}`},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			gs := startGatedHTTP(t, "k")
+			session := gs.rawSession(t)
+			g := gs.gates["k"]
+			f := gs.call(t, session, tc.tool, tc.args, nil)
+			waitClosed(t, g.started, "the closure to start")
+			assertStillOpen(t, g.ctxDone, "the closure's context ended before its request did")
+			f.cancel()
+			waitClosed(t, g.ctxDone, "the closure's context to end after its request was dropped")
+			waitClosed(t, g.ended, "the closure to return")
+			waitNoRequestEnds(t)
+		})
+	}
 }
 
 func TestRequestEnd_DroppedTopicReadIsNotCancelled(t *testing.T) {
@@ -282,6 +302,7 @@ func TestRequestEnd_DroppedTopicReadIsNotCancelled(t *testing.T) {
 		{topicGetToolName, "get", `{"key":"k"}`},
 		{topicListToolName, "list", `{}`},
 		{topicOwnersToolName, "owners", `{}`},
+		{topicSearchToolName, "search", `{}`},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			gs := startGatedHTTP(t)
@@ -402,10 +423,13 @@ func TestRequestEnd_TrackStripsOrReplacesTheHeader(t *testing.T) {
 func TestRequestEnd_IsTopicWriteTool(t *testing.T) {
 	for name, want := range map[string]bool{
 		topicAddToolName:    true,
+		topicRemoveToolName: true,
+		topicDeleteToolName: true,
 		topicUsageToolName:  false,
 		topicGetToolName:    false,
 		topicListToolName:   false,
 		topicOwnersToolName: false,
+		topicSearchToolName: false,
 		"recall_query":      false,
 		"":                  false,
 	} {

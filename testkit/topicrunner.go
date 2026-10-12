@@ -2,17 +2,19 @@ package testkit
 
 // Cross-surface Topic runners (SR-17.4, SR-14.1; Epic 5b): sibling of
 // posterrunner.go, for the Topic operations `recall topic <op>` and
-// recall_topic_<op>. The tables hold usage and add; each later operation
-// Epic appends its rows. An add request carries the key, the values passed
-// as arguments and the items a file or standard input supplies on the CLI
-// (TopicInput), which MCP receives as array elements.
+// recall_topic_<op>. The tables hold every Topic operation so far; each later
+// operation Epic appends its rows (search, Epic 9, among them). An add or remove request carries the key,
+// the values passed as arguments and the items a file or standard input
+// supplies on the CLI (TopicInput), which MCP receives as array elements; a
+// delete request carries the key only.
 //
 // # Scope
 //
 //   - TopicRequest, the surface-neutral request: an operation and the
 //     usage parameters. A pointer field keeps an absent parameter apart
 //     from an explicit empty one (--owner "" is supplied; no --owner is
-//     not).
+//     not). A search's text is the CLI's one positional and its key is
+//     --key (TopicParamSpelling.CLIFor); TopicResult.Search holds its page.
 //   - TopicOperations and TopicParamSpellings, the one name table: CLI
 //     command path, MCP tool and documented parameter order, and each
 //     MCP property's CLI flag. They are the only place in testkit a
@@ -74,12 +76,18 @@ const (
 	TopicOpUsage TopicOp = "usage"
 	// TopicOpAdd is `recall topic add` / recall_topic_add.
 	TopicOpAdd TopicOp = "add"
+	// TopicOpRemove is `recall topic remove` / recall_topic_remove.
+	TopicOpRemove TopicOp = "remove"
+	// TopicOpDelete is `recall topic delete` / recall_topic_delete.
+	TopicOpDelete TopicOp = "delete"
 	// TopicOpGet is `recall topic get` / recall_topic_get.
 	TopicOpGet TopicOp = "get"
 	// TopicOpList is `recall topic list` / recall_topic_list.
 	TopicOpList TopicOp = "list"
 	// TopicOpOwners is `recall topic owners` / recall_topic_owners (admin).
 	TopicOpOwners TopicOp = "owners"
+	// TopicOpSearch is `recall topic search` / recall_topic_search.
+	TopicOpSearch TopicOp = "search"
 )
 
 // TopicParam is an MCP property name of a Topic operation.
@@ -97,6 +105,10 @@ const (
 	TopicParamOwner TopicParam = "owner"
 	// TopicParamIntent is `intent` (--intent): no effect on the result.
 	TopicParamIntent TopicParam = "intent"
+	// TopicParamText is `text`: search's query, the CLI's one positional.
+	TopicParamText TopicParam = "text"
+	// TopicParamMode is `mode` (--mode): search's mode.
+	TopicParamMode TopicParam = "mode"
 	// TopicParamK is `k` (--k): the page size of get, list and owners.
 	TopicParamK TopicParam = "k"
 	// TopicParamMaxTotal is `max_total` (--max-total): the chain's budget.
@@ -160,12 +172,19 @@ type TopicRequest struct {
 	Owner  *string
 	Intent *string
 
-	// K, MaxTotal and Cursor are the paging parameters of get, list and
-	// owners (`k`, `max_total`, `cursor`); a nil pointer is absent, so a
+	// K, MaxTotal and Cursor are the paging parameters of get, list, owners
+	// and search (`k`, `max_total`, `cursor`); a nil pointer is absent, so a
 	// supplied empty cursor is expressible.
 	K        *int64
 	MaxTotal *int64
 	Cursor   *string
+
+	// Text and Mode are search's own parameters (`text`, the CLI's one
+	// positional; `mode`, --mode); a nil pointer is absent, so a supplied
+	// empty text or mode is expressible. A search carries its Topic in Key,
+	// which is --key on the CLI (the positional is the text).
+	Text *string
+	Mode *string
 }
 
 // TopicOperation is one operation's names on each surface.
@@ -194,6 +213,18 @@ var TopicOperations = []TopicOperation{
 		Params:  []TopicParam{TopicParamKey, TopicParamValues, TopicParamOwner, TopicParamIntent},
 	},
 	{
+		Op:      TopicOpRemove,
+		Command: []string{topicGroupName, "remove"},
+		Tool:    "recall_topic_remove",
+		Params:  []TopicParam{TopicParamKey, TopicParamValues, TopicParamOwner, TopicParamIntent},
+	},
+	{
+		Op:      TopicOpDelete,
+		Command: []string{topicGroupName, "delete"},
+		Tool:    "recall_topic_delete",
+		Params:  []TopicParam{TopicParamKey, TopicParamOwner, TopicParamIntent},
+	},
+	{
 		Op:      TopicOpGet,
 		Command: []string{topicGroupName, "get"},
 		Tool:    "recall_topic_get",
@@ -211,14 +242,24 @@ var TopicOperations = []TopicOperation{
 		Tool:    "recall_topic_owners",
 		Params:  []TopicParam{TopicParamK, TopicParamMaxTotal, TopicParamCursor, TopicParamOwner, TopicParamIntent},
 	},
+	{
+		Op:      TopicOpSearch,
+		Command: []string{topicGroupName, "search"},
+		Tool:    "recall_topic_search",
+		Params: []TopicParam{TopicParamText, TopicParamKey, TopicParamMode, TopicParamK, TopicParamMaxTotal,
+			TopicParamCursor, TopicParamOwner, TopicParamIntent},
+	},
 }
 
 // TopicParamSpelling is one parameter's names: MCP is the property name;
-// CLI is the flag, empty for a positional (the key). Values are the
-// positionals after the key and the items of the CLI flag.
+// CLI is the flag, empty for a positional (the key, and search's text).
+// Values are the positionals after the key and the items of the CLI flag.
+// CLIFor overrides CLI for an operation that spells the parameter another
+// way (search's key is --key, its text the positional).
 type TopicParamSpelling struct {
-	MCP TopicParam
-	CLI string
+	MCP    TopicParam
+	CLI    string
+	CLIFor map[TopicOp]string
 
 	// value returns the request's value for the parameter and whether it
 	// is set.
@@ -228,7 +269,9 @@ type TopicParamSpelling struct {
 // TopicParamSpellings is the parameter half of the name table, and the
 // only place a Topic parameter is spelled for either surface.
 var TopicParamSpellings = []TopicParamSpelling{
-	{MCP: TopicParamKey, CLI: "", value: func(r TopicRequest) (any, bool) { return derefAny(r.Key) }},
+	{MCP: TopicParamText, CLI: "", value: func(r TopicRequest) (any, bool) { return derefAny(r.Text) }},
+	{MCP: TopicParamKey, CLI: "", CLIFor: map[TopicOp]string{TopicOpSearch: "--key"}, value: func(r TopicRequest) (any, bool) { return derefAny(r.Key) }},
+	{MCP: TopicParamMode, CLI: "--mode", value: func(r TopicRequest) (any, bool) { return derefAny(r.Mode) }},
 	{MCP: TopicParamValues, CLI: "--values-file", value: topicValuesValue},
 	{MCP: TopicParamK, CLI: "--k", value: func(r TopicRequest) (any, bool) { return derefAny(r.K) }},
 	{MCP: TopicParamMaxTotal, CLI: "--max-total", value: func(r TopicRequest) (any, bool) { return derefAny(r.MaxTotal) }},
@@ -245,6 +288,21 @@ func topicValuesValue(r TopicRequest) (any, bool) {
 	}
 	return append(append([]string{}, r.Values...), r.Input.Items...), true
 }
+
+// cliFor is the CLI spelling of the parameter under op: empty for a
+// positional.
+func (s TopicParamSpelling) cliFor(op TopicOp) string {
+	if f, ok := s.CLIFor[op]; ok {
+		return f
+	}
+	return s.CLI
+}
+
+// TopicTextArg returns a pointer to v, for TopicRequest.Text.
+func TopicTextArg(v string) *string { return &v }
+
+// TopicModeArg returns a pointer to v, for TopicRequest.Mode.
+func TopicModeArg(v string) *string { return &v }
 
 // TopicKeyArg returns a pointer to v, for TopicRequest.Key.
 func TopicKeyArg(v string) *string { return &v }
@@ -280,6 +338,17 @@ func TopicFlag(p TopicParam) string {
 	for _, s := range TopicParamSpellings {
 		if s.MCP == p {
 			return s.CLI
+		}
+	}
+	panic(fmt.Sprintf("testkit: not a Topic parameter: %q", p))
+}
+
+// TopicFlagFor is TopicFlag for the parameter as op spells it: search's key
+// is --key, where every other operation's is the first positional (empty).
+func TopicFlagFor(op TopicOp, p TopicParam) string {
+	for _, s := range TopicParamSpellings {
+		if s.MCP == p {
+			return s.cliFor(op)
 		}
 	}
 	panic(fmt.Sprintf("testkit: not a Topic parameter: %q", p))
@@ -329,7 +398,8 @@ func topicCommandName(op TopicOp) string {
 }
 
 // TopicCLIArgs maps req onto `recall --state-dir <dir> topic <op> ...`:
-// the key and the Values as positionals, then every other set parameter in
+// the key and the Values as positionals (a search's text is its one
+// positional and its key is --key), then every other set parameter in
 // table order, then --json when asJSON. A set flag is always sent as `flag
 // value` (a separate token), so an empty value reaches the command's
 // supplied rule. A positional that begins with "-" moves the positionals
@@ -353,8 +423,12 @@ func TopicCLIArgsFile(stateDir string, req TopicRequest, asJSON bool, valuesFile
 			continue
 		}
 		switch p.MCP {
-		case TopicParamKey:
-			positionals = append(positionals, v.(string))
+		case TopicParamKey, TopicParamText:
+			if flag := p.cliFor(req.Op); flag != "" {
+				flags = append(flags, flag, v.(string))
+			} else {
+				positionals = append(positionals, v.(string))
+			}
 			continue
 		case TopicParamValues:
 			if req.Key == nil {
@@ -423,10 +497,17 @@ type TopicResult struct {
 	// Add is the decoded add result, on success.
 	Add *core.TopicAddResult
 
+	// Remove and Delete are the decoded remove and delete results, on success.
+	Remove *core.TopicRemoveResult
+	Delete *core.TopicDeleteResult
+
 	// Get, List and Owners are the decoded read pages, on success.
 	Get    *core.TopicGetResult
 	List   *core.TopicListResult
 	Owners *core.TopicOwnersResult
+
+	// Search is the decoded search page, on success.
+	Search *core.TopicSearchResult
 
 	// ErrorText is the CLI's stderr without its final newline (so
 	// CLIRefusalPrefix plus the text on a refusal, empty on a clean
@@ -468,6 +549,18 @@ func decodeTopicOutput(res *TopicResult) error {
 			return fmt.Errorf("decode recall %s output: %w", topicCommandName(res.Op), err)
 		}
 		res.Add = &a
+	case TopicOpRemove:
+		var r core.TopicRemoveResult
+		if err := decodeTopicStrict(res, &r); err != nil {
+			return err
+		}
+		res.Remove = &r
+	case TopicOpDelete:
+		var d core.TopicDeleteResult
+		if err := decodeTopicStrict(res, &d); err != nil {
+			return err
+		}
+		res.Delete = &d
 	case TopicOpGet:
 		var g core.TopicGetResult
 		if err := decodeTopicStrict(res, &g); err != nil {
@@ -486,6 +579,12 @@ func decodeTopicOutput(res *TopicResult) error {
 			return err
 		}
 		res.Owners = &o
+	case TopicOpSearch:
+		var sr core.TopicSearchResult
+		if err := decodeTopicStrict(res, &sr); err != nil {
+			return err
+		}
+		res.Search = &sr
 	default:
 		return fmt.Errorf("testkit: no decoder for Topic operation %q", res.Op)
 	}
@@ -502,7 +601,7 @@ func decodeTopicStrict(res *TopicResult, v any) error {
 	return nil
 }
 
-// TopicPageMeta is a successful read page's flags: has_more and
+// TopicPageMeta is a successful read or search page's flags: has_more and
 // more_beyond_budget. Both are false for a rejection or another operation.
 func (r TopicResult) TopicPageMeta() (hasMore, moreBeyondBudget bool) {
 	switch {
@@ -512,11 +611,13 @@ func (r TopicResult) TopicPageMeta() (hasMore, moreBeyondBudget bool) {
 		return r.List.HasMore, r.List.MoreBeyondBudget
 	case r.Owners != nil:
 		return r.Owners.HasMore, r.Owners.MoreBeyondBudget
+	case r.Search != nil:
+		return r.Search.HasMore, r.Search.MoreBeyondBudget
 	}
 	return false, false
 }
 
-// NextCursor is the cursor a successful get, list or owners page carries, or
+// NextCursor is the cursor a successful get, list, owners or search page carries, or
 // "" when it carries none (a final page, a rejection or another operation).
 func (r TopicResult) NextCursor() string {
 	switch {
@@ -526,14 +627,16 @@ func (r TopicResult) NextCursor() string {
 		return r.List.Cursor
 	case r.Owners != nil:
 		return r.Owners.Cursor
+	case r.Search != nil:
+		return r.Search.Cursor
 	}
 	return ""
 }
 
 // TopicPageItems is the items a successful read page holds, one string each,
 // for comparing chains: a get page's values, a list page's display keys with
-// their aliases and value counts, an owners page's rows. Nil for any other
-// result.
+// their aliases and value counts, an owners page's rows, a search page's
+// results as TopicSearchItem renders them. Nil for any other result.
 func TopicPageItems(r TopicResult) []string {
 	var out []string
 	switch {
@@ -549,6 +652,48 @@ func TopicPageItems(r TopicResult) []string {
 		for _, row := range r.Owners.Results {
 			out = append(out, TopicOwnerItem(row))
 		}
+	case r.Search != nil:
+		for _, row := range r.Search.Results {
+			out = append(out, TopicSearchItem(row))
+		}
+	}
+	return out
+}
+
+// TopicSearchItem is the item string TopicPageItems gives a search result:
+// the display key (empty within one Topic), the value and the score at full
+// precision, so a chain compares scores as well as values.
+func TopicSearchItem(row core.TopicSearchRow) string {
+	return fmt.Sprintf("%q %q %s", row.DisplayKey, row.Value, strconv.FormatFloat(row.Score, 'g', -1, 64))
+}
+
+// TopicSearchHitItem is the item string TopicPageItems gives a hit of known
+// score.
+func TopicSearchHitItem(displayKey, value string, score float64) string {
+	return TopicSearchItem(core.TopicSearchRow{DisplayKey: displayKey, Value: value, Score: score})
+}
+
+// TopicSearchValues is the values of a successful search page, in order.
+func TopicSearchValues(r TopicResult) []string {
+	if r.Search == nil {
+		return nil
+	}
+	out := make([]string, len(r.Search.Results))
+	for i, row := range r.Search.Results {
+		out[i] = row.Value
+	}
+	return out
+}
+
+// TopicSearchHits is the results of a successful search page as hits (the
+// display key empty within one Topic), in order.
+func TopicSearchHits(r TopicResult) []TopicSearchHit {
+	if r.Search == nil {
+		return nil
+	}
+	out := make([]TopicSearchHit, len(r.Search.Results))
+	for i, row := range r.Search.Results {
+		out[i] = TopicSearchHit{DisplayKey: row.DisplayKey, Value: row.Value}
 	}
 	return out
 }

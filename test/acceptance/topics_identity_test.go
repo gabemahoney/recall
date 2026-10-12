@@ -31,7 +31,7 @@ package acceptance
 //     declaration and no owner.
 //   - TestTopicIdentity_OutcomeIgnoresVisibilityConfig (SR-1.2, II-3):
 //     with human_callers fixed, grants, denies, membership_max_age and
-//     enforce change no caller's outcome.
+//     enforce change no caller's outcome, for usage and for search.
 //   - TestTopicIdentity_AdminSecretAsOwnerAndRotation: the admin secret
 //     (MCP) and a wrong strong secret (CLI) named as `owner` are only a
 //     malformed owner, and after the secrets file changes MCP keeps the
@@ -39,8 +39,10 @@ package acceptance
 //     each call.
 //
 // The reads join each entry's row: a refused entry gets the same refusal
-// from get, list and owners as from usage, and an accepted bot gets
-// "admin caller required" from owners and from `owner` on any of the three.
+// from get, list, owners and search as from usage, an accepted bot gets
+// "admin caller required" from owners and from `owner` on any of the four,
+// and admin gets the missing-owner refusal from search (II-1, II-2).
+// TestTopicIdentity_SearchBotsDoNotShareTopics is II-5.
 // The admin-side reads are topics_admin_test.go's.
 //
 // Seeded figures are written into the served state directory through
@@ -60,6 +62,7 @@ import (
 	"encoding/hex"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -256,11 +259,12 @@ func checkTopicRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterE
 		}
 		// Owners is admin's alone, and so is `owner` on get and list.
 		tg.refusal(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpOwners}, c, core.RefusalAdminCallerRequired)
-		for _, op := range []testkit.TopicOp{testkit.TopicOpOwners, testkit.TopicOpGet, testkit.TopicOpList} {
+		for _, op := range []testkit.TopicOp{testkit.TopicOpOwners, testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpSearch} {
 			for _, owner := range []string{want.Owner, testkit.TopicUsageBotTwo.Owner, ""} {
-				req := pgFirst(op)
-				req.Owner = testkit.TopicOwnerArg(owner)
-				tg.refusal(t, ctx, req, c, core.RefusalAdminCallerRequired)
+				for _, req := range topicIdentityFirsts(op) {
+					req.Owner = testkit.TopicOwnerArg(owner)
+					tg.refusal(t, ctx, req, c, core.RefusalAdminCallerRequired)
+				}
 			}
 		}
 	case testkit.TopicAdmin:
@@ -270,22 +274,48 @@ func checkTopicRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterE
 		for _, s := range testkit.TopicUsageSeeds {
 			tg.usage(t, ctx, topicOwnerReq(s.Owner), c, topicUsageOf(s.Owner, tg.caps))
 		}
+		// Search is the same: the owner is wanted before the text is looked
+		// at, a malformed one is refused, and a well-formed one is searched
+		// (II-2, AD-4; the seeded owners hold no index here, so a search that
+		// finds Topics is TestTopicIdentity_SearchRoster's).
+		for _, req := range topicIdentityFirsts(testkit.TopicOpSearch) {
+			tg.refusal(t, ctx, req, c, core.TopicTextOwnerRequired)
+		}
+		malformed := tsLexical(testkit.TopicSearchWordA)
+		malformed.Owner = testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)
+		tg.refusal(t, ctx, malformed, c, core.TopicTextOwnerMalformed)
+		unknown := tsLexical(testkit.TopicSearchWordA)
+		unknown.Owner = testkit.TopicOwnerArg(testkit.CallerUnknownPosterID)
+		tsRequireHits(t, "unknown owner", tsSearch(t, ctx, tg, unknown, c), false, nil)
 	}
 }
 
-// topicReadIdentityReqs are calls of get, list and owners that only an
+// topicReadIdentityReqs are calls of get, list, owners and search that only an
 // accepted caller could answer: bare, naming an owner and holding a cursor
 // no caller could present, none of which any refusal may reach.
 func topicReadIdentityReqs(t *testing.T, owner string) []testkit.TopicRequest {
 	t.Helper()
 	var out []testkit.TopicRequest
-	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
-		named := pgFirst(op)
-		named.Owner = testkit.TopicOwnerArg(owner)
+	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners, testkit.TopicOpSearch} {
 		cursor := testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(topicRuntimeValue(t, ""))}
-		out = append(out, pgFirst(op), named, cursor)
+		out = append(out, cursor)
+		for _, first := range topicIdentityFirsts(op) {
+			named := first
+			named.Owner = testkit.TopicOwnerArg(owner)
+			out = append(out, first, named)
+		}
 	}
 	return out
+}
+
+// topicIdentityFirsts are the first-page requests of op the identity rows
+// make: bare, and for search also with a text, so a refusal of the identity
+// tiers is seen to come before the text's.
+func topicIdentityFirsts(op testkit.TopicOp) []testkit.TopicRequest {
+	if op == testkit.TopicOpSearch {
+		return []testkit.TopicRequest{pgFirst(op), tsLexical(testkit.TopicSearchWordA)}
+	}
+	return []testkit.TopicRequest{pgFirst(op)}
 }
 
 // runTopicRoster runs every roster entry of entries against tg in state,
@@ -508,7 +538,6 @@ func topicVisibilityVariants() []testkit.VisibilityFixture {
 // freshness is the roster's stale entries' (TestTopicIdentity_EnforcedRoster).
 func TestTopicIdentity_OutcomeIgnoresVisibilityConfig(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
 	variants := topicVisibilityVariants()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &variants[0], NoStart: true})
 	callers := []testkit.CallerRosterEntry{
@@ -521,27 +550,38 @@ func TestTopicIdentity_OutcomeIgnoresVisibilityConfig(t *testing.T) {
 			d.Stop(t)
 		}
 		d.SetVisibility(t, v)
+		if i == 0 {
+			// Through core, so a search has an index to read.
+			d.SeedTopics(t, testkit.TopicsConfigDefaults(), topicSearchRosterOwners(callers, testkit.TopicStateEnforced)...)
+		}
 		if d.Serve == nil {
 			d.Start(t)
 		}
-		seedTopicOwners(t, d.StateDir)
 		got := map[string]string{}
+		// One sequential subtest per caller, each with its own step deadline
+		// (never one shared across the variant's calls, which grow with every
+		// variant and caller). The subtests are not parallel: each variant's
+		// restart must follow the last caller's answers, and a parallel group
+		// would queue every caller behind the package's parallel slots.
 		for _, e := range callers {
-			for _, req := range []testkit.TopicRequest{topicUsageReq(), topicOwnerReq(testkit.TopicUsageBotOne.Owner)} {
-				res := d.Topic(t, ctx, req, d.Caller(e))
-				if err := testkit.CheckTopicEquivalence(res); err != nil {
-					t.Errorf("%s, %s: %v", v.Name, e.Name, err)
+			t.Run(v.Name+"/"+e.Name, func(t *testing.T) {
+				ctx := topicStepCtx(t)
+				for _, req := range topicVisibilityReqs() {
+					res := d.Topic(t, ctx, req, d.Caller(e))
+					if err := testkit.CheckTopicEquivalence(res); err != nil {
+						t.Errorf("%s, %s: %v", v.Name, e.Name, err)
+					}
+					text, rejected, _, err := testkit.TopicCanonical(res[testkit.StatusSurfaceMCP])
+					if err != nil {
+						t.Fatalf("%s, %s: %v", v.Name, e.Name, err)
+					}
+					outcome := "ok"
+					if rejected {
+						outcome = "refused"
+					}
+					got[e.Name+"/"+topicVisibilityKey(req)] = text + "|" + outcome
 				}
-				text, rejected, _, err := testkit.TopicCanonical(res[testkit.StatusSurfaceMCP])
-				if err != nil {
-					t.Fatalf("%s, %s: %v", v.Name, e.Name, err)
-				}
-				outcome := "ok"
-				if rejected {
-					outcome = "refused"
-				}
-				got[e.Name+"/"+topicOwnerKey(req)] = text + "|" + outcome
-			}
+			})
 		}
 		if baseline == nil {
 			baseline = got
@@ -555,24 +595,56 @@ func TestTopicIdentity_OutcomeIgnoresVisibilityConfig(t *testing.T) {
 	}
 	// The baseline itself is the roster's expectation: refused callers are
 	// refused whatever they name, an owner reads and fails to name one, and
-	// admin fails to name none and reads the owner it names.
-	for _, e := range callers {
-		noOwner, named := baseline[e.Name+"/"+topicOwnerKey(topicUsageReq())], baseline[e.Name+"/"+topicOwnerKey(topicOwnerReq(""))]
-		switch e.TopicExpectation(testkit.TopicStateEnforced).Outcome {
-		case testkit.TopicRefused:
-			if !strings.HasSuffix(noOwner, "|refused") || !strings.HasSuffix(named, "|refused") {
-				t.Errorf("%s: baseline %q / %q; want both refused", e.Name, noOwner, named)
-			}
-		case testkit.TopicOwner:
-			if !strings.HasSuffix(noOwner, "|ok") || !strings.HasSuffix(named, "|refused") {
-				t.Errorf("%s: baseline %q / %q; want it to read, and be refused naming an owner", e.Name, noOwner, named)
-			}
-		case testkit.TopicAdmin:
-			if !strings.HasSuffix(noOwner, "|refused") || !strings.HasSuffix(named, "|ok") {
-				t.Errorf("%s: baseline %q / %q; want it refused naming none, and to read naming one", e.Name, noOwner, named)
+	// admin fails to name none and reads the owner it names, for usage and
+	// for search alike.
+	for _, op := range []testkit.TopicOp{testkit.TopicOpUsage, testkit.TopicOpSearch} {
+		bare, naming := topicVisibilityKey(topicVisibilityReq(op, false)), topicVisibilityKey(topicVisibilityReq(op, true))
+		for _, e := range callers {
+			noOwner, named := baseline[e.Name+"/"+bare], baseline[e.Name+"/"+naming]
+			switch e.TopicExpectation(testkit.TopicStateEnforced).Outcome {
+			case testkit.TopicRefused:
+				if !strings.HasSuffix(noOwner, "|refused") || !strings.HasSuffix(named, "|refused") {
+					t.Errorf("%s %s: baseline %q / %q; want both refused", op, e.Name, noOwner, named)
+				}
+			case testkit.TopicOwner:
+				if !strings.HasSuffix(noOwner, "|ok") || !strings.HasSuffix(named, "|refused") {
+					t.Errorf("%s %s: baseline %q / %q; want it to read, and be refused naming an owner", op, e.Name, noOwner, named)
+				}
+			case testkit.TopicAdmin:
+				if !strings.HasSuffix(noOwner, "|refused") || !strings.HasSuffix(named, "|ok") {
+					t.Errorf("%s %s: baseline %q / %q; want it refused naming none, and to read naming one", op, e.Name, noOwner, named)
+				}
 			}
 		}
 	}
+}
+
+// topicVisibilityReq is op's request of the II-3 rows, naming an owner or not.
+func topicVisibilityReq(op testkit.TopicOp, naming bool) testkit.TopicRequest {
+	req := topicUsageReq()
+	if op == testkit.TopicOpSearch {
+		req = tsLexical(testkit.TopicSearchWordA)
+	}
+	if naming {
+		req.Owner = testkit.TopicOwnerArg(testkit.TopicUsageBotOne.Owner)
+	}
+	return req
+}
+
+// topicVisibilityReqs are the II-3 rows' requests: usage and search, each
+// bare and naming an owner.
+func topicVisibilityReqs() []testkit.TopicRequest {
+	var out []testkit.TopicRequest
+	for _, op := range []testkit.TopicOp{testkit.TopicOpUsage, testkit.TopicOpSearch} {
+		out = append(out, topicVisibilityReq(op, false), topicVisibilityReq(op, true))
+	}
+	return out
+}
+
+// topicVisibilityKey names req's row of the II-3 baseline: its operation and
+// whether it names an owner.
+func topicVisibilityKey(req testkit.TopicRequest) string {
+	return string(req.Op) + "/" + topicOwnerKey(req)
 }
 
 func topicOwnerKey(req testkit.TopicRequest) string {
@@ -651,6 +723,9 @@ func TestTopicIdentity_AdminSecretAsOwnerAndRotation(t *testing.T) {
 //     refused "admin caller required" when it supplies `owner` (II-5, bot
 //     B's figures unchanged, its own too); admin without `owner` gets
 //     "owner required" (AD-4), and with a well-formed owner adds under it.
+//     The same entries also run the remove and delete rows below
+//     (checkTopicRemoveDeleteRosterEntry, called last by
+//     checkTopicAddRosterEntry), so these tests cover all three writes.
 //   - TestTopicIdentity_AddIgnoresVisibilityConfig (II-3).
 //   - TestTopicIdentity_AddSharedAndSeparateSets (II-4, II-6).
 
@@ -832,6 +907,7 @@ func checkTopicAddRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRost
 			}
 		}
 	}
+	checkTopicRemoveDeleteRosterEntry(t, tg, e, state)
 }
 
 // runTopicAddRoster runs every entry against tg in state, one at a time.
@@ -899,11 +975,11 @@ func TestTopicIdentity_AddRosterOtherStates(t *testing.T) {
 
 // TestTopicIdentity_AddIgnoresVisibilityConfig (II-3) runs one deployment
 // through every visibility variant (a restart each) and requires every
-// caller's add, without `owner` and naming bot B, to give on both surfaces the
-// result or refusal it gave under the baseline.
+// caller's add, remove (of one value) and delete, without `owner` and naming
+// bot B, to give on both surfaces the result or refusal it gave under the
+// baseline (II-3 for all three writes).
 func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
 	variants := topicVisibilityVariants()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &variants[0], NoStart: true})
 	callers := []testkit.CallerRosterEntry{
@@ -922,28 +998,56 @@ func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 			d.Start(t)
 		}
 		got := map[string]string{}
-		for _, e := range callers {
-			for _, owner := range []*string{nil, testkit.TopicOwnerArg(named)} {
-				res := map[string]testkit.TopicResult{}
-				for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
-					req := topicAddReq(topicAddKey(t), values...)
-					req.Owner = owner
-					res[surface] = d.TopicOn(t, ctx, surface, req, d.Caller(e))
-				}
-				if err := testkit.CheckTopicEquivalence(res); err != nil {
-					t.Errorf("%s, %s: %v", v.Name, e.Name, err)
-				}
-				text, rejected, _, err := testkit.TopicCanonical(res[testkit.StatusSurfaceMCP])
-				if err != nil {
-					t.Fatalf("%s, %s: %v", v.Name, e.Name, err)
-				}
-				outcome := "ok"
-				if rejected {
-					outcome = "refused"
-				}
-				got[e.Name+"/"+topicAddOwnerLabel(owner)] = text + "|" + outcome
+		var mu sync.Mutex
+		// A variant's callers run in parallel subtests; the variant's subtest
+		// returns once they all have, so the next restart finds none running.
+		t.Run(v.Name, func(t *testing.T) {
+			for _, e := range callers {
+				t.Run(e.Name, func(t *testing.T) {
+					t.Parallel()
+					ctx := topicStepCtx(t)
+					for _, owner := range []*string{nil, testkit.TopicOwnerArg(named)} {
+						// One add, one remove of a value and one delete per
+						// surface, each on a key of that surface's own (no
+						// result echoes a key), in this order so an accepted
+						// caller's remove and delete find the Topic its add
+						// made.
+						keys := map[string]string{}
+						for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+							keys[surface] = topicAddKey(t)
+						}
+						ops := []struct {
+							label string
+							mk    func(key string) testkit.TopicRequest
+						}{
+							{"add", func(key string) testkit.TopicRequest { return topicAddReq(key, values...) }},
+							{"remove", func(key string) testkit.TopicRequest { return topicRemoveReq(key, values[0]) }},
+							{"delete", topicDeleteReq},
+						}
+						for _, op := range ops {
+							res := map[string]testkit.TopicResult{}
+							for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+								res[surface] = d.TopicOn(t, ctx, surface, topicNaming(op.mk(keys[surface]), owner), d.Caller(e))
+							}
+							if err := testkit.CheckTopicEquivalence(res); err != nil {
+								t.Errorf("%s, %s, %s: %v", v.Name, e.Name, op.label, err)
+							}
+							text, rejected, _, err := testkit.TopicCanonical(res[testkit.StatusSurfaceMCP])
+							if err != nil {
+								t.Fatalf("%s, %s, %s: %v", v.Name, e.Name, op.label, err)
+							}
+							outcome := "ok"
+							if rejected {
+								outcome = "refused"
+							}
+							mu.Lock()
+							got[e.Name+"/"+topicAddOwnerLabel(owner)+"/"+op.label] = text + "|" + outcome
+							mu.Unlock()
+						}
+					}
+				})
 			}
-		}
+		})
 		if baseline == nil {
 			baseline = got
 			continue
@@ -955,19 +1059,21 @@ func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 		}
 	}
 	for _, e := range callers {
-		own, withOwner := baseline[e.Name+"/-"], baseline[e.Name+"/owner"]
-		switch e.TopicExpectation(testkit.TopicStateEnforced).Outcome {
-		case testkit.TopicRefused:
-			if !strings.HasSuffix(own, "|refused") || !strings.HasSuffix(withOwner, "|refused") {
-				t.Errorf("%s: baseline %q / %q; want both refused", e.Name, own, withOwner)
-			}
-		case testkit.TopicOwner:
-			if !strings.HasSuffix(own, "|ok") || !strings.HasSuffix(withOwner, "|refused") {
-				t.Errorf("%s: baseline %q / %q; want it to add, and be refused naming an owner", e.Name, own, withOwner)
-			}
-		case testkit.TopicAdmin:
-			if !strings.HasSuffix(own, "|refused") || !strings.HasSuffix(withOwner, "|ok") {
-				t.Errorf("%s: baseline %q / %q; want it refused naming none, and to add naming one", e.Name, own, withOwner)
+		for _, op := range []string{"add", "remove", "delete"} {
+			own, withOwner := baseline[e.Name+"/-/"+op], baseline[e.Name+"/owner/"+op]
+			switch e.TopicExpectation(testkit.TopicStateEnforced).Outcome {
+			case testkit.TopicRefused:
+				if !strings.HasSuffix(own, "|refused") || !strings.HasSuffix(withOwner, "|refused") {
+					t.Errorf("%s %s: baseline %q / %q; want both refused", e.Name, op, own, withOwner)
+				}
+			case testkit.TopicOwner:
+				if !strings.HasSuffix(own, "|ok") || !strings.HasSuffix(withOwner, "|refused") {
+					t.Errorf("%s %s: baseline %q / %q; want it to run, and be refused naming an owner", e.Name, op, own, withOwner)
+				}
+			case testkit.TopicAdmin:
+				if !strings.HasSuffix(own, "|refused") || !strings.HasSuffix(withOwner, "|ok") {
+					t.Errorf("%s %s: baseline %q / %q; want it refused naming none, and to run naming one", e.Name, op, own, withOwner)
+				}
 			}
 		}
 	}
@@ -1068,4 +1174,334 @@ func TestTopicIdentity_AddSameKeyTwoBots(t *testing.T) {
 	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceMCP, topicAddReq(key, second), botB, true, testkit.TopicAddedOutcomes(1))
 	tg.usage(t, ctx, topicUsageReq(), botA, topicUsageAfter(tg.caps, []string{key, first}))
 	tg.usage(t, ctx, topicUsageReq(), botB, topicUsageAfter(tg.caps, []string{key, second}))
+}
+
+// topicSearchRosterOwners are the owners a search roster deployment holds the
+// search world for: each accepted entry's own poster, and the bot an admin
+// entry names.
+func topicSearchRosterOwners(entries []testkit.CallerRosterEntry, state testkit.TopicDeploymentState) []testkit.TopicOwnerSeed {
+	owners := []string{testkit.TopicUsageBotOne.Owner}
+	for _, e := range entries {
+		if want := e.TopicExpectation(state); want.Outcome == testkit.TopicOwner && !slices.Contains(owners, want.Owner) {
+			owners = append(owners, want.Owner)
+		}
+	}
+	out := make([]testkit.TopicOwnerSeed, len(owners))
+	for i, owner := range owners {
+		out[i] = testkit.TopicOwnerSeed{Owner: owner, Seeds: testkit.TopicSearchSeeds()}
+	}
+	return out
+}
+
+// topicSearchRosterAccepted is the entries state lets past the identity tier.
+func topicSearchRosterAccepted(entries []testkit.CallerRosterEntry, state testkit.TopicDeploymentState) []testkit.CallerRosterEntry {
+	return slices.DeleteFunc(slices.Clone(entries), func(e testkit.CallerRosterEntry) bool {
+		return e.TopicExpectation(state).Outcome == testkit.TopicRefused
+	})
+}
+
+// startTopicSearchRoster starts the deployment opts describes with the search
+// world seeded, through core, for every owner the entries search as: the
+// usage-only seeds of the other roster rows hold no index to search.
+func startTopicSearchRoster(t *testing.T, start func(testing.TB, testkit.MatrixOptions) *testkit.MatrixDeployment, opts testkit.MatrixOptions, entries []testkit.CallerRosterEntry, state testkit.TopicDeploymentState) *testkit.MatrixDeployment {
+	t.Helper()
+	opts.NoStart = true
+	d := start(t, opts)
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), topicSearchRosterOwners(entries, state)...)
+	d.Start(t)
+	return d
+}
+
+// checkTopicSearchRosterEntry runs the search rows of an accepted entry e
+// against tg in state (II-1, II-2): an accepted bot finds its own Topics'
+// values, an `intent` changing nothing, and admin, wanting an owner, finds
+// the one it names and an owner with no Topics reads as empty.
+func checkTopicSearchRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	c := tg.caller(e)
+	all := testkit.TopicSearchCases[1]
+	req := tsLexical(all.Text)
+	switch e.TopicExpectation(state).Outcome {
+	case testkit.TopicOwner:
+		plain := tsSearch(t, ctx, tg, req, c)
+		tsRequireHits(t, e.Name, plain, false, all.Want)
+		req.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+		if withIntent := tsSearch(t, ctx, tg, req, c); string(withIntent.Output) != string(plain.Output) {
+			t.Errorf("search with an intent: output %q; want the page without one, %q", withIntent.Output, plain.Output)
+		}
+	case testkit.TopicAdmin:
+		tg.refusal(t, ctx, req, c, core.TopicTextOwnerRequired)
+		named := req
+		named.Owner = testkit.TopicOwnerArg(testkit.TopicUsageBotOne.Owner)
+		tsRequireHits(t, "admin naming a bot", tsSearch(t, ctx, tg, named, c), false, all.Want)
+		named.Owner = testkit.TopicOwnerArg(testkit.CallerUnknownPosterID)
+		tsRequireHits(t, "admin naming an owner without Topics", tsSearch(t, ctx, tg, named, c), false, nil)
+	default:
+		t.Fatalf("%s is refused in state %v; the search roster runs accepted entries only", e.Name, state)
+	}
+}
+
+// runTopicSearchRoster runs the accepted entries among entries as parallel
+// subtests, when there are any.
+func runTopicSearchRoster(t *testing.T, tg topicTarget, entries []testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
+	t.Helper()
+	for _, e := range entries {
+		t.Run(e.Name, func(t *testing.T) {
+			t.Parallel()
+			checkTopicSearchRosterEntry(t, tg, e, state)
+		})
+	}
+}
+
+// TestTopicIdentity_SearchRoster (II-1, II-2): every roster entry a state
+// lets past the identity tier searches on both surfaces, in the enforced,
+// disabled and visibility-missing states and in the one-shot-CLI-only config
+// error state, over a world seeded through core. Refusals of search are the
+// rows of TestTopicIdentity_EnforcedRoster and TestTopicIdentity_RosterOtherStates.
+func TestTopicIdentity_SearchRoster(t *testing.T) {
+	t.Parallel()
+	roster := topicFullRoster()
+	t.Run("enforced", func(t *testing.T) {
+		t.Parallel()
+		for _, rg := range testkit.MatrixRosterGroups(roster) {
+			t.Run(rg.Name, func(t *testing.T) {
+				t.Parallel()
+				entries := topicSearchRosterAccepted(rg.Entries, testkit.TopicStateEnforced)
+				d := startTopicSearchRoster(t, testkit.StartVisibilityMatrix, rg.Options(), entries, testkit.TopicStateEnforced)
+				runTopicSearchRoster(t, matrixTopicTarget(d), entries, testkit.TopicStateEnforced)
+			})
+		}
+	})
+	t.Run("disabled", func(t *testing.T) {
+		t.Parallel()
+		listed := slices.DeleteFunc(slices.Clone(roster), func(e testkit.CallerRosterEntry) bool {
+			return e.Poster == testkit.JSONLPosterID(testkit.JSONLHuman) && !e.HumanCaller
+		})
+		vis := topicDisabledVisibility(listed)
+		entries := topicSearchRosterAccepted(listed, testkit.TopicStateDisabled)
+		d := startTopicSearchRoster(t, testkit.StartStatusDeployment, testkit.MatrixOptions{Visibility: &vis}, entries, testkit.TopicStateDisabled)
+		runTopicSearchRoster(t, matrixTopicTarget(d), entries, testkit.TopicStateDisabled)
+	})
+	t.Run("visibility config missing", func(t *testing.T) {
+		t.Parallel()
+		vis := testkit.VisibilityAbsent()
+		entries := topicSearchRosterAccepted(roster, testkit.TopicStateVisibilityMissing)
+		d := startTopicSearchRoster(t, testkit.StartStatusDeployment, testkit.MatrixOptions{Visibility: &vis}, entries, testkit.TopicStateVisibilityMissing)
+		runTopicSearchRoster(t, matrixTopicTarget(d), entries, testkit.TopicStateVisibilityMissing)
+	})
+	t.Run("config error", func(t *testing.T) {
+		t.Parallel()
+		d := startBareConfigErrorTopicDeployment(t)
+		entries := topicSearchRosterAccepted(roster, testkit.TopicStateConfigError)
+		d.SeedTopics(t, testkit.TopicsConfigDefaults(), topicSearchRosterOwners(entries, testkit.TopicStateConfigError)...)
+		runTopicSearchRoster(t, matrixTopicTarget(d), entries, testkit.TopicStateConfigError)
+	})
+}
+
+// TestTopicIdentity_SearchBotsDoNotShareTopics (II-5): bot A holds the search
+// world; bot B, searching with the key of one of A's Topics, gets
+// `found: false` within it and no hit across Topics, and once B holds a Topic
+// of that key it finds only its own value. Bot A's results do not change.
+func TestTopicIdentity_SearchBotsDoNotShareTopics(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d, botA := tsStart(t)
+	tg := matrixTopicTarget(d)
+	botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+	within := testkit.TopicSearchCases[3]
+	acrossReq := tsLexical(within.Text)
+	withinReq := tsIn(acrossReq, within.Key)
+
+	wantA := tsSearch(t, ctx, tg, withinReq, botA)
+	tsRequireHits(t, "bot A within", wantA, true, within.Want)
+
+	for surface, r := range tg.results(t, ctx, withinReq, botB) {
+		if r.Rejected() || r.Search == nil || r.Search.Found == nil || *r.Search.Found || len(r.Search.Results) != 0 || r.NextCursor() != "" {
+			t.Errorf("%s: bot B within A's Topic: rejected %v (%q), page %+v; want found false and an empty page", surface, r.Rejected(), r.ErrorText, r.Search)
+		}
+	}
+	tsRequireHits(t, "bot B across", tsSearch(t, ctx, tg, acrossReq, botB), false, nil)
+
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(within.Key, testkit.TopicAddValueFirst), botB, true, testkit.TopicAddedOutcomes(1))
+	own := []testkit.TopicSearchHit{{DisplayKey: within.Key, Value: testkit.TopicAddValueFirst}}
+	tsRequireHits(t, "bot B within its own Topic", tsSearch(t, ctx, tg, withinReq, botB), true, own)
+	tsRequireHits(t, "bot B across", tsSearch(t, ctx, tg, acrossReq, botB), false, own)
+
+	if after := tsSearch(t, ctx, tg, withinReq, botA); string(after.Output) != string(wantA.Output) {
+		t.Errorf("bot A within after bot B's add: %q; want the page unchanged, %q", after.Output, wantA.Output)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Remove and delete rows (SR-1.1, II-1, II-2, II-5, AD-4, CE-23 to CE-25;
+// Epic 8)
+// ---------------------------------------------------------------------
+//
+// Remove and delete run inside the add roster's rows (checkTopicAddRosterEntry
+// calls checkTopicRemoveDeleteRosterEntry last) so they share its deployments,
+// which never seed usage figures. Each surface gets a Topic key of its own,
+// made with an add, so the two results of one request are byte-comparable; the
+// usage a cycle leaves is compared with the usage before it.
+
+func topicRemoveReq(key string, values ...string) testkit.TopicRequest {
+	return testkit.TopicRequest{Op: testkit.TopicOpRemove, Key: testkit.TopicKeyArg(key), Values: values}
+}
+
+func topicDeleteReq(key string) testkit.TopicRequest {
+	return testkit.TopicRequest{Op: testkit.TopicOpDelete, Key: testkit.TopicKeyArg(key)}
+}
+
+// topicNaming is req naming owner (nil leaves `owner` absent).
+func topicNaming(req testkit.TopicRequest, owner *string) testkit.TopicRequest {
+	req.Owner = owner
+	return req
+}
+
+// eachOn runs mk(surface) on every surface of tg as c and requires the
+// results equivalent.
+func (tg topicTarget) eachOn(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, mk func(surface string) testkit.TopicRequest) map[string]testkit.TopicResult {
+	t.Helper()
+	res := map[string]testkit.TopicResult{}
+	for _, name := range tg.names {
+		res[name] = tg.on(t, ctx, name, mk(name), c)
+	}
+	if err := testkit.CheckTopicEquivalence(res); err != nil {
+		t.Errorf("%s: %v", res[tg.names[0]].Op, err)
+	}
+	return res
+}
+
+// requireRemoveResult fails t unless every result is the accepted remove
+// result found, deleted, outcomes.
+func requireRemoveResult(t *testing.T, res map[string]testkit.TopicResult, found, deleted bool, outcomes []string) {
+	t.Helper()
+	for surface, r := range res {
+		if r.Rejected() || r.Remove == nil || r.Remove.Found != found || r.Remove.Deleted != deleted || !slices.Equal(r.Remove.Outcomes, outcomes) {
+			t.Errorf("%s remove: rejected %v (%q), result %+v; want found %v, deleted %v, outcomes %v", surface, r.Rejected(), r.ErrorText, r.Remove, found, deleted, outcomes)
+		}
+	}
+}
+
+// requireDeleteResult fails t unless every result is the accepted delete
+// result found, values.
+func requireDeleteResult(t *testing.T, res map[string]testkit.TopicResult, found bool, values int64) {
+	t.Helper()
+	for surface, r := range res {
+		if r.Rejected() || r.Delete == nil || r.Delete.Found != found || r.Delete.ValuesRemoved != values {
+			t.Errorf("%s delete: rejected %v (%q), result %+v; want found %v, %d values removed", surface, r.Rejected(), r.ErrorText, r.Delete, found, values)
+		}
+	}
+}
+
+// topicWriteCycle makes a Topic of values on every surface of tg for c
+// (naming owner), removes one value of it, removes it again, then deletes the
+// Topic and deletes it again; and a second Topic is emptied by one remove. It
+// returns once every Topic is gone, so the caller compares the usage.
+func (tg topicTarget) topicWriteCycle(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, owner *string, values []string) {
+	t.Helper()
+	keys := map[string]string{}
+	for _, name := range tg.names {
+		keys[name] = topicAddKey(t)
+	}
+	add := func(surface string) testkit.TopicRequest {
+		return topicNaming(topicAddReq(keys[surface], values...), owner)
+	}
+	requireCreated(t, tg.eachOn(t, ctx, c, add), values)
+
+	rest := int64(len(values) - 1)
+	one := func(surface string) testkit.TopicRequest {
+		return topicNaming(topicRemoveReq(keys[surface], values[0]), owner)
+	}
+	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), true, false, testkit.TopicRemovedOutcomes(1))
+	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), true, false, testkit.TopicNotPresentOutcomes(1))
+	del := func(surface string) testkit.TopicRequest { return topicNaming(topicDeleteReq(keys[surface]), owner) }
+	requireDeleteResult(t, tg.eachOn(t, ctx, c, del), true, rest)
+	requireDeleteResult(t, tg.eachOn(t, ctx, c, del), false, 0)
+	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), false, false, testkit.TopicNotPresentOutcomes(1))
+
+	requireCreated(t, tg.eachOn(t, ctx, c, add), values)
+	all := func(surface string) testkit.TopicRequest {
+		return topicNaming(topicRemoveReq(keys[surface], values...), owner)
+	}
+	requireRemoveResult(t, tg.eachOn(t, ctx, c, all), true, true, testkit.TopicRemovedOutcomes(len(values)))
+}
+
+// checkTopicRemoveDeleteRosterEntry runs entry e's remove and delete rows
+// against tg in state, the add rows' shape: a refused entry gets the one
+// refusal whatever the call holds and changes nothing; an accepted bot writes
+// its own Topics, is refused `owner` and changes nothing by it; admin needs a
+// well-formed `owner` and then writes that owner's Topics.
+func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	c := tg.caller(e)
+	want := e.TopicExpectation(state)
+	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
+	probe := topicFreshOwner(t)
+	values := topicAddValues()
+	key := topicAddKey(t)
+	shapes := func(owner *string) []testkit.TopicRequest {
+		return []testkit.TopicRequest{
+			topicNaming(topicRemoveReq(key, values...), owner),
+			topicNaming(topicRemoveReq(key, ""), owner),
+			topicNaming(topicDeleteReq(key), owner),
+		}
+	}
+	switch want.Outcome {
+	case testkit.TopicRefused:
+		owners := []string{probe, botA, botB}
+		if e.Declares == testkit.RosterDeclaresPoster {
+			owners = append(owners, e.Poster)
+		}
+		before := tg.snapshot(t, ctx, owners...)
+		for _, owner := range []*string{nil, testkit.TopicOwnerArg(probe), testkit.TopicOwnerArg(botA)} {
+			for _, req := range shapes(owner) {
+				tg.refusal(t, ctx, req, c, want.Refusal)
+			}
+		}
+		tg.requireUnchanged(t, ctx, "a refused remove or delete", before)
+	case testkit.TopicOwner:
+		own := want.Owner
+		before := tg.snapshot(t, ctx, own, botA, botB, probe)
+		tg.topicWriteCycle(t, ctx, c, nil, values)
+		for _, o := range []string{own, botA, botB, probe} {
+			if !sameUsage(before[o], tg.usageOf(t, ctx, o)) {
+				t.Errorf("a write cycle by %s left owner %s's usage changed", e.Name, o)
+			}
+		}
+		// Supplying `owner` is admin's alone: the bot's own name, another
+		// bot's and the empty string alike, and the Topic is still there.
+		kept := map[string]string{}
+		for _, name := range tg.names {
+			kept[name] = topicAddKey(t)
+		}
+		requireCreated(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest { return topicAddReq(kept[s], values...) }), values)
+		after := tg.snapshot(t, ctx, own, botB)
+		for _, owner := range []string{own, botB, ""} {
+			for _, req := range shapes(testkit.TopicOwnerArg(owner)) {
+				tg.refusal(t, ctx, req, c, core.RefusalAdminCallerRequired)
+			}
+		}
+		tg.requireUnchanged(t, ctx, "a remove or delete naming an owner", after)
+		requireDeleteResult(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest { return topicDeleteReq(kept[s]) }), true, int64(len(values)))
+	case testkit.TopicAdmin:
+		before := tg.snapshot(t, ctx, botA, botB, probe)
+		// The owner is checked after the values, so the empty-value shape
+		// (shapes[1]) would be refused for its value first.
+		for _, owner := range []*string{nil, testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)} {
+			want := core.TopicTextOwnerRequired
+			if owner != nil {
+				want = core.TopicTextOwnerMalformed
+			}
+			for i, req := range shapes(owner) {
+				if i != 1 {
+					tg.refusal(t, ctx, req, c, want)
+				}
+			}
+		}
+		tg.requireUnchanged(t, ctx, "an admin remove or delete that names no valid owner", before)
+		tg.topicWriteCycle(t, ctx, c, testkit.TopicOwnerArg(probe), values)
+		tg.requireUnchanged(t, ctx, "an admin write cycle", before)
+	}
 }

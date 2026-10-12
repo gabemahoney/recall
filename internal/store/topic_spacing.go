@@ -32,6 +32,12 @@ const TopicBatchSpacing = 150 * time.Millisecond
 // that case. It is the seam beside Clock: Store.sleeper.
 type sleepFunc func(ctx context.Context, d time.Duration) error
 
+// SetTopicSleep installs the wait the batch-spacing runner makes, beside
+// SetClock, so a test outside this package (the clean-up worker's) can fake
+// the 150 ms wait with its fake clock. Nil restores the real timer. Callers
+// must not swap it concurrently with an in-flight Topic batch.
+func (s *Store) SetTopicSleep(f func(ctx context.Context, d time.Duration) error) { s.sleeper = f }
+
 // sleep waits d through the store's sleep seam: a real timer by default.
 // It returns at once, with ctx's error, when ctx is done.
 func (s *Store) sleep(ctx context.Context, d time.Duration) error {

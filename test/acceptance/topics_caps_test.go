@@ -29,12 +29,28 @@ package acceptance
 // list still deliver everything, byte for byte, to the bot and to admin
 // naming it, and the list's usage is the usage read's own answer:
 // TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps (count and storage caps)
-// and TestTopicCaps_ReadsDeliverOverSizeKeysAndValues (the size caps).
+// and TestTopicCaps_ReadsDeliverOverSizeKeysAndValues (the size caps); both
+// also run lexical search over the lowered caps, which finds every value
+// (CE-3, CE-11; Task t2.f43.6i.uz).
+//
+// Remove and delete over the caps (Epic 8, Task t2.f43.6i.3j; PRD CE-2, CE-3,
+// CE-6, CE-10, CE-11, CE-14): neither operation checks a count, storage or
+// size cap, so they work over every lowered cap and free what they remove;
+// only the per-call limit applies to a remove.
+//
+//   - TestTopicCaps_DefaultTopicCapRefusesTheNextTopic also deletes and
+//     removes at the cap and creates a new Topic in each freed slot (CE-2).
+//   - TestTopicCaps_RemoveAndDeleteOverLoweredCaps (CE-3, CE-10) and
+//     TestTopicCaps_RemoveAndDeleteOverSizeCaps (CE-11).
+//   - TestTopicCaps_RemoveOverThePerCallLimitChangesNothing and
+//     TestTopicCaps_RemoveJustUnderThePerCallLimitOnEveryTransport (CE-6).
+//   - TestTopicCapsConcurrent_AddsAndDeletesKeepUsageExact (CE-14).
 //
 // Every test starts its own deployment and calls t.Parallel().
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,6 +132,30 @@ func TestTopicCaps_DefaultTopicCapRefusesTheNextTopic(t *testing.T) {
 	kvWantAdd(t, "new value, display key", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[2], testkit.TopicAddValueSecond)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
 	kvWantAdd(t, "new value, folded key", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(strings.ToUpper(keys[3]), testkit.TopicAddValueSecond)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
 	capWantUsage(t, ctx, d, caps, caps.MaxTopics, caps.MaxTopics+2, bytes+2*int64(len(testkit.TopicAddValueSecond)))
+
+	// Deleting one Topic at the cap frees its slot (CE-2): the next new Topic
+	// is created, and the one after is refused again. keys[2] holds two values.
+	second := testkit.TopicAddValueSecond
+	bytes += 2 * int64(len(second))
+	freed := keys[2]
+	del := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceMCP, topicDeleteReq(freed))
+	if !del.Found || del.ValuesRemoved != 2 {
+		t.Errorf("delete at the cap: %+v; want found with 2 values removed", del)
+	}
+	kvWantGone(t, ctx, d, freed)
+	bytes -= int64(len(freed) + len(value) + len(second))
+	capWantUsage(t, ctx, d, caps, caps.MaxTopics-1, caps.MaxTopics, bytes)
+	extra := testkit.TopicAddKeys(limit + 3)[limit+1:]
+	kvWantAdd(t, "a new Topic after the delete", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(extra[0], value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	bytes += int64(len(extra[0]) + len(value))
+	capWantUsage(t, ctx, d, caps, caps.MaxTopics, caps.MaxTopics+1, bytes)
+	capRefused(t, ctx, d, "the next new Topic after the slot was refilled", topicAddReq(extra[1], value), core.TopicCapTopicsError(caps.MaxTopics, caps.MaxTopics))
+
+	// Removing a Topic's last value deletes it and frees its slot the same way.
+	last := kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, topicRemoveReq(keys[0], value))
+	kvWantRemove(t, "remove the last value at the cap", last, true, true, testkit.TopicOutcomes(core.TopicOutcomeRemoved, 1))
+	kvWantAdd(t, "a new Topic after the last-value remove", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(extra[1], value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capRefused(t, ctx, d, "the next new Topic after the second slot was refilled", topicAddReq(keys[limit], value), core.TopicCapTopicsError(caps.MaxTopics, caps.MaxTopics))
 }
 
 func TestTopicCaps_LoweredTopicCapDeletesNothing(t *testing.T) {
@@ -375,6 +415,10 @@ type capRaceOutcome struct {
 // own deployment.
 const capRaceRounds = 3
 
+// capMixedRaceRounds is capRaceRounds for the add-and-delete race, whose
+// interleavings are the likeliest to expose a usage miscount.
+const capMixedRaceRounds = 10
+
 // capRace runs every request of s at once, alternating Streamable HTTP
 // sessions and CLI processes, and requires each to be a success or the
 // scenario's refusal; then it requires the usage to equal what the successes
@@ -510,6 +554,14 @@ func capRequireListUsage(t *testing.T, ctx context.Context, d *testkit.MatrixDep
 	}
 }
 
+// capRequireSearch requires the lexical search of text, across the bot's
+// Topics, to find exactly want on both surfaces for the reader as makes it.
+func capRequireSearch(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, as func(testkit.TopicRequest) (testkit.TopicRequest, testkit.SurfaceCaller), label, text string, want []testkit.TopicSearchHit) {
+	t.Helper()
+	req, c := as(tsLexical(text))
+	tsRequireHits(t, label, tsSearch(t, ctx, matrixTopicTarget(d), req, c), false, want)
+}
+
 func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
 	t.Parallel()
 	ctx := topicStepCtx(t)
@@ -551,6 +603,17 @@ func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
 			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
 			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), wantList)
 			capRequireListUsage(t, ctx, d, "over lowered counts", listReq, c, want)
+			// Search checks no cap either (CE-3): every value is found, by its
+			// own words and by its Topic's key.
+			var onKey []testkit.TopicSearchHit
+			for _, v := range first {
+				onKey = append(onKey, testkit.TopicSearchHit{DisplayKey: keys[0], Value: v})
+			}
+			capRequireSearch(t, ctx, d, as, "key of the first Topic", keys[0], onKey)
+			capRequireSearch(t, ctx, d, as, "first value", first[0], []testkit.TopicSearchHit{{DisplayKey: keys[0], Value: first[0]}, {DisplayKey: keys[1], Value: first[0]}, {DisplayKey: keys[2], Value: first[0]}})
+			for _, v := range first[1:] {
+				capRequireSearch(t, ctx, d, as, "value "+v, v, []testkit.TopicSearchHit{{DisplayKey: keys[0], Value: v}})
+			}
 		})
 	}
 }
@@ -581,6 +644,278 @@ func TestTopicCaps_ReadsDeliverOverSizeKeysAndValues(t *testing.T) {
 			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
 			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), []string{testkit.TopicListItem(s.Key, nil, 1)})
 			capRequireListUsage(t, ctx, d, "over lowered sizes", listReq, c, want)
+			// Search checks no size cap either (CE-11): the over-size value is
+			// found by its own text and by the over-size key's.
+			hit := []testkit.TopicSearchHit{{DisplayKey: s.Key, Value: s.FirstValue}}
+			capRequireSearch(t, ctx, d, as, "over-size value", s.FirstValue, hit)
+			capRequireSearch(t, ctx, d, as, "over-size key", s.Key, hit)
+		})
+	}
+}
+
+func TestTopicCaps_RemoveAndDeleteOverLoweredCaps(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	keys := testkit.TopicAddKeys(3)
+	first := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[0], first...))
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[1], first[0]))
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[2], first[0]))
+	values := int64(len(first)) + 2
+	bytes := kvKeyBytes(keys) + kvValueBytes(first...) + 2*kvValueBytes(first[0])
+
+	// Every count and storage cap is below what is stored.
+	caps := testkit.TopicsConfigDefaults().
+		With(testkit.TopicsConfigKeyMaxTopics, int64(len(keys)-1)).
+		With(testkit.TopicsConfigKeyMaxValues, values-1).
+		With(testkit.TopicsConfigKeyMaxStorageBytes, bytes-1)
+	capRestart(t, d, caps)
+	capWantUsage(t, ctx, d, caps, int64(len(keys)), values, bytes)
+
+	// A remove of present and absent values, a remove of the last value and
+	// a delete all work, and each frees what it removed.
+	res := kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, topicRemoveReq(keys[0], first[0], topicRuntimeValue(t, testkit.TopicValuePrefixNeverStored), first[2]))
+	kvWantRemove(t, "remove over every lowered cap", res, true, false, []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent, core.TopicOutcomeRemoved})
+	values -= 2
+	bytes -= kvValueBytes(first[0], first[2])
+	capWantUsage(t, ctx, d, caps, int64(len(keys)), values, bytes)
+
+	res = kvRemoveOn(t, ctx, d, testkit.StatusSurfaceMCP, topicRemoveReq(keys[1], first[0]))
+	kvWantRemove(t, "remove the last value over lowered caps", res, true, true, testkit.TopicOutcomes(core.TopicOutcomeRemoved, 1))
+	values--
+	bytes -= int64(len(keys[1])) + kvValueBytes(first[0])
+	capWantUsage(t, ctx, d, caps, int64(len(keys))-1, values, bytes)
+
+	del := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(keys[2]))
+	if !del.Found || del.ValuesRemoved != 1 {
+		t.Errorf("delete over lowered caps: %+v; want found with 1 value removed", del)
+	}
+	values--
+	bytes -= int64(len(keys[2])) + kvValueBytes(first[0])
+	capWantUsage(t, ctx, d, caps, 1, values, bytes)
+	kvWantGone(t, ctx, d, keys[1], keys[2])
+	kvWantList(t, ctx, d, testkit.TopicListItem(keys[0], nil, 1))
+
+	// What is left is still removable, whole.
+	del = kvDeleteOn(t, ctx, d, testkit.StatusSurfaceMCP, topicDeleteReq(keys[0]))
+	if !del.Found || del.ValuesRemoved != 1 {
+		t.Errorf("delete of the last Topic: %+v; want found with 1 value removed", del)
+	}
+	capWantUsage(t, ctx, d, caps, 0, 0, 0)
+}
+
+func TestTopicCaps_RemoveAndDeleteOverSizeCaps(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	s := testkit.TopicSizeScenarioOf()
+	d := kvStart(t, nil)
+	other := testkit.TopicAddKeys(1)[0]
+	kvWantAdd(t, "create under the default caps", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Key, s.FirstValue, s.FitValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 2))
+	kvWantAdd(t, "a second Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(other, s.OverValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capRestart(t, d, s.Caps)
+
+	// A stored value over the lowered value cap is removed by its exact text;
+	// a value over the cap that is not stored is no refusal, only not_present;
+	// a key over the lowered key cap is found and acted on.
+	res := kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, topicRemoveReq(s.Key, s.FirstValue, s.OverValue))
+	kvWantRemove(t, "remove a stored over-cap value", res, true, false, []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent})
+	want := core.TopicUsageResult{
+		TopicsUsed: 2, TopicsLimit: s.Caps.MaxTopics,
+		ValuesUsed: 2, ValuesLimit: s.Caps.MaxValues,
+		BytesUsed: int64(len(s.Key)+len(s.FitValue)) + int64(len(other)+len(s.OverValue)), BytesLimit: s.Caps.MaxStorageBytes,
+	}
+	if got := kvUsage(t, ctx, d); got != want {
+		t.Errorf("usage %+v; want %+v", got, want)
+	}
+	res = kvRemoveOn(t, ctx, d, testkit.StatusSurfaceMCP, topicRemoveReq(other, s.OverValue))
+	kvWantRemove(t, "remove the last over-cap value of an over-cap-valued Topic", res, true, true, testkit.TopicOutcomes(core.TopicOutcomeRemoved, 1))
+
+	// Neither an over-cap key nor an over-cap value is refused where nothing
+	// exists to act on.
+	res = kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, topicRemoveReq(s.OverKey, s.OverValue))
+	kvWantRemove(t, "remove from an absent over-cap key", res, false, false, testkit.TopicOutcomes(core.TopicOutcomeNotPresent, 1))
+	if del := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceMCP, topicDeleteReq(s.OverKey)); del.Found || del.ValuesRemoved != 0 {
+		t.Errorf("delete of an absent over-cap key: %+v; want not found", del)
+	}
+
+	del := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(s.Key))
+	if !del.Found || del.ValuesRemoved != 1 {
+		t.Errorf("delete of the over-cap key: %+v; want found with 1 value removed", del)
+	}
+	kvWantGone(t, ctx, d, s.Key, other)
+	capWantUsage(t, ctx, d, s.Caps, 0, 0, 0)
+}
+
+// capRemoveInputReq is a remove of items from key, read by the CLI from file
+// or standard input and sent over MCP as array elements.
+func capRemoveInputReq(key string, mode testkit.TopicInputMode, items [][]byte) testkit.TopicRequest {
+	req := capInputReq(key, mode, items)
+	req.Op = testkit.TopicOpRemove
+	return req
+}
+
+func TestTopicCaps_RemoveOverThePerCallLimitChangesNothing(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	cases := testkit.TopicAddCallLimitCases()
+	key := testkit.TopicAddKeys(1)[0]
+	stored := cases.Repeated[0]
+	kvWantAdd(t, "store the value the removes name", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, string(stored))), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	usage := kvUsage(t, ctx, d)
+
+	// Over by one byte (duplicates counted) and far over: refused with the
+	// true total on both surfaces, the stored value untouched.
+	capRefused(t, ctx, d, "remove over by one byte, from a file", capRemoveInputReq(key, testkit.TopicInputFile, cases.OverByOne),
+		core.TopicValuesOverCallLimitError(cases.OverByOneTotal))
+	capRefused(t, ctx, d, "remove far over, from standard input", capRemoveInputReq(key, testkit.TopicInputStdin, cases.FarOver),
+		core.TopicValuesOverCallLimitError(cases.FarOverTotal))
+	if got := kvUsage(t, ctx, d); got != usage {
+		t.Errorf("usage %+v after the refused removes; want %+v", got, usage)
+	}
+	kvRequireItems(t, "get after the refused removes", kvChain(t, ctx, d, kvGetReq(key), kvBot(d)), []string{string(stored)})
+
+	// Exactly at the limit with duplicates counted is within it.
+	res := kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, capRemoveInputReq(key, testkit.TopicInputStdin, cases.Repeated))
+	kvWantRemove(t, "remove exactly at the limit", res, true, true, append([]string{core.TopicOutcomeRemoved}, testkit.TopicOutcomes(core.TopicOutcomeNotPresent, len(cases.Repeated)-1)...))
+	kvWantGone(t, ctx, d, key)
+}
+
+func TestTopicCaps_RemoveJustUnderThePerCallLimitOnEveryTransport(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	items := testkit.TopicAddCallLimitCases().EscapeHeavy
+	values := testkit.TopicItemStrings(items)
+	if encoded := testkit.TopicAddEncodedSize(items); encoded <= core.TopicPerCallLimit {
+		t.Fatalf("the escape-heavy values encode to %d bytes; want more than the %d-byte limit so the test shows the limit counts decoded bytes", encoded, core.TopicPerCallLimit)
+	}
+	keys := testkit.TopicAddKeys(4)
+	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareNamedVar(testkit.RosterBotFresh.Poster))
+	want := testkit.TopicOutcomes(core.TopicOutcomeRemoved, len(values))
+	for _, k := range keys {
+		kvWantAdd(t, "store the values under "+k, kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, capInputReq(k, testkit.TopicInputFile, items)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(values)))
+	}
+
+	kvWantRemove(t, "Streamable HTTP", kvRemoveOn(t, ctx, d, testkit.StatusSurfaceMCP, topicRemoveReq(keys[0], values...)), true, true, want)
+
+	op, err := testkit.TopicOperationFor(testkit.TopicOpRemove)
+	if err != nil {
+		t.Fatalf("testkit.TopicOperationFor: %v", err)
+	}
+	raw, err := json.Marshal(map[string]any{"key": keys[1], "values": values})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	bridged := callBridgeRaw(t, ctx, bridge.Session, op, raw)
+	var viaBridge core.TopicRemoveResult
+	if bridged.IsError {
+		t.Fatalf("over the mcp-stdio bridge: refused %q; want a remove result", bridged.ErrorText)
+	}
+	if err := json.Unmarshal(bridged.Output, &viaBridge); err != nil {
+		t.Fatalf("bridge remove result %q: %v", bridged.Output, err)
+	}
+	kvWantRemove(t, "mcp-stdio bridge", viaBridge, true, true, want)
+
+	kvWantRemove(t, "CLI from a file", kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, capRemoveInputReq(keys[2], testkit.TopicInputFile, items)), true, true, want)
+	kvWantRemove(t, "CLI from standard input", kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, capRemoveInputReq(keys[3], testkit.TopicInputStdin, items)), true, true, want)
+
+	// Every remove took all of its Topic's values, so every Topic is gone.
+	kvWantGone(t, ctx, d, keys...)
+	capWantUsage(t, ctx, d, testkit.TopicsConfigDefaults(), 0, 0, 0)
+}
+
+// capMixedRace runs one round of concurrent adds and deletes of one owner's
+// Topics, alternating Streamable HTTP sessions and CLI processes, and then
+// requires the stored data and the usage to agree (CE-14).
+func capMixedRace(t *testing.T) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	bot := kvBot(d)
+	const seeded, fresh = 8, 8
+	keys := testkit.TopicAddKeys(seeded + fresh)
+	seedValues := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
+	for i, k := range keys[:seeded] {
+		kvAddOn(t, ctx, d, capSurface(i), topicAddReq(k, seedValues...))
+	}
+
+	// Each seeded Topic is deleted while a new value is added to the odd
+	// ones; each fresh Topic is added, and every third one is deleted as it
+	// is being added. Either order of an add and a delete is a valid outcome;
+	// no call may be refused.
+	var reqs []testkit.TopicRequest
+	for i, k := range keys[:seeded] {
+		reqs = append(reqs, topicDeleteReq(k))
+		if i%2 == 1 {
+			reqs = append(reqs, topicAddReq(k, testkit.TopicAddValueThird))
+		}
+	}
+	for i, k := range keys[seeded:] {
+		reqs = append(reqs, topicAddReq(k, seedValues...))
+		if i%3 == 0 {
+			reqs = append(reqs, topicDeleteReq(k))
+		}
+	}
+	errs := make([]error, len(reqs))
+	results := make([]testkit.TopicResult, len(reqs))
+	var wg sync.WaitGroup
+	for i, req := range reqs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				results[i], errs[i] = testkit.RunMCPTopic(ctx, d.Serve, req, bot)
+			} else {
+				results[i], errs[i] = testkit.RunCLITopic(ctx, d.CLI, req, bot)
+			}
+		}()
+	}
+	wg.Wait()
+	for i, r := range results {
+		if errs[i] != nil {
+			t.Errorf("call %d (%s): %v", i, reqs[i].Op, errs[i])
+		} else if r.Rejected() {
+			t.Errorf("call %d (%s): refused %q; want a result", i, reqs[i].Op, r.ErrorText)
+		}
+	}
+
+	// All the work is done: nothing outstanding, no orphan rows, and every
+	// owner's counters equal the totals recomputed from the stored data.
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	testkit.CheckTopicConsistency(t, d.StateDir)
+
+	// And the reads agree with the usage: the list's Topics and values are
+	// what usage counts, and each listed Topic's get delivers its values.
+	pages := kvChain(t, ctx, d, testkit.TopicRequest{Op: testkit.TopicOpList}, bot)
+	var topics, values int64
+	for _, p := range pages {
+		for _, row := range p.List.Results {
+			topics++
+			values += row.Values
+			got := kvChain(t, ctx, d, kvGetReq(row.DisplayKey), bot)
+			if n := int64(len(testkit.TopicChainItems(got))); n != row.Values {
+				t.Errorf("get of %q delivers %d values; the list says %d", row.DisplayKey, n, row.Values)
+			}
+		}
+	}
+	usage := kvUsage(t, ctx, d)
+	if usage.TopicsUsed != topics || usage.ValuesUsed != values {
+		t.Errorf("usage %d Topics and %d values; the list holds %d and %d", usage.TopicsUsed, usage.ValuesUsed, topics, values)
+	}
+	// The seeded even Topics were deleted and nothing re-added them.
+	for i := 0; i < seeded; i += 2 {
+		kvWantGone(t, ctx, d, keys[i])
+	}
+}
+
+func TestTopicCapsConcurrent_AddsAndDeletesKeepUsageExact(t *testing.T) {
+	t.Parallel()
+	for round := range capMixedRaceRounds {
+		t.Run("round "+strconv.Itoa(round), func(t *testing.T) {
+			t.Parallel()
+			capMixedRace(t)
 		})
 	}
 }

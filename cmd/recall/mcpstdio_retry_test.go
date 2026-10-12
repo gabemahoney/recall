@@ -2,9 +2,10 @@ package main
 
 // Scope: what the `recall mcp-stdio` bridge does when its upstream dies in
 // the middle of a tools/call (upstream.callTool). A Topic write
-// (mcp.IsTopicWriteTool: recall_topic_add) is forwarded exactly once and
+// (mcp.IsTopicWriteTool: recall_topic_add, recall_topic_remove and
+// recall_topic_delete) is forwarded exactly once and
 // returns the upstream-unavailable tool error, and the dropped session is
-// redialled for the next call; a read, recall_topic_usage included, is
+// redialled for the next call; a read, recall_topic_usage and the Topic search included, is
 // retried once on a fresh session and is served. The no-attached-session
 // and closed-session cases are mcpstdio_test.go's.
 
@@ -21,15 +22,36 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/testkit"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const (
-	retryTopicAddTool   = "recall_topic_add"
-	retryTopicUsageTool = "recall_topic_usage"
-)
+const retryTopicUsageTool = "recall_topic_usage"
+
+// retryTopicSearchTool is the Topic search tool's MCP name, from testkit's
+// table: a read, so the bridge keeps its retry.
+func retryTopicSearchTool() string {
+	for _, op := range testkit.TopicOperations {
+		if op.Op == testkit.TopicOpSearch {
+			return op.Tool
+		}
+	}
+	return ""
+}
+
+// retryTopicWriteTools are the Topic writes' MCP names, from testkit's table.
+func retryTopicWriteTools() []string {
+	var names []string
+	for _, op := range testkit.TopicOperations {
+		switch op.Op {
+		case testkit.TopicOpAdd, testkit.TopicOpRemove, testkit.TopicOpDelete:
+			names = append(names, op.Tool)
+		}
+	}
+	return names
+}
 
 // dyingUpstream is a loopback MCP server whose connection can be cut in the
 // middle of a tools/call, as a dying serve process would cut it. It counts
@@ -49,7 +71,7 @@ func startDyingUpstream(t *testing.T) *dyingUpstream {
 	d := &dyingUpstream{kill: map[string]int{}, calls: map[string]int{}}
 	server := sdk.NewServer(&sdk.Implementation{Name: "dying-upstream", Version: "1"}, nil)
 	anyArgs := &jsonschema.Schema{Type: "object"}
-	for _, name := range []string{fakeResidentTool, retryTopicAddTool, retryTopicUsageTool} {
+	for _, name := range append([]string{fakeResidentTool, retryTopicUsageTool, retryTopicSearchTool()}, retryTopicWriteTools()...) {
 		server.AddTool(&sdk.Tool{Name: name, InputSchema: anyArgs}, func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 			return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: generationText(1)}}}, nil
 		})
@@ -163,46 +185,56 @@ func attachedUpstream(t *testing.T, d *dyingUpstream) (*upstream, context.Contex
 }
 
 // TestMCPStdio_TopicWriteNotRetriedAfterUpstreamDies: the upstream cuts the
-// connection in the middle of a recall_topic_add. The add reaches it exactly
-// once and the caller gets the unavailable tool error; the dropped session
-// is replaced for the next call.
+// connection in the middle of a Topic write (add, remove or delete). The write
+// reaches it exactly once and the caller gets the unavailable tool error; the
+// dropped session is replaced for the next call.
 func TestMCPStdio_TopicWriteNotRetriedAfterUpstreamDies(t *testing.T) {
-	d := startDyingUpstream(t)
-	up, ctx := attachedUpstream(t, d)
-	initsBefore := d.initializes()
-	d.armKill(retryTopicAddTool)
-
-	res := callOnce(t, up, ctx, retryTopicAddTool)
-	assertUnavailable(t, res, d.port)
-	if got := d.callsOf(retryTopicAddTool); got != 1 {
-		t.Fatalf("the upstream received %d recall_topic_add calls; want exactly 1 (a Topic write is never retried)", got)
+	if got := len(retryTopicWriteTools()); got != 3 {
+		t.Fatalf("test-setup: %d Topic write tools in testkit's table, want 3", got)
 	}
+	for _, tool := range retryTopicWriteTools() {
+		t.Run(tool, func(t *testing.T) {
+			d := startDyingUpstream(t)
+			up, ctx := attachedUpstream(t, d)
+			initsBefore := d.initializes()
+			d.armKill(tool)
 
-	// The next add redials and is served; it is a second add by the caller's
-	// own choice, not a retry.
-	deadline := time.Now().Add(bridgeWaitDeadline)
-	for {
-		res = callOnce(t, up, ctx, retryTopicAddTool)
-		if !res.IsError {
-			assertServedBy(t, res, 1)
-			break
-		}
-		assertUnavailable(t, res, d.port)
-		if time.Now().After(deadline) {
-			t.Fatalf("no add was served within %s of the upstream dying", bridgeWaitDeadline)
-		}
-		time.Sleep(bridgeWaitPoll)
-	}
-	if got := d.initializes(); got <= initsBefore {
-		t.Errorf("the upstream saw %d initializes, %d before the failure; want a new session after it", got, initsBefore)
+			res := callOnce(t, up, ctx, tool)
+			assertUnavailable(t, res, d.port)
+			if got := d.callsOf(tool); got != 1 {
+				t.Fatalf("the upstream received %d %s calls; want exactly 1 (a Topic write is never retried)", got, tool)
+			}
+
+			// The next call redials and is served; it is a second write by the
+			// caller's own choice, not a retry.
+			deadline := time.Now().Add(bridgeWaitDeadline)
+			for {
+				res = callOnce(t, up, ctx, tool)
+				if !res.IsError {
+					assertServedBy(t, res, 1)
+					break
+				}
+				assertUnavailable(t, res, d.port)
+				if time.Now().After(deadline) {
+					t.Fatalf("no %s was served within %s of the upstream dying", tool, bridgeWaitDeadline)
+				}
+				time.Sleep(bridgeWaitPoll)
+			}
+			if got := d.initializes(); got <= initsBefore {
+				t.Errorf("the upstream saw %d initializes, %d before the failure; want a new session after it", got, initsBefore)
+			}
+		})
 	}
 }
 
 // TestMCPStdio_ReadRetriedOnceAfterUpstreamDies: a read cut mid-call is
 // retried once on a fresh session and the caller gets the answer.
-// recall_topic_usage is a read, so it keeps the retry.
+// recall_topic_usage and the Topic search are reads, so they keep the retry.
 func TestMCPStdio_ReadRetriedOnceAfterUpstreamDies(t *testing.T) {
-	for _, tool := range []string{fakeResidentTool, retryTopicUsageTool} {
+	if retryTopicSearchTool() == "" {
+		t.Fatal("test-setup: testkit's table has no search tool")
+	}
+	for _, tool := range []string{fakeResidentTool, retryTopicUsageTool, retryTopicSearchTool()} {
 		t.Run(tool, func(t *testing.T) {
 			d := startDyingUpstream(t)
 			up, ctx := attachedUpstream(t, d)

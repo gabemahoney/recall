@@ -44,7 +44,7 @@ package core_test
 //     exactly, so an unused poster filter adds nothing to the wire;
 //   - no payload carries visibility or caller data (SR-12.5): the wire
 //     keys of every payload are a closed set;
-//   - the Topic cursors (topic_get, topic_list, topic_owners; SR-9.2,
+//   - the Topic cursors (topic_get, topic_list, topic_owners, topic_search; SR-9.2,
 //     SR-9.3, SR-9.4): the one place a payload carries caller identity,
 //     the TopicCursorBinding (an owner's identity, or the admin marker, a
 //     flag that holds no secret, with the target on a single-owner
@@ -57,11 +57,18 @@ package core_test
 //     count equal to max_total, which a Topic cursor accepts and a
 //     message cursor does not; and the closed wire-key set of each
 //     binding form. Exempt from the rule above that no payload carries
-//     caller data: the exception is the binding and nothing else.
+//     caller data: the exception is the binding and nothing else. The
+//     search payload adds its scope, frozen query (mode and text) and
+//     last (score, key, position), the score carried bit-exact; its
+//     search-only invalid payloads (scope, mode, blank and
+//     over-bound text, a score that is not a number) are rejected at the
+//     decoder and through core's search (the one invalid-cursor error),
+//     and who may continue a search chain is pinned through core's search
+//     (TestCursorCodec_TopicSearchBinding).
 //
 // Not here: how a Topic cursor's binding and causes render through the
 // get, list and owners operations (topics_errors_test.go), which caller
-// may present which cursor (topics_errors_test.go and the acceptance
+// may present which cursor for those operations (topics_errors_test.go and the acceptance
 // suites), cross-operation rejection through the CLI and MCP surfaces
 // (the surface binding and acceptance tests), poster-list,
 // poster-lookup and membership-read chains through their core entry
@@ -743,6 +750,12 @@ func runCursorChild(token, op string) {
 			decoded = p
 			res.Reencoded, err = core.EncodeTopicOwnersCursor(p)
 		}
+	case "topic_search":
+		var p *core.TopicSearchCursor
+		if p, err = core.DecodeTopicSearchCursor(token); err == nil {
+			decoded = p
+			res.Reencoded, err = core.EncodeTopicSearchCursor(p)
+		}
 	default:
 		err = errors.New("unknown child op " + op)
 	}
@@ -923,6 +936,15 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 		cases = append(cases, freshCase{name: "topic owners/" + tc.name, op: "topic_owners", token: tok,
 			check: func(t *testing.T, res cursorChildResult) { topicCursorAssertFresh(t, res, in) }})
 	}
+	for _, tc := range topicCursorSearchCases() {
+		in := tc.in
+		tok, err := core.EncodeTopicSearchCursor(in)
+		if err != nil {
+			t.Fatalf("EncodeTopicSearchCursor(%s): %v", tc.name, err)
+		}
+		cases = append(cases, freshCase{name: "topic search/" + tc.name, op: "topic_search", token: tok,
+			check: func(t *testing.T, res cursorChildResult) { topicCursorAssertFresh(t, res, in) }})
+	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -980,6 +1002,7 @@ func TestCursorCodec_NilPayloadEncodeErrs(t *testing.T) {
 		"topic get":    func() (string, error) { return core.EncodeTopicGetCursor(nil) },
 		"topic list":   func() (string, error) { return core.EncodeTopicListCursor(nil) },
 		"topic owners": func() (string, error) { return core.EncodeTopicOwnersCursor(nil) },
+		"topic search": func() (string, error) { return core.EncodeTopicSearchCursor(nil) },
 	}
 	for name, enc := range encoders {
 		t.Run(name, func(t *testing.T) {
@@ -1065,6 +1088,13 @@ func cursorDecoders() []cursorDecoder {
 		}},
 		{"topic_owners", func(tok string) (any, error) {
 			p, err := core.DecodeTopicOwnersCursor(tok)
+			if p == nil {
+				return nil, err
+			}
+			return p, err
+		}},
+		{"topic_search", func(tok string) (any, error) {
+			p, err := core.DecodeTopicSearchCursor(tok)
 			if p == nil {
 				return nil, err
 			}
@@ -1855,7 +1885,7 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 
 // topicCursorOps are the Topic operation tags, in the order the tables
 // below run them.
-var topicCursorOps = []string{"topic_get", "topic_list", "topic_owners"}
+var topicCursorOps = []string{"topic_get", "topic_list", "topic_owners", "topic_search"}
 
 // The three binding forms a Topic cursor takes: an owner's own identity,
 // admin's marker with the target it named (get and list), and admin's
@@ -1944,6 +1974,69 @@ func topicCursorOwnersCases() []struct {
 	}
 }
 
+// topicCursorSampleSearch is a valid search payload: one Topic, a lexical
+// query, and a last score no decimal rendering at fewer than 17 digits keeps.
+func topicCursorSampleSearch(b core.TopicCursorBinding) *core.TopicSearchCursor {
+	return &core.TopicSearchCursor{
+		TopicCursorBinding: b, TopicNumber: 3, Mode: core.TopicSearchModeLexical,
+		Text: testkit.TopicSearchWordA + " " + testkit.TopicSearchWordB,
+		K:    7, MaxTotal: 40, Delivered: 14,
+		LastScoreBits: math.Float64bits(1.0 / 3.0), LastKey: testkit.TopicReadOrderKeys[1].Folded, LastPosition: 5,
+	}
+}
+
+// topicCursorSearchCases are the search payloads the round trip carries:
+// both scopes, every binding form, multi-byte text and key, every mode,
+// text over the embedding bound under lexical, and last scores a decimal
+// rendering would alter (the sum of 0.1 and 0.2, the smallest denormal, the
+// largest finite, the negative zero) compared by bits.
+func topicCursorSearchCases() []struct {
+	name string
+	in   *core.TopicSearchCursor
+} {
+	with := func(b core.TopicCursorBinding, mutate func(p *core.TopicSearchCursor)) *core.TopicSearchCursor {
+		p := topicCursorSampleSearch(b)
+		mutate(p)
+		return p
+	}
+	bits := func(f float64) func(p *core.TopicSearchCursor) {
+		return func(p *core.TopicSearchCursor) { p.LastScoreBits = math.Float64bits(f) }
+	}
+	return []struct {
+		name string
+		in   *core.TopicSearchCursor
+	}{
+		{"owner binding, one Topic, every field set", topicCursorSampleSearch(topicCursorOwnerBinding())},
+		{"admin marker with the target, one Topic", topicCursorSampleSearch(topicCursorAdminTargetBinding())},
+		{"owner binding, every Topic", with(topicCursorOwnerBinding(), func(p *core.TopicSearchCursor) { p.AllTopics, p.TopicNumber = true, 0 })},
+		{"admin marker with the target, every Topic", with(topicCursorAdminTargetBinding(), func(p *core.TopicSearchCursor) { p.AllTopics, p.TopicNumber = true, 0 })},
+		{"multi-byte text and last key", with(topicCursorOwnerBinding(), func(p *core.TopicSearchCursor) {
+			p.Text = testkit.TopicKeyAccented + " " + testkit.TopicKeySharpS
+			p.LastKey = testkit.TopicReadOrderKeys[3].Folded
+		})},
+		{"hybrid mode", with(topicCursorOwnerBinding(), func(p *core.TopicSearchCursor) { p.Mode = core.TopicSearchModeHybrid })},
+		{"semantic mode", with(topicCursorOwnerBinding(), func(p *core.TopicSearchCursor) { p.Mode = core.TopicSearchModeSemantic })},
+		{"semantic text of exactly the embedding bound", with(topicCursorOwnerBinding(), func(p *core.TopicSearchCursor) {
+			p.Mode, p.Text = core.TopicSearchModeSemantic, strings.Repeat("a", core.TopicEmbeddingBound)
+		})},
+		{"lexical text over the embedding bound", with(topicCursorOwnerBinding(), func(p *core.TopicSearchCursor) {
+			p.Text = strings.Repeat(testkit.TopicSearchWordA+" ", core.TopicEmbeddingBound/len(testkit.TopicSearchWordA))
+		})},
+		{"score of 0.1 plus 0.2", with(topicCursorOwnerBinding(), bits(0.1+0.2))},
+		{"score of the smallest denormal", with(topicCursorOwnerBinding(), bits(math.SmallestNonzeroFloat64))},
+		{"score of the largest finite number", with(topicCursorOwnerBinding(), bits(math.MaxFloat64))},
+		{"score of negative zero", with(topicCursorOwnerBinding(), bits(math.Copysign(0, -1)))},
+		{"score of a negative number", with(topicCursorOwnerBinding(), bits(-2.718281828459045))},
+		{"budget and Topic number at the largest signed 64-bit integer", with(topicCursorAdminTargetBinding(), func(p *core.TopicSearchCursor) {
+			p.TopicNumber, p.K, p.MaxTotal, p.Delivered, p.LastPosition = math.MaxInt64, core.MaxK, math.MaxInt64, math.MaxInt64-1, math.MaxInt64
+		})},
+		{"delivered equal to max_total", with(topicCursorAdminTargetBinding(), func(p *core.TopicSearchCursor) { p.MaxTotal, p.Delivered = 5, 5 })},
+		{"k 1, budget 1, delivered 0, position 0", with(topicCursorOwnerBinding(), func(p *core.TopicSearchCursor) {
+			p.K, p.MaxTotal, p.Delivered, p.LastPosition = 1, 1, 0, 0
+		})},
+	}
+}
+
 // topicCursorAssertFresh checks a fresh child's decode of in.
 func topicCursorAssertFresh[P any](t *testing.T, res cursorChildResult, in *P) {
 	t.Helper()
@@ -1992,6 +2085,22 @@ func TestCursorCodec_TopicRoundTripFieldIdentity(t *testing.T) {
 			topicCursorRoundTrip(t, tc.in, core.EncodeTopicOwnersCursor, core.DecodeTopicOwnersCursor)
 		})
 	}
+	for _, tc := range topicCursorSearchCases() {
+		t.Run("topic search/"+tc.name, func(t *testing.T) {
+			topicCursorRoundTrip(t, tc.in, core.EncodeTopicSearchCursor, core.DecodeTopicSearchCursor)
+			tok, err := core.EncodeTopicSearchCursor(tc.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := core.DecodeTopicSearchCursor(tok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Float64bits(got.LastScore()) != tc.in.LastScoreBits {
+				t.Errorf("last score bits %#x, want %#x", math.Float64bits(got.LastScore()), tc.in.LastScoreBits)
+			}
+		})
+	}
 }
 
 // topicCursorSampleTokens mints one token per Topic tag, plus, for each, the
@@ -1999,6 +2108,11 @@ func TestCursorCodec_TopicRoundTripFieldIdentity(t *testing.T) {
 func topicCursorSampleTokens(t *testing.T) map[string]string {
 	t.Helper()
 	get, list, owners := topicCursorSampleGet(topicCursorOwnerBinding()), topicCursorSampleList(topicCursorOwnerBinding()), topicCursorSampleOwners()
+	search := topicCursorSampleSearch(topicCursorOwnerBinding())
+	searchTok, err := core.EncodeTopicSearchCursor(search)
+	if err != nil {
+		t.Fatalf("EncodeTopicSearchCursor: %v", err)
+	}
 	getTok, err := core.EncodeTopicGetCursor(get)
 	if err != nil {
 		t.Fatalf("EncodeTopicGetCursor: %v", err)
@@ -2024,12 +2138,18 @@ func topicCursorSampleTokens(t *testing.T) map[string]string {
 		Op string
 		core.TopicOwnersCursor
 	}
+	type taggedSearch struct {
+		Op string
+		core.TopicSearchCursor
+	}
 	return map[string]string{
-		"topic_get": getTok, "topic_list": listTok, "topic_owners": ownersTok,
+		"topic_get": getTok, "topic_list": listTok, "topic_owners": ownersTok, "topic_search": searchTok,
 		"topic_get_untagged": cursorV1Token(t, get), "topic_list_untagged": cursorV1Token(t, list), "topic_owners_untagged": cursorV1Token(t, owners),
-		"topic_get_unowned":    cursorV1Token(t, taggedGet{Op: unownedOp, TopicGetCursor: *get}),
-		"topic_list_unowned":   cursorV1Token(t, taggedList{Op: unownedOp, TopicListCursor: *list}),
-		"topic_owners_unowned": cursorV1Token(t, taggedOwners{Op: unownedOp, TopicOwnersCursor: *owners}),
+		"topic_search_untagged": cursorV1Token(t, search),
+		"topic_get_unowned":     cursorV1Token(t, taggedGet{Op: unownedOp, TopicGetCursor: *get}),
+		"topic_list_unowned":    cursorV1Token(t, taggedList{Op: unownedOp, TopicListCursor: *list}),
+		"topic_owners_unowned":  cursorV1Token(t, taggedOwners{Op: unownedOp, TopicOwnersCursor: *owners}),
+		"topic_search_unowned":  cursorV1Token(t, taggedSearch{Op: unownedOp, TopicSearchCursor: *search}),
 	}
 }
 
@@ -2069,6 +2189,15 @@ func topicCursorWireCases(t *testing.T) []topicCursorWireCase {
 	add("topic-list payload, admin binding", body(tok, err), core.CursorOpTopicList, "Admin", "AfterKey", "Delivered", "K", "MaxTotal", "Op", "Target")
 	tok, err = core.EncodeTopicOwnersCursor(topicCursorSampleOwners())
 	add("topic-owners payload", body(tok, err), core.CursorOpTopicOwners, "Admin", "AfterOwner", "Delivered", "K", "MaxTotal", "Op")
+	// No search key is an internal row ID, value number, internal owner
+	// number, key version, stage, phase number or global counter: the Topic
+	// is its owner-local number, the position is the value's own.
+	tok, err = core.EncodeTopicSearchCursor(topicCursorSampleSearch(topicCursorOwnerBinding()))
+	add("topic-search payload, owner binding", body(tok, err), core.CursorOpTopicSearch,
+		"AllTopics", "Delivered", "K", "LastKey", "LastPosition", "LastScoreBits", "MaxTotal", "Mode", "Op", "Owner", "Text", "TopicNumber")
+	tok, err = core.EncodeTopicSearchCursor(topicCursorSampleSearch(topicCursorAdminTargetBinding()))
+	add("topic-search payload, admin binding", body(tok, err), core.CursorOpTopicSearch,
+		"Admin", "AllTopics", "Delivered", "K", "LastKey", "LastPosition", "LastScoreBits", "MaxTotal", "Mode", "Op", "Target", "Text", "TopicNumber")
 	return cases
 }
 
@@ -2094,8 +2223,8 @@ func TestCursorCodec_TopicAdminMarkerIsAFlag(t *testing.T) {
 			t.Errorf("%s: an admin payload also carries an owner", tc.name)
 		}
 	}
-	if admin != 3 {
-		t.Errorf("%d admin-marked payloads checked, want 3", admin)
+	if admin != 4 {
+		t.Errorf("%d admin-marked payloads checked, want 4", admin)
 	}
 }
 
@@ -2139,23 +2268,36 @@ func topicCursorMinters() map[string]topicCursorMint {
 			}
 			return tok
 		},
+		"topic_search": func(t *testing.T, mutate func(topicCursorFields)) string {
+			p := topicCursorSampleSearch(topicCursorOwnerBinding())
+			mutate(topicCursorSearchFields(p))
+			tok, err := core.EncodeTopicSearchCursor(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		},
 	}
 }
 
-// TestCursorCodec_TopicInvalidPayloadRejected pins that each Topic entry
-// point rejects a correctly tagged payload no page could have issued as a
-// malformed cursor (not an operation mismatch): k outside 1..MaxK, a budget
-// below 1, a delivered count outside 0..max_total (one above it included), a
-// missing last key, a negative position and a binding that does not fit.
-// Delivered equal to max_total is accepted (the round-trip tables).
-func TestCursorCodec_TopicInvalidPayloadRejected(t *testing.T) {
+func topicCursorSearchFields(p *core.TopicSearchCursor) topicCursorFields {
+	return topicCursorFields{&p.TopicCursorBinding, &p.K, &p.MaxTotal, &p.Delivered}
+}
+
+// topicCursorInvalidCase is one mutation of the fields every Topic payload
+// shares that no page could have issued.
+type topicCursorInvalidCase struct {
+	name string
+	// ops limits the case to those operations; empty means all four.
+	ops    []string
+	mutate func(f topicCursorFields)
+}
+
+// topicCursorSharedInvalidCases are the shared-field mutations every Topic
+// entry point rejects (the binding rows name the operations they apply to).
+func topicCursorSharedInvalidCases() []topicCursorInvalidCase {
 	other := testkit.JSONLPosterID(testkit.JSONLBotTwo)
-	cases := []struct {
-		name string
-		// ops limits the case to those operations; empty means all three.
-		ops    []string
-		mutate func(f topicCursorFields)
-	}{
+	return []topicCursorInvalidCase{
 		{"k zero", nil, func(f topicCursorFields) { *f.k = 0 }},
 		{"k negative", nil, func(f topicCursorFields) { *f.k = -1 }},
 		{"k above MaxK", nil, func(f topicCursorFields) { *f.k = core.MaxK + 1 }},
@@ -2167,13 +2309,13 @@ func TestCursorCodec_TopicInvalidPayloadRejected(t *testing.T) {
 		{"owner and admin marker", nil, func(f topicCursorFields) {
 			*f.binding = core.TopicCursorBinding{Owner: other, Admin: true, Target: other}
 		}},
-		{"owner with a target", []string{"topic_get", "topic_list"}, func(f topicCursorFields) {
+		{"owner with a target", []string{"topic_get", "topic_list", "topic_search"}, func(f topicCursorFields) {
 			*f.binding = core.TopicCursorBinding{Owner: other, Target: other}
 		}},
-		{"admin marker with no target", []string{"topic_get", "topic_list"}, func(f topicCursorFields) {
+		{"admin marker with no target", []string{"topic_get", "topic_list", "topic_search"}, func(f topicCursorFields) {
 			*f.binding = topicCursorAdminBinding()
 		}},
-		{"admin marker with a malformed target", []string{"topic_get", "topic_list"}, func(f topicCursorFields) {
+		{"admin marker with a malformed target", []string{"topic_get", "topic_list", "topic_search"}, func(f topicCursorFields) {
 			*f.binding = core.TopicCursorBinding{Admin: true, Target: "no-separator"}
 		}},
 		{"owner binding on owners, which is admin only", []string{"topic_owners"}, func(f topicCursorFields) {
@@ -2183,6 +2325,17 @@ func TestCursorCodec_TopicInvalidPayloadRejected(t *testing.T) {
 			*f.binding = topicCursorAdminTargetBinding()
 		}},
 	}
+}
+
+// TestCursorCodec_TopicInvalidPayloadRejected pins that each Topic entry
+// point rejects a correctly tagged payload no page could have issued as a
+// malformed cursor (not an operation mismatch): k outside 1..MaxK, a budget
+// below 1, a delivered count outside 0..max_total (one above it included), a
+// missing last key, a negative position and a binding that does not fit.
+// Delivered equal to max_total is accepted (the round-trip tables). The
+// search-only fields are TestCursorCodec_TopicSearchInvalidPayloadRejected's.
+func TestCursorCodec_TopicInvalidPayloadRejected(t *testing.T) {
+	cases := topicCursorSharedInvalidCases()
 	decoders := map[string]func(string) (any, error){}
 	for _, d := range cursorDecoders() {
 		decoders[d.op] = d.decode
@@ -2262,6 +2415,10 @@ func TestCursorCodec_TopicCursorCarriesAdminMarker(t *testing.T) {
 	}
 	getAdmin, _ := core.EncodeTopicGetCursor(topicCursorSampleGet(topicCursorAdminTargetBinding()))
 	listAdmin, _ := core.EncodeTopicListCursor(topicCursorSampleList(topicCursorAdminTargetBinding()))
+	searchAdmin, _ := core.EncodeTopicSearchCursor(topicCursorSampleSearch(topicCursorAdminTargetBinding()))
+	badScore := topicCursorSampleSearch(topicCursorAdminTargetBinding())
+	badScore.LastScoreBits = math.Float64bits(math.NaN())
+	searchAdminBadScore, _ := core.EncodeTopicSearchCursor(badScore)
 	cases := []struct {
 		name, token string
 		want        bool
@@ -2269,6 +2426,9 @@ func TestCursorCodec_TopicCursorCarriesAdminMarker(t *testing.T) {
 		{"get cursor of admin", getAdmin, true},
 		{"list cursor of admin", listAdmin, true},
 		{"owners cursor", toks["topic_owners"], true},
+		{"search cursor of admin", searchAdmin, true},
+		{"search cursor of an owner", toks["topic_search"], false},
+		{"search cursor of admin with a score that is not a number", searchAdminBadScore, false},
 		{"get cursor of an owner", toks["topic_get"], false},
 		{"list cursor of an owner", toks["topic_list"], false},
 		{"admin marker with a malformed target", malformedAdmin, false},
@@ -2285,5 +2445,210 @@ func TestCursorCodec_TopicCursorCarriesAdminMarker(t *testing.T) {
 				t.Errorf("TopicCursorCarriesAdminMarker = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// searchInvalidCaseCU is one mutation of a search payload only the search
+// entry point can refuse: its scope, mode, text, last score, last key and
+// position.
+type searchInvalidCaseCU struct {
+	name   string
+	mutate func(p *core.TopicSearchCursor)
+}
+
+func searchInvalidCasesCU() []searchInvalidCaseCU {
+	over := strings.Repeat("a", core.TopicEmbeddingBound+1)
+	nonFinite := func(f float64) func(p *core.TopicSearchCursor) {
+		return func(p *core.TopicSearchCursor) { p.LastScoreBits = math.Float64bits(f) }
+	}
+	cases := []searchInvalidCaseCU{
+		{"blank text, empty", func(p *core.TopicSearchCursor) { p.Text = "" }},
+		{"blank text, whitespace only", func(p *core.TopicSearchCursor) { p.Text = testkit.TopicSearchTextBlank }},
+		{"semantic text over the embedding bound", func(p *core.TopicSearchCursor) {
+			p.Mode, p.Text = core.TopicSearchModeSemantic, over
+		}},
+		{"hybrid text over the embedding bound", func(p *core.TopicSearchCursor) {
+			p.Mode, p.Text = core.TopicSearchModeHybrid, over
+		}},
+		{"every Topic with a Topic number", func(p *core.TopicSearchCursor) { p.AllTopics, p.TopicNumber = true, 3 }},
+		{"one Topic with Topic number 0", func(p *core.TopicSearchCursor) { p.AllTopics, p.TopicNumber = false, 0 }},
+		{"negative Topic number", func(p *core.TopicSearchCursor) { p.AllTopics, p.TopicNumber = false, -1 }},
+		{"negative position", func(p *core.TopicSearchCursor) { p.LastPosition = -1 }},
+		{"score NaN", nonFinite(math.NaN())},
+		{"score positive infinity", nonFinite(math.Inf(1))},
+		{"score negative infinity", nonFinite(math.Inf(-1))},
+		{"empty last key", func(p *core.TopicSearchCursor) { p.LastKey = "" }},
+	}
+	for _, m := range testkit.TopicSearchBadModes {
+		cases = append(cases, searchInvalidCaseCU{"mode: " + m.Name, func(p *core.TopicSearchCursor) { p.Mode = m.Mode }})
+	}
+	return cases
+}
+
+// TestCursorCodec_TopicSearchInvalidPayloadRejected pins that the search
+// decode entry point rejects, as one malformed cursor (never an operation
+// mismatch), the payloads only a search could get wrong: a scope that is
+// neither every Topic with number 0 nor one Topic with a number of at least
+// 1, a mode that is not a Topic search mode, blank text, semantic or hybrid
+// text over the embedding bound, a last score that is not a finite number, an
+// empty last key and a negative position. The shared fields are
+// TestCursorCodec_TopicInvalidPayloadRejected's. Text that is not valid UTF-8
+// is not here: JSON decoding turns such bytes into U+FFFD before the check
+// sees them, so no token reaches it (reported to the Engineer).
+func TestCursorCodec_TopicSearchInvalidPayloadRejected(t *testing.T) {
+	mint := func(mutate func(p *core.TopicSearchCursor)) string {
+		p := topicCursorSampleSearch(topicCursorOwnerBinding())
+		mutate(p)
+		tok, err := core.EncodeTopicSearchCursor(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	check := func(t *testing.T, tok string) {
+		t.Helper()
+		p, err := core.DecodeTopicSearchCursor(tok)
+		if p != nil {
+			t.Errorf("payload returned for an invalid cursor: %+v", p)
+		}
+		var payload any
+		if p != nil {
+			payload = p
+		}
+		assertCursorDecodeError(t, payload, err, core.CursorErrMalformed)
+		if errors.Is(err, core.ErrCursorOperation) {
+			t.Errorf("an invalid payload must not read as an operation mismatch: %v", err)
+		}
+	}
+	for _, tc := range searchInvalidCasesCU() {
+		t.Run(tc.name, func(t *testing.T) { check(t, mint(tc.mutate)) })
+	}
+}
+
+// TestCursorCodec_TopicSearchAcceptsASpentBudget pins that the search decode
+// accepts a delivered count equal to max_total (the chain's last page, not an
+// error), for an owner's cursor and admin's, byte for byte through a
+// re-encode. A real chain's cursor is decoded, set to the spent budget and
+// re-encoded; the empty final page it earns is test ..._SpentBudgetCursor's.
+func TestCursorCodec_TopicSearchAcceptsASpentBudget(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, who := range []string{"bot", "admin"} {
+		t.Run(who, func(t *testing.T) {
+			tok := searchCursorTE(t, e, who, func(c *core.TopicSearchCursor) { c.Delivered = c.MaxTotal })
+			got, err := core.DecodeTopicSearchCursor(tok)
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if got.Delivered != got.MaxTotal || got.MaxTotal < 1 {
+				t.Errorf("delivered %d, max_total %d, want them equal and at least 1", got.Delivered, got.MaxTotal)
+			}
+			if again, err := core.EncodeTopicSearchCursor(got); err != nil || again != tok {
+				t.Errorf("re-encoding differs: %q (%v), want %q", again, err, tok)
+			}
+		})
+	}
+}
+
+// TestCursorCodec_TopicSearchRefusedByCore pins that core's search maps every
+// payload the decode entry point refuses, shared fields and search-only
+// fields alike, to the one invalid-cursor error, for a bot and for admin on
+// both core forms (never the missing-owner refusal, never an embedder-down
+// refusal, though a semantic or hybrid cursor is otherwise subject to it).
+func TestCursorCodec_TopicSearchRefusedByCore(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	type refused struct {
+		name string
+		tok  func(t *testing.T, who string) string
+	}
+	var rows []refused
+	mutated := func(mutate func(p *core.TopicSearchCursor)) func(t *testing.T, who string) string {
+		return func(t *testing.T, who string) string { return searchCursorTE(t, e, who, mutate) }
+	}
+	for _, tc := range searchInvalidCasesCU() {
+		rows = append(rows, refused{tc.name, mutated(tc.mutate)})
+	}
+	for _, tc := range topicCursorSharedInvalidCases() {
+		if len(tc.ops) > 0 && !slices.Contains(tc.ops, "topic_search") {
+			continue
+		}
+		rows = append(rows, refused{tc.name, mutated(func(p *core.TopicSearchCursor) { tc.mutate(topicCursorSearchFields(p)) })})
+	}
+	for _, f := range searchFormsTQ {
+		for _, who := range []string{"bot", "admin"} {
+			for _, row := range rows {
+				t.Run(f.name+"/"+who+"/"+row.name, func(t *testing.T) {
+					r := core.TopicSearchRequest{
+						TopicRequest:    core.TopicRequest{Caller: e.baseTE(t, who).Caller},
+						TopicPageParams: core.TopicPageParams{Cursor: row.tok(t, who), CursorSupplied: true},
+					}
+					res, err := f.call(e, r)
+					assertReadRefusedTE(t, row.name, res, err, core.ErrTopicCursorInvalid, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+				})
+			}
+		}
+	}
+}
+
+// TestCursorCodec_TopicSearchBinding pins who may continue a search chain
+// through core's search, on both forms: a bot its own cursor and admin an
+// admin cursor; another bot's cursor, a bot-issued cursor at admin and a
+// malformed admin-marked cursor are the invalid-cursor text byte for byte
+// (admin never meets the missing-owner refusal); a non-admin presenting a
+// well-formed admin cursor, of the search tag or any other Topic tag, is
+// refused as a non-admin.
+func TestCursorCodec_TopicSearchBinding(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	adminGet, err := core.EncodeTopicGetCursor(topicCursorSampleGet(topicCursorAdminTargetBinding()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []struct {
+		name   string
+		presen string
+		cursor func(t *testing.T) string
+		want   *core.TopicError
+	}{
+		{"a bot continues its own cursor", "bot", func(t *testing.T) string { return searchCursorTE(t, e, "bot", nil) }, nil},
+		{"admin continues an admin cursor", "admin", func(t *testing.T) string { return searchCursorTE(t, e, "admin", nil) }, nil},
+		{"a bot presents the other bot's cursor", "other bot", func(t *testing.T) string { return searchCursorTE(t, e, "bot", nil) }, core.ErrTopicCursorInvalid},
+		{"admin presents a bot-issued cursor", "admin", func(t *testing.T) string { return searchCursorTE(t, e, "bot", nil) }, core.ErrTopicCursorInvalid},
+		{"a bot presents an admin search cursor", "bot", func(t *testing.T) string { return searchCursorTE(t, e, "admin", nil) }, core.ErrTopicAdminCallerRequired},
+		{"the other bot presents an admin search cursor", "other bot", func(t *testing.T) string { return searchCursorTE(t, e, "admin", nil) }, core.ErrTopicAdminCallerRequired},
+		{"a bot presents an admin get cursor", "bot", func(*testing.T) string { return adminGet }, core.ErrTopicAdminCallerRequired},
+		{"a bot presents a malformed admin-marked search cursor", "bot", func(t *testing.T) string {
+			return searchCursorTE(t, e, "bot", func(c *core.TopicSearchCursor) {
+				c.TopicCursorBinding = core.TopicCursorBinding{Admin: true, Target: "no-separator"}
+			})
+		}, core.ErrTopicCursorInvalid},
+		{"a bot presents a cursor naming no owner", "bot", func(t *testing.T) string {
+			return searchCursorTE(t, e, "bot", func(c *core.TopicSearchCursor) { c.TopicCursorBinding = core.TopicCursorBinding{} })
+		}, core.ErrTopicCursorInvalid},
+	}
+	for _, f := range searchFormsTQ {
+		for _, row := range rows {
+			t.Run(f.name+"/"+row.name, func(t *testing.T) {
+				var r core.TopicSearchRequest
+				switch row.presen {
+				case "other bot":
+					r = cursorReqTQ(e.other, row.cursor(t))
+				default:
+					r = core.TopicSearchRequest{
+						TopicRequest:    core.TopicRequest{Caller: e.baseTE(t, row.presen).Caller},
+						TopicPageParams: core.TopicPageParams{Cursor: row.cursor(t), CursorSupplied: true},
+					}
+				}
+				res, err := f.call(e, r)
+				if row.want == nil {
+					if err != nil {
+						t.Fatalf("refused: %v", err)
+					}
+					if len(res.Results) == 0 {
+						t.Errorf("the continued chain returned no page: %+v", res)
+					}
+					return
+				}
+				assertReadRefusedTE(t, row.name, res, err, row.want, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+			})
+		}
 	}
 }

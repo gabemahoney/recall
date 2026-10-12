@@ -19,16 +19,21 @@ never consults (§4), the usage read (§5), the shared descriptions
 the owner lease (§9), storage and isolation (§10), liveness (§11), the
 key pipeline and the Unicode freeze (§12), the row budget (§13), the read
 bounds and the hash index (§14), batch spacing (§15), how it is verified
-(§16), the reads and Topic cursors (§17) and the status figures (§18). Each section covers one concern. The embedder gate is documented in
-the [`internal/embedgate`](../../internal/embedgate/doc.go) package
+(§16), the reads and Topic cursors (§17), the status figures (§18) and remove,
+delete and deferred physical work (§19) and clean-up with the expired-lease
+sweep (§20) and lexical matching and scoring (§21). Each section covers one concern. The
+embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `status_topics.go`,
-`cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
-`topic_add.go`, `topic_lease.go`, `topic_live.go`, `topic_owner.go`,
-`topic_lookup.go`, `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/topickey`,
+`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
+`status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
+`topic_add.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
+`topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
+`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/worker`
+(`topic_cleanup.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
+`internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
 and serve's closure in `cmd/recall/serve.go`. Each file's header comment states its
@@ -355,9 +360,9 @@ constant, never retyped. Examples use placeholders only.
 
 ## 7. The CLI binding
 
-`recall topic` is a command group with the subcommands `add`, `get`, `list`,
-`usage` and `owners`, and each later operation joins at its place in the
-unknown-subcommand text's order. The binding (`cmd/recall/topic.go`)
+`recall topic` is a command group with the subcommands `add`, `remove`,
+`delete`, `get`, `search`, `list`, `usage` and `owners`, in that order (the
+unknown-subcommand text's), and each later operation joins at its place in it. The binding (`cmd/recall/topic.go`)
 parses, calls core's state-directory forms and renders. It checks no
 identity, emptiness or well-formedness: every rule from tier 2 down is
 core's, so the CLI and MCP texts cannot differ. `recall topic` alone
@@ -377,7 +382,8 @@ error:
 6. core's tiers 3 to 5 and the operation (§1 to §3);
 7. render.
 
-`recall topic add` reads its `--values-file` between steps 3 and 4 (below).
+`recall topic add` and `recall topic remove` read their `--values-file`
+between steps 3 and 4 (below); `delete` has no such step.
 So with several faults at once the caller sees the earliest: a parse
 error, then an invalid `topics.yaml`, then an invalid `RECALL_QUERY_LOG`,
 then an unreadable `--values-file`, then a database that cannot be read,
@@ -436,11 +442,14 @@ on stderr, ahead of any refusal, and admin stays disabled; stdout and the
 exit code are what they would be without it. A Topic call never writes
 the disabled-mode warning.
 
-### Add's value input
+### Add's and remove's value input
 
-`recall topic add <key> [<value>...]` feeds core's one value accumulator
-(`core.TopicValueInput`) with the positionals after the key, then the
-content of `--values-file <path>` (`-` is standard input). Positions are
+`recall topic add <key> [<value>...]` and `recall topic remove <key>
+[<value>...]` feed core's one value accumulator (`core.TopicValueInput`) with
+the positionals after the key, then the content of `--values-file <path>` (`-`
+is standard input). Both use one reader and one counting, so what follows
+holds for each; they differ only in the command named in the unreadable-file
+text. Positions are
 0-based over that combined list. Core's accumulator, not the binding,
 computes every value fact, so the CLI and MCP agree on the same bytes.
 
@@ -454,18 +463,26 @@ computes every value fact, so the CLI and MCP agree on the same bytes.
   item, and a lone U+0000 is one empty item (core refuses it by position).
   A multi-byte rune cut by a chunk end is judged whole.
 - **The unreadable-file order.** A file that cannot be opened or read is
-  one fixed text, `topic add: --values-file: cannot read the input`: it
+  one fixed text, `topic add: --values-file: cannot read the input` (for
+  remove, `topic remove: --values-file: cannot read the input`): it
   names the flag, never the path, whether the input was `-`, or any
   content. It is reported after an invalid `topics.yaml` and an invalid
   `RECALL_QUERY_LOG` and before tier 2, so a run with no readable input never
   reaches the database. It carries no rejection class and writes no
   invocation-log row, like every error from step 1 on.
-- **No signal handling.** The command installs no handler: an add killed
-  mid-way leaves its lease to expire (§9).
+- **No signal handling.** The command installs no handler: an add or a
+  staged remove killed mid-way leaves its lease to expire (§9). A killed
+  remove leaves every value live.
+
+`recall topic delete <key>` takes the key alone (one positional at most, so a
+second is `topic delete: too many arguments`), reads no input and has no step
+between 3 and 4. Remove, delete and add take `--owner`, `--intent` and `--json`
+as core's presence tracking counts them (below). The one-shot CLI runs no
+clean-up: the rows a remove or delete leaves are reclaimed by a serve (§20).
 
 ### The reads' flags
 
-`get`, `list` and `owners` share `--k`, `--max-total`, `--cursor`, `--owner`,
+`get`, `list` and `owners` (and `search`, below) share `--k`, `--max-total`, `--cursor`, `--owner`,
 `--intent` and `--json`; `get` also takes its one positional, the key. `owners`
 parses `--owner` only so that core refuses it (admin: `owner: not accepted by
 this operation`; anyone else: `admin caller required`, as owners is admin
@@ -494,7 +511,22 @@ only). The binding decides nothing about them:
   get's `aliases:` line. The exact forms are in
   [surfaces.md](../reference/surfaces.md#recall-topic-get).
 - **`--json`.** The page's `core.EncodeTopicResult` bytes plus one newline,
-  as for add and usage (below).
+  as for every other Topic command (below).
+
+`search` (`newTopicSearchCmd`) is a read that shares those paging flags and
+presence tracking (`--k`, `--max-total`, `--cursor`, `--owner`, `--intent`,
+`--json`) and adds `--key` and `--mode`. Its `<text>` is the one optional
+positional (absent with a cursor; core refuses a fresh call without it), so a
+second is `topic search: too many arguments`. `--key` is search's spelling of
+the Topic scope; `get` takes the key as its positional. The binding passes
+`--mode` through unjudged, `--mode ""` included: the mode rules, the 8,000-byte
+text limit and the tier-6 refusal are core's (§21), so both surfaces give the
+same texts. Its tables are `SCORE` and `VALUE` within one Topic (`--key`) and
+`SCORE`, `DISPLAY KEY` and `VALUE` across Topics, scores printed to four
+decimals as `recall query` does, then the pagination trailer; a `--key` that
+names no Topic prints only `--- Topic not found` and exits 0
+(`renderTopicSearchTable`). The exact forms are in
+[surfaces.md](../reference/surfaces.md#recall-topic-search).
 
 ### Parse texts and rendering
 
@@ -503,7 +535,8 @@ with fixed texts that name the command, the defined flag where one is
 involved, and the problem class: an unknown flag (with the hint that a
 value beginning with `-` goes after `--`), a flag that needs a value, an
 invalid flag value, and unparsable flags. A command's positional maximum
-(zero for `usage`, `list` and `owners`; one for `get`; `add` takes any number) gives `<command>: too many arguments`. A stray name
+(zero for `usage`, `list` and `owners`; one for `get`, `delete` and `search`;
+`add` and `remove` take any number) gives `<command>: too many arguments`. A stray name
 under the group gives `topic: unknown subcommand (want one of: <names>)`,
 which lists the subcommands the group has, in the documented operation
 order, and never the name given, whether the parse otherwise succeeded or
@@ -512,7 +545,9 @@ met a flag error after the name. All of these are `cli_parse` rejections.
 Errors print as `recall: <text>` on stderr and exit 1, with nothing on
 stdout. Success prints the usage table (columns `USAGE`, `USED`, `LIMIT`;
 rows `topics`, `values`, `bytes`), or for add a `created: yes|no` line and a
-table (columns `POSITION`, `OUTCOME`, one row per call position), or a read's
+table (columns `POSITION`, `OUTCOME`, one row per call position), or for remove
+the lines `found: yes|no` and `deleted: yes|no` and the same table, or for
+delete the lines `found: yes|no` and `values removed: <n>`, or a read's
 table (above), or with
 `--json` `core.EncodeTopicResult`'s bytes plus one newline, the text the
 matching MCP tool returns.
@@ -528,8 +563,10 @@ beside the unknown-name rule it runs ahead of.
 ## 8. The MCP binding
 
 `recall_topic_usage` is the MCP tool for the usage read, `recall_topic_add`
-the one for an add, and `recall_topic_get`, `recall_topic_list` and
-`recall_topic_owners` the ones for the three paged reads. The binding
+the one for an add, `recall_topic_remove` and `recall_topic_delete` the ones
+for the two removing writes, and `recall_topic_get`, `recall_topic_search`,
+`recall_topic_list` and `recall_topic_owners` the ones for the four paged
+reads. The binding
 (`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
 the caller from the request header, calls the closure and renders. Like
 the CLI binding it checks no identity, emptiness or well-formedness:
@@ -540,19 +577,26 @@ every rule from tier 2 down is core's.
 The tool is registered through the canonical tool list (`toolNames`), the
 one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
 is appended after the message and poster tools, in operation order (usage,
-add, get, list, owners). Its description is
+add, remove, delete, get, list, owners, search), which makes sixteen tools in all. Its description is
 core's usage description (§6), byte for byte, and its input schema is
 hand-written: an object with `additionalProperties: false` and the string
 properties `owner` and `intent`, types only (no required, enum, length or
 format), in documented order. `recall_topic_add`'s description is core's add description, and its schema
 has `key` (string), `values` (array of strings), `owner` and `intent`
-(strings), in documented order and types only. `recall_topic_get` has `key`
+(strings), in documented order and types only. `recall_topic_remove` has
+add's schema (the same constant) and `recall_topic_delete` has `key`, `owner`
+and `intent`. `recall_topic_get` has `key`
 (string), `k` and `max_total` (integers), `cursor`, `owner` and `intent`
 (strings); `recall_topic_list` and `recall_topic_owners` have the same without
-`key`. Each description is core's, byte for byte (the `Topic*Description`
+`key`. `recall_topic_search` (`topicSearchInputSchema`) has `text`, `key`
+and `mode` (strings), `k` and `max_total` (integers), then `cursor`, `owner`
+and `intent` (strings), in documented order and types only: no `required`,
+so a missing or blank `text` is core's tier-5 text, never a schema error, and
+no `enum` on `mode`. Its `text`, `key`, `mode` and `cursor` are decoded raw like
+every string argument. Each description is core's, byte for byte (the `Topic*Description`
 helpers), the one the CLI's long help shows. The closures
-(`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicGet`, `Deps.TopicList`,
-`Deps.TopicOwners`) are required like every other closure,
+(`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicRemove`, `Deps.TopicDelete`,
+`Deps.TopicGet`, `Deps.TopicSearch`, `Deps.TopicList`, `Deps.TopicOwners`) are required like every other closure,
 so an assembler that omits one fails at construction. The handler runs behind the same panic guard as every tool.
 
 A call runs in this order: the schema check, the raw decode, the caller
@@ -568,7 +612,7 @@ UTF-8 bytes, a valid surrogate pair and every other escape decode as
 usual, and U+FFFD is never introduced. An array of strings, `values`, is decoded the
 same way, element by element, in order: each element is exact bytes, and an
 element that is not a string is the wrong type, so no element is dropped or
-coerced. The elements feed the same accumulator the CLI feeds, so positions,
+coerced (remove's `values` decode the same way). The elements feed the same accumulator the CLI feeds, so positions,
 the per-call limit and every value rule are core's. A property is supplied whenever it
 is present, the empty string included; absent, empty or `null` arguments
 are the empty object.
@@ -638,9 +682,12 @@ go-sdk runs a tool call on a context detached from the HTTP request, so a
 dropped POST would not cancel it, and serve has no event store to resume a
 result written to a request that has ended. For the Topic write tools
 (`topicWriteToolNames` in `internal/mcp/requestend.go`, today
-`recall_topic_add`) serve therefore ties the call's context to the POST's
+`recall_topic_add`, `recall_topic_remove` and `recall_topic_delete`) serve therefore ties the call's context to the POST's
 own: the moment the request ends before the result is written, the call is
-cancelled and a staged add abandons its stage and releases its lease (§9).
+cancelled and a staged write (an add or a remove) abandons its stage and
+releases its lease (§9). A delete is one transaction and holds no lease; it
+is in the same set, so its context is tied the same way, but there is no stage
+to abandon.
 The mechanism has two halves. `trackRequestEnd` wraps serve's HTTP handler:
 it first deletes any `X-Recall-Request-End` header the client sent, then for
 a POST sets it to a fresh random token and records the request context under
@@ -649,17 +696,20 @@ handlers, reads the token from the request's header map and ties the call
 context to the recorded one. A client header can neither trigger nor suppress
 the tie. Every other tool is untouched, and a
 call that arrives with no token (an in-memory transport) is not tied. The
-reads (`recall_topic_usage`, `recall_topic_get`, `recall_topic_list` and
-`recall_topic_owners`) are not Topic write tools: they change nothing and
-hold no lease, so a dropped request leaves nothing to abandon, and they are
-not in `topicWriteToolNames`.
+reads (`recall_topic_usage`, `recall_topic_get`, `recall_topic_search`,
+`recall_topic_list` and `recall_topic_owners`) are not Topic write tools: they
+change nothing and hold no lease, so a dropped request leaves nothing to
+abandon, and they are not in `topicWriteToolNames`. Search in particular is a
+read, not a Topic write tool: request end does not cancel it, and the bridge
+retries it.
 
 The `recall mcp-stdio` bridge cancels its forwarded call when its client
 closes stdin, and a killed bridge drops its HTTP connection, which this tie
-notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`) after
+notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`: add,
+remove or delete) after
 serve dies mid-call: the earlier attempt may or may not have taken effect, so
-its caller gets the bridge's unavailable tool error. Reads, the three paged
-Topic reads included, keep the one retry: repeating a read is safe, and a
+its caller gets the bridge's unavailable tool error. Reads, the four paged
+Topic reads (search included) keep the one retry: repeating a read is safe, and a
 cursor is stateless, so the retried page is the same page.
 
 ### Classification and the snapshot
@@ -675,9 +725,9 @@ same state; the difference is when a change is seen.
 ### Availability
 
 Serve builds each Topic closure (`buildTopicUsageClosure`,
-`buildTopicAddClosure`, `buildTopicGetClosure`, `buildTopicListClosure` and
+`buildTopicAddClosure`, `buildTopicRemoveClosure`, `buildTopicDeleteClosure`, `buildTopicGetClosure`, `buildTopicSearchClosure`, `buildTopicListClosure` and
 `buildTopicOwnersClosure`, beside the query closure) with the store, the start-time deployment, the Topics snapshot
-and the database probe, and nothing else. It never attaches the message
+and the database probe, and nothing else (search resolves no embedder: its tier 6 is core's, §21). It never attaches the message
 availability gate, the ingest gate or the embedder gate (§4). With the
 database probe down every Topic call gets exactly `database unavailable`;
 no other probe is consulted. Topic data is in the same database but no
@@ -696,9 +746,14 @@ flow and the renewal routine),
 [`internal/store/topic_add.go`](../../internal/store/topic_add.go) (the steps)
 and [`internal/store/topic_lease.go`](../../internal/store/topic_lease.go)
 (the lease); their comments hold the code-level facts, and this section holds
-the design. Add is the only staged operation.
+the design. Add and remove are the staged operations (a remove's own part is
+under The staged remove, below); delete is always one transaction and never
+stages.
 
 ### The four steps
+
+The steps are written for an add; a remove runs the same four, with its own
+checks and staging.
 
 1. **Lease.** The call takes its owner's write lease and records a stage.
 2. **Checks.** Every database-dependent check (tiers 7 and 9) runs under the
@@ -731,9 +786,61 @@ costs.
 A known limit: one value's hash bucket is read whole under the 1,000-entry read
 bound, and the by-bytes lookup reads every row stored under the Topic with that
 hash, live or not. A bucket passes the bound by deliberate 64-bit hash
-collisions, or by more than 1,000 not-yet-cleaned rows of the same bytes left by
-abandoned stages. That add fails with `database unavailable`. Supporting it
-would mean reading the bucket in pages across snapshots under the lease.
+collisions, or by more than 1,000 not-yet-cleaned rows of the same bytes, left
+by abandoned stages or by a published stage's marks awaiting clean-up. That add
+fails with `database unavailable`. Supporting it would mean reading the bucket
+in pages across snapshots under the lease.
+
+### The staged remove
+
+A remove runs staged, on the same lease and flow, when it carries more than
+1,000 distinct values (the row budget, one marked value costing one row), or
+when its single-transaction attempt rolls back because its by-bytes lookups
+would pass the read bound (`store.ErrTopicMustStage`, §19). Tier 5 and the
+per-call limit have passed before the choice. As for an add, the caller cannot
+tell which side fell where: results, outcomes and errors, and their order, are
+identical. The code is `StagedTopicRemove` in
+[`internal/store/topic_remove.go`](../../internal/store/topic_remove.go) and
+`topicRemoveStaged` in `internal/core/topics_staged.go`, which shares the add's
+renewal routine, pause seam and release.
+
+1. **Lease.** The lease is taken as an add's is, with a remove stage, and
+   waits as any write of the owner does. The take creates the owner's record,
+   with its two indexes (§10), for an owner that has none, as a staged add's
+   does; a single-transaction remove never creates one.
+2. **Checks.** In read snapshots, each within the read bounds, the key is
+   resolved to a live Topic and every distinct value is matched by exact bytes
+   among its live values (the lookup the single-transaction remove and the
+   staged add share, §14), which computes every outcome. A remove has no
+   refusal. A key that resolves to nothing, or values that match nothing,
+   stage and publish nothing: the lease is released at once and the
+   single-transaction result returned.
+3. **Staging.** The stage records negative deltas, the matched values' count
+   and bytes for the Topic and the owner, and the matched values are marked
+   removed, carrying the stage, in spaced batches of at most 1,000 marks
+   (one budgeted row each), each renewing the lease. When the matches are
+   every live value of the Topic nothing is marked, only the deltas are
+   recorded: the publish deletes the Topic, which makes all its values not live.
+4. **Publish.** One small spaced transaction confirms the lease, marks the
+   stage published (which is what puts the marks in force, §11), applies the
+   deltas to the Topic's counts and the owner's usage without reading a value,
+   and clears the lease. If the Topic then has no live value it is retired as a
+   delete retires one (§19), its rows deleted inline when they fit the limits
+   there and otherwise left to clean-up, a read that meets the bound leaving
+   them to clean-up too. Otherwise the matched rows are deleted inline when
+   they fit the same limits (§19, Inline or deferred) and else stay marked, for
+   clean-up.
+
+Until the publish, no read, count or check sees any of the marks. The same
+holds for good if the stage is abandoned (below): a failure, a lost lease or
+a caller that goes away leaves every value live and every count
+and usage unchanged. Its marks stay, without effect, until clean-up clears
+them (§20). A holder that lost its lease fails with `database unavailable`, as an
+add does.
+
+The known limit above applies to a remove too: a remove of a value whose own
+bucket passes the read bound cannot be split by the staged check, and fails the
+same way, with `database unavailable`, nothing changed and the lease released.
 
 ### The owner lease
 
@@ -764,9 +871,11 @@ wait.
 - **Abandonment.** A write that finds an expired lease abandons it in its own
   transaction and proceeds: it records the stage abandoned, deletes a created
   staged Topic's key rows (so its key is free) and records that Topic deleted,
-  and clears the lease. The stage's value rows stay, without effect: they are
-  never live and never counted. No write depends on a sweep to find an expired lease; a serve-side
-  sweep of expired leases is not part of this design yet.
+  and clears the lease. An add stage's value rows stay, without effect: they are
+  never live and never counted. A remove stage's marks stay too, and are not in
+  force (§11): its values remain live. No write depends on a sweep to find an
+  expired lease; serve's expired-lease sweep (§20, The expired-lease sweep)
+  abandons the ones no write meets.
 - **Release.** A refusal, a failure, or a caller that goes away abandons the
   stage the same way and releases the lease at once, on a short context
   detached from the call's own. "The caller goes away" is the call's context
@@ -776,7 +885,8 @@ wait.
   expires instead.
 - **Crash.** A crash before the publish leaves nothing visible, and the lease
   holds the owner's writes until it expires, about 30 seconds after the last
-  renewal; then the owner's next write abandons it. A crash after the publish
+  renewal; then the owner's next write abandons it, or serve's sweep does first
+  (§20). A crash after the publish
   leaves everything visible.
 
 ### The clock
@@ -795,10 +905,10 @@ transaction then finds its lease gone.
 
 `RECALL_TOPIC_LEASE_TTL_MS` replaces the lease period, and with it the renewal
 interval, so a test can expire a lease in milliseconds.
-`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; a staged add that has staged
+`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; a staged add or remove that has staged
 everything holds before its publish, renewing its lease, until the file exists,
 its call ends or the lease is lost, so a test can observe a written, unpublished
-stage. Both are read where the add runs and are documented for operators in
+stage. Both are read where the write runs and are documented for operators in
 [setup.md](../operator/setup.md#test-seams).
 
 ## 10. Storage and isolation
@@ -845,7 +955,8 @@ tokenizer of `search_fts` (`unicode61 remove_diacritics 2`).
   that stores or stages the value.
 - The key index holds one row per live Topic, its row id the Topic's internal
   number and its text the Topic's keys in key order, written form, separated by
-  a line feed. A created Topic's row is written in its visible commit.
+  a line feed. A created Topic's row is written in its visible commit and deleted
+in the one that deletes the Topic (§19).
 
 Both are created in the transaction that creates the owner record, so an owner
 record never exists without them and a rolled-back creation leaves neither. They
@@ -854,14 +965,14 @@ carries an identity. They are never shared between owners, and never dropped
 while the owner record exists. Two handles creating one owner at once serialize
 on the write lock: the second finds the record and creates nothing.
 
-**Who touches the tables.** Only the Topic operations and status's Topic
-figures (§18) do. Edit and delete
+**Who touches the tables.** Only the Topic operations, status's Topic
+figures (§18) and serve's clean-up and expired-lease sweep (§20) do. Edit and delete
 propagation, connector cycles, the model upgrade engine and orphan clean-up
 never read or write a Topic table, and the chunk and summary workers never read
 one.
 
-**Durability.** An add that has returned is committed: a crash of the recall
-process afterwards loses nothing. A crash of a staged add before its publish
+**Durability.** An add, remove or delete that has returned is committed: a crash
+of the recall process afterwards loses nothing. A crash of a staged add or remove before its publish
 leaves nothing visible (§9).
 
 ## 11. Liveness
@@ -872,18 +983,27 @@ predicate for statements that filter rows) and a row form (for a caller that
 holds a row), which a test pins equal over every combination of stage state,
 marks and Topic state.
 
-- A Topic is live when its state is live.
+- A Topic is live when its state is live. A deleted Topic is not, so no value
+  stored under it is, whatever its own marks.
 - A value is live when no unpublished or abandoned stage staged it, no
-  published stage removed or collapsed it, and its stored Topic is live or is
-  merged into one that is. Only a published stage's marks count; a mark of a
-  stage still staging or abandoned is not in force.
+  published stage removed or collapsed it, no visible commit marked it removed
+  (a mark with no stage), and its stored Topic is live or is merged into one that
+  is. Only a published stage's marks count; a mark of a stage still staging or
+  abandoned is not in force, and a visible commit's mark is in force at once.
 - So a staged write's rows are not live until its publish, and the rows of an
   abandoned stage never become live. A created Topic is not live while staged.
+- A staged remove works the other way round: its marks carry the stage, a
+  value it marked stays live while the stage is staging, and every one becomes
+  not live at the publish commit, together with the count and usage changes.
+  An abandoned remove stage's marks never take effect, so its values stay live;
+  clean-up later clears the marks. A staged remove of every live value of a
+  Topic marks nothing; the publish's deletion of the Topic hides them.
 - The value-index statistics are the one exception: bm25 counts every row in the
-  index, live or not.
+  index, live or not, so search scores can shift while staged or purge-pending
+  rows exist (§21).
 - The usage counters change only in visible commits (a single-transaction
-  add's commit and a publish) and always equal the totals recomputed from live
-  rows.
+  add's commit, a remove's, a delete's and a publish) and always equal the totals
+  recomputed from live rows. Remove and delete are in §19.
 
 ## 12. The key pipeline and the Unicode freeze
 
@@ -974,9 +1094,9 @@ holds the lock longer than 250 ms (`TopicHoldLimit`), measured at the
 because a value costs two budgeted rows; more is staged (§9).
 
 **Vectors.** Vector rows are deleted only by primary key, so a transaction
-removes at most 250 vectors that exist, and a visible commit at most 64 because
-it does the rest of its write in the same transaction. A single add never writes
-a vector.
+removes at most 250 vectors that exist, and a visible commit at most 64 (the
+inline vector limit, §19) because it does the rest of its write in the same
+transaction. A single add never writes a vector.
 
 **The wrapper.** Every Topic table is touched only through the transaction
 wrapper, so every statement declares its table class (value table, the owner's
@@ -998,8 +1118,8 @@ spacing from the record, never from counts they compute themselves.
 
 The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
 a write's effect visible to callers; a publish is both. A single-transaction add
-is a visible commit and not a batch. A lease release and test seeding are
-neither.
+is a visible commit and not a batch, as are a single-transaction remove and a
+delete (§19). A lease release and test seeding are neither.
 
 The store hands each record to an observer when one is set (a test's hook) and
 appends it to the file named by `RECALL_TOPIC_TX_LOG` when that variable is
@@ -1018,24 +1138,27 @@ Beyond single-record reads, a Topic transaction or read snapshot reads at most
 1,000 value rows (`TopicValueReadBound`). The wrapper holds a per-transaction
 counter that lookups charge, and a read snapshot makes its own with the same
 bound. No Topic transaction scans a whole Topic or a whole owner.
+Search is the exception to the bound: it is limited by the index matches of its
+words, not by the counter (§21, The read bound).
 
 **The hash.** Every stored value carries a 64-bit hash of its exact bytes,
 computed by one function (FNV-1a, written out in the store, not seeded and the
 same in every process and run). It is never changed in place, because a by-bytes
 lookup finds a value only through the hash it was stored with.
 
-**By-bytes lookups.** An add's already-present check reads through the index on
-(stored Topic, hash), with the owner in the same statement. A hash match is only
-a candidate: the lookup compares the bytes of every candidate in Go, so two
+**By-bytes lookups.** An add's already-present check and a remove's matching of
+its values read through the index on (stored Topic, hash), with the owner in the
+same statement. A hash match is only a candidate: the lookup compares the bytes of every candidate in Go, so two
 values with one hash are told apart and a collision never reports a value that
 is not there. Each match is returned with the row facts liveness depends on, and
 liveness is decided by the shared definition (§11).
 
 **The bound.** Every index entry a lookup reads counts toward the bound, whether
 or not its bytes match. A lookup that would read the 1,001st entry stops and
-returns `ErrTopicReadBound`. A single-transaction add that meets it rolls back,
-having changed nothing, and runs staged, where its checks make the same lookups
-in read snapshots within the same bound per snapshot (§9). So a lookup never
+returns `ErrTopicReadBound`. A single-transaction add that meets it rolls
+back, having changed nothing, and runs staged, where its checks make the same
+lookups in read snapshots within the same bound per snapshot (§9). A remove that
+meets it rolls back and reports that it must stage (§19). So a lookup never
 reads a whole Topic. The one known limit of this design is in §9, When an add is
 staged.
 
@@ -1074,8 +1197,9 @@ only. If another batch wrote a newer end meanwhile, the rules apply afresh.
 
 **The batch kinds.** The closed set of transaction kinds, and which of them are
 batches, is in `internal/store/topic_txrecord.go` (`TopicTxKind.IsBatch`). This
-document names only the kinds the staged add uses: its lease, renewal, staging
-and publish transactions are batches.
+document names only the kinds the staged writes use, whose lease, renewal, staging
+and publish transactions are batches, and the two serve's background work uses
+(§20): the clean-up batch and the expired-lease sweep's one transaction per owner.
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
 lease releases and seeding are not spaced and never wait. The transaction runner
@@ -1108,7 +1232,20 @@ its sleep seam, which a test replaces beside the clock.
   items give the same facts, positions and the per-call limit counted to the
   true total, and nothing retained past the limit.
 - **`internal/core/cursor_test.go`**: each Topic cursor's round trip, every other
-  decoder refusing it, the binding rules and the unchanged message cursors.
+  decoder refusing it, the binding rules and the unchanged message cursors; the
+  `topic_search` rows hold the frozen mode, text and scope and the score's
+  exact bits.
+- **`internal/core/topics_search_test.go`**: search in core (§21): matching
+  cases, tokenless queries, scores equal to message lexical search's, the score
+  additive over the key document, the total order, `found` and the result
+  shape, chains resuming strictly after the cursor's place, a Topic deleted
+  mid-chain, and the default budget and a spent-budget cursor.
+- **`internal/store/topic_lexical_test.go`**, **`topic_tokenizer_test.go`**: the
+  lexical read: owner scoping, scope by number, all-words and any-word
+  matching, tokenless words, depth and order, the statistics, reads changing
+  nothing, the state-directory form matching an open store, a scale guard and a
+  cancelled context leaving later searches working; and the tokenizer check
+  healing a lost connection.
 - **`internal/core/topics_staging_test.go`**: the staged add in core: the
   threshold being invisible, refusals under the lease, a paused stage that
   reads never wait for, the owner's other write waiting while another owner
@@ -1122,6 +1259,17 @@ its sleep seam, which a test replaces beside the clock.
   `schema_plan_test.go` their plans; `topics_test.go` also holds the status
   figures (§18): owner scoping, staged, removed and collapsed values never
   counted, the pending, failed and awaiting states, and the statements' plans.
+- **`internal/store/topic_remove_test.go`**: the remove and delete visible
+  commits against the transaction record: inline deletion exactly at the row
+  budget and none one value over, marks otherwise, the last value deleting the
+  Topic, a delete far over every limit still being one transaction, the read
+  bound rolling a remove back as must-stage while a delete leaves its rows,
+  exact-bytes matching over a hash-collision set, removed values and a deleted
+  Topic vanishing from every read, and malformed requests being programmer
+  errors. The remove and delete rows of `core`'s shared tables
+  (`topics_ops_test.go`, `topics_errors_test.go`, `topics_identity_test.go`,
+  `topics_staging_test.go` and the core isolation script) cover results per
+  position, the tier order, the roster and the lease wait.
 - **`internal/store/topic_read_test.go`**: owner scoping, the usage
   statement's plan, the one snapshot, the read-only form against an
   absent, pre-015 and unreadable database, and that errors never hold
@@ -1143,6 +1291,18 @@ its sleep seam, which a test replaces beside the clock.
   supplied whenever given (an empty `--cursor` included), the tier-1
   invalid-value text for an integer past 64 bits and the largest value
   accepted, the positional rules, and the help being the tool description.
+- **`cmd/recall/topic_remove_test.go`**: the `remove` and `delete` bindings:
+  remove's input forms (positionals, `--values-file`, standard input, NUL
+  contents) feeding the same accumulator as add, the per-call limit counted to
+  the true total, the unreadable-file text `topic remove: --values-file: cannot
+  read the input` and its place in the pre-tier-2 order, the parse and
+  positional texts of both commands, and their tables and `--json`.
+- **`cmd/recall/topic_search_test.go`**: the `search` binding: the within-Topic
+  and across-Topics tables and `--json`, a missing Topic being a result, the
+  budget and the continuation, edge results given to the renderer, the flags and
+  the optional positional (each counting as supplied whenever given), the help
+  being the tool description, and the search rows of the Topic rejection
+  keep-rule.
 - **`cmd/recall/topic_order_test.go`**: the pre-tier-2 order (the first
   error wins, an unreadable `--values-file` included), that an edit to `topics.yaml` shows on the next call, and
   the state directory's effects (latch unset, no database created).
@@ -1154,38 +1314,64 @@ its sleep seam, which a test replaces beside the clock.
 - **`internal/mcp/topics_add_test.go`**: `recall_topic_add`'s schema and
   description, the array-of-strings decoding byte for byte, the wrong-type
   text for `values`, success JSON, and the caller header over HTTP.
+- **`internal/mcp/topics_remove_test.go`**: `recall_topic_remove` and
+  `recall_topic_delete`: the advertised schemas and descriptions (core's,
+  byte for byte), the schema error texts, raw decoding, `values` feeding the
+  accumulator in order, bare rendering with the structured content built from
+  core's bytes, a Deps without either closure refused at construction, the
+  caller taken from the header and never an argument, and raw bytes surviving
+  the HTTP path. The Topic write set (add, remove, delete: cancelled when the
+  request ends, never retried by the bridge) is held by `requestend_test.go`
+  and `cmd/recall/mcpstdio_retry_test.go`.
 - **`internal/mcp/topics_read_test.go`**: `recall_topic_get`, `_list` and
   `_owners`: the advertised schemas and descriptions, the integer schema texts
   (wrong type, fraction, exponent, out of range), the extreme `int64` values
   reaching the closure exactly, raw decoding of `key`, `cursor`, `owner` and
   `intent`, and the rendering: text equal to core's encoding with `<`, `>` and
-  `&` literal, and structured content built from those bytes.
+  `&` literal, and structured content built from those bytes; the search rows
+  there hold `recall_topic_search`'s schema and description, its raw decoding of
+  `text`, `key` and `mode`, and the closure's request.
 - **`internal/mcp/topics_schema_test.go`** and the `internal/mcp`
   registration, enforcement, recording and panic tests: the advertised
   schema and description, the schema texts and their choice order, the
   raw decoding byte for byte, bare rendering, the redacted `mcp_schema`
   rows and the absent `mcp_handler` rows, the tool list's order and the
-  panic guard.
-- **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the three
-  read closures included, over a real store with only the database probe
+  panic guard; search's rows are in the same tests, and `requestend_test.go`
+  and `cmd/recall/mcpstdio_retry_test.go` hold that search is not a Topic write
+  tool (not cancelled at request end, retried by the bridge).
+- **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the remove,
+  delete and four read closures included, over a real store with only the database probe
   bound, and the stdio bridge's tool list in
   `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
   real binary and the served tool, in an enforced deployment and in every
   other state; that every refusal cause returns the same bytes; that
   message-visibility settings change no outcome; the admin secret as
-  an owner and across a rotation; and the three reads joining each roster
+  an owner and across a rotation; search over a seeded world for every
+  accepted roster entry (a bot never reading another's Topics); and the three reads joining each roster
   entry's row (the same refusal as usage, and `admin caller required` from
-  owners and from `owner` for an accepted bot).
+  owners and from `owner` for an accepted bot); and the remove and delete rows
+  inside the add roster's entries (a refused entry changes nothing, an accepted
+  bot writes only its own Topics and is refused `owner`, admin needs a
+  well-formed `owner`).
 - **`test/acceptance/topics_parity_test.go`**: the usage figures, the
   `--help` text against the tool description and the advertised schema,
   raw owner decoding, the stdio bridge's tool list, and that Topic calls
   are served while queries are not, over serve's Streamable HTTP and the
   stdio bridge as well as the CLI; the add rows (identical results and
   errors on both surfaces, the oversize and lowered-cap refusals, and the
-  flag-before-positionals order); and the read rows (get found, missing and a
-  middle page, list, owners, each with an `intent`, and an unreadable
+  flag-before-positionals order); the remove and delete rows (refusals at
+  tiers 3 to 5 with one text on both surfaces, nothing changed, and the raw key
+  and value bytes of MCP matching the CLI over Streamable HTTP and the bridge);
+  the sixteen-tool list; and the read rows (get found, missing and a
+  middle page, search, list, owners, each with an `intent`, and an unreadable
   database).
+- **`test/acceptance/topics_search_test.go`**: search over the real binaries
+  and the served tool, each compared across the surfaces: lexical matches, the
+  `key` limiting the search, a missing Topic, the order, the tables, the text
+  and mode refusals, the tier-6 refusal and the 8,000-byte limit (by effective
+  mode), raw text bytes (`testkit/topic_accept_search.go`), and that a message
+  corpus and Topic values never find each other.
 - **`test/acceptance/topics_keys_values_test.go`**: key folding and the
   accent pair, the key and value rule texts, values kept byte for byte, invalid
   UTF-8 and unpaired surrogates over MCP matching the CLI, the input forms
@@ -1194,14 +1380,20 @@ its sleep seam, which a test replaces beside the clock.
   completed model upgrade, and that message search never sees a Topic; and the
   read-back groups, where get returns every value byte for byte in add order,
   the display key is the creating add's written form, list is in folded key
-  order, and a staged add shows nowhere until it publishes.
+  order, and a staged add shows nowhere until it publishes; and remove and
+  delete: exact text from every input form, the tables as documented, the last
+  value deleting the Topic, and a delete's values and bytes leaving usage; and
+  the search rows: an added value found at once, and a staged add found nowhere
+  during the hold and everywhere after the publish.
 - **`test/acceptance/topics_caps_test.go`**: the Topic, value and storage caps
   at the cap, a lowered cap deleting nothing, lowered size caps, the caps read
   from the file only, the per-call limit with its true total and just under it
   on every transport, the embedding bound after the caps change, and concurrent
-  adds never passing a cap; and get and list delivering everything, to the bot
+  adds never passing a cap; remove and delete over lowered caps and size caps
+  (no cap text, the per-call limit alone, usage staying exact under concurrent
+  adds and deletes); and get and list delivering everything, to the bot
   and to admin naming it, over caps lowered below what is stored (a read never
-  checks a cap).
+  checks a cap), and lexical search finding every value over the lowered caps.
 - **`test/acceptance/topics_bulk_test.go`**: staged adds across processes: an
   add just over the threshold giving the results of a smaller one on both
   surfaces; a killed CLI add leaving nothing visible and the owner's writes
@@ -1209,37 +1401,71 @@ its sleep seam, which a test replaces beside the clock.
   abandoning its stage and releasing its lease at once; message search
   answering during a held stage; and a crash after the publish keeping every
   value. Every process records its transactions (`RECALL_TOPIC_TX_LOG`); the
-  250 ms hold is recorded, not asserted.
+  250 ms hold is recorded, not asserted. It also holds the remove rows: a
+  remove just over the threshold giving a smaller one's results on both
+  surfaces and invisible until it publishes, a killed CLI remove leaving every
+  value live, and the deferred rows of removes and deletes left to the next
+  serve by the one-shot CLI and final while clean-up is held.
 - **`test/acceptance/topics_admin_test.go`**: an admin add acting on the
   target alone and counting against its caps, an add to an unknown
   well-formed target creating the Topic under it, and admin's reads: get and
   list naming a bot give that bot's own result, owners lists the owners that
   hold a Topic in identity order, a chain continues from its cursor alone, and
-  an unknown well-formed target reads as a bot with no Topics.
+  an unknown well-formed target reads as a bot with no Topics; and remove and
+  delete acting on the target alone, delete reclaiming a mistyped target's
+  Topics, a retired bot keeping its Topics, and no call echoing its target;
+  and admin's search naming a bot giving that bot's own page, with no search
+  echoing its target.
 - **`test/acceptance/topics_pagination_test.go`**: the pagination contract
-  of the three reads over the real binaries, every page compared across the
+  of the paged reads over the real binaries, every page compared across the
   surfaces: the default page and whole chains, the largest page, budgets
   ending a chain, additions between pages, and a cursor serving only the
-  caller it was issued to. Populations come from
+  caller it was issued to, and a chain over removes and deletes (a removed
+  value gone from a later page, a deleted Topic not found on a get's next
+  page); search chains too (page sizes, the default budget, a budget ending a
+  chain, alternating surfaces, a chain following its Topic, cursor
+  exclusivity) over the over-budget seed. Read populations come from
   `testkit/topic_read_fixture.go`.
 - **`test/acceptance/cross_surface_cursor_test.go`**: the Topic cursors'
-  hand-off between surfaces page by page in both directions, their survival
-  across a serve restart, and the Topic operations as issuers and targets in
+  hand-off between surfaces page by page in both directions (search chains
+  included), their survival across a serve restart, and the Topic operations as issuers and targets in
   the operation-binding table (§17).
 - **`test/acceptance/topics_isolation_test.go`**: the isolation script over
-  the real binaries, its get and list chains included.
+  the real binaries, its get and list chains included. It is now the core
+  script (`testkit.TopicIsolationBotACoreScript`), whose steps include removes
+  and deletes of keys and values bot B holds too; over MCP each write step
+  also waits for serve's clean-up to finish. Search chains join the script
+  (`testkit.TopicIsolationBotACoreSearchScript`), with lexical words bot B's
+  rows hold too; a search step waits for staged writes and clean-up first, as
+  scores depend on the owner's statistics (§21).
 - **`test/acceptance/invocation_log_cli_rows_test.go`**,
   **`mcp_invocation_log_test.go`**, **`mcp_stdio_dispatch_test.go`**,
   **`mcp_stdio_test.go`** and **`secrets_never_exposed_test.go`**: the
   Topic rows of the rejection records, the bridge's no-declaration
   refusal row, the stdio dispatch and the never-exposed sweep, which
   follows each accepted read through its cursors and sweeps every token and
-  its decoded payload.
+  its decoded payload, and sweeps the remove and delete calls' tables, errors
+  and rejection rows for the values and owners they named, and likewise the
+  search calls' tables, errors, cursors and rejection rows for the text and
+  owners they named.
 - **`testkit/topic_read_order_test.go`**: the read-order keys fold to their
   stated order and agree with the key pipeline, and the owner identities are
   well formed, distinct and bytewise ordered.
 - **`testkit/topicrunner_test.go`**: the Topic runners' MCP argument
-  mapping and the cross-surface equivalence check.
+  mapping (search's `text` positional and `--key` flag included) and the
+  cross-surface equivalence check.
+- **`testkit/topic_accept_remove.go`**: the CLI request equivalent to each raw
+  remove and delete payload, with the decoded bytes written out by hand; a
+  helper file with no test of its own. The runner rows for remove and delete
+  are in `testkit/topicrunner.go`
+  ([test-writing guide](../guides/test-writing-guide.md#topics)).
+- **`testkit/topic_accept_search.go`**: the exact argument bytes of a raw
+  search (`TopicRawArgsSearch`) and the raw text cases (`TopicRawSearchCases`,
+  with `TopicRawSearchCLIRequests` giving each its CLI equivalent), the
+  message-corpus item of the separation test, and the shared words of the add
+  and bulk values; a helper file with no test of its own. The runner rows for
+  search are in `testkit/topicrunner.go`
+  ([test-writing guide](../guides/test-writing-guide.md#topics)).
 - **`testkit/topic_read_fixture.go`**: the populations the read suites seed
   (sizes derived from core's `DefaultK` and `MaxK`); it is a helper file and
   has no test of its own.
@@ -1253,7 +1479,7 @@ counters directly.
 
 ## 17. Reads and Topic cursors
 
-get, list and owners are the Topic reads; the caller contract (parameters,
+get, list and owners are the Topic reads, and search pages the same way (§21); the caller contract (parameters,
 result shapes, refusal texts) is in [surfaces.md](../reference/surfaces.md)
 and is not restated here. Their code is `internal/core/topics_read.go`, the
 page reads in `internal/store/topic_read.go` and the cursor codecs in
@@ -1269,7 +1495,7 @@ answered for: an owner's cursor holds that owner's identity; an admin's holds
 a fixed admin marker, which is a flag and never the admin secret or any
 declaration text, and on get and list the target owner admin named. An owners
 cursor holds the marker and no target, because owners is admin only and has no
-target. The tags are `topic_get`, `topic_list` and `topic_owners`, each with
+target. The tags are `topic_get`, `topic_list`, `topic_owners` and `topic_search`, each with
 its own decode entry point, and a decoder refuses every other operation's
 token.
 
@@ -1285,7 +1511,11 @@ or admin's target, never from the position.
 A payload holds the binding, the resolved `k` and `max_total`, the delivered
 count and one position, and the position is the caller's own data: the
 owner-local Topic number and last value position (get), the last folded display
-key (list), the last owner identity (owners). It never holds an internal row
+key (list), the last owner identity (owners), and for search the last result's
+place in its order: the score as the exact bits of the floating-point value, the
+folded display key and the position. A search payload also holds its frozen mode
+and text, the caller's own query, and its scope: all Topics, or the one Topic's
+owner-local number. It never holds an internal row
 ID, value number, internal owner number, key version, stage, phase number, global
 counter or request ID. So a token read or altered on its way reveals only what its bearer
 already holds, and a position is meaningful only inside the owner it is bound
@@ -1324,6 +1554,11 @@ already holds (the plan tests pin them):
 - list follows the folded display key, bytewise, which is code-point order. A
   Topic deleted and re-created under the same folded display key keeps its place
   in a chain.
+- search follows its result order, the score descending, then the folded display
+  key and the position. It uses no keyset index: every page re-ranks the
+  matches (§21) and resumes after the cursor's place. A decoder refuses a payload whose scope, mode, text
+  or score is not one a fresh search could have produced, with the one invalid-cursor
+  text.
 - owners follows the owner identity, bytewise, over owners with at least one live
   Topic. Bytewise is not numeric: native IDs that differ only in a decimal suffix
   order as text.
@@ -1359,7 +1594,8 @@ staged write leaves it untouched and stays invisible to owners as to the others.
 A page holds at most the lesser of `k` and the budget still left
 (`max_total` less the delivered count), and the default budget is the largest
 signed 64-bit integer, so arithmetic never overflows and a default chain
-delivers everything. A `k` or `max_total` beyond 64 bits never reaches core:
+delivers everything. Search alone defaults to 100, so its default chain stops
+there. A `k` or `max_total` beyond 64 bits never reaches core:
 each surface refuses it at tier 1 with its own text (§7, §8). Each read takes one row more than its limit to learn
 whether items remain. `has_more` is true when items remain and the budget
 allows another page; `more_beyond_budget` is true when items remain and the
@@ -1428,6 +1664,12 @@ so only a value the rule rejects is subtracted. A value in several sets is
 counted once. The awaiting count is small by nature and applies the rule row
 by row.
 
+The read's cost grows with the number of value rows awaiting clean-up (rows of
+deleted Topics and removed values not yet purged), measured at about 1.5 ms per
+1,000 such rows, so serve's clean-up keeps it small. A CLI-only deployment that
+deletes very large Topics without ever running serve can push it toward the
+probe deadline, which then omits the block.
+
 - **States.** A live value is in at most one of pending, failed and awaiting
   re-embedding. The current model is compared inside the statement with the
   Topic embedding state record, so while no model is recorded every live value
@@ -1468,3 +1710,409 @@ core (`SetTopicsStatusHook`) makes the read fail, overrun or panic.
 Status never reads `topics.yaml`: the block holds counts from the store alone,
 no key, alias, value or limit. No Topic call's availability rules apply to it
 (§4); the probe's deadline is the only bound.
+
+## 19. Remove, delete and deferred physical work
+
+remove and delete take values out of one of the acting owner's live Topics and
+delete a Topic. The caller contract (parameters, results, refusal texts) is in
+[surfaces.md](../reference/surfaces.md) ([`recall topic remove`](../reference/surfaces.md#recall-topic-remove),
+[`recall topic delete`](../reference/surfaces.md#recall-topic-delete)), and the
+bindings are §7 and §8. The code
+is `internal/core/topics_remove.go` and, in `internal/store`, `topic_remove.go`
+(each write kind's visible commit), `topic_purge.go` (the row count and the one
+row-deletion function) and `topic_embedstate.go` (the read of the current Topic
+model and the model list); each file's header states its part at code level.
+
+### What the caller sees at once
+
+A visible commit changes what callers see before it returns, whatever became of
+the rows:
+
+- **A removed value** is marked removed, or has its rows deleted, by the commit.
+  The mark is `removed = 1` with `removed_by` cleared (no removing stage), and a
+  mark of a visible commit is in force at once (§11), so every read, lookup,
+  count and check stops seeing the value in that commit.
+- **A deleted Topic** is recorded in state `deleted` and its key rows and key
+  document are deleted, so none of its keys addresses anything. Every value
+  stored under it is not live (§11), whatever its own marks.
+- **Usage** falls by exactly the values, value bytes and key bytes freed, in the
+  same commit (§11).
+- **Re-creation.** A key a delete freed can be created again by an add. That is
+  a new Topic, never the deleted one revived: it holds none of the old values,
+  and its display key is the written form of its first add (§12).
+
+Results never depend on whether rows were deleted or left behind: the same
+outcomes, counts and usage come back either way.
+
+### Remove
+
+Remove matches each value by exact bytes among the Topic's live values, through
+the by-bytes lookup (§14): the hash narrows to candidates, the bytes of every
+candidate are compared in Go, and liveness is the shared definition. A byte that
+differs, a repeat of a value after its first position and a value the Topic does
+not hold are all not present, and a key that resolves to no live Topic finds
+nothing. Neither remove nor delete ever creates a Topic, and the single-transaction
+remove and delete create no owner record; only a staged remove's lease take does
+(§9, The staged remove).
+
+- **The last value deletes the Topic.** When the values removed are every live
+  value of the Topic, the commit deletes the Topic exactly as a delete does, so
+  a Topic never stays live with no value.
+- **One transaction, at most 1,000 distinct values,** because marking costs a
+  budgeted row each (§13). Beyond that, or when the by-bytes lookups (or the
+  liveness checks of their matches) would pass the read bound, the commit rolls
+  back having changed nothing and reports that it must stage, and core runs the
+  remove staged on the owner's lease (§9, The staged remove) with identical
+  results. A last-value remove also reads the stored values for the inline
+  decision (below); if that read meets the bound it does not stage, but leaves
+  the rows to clean-up, as delete does, and the Topic is still deleted. A staged
+  remove that takes the Topic's last live value retires the Topic at its
+  publish the same way, and a staged remove of every live value marks no value.
+- **Only the per-call limit applies.** Remove checks no size cap, Topic cap,
+  value cap, storage cap or embedding bound, so an owner over every lowered cap
+  can still remove and delete.
+
+### Delete
+
+Delete resolves any key of a live Topic and is always one transaction, whatever
+the Topic holds. It never reads values to compute what it frees: the usage it
+frees is the live value count and bytes the Topic record holds, plus the Topic's
+key bytes. It never stages, so a read bound met by its one bounded read of the
+stored values is not a refusal: the rows are left to clean-up and the Topic is
+still deleted.
+
+### Inline or deferred
+
+Deleting a value's rows is physical work, and a visible commit does it inline
+only when a short transaction can hold it; otherwise it deletes none and the
+rows wait. A staged remove's publish is such a commit and decides by the same
+three conditions, counting the values it matched. The values whose rows are in question are the matched values of a
+remove, and every value stored under a deleted Topic, live or not (removed
+values and the rows of abandoned stages not yet cleaned included).
+
+**The count comes before the delete.** A value has a value row, a value-index
+row and up to one vector per model: the current Topic model, when one is
+recorded, and each model on the model list (§10). Which vectors exist is never
+read; the count assumes every one may, so it is an upper bound read from the
+embedding-state record alone. With no model recorded no value has a vector and
+the count is the two rows per value.
+
+**Three conditions, all of which must hold.**
+
+- **At most 1,000 rows** (the row budget, §13), the value rows, index rows and
+  vectors together. With no model recorded 500 values land exactly at the budget
+  and delete inline, and 501 delete nothing.
+- **At most 64 vectors** (`TopicInlineVectorLimit`). vec0 reads a vector before
+  it deletes it, so vector deletes are the slow rows, and a visible commit also
+  writes the rest of its change (counts, usage, the key rows of a deleted Topic)
+  in the same transaction while the caller waits. The limit is below the 250
+  vectors a transaction may delete at most (§13, `TopicVectorCap`), which only a
+  transaction that does nothing else may approach.
+- **Within the read bounds.** The stored values are found through the Topic's
+  index entries, charged to the bound (§14). A set larger than the limits allow
+  could never be inline, so the read stops one entry past the most that could
+  be (501 with no model recorded) and decides without reading further.
+
+A commit that is not inline deletes no value, index or vector row at all, never
+a part of them.
+
+**Marks versus deletion.** A remove whose values are not inline marks them
+removed (a visible commit's mark, or at a staged remove's publish the stage's
+marks, which that publish puts in force); one that is inline deletes their rows
+and marks nothing. A staged remove's marks are written before its publish, so an
+inline publish deletes rows that are already marked. Both lower
+the Topic's counts and the owner's usage by exactly the values and bytes
+removed, so the caller-visible result is the same. A delete or last-value remove
+that is not inline leaves the rows stored under a Topic recorded deleted. The
+value-index rows of a marked or left value stay until purged, which is the
+exception for lexical statistics in §11.
+
+**Where rows wait.** Rows a visible commit does not delete are not live, and no
+read, lookup or count sees them. They wait for the Topic clean-up (§20), which deletes
+them in spaced batches; until it has, they can still count toward a later
+by-bytes bucket's read bound (§9, When an add is staged).
+
+### The purge primitive
+
+One function deletes the rows of a set of one owner's value numbers, whoever
+calls it (a visible commit or a clean-up batch), so bookkeeping added to the
+deleting commits lands in the callers and never in a second copy of the
+deletion:
+
+- the value rows by one set statement and the value-index rows by one set
+  statement, whatever the number of values; one statement per table, never one
+  per row, and the numbers travel as one JSON array argument, so no number of SQL
+  variables bounds a batch;
+- each vector by one prepared point delete on its derived key, built from the
+  value number and the model.
+
+**Vectors are deleted only by primary key.** vec0 answers a delete by a set of
+keys or by a partition filter with a scan of the whole vector table, whatever the
+set's size, so no such delete exists in the store. A point delete carries no
+owner predicate: the value numbers are the owner's because the caller read them
+under the owner, and the keys are derived from them. Every statement is in the
+transaction record (§13) with its table class, kind and rows, so the tests prove
+the limits from the record.
+
+### Who deletes a Topic
+
+The Topic deletion step is one function shared by delete and a last-value remove:
+it records the state `deleted`, deletes the key
+rows and the key document and frees the owner's usage, reading no value. A
+Topic is never deleted automatically: only an explicit delete, a remove of its
+last value or the abandonment of the stage that created it (§9) records one
+deleted.
+
+## 20. Clean-up and the expired-lease sweep
+
+Clean-up is the physical work that never changes what a caller sees: it
+reclaims the rows and records the visible commits and the abandoned stages leave
+behind (§19, Inline or deferred; §9). It runs in `recall serve` only, in the one
+Topic worker (`internal/worker/topic_cleanup.go`) whose other job is the
+expired-lease sweep. The batches are in `internal/store/topic_purge.go` and the
+sweep in `internal/store/topic_lease.go`; each file's header states its part at
+code level.
+
+### The kinds
+
+Discovery reports the first kind with work, in this order, so each kind makes
+the next possible:
+
+1. **Purge** deletes the rows of values that are not live (§11): removed by a
+   visible commit or a published remove stage, stored under a deleted Topic, or
+   staged by an abandoned stage. It uses the one row-deletion function (§19, The
+   purge primitive), so a purge batch deletes the value, index and vector rows
+   exactly as an inline commit does.
+2. **Abandoned removes' marks** are cleared (`removed` and `removed_by`): the
+   values were live all along and stay live.
+3. **A published add's stage references** (`staged_by`) are cleared, which
+   liveness already reads as no stage.
+4. **Finished stages** (published or abandoned) that no value mark and no lease
+   references are deleted.
+5. **Deleted Topics** that no value, stage, merge or key references are deleted.
+
+Never touched: a stage still staging (its lease may be unexpired; an expired one
+is abandoned by the sweep or a write before any of its rows qualifies), owner
+records and their indexes, merged Topics and vector space.
+
+### Batches
+
+Discovery is one read snapshot across owners, outside any write transaction. It
+finds the first kind with work and one owner it is outstanding for. The batch
+then runs as one transaction of the clean-up kind under that owner, and re-selects
+its rows inside the transaction from the same statement parts discovery used, so
+a candidate that stopped qualifying meanwhile is not touched and a batch with
+nothing left changes nothing.
+
+- **Within the limits.** A batch changes at most 1,000 budgeted rows (§13) and
+  deletes at most 250 existing vectors (`TopicVectorCap`), by point deletes
+  (§19). A purge batch counts every vector a value may have, whether or not it
+  exists, and takes as many values as fit both limits (at least one). Both are
+  ceilings: a batch may take fewer. A stage-deleting batch deletes at most 1,000
+  records; a Topic-deleting batch deletes at most two Topic records.
+- **Spaced.** Each batch is a batch transaction (§15): one at a time across
+  owners, at least 150 ms after the previous one ended, in any process.
+- **Idempotent.** Run twice, or stopped by a crash at any point, a batch leaves
+  the same state: a transaction that did not commit changed nothing, and the next
+  discovery finds the rest. The worker keeps nothing between passes.
+- **Never changing a read.** Every batch acts only on rows that liveness already
+  treats as not there, or on marks and references that have no effect, so no
+  read, count, usage figure or check returns anything different before and
+  after, with the one exception in §11: the value-index statistics count rows
+  awaiting purge, so lexical search scores can shift as purge deletes them. Only
+  the cost of a read otherwise changes: the by-bytes read bound (§9, When an
+  add is staged) and the status read (§18) get cheaper as rows go.
+- **Never touching an unexpired stage.** A stage that is staging is never
+  finished, and a value it staged is never a purge candidate while it stages.
+
+Freed pages go to SQLite's freelist and later writes reuse them; the file does
+not shrink without VACUUM.
+
+### The loop
+
+The worker loops until nothing is outstanding, running the next batch at once
+after each, and then polls every 2 seconds. It checks the sweep's due time
+between batches, so a long drain cannot starve the sweep. A failed batch or
+discovery is logged once per streak, with fixed text and the clean-up kind
+(`topic clean-up: <kind> batch failed, retrying`), and retried on a later pass;
+a success ends the streak. The worker has no `recover`: a bug crashes the
+process, as every background worker does (engineering-best-practices.md, Error
+handling).
+
+### The upgrade hold
+
+No clean-up batch runs while a message upgrade runs: the upgrade engine
+rewrites message state in the same store and should not compete with
+clean-up for the write lock. `Runtime.StartTopicBackground` sets the hold
+from the routing decision (an upgrade or a resume of one, and no other), so it
+is set before the engine begins, and serve calls `ReleaseTopicUpgradeHold`
+when the engine returns successfully. After an engine failure serve shuts down
+and the hold stays. The hold pauses batches only; the sweep keeps running.
+Topic results and usage are unaffected.
+
+A test seam holds the batches too, named only through the setup.md seam list
+([setup.md](../operator/setup.md#test-seams)): while it is unset nothing pauses.
+While it is set and its file is missing, batches hold, and they run once the
+file exists. The sweep ignores it.
+
+### The expired-lease sweep
+
+A write that finds an expired lease abandons it in its own transaction (§9,
+Abandonment), but an owner that never writes again would keep a dead stage
+forever. The sweep is serve's answer: it runs once at start and then every third
+of the lease period, across owners (a permitted cross-owner read), and is never
+held by the upgrade or the test seam.
+
+It finds the owners whose lease the expiry rule (§9, The clock) judges expired,
+in a read snapshot, and abandons each in its own spaced transaction that reads
+the lease again first: a lease renewed or taken afresh since the snapshot is
+left alone. The effect is the one abandonment always has: the stage recorded
+abandoned, an abandoned add's created Topic recorded deleted with its key rows
+deleted, the lease cleared. The stage's rows and marks stay, without effect, for
+clean-up. A failure on one owner does not stop the others.
+
+### Where it starts and stops
+
+`serve.Runtime.StartTopicBackground(ctx, decision, log)` starts the worker. serve
+calls it once, in `cmd/recall/serve.go`, after startup routing has finished its
+work (a cancelled upgrade's row cleared, the normal route's orphan cleanup run)
+and after the connectors start. It is never called from `OpenRuntime`: that
+runs before routing, when the upgrade hold is not yet known, and it is also what
+every command that opens a runtime calls, so none of them starts background
+writes. It runs in every serve,
+with or without an embedder, because it needs only the store.
+
+The worker is a runtime worker started with serve's run context. On shutdown serve
+cancels that context, which ends an in-flight transaction (rolled back), waits
+for the upgrade engine, and closes the runtime, which stops its workers
+before the store closes (ingester.md, Serve posture).
+
+The one-shot CLI runs neither the sweep nor clean-up. A CLI-only deployment
+never reclaims deferred rows; until a serve runs, they stay without effect on
+any result, only costing reads (§18).
+
+## 21. Lexical matching and scoring
+
+Topic search finds an owner's values by words. The operation is
+`internal/core/topics_search.go`, the lexical read `internal/store/topic_lexical.go`
+and the cursor `topic_search` in `internal/core/cursor.go`. The caller contract
+(parameters, result shape, refusal texts) is in
+[surfaces.md](../reference/surfaces.md) and the Shared pagination contract there;
+this section is the matching and scoring design.
+
+### The lexical document
+
+A value's lexical document is two rows matched and scored as one: its own row in
+the owner's value index and its Topic's one row in the owner's key index, the
+Topic's key document (§10). Keys live in one document per Topic, so a change to a
+Topic's keys rewrites at most two index rows, whatever the Topic's size; a
+per-value copy of the keys would rewrite a row for every value. A Topic's keys therefore act as part of each of
+its values for search, and a query naming only a key reaches the values the key
+names.
+
+### Query words
+
+- The text is split on whitespace and each word becomes one quoted FTS5 phrase,
+  quoted by the function message search uses, so no input can inject an FTS5
+  operator.
+- FTS5's own tokenizer decides which words are tokenless (punctuation only, an
+  emoji); no Go-side character class does. The check runs the words through a
+  private in-memory FTS5 table with the owner indexes' tokenizer and reads back,
+  through its vocabulary table, which words produced a token. It never touches
+  the database file, so the one-shot CLI's read-only open stays read-only, and
+  nothing persists between calls.
+- Tokenless words are dropped. A query whose words are all tokenless matches
+  nothing: an empty page, not an error.
+
+### Matching
+
+- **All words.** A live value matches when every remaining word matches its own
+  row or its Topic's key document. Different words may match different rows.
+- **Any word.** The store also offers the form where one matching word is enough.
+  No search mode calls it while semantic and hybrid are refused.
+- **A word never spans the two rows.** A word that tokenizes to several tokens is
+  one phrase and matches inside a single row; its tokens are not split between
+  the value and the key document, because each (word, row) pair is its own match.
+- **A key-only query matches every live value of its Topic.** Every word is in
+  the key document, so each value of the Topic matches.
+- **Case and accents.** Matching is case- and accent-insensitive through the
+  indexes' tokenizer, as message search is, with no full case folding. Key
+  resolution (§12) is different: it folds fully.
+
+### Scoring
+
+The score is the negated `bm25()` of the value row plus that of the key document,
+each computed for all the remaining words joined by OR over its own index; a row
+that matches none of them adds 0. Higher is better. When the Topic's keys hold no
+query word, the score is exactly message lexical search's score for that row
+under the same statistics, which is why ordering behaves as message search does.
+There is no recency weighting.
+
+### Statistics
+
+Each owner has its own two indexes (§10), so a query's scores depend only on the
+owner's own rows and one owner's data never shifts another's scores. Within an
+owner, the value index also holds the rows of staged values and of values awaiting
+purge until they are published or purged: they count in the statistics and never
+match (§11). So scores may shift while a staged write or clean-up of that owner is
+outstanding; otherwise a repeated search over unchanged data returns identical
+results, order and scores. A test that compares scores waits for both first.
+
+### Ranking and order
+
+A result's place is its score descending, then the folded display key of its Topic
+ascending (bytewise, which is code-point order), then its position ascending, a
+total order. A search ranks the top `max_total` + 1 candidates (saturating) on
+every page, one more than the budget so the last page can tell that results remain
+beyond it, and a page takes the candidates strictly after the cursor's place.
+
+### Scope and chains
+
+- Scope is one Topic (`key`) or every live Topic of the owner. Search reads no
+  message data and takes no lease, and it never waits for a staged write (§9).
+- `found` appears only within one Topic, and `display_key` only across Topics; it
+  is the Topic's display key, never an alias. A Topic that is not live reads as
+  not found.
+- Every page re-runs the search with the chain's frozen parameters (mode, text,
+  scope, `k`, `max_total`), over one store snapshot, and resumes after the last
+  result of the previous page. A within-Topic chain follows its Topic by
+  owner-local number. The default budget is 100, so a default chain stops there
+  and reports `more_beyond_budget`.
+- The `topic_search` cursor is §17's; it holds the frozen mode and text, the
+  scope, and the last result's place, with the score as the exact bits of the
+  floating-point value, so the resume comparison is bit-exact.
+
+### Modes and the refusal
+
+There are three modes, `lexical`, `semantic` and `hybrid`; the default is
+semantic. A call's effective mode is the one supplied, else the default. The
+8,000-byte limit on `text` (the embedding bound) applies at tier 5 only when the
+effective mode is semantic or hybrid, so an over-limit text beside `browse` reports
+the mode error and an invalid mode never triggers the limit. Tier 5 checks, in
+order: `text` (required, valid UTF-8, the limit), `key`, `mode`, `k`, `max_total`.
+
+Semantic and hybrid are refused at tier 6 with `embedding backend unavailable`,
+after every tier-5 check and before any read, while no Topic embedding model is
+recorded. The refusal lives in one function (`topicSearchTier6`) and resolves and
+contacts no embedder.
+
+### The read bound
+
+Search is not under §14's 1,000-value-row bound. The lexical statement is driven
+from the owner's key set and reads the owner's live values linearly, so it is
+bounded by the per-bot value cap, not by the matches alone: it ranks every live
+value that matches (a word in a Topic's keys matches all of that Topic's values)
+and returns only the top `max_total` + 1. Scoring runs once per statement, one
+`bm25()` pass over each of the owner's two indexes, never once per candidate
+(which would rescan every posting list for each candidate). Measured on this
+build the statement takes about 100 ms at 25,000 values. It is a read snapshot
+that writes nothing, and it is not a by-bytes lookup, so it charges no read
+counter.
+
+### Cost
+
+Two rows per value, rather than one document per value holding its keys and its
+text, keep a key change cheap at the price of a heavier read. The measured cost of
+the all-words form with key documents, over a population of tens of thousands of
+values (about 100 ms at 25,000), stays well inside the 200 ms search budget, and the any-word form costs
+somewhat more than message-style search over one combined document.

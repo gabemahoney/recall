@@ -192,7 +192,8 @@ Invariants an engineer must preserve:
     unchanged. For every tool except the Topic tools, `mcp_schema` and
     `mcp_handler` rows still store the submitted arguments verbatim.
   - **The MCP Topic rule.** A rejection of a Topic tool
-    (`recall_topic_usage`, `recall_topic_add`) at the schema check writes an `mcp_schema` row that keeps the argument
+    (`recall_topic_usage`, `recall_topic_add`, `recall_topic_remove`,
+    `recall_topic_delete`, and the four paged reads, search included) at the schema check writes an `mcp_schema` row that keeps the argument
     object's property names, in object order, and replaces every value
     with `core.CallerPlaceholder`; arguments that are not an object
     record the placeholder alone. The error text is the fixed schema text,
@@ -350,7 +351,12 @@ actionable.
   cleanup, the serve host and the transport shutdown watcher. Do not add
   `recover` there: a panic
   in those paths is a process-level fault, and crashing is the intended
-  posture. The one overlap is the ingest availability gate: every ingest
+  posture. The Topic clean-up worker (`internal/worker/topic_cleanup.go`) is
+  one of those background workers: its clean-up loop and its expired-lease
+  sweep recover nothing. A batch or sweep that returns an error is not a
+  panic: it is logged once per streak with fixed text and retried, and stops
+  nothing ([topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)).
+  The one overlap is the ingest availability gate: every ingest
   `Emit` runs the `Status` probe fan-out (via `IngestRefusalReason`, which
   skips the supervisor read), so probe recovery covers that call too. After a recovered probe panic, ingest proceeds, exactly as
   after a probe read error or timeout — the gate refuses only on a successful
@@ -800,9 +806,11 @@ store's design for them is in [topics.md](topics.md): storage and isolation
 ([§12](topics.md#12-the-key-pipeline-and-the-unicode-freeze)), the row budget
 ([§13](topics.md#13-the-row-budget)), the read bounds and the hash index
 ([§14](topics.md#14-the-read-bounds-and-the-hash-index)), batch spacing
-([§15](topics.md#15-batch-spacing)) and the staged writes and owner lease
-([§9](topics.md#9-staged-writes-and-the-owner-lease)). The doc comments of
-`internal/store/topic_*.go` hold the code-level facts.
+([§15](topics.md#15-batch-spacing)), the staged writes and owner lease
+([§9](topics.md#9-staged-writes-and-the-owner-lease)) and remove, delete and
+deferred physical work
+([§19](topics.md#19-remove-delete-and-deferred-physical-work)). The doc
+comments of `internal/store/topic_*.go` hold the code-level facts.
 
 ### Why Topic transactions are bounded by design
 
@@ -819,10 +827,14 @@ figure.
   single-record reads, a Topic transaction or read snapshot reads at most
   `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
   stops and returns `ErrTopicReadBound`; the operation rolls back and runs
-  staged. Status figures are the one whole-owner (and, for admin, whole-table)
-  read: they count from covering indexes and subtract the sparse non-live
-  sets, reading no value rows one by one, and are bounded by the probe
-  deadline instead ([topics.md §18](topics.md#18-status-figures)).
+  staged (a delete, which never stages, leaves its rows to clean-up instead).
+  Status figures are the one whole-owner (and, for admin, whole-table) read:
+  they count from covering indexes and subtract the sparse non-live sets,
+  reading no value rows one by one, and are bounded by the probe deadline
+  instead ([topics.md §18](topics.md#18-status-figures)). Topic search is the
+  other exception: it is limited by the index matches of its words, not by the
+  read bound, and returns only its top `max_total` + 1
+  ([topics.md §21](topics.md#21-lexical-matching-and-scoring)).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -926,6 +938,22 @@ v0.1.6 answers those with a scan of the whole table whatever the set's size.
 The point delete carries no owner predicate; owner scoping comes from
 deriving the keys only from owner-scoped value reads, so do not flag its
 absence.
+Row deletion has one function (`deleteTopicValueRows`,
+`internal/store/topic_purge.go`): one set statement per table per batch for the
+value rows and the value-index rows, and the point deletes for the vectors.
+Flag a second copy of it, and a per-row delete of a value or index row.
+
+Two vector limits, both constants in `internal/store/topic_txrecord.go`: a
+transaction deletes at most `TopicVectorCap` (250) vectors, and a visible
+commit at most `TopicInlineVectorLimit` (64), because it writes the rest of its
+change in the same transaction while the caller waits. A visible commit counts
+every vector its values may have (one per value per model, whether or not it
+exists) before it deletes, and deletes none of the rows when the count passes
+either inline limit. A clean-up purge batch counts the same way and sizes its
+values so the row budget and `TopicVectorCap` both hold. Both limits are
+ceilings: a batch may take fewer rows or vectors, never more. Flag a deletion
+that counts only the vectors it finds, and one that deletes part of the rows. The design is
+[topics.md §19](topics.md#19-remove-delete-and-deferred-physical-work).
 A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
 catches a form that loses its index or point plan.
 

@@ -45,6 +45,11 @@ package acceptance
 // its own wrong-operation text and each Topic target refuses every other
 // cursor with the one invalid-cursor text. A Topic cursor's binding to its
 // caller is topics_pagination_test.go's; its codec causes are core's.
+//
+// Topic search (PC-4, PC-7) joins them: TestCrossSurfaceCursor_TopicSearchHandoff
+// and TestCrossSurfaceCursor_TopicSearchSurvivesRestart do for search chains
+// what the two above do for the reads, and topic search is an issuer and a
+// target of OperationBinding beside the three reads.
 
 import (
 	"bytes"
@@ -567,6 +572,16 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 		}
 		issuers = append(issuers, cursorBindingIssuer{"topic " + string(op), r.NextCursor()})
 	}
+	// A search cursor is issued by a serve holding matches, as admin naming
+	// the owner, like the other Topic cursors.
+	matches := psStart(t)
+	searchFirst := psFirst("")
+	searchFirst.K, searchFirst.Owner = testkit.TopicKArg(1), testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
+	searchPage := matches.tg.results(t, ctx, searchFirst, matches.admin)[testkit.StatusSurfaceCLI]
+	if searchPage.Rejected() || searchPage.NextCursor() == "" {
+		t.Fatalf("test-setup: search page 1 at k=1 issued no cursor: %q", searchPage.ErrorText)
+	}
+	issuers = append(issuers, cursorBindingIssuer{"topic " + string(testkit.TopicOpSearch), searchPage.NextCursor()})
 	// posterTarget presents a cursor to the poster operation op on both
 	// surfaces of the open serve, declaring nothing.
 	posterTarget := func(op testkit.PosterOp) func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface {
@@ -633,7 +648,7 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 	}
 	// A Topic target is presented the cursor by admin, who reaches the
 	// cursor's decode on every operation with no owner named.
-	for _, op := range pgOps {
+	for _, op := range append(slices.Clone(pgOps), testkit.TopicOpSearch) {
 		targets = append(targets, cursorBindingTarget{
 			op: "topic " + string(op), want: core.ErrTopicCursorInvalid.Error(),
 			present: func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface {
@@ -643,7 +658,7 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 					if err != nil {
 						t.Errorf("%s: %v", surface, err)
 					}
-					out[surface] = cursorBindingSurface{text, rejected, r.Get != nil || r.List != nil || r.Owners != nil}
+					out[surface] = cursorBindingSurface{text, rejected, r.Get != nil || r.List != nil || r.Owners != nil || r.Search != nil}
 				}
 				return out
 			},
@@ -809,6 +824,89 @@ func TestCrossSurfaceCursor_TopicSurvivesRestart(t *testing.T) {
 		}
 		if err := testkit.CheckTopicEquivalence(pages); err != nil {
 			t.Errorf("%s: a cursor resumed after a serve restart: %v", b.op, err)
+		}
+	}
+}
+
+// csSearchChain is the search chain of the handoff and restart tests: the
+// over-budget matches at k of one under a budget of csTopicItems, so a chain
+// is csTopicItems pages, each resumed page neither first nor last, ending on
+// the budget with no cursor.
+func csSearchChain(key string) testkit.TopicRequest {
+	req := psFirst(key)
+	req.K, req.MaxTotal = testkit.TopicKArg(1), testkit.TopicMaxTotalArg(csTopicItems)
+	return req
+}
+
+// TestCrossSurfaceCursor_TopicSearchHandoff (PC-4) reads the search chains,
+// across Topics and within one, alternating between the surfaces and
+// starting on each in turn, and requires every page to equal the native
+// chain's page and the chain to end with no cursor.
+func TestCrossSurfaceCursor_TopicSearchHandoff(t *testing.T) {
+	t.Parallel()
+	e := psStart(t)
+	for _, sc := range psScopes {
+		for _, from := range pgSurfaces {
+			to := pgSurfaces[0]
+			if from == to {
+				to = pgSurfaces[1]
+			}
+			t.Run(strings.ReplaceAll(sc.name, " ", "_")+"_"+from+"_to_"+to, func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				native := e.d.TopicPages(t, ctx, csSearchChain(sc.key), e.bot, 0, from)
+				mixed := e.d.TopicPages(t, ctx, csSearchChain(sc.key), e.bot, 0, from, to)
+				if len(native) != csTopicItems || len(mixed) != len(native) {
+					t.Fatalf("%d native pages and %d alternating; want %d", len(native), len(mixed), csTopicItems)
+				}
+				for i := range native {
+					pages := map[string]testkit.TopicResult{"aaa_native": native[i], "bbb_mixed": mixed[i]}
+					if err := testkit.CheckTopicEquivalence(pages); err != nil {
+						t.Errorf("page %d resumed from the other surface: %v", i+1, err)
+					}
+				}
+				if last := mixed[len(mixed)-1]; last.NextCursor() != "" || !last.Search.MoreBeyondBudget {
+					t.Errorf("the final page carries cursor %q, more_beyond_budget %v; want no cursor and the budget's end", last.NextCursor(), last.Search.MoreBeyondBudget)
+				}
+				if got, want := testkit.TopicChainItems(mixed), testkit.TopicChainItems(native); !slices.Equal(got, want) {
+					t.Errorf("the alternating chain delivers %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestCrossSurfaceCursor_TopicSearchSurvivesRestart issues each search cursor
+// over MCP, reads its native next page, restarts serve on the same directory
+// and requires the cursor to resume to an identical page on both surfaces.
+func TestCrossSurfaceCursor_TopicSearchSurvivesRestart(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	e := psStart(t)
+	type issued struct {
+		name   string
+		native testkit.TopicResult
+		cursor string
+	}
+	var before []issued
+	for _, sc := range psScopes {
+		p1 := e.d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, csSearchChain(sc.key), e.bot)
+		if p1.Rejected() || p1.NextCursor() == "" {
+			t.Fatalf("%s: page 1 issued no cursor: %q", sc.name, p1.ErrorText)
+		}
+		next := testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(p1.NextCursor())}
+		before = append(before, issued{sc.name, e.d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, next, e.bot), p1.NextCursor()})
+	}
+	e.d.Stop(t)
+	e.d.Start(t)
+	e.tg = matrixTopicTarget(e.d)
+	for _, b := range before {
+		pages := map[string]testkit.TopicResult{"aaa_before_restart": b.native}
+		for _, surface := range pgSurfaces {
+			pages["after_restart_"+surface] = e.tg.on(t, ctx, surface, testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(b.cursor)}, e.bot)
+		}
+		if err := testkit.CheckTopicEquivalence(pages); err != nil {
+			t.Errorf("%s: a cursor resumed after a serve restart: %v", b.name, err)
 		}
 	}
 }

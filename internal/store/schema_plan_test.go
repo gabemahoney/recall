@@ -719,6 +719,65 @@ var topicStorePlanCases = []topicPlanCase{
 			"sqlite_autoindex_topics_1", "topic_values_removed (owner_id=?)", "topic_values_collapsed (owner_id=?)",
 			"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)",
 			"topics_deleted (owner_id=?)"}}},
+	// The remove and delete (Epic 8: topic_remove.go, topic_purge.go,
+	// topic_embedstate.go): the production statements. The two index
+	// deletes are asserted in TestTopicPlan_RemoveIndexDeletesAreRowidWrites.
+	{"remove: the live Topic of an owner's folded key, for a write", "Epic 8", findLiveTopicForWriteSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"delete: the stored values of a Topic, up to a limit", "Epic 8", readTopicStoredValuesSQL,
+		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}}},
+	{"delete: a Topic's key rows", "Epic 8", deleteTopicKeysSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
+	{"delete: record the Topic deleted", "Epic 8", recordTopicDeletedSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"delete: free the owner's usage", "Epic 8", freeOwnerUsageForDeleteSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"remove: mark values removed by number", "Epic 8", markTopicValuesRemovedSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged remove: mark values removed by a stage", "Epic 8", markTopicValuesRemovedByStageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged remove: a Topic's live count after the publish's deltas", "Epic 8", readTopicLiveCountsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"remove: lower a Topic's counts", "Epic 8", lowerTopicCountsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"remove: lower the owner's usage", "Epic 8", lowerOwnerUsageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"purge: delete value rows by number", "Epic 8", deleteTopicValueRowsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	// Clean-up discovery and batches, and the sweep (Epic 8: topic_purge.go,
+	// topic_lease.go): the production statements, so a change to one is
+	// planned here.
+	{"sweep: owners with an expired lease", "Epic 8", findExpiredTopicLeasesSQL,
+		topicPlanWant{uses: []string{
+			"topic_owners_by_lease_expiry (lease_expires_ms<?)", "topic_owners_by_lease_expiry (lease_expires_ms>?)"}}},
+	{"clean-up discovery: values to purge", "Epic 8", findTopicPurgeSQL,
+		topicPlanWant{uses: []string{"topics_deleted", "topic_values_removed",
+			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
+	{"clean-up discovery: abandoned remove stages' marks", "Epic 8", findTopicRemoveMarksSQL,
+		topicPlanWant{uses: []string{"topic_values_by_removing_stage (removed_by=?)"}}},
+	{"clean-up discovery: published add stages' references", "Epic 8", findTopicStageRefsSQL,
+		topicPlanWant{uses: []string{"topic_values_by_staging_stage (staged_by=?)"}}},
+	{"clean-up discovery: finished unreferenced stages", "Epic 8", findTopicStagesSQL,
+		topicPlanWant{uses: []string{"topic_stages_finished"}}},
+	{"clean-up discovery: deleted Topics describing nothing", "Epic 8", findTopicTopicsSQL,
+		topicPlanWant{uses: []string{"topics_deleted", "sqlite_autoindex_topic_keys_2 (topic_id=?)",
+			"topic_stages_by_topic (topic_id=?)", "topic_stages_by_from_topic (from_topic_id=?)"}}},
+	{"clean-up batch: select an owner's values to purge", "Epic 8", selectTopicPurgeValuesSQL,
+		topicPlanWant{uses: []string{"topics_deleted (owner_id=?)", "topic_values_removed (owner_id=?)",
+			"topic_stages_by_owner_state (owner_id=? AND state=?)",
+			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
+	{"clean-up batch: clear an owner's abandoned remove marks", "Epic 8", clearTopicRemoveMarksSQL,
+		topicPlanWant{uses: []string{"topic_values_by_removing_stage (removed_by=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up batch: clear an owner's published stage references", "Epic 8", clearTopicStageRefsSQL,
+		topicPlanWant{uses: []string{"topic_values_by_staging_stage (staged_by=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up batch: delete an owner's finished stages", "Epic 8", deleteTopicStagesSQL,
+		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=?)", "topic_values_by_staging_stage (staged_by=?)",
+			"topic_values_by_removing_stage (removed_by=?)", "topic_owners_by_lease_stage (lease_stage_id=?)"}}},
+	{"clean-up batch: delete an owner's deleted Topics", "Epic 8", deleteTopicTopicsSQL,
+		topicPlanWant{uses: []string{"topics_deleted (owner_id=?)", "topic_stages_by_topic (topic_id=?)",
+			"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
+	{"model upgrade: the embedding state record", "Epic 8", readTopicEmbeddingStateSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	// Test support (a read-only reader of testkit/topic_state.go, never a
 	// production path): any unexpired lease, by the sweep's expiry index.
 	{"test support: any unexpired lease", "Epic 6a", anyUnexpiredTopicLeaseSQL,
@@ -821,6 +880,116 @@ func TestTopicPlan_AdminStatusCountsFromIndexes(t *testing.T) {
 	for _, a := range accepted {
 		if !slices.Contains(problems, a) {
 			t.Errorf("the accepted covering scan %q is gone from the plan; revisit the acceptance\nplan:\n  %s", a, strings.Join(plan, "\n  "))
+		}
+	}
+}
+
+// TestTopicPlan_RemoveIndexDeletesAreRowidWrites: the remove's and delete's
+// two deletes on an owner's FTS5 indexes (topic_remove.go, topic_purge.go)
+// are rowid deletes, never a scan of an index's documents: the plan names
+// the virtual table's rowid lookup. The index tables exist only once an owner
+// does, so the statements run on an opened store with one owner record.
+func TestTopicPlan_RemoveIndexDeletesAreRowidWrites(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	const owner = "plan-owner"
+	key := TopicSeedKey{Written: "Plan Key", Folded: "plan key"}
+	if _, err := s.TestOnlySeedTopicValues(context.Background(), TopicSeed{
+		Owner: owner, Keys: []TopicSeedKey{key}, Values: []TopicSeedValue{{Bytes: []byte("a value")}}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	rec, found, err := s.LookupTopicOwner(context.Background(), owner)
+	if err != nil || !found {
+		t.Fatalf("owner record: found %v, err %v", found, err)
+	}
+	names := topicIndexTables(rec.OwnerID)
+	for name, stmt := range map[string]string{
+		"delete the key document of a Topic":      deleteTopicKeyDocumentSQL(names),
+		"delete value-index rows by value number": deleteTopicValueIndexSQL(names),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := topicPlan(t, s.DB(), stmt)
+			if !slices.ContainsFunc(plan, func(l string) bool {
+				return strings.Contains(l, "VIRTUAL TABLE INDEX") && strings.HasSuffix(l, ":=")
+			}) {
+				t.Errorf("access path %q: plan %q is not an indexed rowid lookup of the FTS5 table", name, plan)
+			}
+		})
+	}
+}
+
+// topicLexicalPlanStmt is the lexical read of one owner's indexes with each
+// numbered placeholder (?1 ... ?12) written as a plain ?, which is how
+// topicPlan binds them (every ? to the value 1). The statement binds the
+// phrases (?2 as JSON, ?4 as a query) loosely: only the plan is read.
+func topicLexicalPlanStmt(names topicIndexNames) string {
+	return regexp.MustCompile(`\?\d+`).ReplaceAllString(topicLexicalSQL(names), "?")
+}
+
+// TestTopicPlan_LexicalRead asserts the plan of the Topic lexical read
+// (topicLexicalSQL, the statement readTopicLexical runs) on an owner's two
+// FTS5 indexes. The statement ranks, so it may sort (a temporary B-tree for
+// the ORDER BY) and read the two score CTEs through automatic indexes
+// SQLite builds on the materialized rows (the correlated scalar subqueries
+// of the ranking); both are accepted. What it must not do is read a Topic
+// table without an index: every read of topic_values, topics and topic_keys
+// is a SEARCH by index or primary key. And each score CTE (vscore, kscore)
+// must be MATERIALIZED, computed once per statement: a per-candidate bm25()
+// is quadratic in the matches.
+func TestTopicPlan_LexicalRead(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	const owner = "plan-owner"
+	if _, err := s.TestOnlySeedTopicValues(context.Background(), TopicSeed{
+		Owner: owner, Keys: []TopicSeedKey{{Written: "Plan Key", Folded: "plan key"}},
+		Values: []TopicSeedValue{{Bytes: []byte("a value")}}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	rec, found, err := s.LookupTopicOwner(context.Background(), owner)
+	if err != nil || !found {
+		t.Fatalf("owner record: found %v, err %v", found, err)
+	}
+	stmt := topicLexicalPlanStmt(topicIndexTables(rec.OwnerID))
+	plan := topicPlan(t, s.DB(), stmt)
+
+	// The ranking sort is accepted, as is an automatic index on a CTE's
+	// materialized rows (topicPlanProblems refuses an automatic index, a
+	// bare SCAN or a whole-index read only on a Topic table).
+	want := topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}
+	_, problems := topicPlanProblems(t, s.DB(), stmt, want)
+	if len(problems) > 0 {
+		t.Errorf("access path %q:\n  %s\nplan:\n  %s", "lexical read", strings.Join(problems, "\n  "), strings.Join(plan, "\n  "))
+	}
+
+	// topic_values (v), topics (tp) and topic_keys (k) are each read by a
+	// SEARCH through an index or the primary key, never a SCAN.
+	for alias, table := range map[string]string{"v": cs015Values, "tp": cs015Topics, "k": cs015Keys} {
+		if !slices.ContainsFunc(plan, func(l string) bool {
+			return strings.HasPrefix(l, "SEARCH "+alias+" USING ") && !strings.Contains(l, "AUTOMATIC")
+		}) {
+			t.Errorf("no indexed SEARCH of %s (alias %s) in the plan:\n  %s", table, alias, strings.Join(plan, "\n  "))
+		}
+		if slices.ContainsFunc(plan, func(l string) bool { return strings.HasPrefix(l, "SCAN "+alias+" ") }) {
+			t.Errorf("the plan scans %s (alias %s):\n  %s", table, alias, strings.Join(plan, "\n  "))
+		}
+	}
+
+	// The score CTEs are materialized, once each.
+	for _, cte := range []string{"vscore", "kscore"} {
+		n := 0
+		for _, line := range plan {
+			if strings.HasPrefix(line, "MATERIALIZE "+cte) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("score CTE %s is materialized %d times in the plan, want once:\n  %s", cte, n, strings.Join(plan, "\n  "))
 		}
 	}
 }

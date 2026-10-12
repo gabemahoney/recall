@@ -1,11 +1,12 @@
 package mcp
 
 // Scope: the binding of recall_topic_get, recall_topic_list and
-// recall_topic_owners in topics.go (SR-5.9, SR-7.4, SR-13.3, SR-14.3,
+// recall_topic_owners and recall_topic_search in topics.go (SR-5.9, SR-7.4, SR-13.3, SR-14.3,
 // SR-14.4, SR-14.6, SR-15.2; PRD SD-2, SD-4 and SP-4, MCP part), through the
 // real in-process server and, for the caller header and the bytes, a
-// loopback Streamable HTTP server. The three tools share one table
-// (topicReadTools) because they share one decoder; get alone has `key`. The
+// loopback Streamable HTTP server. The four tools share one table
+// (topicReadTools) because they share one decoder; get and search have `key`,
+// and search alone has `text` and `mode`. The
 // shared Topic helpers (callToolRawArgs, uEsc, startTopicHTTP) are
 // topics_schema_test.go's.
 //
@@ -17,7 +18,7 @@ package mcp
 //     value in any text and no closure run on a rejection.
 //   - Integer decoding: the largest and smallest signed 64-bit integers
 //     reach the closure exactly; every property's supplied flag.
-//   - Raw decoding of key, cursor, owner and intent: unpaired surrogates and
+//   - Raw decoding of text, key, mode, cursor, owner and intent: unpaired surrogates and
 //     invalid UTF-8 arrive as their bytes, never U+FFFD.
 //   - Rendering: a Topic error bare, a plain error as the tier-2 text, a
 //     success as one text content equal to core's encoding (a value holding
@@ -49,6 +50,8 @@ import (
 type readSeen struct {
 	key, owner, intent, cursor             string
 	keySup, ownerSup, intentSup, cursorSup bool
+	text, mode                             string
+	textSup, modeSup                       bool
 	k, maxTotal                            int64
 	kSup, maxTotalSup                      bool
 	caller                                 core.CallerDeclaration
@@ -194,6 +197,48 @@ var topicReadTools = []topicReadTool{
 			}
 		},
 	},
+	{
+		name:        topicSearchToolName,
+		description: core.TopicSearchDescription(),
+		props: func() map[string]string {
+			p := pagingProps()
+			p["text"], p["key"], p["mode"] = "string", "string", "string"
+			return p
+		}(),
+		seen: func(rec *enforcementDeps) []readSeen {
+			var out []readSeen
+			for _, r := range rec.topicSearchReqs {
+				s := seenOf(r.TopicPageParams, r.TopicRequest)
+				s.key, s.keySup = r.Key, r.KeySupplied
+				s.text, s.textSup = r.Text, r.TextSupplied
+				s.mode, s.modeSup = r.Mode, r.ModeSupplied
+				out = append(out, s)
+			}
+			return out
+		},
+		setErr: func(rec *enforcementDeps, err error) {
+			rec.topicSearch = func(context.Context, core.TopicSearchRequest) (core.TopicSearchResult, error) {
+				return core.TopicSearchResult{}, err
+			}
+		},
+		setResult: func(rec *enforcementDeps, res core.TopicResult) {
+			rec.topicSearch = func(context.Context, core.TopicSearchRequest) (core.TopicSearchResult, error) {
+				return res.(core.TopicSearchResult), nil
+			}
+		},
+		decode: func(raw []byte) (any, error) {
+			var v core.TopicSearchResult
+			return v, json.Unmarshal(raw, &v)
+		},
+		panicOn: func(rec *enforcementDeps, fn func()) {
+			rec.topicSearch = func(context.Context, core.TopicSearchRequest) (core.TopicSearchResult, error) {
+				if rec.topicSearchCalls == 1 {
+					raisePanic(fn)
+				}
+				return core.TopicSearchResult{}, nil
+			}
+		},
+	},
 }
 
 // readResult is a success result for the tool, holding the characters HTML
@@ -212,6 +257,14 @@ func readResult(tool string) core.TopicResult {
 			Results: []core.TopicListRow{{DisplayKey: tricky, Aliases: []string{"x"}, Values: 2}},
 			Usage:   core.TopicUsageResult{TopicsUsed: 1, TopicsLimit: 2, ValuesUsed: 3, ValuesLimit: 4, BytesUsed: 5, BytesLimit: 6},
 			HasMore: true, Cursor: "c",
+		}
+	}
+	if tool == topicSearchToolName {
+		found := true
+		return core.TopicSearchResult{
+			Found:   &found,
+			Results: []core.TopicSearchRow{{Value: tricky, Score: 0.1 + 0.2, DisplayKey: "Key<1>"}},
+			HasMore: true, MoreBeyondBudget: true, Cursor: "cur<&>",
 		}
 	}
 	return core.TopicOwnersResult{
@@ -315,6 +368,19 @@ func TestTopicRead_SchemaErrorTexts(t *testing.T) {
 			{"array body", `["` + secret + `"]`, prefix + `arguments must be a JSON object`},
 			{"string body", `"` + secret + `"`, prefix + `arguments must be a JSON object`},
 		}
+		if _, hasText := tc.props["text"]; hasText {
+			cases = append(cases,
+				struct{ name, args, want string }{"text number", `{"text":7}`, prefix + "text" + wrongSt},
+				struct{ name, args, want string }{"mode null", `{"mode":null}`, prefix + "mode" + wrongSt},
+				struct{ name, args, want string }{"text before key", `{"key":1,"text":2}`, prefix + "text" + wrongSt},
+				struct{ name, args, want string }{"mode before k", `{"k":"x","mode":1}`, prefix + "mode" + wrongSt},
+			)
+		} else {
+			cases = append(cases,
+				struct{ name, args, want string }{"text is unknown", `{"text":"t"}`, prefix + `"text": unknown property`},
+				struct{ name, args, want string }{"mode is unknown", `{"mode":"lexical"}`, prefix + `"mode": unknown property`},
+			)
+		}
 		if _, hasKey := tc.props["key"]; hasKey {
 			cases = append(cases,
 				struct{ name, args, want string }{"key number", `{"key":7}`, prefix + "key" + wrongSt},
@@ -407,6 +473,7 @@ func TestTopicRead_RawDecodingOfStrings(t *testing.T) {
 					}{
 						"key": {got.key, got.keySup}, "owner": {got.owner, got.ownerSup},
 						"intent": {got.intent, got.intentSup}, "cursor": {got.cursor, got.cursorSup},
+						"text": {got.text, got.textSup}, "mode": {got.mode, got.modeSup},
 					}
 					for name, v := range values {
 						if name == prop {
@@ -424,7 +491,10 @@ func TestTopicRead_RawDecodingOfStrings(t *testing.T) {
 			}
 			t.Run(tool.name+"/"+prop+"/empty is supplied", func(t *testing.T) {
 				got := readCall(t, tool, `{"`+prop+`":""}`)
-				supplied := map[string]bool{"key": got.keySup, "owner": got.ownerSup, "intent": got.intentSup, "cursor": got.cursorSup}
+				supplied := map[string]bool{
+					"key": got.keySup, "owner": got.ownerSup, "intent": got.intentSup, "cursor": got.cursorSup,
+					"text": got.textSup, "mode": got.modeSup,
+				}
 				for name, sup := range supplied {
 					if sup != (name == prop) {
 						t.Errorf("%s supplied = %v after sending an empty %s", name, sup, prop)
@@ -536,6 +606,7 @@ func TestTopicRead_DepsWithoutClosurePanics(t *testing.T) {
 		{"TopicGet", func(d *Deps) { d.TopicGet = nil }},
 		{"TopicList", func(d *Deps) { d.TopicList = nil }},
 		{"TopicOwners", func(d *Deps) { d.TopicOwners = nil }},
+		{"TopicSearch", func(d *Deps) { d.TopicSearch = nil }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -607,5 +678,22 @@ func TestTopicRead_BytesSurviveTheHTTPRequestPath(t *testing.T) {
 	if got.Key != "a\xff\xfeb" || got.Cursor != "x\xed\xa0\x80y" || got.MaxTotal != 9223372036854775807 || !got.MaxTotalSupplied {
 		t.Errorf("closure got key %q cursor %q max_total %d/%v over HTTP; want the exact bytes and the largest int64",
 			got.Key, got.Cursor, got.MaxTotal, got.MaxTotalSupplied)
+	}
+}
+
+// TestTopicSearch_EmptyTextAndUnknownModePassTheSchema: the schema holds
+// types only, so an empty text and an unknown mode reach the closure as
+// supplied values; core owns their refusals.
+func TestTopicSearch_EmptyTextAndUnknownModePassTheSchema(t *testing.T) {
+	var tool topicReadTool
+	for _, tc := range topicReadTools {
+		if tc.name == topicSearchToolName {
+			tool = tc
+		}
+	}
+	got := readCall(t, tool, `{"text":"","mode":"not-a-mode","key":""}`)
+	if !got.textSup || got.text != "" || !got.modeSup || got.mode != "not-a-mode" || !got.keySup || got.key != "" {
+		t.Errorf("closure got text %q/%v mode %q/%v key %q/%v; want the supplied empty text, unknown mode and empty key",
+			got.text, got.textSup, got.mode, got.modeSup, got.key, got.keySup)
 	}
 }

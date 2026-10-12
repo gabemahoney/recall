@@ -545,7 +545,7 @@ const (
 	// values, bytes, topic, owner).
 	publishExistingTopicSQL = `
 		UPDATE topics SET live_values = live_values + ?, live_bytes = live_bytes + ?
-		WHERE topic_id = ? AND owner_id = ? AND state = 'live'`
+		WHERE topic_id = ? AND owner_id = ? AND ` + topicLiveCond
 	// publishOwnerUsageSQL applies the owner's usage (args: topics, values,
 	// bytes, owner).
 	publishOwnerUsageSQL = `
@@ -683,10 +683,25 @@ func (a *StagedTopicAdd) Check(ctx context.Context, check TopicAddCheck) error {
 // lookupPresent sets present[i] for every value already live in the Topic,
 // by-bytes lookups in read snapshots (see Check).
 func (a *StagedTopicAdd) lookupPresent(ctx context.Context, ownerID, topicID int64, present []bool) error {
+	return a.s.forEachLiveByBytes(ctx, ownerID, topicID, a.req.Values, func(i int, _ topicValueMatch) {
+		present[i] = true
+	})
+}
+
+// forEachLiveByBytes is the staged writes' by-bytes lookup: every value of
+// values is matched by exact bytes among the live values of the Topic (the
+// shared hash lookup and liveness), in read snapshots of at most
+// TopicValueReadBound index entries, a batch that would pass the bound being
+// halved and read again, down to one value (see StagedTopicAdd.Check, "Known
+// limit"). found is called once per live match with the index into values.
+func (s *Store) forEachLiveByBytes(ctx context.Context, ownerID, topicID int64, values [][]byte,
+	found func(i int, m topicValueMatch)) error {
 	size := TopicValueReadBound
-	for lo := 0; lo < len(a.req.Values); {
-		end := min(lo+size, len(a.req.Values))
-		err := a.lookupSnapshot(ctx, ownerID, topicID, lo, end, present)
+	for lo := 0; lo < len(values); {
+		end := min(lo+size, len(values))
+		err := s.liveByBytesSnapshot(ctx, ownerID, topicID, values[lo:end], func(i int, m topicValueMatch) {
+			found(lo+i, m)
+		})
 		switch {
 		case errors.Is(err, ErrTopicReadBound) && size > 1:
 			size = max(size/2, 1)
@@ -699,15 +714,16 @@ func (a *StagedTopicAdd) lookupPresent(ctx context.Context, ownerID, topicID int
 	return nil
 }
 
-// lookupSnapshot is one read snapshot's by-bytes lookups of values[lo:hi].
-func (a *StagedTopicAdd) lookupSnapshot(ctx context.Context, ownerID, topicID int64, lo, hi int, present []bool) error {
-	snap, err := a.s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+// liveByBytesSnapshot is one read snapshot's by-bytes lookups of values.
+func (s *Store) liveByBytesSnapshot(ctx context.Context, ownerID, topicID int64, values [][]byte,
+	found func(i int, m topicValueMatch)) error {
+	snap, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("begin read tx: %w", err)
 	}
 	defer func() { _ = snap.Rollback() }()
 	var rc topicReadCounter
-	matches, err := lookupTopicValuesByBytes(ctx, snap, &rc, ownerID, []int64{topicID}, a.req.Values[lo:hi])
+	matches, err := lookupTopicValuesByBytes(ctx, snap, &rc, ownerID, []int64{topicID}, values)
 	if err != nil {
 		return err
 	}
@@ -718,8 +734,7 @@ func (a *StagedTopicAdd) lookupSnapshot(ctx context.Context, ownerID, topicID in
 				return err
 			}
 			if live {
-				present[lo+i] = true
-				break
+				found(i, m)
 			}
 		}
 	}

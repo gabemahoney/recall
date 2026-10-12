@@ -441,6 +441,72 @@ func TestMCPSchemaRecording_TopicAddRowsAreRedacted(t *testing.T) {
 	}
 }
 
+// TestMCPSchemaRecording_TopicRemoveDeleteRowsAreRedacted: recall_topic_remove
+// and recall_topic_delete schema rejections record one mcp_schema row holding
+// the submitted property names only (a values array is one redacted member,
+// never its items), the placeholder alone for a non-object body, and no
+// mcp_handler row. Delete has no values property, so a values member is an
+// unknown property there.
+func TestMCPSchemaRecording_TopicRemoveDeleteRowsAreRedacted(t *testing.T) {
+	const secret = "VALUE-NOT-TO-BE-RECORDED"
+	ph, err := json.Marshal(core.CallerPlaceholder)
+	if err != nil {
+		t.Fatalf("marshal placeholder: %v", err)
+	}
+	obj := func(names ...string) string {
+		parts := make([]string, len(names))
+		for i, n := range names {
+			k, _ := json.Marshal(n)
+			parts[i] = string(k) + ":" + string(ph)
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	cases := []struct {
+		name string
+		tool string
+		args string
+		want string
+	}{
+		{"remove: unknown property", topicRemoveToolName, `{"key":"` + secret + `","bogus":1}`, obj("key", "bogus")},
+		{"remove: values wrong type", topicRemoveToolName, `{"key":"k","values":"` + secret + `"}`, obj("key", "values")},
+		{"remove: values element wrong type", topicRemoveToolName, `{"values":["` + secret + `",1],"key":"k"}`, obj("values", "key")},
+		{"remove: owner and intent wrong type", topicRemoveToolName, `{"owner":1,"intent":"` + secret + `","key":2}`, obj("owner", "intent", "key")},
+		{"remove: array body", topicRemoveToolName, `["` + secret + `"]`, string(ph)},
+		{"delete: unknown property", topicDeleteToolName, `{"key":"` + secret + `","bogus":1}`, obj("key", "bogus")},
+		{"delete: values is unknown", topicDeleteToolName, `{"key":"k","values":["` + secret + `"]}`, obj("key", "values")},
+		{"delete: key wrong type", topicDeleteToolName, `{"key":["` + secret + `"],"intent":"` + secret + `"}`, obj("key", "intent")},
+		{"delete: string body", topicDeleteToolName, `"` + secret + `"`, string(ph)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSessionRecording(t)
+			res := callSchemaTool(t, session, tc.tool, json.RawMessage(tc.args))
+			if !res.IsError {
+				t.Fatalf("IsError=false; want a schema rejection. payload=%q", textOfResult(res))
+			}
+			if rec.rejectionCalls != 1 || len(rec.rejections) != 1 {
+				t.Fatalf("recorded %d rejection calls (%d rows); want exactly 1", rec.rejectionCalls, len(rec.rejections))
+			}
+			row := rec.rejections[0]
+			if row.class != core.RejectionMCPSchema || row.attempted != tc.tool {
+				t.Errorf("row class %q, attempted %q; want %q and %q", row.class, row.attempted, core.RejectionMCPSchema, tc.tool)
+			}
+			if string(row.rawArgs) != tc.want {
+				t.Errorf("row rawArgs = %s; want %s", row.rawArgs, tc.want)
+			}
+			if body := textOfResult(res); row.errText != body {
+				t.Errorf("row errText = %q; want byte-equal to returned text %q", row.errText, body)
+			}
+			if strings.Contains(string(row.rawArgs), secret) || strings.Contains(row.errText, secret) {
+				t.Errorf("the row carries a submitted value: args %s, text %q", row.rawArgs, row.errText)
+			}
+			if rec.coreCalls() != 0 {
+				t.Errorf("a closure ran on a recorded Topic rejection: %s", rec.describeCoreCalls())
+			}
+		})
+	}
+}
+
 // TestMCPSchemaRecording_TopicReadRowsAreRedacted: the get, list and owners
 // schema rejections record one mcp_schema row holding the submitted property
 // names only (every value, the integer, cursor and owner included, is the
@@ -475,8 +541,9 @@ func TestMCPSchemaRecording_TopicReadRowsAreRedacted(t *testing.T) {
 		{"repeated name recorded once", `{"k":1,"k":2.5}`, obj("k")},
 		{"array body", `["` + secret + `"]`, string(ph)},
 		{"string body", `"` + secret + `"`, string(ph)},
+		{"search text and mode wrong type", `{"text":7,"mode":"` + secret + `","key":"` + secret + `"}`, obj("text", "mode", "key")},
 	}
-	for _, tool := range []string{topicGetToolName, topicListToolName, topicOwnersToolName} {
+	for _, tool := range []string{topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName} {
 		for _, tc := range cases {
 			t.Run(tool+"/"+tc.name, func(t *testing.T) {
 				session, rec := newEnforcementSessionRecording(t)

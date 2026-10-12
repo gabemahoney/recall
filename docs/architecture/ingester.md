@@ -2195,9 +2195,10 @@ and the ingest-path rules are in
   `recall serve: connector instance "<name>" (<kind>) started: cycle interval <d>`.
   On shutdown serve first waits for the upgrade engine
   ([The store closes after its writers stop](#serve-posture-the-store-closes-after-its-writers-stop));
-  then the scheduler is the first of the runtime's workers stopped,
-  before the chunk and embed workers, within the per-worker stop
-  budget.
+  then the runtime's workers stop in reverse start order within the
+  per-worker stop budget: the Topic clean-up worker (started after the
+  scheduler, [topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)),
+  then the scheduler, before the chunk and embed workers.
 - **One embedder gate.** The runtime creates serve's embedder gate when
   it opens, before any worker starts and whether or not an embedder
   resolves. The embed worker, the chunk worker (§1a) and the upgrade
@@ -2422,8 +2423,11 @@ startup error.
 1. Cancel the run context.
 2. Wait for every tracked writer to return: on the upgrade path, the
    upgrade engine.
-3. Close the runtime: its workers stop (the connector scheduler
-   first), then the store closes.
+3. Close the runtime: its workers stop in reverse start order (the Topic
+   clean-up and expired-lease sweep worker first, then the connector
+   scheduler; see
+   [topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)),
+   then the store closes.
 
 The wait is bounded by the shutdown grace (30 s). After a signal the
 drain and the wait share one grace; a second signal ends the drain
@@ -3466,7 +3470,7 @@ Connector instances meet the window as follows:
 | D32  | A config error (invalid `connectors.yaml` or `visibility.yaml`, a pair that breaks the cross-file rule, or a missing `connectors.yaml` over instance data) never widens access, in every mode: serve refuses to start, CLI `query` and `annotate` refuse for every caller, poster reads keep working, and `status` exits 0 reporting mode `undetermined` and the problem. A missing `visibility.yaml` in a connector deployment refuses every non-admin read with `visibility config missing` (a non-admin annotate gets `admin caller required` first, [read-path-visibility.md §8](read-path-visibility.md#8-annotate)) ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | An invalid or missing file can only stop access, never open it; status stays usable so the operator can fix it. |
 | D33  | Serve evaluates its deployment once, at start, loading `connectors.yaml` and `visibility.yaml` then; edits, deletions and latches set by other processes take effect at the next start. One-shot CLI commands evaluate on every invocation ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Matches the read-at-start config model (D27); a running serve never changes its access rules under itself, so deleting `visibility.yaml` can never widen access while it runs. |
 | D34  | Message reads and annotate pass one gate first (annotate right after its admin-only check, [read-path-visibility.md §8](read-path-visibility.md#8-annotate)): the config error, then the admin secret (constant-time compare), then `visibility config missing`, then `caller identity missing`, then `caller not recognized`; in disabled mode only the config error applies. A wrong secret refuses exactly like an unknown ID. Refusals are fixed text with no items, counts or `request_id`, are not invocation-log rejections, and run before the availability gate, any embedder call and cursor decode; only a step 3, 4 or 5 refusal of a fresh query writes a `query_log` row, and only while the query log is on ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability, a cursor or the refusal itself about whether admin exists. |
-| D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped first of the runtime's workers on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
+| D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped, after the Topic clean-up worker, ahead of the runtime's other workers on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
 | D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
 | D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only, with its configured thread windows and any request counts (§1j). | CLI and MCP status agree for the same state because both read the same durable rows (health from 008, the rate-limited mark and request counts from `connector_rate_limits` and `connector_request_counts` in 013), and every caller may see the block apart from its admin-only request counts (D66). |
 | D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | The literal SR-14.3 rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |

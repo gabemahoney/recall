@@ -136,6 +136,89 @@ var topicAddDescription = "Add values to one of the caller's Topics, named by ke
 	"Topics are private to their owner and readable by admin. " +
 	"Topics are unrelated to the topic_summary field of message search results."
 
+// TopicRemoveShort is `recall topic remove`'s one-line summary.
+const TopicRemoveShort = "Remove values from a Topic; removing the last one deletes it"
+
+// TopicRemoveDescription returns the remove operation's description: the
+// recall_topic_remove tool description and `recall topic remove`'s long help.
+// It is built once, at package initialisation, from the figures it quotes; an
+// accessor so no caller can reassign it.
+func TopicRemoveDescription() string { return topicRemoveDescription }
+
+var topicRemoveDescription = "Remove values from one of the caller's Topics, named by key. Each value is matched by its exact bytes " +
+	"against the Topic's values: there is no removal by position, and no trimming or case folding. " +
+	"Removing the Topic's last value deletes the Topic, with its keys. A key that names no Topic gives found false " +
+	"and writes nothing; remove never creates anything.\n\n" +
+	"Parameters, in order:\n" +
+	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
+	"- values (the arguments after the key, and --values-file): the values to remove. At least one is required. " +
+	"On MCP, an array of strings.\n" +
+	"- owner (--owner): admin only, and then required: the bot whose Topic to remove from, a poster ID such as " +
+	"work:U0EXAMPLE01. No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	topicValueInputRules + " Positions are 0-based over the arguments, then the file or standard input.\n\n" +
+	"Result: {\"found\", \"deleted\", \"outcomes\"}: found is true when the key named one of the owner's Topics, " +
+	"deleted is true exactly when this call removed the last value and so deleted the Topic, and outcomes " +
+	"holds one word per call position, in order: \"" + TopicOutcomeRemoved + "\" (the first position of a value the " +
+	"Topic held, now removed) or \"" + TopicOutcomeNotPresent + "\" (the Topic did not hold the value, an earlier " +
+	"position of this call already named it, or the Topic was not found). On the CLI, --json prints exactly this object; " +
+	"otherwise the lines found: yes or found: no and deleted: yes or deleted: no, then a table with columns " +
+	"POSITION and OUTCOME. A removed value is gone from every read and from usage the moment the call returns.\n\n" +
+	"No Topic cap, value cap, storage cap, size cap or embedding bound is checked on remove, so a bot over every limit can remove. " +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave no owner); " +
+	"then, in parameter order, \"" + TopicTextKeyRequired + "\", \"" + TopicTextKeyEmpty + "\", \"" +
+	TopicTextKeyInvalidUTF8 + "\", \"" + TopicTextKeyControlOrFormat + "\" (the key), \"" +
+	TopicTextValuesNoneGiven + "\", \"values[<i>]: " + TopicValueRuleTextEmpty + "\", \"values[<i>]: " +
+	TopicValueRuleTextInvalidUTF8 + "\", \"values[<i>]: " + TopicValueRuleTextHasNUL + "\" (the lowest position first), \"" +
+	TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
+	"then the one limit, \"values: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
+	"-byte per-call limit\". No refusal repeats what was submitted.\n\n" +
+	"A remove is all or nothing. A remove of more than " + strconv.Itoa(store.TopicInlineRemoveValues) +
+	" distinct values is staged: it makes the bot's other Topic writes wait for it, with no time limit, " +
+	"while reads never wait; results are the same either way. " +
+	"Admin can remove from any bot's Topic, naming it with owner.\n\n" +
+	"Topics are private to their owner and readable by admin. " +
+	"Topics are unrelated to the topic_summary field of message search results."
+
+// TopicDeleteShort is `recall topic delete`'s one-line summary.
+const TopicDeleteShort = "Delete a Topic with all its keys and values"
+
+// TopicDeleteDescription returns the delete operation's description: the
+// recall_topic_delete tool description and `recall topic delete`'s long help.
+// It is built once, at package initialisation; an accessor so no caller can
+// reassign it.
+func TopicDeleteDescription() string { return topicDeleteDescription }
+
+var topicDeleteDescription = "Delete one of the caller's Topics, named by any of its keys, together with every key and value it holds. " +
+	"The Topic's values vanish from every read and from usage the moment the call returns. " +
+	"A key that names no Topic gives found false and writes nothing, so deleting twice ends in the same state. " +
+	"The keys are free for a new Topic, whose first add sets its own display key.\n\n" +
+	"Parameters, in order:\n" +
+	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
+	"- owner (--owner): admin only, and then required: the bot whose Topic to delete, a poster ID such as " +
+	"work:U0EXAMPLE01. Admin reclaims a retired bot's space by deleting its Topics one at a time. No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	"Result: {\"found\", \"values_removed\"}: found is true when the key named one of the owner's Topics, and " +
+	"values_removed is the number of values the Topic held (0 when not found). On the CLI, --json prints exactly " +
+	"this object; otherwise the lines found: yes or found: no and values removed: <n>.\n\n" +
+	"No Topic cap, value cap, storage cap, size cap or embedding bound is checked on delete. " +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave no owner); " +
+	"then, in parameter order, \"" + TopicTextKeyRequired + "\", \"" + TopicTextKeyEmpty + "\", \"" +
+	TopicTextKeyInvalidUTF8 + "\", \"" + TopicTextKeyControlOrFormat + "\" (the key), \"" +
+	TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID). No refusal repeats what was submitted.\n\n" +
+	"A delete is one transaction, however large the Topic; it never makes the bot's other writes wait. " +
+	"Admin can delete any bot's Topic, naming it with owner.\n\n" +
+	"Topics are private to their owner and readable by admin. " +
+	"Topics are unrelated to the topic_summary field of message search results."
+
 // topicPageRules is the paging paragraph get, list and owners share: the
 // defaults and bounds of k and max_total, the flags, the cursor and the
 // two continuation flags.
@@ -261,4 +344,66 @@ var topicOwnersDescription = "Admin only. List every bot that owns at least one 
 	TopicTextCursorInvalid + "\"; without one, in parameter order, \"k: must be >= 1 (got <n>)\", \"k: must be <= " +
 	strconv.Itoa(MaxK) + " (got <n>)\", \"max_total: must be >= 1 (got <n>)\", \"" + TopicTextOwnerNotAccepted +
 	"\". No refusal repeats what was submitted.\n\n" +
+	topicReadClosing
+
+// TopicSearchShort is `recall topic search`'s one-line summary.
+const TopicSearchShort = "Search a bot's Topic values by text"
+
+// TopicSearchDescription returns the search operation's description: the
+// recall_topic_search tool description and `recall topic search`'s long
+// help. It is built once, at package initialisation, from the figures it
+// quotes (DefaultK, MaxK, DefaultMaxTotal and the embedding bound); an
+// accessor so no caller can reassign it. It describes what search does
+// today: lexical results; semantic and hybrid are refused while no Topic
+// embedding model is recorded.
+func TopicSearchDescription() string { return topicSearchDescription }
+
+var topicSearchDescription = "Search the caller's Topic values by text, best match first, one page at a time. " +
+	"mode lexical matches words: every word of text must appear in a value or in the keys of the Topic that holds it, " +
+	"case- and accent-insensitively, and a result's score says how well it matches. " +
+	"mode semantic and mode hybrid (the default is " + TopicSearchDefaultMode + ") rank by meaning and need a Topic embedding model. " +
+	"Search covers every Topic of the caller, or only one when key names it. An admin call searches the one bot it names.\n\n" +
+	"Parameters, in order:\n" +
+	"- text (the first argument): required. What to search for; not empty or only whitespace, valid UTF-8, " +
+	"and for semantic and hybrid at most " + strconv.Itoa(TopicEmbeddingBound) + " bytes.\n" +
+	"- key (--key): searches only the Topic this key names, in any case. Default: every Topic.\n" +
+	"- mode (--mode): " + TopicSearchModeLexical + ", " + TopicSearchModeSemantic + " or " + TopicSearchModeHybrid +
+	". Default " + TopicSearchDefaultMode + ".\n" +
+	"- k (--k): page size. Default " + strconv.Itoa(DefaultK) + ", at most " + strconv.Itoa(MaxK) + ".\n" +
+	"- max_total (--max-total): the most results the whole chain delivers. Default " + strconv.Itoa(DefaultMaxTotal) + ".\n" +
+	"- cursor (--cursor): continues a chain. Exclusive with text, key, mode, k, max_total, owner and intent.\n" +
+	"- owner (--owner): admin only, and then required unless a cursor is given: the bot whose Topics to search, " +
+	"a poster ID such as work:U0EXAMPLE01, which need not be known to recall (an unknown bot has no results). No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	"Paging: a page holds at most k results and a whole chain at most max_total. " +
+	"has_more says another page follows and cursor continues the chain; " +
+	"more_beyond_budget says max_total ended the chain with more results left. " +
+	"Every page re-runs the search with the chain's frozen parameters and continues strictly after the last result. " +
+	"The cursor works on the CLI (--cursor) and over MCP alike and is bound to the caller it was issued to: " +
+	"pass it alone, with no other parameter except --json, --state-dir and the caller flags " +
+	"(\"" + TopicTextCursorInvalid + "\" refuses any cursor that cannot continue this call).\n\n" +
+	topicValueInputRules + "\n\n" +
+	"Result: {\"found\", \"results\": [{\"value\", \"score\", \"display_key\"}], \"has_more\", " +
+	"\"more_beyond_budget\", \"cursor\"}. found appears only when key is given: it is false, with no results, " +
+	"when the key names no Topic. display_key, the Topic's display key, appears only on results of a search across Topics. " +
+	"Results come in order of score, best first, then by the Topic's folded display key and the value's place in the Topic. " +
+	"Values are exact: with --json the CLI prints exactly this object; otherwise it prints a table with columns " +
+	"SCORE, VALUE and, across Topics, DISPLAY KEY, then the paging lines.\n\n" +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity, " +
+	"or presented an admin's cursor); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave neither owner nor cursor); " +
+	"then, with a cursor, \"" + topicTextCursorExclusivePrefix + "<names>\" and \"" +
+	TopicTextCursorInvalid + "\"; without one, in parameter order, \"" + TopicTextTextRequired + "\", \"" +
+	TopicTextTextInvalidUTF8 + "\", \"text: <n> bytes exceeds the " + strconv.Itoa(TopicEmbeddingBound) +
+	"-byte limit for semantic and hybrid search\" (only when the mode is semantic or hybrid, the default included; " +
+	"a mode that is not valid never triggers it), \"" + TopicTextKeyEmpty + "\", \"" + TopicTextKeyInvalidUTF8 + "\", \"" +
+	TopicTextKeyControlOrFormat + "\" (the key), \"mode <mode>: not a Topic search mode (want one of: " +
+	TopicSearchModeLexical + ", " + TopicSearchModeSemantic + ", " + TopicSearchModeHybrid + ")\", " +
+	"\"k: must be >= 1 (got <n>)\", \"k: must be <= " + strconv.Itoa(MaxK) + " (got <n>)\", " +
+	"\"max_total: must be >= 1 (got <n>)\", \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
+	"then \"" + TopicTextEmbedderUnavailable + "\" for semantic and hybrid while no Topic embedding model is recorded, " +
+	"so only lexical search answers for now. No refusal repeats what was submitted, but the refused mode.\n\n" +
 	topicReadClosing

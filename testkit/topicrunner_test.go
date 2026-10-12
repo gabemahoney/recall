@@ -10,6 +10,8 @@ package testkit
 // acceptance tests that use them.
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -272,5 +274,121 @@ func TestTopicInputContent(t *testing.T) {
 	}
 	if got := TopicInputContent(TopicRequest{Input: TopicInput{Items: []string{"a"}, Raw: []byte("r\x00")}}); string(got) != "r\x00" {
 		t.Errorf("raw content %q; want the raw bytes", got)
+	}
+}
+
+// TestTopicCLIArgs_Search: a search's text is its one positional and its key
+// a --key flag; mode and the paging flags follow in table order; a text that
+// begins with "-" moves it after "--"; an empty text and key are supplied; the
+// MCP arguments name text, key and mode as properties. Search joins
+// TopicOperations in the documented order.
+func TestTopicCLIArgs_Search(t *testing.T) {
+	op := TopicCommand(TopicOpSearch)
+	base := append([]string{"--state-dir", "d"}, op...)
+	keyFlag, modeFlag := TopicFlagFor(TopicOpSearch, TopicParamKey), TopicFlag(TopicParamMode)
+	if keyFlag == "" || TopicFlagFor(TopicOpGet, TopicParamKey) != "" {
+		t.Errorf("key flag: search %q, get %q; want search's a flag and get's the positional", keyFlag, TopicFlagFor(TopicOpGet, TopicParamKey))
+	}
+	req := TopicRequest{Op: TopicOpSearch, Text: TopicTextArg("t"), Key: TopicKeyArg("k"), Mode: TopicModeArg("m"), K: TopicKArg(3)}
+	cases := []struct {
+		name string
+		req  func(TopicRequest) TopicRequest
+		json bool
+		want []string
+	}{
+		{"text positional, key and mode flags", func(r TopicRequest) TopicRequest { return r }, true,
+			append(slicesClone(base), "t", keyFlag, "k", modeFlag, "m", TopicFlag(TopicParamK), "3", TopicJSONFlag)},
+		{"no text", func(r TopicRequest) TopicRequest { r.Text = nil; return r }, false,
+			append(slicesClone(base), keyFlag, "k", modeFlag, "m", TopicFlag(TopicParamK), "3")},
+		{"empty text, key and mode are supplied", func(r TopicRequest) TopicRequest {
+			r.Text, r.Key, r.Mode, r.K = TopicTextArg(""), TopicKeyArg(""), TopicModeArg(""), nil
+			return r
+		}, false, append(slicesClone(base), "", keyFlag, "", modeFlag, "")},
+		{"a dash-leading text", func(r TopicRequest) TopicRequest { r.Text = TopicTextArg("-t"); return r }, false,
+			append(slicesClone(base), keyFlag, "k", modeFlag, "m", TopicFlag(TopicParamK), "3", "--", "-t")},
+	}
+	for _, c := range cases {
+		got, err := TopicCLIArgsFile("d", c.req(req), c.json, "")
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !slicesEqual(got, c.want) {
+			t.Errorf("%s: argv %q; want %q", c.name, got, c.want)
+		}
+	}
+	mcp, err := topicMCPArgs(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []TopicParam{TopicParamText, TopicParamKey, TopicParamMode, TopicParamK} {
+		if _, ok := mcp[string(p)]; !ok {
+			t.Errorf("MCP arguments %v lack %q", mcp, p)
+		}
+	}
+	if got, _ := topicMCPArgs(TopicRequest{Op: TopicOpSearch}); len(got) != 0 {
+		t.Errorf("an empty search sent %v", got)
+	}
+
+	o, err := TopicOperationFor(TopicOpSearch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []TopicParam{TopicParamText, TopicParamKey, TopicParamMode, TopicParamK, TopicParamMaxTotal, TopicParamCursor, TopicParamOwner, TopicParamIntent}
+	if !slices.Equal(o.Params, want) {
+		t.Errorf("search's documented order %v; want %v", o.Params, want)
+	}
+	if !strings.Contains(TopicUnknownSubcommandText(), "get, search, list") {
+		t.Errorf("the unknown-subcommand text %q lacks search between get and list", TopicUnknownSubcommandText())
+	}
+}
+
+// TestTopicSearchResult_DecodesAndFlattens: a search page decodes strictly
+// into TopicResult.Search, NextCursor and TopicPageMeta read it, and
+// TopicPageItems renders each row with its display key and exact score.
+func TestTopicSearchResult_DecodesAndFlattens(t *testing.T) {
+	res := TopicResult{Op: TopicOpSearch, Output: []byte(`{"results":[{"value":"v","score":1.5,"display_key":"d"},{"value":"w","score":0.1}],"has_more":true,"more_beyond_budget":false,"cursor":"c"}`)}
+	if err := decodeTopicOutput(&res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Search == nil || res.NextCursor() != "c" {
+		t.Fatalf("decoded %+v, cursor %q", res.Search, res.NextCursor())
+	}
+	if hasMore, beyond := res.TopicPageMeta(); !hasMore || beyond {
+		t.Errorf("page meta %v %v; want has_more only", hasMore, beyond)
+	}
+	want := []string{TopicSearchItem(core.TopicSearchRow{DisplayKey: "d", Value: "v", Score: 1.5}), TopicSearchItem(core.TopicSearchRow{Value: "w", Score: 0.1})}
+	if got := TopicPageItems(res); !slicesEqual(got, want) || want[0] == want[1] {
+		t.Errorf("items %q; want %q", got, want)
+	}
+	if got := TopicSearchValues(res); !slicesEqual(got, []string{"v", "w"}) {
+		t.Errorf("values %q", got)
+	}
+	if got := TopicSearchHits(res); len(got) != 2 || got[0] != (TopicSearchHit{DisplayKey: "d", Value: "v"}) || got[1].DisplayKey != "" {
+		t.Errorf("hits %+v", got)
+	}
+	bad := TopicResult{Op: TopicOpSearch, Output: []byte(`{"results":[],"has_more":false,"more_beyond_budget":false,"extra":1}`)}
+	if err := decodeTopicOutput(&bad); err == nil {
+		t.Errorf("an unknown field in a search page was accepted")
+	}
+}
+
+// TestTopicRawSearchCases_HaveACLIEquivalent: every raw search payload has a
+// CLI request, and the refusals are all the invalid-UTF-8 text.
+func TestTopicRawSearchCases_HaveACLIEquivalent(t *testing.T) {
+	cli := TopicRawSearchCLIRequests()
+	cases := TopicRawSearchCases()
+	if len(cli) != len(cases) {
+		t.Errorf("%d CLI requests for %d raw cases", len(cli), len(cases))
+	}
+	for _, c := range cases {
+		if _, ok := cli[c.Name]; !ok {
+			t.Errorf("raw case %q has no CLI request", c.Name)
+		}
+		if !json.Valid(c.Args) && c.WantText == "" {
+			t.Errorf("raw case %q: a payload meant to be valid text is not valid JSON: %s", c.Name, c.Args)
+		}
+		if c.WantText != "" && c.WantText != core.ErrTopicTextInvalidUTF8.Error() {
+			t.Errorf("raw case %q refusal %q", c.Name, c.WantText)
+		}
 	}
 }

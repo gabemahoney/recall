@@ -43,8 +43,15 @@ package core_test
 // _ReadCursorBinding and _ReadTierRows, and the catalogue gains the
 // invalid-cursor and owner-not-accepted texts.
 //
+// Epic 3 (search) joins with the "Search rows" section at the end:
+// TestTopicsErrors_SearchRows (text, key, mode, k, max_total, owner, the
+// effective-mode rule, tier 6 and the pairs of tiers), _SearchTexts,
+// _SearchLexicalPassesTheBound, _SearchCursorExclusivity, _SearchInvalidCursor
+// and _SearchCursorTier6; the catalogue gains the text and backend texts.
+//
 // Helpers use the TE suffix; the fixture, forms and assertTopicErrorTI
-// are topics_identity_test.go's.
+// are topics_identity_test.go's. The search rows reuse searchEnvTQ
+// (topics_search_test.go).
 
 import (
 	"context"
@@ -56,6 +63,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -156,6 +164,10 @@ func catalogueTE() []struct {
 		// Get, list and owners (Epic 7): the fixed tier-5 texts.
 		{"cursor invalid", core.ErrTopicCursorInvalid, core.TopicTierValidation, core.TopicTextCursorInvalid},
 		{"owner not accepted", core.ErrTopicOwnerNotAccepted, core.TopicTierValidation, core.TopicTextOwnerNotAccepted},
+		// Search (Epic 3): the fixed tier-5 texts and the tier-6 text.
+		{"text required", core.ErrTopicTextRequired, core.TopicTierValidation, core.TopicTextTextRequired},
+		{"text invalid UTF-8", core.ErrTopicTextInvalidUTF8, core.TopicTierValidation, core.TopicTextTextInvalidUTF8},
+		{"embedder unavailable", core.ErrTopicEmbedderUnavailable, core.TopicTierEmbedder, core.TopicTextEmbedderUnavailable},
 	}
 }
 
@@ -1563,5 +1575,813 @@ func TestTopicsErrors_ReadTexts(t *testing.T) {
 	if errors.Is(core.TopicKTooSmallError(n), core.TopicKTooSmallError(n+1)) ||
 		errors.Is(core.TopicCursorExclusiveError([]string{"k"}), core.TopicCursorExclusiveError([]string{"max_total"})) {
 		t.Errorf("errors of different figures or names match")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Remove and delete (Epic 8)
+//
+// The two operations share one request shape here (rmReqTE) so a row states
+// its change once and runs against remove, delete or both. Tier 5 is key,
+// values (remove only), owner, intent; tier 7 is the per-call limit and
+// nothing else (no size cap, no bound); no tier 9 exists for either.
+// ---------------------------------------------------------------------------
+
+// rmReqTE is one remove or delete call: the common parameters and, for
+// remove, the values. A nil values slice with valuesAbsent set is `values`
+// not given at all.
+type rmReqTE struct {
+	caller                 core.CallerDeclaration
+	key                    string
+	keySupplied            bool
+	items                  [][]byte
+	valuesAbsent           bool
+	owner                  string
+	ownerSupplied          bool
+	intent                 string
+	intentSupplied         bool
+	removeOnly, deleteOnly bool
+}
+
+// run calls remove or delete (op "remove" or "delete") on form f and returns
+// the result and the error.
+func (r rmReqTE) run(ctx context.Context, op string, f rmFormTO, e *addEnvTO, opts ...core.TopicOption) (any, error) {
+	if op == "remove" {
+		req := testkit.CoreTopicRemoveRequest(r.caller, r.key, r.items...)
+		req.KeySupplied = r.keySupplied
+		if r.valuesAbsent {
+			req.Values = nil
+		}
+		req.Owner, req.OwnerSupplied, req.Intent, req.IntentSupplied = r.owner, r.ownerSupplied, r.intent, r.intentSupplied
+		return f.remove(ctx, e.fx, e.d, req, opts...)
+	}
+	req := testkit.CoreTopicDeleteRequest(r.caller, r.key)
+	req.KeySupplied = r.keySupplied
+	req.Owner, req.OwnerSupplied, req.Intent, req.IntentSupplied = r.owner, r.ownerSupplied, r.intent, r.intentSupplied
+	return f.del(ctx, e.fx, e.d, req, opts...)
+}
+
+// opsTE are the operations a request runs against.
+func (r rmReqTE) opsTE() []string {
+	switch {
+	case r.removeOnly:
+		return []string{"remove"}
+	case r.deleteOnly:
+		return []string{"delete"}
+	}
+	return []string{"remove", "delete"}
+}
+
+// assertRmRefusedTE checks a refused remove or delete: err is exactly want
+// (text and tier), the result is the zero result, and the text holds none of
+// submitted nor any of secrets.
+func assertRmRefusedTE(t *testing.T, what string, res any, err error, want *core.TopicError, submitted []string, secrets ...testkit.TestSecret) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s: no error (result %+v), want %q", what, res, want.Error())
+		return
+	}
+	if !errors.Is(err, want) || err.Error() != want.Error() {
+		t.Errorf("%s: error %q, want exactly %q", what, err.Error(), want.Error())
+	}
+	if tier, ok := core.TopicErrorTier(err); !ok || tier != want.Tier() {
+		t.Errorf("%s: tier (%d, %v), want %d", what, tier, ok, want.Tier())
+	}
+	if !reflect.ValueOf(res).IsZero() {
+		t.Errorf("%s: a refused call returned %+v", what, res)
+	}
+	for _, s := range submitted {
+		if s != "" && strings.Contains(err.Error(), s) {
+			t.Errorf("%s: the error text echoes a submitted value", what)
+		}
+	}
+	testkit.AssertNoSecrets(t, what+" error", []byte(err.Error()), secrets...)
+}
+
+// rmRowTE is one refused call as a change to a valid base call (the
+// placeholder key and one valid value), for the operations the change names.
+type rmRowTE struct {
+	name      string
+	mod       func(r *rmReqTE)
+	removeOnl bool
+	deleteOnl bool
+	adminOnly bool
+	want      *core.TopicError
+}
+
+// rmRowsTE are the refused calls the shared tiers can produce: tier 5's key
+// rules, values (remove), owner and the order between them, and tier 7's
+// per-call limit (remove) with tier 5 outranking it.
+func rmRowsTE(t *testing.T) []rmRowTE {
+	t.Helper()
+	var rows []rmRowTE
+	add := func(r rmRowTE) { rows = append(rows, r) }
+	setKey := func(key string) func(*rmReqTE) {
+		return func(r *rmReqTE) { r.key, r.keySupplied = key, true }
+	}
+	setItems := func(items ...[]byte) func(*rmReqTE) {
+		return func(r *rmReqTE) { r.items, r.valuesAbsent = items, false }
+	}
+	both := func(ms ...func(*rmReqTE)) func(*rmReqTE) {
+		return func(r *rmReqTE) {
+			for _, m := range ms {
+				m(r)
+			}
+		}
+	}
+	malformedOwner := func(r *rmReqTE) { r.owner, r.ownerSupplied = testkit.CallerMalformedPosterID, true }
+	invalidKey := testkit.TopicKeyRefusedInvalidUTF8[0]
+	badValue := testkit.TopicAddValueRefusals()[0]
+	lim := testkit.TopicAddCallLimitCases()
+
+	add(rmRowTE{name: "tier 5: key not supplied", want: core.ErrTopicKeyRequired, mod: func(r *rmReqTE) { r.key, r.keySupplied = "", false }})
+	for _, set := range [][]testkit.TopicKeyRefusal{testkit.TopicKeyRefusedEmpty, testkit.TopicKeyRefusedInvalidUTF8, testkit.TopicKeyRefusedControlOrFormat} {
+		for _, c := range set {
+			add(rmRowTE{name: "tier 5: key " + c.Name, mod: setKey(c.Input), want: keyRuleErrTE(t, c.Rule)})
+		}
+	}
+	add(rmRowTE{name: "tier 5: values absent", removeOnl: true, want: core.ErrTopicValuesNoneGiven, mod: func(r *rmReqTE) { r.items, r.valuesAbsent = nil, true }})
+	add(rmRowTE{name: "tier 5: values an empty list", removeOnl: true, want: core.ErrTopicValuesNoneGiven, mod: setItems()})
+	for _, c := range testkit.TopicAddValueRefusals() {
+		add(rmRowTE{name: "tier 5: values " + c.Name, removeOnl: true, mod: setItems(c.Items...), want: core.TopicValueError(c.Pos, c.Rule)})
+	}
+	add(rmRowTE{name: "tier 5: key before values (invalid key, invalid value)", removeOnl: true, want: core.ErrTopicKeyInvalidUTF8,
+		mod: both(setKey(invalidKey.Input), setItems(badValue.Items...))})
+	add(rmRowTE{name: "tier 5: key before values (no key, no values)", removeOnl: true, want: core.ErrTopicKeyRequired,
+		mod: func(r *rmReqTE) { r.key, r.keySupplied, r.items, r.valuesAbsent = "", false, nil, true }})
+	add(rmRowTE{name: "tier 5: owner alone", adminOnly: true, want: core.ErrTopicOwnerMalformed, mod: malformedOwner})
+	add(rmRowTE{name: "tier 5: key before owner (invalid key, malformed owner)", adminOnly: true, want: core.ErrTopicKeyInvalidUTF8,
+		mod: both(setKey(invalidKey.Input), malformedOwner)})
+	add(rmRowTE{name: "tier 5: values before owner (invalid value, malformed owner)", removeOnl: true, adminOnly: true,
+		want: core.TopicValueError(badValue.Pos, badValue.Rule), mod: both(setItems(badValue.Items...), malformedOwner)})
+	add(rmRowTE{name: "tier 5: values before owner (no values, malformed owner)", removeOnl: true, adminOnly: true,
+		want: core.ErrTopicValuesNoneGiven, mod: both(setItems(), malformedOwner)})
+
+	add(rmRowTE{name: "tier 7: one byte over the per-call limit, duplicates counted", removeOnl: true, mod: setItems(lim.OverByOne...),
+		want: core.TopicValuesOverCallLimitError(lim.OverByOneTotal)})
+	add(rmRowTE{name: "tier 7: several times the limit reports the true total", removeOnl: true, mod: setItems(lim.FarOver...),
+		want: core.TopicValuesOverCallLimitError(lim.FarOverTotal)})
+	add(rmRowTE{name: "tier 5 over 7: an empty item past the limit is reported at its position", removeOnl: true,
+		mod:  setItems(append(slices.Clone(lim.OverByOne), []byte{})...),
+		want: core.TopicValueError(int64(len(lim.OverByOne)), core.TopicValueEmpty)})
+	add(rmRowTE{name: "tier 5 over 7: an invalid key, over the limit", removeOnl: true, mod: both(setKey(invalidKey.Input), setItems(lim.OverByOne...)),
+		want: core.ErrTopicKeyInvalidUTF8})
+	return rows
+}
+
+// TestTopicsErrors_RemoveAndDeleteRows: every refused call of rmRowsTE gets
+// exactly its error, at its tier, with no result and no change (usage as
+// before) on both forms and for each actor: admin for a fresh owner, admin
+// for a bot, and the bot itself, whose text is the same.
+func TestTopicsErrors_RemoveAndDeleteRows(t *testing.T) {
+	e := newAddEnvTO(t)
+	rows := rmRowsTE(t)
+	admin := core.DeclareCaller(e.fx.secrets.admin.Reveal())
+	bot := testkit.TopicUsageBotOne.Owner
+	type actor struct {
+		name   string
+		caller core.CallerDeclaration
+		owner  func(t *testing.T) string // nil for the bot's own
+	}
+	actors := []actor{
+		{"admin for a fresh owner", admin, distinctPosterTE},
+		{"admin for a bot", admin, func(*testing.T) string { return bot }},
+		{"the bot as owner", core.DeclareCaller(bot), nil},
+	}
+	for _, f := range rmFormsTO {
+		for _, row := range rows {
+			for _, op := range []string{"remove", "delete"} {
+				if (row.removeOnl && op != "remove") || (row.deleteOnl && op != "delete") {
+					continue
+				}
+				for _, a := range actors {
+					if row.adminOnly && a.owner == nil {
+						continue
+					}
+					t.Run(f.name+"/"+op+"/"+row.name+"/"+a.name, func(t *testing.T) {
+						r := rmReqTE{caller: a.caller, key: testkit.TopicKeyPlaceholder, keySupplied: true, items: [][]byte{[]byte(testkit.TopicAddValueFirst)}}
+						owner := bot
+						if a.owner != nil {
+							owner = a.owner(t)
+							r.owner, r.ownerSupplied = owner, true
+						}
+						row.mod(&r)
+						before := e.usageTO(t, owner)
+						res, err := r.run(context.Background(), op, f, e)
+						assertRmRefusedTE(t, row.name, res, err, row.want, nil, e.fx.secrets.admin, e.fx.secrets.wrong)
+						if after := e.usageTO(t, owner); after != before {
+							t.Errorf("usage %+v after the refusal, want %+v unchanged", after, before)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestTopicsErrors_RemoveAndDeleteTier2MidCall: with the write lock held by
+// another connection and the call's context past, remove and delete of an
+// existing Topic fail with exactly the database-unavailable error on both
+// forms, and nothing is visible.
+func TestTopicsErrors_RemoveAndDeleteTier2MidCall(t *testing.T) {
+	for _, f := range rmFormsTO {
+		for _, op := range []string{"remove", "delete"} {
+			t.Run(f.name+"/"+op, func(t *testing.T) {
+				e := newAddEnvTO(t)
+				owner, key := distinctPosterTE(t), testkit.TopicKeyPlaceholder
+				first, second := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond)
+				e.rmSeedTO(t, owner, key, first, second)
+				want := e.usageTO(t, owner)
+				testkit.HoldStoreWriteLock(t, e.fx.h.StateDir)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				r := rmReqTE{caller: core.DeclareCaller(e.fx.secrets.admin.Reveal()), key: key, keySupplied: true, items: [][]byte{first}, owner: owner, ownerSupplied: true}
+				res, err := r.run(ctx, op, f, e)
+				assertRmRefusedTE(t, "write lock held", res, err, core.ErrTopicDatabaseUnavailable, []string{owner}, e.fx.secrets.admin)
+				if after := e.usageTO(t, owner); after != want {
+					t.Errorf("usage %+v after the failed call, want %+v unchanged", after, want)
+				}
+			})
+		}
+	}
+}
+
+// TestTopicsErrors_RemoveAndDeletePairsReportTheEarlierTier: every
+// co-occurring pair of tiers 2, 3, 4, 5 and 7 these operations can produce
+// reports the earlier tier (the pairs among 5 and 7 are rows of
+// TestTopicsErrors_RemoveAndDeleteRows): tier 2 over every other (serve: the
+// probe down or no store; the CLI: a database that exists but cannot be read),
+// tier 3 over 4, 5 and 7, tier 4 over 5 and 7.
+func TestTopicsErrors_RemoveAndDeletePairsReportTheEarlierTier(t *testing.T) {
+	e := newAddEnvTO(t)
+	unreadable := unreadableStateDirTE(t, e.fx)
+	ctx := context.Background()
+	secrets := e.fx.secrets
+	undeclared := core.CallerDeclaration{}
+	wrong := core.DeclareCaller(secrets.wrong.Reveal())
+	bot := core.DeclareCaller(testkit.TopicUsageBotOne.Owner)
+	admin := core.DeclareCaller(secrets.admin.Reveal())
+	otherBot := testkit.TopicUsageBotTwo.Owner
+	badValue := testkit.TopicAddValueRefusals()[0]
+	overLimit := testkit.TopicAddCallLimitCases().OverByOne
+	valid := []byte(testkit.TopicAddValueFirst)
+
+	mk := func(c core.CallerDeclaration, owner string, supplied bool, items ...[]byte) rmReqTE {
+		return rmReqTE{caller: c, key: testkit.TopicKeyPlaceholder, keySupplied: true, items: items, owner: owner, ownerSupplied: supplied}
+	}
+	removeOnly := func(r rmReqTE) rmReqTE { r.removeOnly = true; return r }
+	type pair struct {
+		name string
+		req  rmReqTE
+		want *core.TopicError
+	}
+	alone := []pair{
+		{"tier 3: an undeclared caller", mk(undeclared, "", false, valid), core.ErrTopicCallerIdentityRequired},
+		{"tier 4: a bot supplying owner", mk(bot, otherBot, true, valid), core.ErrTopicAdminCallerRequired},
+		{"tier 4: admin with no owner", mk(admin, "", false, valid), core.ErrTopicOwnerRequired},
+		{"tier 5: an invalid value", removeOnly(mk(admin, otherBot, true, badValue.Items...)), core.TopicValueError(badValue.Pos, badValue.Rule)},
+		{"tier 7: over the per-call limit", removeOnly(mk(admin, otherBot, true, overLimit...)), core.TopicValuesOverCallLimitError(testkit.TopicAddCallLimitCases().OverByOneTotal)},
+	}
+	run := func(t *testing.T, p pair, body func(op string, f rmFormTO) (any, error), want *core.TopicError, forms ...rmFormTO) {
+		t.Helper()
+		for _, op := range p.req.opsTE() {
+			for _, f := range forms {
+				res, err := body(op, f)
+				assertRmRefusedTE(t, p.name+"/"+op+"/"+f.name, res, err, want, []string{p.req.owner}, secrets.admin, secrets.wrong)
+			}
+		}
+	}
+	for _, p := range alone {
+		t.Run("premise: "+p.name, func(t *testing.T) {
+			run(t, p, func(op string, f rmFormTO) (any, error) { return p.req.run(ctx, op, f, e) }, p.want, rmFormsTO...)
+		})
+	}
+
+	// Tier 2 over every other.
+	for _, p := range alone {
+		t.Run("tier 2 over "+p.name+"/open store, probe down", func(t *testing.T) {
+			run(t, p, func(op string, f rmFormTO) (any, error) { return p.req.run(ctx, op, f, e, probeDownTE()) },
+				core.ErrTopicDatabaseUnavailable, rmFormsTO[0])
+		})
+		t.Run("tier 2 over "+p.name+"/open store, no store", func(t *testing.T) {
+			for _, op := range p.req.opsTE() {
+				var res any
+				var err error
+				if op == "remove" {
+					res, err = core.TopicRemove(ctx, nil, testkit.CoreTopicRemoveRequest(p.req.caller, p.req.key, p.req.items...), core.WithTopicDeployment(e.d))
+				} else {
+					res, err = core.TopicDelete(ctx, nil, testkit.CoreTopicDeleteRequest(p.req.caller, p.req.key), core.WithTopicDeployment(e.d))
+				}
+				assertRmRefusedTE(t, "no store/"+op, res, err, core.ErrTopicDatabaseUnavailable, nil, secrets.admin)
+			}
+		})
+		t.Run("tier 2 over "+p.name+"/state directory, unreadable database", func(t *testing.T) {
+			// As the one-shot CLI does: resolve read-only first.
+			d, err := core.ResolveTopicDeploymentStateDir(ctx, unreadable)
+			if err != nil {
+				for _, op := range p.req.opsTE() {
+					assertRmRefusedTE(t, "unreadable database/"+op, struct{}{}, err, core.ErrTopicDatabaseUnavailable, nil, secrets.admin)
+				}
+				return
+			}
+			t.Fatalf("premise: the unreadable database resolved a deployment %v", d)
+		})
+	}
+
+	// Classification over an unreadable database, on a deployment resolved
+	// before it became unreadable: an accepted declaration must be read.
+	t.Run("tier 2 at classification over an accepted bot's call", func(t *testing.T) {
+		r := mk(bot, "", false, valid)
+		res1, err := core.TopicRemoveStateDir(ctx, unreadable, testkit.CoreTopicRemoveRequest(r.caller, r.key, r.items...), core.WithTopicDeployment(e.d))
+		assertRmRefusedTE(t, "classification/remove", res1, err, core.ErrTopicDatabaseUnavailable, nil, secrets.admin)
+		res2, err := core.TopicDeleteStateDir(ctx, unreadable, testkit.CoreTopicDeleteRequest(r.caller, r.key), core.WithTopicDeployment(e.d))
+		assertRmRefusedTE(t, "classification/delete", res2, err, core.ErrTopicDatabaseUnavailable, nil, secrets.admin)
+	})
+
+	// Tier 3 over 4, 5 and 7; tier 4 over 5 and 7.
+	later := []pair{
+		{"tier 3 over 4: undeclared supplying owner", mk(undeclared, otherBot, true, valid), core.ErrTopicCallerIdentityRequired},
+		{"tier 3 over 5: wrong secret with an invalid value", removeOnly(mk(wrong, "", false, badValue.Items...)), core.ErrTopicCallerIdentityRequired},
+		{"tier 3 over 5: undeclared with a malformed owner", mk(undeclared, testkit.CallerMalformedPosterID, true, valid), core.ErrTopicCallerIdentityRequired},
+		{"tier 3 over 7: undeclared over the per-call limit", removeOnly(mk(undeclared, "", false, overLimit...)), core.ErrTopicCallerIdentityRequired},
+		{"tier 4 over 5: a bot supplying owner, an invalid value", removeOnly(mk(bot, otherBot, true, badValue.Items...)), core.ErrTopicAdminCallerRequired},
+		{"tier 4 over 5: a bot supplying a malformed owner", mk(bot, testkit.CallerMalformedPosterID, true, valid), core.ErrTopicAdminCallerRequired},
+		{"tier 4 over 7: a bot supplying owner, over the per-call limit", removeOnly(mk(bot, otherBot, true, overLimit...)), core.ErrTopicAdminCallerRequired},
+		{"tier 4 over 5: admin with no owner, an invalid value", removeOnly(mk(admin, "", false, badValue.Items...)), core.ErrTopicOwnerRequired},
+		{"tier 4 over 7: admin with no owner, over the per-call limit", removeOnly(mk(admin, "", false, overLimit...)), core.ErrTopicOwnerRequired},
+	}
+	for _, p := range later {
+		t.Run(p.name, func(t *testing.T) {
+			run(t, p, func(op string, f rmFormTO) (any, error) { return p.req.run(ctx, op, f, e) }, p.want, rmFormsTO...)
+		})
+	}
+}
+
+// TestTopicsErrors_RemoveAndDeleteNoSubmittedTextInErrors: with run-time
+// distinctive values for the key, the values, `owner`, `intent` and the
+// declaration, no remove or delete error of any tier (2 by the probe, 3, 4, 5,
+// 7) contains any of them, nor any secret.
+func TestTopicsErrors_RemoveAndDeleteNoSubmittedTextInErrors(t *testing.T) {
+	e := newAddEnvTO(t)
+	secrets := e.fx.secrets
+	ctx := context.Background()
+	key, value, intent := distinctTE(t), distinctTE(t), distinctTE(t)
+	declared, wellFormed, malformed := distinctPosterTE(t), distinctPosterTE(t), distinctTE(t)
+	submitted := []string{key, value, intent, declared, wellFormed, malformed}
+	admin := core.DeclareCaller(secrets.admin.Reveal())
+	mk := func(c core.CallerDeclaration, owner string, items ...[]byte) rmReqTE {
+		return rmReqTE{caller: c, key: key, keySupplied: true, items: items, owner: owner, ownerSupplied: true, intent: intent, intentSupplied: true}
+	}
+	good := []byte(value)
+	overLimit, overLimitTotal := testkit.TopicAddOverLimitOfText(value)
+	rows := []struct {
+		name string
+		req  rmReqTE
+		opts []core.TopicOption
+		want *core.TopicError
+	}{
+		{"tier 2", mk(admin, wellFormed, good), []core.TopicOption{probeDownTE()}, core.ErrTopicDatabaseUnavailable},
+		{"tier 3, unknown poster", mk(core.DeclareCaller(declared), wellFormed, good), nil, core.ErrTopicCallerIdentityRequired},
+		{"tier 4, a bot supplying owner", mk(core.DeclareCaller(testkit.TopicUsageBotOne.Owner), wellFormed, good), nil, core.ErrTopicAdminCallerRequired},
+		{"tier 5, an invalid value", func() rmReqTE { r := mk(admin, wellFormed, good, []byte(value+"\x00")); r.removeOnly = true; return r }(), nil,
+			core.TopicValueError(1, core.TopicValueHasNUL)},
+		{"tier 5, a malformed owner", mk(admin, malformed, good), nil, core.ErrTopicOwnerMalformed},
+		{"tier 5, an invalid key", func() rmReqTE { r := mk(admin, wellFormed, good); r.key += "\x00"; return r }(), nil, core.ErrTopicKeyControlOrFormat},
+		{"tier 7, the per-call limit", func() rmReqTE { r := mk(admin, wellFormed, overLimit...); r.removeOnly = true; return r }(), nil,
+			core.TopicValuesOverCallLimitError(overLimitTotal)},
+	}
+	for _, f := range rmFormsTO {
+		for _, row := range rows {
+			for _, op := range row.req.opsTE() {
+				t.Run(f.name+"/"+op+"/"+row.name, func(t *testing.T) {
+					res, err := row.req.run(ctx, op, f, e, row.opts...)
+					assertRmRefusedTE(t, row.name, res, err, row.want, submitted, secrets.admin, secrets.wrong)
+				})
+			}
+		}
+	}
+}
+
+// TestTopicsErrors_RemoveAndDeleteCheckNoCap: no size cap, Topic cap, value
+// cap, storage cap or embedding bound is a tier of remove or delete: with
+// every cap at zero or one byte, calls that touch an existing Topic are
+// accepted.
+func TestTopicsErrors_RemoveAndDeleteCheckNoCap(t *testing.T) {
+	e := newAddEnvTO(t)
+	first, second := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond)
+	tiny := capOptTO(capsZeroTE().With(testkit.TopicsConfigKeyMaxKeyBytes, 1).With(testkit.TopicsConfigKeyMaxValueBytes, 1))
+	for _, f := range rmFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			owner, key := distinctPosterTE(t), testkit.TopicKeyPlaceholder
+			e.rmSeedTO(t, owner, key, first, second)
+			res, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, first), tiny)
+			rmWantRemoveTO(t, "remove under every cap", res, err, true, false, core.TopicOutcomeRemoved)
+			dres, err := f.del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, key), tiny)
+			if err != nil || dres != (core.TopicDeleteResult{Found: true, ValuesRemoved: 1}) {
+				t.Errorf("delete under every cap: (%+v, %v), want found with 1 value", dres, err)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Search rows (Epic 3)
+//
+// Search's tier 5 runs, for a fresh call, in documented order: text (required,
+// then UTF-8, then, only when the effective mode is semantic or hybrid, the
+// embedding bound), key, mode, k, max_total, owner. A cursor call checks
+// exclusivity first, then the cursor. Tier 6 (semantic and hybrid) follows
+// tier 5 and also meets cursor calls. Runs on both forms over the search
+// world of searchEnvTQ.
+// ---------------------------------------------------------------------------
+
+// searchRowTE is one refused fresh search call: who makes it, how the base
+// call (a lexical search of the world's first word) is changed, and the one
+// error it gets.
+type searchRowTE struct {
+	name string
+	who  string // "bot", "admin" or "unaccepted"
+	mod  func(r *core.TopicSearchRequest, opts *[]core.TopicOption)
+	want *core.TopicError
+}
+
+// baseTE is the base call of who over e: lexical, across Topics, with the
+// well-formed `owner` for admin.
+func (e *searchEnvTQ) baseTE(t *testing.T, who string) core.TopicSearchRequest {
+	t.Helper()
+	switch who {
+	case "bot":
+		return reqTQ(e.owner, testkit.TopicSearchWordA)
+	case "admin":
+		r := reqTQ(e.fx.secrets.admin.Reveal(), testkit.TopicSearchWordA)
+		r.Owner, r.OwnerSupplied = e.owner, true
+		return r
+	case "unaccepted":
+		return reqTQ(distinctPosterTE(t), testkit.TopicSearchWordA)
+	}
+	t.Fatalf("premise: no caller %q", who)
+	return core.TopicSearchRequest{}
+}
+
+// submittedSearchTE is every submitted string of r the error must not echo:
+// everything but the mode, the one token a text quotes.
+func submittedSearchTE(r core.TopicSearchRequest) []string {
+	out := []string{r.Text, r.Key, r.Cursor}
+	if r.OwnerSupplied {
+		out = append(out, r.Owner)
+	}
+	if r.IntentSupplied {
+		out = append(out, r.Intent)
+	}
+	return out
+}
+
+// searchRowsTE are the refused fresh calls: each tier-5 text, the effective-mode
+// rule, the order within tier 5, tier 6 and the pairs of tiers.
+func searchRowsTE(t *testing.T) []searchRowTE {
+	t.Helper()
+	const bound = core.TopicEmbeddingBound
+	text := func(s string) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Text, r.TextSupplied = s, true }
+	}
+	all := func(ms ...func(*core.TopicSearchRequest, *[]core.TopicOption)) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, o *[]core.TopicOption) {
+			for _, m := range ms {
+				m(r, o)
+			}
+		}
+	}
+	mode := func(m string) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Mode, r.ModeSupplied = m, true }
+	}
+	noMode := func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Mode, r.ModeSupplied = "", false }
+	key := func(k string) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Key, r.KeySupplied = k, true }
+	}
+	k := func(n int64) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.K, r.KSupplied = n, true }
+	}
+	maxTotal := func(n int64) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.MaxTotal, r.MaxTotalSupplied = n, true }
+	}
+	owner := func(o string) func(*core.TopicSearchRequest, *[]core.TopicOption) {
+		return func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Owner, r.OwnerSupplied = o, true }
+	}
+	down := func(_ *core.TopicSearchRequest, o *[]core.TopicOption) { *o = append(*o, probeDownTE()) }
+
+	over := strings.Repeat(testkit.TopicSearchWordA+" ", bound/len(testkit.TopicSearchWordA+" ")+1)
+	overBlank := strings.Repeat(testkit.TopicSearchTextBlank, bound/len(testkit.TopicSearchTextBlank)+1)
+	overBad := strings.Repeat(testkit.TopicSearchTextInvalidUTF8, bound/len(testkit.TopicSearchTextInvalidUTF8)+1)
+	if len(over) <= bound || len(overBlank) <= bound || len(overBad) <= bound {
+		t.Fatalf("premise: the over-bound texts hold %d, %d and %d bytes, want more than %d", len(over), len(overBlank), len(overBad), bound)
+	}
+	badKeys := []struct {
+		name, key string
+		want      *core.TopicError
+	}{
+		{"empty", "", core.ErrTopicKeyEmpty},
+		{"invalid UTF-8", string([]byte{0xff}), core.ErrTopicKeyInvalidUTF8},
+		{"a control character", string(rune(7)), core.ErrTopicKeyControlOrFormat},
+	}
+	badMode := testkit.TopicSearchBadModes[0].Mode
+
+	rows := []searchRowTE{
+		// Text.
+		{"text not given", "bot", func(r *core.TopicSearchRequest, _ *[]core.TopicOption) { r.Text, r.TextSupplied = "", false }, core.ErrTopicTextRequired},
+		{"text empty", "bot", text(""), core.ErrTopicTextRequired},
+		{"text whitespace only", "bot", text(testkit.TopicSearchTextBlank), core.ErrTopicTextRequired},
+		{"text invalid UTF-8", "bot", text(testkit.TopicSearchTextInvalidUTF8), core.ErrTopicTextInvalidUTF8},
+		// The order: required, then UTF-8, then the embedding bound; text first of all.
+		{"blank text over the bound, default mode", "bot", all(text(overBlank), noMode), core.ErrTopicTextRequired},
+		{"invalid UTF-8 text over the bound, hybrid", "bot", all(text(overBad), mode(core.TopicSearchModeHybrid)), core.ErrTopicTextInvalidUTF8},
+		{"text required beside every other error", "admin",
+			all(text(""), key(""), mode(badMode), k(0), maxTotal(0), owner(distinctTE(t))), core.ErrTopicTextRequired},
+		{"invalid UTF-8 text beside a bad key and a bad mode", "bot",
+			all(text(testkit.TopicSearchTextInvalidUTF8), key(""), mode(badMode)), core.ErrTopicTextInvalidUTF8},
+		// The effective-mode rule: the bound applies when the mode in force is
+		// semantic or hybrid, the default included; any other supplied mode
+		// (a refused one too) is checked at its own place, after the key.
+		{"over the bound beside browse", "bot", all(text(over), mode(badMode)), core.TopicModeError(badMode)},
+		{"over the bound beside an empty mode", "bot", all(text(over), mode("")), core.TopicModeError("")},
+		{"over the bound beside browse and an empty key", "bot", all(text(over), mode(badMode), key("")), core.ErrTopicKeyEmpty},
+		{"over the bound, no mode, an empty key", "bot", all(text(over), noMode, key("")), core.TopicSearchTextTooLargeError(int64(len(over)))},
+		{"over the bound, hybrid, an empty key", "bot", all(text(over), mode(core.TopicSearchModeHybrid), key("")), core.TopicSearchTextTooLargeError(int64(len(over)))},
+		// Key.
+		{"key beside a bad mode", "bot", all(key(""), mode(badMode)), core.ErrTopicKeyEmpty},
+		// Mode, k, max_total, owner in order.
+		{"a bad mode beside k below 1", "bot", all(mode(badMode), k(0)), core.TopicModeError(badMode)},
+		{"k below 1 beside max_total below 1", "bot", all(k(0), maxTotal(0)), core.TopicKTooSmallError(0)},
+		{"k above the largest", "bot", k(core.MaxK + 1), core.TopicKTooLargeError(core.MaxK + 1)},
+		{"max_total below 1", "bot", maxTotal(0), core.TopicMaxTotalTooSmallError(0)},
+		{"max_total below 1 beside a malformed owner", "admin", all(maxTotal(0), owner(distinctTE(t))), core.TopicMaxTotalTooSmallError(0)},
+		{"a malformed owner", "admin", owner(distinctTE(t)), core.ErrTopicOwnerMalformed},
+		{"an empty owner", "admin", owner(""), core.ErrTopicOwnerMalformed},
+		// Tier 6: semantic and hybrid, the default included.
+		{"default mode", "bot", noMode, core.ErrTopicEmbedderUnavailable},
+		{"semantic", "bot", mode(core.TopicSearchModeSemantic), core.ErrTopicEmbedderUnavailable},
+		{"hybrid", "bot", mode(core.TopicSearchModeHybrid), core.ErrTopicEmbedderUnavailable},
+		{"hybrid as admin", "admin", mode(core.TopicSearchModeHybrid), core.ErrTopicEmbedderUnavailable},
+		{"hybrid within a Topic that does not exist", "bot", all(mode(core.TopicSearchModeHybrid), key(testkit.TopicKeyPlaceholder)), core.ErrTopicEmbedderUnavailable},
+		// Any tier-5 error beside tier 6 wins.
+		{"default mode beside an empty key", "bot", all(noMode, key("")), core.ErrTopicKeyEmpty},
+		{"default mode beside missing text", "bot", all(noMode, text("")), core.ErrTopicTextRequired},
+		{"hybrid beside k below 1", "bot", all(mode(core.TopicSearchModeHybrid), k(0)), core.TopicKTooSmallError(0)},
+		{"semantic beside max_total below 1", "bot", all(mode(core.TopicSearchModeSemantic), maxTotal(0)), core.TopicMaxTotalTooSmallError(0)},
+		{"semantic beside a malformed owner", "admin", all(mode(core.TopicSearchModeSemantic), owner(distinctTE(t))), core.ErrTopicOwnerMalformed},
+		// Tiers 2 to 4 before the rest.
+		{"database down, browse", "bot", all(mode(badMode), down), core.ErrTopicDatabaseUnavailable},
+		{"database down, default mode and an unaccepted caller", "unaccepted", all(noMode, k(0), down), core.ErrTopicDatabaseUnavailable},
+		{"an unaccepted caller beside a bad k and a bad mode", "unaccepted", all(k(0), mode(badMode)), core.ErrTopicCallerIdentityRequired},
+		{"an unaccepted caller beside the default mode", "unaccepted", noMode, core.ErrTopicCallerIdentityRequired},
+		{"an unaccepted caller supplying owner", "unaccepted", owner(distinctTE(t)), core.ErrTopicCallerIdentityRequired},
+		{"a bot's owner beside a bad mode", "bot", all(owner(distinctTE(t)), mode(badMode)), core.ErrTopicAdminCallerRequired},
+		{"a bot's owner beside the default mode", "bot", all(owner(distinctTE(t)), noMode), core.ErrTopicAdminCallerRequired},
+		{"a bot's own identity as owner beside missing text", "bot", all(owner(testkit.TopicUsageBotOne.Owner), text("")), core.ErrTopicAdminCallerRequired},
+		{"admin naming no owner beside a bad mode", "admin",
+			func(r *core.TopicSearchRequest, _ *[]core.TopicOption) {
+				r.Owner, r.OwnerSupplied = "", false
+				r.Mode, r.ModeSupplied = badMode, true
+			},
+			core.ErrTopicOwnerRequired},
+		{"admin naming no owner beside missing text and the default mode", "admin",
+			func(r *core.TopicSearchRequest, _ *[]core.TopicOption) {
+				r.Owner, r.OwnerSupplied = "", false
+				r.Text, r.TextSupplied = "", false
+				r.Mode, r.ModeSupplied = "", false
+			}, core.ErrTopicOwnerRequired},
+	}
+	for _, bk := range badKeys {
+		rows = append(rows,
+			searchRowTE{"key " + bk.name, "bot", key(bk.key), bk.want},
+			searchRowTE{"key " + bk.name + " beside a bad k", "admin", all(key(bk.key), k(0)), bk.want},
+			searchRowTE{"key " + bk.name + " beside the default mode", "bot", all(key(bk.key), noMode), bk.want})
+	}
+	for _, bm := range testkit.TopicSearchBadModes {
+		rows = append(rows, searchRowTE{"mode " + bm.Name, "bot", mode(bm.Mode), core.TopicModeError(bm.Mode)})
+	}
+	// Size cases: past the bound the refusal is the bound's, for semantic,
+	// hybrid and the default; at it, the call passes to tier 6.
+	for _, sc := range testkit.TopicSearchSizeCases() {
+		want := core.ErrTopicEmbedderUnavailable
+		if sc.Size > bound {
+			want = core.TopicSearchTextTooLargeError(int64(sc.Size))
+		}
+		for _, m := range []struct {
+			name string
+			mod  func(*core.TopicSearchRequest, *[]core.TopicOption)
+		}{{"semantic", mode(core.TopicSearchModeSemantic)}, {"hybrid", mode(core.TopicSearchModeHybrid)}, {"default mode", noMode}} {
+			rows = append(rows, searchRowTE{sc.Name + ", " + m.name, "bot", all(text(sc.Text), m.mod), want})
+		}
+	}
+	return rows
+}
+
+// TestTopicsErrors_SearchRows: every refused fresh search, on both forms and
+// for the caller each row names, is exactly its one error (text, tier and
+// identity), with no result and no submitted text, cursor or secret in it.
+func TestTopicsErrors_SearchRows(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, row := range searchRowsTE(t) {
+			t.Run(f.name+"/"+row.name+" ("+row.who+")", func(t *testing.T) {
+				r := e.baseTE(t, row.who)
+				var opts []core.TopicOption
+				row.mod(&r, &opts)
+				res, err := f.call(e, r, opts...)
+				assertReadRefusedTE(t, row.name, res, err, row.want, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+			})
+		}
+	}
+}
+
+// TestTopicsErrors_SearchTexts: search's texts are their frames with the
+// call's own figures, at tier 5 (6 for the backend), and the same frame on
+// other figures is not the same error; the figures come from
+// core.TopicEmbeddingBound, never a literal.
+func TestTopicsErrors_SearchTexts(t *testing.T) {
+	over := int64(core.TopicEmbeddingBound + 1)
+	rows := []struct {
+		name string
+		got  *core.TopicError
+		tier core.TopicTier
+		text string
+	}{
+		{"text required", core.ErrTopicTextRequired, core.TopicTierValidation, testkit.TopicSearchWantTextRequired},
+		{"text invalid UTF-8", core.ErrTopicTextInvalidUTF8, core.TopicTierValidation, testkit.TopicSearchWantTextInvalidUTF8},
+		{"text too large", core.TopicSearchTextTooLargeError(over), core.TopicTierValidation, testkit.TopicSearchWantTooLarge(int(over))},
+		{"text too large, other figure", core.TopicSearchTextTooLargeError(over + 1), core.TopicTierValidation, testkit.TopicSearchWantTooLarge(int(over + 1))},
+		{"embedder unavailable", core.ErrTopicEmbedderUnavailable, core.TopicTierEmbedder, testkit.TopicSearchWantEmbedderDown},
+	}
+	for _, bm := range testkit.TopicSearchBadModes {
+		rows = append(rows, struct {
+			name string
+			got  *core.TopicError
+			tier core.TopicTier
+			text string
+		}{"mode " + bm.Name, core.TopicModeError(bm.Mode), core.TopicTierValidation, bm.Want})
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			if r.got.Error() != r.text || r.got.Text() != r.text || r.got.Tier() != r.tier || !errors.Is(r.got, core.ErrTopicRefused) {
+				t.Errorf("got (%d, %q), want (%d, %q) wrapping ErrTopicRefused", r.got.Tier(), r.got.Error(), r.tier, r.text)
+			}
+		})
+	}
+	if errors.Is(core.TopicSearchTextTooLargeError(over), core.TopicSearchTextTooLargeError(over+1)) ||
+		errors.Is(core.TopicModeError(testkit.TopicSearchBadModes[0].Mode), core.TopicModeError(testkit.TopicSearchBadModes[1].Mode)) {
+		t.Errorf("errors of different figures or modes match")
+	}
+	if got := core.TopicSearchParams(); !slices.Equal(got, []string{"text", "key", "mode", "k", "max_total", "cursor", "owner", "intent"}) {
+		t.Errorf("TopicSearchParams = %v, want the documented order", got)
+	}
+	if got := core.TopicSearchFreshParams(); slices.Contains(got, "cursor") || len(got) != len(core.TopicSearchParams())-1 {
+		t.Errorf("TopicSearchFreshParams = %v, want every parameter but cursor", got)
+	}
+}
+
+// TestTopicsErrors_SearchLexicalPassesTheBound: the embedding bound is not a
+// tier of lexical search: an over-bound text passes, as does one of exactly
+// the bound, on both forms.
+func TestTopicsErrors_SearchLexicalPassesTheBound(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, sc := range testkit.TopicSearchSizeCases() {
+			t.Run(f.name+"/"+sc.Name, func(t *testing.T) {
+				if res, err := f.call(e, reqTQ(e.owner, sc.Text)); err != nil || len(res.Results) != 0 || res.HasMore {
+					t.Errorf("lexical search of %d bytes = (%+v, %v), want an empty page", sc.Size, res, err)
+				}
+			})
+		}
+	}
+}
+
+// searchCursorTE is a first-page cursor of who's search (k=1) over e, with
+// mutate applied to its decoded payload.
+func searchCursorTE(t *testing.T, e *searchEnvTQ, who string, mutate func(c *core.TopicSearchCursor)) string {
+	t.Helper()
+	req := e.baseTE(t, who)
+	req.K, req.KSupplied = 1, true
+	res, err := core.TopicSearch(context.Background(), e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+	if err != nil || res.Cursor == "" {
+		t.Fatalf("premise: the first page = (%+v, %v), want a cursor", res, err)
+	}
+	if mutate == nil {
+		return res.Cursor
+	}
+	c, err := core.DecodeTopicSearchCursor(res.Cursor)
+	if err != nil {
+		t.Fatalf("premise: decode: %v", err)
+	}
+	mutate(c)
+	tok, err := core.EncodeTopicSearchCursor(c)
+	if err != nil {
+		t.Fatalf("premise: encode: %v", err)
+	}
+	return tok
+}
+
+// TestTopicsErrors_SearchCursorExclusivity: a cursor call that also supplies
+// fresh-query parameters is refused naming exactly those supplied, by MCP name
+// in the order text, key, mode, k, max_total, owner, intent (empty strings and
+// out-of-range numbers included, not otherwise checked), for the bot (no
+// `owner`, its own tier-4 row) and for admin; a malformed or empty cursor is
+// not looked at.
+func TestTopicsErrors_SearchCursorExclusivity(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	set := map[string]func(r *core.TopicSearchRequest, empty bool){
+		"text": func(r *core.TopicSearchRequest, empty bool) {
+			r.Text, r.TextSupplied = map[bool]string{true: "", false: testkit.TopicSearchWordA}[empty], true
+		},
+		"key": func(r *core.TopicSearchRequest, empty bool) { r.Key, r.KeySupplied = "", true },
+		"mode": func(r *core.TopicSearchRequest, empty bool) {
+			r.Mode, r.ModeSupplied = map[bool]string{true: "", false: core.TopicSearchModeLexical}[empty], true
+		},
+		"k":         func(r *core.TopicSearchRequest, _ bool) { r.K, r.KSupplied = 0, true },
+		"max_total": func(r *core.TopicSearchRequest, _ bool) { r.MaxTotal, r.MaxTotalSupplied = 0, true },
+		"owner":     func(r *core.TopicSearchRequest, _ bool) { r.Owner, r.OwnerSupplied = e.owner, true },
+		"intent":    func(r *core.TopicSearchRequest, _ bool) { r.Intent, r.IntentSupplied = distinctTE(t), true },
+	}
+	for _, f := range searchFormsTQ {
+		for _, who := range []string{"bot", "admin"} {
+			var fresh []string
+			for _, n := range core.TopicSearchFreshParams() {
+				if who == "bot" && n == "owner" {
+					continue
+				}
+				fresh = append(fresh, n)
+			}
+			subsets := [][]string{}
+			for _, n := range fresh {
+				subsets = append(subsets, []string{n})
+			}
+			subsets = append(subsets, fresh)
+			for _, names := range subsets {
+				for _, cur := range []string{"valid", "malformed", "empty"} {
+					for _, empty := range []bool{false, true} {
+						t.Run(f.name+"/"+who+"/"+strings.Join(names, "+")+"/"+cur+" cursor/empty "+strconv.FormatBool(empty), func(t *testing.T) {
+							r := core.TopicSearchRequest{TopicRequest: core.TopicRequest{Caller: e.baseTE(t, who).Caller}}
+							switch cur {
+							case "valid":
+								r.Cursor = searchCursorTE(t, e, who, nil)
+							case "malformed":
+								r.Cursor = "not*valid*base64!"
+							}
+							r.CursorSupplied = true
+							for _, n := range names {
+								set[n](&r, empty)
+							}
+							res, err := f.call(e, r)
+							assertReadRefusedTE(t, "cursor with "+strings.Join(names, ", "), res, err, core.TopicCursorExclusiveError(names), submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestTopicsErrors_SearchInvalidCursor: a supplied empty or malformed cursor,
+// alone, is the one invalid-cursor error, for the bot and for admin (never the
+// missing-owner refusal).
+func TestTopicsErrors_SearchInvalidCursor(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, who := range []string{"bot", "admin"} {
+			for _, cur := range []string{"", "not*valid*base64!"} {
+				t.Run(f.name+"/"+who+"/"+cur, func(t *testing.T) {
+					r := core.TopicSearchRequest{
+						TopicRequest:    core.TopicRequest{Caller: e.baseTE(t, who).Caller},
+						TopicPageParams: core.TopicPageParams{Cursor: cur, CursorSupplied: true},
+					}
+					res, err := f.call(e, r)
+					assertReadRefusedTE(t, "cursor "+cur, res, err, core.ErrTopicCursorInvalid, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+				})
+			}
+		}
+	}
+}
+
+// TestTopicsErrors_SearchCursorTier6: a cursor of semantic or hybrid search
+// meets tier 6 like a fresh call (a cursor call has no tier 5 beyond its
+// exclusivity and validity), and a lexical one does not.
+func TestTopicsErrors_SearchCursorTier6(t *testing.T) {
+	e := newSearchEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			for _, who := range []string{"bot", "admin"} {
+				t.Run(f.name+"/"+who+"/"+mode, func(t *testing.T) {
+					r := core.TopicSearchRequest{
+						TopicRequest:    core.TopicRequest{Caller: e.baseTE(t, who).Caller},
+						TopicPageParams: core.TopicPageParams{Cursor: searchCursorTE(t, e, who, func(c *core.TopicSearchCursor) { c.Mode = mode }), CursorSupplied: true},
+					}
+					res, err := f.call(e, r)
+					assertReadRefusedTE(t, "cursor of "+mode, res, err, core.ErrTopicEmbedderUnavailable, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+					// Exclusivity (tier 5) comes before tier 6.
+					r.K, r.KSupplied = 1, true
+					res, err = f.call(e, r)
+					assertReadRefusedTE(t, "cursor of "+mode+" beside k", res, err, core.TopicCursorExclusiveError([]string{"k"}), submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
+				})
+			}
+		}
 	}
 }

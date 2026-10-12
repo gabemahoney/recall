@@ -1039,7 +1039,10 @@ repeat them.
   parameter is spelled per surface; build every argv from them
   (`TopicCommand`, `TopicGroupCommand`, `TopicFlag`, `TopicCLIArgs`).
   `TopicRequest` is the surface-neutral request (a pointer field keeps an
-  absent parameter apart from an explicit empty one). `RunCLITopic` runs
+  absent parameter apart from an explicit empty one). `TopicOperations` has a
+  row for each of `remove` and `delete` (`TopicOpRemove` and `TopicOpDelete`,
+  with remove's `values` and delete's key alone), and `TopicResult` decodes a
+  success into `Remove` or `Delete`. `RunCLITopic` runs
   the real binary with `--json`, `RunMCPTopic` calls the tool over serve's
   Streamable HTTP, and `RunTopic` runs one request on both. A refusal is a
   `TopicResult`, not a Go error. `CheckTopicEquivalence` compares the
@@ -1059,6 +1062,27 @@ repeat them.
   description), `RunCLITopicTable` returns the table a person reads and
   `ParseTopicUsageTable` parses it, and `TopicToolSchema` reads the
   advertised input schema.
+- **Raw remove and delete payloads.** `testkit/topic_accept_remove.go` maps
+  each raw remove and delete payload to its equivalent CLI request
+  (`TopicRawRemoveCLIRequests`, `TopicRawDeleteCLIRequests`), with the decoded
+  bytes written out by hand; the raw cases themselves are in
+  `testkit/topic_raw_args.go`.
+- **Search through the same runners.** `TopicOperations` has a row for search
+  (`TopicOpSearch`, tool `recall_topic_search`). `TopicRequest.Text` and `Mode`
+  (`TopicTextArg`, `TopicModeArg`) carry `text` and `mode`; search's `text` is the
+  CLI's one positional and its `key` is `--key`, which `TopicParamSpelling.CLIFor`
+  and `TopicFlagFor` spell, so build argv from them as for any operation. A
+  success decodes into `TopicResult.Search`; `TopicPages` and `TopicPageItems`
+  walk a search chain like any read (an item is `TopicSearchItem`: display key,
+  value and the score at full precision), and `TopicSearchValues`,
+  `TopicSearchHits` and `TopicSearchHitItem` read a page.
+- **Raw search payloads and the search helpers.** `testkit/topic_accept_search.go`
+  holds `TopicRawArgsSearch` and `TopicRawSearchCases` (the raw `text` bytes and
+  what core must make of each), `TopicRawSearchCLIRequests` (each case's
+  equivalent CLI request, with the decoded bytes written out by hand), the
+  message-corpus item of the separation test (`TopicSearchSeparationScript`) and
+  the shared words `TopicStoreValueWord` and `TopicAddValueSharedWord`, which let
+  a lexical search find the values the add and bulk fixtures write.
 - **Roster and matrix.** Each `testkit.CallerRosterEntry` carries its Topic
   expectation per deployment state (`TopicExpectation`, over
   `TopicDeploymentStates`: open, enforced, disabled, `visibility.yaml`
@@ -1140,7 +1164,10 @@ repeat them.
 - **The isolation script is data in `testkit/topic_isolation_script.go`.**
   `TopicIsolationBotAScript` and `TopicIsolationBotBScript` define the
   steps once, so the in-process and acceptance isolation tests run the same
-  requests; extend the script, never copy a step into a test. Its header
+  requests; extend the script, never copy a step into a test. The in-process test also runs
+  `TopicIsolationBotACoreScript`, bot A's script followed by remove and delete
+  steps over keys and values bot B holds too, and the acceptance test runs it
+  too, so both isolation tests cover remove and delete. Its header
   comment says how to append steps. Its read steps (`TopicIsolationGetChain`
   and `TopicIsolationListChain`) read a get or list at their own page size
   and follow every cursor, and the run checks the page count and the items
@@ -1188,12 +1215,57 @@ repeat them.
   following the wall clock, which the call's spacing retries need, and `Step`
   moves it. The file's header comment lists each helper; the seam's design is
   in the doc comment of `internal/core/topics_staged.go`.
+- **Clean-up tests read, wait and hold through `testkit/topic_state.go`; they
+  never sleep.** `TopicCleanupOutstanding` reports whether any owner has
+  clean-up outstanding, and the first kind, over a state directory (the
+  loop's own discovery, across owners). `WaitTopicCleanupDone` polls it under
+  `TopicPauseWaitDeadline` and names the kind still outstanding on the
+  deadline. `CheckTopicConsistency` is the consistency read: it fails unless
+  each owner's usage equals the totals recomputed from its live values and
+  keys, no row lacks its Topic record and no clean-up is outstanding; call it
+  after the wait, with no writer running. A test that must see the rows before
+  they are reclaimed holds clean-up: `TopicCleanupHoldFile` makes the path,
+  `ServeOptions.TopicCleanupHold` names it in the launched serve (or
+  `TopicCleanupHoldEnv` gives the entry for another launcher), and
+  `ReleaseTopicCleanupHold` lets the batches run. The sweep is never held. The
+  seam is in the [setup.md seam list](../operator/setup.md#test-seams); the
+  design is [topics.md §20](../architecture/topics.md#20-clean-up-and-the-expired-lease-sweep).
 - **Staged-add inputs are named counts.** `TopicStoreAtThreshold`,
   `TopicStoreOverThreshold`, `TopicStoreBulkValues` and
   `TopicStoreRepeatedItems` (`testkit/topics_fixture.go`) give the add sizes
   either side of the single-transaction limit, so a test never writes the
   figure; `SeedTopicReadBoundSplit` (`testkit/topic_add_fixture.go`) seeds a
   Topic whose single-commit reads pass the read bound.
+- **Remove and delete inputs are named counts and a collision set.**
+  `TopicStoreRemoveInlineValues` and `TopicStoreRemoveDeferredValues` (the most
+  values a remove's visible commit deletes inline, with no model listed, and
+  one more), `TopicStoreDeleteInlineValues` and `TopicStoreDeleteDeferredValues`
+  (the same for the stored values of a delete, removed-but-unpurged ones
+  included) and `TopicStoreRemoveAtLimit` / `TopicStoreRemoveOverLimit` (the
+  most distinct values a single-transaction remove carries, and one more)
+  derive from the store's limits in `testkit/topics_fixture.go`, so a test never
+  writes the figure; assert the outcome from the transaction record (rows
+  deleted, marks, one transaction), not from counts the test computes.
+  `TopicStoreHashCollisions` builds a value set that reaches the read bound
+  through one hash, and `SeedTopicHashCollisions`
+  (`testkit/topic_add_fixture.go`) seeds it, so a remove's or delete's
+  by-bytes read passes the bound. `CoreTopicRemoveRequest` and
+  `CoreTopicDeleteRequest` build the core requests. The design is
+  [topics.md §19](../architecture/topics.md#19-remove-delete-and-deferred-physical-work).
+  With no Topic model recorded these counts carry no vectors.
+- **Staged-remove inputs are the same named counts.** A remove of
+  `TopicStoreRemoveAtLimit` distinct values is one visible commit and one of
+  `TopicStoreRemoveOverLimit` runs staged; `TopicStoreRemoveUnderLimit` and
+  those two in `testkit/topics_fixture.go` give the sizes either side of the
+  threshold, so a bulk remove never writes a figure. A remove that stages for
+  the read bound builds its Topic with `SeedTopicReadBoundSplit`, not
+  `SeedTopicHashCollisions`: that seed puts one value's bucket past the bound,
+  which the staged remove's check cannot split. Observe a staged remove as a staged add
+  (the pause seam and `testkit/topic_state.go`), and assert that before the
+  publish no read, count or usage shows its marks, from the transaction record
+  and the reads, not from counts the test computes. The design is
+  [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
+  The staged remove.
 - **Read stage and lease state through `testkit/topic_state.go`.**
   `TopicStagedWrite`, `TopicLeaseUnexpired` and `TopicStageStates` read a
   state directory read-only and never wait on the write lock, so they are
@@ -1252,6 +1324,39 @@ repeat them.
   `TopicMarkupKey` and `TopicMarkupValue` give the `<`, `>` and `&` text for
   the encoder's literal-text rule. Their literals are in
   `AllTopicFixtureLiterals`.
+- **Search tests take their words, seeds and sizes from the search fixtures**
+  in `testkit/topics_fixture.go` ([topics.md §21](../architecture/topics.md#21-lexical-matching-and-scoring)
+  gives the rules they exercise): the tokenless query words (punctuation only,
+  emoji, and a digits-only word that the tokenizer keeps, which proves
+  tokenlessness comes from FTS5's tokenizer), the search pairs (accent, `Straße`
+  against `strasse`, casing), the multi-token words with their seeds (both tokens
+  in the value, both in the key, one in each), the search seeds and tie sets (a
+  key holding a query word that no value holds, the reverse, both, and the
+  equal-score sets whose order the folded display key and the position decide),
+  the seed with more matches than the default search budget, the score-equality
+  scenario (a keyless-of-query-words Topic seed beside a message corpus of the
+  same texts), the search-text size scenarios (exactly the embedding bound and one
+  byte over, plain and escape-heavy, derived from core's constant) and the mode
+  strings. Each member's doc comment names the case it serves, and its literals
+  are in `AllTopicFixtureLiterals`; a search test holds no query word, key,
+  value or size of its own. The same file holds the refusal fixtures of the
+  shared tables: `TopicSearchBadModes` (a message-search mode, the empty mode, a
+  mode with a quote and a control byte, another casing, each with its refusal),
+  `TopicSearchTextInvalidUTF8`, `TopicSearchTextBlank`, the want-texts
+  `TopicSearchWantTextRequired`, `TopicSearchWantTextInvalidUTF8` and
+  `TopicSearchWantEmbedderDown`, and the per-owner data of the identity matrix
+  and the isolation script (`TopicSearchOwnerKey`, `TopicSearchOwnerMarker`,
+  `TopicSearchOwnerValue`, `TopicSearchOwnerSeeds`), where each owner's one value
+  holds a marker no other owner's holds, so a search that reached another
+  owner's data shows.
+- **A test that compares lexical scores waits first.** Staged values and
+  purge-pending rows count in the owner's statistics until they are published
+  or purged ([topics.md §21](../architecture/topics.md#21-lexical-matching-and-scoring)),
+  so a score comparison, the isolation script's included, first waits for the
+  owner's staged writes and clean-up to finish, with
+  `WaitTopicCleanupDone` and the stage-state waits above, never a sleep.
+- **Store tests of the lexical read live in
+  `internal/store/topic_lexical_test.go`.**
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).
@@ -1260,7 +1365,11 @@ repeat them.
   `topics_parity_test.go`), the error-tier table, rejection redaction
   (`invocation_log_cli_rows_test.go`, `mcp_invocation_log_test.go`,
   `mcp_stdio_dispatch_test.go`), the never-exposed sweep
-  (`secrets_never_exposed_test.go`) and every loop over `mcp.Tools()`.
+  (`secrets_never_exposed_test.go`) and every loop over `mcp.Tools()`. Search
+  has rows in each of them, in the pagination, cross-surface cursor, admin,
+  caps, keys-and-values, bulk and isolation tests as well, and its own
+  acceptance file, `topics_search_test.go`; the list is in
+  [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
 
 ## Running
 

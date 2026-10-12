@@ -32,6 +32,23 @@ package core_test
 //     liveness row of theirs here; the store's liveness rule is exercised
 //     by status in internal/store/topics_test.go.
 //
+//   - Epic 8: remove and delete are writes of the owner: a held lease makes
+//     them wait (and run against the published state), another owner's never
+//     wait, and an expired lease is abandoned in their own transaction.
+//
+//   - Epic 8 (the staged remove, topics_staged.go topicRemoveStaged): a remove of
+//     999, 1,000 and 1,001 distinct values, of every value (which deletes the
+//     Topic) and one whose by-bytes reads pass the read bound gives the same
+//     results, outcomes and usage on both forms, staging only above the
+//     threshold; the refusals come first, in the same order, with nothing
+//     staged; a held stage is invisible to every read, which never wait,
+//     until the publish makes it all visible at once, while the owner's other
+//     write waits and another owner's never does; a lost lease or abandoned
+//     stage, and a call cancelled at the pause gate or in the checks step,
+//     fail with exactly the tier-2 error, nothing taking effect and the
+//     lease released at once; every transaction is within the row budget and
+//     the batch spacing.
+//
 // Not here: the store's staging, publish and lease primitives and their
 // transaction records (internal/store/topics_test.go, topic_lease_test.go);
 // the single-transaction add's own semantics (topics_ops_test.go); the
@@ -45,6 +62,7 @@ package core_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -1299,5 +1317,668 @@ func TestTopicsStaging_AbandonedStageIsAbsentFromStatus(t *testing.T) {
 	assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
 	if got := e.statusTS(t, owner); got != want {
 		t.Errorf("abandoned, holder failed: figures %+v, want only the written Topic's %+v", got, want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Remove and delete beside a staged add (Epic 8): the owner's lease makes
+// them wait, as every write of the owner does; an expired lease is abandoned
+// in their own transaction; another owner never waits.
+// ---------------------------------------------------------------------------
+
+// stRmCallTS is a remove or a delete running on its own goroutine.
+type stRmCallTS struct {
+	done chan struct{}
+	res  any
+	err  error
+}
+
+func (c *stRmCallTS) finished() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *stRmCallTS) wait(t *testing.T, what string) {
+	t.Helper()
+	testkit.WaitTopicCondition(t, what+" to return", func() (bool, string) { return c.finished(), "not returned" })
+}
+
+// startRmTS runs op ("remove" of item, or "delete") by admin for owner's key
+// on the open-store form, on its own goroutine under ctx.
+func (e *addEnvTO) startRmTS(ctx context.Context, op, owner, key string, item []byte) *stRmCallTS {
+	c := &stRmCallTS{done: make(chan struct{})}
+	go func() {
+		defer close(c.done)
+		if op == "remove" {
+			c.res, c.err = core.TopicRemove(ctx, e.fx.h.Store, e.rmRemoveReqTO(owner, key, item), core.WithTopicDeployment(e.d))
+		} else {
+			c.res, c.err = core.TopicDelete(ctx, e.fx.h.Store, e.rmDeleteReqTO(owner, key), core.WithTopicDeployment(e.d))
+		}
+	}()
+	return c
+}
+
+// stWantRmTS checks a remove's or delete's result: a remove of item that
+// found the Topic and removed it (and did not delete the Topic), or a delete
+// that found it with values live values.
+func stWantRmTS(t *testing.T, what, op string, res any, err error, values int64) {
+	t.Helper()
+	switch r := res.(type) {
+	case core.TopicRemoveResult:
+		if op != "remove" || err != nil || !r.Found || r.Deleted || !slices.Equal(r.Outcomes, []string{core.TopicOutcomeRemoved}) {
+			t.Errorf("%s: (%+v, %v), want the value removed from a found Topic that stays", what, r, err)
+		}
+	case core.TopicDeleteResult:
+		if op != "delete" || err != nil || r != (core.TopicDeleteResult{Found: true, ValuesRemoved: values}) {
+			t.Errorf("%s: (%+v, %v), want found with %d values removed", what, r, err, values)
+		}
+	default:
+		t.Errorf("%s: result %T, error %v", what, res, err)
+	}
+}
+
+// TestTopicsStaging_RemoveAndDeleteWaitOnTheOwnersHeldLease: while a staged
+// add of an existing Topic is held with every value written, the same owner's
+// remove and delete of that Topic do not return (they poll: the store's
+// transaction record shows their attempts rolled back on the held lease); once
+// the stage publishes they run against the published state (delete counts the
+// stage's values). Another owner's remove and delete, under the same key, are
+// not delayed.
+func TestTopicsStaging_RemoveAndDeleteWaitOnTheOwnersHeldLease(t *testing.T) {
+	for _, op := range []string{"remove", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			ctx := context.Background()
+			owner, other := testkit.TopicUsageBotOne.Owner, distinctPosterTE(t)
+			seed := stSeedTS(0, 3)
+			otherSeed := stSeedTS(10, 2)
+			key := testkit.TopicStoreKeys[0].Written
+			testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), other, []testkit.TopicCoreSeed{{Key: key, Values: otherSeed}})
+			_, vals, call, release := stPausedExistingTS(t, e, owner, seed)
+
+			freeCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
+			free := e.startRmTS(freeCtx, op, other, key, otherSeed[0])
+			free.wait(t, "another owner's call while held")
+			cancel()
+			stWantRmTS(t, "another owner's call while held", op, free.res, free.err, int64(len(otherSeed)))
+
+			waiter := e.startRmTS(ctx, op, owner, key, seed[0])
+			testkit.WaitTopicCondition(t, "the owner's call polling the held lease", func() (bool, string) {
+				n := 0
+				for _, r := range e.rec.Records() {
+					if r.Kind == store.TopicTxVisibleCommit && !r.Committed {
+						n++
+					}
+				}
+				return n >= 1, fmt.Sprintf("%d rolled-back attempts recorded", n)
+			})
+			if waiter.finished() {
+				t.Fatalf("the owner's %s returned while its stage was held: (%+v, %v)", op, waiter.res, waiter.err)
+			}
+			if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(seed)) {
+				t.Errorf("values while held = %d, want %d: nothing of the stage and nothing removed", got, len(seed))
+			}
+
+			release()
+			call.wait(t, "the staged add")
+			waiter.wait(t, "the waiting "+op)
+			if call.err != nil {
+				t.Fatalf("staged add: %v", call.err)
+			}
+			total := int64(len(seed) + len(vals))
+			stWantRmTS(t, "the waiting "+op, op, waiter.res, waiter.err, total)
+			want := store.TopicUsage{}
+			if op == "remove" {
+				want = e.usageTO(t, owner)
+				if want.ValuesUsed != total-1 || want.TopicsUsed != 1 {
+					t.Errorf("usage after the waiting remove = %+v, want one Topic of %d values", want, total-1)
+				}
+			} else if got := e.usageTO(t, owner); got != want {
+				t.Errorf("usage after the waiting delete = %+v, want none", got)
+			}
+		})
+	}
+}
+
+// TestTopicsStaging_RemoveAndDeleteAbandonAnExpiredLeaseInTheirOwnTransaction:
+// once the held stage's lease has expired, the owner's remove or delete runs
+// without waiting, abandons the stage, and sees only the values published
+// before it; the holder, released afterwards, fails with exactly the tier-2
+// error, and nothing it staged is ever visible.
+func TestTopicsStaging_RemoveAndDeleteAbandonAnExpiredLeaseInTheirOwnTransaction(t *testing.T) {
+	for _, op := range []string{"remove", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			e, clock := stEnvTS(t, 0)
+			owner := distinctPosterTE(t)
+			seed := stSeedTS(0, 3)
+			key, _, call, release := stPausedExistingTS(t, e, owner, seed)
+			clock.Step(e.fx.h.Store.TopicLeasePeriod())
+
+			callCtx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
+			defer cancel()
+			c := e.startRmTS(callCtx, op, owner, key, seed[0])
+			c.wait(t, "the call over an expired lease")
+			stWantRmTS(t, "the call over an expired lease", op, c.res, c.err, int64(len(seed)))
+			if got := stagesTS(t, e, store.TopicStageAbandoned); got != 1 {
+				t.Errorf("abandoned stages = %d, want 1", got)
+			}
+
+			release()
+			call.wait(t, "the holder")
+			assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
+			if op == "remove" {
+				if got, want := e.usageTO(t, owner), rmUsageWantTO(key, seed[1], seed[2]); got != want {
+					t.Errorf("usage after the holder failed = %+v, want %+v", got, want)
+				}
+			} else if got := e.usageTO(t, owner); got != (store.TopicUsage{}) {
+				t.Errorf("usage after the holder failed = %+v, want none", got)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The staged remove (Epic 8): the same flow as the staged add, with marks in
+// place of rows. A remove stages above store.TopicInlineRemoveValues distinct
+// values, or when its by-bytes reads would pass the read bound.
+// ---------------------------------------------------------------------------
+
+// startRmItemsTS runs a remove of items by admin for owner's key on the
+// open-store form, on its own goroutine under ctx.
+func (e *addEnvTO) startRmItemsTS(ctx context.Context, owner, key string, items [][]byte) *stRmCallTS {
+	c := &stRmCallTS{done: make(chan struct{})}
+	req := e.rmRemoveReqTO(owner, key, items...)
+	go func() {
+		defer close(c.done)
+		c.res, c.err = core.TopicRemove(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+	}()
+	return c
+}
+
+// rmOutcomesTS is the outcomes a remove of items must get when held are the
+// values the Topic holds live: removed at a held value's first position,
+// not_present at every other.
+func rmOutcomesTS(items, held [][]byte) []string {
+	seen := map[string]bool{}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = core.TopicOutcomeNotPresent
+		if !seen[string(it)] && slices.ContainsFunc(held, func(h []byte) bool { return string(h) == string(it) }) {
+			out[i] = core.TopicOutcomeRemoved
+		}
+		seen[string(it)] = true
+	}
+	return out
+}
+
+// assertRmErrorTS checks a refused or failed remove: exactly want, with the
+// zero result.
+func assertRmErrorTS(t *testing.T, what string, res core.TopicRemoveResult, err error, want *core.TopicError) {
+	t.Helper()
+	if err == nil || !errors.Is(err, want) || err.Error() != want.Error() {
+		t.Errorf("%s: error %v, want exactly %q", what, err, want.Error())
+	}
+	if res.Found || res.Deleted || res.Outcomes != nil {
+		t.Errorf("%s: result %+v, want the zero result", what, res)
+	}
+}
+
+// txSinceTS is the Topic transactions the call under test recorded since base
+// (see txBaseTS): the fixture handle's for the open-store form, the log
+// file's, which holds only the state-directory form's handles, for the other.
+// It fails on a transaction over the row budget or a spacing violation.
+func (e *addEnvTO) txSinceTS(t *testing.T, form, base int) []store.TopicTxStats {
+	t.Helper()
+	recs := e.rec.Records()
+	if form == 1 {
+		var err error
+		if recs, err = testkit.ReadTopicTxLog(e.txLog); err != nil {
+			t.Fatalf("the state-directory form's transaction log: %v", err)
+		}
+	}
+	recs = recs[base:]
+	for _, r := range recs {
+		if r.BudgetRows() > store.TopicRowBudget {
+			t.Errorf("a %s transaction budgeted %d rows, want at most %d", r.Kind, r.BudgetRows(), store.TopicRowBudget)
+		}
+	}
+	if err := testkit.CheckTopicTxSpacing(recs); err != nil {
+		t.Errorf("batch spacing: %v", err)
+	}
+	return recs
+}
+
+// txBaseTS is how many records txSinceTS must skip for form: the seed's.
+func (e *addEnvTO) txBaseTS(form int) int {
+	if form == 1 {
+		return 0
+	}
+	return len(e.rec.Records())
+}
+
+// committedOfTS is how many of recs are committed transactions of kind.
+func committedOfTS(recs []store.TopicTxStats, kind store.TopicTxKind) int {
+	n := 0
+	for _, r := range recs {
+		if r.Kind == kind && r.Committed {
+			n++
+		}
+	}
+	return n
+}
+
+// rolledBackTS is how many visible commits the fixture handle has rolled back
+// (a write that found the owner's lease held and polls).
+func (e *addEnvTO) rolledBackTS() int {
+	n := 0
+	for _, r := range e.rec.Records() {
+		if r.Kind == store.TopicTxVisibleCommit && !r.Committed {
+			n++
+		}
+	}
+	return n
+}
+
+// stRmRouteTS is one way a remove of distinct values reaches the store.
+type stRmRouteTS struct {
+	name     string
+	distinct int
+	// every removes every live value, so the Topic is deleted; else two stay.
+	every bool
+	// split seeds the Topic's two values removed with buckets that pass the
+	// read bound together, so the single-transaction remove must stage
+	// although its distinct values are within the inline limit.
+	split bool
+	// staged is whether the call is staged.
+	staged bool
+}
+
+var stRmRoutesTS = []stRmRouteTS{
+	{"under the threshold", testkit.TopicStoreRemoveUnderLimit, false, false, false},
+	{"at the threshold", testkit.TopicStoreRemoveAtLimit, false, false, false},
+	{"over the threshold", testkit.TopicStoreRemoveOverLimit, false, false, true},
+	{"every value, at the threshold", testkit.TopicStoreRemoveAtLimit, true, false, false},
+	{"every value, over the threshold", testkit.TopicStoreRemoveOverLimit, true, false, true},
+	{"read-bound fallback", 3, false, true, true},
+}
+
+// TestTopicsStagedRemove_ThresholdIsInvisible: whichever way a remove reaches
+// the store (999 or 1,000 distinct values in one transaction; 1,001, staged;
+// a few whose reads pass the read bound, falling back to staging; every value,
+// deleting the Topic, on each side) it gets the same outcomes from the one
+// oracle (removed at a held value's first position, not_present at its repeats
+// and at the value the Topic lacks), the same result, the same usage and the
+// same reads, repeated, a second time, the same not_present everywhere. A
+// staged call records one staging batch and one publish, and a call
+// that does not stage records neither, every transaction within the row
+// budget and the spacing. Both forms.
+func TestTopicsStagedRemove_ThresholdIsInvisible(t *testing.T) {
+	key := testkit.TopicStoreKeys[0]
+	missing := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+2)[0]
+	for form, f := range rmFormsTO {
+		for _, r := range stRmRoutesTS {
+			t.Run(f.name+"/"+r.name, func(t *testing.T) {
+				e, _ := stEnvTS(t, 0)
+				owner := distinctPosterTE(t)
+				var matched, held [][]byte // held is what the Topic holds, matched what the call removes
+				if r.split {
+					matched = testkit.TopicStoreValues(r.distinct-1, testkit.TopicStoreValueMinSize)
+					testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, key, matched)
+				} else {
+					held = testkit.TopicStoreBulkValues(r.distinct + 1)
+					if r.every {
+						held = held[:r.distinct-1]
+					}
+					matched = held[:r.distinct-1]
+					stSeedStoreTS(t, e, owner, held)
+				}
+				before := e.viewTS(t, owner, key.Written)
+				usage := e.usageTO(t, owner)
+				items := slices.Concat([][]byte{matched[0], missing, matched[0]}, matched[1:])
+				publishedBefore, base := stagesTS(t, e, store.TopicStagePublished), e.txBaseTS(form)
+
+				res, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key.Written, items...))
+				if err != nil {
+					t.Fatalf("remove: %v", err)
+				}
+				deleted := r.every
+				if res.Found != true || res.Deleted != deleted || !slices.Equal(res.Outcomes, rmOutcomesTS(items, matched)) {
+					t.Errorf("result %+v, want found, deleted %v and outcomes %v", res, deleted, rmOutcomesTS(items, matched))
+				}
+				var matchedBytes int64
+				for _, v := range matched {
+					matchedBytes += int64(len(v))
+				}
+				want := store.TopicUsage{TopicsUsed: usage.TopicsUsed, ValuesUsed: usage.ValuesUsed - int64(len(matched)), BytesUsed: usage.BytesUsed - matchedBytes}
+				if deleted {
+					want = store.TopicUsage{}
+				}
+				if got := e.usageTO(t, owner); got != want {
+					t.Errorf("usage %+v, want %+v", got, want)
+				}
+				after := e.viewTS(t, owner, key.Written)
+				remaining := slices.DeleteFunc(slices.Clone(before.values), func(v string) bool {
+					return slices.ContainsFunc(matched, func(m []byte) bool { return string(m) == v })
+				})
+				if deleted {
+					checkViewTS(t, "after the remove", after, key.Written, nil)
+				} else {
+					slices.Sort(after.values)
+					slices.Sort(remaining)
+					if !after.found || !slices.Equal(after.values, remaining) || len(after.rows) != 1 || after.rows[0].Values != int64(len(remaining)) {
+						t.Errorf("reads after the remove: found %v, %d values, rows %+v, want the %d values the call left", after.found, len(after.values), after.rows, len(remaining))
+					}
+				}
+				wantStages := publishedBefore
+				if r.staged {
+					wantStages++
+				}
+				if got := stagesTS(t, e, store.TopicStagePublished); got != wantStages {
+					t.Errorf("published stages = %d, want %d (staged: %v)", got, wantStages, r.staged)
+				}
+				recs := e.txSinceTS(t, form, base)
+				wantBatches, wantPublishes := 0, 0
+				if r.staged {
+					wantBatches, wantPublishes = 1, 1
+				}
+				if got, pub := committedOfTS(recs, store.TopicTxStaging), committedOfTS(recs, store.TopicTxPublish); got != wantBatches || pub != wantPublishes {
+					t.Errorf("staging batches %d, publishes %d, want %d and %d", got, pub, wantBatches, wantPublishes)
+				}
+				if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
+					t.Errorf("a stage or a lease remains after the remove returned")
+				}
+				again, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key.Written, items...))
+				if err != nil || again.Deleted || again.Found == deleted || slices.Contains(again.Outcomes, core.TopicOutcomeRemoved) {
+					t.Errorf("the same remove again = (%+v, %v), want nothing removed and found %v", again, err, !deleted)
+				}
+			})
+		}
+	}
+}
+
+// TestTopicsStagedRemove_RefusalsComeFirstWithNothingStaged: a remove of more
+// distinct values than the threshold is refused at tier 5 (the key) before
+// tier 7 (the per-call limit, counted on every item), with the same error as
+// a small call would get, and leaves usage unchanged, no stage staging and no
+// lease held. Both forms.
+func TestTopicsStagedRemove_RefusalsComeFirstWithNothingStaged(t *testing.T) {
+	key := testkit.TopicStoreKeys[0].Written
+	const bigSize = 1100
+	big := testkit.TopicStoreValues(testkit.TopicStoreRemoveOverLimit+1, bigSize)
+	bigTotal := int64(len(big) * bigSize)
+	if bigTotal <= core.TopicPerCallLimit {
+		t.Fatalf("premise: %d bytes is not over the per-call limit %d", bigTotal, core.TopicPerCallLimit)
+	}
+	for _, f := range rmFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			owner := distinctPosterTE(t)
+			e.rmSeedTO(t, owner, key, big[:3]...)
+			usage, published := e.usageTO(t, owner), stagesTS(t, e, store.TopicStagePublished)
+			unkeyed := e.rmRemoveReqTO(owner, key, big...)
+			unkeyed.KeySupplied = false
+			res, err := f.remove(context.Background(), e.fx, e.d, unkeyed)
+			assertRmErrorTS(t, "no key, over the limit and the threshold", res, err, core.ErrTopicKeyRequired)
+			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, big...))
+			assertRmErrorTS(t, "over the per-call limit and the threshold", res, err, core.TopicValuesOverCallLimitError(bigTotal))
+			if got := e.usageTO(t, owner); got != usage {
+				t.Errorf("usage %+v after the refusals, want %+v", got, usage)
+			}
+			if got := stagesTS(t, e, store.TopicStagePublished); got != published {
+				t.Errorf("published stages = %d, want %d", got, published)
+			}
+			if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
+				t.Errorf("a refused remove left a stage staging or a lease held")
+			}
+		})
+	}
+}
+
+// stSeedStoreTS seeds owner's Topic of the first fixture key with vals straight
+// into the store, leaving no stage of its own behind (a seed through core's
+// staged add would leave a published one).
+func stSeedStoreTS(t *testing.T, e *addEnvTO, owner string, vals [][]byte) {
+	t.Helper()
+	seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[0]}}
+	for _, v := range vals {
+		seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: v})
+	}
+	if _, err := e.fx.h.Store.TestOnlySeedTopicValues(context.Background(), seed); err != nil {
+		t.Fatalf("seed the Topic: %v", err)
+	}
+}
+
+// stHeldRmTS seeds owner's Topic of key with removing and two more values, then starts a remove of removing (more than the threshold, so
+// staged) held at the pause gate with every batch committed. It returns the
+// Topic's values, the call and the release; the recorded transactions from
+// base are the call's.
+func stHeldRmTS(t *testing.T, e *addEnvTO, ctx context.Context, owner, key string) (seed, removing [][]byte, base int, call *stRmCallTS, release func()) {
+	t.Helper()
+	seed = testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveOverLimit + 2)
+	removing = seed[:testkit.TopicStoreRemoveOverLimit]
+	stSeedStoreTS(t, e, owner, seed)
+	base = len(e.rec.Records())
+	pause := testkit.SetTopicPause(t)
+	call = e.startRmItemsTS(ctx, owner, key, removing)
+	testkit.WaitTopicCondition(t, "the staged remove held at its gate", func() (bool, string) {
+		n, staged := committedOfTS(e.rec.Records()[base:], store.TopicTxStaging), testkit.TopicStagedWrite(t, e.fx.h.StateDir)
+		return n == 2 && staged, fmt.Sprintf("%d staging batches committed, staging %v", n, staged)
+	})
+	return seed, removing, base, call, func() { testkit.ReleaseTopicPause(t, pause) }
+}
+
+// TestTopicsStagedRemove_HeldStageIsInvisibleUntilPublishAllAtOnce: while a
+// staged remove of 1,001 values is held before its publish with every mark
+// written (two batches, of 1,000 and 1, within the row budget and spacing),
+// get, list and owners show the Topic whole (its values, count and usage), the
+// reads never waiting; reads polled across the publish see either all of
+// it or none of the removed values, never a part, with the count and usage of
+// one view agreeing, and after it get has only the values the call left.
+func TestTopicsStagedRemove_HeldStageIsInvisibleUntilPublishAllAtOnce(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	ctx := context.Background()
+	owner, key := distinctPosterTE(t), testkit.TopicStoreKeys[0].Written
+	seed, removing, base, call, release := stHeldRmTS(t, e, ctx, owner, key)
+	checkViewTS(t, "held", e.viewTS(t, owner, key), key, stringsTS(seed))
+	if call.finished() {
+		t.Fatalf("the call returned while held at its gate")
+	}
+	if !testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
+		t.Errorf("the holder's lease is not held")
+	}
+
+	oldValues, newValues := int64(len(seed)), int64(len(seed)-len(removing))
+	var mu sync.Mutex
+	var bad []string
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			list, err := e.listPageTS(owner, stFullTS())
+			u := list.Usage
+			mu.Lock()
+			switch {
+			case err != nil:
+				bad = append(bad, fmt.Sprintf("list: %v", err))
+			case len(list.Results) != 1 || list.Results[0].Values != u.ValuesUsed || (u.ValuesUsed != oldValues && u.ValuesUsed != newValues):
+				bad = append(bad, fmt.Sprintf("rows %+v with usage %+v, want one Topic of %d or %d values agreeing with its usage", list.Results, u, oldValues, newValues))
+			}
+			mu.Unlock()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	release()
+	call.wait(t, "publish")
+	close(stop)
+	wg.Wait()
+
+	stWantRmManyTS(t, call, removing)
+	if len(bad) > 0 {
+		t.Fatalf("a read beside the publish saw %d bad views, the first: %s", len(bad), bad[0])
+	}
+	checkViewTS(t, "after the publish", e.viewTS(t, owner, key), key, stringsTS(seed[len(removing):]))
+	recs := e.txSinceTS(t, 0, base)
+	var marks []int64
+	for _, r := range recs {
+		if r.Kind == store.TopicTxStaging && r.Committed {
+			marks = append(marks, r.BudgetRows())
+		}
+	}
+	if !slices.Equal(marks, []int64{store.TopicRowBudget, 1}) || committedOfTS(recs, store.TopicTxPublish) != 1 {
+		t.Errorf("staging batches' budgeted rows %v, publishes %d, want [%d 1] and 1", marks, committedOfTS(recs, store.TopicTxPublish), store.TopicRowBudget)
+	}
+	if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
+		t.Errorf("a stage or lease remains after the publish")
+	}
+}
+
+// stWantRmManyTS checks a finished staged remove of removing, which left the
+// Topic its two other values.
+func stWantRmManyTS(t *testing.T, call *stRmCallTS, removing [][]byte) {
+	t.Helper()
+	res, _ := call.res.(core.TopicRemoveResult)
+	if call.err != nil || !res.Found || res.Deleted || !slices.Equal(res.Outcomes, rmOutcomesTS(removing, removing)) {
+		t.Fatalf("staged remove = (%+v, %v), want every value removed from a Topic that stays", call.res, call.err)
+	}
+}
+
+// TestTopicsStagedRemove_OwnersOtherWriteWaitsOthersNever: while a staged
+// remove is held, another write by the same owner does not return (it polls:
+// the transaction record shows its attempt rolled back on the held lease), and
+// once the stage publishes it runs against the published state, a removed
+// value being new to it and a kept one already present; another owner's
+// write, under the same key, is not delayed.
+func TestTopicsStagedRemove_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	ctx := context.Background()
+	owner, other, key := distinctPosterTE(t), distinctPosterTE(t), testkit.TopicStoreKeys[0].Written
+	otherSeed := stSeedTS(10, 2)
+	testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), other, []testkit.TopicCoreSeed{{Key: key, Values: otherSeed}})
+	seed, removing, _, call, release := stHeldRmTS(t, e, ctx, owner, key)
+
+	freeCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
+	free := e.startRmTS(freeCtx, "remove", other, key, otherSeed[0])
+	free.wait(t, "another owner's remove while held")
+	cancel()
+	stWantRmTS(t, "another owner's remove while held", "remove", free.res, free.err, int64(len(otherSeed)))
+
+	rolledBack := e.rolledBackTS()
+	waiter := e.startTS(ctx, owner, key, [][]byte{removing[0], seed[len(removing)]})
+	testkit.WaitTopicCondition(t, "the owner's add polling the held lease", func() (bool, string) {
+		n := e.rolledBackTS()
+		return n > rolledBack, fmt.Sprintf("%d rolled-back attempts recorded, was %d", n, rolledBack)
+	})
+	if waiter.finished() {
+		t.Fatalf("the owner's add returned while its remove was held: (%+v, %v)", waiter.res, waiter.err)
+	}
+	if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(seed)) {
+		t.Errorf("values while held = %d, want %d: nothing removed", got, len(seed))
+	}
+
+	release()
+	call.wait(t, "the staged remove")
+	waiter.wait(t, "the waiting add")
+	stWantRmManyTS(t, call, removing)
+	if want := []string{core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent}; waiter.err != nil || waiter.res.Created || !slices.Equal(waiter.res.Outcomes, want) {
+		t.Errorf("waiting add = (%+v, %v), want an existing Topic and %v: it ran against the published state", waiter.res, waiter.err, want)
+	}
+	if got := e.usageTO(t, owner).ValuesUsed; got != 3 {
+		t.Errorf("values = %d, want the two kept and the one added again", got)
+	}
+}
+
+// TestTopicsStagedRemove_HolderThatLosesItsStageFailsDatabaseUnavailable: a
+// staged remove whose lease expired, was cleared, or was abandoned (by the
+// owner's next write, or the stage itself) before its publish fails with
+// exactly the tier-2 error and the zero result, nothing it marked takes
+// effect (every value is still in every read and in the usage), and the owner's
+// next remove runs, without waiting, against the whole Topic.
+func TestTopicsStagedRemove_HolderThatLosesItsStageFailsDatabaseUnavailable(t *testing.T) {
+	for _, loss := range stLossesTS {
+		t.Run(loss.name, func(t *testing.T) {
+			e, clock := stEnvTS(t, 0)
+			ctx := context.Background()
+			owner, key := distinctPosterTE(t), testkit.TopicStoreKeys[0].Written
+			seed, removing, _, call, release := stHeldRmTS(t, e, ctx, owner, key)
+			loss.cause(t, e, clock, owner)
+
+			wantValues := stringsTS(seed)
+			if loss.nextWrite {
+				extra := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+3)[0]
+				nextCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
+				between, err := core.TopicAdd(nextCtx, e.fx.h.Store, e.adminReqTO(owner, key, extra), core.WithTopicDeployment(e.d))
+				cancel()
+				if err != nil || between.Created || !slices.Equal(between.Outcomes, []string{core.TopicOutcomeAdded}) {
+					t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and add the value", between, err)
+				}
+				wantValues = append(wantValues, string(extra))
+			}
+			release()
+			call.wait(t, "the holder")
+			res, _ := call.res.(core.TopicRemoveResult)
+			assertRmErrorTS(t, "the holder that lost its stage", res, call.err, core.ErrTopicDatabaseUnavailable)
+
+			if testkit.TopicStagedWrite(t, e.fx.h.StateDir) {
+				t.Errorf("a stage is still staging")
+			}
+			checkViewTS(t, "after the loss", e.viewTS(t, owner, key), key, wantValues)
+			next, err := core.TopicRemove(ctx, e.fx.h.Store, e.rmRemoveReqTO(owner, key, removing[0]), core.WithTopicDeployment(e.d))
+			rmWantRemoveTO(t, "the next remove", next, err, true, false, core.TopicOutcomeRemoved)
+		})
+	}
+}
+
+// TestTopicsStagedRemove_CancelledCallAbandonsItsStageAtOnce: a staged remove
+// cancelled while held before its publish, or in its checks step, returns
+// exactly the tier-2 error, leaves no stage staging and no lease held (the
+// period is the default, so it was released, not expired), changes nothing any
+// read shows, and the owner's next remove runs at once.
+func TestTopicsStagedRemove_CancelledCallAbandonsItsStageAtOnce(t *testing.T) {
+	for _, where := range []string{"at the pause gate", "in the checks step"} {
+		t.Run(where, func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			callCtx, cancelCall := context.WithCancel(context.Background())
+			defer cancelCall()
+			owner, key := distinctPosterTE(t), testkit.TopicStoreKeys[0].Written
+			var seed, removing [][]byte
+			var call *stRmCallTS
+			if where == "at the pause gate" {
+				seed, removing, _, call, _ = stHeldRmTS(t, e, callCtx, owner, key)
+			} else {
+				seed = testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveOverLimit + 2)
+				removing = seed[:testkit.TopicStoreRemoveOverLimit]
+				stSeedStoreTS(t, e, owner, seed)
+				entered, _ := stCheckHookTS(t)
+				call = e.startRmItemsTS(callCtx, owner, key, removing)
+				waitEnteredTS(t, entered)
+			}
+			abandoned := stagesTS(t, e, store.TopicStageAbandoned)
+
+			cancelCall()
+			call.wait(t, "the cancelled call")
+			res, _ := call.res.(core.TopicRemoveResult)
+			assertRmErrorTS(t, "the cancelled call", res, call.err, core.ErrTopicDatabaseUnavailable)
+			if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
+				t.Errorf("the cancelled call left a stage staging or its lease held")
+			}
+			if got := stagesTS(t, e, store.TopicStageAbandoned); got != abandoned+1 {
+				t.Errorf("abandoned stages = %d, want %d", got, abandoned+1)
+			}
+			checkViewTS(t, "after the cancelled call", e.viewTS(t, owner, key), key, stringsTS(seed))
+			nextCtx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
+			defer cancel()
+			next, err := core.TopicRemove(nextCtx, e.fx.h.Store, e.rmRemoveReqTO(owner, key, removing[0]), core.WithTopicDeployment(e.d))
+			rmWantRemoveTO(t, "the next remove", next, err, true, false, core.TopicOutcomeRemoved)
+		})
 	}
 }

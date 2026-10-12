@@ -24,6 +24,14 @@ package acceptance
 //     and Topics added, between pages of a chain: everything present
 //     throughout is delivered exactly once, in order, and nothing is
 //     delivered twice.
+//   - TestTopicPagination_DeletedAndRemovedWhileChaining (PC-5, PC-6; Epic
+//     6c): the removals of the above, with the cursors crossing surfaces on
+//     every page. A get chain whose Topic is deleted reports not found on its
+//     next page; values removed between pages are not delivered after, while
+//     the values present throughout are delivered once each, in order, and a
+//     value removed and added again may come again; a list chain keeps its
+//     place across a Topic deleted and created again under the same folded
+//     display key and never repeats it.
 //   - TestTopicPagination_CursorBinding (PC-8, PC-9): a cursor serves only
 //     the caller that got it, and an empty cursor is invalid.
 //
@@ -435,4 +443,474 @@ func TestTopicPagination_CursorBinding(t *testing.T) {
 			t.Errorf("%s: its own cursor is refused or empty: %q", name, r.ErrorText)
 		}
 	}
+}
+
+// pgChainAcross reads req's chain page by page, each page on the next of
+// surfaces in turn (so every cursor crosses surfaces), calling between after
+// each page but the last with the page's number. It returns every page.
+func pgChainAcross(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surfaces []string, req testkit.TopicRequest, c testkit.SurfaceCaller, between func(page int)) []testkit.TopicResult {
+	t.Helper()
+	var pages []testkit.TopicResult
+	for len(pages) < 64 {
+		r := d.TopicOn(t, ctx, surfaces[len(pages)%len(surfaces)], req, c)
+		if r.Rejected() {
+			t.Fatalf("page %d rejected: %q", len(pages)+1, r.ErrorText)
+		}
+		pages = append(pages, r)
+		if r.NextCursor() == "" {
+			return pages
+		}
+		between(len(pages))
+		req = testkit.TopicRequest{Op: req.Op, Cursor: testkit.TopicCursorArg(r.NextCursor())}
+	}
+	t.Fatal("a chain of more than 64 pages")
+	return pages
+}
+
+// pgOrders are the surface orders a crossing chain starts from.
+var pgOrders = [][]string{
+	{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP},
+	{testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI},
+}
+
+func TestTopicPagination_DeletedAndRemovedWhileChaining(t *testing.T) {
+	t.Parallel()
+	n := testkit.TopicReadChainSize()
+	for _, order := range pgOrders {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			t.Parallel()
+			// The writes between pages run on the surface the second page is
+			// read on, so writes and reads cross surfaces too.
+			other := order[1]
+			t.Run("get chain whose Topic is deleted", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				var deleted bool
+				var pages []testkit.TopicResult
+				var req = pgFirst(testkit.TopicOpGet)
+				for i := 0; i < 2; i++ {
+					r := e.d.TopicOn(t, ctx, order[i%2], req, e.bot)
+					if r.Rejected() {
+						t.Fatalf("page %d rejected: %q", i+1, r.ErrorText)
+					}
+					if i == 0 {
+						if r.Get == nil || !r.Get.Found || r.NextCursor() == "" {
+							t.Fatalf("premise: page 1 %+v; want a found Topic with a cursor", r.Get)
+						}
+						del := e.tg.on(t, ctx, other, topicDeleteReq(testkit.TopicKeyPlaceholder), e.bot)
+						if del.Rejected() || del.Delete == nil || !del.Delete.Found || del.Delete.ValuesRemoved != int64(n) {
+							t.Fatalf("delete: rejected %v (%q), result %+v; want found with %d values removed", del.Rejected(), del.ErrorText, del.Delete, n)
+						}
+						deleted = true
+						req = testkit.TopicRequest{Op: testkit.TopicOpGet, Cursor: testkit.TopicCursorArg(r.NextCursor())}
+					}
+					pages = append(pages, r)
+				}
+				if !deleted {
+					t.Fatal("premise: nothing deleted")
+				}
+				next := pages[1]
+				if next.Get == nil || next.Get.Found || len(next.Get.Results) != 0 || next.Get.HasMore || next.NextCursor() != "" {
+					t.Errorf("the page after the delete: %+v; want not found, no values and no cursor", next.Get)
+				}
+				// The same page on the other surface reads the same.
+				again := e.d.TopicOn(t, ctx, order[0], req, e.bot)
+				if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{order[1]: next, order[0]: again}); err != nil {
+					t.Error(err)
+				}
+				// Created again under the same key it is a new Topic: the old
+				// chain still finds nothing.
+				e.tg.on(t, ctx, other, topicAddReq(testkit.TopicKeyPlaceholder, testkit.TopicAddValueFirst), e.bot)
+				re := e.d.TopicOn(t, ctx, order[0], req, e.bot)
+				if re.Rejected() || re.Get == nil || re.Get.Found || len(re.Get.Results) != 0 {
+					t.Errorf("the old chain after the Topic is created again: rejected %v (%q), %+v; want not found", re.Rejected(), re.ErrorText, re.Get)
+				}
+			})
+
+			t.Run("get chain with values removed", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				all := e.want(testkit.TopicOpGet)
+				k := core.DefaultK
+				// By position: gone before it is delivered, delivered then
+				// removed, delivered then removed and added again, and removed
+				// and added again before it is delivered.
+				undelivered, delivered, readded, readdedEarly := all[k+5], all[2], all[3], all[k+9]
+				run := func(surface string, req testkit.TopicRequest) {
+					t.Helper()
+					r := e.tg.on(t, ctx, surface, req, e.bot)
+					if r.Rejected() {
+						t.Fatalf("%s %s: %q", surface, req.Op, r.ErrorText)
+					}
+				}
+				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpGet), e.bot, func(page int) {
+					if page != 1 {
+						return
+					}
+					run(other, topicRemoveReq(testkit.TopicKeyPlaceholder, undelivered, delivered, readded, readdedEarly))
+					run(order[0], topicAddReq(testkit.TopicKeyPlaceholder, readded, readdedEarly))
+				})
+				got := testkit.TopicChainItems(pages)
+				count := map[string]int{}
+				for _, g := range got {
+					count[g]++
+				}
+				touched := []string{undelivered, delivered, readded, readdedEarly}
+				var stable, present []string
+				for _, v := range all {
+					if !slices.Contains(touched, v) {
+						stable = append(stable, v)
+					}
+				}
+				for _, g := range got {
+					if !slices.Contains(touched, g) {
+						present = append(present, g)
+					}
+				}
+				if !slices.Equal(present, stable) {
+					t.Errorf("the values present throughout are not each delivered once, in order: %d delivered of %d", len(present), len(stable))
+				}
+				if count[undelivered] != 0 {
+					t.Errorf("a value removed before it was delivered came %d times", count[undelivered])
+				}
+				if count[delivered] != 1 {
+					t.Errorf("a value delivered then removed came %d times; want once", count[delivered])
+				}
+				if c := count[readded]; c < 1 || c > 2 {
+					t.Errorf("a value delivered, removed and added again came %d times; want once or twice", c)
+				}
+				if c := count[readdedEarly]; c > 1 {
+					t.Errorf("a value removed and added again before it was delivered came %d times; want at most once", c)
+				}
+			})
+
+			t.Run("list chain with a Topic deleted and created again", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				keys := testkit.TopicAddKeys(n)
+				k := core.DefaultK
+				// A Topic after the first page, created again in another
+				// casing (the same folded key, a new display key), and one
+				// already delivered, created again as it was.
+				later, earlier := keys[k+4], keys[2]
+				laterUpper := strings.ToUpper(later)
+				if laterUpper == later {
+					t.Fatalf("premise: %q has no cased letter", later)
+				}
+				wantItems := e.want(testkit.TopicOpList)
+				for i, it := range wantItems {
+					if it == testkit.TopicListItem(later, nil, 1) {
+						wantItems[i] = testkit.TopicListItem(laterUpper, nil, 1)
+					}
+				}
+				run := func(surface string, req testkit.TopicRequest) {
+					t.Helper()
+					r := e.tg.on(t, ctx, surface, req, e.bot)
+					if r.Rejected() {
+						t.Fatalf("%s %s: %q", surface, req.Op, r.ErrorText)
+					}
+				}
+				one := string(testkit.TopicReadValues(1)[0])
+				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
+					if page != 1 {
+						return
+					}
+					run(other, topicDeleteReq(later))
+					run(order[0], topicAddReq(laterUpper, one))
+					run(other, topicDeleteReq(earlier))
+					run(order[0], topicAddReq(earlier, one))
+				})
+				if got := testkit.TopicChainItems(pages); !slices.Equal(got, wantItems) {
+					t.Errorf("list chain: %d items; want %d, the re-created Topic once in its place and no Topic twice\n got %q\nwant %q", len(got), len(wantItems), clip(got), clip(wantItems))
+				}
+			})
+		})
+	}
+}
+
+// Search chains (Topics SRD SR-9.1 to SR-9.5; PC-1, PC-2, PC-3 and the
+// exactly-once and follows-its-Topic rules for recall topic search /
+// recall_topic_search), over a population of testkit's over-budget seed: the
+// bot's two Topics each hold testkit.TopicSearchOverBudgetCount values that
+// match one word and tie on score, so every chain's order and content is
+// known from one single-page reference read of the whole result.
+//
+//   - TestTopicPagination_SearchPageSizes (PC-1): the first page holds
+//     DefaultK rows; k at MaxK is accepted and one above is refused.
+//   - TestTopicPagination_SearchDefaultBudget (PC-2): a default chain, across
+//     Topics and within one, stops at DefaultMaxTotal rows with
+//     more_beyond_budget and no cursor; the CLI table says the budget ended it.
+//   - TestTopicPagination_SearchBudgetEndsTheChain (PC-3): --k and --max-total
+//     give the pages MCP's k and max_total give, no cursor on the final page.
+//   - TestTopicPagination_SearchAlternatingSurfaces: a chain over unchanged
+//     data, one page per surface in turn, delivers each match once in order.
+//   - TestTopicPagination_SearchChainFollowsItsTopic: a within-Topic chain
+//     whose Topic is deleted gets not found on its next page.
+//   - TestTopicPagination_SearchCursorExclusivity: every fresh parameter
+//     supplied beside a cursor is named in the refusal; --json, --state-dir
+//     and the caller flags never are.
+
+// psBudgetTrailer is the CLI table's line when the delivery budget ended a
+// chain with matches remaining.
+const psBudgetTrailer = "--- delivery budget (max-total) reached"
+
+// psStart starts a static deployment whose bot holds two Topics of over-budget
+// matches (testkit.TopicSearchWordE) and returns it as a pgEnv.
+func psStart(t *testing.T) *pgEnv {
+	t.Helper()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	seeds := append(testkit.TopicSearchOverBudgetSeeds(testkit.TopicSearchKeyHarbor), testkit.TopicSearchOverBudgetSeeds(testkit.TopicSearchKeyMeadow)...)
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: seeds})
+	d.Start(t)
+	return &pgEnv{d: d, tg: matrixTopicTarget(d), bot: d.Caller(testkit.RosterBotFresh), admin: d.Admin()}
+}
+
+// psFirst is the first-page request of the matches' search, across Topics
+// when key is empty and within the Topic of key otherwise.
+func psFirst(key string) testkit.TopicRequest {
+	req := tsLexical(testkit.TopicSearchWordE)
+	if key != "" {
+		req = tsIn(req, key)
+	}
+	return req
+}
+
+// psReference is every match of the search of key, in order, from one page
+// with the largest page size and no budget, and requires its size to be the
+// population's.
+func psReference(t *testing.T, ctx context.Context, e *pgEnv, key string) []string {
+	t.Helper()
+	req := psFirst(key)
+	req.K, req.MaxTotal = testkit.TopicKArg(core.MaxK), testkit.TopicMaxTotalArg(math.MaxInt64)
+	r := tsSearch(t, ctx, e.tg, req, e.bot)
+	want := testkit.TopicSearchOverBudgetCount
+	if key == "" {
+		want *= 2
+	}
+	if items := testkit.TopicPageItems(r); len(items) != want || r.Search.HasMore || r.Search.MoreBeyondBudget {
+		t.Fatalf("test-setup: the reference read holds %d rows (has_more %v, more_beyond_budget %v); want all %d", len(items), r.Search.HasMore, r.Search.MoreBeyondBudget, want)
+	}
+	return testkit.TopicPageItems(r)
+}
+
+// psScopes are the two shapes of search: across every Topic and within one.
+var psScopes = []struct{ name, key string }{
+	{"across Topics", ""},
+	{"within one Topic", testkit.TopicSearchKeyHarbor},
+}
+
+func TestTopicPagination_SearchPageSizes(t *testing.T) {
+	t.Parallel()
+	e := psStart(t)
+	for _, sc := range psScopes {
+		t.Run(strings.ReplaceAll(sc.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			want := psReference(t, ctx, e, sc.key)
+
+			first := tsSearch(t, ctx, e.tg, psFirst(sc.key), e.bot)
+			if got := testkit.TopicPageItems(first); !slices.Equal(got, want[:core.DefaultK]) || !first.Search.HasMore || first.NextCursor() == "" {
+				t.Errorf("the default page holds %d rows (has_more %v, cursor %q); want the first %d in order with has_more and a cursor", len(got), first.Search.HasMore, first.NextCursor(), core.DefaultK)
+			}
+
+			// The largest page is accepted; the default budget cuts it short.
+			large := psFirst(sc.key)
+			large.K = testkit.TopicKArg(core.MaxK)
+			r := tsSearch(t, ctx, e.tg, large, e.bot)
+			if got := testkit.TopicPageItems(r); !slices.Equal(got, want[:core.DefaultMaxTotal]) || !r.Search.MoreBeyondBudget || r.NextCursor() != "" {
+				t.Errorf("k at the largest page: %d rows (more_beyond_budget %v, cursor %q); want the first %d and the budget's end", len(got), r.Search.MoreBeyondBudget, r.NextCursor(), core.DefaultMaxTotal)
+			}
+
+			over := psFirst(sc.key)
+			over.K = testkit.TopicKArg(core.MaxK + 1)
+			e.tg.refusal(t, ctx, over, e.bot, core.TopicKTooLargeError(core.MaxK+1).Error())
+		})
+	}
+}
+
+func TestTopicPagination_SearchDefaultBudget(t *testing.T) {
+	t.Parallel()
+	e := psStart(t)
+	for _, sc := range psScopes {
+		t.Run(strings.ReplaceAll(sc.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			want := psReference(t, ctx, e, sc.key)
+			pages := pgChains(t, ctx, e, psFirst(sc.key), e.bot)
+			pgRequireChain(t, "default budget", pages, want[:core.DefaultMaxTotal], core.DefaultK, true)
+
+			// The CLI says so: a page that reaches the budget with matches
+			// left prints the budget trailer, not "no more results".
+			req := psFirst(sc.key)
+			req.K = testkit.TopicKArg(core.DefaultMaxTotal)
+			out, err := testkit.RunCLITopicTable(ctx, e.d.CLI, req, e.bot)
+			if err != nil || out.ExitCode != 0 {
+				t.Fatalf("table: exit %d, err %v, stderr %q", out.ExitCode, err, out.Stderr)
+			}
+			if lines := strings.Split(strings.TrimSuffix(out.Stdout, "\n"), "\n"); !strings.HasPrefix(lines[len(lines)-1], psBudgetTrailer) {
+				t.Errorf("the table's last line is %q; want the budget trailer %q", lines[len(lines)-1], psBudgetTrailer)
+			}
+
+			// A budget that covers every match is no budget.
+			req.K, req.MaxTotal = testkit.TopicKArg(core.MaxK), testkit.TopicMaxTotalArg(int64(len(want)))
+			all := tsSearch(t, ctx, e.tg, req, e.bot)
+			if got := testkit.TopicPageItems(all); !slices.Equal(got, want) || all.Search.MoreBeyondBudget {
+				t.Errorf("max_total covering every match: %d rows, more_beyond_budget %v; want all %d and none beyond", len(got), all.Search.MoreBeyondBudget, len(want))
+			}
+		})
+	}
+}
+
+func TestTopicPagination_SearchBudgetEndsTheChain(t *testing.T) {
+	t.Parallel()
+	e := psStart(t)
+	k, budget := testkit.TopicReadBudget()
+	for _, sc := range psScopes {
+		t.Run(strings.ReplaceAll(sc.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			want := psReference(t, ctx, e, sc.key)
+			req := psFirst(sc.key)
+			req.K, req.MaxTotal = testkit.TopicKArg(k), testkit.TopicMaxTotalArg(budget)
+			pages := pgChains(t, ctx, e, req, e.bot)
+			pgRequireChain(t, "budgeted", pages, want[:budget], int(k), true)
+			if wantPages := int(budget/k) + 1; len(pages) != wantPages {
+				t.Errorf("%d pages, want %d", len(pages), wantPages)
+			}
+		})
+	}
+}
+
+func TestTopicPagination_SearchAlternatingSurfaces(t *testing.T) {
+	t.Parallel()
+	e := psStart(t)
+	for _, sc := range psScopes {
+		for _, order := range pgOrders {
+			t.Run(strings.ReplaceAll(sc.name, " ", "_")+"_"+order[0]+"_first", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				want := psReference(t, ctx, e, sc.key)
+				req := psFirst(sc.key)
+				req.K, req.MaxTotal = testkit.TopicKArg(core.DefaultK), testkit.TopicMaxTotalArg(int64(len(want)))
+				native := e.d.TopicPages(t, ctx, req, e.bot, 0, order[0])
+				mixed := e.d.TopicPages(t, ctx, req, e.bot, 0, order...)
+				pgRequireChain(t, "alternating", mixed, want, core.DefaultK, false)
+				if len(native) != len(mixed) {
+					t.Fatalf("%d native pages and %d alternating", len(native), len(mixed))
+				}
+				for i := range native {
+					pages := map[string]testkit.TopicResult{"aaa_native": native[i], "bbb_mixed": mixed[i]}
+					if err := testkit.CheckTopicEquivalence(pages); err != nil {
+						t.Errorf("page %d resumed on the other surface: %v", i+1, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestTopicPagination_SearchChainFollowsItsTopic(t *testing.T) {
+	t.Parallel()
+	for _, order := range pgOrders {
+		t.Run(order[0]+"_first", func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			e := psStart(t)
+			key := testkit.TopicSearchKeyHarbor
+			req := psFirst(key)
+			req.K = testkit.TopicKArg(core.DefaultK)
+			p1 := e.d.TopicOn(t, ctx, order[0], req, e.bot)
+			if p1.Rejected() || p1.Search == nil || p1.Search.Found == nil || !*p1.Search.Found || p1.NextCursor() == "" {
+				t.Fatalf("premise: page 1 rejected %v (%q), %+v; want a found Topic with a cursor", p1.Rejected(), p1.ErrorText, p1.Search)
+			}
+			del := e.tg.on(t, ctx, order[1], topicDeleteReq(key), e.bot)
+			if del.Rejected() || del.Delete == nil || !del.Delete.Found {
+				t.Fatalf("delete: rejected %v (%q), %+v; want found", del.Rejected(), del.ErrorText, del.Delete)
+			}
+			next := testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(p1.NextCursor())}
+			res := e.tg.results(t, ctx, next, e.bot)
+			for surface, r := range res {
+				if r.Rejected() || r.Search == nil || r.Search.Found == nil || *r.Search.Found || len(r.Search.Results) != 0 || r.Search.HasMore || r.NextCursor() != "" {
+					t.Errorf("%s: the page after the delete: rejected %v (%q), %+v; want not found, no rows and no cursor", surface, r.Rejected(), r.ErrorText, r.Search)
+				}
+			}
+			// Created again under the same key it is a new Topic: the old
+			// chain still finds nothing.
+			e.tg.on(t, ctx, order[0], topicAddReq(key, testkit.TopicAddValueFirst), e.bot)
+			for surface, r := range e.tg.results(t, ctx, next, e.bot) {
+				if r.Rejected() || r.Search == nil || r.Search.Found == nil || *r.Search.Found || len(r.Search.Results) != 0 {
+					t.Errorf("%s: the old chain after the Topic is created again: rejected %v (%q), %+v; want not found", surface, r.Rejected(), r.ErrorText, r.Search)
+				}
+			}
+		})
+	}
+}
+
+func TestTopicPagination_SearchCursorExclusivity(t *testing.T) {
+	t.Parallel()
+	e := psStart(t)
+	ctx := topicStepCtx(t)
+	owner := testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
+	type fresh struct {
+		name string
+		set  func(*testkit.TopicRequest)
+	}
+	freshs := []fresh{
+		{"text", func(r *testkit.TopicRequest) { r.Text = testkit.TopicTextArg(testkit.TopicSearchWordE) }},
+		{"key", func(r *testkit.TopicRequest) { r.Key = testkit.TopicKeyArg(testkit.TopicSearchKeyHarbor) }},
+		{"mode", func(r *testkit.TopicRequest) { r.Mode = testkit.TopicModeArg(core.TopicSearchModeLexical) }},
+		{"k", func(r *testkit.TopicRequest) { r.K = testkit.TopicKArg(1) }},
+		{"max_total", func(r *testkit.TopicRequest) { r.MaxTotal = testkit.TopicMaxTotalArg(core.DefaultMaxTotal) }},
+		{"owner", func(r *testkit.TopicRequest) { r.Owner = owner }},
+		{"intent", func(r *testkit.TopicRequest) { r.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, "")) }},
+	}
+	cursorOf := func(first testkit.TopicRequest, c testkit.SurfaceCaller) testkit.TopicRequest {
+		first.K = testkit.TopicKArg(1)
+		r := e.tg.results(t, ctx, first, c)[testkit.StatusSurfaceCLI]
+		if r.Rejected() || r.NextCursor() == "" {
+			t.Fatalf("test-setup: first page at k=1: rejected %v (%q), cursor %q", r.Rejected(), r.ErrorText, r.NextCursor())
+		}
+		return testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(r.NextCursor())}
+	}
+	adminFirst := psFirst("")
+	adminFirst.Owner = owner
+	cursors := map[string]testkit.TopicRequest{
+		"bot":   cursorOf(psFirst(""), e.bot),
+		"admin": cursorOf(adminFirst, e.admin),
+	}
+	// A bot may not name an owner; so owner is tried as admin, as are all
+	// the parameters together.
+	for _, f := range freshs {
+		who, c := "bot", e.bot
+		if f.name == "owner" {
+			who, c = "admin", e.admin
+		}
+		t.Run(f.name, func(t *testing.T) {
+			ctx := topicStepCtx(t)
+			req := cursors[who]
+			f.set(&req)
+			e.tg.refusal(t, ctx, req, c, core.TopicCursorExclusiveError([]string{f.name}).Error())
+		})
+	}
+	t.Run("every parameter at once", func(t *testing.T) {
+		ctx := topicStepCtx(t)
+		req := cursors["admin"]
+		var names []string
+		for _, f := range freshs {
+			f.set(&req)
+			names = append(names, f.name)
+		}
+		e.tg.refusal(t, ctx, req, e.admin, core.TopicCursorExclusiveError(names).Error())
+	})
+	t.Run("a cursor alone continues", func(t *testing.T) {
+		ctx := topicStepCtx(t)
+		for who, c := range map[string]testkit.SurfaceCaller{"bot": e.bot, "admin": e.admin} {
+			if r := tsSearch(t, ctx, e.tg, cursors[who], c); len(r.Search.Results) == 0 {
+				t.Errorf("%s: the cursor alone gave an empty page", who)
+			}
+		}
+	})
 }

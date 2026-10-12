@@ -64,8 +64,9 @@ package core
 // order. Add's are in place: the key and value rule texts (the key texts
 // reference internal/topickey's constants) and the per-call limit, size,
 // bound and cap texts, and so are get, list and owners' (the `k`,
-// `max_total`, cursor and `owners` texts). Still to come: the alias and
-// conflict texts; the search texts and tier 6 with search.
+// `max_total`, cursor and `owners` texts), and so are search's (the `text`
+// and `mode` texts and the tier-6 refusal). The alias and conflict texts
+// (tier 8) are not here yet; the operation that raises them adds them.
 // Each text is defined once, here, and every description quoting it
 // (topics_describe.go) uses the constant.
 
@@ -414,3 +415,60 @@ func TopicListParams() []string { return []string{"k", "max_total", "cursor", "o
 
 // TopicListFreshParams is list's and owners' fresh-query parameters.
 func TopicListFreshParams() []string { return []string{"k", "max_total", "owner", "intent"} }
+
+// Search's texts (SR-5.1, SR-4.4, SR-6.1, SR-11.1). The submitted `text`
+// is never echoed; the one submitted token a text quotes is a refused mode,
+// Go-quoted as message search quotes its mode (SR-6.1). Search also reuses
+// the paging texts above.
+const (
+	// TopicTextTextRequired (tier 5): `text` is missing, empty or only
+	// whitespace.
+	TopicTextTextRequired = "text: required; use recall topic get or recall_topic_get to retrieve a Topic in full"
+
+	// TopicTextTextInvalidUTF8 (tier 5): `text` is not valid UTF-8.
+	TopicTextTextInvalidUTF8 = "text: not valid UTF-8"
+
+	// TopicTextEmbedderUnavailable (tier 6): semantic and hybrid search with
+	// no usable Topic embedding backend. The availability reason text,
+	// reused.
+	TopicTextEmbedderUnavailable = availability.ReasonEmbedderDown
+
+	// topicTextModePrefix and topicTextModeSuffix wrap the Go-quoted mode.
+	topicTextModePrefix = "mode "
+	topicTextModeSuffix = ": not a Topic search mode (want one of: " + TopicSearchModeLexical + ", " +
+		TopicSearchModeSemantic + ", " + TopicSearchModeHybrid + ")"
+)
+
+// ErrTopicEmbedderUnavailable is the tier-6 error. It is what semantic and
+// hybrid search return until Epic 15a's current-model read replaces the one
+// refusal in topics_search.go (topicSearchTier6).
+var ErrTopicEmbedderUnavailable = newTopicError(TopicTierEmbedder, TopicTextEmbedderUnavailable)
+
+// ErrTopicTextRequired is the tier-5 missing-text error.
+var ErrTopicTextRequired = newTopicError(TopicTierValidation, TopicTextTextRequired)
+
+// ErrTopicTextInvalidUTF8 is the tier-5 invalid-text error.
+var ErrTopicTextInvalidUTF8 = newTopicError(TopicTierValidation, TopicTextTextInvalidUTF8)
+
+// TopicModeError is `mode <mode>: not a Topic search mode (want one of:
+// lexical, semantic, hybrid)`, with mode Go-quoted (strconv.Quote).
+func TopicModeError(mode string) *TopicError {
+	return newTopicError(TopicTierValidation, topicTextModePrefix+strconv.Quote(mode)+topicTextModeSuffix)
+}
+
+// TopicSearchTextTooLargeError is `text: <n> bytes exceeds the 8000-byte
+// limit for semantic and hybrid search`, B from TopicEmbeddingBound.
+func TopicSearchTextTooLargeError(n int64) *TopicError {
+	return newTopicError(TopicTierValidation, "text: "+strconv.FormatInt(n, 10)+" bytes exceeds the "+
+		strconv.Itoa(TopicEmbeddingBound)+"-byte limit for semantic and hybrid search")
+}
+
+// TopicSearchParams is search's parameters in documented order.
+func TopicSearchParams() []string {
+	return []string{"text", "key", "mode", "k", "max_total", "cursor", "owner", "intent"}
+}
+
+// TopicSearchFreshParams is search's fresh-query parameters.
+func TopicSearchFreshParams() []string {
+	return []string{"text", "key", "mode", "k", "max_total", "owner", "intent"}
+}

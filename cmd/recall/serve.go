@@ -557,6 +557,18 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			// Topic background work (SR-8.3, SR-8.4): the expired-lease
+			// sweep and the clean-up loop, in every serve with or without
+			// an embedder. They start here, after routing has finished its
+			// work (a cancelled upgrade's row is cleared, the normal
+			// route's orphan cleanup has run) and never from OpenRuntime.
+			// An upgrade or resume decision holds clean-up batches until
+			// the engine returns successfully (released below). The
+			// runtime stops them before the store closes.
+			if err := rt.StartTopicBackground(runCtx, decision, stderr); err != nil {
+				return err
+			}
+
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
 				mcp.New(mcpPort, buildMCPDeps(rt, availProbes, stderr, queryLoggingEnabled, recordRejection)),
@@ -641,6 +653,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 						// flip — and the durable row was cleared.
 						// Serving continues.
 						fmt.Fprintln(stderr, "recall serve: upgrade complete")
+						// The message upgrade is over: release the
+						// Topic clean-up hold. A failure (below) keeps
+						// it; serve shuts down.
+						rt.ReleaseTopicUpgradeHold()
 						continue
 					}
 					// Upgrade failure: log, capture as the exit cause,
@@ -967,14 +983,34 @@ func buildTopicAddClosure(rt *serve.Runtime) mcp.TopicAddFunc {
 	}
 }
 
-// buildTopicGetClosure, buildTopicListClosure and buildTopicOwnersClosure
-// bind the Runtime into the core.TopicGet, core.TopicList and
-// core.TopicOwners closures the Topic read tools consume, on the same
+// buildTopicRemoveClosure and buildTopicDeleteClosure bind the Runtime into
+// the core.TopicRemove and core.TopicDelete closures recall_topic_remove and
+// recall_topic_delete consume, on the same footing as buildTopicAddClosure:
+// the runtime's store, the start-time deployment and topics.yaml snapshot,
+// and only the database probe; no availability, ingest or embedder gate. The
+// request's context reaches core unchanged, so a client that goes away during
+// a staged remove abandons its stage.
+func buildTopicRemoveClosure(rt *serve.Runtime) mcp.TopicRemoveFunc {
+	return func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+		return core.TopicRemove(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+func buildTopicDeleteClosure(rt *serve.Runtime) mcp.TopicDeleteFunc {
+	return func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+		return core.TopicDelete(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+// buildTopicGetClosure, buildTopicListClosure, buildTopicOwnersClosure and
+// buildTopicSearchClosure bind the Runtime into the core.TopicGet,
+// core.TopicList, core.TopicOwners and core.TopicSearch closures the Topic read tools consume, on the same
 // footing as buildTopicUsageClosure: the runtime's store, the start-time
 // deployment and topics.yaml snapshot (list's usage limits come from it),
 // and only the database probe. They attach no message availability gate,
 // no ingest gate and no embedder gate; cursors are core's, and serve holds no
-// state for them.
+// state for them. Search resolves no embedder here: tier 6 (the embedding-backend
+// refusal for semantic and hybrid) is core's.
 func buildTopicGetClosure(rt *serve.Runtime) mcp.TopicGetFunc {
 	return func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
 		return core.TopicGet(ctx, rt.Store, req, topicReadOptions(rt)...)
@@ -984,6 +1020,12 @@ func buildTopicGetClosure(rt *serve.Runtime) mcp.TopicGetFunc {
 func buildTopicListClosure(rt *serve.Runtime) mcp.TopicListFunc {
 	return func(ctx context.Context, req core.TopicListRequest) (core.TopicListResult, error) {
 		return core.TopicList(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+func buildTopicSearchClosure(rt *serve.Runtime) mcp.TopicSearchFunc {
+	return func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error) {
+		return core.TopicSearch(ctx, rt.Store, req, topicReadOptions(rt)...)
 	}
 }
 
@@ -1025,9 +1067,12 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		ConversationMembers: buildConversationMembersClosure(rt),
 		TopicUsage:          buildTopicUsageClosure(rt),
 		TopicAdd:            buildTopicAddClosure(rt),
+		TopicRemove:         buildTopicRemoveClosure(rt),
+		TopicDelete:         buildTopicDeleteClosure(rt),
 		TopicGet:            buildTopicGetClosure(rt),
 		TopicList:           buildTopicListClosure(rt),
 		TopicOwners:         buildTopicOwnersClosure(rt),
+		TopicSearch:         buildTopicSearchClosure(rt),
 		RecordRejection:     recordRejection,
 		Diagnostics:         diag,
 	}

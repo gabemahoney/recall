@@ -176,3 +176,50 @@ func TopicRawAddCases() []TopicRawAddCase {
 		{Name: "a reversed pair in a value", Args: TopicRawArgsAdd(key, []string{rawUEsc("de00") + rawUEsc("d83d")}), WantText: valueInvalid(0)},
 	}
 }
+
+// ---------------------------------------------------------------------
+// recall_topic_remove and recall_topic_delete (SR-14.4)
+// ---------------------------------------------------------------------
+
+// TopicRawArgsRemove returns an argument object holding `key` and a `values`
+// array as the exact bytes between each string's quotes: remove's arguments
+// are add's, so it is TopicRawArgsAdd.
+func TopicRawArgsRemove(keyBody string, valueBodies []string) json.RawMessage {
+	return TopicRawArgsAdd(keyBody, valueBodies)
+}
+
+// TopicRawArgsDelete returns an argument object whose only member is `key`,
+// keyBody being the exact bytes between its quotes.
+func TopicRawArgsDelete(keyBody string) json.RawMessage {
+	return json.RawMessage(`{"` + string(TopicParamKey) + `":"` + keyBody + `"}`)
+}
+
+// TopicRawRemoveCases is the raw-decoding table for remove: add's cases with
+// the same payloads and refusal texts. A payload that is valid text reaches a
+// Topic the owner does not have, so each position is not_present.
+func TopicRawRemoveCases() []TopicRawAddCase {
+	cases := TopicRawAddCases()
+	for i := range cases {
+		if cases[i].WantText != "" {
+			continue
+		}
+		for j := range cases[i].WantOutcomes {
+			cases[i].WantOutcomes[j] = core.TopicOutcomeNotPresent
+		}
+	}
+	return cases
+}
+
+// TopicRawDeleteCases is the raw-decoding table for delete: valid escapes in
+// the key (a Topic the owner does not have: found false, so no text) and the
+// invalid-UTF-8 keys of add's table, with the same refusal text.
+func TopicRawDeleteCases() []TopicRawAddCase {
+	pair := rawUEsc("d83d") + rawUEsc("de00")
+	keyInvalid := core.ErrTopicKeyInvalidUTF8.Error()
+	return []TopicRawAddCase{
+		{Name: "valid escapes in the key", Args: TopicRawArgsDelete(`a\"\\\/b` + rawUEsc("00e9") + pair)},
+		{Name: "invalid bytes in the key", Args: TopicRawArgsDelete("a\xff\xfeb"), WantText: keyInvalid},
+		{Name: "a lone high surrogate in the key", Args: TopicRawArgsDelete("x" + rawUEsc("d800") + "y"), WantText: keyInvalid},
+		{Name: "a lone low surrogate in the key", Args: TopicRawArgsDelete("x" + rawUEsc("dc00") + "y"), WantText: keyInvalid},
+	}
+}

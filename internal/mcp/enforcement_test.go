@@ -110,9 +110,12 @@ type enforcementDeps struct {
 	conversationMembersCalls int
 	topicUsageCalls          int
 	topicAddCalls            int
+	topicRemoveCalls         int
+	topicDeleteCalls         int
 	topicGetCalls            int
 	topicListCalls           int
 	topicOwnersCalls         int
+	topicSearchCalls         int
 
 	topicGetReqs            []core.TopicGetRequest
 	topicGet                TopicGetFunc
@@ -120,10 +123,16 @@ type enforcementDeps struct {
 	topicList               TopicListFunc
 	topicOwnersReqs         []core.TopicOwnersRequest
 	topicOwners             TopicOwnersFunc
+	topicSearchReqs         []core.TopicSearchRequest
+	topicSearch             TopicSearchFunc
 	topicUsageReqs          []core.TopicRequest
 	topicUsage              TopicUsageFunc
 	topicAddReqs            []core.TopicAddRequest
 	topicAdd                TopicAddFunc
+	topicRemoveReqs         []core.TopicRemoveRequest
+	topicRemove             TopicRemoveFunc
+	topicDeleteReqs         []core.TopicDeleteRequest
+	topicDelete             TopicDeleteFunc
 	posterListReqs          []core.PosterListRequest
 	posterGetIDs            []string
 	posterLookupReqs        []core.PosterLookupRequest
@@ -144,15 +153,16 @@ type enforcementDeps struct {
 func (d *enforcementDeps) coreCalls() int {
 	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
 		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls + d.topicAddCalls +
-		d.topicGetCalls + d.topicListCalls + d.topicOwnersCalls
+		d.topicRemoveCalls + d.topicDeleteCalls + d.topicGetCalls + d.topicListCalls + d.topicOwnersCalls +
+		d.topicSearchCalls
 }
 
 // describeCoreCalls names every closure counter, for failure messages.
 func (d *enforcementDeps) describeCoreCalls() string {
-	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d topic_get=%d topic_list=%d topic_owners=%d",
+	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d topic_remove=%d topic_delete=%d topic_get=%d topic_list=%d topic_owners=%d topic_search=%d",
 		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls,
 		d.posterConversationsCalls, d.conversationMembersCalls, d.topicUsageCalls, d.topicAddCalls,
-		d.topicGetCalls, d.topicListCalls, d.topicOwnersCalls)
+		d.topicRemoveCalls, d.topicDeleteCalls, d.topicGetCalls, d.topicListCalls, d.topicOwnersCalls, d.topicSearchCalls)
 }
 
 // baseDeps builds the always-non-nil handler closures shared by both the
@@ -233,6 +243,22 @@ func (d *enforcementDeps) baseDeps() Deps {
 			}
 			return core.TopicAddResult{}, nil
 		},
+		TopicRemove: func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
+			d.topicRemoveCalls++
+			d.topicRemoveReqs = append(d.topicRemoveReqs, req)
+			if d.topicRemove != nil {
+				return d.topicRemove(ctx, req)
+			}
+			return core.TopicRemoveResult{}, nil
+		},
+		TopicDelete: func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
+			d.topicDeleteCalls++
+			d.topicDeleteReqs = append(d.topicDeleteReqs, req)
+			if d.topicDelete != nil {
+				return d.topicDelete(ctx, req)
+			}
+			return core.TopicDeleteResult{}, nil
+		},
 		TopicGet: func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
 			d.topicGetCalls++
 			d.topicGetReqs = append(d.topicGetReqs, req)
@@ -256,6 +282,14 @@ func (d *enforcementDeps) baseDeps() Deps {
 				return d.topicOwners(ctx, req)
 			}
 			return core.TopicOwnersResult{}, nil
+		},
+		TopicSearch: func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error) {
+			d.topicSearchCalls++
+			d.topicSearchReqs = append(d.topicSearchReqs, req)
+			if d.topicSearch != nil {
+				return d.topicSearch(ctx, req)
+			}
+			return core.TopicSearchResult{}, nil
 		},
 	}
 }
@@ -550,6 +584,30 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 			property: "caller",
 		},
 		{
+			name:     "recall_topic_remove/unknown-property",
+			tool:     topicRemoveToolName,
+			args:     map[string]any{"key": "k", "bogus": true},
+			property: "bogus",
+		},
+		{
+			name:     "recall_topic_remove/identity-argument",
+			tool:     topicRemoveToolName,
+			args:     map[string]any{"key": "k", "caller": mcpTestPosterIDOther},
+			property: "caller",
+		},
+		{
+			name:     "recall_topic_delete/unknown-property",
+			tool:     topicDeleteToolName,
+			args:     map[string]any{"key": "k", "bogus": true},
+			property: "bogus",
+		},
+		{
+			name:     "recall_topic_delete/values-is-unknown",
+			tool:     topicDeleteToolName,
+			args:     map[string]any{"key": "k", "values": []any{"a"}},
+			property: "values",
+		},
+		{
 			name:     "recall_topic_add/key-number",
 			tool:     topicAddToolName,
 			args:     map[string]any{"key": 7},
@@ -734,6 +792,44 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 			if rec.topicAddCalls != 1 || rec.coreCalls() != 1 {
 				t.Fatalf("TopicAddFunc invoked %d times on a valid call (all closures: %s); want exactly its own, once",
 					rec.topicAddCalls, rec.describeCoreCalls())
+			}
+		})
+	}
+
+	topicRemove := []struct {
+		name string
+		args map[string]any
+	}{
+		{"recall_topic_remove/absent-arguments", nil},
+		{"recall_topic_remove/key-only", map[string]any{"key": "k"}},
+		{"recall_topic_remove/empty-values-array", map[string]any{"key": "k", "values": []any{}}},
+		{"recall_topic_remove/every-parameter", map[string]any{"key": "k", "values": []any{"a", "b"}, "owner": mcpTestPosterID, "intent": "remove"}},
+	}
+	for _, tc := range topicRemove {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			res := callTool(t, session, topicRemoveToolName, tc.args)
+			if res.IsError || rec.topicRemoveCalls != 1 || rec.coreCalls() != 1 {
+				t.Fatalf("valid recall_topic_remove: IsError=%v payload=%s; closures: %s; want only its own, once",
+					res.IsError, textOfResult(res), rec.describeCoreCalls())
+			}
+		})
+	}
+	topicDelete := []struct {
+		name string
+		args map[string]any
+	}{
+		{"recall_topic_delete/absent-arguments", nil},
+		{"recall_topic_delete/key-only", map[string]any{"key": "k"}},
+		{"recall_topic_delete/every-parameter", map[string]any{"key": "k", "owner": mcpTestPosterID, "intent": "delete"}},
+	}
+	for _, tc := range topicDelete {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			res := callTool(t, session, topicDeleteToolName, tc.args)
+			if res.IsError || rec.topicDeleteCalls != 1 || rec.coreCalls() != 1 {
+				t.Fatalf("valid recall_topic_delete: IsError=%v payload=%s; closures: %s; want only its own, once",
+					res.IsError, textOfResult(res), rec.describeCoreCalls())
 			}
 		})
 	}
