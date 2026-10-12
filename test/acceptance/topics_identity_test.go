@@ -538,7 +538,6 @@ func topicVisibilityVariants() []testkit.VisibilityFixture {
 // freshness is the roster's stale entries' (TestTopicIdentity_EnforcedRoster).
 func TestTopicIdentity_OutcomeIgnoresVisibilityConfig(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
 	variants := topicVisibilityVariants()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &variants[0], NoStart: true})
 	callers := []testkit.CallerRosterEntry{
@@ -559,22 +558,30 @@ func TestTopicIdentity_OutcomeIgnoresVisibilityConfig(t *testing.T) {
 			d.Start(t)
 		}
 		got := map[string]string{}
+		// One sequential subtest per caller, each with its own step deadline
+		// (never one shared across the variant's calls, which grow with every
+		// variant and caller). The subtests are not parallel: each variant's
+		// restart must follow the last caller's answers, and a parallel group
+		// would queue every caller behind the package's parallel slots.
 		for _, e := range callers {
-			for _, req := range topicVisibilityReqs() {
-				res := d.Topic(t, ctx, req, d.Caller(e))
-				if err := testkit.CheckTopicEquivalence(res); err != nil {
-					t.Errorf("%s, %s: %v", v.Name, e.Name, err)
+			t.Run(v.Name+"/"+e.Name, func(t *testing.T) {
+				ctx := topicStepCtx(t)
+				for _, req := range topicVisibilityReqs() {
+					res := d.Topic(t, ctx, req, d.Caller(e))
+					if err := testkit.CheckTopicEquivalence(res); err != nil {
+						t.Errorf("%s, %s: %v", v.Name, e.Name, err)
+					}
+					text, rejected, _, err := testkit.TopicCanonical(res[testkit.StatusSurfaceMCP])
+					if err != nil {
+						t.Fatalf("%s, %s: %v", v.Name, e.Name, err)
+					}
+					outcome := "ok"
+					if rejected {
+						outcome = "refused"
+					}
+					got[e.Name+"/"+topicVisibilityKey(req)] = text + "|" + outcome
 				}
-				text, rejected, _, err := testkit.TopicCanonical(res[testkit.StatusSurfaceMCP])
-				if err != nil {
-					t.Fatalf("%s, %s: %v", v.Name, e.Name, err)
-				}
-				outcome := "ok"
-				if rejected {
-					outcome = "refused"
-				}
-				got[e.Name+"/"+topicVisibilityKey(req)] = text + "|" + outcome
-			}
+			})
 		}
 		if baseline == nil {
 			baseline = got
