@@ -59,6 +59,12 @@ package core_test
 //   - TestTopicsIdentity_SearchByDeploymentStateAndRoster: Epic 3, lexical
 //     search joins the matrix (an owner searches its own Topics, admin needs
 //     `owner`, anything else gets the one tier-3 refusal in every mode).
+//   - TestTopicsIdentity_AliasSettingsChangeNoOutcome: II-3 for alias add and
+//     alias remove.
+//   - TestTopicsIdentity_AliasByDeploymentStateAndRoster: Epic 10, alias add
+//     and alias remove join the matrix (an owner acts on its own Topic, admin
+//     with `owner` on each seed owner's, anything else gets the tier-3 refusal;
+//     usage moves by the aliases' own bytes and only for the target).
 //
 // The II-3 variants are shared (iiThreeVariantsTI), as is assertReadRefusedTE
 // from topics_errors_test.go.
@@ -1587,4 +1593,266 @@ func TestTopicsIdentity_RemoveDeleteByDeploymentStateAndRoster(t *testing.T) {
 			}
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Epic 10: alias add and alias remove join the matrix
+// ---------------------------------------------------------------------------
+
+// aliasCallTI runs alias add (op "add") or alias remove (op "remove") of key by
+// decl on form index form over fx's store or state directory, acting for owner
+// when supplied.
+func aliasCallTI(form int, fx *topicFixtureTI, d core.Deployment, op string, decl core.CallerDeclaration, owner string, supplied bool, key string, aliases ...string) (any, error) {
+	ctx := context.Background()
+	opt := core.WithTopicDeployment(d)
+	if op == "add" {
+		req := testkit.CoreTopicAliasAddRequest(decl, key, aliases...)
+		req.Owner, req.OwnerSupplied = owner, supplied
+		if form == 1 {
+			return core.TopicAliasAddStateDir(ctx, fx.h.StateDir, req, opt)
+		}
+		return core.TopicAliasAdd(ctx, fx.h.Store, req, opt)
+	}
+	req := testkit.CoreTopicAliasRemoveRequest(decl, key, aliases...)
+	req.Owner, req.OwnerSupplied = owner, supplied
+	if form == 1 {
+		return core.TopicAliasRemoveStateDir(ctx, fx.h.StateDir, req, opt)
+	}
+	return core.TopicAliasRemove(ctx, fx.h.Store, req, opt)
+}
+
+// checkAliasExpectationTI runs entry e's alias add and alias remove on form
+// index form and checks them against exp, as the remove and delete matrix
+// does: an owner acts on its own record, admin with `owner` on each seed
+// owner's, anything else gets exactly the tier-3 refusal from both and writes
+// nothing. A target's cycle is a Topic created through core add, two aliases
+// added, the display key removed through an alias (which then promotes the
+// first alias), and the Topic deleted through the other; usage is checked after
+// each step (an alias adds and frees exactly its own bytes) and every other
+// owner's usage never changes.
+func (m *addIdentityTI) checkAliasExpectationTI(t *testing.T, fx *topicFixtureTI, form int, d core.Deployment, e testkit.CallerRosterEntry, exp testkit.TopicExpectation) {
+	t.Helper()
+	ctx := context.Background()
+	decl := fx.secrets.declareCV(e)
+	f, af := rmFormsTO[form], addFormsTO[form]
+	key, a1, a2 := testkit.TopicKeyPlaceholder, testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara
+	before := usageSnapshotTI(t, fx, exp.Owner)
+	assertTarget := func(what, target string, want store.TopicUsage) {
+		t.Helper()
+		for o, u := range usageSnapshotTI(t, fx, exp.Owner) {
+			if o == target {
+				if u != want {
+					t.Errorf("%s: usage of the target %+v, want %+v", what, u, want)
+				}
+			} else if u != before[o] {
+				t.Errorf("%s: usage of a non-target owner %+v -> %+v, want unchanged", what, before[o], u)
+			}
+		}
+	}
+	wantOutcomes := func(what string, res any, err error, want ...string) {
+		t.Helper()
+		var found bool
+		var got []string
+		switch r := res.(type) {
+		case core.TopicAliasAddResult:
+			found, got = r.Found, r.Outcomes
+		case core.TopicAliasRemoveResult:
+			found, got = r.Found, r.Outcomes
+		}
+		if err != nil || !found || !slices.Equal(got, want) {
+			t.Errorf("%s: (%+v, %v), want found with outcomes %v", what, res, err, want)
+		}
+	}
+	cycle := func(owner string, supplied bool) {
+		t.Helper()
+		target := owner
+		if !supplied {
+			target = exp.Owner
+		}
+		v := m.freshTI()
+		base := before[target]
+		areq := testkit.CoreTopicAddRequest(decl, key, v)
+		areq.Owner, areq.OwnerSupplied = owner, supplied
+		if res, err := af.add(ctx, fx, d, areq); err != nil || !res.Created {
+			t.Errorf("seed add as %s: (%+v, %v), want a created Topic", e.Name, res, err)
+			return
+		}
+		full := store.TopicUsage{TopicsUsed: base.TopicsUsed + 1, ValuesUsed: base.ValuesUsed + 1,
+			BytesUsed: base.BytesUsed + int64(len(key)+len(v))}
+		assertTarget("after the seed add", target, full)
+
+		res, err := aliasCallTI(form, fx, d, "add", decl, owner, supplied, key, a1, a2)
+		wantOutcomes("alias add as "+e.Name, res, err, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
+		grown := full
+		grown.BytesUsed += int64(len(a1) + len(a2))
+		assertTarget("after the alias add", target, grown)
+
+		res, err = aliasCallTI(form, fx, d, "remove", decl, owner, supplied, a1, key)
+		wantOutcomes("alias remove as "+e.Name, res, err, core.TopicOutcomeRemoved)
+		shrunk := grown
+		shrunk.BytesUsed -= int64(len(key))
+		assertTarget("after the alias remove", target, shrunk)
+
+		dreq := testkit.CoreTopicDeleteRequest(decl, a2)
+		dreq.Owner, dreq.OwnerSupplied = owner, supplied
+		if dres, err := f.del(ctx, fx, d, dreq); err != nil || dres != (core.TopicDeleteResult{Found: true, ValuesRemoved: 1}) {
+			t.Errorf("delete by an alias as %s: (%+v, %v), want found with 1 value", e.Name, dres, err)
+		}
+		assertTarget("after the delete", target, base)
+	}
+	switch exp.Outcome {
+	case testkit.TopicOwner:
+		cycle("", false)
+	case testkit.TopicAdmin:
+		for _, seed := range testkit.TopicUsageSeeds {
+			cycle(seed.Owner, true)
+		}
+	case testkit.TopicRefused:
+		if exp.Refusal != core.ErrTopicCallerIdentityRequired.Error() {
+			t.Fatalf("premise: the roster's refusal text is not the core tier-3 constant")
+		}
+		var submitted []string
+		if e.Declares == testkit.RosterDeclaresPoster {
+			submitted = []string{e.Poster}
+		}
+		rowsBefore := readTopicRowCountsTI(t, fx)
+		for _, op := range []string{"add", "remove"} {
+			res, err := aliasCallTI(form, fx, d, op, decl, "", false, key, a1)
+			assertRmRefusedTE(t, "refused alias "+op, res, err, core.ErrTopicCallerIdentityRequired, submitted, fx.secrets.admin, fx.secrets.wrong)
+		}
+		assertTarget("refused calls", "", store.TopicUsage{})
+		if after := readTopicRowCountsTI(t, fx); after != rowsBefore {
+			t.Errorf("refused calls: owner records and Topic rows %+v -> %+v, want unchanged", rowsBefore, after)
+		}
+	default:
+		t.Fatalf("unknown Topic outcome %v", exp.Outcome)
+	}
+}
+
+// TestTopicsIdentity_AliasByDeploymentStateAndRoster: alias add and alias
+// remove join the identity matrix. Every SR-1.1 deployment state x every
+// roster entry x both forms matches the roster's Topic expectation: an owner
+// acts on its own Topic, admin with `owner` on each seed owner's, anything
+// else gets exactly the tier-3 refusal and writes nothing; and no call changes
+// any usage but its target's.
+func TestTopicsIdentity_AliasByDeploymentStateAndRoster(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := &topicFixtureTI{h: testkit.Load(t), secrets: secrets}
+	testkit.RecordTopicTx(t, fx.h.Store)
+	testkit.RecordTopicTx(t, open.h.Store)
+	testkit.LogTopicTxToFile(t)
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+	m := &addIdentityTI{}
+
+	for _, s := range testkit.TopicDeploymentStates {
+		for _, e := range entries {
+			sfx, d := fx.stateTI(t, s, e, open)
+			exp := e.TopicExpectation(s)
+			for i, f := range rmFormsTO {
+				if i == 1 && s == testkit.TopicStateUnresolved {
+					continue // the CLI always resolves its deployment
+				}
+				t.Run(s.String()+"/"+e.Name+"/"+f.name, func(t *testing.T) {
+					m.checkAliasExpectationTI(t, sfx, i, d, e, exp)
+				})
+			}
+		}
+	}
+}
+
+// TestTopicsIdentity_AliasSettingsChangeNoOutcome: II-3 for alias add and alias
+// remove. For bot A and the human, with human_callers fixed (listing the
+// human), varying grants, denies, membership_max_age, enforce and the
+// memberships themselves (fresh, stale, and changed by a cycle) changes no
+// alias add or alias remove result: each caller adds and removes aliases on its
+// own Topic on both forms, and the bytes of every result equal the first
+// variant's.
+func TestTopicsIdentity_AliasSettingsChangeNoOutcome(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+	variants, base := iiThreeVariantsTI(fx)
+	key, a1, a2 := testkit.TopicKeyPlaceholder, testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara
+	enforced := fx.enforcedTI(t)
+	for _, c := range iiThreeCallersTI {
+		testkit.SeedTopicsThroughCore(t, fx.h.Store, enforced, fx.secrets.admin.Reveal(), c.owner,
+			[]testkit.TopicCoreSeed{{Key: key, Values: [][]byte{[]byte(testkit.TopicAliasValue)}}})
+	}
+	// cycle adds both aliases and removes them again, on every form, and returns
+	// the bytes of the four results.
+	cycle := func(t *testing.T, what string, d core.Deployment, c struct {
+		name, native, owner string
+	}) string {
+		t.Helper()
+		decl := core.DeclareCaller(c.owner)
+		var b strings.Builder
+		for i, f := range rmFormsTO {
+			for _, op := range []string{"add", "remove"} {
+				res, err := aliasCallTI(i, fx, d, op, decl, "", false, key, a1, a2)
+				tr, ok := res.(core.TopicResult)
+				if err != nil || !ok {
+					t.Fatalf("%s/%s alias %s: (%+v, %v)", what, f.name, op, res, err)
+				}
+				want := core.TopicOutcomeAdded
+				if op == "remove" {
+					want = core.TopicOutcomeRemoved
+				}
+				if out := aliasOutcomesTI(res); !slices.Equal(out, []string{want, want}) {
+					t.Errorf("%s/%s alias %s: outcomes %v, want two %s", what, f.name, op, out, want)
+				}
+				raw, encErr := core.EncodeTopicResult(tr)
+				if encErr != nil {
+					t.Fatalf("EncodeTopicResult: %v", encErr)
+				}
+				b.Write(raw)
+			}
+		}
+		return b.String()
+	}
+	firsts := map[string]string{}
+	check := func(t *testing.T, what string, d core.Deployment, c struct {
+		name, native, owner string
+	}) {
+		t.Helper()
+		got := cycle(t, what, d, c)
+		if first, ok := firsts[c.name]; !ok {
+			firsts[c.name] = got
+		} else if got != first {
+			t.Errorf("%s: the alias results' bytes differ from the first variant's", what)
+		}
+	}
+	for _, c := range iiThreeCallersTI {
+		for _, v := range variants {
+			t.Run(c.name+"/"+v.name, func(t *testing.T) {
+				d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-alias-"+v.name, v.spec(c.native)), v.clock)
+				if d.Kind != core.DeploymentConnector || d.VisibilityConfigMissing {
+					t.Fatalf("premise: resolved to %q (missing %v)", d.Kind, d.VisibilityConfigMissing)
+				}
+				check(t, v.name, d, c)
+			})
+		}
+	}
+
+	// The memberships themselves change: bot A leaves channel one in a new
+	// cycle. Last, since it changes the fixture.
+	fx.h.JSONL.AppendScript(t, testkit.JSONLScriptLeave)
+	fx.h.JSONL.Cycle(t)
+	for _, c := range iiThreeCallersTI {
+		t.Run(c.name+"/after a membership change", func(t *testing.T) {
+			d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-alias-after-leave", base(c.native)), fx.h.JSONL.Clock)
+			check(t, "after a membership change", d, c)
+		})
+	}
+}
+
+// aliasOutcomesTI is the outcomes of an alias add or alias remove result.
+func aliasOutcomesTI(res any) []string {
+	switch r := res.(type) {
+	case core.TopicAliasAddResult:
+		return r.Outcomes
+	case core.TopicAliasRemoveResult:
+		return r.Outcomes
+	}
+	return nil
 }

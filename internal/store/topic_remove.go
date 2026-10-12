@@ -118,9 +118,6 @@ const (
 	// (topic_id is the leading column of every index of the table) (args:
 	// owner, topic, limit).
 	readTopicStoredValuesSQL = `SELECT value_number FROM topic_values WHERE owner_id = ? AND topic_id = ? LIMIT ?`
-	// deleteTopicKeysSQL deletes every key row of a Topic (args: topic,
-	// owner).
-	deleteTopicKeysSQL = `DELETE FROM topic_keys WHERE topic_id = ? AND owner_id = ?`
 	// recordTopicDeletedSQL records a live Topic deleted and zeroes its
 	// counts, which its deletion freed from the owner's usage (args: topic,
 	// owner); no row means the Topic was not live.
@@ -153,12 +150,6 @@ const (
 		WHERE owner_id = ?`
 )
 
-// deleteTopicKeyDocumentSQL deletes a Topic's key-document row from the
-// owner's key index named by names, by rowid (args: topic).
-func deleteTopicKeyDocumentSQL(names topicIndexNames) string {
-	return `DELETE FROM ` + names.Key + ` WHERE rowid = ?`
-}
-
 // retireTopic is the Topic-deletion step every deletion of a Topic shares
 // (delete, the last-value remove, and the staged remove's publish): in t it
 // records the Topic deleted, deletes its key rows and its key-document row,
@@ -172,11 +163,8 @@ func (t *topicTx) retireTopic(ctx context.Context, ownerID int64, names topicInd
 	if err := t.QueryRowContext(ctx, readTopicKeySizeSQL, topicID, ownerID).Scan(&keyBytes, &keys); err != nil {
 		return fmt.Errorf("read key bytes: %w", err)
 	}
-	if _, err := t.execBookkeeping(ctx, TopicBookKey, TopicStmtDelete, deleteTopicKeysSQL, topicID, ownerID); err != nil {
-		return fmt.Errorf("delete topic keys: %w", err)
-	}
-	if _, err := t.execKeyIndex(ctx, TopicStmtDelete, deleteTopicKeyDocumentSQL(names), topicID); err != nil {
-		return fmt.Errorf("delete key document: %w", err)
+	if err := t.deleteAllTopicKeys(ctx, names, topicID, ownerID); err != nil {
+		return err
 	}
 	if n, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate, recordTopicDeletedSQL, topicID, ownerID); err != nil {
 		return fmt.Errorf("record topic deleted: %w", err)

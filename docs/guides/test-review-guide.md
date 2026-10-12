@@ -230,7 +230,13 @@ meaningful. Coverage comes from cases, not test count.
       asserted). A search test takes its query words, seeds, tie sets and sizes
       from the search fixtures in `testkit/topics_fixture.go`, and a test that
       compares lexical scores first waits for the owner's staged writes and
-      clean-up to finish. See [test-writing-guide.md](test-writing-guide.md#topics).
+      clean-up to finish. An alias add or remove test takes its keys, bulk
+      sets, bound scenario, call-limit lists and CE-23 pairs from
+      `testkit/topic_alias_fixture.go` (`TopicAliasKeys`, `TopicAliasKeysOfSize`,
+      `TopicAliasBoundScenario`, `TopicAliasCallLimitCases`, `TopicAliasPairs`),
+      and extends the isolation alias scripts
+      (`TopicIsolationBotACoreAliasScript`, `TopicIsolationBotBAliasScript`)
+      rather than copying them. See [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

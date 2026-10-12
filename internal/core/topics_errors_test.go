@@ -168,6 +168,10 @@ func catalogueTE() []struct {
 		{"text required", core.ErrTopicTextRequired, core.TopicTierValidation, core.TopicTextTextRequired},
 		{"text invalid UTF-8", core.ErrTopicTextInvalidUTF8, core.TopicTierValidation, core.TopicTextTextInvalidUTF8},
 		{"embedder unavailable", core.ErrTopicEmbedderUnavailable, core.TopicTierEmbedder, core.TopicTextEmbedderUnavailable},
+		// Alias add and alias remove (Epic 10): the fixed texts; the rest are
+		// topics_alias_errors_test.go's.
+		{"aliases none given", core.ErrTopicAliasesNoneGiven, core.TopicTierValidation, core.TopicTextAliasesNoneGiven},
+		{"aliases last key", core.ErrTopicAliasesLastKey, core.TopicTierConflict, core.TopicTextAliasesLastKey},
 	}
 }
 

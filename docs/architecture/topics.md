@@ -21,15 +21,15 @@ key pipeline and the Unicode freeze (§12), the row budget (§13), the read
 bounds and the hash index (§14), batch spacing (§15), how it is verified
 (§16), the reads and Topic cursors (§17), the status figures (§18) and remove,
 delete and deferred physical work (§19) and clean-up with the expired-lease
-sweep (§20) and lexical matching and scoring (§21). Each section covers one concern. The
+sweep (§20) and lexical matching and scoring (§21) and keys, aliases and key versions (§22). Each section covers one concern. The
 embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
+`topics_add_input.go`, `topics_alias.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
-`topic_add.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
+`topic_add.go`, `topic_keys.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
 `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/worker`
 (`topic_cleanup.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
@@ -955,8 +955,9 @@ tokenizer of `search_fts` (`unicode61 remove_diacritics 2`).
   that stores or stages the value.
 - The key index holds one row per live Topic, its row id the Topic's internal
   number and its text the Topic's keys in key order, written form, separated by
-  a line feed. A created Topic's row is written in its visible commit and deleted
-in the one that deletes the Topic (§19).
+  a line feed. A created Topic's row is written in its visible commit, rewritten
+  whole in every visible commit that changes the Topic's keys (§22) and deleted
+  in the one that deletes the Topic (§19).
 
 Both are created in the transaction that creates the owner record, so an owner
 record never exists without them and a rolled-back creation leaves neither. They
@@ -1073,7 +1074,8 @@ tier 5. The written form is stored byte for byte as the display key of a Topic
 the add creates. The folded form resolves the key through the unique
 `(owner, folded)` index to one of the owner's live Topics, and a fold-equal key
 of a live Topic appends to it and never changes its display key. A key's
-validity texts are core constants built from the package's.
+validity texts are core constants built from the package's. Alias add and alias
+remove use the same pipeline and add the streaming check of §22.
 
 ## 13. The row budget
 
@@ -1160,7 +1162,8 @@ back, having changed nothing, and runs staged, where its checks make the same
 lookups in read snapshots within the same bound per snapshot (§9). A remove that
 meets it rolls back and reports that it must stage (§19). So a lookup never
 reads a whole Topic. The one known limit of this design is in §9, When an add is
-staged.
+staged. The key-side reads (a Topic's key rows, an alias add's named keys and its
+largest-live-value lookup) are in §22.
 
 ## 15. Batch spacing
 
@@ -1858,7 +1861,7 @@ the limits from the record.
 
 The Topic deletion step is one function shared by delete and a last-value remove:
 it records the state `deleted`, deletes the key
-rows and the key document and frees the owner's usage, reading no value. A
+rows and the key document through the key helpers of §22 and frees the owner's usage, reading no value. A
 Topic is never deleted automatically: only an explicit delete, a remove of its
 last value or the abandonment of the stage that created it (§9) records one
 deleted.
@@ -2005,7 +2008,8 @@ this section is the matching and scoring design.
 A value's lexical document is two rows matched and scored as one: its own row in
 the owner's value index and its Topic's one row in the owner's key index, the
 Topic's key document (§10). Keys live in one document per Topic, so a change to a
-Topic's keys rewrites at most two index rows, whatever the Topic's size; a
+Topic's keys (an alias add or alias remove, §22) rewrites at most two index rows,
+whatever the Topic's size; a
 per-value copy of the keys would rewrite a row for every value. A Topic's keys therefore act as part of each of
 its values for search, and a query naming only a key reaches the values the key
 names.
@@ -2116,3 +2120,131 @@ text, keep a key change cheap at the price of a heavier read. The measured cost 
 the all-words form with key documents, over a population of tens of thousands of
 values (about 100 ms at 25,000), stays well inside the 200 ms search budget, and the any-word form costs
 somewhat more than message-style search over one combined document.
+
+## 22. Keys, aliases and key versions
+
+A Topic has one or more keys, and any of them addresses it in every operation. Alias
+add gives a Topic more keys and alias remove takes them away. The code is
+`internal/core/topics_alias.go` and the store's `topic_keys.go`, the one home of
+every key-row write, key-document write and key version: the single-transaction
+add, the staged add's publish, the Topic deletion and an abandoned stage's
+delete of its staged Topics' keys (`deleteStagedTopicKeys`) all write keys
+through its helpers, so key order, the document format and the version rule each
+have one spelling. (The staged-write code of §9 calls those helpers; it holds no
+key SQL of its own.) The key pipeline (§12) decides what a key is;
+this section is what a Topic does with several.
+
+### Key order and the display key
+
+A Topic's keys are its key rows in ascending place. The key at place 0 is the
+display key, the one reads show first. A Topic's first key takes place 0, and an
+alias add appends its new keys at the Topic's highest place plus 1, plus 2 and so
+on, in call order, each in the written form of its first occurrence in the call.
+An alias that is already a key of the Topic in any casing is not added again, and
+a repeat of a new alias within one call is added once.
+
+Removing a key deletes its row, and when the display key is among those removed
+the remaining key with the lowest place is set to place 0 (one row, place 0
+being free), so the oldest remaining key becomes the display key. Places may have
+gaps and nothing renumbers a key, so no statement meets a transient UNIQUE
+(Topic, place) failure. The last key of a Topic cannot be removed: an alias remove
+that would leave none changes nothing and is refused at tier 8 (§3); delete the
+Topic instead.
+
+### Key bytes and key size
+
+The owner's storage usage counts every live Topic's key bytes, the written forms'
+bytes with no separators, so adding an alias raises it by exactly the alias's
+bytes and removing one lowers it by exactly that. The key size, which the
+embedding bound reads, adds one separator byte per key after the first.
+Key rows are bookkeeping and do not count against the row budget (§13).
+
+### The key document
+
+A Topic's one row in its owner's key index holds its keys' written forms in key
+order, joined by a line feed (§10). Every key change rewrites that row whole from
+the Topic's key rows as they stand after the change, in the same visible commit
+as the key rows, so it never drifts from them. Lexical search (§21) therefore
+matches a new alias the moment the call returns and stops matching a removed key
+at once, and a key change rewrites one index row whatever the Topic's size.
+
+### Key versions
+
+Every Topic has a key version drawn from the one key-version counter: at its
+creation, and again in every visible commit that changes its keys (an alias add
+of at least one new key, an alias remove of at least one key). A unique index
+over live Topics' versions means each change takes a fresh value. A call that
+changes no key (every alias already a key, no named key a key of the Topic)
+changes neither the version nor the document, and checks no cap. The version is
+stored and changes with the keys; nothing in this design reads it yet beyond
+that.
+
+### The alias-add bound
+
+An alias add is refused at tier 7 when the Topic's largest live value, plus the
+key size the Topic would have after the call, plus the 64-byte overhead, is over
+B (8,000 bytes; `TopicEmbeddingBound` and `TopicEmbeddingOverhead`). This is the
+bound that already limits an add: a Topic's key block is embedded with each of
+its values, so the keys and the largest value must fit together. It can refuse within every configured cap. The bound is
+checked once, only when at least one alias is free, and the per-key size cap is
+checked on each new alias by position first.
+
+An alias that is already a key of another of the owner's Topics, in any casing, is
+refused at tier 8 at the lowest such position, with advice to merge the two
+Topics. Such an alias is left out of the bound and of the per-key cap, so the
+call reports the conflict, not a size problem the call would never have reached.
+An alias that is already a key of this Topic is not new and is left out too. The
+storage cap (tier 9) counts only the bytes the call newly writes.
+
+All of this is decided in the visible commit, on facts the store reads there, so
+a concurrent write cannot slip between the check and the write. The key
+conflict is also backstopped by the unique `(owner, folded)` index: a conflict
+that raced past the check fails the commit, nothing is visible and the caller
+sees the database-unavailable error (tier 2).
+
+### Validating an alias past the per-call limit
+
+An alias add's items together carry at most 1,048,576 bytes (`TopicPerCallLimit`),
+and the tier-5 verdict of every item is reported at its position before the limit
+is, so an item past the limit is judged although its bytes were not kept. The
+`internal/topickey` package's streaming `Validator` gives that verdict: fed an
+item in chunks split anywhere, it reports the same first rule as `Parse` does for
+the concatenated bytes, in constant memory, because both classify each character
+through one function. It produces no written or folded form.
+
+### The read bounds
+
+- **A Topic's keys.** A Topic holds at most 2,668 keys, so reading its key rows
+  reads at most 2,668 rows. Alias add and alias remove each read one Topic's; a
+  conflicting alias's Topic is found by the folded-form lookup below and none of
+  its keys is read. The figure follows from B: a Topic holds at least one value of
+  at least 1 byte, so its key size is at most 8,000 - 64 - 1 = 7,935 bytes. The
+  cheapest keys are the 68 distinct one-byte folded keys (the 94 ASCII graphic
+  characters, the 26 uppercase letters folding onto the lowercase), at 2 bytes
+  each with their separators, then two-byte keys at 3 bytes each: 68 one-byte keys
+  and 2,600 two-byte keys total 7,935 bytes, 2,668 keys.
+- **Named keys.** An alias add looks up the owner's keys of at most 1,000 distinct
+  folded forms (`TopicInlineAliasKeys`) in one statement of at most 1,000 probes of
+  the unique `(owner, folded)` index. An alias add naming more distinct keys is
+  not a single commit: it changes nothing and takes the staged path.
+- **The largest live value.** The bound needs the Topic's largest live value, read
+  from the length index of the Topic's values from the largest down, skipping
+  entries that are no longer live (the shared liveness definition, §11) and
+  stopping at the first live one. Every entry read counts toward §14's 1,000-entry
+  bound. An alias add whose lookup would pass it changes nothing and takes the
+  staged path.
+- **Alias remove.** It compares its named keys with the Topic's key rows in
+  memory, so it reads no more than the key rows, takes any number of keys and
+  never stages.
+
+The staged path of an alias add is one routing point in core
+(`topicAliasAddStaged`), reached by both of the last two limits. The staged alias
+add itself is not implemented, and the routing point returns an internal error no
+surface reaches.
+
+### Waiting and visibility
+
+Both operations are single visible commits, each through the owner's write-lease
+retry like every Topic write, so while another write of the owner holds the lease
+they wait for it. Neither creates an owner record or a Topic: a key that resolves
+to no live Topic gives `found: false` and nothing is written.

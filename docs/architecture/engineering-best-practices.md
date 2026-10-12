@@ -809,7 +809,8 @@ store's design for them is in [topics.md](topics.md): storage and isolation
 ([§15](topics.md#15-batch-spacing)), the staged writes and owner lease
 ([§9](topics.md#9-staged-writes-and-the-owner-lease)) and remove, delete and
 deferred physical work
-([§19](topics.md#19-remove-delete-and-deferred-physical-work)). The doc
+([§19](topics.md#19-remove-delete-and-deferred-physical-work)) and keys, aliases
+and key versions ([§22](topics.md#22-keys-aliases-and-key-versions)). The doc
 comments of `internal/store/topic_*.go` hold the code-level facts.
 
 ### Why Topic transactions are bounded by design
@@ -842,6 +843,15 @@ figure.
   the bound, matching or not. Flag any by-bytes read that bypasses
   `topic_values_by_hash` or the counter, and any change to the hash function
   (it invalidates every stored hash).
+- **Key reads are bounded by what a Topic can hold, and alias add's lookups by
+  named keys.** A Topic's key rows are read whole (at most 2,668), an alias add
+  names at most `TopicInlineAliasKeys` (1,000) distinct folded keys, its
+  largest-live-value lookup counts every entry against the read bound, and alias
+  remove compares in memory ([topics.md §22](topics.md#22-keys-aliases-and-key-versions)).
+  Flag a key read that scans the owner's keys, and any key write
+  outside `internal/store/topic_keys.go` (test-only seeding aside): every key
+  row, key document and key version has one writer, the staged add's and lease
+  abandonment's included.
 - **Owner scoping is part of each statement,** never a filter applied after
   the read. The exceptions are admin's cross-owner reads: the owners read,
   and the status totals, which name no owner

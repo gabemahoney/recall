@@ -201,11 +201,6 @@ const (
 	readLeaseStageSQL = `SELECT kind, topic_id FROM topic_stages WHERE stage_id = ? AND owner_id = ?`
 	// abandonTopicStageSQL records a still-staging stage abandoned.
 	abandonTopicStageSQL = `UPDATE topic_stages SET state = 'abandoned' WHERE stage_id = ? AND owner_id = ? AND state = 'staging'`
-	// deleteStagedTopicKeysSQL frees the keys of a Topic that is still
-	// staged (args: topic, owner, topic, owner).
-	deleteStagedTopicKeysSQL = `
-		DELETE FROM topic_keys WHERE topic_id = ? AND owner_id = ?
-		AND EXISTS (SELECT 1 FROM topics WHERE topic_id = ? AND owner_id = ? AND state = 'staged')`
 	// deleteStagedTopicSQL records a still-staged Topic deleted.
 	deleteStagedTopicSQL = `UPDATE topics SET state = 'deleted' WHERE topic_id = ? AND owner_id = ? AND state = 'staged'`
 )
@@ -453,8 +448,7 @@ func abandonTopicLease(ctx context.Context, t *topicTx, ownerID, stageID int64) 
 		return fmt.Errorf("abandon stage: %w", err)
 	}
 	if kind == string(TopicStageAdd) && topic.Valid {
-		if _, err := t.execBookkeeping(ctx, TopicBookKey, TopicStmtDelete,
-			deleteStagedTopicKeysSQL, topic.Int64, ownerID, topic.Int64, ownerID); err != nil {
+		if err := t.deleteStagedTopicKeys(ctx, topic.Int64, ownerID); err != nil {
 			return fmt.Errorf("free abandoned topic keys: %w", err)
 		}
 		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate,

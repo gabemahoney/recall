@@ -1145,4 +1145,15 @@ var AllTopicFixtureLiterals = []string{
 	TopicSearchKeyOrchard,
 	topicSearchValueNest,
 	topicSearchValueRoams,
+	// The alias world: the alias keys, their search words and the value.
+	TopicAliasWombat,
+	TopicAliasPlatypus,
+	TopicAliasCapybara,
+	TopicAliasWombatUpper,
+	TopicAliasPadded,
+	TopicAliasPlatypusUpper,
+	TopicAliasWordWombat,
+	TopicAliasWordPlatypus,
+	TopicAliasWordCapybara,
+	TopicAliasValue,
 }

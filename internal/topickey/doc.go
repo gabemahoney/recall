@@ -20,6 +20,13 @@
 // references them and never holds a copy. Callers tell rules apart with
 // errors.As and the Rule field, never by parsing the text.
 //
+// Validator is the streaming form of the validity rules, for an item whose
+// bytes are no longer retained (an alias past the per-call limit still gets
+// its tier-5 verdict at its position). Fed one item in chunks split
+// anywhere, it reports the same first rule as Parse does for the
+// concatenated bytes, in constant memory, through the same per-character
+// classification, and produces no written or folded form.
+//
 // Every Unicode data source is pinned to UnicodeVersion, 15.0.0, and
 // DataSources reports each source with the version its provider declares,
 // so a guard test can fail the build when one drifts. Never relax the

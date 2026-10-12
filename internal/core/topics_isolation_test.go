@@ -24,13 +24,17 @@ package core_test
 // so the runs compare it at each write; the last step reads it again and it
 // must be the script's.
 //
-// The script is testkit.TopicIsolationBotACoreSearchScript: the core script and
+// The script is testkit.TopicIsolationBotACoreAliasScript: the core script,
 // then bot A's lexical searches (across Topics, within one by its fold-equal
 // spelling, a key-only word, a tokenless word, the default mode's refusal, and
 // two chains to the end of the budget). Each page's result as JSON (scores,
 // flags, cursor bytes) is in the transcript. Bot B holds matching values, the
 // same keys and the same words, and the test checks bot B's own search finds
-// them, so the byte comparison is not vacuous. Reads follow every write: each
+// them, so the byte comparison is not vacuous. The script ends with bot A's
+// alias add and alias remove steps (see the script's alias section); bot B's
+// script, testkit.TopicIsolationBotBAliasScript, holds aliases of its own,
+// among them one bot A adds, and the test checks bot B's own searches find
+// its alias word and the key bot A removed. Reads follow every write: each
 // add waits for no staged write, and each search first runs the worker's
 // clean-up passes (no loop runs in process) and polls
 // testkit.WaitTopicCleanupDone, so it reads the settled state.
@@ -117,12 +121,50 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 			line = isoStatusTIS(t, fx, d, caller, step)
 		case testkit.TopicIsolationSearchChain:
 			line = isoSearchTIS(t, fx, d, form, caller, step, opts)
+		case testkit.TopicIsolationAliasAdd, testkit.TopicIsolationAliasRemove:
+			line = isoAliasTIS(t, fx, d, form, caller, step, opts)
 		default:
 			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
 		}
 		transcript = append(transcript, step.Name+": "+line)
 	}
 	return transcript
+}
+
+// isoAliasTIS runs an alias add or alias remove step on form index form and
+// checks the response against the step's: the refusal, or found and the
+// outcomes. The line is the response as the surface returns it.
+func isoAliasTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, caller core.CallerDeclaration, step testkit.TopicIsolationStep, opts []core.TopicOption) string {
+	t.Helper()
+	ctx := context.Background()
+	e := &addEnvTO{fx: fx, d: d}
+	var found bool
+	var outcomes []string
+	var err error
+	if step.Op == testkit.TopicIsolationAliasAdd {
+		var res core.TopicAliasAddResult
+		res, err = talFormsTO[form].add(ctx, e, testkit.CoreTopicAliasAddRequest(caller, step.Key, step.Aliases...), opts...)
+		found, outcomes = res.Found, res.Outcomes
+	} else {
+		var res core.TopicAliasRemoveResult
+		res, err = talFormsTO[form].remove(ctx, e, testkit.CoreTopicAliasRemoveRequest(caller, step.Key, step.Aliases...), opts...)
+		found, outcomes = res.Found, res.Outcomes
+	}
+	switch {
+	case step.WantRefusal != nil:
+		if err == nil || !errorsIsTopicTIS(err, step.WantRefusal) {
+			t.Errorf("%s: err %v, want exactly %q", step.Name, err, step.WantRefusal.Error())
+		}
+	case err != nil:
+		t.Errorf("%s: %v, want it accepted", step.Name, err)
+	case found != step.WantFound || outcomes == nil || !slices.Equal(outcomes, step.WantOutcomes):
+		t.Errorf("%s: found %v outcomes %v, want %v and %v", step.Name, found, outcomes, step.WantFound, step.WantOutcomes)
+	}
+	if err != nil {
+		tier, _ := core.TopicErrorTier(err)
+		return fmt.Sprintf("refused tier=%d text=%q", tier, err.Error())
+	}
+	return fmt.Sprintf("found=%v outcomes=%#v", found, outcomes)
 }
 
 // isoOwnerBlockJSONTIS is the caller's status owner block as JSON, read over
@@ -364,7 +406,7 @@ func errorsIsTopicTIS(err error, want *core.TopicError) bool {
 func TestTopicsIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	secrets := topicSecretsTI(t)
 	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
-	scriptA, scriptB := testkit.TopicIsolationBotACoreSearchScript(), testkit.TopicIsolationBotBScript()
+	scriptA, scriptB := testkit.TopicIsolationBotACoreAliasScript(), testkit.TopicIsolationBotBAliasScript()
 	if botA == botB {
 		t.Fatalf("premise: the two bots are one owner")
 	}
@@ -413,6 +455,23 @@ func TestTopicsIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 			}
 			if berr != nil || len(bres.Results) != 5 {
 				t.Errorf("bot B's own search for the query word: %d rows, err %v, want 5 rows", len(bres.Results), berr)
+			}
+
+			// Bot B holds the aliases too: its own searches find the alias word
+			// and the key bot A removed, and the same keys address its Topics.
+			for _, word := range []string{testkit.TopicAliasWordWombat, testkit.TopicAddCapKeys()[1]} {
+				wreq := breq
+				wreq.Text = word
+				var wres core.TopicSearchResult
+				var werr error
+				if form == 0 {
+					wres, werr = core.TopicSearch(context.Background(), withFx.h.Store, wreq, core.WithTopicDeployment(withD))
+				} else {
+					wres, werr = core.TopicSearchStateDir(context.Background(), withFx.h.StateDir, wreq, core.WithTopicDeployment(withD))
+				}
+				if werr != nil || len(wres.Results) == 0 {
+					t.Errorf("bot B's own search for %q: %d rows, err %v, want rows", word, len(wres.Results), werr)
+				}
 			}
 
 			// Bot B's usage is still its own after bot A's run.

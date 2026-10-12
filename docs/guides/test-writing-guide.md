@@ -1357,6 +1357,18 @@ repeat them.
   `WaitTopicCleanupDone` and the stage-state waits above, never a sleep.
 - **Store tests of the lexical read live in
   `internal/store/topic_lexical_test.go`.**
+- **Alias add and remove take their inputs from
+  `testkit/topic_alias_fixture.go`** ([topics.md §22](../architecture/topics.md#22-keys-aliases-and-key-versions)
+  gives the design). The alias placeholders (`TopicAliasWombat`,
+  `TopicAliasPlatypus`, `TopicAliasCapybara`, their `...Upper` spellings that
+  fold equal, their `TopicAliasWord...` search words, and `TopicAliasPadded`),
+  the bulk builders `TopicAliasKeys` and `TopicAliasKeysOfSize`, the 2,668-key
+  set (`TopicAliasFullSetOf`), the CE-17 embedding-bound scenario
+  (`TopicAliasBoundScenario`), the per-call limit lists
+  (`TopicAliasCallLimitCases`) and the CE-23 refusal pairs (`TopicAliasPairs`)
+  are documented where they are declared; take sizes from them, never a
+  literal. The isolation alias scripts are `TopicIsolationBotACoreAliasScript`
+  and `TopicIsolationBotBAliasScript` in `testkit/topic_isolation_script.go`.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).

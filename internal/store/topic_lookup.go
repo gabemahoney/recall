@@ -167,6 +167,69 @@ func readByHash(ctx context.Context, q rowQueryer, rc *topicReadCounter, ownerID
 	return nil
 }
 
+// largestLiveValueSQL is the "largest live value (stored Topic, byte
+// length)" access path (schema_plan_test.go): the stored Topic's entries of
+// topic_values_by_length from the largest down, with the owner in the
+// statement, no sort. It carries the row facts liveness depends on. LIMIT
+// bounds it to the reads the counter has left (args: owner, topic, limit).
+const largestLiveValueSQL = `
+	SELECT byte_length, value_number, position, staged_by, removed, removed_by,
+	       collapsed, collapsed_by
+	FROM topic_values WHERE owner_id = ? AND topic_id = ?
+	ORDER BY byte_length DESC
+	LIMIT ?`
+
+// largestLiveTopicValue returns the byte length of the largest live value
+// stored under topicID, a Topic of ownerID the caller resolved as live (the
+// alias add's bound, SR-4.4). It reads the Topic's entries of
+// topic_values_by_length from the largest down, skips every row that is no
+// longer live (topicValueLive, the shared definition) and stops at the first
+// live one. Every entry read is charged to rc, so it reads at most the
+// TopicValueReadBound entries rc has left and never the one after: when they
+// are used up without a live row it returns ErrTopicReadBound (a live Topic
+// holds a live value, so a Topic with no more entries has none to skip past
+// the bound). A Topic with no live value, after its last entry, gives 0.
+// q is a write transaction's topicTx or a read snapshot's transaction.
+// Errors are unprefixed for the caller to wrap and never hold value bytes.
+func largestLiveTopicValue(ctx context.Context, q rowQueryer, rc *topicReadCounter, ownerID, topicID int64) (int64, error) {
+	left := TopicValueReadBound - rc.n
+	if left <= 0 {
+		return 0, ErrTopicReadBound
+	}
+	rows, err := q.QueryContext(ctx, largestLiveValueSQL, ownerID, topicID, left)
+	if err != nil {
+		return 0, fmt.Errorf("largest live value: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var read int64
+	for rows.Next() {
+		if err := rc.charge(); err != nil {
+			return 0, err
+		}
+		read++
+		var length int64
+		m := topicValueMatch{TopicID: topicID}
+		if err := rows.Scan(&length, &m.ValueNumber, &m.Position, &m.StagedBy, &m.Removed, &m.RemovedBy,
+			&m.Collapsed, &m.CollapsedBy); err != nil {
+			return 0, fmt.Errorf("largest live value: scan: %w", err)
+		}
+		live, err := topicValueLive(ctx, q, ownerID, m, true)
+		if err != nil {
+			return 0, err
+		}
+		if live {
+			return length, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("largest live value: %w", err)
+	}
+	if read >= left {
+		return 0, ErrTopicReadBound
+	}
+	return 0, nil
+}
+
 // topicVectorKey is the derived primary key of the vector of a value
 // under a model, the only site that builds one.
 func topicVectorKey(valueNumber int64, modelID string) string {
