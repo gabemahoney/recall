@@ -1369,6 +1369,25 @@ repeat them.
   are documented where they are declared; take sizes from them, never a
   literal. The isolation alias scripts are `TopicIsolationBotACoreAliasScript`
   and `TopicIsolationBotBAliasScript` in `testkit/topic_isolation_script.go`.
+- **Staged alias add inputs are named counts from the same alias fixtures.** An
+  alias add naming `TopicInlineAliasKeys` distinct keys is one visible commit and
+  one naming a key more runs staged (design: [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
+  The staged alias add); a test takes both counts (`TopicAliasAtThreshold`,
+  `TopicAliasOverThreshold`), the call that has exactly a given count of
+  distinct folded keys and its expected outcomes (`TopicAliasRouteItems`,
+  `TopicAliasRouteOutcomes`), the call with more items than distinct keys that
+  stays one commit (`TopicAliasRepeatedItems`), the error-order cases that fall
+  the same on both sides (`TopicAliasRefusals`), and the Topic whose
+  largest-live-value walk passes the read bound (so a small alias add stages for
+  the read bound, and the walk is continued across snapshots:
+  `SeedTopicAliasReadBound`, `TopicAliasReadBound`), from the
+  `testkit/topic_alias_fixture.go` fixtures, never a figure of its own. An alias
+  add stages nothing, so a test that holds one before its publish (the pause
+  seam, as for a staged add) asserts no read, key or usage shows any new alias
+  until the publish. The staged and the single-transaction alias add are compared
+  for identical whole results: the same call, run once on each side of the
+  threshold over equal Topics, gives the same outcomes, positions, errors and
+  final keys, key order, key document and usage.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above).

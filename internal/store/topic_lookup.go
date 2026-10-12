@@ -58,6 +58,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -179,6 +180,60 @@ const largestLiveValueSQL = `
 	ORDER BY byte_length DESC
 	LIMIT ?`
 
+// The largest-live-value walk's continuation form (the staged alias add's, one
+// read snapshot at a time): the same entries of topic_values_by_length from the
+// largest down, in the total order (byte_length, value_number) descending,
+// resumed strictly after a cursor, the last entry an earlier snapshot examined.
+// The index's entries are ordered by (topic_id, byte_length, rowid) and rowid is
+// value_number. A row-value comparison would seek only to the cursor's byte
+// length and filter the rest, re-reading every entry of that length already
+// examined, so the resume is two statements, each one in-order index range with
+// no sort: first the rest of the cursor's own length, then the shorter lengths.
+// Each carries the row facts liveness depends on; LIMIT bounds it to the reads
+// the counter has left.
+const (
+	// largestLiveSameLengthSQL (args: owner, topic, cursor byte length, cursor
+	// value number, limit).
+	largestLiveSameLengthSQL = `
+		SELECT byte_length, value_number, position, staged_by, removed, removed_by,
+		       collapsed, collapsed_by
+		FROM topic_values WHERE owner_id = ? AND topic_id = ?
+		  AND byte_length = ? AND value_number < ?
+		ORDER BY value_number DESC
+		LIMIT ?`
+	// largestLiveShorterSQL (args: owner, topic, cursor byte length, limit).
+	largestLiveShorterSQL = `
+		SELECT byte_length, value_number, position, staged_by, removed, removed_by,
+		       collapsed, collapsed_by
+		FROM topic_values WHERE owner_id = ? AND topic_id = ?
+		  AND byte_length < ?
+		ORDER BY byte_length DESC, value_number DESC
+		LIMIT ?`
+)
+
+// topicLargestCursor is the point a largest-live-value walk has reached: the
+// last entry examined, in (byte length, value number) descending order.
+type topicLargestCursor struct{ byteLength, valueNumber int64 }
+
+// topicLargestStart is the cursor before the first entry.
+var topicLargestStart = topicLargestCursor{byteLength: math.MaxInt64, valueNumber: math.MaxInt64}
+
+// topicLargestStep is what one snapshot of the walk found.
+type topicLargestStep struct {
+	// length is the largest live value's byte length when live; 0 otherwise.
+	length int64
+	// live: a live value was found, so the walk is decided.
+	live bool
+	// exhausted: no entry is left after the cursor, so with live false the
+	// Topic has no live value (length 0) and the walk is decided.
+	exhausted bool
+	// last is the last entry examined: the next snapshot resumes after it. It
+	// is meaningful only when neither live nor exhausted.
+	last topicLargestCursor
+	// read is the entries examined.
+	read int64
+}
+
 // largestLiveTopicValue returns the byte length of the largest live value
 // stored under topicID, a Topic of ownerID the caller resolved as live (the
 // alias add's bound, SR-4.4). It reads the Topic's entries of
@@ -196,38 +251,80 @@ func largestLiveTopicValue(ctx context.Context, q rowQueryer, rc *topicReadCount
 	if left <= 0 {
 		return 0, ErrTopicReadBound
 	}
-	rows, err := q.QueryContext(ctx, largestLiveValueSQL, ownerID, topicID, left)
+	step, err := scanLargestLive(ctx, q, rc, ownerID, topicID, left, largestLiveValueSQL, ownerID, topicID, left)
 	if err != nil {
-		return 0, fmt.Errorf("largest live value: %w", err)
+		return 0, err
+	}
+	if !step.live && !step.exhausted {
+		return 0, ErrTopicReadBound
+	}
+	return step.length, nil
+}
+
+// largestLiveTopicValueAfter is one snapshot of the walk continued across
+// snapshots: it examines the entries after the cursor, at most the
+// TopicValueReadBound rc has left, and reports where it stopped (see
+// topicLargestStep) instead of failing at the bound. Run to a decided step
+// from topicLargestStart in successive snapshots, it reaches the answer of one
+// unbounded walk. q is a read snapshot's transaction.
+func largestLiveTopicValueAfter(ctx context.Context, q rowQueryer, rc *topicReadCounter, ownerID, topicID int64,
+	after topicLargestCursor) (topicLargestStep, error) {
+	left := TopicValueReadBound - rc.n
+	if left <= 0 {
+		return topicLargestStep{}, ErrTopicReadBound
+	}
+	same, err := scanLargestLive(ctx, q, rc, ownerID, topicID, left, largestLiveSameLengthSQL,
+		ownerID, topicID, after.byteLength, after.valueNumber, left)
+	if err != nil || same.live || !same.exhausted {
+		return same, err
+	}
+	rest := left - same.read
+	shorter, err := scanLargestLive(ctx, q, rc, ownerID, topicID, rest, largestLiveShorterSQL,
+		ownerID, topicID, after.byteLength, rest)
+	if err != nil {
+		return topicLargestStep{}, err
+	}
+	shorter.read += same.read // an undecided shorter step read its whole limit, so last is its own
+	return shorter, nil
+}
+
+// scanLargestLive runs one largest-live-value statement of at most limit
+// entries and walks its rows: the shared body of both forms.
+func scanLargestLive(ctx context.Context, q rowQueryer, rc *topicReadCounter, ownerID, topicID, limit int64,
+	query string, args ...any) (topicLargestStep, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return topicLargestStep{}, fmt.Errorf("largest live value: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	var read int64
+	var step topicLargestStep
 	for rows.Next() {
 		if err := rc.charge(); err != nil {
-			return 0, err
+			return topicLargestStep{}, err
 		}
 		read++
 		var length int64
 		m := topicValueMatch{TopicID: topicID}
 		if err := rows.Scan(&length, &m.ValueNumber, &m.Position, &m.StagedBy, &m.Removed, &m.RemovedBy,
 			&m.Collapsed, &m.CollapsedBy); err != nil {
-			return 0, fmt.Errorf("largest live value: scan: %w", err)
+			return topicLargestStep{}, fmt.Errorf("largest live value: scan: %w", err)
 		}
 		live, err := topicValueLive(ctx, q, ownerID, m, true)
 		if err != nil {
-			return 0, err
+			return topicLargestStep{}, err
 		}
 		if live {
-			return length, nil
+			return topicLargestStep{length: length, live: true}, nil
 		}
+		step.last = topicLargestCursor{byteLength: length, valueNumber: m.ValueNumber}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("largest live value: %w", err)
+		return topicLargestStep{}, fmt.Errorf("largest live value: %w", err)
 	}
-	if read >= left {
-		return 0, ErrTopicReadBound
-	}
-	return 0, nil
+	step.read = read
+	step.exhausted = read < limit
+	return step, nil
 }
 
 // topicVectorKey is the derived primary key of the vector of a value

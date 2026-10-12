@@ -236,7 +236,14 @@ meaningful. Coverage comes from cases, not test count.
       `TopicAliasBoundScenario`, `TopicAliasCallLimitCases`, `TopicAliasPairs`),
       and extends the isolation alias scripts
       (`TopicIsolationBotACoreAliasScript`, `TopicIsolationBotBAliasScript`)
-      rather than copying them. See [test-writing-guide.md](test-writing-guide.md#topics).
+      rather than copying them. A staged alias add test takes its threshold
+      counts (`TopicAliasAtThreshold`, `TopicAliasOverThreshold`), call items
+      and outcomes (`TopicAliasRouteItems`, `TopicAliasRouteOutcomes`,
+      `TopicAliasRepeatedItems`), refusal cases (`TopicAliasRefusals`) and
+      read-bound Topic (`SeedTopicAliasReadBound`, `TopicAliasReadBound`) from
+      the same alias fixtures, covers both sides of the threshold and the
+      read-bound fallback, and compares the staged and single-transaction
+      results whole. See [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

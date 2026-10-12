@@ -293,6 +293,186 @@ func TopicAliasPairs() []TopicAliasPair {
 	}
 }
 
+// The staged alias add's threshold (SR-8.2, SR-17.4), the counts either side of
+// it: an alias add naming at most TopicAliasAtThreshold distinct folded keys is
+// one visible commit, one naming TopicAliasOverThreshold or more is staged. Both
+// come from the store's constant.
+const (
+	// TopicAliasAtThreshold is the most distinct folded aliases a single-transaction
+	// alias add takes (SR-8.2).
+	TopicAliasAtThreshold = store.TopicInlineAliasKeys
+	// TopicAliasOverThreshold is the least distinct folded aliases that make an
+	// alias add staged (SR-8.2).
+	TopicAliasOverThreshold = store.TopicInlineAliasKeys + 1
+)
+
+// TopicAliasRouteKeySize is the size in bytes of the fresh aliases of a route's
+// call (TopicAliasRouteItems), and TopicAliasRouteBigKeySize of the larger ones
+// that bring the call over the embedding bound (SR-4.4).
+const (
+	TopicAliasRouteKeySize    = 4
+	TopicAliasRouteBigKeySize = 8
+)
+
+// TopicAliasRouteItems returns the items of an alias add of ownKey's Topic that
+// names exactly distinct distinct folded keys (SR-8.2), whatever route it takes
+// to the store: ownKey in upper case first (a key of the Topic already), then
+// distinct-1 fresh aliases of size bytes, then two repeats of fresh ones, one
+// of them in upper case (more items than distinct keys, all folding to ones
+// already in the call). distinct is at least 3.
+func TopicAliasRouteItems(ownKey string, distinct, size int) []string {
+	fresh := TopicAliasKeysOfSize(distinct-1, size)
+	items := make([]string, 0, distinct+2)
+	items = append(items, strings.ToUpper(ownKey))
+	items = append(items, fresh...)
+	return append(items, fresh[0], strings.ToUpper(fresh[1]))
+}
+
+// TopicAliasRouteOutcomes returns the outcomes of TopicAliasRouteItems with
+// distinct distinct keys against a Topic of ownKey with no other key (SR-5.2):
+// already_key, then added for each fresh alias, then duplicate_in_call twice.
+func TopicAliasRouteOutcomes(distinct int) []string {
+	out := []string{core.TopicOutcomeAlreadyKey}
+	out = append(out, slices.Repeat([]string{core.TopicOutcomeAdded}, distinct-1)...)
+	return append(out, core.TopicOutcomeDuplicateInCall, core.TopicOutcomeDuplicateInCall)
+}
+
+// TopicAliasRepeated is an alias list of more items than the single-transaction
+// threshold whose distinct folded forms stay within it (SR-8.2): Distinct
+// distinct keys (TopicAliasAtThreshold), then repeats of them by exact copy and
+// by upper-case spelling, so Items has more than Distinct entries and the call
+// is still one visible commit.
+type TopicAliasRepeated struct {
+	Items    []string
+	Distinct int
+}
+
+// TopicAliasRepeatedItems returns the list, over TopicAliasAtThreshold fresh
+// keys of TopicAliasRouteKeySize bytes.
+func TopicAliasRepeatedItems() TopicAliasRepeated {
+	keys := TopicAliasKeysOfSize(TopicAliasAtThreshold, TopicAliasRouteKeySize)
+	items := slices.Clone(keys)
+	items = append(items, strings.ToUpper(keys[0]), keys[1], strings.ToUpper(keys[len(keys)-1]))
+	return TopicAliasRepeated{Items: items, Distinct: len(keys)}
+}
+
+// TopicAliasRefusal is an alias add that the checks refuse (SR-7), built to
+// fall on either side of the staging threshold: the same call at every
+// distinct count gets the same error.
+type TopicAliasRefusal struct {
+	Name  string
+	Items []string
+	Caps  TopicsCaps
+	// Want is the one error the call gets, given the owner's storage bytes in use
+	// before it.
+	Want func(used int64) *core.TopicError
+}
+
+// The call positions the refusals place their special keys at: fresh aliases'
+// positions, clear of the two that the call repeats.
+const (
+	topicAliasRefusalAt  = 10
+	topicAliasRefusalAt2 = 20
+	topicAliasRefusalAt3 = 30
+)
+
+// TopicAliasRefusals returns the error-order cases (SR-7's tiers: the key cap
+// by lowest position, then the bound, tier 8's conflict, tier 9's storage cap)
+// for a call of distinct distinct keys against ownKey's Topic, which holds the
+// alias fixture's value and no other key, in an owner whose other Topic is
+// keyed TopicAliasWombat. distinct is at least 40.
+func TopicAliasRefusals(ownKey string, distinct int) []TopicAliasRefusal {
+	with := func(size int, at map[int]string) []string {
+		items := TopicAliasRouteItems(ownKey, distinct, size)
+		for pos, k := range at {
+			items[pos] = k
+		}
+		return items
+	}
+	caps := TopicsConfigDefaults()
+	keyCap := int64(len(TopicAliasWombat))
+	small, large := TopicAliasOfSize(int(keyCap)+1), TopicAliasOfSize(int(keyCap)+2)
+	newCount := int64(distinct - 2) // the fresh aliases, one of them replaced by another Topic's key
+	boundSize := int64(len(TopicAliasValue)) + int64(len(ownKey)) + newCount*TopicAliasRouteBigKeySize + newCount + core.TopicEmbeddingOverhead
+	return []TopicAliasRefusal{
+		{"a key over the cap, lowest position, before a conflicting alias",
+			with(TopicAliasRouteKeySize, map[int]string{topicAliasRefusalAt: TopicAliasWombat, topicAliasRefusalAt2: small, topicAliasRefusalAt3: large}),
+			caps.With(TopicsConfigKeyMaxKeyBytes, keyCap),
+			func(int64) *core.TopicError {
+				return core.TopicAliasTooLargeError(topicAliasRefusalAt2, int64(len(small)), keyCap)
+			}},
+		{"the bound before a conflicting alias",
+			with(TopicAliasRouteBigKeySize, map[int]string{topicAliasRefusalAt: TopicAliasWombat}), caps,
+			func(int64) *core.TopicError { return core.TopicAliasesBoundError(boundSize) }},
+		{"a conflicting alias before the storage cap",
+			with(TopicAliasRouteKeySize, map[int]string{topicAliasRefusalAt: TopicAliasWombatUpper}),
+			caps.With(TopicsConfigKeyMaxStorageBytes, 0),
+			func(int64) *core.TopicError { return core.TopicAliasConflictError(topicAliasRefusalAt) }},
+		{"the storage cap",
+			with(TopicAliasRouteKeySize, nil), caps.With(TopicsConfigKeyMaxStorageBytes, 0),
+			func(used int64) *core.TopicError { return core.TopicCapStorageError(used, 0) }},
+	}
+}
+
+// The read-bound scenario's sizes (SR-8.2, SR-17.4): dead values of two lengths,
+// both above the live value's, so the largest-live-value walk crosses a length
+// boundary, resuming in the middle of one length and then entering the next.
+const (
+	topicAliasDeadLarge = 64
+	topicAliasDeadMid   = 32
+)
+
+// TopicAliasReadBound is the read-bound scenario's Topic (SR-8.2, Resolution 61):
+// one live value, Live, below DeadLarge and DeadMid, each a list of removed
+// values, together more than store.TopicValueReadBound of them, so the largest
+// live value cannot be found within one transaction's reads (an alias add of
+// any count stages) and is found by the continued walk's second read snapshot.
+type TopicAliasReadBound struct {
+	Live      []byte
+	DeadLarge [][]byte
+	DeadMid   [][]byte
+}
+
+// SeedTopicAliasReadBound seeds owner's Topic of key with the scenario: the live
+// value (TopicAliasValue) and the dead values, which are then removed in two
+// calls of more than half the inline remove limit each, so their rows are
+// marked removed and kept (not purged) and the owner's counters stay
+// consistent.
+func SeedTopicAliasReadBound(tb testing.TB, s *store.Store, owner, key string) TopicAliasReadBound {
+	tb.Helper()
+	k, err := topickey.Parse(topickey.ParamKey, key)
+	if err != nil {
+		tb.Fatalf("testkit.SeedTopicAliasReadBound: %v", err)
+	}
+	half := store.TopicValueReadBound * 3 / 4
+	if half <= store.TopicInlineRemoveValues/2 || half > store.TopicInlineRemoveValues || 2*half <= store.TopicValueReadBound {
+		tb.Fatalf("testkit.SeedTopicAliasReadBound: %d dead values per length no longer defer the purge and pass the read bound", half)
+	}
+	sc := TopicAliasReadBound{
+		Live:      []byte(TopicAliasValue),
+		DeadLarge: TopicStoreValues(half, topicAliasDeadLarge),
+		DeadMid:   TopicStoreValues(half, topicAliasDeadMid),
+	}
+	seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{{Written: k.Written, Folded: k.Folded}},
+		Values: []store.TopicSeedValue{{Bytes: sc.Live}}}
+	for _, dead := range [][][]byte{sc.DeadLarge, sc.DeadMid} {
+		for _, v := range dead {
+			seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: v})
+		}
+	}
+	ctx := context.Background()
+	if _, err := s.TestOnlySeedTopicValues(ctx, seed); err != nil {
+		tb.Fatalf("testkit.SeedTopicAliasReadBound: seed: %v", err)
+	}
+	for _, dead := range [][][]byte{sc.DeadLarge, sc.DeadMid} {
+		res, err := s.RemoveTopicValues(ctx, store.TopicRemoveRequest{Owner: owner, FoldedKey: k.Folded, Values: dead})
+		if err != nil || !res.Found || res.Deleted || slices.Contains(res.Removed, false) {
+			tb.Fatalf("testkit.SeedTopicAliasReadBound: remove %d dead values = (%+v, %v)", len(dead), res, err)
+		}
+	}
+	return sc
+}
+
 // TopicKeyState is a Topic's key state as the store holds it: its key version,
 // its key rows in place order and its key document.
 type TopicKeyState struct {

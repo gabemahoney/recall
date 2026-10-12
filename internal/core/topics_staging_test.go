@@ -49,6 +49,23 @@ package core_test
 //     lease released at once; every transaction is within the row budget and
 //     the batch spacing.
 //
+//   - Epic 4 (the staged alias add, topics_staged.go topicAliasAddStaged, which
+//     stages nothing): an alias add of 1,000 and 1,001 distinct keys, of
+//     1,000 whose reads would pass the read bound, and of more items than 1,000
+//     over 1,000 distinct keys gives the same results, outcomes, key order, key
+//     version and document, and usage on both forms, staging only above the
+//     threshold, with the refusals the same and in the same order on every
+//     route; a not-found staged call releases its lease; a held one is
+//     invisible to get, list and search, which never wait, until the publish
+//     makes every key visible at once, while the owner's other write waits and
+//     another owner's never does; a lost lease or abandoned stage, and a call
+//     cancelled at the pause gate or in the checks step, fail with exactly the
+//     tier-2 error, nothing taking effect; the holder renews its lease through
+//     a long hold; the 2,668-key set is reached through a staged call and one
+//     key past it is refused with the bound's error. The staged add and remove
+//     tests above run through the flow the alias add now shares
+//     (runTopicStaged), and so keep their behaviour pinned.
+//
 // Not here: the store's staging, publish and lease primitives and their
 // transaction records (internal/store/topics_test.go, topic_lease_test.go);
 // the single-transaction add's own semantics (topics_ops_test.go); the
@@ -65,6 +82,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1979,6 +1997,766 @@ func TestTopicsStagedRemove_CancelledCallAbandonsItsStageAtOnce(t *testing.T) {
 			defer cancel()
 			next, err := core.TopicRemove(nextCtx, e.fx.h.Store, e.rmRemoveReqTO(owner, key, removing[0]), core.WithTopicDeployment(e.d))
 			rmWantRemoveTO(t, "the next remove", next, err, true, false, core.TopicOutcomeRemoved)
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The staged alias add (Epic 4, Part 10): an alias add naming more distinct
+// folded keys than store.TopicInlineAliasKeys, or whose reads pass the read
+// bound, stages nothing: it holds the owner's lease, reads in snapshots and
+// publishes the key rows, the key version and the key document in one
+// transaction.
+// ---------------------------------------------------------------------------
+
+// stAliasCallTS is an alias add running on its own goroutine.
+type stAliasCallTS struct {
+	done chan struct{}
+	res  core.TopicAliasAddResult
+	err  error
+}
+
+// finished is whether the call has returned.
+func (c *stAliasCallTS) finished() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// wait blocks until the call returns, up to the testkit's wait deadline.
+func (c *stAliasCallTS) wait(t *testing.T, what string) {
+	t.Helper()
+	select {
+	case <-c.done:
+	case <-time.After(testkit.TopicPauseWaitDeadline):
+		t.Fatalf("%s: the call did not return within %s", what, testkit.TopicPauseWaitDeadline)
+	}
+}
+
+// startAliasTS runs an alias add of aliases by admin for owner's key on the
+// open-store form, on its own goroutine under ctx.
+func (e *addEnvTO) startAliasTS(ctx context.Context, owner, key string, aliases []string) *stAliasCallTS {
+	c := &stAliasCallTS{done: make(chan struct{})}
+	req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, aliases...)
+	req.Owner, req.OwnerSupplied = owner, true
+	go func() {
+		defer close(c.done)
+		c.res, c.err = core.TopicAliasAdd(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+	}()
+	return c
+}
+
+// stAliasWorldTS seeds owner with the Topic keyed key holding the alias
+// fixture's value, and another Topic keyed testkit.TopicAliasWombat (the key of
+// another Topic that the refusals use). With readBound the first Topic is the
+// read-bound scenario's instead (testkit.SeedTopicAliasReadBound): the same
+// live value under removed ones, so an alias add of any count must stage.
+func (e *addEnvTO) stAliasWorldTS(t *testing.T, owner, key string, readBound bool) {
+	t.Helper()
+	if readBound {
+		testkit.SeedTopicAliasReadBound(t, e.fx.h.Store, owner, key)
+	} else {
+		e.rmSeedTO(t, owner, key, []byte(testkit.TopicAliasValue))
+	}
+	e.rmSeedTO(t, owner, testkit.TopicAliasWombat, []byte(testkit.TopicAliasValue))
+}
+
+// stAliasHeldItemsTS is an alias list over the staging threshold that ends in
+// the alias the reads look for (testkit.TopicAliasPlatypus), every key new to
+// a Topic that holds none of them.
+func stAliasHeldItemsTS() []string {
+	return append(testkit.TopicAliasKeys(testkit.TopicAliasOverThreshold-1), testkit.TopicAliasPlatypus)
+}
+
+// stAliasHeldTS starts a staged alias add of stAliasHeldItemsTS to owner's key
+// with the pause seam armed and waits until it holds its lease, its stage
+// staging. release lets it publish. Nothing of the call is visible until then.
+func stAliasHeldTS(t *testing.T, e *addEnvTO, ctx context.Context, owner, key string) (aliases []string, call *stAliasCallTS, release func()) {
+	t.Helper()
+	pause := testkit.SetTopicPause(t)
+	aliases = stAliasHeldItemsTS()
+	call = e.startAliasTS(ctx, owner, key, aliases)
+	testkit.WaitTopicCondition(t, "the staged alias add holding its lease", func() (bool, string) {
+		staged := testkit.TopicStagedWrite(t, e.fx.h.StateDir)
+		return staged, fmt.Sprintf("a stage staging: %v", staged)
+	})
+	return aliases, call, func() { testkit.ReleaseTopicPause(t, pause) }
+}
+
+// stAliasRouteTS is one way an alias add reaches the store.
+type stAliasRouteTS struct {
+	name string
+	// distinct is the distinct folded keys of the call (the Topic's own key
+	// among them).
+	distinct int
+	// readBound seeds the Topic as the read-bound scenario, so the
+	// single-transaction add reports it must stage although its distinct keys
+	// are within the inline limit.
+	readBound bool
+	// staged is whether the call is staged.
+	staged bool
+	// repeated gives the call testkit.TopicAliasRepeatedItems: more items than
+	// the inline limit, exactly that many distinct keys, none of the Topic's.
+	repeated bool
+}
+
+var stAliasRoutesTS = []stAliasRouteTS{
+	{"inline limit", testkit.TopicAliasAtThreshold, false, false, false},
+	{"over the inline limit", testkit.TopicAliasOverThreshold, false, true, false},
+	{"read-bound fallback", testkit.TopicAliasAtThreshold, true, true, false},
+	{"items over the limit, distinct keys within it", testkit.TopicAliasAtThreshold, false, false, true},
+}
+
+// stAliasShapeTS is the items of a route's call to key, the outcomes they must
+// get against a Topic of key alone, and the keys the call adds, in order.
+func stAliasShapeTS(r stAliasRouteTS, key string) (items, outcomes, added []string) {
+	if r.repeated {
+		rep := testkit.TopicAliasRepeatedItems()
+		outcomes = slices.Repeat([]string{core.TopicOutcomeAdded}, rep.Distinct)
+		outcomes = append(outcomes, slices.Repeat([]string{core.TopicOutcomeDuplicateInCall}, len(rep.Items)-rep.Distinct)...)
+		return rep.Items, outcomes, rep.Items[:rep.Distinct]
+	}
+	items = testkit.TopicAliasRouteItems(key, r.distinct, testkit.TopicAliasRouteKeySize)
+	return items, testkit.TopicAliasRouteOutcomes(r.distinct), items[1:r.distinct]
+}
+
+// stAliasNoStageLeftTS fails t when a stage is staging or a lease is held.
+func (e *addEnvTO) stAliasNoStageLeftTS(t *testing.T, what string) {
+	t.Helper()
+	if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
+		t.Errorf("a stage is staging or a lease is held %s", what)
+	}
+}
+
+// stCleanBatchesTS bounds the clean-up batches stAliasConsistentTS runs.
+const stCleanBatchesTS = 20
+
+// stAliasConsistentTS runs the clean-up the call left (its published or
+// abandoned stage's record, the purge of removed values) to the end on the
+// fixture's handle, and then fails t unless the database is consistent: the
+// consistency check is of a database once clean-up is done.
+func (e *addEnvTO) stAliasConsistentTS(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	for range stCleanBatchesTS {
+		work, found, err := e.fx.h.Store.FindTopicCleanup(ctx)
+		if err != nil {
+			t.Fatalf("find clean-up: %v", err)
+		}
+		if !found {
+			break
+		}
+		if _, err := e.fx.h.Store.RunTopicCleanupBatch(ctx, work); err != nil {
+			t.Fatalf("run a %s clean-up batch: %v", work.Kind, err)
+		}
+	}
+	testkit.CheckTopicConsistency(t, e.fx.h.StateDir)
+}
+
+// assertAliasErrorTS checks a refused or failed alias add: exactly want, with
+// the zero result.
+func assertAliasErrorTS(t *testing.T, what string, res core.TopicAliasAddResult, err error, want *core.TopicError) {
+	t.Helper()
+	if err == nil || !errors.Is(err, want) || err.Error() != want.Error() {
+		t.Errorf("%s: error %v, want exactly %q", what, err, want.Error())
+	}
+	if res.Found || res.Outcomes != nil {
+		t.Errorf("%s: result %+v, want the zero result", what, res)
+	}
+}
+
+// TestTopicsStagedAliasAdd_ThresholdIsInvisible: whichever way an alias add
+// reaches the store (1,000 distinct keys in one transaction; 1,001, staged; 1,000
+// whose reads would pass the read bound, falling back to staging; more items
+// than that over 1,000 distinct keys, one transaction) it gets the same
+// outcomes (already_key for the Topic's own key, added at a key's first
+// position, duplicate_in_call at its repeats), stores the new keys in call order
+// with one fresh key version and one rewritten key document, moves usage by the
+// new keys' bytes only and leaves the values alone. A staged call records one
+// lease transaction and one publish and no staging batch, a call that does not
+// stage none of them, every transaction within the row budget and the batch
+// spacing. Both forms.
+func TestTopicsStagedAliasAdd_ThresholdIsInvisible(t *testing.T) {
+	key := testkit.TopicKeyPlaceholder
+	for form, f := range talFormsTO {
+		for _, r := range stAliasRoutesTS {
+			t.Run(f.name+"/"+r.name, func(t *testing.T) {
+				e, _ := stEnvTS(t, 0)
+				owner := distinctPosterTE(t)
+				e.stAliasWorldTS(t, owner, key, r.readBound)
+				items, outcomes, added := stAliasShapeTS(r, key)
+				before := e.talSnap(t, owner, key)
+				publishedBefore, base := stagesTS(t, e, store.TopicStagePublished), e.txBaseTS(form)
+
+				res, err := e.talAddCall(f, owner, key, items)
+				if err != nil || !res.Found || !slices.Equal(res.Outcomes, outcomes) {
+					t.Fatalf("alias add = (found %v, %d outcomes, %v), want found with the %d outcomes of the oracle", res.Found, len(res.Outcomes), err, len(outcomes))
+				}
+				after := e.talSnap(t, owner, key)
+				wantKeys := slices.Concat(before.state.Written, added)
+				if !slices.Equal(after.state.Written, wantKeys) {
+					t.Fatalf("%d keys after the call, want the Topic's %d then the %d new keys in call order", len(after.state.Written), len(before.state.Written), len(added))
+				}
+				if want := strings.Join(wantKeys, "\n"); !after.state.HasDocument || after.state.Document != want {
+					t.Errorf("key document differs from the %d keys joined", len(wantKeys))
+				}
+				if after.state.Version != before.counter+1 || after.counter != before.counter+1 {
+					t.Errorf("key version %d, counter %d, want one fresh draw %d", after.state.Version, after.counter, before.counter+1)
+				}
+				var addedBytes int64
+				for _, k := range added {
+					addedBytes += int64(len(k))
+				}
+				wantUsage := before.usage
+				wantUsage.BytesUsed += addedBytes
+				if after.usage != wantUsage || !slices.Equal(after.values, before.values) {
+					t.Errorf("usage %+v, want %+v with the value rows unchanged", after.usage, wantUsage)
+				}
+
+				wantStages := publishedBefore
+				wantTx := 0
+				if r.staged {
+					wantStages++
+					wantTx = 1
+				}
+				if got := stagesTS(t, e, store.TopicStagePublished); got != wantStages {
+					t.Errorf("published stages = %d, want %d (staged: %v)", got, wantStages, r.staged)
+				}
+				recs := e.txSinceTS(t, form, base)
+				if lease, pub, batches := committedOfTS(recs, store.TopicTxLease), committedOfTS(recs, store.TopicTxPublish), committedOfTS(recs, store.TopicTxStaging); lease != wantTx || pub != wantTx || batches != 0 {
+					t.Errorf("lease transactions %d, publishes %d, staging batches %d, want %d, %d and 0", lease, pub, batches, wantTx, wantTx)
+				}
+				e.stAliasNoStageLeftTS(t, "after the alias add returned")
+				e.stAliasConsistentTS(t)
+			})
+		}
+	}
+}
+
+// TestTopicsStagedAliasAdd_RefusalsAreTheSameOnEveryRoute: a call that the
+// checks refuse gets the same error whichever way it reaches the store (1,000
+// distinct keys, 1,001, and 1,000 whose reads would pass the read bound), in the
+// error order of the tiers: the key cap by lowest position, the embedding bound,
+// the conflict with another Topic's key, the storage cap. A refusal changes
+// nothing, leaves no stage staging and no lease held. Both forms.
+func TestTopicsStagedAliasAdd_RefusalsAreTheSameOnEveryRoute(t *testing.T) {
+	key := testkit.TopicKeyPlaceholder
+	for _, f := range talFormsTO {
+		for _, r := range stAliasRoutesTS[:3] {
+			for _, refusal := range testkit.TopicAliasRefusals(key, r.distinct) {
+				t.Run(f.name+"/"+r.name+"/"+refusal.Name, func(t *testing.T) {
+					e, _ := stEnvTS(t, 0)
+					owner := distinctPosterTE(t)
+					e.stAliasWorldTS(t, owner, key, r.readBound)
+					before, other := e.talSnap(t, owner, key), e.talSnap(t, owner, testkit.TopicAliasWombat)
+					published := stagesTS(t, e, store.TopicStagePublished)
+
+					res, err := e.talAddCall(f, owner, key, refusal.Items, capOptTO(refusal.Caps))
+					want := refusal.Want(before.usage.BytesUsed)
+					assertAliasErrorTS(t, refusal.Name, res, err, want)
+					if tier, ok := core.TopicErrorTier(err); !ok || tier != want.Tier() {
+						t.Errorf("tier (%d, %v), want %d", tier, ok, want.Tier())
+					}
+					e.talWantUnchanged(t, "a refused alias add", before, owner, key)
+					e.talWantUnchanged(t, "a refused alias add (the other Topic)", other, owner, testkit.TopicAliasWombat)
+					if got := stagesTS(t, e, store.TopicStagePublished); got != published {
+						t.Errorf("published stages = %d, want %d", got, published)
+					}
+					e.stAliasNoStageLeftTS(t, "after the refusal")
+				})
+			}
+		}
+	}
+}
+
+// TestTopicsStagedAliasAdd_NotFoundReleasesTheLease: a staged alias add to a
+// key that is no live Topic's (of an owner with Topics, and of an owner with
+// none) gives found false and empty (not null) outcomes, as the single
+// transaction does, changes nothing, abandons its stage and releases its
+// lease, so the owner's next write runs at once. Both forms.
+func TestTopicsStagedAliasAdd_NotFoundReleasesTheLease(t *testing.T) {
+	key, missing := testkit.TopicKeyPlaceholder, testkit.TopicAliasCapybara
+	items := testkit.TopicAliasKeys(testkit.TopicAliasOverThreshold)
+	for _, f := range talFormsTO {
+		for _, withTopics := range []bool{true, false} {
+			name := f.name + "/an owner with no Topic"
+			if withTopics {
+				name = f.name + "/an owner with Topics"
+			}
+			t.Run(name, func(t *testing.T) {
+				e, _ := stEnvTS(t, 0)
+				owner := distinctPosterTE(t)
+				var before talSnapshot
+				if withTopics {
+					e.stAliasWorldTS(t, owner, key, false)
+					before = e.talSnap(t, owner, key)
+				}
+				abandoned, published := stagesTS(t, e, store.TopicStageAbandoned), stagesTS(t, e, store.TopicStagePublished)
+
+				res, err := e.talAddCall(f, owner, missing, items)
+				if err != nil || res.Found || res.Outcomes == nil || len(res.Outcomes) != 0 {
+					t.Fatalf("alias add to a missing Topic = (%+v, %v), want found false and empty outcomes", res, err)
+				}
+				if got := stagesTS(t, e, store.TopicStageAbandoned); got != abandoned+1 {
+					t.Errorf("abandoned stages = %d, want %d: the stage taken for the lease", got, abandoned+1)
+				}
+				if got := stagesTS(t, e, store.TopicStagePublished); got != published {
+					t.Errorf("published stages = %d, want %d", got, published)
+				}
+				e.stAliasNoStageLeftTS(t, "after the call returned")
+				if withTopics {
+					e.talWantUnchanged(t, "an alias add to a missing Topic", before, owner, key)
+				}
+				if g := e.talGet(t, owner, missing); g.Found {
+					t.Errorf("get of the missing key = %+v: the call created the Topic", g)
+				}
+				if !withTopics {
+					// The call created the owner's record; it reads as an owner with
+					// no Topics.
+					list, err := e.listPageTS(owner, stFullTS())
+					if err != nil || len(list.Results) != 0 {
+						t.Errorf("list of the owner with no Topic = (%d rows, %v), want none", len(list.Results), err)
+					}
+					if got := e.usageTO(t, owner); got != (store.TopicUsage{}) {
+						t.Errorf("usage of the owner with no Topic = %+v, want zero", got)
+					}
+				}
+				nextCtx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
+				defer cancel()
+				if withTopics {
+					req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasPlatypus)
+					req.Owner, req.OwnerSupplied = owner, true
+					next, err := f.add(nextCtx, e, req)
+					if err != nil || !next.Found || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeAdded}) {
+						t.Errorf("the owner's next alias add = (%+v, %v), want it to run at once and add", next, err)
+					}
+				}
+				e.stAliasConsistentTS(t)
+			})
+		}
+	}
+}
+
+// stAliasSearchTS is a lexical search of text as admin for owner under a
+// deadline: a search that waited on the held writer would run out of it.
+func (e *addEnvTO) stAliasSearchTS(owner, text string) (core.TopicSearchResult, error) {
+	ctx, cancel := readCtxTS()
+	defer cancel()
+	req := core.TopicSearchRequest{
+		TopicRequest: e.adminReadTS(owner),
+		Text:         text, TextSupplied: true,
+		Mode: core.TopicSearchModeLexical, ModeSupplied: true,
+	}
+	return core.TopicSearch(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+}
+
+// stAliasViewTS is what get (by the held alias and by the display key), search
+// (of the held alias's word) and list show of owner's Topic key: how many
+// aliases the Topic has by each read, whether get finds the held alias, and how
+// many Topics search returns for its word.
+type stAliasViewTS struct {
+	foundByAlias bool
+	getAliases   int
+	listAliases  int
+	listRows     int
+	searchRows   int
+}
+
+func (e *addEnvTO) stAliasViewTS(t *testing.T, owner, key string) stAliasViewTS {
+	t.Helper()
+	v, err := e.stAliasViewErrTS(owner, key)
+	if err != nil {
+		t.Fatalf("reads beside a held staged alias add: %v", err)
+	}
+	return v
+}
+
+func (e *addEnvTO) stAliasViewErrTS(owner, key string) (v stAliasViewTS, err error) {
+	byAlias, err := e.getPageTS(owner, testkit.TopicAliasPlatypus, stFullTS())
+	if err != nil {
+		return v, fmt.Errorf("get by the alias: %w", err)
+	}
+	v.foundByAlias = byAlias.Found
+	byKey, err := e.getPageTS(owner, key, stFullTS())
+	if err != nil {
+		return v, fmt.Errorf("get by the display key: %w", err)
+	}
+	v.getAliases = len(byKey.Aliases)
+	list, err := e.listPageTS(owner, stFullTS())
+	if err != nil {
+		return v, fmt.Errorf("list: %w", err)
+	}
+	v.listRows = len(list.Results)
+	for _, row := range list.Results {
+		if row.DisplayKey == key {
+			v.listAliases = len(row.Aliases)
+		}
+	}
+	found, err := e.stAliasSearchTS(owner, testkit.TopicAliasWordPlatypus)
+	if err != nil {
+		return v, fmt.Errorf("search: %w", err)
+	}
+	v.searchRows = len(found.Results)
+	return v, nil
+}
+
+// TestTopicsStagedAliasAdd_HeldStageIsInvisibleUntilPublishAllAtOnce: while a
+// staged alias add of 1,001 keys is held with its lease, get (by the new alias
+// and by the display key), list and search show none of its keys and never
+// wait; reads polled across the publish see either none of the keys or all of
+// them (each read atomic on its own), and after it every read
+// has all of them, search finding the Topic by the new alias's word.
+func TestTopicsStagedAliasAdd_HeldStageIsInvisibleUntilPublishAllAtOnce(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	ctx := context.Background()
+	owner, key := distinctPosterTE(t), testkit.TopicKeyPlaceholder
+	e.stAliasWorldTS(t, owner, key, false)
+	aliases, call, release := stAliasHeldTS(t, e, ctx, owner, key)
+
+	if got := e.stAliasViewTS(t, owner, key); got != (stAliasViewTS{listRows: 2}) {
+		t.Fatalf("view while held = %+v, want no alias in get, list or search over the owner's two Topics", got)
+	}
+	if call.finished() {
+		t.Fatalf("the call returned while held at its gate")
+	}
+	if !testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
+		t.Errorf("the holder's lease is not held")
+	}
+
+	var mu sync.Mutex
+	var bad []string
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			v, err := e.stAliasViewErrTS(owner, key)
+			mu.Lock()
+			switch {
+			case err != nil:
+				bad = append(bad, err.Error())
+			case (v.getAliases != 0 && v.getAliases != len(aliases)) || (v.listAliases != 0 && v.listAliases != len(aliases)):
+				bad = append(bad, fmt.Sprintf("view %+v, want none of the %d aliases or all of them", v, len(aliases)))
+			}
+			mu.Unlock()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	release()
+	call.wait(t, "publish")
+	close(stop)
+	wg.Wait()
+
+	if call.err != nil || !call.res.Found || !slices.Equal(call.res.Outcomes, slices.Repeat([]string{core.TopicOutcomeAdded}, len(aliases))) {
+		t.Fatalf("staged alias add = (%+v, %v), want every alias added", call.res, call.err)
+	}
+	if len(bad) > 0 {
+		t.Fatalf("a read beside the publish saw %d bad views, the first: %s", len(bad), bad[0])
+	}
+	want := stAliasViewTS{foundByAlias: true, getAliases: len(aliases), listAliases: len(aliases), listRows: 2, searchRows: 1}
+	if got := e.stAliasViewTS(t, owner, key); got != want {
+		t.Errorf("view after the publish = %+v, want %+v", got, want)
+	}
+	e.stAliasNoStageLeftTS(t, "after the publish")
+	e.stAliasConsistentTS(t)
+}
+
+// TestTopicsStagedAliasAdd_OwnersOtherWriteWaitsOthersNever: while a staged
+// alias add is held, another write by the same owner (an alias add, and a value
+// add under one of the aliases being added) does not return (the transaction
+// record shows its attempt rolled back on the held lease), and once the stage
+// publishes it runs against the published state, the held alias being a key of
+// the Topic already: the value lands in that Topic, no Topic is created for the
+// alias, and the value reads through the display key; another owner's write,
+// under the same keys, is not delayed, and nor is a read of the owner's.
+func TestTopicsStagedAliasAdd_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	ctx := context.Background()
+	owner, other, key := distinctPosterTE(t), distinctPosterTE(t), testkit.TopicKeyPlaceholder
+	e.stAliasWorldTS(t, owner, key, false)
+	e.stAliasWorldTS(t, other, key, false)
+	aliases, call, release := stAliasHeldTS(t, e, ctx, owner, key)
+
+	freeCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
+	freeReq := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasPlatypus)
+	freeReq.Owner, freeReq.OwnerSupplied = other, true
+	free, err := core.TopicAliasAdd(freeCtx, e.fx.h.Store, freeReq, core.WithTopicDeployment(e.d))
+	cancel()
+	if err != nil || !free.Found || !slices.Equal(free.Outcomes, []string{core.TopicOutcomeAdded}) {
+		t.Fatalf("another owner's alias add while held = (%+v, %v), want it added without waiting", free, err)
+	}
+	if got := e.stAliasViewTS(t, owner, key); got.foundByAlias || got.getAliases != 0 {
+		t.Errorf("the owner's reads while held = %+v, want none of the held aliases, and no wait", got)
+	}
+
+	// A value add under one of the aliases being added waits as well: the alias
+	// is no key of any Topic yet, so it must not create a Topic of its own.
+	newValue := stSeedTS(10, 1)
+	rolledBack := e.rolledBackTS()
+	valueWaiter := e.startTS(ctx, owner, testkit.TopicAliasPlatypus, newValue)
+	testkit.WaitTopicCondition(t, "the owner's value add under a held alias polling the held lease", func() (bool, string) {
+		n := e.rolledBackTS()
+		return n > rolledBack, fmt.Sprintf("%d rolled-back attempts recorded, was %d", n, rolledBack)
+	})
+	if valueWaiter.finished() {
+		t.Fatalf("the owner's value add under a held alias returned while the staged alias add was held: (%+v, %v)", valueWaiter.res, valueWaiter.err)
+	}
+
+	rolledBack = e.rolledBackTS()
+	waiter := e.startAliasTS(ctx, owner, key, []string{testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara})
+	testkit.WaitTopicCondition(t, "the owner's alias add polling the held lease", func() (bool, string) {
+		n := e.rolledBackTS()
+		return n > rolledBack, fmt.Sprintf("%d rolled-back attempts recorded, was %d", n, rolledBack)
+	})
+	if waiter.finished() {
+		t.Fatalf("the owner's alias add returned while its staged one was held: (%+v, %v)", waiter.res, waiter.err)
+	}
+	if valueWaiter.finished() {
+		t.Fatalf("the owner's value add under a held alias returned while the staged alias add was held: (%+v, %v)", valueWaiter.res, valueWaiter.err)
+	}
+	if got := len(e.talSnap(t, owner, key).state.Written); got != 1 {
+		t.Errorf("%d keys while held, want the Topic's own alone", got)
+	}
+
+	release()
+	call.wait(t, "the staged alias add")
+	waiter.wait(t, "the waiting alias add")
+	valueWaiter.wait(t, "the waiting value add")
+	if call.err != nil || !call.res.Found || len(call.res.Outcomes) != len(aliases) {
+		t.Fatalf("staged alias add = (%+v, %v), want it found with %d outcomes", call.res, call.err, len(aliases))
+	}
+	if want := []string{core.TopicOutcomeAdded}; valueWaiter.err != nil || valueWaiter.res.Created || !slices.Equal(valueWaiter.res.Outcomes, want) {
+		t.Errorf("waiting value add = (%+v, %v), want an existing Topic and %v: it ran against the published state, the alias being its key", valueWaiter.res, valueWaiter.err, want)
+	}
+	if got := e.usageTO(t, owner).ValuesUsed; got != 3 {
+		t.Errorf("values = %d, want the Topic's two and the Wombat Topic's one: no Topic created for the alias", got)
+	}
+	if got := e.stAliasViewTS(t, owner, key); got.listRows != 2 || !got.foundByAlias {
+		t.Errorf("view after the waiting value add = %+v, want the owner's two Topics and the alias reading the first", got)
+	}
+	byKey, err := e.getPageTS(owner, key, stFullTS())
+	if err != nil || len(byKey.Results) != 2 || byKey.Results[1].Value != string(newValue[0]) {
+		t.Errorf("get by the display key = (%+v, %v), want the seeded value then the one added under the alias", byKey, err)
+	}
+	if want := []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAdded}; waiter.err != nil || !waiter.res.Found || !slices.Equal(waiter.res.Outcomes, want) {
+		t.Errorf("waiting alias add = (%+v, %v), want %v: it ran against the published state", waiter.res, waiter.err, want)
+	}
+	if got, want := len(e.talSnap(t, owner, key).state.Written), 1+len(aliases)+1; got != want {
+		t.Errorf("%d keys, want the Topic's own, the staged aliases and the waiting one: %d", got, want)
+	}
+	e.stAliasConsistentTS(t)
+}
+
+// TestTopicsStagedAliasAdd_HolderThatLosesItsStageFailsDatabaseUnavailable: a
+// staged alias add whose lease expired, was cleared, or was abandoned (by the
+// owner's next write, once expired or recorded more than two periods ahead; or
+// the stage itself) before its publish fails with exactly the tier-2 error and
+// the zero result; none of its keys takes effect (the owner's next write, when
+// it came first, is the only change) and the owner's next alias add runs at
+// once.
+func TestTopicsStagedAliasAdd_HolderThatLosesItsStageFailsDatabaseUnavailable(t *testing.T) {
+	key := testkit.TopicKeyPlaceholder
+	for _, loss := range stLossesTS {
+		t.Run(loss.name, func(t *testing.T) {
+			e, clock := stEnvTS(t, 0)
+			ctx := context.Background()
+			owner := distinctPosterTE(t)
+			e.stAliasWorldTS(t, owner, key, false)
+			before := e.talSnap(t, owner, key)
+			_, call, release := stAliasHeldTS(t, e, ctx, owner, key)
+			loss.cause(t, e, clock, owner)
+
+			wantKeys := before.state.Written
+			if loss.nextWrite {
+				nextCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
+				req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasCapybara)
+				req.Owner, req.OwnerSupplied = owner, true
+				between, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+				cancel()
+				if err != nil || !between.Found || !slices.Equal(between.Outcomes, []string{core.TopicOutcomeAdded}) {
+					t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and add the alias", between, err)
+				}
+				wantKeys = append(slices.Clone(wantKeys), testkit.TopicAliasCapybara)
+			}
+			release()
+			call.wait(t, "the holder")
+			assertAliasErrorTS(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable)
+
+			if testkit.TopicStagedWrite(t, e.fx.h.StateDir) {
+				t.Errorf("a stage is still staging")
+			}
+			if got := e.talSnap(t, owner, key); !slices.Equal(got.state.Written, wantKeys) || !slices.Equal(got.values, before.values) {
+				t.Errorf("%d keys after the loss, want %d: nothing the holder staged", len(got.state.Written), len(wantKeys))
+			}
+			if got := stagesTS(t, e, store.TopicStagePublished); got != 0 {
+				t.Errorf("published stages = %d, want none", got)
+			}
+			nextCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
+			defer cancel()
+			req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasPlatypus)
+			req.Owner, req.OwnerSupplied = owner, true
+			next, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+			if err != nil || !next.Found || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeAdded}) {
+				t.Errorf("the owner's next alias add = (%+v, %v), want it to run at once and add", next, err)
+			}
+			e.stAliasConsistentTS(t)
+		})
+	}
+}
+
+// TestTopicsStagedAliasAdd_CancelledCallAbandonsItsStageAtOnce: a staged alias
+// add cancelled while held before its publish, or in its checks step, returns
+// exactly the tier-2 error, leaves no stage staging and no lease held (the
+// period is the default, so it was released, not expired), changes nothing any
+// read shows, and the owner's next alias add runs at once.
+func TestTopicsStagedAliasAdd_CancelledCallAbandonsItsStageAtOnce(t *testing.T) {
+	key := testkit.TopicKeyPlaceholder
+	for _, where := range []string{"while held", "in the checks step"} {
+		t.Run(where, func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			callCtx, cancelCall := context.WithCancel(context.Background())
+			defer cancelCall()
+			owner := distinctPosterTE(t)
+			e.stAliasWorldTS(t, owner, key, false)
+			before := e.talSnap(t, owner, key)
+			var call *stAliasCallTS
+			if where == "while held" {
+				_, call, _ = stAliasHeldTS(t, e, callCtx, owner, key)
+			} else {
+				entered, _ := stCheckHookTS(t)
+				call = e.startAliasTS(callCtx, owner, key, stAliasHeldItemsTS())
+				waitEnteredTS(t, entered)
+			}
+			abandoned := stagesTS(t, e, store.TopicStageAbandoned)
+
+			cancelCall()
+			call.wait(t, "the cancelled call")
+			assertAliasErrorTS(t, "the cancelled call", call.res, call.err, core.ErrTopicDatabaseUnavailable)
+			e.stAliasNoStageLeftTS(t, "after the cancelled call")
+			if got := stagesTS(t, e, store.TopicStageAbandoned); got != abandoned+1 {
+				t.Errorf("abandoned stages = %d, want %d", got, abandoned+1)
+			}
+			e.talWantUnchanged(t, "a cancelled staged alias add", before, owner, key)
+			nextCtx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
+			defer cancel()
+			req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasPlatypus)
+			req.Owner, req.OwnerSupplied = owner, true
+			next, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+			if err != nil || !next.Found || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeAdded}) {
+				t.Errorf("the owner's next alias add = (%+v, %v), want it to run at once and add", next, err)
+			}
+		})
+	}
+}
+
+// TestTopicsStagedAliasAdd_HolderRenewsThroughALongHold: with a short lease
+// period, a staged alias add held past the lease's first expiry, in its checks
+// step or before its publish, still holds an unexpired lease (renewed) with
+// its stage staging and none of its keys visible, and once released it
+// succeeds with every key visible.
+func TestTopicsStagedAliasAdd_HolderRenewsThroughALongHold(t *testing.T) {
+	const period = testkit.TopicStoreShortLeasePeriod
+	key := testkit.TopicKeyPlaceholder
+	for _, where := range []string{"while held", "in the checks step"} {
+		t.Run(where, func(t *testing.T) {
+			e, _ := stEnvTS(t, period)
+			ctx := context.Background()
+			owner := distinctPosterTE(t)
+			e.stAliasWorldTS(t, owner, key, false)
+			before := e.talSnap(t, owner, key)
+			var aliases []string
+			var call *stAliasCallTS
+			var release func()
+			if where == "while held" {
+				aliases, call, release = stAliasHeldTS(t, e, ctx, owner, key)
+			} else {
+				var entered <-chan struct{}
+				entered, release = stCheckHookTS(t)
+				aliases = stAliasHeldItemsTS()
+				call = e.startAliasTS(ctx, owner, key, aliases)
+				waitEnteredTS(t, entered)
+			}
+
+			// The lease was taken before this point, so it expires no later than
+			// one period from now unless renewed.
+			firstExpiryBound := time.Now().Add(period)
+			testkit.WaitTopicCondition(t, "the wall clock past the lease's first expiry", func() (bool, string) {
+				return time.Now().After(firstExpiryBound), "not yet"
+			})
+			if call.finished() {
+				t.Fatalf("the call returned while held: (%+v, %v)", call.res, call.err)
+			}
+			if !testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), period) {
+				t.Errorf("the lease expired during the hold, past its first expiry")
+			}
+			if !testkit.TopicStagedWrite(t, e.fx.h.StateDir) {
+				t.Errorf("the stage is not staging during the hold")
+			}
+			e.talWantUnchanged(t, "a held staged alias add", before, owner, key)
+
+			release()
+			call.wait(t, "the alias add")
+			if call.err != nil || !call.res.Found || len(call.res.Outcomes) != len(aliases) || slices.Contains(call.res.Outcomes, core.TopicOutcomeAlreadyKey) {
+				t.Fatalf("alias add after a long hold = (%+v, %v), want every alias added", call.res, call.err)
+			}
+			if got := e.talSnap(t, owner, key).state.Written; !slices.Equal(got, slices.Concat(before.state.Written, aliases)) {
+				t.Errorf("%d keys after the publish, want the Topic's and the %d aliases in order", len(got), len(aliases))
+			}
+			if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), period) {
+				t.Errorf("a stage or lease remains after the publish")
+			}
+		})
+	}
+}
+
+// TestTopicsStagedAliasAdd_TheFullKeySetAtTheBound: a Topic seeded with only
+// its display key reaches the full key set of 2,668 keys
+// (testkit.TopicAliasFullSetOf), the edge of the embedding bound, through one
+// staged alias add of all the set's 2,667 aliases, and holds every key in order
+// with its document; with the display key and the first batch of aliases
+// seeded, one more key than the set is refused with the bound's error, computed
+// over the whole set, through a staged call as well, and changes nothing. Both
+// forms.
+func TestTopicsStagedAliasAdd_TheFullKeySetAtTheBound(t *testing.T) {
+	set := testkit.TopicAliasFullSetOf()
+	seeded := len(set.Batches[0])
+	rest := set.Aliases[seeded:]
+	if len(set.Aliases) <= testkit.TopicAliasAtThreshold || len(rest) <= testkit.TopicAliasAtThreshold {
+		t.Fatalf("premise: %d aliases, %d after the seeded batch, are no staged call", len(set.Aliases), len(rest))
+	}
+	for _, f := range talFormsTO {
+		t.Run(f.name+"/the last key to fit", func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			owner := distinctPosterTE(t)
+			e.rmSeedTO(t, owner, set.Display, set.Value)
+			res, err := e.talAddCall(f, owner, set.Display, set.Aliases)
+			if err != nil || !res.Found || !slices.Equal(res.Outcomes, slices.Repeat([]string{core.TopicOutcomeAdded}, len(set.Aliases))) {
+				t.Fatalf("alias add of %d keys to the bound = (found %v, %d outcomes, %v), want every key added", len(set.Aliases), res.Found, len(res.Outcomes), err)
+			}
+			state := testkit.ReadTopicKeyState(t, e.fx.h.Store, owner, set.Display)
+			if !slices.Equal(state.Written, set.Keys) || state.Document != strings.Join(set.Keys, "\n") {
+				t.Errorf("the Topic holds %d keys, want the set's %d in order with their document", len(state.Written), len(set.Keys))
+			}
+			e.stAliasConsistentTS(t)
+		})
+		t.Run(f.name+"/one key past it", func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			owner := distinctPosterTE(t)
+			e.rmSeedTO(t, owner, set.Display, set.Value)
+			e.talAdded(t, f, owner, set.Display, set.Batches[0]...)
+			before := e.talSnap(t, owner, set.Display)
+			res, err := e.talAddCall(f, owner, set.Display, append(slices.Clone(rest), set.Extra))
+			assertAliasErrorTS(t, "an alias add past the bound", res, err, core.TopicAliasesBoundError(set.OverSize))
+			e.talWantUnchanged(t, "an alias add past the bound", before, owner, set.Display)
+			e.stAliasNoStageLeftTS(t, "after the refusal")
 		})
 	}
 }

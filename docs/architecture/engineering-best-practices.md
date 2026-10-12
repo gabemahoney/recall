@@ -335,7 +335,7 @@ actionable.
   per-probe deadline and recover for themselves. A recovered panic, a failed
   read and an overrun all omit the block and never fail the status. See
   [topics.md §18](topics.md#18-status-figures).
-- A staged Topic add's lease-renewal routine (`internal/core/topics_staged.go`)
+- A staged Topic write's lease-renewal routine (`internal/core/topics_staged.go`)
   is such a goroutine and recovers for itself. A recovered panic is not logged
   and its value is dropped (SR-13.2); the routine cancels the call's context,
   and the call fails with the tier-2 database-unavailable error and abandons
@@ -850,8 +850,8 @@ figure.
   remove compares in memory ([topics.md §22](topics.md#22-keys-aliases-and-key-versions)).
   Flag a key read that scans the owner's keys, and any key write
   outside `internal/store/topic_keys.go` (test-only seeding aside): every key
-  row, key document and key version has one writer, the staged add's and lease
-  abandonment's included.
+  row, key document and key version has one writer, the staged add's, the staged
+  alias add's (its publish calls the helpers) and lease abandonment's included.
 - **Owner scoping is part of each statement,** never a filter applied after
   the read. The exceptions are admin's cross-owner reads: the owners read,
   and the status totals, which name no owner
@@ -922,6 +922,11 @@ contents [§13](topics.md#13-the-row-budget).
 - **Results do not depend on the threshold.** The staged flow reuses the
   visible commit's check function, so results, positions and errors match
   across it. A test of a new add check covers both sides.
+- **An alias add stages nothing.** Its staged form (`StagedTopicAliasAdd`) takes
+  the lease, reads in snapshots within the read bounds and writes only at its
+  publish; the three staged kinds share `runTopicStaged`, so a new staged kind
+  supplies steps and does not copy the flow. Flag a staged alias-add step that
+  writes before the publish or a snapshot that passes a read bound.
 - **A Topic write tool is tied to its request and never retried by the
   bridge.** Every Topic write tool is in `topicWriteToolNames`
   (`internal/mcp/requestend.go`, which `mcp.IsTopicWriteTool` reads), so serve
@@ -936,8 +941,8 @@ contents [§13](topics.md#13-the-row-budget).
   [setup.md](../operator/setup.md#test-seams)). The flow's design, including
   who renews, when the lease is released and what a killed process leaves, is
   [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease); the doc
-  comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`
-  and `internal/store/topic_lease.go` hold the code-level facts.
+  comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`,
+  `internal/store/topic_keys_staged.go` and `internal/store/topic_lease.go` hold the code-level facts.
 
 ### vec0 deletes
 

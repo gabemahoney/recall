@@ -55,10 +55,11 @@ package store
 // live value within TopicValueReadBound index entries. An alias add naming
 // more distinct folded keys than that, or whose largest-live-value read would
 // pass the bound, changes nothing and returns ErrTopicMustStage: the one
-// signal of the alias add's staged path (core's single routing point). Alias
-// remove compares its named keys with the Topic's key rows in memory, so it
-// never stages. Errors wrap the database's error with a fixed prefix and
-// never hold a key or owner byte.
+// signal of the alias add's staged path (core's single routing point; the
+// staged alias add itself is in topic_keys_staged.go). Alias remove compares
+// its named keys with the Topic's key rows in memory, so it never stages.
+// Errors wrap the database's error with a fixed prefix and never hold a key or
+// owner byte.
 
 import (
 	"context"

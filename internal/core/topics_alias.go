@@ -80,10 +80,16 @@ package core
 // An alias add naming more than store.TopicInlineAliasKeys (1,000) distinct
 // folded keys, and one whose single commit reports store.ErrTopicMustStage (its
 // reads would pass a read bound), is a staged write that stages nothing
-// (SR-8.2). topicAliasAddStaged is the one place both are routed. Until the
-// staged alias add exists it returns an internal error, errTopicAliasAddStaged,
-// which has no catalogue text and is not reachable from any surface. Alias
-// remove is always one commit and never stages.
+// (SR-8.2). topicAliasAdd is the one place both are routed, to
+// topicAliasAddStaged (topics_staged.go): the shared staged-write flow over the
+// store's StagedTopicAliasAdd, which takes the owner's lease first (so a
+// not-found call naming more than 1,000 distinct keys briefly holds it and may
+// create an empty owner record, which SR-7.1 allows), then reads in snapshots
+// what the visible commit reads, makes the same checks through
+// checkTopicAliasAdd, holds for the pause seam and publishes the key rows, the
+// key document and the key version in one transaction. Results, outcomes,
+// positions, errors and their order are identical to the single commit's.
+// Alias remove is always one commit and never stages.
 //
 // While another write of the owner holds its write lease, both operations wait
 // for it (store.RetryTopicWrite, inside the store calls).
@@ -168,10 +174,6 @@ type TopicAliasRemoveResult struct {
 }
 
 func (TopicAliasRemoveResult) isTopicResult() {}
-
-// errTopicAliasAddStaged is what the staged alias add's routing point returns
-// until the staged path exists: an internal error with no catalogue text.
-var errTopicAliasAddStaged = errors.New("staged alias add is not available")
 
 // TopicAliasAdd is the alias add operation over the open store s, the form
 // serve's closure calls (see the file comment).
@@ -362,15 +364,6 @@ func topicAliasAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending
 		return TopicAliasAddResult{Outcomes: []string{}}, nil
 	}
 	return TopicAliasAddResult{Found: true, Outcomes: items.addOutcomes(res.Class)}, nil
-}
-
-// topicAliasAddStaged is the one routing point of the alias add's staged
-// path: both an alias add naming more than store.TopicInlineAliasKeys distinct
-// folded keys and one whose commit would pass a read bound arrive here. The
-// staged alias add does not exist yet, so it returns an internal error that no
-// surface can reach and that holds no catalogue text.
-func topicAliasAddStaged(_ context.Context, _ *store.Store, _ topicConfig, _ string, _ topickey.Key, _ topicAliasItems) (TopicAliasAddResult, error) {
-	return TopicAliasAddResult{}, errTopicAliasAddStaged
 }
 
 // storeAliasKeys is the distinct aliases in the store's form.

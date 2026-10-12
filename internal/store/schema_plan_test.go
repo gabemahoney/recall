@@ -733,6 +733,13 @@ var topicStorePlanCases = []topicPlanCase{
 	// insert reads no Topic table, so it has no plan case.
 	{"alias: the largest live value of a Topic, bounded", "Epic 10", largestLiveValueSQL,
 		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}, ordered: true}},
+	// The staged alias add's continuation of that walk (Epic 4 Part 10): the
+	// rest of the cursor's own length, then the shorter lengths, each one
+	// in-order range of the same index with no sort.
+	{"staged alias add: the rest of the cursor's length in the largest-value walk", "Epic 4", largestLiveSameLengthSQL,
+		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=? AND byte_length=? AND rowid<?)"}, ordered: true}},
+	{"staged alias add: the shorter lengths in the largest-value walk", "Epic 4", largestLiveShorterSQL,
+		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=? AND byte_length<?)"}, ordered: true}},
 	{"alias: a Topic's key rows in key order", "Epic 10", readTopicKeyRowsSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}, ordered: true}},
 	{"alias add: the Topics of a set of folded keys", "Epic 10", lookupTopicKeysByFoldedSQL,
