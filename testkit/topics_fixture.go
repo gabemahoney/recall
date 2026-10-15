@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -1430,4 +1431,24 @@ func TopicSearchAllHits() []TopicSearchHit {
 		}
 	}
 	return out
+}
+
+// Smallest populations that exercise vector-space reclamation. The removal
+// stride keeps one value in four, leaving every older chunk nonempty.
+const (
+	TopicVectorSpaceJustOverChunk = store.TopicChunkSlots + 1
+	TopicVectorSpaceRemovalStride = 4
+	TopicVectorSpaceSeveralChunks = (TopicVectorSpaceRemovalStride-1)*store.TopicChunkSlots + 1
+	TopicVectorSpaceReembedRounds = TopicVectorSpaceRemovalStride
+)
+
+// TopicVectorSpaceRemoveIndex removes three in every four values.
+func TopicVectorSpaceRemoveIndex(index int) bool { return index%TopicVectorSpaceRemovalStride != 0 }
+
+// TopicVectorSpaceMessage is a canonical message placeholder for proving
+// Topic reclamation leaves independently churned message vectors untouched.
+func TopicVectorSpaceMessage(index int) coretype.Item {
+	return coretype.Item{Source: JSONLInstance, Scope: JSONLChannelOne,
+		ExternalID: JSONLScratchMessageID(index + 1), Timestamp: TopicStoreClockBase,
+		Author: JSONLBotOne, Text: "Example vector-space message " + strconv.Itoa(index)}
 }

@@ -1588,6 +1588,22 @@ repeat them.
   `CheckTopicTxSpacing` to the records itself. The record's contents and the
   file seam are in the doc comments of `internal/store/topic_txrecord.go`
   and in [setup.md](../operator/setup.md#test-seams).
+- **Chunk deletion and compaction use the shared transaction checks.**
+  `CheckTopicTxChunkRules` requires recorded chunk facts, at most one deleted
+  chunk per transaction, no valid slots and a source other than the partition's
+  newest chunk. `CheckTopicTxCompaction` requires partition facts for a batch
+  that changes data and tests the strict threshold through
+  `store.TopicPartitionOverCompactionThreshold`, using the shared factor and
+  allowance. `CheckTopicTxInlineLimit` checks compaction against the independent
+  `store.TopicCompactionBatchLimit` (64), rather than the visible-commit limit.
+  These checks already belong to `RecordTopicTx`'s limit checks; retain the
+  normal row-budget, vector-cap and point-delete checks too.
+- **Dependency pins name the dependency and the required rework on failure.**
+  Follow `TestVec0RowidsShadowTableMirrorsRowKeys` in
+  `internal/store/vec_test.go`. The `TestTopicVectorSpaceLayout_*` pins there name
+  sqlite-vec v0.1.6 and require reworking Topic vector-space reclamation and
+  backup advice when the layout changes. Run them through `store.Open` with
+  the shipped SQLite WASM bundle so they verify the runtime the service uses.
 - **Batch-spacing tests never sleep for real.** Install a fake `Clock` with
   `SetClock` and replace the store's sleep seam beside it (`SetSleep`, in the shim
   `internal/store/export_test.go`), so the test steps time and reads the
@@ -1632,6 +1648,27 @@ repeat them.
   `ReleaseTopicCleanupHold` lets the batches run. The sweep is never held. The
   seam is in the [setup.md seam list](../operator/setup.md#test-seams); the
   design is [topics.md §20](../architecture/topics.md#20-clean-up-and-the-expired-lease-sweep).
+- **Vector-space tests read chunk metadata through `testkit/topic_state.go`.**
+  `TopicVectorPartitions(tb, stateDir, owner)` returns partition counts and
+  chunk facts; `TopicVectorSpaceOutstanding(tb, stateDir, owner)` reports an
+  empty older chunk or an over-threshold partition. An empty owner selects all
+  partitions. Both use the store's existing-database read-only snapshot,
+  create or migrate nothing, return zero state for a missing or pre-Topics
+  database, and read no vector blobs or value rows. They return no owner,
+  key, value or cursor text. `CheckTopicChunkBound(partitions, emptyModels...)`
+  uses `store.TopicPartitionWithinChunkBound` for the shared exact chunk bound;
+  each named empty model must retain exactly one chunk and no valid vectors.
+  Poll observable state under a deadline with `WaitTopicCondition`, never
+  sleep for a fixed time. Store tests drive the discovery and batch APIs
+  directly with the fake clock and sleep seam; vector-space work has its own
+  outstanding read, separate from `TopicCleanupOutstanding` and
+  `WaitTopicCleanupDone`.
+- **Vector-space populations come from `testkit/topics_fixture.go`.** Use
+  `TopicVectorSpaceJustOverChunk` and `TopicVectorSpaceSeveralChunks` for the
+  partition sizes, `TopicVectorSpaceRemovalStride` and
+  `TopicVectorSpaceReembedRounds` for churn, and `TopicVectorSpaceRemoveIndex`
+  for the predicate that removes three values in every four. Derive test
+  populations from these names, never duplicate their sizes or arithmetic.
 - **Staged-add inputs are named counts.** `TopicStoreAtThreshold`,
   `TopicStoreOverThreshold`, `TopicStoreBulkValues` and
   `TopicStoreRepeatedItems` (`testkit/topics_fixture.go`) give the add sizes

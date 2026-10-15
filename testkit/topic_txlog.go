@@ -254,15 +254,20 @@ func CheckTopicTxVectorCap(rec store.TopicTxStats) error {
 	return nil
 }
 
-// CheckTopicTxInlineLimit fails a committed visible commit or compaction
-// batch whose deletes removed more than store.TopicInlineVectorLimit vectors.
+// CheckTopicTxInlineLimit checks visible commits against
+// store.TopicInlineVectorLimit and compaction batches against their independent
+// store.TopicCompactionBatchLimit.
 func CheckTopicTxInlineLimit(rec store.TopicTxStats) error {
 	if !rec.Committed || !(rec.VisibleCommit || rec.Kind == store.TopicTxCompaction) {
 		return nil
 	}
-	if rec.VectorsRemoved > store.TopicInlineVectorLimit {
+	limit := int64(store.TopicInlineVectorLimit)
+	if rec.Kind == store.TopicTxCompaction {
+		limit = store.TopicCompactionBatchLimit
+	}
+	if rec.VectorsRemoved > limit {
 		return violate(TopicRuleInlineLimit, "%d vectors removed in a %s, limit %d",
-			rec.VectorsRemoved, rec.Kind, store.TopicInlineVectorLimit)
+			rec.VectorsRemoved, rec.Kind, limit)
 	}
 	return nil
 }
@@ -313,10 +318,9 @@ func CheckTopicTxCompaction(rec store.TopicTxStats) error {
 		}
 		return nil
 	}
-	threshold := store.TopicCompactionFactor*float64(c.PartitionValidVectors) + store.TopicCompactionAllowance
-	if float64(c.PartitionSlots) <= threshold {
-		return violate(TopicRuleCompaction, "partition of %d slots and %d valid vectors is not over the threshold %.1f",
-			c.PartitionSlots, c.PartitionValidVectors, threshold)
+	if !store.TopicPartitionOverCompactionThreshold(c.PartitionSlots, c.PartitionValidVectors) {
+		return violate(TopicRuleCompaction, "partition of %d slots and %d valid vectors is not over the compaction threshold",
+			c.PartitionSlots, c.PartitionValidVectors)
 	}
 	return nil
 }

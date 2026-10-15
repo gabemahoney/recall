@@ -1205,3 +1205,59 @@ func TestTopicPlan_AdminReembedPhaseCountsFromIndexes(t *testing.T) {
 		t.Fatalf("owners covering scan changed; revisit allowance: %v", plan)
 	}
 }
+
+// Vector-space plans use the same statements as production, including the
+// batch-only guard/deletes and shared owner/spacing/vector constants. Only the
+// three chunk-record scans are accepted exceptions; blob and mapping accesses
+// must remain indexed points, with blobs using their real row id.
+func TestTopicPlan_VectorSpaceProductionStatements(t *testing.T) {
+	t.Parallel()
+	db := cs015SeededStore(t)
+	statements := topicVectorSpaceStatements()
+	_, chunks, rowids, blobs := topicVectorShadowTables()
+	point := topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}
+	chunkScan := []string{"SCAN " + chunks}
+	for _, tc := range []struct {
+		name, sql string
+		want      topicPlanWant
+		exact     []string
+		vecDelete bool
+	}{
+		{name: "partition anchor", sql: statements.anchor, want: point},
+		{name: "accepted per-partition chunk-record scan", sql: statements.partitionChunks, exact: chunkScan},
+		{name: "accepted owner-restricted chunk-record scan", sql: statements.ownerChunks, exact: chunkScan},
+		{name: "accepted discovery chunk-record scan", sql: statements.allChunks, exact: chunkScan},
+		{name: "table-highest guard", sql: statements.highestChunk, exact: []string{"SEARCH " + chunks}},
+		{name: "source slot row ids", sql: statements.sourceRowids, want: point},
+		{name: "real blob row id", sql: statements.sourceBlob, want: point},
+		{name: "source key mapping", sql: statements.sourceMapping, want: point},
+		{name: "optional owner lookup", sql: lookupTopicOwnerSQL, want: topicPlanWant{uses: []string{"sqlite_autoindex_topic_owners_1 (owner=?)"}}},
+		{name: "spacing singleton read", sql: readBatchSpacingSQL, want: point},
+		{name: "spacing singleton update", sql: writeBatchSpacingSQL, want: point},
+		{name: "chunk row deletion", sql: statements.deleteChunk, want: point},
+		{name: "real blob row deletion", sql: statements.deleteBlob, want: point},
+		{name: "reused vector point delete", sql: deleteTopicVectorSQL, vecDelete: true},
+		{name: "reused vector insert", sql: insertTopicVectorSQL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertTopicPlan(t, db, tc.name, tc.sql, tc.want)
+			plan := topicPlan(t, db, tc.sql)
+			if tc.exact != nil {
+				if !slices.Equal(plan, tc.exact) {
+					t.Fatalf("chunk metadata exception or rowid min/max optimization changed: got %v, want %v", plan, tc.exact)
+				}
+				return
+			}
+			for _, line := range plan {
+				for _, table := range []string{rowids, blobs, chunks} {
+					if strings.HasPrefix(line, "SCAN "+table) {
+						t.Fatalf("%s must not scan shadow table: %v", tc.name, plan)
+					}
+				}
+			}
+			if tc.vecDelete && (len(plan) != 1 || !strings.HasPrefix(plan[0], "SCAN topic_vectors VIRTUAL TABLE INDEX 1:")) {
+				t.Fatalf("compaction delete lost vec0 point form: %v", plan)
+			}
+		})
+	}
+}

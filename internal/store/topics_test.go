@@ -67,6 +67,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9797,4 +9798,682 @@ func TestTopicStatus_ReembedPhasePartition(t *testing.T) {
 		t.Fatalf("phase end changed remaining failures %+v", got)
 	}
 	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+// ---------------------------------------------------------------------
+// Vector-space batches and churn (SR-8.4). Raw dependency layout/copy pins
+// are in vec_test.go; background scheduling belongs to the worker tests.
+// ---------------------------------------------------------------------
+
+func tpvSnapshot(t *testing.T, s *store.Store, query string, args ...any) []byte {
+	t.Helper()
+	rows, err := s.DB().Query(query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all [][]any
+	for rows.Next() {
+		values := make([]any, len(columns))
+		ptrs := make([]any, len(columns))
+		for i := range values {
+			ptrs[i] = &values[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, values)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func tpvVectors(t *testing.T, s *store.Store) []byte {
+	t.Helper()
+	return tpvSnapshot(t, s, `SELECT vector_key,owner,model_id,embedding FROM topic_vectors ORDER BY vector_key`)
+}
+
+func tpvSeed(t *testing.T, s *store.Store, owner, model string, nums []int64, replace bool) {
+	t.Helper()
+	var err error
+	if replace {
+		_, err = s.TestOnlyReseedTopicVectors(context.Background(), tpVectorSeed(owner, model, nums, tpVectorOf))
+	} else {
+		_, err = s.TestOnlySeedTopicVectors(context.Background(), tpVectorSeed(owner, model, nums, tpVectorOf))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func tpvDeleteVectors(t *testing.T, s *store.Store, nums []int64, model string) {
+	t.Helper()
+	for len(nums) > 0 {
+		n := min(len(nums), store.TopicVectorCap)
+		if _, _, err := tpDelete(t, s, tpKeys(nums[:n], model)); err != nil {
+			t.Fatal(err)
+		}
+		nums = nums[n:]
+	}
+}
+
+// tpvDrain's bound follows the original slots, move ceiling and chunks.
+// Rediscovery after every batch exercises the public snapshot/batch contract.
+func tpvDrain(t *testing.T, s *store.Store, dir string, after func(store.TopicVectorSpaceCandidate, store.TopicVectorSpaceResult)) {
+	t.Helper()
+	ctx := context.Background()
+	initial := testkit.TopicVectorPartitions(t, dir, "")
+	bound := 1
+	for _, p := range initial {
+		bound += int((p.Slots/store.TopicCompactionBatchLimit + p.Chunks + 1) * (p.Chunks + 1))
+	}
+	for range bound {
+		candidates, err := s.DiscoverTopicVectorSpace(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(candidates) == 0 {
+			if testkit.TopicVectorSpaceOutstanding(t, dir, "") {
+				t.Fatalf("discovery missed work: %+v", testkit.TopicVectorPartitions(t, dir, ""))
+			}
+			if err := testkit.CheckTopicChunkBound(testkit.TopicVectorPartitions(t, dir, "")); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		c := candidates[0]
+		newest := tpInt(t, s.DB(), `SELECT max(chunk_id) FROM topic_vectors_chunks WHERE partition00 IS (SELECT partition00 FROM topic_vectors_chunks WHERE chunk_id=?) AND partition01 IS (SELECT partition01 FROM topic_vectors_chunks WHERE chunk_id=?)`, c.ChunkID, c.ChunkID)
+		var before store.TopicVectorPartitionState
+		for _, p := range testkit.TopicVectorPartitions(t, dir, "") {
+			if p.NewestChunkID == newest {
+				before = p
+			}
+		}
+		var r store.TopicVectorSpaceResult
+		if c.Kind == store.TopicTxChunkDeletion {
+			r, err = s.RunTopicChunkDeletion(ctx, c)
+		} else {
+			r, err = s.RunTopicCompactionBatch(ctx, c)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Outcome != store.TopicVectorSpaceApplied || !r.Stats.Committed {
+			t.Fatalf("fresh candidate not applied: %+v %+v", c, r)
+		}
+		if c.Kind == store.TopicTxChunkDeletion {
+			if len(r.Stats.ChunkDeletes) != 1 || r.Stats.BudgetRows() != 2 || r.Stats.Rows(store.TopicTableVectors) != 2 {
+				t.Fatalf("chunk deletion must count its two shadow rows: %+v", r)
+			}
+			f := r.Stats.ChunkDeletes[0]
+			if f.ChunkID != c.ChunkID || f.ValidSlots != 0 || f.NewestChunkID == f.ChunkID || f.NewestChunkID != before.NewestChunkID {
+				t.Fatalf("incorrect deletion facts: %+v", f)
+			}
+		} else {
+			if r.Moved <= 0 || r.Moved > store.TopicCompactionBatchLimit || r.Stats.VectorsRemoved != r.Moved || r.Stats.BudgetRows() != 2*r.Moved || r.Stats.Compaction == nil {
+				t.Fatalf("bounded point rewrites: %+v", r)
+			}
+			if r.Stats.Compaction.PartitionSlots != before.Slots || r.Stats.Compaction.PartitionValidVectors != before.ValidVectors {
+				t.Fatalf("record facts differ from transaction's unchanged input state: record=%+v partition=%+v", r.Stats.Compaction, before)
+			}
+			for _, st := range r.Stats.Statements {
+				if st.Table == store.TopicTableVectors && !((st.Kind == store.TopicStmtDelete && st.Form == store.TopicVectorPointDelete) || (st.Kind == store.TopicStmtInsert && st.Form == store.TopicVectorInsert)) {
+					t.Fatalf("compaction used nonpoint vector form: %+v", st)
+				}
+			}
+		}
+		if after != nil {
+			after(c, r)
+		}
+	}
+	t.Fatalf("vector-space driver exceeded %d batches: initial=%+v final=%+v", bound, initial, testkit.TopicVectorPartitions(t, dir, ""))
+}
+
+func tpvRowCleanup(t *testing.T, s *store.Store, count int) {
+	t.Helper()
+	for range count + 1 {
+		_, _, found := tcuStep(t, s)
+		if !found {
+			return
+		}
+	}
+	t.Fatal("row cleanup exceeded population-derived bound")
+}
+
+func tpvRemoveThreeInFour(t *testing.T, s *store.Store, key store.TopicSeedKey, count int) {
+	t.Helper()
+	var remove [][]byte
+	for i, v := range testkit.TopicStoreValues(count, testkit.TopicStoreValueMinSize) {
+		if testkit.TopicVectorSpaceRemoveIndex(i) {
+			remove = append(remove, v)
+		}
+	}
+	r, _ := tsrReady(t, s, key, remove)
+	if _, err := r.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tpvRowCleanup(t, s, count)
+}
+
+func TestTopicVectorSpace_CompactionRemovalPreservesEveryBatch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, rec, _ := tpTimedIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	teModel(t, s, model)
+	count := testkit.TopicVectorSpaceSeveralChunks
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, count)
+	tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, false)
+	companion := tpDistinct(t, s, tpOwnerA, tpKeyTwo, testkit.TopicSemanticShallowDepth)
+	tpvSeed(t, s, tpOwnerA, model, companion.ValueNumbers, false)
+	other := tpDistinct(t, s, tpOwnerB, tpKeyOne, testkit.TopicSemanticShallowDepth)
+	tpvSeed(t, s, tpOwnerB, model, other.ValueNumbers, false)
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerB, testkit.UpgradeFakeModelIDBeta, other.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	tpvRemoveThreeInFour(t, s, tpKeyOne, count)
+	before := testkit.TopicVectorPartitions(t, dir, tpOwnerA)
+	if len(before) != 1 || !before[0].OverThreshold {
+		t.Fatalf("removal fixture not over threshold: %+v", before)
+	}
+	survivors := append([]int64{}, companion.ValueNumbers...)
+	for i, n := range seed.ValueNumbers {
+		if !testkit.TopicVectorSpaceRemoveIndex(i) {
+			survivors = append(survivors, n)
+		}
+	}
+	vectors := tpvVectors(t, s)
+	values := tpvSnapshot(t, s, `SELECT * FROM topic_values ORDER BY value_number`)
+	partition := tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, tpVectorOf(seed.ValueNumbers[0]), testkit.TopicSemanticShallowDepth)
+	within := tpKNN(t, s, tpOwnerA, tpKeyOne, tpVectorOf(seed.ValueNumbers[0]), testkit.TopicSemanticShallowDepth)
+	crossIN := tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, tpVectorOf(seed.ValueNumbers[0]), testkit.TopicSemanticVecStatementLimit+1)
+	if partition.Form != store.TopicKNNPartitionOnly || within.Form != store.TopicKNNInSet || crossIN.Form != store.TopicKNNInSet || len(crossIN.Hits) != len(survivors) || len(partition.Hits) == 0 || len(within.Hits) == 0 {
+		t.Fatalf("both KNN forms must be nonvacuous: %+v %+v", partition, within)
+	}
+	batches, moves, deletions := 0, int64(0), 0
+	tpvDrain(t, s, dir, func(c store.TopicVectorSpaceCandidate, r store.TopicVectorSpaceResult) {
+		batches++
+		moves += r.Moved
+		if c.Kind == store.TopicTxChunkDeletion {
+			deletions++
+		}
+		if !bytes.Equal(vectors, tpvVectors(t, s)) || !bytes.Equal(values, tpvSnapshot(t, s, `SELECT * FROM topic_values ORDER BY value_number`)) {
+			t.Fatalf("batch %d changed vector bytes/key/partition or value records", batches)
+		}
+		if !reflect.DeepEqual(partition, tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, tpVectorOf(seed.ValueNumbers[0]), testkit.TopicSemanticShallowDepth)) || !reflect.DeepEqual(within, tpKNN(t, s, tpOwnerA, tpKeyOne, tpVectorOf(seed.ValueNumbers[0]), testkit.TopicSemanticShallowDepth)) || !reflect.DeepEqual(crossIN, tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, tpVectorOf(seed.ValueNumbers[0]), testkit.TopicSemanticVecStatementLimit+1)) {
+			t.Fatalf("batch %d changed partition/IN-set/within-Topic KNN or distances", batches)
+		}
+		if r.Stats.Compaction != nil {
+			facts := r.Stats.Compaction
+			if facts.PartitionValidVectors != before[0].ValidVectors || facts.SourceChunkID != r.SourceChunkID || !store.TopicPartitionOverCompactionThreshold(facts.PartitionSlots, facts.PartitionValidVectors) {
+				t.Fatalf("wrong transaction-local compaction facts: %+v", facts)
+			}
+		}
+	})
+	if moves == 0 || deletions == 0 {
+		t.Fatalf("vacuous compaction moves=%d deletions=%d", moves, deletions)
+	}
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+func TestTopicVectorSpace_ReembedsAndFreedPageReuse(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, rec, _ := tpTimedIn(t, dir)
+	model := testkit.UpgradeFakeModelIDAlpha
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicVectorSpaceJustOverChunk)
+	tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, false)
+	var priorPages, priorFreed int64
+	for round := range testkit.TopicVectorSpaceReembedRounds {
+		tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, true)
+		if round > 0 && (tpInt(t, s.DB(), `PRAGMA page_count`) != priorPages || tpInt(t, s.DB(), `PRAGMA freelist_count`) >= priorFreed) {
+			t.Fatalf("reembed %d failed to reuse freed pages at unchanged page count", round+1)
+		}
+		parts := testkit.TopicVectorPartitions(t, dir, tpOwnerA)
+		if len(parts) != 1 || store.TopicPartitionWithinChunkBound(parts[0].Chunks, parts[0].ValidVectors) {
+			t.Fatalf("reembed %d failed over-bound premise: %+v", round+1, parts)
+		}
+		vectors := tpvVectors(t, s)
+		pages := tpInt(t, s.DB(), `PRAGMA page_count`)
+		free := tpInt(t, s.DB(), `PRAGMA freelist_count`)
+		pageSize := tpInt(t, s.DB(), `PRAGMA page_size`)
+		info, err := os.Stat(s.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tpvDrain(t, s, dir, nil)
+		if !bytes.Equal(vectors, tpvVectors(t, s)) {
+			t.Fatalf("reembed %d changed surviving bytes", round+1)
+		}
+		freed := tpInt(t, s.DB(), `PRAGMA freelist_count`)
+		chunkPages := int64(store.TopicChunkSlots*store.EmbeddingDim*4) / pageSize
+		if freed-free < chunkPages {
+			t.Fatalf("reembed %d freelist rose %d pages, want at least chunk pages %d", round+1, freed-free, chunkPages)
+		}
+		if tpInt(t, s.DB(), `PRAGMA page_count`) != pages {
+			t.Fatal("chunk deletion changed page count")
+		}
+		after, err := os.Stat(s.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Size() < info.Size() {
+			t.Fatal("cleanup shrank database without VACUUM")
+		}
+		priorPages, priorFreed = pages, freed
+	}
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+func TestTopicVectorSpace_EmptyOwnerAndObsoleteModel(t *testing.T) {
+	for _, scenario := range []string{"owner", "model"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			s, rec, _ := tpTimedIn(t, dir)
+			ctx := context.Background()
+			old, current := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+			teModel(t, s, old)
+			seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicVectorSpaceJustOverChunk)
+			tpvSeed(t, s, tpOwnerA, old, seed.ValueNumbers, false)
+			other := tpDistinct(t, s, tpOwnerB, tpKeyOne, testkit.TopicSemanticShallowDepth)
+			tpvSeed(t, s, tpOwnerB, current, other.ValueNumbers, false)
+			if scenario == "owner" {
+				trmDelete(t, s, tpOwnerA, tpKeyOne)
+				tpvRowCleanup(t, s, len(seed.ValueNumbers))
+			} else {
+				teModel(t, s, current)
+				tpvSeed(t, s, tpOwnerA, current, seed.ValueNumbers, false)
+				for range len(seed.ValueNumbers) + 1 {
+					r, err := s.RunTopicVectorDeletionBatch(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !r.DidWork || r.Ended {
+						break
+					}
+				}
+				if n := testkit.TopicVectorCount(t, dir, old); n != 0 {
+					t.Fatalf("obsolete deletion pass left %d vectors", n)
+				}
+			}
+			vectors := tpvVectors(t, s)
+			protectedCurrent := slices.DeleteFunc(testkit.TopicVectorPartitions(t, dir, tpOwnerA), func(p store.TopicVectorPartitionState) bool { return p.Model != current })
+			protected := testkit.TopicVectorPartitions(t, dir, tpOwnerB)
+			tpvDrain(t, s, dir, nil)
+			if !bytes.Equal(vectors, tpvVectors(t, s)) || !reflect.DeepEqual(protected, testkit.TopicVectorPartitions(t, dir, tpOwnerB)) {
+				t.Fatal("empty partition cleanup changed surviving owner/model")
+			}
+			empty := testkit.TopicVectorPartitions(t, dir, tpOwnerA)
+			if !reflect.DeepEqual(protectedCurrent, slices.DeleteFunc(slices.Clone(empty), func(p store.TopicVectorPartitionState) bool { return p.Model != current })) {
+				t.Fatal("obsolete cleanup changed current-model chunk metadata")
+			}
+			if scenario == "model" {
+				empty = slices.DeleteFunc(empty, func(p store.TopicVectorPartitionState) bool { return p.Model != old })
+			}
+			if err := testkit.CheckTopicChunkBound(empty, old); err != nil {
+				t.Fatalf("%s: %v", scenario, err)
+			}
+			testkit.CheckTopicTxUntagged(t, rec.Records())
+		})
+	}
+}
+
+func TestTopicVectorSpace_DeletionRechecksAndReadonlyDiscovery(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, rec, clock := tpTimedIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicVectorSpaceSeveralChunks)
+	tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, false)
+	tpvDeleteVectors(t, s, seed.ValueNumbers[:2*store.TopicChunkSlots], model)
+	candidates, err := s.DiscoverTopicVectorSpace(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 2 {
+		t.Fatalf("want two empty older chunks: %+v", candidates)
+	}
+	before := testkit.TopicVectorPartitions(t, dir, tpOwnerA)
+	if len(before) != 1 || before[0].EmptyOlderChunks != int64(len(candidates)) {
+		t.Fatalf("read/discovery disagree: %+v %+v", before, candidates)
+	}
+	for _, c := range candidates {
+		r, err := s.RunTopicChunkDeletion(ctx, c)
+		if err != nil || r.Outcome != store.TopicVectorSpaceApplied {
+			t.Fatalf("delete %+v %v", r, err)
+		}
+		if r.Stats.BudgetRows() != 2 || len(r.Stats.ChunkDeletes) != 1 || r.Stats.ChunkDeletes[0].NewestChunkID != before[0].NewestChunkID {
+			t.Fatalf("wrong deletion record %+v", r)
+		}
+		vectors, spacing := tpvVectors(t, s), tpSpacingMS(t, s.DB())
+		clock.Advance(store.TopicBatchSpacing)
+		again, err := s.RunTopicChunkDeletion(ctx, c)
+		if err != nil || again.Outcome != store.TopicVectorSpaceNoLongerQualifies || again.Stats.Committed || tpSpacingMS(t, s.DB()) != spacing || !bytes.Equal(vectors, tpvVectors(t, s)) {
+			t.Fatalf("stale deletion wrote data/spacing: %+v %v", again, err)
+		}
+	}
+	// Refuse a nonempty older chunk and the newest even when empty.
+	c := candidates[0]
+	c.ChunkID = before[0].NewestChunkID - 1
+	r, err := s.RunTopicChunkDeletion(ctx, c)
+	if err != nil || r.Outcome != store.TopicVectorSpaceNoLongerQualifies {
+		t.Fatalf("valid older chunk deleted: %+v %v", r, err)
+	}
+	tpvDeleteVectors(t, s, seed.ValueNumbers[2*store.TopicChunkSlots:], model)
+	c.ChunkID = before[0].NewestChunkID
+	r, err = s.RunTopicChunkDeletion(ctx, c)
+	if err != nil || r.Outcome != store.TopicVectorSpaceNoLongerQualifies {
+		t.Fatalf("empty newest deleted: %+v %v", r, err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	if testkit.TopicVectorSpaceOutstanding(t, missing, "") || len(testkit.TopicVectorPartitions(t, missing, "")) != 0 {
+		t.Fatal("missing state is nonempty")
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reader created missing state: %v", err)
+	}
+	testkit.HoldStoreWriteLock(t, dir)
+	got, err := s.DiscoverTopicVectorSpace(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !testkit.TopicVectorSpaceOutstanding(t, dir, tpOwnerA) {
+		t.Fatalf("held-writer readonly discovery/read disagreed: %+v", got)
+	}
+	if len(testkit.TopicVectorPartitions(t, dir, tpOwnerB)) != 0 {
+		t.Fatal("owner-restricted SQL leaked another owner's partition")
+	}
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+func TestTopicVectorSpace_ThresholdSparsestAndConcurrentChanges(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, rec, clock := tpTimedIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	count := testkit.TopicVectorSpaceSeveralChunks
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, count)
+	tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, false)
+	// Leave the first two older chunks equally sparse without an empty chunk.
+	removed := make([]int64, 0, store.TopicChunkSlots)
+	for i := 0; len(removed) < store.TopicChunkSlots+2; i += 2 {
+		removed = append(removed, seed.ValueNumbers[i])
+	}
+	tpvDeleteVectors(t, s, removed, model)
+	candidates, err := s.DiscoverTopicVectorSpace(ctx)
+	if err != nil || len(candidates) != 1 || candidates[0].Kind != store.TopicTxCompaction {
+		t.Fatalf("just-over discovery: %+v %v", candidates, err)
+	}
+	c := candidates[0]
+	lowest := tpInt(t, s.DB(), `SELECT min(chunk_id) FROM topic_vectors_chunks`)
+	if c.ChunkID != lowest {
+		t.Fatalf("sparsest tie chose %d, want lowest %d", c.ChunkID, lowest)
+	}
+	before := tpvVectors(t, s)
+	first, err := s.RunTopicCompactionBatch(ctx, c)
+	if err != nil || first.Moved != store.TopicCompactionBatchLimit || first.SourceChunkID != lowest {
+		t.Fatalf("tie batch %+v %v", first, err)
+	}
+	if !bytes.Equal(before, tpvVectors(t, s)) {
+		t.Fatal("first compaction changed bytes")
+	}
+	// Change the sparse ordering after discovery. Delete and replace current
+	// source keys; a later batch must neither resurrect nor revert them.
+	var extra []int64
+	for i := store.TopicChunkSlots + 1; len(extra) < store.TopicCompactionBatchLimit+1; i += 2 {
+		extra = append(extra, seed.ValueNumbers[i])
+	}
+	tpvDeleteVectors(t, s, extra, model)
+	removed = append(removed, extra...)
+	replacement := seed.ValueNumbers[store.TopicChunkSlots+1+2*(store.TopicCompactionBatchLimit+1)]
+	if _, err := s.TestOnlyReseedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, []int64{replacement}, func(n int64) []float32 { return testkit.TopicStoreVector(int(n) + count) })); err != nil {
+		t.Fatal(err)
+	}
+	before = tpvVectors(t, s)
+	records := tpvSnapshot(t, s, `SELECT * FROM topic_values ORDER BY value_number`)
+	second, err := s.RunTopicCompactionBatch(ctx, c)
+	if err != nil || second.SourceChunkID == first.SourceChunkID || second.SourceChunkID != lowest+1 {
+		t.Fatalf("batch did not reselect actual sparsest source: %+v %v", second, err)
+	}
+	if !bytes.Equal(before, tpvVectors(t, s)) || !bytes.Equal(records, tpvSnapshot(t, s, `SELECT * FROM topic_values ORDER BY value_number`)) {
+		t.Fatal("snapshot candidate resurrected deleted vector or reverted replacement")
+	}
+	// Restore exactly enough vectors to make slots == factor*valid+allowance.
+	p := testkit.TopicVectorPartitions(t, dir, tpOwnerA)[0]
+	target := int64(float64(p.Slots-store.TopicCompactionAllowance) / store.TopicCompactionFactor)
+	restore := int(target - p.ValidVectors)
+	tpvSeed(t, s, tpOwnerA, model, removed[:restore], false)
+	p = testkit.TopicVectorPartitions(t, dir, tpOwnerA)[0]
+	if p.OverThreshold || float64(p.Slots) != store.TopicCompactionFactor*float64(p.ValidVectors)+store.TopicCompactionAllowance {
+		t.Fatalf("exact-threshold fixture: %+v", p)
+	}
+	before = tpvVectors(t, s)
+	spacing := tpSpacingMS(t, s.DB())
+	clock.Advance(store.TopicBatchSpacing)
+	inactive, err := s.RunTopicCompactionBatch(ctx, c)
+	if err != nil || inactive.Outcome != store.TopicVectorSpaceNoLongerQualifies || inactive.Stats.Committed || tpSpacingMS(t, s.DB()) != spacing || !bytes.Equal(before, tpvVectors(t, s)) {
+		t.Fatalf("threshold candidate changed data/spacing: %+v %v", inactive, err)
+	}
+	candidates, err = s.DiscoverTopicVectorSpace(ctx)
+	if err != nil || len(candidates) != 0 {
+		t.Fatalf("at-threshold partition compacted: %+v %v", candidates, err)
+	}
+	tpvDeleteVectors(t, s, removed[:1], model)
+	candidates, err = s.DiscoverTopicVectorSpace(ctx)
+	if err != nil || len(candidates) != 1 || candidates[0].Kind != store.TopicTxCompaction {
+		t.Fatalf("just-over threshold not discovered: %+v %v", candidates, err)
+	}
+	tpvDrain(t, s, dir, nil)
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+func TestTopicVectorSpace_MessageShadowsRemainByteIdentical(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, rec, _ := tpTimedIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	if err := s.SetActiveModelID(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	count := testkit.TopicVectorSpaceJustOverChunk
+	var ids []int64
+	for i := range count {
+		it, err := s.InsertItem(ctx, testkit.TopicVectorSpaceMessage(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, it.ID)
+		skipped, err := s.WriteEmbedding(ctx, store.Embedding{ID: it.ID, Kind: store.EmbeddingKindItem, Source: string(it.Source), Scope: it.Scope, Text: it.Text, ModelID: model, Vector: testkit.TopicStoreVector(i)})
+		if err != nil || skipped {
+			t.Fatalf("message vector write skipped=%t: %v", skipped, err)
+		}
+	}
+	for i, id := range ids {
+		if i < store.TopicChunkSlots || testkit.TopicVectorSpaceRemoveIndex(i) {
+			if err := s.DeleteEmbedding(ctx, store.EmbeddingKindItem, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	messageChunks := tpInt(t, s.DB(), `SELECT count(*) FROM embeddings_chunks`)
+	messageVectors := tpInt(t, s.DB(), `SELECT count(*) FROM embeddings`)
+	emptyOlder := tpInt(t, s.DB(), `SELECT count(*) FROM embeddings_chunks WHERE chunk_id<(SELECT max(chunk_id) FROM embeddings_chunks) AND validity=zeroblob(?)`, store.TopicChunkSlots/8)
+	if emptyOlder == 0 || !store.TopicPartitionOverCompactionThreshold(messageChunks*store.TopicChunkSlots, messageVectors) {
+		t.Fatal("message fixture lacks empty older and over-threshold state")
+	}
+	queries := []string{`SELECT row_key,source,scope,kind,model_id,embedding FROM embeddings ORDER BY row_key`, `SELECT * FROM embeddings_info ORDER BY key`, `SELECT * FROM embeddings_chunks ORDER BY chunk_id`, `SELECT * FROM embeddings_rowids ORDER BY rowid`, `SELECT _rowid_,rowid,vectors FROM embeddings_vector_chunks00 ORDER BY _rowid_`, `SELECT * FROM sqlite_sequence WHERE name LIKE 'embeddings_%' ORDER BY name`}
+	var before [][]byte
+	for _, q := range queries {
+		before = append(before, tpvSnapshot(t, s, q))
+	}
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicVectorSpaceJustOverChunk)
+	tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, false)
+	tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, true)
+	if !testkit.TopicVectorSpaceOutstanding(t, dir, "") {
+		t.Fatal("Topic cleanup fixture is vacuous")
+	}
+	tpvDrain(t, s, dir, nil)
+	for i, q := range queries {
+		if !bytes.Equal(before[i], tpvSnapshot(t, s, q)) {
+			t.Fatalf("SR-15.1 Topic cleanup changed message table/shadow bytes: %s", q)
+		}
+	}
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+func tpvDefensive(t *testing.T, s *store.Store, enabled bool) {
+	t.Helper()
+	conn, err := s.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	err = conn.Raw(func(c any) error {
+		_, err := c.(sqlite3driver.Conn).Raw().Config(sqlite3.DBCONFIG_DEFENSIVE, enabled)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTopicVectorSpace_FailuresRollbackAndHidePartitionText(t *testing.T) {
+	for _, failure := range []string{"defensive deletion", "canonical key model mismatch"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			s, rec, _ := tpTimedIn(t, dir)
+			ctx := context.Background()
+			model := testkit.UpgradeFakeModelIDAlpha
+			seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicVectorSpaceJustOverChunk)
+			tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, false)
+			if failure == "defensive deletion" {
+				tpvDeleteVectors(t, s, seed.ValueNumbers[:store.TopicChunkSlots], model)
+			} else {
+				tpvDeleteVectors(t, s, seed.ValueNumbers[1:store.TopicChunkSlots], model)
+			}
+			cs, err := s.DiscoverTopicVectorSpace(ctx)
+			if err != nil || len(cs) != 1 {
+				t.Fatalf("failure fixture %+v %v", cs, err)
+			}
+			if failure == "canonical key model mismatch" {
+				if _, err := s.DB().Exec(`UPDATE topic_vectors_rowids SET id=? WHERE id=?`, store.TopicVectorKey(seed.ValueNumbers[0], testkit.UpgradeFakeModelIDBeta), store.TopicVectorKey(seed.ValueNumbers[0], model)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := tpvSnapshot(t, s, `SELECT * FROM topic_vectors_chunks ORDER BY chunk_id`)
+			blobs := tpvSnapshot(t, s, `SELECT _rowid_,rowid,vectors FROM topic_vectors_vector_chunks00 ORDER BY _rowid_`)
+			mapping := tpvSnapshot(t, s, `SELECT * FROM topic_vectors_rowids ORDER BY rowid`)
+			spacing := tpSpacingMS(t, s.DB())
+			var r store.TopicVectorSpaceResult
+			if failure == "defensive deletion" {
+				tpvDefensive(t, s, true)
+				r, err = s.RunTopicChunkDeletion(ctx, cs[0])
+				tpvDefensive(t, s, false)
+			} else {
+				r, err = s.RunTopicCompactionBatch(ctx, cs[0])
+			}
+			if err == nil || r.Stats.Committed || !strings.Contains(err.Error(), "sqlite-vec v0.1.6") {
+				t.Fatalf("failure not safely wrapped/rolled back: %+v %v", r, err)
+			}
+			if failure == "canonical key model mismatch" && !errors.Is(err, store.ErrTopicVectorSpaceInvariant) {
+				t.Fatalf("wrong invariant error: %v", err)
+			}
+			for _, secret := range []string{tpOwnerA, model, testkit.UpgradeFakeModelIDBeta, store.TopicVectorKey(seed.ValueNumbers[0], model)} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatal("error leaked owner/model/key text")
+				}
+			}
+			if tpSpacingMS(t, s.DB()) != spacing || !bytes.Equal(before, tpvSnapshot(t, s, `SELECT * FROM topic_vectors_chunks ORDER BY chunk_id`)) || !bytes.Equal(blobs, tpvSnapshot(t, s, `SELECT _rowid_,rowid,vectors FROM topic_vectors_vector_chunks00 ORDER BY _rowid_`)) || !bytes.Equal(mapping, tpvSnapshot(t, s, `SELECT * FROM topic_vectors_rowids ORDER BY rowid`)) {
+				t.Fatal("failure changed source bytes/mapping/spacing")
+			}
+			testkit.CheckTopicTxUntagged(t, rec.Records())
+		})
+	}
+}
+
+func TestTopicVectorSpace_DiscoveryPrioritizesDeletionsAcrossPartitions(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, rec, _ := tpTimedIn(t, dir)
+	ctx := context.Background()
+	a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	one := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicVectorSpaceJustOverChunk)
+	two := tpDistinct(t, s, tpOwnerB, tpKeyOne, testkit.TopicVectorSpaceJustOverChunk)
+	tpvSeed(t, s, tpOwnerA, a, one.ValueNumbers, false)
+	tpvSeed(t, s, tpOwnerB, a, two.ValueNumbers, false)
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, b, one.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerB, b, two.ValueNumbers[:1], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	tpvDeleteVectors(t, s, one.ValueNumbers[1:store.TopicChunkSlots], a)
+	tpvDeleteVectors(t, s, two.ValueNumbers[:store.TopicChunkSlots], a)
+	tpvDeleteVectors(t, s, one.ValueNumbers[:store.TopicChunkSlots], b)
+	candidates, err := s.DiscoverTopicVectorSpace(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 3 || candidates[0].Kind != store.TopicTxChunkDeletion || candidates[1].Kind != store.TopicTxChunkDeletion || candidates[2].Kind != store.TopicTxCompaction {
+		t.Fatalf("discovery must put two owners/models' deletions before compaction: %+v", candidates)
+	}
+	parts := testkit.TopicVectorPartitions(t, dir, "")
+	if len(parts) != 4 {
+		t.Fatalf("one partition per stored owner/model: %+v", parts)
+	}
+	empty, over := int64(0), 0
+	for _, p := range parts {
+		empty += p.EmptyOlderChunks
+		if p.OverThreshold {
+			over++
+		}
+		if p.Chunks == 1 && (p.OverThreshold || p.EmptyOlderChunks != 0) {
+			t.Fatalf("one-chunk partition qualified: %+v", p)
+		}
+	}
+	if empty != 2 || over != 3 {
+		t.Fatalf("read/discovery classification disagrees: %+v", parts)
+	}
+	for _, c := range candidates {
+		if c.Kind == store.TopicTxCompaction && tpInt(t, s.DB(), `SELECT count(*) FROM topic_vectors_rowids WHERE chunk_id=?`, c.ChunkID) == 0 {
+			t.Fatal("compaction selected an empty source")
+		}
+	}
+	tpvDrain(t, s, dir, nil)
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+func TestTopicVectorSpace_OverflowSafePredicates(t *testing.T) {
+	t.Parallel()
+	inputs := []int64{-1, 0, 1, store.TopicChunkSlots - 1, store.TopicChunkSlots, store.TopicChunkSlots + 1, math.MaxInt64 / 2, math.MaxInt64 - 1, math.MaxInt64}
+	product := func(a, b int64) *big.Int { return new(big.Int).Mul(big.NewInt(a), big.NewInt(b)) }
+	for _, n := range inputs {
+		for _, valid := range inputs {
+			factor := int64(2 * store.TopicCompactionFactor)
+			wantThreshold := n > store.TopicCompactionAllowance && valid >= 0 && product(n-store.TopicCompactionAllowance, 2).Cmp(product(valid, factor)) > 0
+			wantBound := n >= 0 && valid >= 0 && (n <= 1 || product(n-1, 2*store.TopicChunkSlots).Cmp(product(valid, factor)) <= 0)
+			if got := store.TopicPartitionOverCompactionThreshold(n, valid); got != wantThreshold {
+				t.Errorf("threshold slots=%d valid=%d got %t want %t", n, valid, got, wantThreshold)
+			}
+			if got := store.TopicPartitionWithinChunkBound(n, valid); got != wantBound {
+				t.Errorf("bound chunks=%d valid=%d got %t want %t", n, valid, got, wantBound)
+			}
+		}
+	}
 }

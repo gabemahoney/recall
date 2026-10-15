@@ -6,7 +6,10 @@ package testkit
 // store.AnyTopicLeaseUnexpired), never raw SQL, so the schema's table and
 // column names stay inside internal/store.
 //
-// Scope of this file: the owner write lease, its stages and model bookkeeping.
+// Scope of this file: the owner write lease, its stages, model bookkeeping
+// and vector-space chunk metadata. TopicVectorPartitions and
+// TopicVectorSpaceOutstanding use the store's read-only chunk reader;
+// CheckTopicChunkBound applies the shared exact bound and empty-partition rule.
 //
 //   - TopicStagedWrite: whether any owner has a staged write.
 //   - TopicLeaseUnexpired: whether any owner holds an unexpired lease as of
@@ -526,4 +529,56 @@ func WaitTopicReembedded(tb testing.TB, stateDir string) store.TopicAdminStatus 
 	return WaitTopicEmbeddingCounts(tb, stateDir, "Topic phase backlog and foreground work embedded", func(s store.TopicAdminStatus) bool {
 		return s.ReembedPhase != nil && s.ReembedPhase.Awaiting == 0 && s.Pending == 0 && s.Failed == 0 && s.AwaitingReembed == 0
 	})
+}
+
+// TopicVectorPartitions reads only chunk metadata in an existing database's
+// read-only snapshot. An empty owner selects every partition; it returns no
+// owner, key, value, cursor or vector bytes and creates nothing.
+func TopicVectorPartitions(tb testing.TB, stateDir, owner string) []store.TopicVectorPartitionState {
+	tb.Helper()
+	return topicVectorSpace(tb, stateDir, owner).Partitions
+}
+
+func topicVectorSpace(tb testing.TB, stateDir, owner string) store.TopicVectorSpaceState {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), topicStateReadTimeout)
+	defer cancel()
+	state, err := store.TestOnlyTopicVectorSpaceFromDir(ctx, stateDir, owner)
+	if err != nil {
+		tb.Fatalf("testkit.TopicVectorPartitions: %v", err)
+	}
+	return state
+}
+
+// TopicVectorSpaceOutstanding reports empty older chunks or an over-threshold
+// partition. This remains separate from row clean-up until that loop runs it.
+func TopicVectorSpaceOutstanding(tb testing.TB, stateDir, owner string) bool {
+	tb.Helper()
+	return topicVectorSpace(tb, stateDir, owner).Outstanding
+}
+
+// CheckTopicChunkBound checks SR-8.4's shared exact integer bound. Models named
+// empty must have exactly one chunk and no valid vectors. Diagnostics identify
+// partitions by position and model, never by owner text.
+func CheckTopicChunkBound(partitions []store.TopicVectorPartitionState, emptyModels ...string) error {
+	seen := make(map[string]bool)
+	for i, p := range partitions {
+		if !store.TopicPartitionWithinChunkBound(p.Chunks, p.ValidVectors) {
+			return fmt.Errorf("partition %d model %q: chunks=%d slots=%d valid=%d exceed chunk bound", i, p.Model, p.Chunks, p.Slots, p.ValidVectors)
+		}
+		for _, model := range emptyModels {
+			if p.Model == model {
+				seen[model] = true
+				if p.Chunks != 1 || p.ValidVectors != 0 {
+					return fmt.Errorf("partition %d model %q: chunks=%d slots=%d valid=%d, emptied partition must keep one chunk", i, p.Model, p.Chunks, p.Slots, p.ValidVectors)
+				}
+			}
+		}
+	}
+	for _, model := range emptyModels {
+		if !seen[model] {
+			return fmt.Errorf("empty model %q has no retained partition", model)
+		}
+	}
+	return nil
 }

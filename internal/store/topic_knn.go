@@ -11,7 +11,7 @@ package store
 // partition-only safe from vectors of removed values; the note protects
 // against stale vectors of a model that became current again. Both are read
 // in the candidates' and KNN statements' snapshot.
-// sqlite-vec v0.1.6 requires IN keys to exist in topic_vectors_rowids, so
+// sqlite-vec v0.1.6 requires IN keys to exist in the vector row-id shadow, so
 // that restriction is in the same statement. Deep reads page the remaining
 // candidate keys in one snapshot. Boundary ties are expanded before applying
 // score, folded display key and visible position order, independent of IDs.
@@ -208,7 +208,8 @@ func readTopicKNNOn(ctx context.Context, tx rowQueryer, q TopicKNNQuery, words [
 			if err != nil {
 				return page, err
 			}
-			query += ` AND vector_key IN (SELECT value FROM json_each(?) WHERE value IN (SELECT r.id FROM topic_vectors_rowids r))`
+			_, _, rowids, _ := topicVectorShadowTables()
+			query += ` AND vector_key IN (SELECT value FROM json_each(?) WHERE value IN (SELECT r.id FROM ` + rowids + ` r))`
 			args = append(args, string(encoded))
 		}
 		query += ` ORDER BY distance`
