@@ -142,45 +142,33 @@ func (TopicAddResult) isTopicResult() {}
 // TopicAdd is the add operation over the open store s, the form serve's
 // closure calls (see the file comment). It stores the request's values
 // under its key in the acting owner's Topics, or returns the one TopicError
-// of the earliest tier that applies, changing nothing. It never embeds.
+// of the earliest tier that applies, changing no Topic data. It never embeds.
 func TopicAdd(ctx context.Context, s *store.Store, req TopicAddRequest, opts ...TopicOption) (TopicAddResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicAddResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicAddResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicAddResult{}, err
-	}
-	return topicAdd(ctx, s, cfg, pending, req)
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAddResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicAddResult{}, err
+		}
+		return topicAdd(ctx, s, cfg, pending, req)
+	})
 }
 
 // TopicAddStateDir is the add operation over the database of stateDir, the
 // form the one-shot CLI calls. The store is opened for writing only after
 // tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicAddStateDir(ctx context.Context, stateDir string, req TopicAddRequest, opts ...TopicOption) (TopicAddResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicAddResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicAddResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicAddResult{}, err
-	}
-	s, err := store.Open(stateDir)
-	if err != nil {
-		return TopicAddResult{}, ErrTopicDatabaseUnavailable
-	}
-	defer func() { _ = s.Close() }()
-	return topicAdd(ctx, s, cfg, pending, req)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAddResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicAddResult{}, err
+		}
+		s, err := store.Open(stateDir)
+		if err != nil {
+			return TopicAddResult{}, ErrTopicDatabaseUnavailable
+		}
+		call.store, call.closeStore = s, true
+		return topicAdd(ctx, s, cfg, pending, req)
+	})
 }
 
 // topicAdd is the part both forms share: tier 5, tier 7 and the visible

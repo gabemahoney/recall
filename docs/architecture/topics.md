@@ -22,12 +22,12 @@ bounds and the hash index (§14), batch spacing (§15), how it is verified
 (§16), the reads and Topic cursors (§17), the status figures (§18) and remove,
 delete and deferred physical work (§19) and clean-up with the expired-lease
 sweep (§20) and lexical matching and scoring (§21), keys, aliases and key versions (§22),
-and merge placement (§23). Each section covers one concern. The
+merge placement (§23) and query logging (§24). Each section covers one concern. The
 embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
-`topics_describe.go`, `topics_usage.go`, `topics_add.go`,
+`topics_describe.go`, `topics_usage.go`, `topics_querylog.go`, `topics_add.go`,
 `topics_add_input.go`, `topics_alias.go`, `topics_merge.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
 `topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
@@ -296,7 +296,7 @@ configured in `topics.yaml`.
 
 Both take a `core.TopicRequest` (the declaration, `owner`, `intent`,
 each with whether it was supplied), which later operations' requests
-extend. `intent` is accepted and has no effect on the result.
+extend. `intent` is recorded only in the query log and has no effect on the result.
 
 ### Call order
 
@@ -324,12 +324,12 @@ reads as all zero, and the read never creates the record.
 
 ### The read-only form
 
-`TopicUsageStateDir` never opens the database for writing, creates it
-or migrates it: classification reads through the read-only records
-view and usage through `store.ReadTopicUsage`, which opens the existing
+`TopicUsageStateDir` does its own work without a writer: classification
+reads through the read-only records view and usage through `store.ReadTopicUsage`, which opens the existing
 database read-only. A missing database, or one whose `user_version` is
 below 15 (before migration 015 created the owner table), reads as all
-zero with no error, and its bytes and `user_version` stay as they were.
+zero with no error. The shared logging step (§24) may open an existing
+database for writing after the outcome; it never creates one for logging.
 An existing database that cannot be opened or read is tier 2.
 
 ### The result
@@ -390,9 +390,11 @@ error:
 So with several faults at once the caller sees the earliest: a parse
 error, then an invalid `topics.yaml`, then an invalid `RECALL_QUERY_LOG`,
 then an unreadable input file, then a database that cannot be read,
-then the caller-identity and targeting refusals. A refusal at any step leaves the state directory
-unchanged: the enforcement latch stays unset and no database is created
-(opening an existing one read-only may leave empty `-shm`/`-wal` files).
+then the caller-identity and targeting refusals. The enforcement latch stays
+unset. An operation may create an empty migrated database before a late
+refusal; that call cannot log into the database it created. A late refusal
+may log into an existing database (§24). Read-only opens may leave empty
+`-shm`/`-wal` files.
 
 ### `topics.yaml`
 
@@ -1387,7 +1389,7 @@ its sleep seam, which a test replaces beside the clock.
 ## 16. How it is verified
 
 Alias add and alias remove join the shared acceptance tables below: identity,
-parity, caps, bulk, admin, keys and values, pagination, isolation and the
+parity, caps, bulk, admin, keys and values, pagination, isolation, query logging and the
 never-exposed sweep. Their rows cover owner targeting and refusals, exact
 storage deltas and lowered caps, file and standard-input forms, unrepaired
 bytes, durability and separation from message search. Pagination checks a get
@@ -1574,7 +1576,8 @@ Its surface-specific coverage is:
   keep-rule.
 - **`cmd/recall/topic_order_test.go`**: the pre-tier-2 order (the first
   error wins, an unreadable `--values-file` included), that an edit to `topics.yaml` shows on the next call, and
-  the state directory's effects (latch unset, no database created).
+  the state directory's effects with logging off (latch unset, no database
+  created, existing data unchanged).
 - **`cmd/recall/rejection_topic_test.go`**: the Topic keep-rule's rows
   for tier-1 rejections and that later errors and successes write none.
 - **`cmd/recall/secrets_readers_test.go`**: the Topic commands as secrets
@@ -1889,8 +1892,8 @@ encoding, the CLI's with one added newline.
 
 Reading the survivor through any of its keys includes outstanding merged-in
 rows (§23). Completing their physical move changes neither positions nor the
-get/list keysets. Reads write no query-log row and never consult the
-message availability gate, the ingest gate or the embedder.
+get/list keysets. Reads use the shared query-log step (§24) and never consult
+the message availability gate, the ingest gate or the embedder.
 
 ## 18. Status figures
 
@@ -2702,3 +2705,59 @@ through the staged flow (§9). The visible count re-check can give the same
 signal. In that flow every source scan, duplicate-probe scan and largest-value
 walk stays bounded per snapshot; no snapshot gets a second source/probe
 allowance. None of these limits relaxes the write budget or the inline decision.
+
+## 24. Query logging
+
+Every operation, including any added later, routes both its open-store and
+state-directory forms through `runTopicCall` in `topics_querylog.go`. The
+single preamble classifies the caller once; its finalizer observes the final
+outcome after Topic transactions have committed or rolled back. CLI and
+serve bindings pass the resolved query-log switch, diagnostics writer and
+surface. Logging is separate from the Topic transaction record and batch
+spacing and never changes a result or error.
+
+`store.InsertTopicQueryLog` inserts `query_log` and `topic_query_log` in one
+transaction: either both rows commit or neither does. The companion carries
+Topic facts without changing the message table's columns or message rows;
+message writes have no companion and Topic writes have no `query_results`.
+Each logged Topic call gets a fresh internal request ID, including each page of a
+cursor chain. There is no cumulative update of a preceding page's row.
+
+The captured record accepts only submitted keys and aliases, optional
+intent, fresh search text, mode and paging facts. The store logging boundary
+must never receive values, owner text, cursor text or the declaration. Diagnostics must also
+exclude keys, aliases and query text. Failures are swallowed with at most
+one privacy-safe diagnostic. The exact caller contract and no-row cases
+are in [Topic query logging](../reference/surfaces.md#topic-query-logging);
+[setup §8](../operator/setup.md#8-query-log-recall_query_log) owns column,
+encoding and inspection details.
+
+No row is attempted with capture off, before successful classification
+(tiers 1–3), on a database failure, or for admin under a deployment config
+error. Invalid CLI configuration also stops before logging. A CLI call
+records original database existence before classification or an operation
+can open a writer. Its own read work stays read-only. For logging it reuses
+an operation's writer, or opens a writer only for a database that existed
+at entry. Successful work that created a database may log there, but a
+refusal may not. This prevents logging from creating a database solely to
+record a read or refusal, including a refused write that created an empty
+database for its checks.
+
+The approved deviation from retaining submitted aliases is deliberately
+bounded: any otherwise-loggable refusal with alias input over 1,048,576
+bytes records `{}` for parameters, even if a tier-4 or tier-5 error precedes
+the per-call-limit check. Counting and validation continue while excess
+input is discarded. Bounded memory takes precedence over logging
+pathological input; retaining discarded bytes would violate that bound.
+The actual error text and tier, every limit, within-bound alias logging and
+all no-row gates are preserved. Per-call-limit refusals also record `{}`;
+embedding-bound refusals otherwise keep submitted parameters.
+
+Verification spans `internal/store/topic_querylog_test.go` (atomic row pairs
+and NULLs), `internal/core/topics_querylog_test.go` (all operations and both
+forms, no-row gates, staged outcomes and failure isolation),
+`cmd/recall/topic_querylog_test.go` (switch and database-existence rules) and
+`test/acceptance/topics_logging_test.go` (shared surface row-content and
+parity table). Every new operation or search mode extends that table. The
+never-exposed sweep reads companion columns too; testkit helpers and their
+usage are in the [test writing guide](../guides/test-writing-guide.md#topics).

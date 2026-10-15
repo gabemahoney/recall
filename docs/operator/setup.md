@@ -4692,14 +4692,14 @@ release-tagged test passed and the deployment is valid to ship.
 
 ## 8. Query log (`RECALL_QUERY_LOG`)
 
-`recall` records every executed query — and every fresh-query refusal — to the
+`recall` records every executed message query — and every fresh-query refusal — to the
 state-directory database (`recall.db`, §1). The one exception is a refusal for
 a [config problem](#invalid-or-missing-file), which is not recorded. A fresh
 query refused in a [connector deployment](#a-connector-deployment-is-permanent)
 with `visibility config missing`, `caller identity missing` or
 `caller not recognized` is recorded as one
 refused row with that text as its `refusal_reason` and no `query_results`
-rows; the caller's declaration is never stored. Refused continuations and
+rows; the caller's declaration is never stored. Refused message continuations and
 refused annotates write no row. Poster reads (`recall poster list|get|lookup`,
 `recall_poster_list|get|lookup`) and membership reads
 (`recall poster conversations`, `recall conversation members` and their MCP
@@ -4711,10 +4711,16 @@ The log lets feedback and eval
 tooling attribute a result back to the request that produced it, and lets an
 operator audit what was searched.
 
-Three tables hold the log — the two query tables below, plus `invocation_log`
+Topic calls also write a `query_log` row and a `topic_query_log` companion
+after the caller-identity check, including refusals at tiers 4 to 9 with their
+error text. Each page gets its own row pair. The no-row cases and refusal
+parameter exceptions are in [Topic query logging](../reference/surfaces.md#topic-query-logging).
+
+Four tables hold the log — the three query tables below, plus `invocation_log`
 for rejected invocations (documented under the evidence contract further down):
 
-- `query_log` — one row per executed query or fresh refusal: `request_id`,
+- `query_log` — one row per executed message query, fresh message refusal or
+  logged Topic call: `id`, `request_id`,
   `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`; `rest` appears only
   on historical rows recorded before the REST surface was removed — idea b.256),
   the query `text`,
@@ -4726,12 +4732,48 @@ for rejected invocations (documented under the evidence contract further down):
 - `query_results` — one row per delivered result envelope, keyed to its
   `query_log` row: `rank` (1-based delivery order), `item_id` (the envelope's
   smallest constituent item ID), and the final delivered `score`.
+- `topic_query_log` — one companion per Topic `query_log` row:
+  `query_log_id` (unique, referencing `query_log.id`), `operation` (the MCP
+  tool name without `recall_`) and `topic_params_json` (a JSON object stored
+  as SQLite TEXT). A `query_log` row with a companion is a Topic row;
+  message rows have no companion, and Topic rows have no `query_results`.
+
+### Topic columns and parameters
+
+Every Topic row has a fresh `request_id`, entry-time Unix-seconds
+`timestamp`, `surface`, entry-to-outcome `latency_ms`, and `refused`.
+`refusal_reason` is the actual error text for a refusal and NULL on success.
+Other columns follow these rules:
+
+| Column | Topic contents |
+|--------|----------------|
+| `text` | Submitted fresh search text only, including an explicitly empty string; NULL when absent, on continuations and for other operations. |
+| `intent` | Submitted intent trimmed of whitespace; NULL when absent or empty after trimming. It has no effect on results. |
+| `mode` | Search only: effective mode after a validated plan (including a continuation); otherwise submitted mode or the default `semantic`. NULL for other operations. |
+| `k` | Paginated reads only: the resolved page size once available; otherwise submitted `k` or the fresh-call default `100`. NULL for an unusable cursor with no submitted `k`, and for other operations. |
+| `result_count` | On success, rows delivered on this page for get/list/owners/search, submitted values for add/remove, submitted aliases for alias-add/remove (including duplicates and not-found results), `0` for delete/merge, NULL for usage. Every refusal records `0`. |
+| `has_more` | The page's value for paginated reads, `false` on a refused read; NULL for other operations. |
+| `filters_json`, `half_life_days` | Always NULL. |
+
+The companion's `topic_params_json` permits only `key`, `into_key`,
+`from_key` and `aliases`, in that deterministic order. Strings retain their
+submitted form, before trimming or folding; alias arrays retain order and
+duplicates. Absent fields are omitted, explicitly empty strings and `[]`
+are preserved. A valid cursor continuation supplies none of these and
+records `{}`. Refusal exceptions are defined in
+[Topic query logging](../reference/surfaces.md#topic-query-logging).
+JSON uses normal string escaping with HTML escaping off. Invalid UTF-8
+bytes become U+FFFD in the log only; validation and returned errors are
+unchanged. Values, `owner` text, cursor text and the declaration are never
+recorded in Topic rows.
 
 **Privacy implication.** The raw query and intent text is persisted in the state
 directory in cleartext, and `query_results` rows outlive the items they reference
 (deleting an item does not purge log rows). On a shared box, a
 privacy-sensitive corpus, or an ephemeral debugging run, treat the state
-directory as containing a durable record of every search.
+directory as containing a durable record of every search. Topic keys, aliases
+and search text are cleartext too, and their log rows outlive the Topics
+they name.
 
 ### The switch
 
@@ -4759,15 +4801,16 @@ RECALL_QUERY_LOG="maybe": unknown value (want "on" or "off")
 `recall topic` command, after an invalid `topics.yaml`. In none of these cases
 does the command proceed with a misconfigured audit knob.
 
-A log-write failure never affects a query response: the served page and error
+A log-write failure never affects a query or Topic response: the served page and error
 are returned unchanged, and at most one diagnostic line is written to the
-`recall serve` log (or the `recall query` stderr) per failed write.
+`recall serve` log (or the one-shot command's stderr) per failed write.
+For Topic calls, that diagnostic contains no submitted text.
 
 ### Inspecting the log
 
 `sqlite3` against `recall.db` is the supported access path. Stop `recall serve`
 first if you need a consistent read of a WAL database (§1). Example — the 10
-most recent queries with their delivered result counts:
+most recent logged calls with their result counts:
 
 ```
 sqlite3 "$RECALL_STATE_DIR/recall.db" \
@@ -4786,6 +4829,18 @@ sqlite3 "$RECALL_STATE_DIR/recall.db" \
      JOIN query_log q ON q.id = r.query_log_id
     WHERE q.request_id = '<uuid>'
     ORDER BY r.rank;"
+```
+
+To list the ten most recent Topic calls and their operations:
+
+```
+sqlite3 "$RECALL_STATE_DIR/recall.db" \
+  "SELECT datetime(q.timestamp,'unixepoch') AS ts, q.surface,
+          t.operation, t.topic_params_json, q.result_count, q.refusal_reason
+     FROM query_log q
+     JOIN topic_query_log t ON t.query_log_id = q.id
+    ORDER BY q.id DESC
+    LIMIT 10;"
 ```
 
 ### The invocation log — evidence contract

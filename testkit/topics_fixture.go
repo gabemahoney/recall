@@ -1,11 +1,14 @@
 package testkit
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -1237,4 +1240,69 @@ func init() {
 		AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, sc.IntoKeys...)
 		AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, sc.FromKeys...)
 	}
+}
+
+// TopicLogMarker returns distinct text for privacy tests, separate from keys,
+// aliases and query words. Owner markers use the existing poster-ID generator.
+func TopicLogMarker(tb testing.TB) string {
+	tb.Helper()
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		tb.Fatal(err)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// TopicLoggingSuccessScript exercises all operations in a deterministic order.
+// Repeat it on independent deployments to compare mutable responses exactly.
+func TopicLoggingSuccessScript(value string, admin bool) []TopicRequest {
+	key, from, alias := TopicKeyPlaceholder, TopicKeyAccented, TopicMarkupKey
+	add := func(k string) TopicRequest {
+		return TopicRequest{Op: TopicOpAdd, Key: TopicKeyArg(k), Values: []string{value}}
+	}
+	search := func(k *string) TopicRequest {
+		return TopicRequest{Op: TopicOpSearch, Key: k, Text: TopicTextArg(TopicSearchWordA), Mode: TopicModeArg(core.TopicSearchModeLexical)}
+	}
+	script := []TopicRequest{
+		{Op: TopicOpUsage}, add(key), add(from),
+		TopicAliasReq(TopicOpAliasAdd, key, alias, alias),
+		{Op: TopicOpGet, Key: TopicKeyArg(key)},
+		{Op: TopicOpList}, search(nil), search(TopicKeyArg(key)),
+		TopicAliasReq(TopicOpAliasRemove, key, alias, alias),
+		{Op: TopicOpRemove, Key: TopicKeyArg(key), Values: []string{value, value}},
+		add(key), TopicMergeReq(key, from),
+		{Op: TopicOpDelete, Key: TopicKeyArg(key)},
+		TopicAliasReq(TopicOpAliasAdd, key, alias, alias),
+		TopicAliasReq(TopicOpAliasRemove, key, alias, alias),
+	}
+	if admin {
+		script = append(script, TopicRequest{Op: TopicOpOwners})
+	}
+	for i := range script {
+		script[i].Intent = TopicIntentArg(TopicKeyPlaceholder)
+		if admin && script[i].Op != TopicOpOwners {
+			script[i].Owner = TopicOwnerArg(RosterBotFresh.Poster)
+		}
+	}
+	return script
+}
+
+// TopicLoggingBaseRequest supplies valid inputs with no persisted-state needs.
+func TopicLoggingBaseRequest(op TopicOp) TopicRequest {
+	r := TopicRequest{Op: op}
+	switch op {
+	case TopicOpAdd, TopicOpRemove:
+		r.Key = TopicKeyArg(TopicKeyPlaceholder)
+		r.Values = []string{TopicAddValueFirst}
+	case TopicOpGet, TopicOpDelete:
+		r.Key = TopicKeyArg(TopicKeyPlaceholder)
+	case TopicOpAliasAdd, TopicOpAliasRemove:
+		r = TopicAliasReq(op, TopicKeyPlaceholder, TopicAliasWombat)
+	case TopicOpMerge:
+		r = TopicMergeReq(TopicKeyPlaceholder, TopicAliasWombat)
+	case TopicOpSearch:
+		r.Text = TopicTextArg(TopicSearchWordA)
+		r.Mode = TopicModeArg(core.TopicSearchModeLexical)
+	}
+	return r
 }

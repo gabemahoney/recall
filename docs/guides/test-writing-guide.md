@@ -1097,6 +1097,23 @@ repeat them.
   test compares a row's outcome with the roster, never with a literal.
   `MatrixDeployment.Topic` runs a request on both surfaces and `TopicOn` on
   one, with roster callers and `Admin`.
+- **Query-log rows use `testkit/querylog.go`.** `ReadQueryLog` and
+  `ReadQueryLogStateDir` return `QueryLogEntry.Operation` and
+  `TopicParamsJSON` as nullable strings: both are SQL NULL on message rows.
+  `DecodeTopicLogParams` decodes the allowlisted `TopicLogParams`, preserving
+  absent versus explicitly empty strings and alias lists; use
+  `EncodeTopicLogParams` for expected JSON. `CountTopicQueryLog` and
+  `CountTopicQueryLogStateDir` count the whole companion table, so atomicity
+  checks detect orphan rows as well as missing companions.
+  `BreakTopicQueryLog` / `RestoreTopicQueryLog` force and recover a real
+  companion-write failure; `DBFault` tests availability, not a failed log
+  insert. `QueryLogForeignKeys` and `TopicParamsStorageClass` check the
+  restored references and TEXT storage without copying SQL into tests.
+  `TopicLogMarker`, `TopicLoggingSuccessScript` and
+  `TopicLoggingBaseRequest` in `testkit/topics_fixture.go` build runtime
+  markers and shared calls. Assert row pairs, NULLs, no `query_results`,
+  unchanged outcomes and privacy-safe diagnostics using these helpers;
+  [topics.md §24](../architecture/topics.md#24-query-logging) lists the suites.
 - **Paged reads (get, list, owners) go through the paging helpers.**
   `TopicRequest` carries `K`, `MaxTotal` and `Cursor` as pointers (build them
   with `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`), so an absent
@@ -1502,12 +1519,13 @@ repeat them.
   `COMPOUND QUERY` with `UNION ALL` instead of a coroutine; require bounded,
   indexed streaming without materialization or a temporary B-tree, and primary-key
   access for their set UPDATEs.
-- **Every new Topic operation joins the shared tables:** the identity
+- **Every new Topic operation or search mode joins the shared tables:** the identity
   matrix and the parity test (`test/acceptance/topics_identity_test.go`,
   `topics_parity_test.go`), the error-tier table, rejection redaction
   (`invocation_log_cli_rows_test.go`, `mcp_invocation_log_test.go`,
   `mcp_stdio_dispatch_test.go`), the never-exposed sweep
-  (`secrets_never_exposed_test.go`) and every loop over `mcp.Tools()`. Search
+  (`secrets_never_exposed_test.go`), the query-log table
+  (`topics_logging_test.go`) and every loop over `mcp.Tools()`. Search
   has rows in each of them, in the pagination, cross-surface cursor, admin,
   caps, keys-and-values, bulk and isolation tests as well, and its own
   acceptance file, `topics_search_test.go`; the list is in

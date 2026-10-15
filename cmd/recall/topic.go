@@ -20,7 +20,8 @@ package main
 //     file is its typed error, unwrapped, printed as `recall: <line>`,
 //     with nothing else read or opened (SR-4.2);
 //  3. resolve RECALL_QUERY_LOG (config.ResolveQueryLogging): an invalid
-//     value is its existing message;
+//     value is its existing message; pass the resolved switch and stderr
+//     to core for shared Topic query logging;
 //     (add and remove: between steps 3 and 4 they read --values-file, see below);
 //  4. tier 2: resolve the deployment read-only
 //     (core.ResolveTopicDeploymentStateDir), which never sets the
@@ -360,7 +361,7 @@ func newTopicAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					req.Values.AddItem([]byte(v))
 				}
 			}
-			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepareReading(ctx, flags, stderr, func() error {
 				if !f.Changed(topicValuesFileFlagName) {
 					return nil
 				}
@@ -370,7 +371,8 @@ func newTopicAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 			res, err := core.TopicAddStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -442,7 +444,7 @@ func newTopicRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 					req.Values.AddItem([]byte(v))
 				}
 			}
-			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepareReading(ctx, flags, stderr, func() error {
 				if !f.Changed(topicValuesFileFlagName) {
 					return nil
 				}
@@ -452,7 +454,8 @@ func newTopicRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 				return err
 			}
 			res, err := core.TopicRemoveStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -500,7 +503,7 @@ func newTopicDeleteCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -518,7 +521,8 @@ func newTopicDeleteCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 				req.Key, req.KeySupplied = args[0], true
 			}
 			res, err := core.TopicDeleteStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -594,7 +598,8 @@ func newTopicAliasAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comm
 			f := cmd.Flags()
 			var req core.TopicAliasAddRequest
 			req.TopicRequest, req.Key, req.KeySupplied, req.Aliases = topicAliasRequest(flags, f, owner, intent, args)
-			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+			req.AliasesSupplied = len(args) > 1 || f.Changed(topicAliasesFileFlagName)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepareReading(ctx, flags, stderr, func() error {
 				if !f.Changed(topicAliasesFileFlagName) {
 					return nil
 				}
@@ -604,7 +609,8 @@ func newTopicAliasAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comm
 				return err
 			}
 			res, err := core.TopicAliasAddStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -653,7 +659,8 @@ func newTopicAliasRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.C
 			f := cmd.Flags()
 			var req core.TopicAliasRemoveRequest
 			req.TopicRequest, req.Key, req.KeySupplied, req.Aliases = topicAliasRequest(flags, f, owner, intent, args)
-			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+			req.AliasesSupplied = len(args) > 1 || f.Changed(topicAliasesFileFlagName)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepareReading(ctx, flags, stderr, func() error {
 				if !f.Changed(topicAliasesFileFlagName) {
 					return nil
 				}
@@ -663,7 +670,8 @@ func newTopicAliasRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.C
 				return err
 			}
 			res, err := core.TopicAliasRemoveStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -838,7 +846,7 @@ func newTopicMergeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -859,7 +867,8 @@ func newTopicMergeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 				req.FromKey, req.FromKeySupplied = args[1], true
 			}
 			res, err := core.TopicMergeStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -922,7 +931,7 @@ func newTopicUsageCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -935,7 +944,8 @@ func newTopicUsageCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 				IntentSupplied: f.Changed(topicIntentFlagName),
 			}
 			res, err := core.TopicUsageStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -960,37 +970,38 @@ func newTopicUsageCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 // topicPrepare runs steps 1 to 5 of a one-shot Topic call (see the file
 // comment): the state directory, topics.yaml, RECALL_QUERY_LOG, the
 // read-only deployment resolution (tier 2) and the admin secret, in that
-// order, returning the first error unwrapped.
-func topicPrepare(ctx context.Context, flags *rootFlags, stderr io.Writer) (string, config.TopicsConfig, core.Deployment, error) {
+// order, returning the resolved query-log switch or the first error unwrapped.
+func topicPrepare(ctx context.Context, flags *rootFlags, stderr io.Writer) (string, config.TopicsConfig, core.Deployment, bool, error) {
 	return topicPrepareReading(ctx, flags, stderr, nil)
 }
 
 // topicPrepareReading is topicPrepare with a step between RECALL_QUERY_LOG
 // and tier 2: read, when not nil, runs there and its error is returned
 // unwrapped (add reads --values-file in it).
-func topicPrepareReading(ctx context.Context, flags *rootFlags, stderr io.Writer, read func() error) (string, config.TopicsConfig, core.Deployment, error) {
+func topicPrepareReading(ctx context.Context, flags *rootFlags, stderr io.Writer, read func() error) (string, config.TopicsConfig, core.Deployment, bool, error) {
 	stateDir, err := resolveStateDir(flags)
 	if err != nil {
-		return "", config.TopicsConfig{}, core.Deployment{}, err
+		return "", config.TopicsConfig{}, core.Deployment{}, false, err
 	}
 	cfg, err := config.ReadTopicsConfig(stateDir)
 	if err != nil {
-		return "", config.TopicsConfig{}, core.Deployment{}, err
+		return "", config.TopicsConfig{}, core.Deployment{}, false, err
 	}
-	if _, err := config.ResolveQueryLogging(); err != nil {
-		return "", config.TopicsConfig{}, core.Deployment{}, err
+	loggingEnabled, err := config.ResolveQueryLogging()
+	if err != nil {
+		return "", config.TopicsConfig{}, core.Deployment{}, false, err
 	}
 	if read != nil {
 		if err := read(); err != nil {
-			return "", config.TopicsConfig{}, core.Deployment{}, err
+			return "", config.TopicsConfig{}, core.Deployment{}, false, err
 		}
 	}
 	dep, err := core.ResolveTopicDeploymentStateDir(ctx, stateDir)
 	if err != nil {
-		return "", config.TopicsConfig{}, core.Deployment{}, err
+		return "", config.TopicsConfig{}, core.Deployment{}, false, err
 	}
 	dep = loadAdminSecret(dep, stateDir, stderr, "recall:")
-	return stateDir, cfg, dep, nil
+	return stateDir, cfg, dep, loggingEnabled, nil
 }
 
 // renderTopicJSON writes core's one encoding of a Topic result plus one
@@ -1114,7 +1125,7 @@ func newTopicGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -1126,7 +1137,8 @@ func newTopicGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				req.Key, req.KeySupplied = args[0], true
 			}
 			res, err := core.TopicGetStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -1154,7 +1166,7 @@ func newTopicListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -1163,7 +1175,8 @@ func newTopicListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 				TopicPageParams: c.page.params(cmd.Flags()),
 			}
 			res, err := core.TopicListStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -1192,7 +1205,7 @@ func newTopicOwnersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -1201,7 +1214,8 @@ func newTopicOwnersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 				TopicPageParams: c.page.params(cmd.Flags()),
 			}
 			res, err := core.TopicOwnersStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -1343,7 +1357,7 @@ func newTopicSearchCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -1360,7 +1374,8 @@ func newTopicSearchCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 				req.Text, req.TextSupplied = args[0], true
 			}
 			res, err := core.TopicSearchStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}

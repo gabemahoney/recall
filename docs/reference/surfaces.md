@@ -116,6 +116,8 @@ text. `off` suppresses all capture writes; the query still runs and returns a
 schema-identical response (the page-level `request_id` is still minted). What is
 recorded, the privacy implication, and how to inspect the log are documented in
 the [operator setup guide](../operator/setup.md#8-query-log-recall_query_log).
+Topic calls are recorded too, with a companion row and never with values;
+see [Topic query logging](#topic-query-logging).
 The poster reads and the membership reads are not queries and write no
 `query_log` rows (see
 [Poster availability and logging](#poster-availability-and-logging) and
@@ -139,8 +141,8 @@ and `off` suppresses those rows too. The two surfaces are at parity here:
   surface — not gaps.
 - **Topic rows keep names only.** A Topic rejection records recall's own
   command, flag and property names and replaces every other token or value
-  with `[redacted]`; the Topic refusals write no row (see
-  [Topics](#topics) and the evidence contract above).
+  with `[redacted]`; Topic refusals write no `invocation_log` row (see
+  [Topic query logging](#topic-query-logging) for their query-log records).
 
 The `invocation_log` row schema, the closed set of rejection classes, and the
 per-surface column semantics are the
@@ -2334,7 +2336,7 @@ the display key. Values are distinct by exact bytes within a Topic.
 | `<value>...` | `values` | — | The arguments after the key. |
 | `--values-file <path>` | `values` | — | More values, after the arguments: the content of the file, or of standard input for `-`, split on U+0000. At least one value must come from the arguments and the file together. See [Topic input](#topic-input). |
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topics to add to, for example `work:U0EXAMPLE01`. It need not be known to recall. Any other caller that supplies it, empty or its own identity included, is refused. An admin add [counts against the target](#admin-writes). |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2450,7 +2452,7 @@ Remove values from one of the caller's [Topics](#topics), named by `key`. Each
 value is matched by its exact bytes against the Topic's values: there is no
 removal by position, and no trimming or case folding. Removing the Topic's last
 value deletes the Topic, with its keys. A key that names no Topic is not an
-error: the call reports `found: no`, writes nothing, and never creates
+error: the call reports `found: no`, changes no Topic data, and never creates
 anything.
 
 | Argument or flag | MCP parameter | Default | Notes |
@@ -2459,7 +2461,7 @@ anything.
 | `<value>...` | `values` | — | The arguments after the key. |
 | `--values-file <path>` | `values` | — | More values, after the arguments, with `add`'s [Topic input](#topic-input) rules. At least one value must come from the arguments and the file together. |
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topic to remove from, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2567,7 +2569,7 @@ every key and value it holds. It is one transaction however large the Topic,
 and it never makes the bot's other writes wait. The values are gone from every
 read and from [usage](#recall-topic-usage) the moment the call returns: usage
 drops by the Topic's values, its value bytes and its key bytes. A key that names
-no Topic gives `found: no` and writes nothing, so deleting twice ends in the
+no Topic gives `found: no` and changes no Topic data, so deleting twice ends in the
 same state. The deleted Topic's keys are free: a later `add` creates a new
 Topic and its first written form becomes the display key. Delete checks no cap
 or bound.
@@ -2576,7 +2578,7 @@ or bound.
 |------------------|---------------|---------|-------|
 | `<key>` | `key` | — | Required, the one argument. Any key of the Topic, in any case. |
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topic to delete, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2642,7 +2644,7 @@ results.
 | `--max-total <n>` | `max_total` | unbounded | Fresh. The most values the whole chain delivers; a default chain delivers all. |
 | `--cursor <c>` | `cursor` | — | Continues a chain, and is exclusive with every fresh parameter (see [Cursor exclusivity](#cursor-exclusivity)). |
 | `--owner <id>` | `owner` | — | Fresh. Admin only, and then required unless a cursor is given: the poster ID of the bot whose Topic to read, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2757,7 +2759,7 @@ command is unrelated to the `topic_summary` field of message results.
 | `--max-total <n>` | `max_total` | `100` | Fresh. The most results the whole chain delivers. Unlike the other Topic reads, a default chain stops here and says so. |
 | `--cursor <c>` | `cursor` | — | Continues a chain, and is exclusive with every fresh parameter (see [Cursor exclusivity](#cursor-exclusivity)). |
 | `--owner <id>` | `owner` | — | Fresh. Admin only, and then required unless a cursor is given: the poster ID of the bot whose Topics to search, for example `work:U0EXAMPLE01`. An unknown, well-formed target has no results. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2904,7 +2906,7 @@ positional argument.
 | Flag | MCP parameter | Default | Notes |
 |------|---------------|---------|-------|
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose usage to show, for example `work:U0EXAMPLE01`. It need not be known to recall: an owner with no Topics reads as zeros. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2997,11 +2999,12 @@ admin disabled and the outcome otherwise unchanged (see
 **Availability.** The only availability refusal is `database unavailable`.
 A model upgrade, a down chunker, a missing ingest source, unhealthy
 connectors and a down embedder never refuse the command, and it never
-embeds. A missing database reads as zeros; the call never creates,
-migrates or writes the database, never marks a state directory a
-connector deployment, and never prints the disabled-mode warning. Opening an
-existing database read-only may leave empty `-shm` and `-wal` files beside
-it.
+embeds. A missing database reads as zeros and is never created for usage
+or logging. Usage reads through a read-only open; after its outcome,
+[Topic query logging](#topic-query-logging) may open an existing database
+for its log row. The call never marks a state directory a connector
+deployment or prints the disabled-mode warning. A read-only open may leave
+empty `-shm` and `-wal` files.
 
 ---
 
@@ -3018,7 +3021,7 @@ Give one of the caller's [Topics](#topics), named by any of its keys, more keys.
 Each alias becomes a key equal to the Topic's others, after them in call order,
 in the form written (see [Keys and aliases](#keys-and-aliases)). Alias add never
 creates a Topic: a key that names no Topic is not an error, the call reports
-`found: no`, and nothing is written. A new alias is matched by lexical search
+`found: no`, and no Topic data changes. A new alias is matched by lexical search
 the moment the call returns.
 
 | Argument or flag | MCP parameter | Default | Notes |
@@ -3027,7 +3030,7 @@ the moment the call returns.
 | `<alias>...` | `aliases` | — | The arguments after the key. |
 | `--aliases-file <path>` | `aliases` | — | More aliases, after the arguments: the content of the file, or of standard input for `-`, split on U+0000, with the [Topic input](#topic-input) rules. At least one alias must come from the arguments and the file together. |
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topic to add aliases to, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. An admin alias add [counts against the target](#admin-writes). |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -3217,7 +3220,7 @@ by admin, and are unrelated to the `topic_summary` field of message results.
 | `<into-key>` | `into_key` | — | Required by the call. Any key of the Topic that survives. |
 | `<from-key>` | `from_key` | — | Required by the call. Any key of the Topic merged away. |
 | `--owner <id>` | `owner` | — | [Admin only](#admin-writes), and then required: the bot whose Topics to merge, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | `false` | Print the exact object [`recall_topic_merge`](#recall_topic_merge) returns, plus one final newline. |
 
 The [Topic input](#topic-input) key rules apply to both arguments. Zero or one
@@ -3847,7 +3850,7 @@ caller is declared through the `X-Recall-Principal` header (see
 | `key` | string | — | first argument | Required by the call, not the schema. |
 | `values` | array of strings | — | arguments after the key, then `--values-file` | At least one is required by the call. Each element is one value, kept exactly. |
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 All four parameters are optional in the schema, which is hand-written and
 declares types only: no `required`, enum, length or format, and unknown
@@ -3900,7 +3903,7 @@ the caller is declared through the `X-Recall-Principal` header (see
 | `key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic. |
 | `values` | array of strings | — | arguments after the key, then `--values-file` | At least one is required by the call. Each element is one value, matched by its exact bytes. |
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 The schema is hand-written and declares types only, as for
 [`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
@@ -3945,7 +3948,7 @@ same state, and the refusals in tier order. There is no identity parameter.
 |-----------|------|---------|----------|-------|
 | `key` | string | — | the argument | Required by the call, not the schema. |
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 Response: `{"found", "values_removed"}` as JSON, in `structuredContent` and as
 the text of one `TextContent`, byte-identical to `recall topic delete --json`
@@ -3978,7 +3981,7 @@ caller is declared through the `X-Recall-Principal` header (see
 | Parameter | Type | Default | CLI form | Notes |
 |-----------|------|---------|----------|-------|
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 Both parameters are optional in the schema, which declares types only; the
 rules above are enforced by the call, not the schema.
@@ -4028,7 +4031,7 @@ order) are the CLI section's. The caller is declared through the
 | `max_total` | integer | unbounded | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
 | `owner` | string | — | `--owner` | Fresh. Admin only, and then required unless a cursor is given. |
-| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+| `intent` | string | — | `--intent` | Fresh. Recorded only in the query log; no effect on results. |
 
 All six are optional in the schema, which declares types only; the rules above
 are enforced by the call. The paging rules are the
@@ -4088,7 +4091,7 @@ value count, with the caller's usage on every page. The parameters are
 | `max_total` | integer | unbounded | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
 | `owner` | string | — | `--owner` | Fresh. Admin only, and then required unless a cursor is given. |
-| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+| `intent` | string | — | `--intent` | Fresh. Recorded only in the query log; no effect on results. |
 
 Response, byte-identical to `recall topic list --json` without its final
 newline (`usage` is the object [`recall_topic_usage`](#recall_topic_usage)
@@ -4132,7 +4135,7 @@ are those of `recall_topic_list`, and `owner` is refused; the semantics are
 | `max_total` | integer | unbounded | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
 | `owner` | string | — | `--owner` | Fresh. Not accepted: admin supplying it gets `owner: not accepted by this operation`. |
-| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+| `intent` | string | — | `--intent` | Fresh. Recorded only in the query log; no effect on results. |
 
 Response, byte-identical to `recall topic owners --json` without its final
 newline:
@@ -4175,7 +4178,7 @@ and serve does not cancel it when the request ends.
 | `max_total` | integer | `100` | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
 | `owner` | string | — | `--owner` | Fresh. Admin only, and then required unless a cursor is given. |
-| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+| `intent` | string | — | `--intent` | Fresh. Recorded only in the query log; no effect on results. |
 
 All eight are optional in the schema, which declares types only (`mode` has no
 enum, so a bad mode is the call's refusal, not a schema error); the rules above
@@ -4230,7 +4233,7 @@ caller is declared through the `X-Recall-Principal` header (see
 | `key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic. |
 | `aliases` | array of strings | — | arguments after the key, then `--aliases-file` | At least one is required by the call. Each element is one alias. |
 | `owner` | string | — | `--owner` | Admin only, and then required. An admin alias add [counts against the target](#admin-writes). |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 The schema is hand-written and declares types only, as for
 [`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
@@ -4282,7 +4285,7 @@ in tier order. There is no identity parameter.
 | `key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic. |
 | `aliases` | array of strings | — | arguments after the key, then `--aliases-file` | At least one is required by the call. Each element is one key to remove. |
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 The schema and the input notes are those of `recall_topic_alias_add`.
 
@@ -4334,7 +4337,7 @@ Topics are unrelated to `topic_summary`. The caller is declared through the
 | `into_key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic that survives. |
 | `from_key` | string | — | second argument | Required by the call, not the schema. Any key of the Topic merged away. |
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 The schema declares types only, as for [`recall_topic_add`](#recall_topic_add):
 all four properties are optional in the schema, with no enum, length or format
@@ -5259,7 +5262,8 @@ and acts on one owner's Topics at a time, and must name that owner with
 `owner` (`--owner` on the CLI). The parameter is admin only, and every
 other caller that supplies it is refused, whatever the value. Admin can
 read, modify and delete any owner's Topics (see
-[Privacy and limits](#privacy-and-limits)).
+[Privacy and limits](#privacy-and-limits)). The durable record of these
+calls follows [Topic query logging](#topic-query-logging).
 
 An admin read of a target (`get` and `list`) reads that owner's Topics as the
 owner would, and `list`'s `usage` describes the target, not admin. A target
@@ -5288,6 +5292,48 @@ scoped by owner, not by message visibility, so grants, denies, memberships,
 `visibility.yaml` does not refuse an accepted bot, unlike a message read.
 Open mode refuses every caller because it does not tell callers apart. A
 wrong admin secret is an unknown caller, refused like any other.
+
+### Topic query logging
+
+With the query log on, each Topic call that passes the caller-identity check
+writes one `query_log` row and one `topic_query_log` companion row on the CLI
+and MCP. Each page, including a cursor continuation, is a separate logged
+call. The companion identifies the operation (the tool name without
+`recall_`) and holds submitted keys and aliases; a fresh search also records
+its submitted text in `query_log`. Topic rows are exactly the rows with a
+companion. Message rows are unchanged and have no companion.
+
+Successes and refusals at tiers 4 to 9 are recorded, with the actual error
+text as `refusal_reason`. The [error catalogue](#errors) keeps submitted
+keys, aliases, values, owners, search text, cursors and declarations out of
+errors; an invalid search mode is the documented exception. Values, `owner`
+text, cursor text and the caller's declaration never enter a Topic log row.
+Topic calls write no `query_results` rows. Optional `intent` is trimmed and
+recorded only in the query log, with no effect on results; whitespace-only
+intent is SQL NULL.
+
+No query-log row is written when capture is off (`RECALL_QUERY_LOG=off`), at
+tiers 1 to 3, for a database failure (including one after classification),
+for admin under a deployment config error, or when invalid `topics.yaml` or
+an invalid query-log switch stops the CLI call. A CLI call never creates a
+database solely for logging. A successful add may log into the database it
+created for its own work; a refused call cannot log into a database that
+same call created. Tier-1 rejections instead follow the names-only
+[`invocation_log` evidence contract](../operator/setup.md#the-invocation-log--evidence-contract).
+A failed log write never changes the response.
+
+A per-call-limit refusal records `{}` for its key and alias parameters.
+There is an approved deviation from the submitted-alias logging rule: if
+alias input exceeds 1,048,576 bytes, **any otherwise-loggable refusal**
+records `{}`, including an earlier tier-4 or tier-5 refusal. Input counting
+and validation continue while excess bytes are discarded. Bounded memory
+takes precedence over retaining pathological input for logging; the real
+error text, tier and every limit stay intact. Within-bound aliases retain
+the usual logging rules, and this exception creates no additional rows.
+Embedding-bound refusals otherwise retain their parameters.
+
+See [setup §8](../operator/setup.md#8-query-log-recall_query_log) for columns,
+parameter presence and encoding, privacy implications and inspection.
 
 ### Errors
 
@@ -5479,7 +5525,7 @@ value, the Topic cap against a Topic it creates, the value and storage caps
 against the new values (and a created key's bytes). So an add made only of
 values already in the Topic succeeds even over a cap that was lowered, and a
 value stored under an earlier, larger cap reports `already_present` rather than
-being refused. Lowering a cap deletes nothing. At a cap nothing is written or
+being refused. Lowering a cap deletes nothing. At a cap no Topic data is added or
 evicted: the add is refused, and works again once there is room. The Topic
 cap's refusal suggests deleting or merging Topics.
 
@@ -5500,7 +5546,7 @@ refused within every cap. For example, a Topic with a 4,000-byte key, under
 `max_value_bytes: 7000`: a 4,500-byte value passes the value cap and is refused
 as `values[<i>]: 8564 bytes with the Topic's keys exceeds the 8000-byte
 embedding bound` (4,500 + 4,000 + 64), while a 3,000-byte value is accepted.
-Nothing is written by a refused call. For a Topic the add creates, the key size
+A refused call changes no Topic data. For a Topic the add creates, the key size
 is the new key's bytes. The operator-side explanation is in
 [the embedding bound](../operator/setup.md#the-embedding-bound).
 

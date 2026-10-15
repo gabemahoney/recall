@@ -941,7 +941,8 @@ func handleTopicAliasAdd(ctx context.Context, req *sdk.CallToolRequest, fn Topic
 	areq.Key, areq.KeySupplied = args.str("key")
 	areq.Owner, areq.OwnerSupplied = args.str("owner")
 	areq.Intent, areq.IntentSupplied = args.str("intent")
-	items, _ := args.strs("aliases")
+	items, supplied := args.strs("aliases")
+	areq.AliasesSupplied = supplied
 	areq.Aliases = core.NewTopicAliasInput()
 	for _, it := range items {
 		areq.Aliases.AddItem(it)
@@ -965,7 +966,8 @@ func handleTopicAliasRemove(ctx context.Context, req *sdk.CallToolRequest, fn To
 	rreq.Key, rreq.KeySupplied = args.str("key")
 	rreq.Owner, rreq.OwnerSupplied = args.str("owner")
 	rreq.Intent, rreq.IntentSupplied = args.str("intent")
-	items, _ := args.strs("aliases")
+	items, supplied := args.strs("aliases")
+	rreq.AliasesSupplied = supplied
 	rreq.Aliases = core.NewTopicAliasInput()
 	for _, it := range items {
 		rreq.Aliases.AddItem(it)

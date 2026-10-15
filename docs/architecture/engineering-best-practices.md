@@ -222,7 +222,8 @@ Invariants an engineer must preserve:
   placeholder; a reflective print of an unexported field holding one
   shows only an address, because the claim sits behind a pointer. Keep
   the claim behind that pointer. It is never part of a cursor or a
-  `query_log` input. (A Topic cursor holds the owner's own identity or an
+  `query_log` or `topic_query_log` input. (A Topic cursor holds the owner's
+  own identity or an
   admin marker flag, never the declaration or the admin secret; see
   [topics.md §17](topics.md#17-reads-and-topic-cursors).) A secret declaration is supplied only through the
   named-variable form, never on argv.
@@ -301,7 +302,8 @@ actionable.
   output, serve's argv and environment, the stdio bridge's argv and stderr
   (including a bridge whose upstream is unreachable) and that unreachable
   bridge's raw stdout with its unavailable tool error, every file under the state
-  directory, every `query_log`, `query_results` and `invocation_log` column,
+  directory, every `query_log`, `query_results`, `topic_query_log` and
+  `invocation_log` column,
   and the supervisor's and its children's output, logs, argv and
   environment. Add any new place a value could surface to that sweep.
 - Topic errors are fixed texts from one catalogue in core

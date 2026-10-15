@@ -11,6 +11,7 @@ package core
 
 import (
 	"bytes"
+	"github.com/gabemahoney/recall/internal/topickey"
 	"testing"
 )
 
@@ -61,5 +62,53 @@ func TestTopicValueInputInternal_NothingRetainedPastTheLimit(t *testing.T) {
 	}
 	if want := int64(TopicPerCallLimit + 1 + 3000); a.Total() != want || a.Count() != 2002 {
 		t.Errorf("total %d, count %d, want %d and 2002", a.Total(), a.Count(), want)
+	}
+}
+
+// Alias logging must never recover discarded text. Feed small reusable chunks
+// through the exact boundary, then continue validation after retention stops.
+func TestTopicValueInputInternal_AliasLoggingKeepsBoundedRetention(t *testing.T) {
+	a := NewTopicAliasInput()
+	chunk := bytes.Repeat([]byte{'x'}, TopicPerCallLimit/64)
+	a.BeginItem()
+	for a.Total() < TopicPerCallLimit {
+		a.Write(chunk)
+		held := len(a.cur)
+		for _, item := range a.items {
+			held += len(item)
+		}
+		if held > TopicPerCallLimit {
+			t.Fatalf("retained %d bytes beyond the bound", held)
+		}
+	}
+	a.EndItem()
+	if a.OverLimit() || len(a.items) != 1 || len(a.items[0]) != TopicPerCallLimit {
+		t.Fatal("boundary input was not retained exactly")
+	}
+	a.BeginItem()
+	a.Write([]byte{'x'})
+	a.EndItem()
+	if !a.OverLimit() || a.cur != nil || a.items != nil {
+		t.Fatal("crossing boundary retained alias payload")
+	}
+	// A validation error after the boundary must still take tier 5 precedence.
+	a.BeginItem()
+	a.Write([]byte{0xff})
+	a.EndItem()
+	if a.Failure() == nil || a.Failure().Error() != TopicAliasError(2, topickey.RuleInvalidUTF8).Error() || a.Count() != 3 || a.Total() != TopicPerCallLimit+2 {
+		t.Fatal("counting or validation stopped with retention")
+	}
+	for _, req := range []any{
+		TopicAliasAddRequest{Aliases: a, AliasesSupplied: true},
+		TopicAliasRemoveRequest{Aliases: a, AliasesSupplied: true},
+	} {
+		call := &topicQueryCall{}
+		call.capture(req)
+		if !call.aliasesOverLimit || call.params.Aliases != nil {
+			t.Fatal("logging copied discarded aliases")
+		}
+		if a.cur != nil || a.items != nil {
+			t.Fatal("logging restored discarded payload")
+		}
 	}
 }

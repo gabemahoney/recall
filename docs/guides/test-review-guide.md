@@ -199,8 +199,9 @@ meaningful. Coverage comes from cases, not test count.
       `testkit.StartStatusDeployment` (never `testkit.Load`, which is open
       mode) and seeds an upgrade after serve started; keeps
       `human_callers` fixed in a visibility-settings test; and adds each
-      new Topic operation to the shared tables (identity matrix, parity,
-      error tiers, rejection redaction, the never-exposed sweep, the
+      new Topic operation or search mode to the shared tables (identity matrix, parity,
+      error tiers, rejection redaction, the never-exposed sweep, the query-log
+      table in `topics_logging_test.go`, the
       `mcp.Tools()` loops). Alias add and alias remove also join the caps,
       bulk, admin, keys-and-values, pagination and isolation tables; their
       runner rows (`TopicOpAliasAdd`, `TopicOpAliasRemove`) use `Aliases` and
@@ -210,6 +211,13 @@ meaningful. Coverage comes from cases, not test count.
       `TopicMergeBoundScenario` and `SeedTopicMergeBoundState`, including each
       lowered cap. The helper and coverage
       locations are in [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
+      Query-log checks use `QueryLogEntry.Operation` and `TopicParamsJSON`
+      (both SQL NULL for message rows), `DecodeTopicLogParams` for presence,
+      `CountTopicQueryLog` / `CountTopicQueryLogStateDir` for whole-table
+      companion counts, and `BreakTopicQueryLog` / `RestoreTopicQueryLog`
+      for real write failures. The [writing guide](test-writing-guide.md#topics)
+      describes expected-JSON, TEXT-storage, foreign-key and marker helpers;
+      check atomic row pairs, privacy-safe diagnostics and unchanged outcomes.
       A paged-read test builds paging parameters with
       `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`, follows a chain
       through `MatrixDeployment.TopicPages` or `TopicChainItems` and seeds its

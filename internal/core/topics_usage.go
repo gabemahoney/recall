@@ -37,11 +37,12 @@ package core
 //     store.ReadTopicUsage), in one read snapshot. A read failure is
 //     tier 2.
 //
-// Every refusal is a catalogue TopicError (topics_errors.go). A store
-// error is dropped, never wrapped: no store text, owner, argument or
-// declaration reaches an error, a log, a diagnostics line or a panic
-// value (SR-13.2). `intent` is accepted and has no effect (recording it
-// in the query log is a later Epic's).
+// Every refusal is a catalogue TopicError (topics_errors.go). An operation's
+// store error is dropped, never wrapped into its refusal: no submitted text
+// reaches a refusal. Owner text and the declaration never enter query-log
+// rows or diagnostics (SR-13.2). The shared Topic query-log step
+// (topics_querylog.go) captures only its allowed parameters; `intent` has no
+// effect on results and is recorded only there.
 //
 // # Availability
 //
@@ -53,11 +54,12 @@ package core
 // down chunker, a missing ingest source, connector health and the
 // embedder never refuse a Topic call (SR-7.5), and usage never embeds.
 //
-// # The CLI reads only
+// # The CLI's Topic reads
 //
-// TopicUsageStateDir never opens the database for writing, creates it or
-// migrates it: classification reads through store.WithReadOnlyRecords
-// and usage through store.ReadTopicUsage. A missing database, or one
+// TopicUsageStateDir classifies through store.WithReadOnlyRecords and
+// reads usage through store.ReadTopicUsage, both read-only. After the
+// outcome, the shared logging step may open an existing database for its row;
+// it never creates a database for logging. A missing database, or one
 // whose schema predates the Topic tables, reads as zeros; an existing
 // database that cannot be opened or read is tier 2.
 //
@@ -75,6 +77,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/store"
@@ -103,6 +106,10 @@ type TopicRequest struct {
 	// IntentSupplied reports whether `intent` was supplied.
 	IntentSupplied bool
 }
+
+// topicRequest exposes the common input to the shared call preamble. Embedded
+// TopicRequest promotes this method to every operation's request.
+func (r TopicRequest) topicRequest() TopicRequest { return r }
 
 // targeting returns the request's input to the admin-targeting steps.
 func (r TopicRequest) targeting() TopicTargeting {
@@ -141,7 +148,10 @@ type topicConfig struct {
 	deployment Deployment
 
 	// dbProbe, when set, is consulted first (tier 2).
-	dbProbe TopicDatabaseProbe
+	dbProbe         TopicDatabaseProbe
+	loggingDisabled bool
+	queryLogDiag    io.Writer
+	surface         Surface
 }
 
 // WithTopicsConfig sets the Topics config (topics.yaml) whose limits the
@@ -161,6 +171,21 @@ func WithTopicDeployment(d Deployment) TopicOption {
 // probe.
 func WithTopicDatabaseProbe(p TopicDatabaseProbe) TopicOption {
 	return func(cfg *topicConfig) { cfg.dbProbe = p }
+}
+
+// WithTopicQueryLogging toggles Topic capture, enabled by default.
+func WithTopicQueryLogging(enabled bool) TopicOption {
+	return func(cfg *topicConfig) { cfg.loggingDisabled = !enabled }
+}
+
+// WithTopicQueryLogDiagnostics sets the best-effort failure sink; nil is silent.
+func WithTopicQueryLogDiagnostics(w io.Writer) TopicOption {
+	return func(cfg *topicConfig) { cfg.queryLogDiag = w }
+}
+
+// WithTopicSurface labels Topic rows; omitted labels resolve to direct.
+func WithTopicSurface(surface Surface) TopicOption {
+	return func(cfg *topicConfig) { cfg.surface = surface }
 }
 
 // newTopicConfig applies opts over the defaults.
@@ -248,45 +273,33 @@ func EncodeTopicResult(r TopicResult) ([]byte, error) {
 // returns the acting owner's usage and limits, or the one TopicError of
 // the earliest tier that applies.
 func TopicUsage(ctx context.Context, s *store.Store, req TopicRequest, opts ...TopicOption) (TopicUsageResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicUsageResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicUsageResult{}, err
-	}
-	target, err := usageTarget(caller, req)
-	if err != nil {
-		return TopicUsageResult{}, err
-	}
-	u, err := s.TopicUsage(ctx, target.Owner())
-	if err != nil {
-		return TopicUsageResult{}, ErrTopicDatabaseUnavailable
-	}
-	return newTopicUsageResult(u, cfg.limits), nil
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicUsageResult, error) {
+		target, err := usageTarget(caller, req)
+		if err != nil {
+			return TopicUsageResult{}, err
+		}
+		u, err := s.TopicUsage(ctx, target.Owner())
+		if err != nil {
+			return TopicUsageResult{}, ErrTopicDatabaseUnavailable
+		}
+		return newTopicUsageResult(u, cfg.limits), nil
+	})
 }
 
 // TopicUsageStateDir is the usage operation over the database of
-// stateDir, the form the one-shot CLI calls. It reads only: nothing is
-// created, migrated or written, and a missing database reads as zeros
+// stateDir, the form the one-shot CLI calls. Its usage read is read-only;
+// a missing database reads as zeros and is never created for logging
 // (see the file comment).
 func TopicUsageStateDir(ctx context.Context, stateDir string, req TopicRequest, opts ...TopicOption) (TopicUsageResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicUsageResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicUsageResult{}, err
-	}
-	target, err := usageTarget(caller, req)
-	if err != nil {
-		return TopicUsageResult{}, err
-	}
-	u, err := store.ReadTopicUsage(ctx, stateDir, target.Owner())
-	if err != nil {
-		return TopicUsageResult{}, ErrTopicDatabaseUnavailable
-	}
-	return newTopicUsageResult(u, cfg.limits), nil
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicUsageResult, error) {
+		target, err := usageTarget(caller, req)
+		if err != nil {
+			return TopicUsageResult{}, err
+		}
+		u, err := store.ReadTopicUsage(ctx, stateDir, target.Owner())
+		if err != nil {
+			return TopicUsageResult{}, ErrTopicDatabaseUnavailable
+		}
+		return newTopicUsageResult(u, cfg.limits), nil
+	})
 }

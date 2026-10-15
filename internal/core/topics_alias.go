@@ -132,6 +132,10 @@ type TopicAliasAddRequest struct {
 	// accumulator made by NewTopicAliasInput. Nil, or no items, is `aliases:
 	// none given`.
 	Aliases *TopicValueInput
+
+	// AliasesSupplied distinguishes an omitted list from an explicitly empty one
+	// in the query log. An accumulator with items also implies presence.
+	AliasesSupplied bool
 }
 
 // TopicAliasAddResult is the alias add result (SR-5.2): exactly the keys
@@ -161,6 +165,10 @@ type TopicAliasRemoveRequest struct {
 	// accumulator made by NewTopicAliasInput. Nil, or no items, is `aliases:
 	// none given`.
 	Aliases *TopicValueInput
+
+	// AliasesSupplied distinguishes an omitted list from an explicitly empty one
+	// in the query log. An accumulator with items also implies presence.
+	AliasesSupplied bool
 }
 
 // TopicAliasRemoveResult is the alias remove result (SR-5.2): exactly the keys
@@ -179,85 +187,61 @@ func (TopicAliasRemoveResult) isTopicResult() {}
 // TopicAliasAdd is the alias add operation over the open store s, the form
 // serve's closure calls (see the file comment).
 func TopicAliasAdd(ctx context.Context, s *store.Store, req TopicAliasAddRequest, opts ...TopicOption) (TopicAliasAddResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicAliasAddResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicAliasAddResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicAliasAddResult{}, err
-	}
-	return topicAliasAdd(ctx, s, cfg, pending, req)
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAliasAddResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicAliasAddResult{}, err
+		}
+		return topicAliasAdd(ctx, s, cfg, pending, req)
+	})
 }
 
 // TopicAliasAddStateDir is the alias add operation over the database of
 // stateDir, the form the one-shot CLI calls. The store is opened for writing
 // only after tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicAliasAddStateDir(ctx context.Context, stateDir string, req TopicAliasAddRequest, opts ...TopicOption) (TopicAliasAddResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicAliasAddResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicAliasAddResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicAliasAddResult{}, err
-	}
-	s, err := store.Open(stateDir)
-	if err != nil {
-		return TopicAliasAddResult{}, ErrTopicDatabaseUnavailable
-	}
-	defer func() { _ = s.Close() }()
-	return topicAliasAdd(ctx, s, cfg, pending, req)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAliasAddResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicAliasAddResult{}, err
+		}
+		s, err := store.Open(stateDir)
+		if err != nil {
+			return TopicAliasAddResult{}, ErrTopicDatabaseUnavailable
+		}
+		call.store, call.closeStore = s, true
+		return topicAliasAdd(ctx, s, cfg, pending, req)
+	})
 }
 
 // TopicAliasRemove is the alias remove operation over the open store s, the
 // form serve's closure calls (see the file comment).
 func TopicAliasRemove(ctx context.Context, s *store.Store, req TopicAliasRemoveRequest, opts ...TopicOption) (TopicAliasRemoveResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicAliasRemoveResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicAliasRemoveResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicAliasRemoveResult{}, err
-	}
-	return topicAliasRemove(ctx, s, pending, req)
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAliasRemoveResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicAliasRemoveResult{}, err
+		}
+		return topicAliasRemove(ctx, s, pending, req)
+	})
 }
 
 // TopicAliasRemoveStateDir is the alias remove operation over the database of
 // stateDir, the form the one-shot CLI calls. The store is opened for writing
 // only after tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicAliasRemoveStateDir(ctx context.Context, stateDir string, req TopicAliasRemoveRequest, opts ...TopicOption) (TopicAliasRemoveResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicAliasRemoveResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicAliasRemoveResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicAliasRemoveResult{}, err
-	}
-	s, err := store.Open(stateDir)
-	if err != nil {
-		return TopicAliasRemoveResult{}, ErrTopicDatabaseUnavailable
-	}
-	defer func() { _ = s.Close() }()
-	return topicAliasRemove(ctx, s, pending, req)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAliasRemoveResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicAliasRemoveResult{}, err
+		}
+		s, err := store.Open(stateDir)
+		if err != nil {
+			return TopicAliasRemoveResult{}, ErrTopicDatabaseUnavailable
+		}
+		call.store, call.closeStore = s, true
+		return topicAliasRemove(ctx, s, pending, req)
+	})
 }
 
 // topicAliasItems is a call's alias items reduced to its distinct aliases, by

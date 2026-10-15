@@ -120,7 +120,7 @@ package acceptance
 // unreachable bridges' raw stdout (the MCP stream, with their "recall
 // serve unavailable" tool error), every file under each state directory
 // (logs, the database and its WAL), and every column of every query_log,
-// query_results and invocation_log row. A positive control reads each
+// topic_query_log companion, query_results and invocation_log row. A positive control reads each
 // secrets file and requires the value there, so the matcher is not
 // vacuous. Request headers sent to serve are the declared values, so the
 // serve-output sweep covers them.
@@ -268,6 +268,9 @@ func (v neverExposedValues) all() []testkit.TestSecret {
 type neverExposedSweep struct {
 	values    []testkit.TestSecret
 	locations atomic.Int64
+	// Inputs deliberately allowed in Topic logging are still swept in outputs.
+	topicLogAllowedParams []testkit.TestSecret
+	topicLogAllowedText   []testkit.TestSecret
 }
 
 func (s *neverExposedSweep) bytes(t *testing.T, location string, data []byte) {
@@ -378,7 +381,24 @@ func (s *neverExposedSweep) columns(t *testing.T, where string, row any) {
 	t.Helper()
 	v := reflect.ValueOf(row)
 	for i := 0; i < v.NumField(); i++ {
-		s.text(t, where+" column "+v.Type().Field(i).Name, fmt.Sprint(v.Field(i).Interface()))
+		field := v.Type().Field(i).Name
+		data := fmt.Sprint(v.Field(i).Interface())
+		if field == "Text" || field == "TopicParamsJSON" {
+			if e, ok := row.(testkit.QueryLogEntry); ok && e.Operation.Valid {
+				allowed := s.topicLogAllowedParams
+				if field == "Text" {
+					allowed = s.topicLogAllowedText
+				}
+				values := slices.Clone(s.values)
+				values = slices.DeleteFunc(values, func(value testkit.TestSecret) bool {
+					return slices.ContainsFunc(allowed, func(allowed testkit.TestSecret) bool { return value.Reveal() == allowed.Reveal() })
+				})
+				testkit.AssertNoSecrets(t, where+" column "+field, []byte(data), values...)
+				s.locations.Add(1)
+				continue
+			}
+		}
+		s.text(t, where+" column "+field, data)
 	}
 }
 
@@ -1451,6 +1471,7 @@ func driveTopicAlias(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 		for range n {
 			a := text()
 			rsw.values = append(rsw.values, a)
+			rsw.topicLogAllowedParams = append(rsw.topicLogAllowedParams, a)
 			out = append(out, a.Reveal())
 		}
 		return out
@@ -1676,7 +1697,7 @@ func driveTopicSearch(t *testing.T, sw *neverExposedSweep, v neverExposedValues,
 	text := func() testkit.TestSecret { return testkit.NewWrongSecret(t, d.Secrets.AdminSecret) }
 	query, malformed := text(), text()
 	owner := testkit.NewWeakSecret(t, testkit.WeakSecretPosterID)
-	ssw := &neverExposedSweep{values: append(slices.Clone(sw.values), query, malformed, owner)}
+	ssw := &neverExposedSweep{values: append(slices.Clone(sw.values), query, malformed, owner), topicLogAllowedText: []testkit.TestSecret{query}}
 	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
 	ctx := membershipStepCtx(t)
 	invBefore := invocationRows(t, ctx, d.StateDir)
@@ -2562,7 +2583,24 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		if inv == 0 {
 			t.Errorf("membership reads: %d invocation_log rows; want non-zero so the table sweep is not vacuous", inv)
 		}
-		t.Logf("membership reads: swept query_log %d rows, invocation_log %d rows", q, inv)
+		companions, err := testkit.CountTopicQueryLogStateDir(membershipStepCtx(t), d.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := testkit.ReadQueryLogStateDir(membershipStepCtx(t), d.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refusedTopic := 0
+		for _, row := range rows {
+			if row.Operation.Valid && row.Refused {
+				refusedTopic++
+			}
+		}
+		if companions == 0 || refusedTopic == 0 {
+			t.Error("Topic companion sweep vacuous: need successful and refused Topic rows")
+		}
+		t.Logf("membership reads: swept query_log %d rows, topic_query_log %d rows (%d refused), invocation_log %d rows", q, companions, refusedTopic, inv)
 	})
 }
 
@@ -2672,7 +2710,7 @@ func TestSecretsNeverExposed_Supervisor(t *testing.T) {
 func driveTopicMerge(t *testing.T, sw *neverExposedSweep, d *testkit.MatrixDeployment) *neverExposedSweep {
 	t.Helper()
 	key := testkit.NewWrongSecret(t, d.Secrets.AdminSecret)
-	msw := &neverExposedSweep{values: append(slices.Clone(sw.values), key)}
+	msw := &neverExposedSweep{values: append(slices.Clone(sw.values), key), topicLogAllowedParams: []testkit.TestSecret{key}}
 	ctx := membershipStepCtx(t)
 	bot := kvBot(d)
 	for _, surface := range amSurfaces {

@@ -426,7 +426,7 @@ func readDBStateTO(t *testing.T, dir string) dbStateTO {
 
 // TestTopicsOps_StateDirFormReadsOnly: a one-shot CLI call's usage
 // (cliUsageTE: ResolveTopicDeploymentStateDir, then TopicUsageStateDir)
-// over a connector deployment never writes (Resolution 6):
+// with query logging disabled over a connector deployment never writes (Resolution 6):
 //
 //   - its database does not exist: the call reads it as empty and
 //     creates nothing: admin naming a well-formed owner reads zeros and
@@ -442,6 +442,12 @@ func readDBStateTO(t *testing.T, dir string) dbStateTO {
 func TestTopicsOps_StateDirFormReadsOnly(t *testing.T) {
 	secrets := topicSecretsTI(t)
 	ctx := context.Background()
+	// This test isolates the read operation's effects; logging is covered by
+	// topics_querylog_test.go and may write an existing database after a read.
+	cliUsage := func(ctx context.Context, dir string, req core.TopicRequest) (core.TopicUsageResult, error) {
+		d := resolveTopicTI(t, dir)
+		return core.TopicUsageStateDir(ctx, dir, req, core.WithTopicDeployment(d), core.WithTopicQueryLogging(false))
+	}
 	bot := testkit.TopicUsageBotOne.Owner
 	asAdmin := core.TopicRequest{Caller: core.DeclareCaller(secrets.admin.Reveal()), Owner: bot, OwnerSupplied: true}
 	asBot := core.TopicRequest{Caller: core.DeclareCaller(bot)}
@@ -455,11 +461,11 @@ func TestTopicsOps_StateDirFormReadsOnly(t *testing.T) {
 			t.Fatalf("premise: resolved to %q (%v), want a connector deployment", d.Kind, err)
 		}
 
-		res, err := cliUsageTE(ctx, dir, asAdmin)
+		res, err := cliUsage(ctx, dir, asAdmin)
 		if want := usageWantTI(store.TopicUsage{}, testkit.TopicsConfigDefaults()); err != nil || res != want {
 			t.Errorf("admin usage = (%+v, %v), want (%+v, nil)", res, err, want)
 		}
-		res, err = cliUsageTE(ctx, dir, asBot)
+		res, err = cliUsage(ctx, dir, asBot)
 		assertTopicErrorTI(t, "bot over no database", res, err, core.ErrTopicCallerIdentityRequired, []string{bot}, secrets.admin)
 		if _, err := os.Lstat(config.DBPath(dir)); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("the database exists after read-only calls (%v)", err)
@@ -504,7 +510,7 @@ func TestTopicsOps_StateDirFormReadsOnly(t *testing.T) {
 		}
 		for _, c := range calls {
 			t.Run(c.name, func(t *testing.T) {
-				res, err := cliUsageTE(ctx, dir, c.req)
+				res, err := cliUsage(ctx, dir, c.req)
 				c.check(t, res, err)
 				after := readDBStateTO(t, dir)
 				if !bytes.Equal(after.bytes, before.bytes) {
@@ -2080,6 +2086,10 @@ func TestTopicsOps_ReadPageIsOneSnapshot(t *testing.T) {
 	e := newReadEnvTO(t)
 	admin, s := e.fx.secrets.admin.Reveal(), e.fx.h.Store
 	keys := testkit.TopicAddKeys(writes)
+	// Fit the entire bounded writer fixture rather than rely on the reader
+	// finishing before default caps are reached on a particular schedule.
+	caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxTopics, int64(writes+len(e.listValues)))
+	options := []core.TopicOption{core.WithTopicDeployment(e.d), core.WithTopicsConfig(caps.Config())}
 	stop, started := make(chan struct{}), make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -2100,7 +2110,7 @@ func TestTopicsOps_ReadPageIsOneSnapshot(t *testing.T) {
 			} {
 				req := testkit.CoreTopicAddRequest(core.DeclareCaller(admin), w.key, w.v)
 				req.Owner, req.OwnerSupplied = w.owner, true
-				if _, err := core.TopicAdd(context.Background(), s, req, core.WithTopicDeployment(e.d)); err != nil {
+				if _, err := core.TopicAdd(context.Background(), s, req, options...); err != nil {
 					t.Errorf("concurrent add: %v", err)
 					return
 				}
@@ -2119,7 +2129,7 @@ func TestTopicsOps_ReadPageIsOneSnapshot(t *testing.T) {
 		got, err := core.TopicGet(context.Background(), s, core.TopicGetRequest{
 			TopicRequest: e.readCommonTO(admin1, e.getOwner, false), TopicPageParams: all,
 			Key: testkit.TopicKeyPlaceholder, KeySupplied: true,
-		}, core.WithTopicDeployment(e.d))
+		}, options...)
 		if err != nil || !got.Found || len(got.Results) < len(e.getValues) {
 			t.Fatalf("get: %+v, %v", got, err)
 		}
@@ -2133,7 +2143,7 @@ func TestTopicsOps_ReadPageIsOneSnapshot(t *testing.T) {
 
 		page, err := core.TopicList(context.Background(), s, core.TopicListRequest{
 			TopicRequest: e.readCommonTO(admin1, e.listOwner, false), TopicPageParams: all,
-		}, core.WithTopicDeployment(e.d))
+		}, options...)
 		if err != nil || page.HasMore {
 			t.Fatalf("list: %+v, %v", page, err)
 		}

@@ -114,7 +114,7 @@ var topicAddDescription = "Add values to one of the caller's Topics, named by ke
 	TopicOutcomeAlreadyPresent + "\" (already in the Topic) or \"" + TopicOutcomeDuplicateInCall +
 	"\" (new, but an earlier position of this call repeats it). On the CLI, --json prints exactly this object; " +
 	"otherwise a line created: yes or created: no, then a table with columns POSITION and OUTCOME.\n\n" +
-	"An add is all or nothing: one refusal rejects the whole call and stores nothing. " +
+	"An add is all or nothing: one refusal rejects the whole call and changes no Topic data. " +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
 	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
@@ -150,7 +150,7 @@ func TopicRemoveDescription() string { return topicRemoveDescription }
 var topicRemoveDescription = "Remove values from one of the caller's Topics, named by key. Each value is matched by its exact bytes " +
 	"against the Topic's values: there is no removal by position, and no trimming or case folding. " +
 	"Removing the Topic's last value deletes the Topic, with its keys. A key that names no Topic gives found false " +
-	"and writes nothing; remove never creates anything.\n\n" +
+	"and changes no Topic data; remove never creates a Topic.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
 	"- values (the arguments after the key, and --values-file): the values to remove. At least one is required. " +
@@ -197,7 +197,7 @@ func TopicDeleteDescription() string { return topicDeleteDescription }
 
 var topicDeleteDescription = "Delete one of the caller's Topics, named by any of its keys, together with every key and value it holds. " +
 	"The Topic's values vanish from every read and from usage the moment the call returns. " +
-	"A key that names no Topic gives found false and writes nothing, so deleting twice ends in the same state. " +
+	"A key that names no Topic gives found false and changes no Topic data, so deleting twice ends in the same state. " +
 	"The keys are free for a new Topic, whose first add sets its own display key.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
@@ -232,7 +232,7 @@ func TopicAliasAddDescription() string { return topicAliasAddDescription }
 
 var topicAliasAddDescription = "Give one of the caller's Topics more keys, named by any of its keys. Each alias becomes a key " +
 	"equal to the Topic's others: any key addresses the Topic in every operation, in any case, and the display key does not change. " +
-	"Aliases are compared case-insensitively. A key that names no Topic gives found false and writes nothing; " +
+	"Aliases are compared case-insensitively. A key that names no Topic gives found false and changes no Topic data; " +
 	"alias add never creates a Topic. A new alias is matched by lexical search the moment the call returns.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
@@ -248,7 +248,7 @@ var topicAliasAddDescription = "Give one of the caller's Topics more keys, named
 	"\" (new, but an earlier position of this call repeats it); outcomes is empty when the Topic was not found. " +
 	"On the CLI, --json prints exactly this object; otherwise the line found: yes or found: no, then a table with " +
 	"columns POSITION and OUTCOME.\n\n" +
-	"An alias add is all or nothing: one refusal rejects the whole call and stores nothing. " +
+	"An alias add is all or nothing: one refusal rejects the whole call and changes no Topic data. " +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
 	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
@@ -282,7 +282,7 @@ func TopicAliasRemoveDescription() string { return topicAliasRemoveDescription }
 var topicAliasRemoveDescription = "Remove keys from one of the caller's Topics, named by any of its keys; the key that names " +
 	"the Topic may be among those removed. Keys are matched case-insensitively. A key of another Topic is never touched. " +
 	"Removing the display key promotes the Topic's next key, in order, to display key. " +
-	"A key that names no Topic gives found false and writes nothing; alias remove never creates anything.\n\n" +
+	"A key that names no Topic gives found false and changes no Topic data; alias remove never creates a Topic.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
 	"- aliases (the arguments after the key, and --aliases-file): the keys to remove. At least one is required. " +
@@ -340,7 +340,7 @@ var topicMergeDescription = "Merge the from-Topic into the into-Topic atomically
 	TopicOutcomeNotFound + "\" when either key names no Topic. missing appears only for not_found and is \"" +
 	TopicMissingIntoKey + "\", \"" + TopicMissingFromKey + "\" or \"" + TopicMissingBoth + "\", never a submitted key. " +
 	"values_moved counts the from-Topic's values appended, values_collapsed its duplicates of the into-Topic's values, " +
-	"and keys_moved its keys appended. same_topic and not_found change nothing, check no bound, and return all counts as zero. " +
+	"and keys_moved its keys appended. same_topic and not_found change no Topic data, check no bound, and return all counts as zero. " +
 	"On the CLI, --json prints exactly this object; otherwise the lines outcome: <outcome>, missing: <parameter> " +
 	"(only for not_found), values moved: <n>, values collapsed: <n> and keys moved: <n>.\n\n" +
 	"Refusals, earliest first: " +

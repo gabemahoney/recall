@@ -61,42 +61,30 @@ func (TopicMergeResult) isTopicResult() {}
 
 // TopicMerge runs merge over an open store, for serve.
 func TopicMerge(ctx context.Context, s *store.Store, req TopicMergeRequest, opts ...TopicOption) (TopicMergeResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicMergeResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicMergeResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicMergeResult{}, err
-	}
-	return topicMerge(ctx, s, pending, req)
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicMergeResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicMergeResult{}, err
+		}
+		return topicMerge(ctx, s, pending, req)
+	})
 }
 
 // TopicMergeStateDir classifies the caller read-only and opens for writing
 // only after admin targeting has passed, like every Topic write operation.
 func TopicMergeStateDir(ctx context.Context, stateDir string, req TopicMergeRequest, opts ...TopicOption) (TopicMergeResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicMergeResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicMergeResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicMergeResult{}, err
-	}
-	s, err := store.Open(stateDir)
-	if err != nil {
-		return TopicMergeResult{}, ErrTopicDatabaseUnavailable
-	}
-	defer func() { _ = s.Close() }()
-	return topicMerge(ctx, s, pending, req)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicMergeResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicMergeResult{}, err
+		}
+		s, err := store.Open(stateDir)
+		if err != nil {
+			return TopicMergeResult{}, ErrTopicDatabaseUnavailable
+		}
+		call.store, call.closeStore = s, true
+		return topicMerge(ctx, s, pending, req)
+	})
 }
 
 func parseTopicMergeKey(param, value string, supplied bool) (topickey.Key, error) {

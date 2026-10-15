@@ -700,7 +700,7 @@ func kvLogRow(e testkit.QueryLogEntry) testkit.QueryLogEntry {
 // Topic value never appears in message search results in any mode or with a
 // filter, and a fixed set of message queries returns byte-identical results,
 // ranking and scores, and writes identical query-log rows, before and after
-// a series of Topic adds (whose own calls write no query-log row).
+// a series of Topic writes (whose companion rows distinguish them from message queries).
 func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	t.Parallel()
 	ctx := topicStepCtx(t)
@@ -759,8 +759,13 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadQueryLogStateDir: %v", err)
 	}
-	if len(rowsMid) != len(rowsBefore) {
-		t.Errorf("the Topic adds wrote %d query-log rows; want none", len(rowsMid)-len(rowsBefore))
+	for _, row := range rowsMid[len(rowsBefore):] {
+		if !row.Operation.Valid || !row.TopicParamsJSON.Valid {
+			t.Error("Topic write has no companion row")
+		}
+	}
+	if len(rowsMid) == len(rowsBefore) {
+		t.Error("Topic writes logged no rows")
 	}
 	pagesAfter := kvQueryPages(t, ctx, d, queries)
 	if !slices.Equal(pagesBefore, pagesAfter) {
@@ -774,7 +779,7 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadQueryLogStateDir: %v", err)
 	}
-	first, second := rowsBefore[len(logBefore):], rowsAfter[len(rowsBefore):]
+	first, second := rowsBefore[len(logBefore):], rowsAfter[len(rowsMid):]
 	if len(first) != len(pagesBefore) || len(second) != len(first) {
 		t.Fatalf("query-log rows: %d for the first run and %d for the second; want %d each", len(first), len(second), len(pagesBefore))
 	}
