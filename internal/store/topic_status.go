@@ -36,8 +36,8 @@ package store
 //     The current model is read from the Topic embedding state record inside
 //     the statement (topicCurrentModelSQL). While no model is recorded
 //     (current_model is NULL) no value has a current-model vector, so every
-//     live value is pending and not yet searchable, and none awaits
-//     re-embedding;
+//     live value is not yet searchable and none awaits re-embedding. Pending
+//     still excludes failed values and backlog members by the rules below;
 //   - pending: no current-model vector, not failed and not a backlog member.
 //     topicValueBacklogSQL (topic_embedstate.go) defines membership once from
 //     liveness, the first-outcome phase and the record's upgrade phase/start;
@@ -149,6 +149,11 @@ const (
 	// (A recorded model never compares equal to NULL, so "has a current-model
 	// vector" is v.vector_model = topicCurrentModelSQL.)
 	topicNoCurrentVectorSQL = `(v.vector_model IS NULL OR v.vector_model IS NOT ` + topicCurrentModelSQL + `)`
+	// The state facts are shared with worker selection. Status applies them
+	// through its indexed count/subtract plan; selection adds shared liveness.
+	topicValueFailedSQL        = `v.failed = 1`
+	topicValuePendingVectorSQL = `(v.failed = 0 AND ` + topicNoCurrentVectorSQL + `)`
+	topicValuePendingSQL       = `(` + topicValuePendingVectorSQL + ` AND NOT ` + topicValueBacklogSQL + `)`
 )
 
 // The statement parts that find a status count's non-live candidates (see
@@ -274,8 +279,8 @@ const topicOwnerStatusSQL = `
 // the ranges cover every missing-current-vector case with backlog members.
 const topicAdminStatusSQL = `
 	WITH nl(pending, failed, backlog) AS (
-		SELECT count(CASE WHEN v.failed = 0 AND ` + topicNoCurrentVectorSQL + ` THEN 1 END),
-		       count(CASE WHEN v.failed = 1 THEN 1 END),
+		SELECT count(CASE WHEN ` + topicValuePendingVectorSQL + ` THEN 1 END),
+		       count(CASE WHEN ` + topicValueFailedSQL + ` THEN 1 END),
 		       count(CASE WHEN ` + topicNoCurrentVectorSQL + ` AND ` + topicValueBacklogOutcomeSQL + ` THEN 1 END)
 		FROM (` + topicNonLiveCandidatesAdminSQL + `) c
 		CROSS JOIN topic_values v ON v.value_number = c.value_number
@@ -286,7 +291,7 @@ const topicAdminStatusSQL = `
 		- (SELECT count(*) FROM topic_values WHERE vector_model = ` + topicCurrentModelSQL + `)
 		- (SELECT count(*) FROM topic_values v
 		   CROSS JOIN topics tp ON tp.topic_id = v.topic_id
-		   WHERE v.failed = 1 AND ` + topicNoCurrentVectorSQL + ` AND NOT ` + topicValueBacklogSQL + `)
+		   WHERE ` + topicValueFailedSQL + ` AND ` + topicNoCurrentVectorSQL + ` AND NOT ` + topicValueBacklogSQL + `)
 		- nl.pending
 		- (SELECT count(*) FROM topic_values v
 		   WHERE (v.vector_model IS NULL OR v.vector_model < ` + topicCurrentModelSQL + `

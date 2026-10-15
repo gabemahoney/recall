@@ -1154,3 +1154,20 @@ func TestTopicPlan_MergeCleanupCandidateStreams(t *testing.T) {
 		})
 	}
 }
+
+func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
+	s := openStoreB(t)
+	db := s.DB()
+	cs015Seed(t, db)
+	for _, tc := range []struct {
+		name, sql string
+		want      topicPlanWant
+	}{
+		{"owner enumeration", selectTopicEmbedOwnerSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
+		{"one indexed owner stream", selectTopicEmbedValuesSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"guarded outcome", readTopicEmbedOutcomeSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+		{"mixed set update", writeTopicEmbedOutcomesSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assertTopicPlan(t, db, tc.name, tc.sql, tc.want) })
+	}
+}

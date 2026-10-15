@@ -1292,8 +1292,41 @@ repeat them.
   rows, `TestOnlySeedUnrecordedTopicVectors` writes them and leaves the
   value rows unchanged (replaced-model and stale vectors), and
   `TestOnlyReseedTopicVectors` replaces a value's vector (churn). They are
-  test-only: no production code calls them. Forms and limits are in the
+  test-only: no production code calls them.
+  `TestOnlySeedTopicKeyVersion` draws a new version from the shared monotonic
+  counter for an existing Topic without changing keys, key documents, values
+  or usage. It is test-only, with no production caller, and proves
+  key-version conditions without a real key change. Forms and limits are in the
   doc comment of `internal/store/topic_seed.go`.
+- **Embedding work selection and outcome writes belong to the store tests.**
+  `internal/store/topics_test.go` covers order and eligibility, conditional
+  writes, replacement, outcome records and durable retry times. Worker-loop
+  tests belong in `internal/worker`; the store tests use no loop or embedder
+  and do not repeat the worker's input/text-byte batch limits. Seed
+  key-version guard cases with `TestOnlySeedTopicKeyVersion`; races with real
+  key changes belong with those operations' tests. Named counts, retry goldens
+  and the performance allowance come from `testkit/topic_embed_fixture.go`.
+  Step the store clock for retry due times, including exclusion immediately
+  before due and eligibility at due; reopen to prove durability.
+- **Prove the background selection exception from raw work and read-only facts.**
+  Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-selection):
+  assert exact per-owner `ValueRowsRead`, including exclusions, and retain
+  coverage of global order across owners, excluded prefixes and model/phase
+  groups. A writer must commit while the shared selection snapshot stays
+  open, selection must keep the original model and keys, and a held owner
+  lease must not block it. The record checker accepts only the narrowly
+  identified `worker_selection_read` kind with every read-only fact intact;
+  fabricated negative records belong to the existing checker tests, and all
+  write checks remain strict.
+  `TestTopicEmbedWork_RemovedCapProgressAndReadFacts` is an explicitly
+  user-requested exception to the ordinary latency-assertion rule: seed the
+  default live cap's worth of finally removed rows followed by one eligible
+  value, assert progress and the exact raw count, and time only the production
+  selection with `time.Now`/`time.Since`, excluding fixture construction.
+  `TopicEmbedPerformanceBound` gives a generous 10-second CI backstop, not a
+  performance target. Report the measured elapsed time on the Task, not as a
+  tracked benchmark claim. This population includes unpurged rows and is not
+  a fixed physical-row cap or permission for other latency assertions.
 - **Store tests take placeholders from the `TopicStore*` fixtures** in
   `testkit/topics_fixture.go` (`TopicStoreKeys`, `TopicStoreValues`,
   `TopicStoreVector`, and the hash and derived-key golden tables), not from
@@ -1330,7 +1363,8 @@ repeat them.
   assert nothing of the kind by hand. `testkit/topic_txlog.go` holds the checks
   (`CheckTopicTx*`, `CheckTopicTxAll`), the readers for a
   `RECALL_TOPIC_TX_LOG` file (`ReadTopicTxLog`, `ReadTopicTxLogs`) and a
-  test of each check over fabricated records. The hook does not check lock
+  test of each check over fabricated records. Read-only selection uses the
+  same hook and the strict facts linked above. The hook does not check lock
   holds or spacing; a test that wants them applies `CheckTopicTxHolds` or
   `CheckTopicTxSpacing` to the records itself. The record's contents and the
   file seam are in the doc comments of `internal/store/topic_txrecord.go`

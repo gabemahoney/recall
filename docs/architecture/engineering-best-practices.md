@@ -905,6 +905,12 @@ figure.
 - **The wrapper's refusal is a backstop.** A statement that passes the budget
   fails with `ErrTopicRowBudget` and rolls back; code should size its batches
   so it never fires.
+- **Background selection has a narrow read-only exception.** Review the
+  owner-qualified single-pass traversal and its numeric read-only record
+  against [topics.md §14](topics.md#owner-scoped-background-selection).
+  It relaxes no write limit or user-facing read bound and permits no
+  unqualified cross-owner value scan. `runTopicTx` rejects its read-only kind;
+  every write-record checker remains strict.
 - **Every Topic test proves the budget from the transaction record.** The
   record (`TopicTxStats`) lists each statement with its table class and rows,
   and the per-test hook in `testkit/topic_txlog.go` fails the test on a
@@ -935,6 +941,11 @@ figure.
   nor a visible commit. A model switch records one UPDATE of the singleton;
   a successful reconciliation that changes nothing emits no record. The
   record rules are in [topics.md §13](topics.md#13-the-row-budget).
+- **Embedding outcomes use the spaced `worker_write` batch kind.** One mixed
+  batch applies successes, refusals and charged failures with one set UPDATE
+  of value rows. Its vector replacements keep the row budget and vector cap;
+  read-only selection consumes no spacing. The conditional-write and retry
+  rules are in [topics.md](topics.md#background-embedding-store-apis).
 - **A merge completes earlier moves with the spaced `merge_completion`
   kind.** It finishes moves on both Topics before the visible commit so reads
   follow at most one redirect. Move batches preserve in-flight marks and
@@ -964,8 +975,16 @@ contents [§13](topics.md#13-the-row-budget).
 - **Every Topic write of an owner waits for that owner's lease through
   `Store.RetryTopicWrite`,** never a loop of its own, and never while holding
   a transaction. Physical merge completion has the exception described above.
-  Reads never wait and no write waits for another owner's
-  lease. Flag a write that does not check the lease in its own transaction.
+  Reads never wait. A mixed embedding-outcome batch checks every affected
+  owner's lease and waits only for those owners, with no transaction held.
+  It only reads leases inside the mixed transaction: expiry rolls back the
+  whole attempt, then a separate spaced one-owner cleanup re-reads the lease
+  before abandoning it. Retry the whole batch with every outcome guard and
+  affected lease rechecked. Flag cleanup inside the mixed transaction: several
+  expired staged adds could exceed the two-Topic/key-set bound. The canonical
+  flow is in [topics.md](topics.md#background-embedding-store-apis).
+  A write affecting only other owners never waits for this lease. Flag a
+  write that does not check each affected owner's lease in its own transaction.
 - **A staged add reserves no cap usage.** The lease serialises the owner's
   writes, and publish applies recorded deltas without reading a value. Flag a
   staged step that decides a refusal after the checks, or one that reads a
@@ -1013,6 +1032,14 @@ v0.1.6 answers those with a scan of the whole table whatever the set's size.
 The point delete carries no owner predicate; owner scoping comes from
 deriving the keys only from owner-scoped value reads, so do not flag its
 absence.
+
+Embedding replacement uses the same prepared point delete, even for a vector
+not recorded on its value row, followed by an insert under that derived key.
+Both vector operations and the value row's model/key-version update commit
+atomically in one spaced worker batch, within the row budget and vector cap.
+Failure outcomes never change vectors. Review the three stale-outcome guards
+against [topics.md](topics.md#background-embedding-store-apis).
+
 Row deletion has one function (`deleteTopicValueRows`,
 `internal/store/topic_purge.go`): one set statement per table per batch for the
 value rows and the value-index rows, and the point deletes for the vectors.

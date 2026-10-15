@@ -72,6 +72,7 @@ package core_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"reflect"
@@ -1369,6 +1370,159 @@ func TestStatusScoping_TopicsDerivedBacklog(t *testing.T) {
 			}
 			wants[owner] = w
 			check()
+		})
+	}
+}
+
+func TestStatusScoping_TopicsFailedStatesAndOwnerIsolation(t *testing.T) {
+	cases := []struct {
+		name                                   string
+		vector, failed, bump                   bool
+		pending, fail, await, embedded, notYet int64
+	}{
+		{name: "pending belongs only to pending and visibility", pending: 1, notYet: 1},
+		{name: "failed without vector belongs only to failed and visibility", failed: true, fail: 1, notYet: 1},
+		{name: "failed current vector remains searchable", vector: true, failed: true, fail: 1},
+		{name: "embedded belongs to no outstanding state", vector: true, embedded: 1},
+		{name: "failed old key vector is failed not awaiting", vector: true, failed: true, bump: true, fail: 1},
+		{name: "old key vector awaiting control", vector: true, bump: true, await: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			sec := topicSecretsTI(t)
+			fx := loadTopicFixtureTI(t, sec, false)
+			s := fx.h.Store
+			testkit.RecordTopicTx(t, s)
+			clock := &testkit.TopicOffsetClock{}
+			s.SetClock(clock.Clock())
+			model := testkit.UpgradeFakeModelIDAlpha
+			if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+				t.Fatal(err)
+			}
+			owner := testkit.RosterBotFresh.TopicExpectation(testkit.TopicStateEnforced).Owner
+			other := testkit.RosterGrantStale.TopicExpectation(testkit.TopicStateEnforced).Owner
+			vals := testkit.TopicStoreBulkValues(testkit.TopicEmbedSingle)
+			seed, err := s.TestOnlySeedTopicValues(ctx, store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[0]}, Values: []store.TopicSeedValue{{Bytes: vals[0]}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			work, err := s.SelectTopicEmbedWork(ctx, testkit.TopicEmbedSingle)
+			if err != nil || len(work.Candidates) != 1 {
+				t.Fatalf("work %+v %v", work, err)
+			}
+			c := work.Candidates[0]
+			write := func(kind store.TopicEmbedOutcomeKind) {
+				t.Helper()
+				clock.Step(time.Second)
+				if _, err := s.WriteTopicEmbedOutcomes(ctx, []store.TopicEmbedOutcome{{Owner: owner, ValueNumber: seed.ValueNumbers[0], KeyVersion: c.KeyVersion, Model: model, Kind: kind, Vector: testkit.TopicStoreVector(int(seed.ValueNumbers[0]))}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.vector {
+				write(store.TopicEmbedSuccess)
+			}
+			if tc.failed {
+				write(store.TopicEmbedRefused)
+			}
+			if tc.bump {
+				page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: owner, FoldedKey: testkit.TopicStoreKeys[0].Folded, Limit: int64(testkit.TopicEmbedSingle)})
+				if err != nil || !page.Found {
+					t.Fatalf("list %+v %v", page, err)
+				}
+				if _, _, err := s.TestOnlySeedTopicKeyVersion(ctx, owner, page.TopicNumber); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(entry testkit.CallerRosterEntry) availability.Status {
+				t.Helper()
+				_, d := fx.stateTI(t, testkit.TopicStateEnforced, entry, nil)
+				return core.Status(ctx, topicsProviderSS(), d.StatusAudience(ctx, s, sec.declareCV(entry)))
+			}
+			assert := func(adminFailed int64) availability.TopicsOwnerStatus {
+				t.Helper()
+				a, o := read(testkit.RosterAdmin), read(testkit.RosterBotFresh)
+				if a.Topics == nil || a.Topics.Admin == nil || a.Topics.Owner != nil {
+					t.Fatalf("admin shape %+v", a.Topics)
+				}
+				if o.Topics == nil || o.Topics.Owner == nil || o.Topics.Admin != nil {
+					t.Fatalf("owner shape %+v", o.Topics)
+				}
+				ad, own := a.Topics.Admin, o.Topics.Owner
+				if ad.Pending != tc.pending || ad.Failed != adminFailed || ad.AwaitingReembed != tc.await || own.NotYetSearchable != tc.notYet || own.AwaitingReembed != tc.await || own.ValuesUsed != 1 {
+					t.Fatalf("admin %+v owner %+v", ad, own)
+				}
+				// Visibility overlaps state. Only pending/failed/awaiting/embedded form
+				// this steady-state partition; do not add NotYetSearchable to it.
+				if ad.Pending+ad.Failed+ad.AwaitingReembed+tc.embedded != own.ValuesUsed+(adminFailed-tc.fail) {
+					t.Fatal("state partition is not exclusive/complete")
+				}
+				var fields map[string]json.RawMessage
+				blob, err := json.Marshal(own)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = json.Unmarshal(blob, &fields); err != nil {
+					t.Fatal(err)
+				}
+				keys := make([]string, 0, len(fields))
+				for k := range fields {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				want := slices.Clone(testkit.TopicsStatusKeysOwner)
+				slices.Sort(want)
+				if !slices.Equal(keys, want) {
+					t.Fatalf("owner keys %v want %v", keys, want)
+				}
+				if _, ok := fields[testkit.TopicsFieldFailed]; ok {
+					t.Fatal("failed leaked to owner")
+				}
+				blob, err = json.Marshal(ad)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fields = nil
+				if err = json.Unmarshal(blob, &fields); err != nil {
+					t.Fatal(err)
+				}
+				keys = keys[:0]
+				for k := range fields {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				want = slices.Clone(testkit.TopicsStatusKeysAdmin)
+				slices.Sort(want)
+				if !slices.Equal(keys, want) {
+					t.Fatalf("admin keys %v want %v", keys, want)
+				}
+				return *own
+			}
+			before := assert(tc.fail)
+			seedB, err := s.TestOnlySeedTopicValues(ctx, store.TopicSeed{Owner: other, Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[0]}, Values: []store.TopicSeedValue{{Bytes: vals[0]}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			work, err = s.SelectTopicEmbedWork(ctx, store.TopicValueReadBound)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cb store.TopicEmbedCandidate
+			for _, candidate := range work.Candidates {
+				if candidate.ValueNumber == seedB.ValueNumbers[0] {
+					cb = candidate
+				}
+			}
+			if cb.Owner != other {
+				t.Fatal("other owner missing")
+			}
+			clock.Step(time.Second)
+			if _, err := s.WriteTopicEmbedOutcomes(ctx, []store.TopicEmbedOutcome{{Owner: other, ValueNumber: cb.ValueNumber, KeyVersion: cb.KeyVersion, Model: model, Kind: store.TopicEmbedRefused}}); err != nil {
+				t.Fatal(err)
+			}
+			if after := assert(tc.fail + 1); after != before {
+				t.Fatal("another owner's failure changed owner figures")
+			}
 		})
 	}
 }

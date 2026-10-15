@@ -506,3 +506,52 @@ func seedValuesOf(vals [][]byte) []store.TopicSeedValue {
 	}
 	return out
 }
+
+func TestTopicTxLogChecks_ReadOnlySelectionException(t *testing.T) {
+	valid := store.TopicTxStats{Kind: store.TopicTxWorkerSelection, ReadOnly: true, ValueRowsRead: TopicsConfigDefaultMaxValues + 1}
+	cases := []struct {
+		name   string
+		change func(*store.TopicTxStats)
+	}{
+		{"ordinary oversized read", func(r *store.TopicTxStats) { r.Kind = store.TopicTxSeeding; r.ReadOnly = false }},
+		{"false read-only ordinary kind", func(r *store.TopicTxStats) { r.Kind = store.TopicTxWorker }},
+		{"selection without read-only", func(r *store.TopicTxStats) { r.ReadOnly = false }},
+		{"write statement", func(r *store.TopicTxStats) {
+			r.Statements = []store.TopicStmt{{Table: store.TopicTableValues, Kind: store.TopicStmtUpdate, Rows: 1}}
+		}},
+		{"write lock", func(r *store.TopicTxStats) { r.LockHold = time.Nanosecond }},
+		{"batch", func(r *store.TopicTxStats) { r.Batch = true }},
+		{"visible commit", func(r *store.TopicTxStats) { r.VisibleCommit = true }},
+		{"committed", func(r *store.TopicTxStats) { r.Committed = true }},
+		{"spacing", func(r *store.TopicTxStats) { r.SpacingEnd = TopicStoreClockBase }},
+		{"lease statement", func(r *store.TopicTxStats) {
+			r.Statements = []store.TopicStmt{{Table: store.TopicTableBookkeeping, Bookkeeping: store.TopicBookLease, Kind: store.TopicStmtUpdate}}
+		}},
+		{"vectors removed", func(r *store.TopicTxStats) { r.VectorsRemoved = 1 }},
+		{"chunk deletion", func(r *store.TopicTxStats) { r.ChunkDeletes = []store.TopicChunkDelete{{ChunkID: 1}} }},
+		{"compaction", func(r *store.TopicTxStats) { r.Compaction = &store.TopicCompaction{} }},
+		{"merge", func(r *store.TopicTxStats) { r.MergeWork = true }},
+		{"early attempt", func(r *store.TopicTxStats) { r.EarlyAttempt = true }},
+		{"negative count", func(r *store.TopicTxStats) { r.ValueRowsRead = -1 }},
+	}
+	if err := CheckTopicTxAll([]store.TopicTxStats{valid}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := valid
+			tc.change(&r)
+			if CheckTopicTxLimits([]store.TopicTxStats{r}) == nil {
+				t.Fatal("invalid exception accepted")
+			}
+		})
+	}
+	ordinary := store.TopicTxStats{Kind: store.TopicTxSeeding, ValueRowsRead: store.TopicValueReadBound}
+	if err := CheckTopicTxLimits([]store.TopicTxStats{ordinary}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseTopicTxLog("selection", strings.NewReader(marshalLines(t, valid)))
+	if err != nil || len(got) != 1 || !got[0].ReadOnly || got[0].ValueRowsRead != valid.ValueRowsRead {
+		t.Fatalf("selection roundtrip: %+v %v", got, err)
+	}
+}

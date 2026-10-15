@@ -96,7 +96,11 @@ meaningful. Coverage comes from cases, not test count.
       counted from the observed event that opens it, and "B follows A" is
       checked by log order, not a latency bound. The explicit
       [startup schema scaling regression](test-writing-guide.md#startup-schema-scaling)
-      alone uses its documented broad comparative performance budget;
+      uses its documented broad comparative performance budget. The explicitly
+      user-requested removed-prefix selection regression in
+      [Topics conventions](test-writing-guide.md#topics) has its separate
+      generous CI allowance, measured only around production selection with
+      real time and reported on the Task;
       transaction hold times remain observational. A harness or test that
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
@@ -239,6 +243,15 @@ meaningful. Coverage comes from cases, not test count.
       `testkit/topic_txlog.go`). Check that the UPDATE/DELETE pair exception is
       limited to qualified `MergeWork` batches
       ([topics.md, The purge primitive](../architecture/topics.md#the-purge-primitive)).
+      Selection/order, conditional outcomes, replacement and durable retry
+      tests belong in the store tests; worker-loop tests belong in
+      `internal/worker`. Key-version guards use `TestOnlySeedTopicKeyVersion`
+      without a real key change. Check the
+      [owner-scoped selection exception](../architecture/topics.md#owner-scoped-background-selection)
+      through exact raw-entry counts, owner qualification, snapshot retention
+      while a writer commits, held-lease progress and strict read-only records.
+      Only `worker_selection_read` with every read-only fact intact escapes
+      the ordinary raw-entry ceiling; every write check stays strict.
       Merge tests use the named counts and collapse builder in the writing
       guide; cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and

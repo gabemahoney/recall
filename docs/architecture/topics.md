@@ -34,7 +34,7 @@ The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
 `topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_knn.go`, `topic_awaiting.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
-`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/worker`
+`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`, `topic_embedwork.go`), `internal/worker`
 (`topic_cleanup.go`, `topic_model.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
 `internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
@@ -995,9 +995,9 @@ without effect.
 ### The owner lease
 
 The owner record holds at most one lease holder, its stage and the expiry of
-the holder's claim. Leases are per owner: every statement applies one owner's
-internal number, and none reads another owner's lease, so other owners never
-wait.
+the holder's claim. Leases are per owner: each lease lookup applies one owner's
+internal number. A write waits only for owners whose values it changes; the
+mixed embedding-outcome batch can affect several owners (§10).
 
 - **Period and renewal.** A lease lasts 30 seconds after its last renewal.
   The holder renews at least every third of the period, from its own
@@ -1016,10 +1016,16 @@ wait.
   re-reads the lease in a read snapshot every 100 ms and runs again once the
   lease is free or expired. There is no time limit; only the call's context
   ends the wait, with nothing written. Reads never take part and never wait,
-  and neither does any other owner's write. The wait follows the store's clock
-  and sleep, so an in-process test drives it with a fake clock.
-- **Abandonment.** A write that finds an expired lease abandons it in its own
-  transaction and proceeds: it records the stage abandoned, deletes a created
+  and a write affecting only other owners never waits for this lease. The wait
+  follows the store's clock and sleep, so an in-process test drives it with a
+  fake clock.
+- **Abandonment.** A write that finds an expired lease resolves it before
+  proceeding. An ordinary owner write abandons it in its own
+  transaction and proceeds. A mixed embedding-outcome batch rolls back,
+  resolves one owner's lease in a separate spaced transaction, then retries
+  the whole batch with its guards and leases rechecked
+  ([Conditional outcomes and replacement](#background-embedding-store-apis)).
+  Abandonment records the stage abandoned, deletes a created
   staged Topic's key rows (so its key is free) and records that Topic deleted,
   and clears the lease. An add stage's value rows stay, without effect: they are
   never live and never counted. A remove or merge stage's marks stay too, and
@@ -1067,7 +1073,7 @@ stage. Both are read where the write runs and are documented for operators in
 
 Topic data lives in its own tables in `recall.db`, created by migration
 [`015_topics.sql`](../../internal/store/migrations/015_topics.sql), whose header
-documents every column and index. Topic tables are separate from message
+documents its column and index definitions. Topic tables are separate from message
 tables; the flip's embedding-state write is their one upgrade-engine
 connection. In prose:
 
@@ -1091,6 +1097,15 @@ connection. In prose:
   Topic embedding state, the batch-spacing record (§15) and the key-version
   counter. An add never writes a vector.
 
+[`017_topic_worker_selection.sql`](../../internal/store/migrations/017_topic_worker_selection.sql)
+provides `topic_values_by_owner_number`, the background selector's index on
+`(owner_id, value_number)`, partial on `failed IN (0, 1)`. That predicate covers
+the entire CHECK-constrained failed-state domain. The selector states it
+explicitly so this access path serves its owner-qualified ordered pass while
+other Topic reads retain their point, length and count plans. This forward
+migration is part of the approved selection exception in §14; migrations 015
+and 016 remain immutable.
+
 **Owner scoping is structural.** Topic value and index statements take the owner's
 internal number and apply it in the same statement as any match, count or
 `LIMIT`, never as a filter after the read. The number is resolved from the
@@ -1098,7 +1113,10 @@ identity by one lookup, is never exposed in a response, cursor or error, and
 names the owner's indexes. The identity is only ever a statement argument, so no
 error text holds it. Foreground owner-data reads and writes never span owners,
 except admin's two cross-owner reads (the owners listing and status's totals,
-§18). The embedding-state record, batch-spacing record and key-version counter
+§18). Background work selection and the clean-up and expired-lease sweeps are
+also sanctioned cross-owner reads. Selection composes owner-qualified value
+passes in one snapshot (§14); it never scans an unqualified cross-owner value
+index. The embedding-state record, batch-spacing record and key-version counter
 are service-wide bookkeeping shared across owners. KNN binds the resolved
 owner identity as its vector partition; vector point deletes derive their
 keys from owner-scoped value reads (§19).
@@ -1131,7 +1149,8 @@ its provenance, maintenance constraints and rebuild procedure live in
 
 **Who touches the tables.** Only the Topic operations, status's Topic
 figures (§18), serve's Topic model reconciliation and its clean-up and
-expired-lease sweep (§20) do. Edit and delete
+expired-lease sweep (§20), and the embedding selection/outcome store APIs below
+do. The embedding APIs have no production caller yet. Edit and delete
 propagation, connector cycles and orphan clean-up never read or write a Topic
 table, and the chunk and summary workers never read one. The model upgrade
 engine's sole exception is the flip's conditional embedding-state write below.
@@ -1153,8 +1172,9 @@ reads the whole record in the caller's snapshot;
 and never creates or migrates it.
 
 Migration 015 seeds a steady record with no current model and an empty model
-list. With none recorded, every live value is pending (§18); the search refusal
-is described in [Modes and the refusal](#modes-and-the-refusal).
+list. With none recorded, no live value has a current-model vector; the
+state rules below still distinguish pending and failed values (§18). The
+search refusal is described in [Modes and the refusal](#modes-and-the-refusal).
 
 The record holds these related facts:
 
@@ -1263,6 +1283,106 @@ upgrade reason. From the upgrade's start, semantic and hybrid searches use
 the incoming model; old-model vectors never supply a semantic rank (§25).
 There is no automatic Topic value embedding worker; recording a phase does
 not re-embed values.
+
+### Background embedding store APIs
+
+`internal/store/topic_embedwork.go` supplies `SelectTopicEmbedWork` and
+`WriteTopicEmbedOutcomes`. These are store primitives without a production
+worker caller. The store accepts already-classified outcomes; the worker loop,
+answer classifier, gate integration, batch splitting and backlog processing
+are outside these APIs.
+
+**States and selection.** States come from the value row, its effective Topic
+and the current Topic model. Status and selection share the pending, failed
+and [derived-backlog](#the-derived-backlog) predicates and the liveness rule
+(§11). vec0 is never read to determine a state, a count or work selection;
+nearest-neighbour search uses it separately (§25).
+
+| State | Live value's recorded facts |
+|---|---|
+| Pending | No current-model vector, not failed and not a backlog member |
+| Embedded | A current-model vector at the effective Topic's current key version, not failed |
+| Awaiting re-embedding | A current-model vector at an older key version, not failed |
+| Failed | The failed flag, with or without a current-model vector |
+
+The selector returns pending values first, by increasing value number globally,
+then failed Topic-work values whose retry is due, by increasing due time with
+value number breaking ties. A retry is due at or before the store clock's
+current time; before that it is not waiting work. Backlog members, failed
+members included, are excluded in both upgrade phases. Values pending at
+upgrade start and newly added values remain eligible. Awaiting re-embedding
+values are excluded; the key-change tier between pending and failed work
+belongs to Epic 18 and is not implemented here. No recorded current model
+means no candidates.
+
+Each candidate carries its value number, owner, effective Topic, that Topic's
+key version and keys in written key order, and the exact value bytes. An
+outstanding merge resolves to the survivor's Topic, keys and version (§23).
+The returned model, every owner's candidates and the selected keys belong to
+one read snapshot. The owner-scoped traversal exception, bounded candidate
+memory and read-only records are specified in §14.
+
+**Conditional outcomes and replacement.** The write accepts a mixed batch of
+successes, whole-input refusals and charged failures. In the write transaction
+it rechecks three conditions for every outcome: the value is still live, its
+effective Topic has the key version read at selection, and the current Topic
+model is the model used. Any failed condition discards that outcome without a
+row or vector change; subsequent selection uses the value's current state.
+Stale refusals and charged failures are discarded exactly like stale vectors,
+so a removed value or deleted Topic never reappears.
+
+A success replaces the vector for that model by a prepared point delete of
+the derived key followed by an insert, in the same transaction as the value
+row's model, key version and outcome facts. The delete runs even when the row
+records no vector of that model, replacing an unrecorded stale vector too.
+A reader sees the old or new vector atomically, with exactly one after a
+successful replacement. Failures leave all vectors intact: a failed value
+with a recorded current-model vector stays searchable on it.
+
+The whole batch uses one set UPDATE of the value table and point vector
+deletes/inserts only. It runs as a spaced `worker_write` transaction under the
+[row budget and vector cap](#13-the-row-budget) and
+[batch-spacing rule](#15-batch-spacing). It checks every affected owner's
+lease through the shared write retry, waiting with no transaction held.
+Embedding and network calls occur outside this store write.
+
+The mixed transaction only reads leases. Finding an expired lease rolls back
+the entire attempt before any outcome or vector changes. A separate spaced
+`expired_lease_sweep` transaction re-reads that owner's lease under the write
+lock and abandons it only if still expired. Each such transaction resolves
+one owner: it can abandon one stage, clear one lease and delete the keys of
+at most one still-staged add Topic while recording that Topic deleted. It
+changes no value, value-index or vector rows. This keeps cleanup within the
+two-Topic/key-set bound even when a batch spans many expired owners.
+
+After cleanup the entire mixed batch retries, rechecking the current model,
+each value's liveness and effective Topic key version, and each affected
+owner's lease under the write lock. A renewal, publish or replacement between
+attempts is respected by the cleanup re-read; a newly held lease routes the
+next attempt through the shared wait. A newly expired lease causes another
+rollback and a separate one-owner cleanup. Only affected owners participate.
+The final mixed commit applies all still-valid outcomes atomically, with no
+stage, lease, Topic or key cleanup. Cleanup commits and rolled-back attempts
+have their own transaction records; the returned transaction record describes
+the final mixed attempt. Both cleanup and mixed writes keep the global batch
+spacing and all write limits.
+
+**Outcome records and durable retries.** A whole-input refusal fails the value
+immediately without incrementing `charged_failures`. A charged failure
+increments that consecutive count; three enter failed. Below three, a
+nonfailed value retains its derived state and selection rank. Success clears
+the failed flag, both failure counters and the retry due time. Unavailability
+is not an attempt and has no store outcome.
+
+Every applied attempt records the write snapshot's phase number in
+`latest_attempt_phase`, which never decreases. The first success or entry
+into failed records `first_outcome_phase` only when it is NULL; a
+subthreshold charged failure does not create a first outcome.
+`failed_retries` is zero on entry into failed and increments on each further
+failed retry, refused or charged. It determines delays of 1, 2, 4, 8, 16, 30,
+30… minutes from the attempt's store-clock time. Both counters and the due
+time are durable value-row facts, so reopening neither loses a failure nor
+retries it early.
 
 ### The awaiting-purge count
 
@@ -1487,9 +1607,9 @@ Topic transaction and emits no `TopicTxStats`. It can change only the embedding
 singleton, with no value, index or vector work; its atomicity is verified with
 the active-model and upgrade-row changes together.
 
-**The transaction record.** Each transaction yields exactly one record, a
-rolled-back one included, except a successful embedding-state reconciliation
-that needs no write emits none. A record holds the transaction's kind, every
+**The transaction record.** Each wrapped write transaction yields exactly one
+record, a rolled-back one included, except a successful embedding-state
+reconciliation that needs no write emits none. A record holds the transaction's kind, every
 statement
 in order with its class, kind and rows, the value rows it read, when it began
 (the lock taken) and ended (commit or rollback), the lock hold, whether it
@@ -1501,7 +1621,9 @@ through it. Tests prove the row budget, the vector cap, the lock hold and the
 spacing from the record, never from counts they compute themselves.
 
 The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
-a write's effect visible to callers; a publish is both. A single-transaction add
+a write's effect visible to callers; a publish is both. The read-only selection
+kind has separate record rules in §14 and is rejected by the write runner.
+A single-transaction add
 is a visible commit and not a batch, as are a single-transaction remove and a
 delete (§19) and a single-transaction merge (§23). A lease release, test seeding
 and the `embedding_state` reconciliation are neither. A changed reconciliation
@@ -1520,13 +1642,14 @@ turns the log off for that handle and goes on.
 
 ## 14. The read bounds and the hash index
 
-Beyond single-record reads, a Topic transaction or read snapshot reads at most
-1,000 value rows (`TopicValueReadBound`). The wrapper holds a per-transaction
-counter that lookups charge, and a read snapshot makes its own with the same
-bound. No Topic transaction scans a whole Topic or a whole owner.
-Search is the exception to the bound: lexical matching and semantic candidate
+Beyond single-record reads, a Topic write transaction or ordinary read snapshot
+reads at most 1,000 value rows (`TopicValueReadBound`). The wrapper holds a
+per-transaction counter that lookups charge, and a read snapshot makes its own with the same
+bound. No Topic write transaction scans a whole Topic or a whole owner.
+Search has its own rule: lexical matching and semantic candidate
 reads cover the owner's live scope rather than charging this counter
-(§21, The read bound; §25).
+(§21, The read bound; §25). Indexed owner-scoped background selection has the
+narrow read-only exception below. It changes no user-facing read bound.
 
 **The hash.** Every stored value carries a 64-bit hash of its exact bytes,
 computed by one function (FNV-1a, written out in the store, not seeded and the
@@ -1569,6 +1692,48 @@ bound again. Every snapshot reads at most 1,000 entries, the walk reads each
 entry once, and the largest live value it finds is the one a walk with no bound
 would find.
 
+### Owner-scoped background selection
+
+The approved SR-8.1 exception applies only to indexed background worker
+selection scoped to **one owner**, outside any write transaction, with no
+write lock or owner lease. Each owner-qualified pass reads that owner's stored
+values once in value-number order. Its worst-case raw-entry count is that
+owner's stored rows: capped live values plus all rows not yet purged. The live
+cap is not a fixed 25,000-row physical limit; deferred rows can add to it.
+Excluded rows count too, and no ranges or model/phase groups are reread.
+
+Cross-owner priority is composed from these owner-qualified streams in one
+consistent read snapshot, never from an unqualified cross-owner value-index
+scan. Owners are enumerated by primary-key keyset. A bounded heap retains only
+the globally best requested candidates; the positive candidate limit is at
+most `TopicValueReadBound` and bounds retained candidates, not raw entries
+visited. Context cancellation stops the traversal. All user-facing
+1,000-entry read limits, write/read-under-lock limits, row budgets, vector
+caps and 150 ms batch spacing remain unchanged; search keeps its separate
+rule above.
+
+**Why this exception exists.** An accepted-row `LIMIT 1` can require 1,002
+entry/liveness checks behind 1,001 removed values. A raw `LIMIT 1000` instead
+returns only the excluded prefix forever in a stateless selector. Due-failed
+selection has the same problem, and capping model/first-outcome group
+discovery can omit the globally oldest pending value. A background read in a
+snapshot does not block writers; multi-snapshot continuation adds complexity
+without a user-visible gain. The single owner-qualified pass preserves exact
+global order and progress with bounded retained memory.
+
+**Read-only evidence.** Each owner's pass emits a
+`TopicTxWorkerSelection` (`worker_selection_read`) record with `ReadOnly=true`.
+`ValueRowsRead` counts every raw entry, including skipped values. `Began` and
+`Ended` measure the pass, not a lock hold. Statements, changed-row/vector/chunk
+facts, `LockHold`, `Batch`, `VisibleCommit`, `SpacingEnd`, `Committed` and early
+spacing facts are empty, zero or false. Selection writes nothing, acquires no
+lease and consumes no spacing; its shared snapshot ends by rollback. The
+observer sees a completed owner's record after its cursor closes while that
+snapshot is still open. Records contain only numeric, time, boolean and
+enumeration facts, with no owner, key or value text. `runTopicTx` rejects this
+kind, and testkit accepts its read-bound exception only with all read-only
+facts intact; every write-record check remains strict.
+
 ## 15. Batch spacing
 
 A Topic batch transaction changes nothing unless at least 150 ms (`TopicBatchSpacing`) has
@@ -1608,16 +1773,32 @@ staged writes' lease, renewal, staging and publish transactions are batches,
 as are the two serve's background work uses
 (§20): the clean-up batch and the expired-lease sweep's one transaction per owner.
 A merge completes earlier physical moves with the `merge_completion` batch kind
-(§23), under the same spacing rule.
+(§23), under the same spacing rule. `WriteTopicEmbedOutcomes` uses the
+`worker_write` batch kind (§10), with the same spacing.
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
-lease releases, embedding-state reconciliations and seeding are not spaced
+lease releases, embedding-state reconciliations, seeding and read-only worker
+selection are not spaced
 and never wait for spacing. The transaction runner
 sends exactly the batch kinds through the spacing runner, so a batch kind cannot
 run unspaced. Every time comes from the store's clock and every wait goes through
 its sleep seam, which a test replaces beside the clock.
 
 ## 16. How it is verified
+
+`internal/store/topics_test.go` tests embedding work order, eligibility,
+effective merge placement, conditional mixed outcomes, atomic replacement,
+durable retries and the key-version seeder. It proves the owner-qualified
+read exception with exact raw-entry counts, a removed-row prefix, a writer
+committing while the selection snapshot stays open and a held owner lease.
+Lease regressions verify three separate one-owner cleanup transitions before
+one atomic mixed commit, unaffected unrelated owners, held-owner waiting and
+cancellation, lease changes before cleanup and guard rechecks after cleanup.
+`testkit/topic_txlog_test.go` rejects invalid read-only records while retaining
+all write checks; `internal/store/schema_plan_test.go` pins the production
+selection/outcome SQL and migration 017's index. The
+[Topics test conventions](../guides/test-writing-guide.md#topics) describe
+fixtures, placement and the explicitly requested performance regression.
 
 The semantic and hybrid path (§25) uses `testkit/topic_vectors.go`'s
 recorded current-model seeds. The seeder resolves live values through the
@@ -2221,11 +2402,16 @@ deleted Topics and removed values not yet purged), measured at about 1.5 ms per
 deletes very large Topics without ever running serve can push it toward the
 probe deadline, which then omits the block.
 
-- **States.** A live value is in at most one of pending, failed and awaiting
-  re-embedding. The current model is compared inside the statement with the
-  Topic embedding state record, so while no model is recorded every live value
-  is pending and not yet searchable. An owner's not-yet-searchable figure
-  counts failed values too.
+- **States.** The [embedding state rules](#background-embedding-store-apis)
+  make pending, failed and awaiting re-embedding mutually exclusive. These do
+  not exhaust live values: embedded and backlog states also occur.
+  The current model is compared inside the statement with the Topic embedding
+  state record; without one no live value has a current-model vector.
+  An owner's not-yet-searchable figure counts exactly live values without
+  that vector, failed or not, so it overlaps the state counts. A failed value
+  with a current-model vector contributes to admin's failed total but neither
+  pending nor the owner's not-yet-searchable or awaiting figure. Failure
+  takes precedence even when that vector has an older key version.
 - **Never vec0.** The searchable fact is the value row's recorded vector
   model; the vector table is never read.
 - **Usage from the counters.** An owner's Topics, values and bytes are its
@@ -2584,8 +2770,8 @@ file exists. The sweep ignores it.
 
 ### The expired-lease sweep
 
-A write that finds an expired lease abandons it in its own transaction (§9,
-Abandonment), but an owner that never writes again would keep a dead stage
+A write that finds an expired lease resolves it as described in §9,
+Abandonment, but an owner that never writes again would keep a dead stage
 forever. The sweep is serve's answer: it runs once at start and then every third
 of the lease period, across owners (a permitted cross-owner read), and is never
 held by the upgrade or the test seam.
