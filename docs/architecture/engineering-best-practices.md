@@ -844,9 +844,11 @@ figure.
   they count from covering indexes and subtract the sparse non-live sets,
   reading no value rows one by one, and are bounded by the probe deadline
   instead ([topics.md §18](topics.md#18-status-figures)). Topic search is the
-  other exception: it is limited by the index matches of its words, not by the
-  read bound, and returns only its top `max_total` + 1
-  ([topics.md §21](topics.md#21-lexical-matching-and-scoring)).
+  other exception: lexical matching and semantic candidate reads cover the
+  owner's live scope rather than charging the read bound; each leg returns
+  only its top `max_total` + 1
+  ([topics.md §21](topics.md#21-lexical-matching-and-scoring),
+  [§25](topics.md#25-internal-semantic-and-hybrid-search)).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -886,6 +888,8 @@ figure.
   that spells its own liveness predicate. Use its shared placement too:
   a live merged-in value belongs to the survivor at stored position plus
   offset; physically completing its move must not change a get/list keyset.
+- **Every transaction that leaves once-live Topic value rows to clean-up, or
+  deletes them, keeps the owner's [awaiting-purge count](topics.md#the-awaiting-purge-count) exact.**
 
 ### The row budget
 

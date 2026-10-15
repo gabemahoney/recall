@@ -21,6 +21,12 @@ package core_test
 //   - ..._ChainsResumeStrictlyAfter, ..._DeletedTopicMidChain,
 //     ..._DefaultChainStopsAtTheBudget, ..._SpentBudgetCursor: paging.
 //
+// Semantic extensions cover seeded distances and RRF scores, lexical-only
+// membership, complete tied chains, per-page singleton/no-truncation embeds,
+// counts, model refresh, deletion during a chain and owner-independent scores.
+// Abandoned stage marks and deferred merge placement remain outstanding while
+// seeded live values rank with their visible keys, model, phase and key version.
+//
 // Not here: error texts and tiers (topics_errors_test.go), the identity
 // matrix (topics_identity_test.go), cursor codec and binding
 // (cursor_test.go), isolation from another bot's data
@@ -29,11 +35,15 @@ package core_test
 // Helpers use the TQ suffix and reuse addEnvTO (topics_ops_test.go).
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"math"
 	"slices"
 	"strings"
 	"testing"
+
+	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
@@ -638,5 +648,491 @@ func TestTopicsSearch_SpentBudgetCursor(t *testing.T) {
 				t.Errorf("a chain at a budget of 2 = %+v, want two pages, the last beyond the budget", pages)
 			}
 		})
+	}
+}
+
+// topicQueryEmbedderTQ observes the real fake, without replacing ranking.
+// Its singleton/no-truncation assertions cover every embedding page call.
+type topicQueryEmbedderTQ struct {
+	core.Embedder
+	t     *testing.T
+	calls int
+}
+
+func (e *topicQueryEmbedderTQ) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.calls++
+	if len(texts) != 1 || !core.NoTruncation(ctx) {
+		e.t.Errorf("query embed: %d inputs, no truncation %v", len(texts), core.NoTruncation(ctx))
+	}
+	return e.Embedder.Embed(ctx, texts)
+}
+func (e *topicQueryEmbedderTQ) EmbedOne(context.Context, string) ([]float32, error) {
+	e.t.Fatal("query did not use the count-checked singleton batch")
+	return nil, nil
+}
+
+func semanticEnvTQ(t *testing.T) (*searchEnvTQ, *topicQueryEmbedderTQ) {
+	t.Helper()
+	e := &searchEnvTQ{addEnvTO: newAddEnvTO(t), owner: testkit.TopicUsageBotOne.Owner, other: testkit.TopicUsageBotTwo.Owner}
+	e.seedTQ(t, e.owner, testkit.TopicSemanticSeeds())
+	fake := testkit.TopicSemanticEmbedder(t)
+	probe, err := fake.Probe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.fx.h.Store.RecordTopicModelAtNormalStart(context.Background(), probe.ModelID); err != nil {
+		t.Fatal(err)
+	}
+	testkit.SeedTopicVectors(t, e.fx.h.Store, e.owner, fake, func(_, value string) bool {
+		return slices.Contains(testkit.TopicSemanticRecordedValues(), value)
+	})
+	return e, &topicQueryEmbedderTQ{Embedder: fake, t: t}
+}
+func semanticRunTQ(t *testing.T, e *searchEnvTQ, f searchFormTQ, embed *topicQueryEmbedderTQ, req core.TopicSearchRequest) core.TopicSearchResult {
+	t.Helper()
+	before := embed.calls
+	res, err := f.call(e, req, core.WithTopicSearchEmbedder(embed, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 1
+	if req.Mode == core.TopicSearchModeLexical {
+		want = 0
+	}
+	if embed.calls-before != want {
+		t.Fatalf("query embedded %d times, want %d", embed.calls-before, want)
+	}
+	return res
+}
+func modeTQ(mode string) func(*core.TopicSearchRequest) {
+	return func(r *core.TopicSearchRequest) { r.Mode, r.ModeSupplied = mode, true }
+}
+
+func TestTopicsSearch_SemanticHybridRankingAndFusion(t *testing.T) {
+	e, embed := semanticEnvTQ(t)
+	for _, f := range searchFormsTQ {
+		for _, key := range []string{"", testkit.TopicSemanticKeyA} {
+			t.Run(f.name+"/"+key, func(t *testing.T) {
+				mutate := []func(*core.TopicSearchRequest){}
+				if key != "" {
+					mutate = append(mutate, inTopicTQ(key))
+				}
+				request := func(mode string) core.TopicSearchRequest {
+					return reqTQ(e.owner, testkit.TopicSemanticQuery, append(slices.Clone(mutate), modeTQ(mode))...)
+				}
+				sem := semanticRunTQ(t, e, f, embed, request(core.TopicSearchModeSemantic))
+				lex := semanticRunTQ(t, e, f, embed, request(core.TopicSearchModeLexical))
+				hybrid := semanticRunTQ(t, e, f, embed, request(core.TopicSearchModeHybrid))
+				var pending int64
+				for _, seed := range testkit.TopicSemanticSeeds() {
+					if key != "" && key != seed.Key {
+						continue
+					}
+					for _, value := range seed.Values {
+						if !slices.Contains(testkit.TopicSemanticRecordedValues(), string(value)) {
+							pending++
+						}
+					}
+				}
+				if sem.NotYetSearchable == nil || *sem.NotYetSearchable != pending || hybrid.NotYetSearchable == nil || *hybrid.NotYetSearchable != pending || lex.NotYetSearchable != nil {
+					t.Fatalf("counts sem=%v hybrid=%v lexical=%v", sem.NotYetSearchable, hybrid.NotYetSearchable, lex.NotYetSearchable)
+				}
+				query, err := embed.Embedder.EmbedOne(context.Background(), testkit.TopicSemanticQuery)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range sem.Results {
+					written := row.DisplayKey
+					if key != "" {
+						written = key
+					}
+					vector, err := embed.Embedder.EmbedOne(context.Background(), core.TopicEmbeddingText([]string{written}, row.Value))
+					if err != nil {
+						t.Fatal(err)
+					}
+					var squared float64
+					for i, x := range vector {
+						d := float64(x - query[i])
+						squared += d * d
+					}
+					if math.Abs(row.Score+math.Sqrt(squared)) > 1e-6 {
+						t.Errorf("score %v differs from negative L2 %v", row.Score, -math.Sqrt(squared))
+					}
+				}
+				want := map[string]float64{}
+				// Any-word lexical rank is obtained independently through the
+				// store lexical API, not the all-word public lexical mode.
+				q := store.TopicLexicalQuery{Owner: e.owner, AllTopics: key == "", Text: testkit.TopicSemanticQuery, Any: true, Depth: core.DefaultMaxTotal + 1, Take: core.DefaultMaxTotal + 1}
+				if key != "" {
+					q.FoldedKey = strings.ToLower(key)
+				}
+				any, err := e.fx.h.Store.ReadTopicLexical(context.Background(), q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, row := range sem.Results {
+					want[row.Value] += 1 / (float64(testkit.TopicSemanticRRF) + float64(i+1))
+				}
+				for i, row := range any.Hits {
+					want[string(row.Bytes)] += 1 / (float64(testkit.TopicSemanticRRF) + float64(i+1))
+				}
+				if len(hybrid.Results) != len(want) {
+					t.Fatalf("hybrid membership=%+v, want %v", hybrid.Results, want)
+				}
+				for _, row := range hybrid.Results {
+					if row.Score != want[row.Value] {
+						t.Errorf("fusion score %v want %v", row.Score, want[row.Value])
+					}
+				}
+				if !slices.ContainsFunc(hybrid.Results, func(r core.TopicSearchRow) bool { return r.Value == testkit.TopicSemanticMeaning && r.Score > 0 }) {
+					t.Fatal("semantic-only member missing")
+				}
+				seen := map[string]bool{}
+				for _, r := range hybrid.Results {
+					seen[r.Value] = true
+				}
+				if !seen[testkit.TopicSemanticBoth] || key == "" && (!seen[testkit.TopicSemanticFirst] || !seen[testkit.TopicSemanticSecond]) {
+					t.Fatal("any-word lexical-only member missing")
+				}
+				if key == "" {
+					tied := false
+					for i := 1; i < len(hybrid.Results); i++ {
+						tied = tied || hybrid.Results[i-1].Score == hybrid.Results[i].Score
+					}
+					if !tied {
+						t.Fatal("premise: hybrid fixture has no equal-score page boundary")
+					}
+				}
+				for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+					full := semanticRunTQ(t, e, f, embed, request(mode))
+					if again := semanticRunTQ(t, e, f, embed, request(mode)); !slices.Equal(full.Results, again.Results) {
+						t.Fatal("repeat order or scores changed")
+					}
+					chain := request(mode)
+					chain.K, chain.KSupplied = 1, true
+					var pages []core.TopicSearchResult
+					for {
+						p := semanticRunTQ(t, e, f, embed, chain)
+						pages = append(pages, p)
+						if p.NotYetSearchable == nil || *p.NotYetSearchable != pending {
+							t.Fatal("chain lost count")
+						}
+						if !p.HasMore {
+							break
+						}
+						chain = cursorReqTQ(e.owner, p.Cursor)
+					}
+					if !slices.Equal(rowsTQ(pages), full.Results) {
+						t.Fatal("chain repeated, skipped or changed score bits")
+					}
+					budget := request(mode)
+					budget.K, budget.KSupplied, budget.MaxTotal, budget.MaxTotalSupplied = 1, true, 1, true
+					p := semanticRunTQ(t, e, f, embed, budget)
+					if p.HasMore || p.Cursor != "" || !p.MoreBeyondBudget {
+						t.Fatalf("budget flags %+v", p)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestTopicsSearch_SemanticModelRefreshAndDeletedChain(t *testing.T) {
+	e, embed := semanticEnvTQ(t)
+	f := searchFormsTQ[1]
+	request := reqTQ(e.owner, core.TopicEmbeddingText([]string{testkit.TopicSemanticKeyA}, testkit.TopicSemanticMeaning), modeTQ(core.TopicSearchModeSemantic), inTopicTQ(testkit.TopicSemanticKeyA), pagingTQ(1, 0))
+	first := semanticRunTQ(t, e, f, embed, request)
+	if !first.HasMore {
+		t.Fatal("premise: expected cursor")
+	}
+	if first.Results[0].Score != 0 || !math.Signbit(first.Results[0].Score) {
+		t.Fatal("premise: identical query/value vector must produce negative zero")
+	}
+	cursor, err := core.DecodeTopicSearchCursor(first.Cursor)
+	if err != nil || cursor.LastScoreBits != math.Float64bits(first.Results[0].Score) {
+		t.Fatal("semantic cursor lost exact score bits", err)
+	}
+	resumed := semanticRunTQ(t, e, f, embed, cursorReqTQ(e.owner, first.Cursor))
+	if len(resumed.Results) != 1 || resumed.Results[0].Value == first.Results[0].Value {
+		t.Fatal("negative-zero cursor did not resume strictly after its value")
+	}
+	if _, err := core.TopicDelete(context.Background(), e.fx.h.Store, testkit.CoreTopicDeleteRequest(core.DeclareCaller(e.owner), testkit.TopicSemanticKeyA), core.WithTopicDeployment(e.d)); err != nil {
+		t.Fatal(err)
+	}
+	if v := testkit.TopicAwaitingPurge(t, e.fx.h.StateDir, e.owner); v.Count != 0 {
+		t.Fatal("inline semantic fixture delete left awaiting rows")
+	}
+	last := semanticRunTQ(t, e, f, embed, cursorReqTQ(e.owner, first.Cursor))
+	if last.Found == nil || *last.Found || len(last.Results) != 0 || last.NotYetSearchable == nil || *last.NotYetSearchable != 0 {
+		t.Fatalf("deleted chain %+v", last)
+	}
+	if err := e.fx.h.Store.RecordTopicModelAtNormalStart(context.Background(), testkit.UpgradeFakeModelIDBeta); err != nil {
+		t.Fatal(err)
+	}
+	p := semanticRunTQ(t, e, f, embed, reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(core.TopicSearchModeSemantic)))
+	if len(p.Results) != 0 || p.NotYetSearchable == nil || *p.NotYetSearchable != 2 {
+		t.Fatalf("new model was not read: %+v", p)
+	}
+}
+
+func TestTopicsSearch_SemanticOwnerIndependentScoresAndKeyChanges(t *testing.T) {
+	e, embed := semanticEnvTQ(t)
+	// Admin creates an identical value under identical keys for a fresh
+	// well-formed owner. Its internal numbering cannot influence distance.
+	e.seedTQ(t, e.other, testkit.TopicSemanticSeeds())
+	testkit.SeedTopicVectorsStateDir(t, e.fx.h.StateDir, e.other, embed.Embedder, func(_, value string) bool {
+		return slices.Contains(testkit.TopicSemanticRecordedValues(), value)
+	})
+	for _, form := range searchFormsTQ {
+		a := semanticRunTQ(t, e, form, embed, reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(core.TopicSearchModeSemantic)))
+		r := reqTQ(e.other, testkit.TopicSemanticQuery, modeTQ(core.TopicSearchModeSemantic))
+		r.Caller = core.DeclareCaller(e.fx.secrets.admin.Reveal())
+		r.Owner, r.OwnerSupplied = e.other, true
+		b := semanticRunTQ(t, e, form, embed, r)
+		if !slices.Equal(a.Results, b.Results) {
+			t.Fatal("owner identity or numbering changed semantic scores")
+		}
+	}
+	before := semanticRunTQ(t, e, searchFormsTQ[0], embed, reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(core.TopicSearchModeSemantic)))
+	if _, err := core.TopicAliasAdd(context.Background(), e.fx.h.Store, testkit.CoreTopicAliasAddRequest(core.DeclareCaller(e.owner), testkit.TopicSemanticKeyA, testkit.TopicAliasWombat), core.WithTopicDeployment(e.d)); err != nil {
+		t.Fatal(err)
+	}
+	after := semanticRunTQ(t, e, searchFormsTQ[0], embed, reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(core.TopicSearchModeSemantic)))
+	if !slices.Equal(before.Results, after.Results) || *before.NotYetSearchable != *after.NotYetSearchable {
+		t.Fatal("awaiting re-embedding changed existing-vector rank or pending count")
+	}
+	// A fully seeded owner reports explicit zero on every embedding page.
+	testkit.SeedTopicVectors(t, e.fx.h.Store, e.other, embed.Embedder, func(_, value string) bool {
+		return !slices.Contains(testkit.TopicSemanticRecordedValues(), value)
+	})
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		p := semanticRunTQ(t, e, searchFormsTQ[0], embed, reqTQ(e.other, testkit.TopicSemanticQuery, modeTQ(mode)))
+		if p.NotYetSearchable == nil || *p.NotYetSearchable != 0 {
+			t.Fatal("fully seeded owner did not report zero")
+		}
+	}
+}
+
+func TestTopicsSearch_SemanticPendingExcludesDeferredDeletes(t *testing.T) {
+	e, embed := semanticEnvTQ(t)
+	key := testkit.TopicStoreKeys[0].Written
+	values := testkit.TopicStoreBulkValues(testkit.TopicStoreDeleteVectorDeferredValues)
+	e.seedTQ(t, e.owner, []testkit.TopicCoreSeed{{Key: key, Values: values}})
+	if _, err := core.TopicDelete(context.Background(), e.fx.h.Store, testkit.CoreTopicDeleteRequest(core.DeclareCaller(e.owner), key), core.WithTopicDeployment(e.d)); err != nil {
+		t.Fatal(err)
+	}
+	if v := testkit.TopicAwaitingPurge(t, e.fx.h.StateDir, e.owner); v.Count != int64(len(values)) {
+		t.Fatalf("premise: delete did not leave its rows awaiting purge: %+v", v)
+	}
+	seeded := 0
+	for _, seed := range testkit.TopicSemanticSeeds() {
+		seeded += len(seed.Values)
+	}
+	vectors := len(testkit.TopicSemanticRecordedValues())
+	for _, f := range searchFormsTQ {
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			page := semanticRunTQ(t, e, f, embed, reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(mode)))
+			if page.NotYetSearchable == nil || *page.NotYetSearchable != int64(seeded-vectors) {
+				t.Fatalf("never-embedded awaiting rows changed pending count: %+v", page)
+			}
+		}
+	}
+}
+
+// These are searches over legitimate interrupted writes, before cleanup. The
+// physical rows deliberately disagree with the live state and visible placement.
+func TestTopicsSearch_SemanticLiveValuesBeforeCleanup(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*testing.T, *searchEnvTQ) ([]testkit.TopicCoreSeed, []string)
+	}{
+		{"abandoned add followed by identical live add", func(t *testing.T, e *searchEnvTQ) ([]testkit.TopicCoreSeed, []string) {
+			ctx, s := context.Background(), e.fx.h.Store
+			e.seedTQ(t, e.owner, []testkit.TopicCoreSeed{{Key: testkit.TopicSemanticKeyA, Values: [][]byte{[]byte(testkit.TopicSemanticNeither)}}})
+			a, err := s.BeginStagedTopicAdd(ctx, store.TopicAddRequest{Owner: e.owner, Key: store.TopicAddKey{Written: testkit.TopicSemanticKeyA, Folded: strings.ToLower(testkit.TopicSemanticKeyA)}, Values: [][]byte{[]byte(testkit.TopicSemanticMeaning)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Release(ctx)
+			if err := a.Check(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Stage(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			e.seedTQ(t, e.owner, []testkit.TopicCoreSeed{{Key: testkit.TopicSemanticKeyA, Values: [][]byte{[]byte(testkit.TopicSemanticMeaning)}}})
+			semanticStoredCountTQ(t, s, `SELECT count(*) FROM topic_values v JOIN topic_owners o USING(owner_id) WHERE o.owner = ? AND v.bytes = ?`, []any{e.owner, []byte(testkit.TopicSemanticMeaning)}, 2)
+			return []testkit.TopicCoreSeed{{Key: testkit.TopicSemanticKeyA, Values: [][]byte{[]byte(testkit.TopicSemanticNeither), []byte(testkit.TopicSemanticMeaning)}}}, nil
+		}},
+		{"abandoned remove marks a live value", func(t *testing.T, e *searchEnvTQ) ([]testkit.TopicCoreSeed, []string) {
+			ctx, s := context.Background(), e.fx.h.Store
+			seeds := []testkit.TopicCoreSeed{{Key: testkit.TopicSemanticKeyA, Values: [][]byte{[]byte(testkit.TopicSemanticMeaning), []byte(testkit.TopicSemanticNeither)}}}
+			e.seedTQ(t, e.owner, seeds)
+			r, err := s.BeginStagedTopicRemove(ctx, store.TopicRemoveRequest{Owner: e.owner, FoldedKey: strings.ToLower(testkit.TopicSemanticKeyA), Values: seeds[0].Values[:1]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Release(ctx)
+			if err := r.Check(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Stage(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			semanticStoredCountTQ(t, s, `SELECT count(*) FROM topic_values v JOIN topic_owners o USING(owner_id) WHERE o.owner = ? AND v.removed = 1 AND v.removed_by IS NOT NULL`, []any{e.owner}, 1)
+			return seeds, nil
+		}},
+		{"abandoned merge collapse marks a live value", func(t *testing.T, e *searchEnvTQ) ([]testkit.TopicCoreSeed, []string) {
+			ctx, s := context.Background(), e.fx.h.Store
+			seeds := []testkit.TopicCoreSeed{
+				{Key: testkit.TopicSemanticKeyA, Values: [][]byte{[]byte(testkit.TopicSemanticMeaning), []byte(testkit.TopicSemanticNeither)}},
+				{Key: testkit.TopicSemanticKeyB, Values: [][]byte{[]byte(testkit.TopicSemanticMeaning), []byte(testkit.TopicSemanticFirst)}},
+			}
+			e.seedTQ(t, e.owner, seeds)
+			m, err := s.BeginStagedTopicMerge(ctx, store.TopicMergeRequest{Owner: e.owner, FoldedIntoKey: strings.ToLower(seeds[0].Key), FoldedFromKey: strings.ToLower(seeds[1].Key)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Release(ctx)
+			if err := m.Check(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Stage(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			semanticStoredCountTQ(t, s, `SELECT count(*) FROM topic_values v JOIN topic_owners o USING(owner_id) WHERE o.owner = ? AND v.collapsed = 1 AND v.collapsed_by IS NOT NULL`, []any{e.owner}, 1)
+			return seeds, nil
+		}},
+		{"merged source still awaits physical moves", func(t *testing.T, e *searchEnvTQ) ([]testkit.TopicCoreSeed, []string) {
+			// The survivor key activates a fake concept absent from the source
+			// document. Both embedding bytes and recorded key version matter.
+			keys := [2]store.TopicSeedKey{{Written: testkit.TopicSemanticFirst, Folded: testkit.TopicSemanticFirst}, {Written: testkit.TopicSemanticKeyB, Folded: strings.ToLower(testkit.TopicSemanticKeyB)}}
+			into := [][]byte{[]byte(testkit.TopicSemanticMeaning)}
+			from := [][]byte{[]byte(testkit.TopicSemanticNeither)}
+			intoID, fromID := testkit.SeedTopicOutstandingMergeKeys(t, e.fx.h.Store, e.owner, keys, into, from)
+			semanticStoredCountTQ(t, e.fx.h.Store, `SELECT count(*) FROM topic_values v JOIN topics source ON source.topic_id = v.topic_id JOIN topics survivor ON survivor.topic_id = source.merged_into WHERE source.topic_id = ? AND survivor.topic_id = ? AND source.key_version != survivor.key_version`, []any{fromID, intoID}, int64(len(from)))
+			return []testkit.TopicCoreSeed{{Key: keys[0].Written, Values: append(into, from...)}}, []string{keys[1].Written}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &searchEnvTQ{addEnvTO: newAddEnvTO(t), owner: testkit.TopicUsageBotOne.Owner}
+			fake := testkit.TopicSemanticEmbedder(t)
+			probe, err := fake.Probe(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.fx.h.Store.RecordTopicModelAtNormalStart(context.Background(), probe.ModelID); err != nil {
+				t.Fatal(err)
+			}
+			seeds, aliases := tc.setup(t, e)
+			var want []testkit.TopicSearchHit
+			for _, seed := range seeds {
+				for _, value := range seed.Values {
+					want = append(want, testkit.TopicSearchHit{DisplayKey: seed.Key, Value: string(value)})
+				}
+			}
+			sortPairsTQ(want)
+			if len(aliases) > 0 {
+				value := string(seeds[0].Values[len(seeds[0].Values)-1])
+				stored, err := fake.EmbedOne(context.Background(), core.TopicEmbeddingText(aliases, value))
+				if err != nil {
+					t.Fatal(err)
+				}
+				visible, err := fake.EmbedOne(context.Background(), core.TopicEmbeddingText(append([]string{seeds[0].Key}, aliases...), value))
+				if err != nil || slices.Equal(stored, visible) {
+					t.Fatalf("premise: source and survivor embedding documents must differ: %v", err)
+				}
+				testkit.SeedTopicVectorsStateDir(t, e.fx.h.StateDir, e.owner, fake, nil)
+			} else {
+				testkit.SeedTopicVectors(t, e.fx.h.Store, e.owner, fake, nil)
+			}
+			embed := &topicQueryEmbedderTQ{Embedder: fake, t: t}
+			for _, form := range searchFormsTQ {
+				for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+					page := semanticRunTQ(t, e, form, embed, reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(mode)))
+					got := pairsTQ(page.Results, "")
+					sortPairsTQ(got)
+					if !slices.Equal(got, want) || page.NotYetSearchable == nil || *page.NotYetSearchable != 0 {
+						t.Fatalf("%s/%s: results=%+v pending=%v, want %+v and zero", form.name, mode, got, page.NotYetSearchable, want)
+					}
+				}
+			}
+			semanticVectorFactsTQ(t, e, fake, aliases, len(want))
+			if _, outstanding := testkit.TopicCleanupOutstandingForOwner(t, e.fx.h.StateDir, e.owner); !outstanding {
+				t.Fatal("search lost its pre-cleanup premise")
+			}
+		})
+	}
+}
+
+func semanticStoredCountTQ(t *testing.T, s *store.Store, query string, args []any, want int64) {
+	t.Helper()
+	var count int64
+	if err := s.DB().QueryRow(query, args...).Scan(&count); err != nil || count != want {
+		t.Fatalf("retained physical state: count=%d want=%d error=%v", count, want, err)
+	}
+}
+
+// The oracle examines recorded vector facts without reimplementing liveness.
+// Search membership above establishes that exactly the live rows were recorded.
+func semanticVectorFactsTQ(t *testing.T, e *searchEnvTQ, embed core.Embedder, aliases []string, want int) {
+	t.Helper()
+	state, err := e.fx.h.Store.ReadTopicEmbeddingState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := e.fx.h.Store.DB().Query(`SELECT v.bytes, v.vector_model, v.vector_key_version, v.first_outcome_phase,
+		visible.key_version, k.written, vec.owner, vec.model_id, vec.embedding
+		FROM topic_values v JOIN topic_owners o ON o.owner_id = v.owner_id
+		JOIN topics stored ON stored.topic_id = v.topic_id
+		JOIN topics visible ON visible.topic_id = coalesce(stored.merged_into, stored.topic_id)
+		JOIN topic_keys k ON k.topic_id = visible.topic_id AND k.place = 0
+		JOIN topic_vectors vec ON vec.vector_key = cast(v.value_number AS TEXT) || ':' || v.vector_model
+		WHERE o.owner = ? AND v.vector_model IS NOT NULL`, e.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var value, blob []byte
+		var model, key, owner, partitionModel string
+		var version, phase sql.NullInt64
+		var visibleVersion int64
+		if err := rows.Scan(&value, &model, &version, &phase, &visibleVersion, &key, &owner, &partitionModel, &blob); err != nil {
+			t.Fatal(err)
+		}
+		vector, err := embed.EmbedOne(core.WithNoTruncation(context.Background()), core.TopicEmbeddingText(append([]string{key}, aliases...), string(value)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected, err := sqlitevec.SerializeFloat32(vector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if model != state.CurrentModel || owner != e.owner || partitionModel != model || !version.Valid || version.Int64 != visibleVersion || !phase.Valid || phase.Int64 != state.PhaseNumber || !bytes.Equal(blob, expected) {
+			t.Fatalf("recorded vector differs from visible keys/model/phase/partition: version=%+v visible=%d phase=%+v", version, visibleVersion, phase)
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if count != want {
+		t.Fatalf("recorded physical vectors=%d want=%d", count, want)
+	}
+	status, err := e.fx.h.Store.ReadTopicOwnerStatus(context.Background(), e.owner)
+	if err != nil || status.NotYetSearchable != 0 || status.AwaitingReembed != 0 {
+		t.Fatalf("new live vectors reported pending or awaiting re-embedding: %+v, %v", status, err)
 	}
 }

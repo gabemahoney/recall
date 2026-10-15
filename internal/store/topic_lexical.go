@@ -226,7 +226,6 @@ type TopicLexicalPage struct {
 
 // readTopicLexical answers q on db in one read snapshot.
 func readTopicLexical(ctx context.Context, db *sql.DB, q TopicLexicalQuery) (TopicLexicalPage, error) {
-	page := TopicLexicalPage{Found: q.AllTopics, Hits: []TopicLexicalHit{}}
 	words, err := topicWordTokenizer.tokenWords(ctx, topicQueryWords(q.Text))
 	if err != nil {
 		return TopicLexicalPage{}, err
@@ -237,7 +236,12 @@ func readTopicLexical(ctx context.Context, db *sql.DB, q TopicLexicalQuery) (Top
 		return TopicLexicalPage{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	return readTopicLexicalOn(ctx, tx, q, words)
+}
 
+// readTopicLexicalOn shares the caller's snapshot with semantic search.
+func readTopicLexicalOn(ctx context.Context, tx rowQueryer, q TopicLexicalQuery, words []string) (TopicLexicalPage, error) {
+	page := TopicLexicalPage{Found: q.AllTopics, Hits: []TopicLexicalHit{}}
 	rec, found, err := lookupTopicOwner(ctx, tx, q.Owner)
 	if err != nil || !found {
 		return page, err

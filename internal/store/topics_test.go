@@ -52,6 +52,9 @@ package store_test
 // (topics_fixture.go and the JSONL fixture), limits from the store's
 // exported constants. Rows are read back with raw SQL on the store's
 // own database.
+// TopicKNN covers both forms, rowids filtering, partition isolation, exact
+// deep/tied cuts and one-snapshot model/leg/count reads. TopicAwaitingPurge
+// independently verifies every transaction, vector safety, merge and rollback.
 // The TopicEmbeddingState and TopicCurrentModel tests cover the durable
 // complete model record and current-model inline/purge vector limits.
 
@@ -62,6 +65,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -73,6 +77,8 @@ import (
 	"time"
 
 	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
+	"github.com/ncruces/go-sqlite3"
+	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/store"
@@ -5272,6 +5278,12 @@ func tmReq() store.TopicMergeRequest {
 
 // tmCounters independently groups live rows by their visible placement.
 func tmCounters(t *testing.T, s *store.Store) {
+	for _, owner := range []string{tpOwnerA, tpOwnerB} {
+		v, err := s.ReadTopicAwaitingPurge(context.Background(), owner)
+		if err != nil || v.Count != v.Recomputed {
+			t.Fatalf("merge awaiting %+v err %v", v, err)
+		}
+	}
 	t.Helper()
 	db, owner := s.DB(), tpOwnerID(t, s, tpOwnerA)
 	u := trmUsage(t, s, tpOwnerA)
@@ -7025,6 +7037,12 @@ func TestTopicCurrentModel_InlineVectorBoundaryAndPurge(t *testing.T) {
 					} else {
 						tx = trmDelete(t, s, tpOwnerA, tpKeyOne).Tx
 					}
+					wantAwaiting := int64(0)
+					if over {
+						wantAwaiting = int64(n)
+					}
+					tpAwaiting(t, s, tpOwnerA, wantAwaiting)
+					tpAwaiting(t, s, tpOwnerB, 0)
 					wantDeleted, wantVectors := int64(n), int64(count)
 					if over {
 						wantDeleted, wantVectors = 0, 0
@@ -7054,6 +7072,8 @@ func TestTopicCurrentModel_InlineVectorBoundaryAndPurge(t *testing.T) {
 								purged += batch.VectorsRemoved
 							}
 						}
+						tpAwaiting(t, s, tpOwnerA, 0)
+						tpAwaiting(t, s, tpOwnerB, 0)
 						if purged != int64(count) {
 							t.Fatalf("cleanup reported %d removed vectors, want %d existing vectors", purged, count)
 						}
@@ -7142,5 +7162,586 @@ func TestTopicEmbeddingState_NullableFieldsAndPhasePreservation(t *testing.T) {
 				t.Fatalf("normal-start record=%+v, %v; want %+v", got, err, want)
 			}
 		})
+	}
+}
+
+// KNN compares the public order and raw vec0 distances with a brute-force
+// oracle. It also pins plan selection and read-only behavior.
+func tpKNN(t *testing.T, s *store.Store, owner string, key store.TopicSeedKey, vector []float32, depth int64) store.TopicKNNPage {
+	t.Helper()
+	page, err := s.ReadTopicKNN(context.Background(), store.TopicKNNQuery{TopicLexicalQuery: store.TopicLexicalQuery{Owner: owner, AllTopics: key.Folded == "", FoldedKey: key.Folded, Depth: depth, Take: depth}, Vector: vector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return page
+}
+
+func tpAwaiting(t *testing.T, s *store.Store, owner string, want int64) {
+	t.Helper()
+	v, err := s.ReadTopicAwaitingPurge(context.Background(), owner)
+	if err != nil || v.Count != want || v.Recomputed != want {
+		t.Fatalf("awaiting purge: %+v, %v, want %d", v, err, want)
+	}
+	// Independent safety floor: each non-live value still carrying any
+	// physical vector must be represented in the counter.
+	floor := tpInt(t, s.DB(), `SELECT count(DISTINCT v.value_number) FROM topic_values v JOIN topics tp ON tp.topic_id = v.topic_id JOIN topic_vectors_rowids r ON r.id IN (SELECT vector_key FROM topic_vectors) WHERE v.owner_id = ? AND NOT (`+store.TopicValueLiveSQL+`) AND r.id LIKE CAST(v.value_number AS TEXT) || ':%'`, tpOwnerID(t, s, owner))
+	if v.Count < floor {
+		t.Fatalf("count %d below non-live vector-bearing rows %d", v.Count, floor)
+	}
+}
+
+func TestTopicKNN_FormsPartitionsAndPending(t *testing.T) {
+	s, rec, _ := tpOpenTimed(t)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicStoreRemoveVectorDeferredValues)
+	live := tpDistinct(t, s, tpOwnerA, tpKeyTwo, testkit.TopicSemanticShallowDepth)
+	other := tpDistinct(t, s, tpOwnerB, tpKeyOne, testkit.TopicSemanticShallowDepth)
+	for _, in := range []store.TopicVectorSeed{tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf), tpVectorSeed(tpOwnerA, model, live.ValueNumbers[:1], tpVectorOf), tpVectorSeed(tpOwnerB, model, other.ValueNumbers, tpVectorOf)} {
+		if _, err := s.TestOnlySeedTopicVectors(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One old-model vector and one physically present, unrecorded current
+	// vector must not turn either pending value into a candidate.
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, testkit.UpgradeFakeModelIDBeta, live.ValueNumbers[1:2], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		key   store.TopicSeedKey
+		form  store.TopicKNNForm
+		count int
+	}{
+		{"cross topic", store.TopicSeedKey{}, store.TopicKNNPartitionOnly, len(seed.ValueNumbers) + 1},
+		{"within topic", tpKeyTwo, store.TopicKNNInSet, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.key.Folded != "" {
+				if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, live.ValueNumbers[2:], tpVectorOf)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := len(rec.Records())
+			p := tpKNN(t, s, tpOwnerA, tc.key, tpVectorOf(seed.ValueNumbers[0]), int64(tc.count))
+			if p.Form != tc.form || len(p.Hits) != tc.count || p.NotYetSearchable != int64(len(live.ValueNumbers)-1) || len(rec.Records()) != before {
+				t.Fatalf("KNN %+v; want form %s, %d hits, pending %d and no writes", p, tc.form, tc.count, len(live.ValueNumbers)-1)
+			}
+			for _, h := range p.Hits {
+				if h.Score > 0 {
+					t.Fatal("semantic score is not negated distance")
+				}
+			}
+		})
+	}
+	// A physical hit outside the recorded candidate set is an invariant
+	// error, never silently dropped from an otherwise successful page.
+	if _, err := s.ReadTopicKNN(ctx, store.TopicKNNQuery{TopicLexicalQuery: store.TopicLexicalQuery{Owner: tpOwnerA, AllTopics: true, Depth: 1, Take: 1}, Vector: tpVectorOf(live.ValueNumbers[2])}); err == nil {
+		t.Fatal("unmapped physical hit was silently dropped")
+	}
+	// A row recording a vector whose physical key is gone must not blank
+	// the IN-set KNN (sqlite-vec requires the same-statement rowids filter).
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, live.ValueNumbers[1:2], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tpDelete(t, s, []string{store.TopicVectorKey(live.ValueNumbers[1], model)}); err != nil {
+		t.Fatal(err)
+	}
+	if ghost := tpKNN(t, s, tpOwnerA, tpKeyTwo, tpVectorOf(0), int64(len(live.ValueNumbers))); len(ghost.Hits) != 1 || ghost.NotYetSearchable != 1 {
+		t.Fatalf("absent physical key blanked KNN: %+v", ghost)
+	}
+	trmDelete(t, s, tpOwnerA, tpKeyOne)
+	tpAwaiting(t, s, tpOwnerA, int64(len(seed.ValueNumbers)))
+	p := tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, tpVectorOf(seed.ValueNumbers[0]), int64(len(seed.ValueNumbers)))
+	if p.Form != store.TopicKNNInSet || len(p.Hits) != 1 || p.Hits[0].DisplayKey != tpKeyTwo.Written {
+		t.Fatalf("non-live nearest vectors leaked: %+v", p)
+	}
+	// A candidate set containing no recorded vectors never widens its scope.
+	empty := tpKNN(t, s, tpOwnerB, tpKeyTwo, tpVectorOf(0), 1)
+	if len(empty.Hits) != 0 || empty.Statements != 0 {
+		t.Fatalf("empty candidate fallback: %+v", empty)
+	}
+}
+
+func TestTopicKNN_DeepExactTopKAndBoundaryTies(t *testing.T) {
+	for _, tied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tied=%v", tied), func(t *testing.T) {
+			s, rec, _ := tpOpenTimed(t)
+			ctx, model := context.Background(), testkit.UpgradeFakeModelIDAlpha
+			if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+				t.Fatal(err)
+			}
+			// The lexically earlier key is deliberately inserted last. Its
+			// tied value must survive even a shallow cut of a >4096 run.
+			keys := []store.TopicSeedKey{tpKeyTwo, tpKeyOne}
+			slices.SortFunc(keys, func(a, b store.TopicSeedKey) int { return strings.Compare(b.Folded, a.Folded) })
+			seed := tpDistinct(t, s, tpOwnerA, keys[0], testkit.TopicSemanticDeepCount-1)
+			last := tpDistinct(t, s, tpOwnerA, keys[1], 1)
+			numbers := append(slices.Clone(seed.ValueNumbers), last.ValueNumbers...)
+			vector := func(n int64) []float32 {
+				if tied {
+					return tpVectorOf(0)
+				}
+				return tpVectorOf(n)
+			}
+			if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, numbers, vector)); err != nil {
+				t.Fatal(err)
+			}
+			if tied {
+				late := tpDistinct(t, s, tpOwnerB, keys[1], 1)
+				early := tpDistinct(t, s, tpOwnerB, keys[0], testkit.TopicSemanticDeepCount-1)
+				if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerB, model, append(late.ValueNumbers, early.ValueNumbers...), vector)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			query := tpVectorOf(0)
+			type expected struct {
+				key   string
+				pos   int64
+				score float64
+			}
+			want := make([]expected, len(numbers))
+			for i, n := range numbers {
+				var distance float64
+				v := vector(n)
+				for j, x := range v {
+					d := float64(x - query[j])
+					distance += d * d
+				}
+				// vec0's float32 distance calculation returns float32-rounded
+				// L2. Ordering is checked against the independent exact sum.
+				want[i] = expected{keys[0].Folded, int64(i), -math.Sqrt(distance)}
+				if i == len(numbers)-1 {
+					want[i].key, want[i].pos = keys[1].Folded, 0
+				}
+			}
+			slices.SortFunc(want, func(a, b expected) int {
+				if a.score > b.score {
+					return -1
+				}
+				if a.score < b.score {
+					return 1
+				}
+				if n := strings.Compare(a.key, b.key); n != 0 {
+					return n
+				}
+				return int(a.pos - b.pos)
+			})
+			for _, depth := range []int64{testkit.TopicSemanticShallowDepth, testkit.TopicSemanticVecStatementLimit, int64(len(numbers))} {
+				before := len(rec.Records())
+				p := tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, query, depth)
+				form := store.TopicKNNPartitionOnly
+				if tied || depth >= testkit.TopicSemanticVecStatementLimit {
+					form = store.TopicKNNInSet
+				}
+				if len(p.Hits) != int(depth) || p.Form != form || len(rec.Records()) != before {
+					t.Fatalf("depth %d: hits=%d form=%s statements=%d", depth, len(p.Hits), p.Form, p.Statements)
+				}
+				if depth >= testkit.TopicSemanticVecStatementLimit && p.Statements != 2 {
+					t.Fatalf("deep KNN used %d statements, want two", p.Statements)
+				}
+				for i, h := range p.Hits {
+					if h.FoldedKey != want[i].key || h.Position != want[i].pos || math.Abs(h.Score-want[i].score) > max(1, math.Abs(want[i].score))*1e-5 {
+						t.Fatalf("row %d: %+v, want %+v", i, h, want[i])
+					}
+				}
+				if tied && depth == testkit.TopicSemanticShallowDepth {
+					other := tpKNN(t, s, tpOwnerB, store.TopicSeedKey{}, query, depth)
+					if len(other.Hits) != len(p.Hits) {
+						t.Fatal("different numbering changed tied depth")
+					}
+					for i, h := range other.Hits {
+						a := p.Hits[i]
+						if h.FoldedKey != a.FoldedKey || h.Position != a.Position || h.Score != a.Score || !bytes.Equal(h.Bytes, a.Bytes) {
+							t.Fatal("different numbering changed tied top-k")
+						}
+					}
+				}
+				if again := tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, query, depth); !reflect.DeepEqual(p, again) {
+					t.Fatal("unchanged KNN is not deterministic")
+				}
+			}
+		})
+	}
+}
+
+func TestTopicKNN_StatusSharesCurrentModelPredicate(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	ctx := context.Background()
+	if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+		t.Fatal(err)
+	}
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicSemanticShallowDepth)
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, testkit.UpgradeFakeModelIDAlpha, seed.ValueNumbers[:1], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, testkit.UpgradeFakeModelIDAlpha, seed.ValueNumbers[1:2], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int64) {
+		t.Helper()
+		owner, err := s.ReadTopicOwnerStatus(ctx, tpOwnerA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin, err := s.ReadTopicAdminStatus(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := tpKNN(t, s, tpOwnerA, tpKeyOne, tpVectorOf(0), int64(len(seed.ValueNumbers)))
+		if owner.NotYetSearchable != want || admin.Pending != want || p.NotYetSearchable != want {
+			t.Fatalf("owner=%+v admin=%+v search=%d want=%d", owner, admin, p.NotYetSearchable, want)
+		}
+	}
+	check(int64(len(seed.ValueNumbers) - 1))
+	if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDBeta); err != nil {
+		t.Fatal(err)
+	}
+	check(int64(len(seed.ValueNumbers)))
+}
+
+// tpWatchAwaiting checks every completed transaction, including each internal
+// staging/publish/cleanup batch. The independent reader never repairs state.
+func tpWatchAwaiting(t *testing.T, s *store.Store) {
+	t.Helper()
+	s.SetTopicTxObserver(func(tx store.TopicTxStats) {
+		testkit.CheckTopicTxUntagged(t, []store.TopicTxStats{tx})
+		for _, owner := range []string{tpOwnerA, tpOwnerB} {
+			v, err := s.ReadTopicAwaitingPurge(context.Background(), owner)
+			if err != nil || v.Count != v.Recomputed {
+				t.Errorf("after %s committed=%v: count %+v, err %v", tx.Kind, tx.Committed, v, err)
+			}
+			if rec, found, err := s.LookupTopicOwner(context.Background(), owner); err == nil && found {
+				_ = rec
+				tpAwaiting(t, s, owner, v.Count)
+			}
+		}
+	})
+}
+
+func TestTopicAwaitingPurge_AllWriteKindsAndCleanup(t *testing.T) {
+	for _, op := range []string{"single add", "remove", "last-value remove", "delete vector limit", "delete row budget", "delete read bound", "staged remove", "staged add publish", "staged add abandon", "staged remove abandon", "sweep"} {
+		t.Run(op, func(t *testing.T) {
+			s, _, clock := tpOpenTimed(t)
+			tpWatchAwaiting(t, s)
+			ctx := context.Background()
+			hasModel := op != "delete row budget" && op != "delete read bound"
+			if hasModel {
+				if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tpDistinct(t, s, tpOwnerB, tpKeyOne, 1)
+			n := testkit.TopicStoreRemoveVectorDeferredValues
+			if op == "delete row budget" {
+				n = testkit.TopicStoreDeleteDeferredValues
+			}
+			if op == "delete read bound" {
+				n = store.TopicValueReadBound + 1
+			}
+			values := testkit.TopicStoreBulkValues(n + 1)
+			if op == "last-value remove" {
+				values = values[:n]
+			}
+			seed := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(values))
+			// Some, never all, vectors still require the entire once-live
+			// deferred set to be counted.
+			if hasModel {
+				if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, testkit.UpgradeFakeModelIDAlpha, seed.ValueNumbers[:1], tpVectorOf)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := int64(0)
+			switch op {
+			case "single add":
+				if _, err := s.AddTopicValues(ctx, tpAddReq(tpOwnerA, tpKeys3, values[:1]), nil); err != nil {
+					t.Fatal(err)
+				}
+			case "remove", "last-value remove":
+				trmRemove(t, s, tpOwnerA, tpKeyOne, values[:n])
+				want = int64(n)
+			case "delete vector limit", "delete row budget", "delete read bound":
+				trmDelete(t, s, tpOwnerA, tpKeyOne)
+				want = int64(len(values))
+			case "staged remove", "staged remove abandon":
+				r, _ := tsrReady(t, s, tpKeyOne, values[:n])
+				tpAwaiting(t, s, tpOwnerA, 0)
+				if op == "staged remove" {
+					if _, err := r.Publish(ctx); err != nil {
+						t.Fatal(err)
+					}
+					want = int64(n)
+				} else {
+					if err := r.Release(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "staged add publish", "staged add abandon", "sweep":
+				a := tsBegin(t, s, tpKeys3, values)
+				tsReady(t, a)
+				tpAwaiting(t, s, tpOwnerA, 0)
+				if op == "staged add publish" {
+					if _, err := a.Publish(ctx); err != nil {
+						t.Fatal(err)
+					}
+				} else if op == "sweep" {
+					clock.Advance(3 * s.TopicLeasePeriod())
+					if _, err := s.SweepExpiredTopicLeases(ctx); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := a.Release(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			tpAwaiting(t, s, tpOwnerA, want)
+			tpAwaiting(t, s, tpOwnerB, 0)
+			// Include never-live abandoned rows in the same owner's purge.
+			if want > 0 {
+				a := tsBegin(t, s, tpKeys3, values[:1])
+				tsReady(t, a)
+				if err := a.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				tpAwaiting(t, s, tpOwnerA, want)
+			}
+			for {
+				_, _, found := tcuStep(t, s)
+				if !found {
+					break
+				}
+			}
+			tpAwaiting(t, s, tpOwnerA, 0)
+			tpAwaiting(t, s, tpOwnerB, 0)
+		})
+	}
+}
+
+func TestTopicAwaitingPurge_InlineDeletesEarlierAwaitingAndUnderflowRollsBack(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	tpWatchAwaiting(t, s)
+	ctx := context.Background()
+	if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+		t.Fatal(err)
+	}
+	values := testkit.TopicStoreBulkValues(store.TopicVectorCap + 2)
+	tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(values))
+	trmRemove(t, s, tpOwnerA, tpKeyOne, values[:len(values)-1])
+	tpAwaiting(t, s, tpOwnerA, int64(len(values)-1))
+	_, batch, found := tcuStep(t, s)
+	if !found || batch.Kind != store.TopicCleanupPurge {
+		t.Fatal("missing first purge")
+	}
+	tpAwaiting(t, s, tpOwnerA, int64(len(values)-1)-batch.Rows)
+	tx := trmDelete(t, s, tpOwnerA, tpKeyOne).Tx
+	if trmDeletedRows(tx, store.TopicTableValues) != int64(len(values))-batch.Rows {
+		t.Fatal("premise: earlier awaiting rows were not deleted inline")
+	}
+	tpAwaiting(t, s, tpOwnerA, 0)
+	// Deliberately inconsistent manual fixture: production must fail and
+	// roll back, rather than silently clamp a negative lowering to zero.
+	tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues(values[:1]))
+	if _, err := s.DB().ExecContext(ctx, `UPDATE topic_values SET removed = 1 WHERE topic_id = ?`, tpTopicID(t, s, tpOwnerA, tpKeyTwo)); err != nil {
+		t.Fatal(err)
+	}
+	s.SetTopicTxObserver(func(tx store.TopicTxStats) { testkit.CheckTopicTxUntagged(t, []store.TopicTxStats{tx}) })
+	work, found, err := s.FindTopicCleanup(ctx)
+	if err != nil || !found {
+		t.Fatal("missing purge fixture", err)
+	}
+	before := trmSnap(t, s, tpOwnerA)
+	failed, err := s.RunTopicCleanupBatch(ctx, work)
+	if err == nil || failed.Tx.Committed {
+		t.Fatal("underflow did not fail the transaction")
+	}
+	if after := trmSnap(t, s, tpOwnerA); after != before {
+		t.Fatal("underflow changed persisted rows")
+	}
+}
+
+// tpAuthorizer changes only the store's sole pooled SQLite connection, so
+// production SQL runs under the same authorizer installed by the test.
+func tpAuthorizer(t *testing.T, s *store.Store, fn func(sqlite3.AuthorizerActionCode, string, string, string, string) sqlite3.AuthorizerReturnCode) {
+	t.Helper()
+	s.DB().SetMaxOpenConns(1)
+	conn, err := s.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = conn.Raw(func(dc any) error { return dc.(sqlite3driver.Conn).Raw().SetAuthorizer(fn) })
+	if closeErr := conn.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTopicAwaitingPurge_RaiseNeverReadsVectors(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	ctx := context.Background()
+	if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+		t.Fatal(err)
+	}
+	values := testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveVectorDeferredValues + 1)
+	seed := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(values))
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, testkit.UpgradeFakeModelIDAlpha, seed.ValueNumbers[:1], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	tpAuthorizer(t, s, func(action sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
+		if action == sqlite3.AUTH_READ && strings.HasPrefix(table, "topic_vectors") {
+			reads++
+			return sqlite3.AUTH_DENY
+		}
+		return sqlite3.AUTH_OK
+	})
+	res, err := s.RemoveTopicValues(ctx, store.TopicRemoveRequest{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, Values: values[:len(values)-1]})
+	tpAuthorizer(t, s, nil)
+	if err != nil || !res.Tx.Committed || reads != 0 {
+		t.Fatalf("raise read vector records: result %+v, err %v, reads %d", res, err, reads)
+	}
+	tpAwaiting(t, s, tpOwnerA, int64(len(values)-1))
+}
+
+func TestTopicKNN_ModelCandidatesLegsAndCountsShareSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	writer, _ := tpOpenIn(t, dir)
+	ctx := context.Background()
+	alpha, beta := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	if err := s.RecordTopicModelAtNormalStart(ctx, alpha); err != nil {
+		t.Fatal(err)
+	}
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicSemanticShallowDepth)
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, seed.ValueNumbers[:1], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	var switchErr error
+	tpAuthorizer(t, s, func(action sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
+		if action == sqlite3.AUTH_READ && table == "topic_values" {
+			once.Do(func() { switchErr = writer.RecordTopicModelAtNormalStart(ctx, beta) })
+		}
+		return sqlite3.AUTH_OK
+	})
+	q := store.TopicKNNQuery{TopicLexicalQuery: store.TopicLexicalQuery{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, Text: testkit.TopicStoreValueWord(), Depth: int64(len(seed.ValueNumbers)), Take: int64(len(seed.ValueNumbers))}, Vector: tpVectorOf(seed.ValueNumbers[0]), Hybrid: true}
+	first, err := s.ReadTopicKNN(ctx, q)
+	tpAuthorizer(t, s, nil)
+	if err != nil || switchErr != nil {
+		t.Fatalf("snapshot read %v, concurrent model switch %v", err, switchErr)
+	}
+	if first.Model != alpha || len(first.Hits) != 1 || first.NotYetSearchable != int64(len(seed.ValueNumbers)-1) || len(first.LexicalHits) != len(seed.ValueNumbers) {
+		t.Fatalf("mixed snapshot %+v", first)
+	}
+	second, err := s.ReadTopicKNN(ctx, q)
+	if err != nil || second.Model != beta || len(second.Hits) != 0 || second.NotYetSearchable != int64(len(seed.ValueNumbers)) {
+		t.Fatalf("next snapshot did not see committed model %+v %v", second, err)
+	}
+}
+
+func TestTopicKNN_EmptyScopesNoModelAndAwaitingReembedding(t *testing.T) {
+	s, rec, _ := tpOpenTimed(t)
+	ctx := context.Background()
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, 1)
+	for _, model := range []string{"", testkit.UpgradeFakeModelIDAlpha} {
+		if model != "" {
+			if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct {
+			owner   string
+			key     store.TopicSeedKey
+			pending int64
+		}{{tpOwnerA, tpKeyOne, int64(len(seed.ValueNumbers))}, {tpOwnerA, tpKeyTwo, 0}, {tpOwnerB, store.TopicSeedKey{}, 0}} {
+			before := len(rec.Records())
+			p := tpKNN(t, s, tc.owner, tc.key, tpVectorOf(0), 1)
+			if p.Model != model || p.NotYetSearchable != tc.pending || len(p.Hits) != 0 || p.Statements != 0 || len(rec.Records()) != before {
+				t.Fatalf("empty/model read %+v", p)
+			}
+		}
+	}
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, testkit.UpgradeFakeModelIDAlpha, seed.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	tpDistinct(t, s, tpOwnerA, tpKeys3, 1)
+	if empty := tpKNN(t, s, tpOwnerA, tpKeys3, tpVectorOf(seed.ValueNumbers[0]), 1); len(empty.Hits) != 0 || empty.Statements != 0 {
+		t.Fatal("empty IN-set widened to another Topic")
+	}
+	before := tpKNN(t, s, tpOwnerA, tpKeyOne, tpVectorOf(0), 1)
+	if _, err := s.AddTopicAliases(ctx, store.TopicAliasAddRequest{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, Aliases: []store.TopicAddKey{{Written: tpKeyTwo.Written, Folded: tpKeyTwo.Folded}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	after := tpKNN(t, s, tpOwnerA, tpKeyOne, tpVectorOf(0), 1)
+	status, err := s.ReadTopicOwnerStatus(ctx, tpOwnerA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before.Hits, after.Hits) || after.NotYetSearchable != 0 || status.AwaitingReembed != int64(len(seed.ValueNumbers)) {
+		t.Fatalf("awaiting vector lost rank: %+v status %+v", after, status)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE topic_values SET failed = 1, retry_due_ms = ? WHERE value_number = ?`, testkit.TopicStoreClockBase.UnixMilli(), seed.ValueNumbers[0]); err != nil {
+		t.Fatal(err)
+	}
+	failed := tpKNN(t, s, tpOwnerA, tpKeyOne, tpVectorOf(0), 1)
+	if !reflect.DeepEqual(failed.Hits, before.Hits) || failed.NotYetSearchable != 0 {
+		t.Fatal("failed current-vector value stopped ranking")
+	}
+}
+
+func TestTopicAwaitingPurge_MergePublishAbandonAndCompletion(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		for _, abandon := range []bool{false, true} {
+			if abandon && !staged {
+				continue
+			}
+			t.Run(fmt.Sprintf("staged=%v/abandon=%v", staged, abandon), func(t *testing.T) {
+				s, _, _ := tpOpenTimed(t)
+				tpWatchAwaiting(t, s)
+				ctx := context.Background()
+				if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+					t.Fatal(err)
+				}
+				into, from, _ := testkit.TopicMergeCollapseSet(1, testkit.TopicStoreRemoveVectorDeferredValues)
+				testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+				tpDistinct(t, s, tpOwnerB, tpKeyOne, 1)
+				if staged {
+					m := tsmReady(t, s, tmReq())
+					tpAwaiting(t, s, tpOwnerA, 0)
+					if abandon {
+						if err := m.Release(ctx); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if _, err := m.Publish(ctx); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else {
+					if _, err := s.MergeTopics(ctx, tmReq(), nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := int64(testkit.TopicStoreRemoveVectorDeferredValues)
+				if abandon {
+					want = 0
+				}
+				tpAwaiting(t, s, tpOwnerA, want)
+				tpAwaiting(t, s, tpOwnerB, 0)
+				for {
+					_, _, found := tcuStep(t, s)
+					if !found {
+						break
+					}
+				}
+				tpAwaiting(t, s, tpOwnerA, 0)
+				tpAwaiting(t, s, tpOwnerB, 0)
+			})
+		}
 	}
 }

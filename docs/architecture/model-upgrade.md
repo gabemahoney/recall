@@ -13,6 +13,8 @@ what connector ingest does during the window is in
 [ingester.md §2](ingester.md#2-the-upgrade-window). None of that is repeated
 here.
 
+The query and vector-write rules below concern messages; Topic model reads and search are in [topics.md §10](topics.md#10-storage-and-isolation) and [§25](topics.md#25-internal-semantic-and-hybrid-search).
+
 | File | Owns |
 |------|------|
 | `internal/startup/modelcheck.go` | `DecideStartup`: the routing decision |
@@ -36,7 +38,7 @@ here.
 Three pieces of database state drive everything below.
 
 - **The active model**: the `active_embedding_model_id` row of
-  `service_metadata`. Every query's KNN filter scores only vectors under it
+  `service_metadata`. Every message query's KNN filter scores only vectors under it
   (`store.KNNSearch` is the single construction site), and the ordinary
   vector writes (`WriteEmbedding`, and `WriteChunk` for a new chunk) refuse
   any other model. Exactly two

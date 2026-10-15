@@ -394,6 +394,9 @@ func TestTopicCleanup_RechecksSeedAndKeepsSparseStageCandidates(t *testing.T) {
 				if _, err := s.DB().ExecContext(tmContext(t), mark+` WHERE owner_id = ? AND value_number = ?`, lease.StageID(), owner, seed); err != nil {
 					t.Fatal(err)
 				}
+				if _, err := s.TestOnlyReconcileTopicAwaitingPurge(tmContext(t), tpOwnerA); err != nil {
+					t.Fatal(err)
+				}
 				if tc.wantRows != 0 {
 					// Discover again after removing the collapse flag: the
 					// old hint must not hide a missing sparse candidate path.
@@ -457,6 +460,11 @@ func TestTopicCleanup_MergedSourceWithNoLiveOwnedTarget(t *testing.T) {
 				trmDelete(t, s, tpOwnerA, tpKeyOne)
 				if got := tpInt(t, s.DB(), `SELECT count(*) FROM topics WHERE topic_id = ? AND state = 'deleted'`, into); got != 1 {
 					t.Fatal("premise: target was not recorded deleted")
+				}
+			}
+			if missing {
+				if _, err := s.TestOnlyReconcileTopicAwaitingPurge(tmContext(t), tpOwnerA); err != nil {
+					t.Fatal(err)
 				}
 			}
 			seed := tpInt(t, s.DB(), `SELECT min(value_number) FROM topic_values WHERE topic_id = ?`, source)
@@ -805,6 +813,10 @@ func TestTopicCleanup_OneBatchOfEachKindDrainsItsWorkInOrder(t *testing.T) {
 
 			var works []store.TopicCleanupWork
 			for i, want := range c.batches {
+				beforePurge, err := s.ReadTopicAwaitingPurge(ctx, tpOwnerA)
+				if err != nil {
+					t.Fatal(err)
+				}
 				work, b, found := tcuStep(t, s)
 				if !found {
 					t.Fatalf("batch %d: nothing outstanding, want a %s batch", i, want.kind)
@@ -822,8 +834,20 @@ func TestTopicCleanup_OneBatchOfEachKindDrainsItsWorkInOrder(t *testing.T) {
 				if err := testkit.CheckTopicTxOneSetStatement(b.Tx); err != nil {
 					t.Errorf("batch %d: %v", i, err)
 				}
-				if got := tcuWrites(b.Tx); !slices.Equal(got, tcuWantWrites[want.kind]) {
-					t.Errorf("batch %d wrote to %v, want only %v", i, got, tcuWantWrites[want.kind])
+				afterPurge, err := s.ReadTopicAwaitingPurge(ctx, tpOwnerA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if afterPurge.Count != afterPurge.Recomputed {
+					t.Fatal("cleanup count differs from recomputation")
+				}
+				writes := slices.Clone(tcuWantWrites[want.kind])
+				if beforePurge.Count > afterPurge.Count {
+					writes = append(writes, string(store.TopicTableBookkeeping)+":"+string(store.TopicBookOwner))
+					slices.Sort(writes)
+				}
+				if got := tcuWrites(b.Tx); !slices.Equal(got, writes) {
+					t.Errorf("batch %d wrote to %v, want only %v", i, got, writes)
 				}
 				if got := tcuReads(t, s, owners...); !reflect.DeepEqual(got, before) {
 					t.Errorf("batch %d changed a read:\n got %+v\nwant %+v", i, got, before)
@@ -941,6 +965,9 @@ func TestTopicCleanup_PurgeBatchHoldsTheVectorCapUnderTwoModels(t *testing.T) {
 		t.Fatalf("mark the values removed: %v", err)
 	}
 
+	if _, err := s.TestOnlyReconcileTopicAwaitingPurge(ctx, tpOwnerA); err != nil {
+		t.Fatal(err)
+	}
 	for i, want := range []int64{int64(perBatch), 1} {
 		work, found, err := s.FindTopicCleanup(ctx)
 		if err != nil || !found || work.Kind != store.TopicCleanupPurge {

@@ -3,6 +3,9 @@ package core_test
 // Scope: the staged Topic add in core (Epic 6b, SR-7.1, SR-7.2, SR-7.5,
 // SR-8.2, SR-8.3 and SR-17.3; internal/core/topics_staged.go).
 //
+// Semantic and hybrid readers also poll a paused add: existing vectors stay
+// visible and pending counts and hybrid matches change only at publish.
+//
 // Covered:
 //   - the threshold is invisible: an add of 500 distinct values (one
 //     transaction), one of 501 (staged), and one whose by-bytes reads would
@@ -3183,6 +3186,76 @@ func TestTopicsStagedMerge_LostLeaseAndCancellationRelease(t *testing.T) {
 			defer nextCancel()
 			if next, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d)); err != nil || !next.Found {
 				t.Fatalf("write after abandonment %+v %v", next, err)
+			}
+		})
+	}
+}
+
+// Semantic and hybrid readers join the held staged-add visibility table:
+// every individual snapshot sees the complete before or after state.
+func TestTopicsStaging_EmbeddingReadersSeePublishAllAtOnce(t *testing.T) {
+	for _, form := range searchFormsTQ {
+		t.Run(form.name, func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			owner := testkit.TopicUsageBotOne.Owner
+			fake := testkit.TopicSemanticEmbedder(t)
+			probe, _ := fake.Probe(context.Background())
+			if err := e.fx.h.Store.RecordTopicModelAtNormalStart(context.Background(), probe.ModelID); err != nil {
+				t.Fatal(err)
+			}
+			testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, []testkit.TopicCoreSeed{{Key: testkit.TopicSemanticKeyA, Values: [][]byte{[]byte(testkit.TopicSemanticMeaning)}}})
+			testkit.SeedTopicVectors(t, e.fx.h.Store, owner, fake, nil)
+			_, _, values, call, release := stPausedOwnerTS(t, e, context.Background(), owner)
+			defer release()
+			searchEnv := &searchEnvTQ{addEnvTO: e, owner: owner}
+			read := func(mode string) int64 {
+				t.Helper()
+				ctx, cancel := readCtxTS()
+				defer cancel()
+				req := reqTQ(owner, testkit.TopicStoreValueWord(), modeTQ(mode), pagingTQ(int64(len(values)+1), int64(len(values)+1)))
+				var res core.TopicSearchResult
+				var err error
+				opts := []core.TopicOption{core.WithTopicDeployment(e.d), core.WithTopicSearchEmbedder(fake, nil)}
+				if form.name == searchFormsTQ[0].name {
+					res, err = core.TopicSearch(ctx, searchEnv.fx.h.Store, req, opts...)
+				} else {
+					res, err = core.TopicSearchStateDir(ctx, searchEnv.fx.h.StateDir, req, opts...)
+				}
+				if err != nil || res.NotYetSearchable == nil {
+					t.Fatalf("staged embedding read %+v, %v", res, err)
+				}
+				n := *res.NotYetSearchable
+				if n != 0 && n != int64(len(values)) {
+					t.Fatalf("partial staged count %d of %d", n, len(values))
+				}
+				staged := 0
+				for _, row := range res.Results {
+					if row.Value != testkit.TopicSemanticMeaning {
+						staged++
+					}
+				}
+				if mode == core.TopicSearchModeSemantic && staged != 0 {
+					t.Fatal("never-embedded staged value ranked semantically")
+				}
+				if mode == core.TopicSearchModeHybrid && ((n == 0 && staged != 0) || (n > 0 && staged != len(values))) {
+					t.Fatalf("hybrid snapshot count=%d staged matches=%d, want none or all", n, staged)
+				}
+				return n
+			}
+			for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+				if n := read(mode); n != 0 {
+					t.Fatal("held stage visible")
+				}
+			}
+			release()
+			testkit.WaitTopicCondition(t, "embedding readers see complete published add", func() (bool, string) {
+				a := read(core.TopicSearchModeSemantic)
+				b := read(core.TopicSearchModeHybrid)
+				return a == int64(len(values)) && b == int64(len(values)), fmt.Sprintf("counts %d/%d", a, b)
+			})
+			call.wait(t, "semantic readers publish")
+			if call.err != nil {
+				t.Fatal(call.err)
 			}
 		})
 	}

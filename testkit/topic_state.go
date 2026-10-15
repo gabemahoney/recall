@@ -401,3 +401,17 @@ func SeedTopicBackgroundWork(tb testing.TB, stateDir string) {
 		tb.Fatalf("testkit.SeedTopicBackgroundWork: release: %v", err)
 	}
 }
+
+// TopicAwaitingPurge verifies the persisted counter against the independent
+// recomputation in the same read-only snapshot, without repairing either.
+func TopicAwaitingPurge(tb testing.TB, stateDir, owner string) store.TopicAwaitingPurgeVerification {
+	tb.Helper()
+	v, err := store.ReadTopicAwaitingPurgeStateDir(context.Background(), stateDir, owner)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if v.Count != v.Recomputed {
+		tb.Fatal(fmt.Sprintf("awaiting purge: persisted %d, recomputed %d", v.Count, v.Recomputed))
+	}
+	return v
+}

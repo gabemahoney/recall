@@ -1,5 +1,11 @@
 package store
 
+// Physical deletion lowers awaiting_purge for exactly the once-live rows
+// that were already non-live. Never-live abandoned add rows do not count.
+// Deferred visible commits raise it in topic_remove.go and topic_merge.go;
+// the count may include rows without vectors but never undercounts them.
+// Design: docs/architecture/topics.md.
+
 // The one place Topic rows are deleted (SR-5.4, SR-5.5, SR-8.1, SR-8.4;
 // Resolutions 42 and 52). Design: this comment and docs/architecture/topics.md,
 // section "Remove, delete and deferred physical work".
@@ -53,9 +59,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // topicPurgeCount is the rows a set of values may have.
@@ -150,8 +158,40 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 	if err != nil {
 		return 0, err
 	}
-	if _, err := t.execValues(ctx, TopicStmtDelete, deleteTopicValueRowsSQL, ownerID, arg); err != nil {
+	// RETURNING reads the deleted row's liveness facts as part of the
+	// existing set deletion, rather than spending another value-read pass.
+	// Correlated Topic/stage reads are single-record bookkeeping lookups.
+	predicate := strings.ReplaceAll(topicValueOnceLiveSQL+` AND NOT coalesce(`+topicValueLiveSQL+`,0)`, "v.", "topic_values.")
+	rows, err := t.QueryContext(ctx, deleteTopicValueRowsSQL+` RETURNING
+		(SELECT `+predicate+` FROM topics tp WHERE tp.topic_id = topic_values.topic_id
+		 AND tp.owner_id = topic_values.owner_id)`, ownerID, arg)
+	if err != nil {
 		return 0, fmt.Errorf("delete value rows: %w", err)
+	}
+	var awaiting, deleted int64
+	for rows.Next() {
+		var counted bool
+		if err := rows.Scan(&counted); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("delete value rows: %w", err)
+		}
+		deleted++
+		if counted {
+			awaiting++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("delete value rows: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("delete value rows: %w", err)
+	}
+	if _, err := t.record(TopicStmt{Table: TopicTableValues, Kind: TopicStmtDelete}, driver.RowsAffected(deleted), nil); err != nil {
+		return 0, err
+	}
+	if err := t.changeTopicAwaitingPurge(ctx, ownerID, -awaiting); err != nil {
+		return 0, err
 	}
 	if _, err := t.execValueIndex(ctx, TopicStmtDelete, deleteTopicValueIndexSQL(names), arg); err != nil {
 		return 0, fmt.Errorf("delete value index rows: %w", err)
@@ -633,7 +673,7 @@ func (s *Store) runTopicCleanup(ctx context.Context, kind TopicCleanupKind,
 // topicPurgeBatchValues of the owner's values that are not live, in one
 // transaction, through deleteTopicValueRows: one set statement for the value
 // rows, one for the index rows and one prepared point delete per vector key,
-// at most TopicVectorCap. Epic 15a's awaiting-purge lowering lands here.
+// at most TopicVectorCap. The shared deletion lowers awaiting_purge.
 // At most TopicValueReadBound candidates are examined, including duplicates
 // and protected stage marks; only the final deletion set is deduplicated.
 func (s *Store) purgeTopicValuesBatch(ctx context.Context, ownerID, seed int64) (TopicCleanupBatch, error) {

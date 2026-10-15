@@ -60,6 +60,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"slices"
@@ -2528,6 +2529,168 @@ func TestTopicsErrors_SearchCursorTier6(t *testing.T) {
 					res, err = f.call(e, r)
 					assertReadRefusedTE(t, "cursor of "+mode+" beside k", res, err, core.TopicCursorExclusiveError([]string{"k"}), submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
 				})
+			}
+		}
+	}
+}
+
+// queryFaultTE changes only the query answer; the real fake still supplies
+// the interface's probe and single-input method.
+type queryFaultTE struct {
+	core.Embedder
+	answer [][]float32
+	err    error
+	calls  int
+}
+
+func (e *queryFaultTE) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.calls++
+	return e.answer, e.err
+}
+
+func TestTopicsErrors_EmbeddingFailureClassesAndPrecedence(t *testing.T) {
+	e, observed := semanticEnvTQ(t)
+	good := testkit.TopicStoreVector(0)
+	nonfinite := slices.Clone(good)
+	nonfinite[0] = float32(math.NaN())
+	rows := []struct {
+		name   string
+		err    error
+		answer [][]float32
+		want   *core.TopicError
+	}{
+		{"transport", &core.BackendUnreachableError{Op: "embed", Err: errors.New(testkit.TopicSemanticMeaning)}, nil, core.ErrTopicEmbedderUnavailable},
+		{"timeout", context.DeadlineExceeded, nil, core.ErrTopicEmbedderUnavailable},
+		{"server error", &core.BackendRejectedInputError{StatusCode: 503, Err: errors.New(testkit.TopicSemanticMeaning)}, nil, core.ErrTopicEmbedderUnavailable},
+		{"not found", &core.BackendRejectedInputError{StatusCode: 404, Err: errors.New(testkit.TopicSemanticMeaning)}, nil, core.ErrTopicEmbedderUnavailable},
+		{"overloaded", &core.BackendRejectedInputError{StatusCode: 429, Err: errors.New(testkit.TopicSemanticMeaning)}, nil, core.ErrTopicEmbedderUnavailable},
+		{"undecodable status zero", &core.BackendRejectedInputError{StatusCode: 0, Err: errors.New(testkit.TopicSemanticMeaning)}, nil, core.ErrTopicEmbedderUnavailable},
+		{"bad request", &core.BackendRejectedInputError{StatusCode: 400, Err: errors.New(testkit.TopicSemanticMeaning)}, nil, core.ErrTopicQueryTooLong},
+		{"payload too large", &core.BackendRejectedInputError{StatusCode: 413, Err: errors.New(testkit.TopicSemanticMeaning)}, nil, core.ErrTopicQueryTooLong},
+		{"unprocessable", &core.BackendRejectedInputError{StatusCode: 422, Err: errors.New(testkit.TopicSemanticMeaning)}, nil, core.ErrTopicQueryTooLong},
+		{"wrong count", nil, [][]float32{good, good}, core.ErrTopicEmbedderUnavailable},
+		{"missing answer", nil, nil, core.ErrTopicEmbedderUnavailable},
+		{"wrong dimension", nil, [][]float32{good[1:]}, core.ErrTopicEmbedderUnavailable},
+		{"nonfinite", nil, [][]float32{nonfinite}, core.ErrTopicEmbedderUnavailable},
+	}
+	for _, f := range searchFormsTQ {
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			for _, row := range rows {
+				t.Run(f.name+"/"+mode+"/"+row.name, func(t *testing.T) {
+					embed := &queryFaultTE{Embedder: observed.Embedder, answer: row.answer, err: row.err}
+					req := reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(mode))
+					res, err := f.call(e, req, core.WithTopicSearchEmbedder(embed, nil))
+					wantText := testkit.TopicSearchWantEmbedderDown
+					if row.want == core.ErrTopicQueryTooLong {
+						wantText = testkit.TopicSemanticWantQueryTooLong
+					}
+					if !errors.Is(err, row.want) || err.Error() != wantText || !reflect.DeepEqual(res, core.TopicSearchResult{}) || embed.calls != 1 {
+						t.Fatalf("result=%+v err=%v calls=%d want %v", res, err, embed.calls, row.want)
+					}
+					if strings.Contains(err.Error(), req.Text) || strings.Contains(err.Error(), testkit.TopicSemanticMeaning) {
+						t.Fatal("backend details escaped")
+					}
+					if row.want == core.ErrTopicQueryTooLong {
+						if _, ok := core.TopicErrorTier(err); ok {
+							t.Fatal("terminal query refusal acquired a tier")
+						}
+						if !errors.Is(err, core.ErrTopicRefused) {
+							t.Fatal("terminal refusal lost refusal identity")
+						}
+					}
+				})
+			}
+		}
+	}
+	// The deterministic fake's own no-truncation 422 path, and validation
+	// before either resolution or embedding, rather than only typed stubs.
+	limited := testkit.TopicSemanticEmbedder(t)
+	limited.SetInputByteLimit(len(testkit.TopicSemanticQuery) - 1)
+	for _, f := range searchFormsTQ {
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			req := reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(mode))
+			if _, err := f.call(e, req, core.WithTopicSearchEmbedder(limited, nil)); !errors.Is(err, core.ErrTopicQueryTooLong) {
+				t.Fatalf("fake whole refusal: %v", err)
+			}
+			cases := []struct {
+				name string
+				edit func(*core.TopicSearchRequest)
+				want *core.TopicError
+				opts []core.TopicOption
+			}{
+				{"invalid key", func(r *core.TopicSearchRequest) { r.KeySupplied = true }, core.ErrTopicKeyEmpty, nil},
+				{"bad k", func(r *core.TopicSearchRequest) { r.KSupplied = true }, core.TopicKTooSmallError(0), nil},
+				{"over bound", func(r *core.TopicSearchRequest) { r.Text = testkit.TopicSearchSizeCases()[2].Text }, core.TopicSearchTextTooLargeError(core.TopicEmbeddingBound + 1), nil},
+				{"cursor exclusivity", func(r *core.TopicSearchRequest) { r.Cursor, r.CursorSupplied = testkit.TopicSemanticMeaning, true }, core.TopicCursorExclusiveError([]string{"text", "mode"}), nil},
+				{"identity", func(r *core.TopicSearchRequest) { r.Caller = core.CallerDeclaration{} }, core.ErrTopicCallerIdentityRequired, nil},
+				{"target", func(r *core.TopicSearchRequest) { r.OwnerSupplied = true }, core.ErrTopicAdminCallerRequired, nil},
+				{"database", func(r *core.TopicSearchRequest) {}, core.ErrTopicDatabaseUnavailable, []core.TopicOption{probeDownTE()}},
+			}
+			for _, c := range cases {
+				t.Run(f.name+"/"+mode+"/"+c.name, func(t *testing.T) {
+					r := req
+					c.edit(&r)
+					calls := 0
+					opts := append([]core.TopicOption{core.WithTopicSearchEmbedderResolver(func(context.Context) (core.Embedder, error) { calls++; return limited, nil })}, c.opts...)
+					res, err := f.call(e, r, opts...)
+					if err == nil || err.Error() != c.want.Error() || !reflect.DeepEqual(res, core.TopicSearchResult{}) || calls != 0 {
+						t.Fatalf("result %+v err %v resolutions %d want %v", res, err, calls, c.want)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestTopicsErrors_EmbeddingTierSixInputsAndLazyResolution(t *testing.T) {
+	for _, recorded := range []bool{false, true} {
+		e := &searchEnvTQ{addEnvTO: newAddEnvTO(t), owner: testkit.TopicUsageBotOne.Owner}
+		fake := testkit.TopicSemanticEmbedder(t)
+		if recorded {
+			probe, _ := fake.Probe(context.Background())
+			if err := e.fx.h.Store.RecordTopicModelAtNormalStart(context.Background(), probe.ModelID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range searchFormsTQ {
+			for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+				for _, kind := range []string{"missing embedder", "probe down", "resolver error", "resolver nil", "no model"} {
+					if kind == "no model" && recorded {
+						continue
+					}
+					t.Run(fmt.Sprintf("recorded=%v/%s/%s/%s", recorded, f.name, mode, kind), func(t *testing.T) {
+						embed := &topicQueryEmbedderTQ{Embedder: fake, t: t}
+						resolutions := 0
+						var opt core.TopicOption
+						switch kind {
+						case "probe down":
+							opt = core.WithTopicSearchEmbedder(embed, func(context.Context) bool { return false })
+						case "resolver error":
+							opt = core.WithTopicSearchEmbedderResolver(func(context.Context) (core.Embedder, error) {
+								resolutions++
+								return nil, errors.New(testkit.TopicSemanticMeaning)
+							})
+						case "resolver nil":
+							opt = core.WithTopicSearchEmbedderResolver(func(context.Context) (core.Embedder, error) { resolutions++; return nil, nil })
+						case "no model":
+							opt = core.WithTopicSearchEmbedder(embed, nil)
+						default:
+							opt = core.WithTopicSearchEmbedder(nil, nil)
+						}
+						r, err := f.call(e, reqTQ(e.owner, testkit.TopicSemanticQuery, modeTQ(mode)), opt)
+						if !errors.Is(err, core.ErrTopicEmbedderUnavailable) || err.Error() != core.TopicTextEmbedderUnavailable || embed.calls != 0 || !reflect.DeepEqual(r, core.TopicSearchResult{}) {
+							t.Fatalf("result %+v error %v embeds %d", r, err, embed.calls)
+						}
+						if strings.HasPrefix(kind, "resolver") && resolutions != 1 {
+							t.Fatal("resolver did not run exactly once")
+						}
+						// Lexical never consults resolution or availability.
+						before := resolutions
+						if _, err := f.call(e, reqTQ(e.owner, testkit.TopicSemanticQuery), opt); err != nil || resolutions != before || embed.calls != 0 {
+							t.Fatal("lexical consulted embedding inputs", err)
+						}
+					})
+				}
 			}
 		}
 	}

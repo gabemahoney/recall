@@ -1934,3 +1934,89 @@ func TestTopicsIdentity_MergeTargetingAndAdminOwnerIsolation(t *testing.T) {
 		})
 	}
 }
+
+// Every roster/deployment row also reaches the embedding modes. A refused
+// caller is classified before the counting fake sees any submitted text.
+func TestTopicsIdentity_EmbeddingModesByDeploymentStateAndRoster(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := &topicFixtureTI{h: testkit.Load(t), secrets: secrets}
+	seedSearchTI(t, fx, fx.enforcedTI(t))
+	fake := testkit.TopicSemanticEmbedder(t)
+	probe, _ := fake.Probe(context.Background())
+	if err := fx.h.Store.RecordTopicModelAtNormalStart(context.Background(), probe.ModelID); err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range testkit.TopicUsageSeeds {
+		testkit.SeedTopicVectors(t, fx.h.Store, seed.Owner, fake, nil)
+	}
+	embed := &topicQueryEmbedderTQ{Embedder: fake, t: t}
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+	for _, state := range testkit.TopicDeploymentStates {
+		for _, entry := range entries {
+			sfx, d := fx.stateTI(t, state, entry, open)
+			exp := entry.TopicExpectation(state)
+			for _, form := range topicFormsTI {
+				if form.stateDir && state == testkit.TopicStateUnresolved {
+					continue
+				}
+				for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+					t.Run(state.String()+"/"+entry.Name+"/"+form.name+"/"+mode, func(t *testing.T) {
+						decl := secrets.declareCV(entry)
+						call := func(owner string, supplied bool) (core.TopicSearchResult, error) {
+							r := reqTQ("", testkit.TopicSearchWordA, modeTQ(mode))
+							r.Caller, r.Owner, r.OwnerSupplied = decl, owner, supplied
+							opts := []core.TopicOption{core.WithTopicDeployment(d), core.WithTopicSearchEmbedder(embed, nil)}
+							if form.stateDir {
+								return core.TopicSearchStateDir(context.Background(), sfx.h.StateDir, r, opts...)
+							}
+							return core.TopicSearch(context.Background(), sfx.h.Store, r, opts...)
+						}
+						before := embed.calls
+						switch exp.Outcome {
+						case testkit.TopicRefused:
+							for _, supplied := range []bool{false, true} {
+								res, err := call(testkit.TopicUsageBotOne.Owner, supplied)
+								assertReadRefusedTE(t, "embedding identity", res, err, core.ErrTopicCallerIdentityRequired, nil, secrets.admin, secrets.wrong)
+							}
+							if embed.calls != before {
+								t.Fatal("refused identity embedded text")
+							}
+						case testkit.TopicOwner:
+							res, err := call("", false)
+							if err != nil {
+								t.Fatal(err)
+							}
+							i := slices.IndexFunc(testkit.TopicUsageSeeds, func(s testkit.TopicUsageSeed) bool { return s.Owner == exp.Owner })
+							if i >= 0 {
+								if len(res.Results) != 1 || res.Results[0].Value != testkit.TopicSearchOwnerValue(i) || res.NotYetSearchable == nil || *res.NotYetSearchable != 0 {
+									t.Fatalf("wrong owner embedding result %+v", res)
+								}
+							} else if len(res.Results) != 0 {
+								t.Fatal("empty owner read another owner's results")
+							}
+							before = embed.calls
+							res, err = call(testkit.TopicUsageBotOne.Owner, true)
+							assertReadRefusedTE(t, "non-admin owner", res, err, core.ErrTopicAdminCallerRequired, nil, secrets.admin, secrets.wrong)
+							if embed.calls != before {
+								t.Fatal("target refusal embedded")
+							}
+						case testkit.TopicAdmin:
+							res, err := call("", false)
+							assertReadRefusedTE(t, "admin owner required", res, err, core.ErrTopicOwnerRequired, nil, secrets.admin, secrets.wrong)
+							if embed.calls != before {
+								t.Fatal("admin missing owner embedded")
+							}
+							for i, seed := range testkit.TopicUsageSeeds {
+								res, err = call(seed.Owner, true)
+								if err != nil || len(res.Results) != 1 || res.Results[0].Value != testkit.TopicSearchOwnerValue(i) {
+									t.Fatalf("admin target result %+v error %v", res, err)
+								}
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}

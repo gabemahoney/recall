@@ -205,10 +205,10 @@ var (
 )
 
 // TopicErrorTier returns the tier of the TopicError err is or wraps, and
-// false when err holds none.
+// false when err holds none or is the tier-less whole-query refusal.
 func TopicErrorTier(err error) (TopicTier, bool) {
 	var te *TopicError
-	if !errors.As(err, &te) || te == nil {
+	if !errors.As(err, &te) || te == nil || te.tier == 0 {
 		return 0, false
 	}
 	return te.tier, true
@@ -440,16 +440,23 @@ const (
 	// reused.
 	TopicTextEmbedderUnavailable = availability.ReasonEmbedderDown
 
+	// TopicTextQueryTooLong is reported only after all earlier checks pass.
+	TopicTextQueryTooLong = "text: too long for the embedding backend; shorten the query"
+
 	// topicTextModePrefix and topicTextModeSuffix wrap the Go-quoted mode.
 	topicTextModePrefix = "mode "
 	topicTextModeSuffix = ": not a Topic search mode (want one of: " + TopicSearchModeLexical + ", " +
 		TopicSearchModeSemantic + ", " + TopicSearchModeHybrid + ")"
 )
 
-// ErrTopicEmbedderUnavailable is the tier-6 error. It is what semantic and
-// hybrid search return until Epic 15a's current-model read replaces the one
-// refusal in topics_search.go (topicSearchTier6).
+// ErrTopicEmbedderUnavailable is the tier-6 refusal for semantic and hybrid
+// search when the backend inputs or current model are unavailable.
 var ErrTopicEmbedderUnavailable = newTopicError(TopicTierEmbedder, TopicTextEmbedderUnavailable)
+
+// ErrTopicQueryTooLong means the single query input was refused whole.
+// Its zero tier marks the SR-6.6 tier-less refusal, reached only after all
+// checks; it does not add a tenth tier to the SR-7.2 catalogue.
+var ErrTopicQueryTooLong = newTopicError(0, TopicTextQueryTooLong)
 
 // ErrTopicTextRequired is the tier-5 missing-text error.
 var ErrTopicTextRequired = newTopicError(TopicTierValidation, TopicTextTextRequired)

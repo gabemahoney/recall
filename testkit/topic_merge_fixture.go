@@ -101,6 +101,9 @@ func SeedTopicOutstandingMergeKeys(tb testing.TB, s *store.Store, owner string, 
 	if err := tx.Commit(); err != nil {
 		tb.Fatal(err)
 	}
+	if _, err := s.TestOnlyReconcileTopicAwaitingPurge(ctx, owner); err != nil {
+		tb.Fatal(err)
+	}
 	return
 }
 

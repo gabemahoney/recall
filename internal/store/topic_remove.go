@@ -10,10 +10,10 @@ package store
 // Each write kind's visible commit is one function (deleteTopicCommit,
 // removeTopicValuesCommit), run as one transaction of kind TopicTxVisibleCommit
 // by the exported call that waits through RetryTopicWrite, as the add does
-// (topic_add.go). A change to what every visible commit does, such as Epic
-// 15a's raise of the owner's awaiting-purge count for the once-live rows a
-// commit leaves to clean-up, is made in these functions and in
-// retireTopic. Rows are deleted only through topic_purge.go.
+// (topic_add.go). Deferred deletions raise the owner's awaiting-purge count
+// by the once-live rows left behind; staged removes apply that raise at
+// publish. Physical deletes lower it through topic_purge.go. The count may
+// include rows without vectors, but never omits a once-live non-live row.
 //
 // Both calls take the owner's lease the way the add does (checkTopicLeaseRec):
 // held by a stage, the commit rolls back having changed nothing and the call
@@ -284,6 +284,11 @@ func (s *Store) deleteTopicCommit(ctx context.Context, t *topicTx, req TopicDele
 	if err != nil {
 		return TopicDeleteResult{}, err
 	}
+	if !rowsDeleted {
+		if err := t.changeTopicAwaitingPurge(ctx, owner.OwnerID, liveValues); err != nil {
+			return TopicDeleteResult{}, err
+		}
+	}
 	if err := t.retireTopic(ctx, owner.OwnerID, names, topicID, liveValues, liveBytes); err != nil {
 		return TopicDeleteResult{}, err
 	}
@@ -463,6 +468,11 @@ func (s *Store) removeTopicValuesBody(ctx context.Context, t *topicTx, req Topic
 		if err != nil {
 			return TopicRemoveResult{}, err
 		}
+		if !rowsDeleted {
+			if err := t.changeTopicAwaitingPurge(ctx, owner.OwnerID, liveValues); err != nil {
+				return TopicRemoveResult{}, err
+			}
+		}
 		if err := t.retireTopic(ctx, owner.OwnerID, names, topicID, liveValues, liveBytes); err != nil {
 			return TopicRemoveResult{}, err
 		}
@@ -484,6 +494,9 @@ func (s *Store) removeTopicValuesBody(ctx context.Context, t *topicTx, req Topic
 	} else {
 		arg, err := topicNumbersJSON(numbers)
 		if err != nil {
+			return TopicRemoveResult{}, err
+		}
+		if err := t.changeTopicAwaitingPurge(ctx, owner.OwnerID, n); err != nil {
 			return TopicRemoveResult{}, err
 		}
 		if _, err := t.execValues(ctx, TopicStmtUpdate, markTopicValuesRemovedSQL, owner.OwnerID, arg); err != nil {
@@ -765,6 +778,11 @@ func (r *StagedTopicRemove) Publish(ctx context.Context) (TopicRemoveResult, err
 		if !topicID.Valid {
 			return errors.New("stage records no topic")
 		}
+		if !r.deletes {
+			if err := t.changeTopicAwaitingPurge(ctx, ownerID, -ownerValues); err != nil {
+				return err
+			}
+		}
 		if n, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate, publishExistingTopicSQL,
 			topicValues, topicBytes, topicID.Int64, ownerID); err != nil {
 			return fmt.Errorf("apply topic counts: %w", err)
@@ -790,6 +808,11 @@ func (r *StagedTopicRemove) Publish(ctx context.Context) (TopicRemoveResult, err
 			}
 			if err != nil {
 				return err
+			}
+			if r.deletes && !rowsDeleted {
+				if err := t.changeTopicAwaitingPurge(ctx, ownerID, -ownerValues); err != nil {
+					return err
+				}
 			}
 			if err := t.retireTopic(ctx, ownerID, names, topicID.Int64, 0, 0); err != nil {
 				return err

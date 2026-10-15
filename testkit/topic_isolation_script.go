@@ -607,3 +607,16 @@ func TopicIsolationBotAMergeScript() []TopicIsolationStep {
 		{Name: "merged owner status", Op: TopicIsolationStatusOwner, WantTopicsStatus: &status},
 	}...)
 }
+
+// TopicIsolationEmbeddingSearchSteps extends the settled isolation transcript
+// with the armed default mode, scoped semantic reads and hybrid chains. Its
+// owner populations come from TopicSemanticSeeds; each page is compared whole.
+func TopicIsolationEmbeddingSearchSteps() []TopicIsolationStep {
+	var steps []TopicIsolationStep
+	for _, mode := range []string{"", core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for _, key := range []string{"", TopicSemanticKeyA} {
+			steps = append(steps, TopicIsolationStep{Name: "embedding search " + mode + " " + key, Op: TopicIsolationSearchChain, Text: TopicSemanticQuery, Mode: mode, Key: key, K: 1})
+		}
+	}
+	return steps
+}

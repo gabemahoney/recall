@@ -169,18 +169,74 @@ const (
 		WHERE owner_id = ?`
 	// seedRecordVectorsSQL records a vector of a model on the value rows
 	// that a JSON list of value numbers names, as the embed worker does.
+	// Live values use their visible Topic's version, including outstanding
+	// merged sources. Non-live fixture rows retain the stored Topic's version.
 	seedRecordVectorsSQL = `
-		UPDATE topic_values
+		UPDATE topic_values AS v
 		SET vector_model = ?,
-		    vector_key_version = (SELECT key_version FROM topics WHERE topics.topic_id = topic_values.topic_id),
+		    vector_key_version = (
+		        SELECT CASE WHEN ` + topicValueLiveSQL + ` THEN target.key_version ELSE tp.key_version END
+		        FROM topics tp
+		        LEFT JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
+		        WHERE tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id),
 		    first_outcome_phase = COALESCE(first_outcome_phase, ?)
 		WHERE owner_id = ? AND value_number IN (SELECT value FROM json_each(?))`
+	// seedResolveTopicValueNumberSQL probes one indexed stored position.
+	// Placement's shared source offset maps the visible position to this one.
+	seedResolveTopicValueNumberSQL = `
+		SELECT v.value_number FROM topic_values v
+		JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+		WHERE v.owner_id = ? AND v.topic_id = ? AND v.position = ? AND v.bytes = ? AND ` + topicValueLiveSQL
 	// seedCountOwnedValuesSQL counts the value rows of an owner that a JSON
 	// list of value numbers names.
 	seedCountOwnedValuesSQL = `
 		SELECT COUNT(*) FROM topic_values
 		WHERE owner_id = ? AND value_number IN (SELECT value FROM json_each(?))`
 )
+
+// TestOnlyResolveTopicValueNumber resolves a live value from a ReadTopicGet
+// result to its internal number for vector seeding. topicNumber and position
+// are the visible Topic number and position, and value must match its bytes
+// exactly. Shared liveness and placement include abandoned stage marks and
+// outstanding merged sources. A missing or changed value returns an error
+// wrapping sql.ErrNoRows. The lookup uses one read snapshot and never moves
+// or cleans up rows. TEST ONLY.
+func (s *Store) TestOnlyResolveTopicValueNumber(ctx context.Context, owner string, topicNumber, position int64, value []byte) (int64, error) {
+	const op = "store.TestOnlyResolveTopicValueNumber"
+	tx, err := beginTopicRead(ctx, s.db)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", op, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rec, found, err := lookupTopicOwner(ctx, tx, owner)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", op, err)
+	}
+	if !found {
+		return 0, fmt.Errorf("%s: %w", op, sql.ErrNoRows)
+	}
+	var topicID, number int64
+	if err := tx.QueryRowContext(ctx, findLiveTopicByNumberSQL, rec.OwnerID, topicNumber).Scan(&topicID, &number); err != nil {
+		return 0, fmt.Errorf("%s: find topic: %w", op, err)
+	}
+	sources, err := topicValueSources(ctx, tx, rec.OwnerID, topicID)
+	if err != nil {
+		return 0, fmt.Errorf("%s: value sources: %w", op, err)
+	}
+	for _, source := range sources {
+		var valueNumber int64
+		err := tx.QueryRowContext(ctx, seedResolveTopicValueNumberSQL,
+			rec.OwnerID, source.topicID, position-source.offset, value).Scan(&valueNumber)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("%s: value position: %w", op, err)
+		}
+		return valueNumber, nil
+	}
+	return 0, fmt.Errorf("%s: %w", op, sql.ErrNoRows)
+}
 
 // seedValuesTx is one value-seeding transaction.
 func seedValuesTx(ctx context.Context, t *topicTx, seed TopicSeed, values []TopicSeedValue) ([]int64, error) {
@@ -428,4 +484,23 @@ func seedVectorsTx(ctx context.Context, t *topicTx, in TopicVectorSeed, form vec
 		}
 	}
 	return nil
+}
+
+// TestOnlyReconcileTopicAwaitingPurge repairs the counter after a test fixture
+// manually creates once-live non-live rows. Call it only after manual seeding,
+// never to repair or verify a production operation's upkeep. TEST ONLY.
+func (s *Store) TestOnlyReconcileTopicAwaitingPurge(ctx context.Context, owner string) (TopicTxStats, error) {
+	return s.runTopicTx(ctx, TopicTxSeeding, func(t *topicTx) error {
+		rec, found, err := lookupTopicOwner(ctx, t, owner)
+		if err != nil || !found {
+			return err
+		}
+		var count int64
+		if err := t.QueryRowContext(ctx, topicRecomputeAwaitingPurgeSQL, rec.OwnerID).Scan(&count); err != nil {
+			return fmt.Errorf("recompute seeded awaiting-purge count: %w", err)
+		}
+		_, err = t.execBookkeeping(ctx, TopicBookOwner, TopicStmtUpdate,
+			`UPDATE topic_owners SET awaiting_purge = ? WHERE owner_id = ?`, count, rec.OwnerID)
+		return err
+	})
 }
