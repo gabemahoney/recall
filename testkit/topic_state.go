@@ -6,7 +6,7 @@ package testkit
 // store.AnyTopicLeaseUnexpired), never raw SQL, so the schema's table and
 // column names stay inside internal/store.
 //
-// Scope of this file: the owner write lease and its stages.
+// Scope of this file: the owner write lease, its stages and model bookkeeping.
 //
 //   - TopicStagedWrite: whether any owner has a staged write.
 //   - TopicLeaseUnexpired: whether any owner holds an unexpired lease as of
@@ -48,8 +48,8 @@ package testkit
 //     and no clean-up is outstanding. It
 //     reads in several snapshots, so call it when no writer or clean-up runs.
 //
-// Later Epics add the embedding-state and chunk reads beside these, each a
-// function over a state directory on the same pattern.
+// TopicCurrentModel reads the durable current Topic model; an empty string
+// means none has been recorded. Chunk reads join these when needed.
 
 import (
 	"context"
@@ -68,6 +68,19 @@ import (
 // store.BusyTimeout, so a read that waited on the write lock would fail the
 // test instead of passing slowly.
 const topicStateReadTimeout = 2 * time.Second
+
+// TopicCurrentModel reads only an existing database through the store's
+// read-only accessor. It never creates or migrates a missing database.
+func TopicCurrentModel(tb testing.TB, stateDir string) string {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), topicStateReadTimeout)
+	defer cancel()
+	state, err := store.ReadTopicEmbeddingStateFromDir(ctx, stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.TopicCurrentModel: %v", err)
+	}
+	return state.CurrentModel
+}
 
 // TopicStagedWrite reports whether any owner has a stage still staging in
 // stateDir's database. It fails tb on a read error.

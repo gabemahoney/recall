@@ -28,12 +28,12 @@ comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_querylog.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_alias.go`, `topics_merge.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
+`topics_add_input.go`, `topics_embedtext.go`, `topics_alias.go`, `topics_merge.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
 `topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
 `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/worker`
-(`topic_cleanup.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
+(`topic_cleanup.go`, `topic_model.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
 `internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
@@ -1086,9 +1086,10 @@ internal number and applies it in the same statement as any match, count or
 `LIMIT`, never as a filter after the read. The number is resolved from the
 identity by one lookup, is never exposed in a response, cursor or error, and
 names the owner's indexes. The identity is only ever a statement argument, so no
-error text holds it. No Topic read or write spans owners, except admin's two cross-owner reads
-(the owners listing and status's totals, §18): the batch-spacing record is the
-only Topic row owners share.
+error text holds it. Foreground owner-data reads and writes never span owners,
+except admin's two cross-owner reads (the owners listing and status's totals,
+§18). The embedding-state record, batch-spacing record and key-version counter
+are service-wide bookkeeping shared across owners.
 
 **Two lexical indexes per owner.** bm25 statistics are table-wide, so each
 owner has its own value index and its own key index, both FTS5 tables with the
@@ -1111,7 +1112,8 @@ while the owner record exists. Two handles creating one owner at once serialize
 on the write lock: the second finds the record and creates nothing.
 
 **Who touches the tables.** Only the Topic operations, status's Topic
-figures (§18) and serve's clean-up and expired-lease sweep (§20) do. Edit and delete
+figures (§18), serve's Topic model reconciliation and its clean-up and
+expired-lease sweep (§20) do. Edit and delete
 propagation, connector cycles, the model upgrade engine and orphan clean-up
 never read or write a Topic table, and the chunk and summary workers never read
 one.
@@ -1119,6 +1121,39 @@ one.
 **Durability.** A Topic write commits its visible effects before returning
 success: a crash of the recall process afterwards loses nothing. A crash of any
 staged write before its publish leaves nothing visible (§9).
+
+### The current Topic model
+
+The durable `topic_embedding_state` singleton records the current Topic model:
+the model used to judge a value's recorded vector and searchable state (§18),
+and one of the models whose vectors a purge deletes (§19). Normal-start
+reconciliation takes it from the active message model. Keeping it in the database gives
+one-shot CLI calls the same model as serve. `store.ReadTopicEmbeddingState`
+reads the whole record in the caller's snapshot;
+`ReadTopicEmbeddingStateFromDir` opens only an existing database, read-only,
+and never creates or migrates it.
+
+Migration 015 seeds a steady record with no current model and an empty model
+list. With none recorded, every live value is pending (§18); the search refusal
+is described in [Modes and the refusal](#modes-and-the-refusal).
+
+`Runtime.StartTopicBackground` runs `worker.ReconcileTopicModel` synchronously
+after startup routing, using the durable active model, before the Topic
+clean-up worker or its first expired-lease sweep starts. A normal, first-run or
+cancelled-upgrade start makes that model current when the record is steady;
+an unchanged model or a non-steady record needs no write. A switch is one
+bookkeeping write: the incoming model leaves the model list, the outgoing model
+joins it, and the stale-vector note is set to the incoming model exactly when
+it was listed, otherwise cleared. The switch clears pass progress and preserves
+the phase and its numbers.
+
+Upgrade and resume decisions leave the Topic record unchanged. Without a
+resolved embedder reconciliation reads and writes nothing; clean-up and every
+operation other than semantic and hybrid search still run. Any reconciliation
+failure stops startup before Topic background work starts. `OpenRuntime` runs
+before routing and never reconciles this record; neither does a one-shot CLI
+call. This ordering lets the Topic record follow the routing decision rather
+than infer it before routing has happened.
 
 ## 11. Liveness
 
@@ -1263,7 +1298,9 @@ transaction rolls back. The error maps to an error tier and is never control
 flow; code sizes its batches so it never fires.
 
 **The transaction record.** Each transaction yields exactly one record, a
-rolled-back one included. A record holds the transaction's kind, every statement
+rolled-back one included, except a successful embedding-state reconciliation
+that needs no write emits none. A record holds the transaction's kind, every
+statement
 in order with its class, kind and rows, the value rows it read, when it began
 (the lock taken) and ended (commit or rollback), the lock hold, whether it
 committed, whether it performs physical merge work (`MergeWork`), whether it was
@@ -1276,7 +1313,9 @@ spacing from the record, never from counts they compute themselves.
 The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
 a write's effect visible to callers; a publish is both. A single-transaction add
 is a visible commit and not a batch, as are a single-transaction remove and a
-delete (§19) and a single-transaction merge (§23). A lease release and test seeding are neither.
+delete (§19) and a single-transaction merge (§23). A lease release, test seeding
+and the `embedding_state` reconciliation are neither. A changed reconciliation
+records one bookkeeping UPDATE and no value rows.
 
 The store hands each record to an observer when one is set (a test's hook) and
 appends it to the file named by `RECALL_TOPIC_TX_LOG` when that variable is
@@ -1381,7 +1420,8 @@ A merge completes earlier physical moves with the `merge_completion` batch kind
 (§23), under the same spacing rule.
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
-lease releases and seeding are not spaced and never wait. The transaction runner
+lease releases, embedding-state reconciliations and seeding are not spaced
+and never wait for spacing. The transaction runner
 sends exactly the batch kinds through the spacing runner, so a batch kind cannot
 run unspaced. Every time comes from the store's clock and every wait goes through
 its sleep seam, which a test replaces beside the clock.
@@ -2070,8 +2110,10 @@ values and the rows of abandoned stages not yet cleaned included).
 row and up to one vector per model: the current Topic model, when one is
 recorded, and each model on the model list (§10). Which vectors exist is never
 read; the count assumes every one may, so it is an upper bound read from the
-embedding-state record alone. With no model recorded no value has a vector and
-the count is the two rows per value.
+embedding-state record alone. With no current or listed model the count is the
+two rows per value. With a current model and none listed, every value counts as
+one possible vector even when no vector exists: 64 values can be deleted inline,
+and 65 leave every value, index and vector row to clean-up.
 
 **Three conditions, all of which must hold.**
 
@@ -2119,8 +2161,9 @@ deletion:
   statement, whatever the number of values; one statement per table, never one
   per row, and the numbers travel as one JSON array argument, so no number of SQL
   variables bounds a batch;
-- each vector by one prepared point delete on its derived key, built from the
-  value number and the model.
+- each value's current-model vector and every listed-model vector by one
+  prepared point delete on its derived key, built from the value number and
+  the model. Inline deletes and clean-up use this same primitive.
 
 **Vectors are deleted only by primary key.** vec0 answers a delete by a set of
 keys or by a partition filter with a scan of the whole vector table, whatever the
@@ -2258,6 +2301,10 @@ Freed pages go to SQLite's freelist and later writes reuse them; the file does
 not shrink without VACUUM.
 
 ### The loop
+
+The loop and its first expired-lease sweep start only after startup's Topic model
+reconciliation succeeds, or is skipped because no embedder resolved
+([The current Topic model](#the-current-topic-model)).
 
 The worker rechecks the pause and upgrade holds after discovery, before starting
 any kind of batch. It loops until nothing is outstanding, running the next
@@ -2424,9 +2471,9 @@ the mode error and an invalid mode never triggers the limit. Tier 5 checks, in
 order: `text` (required, valid UTF-8, the limit), `key`, `mode`, `k`, `max_total`.
 
 Semantic and hybrid are refused at tier 6 with `embedding backend unavailable`,
-after every tier-5 check and before any read, while no Topic embedding model is
-recorded. The refusal lives in one function (`topicSearchTier6`) and resolves and
-contacts no embedder.
+after every tier-5 check and before any search read, including when a current
+Topic embedding model is recorded. The refusal lives in one function
+(`topicSearchTier6`) and resolves and contacts no embedder on either surface.
 
 ### The read bound
 
@@ -2486,6 +2533,23 @@ bytes with no separators, so adding an alias raises it by exactly the alias's
 bytes and removing one lowers it by exactly that. The key size, which the
 embedding bound reads, adds one separator byte per key after the first.
 Key rows are bookkeeping and do not count against the row budget (§13).
+
+### Embedding text
+
+`core.TopicEmbeddingText` builds the embedding input from each key's exact
+written bytes in key order, each followed by U+000A, then one extra U+000A,
+then the exact value bytes. Keys exclude Cc characters (§12), so a line feed
+cannot be part of a key and the key block's end is unambiguous. The builder
+does no trimming, normalization or validation. Its input contains no owner,
+so identical keys and value produce byte-identical text across owners.
+
+Key size already counts the separators between keys. The final key's line
+feed and the extra line feed use two of the 64 overhead bytes; the remaining
+62 cover the embedder's special tokens. Text size is therefore value bytes
+plus key size plus two, at most B − 62 = 7,938 bytes
+(`core.TopicMaxEmbeddingTextBytes`) for a value within the embedding bound.
+Every producer of Topic embedding inputs uses this one builder. Tests install
+vectors through `store.TestOnlySeedTopicVectors`; an add never embeds a value.
 
 ### The key document
 

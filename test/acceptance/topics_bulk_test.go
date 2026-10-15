@@ -1321,10 +1321,14 @@ type bulkDeferredKind struct {
 	del     bool
 }
 
-func bulkDeferredKinds() []bulkDeferredKind {
+func bulkDeferredKinds(currentModel bool) []bulkDeferredKind {
+	deleteCount, removeCount := testkit.TopicStoreDeleteDeferredValues, testkit.TopicStoreRemoveDeferredValues
+	if currentModel {
+		deleteCount, removeCount = testkit.TopicStoreDeleteVectorDeferredValues, testkit.TopicStoreRemoveVectorDeferredValues
+	}
 	return []bulkDeferredKind{
-		{name: "delete past the inline limit", stored: testkit.TopicStoreDeleteDeferredValues, removed: testkit.TopicStoreDeleteDeferredValues, del: true},
-		{name: "remove past the inline limit", stored: testkit.TopicStoreRemoveDeferredValues + 3, removed: testkit.TopicStoreRemoveDeferredValues},
+		{name: "delete past the inline limit", stored: deleteCount, removed: deleteCount, del: true},
+		{name: "remove past the inline limit", stored: removeCount + 3, removed: removeCount},
 		{name: "staged remove", stored: testkit.TopicStoreRemoveOverLimit + 3, removed: testkit.TopicStoreRemoveOverLimit},
 	}
 }
@@ -1347,7 +1351,7 @@ func (k bulkDeferredKind) want() core.TopicResult {
 
 func TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld(t *testing.T) {
 	t.Parallel()
-	for _, kind := range bulkDeferredKinds() {
+	for _, kind := range bulkDeferredKinds(true) {
 		t.Run(kind.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := bulkCtx(t)
@@ -1424,7 +1428,7 @@ func TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld(t *testing.T) {
 
 func TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe(t *testing.T) {
 	t.Parallel()
-	for _, kind := range bulkDeferredKinds()[:2] {
+	for _, kind := range bulkDeferredKinds(false)[:2] {
 		t.Run(kind.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := bulkCtx(t)

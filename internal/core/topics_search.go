@@ -177,10 +177,10 @@ type topicSearchPlan struct {
 }
 
 // topicSearchTier6 is the tier-6 step: the one place the embedding-backend
-// refusal lives. Until Epic 15a records a current Topic model, semantic and
-// hybrid get ErrTopicEmbedderUnavailable without resolving or contacting an
-// embedder. Epic 15a replaces this with the current-model read and the
-// semantic and hybrid legs; lexical returns nil.
+// refusal lives. Semantic and hybrid always get ErrTopicEmbedderUnavailable,
+// including when a current Topic model is recorded, without resolving or
+// contacting an embedder. Lexical returns nil. See
+// docs/architecture/topics.md, "Modes and the refusal".
 func topicSearchTier6(mode string) error {
 	if topicSearchUsesEmbedding(mode) {
 		return ErrTopicEmbedderUnavailable

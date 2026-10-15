@@ -52,6 +52,8 @@ package store_test
 // (topics_fixture.go and the JSONL fixture), limits from the store's
 // exported constants. Rows are read back with raw SQL on the store's
 // own database.
+// The TopicEmbeddingState and TopicCurrentModel tests cover the durable
+// complete model record and current-model inline/purge vector limits.
 
 import (
 	"bytes"
@@ -6144,53 +6146,63 @@ func TestTopicStagedMerge_NoOpsAndLostLeaseDoNotPublish(t *testing.T) {
 	}
 }
 
-// Inline publish counts every potential model vector before deleting any.
+// A visible merge and a staged publish count every potential model vector before deleting any.
 // At the inline vector limit it uses point deletes; one vector over it
 // defers all physical work, even though its row budget still fits.
-func TestTopicStagedMerge_PublishHonorsVectorLimit(t *testing.T) {
-	for _, count := range []int{store.TopicInlineVectorLimit, store.TopicInlineVectorLimit + 1} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			s, rec, _ := tpOpenTimed(t)
-			into, from, want := testkit.TopicMergeCollapseSet(1, count)
-			seeds := testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
-			model := testkit.UpgradeFakeModelIDAlpha
-			tstSetModel(t, s.DB(), model)
-			for _, seed := range seeds {
-				if _, err := s.TestOnlySeedTopicVectors(tmContext(t), tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf)); err != nil {
+func TestTopicMerge_InlineAndPublishHonorVectorLimit(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		for _, count := range []int{testkit.TopicStoreRemoveVectorInlineValues, testkit.TopicStoreRemoveVectorDeferredValues} {
+			t.Run(fmt.Sprintf("staged-%v/count-%d", staged, count), func(t *testing.T) {
+				s, rec, _ := tpOpenTimed(t)
+				into, from, want := testkit.TopicMergeCollapseSet(1, count)
+				seeds := testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+				model := testkit.UpgradeFakeModelIDAlpha
+				if err := s.RecordTopicModelAtNormalStart(tmContext(t), model); err != nil {
 					t.Fatal(err)
 				}
-			}
-			m := tsmReady(t, s, tmReq())
-			before := tpVectorCount(t, s.DB())
-			out, err := m.Publish(tmContext(t))
-			inline := count == store.TopicInlineVectorLimit
-			if err != nil || out.Inline != inline {
-				t.Fatalf("publish %+v %v", out, err)
-			}
-			deleted := int64(0)
-			if inline {
-				deleted = int64(count)
-			}
-			if out.Tx.VectorsRemoved != deleted || tpVectorCount(t, s.DB()) != before-deleted {
-				t.Fatalf("vectors removed %d want %d", out.Tx.VectorsRemoved, deleted)
-			}
-			if out.Tx.MergeWork != inline {
-				t.Fatal("physical merge marker differs from inline work")
-			}
-			for _, n := range seeds[0].ValueNumbers {
-				if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(n, model)); !ok {
-					t.Fatal("target vector removed")
+				for _, seed := range seeds {
+					if _, err := s.TestOnlySeedTopicVectors(tmContext(t), tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf)); err != nil {
+						t.Fatal(err)
+					}
 				}
-			}
-			if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(seeds[1].ValueNumbers[0], model)); !ok {
-				t.Fatal("moved vector removed")
-			}
-			tmWalk(t, s, want)
-			tmCounters(t, s)
-			if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
-				t.Fatal(err)
-			}
-		})
+				before := tpVectorCount(t, s.DB())
+				var out store.TopicMergeResult
+				var err error
+				if staged {
+					m := tsmReady(t, s, tmReq())
+					out, err = m.Publish(tmContext(t))
+				} else {
+					out, err = s.MergeTopics(tmContext(t), tmReq(), nil)
+				}
+				inline := count == store.TopicInlineVectorLimit
+				if err != nil || out.Inline != inline {
+					t.Fatalf("publish %+v %v", out, err)
+				}
+				deleted := int64(0)
+				if inline {
+					deleted = int64(count)
+				}
+				if out.Tx.VectorsRemoved != deleted || tpVectorCount(t, s.DB()) != before-deleted {
+					t.Fatalf("vectors removed %d want %d", out.Tx.VectorsRemoved, deleted)
+				}
+				if out.Tx.MergeWork != inline {
+					t.Fatal("physical merge marker differs from inline work")
+				}
+				for _, n := range seeds[0].ValueNumbers {
+					if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(n, model)); !ok {
+						t.Fatal("target vector removed")
+					}
+				}
+				if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(seeds[1].ValueNumbers[0], model)); !ok {
+					t.Fatal("moved vector removed")
+				}
+				tmWalk(t, s, want)
+				tmCounters(t, s)
+				if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
 
@@ -6822,6 +6834,313 @@ func TestTopicCleanup_MergedRecordRechecksReferences(t *testing.T) {
 			}
 			testkit.CheckTopicConsistency(t, dir)
 			testkit.CheckTopicTxUntagged(t, rec.Records())
+		})
+	}
+}
+
+// TestTopicEmbeddingState_NormalStartsAndReadOnlyPersistence pins the whole
+// record, the list/note rule and one unspaced bookkeeping write per change.
+func TestTopicEmbeddingState_NormalStartsAndReadOnlyPersistence(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	s, rec := tpOpenIn(t, dir)
+	seeded := tpDistinct(t, s, tpOwnerA, tpKeyOne, 2)
+	alpha, beta := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, alpha, seeded.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	// Snapshot logical tables and owner indexes, including exact value and
+	// vector bytes, while excluding only the singleton this test changes.
+	snapshot := func() map[string]string {
+		t.Helper()
+		tables := append([]string{"topics", "topic_owners", "topic_values", "topic_keys", "topic_stages", "topic_vectors", "topic_batch_spacing", "topic_key_version_counter"}, tpIndexTables(t, s.DB())...)
+		out := map[string]string{}
+		for _, table := range tables {
+			rows, err := s.DB().Query(`SELECT * FROM ` + table)
+			if err != nil {
+				t.Fatal(err)
+			}
+			columns, err := rows.Columns()
+			if err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			var contents []string
+			for rows.Next() {
+				values := make([]any, len(columns))
+				targets := make([]any, len(columns))
+				for i := range values {
+					targets[i] = &values[i]
+				}
+				if err := rows.Scan(targets...); err != nil {
+					rows.Close()
+					t.Fatal(err)
+				}
+				encoded, err := json.Marshal(values)
+				if err != nil {
+					rows.Close()
+					t.Fatal(err)
+				}
+				contents = append(contents, string(encoded))
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(contents)
+			out[table] = strings.Join(contents, "\n")
+		}
+		return out
+	}
+	before := snapshot()
+	vectors := tpVectorCount(t, s.DB())
+	want := store.TopicEmbeddingState{Phase: store.TopicPhaseSteady, ModelList: []string{}}
+	assertState := func() {
+		t.Helper()
+		got, err := s.ReadTopicEmbeddingState(ctx)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("record=%+v, err=%v, want %+v", got, err, want)
+		}
+		tx, err := s.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		snap, err := store.ReadTopicEmbeddingState(ctx, tx)
+		if err != nil || !reflect.DeepEqual(snap, want) {
+			t.Fatalf("snapshot record=%+v, err=%v, want %+v", snap, err, want)
+		}
+	}
+	assertState()
+	for _, tc := range []struct {
+		model   string
+		list    []string
+		note    string
+		changed bool
+	}{
+		{alpha, []string{}, "", true}, {alpha, []string{}, "", false},
+		{beta, []string{alpha}, "", true}, {alpha, []string{beta}, alpha, true},
+		{alpha, []string{beta}, alpha, false},
+	} {
+		count := len(rec.Records())
+		spacing := tpSpacingMS(t, s.DB())
+		if err := s.RecordTopicModelAtNormalStart(ctx, tc.model); err != nil {
+			t.Fatal(err)
+		}
+		want.CurrentModel, want.ModelList, want.StaleVectorModel = tc.model, tc.list, tc.note
+		assertState()
+		got := rec.Records()[count:]
+		if !tc.changed {
+			if len(got) != 0 {
+				t.Fatalf("identical start emitted %d transactions", len(got))
+			}
+		} else {
+			if len(got) != 1 || got[0].Kind != store.TopicTxEmbeddingState || !got[0].Committed || len(got[0].Statements) != 1 {
+				t.Fatalf("model change transactions=%+v", got)
+			}
+			st := got[0].Statements[0]
+			if st.Bookkeeping != store.TopicBookEmbeddingState || st.Kind != store.TopicStmtUpdate || st.Rows != 1 || got[0].Kind.IsBatch() {
+				t.Fatalf("model write=%+v", got[0])
+			}
+		}
+		if !reflect.DeepEqual(snapshot(), before) || tpVectorCount(t, s.DB()) != vectors || tpSpacingMS(t, s.DB()) != spacing {
+			t.Fatal("model write changed Topic data, vectors or batch spacing")
+		}
+	}
+	if err := s.RecordTopicModelAtNormalStart(ctx, ""); err == nil {
+		t.Fatal("empty active model accepted")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	readonly, err := store.ReadTopicEmbeddingStateFromDir(ctx, dir)
+	if err != nil || !reflect.DeepEqual(readonly, want) {
+		t.Fatalf("read-only persisted record=%+v, %v", readonly, err)
+	}
+	s, _ = tpOpenIn(t, dir)
+	assertState()
+}
+
+func TestTopicEmbeddingState_ReadOnlyMissingDatabaseCreatesNothing(t *testing.T) {
+	dir := t.TempDir()
+	before, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.ReadTopicEmbeddingStateFromDir(context.Background(), dir)
+	want := store.TopicEmbeddingState{Phase: store.TopicPhaseSteady, ModelList: []string{}}
+	if err != nil || !reflect.DeepEqual(state, want) {
+		t.Fatalf("missing record=%+v, %v", state, err)
+	}
+	after, err := os.ReadDir(dir)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("read-only missing database created files: %v, %v", after, err)
+	}
+}
+
+// Possible vectors decide placement even if no vector was ever written;
+// VectorsRemoved counts only existing rows, and derived point deletes leave
+// another owner's vector untouched.
+func TestTopicCurrentModel_InlineVectorBoundaryAndPurge(t *testing.T) {
+	for _, op := range []string{"remove", "last-value remove", "delete"} {
+		for _, over := range []bool{false, true} {
+			for _, populated := range []string{"none", "some", "all"} {
+				t.Run(fmt.Sprintf("%s/over-%v/%s", op, over, populated), func(t *testing.T) {
+					s, rec, _ := tpOpenTimed(t)
+					ctx, model := context.Background(), testkit.UpgradeFakeModelIDAlpha
+					if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+						t.Fatal(err)
+					}
+					n := testkit.TopicStoreRemoveVectorInlineValues
+					if op == "delete" {
+						n = testkit.TopicStoreDeleteVectorInlineValues
+					}
+					if over {
+						n++
+					}
+					vals := testkit.TopicStoreBulkValues(n + 1)
+					if op != "remove" {
+						vals = vals[:n]
+					}
+					seeded := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(vals))
+					count := 0
+					switch populated {
+					case "some":
+						count = n / 2
+					case "all":
+						count = n
+					}
+					if count != 0 {
+						if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seeded.ValueNumbers[:count], tpVectorOf)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					other := tpDistinct(t, s, tpOwnerB, tpKeyOne, 1)
+					if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerB, model, other.ValueNumbers, tpVectorOf)); err != nil {
+						t.Fatal(err)
+					}
+					var tx store.TopicTxStats
+					if op != "delete" {
+						tx = trmRemove(t, s, tpOwnerA, tpKeyOne, vals[:n]).Tx
+					} else {
+						tx = trmDelete(t, s, tpOwnerA, tpKeyOne).Tx
+					}
+					wantDeleted, wantVectors := int64(n), int64(count)
+					if over {
+						wantDeleted, wantVectors = 0, 0
+					}
+					if trmDeletedRows(tx, store.TopicTableValues) != wantDeleted || trmDeletedRows(tx, store.TopicTableValueIndex) != wantDeleted || tx.VectorsRemoved != wantVectors {
+						t.Fatalf("visible placement=%+v, want %d value rows and %d vectors deleted", tx, wantDeleted, wantVectors)
+					}
+					live, found := trmGet(t, s, tpOwnerA, tpKeyOne)
+					if op != "remove" {
+						if found || len(live) != 0 {
+							t.Fatal("deleted Topic still visible")
+						}
+					} else if !found || !reflect.DeepEqual(live, vals[n:]) {
+						t.Fatal("removed values remain visible")
+					}
+					if over {
+						for _, num := range seeded.ValueNumbers[:count] {
+							if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(num, model)); !exists {
+								t.Fatal("deferred commit deleted a vector")
+							}
+						}
+						beforeCleanup := len(rec.Records())
+						tcuRunKind(t, s, store.TopicCleanupPurge)
+						var purged int64
+						for _, batch := range rec.Records()[beforeCleanup:] {
+							if batch.Committed {
+								purged += batch.VectorsRemoved
+							}
+						}
+						if purged != int64(count) {
+							t.Fatalf("cleanup reported %d removed vectors, want %d existing vectors", purged, count)
+						}
+					}
+					for _, num := range seeded.ValueNumbers[:n] {
+						if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(num, model)); exists {
+							t.Fatal("removed value vector survived purge")
+						}
+					}
+					if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(other.ValueNumbers[0], model)); !exists {
+						t.Fatal("purge deleted another owner's vector")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestTopicCurrentModel_PurgeBacklogNeedsSeveralVectorBoundedBatches(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	ctx, model := context.Background(), testkit.UpgradeFakeModelIDAlpha
+	if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	seeded := tpDistinct(t, s, tpOwnerA, tpKeyOne, store.TopicVectorCap+1)
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seeded.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	if tx := trmDelete(t, s, tpOwnerA, tpKeyOne).Tx; tx.VectorsRemoved != 0 {
+		t.Fatal("deferred delete removed vectors")
+	}
+	var removed int64
+	batches := 0
+	for _, want := range []int64{store.TopicVectorCap, 1} {
+		_, batch, found := tcuStep(t, s)
+		if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != want || batch.Tx.VectorsRemoved != want {
+			t.Fatalf("purge=%+v, found=%v, want %d vectors", batch, found, want)
+		}
+		removed += batch.Tx.VectorsRemoved
+		batches++
+	}
+	if batches < 2 || removed != int64(len(seeded.ValueNumbers)) || tpVectorCount(t, s.DB()) != 0 {
+		t.Fatal("vector backlog did not drain across batches")
+	}
+}
+
+// Non-null progress, including zero, must survive reads without being
+// confused with NULL. Normal startup preserves a non-steady record and
+// discards pass progress only when it switches a steady record's model.
+func TestTopicEmbeddingState_NullableFieldsAndPhasePreservation(t *testing.T) {
+	for _, phase := range []string{store.TopicPhaseSteady, store.TopicPhaseMessageUpgrade, store.TopicPhaseReembed} {
+		t.Run(phase, func(t *testing.T) {
+			s, rec := tpOpenRecorded(t)
+			ctx := context.Background()
+			alpha, beta := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+			if err := s.RecordTopicModelAtNormalStart(ctx, alpha); err != nil {
+				t.Fatal(err)
+			}
+			number, zero := int64(testkit.TopicStoreStatePhase), int64(0)
+			if _, err := s.DB().Exec(`UPDATE topic_embedding_state SET phase=?,phase_number=?,upgrade_start_number=?,stale_vector_model=current_model,deletion_pass_progress=?,stale_pass_progress=? WHERE id=1`, phase, number, number, zero, number); err != nil {
+				t.Fatal(err)
+			}
+			want := store.TopicEmbeddingState{CurrentModel: alpha, Phase: phase, PhaseNumber: number, UpgradeStartNumber: &number, ModelList: []string{}, StaleVectorModel: alpha, DeletionPassProgress: &zero, StalePassProgress: &number}
+			got, err := s.ReadTopicEmbeddingState(ctx)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("complete nullable record=%+v, %v; want %+v", got, err, want)
+			}
+			count := len(rec.Records())
+			if err := s.RecordTopicModelAtNormalStart(ctx, alpha); err != nil {
+				t.Fatal(err)
+			}
+			unchanged, err := s.ReadTopicEmbeddingState(ctx)
+			if err != nil || !reflect.DeepEqual(unchanged, want) || len(rec.Records()) != count {
+				t.Fatal("identical model changed progress, phase or transactions")
+			}
+			if err := s.RecordTopicModelAtNormalStart(ctx, beta); err != nil {
+				t.Fatal(err)
+			}
+			if phase == store.TopicPhaseSteady {
+				want.CurrentModel, want.ModelList, want.StaleVectorModel = beta, []string{alpha}, ""
+				want.DeletionPassProgress, want.StalePassProgress = nil, nil
+				count++
+			}
+			got, err = s.ReadTopicEmbeddingState(ctx)
+			if err != nil || !reflect.DeepEqual(got, want) || len(rec.Records()) != count {
+				t.Fatalf("normal-start record=%+v, %v; want %+v", got, err, want)
+			}
 		})
 	}
 }

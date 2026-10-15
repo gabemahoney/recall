@@ -1286,7 +1286,7 @@ repeat them.
   Topic whose single-commit reads pass the read bound.
 - **Remove and delete inputs are named counts and a collision set.**
   `TopicStoreRemoveInlineValues` and `TopicStoreRemoveDeferredValues` (the most
-  values a remove's visible commit deletes inline, with no model listed, and
+  values a remove's visible commit deletes inline, with no current or listed model, and
   one more), `TopicStoreDeleteInlineValues` and `TopicStoreDeleteDeferredValues`
   (the same for the stored values of a delete, removed-but-unpurged ones
   included) and `TopicStoreRemoveAtLimit` / `TopicStoreRemoveOverLimit` (the
@@ -1300,7 +1300,14 @@ repeat them.
   by-bytes read passes the bound. `CoreTopicRemoveRequest` and
   `CoreTopicDeleteRequest` build the core requests. The design is
   [topics.md §19](../architecture/topics.md#19-remove-delete-and-deferred-physical-work).
-  With no Topic model recorded these counts carry no vectors.
+  With no current or listed Topic model these counts carry no vectors. For a
+  current model and no listed models, use `TopicStoreRemoveVectorInlineValues`
+  / `TopicStoreRemoveVectorDeferredValues` and `TopicStoreDeleteVectorInlineValues`
+  / `TopicStoreDeleteVectorDeferredValues` instead: the inline limit counts
+  every possible vector, including absent ones. Served fixtures with a resolved
+  embedder have a current model after normal or first-run startup; they use
+  the vector counts. `TopicCurrentModel` reads that fact through the store's
+  read-only accessor without creating or migrating a database.
 - **Staged-remove inputs are the same named counts.** A remove of
   `TopicStoreRemoveAtLimit` distinct values is one visible commit and one of
   `TopicStoreRemoveOverLimit` runs staged; `TopicStoreRemoveUnderLimit` and

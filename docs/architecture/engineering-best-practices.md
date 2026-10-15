@@ -361,6 +361,10 @@ actionable.
   sweep recover nothing. A batch or sweep that returns an error is not a
   panic: it is logged once per streak with fixed text and retried, and stops
   nothing ([topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)).
+  Topic model reconciliation is a synchronous startup check, before Topic
+  clean-up or its sweep starts: a returned error fails startup, and a panic
+  is not recovered. Without a resolved embedder it reads and writes nothing
+  ([topics.md, The current Topic model](topics.md#the-current-topic-model)).
   The one overlap is the ingest availability gate: every ingest
   `Emit` runs the `Status` probe fan-out (via `IngestRefusalReason`, which
   skips the supervisor read), so probe recovery covers that call too. After a recovered probe panic, ingest proceeds, exactly as
@@ -913,10 +917,15 @@ figure.
   batches. The premise is pinned to the linked SQLite runtime and bindings
   versions by a store test: a bump of either must re-verify the interval
   before the pin is updated.
-- **Single-transaction writes and seeding are unspaced.** `runTopicTx` sends
+- **Single-transaction writes, embedding-state reconciliation and seeding
+  are unspaced.** `runTopicTx` sends
   exactly the batch kinds through the spacing runner, so a new batch kind
   needs no wiring of its own and a non-batch kind never waits. Flag a batch
   write that opens its own transaction around the wrapper.
+- **The `embedding_state` kind is bookkeeping only.** It is neither a batch
+  nor a visible commit. A model switch records one UPDATE of the singleton;
+  a successful reconciliation that changes nothing emits no record. The
+  record rules are in [topics.md §13](topics.md#13-the-row-budget).
 - **A merge completes earlier moves with the spaced `merge_completion`
   kind.** It finishes moves on both Topics before the visible commit so reads
   follow at most one redirect. Move batches preserve in-flight marks and
@@ -1010,7 +1019,9 @@ transaction deletes at most `TopicVectorCap` (250) vectors, and a visible
 commit at most `TopicInlineVectorLimit` (64), because it writes the rest of its
 change in the same transaction while the caller waits. A visible commit counts
 every vector its values may have (one per value per model, whether or not it
-exists) before it deletes, and deletes none of the rows when the count passes
+exists), using the current and listed models from the embedding-state record
+in the deleting transaction's snapshot, before it deletes, and deletes none of
+the rows when the count passes
 either inline limit. A clean-up purge batch counts the same way and sizes its
 values so the row budget and `TopicVectorCap` both hold. Both limits are
 ceilings: a batch may take fewer rows or vectors, never more. Flag a deletion

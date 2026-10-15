@@ -2754,7 +2754,7 @@ command is unrelated to the `topic_summary` field of message results.
 |------------------|---------------|---------|-------|
 | `<text>` | `text` | — | Fresh. Required without a cursor, and then at most one argument. Not empty or only whitespace, and valid UTF-8; for `semantic` and `hybrid`, at most 8,000 bytes. A text that begins with `-` goes after `--`. |
 | `--key <key>` | `key` | every Topic | Fresh. Searches only the Topic this key names, any key of it, in any case (see [Keys and aliases](#keys-and-aliases)). The empty string is a supplied key and is refused by the key rules. |
-| `--mode <mode>` | `mode` | `semantic` | Fresh. `lexical`, `semantic` or `hybrid`. Only `lexical` answers while no Topic embedding model is recorded (see [Search modes](#search-modes)), so pass `--mode lexical`. |
+| `--mode <mode>` | `mode` | `semantic` | Fresh. `lexical`, `semantic` or `hybrid`. Only `lexical` answers (see [Search modes](#search-modes)), so pass `--mode lexical`. |
 | `--k <n>` | `k` | `25` | Fresh. Results per page, at most `1000`. |
 | `--max-total <n>` | `max_total` | `100` | Fresh. The most results the whole chain delivers. Unlike the other Topic reads, a default chain stops here and says so. |
 | `--cursor <c>` | `cursor` | — | Continues a chain, and is exclusive with every fresh parameter (see [Cursor exclusivity](#cursor-exclusivity)). |
@@ -2827,7 +2827,7 @@ apart from the row marked CLI only, and each is in the
 | 5, without | `--key`, in check order | `key: empty after trimming whitespace`; `key: not valid UTF-8`; `key: contains a control or format character` |
 | 5, without | `--mode` is none of the three | `mode "<m>": not a Topic search mode (want one of: lexical, semantic, hybrid)` |
 | 5, without | `--k`, `--max-total` out of range; admin's `--owner` is not a poster ID | The `get` texts |
-| 6 | `semantic` or `hybrid`, while no Topic embedding model is recorded | `embedding backend unavailable` |
+| 6 | `semantic` or `hybrid`, including when a current Topic embedding model is recorded | `embedding backend unavailable` |
 
 The 8,000-byte limit follows the effective mode, the one given or else the
 default `semantic`: an over-limit text beside an invalid mode gets the mode
@@ -4179,7 +4179,7 @@ and serve does not cancel it when the request ends.
 |-----------|------|---------|----------|-------|
 | `text` | string | — | first argument | Fresh. Required by the call, not the schema, unless a cursor is given. |
 | `key` | string | every Topic | `--key` | Fresh. |
-| `mode` | string | `semantic` | `--mode` | Fresh. `lexical`, `semantic` or `hybrid`; pass `lexical`, the only mode that answers while no Topic embedding model is recorded. |
+| `mode` | string | `semantic` | `--mode` | Fresh. `lexical`, `semantic` or `hybrid`; pass `lexical`, the only mode that answers. |
 | `k` | integer | `25` | `--k` | Fresh. At most `1000`. |
 | `max_total` | integer | `100` | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
@@ -4221,8 +4221,8 @@ key and never an alias, appears only on results of a search across Topics.
 ID or request id. A refusal is a tool error (`isError`) whose text is the bare
 catalogue text, for example `text: not valid UTF-8`; arguments that fail the
 schema get the texts in [Argument validation](#argument-validation). The tool
-description is the command's long help, and it too says that semantic and
-hybrid need a Topic embedding model.
+description is the command's long help. Semantic and hybrid calls receive the
+same tier-6 refusal as the CLI, including when a current Topic model is recorded.
 
 ### `recall_topic_alias_add`
 
@@ -5371,7 +5371,7 @@ answers every owner, and the declaration is never echoed.
 | 5 | `max_total: must be >= 1 (got <n>)` | A fresh `max_total` below 1 |
 | 5 | `owner: not a well-formed caller identity` | Admin's `owner` is not a poster ID, the empty value and the admin secret included |
 | 5 | `owner: not accepted by this operation` | Admin supplied `owner` to `owners` |
-| 6 | `embedding backend unavailable` | A `search` whose mode is `semantic` or `hybrid`, after every tier 5 check and before any read, while no Topic embedding model is recorded; `lexical` search is never refused by it |
+| 6 | `embedding backend unavailable` | A `search` whose mode is `semantic` or `hybrid`, after every tier 5 check and before any search read, including when a current Topic embedding model is recorded; `lexical` search is never refused by it |
 | 7 | `from_key: <size> bytes with the merged keys exceeds the 8000-byte embedding bound` | Two different existing Topics fail [the merge bound](#the-merge-bound), after every tier 5 check |
 
 The tier 5 key and value texts, the tier 7 limit and bound texts and the tier 9
@@ -5723,8 +5723,8 @@ until the merge finishes.
 [`recall topic search`](#recall-topic-search) and
 [`recall_topic_search`](#recall_topic_search) take a `mode`: `lexical`,
 `semantic` or `hybrid`, and the default is `semantic`, as in message search.
-`browse`, and any other mode, is refused. Only `lexical` answers while no Topic
-embedding model is recorded: `semantic` and `hybrid` are refused with
+`browse`, and any other mode, is refused. Only `lexical` answers: `semantic` and
+`hybrid` are refused even with a current Topic embedding model recorded, with
 `embedding backend unavailable`, so pass `--mode lexical` (on MCP, a `mode` of
 `lexical`).
 

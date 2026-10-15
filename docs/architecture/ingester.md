@@ -2193,6 +2193,12 @@ and the ingest-path rules are in
   exists. This holds on the normal and the upgrade startup paths. Each
   started instance logs one line,
   `recall serve: connector instance "<name>" (<kind>) started: cycle interval <d>`.
+  After routing and the scheduler start, `Runtime.StartTopicBackground`
+  reconciles the durable Topic model before starting Topic clean-up or its
+  expired-lease sweep. A reconciliation failure stops startup and uses the
+  same teardown as every other startup error. Without a resolved embedder it
+  skips reconciliation and starts Topic clean-up; the routing rules are in
+  [topics.md, The current Topic model](topics.md#the-current-topic-model).
   On shutdown serve first waits for the upgrade engine
   ([The store closes after its writers stop](#serve-posture-the-store-closes-after-its-writers-stop));
   then the runtime's workers stop in reverse start order within the

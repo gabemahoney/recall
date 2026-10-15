@@ -118,7 +118,7 @@ after the store is open and the deployment resolved, and before the
 connector scheduler and the MCP host start. Its inputs are the
 configured model ID, the recorded active model and the `upgrade_state` row.
 
-Routing does not hold back the runtime's background workers.
+Routing does not hold back the runtime's message background workers.
 `serve.OpenRuntime`, which opens the store, also starts them (embed, chunk,
 summary, edit-propagate and delete-propagate, each when its dependencies
 resolve), so they are running before `DecideStartup` and keep running on
@@ -129,6 +129,14 @@ workers, which write ordinary vectors (`WriteEmbedding` for an item,
 `WriteChunk` for a new chunk), hold while the row is in progress: they claim
 nothing until the flip or a cancel removes it
 ([Ordinary vector writes during the window](#ordinary-vector-writes-during-the-window)).
+
+Topic background work starts separately, after routing, through
+`Runtime.StartTopicBackground`: it reconciles the durable Topic model before
+starting clean-up and the expired-lease sweep. A reconciliation failure is
+fatal before the host starts; without a resolved embedder it performs no
+reconciliation. Normal, first-run and cancel decisions can update a steady
+record; upgrade and resume decisions leave it unchanged. The record's rules
+are in [topics.md, The current Topic model](topics.md#the-current-topic-model).
 
 | `upgrade_state` row | Recorded active model | Route (`startup.Kind…`) | Reason |
 |---------------------|-----------------------|-------------------------|--------|

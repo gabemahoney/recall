@@ -87,6 +87,13 @@ func rtcOpen(t *testing.T, dir string) (*serve.Runtime, *lockedBuffer, context.C
 
 func rtcStart(t *testing.T, rt *serve.Runtime, ctx context.Context, kind startup.DecisionKind, sink *lockedBuffer) {
 	t.Helper()
+	// These fixtures call the post-routing method directly. Reproduce routing's
+	// durable active-model precondition whenever an embedder resolved.
+	if rt.Embedder != nil {
+		if err := rt.Store.SetActiveModelID(ctx, fake.ModelID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := rt.StartTopicBackground(ctx, startup.Decision{Kind: kind}, sink); err != nil {
 		t.Fatalf("StartTopicBackground: %v", err)
 	}
@@ -190,6 +197,10 @@ func TestRuntimeTopicBackground_OpenRuntimeAloneStartsNothing(t *testing.T) {
 	if recs := rec.Records(); len(recs) != 0 {
 		t.Errorf("%d Topic transactions recorded from OpenRuntime alone, want none", len(recs))
 	}
+	state, err := rt.Store.ReadTopicEmbeddingState(context.Background())
+	if err != nil || state.CurrentModel != "" {
+		t.Fatalf("OpenRuntime reconciled Topic state: %+v, %v", state, err)
+	}
 	staging := false
 	for _, st := range testkit.TopicStageStates(t, dir) {
 		staging = staging || st.State == store.TopicStageStaging
@@ -222,7 +233,7 @@ func TestRuntimeTopicBackground_CloseLetsTheInFlightWorkEndBeforeTheStoreCloses(
 		mu.Lock()
 		recs = append(recs, r)
 		mu.Unlock()
-		if r.Committed && !r.EarlyAttempt {
+		if r.Kind == store.TopicTxCleanup && r.Committed && !r.EarlyAttempt {
 			once.Do(func() {
 				close(entered)
 				<-release

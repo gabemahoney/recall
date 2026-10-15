@@ -461,10 +461,10 @@ func TopicStoreRepeatedItems() [][]byte {
 	return append(items, items[:TopicStoreRepeatedTail]...)
 }
 
-// The inline limit's named counts (SR-8.1, SR-17.4), with no model listed, so
-// no vector counts: a value costs a value row and a value-index row, and a
-// visible commit deletes rows inline only when they fit TopicRowBudget. The
-// vector-count variants arrive with the Epics that record models.
+// The inline limit's named counts (SR-8.1, SR-17.4): without a current or
+// listed model a value costs its value and value-index rows. The vector
+// variants also count one possible current-model vector per value. Both
+// families derive their thresholds from the store's exported limits.
 const (
 	// topicStoreRowsPerValue is the rows one value has when no model is
 	// listed: its value row and its value-index row.
@@ -484,6 +484,18 @@ const (
 	// TopicStoreDeleteDeferredValues is one stored value over it: the commit
 	// deletes no value, index or vector row.
 	TopicStoreDeleteDeferredValues = TopicStoreDeleteInlineValues + 1
+
+	// TopicStoreRemoveVectorInlineValues is the largest inline remove with
+	// one current model and no listed models: one possible vector per value,
+	// plus its value and index rows, constrained by both exported limits.
+	TopicStoreRemoveVectorInlineValues = min(store.TopicInlineVectorLimit, store.TopicRowBudget/(topicStoreRowsPerValue+1))
+	// TopicStoreRemoveVectorDeferredValues is one value beyond that limit.
+	TopicStoreRemoveVectorDeferredValues = TopicStoreRemoveVectorInlineValues + 1
+	// TopicStoreDeleteVectorInlineValues is the largest inline delete with
+	// one current model and no listed models, including every stored value.
+	TopicStoreDeleteVectorInlineValues = TopicStoreRemoveVectorInlineValues
+	// TopicStoreDeleteVectorDeferredValues is one value beyond that limit.
+	TopicStoreDeleteVectorDeferredValues = TopicStoreDeleteVectorInlineValues + 1
 
 	// TopicStoreRemoveUnderLimit is one under the remove staging threshold
 	// (store.TopicInlineRemoveValues distinct values): a single-transaction

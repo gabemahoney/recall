@@ -7,10 +7,9 @@ package store
 // Several transactions delete the same rows: a delete, a single-transaction
 // remove and a last-value remove (topic_remove.go, in their visible commits),
 // a staged remove's publish, inline merge work, merge completion and the
-// clean-up batches. They all call the
-// three functions below, so a later Epic's bookkeeping change (the
-// awaiting-purge count of Epic 15a) lands in the callers' visible-commit
-// functions, never in a second copy of the deletion.
+// clean-up batches. They all call the three functions below, so deletion
+// has one implementation. Bookkeeping belongs in the calling transaction,
+// alongside its visible commit or clean-up batch.
 //
 // # The rows a value has
 //
