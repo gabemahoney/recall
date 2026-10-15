@@ -3,10 +3,14 @@ package worker
 // Topic embedding runs after startup routing and model reconciliation. Each
 // round selects in a read snapshot, builds core's embedding texts and takes
 // their longest in-order prefix within 32 inputs and 65,536 bytes. Every
-// embed, including a split retry, passes the optional gate as Topic work,
-// carries no-truncation and uses only serve's resolved local embedder. Gate
+// embed, including a split retry, passes the optional gate at its selected
+// rank: Topic work first, then backlog only in the Topic re-embed phase. A
+// waiting backlog is withdrawn on a Topic-write wake or at least each poll.
+// Every call carries no-truncation and uses serve's resolved local embedder. Gate
 // completion precedes outcome writes; no transaction spans a gate wait,
-// embed or probe. Design: docs/architecture/topics.md, background embedding.
+// embed or probe. A joined clock-driven phase checker runs independently of
+// admission, embedding and availability, and makes the guarded spaced steady
+// write. Design: docs/architecture/topics.md, background embedding.
 
 import (
 	"context"
@@ -29,6 +33,9 @@ const (
 	TopicEmbedMaxBytes  = 65_536
 	// DefaultTopicEmbedPollInterval also caps a configured poll interval.
 	DefaultTopicEmbedPollInterval = time.Second
+	// TopicReembedCheckInterval is fixed; the worker clock drives it even
+	// while the embedder is unavailable or a batch is waiting at the gate.
+	TopicReembedCheckInterval = 10 * time.Second
 )
 
 // TopicEmbedClass describes a call, before any value is charged.
@@ -101,8 +108,9 @@ type TopicEmbedStats struct {
 	Unavailable bool
 }
 
-// TopicEmbed is the Topic work producer. Round is synchronous and must not run
-// concurrently with Start or another Round. Lifecycle methods are safe together.
+// TopicEmbed produces Topic work and idle-only backlog batches. Round is
+// synchronous and must not run concurrently with Start or another Round.
+// Lifecycle methods are safe together.
 type TopicEmbed struct {
 	store        *store.Store
 	embedder     core.Embedder
@@ -113,6 +121,7 @@ type TopicEmbed struct {
 	wake         <-chan struct{}
 	paused       bool
 	reprobeDelay time.Duration
+	logMu        sync.Mutex
 
 	lifeMu  sync.Mutex
 	started bool
@@ -144,6 +153,17 @@ func NewTopicEmbed(opts TopicEmbedOptions) (*TopicEmbed, error) {
 // remains the store clock's decision. Returned errors concern store operations
 // or shutdown; backend errors are reduced to classes and never logged verbatim.
 func (w *TopicEmbed) Round(ctx context.Context) (TopicEmbedStats, error) {
+	for {
+		stats, err := w.round(ctx)
+		if !errors.Is(err, errTopicBacklogWithdrawn) {
+			return stats, err
+		}
+		// A withdrawn selection has no outcome. Rebuild immediately from
+		// durable facts so newly ready Topic work keeps its priority.
+	}
+}
+
+func (w *TopicEmbed) round(ctx context.Context) (TopicEmbedStats, error) {
 	var stats TopicEmbedStats
 	if err := ctx.Err(); err != nil {
 		return stats, err
@@ -164,6 +184,14 @@ func (w *TopicEmbed) Round(ctx context.Context) (TopicEmbedStats, error) {
 		w.logf("selection_failed", 1)
 		return stats, err
 	}
+	backlog := len(work.Candidates) == 0
+	if backlog {
+		work, err = w.store.SelectTopicEmbedBacklog(ctx, TopicEmbedMaxInputs)
+		if err != nil {
+			w.logf("selection_failed", 1)
+			return stats, err
+		}
+	}
 	var texts []string
 	total := 0
 	for _, candidate := range work.Candidates {
@@ -179,7 +207,7 @@ func (w *TopicEmbed) Round(ctx context.Context) (TopicEmbedStats, error) {
 		return stats, nil
 	}
 	candidates := work.Candidates[:len(texts)]
-	vectors, class, err := w.embed(ctx, texts)
+	vectors, class, err := w.embed(ctx, texts, backlog, work)
 	if err != nil {
 		return stats, err
 	}
@@ -187,7 +215,10 @@ func (w *TopicEmbed) Round(ctx context.Context) (TopicEmbedStats, error) {
 	var outcomes []store.TopicEmbedOutcome
 	if len(texts) > 1 && (class == TopicEmbedRefused || class == TopicEmbedMalformed) {
 		for i, text := range texts {
-			vectors, class, err = w.embed(ctx, []string{text})
+			vectors, class, err = w.embed(ctx, []string{text}, backlog, work)
+			if errors.Is(err, errTopicBacklogWithdrawn) {
+				break
+			}
 			if err != nil {
 				return stats, err
 			}
@@ -233,6 +264,8 @@ func (w *TopicEmbed) Round(ctx context.Context) (TopicEmbedStats, error) {
 		stats.Applied, stats.Discarded = result.Applied, result.Discarded
 		w.logf("applied", stats.Applied)
 		w.logf("discarded", stats.Discarded)
+	} else if errors.Is(err, errTopicBacklogWithdrawn) {
+		return stats, err
 	}
 	return stats, nil
 }
@@ -264,12 +297,109 @@ func (w *TopicEmbed) singleOutcome(ctx context.Context, model string, candidate 
 	return topicOutcome(model, candidate, kind, vector), false, nil
 }
 
-func (w *TopicEmbed) embed(ctx context.Context, texts []string) ([][]float32, TopicEmbedClass, error) {
-	batch, err := w.gate.AdmitTopicWork(ctx, len(texts))
+var errTopicBacklogWithdrawn = errors.New("Topic backlog withdrawn")
+
+// backlogCurrent checks priority and phase from fresh durable snapshots, with
+// no transaction retained across admission or embedding. Phase numbers catch
+// superseding starts even if a model name returns to its previous value.
+func (w *TopicEmbed) backlogCurrent(ctx context.Context, selected store.TopicEmbedWork) (bool, error) {
+	work, err := w.store.SelectTopicEmbedWork(ctx, 1)
+	if err != nil {
+		return false, err
+	}
+	if len(work.Candidates) != 0 || work.Model != selected.Model || work.PhaseNumber != selected.PhaseNumber {
+		return false, nil
+	}
+	state, err := w.store.ReadTopicEmbeddingState(ctx)
+	return state.Phase == store.TopicPhaseReembed && state.PhaseNumber == selected.PhaseNumber &&
+		state.CurrentModel == selected.Model, err
+}
+
+// admitBacklog cancels and joins an unadmitted waiter when Topic work appears
+// or its phase is superseded. Gate cancellation leaves such a waiter unrecorded.
+// An admission racing cancellation is completed without an embed; after every
+// admission the caller revalidates before using its previously selected inputs.
+func (w *TopicEmbed) admitBacklog(ctx context.Context, inputs int, selected store.TopicEmbedWork) (*embedgate.Batch, error) {
+	current, err := w.backlogCurrent(ctx, selected)
+	if err != nil {
+		return nil, err
+	}
+	if !current {
+		return nil, errTopicBacklogWithdrawn
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type admission struct {
+		batch *embedgate.Batch
+		err   error
+	}
+	ready := make(chan admission, 1)
+	go func() {
+		batch, err := w.gate.AdmitBacklog(waitCtx, inputs)
+		ready <- admission{batch, err}
+	}()
+	// The monitor owns its polling sleeper and is joined on every exit.
+	monitorDone := make(chan struct{})
+	monitorErr := make(chan error, 1)
+	go func() {
+		defer close(monitorDone)
+		for waitCtx.Err() == nil {
+			w.wait(waitCtx)
+			if waitCtx.Err() != nil {
+				return
+			}
+			current, err := w.backlogCurrent(waitCtx, selected)
+			if waitCtx.Err() != nil {
+				// Successful admission also cancels the monitor. A query
+				// interrupted by that join is not a worker failure.
+				return
+			}
+			if err != nil || !current {
+				if err == nil {
+					err = errTopicBacklogWithdrawn
+				}
+				monitorErr <- err
+				cancel()
+				return
+			}
+		}
+	}()
+	result := <-ready
+	cancel()
+	<-monitorDone
+	select {
+	case err := <-monitorErr:
+		result.batch.Done()
+		return nil, err
+	default:
+	}
+	if result.err != nil {
+		return nil, result.err
+	}
+	return result.batch, nil
+}
+
+func (w *TopicEmbed) embed(ctx context.Context, texts []string, backlog bool, selected store.TopicEmbedWork) ([][]float32, TopicEmbedClass, error) {
+	var batch *embedgate.Batch
+	var err error
+	if backlog {
+		batch, err = w.admitBacklog(ctx, len(texts), selected)
+	} else {
+		batch, err = w.gate.AdmitTopicWork(ctx, len(texts))
+	}
 	if err != nil {
 		return nil, TopicEmbedShutdown, err
 	}
 	defer batch.Done()
+	if backlog {
+		current, err := w.backlogCurrent(ctx, selected)
+		if err != nil {
+			return nil, TopicEmbedShutdown, err
+		}
+		if !current {
+			return nil, TopicEmbedShutdown, errTopicBacklogWithdrawn
+		}
+	}
 	vectors, err := w.embedder.Embed(core.WithNoTruncation(ctx), texts)
 	batch.Done()
 	class := ClassifyTopicEmbed(ctx, len(texts), vectors, err)
@@ -277,6 +407,26 @@ func (w *TopicEmbed) embed(ctx context.Context, texts []string) ([][]float32, To
 		return nil, class, ctx.Err()
 	}
 	return vectors, class, nil
+}
+
+// Check synchronously checks once and, only if both conditions hold, attempts
+// the phase-number-guarded spaced steady write. It never probes the embedder.
+// It is safe alongside Round; background scheduling belongs to Start.
+func (w *TopicEmbed) Check(ctx context.Context) (bool, error) {
+	check, err := w.store.CheckTopicReembedPhase(ctx)
+	if err != nil || !check.Holds {
+		return false, err
+	}
+	ended, err := w.store.EndTopicReembedPhase(ctx, check.PhaseNumber)
+	if err != nil {
+		return false, err
+	}
+	if ended {
+		w.logf("phase_ended", 1)
+	} else {
+		w.logf("phase_superseded", 1)
+	}
+	return ended, nil
 }
 
 // Start runs one loop; calling it while started is harmless. Stop cancels this
@@ -294,6 +444,31 @@ func (w *TopicEmbed) Start(ctx context.Context) error {
 	go func() {
 		defer close(stopped)
 		defer cancel()
+		// The checker has no recovery, matching the other serve workers'
+		// fail-fast panic posture. Joining it keeps every store operation
+		// inside this worker's lifetime, including a spaced write wait.
+		checkDone := make(chan struct{})
+		go func() {
+			defer close(checkDone)
+			next := w.clock.Now().Add(TopicReembedCheckInterval)
+			for ctx.Err() == nil {
+				w.clock.Sleep(ctx, next.Sub(w.clock.Now()))
+				if ctx.Err() != nil {
+					return
+				}
+				if _, err := w.Check(ctx); err != nil && ctx.Err() == nil {
+					w.logf("phase_check_failed", 1)
+				}
+				next = next.Add(TopicReembedCheckInterval)
+				if now := w.clock.Now(); !next.After(now) {
+					next = now.Add(TopicReembedCheckInterval)
+				}
+			}
+		}()
+		defer func() {
+			cancel()
+			<-checkDone
+		}()
 		for ctx.Err() == nil {
 			stats, err := w.Round(ctx)
 			if ctx.Err() != nil {
@@ -354,5 +529,7 @@ func (w *TopicEmbed) wait(ctx context.Context) {
 
 func (w *TopicEmbed) logf(class string, count int) {
 	// Like the other workers, a failed diagnostic write is nonfatal.
+	w.logMu.Lock()
+	defer w.logMu.Unlock()
 	_, _ = fmt.Fprintf(w.log, "topic embed: class=%s count=%d\n", class, count)
 }

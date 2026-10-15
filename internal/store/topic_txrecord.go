@@ -19,17 +19,18 @@ package store
 // the RECALL_TOPIC_TX_LOG file when either is set. A successful embedding-state
 // reconciliation that changed nothing emits no record.
 //
-// Background selection uses one shared read-only snapshot and publishes one
-// TopicTxWorkerSelection record per owner with ReadOnly true. ValueRowsRead
+// Background read-only checks (work/backlog selection and phase-end checking)
+// use one shared snapshot per operation, publishing one TopicTxWorkerSelection
+// or TopicTxPhaseCheck record per owner with ReadOnly true. ValueRowsRead
 // counts every inspected entry, including exclusions, up to that owner's
-// stored rows (capped live values plus unpurged rows). Selection writes
-// nothing, takes no write lock or owner lease and consumes no spacing.
+// stored rows (capped live values plus unpurged rows). These checks write
+// nothing, take no write lock or owner lease and consume no spacing.
 //
 // The transaction kinds are a closed set, extended only when the SRD adds
 // one: batch kinds are spaced (topic_spacing.go), visible commits make a
 // write's effect visible, a publish is both, a lease release, embedding-state
-// reconciliation, read-only selection and seeding are neither. The row budget,
-// the vector cap and the inline vector limit are enforced here and by the
+// reconciliation, background read-only checks and seeding are neither. The row
+// budget, vector cap and inline vector limit are enforced here and by the
 // point delete (topic_lookup.go); the read bound is a per-transaction counter
 // that lookups charge.
 //
@@ -63,7 +64,7 @@ const (
 	TopicInlineVectorLimit = 64
 	// TopicValueReadBound is the most value rows (index entries) a Topic
 	// write transaction or ordinary read snapshot reads beyond single-record
-	// reads. The approved owner-scoped background-selection exception alone
+	// reads. The approved owner-scoped background read-only checks exception
 	// permits one pass over that owner's stored rows: capped live values plus
 	// unpurged rows. It relaxes no ordinary or write-transaction read bound.
 	TopicValueReadBound = 1000
@@ -213,6 +214,12 @@ const (
 	// TopicTxWorkerSelection records one owner's indexed background selection
 	// within a shared read-only snapshot. It never takes a write lock or lease.
 	TopicTxWorkerSelection TopicTxKind = "worker_selection_read"
+	// TopicTxPhaseCheck records one owner's phase-end check in a shared
+	// read-only snapshot, with no write lock, lease or spacing facts.
+	TopicTxPhaseCheck TopicTxKind = "phase_check_read"
+	// TopicTxPhaseEnd is the guarded state-only phase-end write. It is a
+	// background Topic transaction, so SR-8.1's batch spacing applies.
+	TopicTxPhaseEnd TopicTxKind = "phase_end"
 	// TopicTxEmbeddingState is an unspaced embedding-state reconciliation,
 	// neither a batch nor a visible commit.
 	TopicTxEmbeddingState TopicTxKind = "embedding_state"
@@ -223,12 +230,12 @@ const (
 // IsBatch reports whether the kind is a batch transaction, kept 150 ms
 // apart from the previous one (SR-8.1). A publish is a batch and a
 // visible commit; a release, embedding-state reconciliation, read-only
-// selection and seeding are neither.
+// background checks and seeding are neither.
 func (k TopicTxKind) IsBatch() bool {
 	switch k {
 	case TopicTxLease, TopicTxRenewal, TopicTxStaging, TopicTxPublish,
 		TopicTxMergeEnd, TopicTxCleanup, TopicTxChunkDeletion, TopicTxCompaction,
-		TopicTxLeaseSweep, TopicTxVectorPass, TopicTxStalePass, TopicTxWorker:
+		TopicTxLeaseSweep, TopicTxVectorPass, TopicTxStalePass, TopicTxWorker, TopicTxPhaseEnd:
 		return true
 	}
 	return false
@@ -246,8 +253,8 @@ func (k TopicTxKind) IsVisibleCommit() bool {
 // this type.
 type TopicTxStats struct {
 	Kind TopicTxKind `json:"kind"`
-	// ReadOnly is true only for worker_selection_read. Its ValueRowsRead
-	// counts every inspected entry, including excluded rows, up to that
+	// ReadOnly is true only for worker_selection_read and phase_check_read.
+	// ValueRowsRead counts every inspected entry, including exclusions, up to that
 	// owner's stored row count. LockHold and every write fact remain zero.
 	ReadOnly bool `json:"read_only,omitempty"`
 	// MergeWork identifies physical merge work, including a merge's inline
@@ -260,7 +267,7 @@ type TopicTxStats struct {
 	VisibleCommit bool `json:"visible_commit"`
 	// Began and Ended are on the store's clock, in UTC at nanosecond
 	// resolution: Began when a write transaction took the write lock and Ended
-	// when it committed or rolled back (released it). For read-only selection,
+	// when it committed or rolled back (released it). For background checks,
 	// they measure the owner's pass without a write lock.
 	Began time.Time `json:"began"`
 	Ended time.Time `json:"ended"`
@@ -274,7 +281,7 @@ type TopicTxStats struct {
 	// begin (which takes it) to the commit or roll-back.
 	LockHold time.Duration `json:"lock_hold_ns"`
 	// Committed is false for a rolled-back transaction. Read-only owner
-	// selections also leave it false: the shared snapshot terminates by rollback.
+	// checks also leave it false: the shared snapshot terminates by rollback.
 	Committed bool `json:"committed"`
 	// EarlyAttempt marks a batch attempt that read the batch-spacing
 	// record, found it too recent (or in the future), released the lock
@@ -285,7 +292,7 @@ type TopicTxStats struct {
 	// VectorsRemoved is the vectors point deletes actually removed.
 	VectorsRemoved int64 `json:"vectors_removed"`
 	// ValueRowsRead is the index entries lookups charged, or every raw entry
-	// inspected by a read-only owner selection, including exclusions.
+	// inspected by a read-only owner selection/check, including exclusions.
 	ValueRowsRead int64 `json:"value_rows_read"`
 	// ChunkDeletes is the chunks a chunk-deletion transaction deleted.
 	ChunkDeletes []TopicChunkDelete `json:"chunk_deletes,omitempty"`
@@ -572,8 +579,8 @@ func (t *topicTx) execBookkeeping(ctx context.Context, what TopicBookkeeping, ki
 // but not returned). Every other kind, seeding included, runs once and
 // never waits.
 func (s *Store) runTopicTx(ctx context.Context, kind TopicTxKind, fn func(*topicTx) error) (TopicTxStats, error) {
-	if kind == TopicTxWorkerSelection {
-		return TopicTxStats{Kind: kind}, errors.New("worker selection requires a read-only snapshot")
+	if kind == TopicTxWorkerSelection || kind == TopicTxPhaseCheck {
+		return TopicTxStats{Kind: kind}, errors.New("background check requires a read-only snapshot")
 	}
 	if kind.IsBatch() {
 		return s.runSpacedBatch(ctx, kind, fn)

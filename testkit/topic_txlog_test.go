@@ -534,15 +534,20 @@ func TestTopicTxLogChecks_ReadOnlySelectionException(t *testing.T) {
 		{"early attempt", func(r *store.TopicTxStats) { r.EarlyAttempt = true }},
 		{"negative count", func(r *store.TopicTxStats) { r.ValueRowsRead = -1 }},
 	}
-	if err := CheckTopicTxAll([]store.TopicTxStats{valid}); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			r := valid
-			tc.change(&r)
-			if CheckTopicTxLimits([]store.TopicTxStats{r}) == nil {
-				t.Fatal("invalid exception accepted")
+	for _, kind := range []store.TopicTxKind{store.TopicTxWorkerSelection, store.TopicTxPhaseCheck} {
+		t.Run(string(kind), func(t *testing.T) {
+			valid.Kind = kind
+			if err := CheckTopicTxAll([]store.TopicTxStats{valid}); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					r := valid
+					tc.change(&r)
+					if CheckTopicTxLimits([]store.TopicTxStats{r}) == nil {
+						t.Fatal("invalid exception accepted")
+					}
+				})
 			}
 		})
 	}

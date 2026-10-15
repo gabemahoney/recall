@@ -247,11 +247,18 @@ meaningful. Coverage comes from cases, not test count.
       tests belong in the store tests; worker-loop tests belong in
       `internal/worker`. Key-version guards use `TestOnlySeedTopicKeyVersion`
       without a real key change. Check the
-      [owner-scoped selection exception](../architecture/topics.md#owner-scoped-background-selection)
+      [background read-only checks exception](../architecture/topics.md#owner-scoped-background-read-only-checks)
       through exact raw-entry counts, owner qualification, snapshot retention
       while a writer commits, held-lease progress and strict read-only records.
-      Only `worker_selection_read` with every read-only fact intact escapes
-      the ordinary raw-entry ceiling; every write check stays strict.
+      Ordinary/backlog selection and phase-end checking share one exception:
+      each owner visits at most its stored rows with bounded memory. Only
+      `worker_selection_read` and `phase_check_read` with every read-only fact
+      intact escape the ordinary raw-entry ceiling; run negative record cases
+      against both kinds and keep every write check strict. Preserve the
+      cap-prefix selection and blocker-at-1,001 phase-check regressions under
+      the [explicit timing allowance](test-writing-guide.md#topics), with
+      exact counts, both phase blockers and the all-removed case. Measured
+      elapsed times belong only in the Task.
       Worker cases use `TopicWorkerBounds`, `TopicWorkerFailureValues` and
       the named over-limit fixtures; gate records run the five fairness checks
       in `GateTopicChecks` plus an explicit `CheckGate` call with
@@ -269,6 +276,15 @@ meaningful. Coverage comes from cases, not test count.
       existing pause seam (`NewTopicEmbedPause` owns its files and release),
       and show failure through the refusal marker. Message-separation checks
       wait for worker vectors; isolation waits before each semantic/hybrid read.
+      Phase unit tests use `TopicEmbed.Round`/`Check` and fake clocks, never a
+      real 10-second wait. Distinguish checker, poll and backoff sleepers and
+      verify checks continue during blocked admission/embed/probe and outages,
+      then stop before store close. Guard tests separate the store check and
+      end write with a superseding transition between them. The state-only
+      end preserves all other fields, takes no lease and has its own spaced
+      `phase_end` write record. Failed-value cases use
+      `UpgradeFakeInputFailure` and real worker outcomes; cancellation and
+      reverted-resume paths never expect a Topic phase.
       Release Topic tests use `ReleaseHarnessOptions` configuration fixtures
       and the [shared release helpers](test-writing-guide.md#topics), with
       `BeforeStart` seeding only fresh test-owned state. Freshness measures the

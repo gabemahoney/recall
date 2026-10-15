@@ -361,7 +361,9 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 //     its clean-up batches wait while the hold is set (and for the
 //     RECALL_TOPIC_CLEANUP_PAUSE seam). It is registered with rt.workers.
 //  4. With a resolved embedder, the Topic embed worker subscribes to visible
-//     writes and starts with the runtime's gate. Without one, no worker or
+//     writes and starts with the runtime's gate. It produces Topic work and
+//     idle-only backlog, and checks phase end every 10 seconds even during
+//     embedder unavailability. Without one, no worker or
 //     subscription is created. Close stops it before closing the store.
 func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.Decision, logSink io.Writer) error {
 	if rt == nil || rt.Store == nil {

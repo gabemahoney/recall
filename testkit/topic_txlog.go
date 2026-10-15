@@ -383,7 +383,7 @@ var topicTxLimitChecks = []func(store.TopicTxStats) error{
 // exception only for its dedicated kind with every write fact absent. The
 // caller must separately compare its count with that owner's stored rows.
 func CheckTopicTxReadBound(rec store.TopicTxStats) error {
-	selection := rec.Kind == store.TopicTxWorkerSelection
+	selection := rec.Kind == store.TopicTxWorkerSelection || rec.Kind == store.TopicTxPhaseCheck
 	if selection || rec.ReadOnly {
 		if !selection || !rec.ReadOnly || rec.LockHold != 0 || rec.Batch || rec.VisibleCommit ||
 			rec.Committed || rec.EarlyAttempt || rec.MergeWork || !rec.SpacingEnd.IsZero() ||

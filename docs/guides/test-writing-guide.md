@@ -1184,6 +1184,11 @@ repeat them.
   `UpgradeFakeSeedBeta` and `UpgradeFakeSeedGamma`, for upgrade, superseding
   and return-to-earlier-model cases. The Gamma pair supplies a third model
   without a local model ID or seed literal.
+  `UpgradeFakeInputFailure(marker, charged)` injects a whole-input refusal
+  when `charged` is false or charged failures when true.
+  `(*UpgradeFakeEmbedder).ReleaseInjection()` clears that injection without
+  changing model identity. Reach failed-value upgrade cases through actual
+  worker outcomes with these controls, never hand-written failed rows.
 - **Drive Topic upgrade tests through a real message upgrade.** Follow
   `TestTopicsEmbedding_UpgradeResumeFlipAndCancel` in
   [`topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go):
@@ -1205,8 +1210,9 @@ repeat them.
   operations with `RunTopic` and `CheckTopicEquivalence`, including semantic
   and hybrid ranks, missing-vector counts and message-only status/reasons.
   Poll observable state rather than sleeping. New and pending values drain
-  through the worker during the upgrade; the phase record alone does not
-  imply processing of existing backlog members.
+  through the worker during the upgrade; existing backlog members wait for
+  the Topic phase. No test expects a Topic phase after a cancelled upgrade
+  or a reverted resume; routing back to the active model cancels.
 - **Embedder-down rows extend one operation table.**
   [`test/acceptance/topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go)
   covers all eleven operations on both surfaces, semantic/hybrid refusals
@@ -1318,7 +1324,8 @@ repeat them.
   `TopicWorkerOverLimitLexicalValue` keeps a failed HTTP input in hybrid's
   lexical leg while its ordinary batch mates gain semantic vectors. In
   `testkit/embed_gate.go`, `GateTopicInputViolations` checks the input cap on
-  in-process or decoded records. Run it explicitly through `CheckGate` in
+  both Topic work and backlog in-process or decoded records. Run it explicitly
+  through `CheckGate` in
   addition to the five fairness checks in `GateTopicChecks`; worker tests
   prove the text-byte cap separately. Keep Topic progress assertions
   beside message wait-bound checks: rule 3's hold must prevent starvation,
@@ -1350,6 +1357,27 @@ repeat them.
   pages only after the relevant drain; the message-separation check waits
   for actual worker vectors, and the isolation transcript waits before every
   semantic/hybrid step.
+- **Phase processing uses the worker and store clocks in process.**
+  `internal/worker/topic_embed_test.go` covers backlog batches, split calls
+  retaining backlog rank, withdrawal on write wakes and polling, retries,
+  restart and superseding starts. Selection eligibility, model/outcome/value
+  order and due-time boundaries belong in `internal/store/topics_test.go`.
+  Use `TopicEmbed.Round` for one processing round and `TopicEmbed.Check` for
+  one synchronous phase check; `Check` never probes or embeds and is safe
+  alongside a round. Step the worker clock for
+  `worker.TopicReembedCheckInterval` (10 seconds), never wait that interval
+  in a unit test. Lifecycle tests distinguish the independent checker timer
+  from polling and outage-backoff timers, prove no early check, and prove it
+  runs while gate admission, embedding, probes or availability block processing.
+  Stop must join all loops before store close, with no later record or sleeper.
+
+  Test the guard by calling `Store.CheckTopicReembedPhase` and
+  `Store.EndTopicReembedPhase` separately, putting a superseding start between
+  them, never by timing a race. Prove both blocking predicates and removed
+  or deleted exclusions. A successful end changes only phase plus normal
+  spacing bookkeeping, preserves all other singleton fields and value data,
+  and is one committed spaced `TopicTxPhaseEnd`, not a visible commit.
+  Keep its record separate from read-only `TopicTxPhaseCheck` observations.
 - **Release Topic tests use the shared release fixtures.**
   `ReleaseHarnessOptions.Connectors`, `Visibility`, `Secrets` and
   `TopicsConfig` feed the same fixture writers as `ServeOptions`; never
@@ -1394,14 +1422,18 @@ repeat them.
   Compilation and vetting do not establish real-backend freshness or ranking.
   Put measured results and release wall time in the ticket only, never in
   tracked files; an unperformed measurement stays explicitly unperformed.
-- **Prove the background selection exception from raw work and read-only facts.**
-  Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-selection):
+- **Prove the background read-only checks exception from raw work and read-only facts.**
+  Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-read-only-checks):
   assert exact per-owner `ValueRowsRead`, including exclusions, and retain
   coverage of global order across owners, excluded prefixes and model/phase
-  groups. A writer must commit while the shared selection snapshot stays
-  open, selection must keep the original model and keys, and a held owner
-  lease must not block it. The record checker accepts only the narrowly
-  identified `worker_selection_read` kind with every read-only fact intact;
+  groups. Ordinary and backlog selection and the phase-end check share this
+  single exception. Each owner visits at most its stored rows, with bounded
+  memory; both phase blockers share one owner pass. A writer must commit
+  while the shared snapshot stays open, selection must keep its original
+  model and keys, and a check must keep its original phase snapshot. A held
+  owner lease must block neither. The record checker accepts only the narrowly
+  identified `worker_selection_read` and `phase_check_read` kinds with every
+  read-only fact intact;
   fabricated negative records belong to the existing checker tests, and all
   write checks remain strict.
   `TestTopicEmbedWork_RemovedCapProgressAndReadFacts` is an explicitly
@@ -1411,8 +1443,18 @@ repeat them.
   selection with `time.Now`/`time.Since`, excluding fixture construction.
   `TopicEmbedPerformanceBound` gives a generous 10-second CI backstop, not a
   performance target. Report the measured elapsed time on the Task, not as a
-  tracked benchmark claim. This population includes unpurged rows and is not
-  a fixed physical-row cap or permission for other latency assertions.
+  tracked benchmark claim. Preserve this cap-prefix regression.
+  `TestTopicReembedCheck_RemovedPrefixFindsBothBlockersAndNoBlocker` extends
+  that same user-requested timing exception to phase checks: retain 1,000
+  removed rows, put a live blocker at entry 1,001, and prove the phase cannot
+  end for either a nonfailed backlog member or a failed nonmember with an
+  older latest attempt. Also prove the all-removed check holds. Assert exact
+  1,001-entry accounting and strict read-only facts for each call, time only
+  the production check, and use the same generous performance backstop.
+  Report measured times only on the Task. These populations include unpurged
+  rows and are not a fixed physical-row cap or permission for other latency
+  assertions. Snapshot/second-writer and held-lease tests prove independence
+  separately; timing alone does not.
 - **Store tests take placeholders from the `TopicStore*` fixtures** in
   `testkit/topics_fixture.go` (`TopicStoreKeys`, `TopicStoreValues`,
   `TopicStoreVector`, and the hash and derived-key golden tables), not from

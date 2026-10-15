@@ -1096,13 +1096,15 @@ connection. In prose:
   counter. An add never writes a vector.
 
 [`017_topic_worker_selection.sql`](../../internal/store/migrations/017_topic_worker_selection.sql)
-provides `topic_values_by_owner_number`, the background selector's index on
-`(owner_id, value_number)`, partial on `failed IN (0, 1)`. That predicate covers
-the entire CHECK-constrained failed-state domain. The selector states it
+provides `topic_values_by_owner_number`, the index used by background selection
+and phase checks on `(owner_id, value_number)`, partial on `failed IN (0, 1)`.
+That predicate covers
+the entire CHECK-constrained failed-state domain. Each traversal states it
 explicitly so this access path serves its owner-qualified ordered pass while
 other Topic reads retain their point, length and count plans. This forward
-migration is part of the approved selection exception in §14; migrations 015
-and 016 remain immutable.
+migration supports the approved background read-only checks exception in §14;
+backlog selection and phase checking reuse it without another migration.
+Migrations 015 and 016 remain immutable.
 
 **Owner scoping is structural.** Topic value and index statements take the owner's
 internal number and apply it in the same statement as any match, count or
@@ -1111,8 +1113,9 @@ identity by one lookup, is never exposed in a response, cursor or error, and
 names the owner's indexes. The identity is only ever a statement argument, so no
 error text holds it. Foreground owner-data reads and writes never span owners,
 except admin's two cross-owner reads (the owners listing and status's totals,
-§18). Background work selection and the clean-up and expired-lease sweeps are
-also sanctioned cross-owner reads. Selection composes owner-qualified value
+§18). Background ordinary-work and backlog selection, the phase-end check,
+and the clean-up and expired-lease sweeps are also sanctioned cross-owner
+reads. Selection and phase checking compose owner-qualified value
 passes in one snapshot (§14); it never scans an unqualified cross-owner value
 index. The embedding-state record, batch-spacing record and key-version counter
 are service-wide bookkeeping shared across owners. KNN binds the resolved
@@ -1147,8 +1150,8 @@ its provenance, maintenance constraints and rebuild procedure live in
 
 **Who touches the tables.** Only the Topic operations, status's Topic
 figures (§18), serve's Topic model reconciliation and its clean-up and
-expired-lease sweep (§20), and the embedding selection/outcome store APIs below
-do. The embedding APIs have no production caller yet. Edit and delete
+expired-lease sweep (§20), and the Topic embed worker's selection, outcomes
+and phase-end store APIs below do. Edit and delete
 propagation, connector cycles and orphan clean-up never read or write a Topic
 table, and the chunk and summary workers never read one. The model upgrade
 engine's sole exception is the flip's conditional embedding-state write below.
@@ -1283,13 +1286,93 @@ upgrade reason. From the upgrade's start, semantic and hybrid searches use
 the incoming model; old-model vectors never supply a semantic rank (§25).
 The Topic embed worker processes new values and values still pending at
 upgrade start with the incoming model. Existing backlog members wait;
-recording a phase does not itself re-embed them, and backlog processing is
-not implemented.
+the [Topic re-embed phase](#the-topic-re-embed-phase) processes them after the
+message upgrade completes.
+
+### The Topic re-embed phase
+
+The Topic embed worker selects ordinary Topic work first and backlog only
+when that selection is empty. Backlog selection runs only in `topic_reembed`.
+It takes nonfailed members without a current-model vector first, in
+`topic_values_by_model` order: model (NULL first), first-outcome phase number,
+then value number. This is not global value-number order. Due failed members
+follow, earliest retry due first, with value number breaking ties. A bounded
+heap produces this order from the owner streams described in §14; it does
+not rescan model ranges or retain every row. Retry eligibility uses the
+store clock.
+
+Backlog batches use the new current model and the effective Topic's current
+keys, with the [conditional outcome rules](#background-embedding-store-apis)
+below. They keep the worker's input and byte limits and use
+[gate rule 5](#admission-rules), including every single-input call split from
+a refused or malformed batch. A batch never mixes Topic work and backlog.
+While a backlog batch waits, a visible-write wake or the at-most-one-second
+poll withdraws it when Topic work appears. Fresh checks before enqueue and
+after admission verify Topic priority, current model, phase and phase number.
+An unadmitted withdrawal leaves no gate record; if admission wins the race,
+the stale acquired handle is completed without embedding. Earlier completed
+split outcomes may still commit conditionally; shutdown drops them. After a
+running backlog batch completes, waiting message batches receive the next
+admission.
+
+**Failures around an upgrade.** A member failed when the upgrade starts
+waits through the message upgrade, then retries with the new model at backlog
+rank. A member that fails during the Topic phase stays at backlog rank and
+retries only when due. These values never take an ordinary Topic work slot,
+so they do not lengthen the message-search outage. Values newly added or
+pending at upgrade start remain ordinary Topic work, including their failed
+retries. Each applied attempt records `latest_attempt_phase` (§10, Outcome
+records and durable retries).
+
+**The end condition.** Over live values, both must hold:
+
+- Every backlog member has a current-model vector or is failed: no value
+  remains in the nonfailed backlog state.
+- Every failed value's latest attempt is in the current phase number,
+  including failed nonmembers and retries that are not yet due.
+
+A value failed at phase start therefore holds the phase open until attempted
+in that phase. Failing again does not hold it open, even before its next
+retry. A removed value or a deleted Topic needs no attempt. Within one phase
+the condition only moves toward true: membership comes from the fixed
+upgrade start, new values do not join it, a current-model vector is only
+replaced, and latest-attempt numbers never decrease. Removal eliminates
+blockers. This makes a successful snapshot check sound after its snapshot
+closes, provided a superseding phase cannot use its result.
+
+`TopicEmbed.Check` calls `Store.CheckTopicReembedPhase` in one read snapshot
+outside any write transaction. The result records `InPhase`, `PhaseNumber`
+and `Holds`; §14 specifies its exact per-owner read accounting. Only a true
+result is followed by `Store.EndTopicReembedPhase`, which updates the singleton
+to `steady` only while both `topic_reembed` and the checked phase number still
+match. It is one `phase_end` background batch under the normal 150 ms spacing,
+not a visible commit. Apart from normal spacing bookkeeping it changes only
+the phase: phase number, upgrade start number, current model, model list,
+stale-vector note and both pass positions remain intact. It takes no owner
+lease and writes no value, lexical-index or vector row. From that commit,
+still-failed values return to ordinary Topic work, ranked last and retried
+when due.
+
+`TopicEmbed.Start` schedules the check every 10 seconds
+(`TopicReembedCheckInterval`) on the worker clock in an independent, joined
+goroutine. Gate waits, blocked embeds or probes, and embedder unavailability
+do not postpone it; a check never embeds or probes. Shutdown cancels and joins
+it before the store closes. Neither processing nor checking starts without a
+resolved embedder, so such a serve preserves the phase.
+
+A restart with an embedder resumes the durable remainder without a new phase
+number. A new upgrade, or resume for a different incoming model, supersedes
+the phase and derives its backlog anew, including values completed for the
+intervening model. No backlog runs during that message upgrade or after the
+phase becomes steady. The [reconciliation table](#the-current-topic-model)
+defines these starts and the abandoned-upgrade path.
 
 ### Background embedding store APIs
 
-`internal/store/topic_embedwork.go` supplies `SelectTopicEmbedWork` and
-`WriteTopicEmbedOutcomes`, used by the [Topic embed worker](#the-topic-embed-worker).
+`internal/store/topic_embedwork.go` supplies `SelectTopicEmbedWork`,
+`SelectTopicEmbedBacklog`, `CheckTopicReembedPhase` and `WriteTopicEmbedOutcomes`;
+`topic_embedstate.go` supplies `EndTopicReembedPhase`. They are used by the
+[Topic embed worker](#the-topic-embed-worker).
 The store accepts already-classified outcomes; selection and durable writes
 remain separate from network calls, classification and gate admission.
 
@@ -1305,12 +1388,14 @@ nearest-neighbour search uses it separately (§25).
 | Embedded | A current-model vector at the effective Topic's current key version, not failed |
 | Awaiting re-embedding | A current-model vector at an older key version, not failed |
 | Failed | The failed flag, with or without a current-model vector |
+| Backlog | A backlog member without a current-model vector, not failed |
 
 The selector returns pending values first, by increasing value number globally,
 then failed Topic-work values whose retry is due, by increasing due time with
 value number breaking ties. A retry is due at or before the store clock's
 current time; before that it is not waiting work. Backlog members, failed
-members included, are excluded in both upgrade phases. Values pending at
+members included, are excluded in both upgrade phases and processed by the
+[phase's separate selector](#the-topic-re-embed-phase). Values pending at
 upgrade start and newly added values remain eligible. Awaiting re-embedding
 values are excluded; the key-change tier between pending and failed work
 belongs to Epic 18 and is not implemented here. No recorded current model
@@ -1319,8 +1404,8 @@ means no candidates.
 Each candidate carries its value number, owner, effective Topic, that Topic's
 key version and keys in written key order, and the exact value bytes. An
 outstanding merge resolves to the survivor's Topic, keys and version (§23).
-The returned model, every owner's candidates and the selected keys belong to
-one read snapshot. The owner-scoped traversal exception, bounded candidate
+The returned model and phase number, every owner's candidates and the selected
+keys belong to one read snapshot. The owner-scoped traversal exception, bounded candidate
 memory and read-only records are specified in §14.
 
 **Conditional outcomes and replacement.** The write accepts a mixed batch of
@@ -1387,11 +1472,12 @@ retries it early.
 
 ### The Topic embed worker
 
-`internal/worker/topic_embed.go` runs one serial loop per serve with a resolved
-embedder. `Runtime.StartTopicBackground` starts it after routing, synchronous
+`internal/worker/topic_embed.go` runs one serial processing loop and an
+independent [phase checker](#the-topic-re-embed-phase) per serve with a resolved
+embedder. `Runtime.StartTopicBackground` starts them after routing, synchronous
 model reconciliation and clean-up startup, using the runtime's store, local
 embedder, shared gate and log sink. `OpenRuntime` starts none of this work.
-Shutdown cancels gate waits, embeds, probes and clock waits, joins the worker,
+Shutdown cancels gate waits, embeds, probes and clock waits, joins both loops,
 then unsubscribes its wake signal before the store closes. The one-shot CLI
 never embeds values. Without a resolved embedder there is no embed worker:
 new values stay pending, reconciliation leaves the state record untouched,
@@ -1412,8 +1498,9 @@ takes the longest in-order prefix within both `TopicEmbedMaxInputs` (32) and
 `TopicEmbedMaxBytes` (65,536 bytes of embedding text). The input cap matches
 the client's 32-input batch size; the byte cap keeps a request under TEI's
 default 2,000,000-byte payload limit even with JSON escaping.
-Every call, including every split single-input call, is a separate Topic work
-batch through [the gate](#the-embedder-gate), with `core.WithNoTruncation`.
+Every call, including every split single-input call, is a separate batch at
+its selected Topic work or backlog rank through [the gate](#the-embedder-gate),
+with `core.WithNoTruncation`.
 No truncated embedding is stored. Values and keys go only to serve's resolved
 local embedder. The worker trusts the selection's recorded current Topic model
 and does not compare it with the embedder's reported model; startup's
@@ -1443,7 +1530,8 @@ writes; deferred completion covers cancellation and panic too. No database
 transaction spans a gate wait, embed or probe. Mixed outcomes use the atomic,
 conditional, spaced store write above.
 
-Unavailability pauses further selection and embedding. The background loop
+Unavailability pauses further selection and embedding, while the independent
+phase checker continues. The processing loop
 waits 100 ms before its first raw probe, doubles the worker-clock delay after
 failed probes, and caps it at 5 seconds. A successful probe clears that pause;
 write wakeups cannot bypass it, and no gate handle is held while probing or
@@ -1689,8 +1777,9 @@ through it. Tests prove the row budget, the vector cap, the lock hold and the
 spacing from the record, never from counts they compute themselves.
 
 The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
-a write's effect visible to callers; a publish is both. The read-only selection
-kind has separate record rules in §14 and is rejected by the write runner.
+a write's effect visible to callers; a publish is both. The two background
+read-only kinds have separate record rules in §14 and are rejected by the
+write runner. `phase_end` is a batch and not a visible commit.
 A single-transaction add
 is a visible commit and not a batch, as are a single-transaction remove and a
 delete (§19) and a single-transaction merge (§23). A lease release, test seeding
@@ -1716,8 +1805,8 @@ per-transaction counter that lookups charge, and a read snapshot makes its own w
 bound. No Topic write transaction scans a whole Topic or a whole owner.
 Search has its own rule: lexical matching and semantic candidate
 reads cover the owner's live scope rather than charging this counter
-(§21, The read bound; §25). Indexed owner-scoped background selection has the
-narrow read-only exception below. It changes no user-facing read bound.
+(§21, The read bound; §25). Indexed owner-scoped background read-only checks
+have the narrow exception below. It changes no user-facing read bound.
 
 **The hash.** Every stored value carries a 64-bit hash of its exact bytes,
 computed by one function (FNV-1a, written out in the store, not seeded and the
@@ -1760,22 +1849,26 @@ bound again. Every snapshot reads at most 1,000 entries, the walk reads each
 entry once, and the largest live value it finds is the one a walk with no bound
 would find.
 
-### Owner-scoped background selection
+### Owner-scoped background read-only checks
 
-The approved SR-8.1 exception applies only to indexed background worker
-selection scoped to **one owner**, outside any write transaction, with no
-write lock or owner lease. Each owner-qualified pass reads that owner's stored
-values once in value-number order. Its worst-case raw-entry count is that
+**Background read-only checks** are one approved SR-8.1 exception covering
+only indexed ordinary-work selection, backlog selection and the phase-end
+check. Each traversal is scoped to **one owner**, outside any write
+transaction, with no write lock or owner lease. Each owner-qualified pass
+reads that owner's stored values at most once in value-number order; a phase
+check may stop at its first blocker. Its worst-case raw-entry count is that
 owner's stored rows: capped live values plus all rows not yet purged. The live
 cap is not a fixed 25,000-row physical limit; deferred rows can add to it.
 Excluded rows count too, and no ranges or model/phase groups are reread.
 
-Cross-owner priority is composed from these owner-qualified streams in one
-consistent read snapshot, never from an unqualified cross-owner value-index
+Each operation composes its owner-qualified streams in one consistent read
+snapshot, never from an unqualified cross-owner value-index
 scan. Owners are enumerated by primary-key keyset. A bounded heap retains only
 the globally best requested candidates; the positive candidate limit is at
 most `TopicValueReadBound` and bounds retained candidates, not raw entries
-visited. Context cancellation stops the traversal. All user-facing
+visited. The phase check evaluates both blocking predicates in the same pass
+and keeps constant memory, reading neither value text nor vectors. Context
+cancellation stops the traversal. All user-facing
 1,000-entry read limits, write/read-under-lock limits, row budgets, vector
 caps and 150 ms batch spacing remain unchanged; search keeps its separate
 rule above.
@@ -1784,23 +1877,28 @@ rule above.
 entry/liveness checks behind 1,001 removed values. A raw `LIMIT 1000` instead
 returns only the excluded prefix forever in a stateless selector. Due-failed
 selection has the same problem, and capping model/first-outcome group
-discovery can omit the globally oldest pending value. A background read in a
-snapshot does not block writers; multi-snapshot continuation adds complexity
+discovery can omit the globally oldest pending value. For phase end, a
+snapshot must distinguish 1,001 retained removed rows from 1,000 removed rows
+followed by a live blocker at entry 1,001: the identical 1,000-entry prefix
+cannot distinguish an end condition that holds from one that does not.
+A background snapshot does not block writers; multi-snapshot continuation adds complexity
 without a user-visible gain. The single owner-qualified pass preserves exact
-global order and progress with bounded retained memory.
+selection order and progress and a sound phase check, with bounded memory.
 
 **Read-only evidence.** Each owner's pass emits a
-`TopicTxWorkerSelection` (`worker_selection_read`) record with `ReadOnly=true`.
+`TopicTxWorkerSelection` (`worker_selection_read`) or `TopicTxPhaseCheck`
+(`phase_check_read`) record with `ReadOnly=true`, according to the operation.
 `ValueRowsRead` counts every raw entry, including skipped values. `Began` and
-`Ended` measure the pass, not a lock hold. Statements, changed-row/vector/chunk
-facts, `LockHold`, `Batch`, `VisibleCommit`, `SpacingEnd`, `Committed` and early
-spacing facts are empty, zero or false. Selection writes nothing, acquires no
-lease and consumes no spacing; its shared snapshot ends by rollback. The
+`Ended` measure the pass, not a lock hold. Statements, changed-row/vector/chunk,
+merge and compaction facts, `LockHold`, `Batch`, `VisibleCommit`, `SpacingEnd`,
+`Committed` and early spacing facts are empty, zero or false. Neither operation writes anything,
+acquires a lease or consumes spacing; its shared snapshot ends by rollback. The
 observer sees a completed owner's record after its cursor closes while that
 snapshot is still open. Records contain only numeric, time, boolean and
-enumeration facts, with no owner, key or value text. `runTopicTx` rejects this
-kind, and testkit accepts its read-bound exception only with all read-only
-facts intact; every write-record check remains strict.
+enumeration facts, with no owner, key or value text. `runTopicTx` rejects both
+kinds, and testkit accepts their read-bound exception only with all read-only
+facts intact; every write-record check remains strict. The separate guarded
+phase-end write gains no exemption.
 
 ## 15. Batch spacing
 
@@ -1842,11 +1940,12 @@ as are the two serve's background work uses
 (§20): the clean-up batch and the expired-lease sweep's one transaction per owner.
 A merge completes earlier physical moves with the `merge_completion` batch kind
 (§23), under the same spacing rule. `WriteTopicEmbedOutcomes` uses the
-`worker_write` batch kind (§10), with the same spacing.
+`worker_write` batch kind (§10), with the same spacing. The guarded state-only
+phase end uses the `phase_end` batch kind, also spaced (§10).
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
-lease releases, embedding-state reconciliations, seeding and read-only worker
-selection are not spaced
+lease releases, embedding-state reconciliations, seeding and background
+read-only selection and phase checks are not spaced
 and never wait for spacing. The transaction runner
 sends exactly the batch kinds through the spacing runner, so a batch kind cannot
 run unspaced. Every time comes from the store's clock and every wait goes through
@@ -1857,27 +1956,35 @@ its sleep seam, which a test replaces beside the clock.
 `internal/store/topics_test.go` tests embedding work order, eligibility,
 effective merge placement, conditional mixed outcomes, atomic replacement,
 durable retries and the key-version seeder. It proves the owner-qualified
-read exception with exact raw-entry counts, a removed-row prefix, a writer
-committing while the selection snapshot stays open and a held owner lease.
+read exception for ordinary/backlog selection and phase checking with exact
+raw-entry counts, removed-row prefixes, a writer committing while each
+snapshot stays open and a held owner lease. Phase tests cover both blockers
+at entry 1,001, the all-removed case and a stale phase-number guard.
 Lease regressions verify three separate one-owner cleanup transitions before
 one atomic mixed commit, unaffected unrelated owners, held-owner waiting and
 cancellation, lease changes before cleanup and guard rechecks after cleanup.
 `testkit/topic_txlog_test.go` rejects invalid read-only records while retaining
 all write checks; `internal/store/schema_plan_test.go` pins the production
-selection/outcome SQL and migration 017's index. The
+selection/outcome, phase-check and phase-end SQL and migration 017's index. The
 [Topics test conventions](../guides/test-writing-guide.md#topics) describe
 fixtures, placement and the explicitly requested performance regression.
 
 `internal/worker/topic_embed_test.go` covers classification, bounded batches,
 ordered splitting, no truncation, outage probes and both clocks, conditional
 write races, gate completion and progress, wakeups, polling and lifecycle.
+Backlog cases cover current keys/model, input and byte limits, split-kind
+preservation, priority withdrawal, actual failed outcomes and durable retries,
+restart and superseding starts. Worker-clock checks cover the independent
+10-second checker while processing is blocked or unavailable, guarded spaced
+state-only end and shutdown joining both loops.
 `internal/worker/embed_worker_test.go` checks actual concurrent no-op item
 producers alongside Topic progress and the message wait bound.
 `internal/store/topics_test.go` checks visible-commit-only notifications,
 coalescing, independent subscribers and safe unsubscribe.
 `internal/serve/runtime_topic_embed_test.go` checks real resolved TEI wiring,
 reconciliation ordering, the no-embedder route, no startup from `OpenRuntime`
-alone and cancellation/join before close. Served search, status, isolation,
+alone and cancellation/join before close, including backlog processing and the
+independent phase checker. Served search, status, isolation,
 logging, bulk and privacy fixtures wait for worker outcomes; stale-key and
 upgrade backlog counts remain separate from pending drain.
 
@@ -2540,7 +2647,8 @@ probe deadline, which then omits the block.
 An owner's statement binds its internal owner number to every part, so no
 count reaches another owner's rows (§10). Admin's totals have no owner term:
 they are one of the sanctioned cross-owner reads, with the owners listing, the
-worker's selection and the sweeps. A total names no owner, and no owner's
+worker's ordinary-work and backlog selection, the phase-end check and the
+sweeps. A total names no owner, and no owner's
 figure can be told apart in it. Both reads run in one read snapshot on an open
 store or one opened read-only, and an owner with no owner record reads as all
 zeros without creating one.
@@ -3470,9 +3578,10 @@ Message batches (SideMessage, KindMessage) come from three producers:
 
 Topic-side batches (SideTopic) are Topic work batches (KindTopicWork)
 and backlog batches (KindBacklog), admitted with AdmitTopicWork and
-AdmitBacklog. The Topic embed worker calls AdmitTopicWork for each call, including
-failed-value retries and split calls. Backlog admission is defined and tested
-synthetically; no backlog producer runs in serve.
+AdmitBacklog. The Topic embed worker produces both kinds, keeping failed-value
+retries and split calls at their selected rank. Its
+[backlog withdrawal](#the-topic-re-embed-phase) preserves Topic work priority
+while a backlog batch waits.
 
 Query embeds (message and Topic searches, in serve and on the CLI)
 and availability probes never pass the gate and are never counted as
@@ -3547,7 +3656,8 @@ arrival, every completion and every waiter leaving:
     either no message work is waiting or the current turn holds a
     batch.
  5. A backlog batch is admitted only when nothing is in flight, no
-    message work is waiting and no Topic work is waiting.
+    message work is waiting and no Topic work is waiting. The Topic embed
+    worker withdraws its waiting backlog when ordinary Topic work appears.
 
 Waiting batches of one kind are admitted in arrival order. The rules
 guarantee:

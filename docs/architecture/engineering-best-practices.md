@@ -362,9 +362,11 @@ actionable.
   panic: it is logged once per streak with fixed text and retried, and stops
   nothing ([topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)).
   The Topic embed worker (`internal/worker/topic_embed.go`) also recovers
-  nothing: a panic is a process fault. Its deferred gate completion still
-  releases admission on unwinding. Returned selection or write errors are
-  logged as fixed classes and retried; backend errors are classified without
+  nothing, including in its independent phase-check goroutine and joined
+  backlog admission monitor: a panic is a process fault. Its deferred gate
+  completion still releases admission on unwinding. Returned selection or write errors are
+  logged as fixed classes and retried, as are returned phase-check errors;
+  backend errors are classified without
   logging their text ([Topic embed worker](topics.md#the-topic-embed-worker)).
   Topic model reconciliation is a synchronous startup check, before Topic
   clean-up, its sweep, embedding or the upgrade engine starts: a returned error fails
@@ -855,9 +857,9 @@ figure.
   only its top `max_total` + 1
   ([topics.md §21](topics.md#21-lexical-matching-and-scoring),
   [§25](topics.md#25-internal-semantic-and-hybrid-search)).
-  Indexed owner-scoped background selection has the narrow read-only exception
+  Indexed owner-scoped background read-only checks have the narrow exception
   [below](#the-row-budget), with its exact scope in
-  [topics.md §14](topics.md#owner-scoped-background-selection).
+  [topics.md §14](topics.md#owner-scoped-background-read-only-checks).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -882,9 +884,10 @@ figure.
   row, key document and key version has one writer, the staged add's, the staged
   alias add's (its publish calls the helpers), merge's and lease abandonment's included.
 - **Owner scoping is part of each statement,** never a filter applied after
-  the read. The exceptions are admin's cross-owner reads: the owners read,
-  and the status totals, which name no owner
-  ([topics.md §18](topics.md#18-status-figures)).
+  the read. Admin's owners read and status totals name no owner
+  ([topics.md §18](topics.md#18-status-figures)). Background selection and
+  phase checking compose owner-qualified streams in one snapshot; they do
+  not scan unqualified cross-owner value rows.
 - **Topic reads page by keyset, never offset,** over an index the schema
   already holds, and a Topic cursor is bound to the caller it was issued to
   and holds only that caller's own data. Flag a Topic page read that uses
@@ -913,11 +916,14 @@ figure.
 - **The wrapper's refusal is a backstop.** A statement that passes the budget
   fails with `ErrTopicRowBudget` and rolls back; code should size its batches
   so it never fires.
-- **Background selection has a narrow read-only exception.** Review the
-  owner-qualified single-pass traversal and its numeric read-only record
-  against [topics.md §14](topics.md#owner-scoped-background-selection).
+- **Background read-only checks share one narrow exception.** It covers
+  indexed ordinary-work and backlog selection and the phase-end check only.
+  Review the owner-qualified single-pass traversal and its numeric read-only record
+  against [topics.md §14](topics.md#owner-scoped-background-read-only-checks).
   It relaxes no write limit or user-facing read bound and permits no
-  unqualified cross-owner value scan. `runTopicTx` rejects its read-only kind;
+  unqualified cross-owner value scan. Each owner reads at most its stored
+  rows, including exclusions, with bounded retained memory and no write lock
+  or owner lease. `runTopicTx` rejects both read-only kinds;
   every write-record checker remains strict.
 - **Every Topic test proves the budget from the transaction record.** The
   record (`TopicTxStats`) lists each statement with its table class and rows,
@@ -954,6 +960,12 @@ figure.
   of value rows. Its vector replacements keep the row budget and vector cap;
   read-only selection consumes no spacing. The conditional-write and retry
   rules are in [topics.md](topics.md#background-embedding-store-apis).
+- **Phase end uses the spaced `phase_end` batch kind.** After the independent
+  read-only check, it changes only the embedding singleton's phase under a
+  phase-number guard, plus normal spacing bookkeeping. It is not a visible
+  commit, takes no owner lease and writes no value or vector row. Its write
+  gains no read-bound exemption
+  ([topics.md](topics.md#the-topic-re-embed-phase)).
 - **A merge completes earlier moves with the spaced `merge_completion`
   kind.** It finishes moves on both Topics before the visible commit so reads
   follow at most one redirect. Move batches preserve in-flight marks and

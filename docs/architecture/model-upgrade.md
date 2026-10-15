@@ -152,7 +152,8 @@ Topic background work starts separately, after routing, through
 starting clean-up and the expired-lease sweep, then the Topic embed worker
 when an embedder resolved. That worker embeds new and pending values with
 the recorded incoming model during the message upgrade; existing backlog
-members are excluded from its work. A reconciliation failure is
+members wait for its [Topic re-embed phase](topics.md#the-topic-re-embed-phase)
+after the flip. A reconciliation failure is
 fatal before the host starts; without a resolved embedder it performs no
 reconciliation. On upgrade and resume it records the incoming model before
 `upgrade.Run` is launched; the engine never waits for that write. Other routes

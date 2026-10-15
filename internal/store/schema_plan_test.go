@@ -1165,6 +1165,9 @@ func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
 	}{
 		{"owner enumeration", selectTopicEmbedOwnerSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
 		{"one indexed owner stream", selectTopicEmbedValuesSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"backlog owner stream", selectTopicEmbedBacklogSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"phase check owner stream", checkTopicReembedOwnerSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"guarded phase end", endTopicReembedPhaseSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 		{"guarded outcome", readTopicEmbedOutcomeSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 		{"mixed set update", writeTopicEmbedOutcomesSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	} {

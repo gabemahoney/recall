@@ -154,6 +154,13 @@ const (
 	topicValueFailedSQL        = `v.failed = 1`
 	topicValuePendingVectorSQL = `(v.failed = 0 AND ` + topicNoCurrentVectorSQL + `)`
 	topicValuePendingSQL       = `(` + topicValuePendingVectorSQL + ` AND NOT ` + topicValueBacklogSQL + `)`
+	// The phase's awaiting count and end check share this exact state.
+	topicValueBacklogStateSQL = `(` + topicValueBacklogSQL + ` AND ` + topicValuePendingVectorSQL + `)`
+	// Every live failed value needs an attempt in this phase, including
+	// nonmembers and failures whose durable retry is not due yet.
+	topicValuePhaseAttemptSQL = `(` + topicValueLiveSQL + ` AND ` + topicValueFailedSQL + `
+		AND coalesce(v.latest_attempt_phase, 0) <
+		(SELECT phase_number FROM topic_embedding_state WHERE id = 1))`
 )
 
 // The statement parts that find a status count's non-live candidates (see

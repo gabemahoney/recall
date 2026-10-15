@@ -166,3 +166,82 @@ func TestRuntimeTopicEmbedCloseCancelsBeforeStoreClose(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeTopicReembedPhaseOwnershipAndClose(t *testing.T) {
+	for _, mode := range []string{"resolved", "no embedder", "close during phase"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(config.EmbedderEnvVar, rtcUnknownTier)
+			dir := t.TempDir()
+			rt, sink, ctx := rtcOpen(t, dir)
+			testkit.SeedTopicModelData(t, rt.Store)
+			a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+			if err := rt.Store.RecordTopicModelAtNormalStart(ctx, a); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Store.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rt.Store.StartTopicReembedPhase(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+			before := testkit.TopicEmbeddingSnapshot(t, dir)
+			if mode != "no embedder" {
+				ct, err := testkit.NewFakeConceptTable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				e, err := testkit.NewUpgradeFakeEmbedder(b, ct)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rt.Embedder = e
+				if err := rt.Store.SetActiveModelID(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var block *testkit.BlockingEmbedder
+			if mode == "close during phase" {
+				block = testkit.NewBlockingEmbedder(rt.Embedder)
+				rt.Embedder = block
+				defer block.Release()
+			}
+			rec := testkit.RecordTopicTx(t, rt.Store)
+			if err := rt.StartTopicBackground(ctx, startup.Decision{Kind: startup.KindNormalStartup}, sink); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "resolved":
+				testkit.WaitTopicEmbeddingState(t, dir, "Runtime checker ends reembed phase", func(s store.TopicEmbeddingState) bool { return s.Phase == store.TopicPhaseSteady })
+			case "no embedder":
+				if rt.Embedder != nil {
+					t.Fatal("unknown tier resolved an embedder")
+				}
+			case "close during phase":
+				testkit.WaitTopicCondition(t, "runtime backlog embed held", func() (bool, string) { return block.EmbedCalls() == 1, "no backlog embed call" })
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "resolved" {
+				if after := testkit.TopicEmbeddingSnapshot(t, dir); after.Phase != before.Phase || after.PhaseNumber != before.PhaseNumber {
+					t.Fatalf("unexpected phase change %+v", after)
+				}
+			}
+			if mode == "no embedder" {
+				for _, r := range rec.Records() {
+					if r.Kind == store.TopicTxPhaseCheck || r.Kind == store.TopicTxPhaseEnd || r.Kind == store.TopicTxWorkerSelection || r.Kind == store.TopicTxWorker {
+						t.Fatalf("no embedder started Topic worker: %+v", r)
+					}
+				}
+			}
+			count := len(rec.Records())
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			testkit.TopicEmbeddingSnapshot(t, dir)
+			if len(rec.Records()) != count {
+				t.Fatal("Topic transaction after Close returned")
+			}
+		})
+	}
+}

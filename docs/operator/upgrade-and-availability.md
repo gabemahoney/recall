@@ -202,6 +202,8 @@ When the upgrade completes:
   [rollback to the old model](#after-the-upgrade-completed) re-embeds over
   them instead, and an upgrade to a third model deletes them when it starts.
 - After this point, no query can be satisfied by an old-model vector.
+- Existing Topic values are re-embedded afterwards in the
+  [Topic re-embed phase](#during-the-topic-re-embed-phase).
 
 ### Topics during a model upgrade
 
@@ -223,13 +225,49 @@ New values, and values still pending when the upgrade begins, are embedded
 with the incoming model during the message upgrade. They share the embedder
 with message re-embedding through the
 [fair interleaving](setup.md#how-topics-share-the-embedder). Existing backlog
-values wait for the Topic phase; backlog processing is not implemented, so
-message upgrade completion alone does not make those values searchable.
+values wait for the [Topic re-embed phase](#during-the-topic-re-embed-phase),
+which begins when the message upgrade completes.
 
 Failed Topic values appear in admin status's `failed`, never `pending`, and
 retry with growing backoff from 1 minute up to 30 minutes. A failed value
 with a current-model vector stays searchable on it; without one it counts in
 its owner's `not_yet_searchable`.
+
+#### During the Topic re-embed phase
+
+Message search is back while existing Topic values are re-embedded with the
+new model in the background, below message work and ordinary Topic work.
+Every Topic call keeps working on CLI and MCP, including standalone CLI
+calls, under the [Topic availability checks](#topic-availability). Semantic
+and hybrid searches use only the new model; values without its recorded
+vector remain in `not_yet_searchable`. Hybrid can still return their lexical
+matches. Values added during the upgrade or the phase are embedded as usual;
+the [freshness targets](setup.md#how-topics-share-the-embedder) apply to new
+values.
+
+The phase ends automatically after the live backlog values have new-model
+vectors or are failed and the required failed-value attempts below are
+complete. Every nonfailed backlog value then has a new-model vector; new and
+pending values continue their ordinary processing. The
+phase advances and ends only while serve runs with an embedder resolved at
+startup. Restarting such a serve resumes its remaining work. Starting a new
+model upgrade during the phase replaces it; existing values are re-embedded
+with the newest model after that message upgrade completes.
+
+#### Failed Topic values around an upgrade
+
+A value already failed when an upgrade starts is not retried during the
+message upgrade. It waits for the Topic phase and retries with the new model
+in the backlog. A backlog value that fails during the phase stays there and
+retries after its backoff. The phase cannot end until every live value failed
+at its start has had one attempt with the new model during the phase, even if
+that attempt fails again. Removed values and deleted Topics need no attempt.
+
+A value still failed when the phase ends retries as ordinary Topic work,
+ranked last, after backoff. Values added during the upgrade or phase, and
+values pending when the upgrade started, keep their ordinary failed-value
+handling. If one is failed when the Topic phase begins, it too must have an
+attempt during that phase, as ordinary Topic work.
 
 ### Step 4 — Run release validation
 

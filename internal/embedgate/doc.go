@@ -2,6 +2,9 @@
 // Message producers and the Topic embed worker share one optional gate; query
 // embeds and availability probes remain ungated. The design, stretches, turns
 // and admission rules are in docs/architecture/topics.md, "The embedder gate".
+// The Topic embed worker produces both Topic work and Topic re-embed backlog
+// batches. Backlog and its split retries use rule 5; waiting backlog is
+// withdrawn when higher-priority Topic work becomes ready.
 //
 // # The RECALL_EMBED_GATE_LOG seam
 //

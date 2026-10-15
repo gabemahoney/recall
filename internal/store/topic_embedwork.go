@@ -1,16 +1,17 @@
 package store
 
 // Background Topic embedding selection and outcomes (SR-10.2, SR-10.3,
-// SR-10.6, SR-10.7). Pending values precede due failed retries. Upgrade
-// backlog members are excluded by the shared derived predicate. E6's backlog
-// selector and E7's key-change tier extend this ordering separately.
+// SR-10.6, SR-10.7). Pending values precede due failed retries. Backlog
+// selection runs only in the Topic phase, taking backlog-state members in
+// model/first-outcome/value-number order before due failed members.
 //
-// Selection composes owner-qualified indexed passes in one read snapshot.
-// The approved background-only read-bound exception permits each pass to
-// inspect that owner's stored rows once, including rows awaiting purge; it
-// never holds a write lock or owner lease. Each pass records actual entries
-// read, and a bounded heap retains only the requested global best candidates.
+// Selection and phase-end checks compose owner-qualified indexed passes in
+// one read snapshot. The approved background read-only checks exception lets
+// each pass inspect that owner's stored rows once, including rows awaiting
+// purge, without a write lock or owner lease. Each pass records actual entries
+// read; selection's bounded heap retains only the requested best candidates.
 // No vector table is read. Foreground and write-transaction bounds are intact.
+// Design: docs/architecture/topics.md, the read bounds and background embedding.
 //
 // A spaced worker transaction conditionally applies mixed successes,
 // refusals and charged failures with one set UPDATE. Success replaces its
@@ -45,8 +46,9 @@ type TopicEmbedCandidate struct {
 
 // TopicEmbedWork is one consistent selection and its current Topic model.
 type TopicEmbedWork struct {
-	Model      string
-	Candidates []TopicEmbedCandidate
+	Model       string
+	PhaseNumber int64
+	Candidates  []TopicEmbedCandidate
 }
 
 const selectTopicEmbedOwnerSQL = `SELECT owner_id, owner FROM topic_owners
@@ -61,7 +63,23 @@ const selectTopicEmbedValuesSQL = `SELECT v.value_number, target.topic_id, targe
 	CASE WHEN ` + topicValueLiveSQL + ` AND (` + topicValuePendingSQL + ` OR ` + topicEmbedDueSQL + `)
 	     THEN v.bytes END,
 	coalesce(` + topicValueLiveSQL + ` AND ` + topicValuePendingSQL + `, 0),
-	coalesce(` + topicValueLiveSQL + ` AND ` + topicEmbedDueSQL + `, 0), v.retry_due_ms
+	coalesce(` + topicValueLiveSQL + ` AND ` + topicEmbedDueSQL + `, 0), v.retry_due_ms,
+	NULL, NULL
+	FROM topic_values v INDEXED BY topic_values_by_owner_number
+	LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+	LEFT JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
+	WHERE v.owner_id = ? AND v.failed IN (0, 1) ORDER BY v.value_number`
+
+const topicEmbedBacklogDueSQL = `(` + topicValueBacklogSQL + ` AND ` + topicValueFailedSQL + ` AND v.retry_due_ms <= ?)`
+
+// Use 017's owner stream once rather than rereading global 015 model ranges
+// for every owner. The bounded heap compares the same model/outcome/value
+// tuple as 015's model index; no scan or sort retains an owner's whole rows.
+const selectTopicEmbedBacklogSQL = `SELECT v.value_number, target.topic_id, target.key_version,
+	CASE WHEN ` + topicValueBacklogStateSQL + ` OR ` + topicEmbedBacklogDueSQL + ` THEN v.bytes END,
+	coalesce(` + topicValueBacklogStateSQL + `, 0),
+	coalesce(` + topicEmbedBacklogDueSQL + `, 0), v.retry_due_ms,
+	v.vector_model, v.first_outcome_phase
 	FROM topic_values v INDEXED BY topic_values_by_owner_number
 	LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
 	LEFT JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
@@ -71,6 +89,8 @@ type topicEmbedRanked struct {
 	candidate TopicEmbedCandidate
 	failed    bool
 	due       int64
+	model     sql.NullString
+	first     int64
 }
 
 func topicEmbedBefore(a, b topicEmbedRanked) bool {
@@ -79,6 +99,17 @@ func topicEmbedBefore(a, b topicEmbedRanked) bool {
 	}
 	if a.failed && a.due != b.due {
 		return a.due < b.due
+	}
+	if !a.failed {
+		if a.model.Valid != b.model.Valid {
+			return !a.model.Valid
+		}
+		if a.model.String != b.model.String {
+			return a.model.String < b.model.String
+		}
+		if a.first != b.first {
+			return a.first < b.first
+		}
 	}
 	return a.candidate.ValueNumber < b.candidate.ValueNumber
 }
@@ -104,6 +135,18 @@ func (h *topicEmbedHeap) Pop() any {
 // not the number of raw entries inspected. Each owner's read-only record is
 // published after its cursor closes, while the shared snapshot remains open.
 func (s *Store) SelectTopicEmbedWork(ctx context.Context, limit int) (TopicEmbedWork, error) {
+	return s.selectTopicEmbed(ctx, limit, false)
+}
+
+// SelectTopicEmbedBacklog shares selection's candidate shape and read-only
+// bounds. It selects nothing outside the Topic phase. Retry eligibility uses
+// Store.now, never the worker's polling clock. Already embedded and current-
+// model key-change work never qualifies as a nonfailed backlog candidate.
+func (s *Store) SelectTopicEmbedBacklog(ctx context.Context, limit int) (TopicEmbedWork, error) {
+	return s.selectTopicEmbed(ctx, limit, true)
+}
+
+func (s *Store) selectTopicEmbed(ctx context.Context, limit int, backlog bool) (TopicEmbedWork, error) {
 	out := TopicEmbedWork{Candidates: []TopicEmbedCandidate{}}
 	if limit < 1 || limit > TopicValueReadBound {
 		return out, errors.New("store.SelectTopicEmbedWork: candidate limit is outside the read bound")
@@ -118,7 +161,8 @@ func (s *Store) SelectTopicEmbedWork(ctx context.Context, limit int) (TopicEmbed
 		return out, err
 	}
 	out.Model = state.CurrentModel
-	if out.Model == "" {
+	out.PhaseNumber = state.PhaseNumber
+	if out.Model == "" || (backlog && state.Phase != TopicPhaseReembed) {
 		return out, nil
 	}
 	now := s.now().UnixMilli()
@@ -135,7 +179,7 @@ func (s *Store) SelectTopicEmbedWork(ctx context.Context, limit int) (TopicEmbed
 			return TopicEmbedWork{}, fmt.Errorf("select topic work owner: %w", err)
 		}
 		lastOwner = ownerID
-		if err := s.selectTopicEmbedOwner(ctx, tx, ownerID, owner, now, limit, &best); err != nil {
+		if err := s.selectTopicEmbedOwner(ctx, tx, ownerID, owner, now, limit, &best, backlog); err != nil {
 			return TopicEmbedWork{}, err
 		}
 	}
@@ -158,13 +202,17 @@ func (s *Store) SelectTopicEmbedWork(ctx context.Context, limit int) (TopicEmbed
 	return out, nil
 }
 
-func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID int64, owner string, now int64, limit int, best *topicEmbedHeap) error {
+func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID int64, owner string, now int64, limit int, best *topicEmbedHeap, backlog bool) error {
 	stats := TopicTxStats{Kind: TopicTxWorkerSelection, ReadOnly: true, Began: s.now()}
 	defer func() {
 		stats.Ended = s.now()
 		s.publishTopicTx(stats)
 	}()
-	rows, err := tx.QueryContext(ctx, selectTopicEmbedValuesSQL, now, now, ownerID)
+	query := selectTopicEmbedValuesSQL
+	if backlog {
+		query = selectTopicEmbedBacklogSQL
+	}
+	rows, err := tx.QueryContext(ctx, query, now, now, ownerID)
 	if err != nil {
 		return fmt.Errorf("select topic work values: %w", err)
 	}
@@ -174,14 +222,16 @@ func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID i
 		candidate := TopicEmbedCandidate{Owner: owner, ownerID: ownerID}
 		var topicID, version, due sql.NullInt64
 		var pending, failed bool
-		if err := rows.Scan(&candidate.ValueNumber, &topicID, &version, &candidate.Bytes, &pending, &failed, &due); err != nil {
+		var model sql.NullString
+		var first sql.NullInt64
+		if err := rows.Scan(&candidate.ValueNumber, &topicID, &version, &candidate.Bytes, &pending, &failed, &due, &model, &first); err != nil {
 			return fmt.Errorf("read topic work candidate: %w", err)
 		}
 		if !pending && !failed {
 			continue
 		}
 		candidate.TopicID, candidate.KeyVersion = topicID.Int64, version.Int64
-		ranked := topicEmbedRanked{candidate: candidate, failed: failed, due: due.Int64}
+		ranked := topicEmbedRanked{candidate: candidate, failed: failed, due: due.Int64, model: model, first: first.Int64}
 		if best.Len() < limit {
 			heap.Push(best, ranked)
 		} else if topicEmbedBefore(ranked, (*best)[0]) {
@@ -190,6 +240,86 @@ func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID i
 		}
 	}
 	return rows.Err()
+}
+
+// TopicReembedCheck reports the phase and number read in one snapshot. Holds
+// is true only in the Topic phase when neither end condition has a blocker.
+type TopicReembedCheck struct {
+	InPhase     bool
+	PhaseNumber int64
+	Holds       bool
+}
+
+// Return every owner entry, including exclusions, so the record reports
+// actual reads. Both conditions share this one traversal: no reread ranges,
+// hidden EXISTS/LIMIT exclusions, value bytes or vector-table access.
+const checkTopicReembedOwnerSQL = `SELECT coalesce(` + topicValueBacklogStateSQL + `, 0),
+	coalesce(` + topicValuePhaseAttemptSQL + `, 0)
+	FROM topic_values v INDEXED BY topic_values_by_owner_number
+	LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+	WHERE v.owner_id = ? AND v.failed IN (0, 1) ORDER BY v.value_number`
+
+// CheckTopicReembedPhase checks both end conditions in one read-only snapshot
+// outside any write transaction. Each owner stream uses the background
+// read-only checks exception and records all inspected entries, even skipped
+// retained rows. It takes no write lock or lease and keeps constant memory.
+func (s *Store) CheckTopicReembedPhase(ctx context.Context) (TopicReembedCheck, error) {
+	var out TopicReembedCheck
+	tx, err := beginTopicRead(ctx, s.db)
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	state, err := ReadTopicEmbeddingState(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	out.InPhase, out.PhaseNumber = state.Phase == TopicPhaseReembed, state.PhaseNumber
+	if !out.InPhase {
+		return out, nil
+	}
+	var lastOwner int64
+	for {
+		var ownerID int64
+		var owner string
+		err := tx.QueryRowContext(ctx, selectTopicEmbedOwnerSQL, lastOwner).Scan(&ownerID, &owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			out.Holds = true
+			return out, nil
+		}
+		if err != nil {
+			return out, fmt.Errorf("read Topic phase check owner: %w", err)
+		}
+		lastOwner = ownerID
+		blocked, err := s.checkTopicReembedOwner(ctx, tx, ownerID)
+		if err != nil || blocked {
+			return out, err
+		}
+	}
+}
+
+func (s *Store) checkTopicReembedOwner(ctx context.Context, tx *sql.Tx, ownerID int64) (bool, error) {
+	stats := TopicTxStats{Kind: TopicTxPhaseCheck, ReadOnly: true, Began: s.now()}
+	defer func() {
+		stats.Ended = s.now()
+		s.publishTopicTx(stats)
+	}()
+	rows, err := tx.QueryContext(ctx, checkTopicReembedOwnerSQL, ownerID)
+	if err != nil {
+		return false, fmt.Errorf("read Topic phase check values: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		stats.ValueRowsRead++
+		var awaiting, needsAttempt bool
+		if err := rows.Scan(&awaiting, &needsAttempt); err != nil {
+			return false, fmt.Errorf("read Topic phase check state: %w", err)
+		}
+		if awaiting || needsAttempt {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // TopicEmbedOutcomeKind is an already-classified single-input outcome.

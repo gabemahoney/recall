@@ -2986,10 +2986,30 @@ most 768 bytes and at most 1,000 values in the freshness backlog. These are
 SRD targets, not measured results. Watch `pending` drain and check `failed` through the
 existing [admin status check](#admin-status-check).
 
+After a model upgrade completes, values that had a vector or were failed
+when the upgrade began are re-embedded with the new model in the Topic
+re-embed backlog. That backlog ranks below message work
+and ordinary Topic work, and its batches start only when neither waits.
+Backlog batches follow the Topic-side batch limit and interleaving rule
+above. A running message backfill, or steady message work, therefore lengthens
+the phase while keeping the same recorded bound on message delay.
+
+Values already failed when the upgrade starts wait for this phase and retry
+with the new model at backlog rank. Backlog values that fail during the phase
+also retry there after backoff. The phase ends automatically once every live
+backlog value has a new-model vector or is failed, and every value failed
+when the phase began has had an attempt with the new model during it. Removed
+values and deleted Topics need no attempt. Any value still failed at the end
+returns to ordinary Topic work, last, once its backoff has elapsed. New and
+pending values keep their ordinary retry handling. The
+[upgrade runbook](upgrade-and-availability.md#during-the-topic-re-embed-phase)
+describes search availability and restarts during the phase.
+
 Serve logs numeric worker events as
 `recall serve: topic embed: class=<class> count=<n>`. Classes are `success`,
 `refused_whole`, `malformed`, `unavailable`, `applied`, `discarded`,
-`selection_failed` and `write_failed`. These lines never contain key, alias
+`selection_failed`, `write_failed`, `phase_ended`, `phase_superseded` and
+`phase_check_failed`. These lines never contain key, alias
 or value text, or backend error text.
 
 ### Example file
