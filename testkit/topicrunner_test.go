@@ -392,3 +392,80 @@ func TestTopicRawSearchCases_HaveACLIEquivalent(t *testing.T) {
 		}
 	}
 }
+
+// TestTopicCLIArgs_Alias: an alias operation's aliases follow the key as
+// positionals, its file mode names --aliases-file and its standard-input mode
+// "-"; the MCP arguments carry the combined `aliases` array and no `values`;
+// the unknown-subcommand text lists both operations in SR-7.4's place.
+func TestTopicCLIArgs_Alias(t *testing.T) {
+	for _, op := range []TopicOp{TopicOpAliasAdd, TopicOpAliasRemove} {
+		base := append([]string{"--state-dir", "d"}, TopicCommand(op)...)
+		file := TopicFlag(TopicParamAliases)
+		req := TopicAliasReq(op, "k", "a1", "a2")
+		cases := []struct {
+			name string
+			req  func(TopicRequest) TopicRequest
+			want []string
+		}{
+			{"positionals", func(r TopicRequest) TopicRequest { return r }, append(slicesClone(base), "k", "a1", "a2")},
+			{"file mode", func(r TopicRequest) TopicRequest {
+				r.AliasInput = TopicInput{Mode: TopicInputFile, Items: []string{"f"}}
+				return r
+			}, append(slicesClone(base), "k", "a1", "a2", file, "P")},
+			{"stdin mode", func(r TopicRequest) TopicRequest { r.AliasInput = TopicInput{Mode: TopicInputStdin}; return r },
+				append(slicesClone(base), "k", "a1", "a2", file, "-")},
+		}
+		for _, c := range cases {
+			got, err := TopicCLIArgsFile("d", c.req(req), false, "P")
+			if err != nil || !slicesEqual(got, c.want) {
+				t.Errorf("%s %s: argv %q, err %v; want %q", op, c.name, got, err, c.want)
+			}
+		}
+		if string(TopicInputContent(TopicRequest{Op: op, AliasInput: TopicInput{Items: []string{"a", "b"}}})) != "a\x00b" {
+			t.Errorf("%s: the input content is not the alias items joined by U+0000", op)
+		}
+		mcp, err := topicMCPArgs(TopicRequest{Op: op, Key: TopicKeyArg("k"), Aliases: []string{"a"}, AliasInput: TopicInput{Mode: TopicInputFile, Items: []string{"b"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := mcp[string(TopicParamAliases)].([]string); !slicesEqual(got, []string{"a", "b"}) {
+			t.Errorf("%s: MCP aliases = %q; want the arguments then the streamed items", op, got)
+		}
+		if _, ok := mcp[string(TopicParamValues)]; ok {
+			t.Errorf("%s: MCP sent `values`", op)
+		}
+		if got, _ := topicMCPArgs(TopicRequest{Op: op, Key: TopicKeyArg("k"), Aliases: []string{}}); got[string(TopicParamAliases)] == nil {
+			t.Errorf("%s: an empty non-nil Aliases must be sent as an empty array", op)
+		}
+		if _, err := TopicCLIArgsFile("d", TopicRequest{Op: op, Aliases: []string{"a"}}, false, ""); err == nil {
+			t.Errorf("%s: aliases without a key must be refused", op)
+		}
+	}
+	if !strings.Contains(TopicUnknownSubcommandText(), "usage, alias-add, alias-remove, owners") {
+		t.Errorf("the unknown-subcommand text %q lacks the alias subcommands between usage and owners", TopicUnknownSubcommandText())
+	}
+}
+
+// TestTopicAliasResult_Decodes: both alias results decode strictly into their
+// fields.
+func TestTopicAliasResult_Decodes(t *testing.T) {
+	for _, op := range []TopicOp{TopicOpAliasAdd, TopicOpAliasRemove} {
+		res := TopicResult{Op: op, Output: []byte(`{"found":true,"outcomes":["x","y"]}`)}
+		if err := decodeTopicOutput(&res); err != nil {
+			t.Fatalf("%s: %v", op, err)
+		}
+		var got []string
+		if op == TopicOpAliasAdd {
+			got = res.AliasAdd.Outcomes
+		} else {
+			got = res.AliasRemove.Outcomes
+		}
+		if !slicesEqual(got, []string{"x", "y"}) {
+			t.Errorf("%s: outcomes %q", op, got)
+		}
+		bad := TopicResult{Op: op, Output: []byte(`{"found":true,"outcomes":[],"extra":1}`)}
+		if err := decodeTopicOutput(&bad); err == nil {
+			t.Errorf("%s: an unknown field must be refused", op)
+		}
+	}
+}

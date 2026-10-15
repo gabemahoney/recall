@@ -116,7 +116,13 @@ type enforcementDeps struct {
 	topicListCalls           int
 	topicOwnersCalls         int
 	topicSearchCalls         int
+	topicAliasAddCalls       int
+	topicAliasRemoveCalls    int
 
+	topicAliasAddReqs       []core.TopicAliasAddRequest
+	topicAliasAdd           TopicAliasAddFunc
+	topicAliasRemoveReqs    []core.TopicAliasRemoveRequest
+	topicAliasRemove        TopicAliasRemoveFunc
 	topicGetReqs            []core.TopicGetRequest
 	topicGet                TopicGetFunc
 	topicListReqs           []core.TopicListRequest
@@ -154,15 +160,16 @@ func (d *enforcementDeps) coreCalls() int {
 	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
 		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls + d.topicAddCalls +
 		d.topicRemoveCalls + d.topicDeleteCalls + d.topicGetCalls + d.topicListCalls + d.topicOwnersCalls +
-		d.topicSearchCalls
+		d.topicSearchCalls + d.topicAliasAddCalls + d.topicAliasRemoveCalls
 }
 
 // describeCoreCalls names every closure counter, for failure messages.
 func (d *enforcementDeps) describeCoreCalls() string {
-	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d topic_remove=%d topic_delete=%d topic_get=%d topic_list=%d topic_owners=%d topic_search=%d",
+	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d topic_remove=%d topic_delete=%d topic_get=%d topic_list=%d topic_owners=%d topic_search=%d topic_alias_add=%d topic_alias_remove=%d",
 		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls,
 		d.posterConversationsCalls, d.conversationMembersCalls, d.topicUsageCalls, d.topicAddCalls,
-		d.topicRemoveCalls, d.topicDeleteCalls, d.topicGetCalls, d.topicListCalls, d.topicOwnersCalls, d.topicSearchCalls)
+		d.topicRemoveCalls, d.topicDeleteCalls, d.topicGetCalls, d.topicListCalls, d.topicOwnersCalls, d.topicSearchCalls,
+		d.topicAliasAddCalls, d.topicAliasRemoveCalls)
 }
 
 // baseDeps builds the always-non-nil handler closures shared by both the
@@ -290,6 +297,22 @@ func (d *enforcementDeps) baseDeps() Deps {
 				return d.topicSearch(ctx, req)
 			}
 			return core.TopicSearchResult{}, nil
+		},
+		TopicAliasAdd: func(ctx context.Context, req core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+			d.topicAliasAddCalls++
+			d.topicAliasAddReqs = append(d.topicAliasAddReqs, req)
+			if d.topicAliasAdd != nil {
+				return d.topicAliasAdd(ctx, req)
+			}
+			return core.TopicAliasAddResult{}, nil
+		},
+		TopicAliasRemove: func(ctx context.Context, req core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+			d.topicAliasRemoveCalls++
+			d.topicAliasRemoveReqs = append(d.topicAliasRemoveReqs, req)
+			if d.topicAliasRemove != nil {
+				return d.topicAliasRemove(ctx, req)
+			}
+			return core.TopicAliasRemoveResult{}, nil
 		},
 	}
 }
@@ -596,6 +619,36 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 			property: "caller",
 		},
 		{
+			name:     "recall_topic_alias_add/unknown-property",
+			tool:     topicAliasAddToolName,
+			args:     map[string]any{"key": "k", "bogus": true},
+			property: "bogus",
+		},
+		{
+			name:     "recall_topic_alias_add/identity-argument",
+			tool:     topicAliasAddToolName,
+			args:     map[string]any{"key": "k", "caller": mcpTestPosterIDOther},
+			property: "caller",
+		},
+		{
+			name:     "recall_topic_alias_add/aliases-string",
+			tool:     topicAliasAddToolName,
+			args:     map[string]any{"key": "k", "aliases": "a"},
+			property: "aliases",
+		},
+		{
+			name:     "recall_topic_alias_remove/unknown-property",
+			tool:     topicAliasRemoveToolName,
+			args:     map[string]any{"key": "k", "bogus": true},
+			property: "bogus",
+		},
+		{
+			name:     "recall_topic_alias_remove/aliases-element-number",
+			tool:     topicAliasRemoveToolName,
+			args:     map[string]any{"key": "k", "aliases": []any{"a", 1}},
+			property: "aliases",
+		},
+		{
 			name:     "recall_topic_delete/unknown-property",
 			tool:     topicDeleteToolName,
 			args:     map[string]any{"key": "k", "bogus": true},
@@ -812,6 +865,33 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 			if res.IsError || rec.topicRemoveCalls != 1 || rec.coreCalls() != 1 {
 				t.Fatalf("valid recall_topic_remove: IsError=%v payload=%s; closures: %s; want only its own, once",
 					res.IsError, textOfResult(res), rec.describeCoreCalls())
+			}
+		})
+	}
+	topicAlias := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"recall_topic_alias_add/absent-arguments", topicAliasAddToolName, nil},
+		{"recall_topic_alias_add/key-only", topicAliasAddToolName, map[string]any{"key": "k"}},
+		{"recall_topic_alias_add/empty-aliases-array", topicAliasAddToolName, map[string]any{"key": "k", "aliases": []any{}}},
+		{"recall_topic_alias_add/every-parameter", topicAliasAddToolName, map[string]any{"key": "k", "aliases": []any{"a", "b"}, "owner": mcpTestPosterID, "intent": "alias"}},
+		{"recall_topic_alias_remove/absent-arguments", topicAliasRemoveToolName, nil},
+		{"recall_topic_alias_remove/empty-aliases-array", topicAliasRemoveToolName, map[string]any{"key": "k", "aliases": []any{}}},
+		{"recall_topic_alias_remove/every-parameter", topicAliasRemoveToolName, map[string]any{"key": "k", "aliases": []any{"a", "b"}, "owner": mcpTestPosterID, "intent": "alias"}},
+	}
+	for _, tc := range topicAlias {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			res := callTool(t, session, tc.tool, tc.args)
+			own := rec.topicAliasAddCalls
+			if tc.tool == topicAliasRemoveToolName {
+				own = rec.topicAliasRemoveCalls
+			}
+			if res.IsError || own != 1 || rec.coreCalls() != 1 {
+				t.Fatalf("valid %s: IsError=%v payload=%s; closures: %s; want only its own, once",
+					tc.tool, res.IsError, textOfResult(res), rec.describeCoreCalls())
 			}
 		})
 	}

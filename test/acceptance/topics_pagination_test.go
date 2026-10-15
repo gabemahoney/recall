@@ -914,3 +914,219 @@ func TestTopicPagination_SearchCursorExclusivity(t *testing.T) {
 		}
 	})
 }
+
+// Alias changes between pages (PC-5, PC-6; Epic 10, Task t2.f43.fz.mb), with
+// the cursors crossing surfaces on every page and the writes running on the
+// surface the next page is read on:
+//
+//   - TestTopicPagination_AliasChangesWhileChaining: a get chain started
+//     through an alias continues on its Topic after that alias is removed
+//     mid-chain, and after the alias is then added to another Topic (PC-5);
+//     aliases added to and removed from a Topic mid-chain never make a get
+//     chain skip or repeat a value, or a list chain a Topic present for the
+//     whole chain (PC-6).
+//   - TestTopicPagination_ListChainWhoseTopicChangesDisplayKey (PC-6): the
+//     Topics whose display key is stable are each delivered once, in order,
+//     and the one whose display key changes is asserted only as "may be
+//     skipped or repeated".
+
+// pgSeedValue is the one value of the i-th seeded Topic of testkit.TopicAddKeys.
+func pgSeedValue(i int) string {
+	return string(testkit.TopicAddValueOfSize(i, testkit.TopicStoreValueMinSize))
+}
+
+// pgAlias runs an alias add or remove of items on key on surface and requires
+// the Topic found and every outcome the same word.
+func pgAlias(t *testing.T, ctx context.Context, e *pgEnv, surface string, op testkit.TopicOp, key string, word string, items ...string) {
+	t.Helper()
+	amWant(t, string(op)+" of "+key+" on "+surface, e.tg.on(t, ctx, surface, testkit.TopicAliasReq(op, key, items...), e.bot), true, testkit.TopicOutcomes(word, len(items))...)
+}
+
+// pgDisplayKeys returns the display keys of every row of the list pages, in
+// order.
+func pgDisplayKeys(pages []testkit.TopicResult) []string {
+	var out []string
+	for _, p := range pages {
+		if p.List != nil {
+			for _, r := range p.List.Results {
+				out = append(out, r.DisplayKey)
+			}
+		}
+	}
+	return out
+}
+
+func TestTopicPagination_AliasChangesWhileChaining(t *testing.T) {
+	t.Parallel()
+	n := testkit.TopicReadChainSize()
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	added, removed := core.TopicOutcomeAdded, core.TopicOutcomeRemoved
+	for _, order := range pgOrders {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			t.Parallel()
+			other := order[1]
+			t.Run("get chain started through an alias that is removed", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				alias := topicAddKey(t)
+				pgAlias(t, ctx, e, order[0], add, testkit.TopicKeyPlaceholder, added, alias)
+				// Another Topic of the population takes the alias after the
+				// Topic loses it.
+				taker := testkit.TopicAddKeys(n)[0]
+				req := pgFirst(testkit.TopicOpGet)
+				req.Key = testkit.TopicKeyArg(alias)
+				pages := pgChainAcross(t, ctx, e.d, order, req, e.bot, func(page int) {
+					switch page {
+					case 1:
+						pgAlias(t, ctx, e, other, remove, testkit.TopicKeyPlaceholder, removed, alias)
+					case 2:
+						pgAlias(t, ctx, e, order[0], add, taker, added, alias)
+					}
+				})
+				if len(pages) < 3 {
+					t.Fatalf("premise: the chain has %d pages; want at least three", len(pages))
+				}
+				// Every page is the Topic the chain started on, and the values
+				// are delivered once each, in order.
+				for i, p := range pages {
+					if p.Get == nil || !p.Get.Found || p.Get.DisplayKey != testkit.TopicKeyPlaceholder {
+						t.Errorf("page %d: %+v; want the Topic the chain started on", i+1, p.Get)
+					}
+				}
+				pgRequireStable(t, "get chain while its alias is removed and given away", testkit.TopicChainItems(pages), e.want(testkit.TopicOpGet), nil)
+				// The alias now names the other Topic.
+				amWantGet(t, ctx, e.d, "after the chain", alias, taker, []string{alias}, []string{pgSeedValue(0)})
+			})
+
+			t.Run("get chain while aliases are added and removed", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				kept, gone := topicAddKey(t), topicAddKey(t)
+				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpGet), e.bot, func(page int) {
+					switch page {
+					case 1:
+						pgAlias(t, ctx, e, other, add, testkit.TopicKeyPlaceholder, added, kept, gone)
+					case 2:
+						pgAlias(t, ctx, e, other, remove, testkit.TopicKeyPlaceholder, removed, gone)
+					}
+				})
+				pgRequireStable(t, "get chain while aliases change", testkit.TopicChainItems(pages), e.want(testkit.TopicOpGet), nil)
+				for i, p := range pages {
+					if p.Get == nil || !p.Get.Found {
+						t.Errorf("page %d: %+v; want found", i+1, p.Get)
+					}
+				}
+				// A get is one page: the Topic's first values.
+				amWantGet(t, ctx, e.d, "after the chain", kept, testkit.TopicKeyPlaceholder, []string{kept}, e.want(testkit.TopicOpGet)[:core.DefaultK])
+			})
+
+			t.Run("list chain while aliases are added and removed", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				keys := testkit.TopicAddKeys(n)
+				// A Topic already delivered and one still to come get and lose
+				// non-display aliases between the pages.
+				earlier, later := keys[2], keys[core.DefaultK+4]
+				first, second, third := topicAddKey(t), topicAddKey(t), topicAddKey(t)
+				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
+					switch page {
+					case 1:
+						pgAlias(t, ctx, e, other, add, earlier, added, first)
+						pgAlias(t, ctx, e, order[0], add, later, added, second, third)
+					case 2:
+						pgAlias(t, ctx, e, other, remove, later, removed, second)
+						pgAlias(t, ctx, e, order[0], remove, earlier, removed, first)
+					}
+				})
+				want := []string{testkit.TopicKeyPlaceholder}
+				want = append(want, keys...)
+				if got := pgDisplayKeys(pages); !slices.Equal(got, want) {
+					t.Errorf("list chain while aliases change: %d Topics; want the %d present throughout, each once and in order\n got %q\nwant %q", len(got), len(want), clip(got), clip(want))
+				}
+			})
+		})
+	}
+}
+
+func TestTopicPagination_ListChainWhoseTopicChangesDisplayKey(t *testing.T) {
+	t.Parallel()
+	n := testkit.TopicReadChainSize()
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	for _, order := range pgOrders {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			other := order[1]
+			e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+			keys := testkit.TopicAddKeys(n)
+			// Topics after the first page and one before it each get an alias
+			// first, then lose their display key between the pages: the alias
+			// becomes the display key and the Topic changes its place.
+			changingAt := []int{core.DefaultK + 4, 2}
+			var changing []string
+			for _, i := range changingAt {
+				changing = append(changing, keys[i])
+			}
+			promoted := map[string]string{}
+			for _, k := range changing {
+				a := topicAddKey(t)
+				promoted[k] = a
+				pgAlias(t, ctx, e, order[0], add, k, core.TopicOutcomeAdded, a)
+			}
+			pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
+				if page != 1 {
+					return
+				}
+				for _, k := range changing {
+					pgAlias(t, ctx, e, other, remove, k, core.TopicOutcomeRemoved, k)
+				}
+			})
+			got := pgDisplayKeys(pages)
+			// Every Topic whose display key is stable is delivered once, in order.
+			var stable, present []string
+			stable = append(stable, testkit.TopicKeyPlaceholder)
+			for _, k := range keys {
+				if !slices.Contains(changing, k) {
+					stable = append(stable, k)
+				}
+			}
+			for _, g := range got {
+				if slices.Contains(stable, g) {
+					present = append(present, g)
+				}
+			}
+			if !slices.Equal(present, stable) {
+				t.Errorf("the Topics with a stable display key are not each delivered once, in order: %d delivered of %d", len(present), len(stable))
+			}
+			// A Topic that changes its display key may be skipped or repeated,
+			// and nothing else may appear.
+			for _, k := range changing {
+				seen := 0
+				for _, g := range got {
+					if g == k || g == promoted[k] {
+						seen++
+					}
+				}
+				if seen > 2 {
+					t.Errorf("the Topic %q that changed its display key came %d times; want at most twice", k, seen)
+				}
+			}
+			for _, g := range got {
+				known := slices.Contains(stable, g)
+				for _, k := range changing {
+					known = known || g == k || g == promoted[k]
+				}
+				if !known {
+					t.Errorf("%q was never in the population", g)
+				}
+			}
+			// The Topics read back by their new display keys.
+			for i, k := range changing {
+				amWantGet(t, ctx, e.d, "after the display key change", promoted[k], promoted[k], nil, []string{pgSeedValue(changingAt[i])})
+			}
+		})
+	}
+}

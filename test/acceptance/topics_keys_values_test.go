@@ -564,20 +564,40 @@ func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testin
 		kvWantAdd(t, surface+" add of "+key, kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(vals)))
 		added++
 	}
+	// The alias operations are durable too (EA-16): each Topic gets an alias of
+	// its own, and one is removed before the kill, so a removal is checked as
+	// well as an add.
+	aliases := map[string]string{}
+	var aliasBytes int64
+	addAlias := func(surface, key string) {
+		t.Helper()
+		alias := topicAddKey(t)
+		amWant(t, surface+" alias add to "+key, amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, alias), true, core.TopicOutcomeAdded)
+		aliases[key] = alias
+		aliasBytes += int64(len(alias))
+	}
 	add(testkit.StatusSurfaceMCP, keys[0])
 	add(testkit.StatusSurfaceCLI, keys[1])
+	addAlias(testkit.StatusSurfaceCLI, keys[0])
+	addAlias(testkit.StatusSurfaceMCP, keys[1])
 
-	// survives re-adds every added Topic's values and requires usage to be
-	// exactly what the adds made.
+	// survives re-adds every added Topic's values and aliases and requires
+	// usage to be exactly what the adds made.
 	survives := func(step string) {
 		t.Helper()
 		for i, key := range keys[:added] {
 			surface := kvSurvivalSurface(d, i)
 			res := kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...))
 			kvWantAdd(t, step+": "+surface, res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(vals)))
+			if alias, ok := aliases[key]; ok {
+				amWant(t, step+": alias add on "+surface, amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, alias), true, core.TopicOutcomeAlreadyKey)
+				amWantGet(t, ctx, d, step+": get by the alias", alias, key, []string{alias}, vals)
+			} else {
+				amWantGet(t, ctx, d, step+": get of a Topic with no alias", key, key, nil, vals)
+			}
 		}
 		want := core.TopicUsageResult{
-			TopicsUsed: added, ValuesUsed: added * int64(len(vals)), BytesUsed: added*valueBytes + kvKeyBytes(keys[:added]),
+			TopicsUsed: added, ValuesUsed: added * int64(len(vals)), BytesUsed: added*valueBytes + kvKeyBytes(keys[:added]) + aliasBytes,
 		}
 		caps := testkit.TopicsConfigDefaults()
 		want.TopicsLimit, want.ValuesLimit, want.BytesLimit = caps.MaxTopics, caps.MaxValues, caps.MaxStorageBytes
@@ -597,8 +617,15 @@ func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testin
 	d.Start(t)
 	survives("after a serve restart")
 
+	// An alias removed over MCP stays removed through the kill below.
+	amWant(t, "alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasRemove, keys[1], aliases[keys[1]]), true, core.TopicOutcomeRemoved)
+	aliasBytes -= int64(len(aliases[keys[1]]))
+	delete(aliases, keys[1])
+	survives("after an alias remove")
+
 	// A serve killed after an add returned: the add's result is durable.
 	add(testkit.StatusSurfaceMCP, keys[2])
+	addAlias(testkit.StatusSurfaceMCP, keys[2])
 	testkit.Kill(t, d.Serve)
 	d.Serve = nil
 	survives("with serve killed")
@@ -713,6 +740,13 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[0], word))
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(testkit.TopicAddKeys(3)[1], word+" "+word, testkit.TopicAddValueFirst))
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[2], testkit.TopicSeparationTextFirst, testkit.TopicSeparationTextSecond))
+	// SP-2: alias adds and an alias remove change no message result either,
+	// whether the alias is a word or a message's own text.
+	keys3 := testkit.TopicAddKeys(3)
+	aliasWord, removedWord := topicRuntimeValue(t, ""), topicRuntimeValue(t, "")
+	amWant(t, "alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys3[0], aliasWord, removedWord), true, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
+	amWant(t, "alias add of message text", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, keys3[1], testkit.TopicSeparationTextSecond), true, core.TopicOutcomeAdded)
+	amWant(t, "alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, keys3[0], removedWord), true, core.TopicOutcomeRemoved)
 	if got := kvUsage(t, ctx, d); got.TopicsUsed != 3 || got.ValuesUsed != 5 {
 		t.Fatalf("usage after the adds: %+v; want 3 Topics and 5 values", got)
 	}
@@ -765,6 +799,14 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	for i, page := range kvQueryPages(t, ctx, d, kvSeparationQueries(bot, word)) {
 		if strings.Contains(page, word) {
 			t.Errorf("query %d for the Topic value's word returned it in a result: %s", i, page)
+		}
+	}
+	// The same for the words of the alias operations, held or removed.
+	for _, w := range []string{aliasWord, removedWord} {
+		for i, page := range kvQueryPages(t, ctx, d, kvSeparationQueries(bot, w)) {
+			if strings.Contains(page, w) {
+				t.Errorf("query %d for the alias %q returned it in a result: %s", i, w, page)
+			}
 		}
 	}
 }
@@ -1430,4 +1472,344 @@ func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
 	}
 	kvWantUsage(t, ctx, d, 0, 0, 0)
 	kvWantList(t, ctx, d)
+}
+
+// Alias add and alias remove (SD-3, KV-2, KV-4, KV-5, EA-16, SP-2; Epic 10,
+// Task t2.f43.fz.mb), over the same CLI and MCP surfaces:
+//
+//   - TestTopicAliasInputForms_IdenticalResults (SD-3): aliases from arguments,
+//     --aliases-file and standard input, alone and beside arguments, give the
+//     MCP array's result for both operations, and the keys the Topic then
+//     holds are exactly those of the call, in call order.
+//   - TestTopicAliasInputForms_TableAndJSON (SD-3): the tables read as
+//     documented, found false has a header and no rows, and --json equals the
+//     MCP text.
+//   - TestTopicAliasKeys_TrimmedWrittenForm (KV-2, KV-4): an alias with
+//     non-ASCII White_Space around it is stored and shown trimmed, and found by
+//     the trimmed and the untrimmed text.
+//   - TestTopicAliasKeys_RefusedWithTheRulesText (KV-4): every refused-key
+//     fixture, as the second alias of both operations, on both surfaces with
+//     the rule's text at its position, nothing stored.
+//   - TestTopicAliasRaw_InvalidUTF8MatchesTheCLI (KV-5): the raw payloads of
+//     testkit.TopicRawAliasCases over HTTP and the bridge against the CLI
+//     given the bytes they decode to.
+//
+// EA-16 (aliases survive) is in the durability test below and SP-2 (alias
+// changes touch no message result) in the separation test below, each extended
+// with the alias operations.
+
+// kvAliasItems returns n fresh aliases for one Topic of one call.
+func kvAliasItems(t *testing.T, n int) []string {
+	t.Helper()
+	items := make([]string, n)
+	for i := range items {
+		items[i] = topicAddKey(t)
+	}
+	return items
+}
+
+// kvAliasFormReq builds op's request on key naming items in one input form of
+// the CLI: arguments, the first item as an argument and the rest from the
+// file or from standard input, or every item from standard input.
+func kvAliasFormReq(op testkit.TopicOp, key string, items []string, mode testkit.TopicInputMode, alone bool) testkit.TopicRequest {
+	if mode == testkit.TopicInputArgs {
+		return testkit.TopicAliasReq(op, key, items...)
+	}
+	if alone {
+		return capAliasInputReq(op, key, mode, items)
+	}
+	req := testkit.TopicAliasReq(op, key, items[0])
+	req.AliasInput = testkit.TopicInput{Mode: mode, Items: items[1:]}
+	return req
+}
+
+func TestTopicAliasInputForms_IdenticalResults(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	first := testkit.TopicAddValueFirst
+	forms := []struct {
+		name  string
+		mode  testkit.TopicInputMode
+		alone bool
+	}{
+		{"arguments", testkit.TopicInputArgs, false},
+		{"--aliases-file", testkit.TopicInputFile, false},
+		{"standard input", testkit.TopicInputStdin, false},
+		{"standard input alone", testkit.TopicInputStdin, true},
+		{"--aliases-file alone", testkit.TopicInputFile, true},
+	}
+	const count = 3
+	type topic struct {
+		key   string
+		items []string
+	}
+	var topics []topic
+	for range forms {
+		k := topicAddKey(t)
+		kvWantAdd(t, "create "+k, kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, first)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		topics = append(topics, topic{k, kvAliasItems(t, count)})
+	}
+	// The MCP array's Topic is the one to compare the forms with.
+	mcpTopic := topic{topicAddKey(t), kvAliasItems(t, count)}
+	kvWantAdd(t, "create "+mcpTopic.key, kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(mcpTopic.key, first)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+
+	var keyBytes, aliasBytes int64
+	for _, tp := range append(slices.Clone(topics), mcpTopic) {
+		keyBytes += int64(len(tp.key))
+		for _, a := range tp.items {
+			aliasBytes += int64(len(a))
+		}
+	}
+	n := int64(len(topics) + 1)
+	kvWant := func(label string, aliased bool) {
+		t.Helper()
+		want := keyBytes + n*int64(len(first))
+		if aliased {
+			want += aliasBytes
+		}
+		kvWantUsage(t, ctx, d, n, n, want)
+	}
+
+	for _, step := range []struct {
+		op   testkit.TopicOp
+		word string
+	}{{add, core.TopicOutcomeAdded}, {remove, core.TopicOutcomeRemoved}} {
+		results := map[string]testkit.TopicResult{}
+		for i, f := range forms {
+			r, err := testkit.RunCLITopic(ctx, d.CLI, kvAliasFormReq(step.op, topics[i].key, topics[i].items, f.mode, f.alone), kvBot(d))
+			if err != nil {
+				t.Fatalf("%s %s: RunCLITopic: %v", step.op, f.name, err)
+			}
+			results["cli "+f.name] = r
+		}
+		mcp, err := testkit.RunMCPTopic(ctx, d.Serve, testkit.TopicAliasReq(step.op, mcpTopic.key, mcpTopic.items...), kvBot(d))
+		if err != nil {
+			t.Fatalf("%s: RunMCPTopic: %v", step.op, err)
+		}
+		results["mcp"] = mcp
+		if err := testkit.CheckTopicEquivalence(results); err != nil {
+			t.Errorf("%s: %v", step.op, err)
+		}
+		for label, r := range results {
+			amWant(t, string(step.op)+" "+label, r, true, testkit.TopicOutcomes(step.word, count)...)
+		}
+		if step.op == add {
+			// Every Topic holds its key and the aliases, in call order, found by
+			// any of them.
+			for _, tp := range append(slices.Clone(topics), mcpTopic) {
+				amWantGet(t, ctx, d, "after the alias add", tp.items[count-1], tp.key, tp.items, []string{first})
+			}
+			kvWant("after the alias add", true)
+		}
+	}
+	kvWant("after the alias remove", false)
+}
+
+func TestTopicAliasInputForms_TableAndJSON(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	keys := []string{topicAddKey(t), topicAddKey(t), topicAddKey(t)}
+	for _, k := range keys {
+		kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
+	}
+	a, b := topicAddKey(t), topicAddKey(t)
+	absent, missing := topicAddKey(t), topicAddKey(t)
+	header := testkit.TopicAliasTableHeader
+	row := func(i int, word string) string { return fmt.Sprintf("%d %s", i, word) }
+
+	amWantTable(t, ctx, d, "alias add", testkit.TopicAliasReq(add, keys[0], a, strings.ToUpper(a), b, b),
+		testkit.TopicAliasTableFoundYes, header,
+		row(0, core.TopicOutcomeAdded), row(1, core.TopicOutcomeDuplicateInCall), row(2, core.TopicOutcomeAdded), row(3, core.TopicOutcomeDuplicateInCall))
+	amWantTable(t, ctx, d, "the repeat in other casing", testkit.TopicAliasReq(add, strings.ToUpper(keys[0]), strings.ToUpper(a)),
+		testkit.TopicAliasTableFoundYes, header, row(0, core.TopicOutcomeAlreadyKey))
+	amWantTable(t, ctx, d, "alias remove", testkit.TopicAliasReq(remove, keys[0], a, absent),
+		testkit.TopicAliasTableFoundYes, header, row(0, core.TopicOutcomeRemoved), row(1, core.TopicOutcomeNotAKey))
+	// found no: the header and no row, and nothing is written.
+	for _, op := range []testkit.TopicOp{add, remove} {
+		lines := amWantTable(t, ctx, d, string(op)+" of a key that names no Topic", testkit.TopicAliasReq(op, missing, a),
+			testkit.TopicAliasTableFoundNo, header)
+		if len(lines) != 2 {
+			t.Errorf("%s found no: %d table lines %q; want the found line and the header only", op, len(lines), lines)
+		}
+	}
+	// Standard input and the file give the same table.
+	amWantTable(t, ctx, d, "alias add from standard input", capAliasInputReq(add, keys[1], testkit.TopicInputStdin, []string{topicAddKey(t), topicAddKey(t)}),
+		testkit.TopicAliasTableFoundYes, header, row(0, core.TopicOutcomeAdded), row(1, core.TopicOutcomeAdded))
+	amWantTable(t, ctx, d, "alias add from a file", capAliasInputReq(add, keys[2], testkit.TopicInputFile, []string{topicAddKey(t), topicAddKey(t)}),
+		testkit.TopicAliasTableFoundYes, header, row(0, core.TopicOutcomeAdded), row(1, core.TopicOutcomeAdded))
+
+	// --json: stdout minus its newline is the MCP text, for each operation, on
+	// two Topics with aliases of their own (an alias is one Topic's alone).
+	for _, op := range []testkit.TopicOp{add, remove} {
+		cliTopic, mcpTopic := keys[1], keys[2]
+		cliItems, mcpItems := kvAliasItems(t, 2), kvAliasItems(t, 2)
+		if op == remove {
+			amWant(t, "set up the alias remove", d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, cliTopic, cliItems...), kvBot(d)), true, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
+			amWant(t, "set up the alias remove", d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, mcpTopic, mcpItems...), kvBot(d)), true, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
+		}
+		cli, err := testkit.RunCLITopic(ctx, d.CLI, testkit.TopicAliasReq(op, cliTopic, cliItems...), kvBot(d))
+		if err != nil {
+			t.Fatalf("RunCLITopic: %v", err)
+		}
+		mcp, err := testkit.RunMCPTopic(ctx, d.Serve, testkit.TopicAliasReq(op, mcpTopic, mcpItems...), kvBot(d))
+		if err != nil {
+			t.Fatalf("RunMCPTopic: %v", err)
+		}
+		if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{"cli": cli, "mcp": mcp}); err != nil {
+			t.Errorf("%s: %v", op, err)
+		}
+		if got, want := strings.TrimSuffix(string(cli.Output), "\n"), string(mcp.Output); got != want {
+			t.Errorf("%s --json %q; want the MCP text %q", op, got, want)
+		}
+		var keysOf []string
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(mcp.Output, &obj); err != nil {
+			t.Fatalf("%s MCP text %q: %v", op, mcp.Output, err)
+		}
+		for k := range obj {
+			keysOf = append(keysOf, k)
+		}
+		slices.Sort(keysOf)
+		if want := slices.Sorted(slices.Values(testkit.TopicAliasResultKeys)); !slices.Equal(keysOf, want) {
+			t.Errorf("%s MCP text %q: keys %v; want exactly %v", op, mcp.Output, keysOf, want)
+		}
+	}
+}
+
+func TestTopicAliasKeys_TrimmedWrittenForm(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	key, value := topicAddKey(t), testkit.TopicAddValueFirst
+	kvWantAdd(t, "create", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	trimmed := testkit.TopicAliasWombat
+
+	// Added with the White_Space around it on one surface, it is stored without.
+	amWant(t, "padded alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, add, key, testkit.TopicAliasPadded), true, core.TopicOutcomeAdded)
+	amWantGet(t, ctx, d, "the written form is the trimmed text", trimmed, key, []string{trimmed}, []string{value})
+	amWantGet(t, ctx, d, "found by the padded text", testkit.TopicAliasPadded, key, []string{trimmed}, []string{value})
+	kvWantUsage(t, ctx, d, 1, 1, int64(len(key)+len(trimmed)+len(value)))
+	// The trimmed text is the same key: adding it is already_key.
+	amWant(t, "trimmed alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, key, trimmed), true, core.TopicOutcomeAlreadyKey)
+	// Removed by the padded text on the other surface.
+	amWant(t, "padded alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, remove, key, testkit.TopicAliasPadded), true, core.TopicOutcomeRemoved)
+	amWantGet(t, ctx, d, "after the remove", key, key, nil, []string{value})
+	// And the other way round: added on the CLI, removed by the trimmed text
+	// over MCP.
+	amWant(t, "padded alias add on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, key, testkit.TopicAliasPadded), true, core.TopicOutcomeAdded)
+	amWant(t, "trimmed alias remove over MCP", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, remove, key, trimmed), true, core.TopicOutcomeRemoved)
+	kvWantUsage(t, ctx, d, 1, 1, int64(len(key)+len(value)))
+}
+
+// kvRunAliasRefusalRow sends op naming a valid second position's alias row over
+// the CLI (when argv can carry it) and over Streamable HTTP as raw bytes,
+// requires one refusal text from both and that it is want.
+func kvRunAliasRefusalRow(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, op testkit.TopicOp, key, alias string, want *core.TopicError) {
+	t.Helper()
+	items := []string{topicAddKey(t), alias}
+	results := map[string]testkit.TopicResult{}
+	if !strings.ContainsRune(alias, 0) {
+		r, err := testkit.RunCLITopic(ctx, d.CLI, testkit.TopicAliasReq(op, key, items...), kvBot(d))
+		if err != nil {
+			t.Fatalf("RunCLITopic: %v", err)
+		}
+		results[testkit.StatusSurfaceCLI] = r
+	}
+	r, err := testkit.RunMCPTopicRaw(ctx, d.Serve, op, testkit.TopicRawArgsAliasBytes(key, items), kvBot(d))
+	if err != nil {
+		t.Fatalf("RunMCPTopicRaw: %v", err)
+	}
+	results[testkit.StatusSurfaceMCP] = r
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Error(err)
+	}
+	for surface, r := range results {
+		amRefusedOn(t, string(op)+" on "+surface, r, want)
+	}
+}
+
+func TestTopicAliasKeys_RefusedWithTheRulesText(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	key, value := topicAddKey(t), testkit.TopicAddValueFirst
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, value))
+	for _, group := range [][]testkit.TopicKeyRefusal{
+		testkit.TopicKeyRefusedEmpty, testkit.TopicKeyRefusedInvalidUTF8, testkit.TopicKeyRefusedControlOrFormat,
+	} {
+		for _, row := range group {
+			want := testkit.TopicAliasRefusalOfRule(1, row.Rule)
+			if want == nil {
+				t.Fatalf("no alias refusal for the rule %q", row.Rule)
+			}
+			for _, op := range []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
+				t.Run(string(op)+" "+row.Name, func(t *testing.T) {
+					kvRunAliasRefusalRow(t, ctx, d, op, key, row.Input, want)
+				})
+			}
+		}
+	}
+	// Nothing was stored by any refusal, not even the valid alias that led.
+	kvWantUsage(t, ctx, d, 1, 1, int64(len(key)+len(value)))
+	amWantGet(t, ctx, d, "after the refusals", key, key, nil, []string{value})
+}
+
+// kvBridgeCall calls op's tool on a bridge session with the exact argument
+// bytes raw and returns the refusal it gets; an alias result is a failure.
+func kvBridgeRefusal(t *testing.T, ctx context.Context, session *sdk.ClientSession, op testkit.TopicOp, raw json.RawMessage) testkit.TopicResult {
+	t.Helper()
+	o, err := testkit.TopicOperationFor(op)
+	if err != nil {
+		t.Fatalf("testkit.TopicOperationFor: %v", err)
+	}
+	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: o.Tool, Arguments: raw})
+	if err != nil {
+		t.Fatalf("bridge %s: %v", o.Tool, err)
+	}
+	if !res.IsError {
+		t.Fatalf("bridge %s: %q; want a refusal", o.Tool, textOf(res))
+	}
+	return testkit.TopicResult{Surface: testkit.StatusSurfaceMCP, Op: op, IsError: true, ErrorText: textOf(res)}
+}
+
+func TestTopicAliasRaw_InvalidUTF8MatchesTheCLI(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := kvStart(t, nil)
+	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareNamedVar(testkit.RosterBotFresh.Poster))
+	for _, op := range []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
+		for _, c := range testkit.TopicRawAliasCases(op) {
+			t.Run(string(op)+" "+c.Name, func(t *testing.T) {
+				httpRes, err := testkit.RunMCPTopicRaw(ctx, d.Serve, op, c.Args, kvBot(d))
+				if err != nil {
+					t.Fatalf("RunMCPTopicRaw: %v", err)
+				}
+				cliRes, err := testkit.RunCLITopic(ctx, d.CLI, c.CLI, kvBot(d))
+				if err != nil {
+					t.Fatalf("RunCLITopic: %v", err)
+				}
+				results := map[string]testkit.TopicResult{"cli": cliRes, "http": httpRes, "bridge": kvBridgeRefusal(t, ctx, bridge.Session, op, c.Args)}
+				if err := testkit.CheckTopicEquivalence(results); err != nil {
+					t.Error(err)
+				}
+				for label, r := range results {
+					text, rejected, _, err := testkit.TopicCanonical(r)
+					if err != nil || !rejected || text != c.WantText {
+						t.Errorf("%s: text %q, rejected %v, err %v; want the refusal %q", label, text, rejected, err, c.WantText)
+					}
+					// No replacement character stands in for the bad bytes.
+					if strings.ContainsRune(text+r.ErrorText, '�') {
+						t.Errorf("%s: the refusal %q holds U+FFFD", label, text)
+					}
+				}
+			})
+		}
+	}
+	// Nothing was stored by any refusal.
+	kvWantUsage(t, ctx, d, 0, 0, 0)
 }

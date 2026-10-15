@@ -397,6 +397,23 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			want:        core.RejectionCLIValidation,
 			wantPresent: true,
 		},
+		{
+			// The same rule on the alias commands, an alias beside it.
+			name: "cli_validation/topic_alias_add_principal_and_principal_env",
+			args: append(testkit.TopicCommand(testkit.TopicOpAliasAdd), testkit.TopicKeyPlaceholder, testkit.TopicAliasWombat,
+				"--"+principalFlagName, testkit.ContractPosterID,
+				"--"+principalEnvFlagName, "NO_SUCH_CALLER_VAR"),
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name: "cli_validation/topic_alias_remove_principal_and_principal_env",
+			args: append(testkit.TopicCommand(testkit.TopicOpAliasRemove), testkit.TopicKeyPlaceholder, testkit.TopicAliasWombat,
+				"--"+principalFlagName, testkit.ContractPosterID,
+				"--"+principalEnvFlagName, "NO_SUCH_CALLER_VAR"),
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
 		// --- cli_parse: unknown-name shapes whose row SR-13.3 cuts after
 		// the name (rejection_unknown_name_test.go pins the row) ---
 		{

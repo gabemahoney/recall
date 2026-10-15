@@ -48,6 +48,12 @@ const (
 // SR-5.2's order: the whole object, nothing else.
 var TopicAliasResultKeys = []string{"found", "outcomes"}
 
+// TopicAliasPaddedAddress surrounds a caller-provided alias with non-ASCII
+// White_Space, for AM-2 addressing through every key-taking operation.
+func TopicAliasPaddedAddress(alias string) string {
+	return "\u00a0\u2003" + alias + "\u2003\u00a0"
+}
+
 // TopicAliasValue is the one value the alias tests' Topics hold, so the
 // Topic's value rows are the same before and after every key change and a
 // search has a value to return.
@@ -279,13 +285,13 @@ func TopicAliasPairs() []TopicAliasPair {
 	other := TopicAliasWombat
 	keyCap := sc.Caps.With(TopicsConfigKeyMaxKeyBytes, int64(len(sc.FitAlias)))
 	lowKeyCap := sc.Caps.With(TopicsConfigKeyMaxKeyBytes, int64(len(sc.LongKey)-1))
-	storageZero := sc.Caps.With(TopicsConfigKeyMaxStorageBytes, 0)
+	storageTiny := sc.Caps.With(TopicsConfigKeyMaxStorageBytes, topicAliasTinyStorage)
 	tooLarge := func(pos int64, alias string, caps TopicsCaps) *core.TopicError {
 		return core.TopicAliasTooLargeError(pos, int64(len(alias)), caps.MaxKeyBytes)
 	}
 	return []TopicAliasPair{
 		{"an oversized alias beside a conflicting alias", []string{other, sc.OverAlias}, keyCap, tooLarge(1, sc.OverAlias, keyCap)},
-		{"a conflicting alias in a call that would also break the storage cap", []string{other, sc.FitAlias}, storageZero, core.TopicAliasConflictError(0)},
+		{"a conflicting alias in a call that would also break the storage cap", []string{other, sc.FitAlias}, storageTiny, core.TopicAliasConflictError(0)},
 		{"an oversized alias in a call that would also break the bound", []string{sc.OverAlias}, keyCap, tooLarge(0, sc.OverAlias, keyCap)},
 		{"aliases that alone break the bound beside a conflicting alias", []string{sc.OverAlias, other}, sc.Caps, core.TopicAliasesBoundError(sc.OverSize)},
 		{"a call that breaks the bound only if its conflicting alias is counted", []string{sc.LongKey, sc.FitAlias}, sc.Caps, core.TopicAliasConflictError(0)},
@@ -393,7 +399,11 @@ func TopicAliasRefusals(ownKey string, distinct int) []TopicAliasRefusal {
 	keyCap := int64(len(TopicAliasWombat))
 	small, large := TopicAliasOfSize(int(keyCap)+1), TopicAliasOfSize(int(keyCap)+2)
 	newCount := int64(distinct - 2) // the fresh aliases, one of them replaced by another Topic's key
-	boundSize := int64(len(TopicAliasValue)) + int64(len(ownKey)) + newCount*TopicAliasRouteBigKeySize + newCount + core.TopicEmbeddingOverhead
+	// The bound case's fresh aliases are the least size that breaks the bound
+	// (at least TopicAliasRouteBigKeySize), so a call of few keys breaks it too.
+	fixed := int64(len(TopicAliasValue)) + int64(len(ownKey)) + core.TopicEmbeddingOverhead
+	bigSize := max(int64(TopicAliasRouteBigKeySize), (core.TopicEmbeddingBound-fixed-newCount)/newCount+1)
+	boundSize := fixed + newCount*bigSize + newCount
 	return []TopicAliasRefusal{
 		{"a key over the cap, lowest position, before a conflicting alias",
 			with(TopicAliasRouteKeySize, map[int]string{topicAliasRefusalAt: TopicAliasWombat, topicAliasRefusalAt2: small, topicAliasRefusalAt3: large}),
@@ -402,15 +412,15 @@ func TopicAliasRefusals(ownKey string, distinct int) []TopicAliasRefusal {
 				return core.TopicAliasTooLargeError(topicAliasRefusalAt2, int64(len(small)), keyCap)
 			}},
 		{"the bound before a conflicting alias",
-			with(TopicAliasRouteBigKeySize, map[int]string{topicAliasRefusalAt: TopicAliasWombat}), caps,
+			with(int(bigSize), map[int]string{topicAliasRefusalAt: TopicAliasWombat}), caps,
 			func(int64) *core.TopicError { return core.TopicAliasesBoundError(boundSize) }},
 		{"a conflicting alias before the storage cap",
 			with(TopicAliasRouteKeySize, map[int]string{topicAliasRefusalAt: TopicAliasWombatUpper}),
-			caps.With(TopicsConfigKeyMaxStorageBytes, 0),
+			caps.With(TopicsConfigKeyMaxStorageBytes, topicAliasTinyStorage),
 			func(int64) *core.TopicError { return core.TopicAliasConflictError(topicAliasRefusalAt) }},
 		{"the storage cap",
-			with(TopicAliasRouteKeySize, nil), caps.With(TopicsConfigKeyMaxStorageBytes, 0),
-			func(used int64) *core.TopicError { return core.TopicCapStorageError(used, 0) }},
+			with(TopicAliasRouteKeySize, nil), caps.With(TopicsConfigKeyMaxStorageBytes, topicAliasTinyStorage),
+			func(used int64) *core.TopicError { return core.TopicCapStorageError(used, topicAliasTinyStorage) }},
 	}
 }
 
@@ -632,3 +642,12 @@ func TopicKeyStreamLargeInput() TopicKeyStreamLarge {
 		Rule:    TopicKeyRuleControlOrFormat,
 	}
 }
+
+// topicAliasTinyStorage is the storage cap of the cases that need the cap
+// broken by any owner holding a Topic: the smallest cap the config accepts
+// (a cap must be positive).
+const topicAliasTinyStorage = 1
+
+// TopicAliasTinyStorage is the smallest valid storage cap, below any seeded
+// alias test Topic, for boundary tests that must reach the storage refusal.
+const TopicAliasTinyStorage = topicAliasTinyStorage

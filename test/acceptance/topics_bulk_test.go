@@ -85,6 +85,25 @@ package acceptance
 //     keeps their rows outstanding, and the release changes no read.
 //   - TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe (SR-8.4).
 //
+// Staged alias add (Epic 10, Task t2.f43.fz.mb; SR-8.2, SR-8.3, SR-17.5), in
+// the section at the end of the file. An alias add of more than
+// testkit.TopicAliasAtThreshold distinct folded keys is staged under the
+// owner's lease but writes no staging batch (it reads under the lease, then
+// publishes once), so a hold is waited for on the stage alone:
+//
+//   - TestTopicsBulk_StagedAliasAddOverThresholdOnBothSurfaces: the same bytes
+//     on both surfaces, one publish and no staging batch in the record, exact
+//     usage, and a repeat giving every alias already_key.
+//   - TestTopicsBulk_HeldStagedAliasAddIsInvisibleAndHoldsTheOwnersWrites: a
+//     held CLI call shows no alias to get, list, usage or lexical search, and
+//     the owner's writes naming the Topic by one of its aliases, over MCP and
+//     from another CLI process, wait for it and, once published, add to the
+//     Topic found by the new key.
+//   - TestTopicsBulk_KilledCLIStagedAliasAddLeavesNoAliasAndItsLeaseToExpire.
+//   - TestTopicsBulk_AliasRemoveOverThresholdIsOneCommitAndWaitsForNoLease: an
+//     alias remove of more than 1,000 keys is one visible commit with no stage,
+//     and another owner's held staged alias add does not delay it.
+//
 // Not covered here: the in-process visibility and waiting rules (core and
 // store tests), the clean-up loop's own schedule and failure handling (the
 // worker tests), and the add's keys, values and caps
@@ -1446,4 +1465,331 @@ func TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe(t *testing.T) {
 			requireCleanupRecord(t, txLog, 0)
 		})
 	}
+}
+
+// Staged alias add (Epic 10, Task t2.f43.fz.mb; SR-8.2, SR-8.3, SR-17.4,
+// SR-17.5), in the section at the end of the file. An alias add of more than
+// testkit.TopicAliasAtThreshold distinct folded keys is staged under the
+// owner's lease but writes no staging batch: it reads under the lease and then
+// publishes in one transaction, so a hold is waited for on the stage alone.
+
+// bulkAliasItems returns TopicAliasOverThreshold distinct aliases: the fresh
+// keys of the route's size, then a one-token word last, so a lexical search of
+// the word matches a Topic only once the call has published.
+func bulkAliasItems(t testing.TB) []string {
+	t.Helper()
+	items := testkit.TopicAliasKeysOfSize(testkit.TopicAliasOverThreshold-1, testkit.TopicAliasRouteKeySize)
+	return append(items, amWord(t))
+}
+
+// bulkAliasUsage is the usage of an owner of one Topic of key holding values
+// and the aliases (SR-4.5: every key's bytes count).
+func bulkAliasUsage(key string, values []string, aliases []string) core.TopicUsageResult {
+	adds := testkit.TopicBulkAdd{Key: key}
+	for _, v := range values {
+		adds.Values = append(adds.Values, []byte(v))
+	}
+	u := testkit.TopicBulkUsage(testkit.TopicsConfigDefaults(), adds)
+	for _, a := range aliases {
+		u.BytesUsed += int64(len(a))
+	}
+	return u
+}
+
+// bulkAliasAddedOf is the result of an alias add that found its Topic and added
+// n aliases.
+func bulkAliasAddedOf(n int) core.TopicAliasAddResult {
+	return core.TopicAliasAddResult{Found: true, Outcomes: testkit.TopicOutcomes(core.TopicOutcomeAdded, n)}
+}
+
+// bulkWantAliases requires a get of key on both surfaces, as the default bot,
+// to find the Topic holding exactly aliases (in any order) and exactly values
+// (in any order).
+func bulkWantAliases(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, what, key string, aliases, values []string) {
+	t.Helper()
+	bulkWantAliasesAs(t, ctx, d, kvBot(d), what, key, aliases, values)
+}
+
+// bulkWantAliasesAs is bulkWantAliases as bot.
+func bulkWantAliasesAs(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, what, key string, aliases, values []string) {
+	t.Helper()
+	res := d.Topic(t, ctx, kvGetReq(key), bot)
+	if err := testkit.CheckTopicEquivalence(res); err != nil {
+		t.Errorf("%s: get %q: %v", what, key, err)
+	}
+	r := res[testkit.StatusSurfaceCLI]
+	if r.Rejected() || r.Get == nil {
+		t.Fatalf("%s: get %q: rejected %v (%q), result %+v", what, key, r.Rejected(), r.ErrorText, r.Get)
+	}
+	g := *r.Get
+	got := make([]string, len(g.Results))
+	for i, v := range g.Results {
+		got[i] = v.Value
+	}
+	gotAliases, wantAliases := slices.Sorted(slices.Values(g.Aliases)), slices.Sorted(slices.Values(aliases))
+	gotValues, wantValues := slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(values))
+	if !g.Found || !slices.Equal(gotAliases, wantAliases) || !slices.Equal(gotValues, wantValues) {
+		t.Errorf("%s: get %q = found %v, %d aliases, values %q; want %d aliases, values %q",
+			what, key, g.Found, len(gotAliases), gotValues, len(wantAliases), wantValues)
+	}
+}
+
+// bulkDial opens an MCP session to serve as bot, closed at cleanup.
+func bulkDial(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller) *sdk.ClientSession {
+	t.Helper()
+	s, err := testkit.DialMCPHTTPCaller(ctx, d.Serve.MCPURL, bot)
+	if err != nil {
+		t.Fatalf("dial serve: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s.ClientSession
+}
+
+// bulkHeldAliasAdd starts a CLI alias add of items to key's Topic as bot, held
+// before its publish under a lease of period, and waits until its stage is
+// held (the owner's lease taken). It returns the process, its request and the file whose creation
+// releases the hold.
+func bulkHeldAliasAdd(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string, items []string, period time.Duration) (*testkit.TopicCLIProc, testkit.TopicRequest, string) {
+	t.Helper()
+	pause := testkit.TopicPauseFile(t)
+	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
+	req := capAliasInputReq(testkit.TopicOpAliasAdd, key, testkit.TopicInputStdin, items)
+	proc := testkit.StartTopicCLI(ctx, t, d.CLI, req, bot, testkit.TopicPauseEnv(pause, period))
+	// The call writes no staging batch, only reads under its lease, so the
+	// stage alone is waited for.
+	testkit.WaitTopicStageHeld(t, d.StateDir, 0, nil)
+	return proc, req, pause
+}
+
+// requireOnlyHeldAliasStage fails t unless the one stage of d's database is an
+// alias_add still staging: while an alias add is held, none of its effect is
+// published.
+func requireOnlyHeldAliasStage(t *testing.T, d *testkit.MatrixDeployment, what string) {
+	t.Helper()
+	if stages := bulkStages(t, d); len(stages) != 1 || stages[0].Kind != store.TopicStageAliasAdd || stages[0].State != store.TopicStageStaging {
+		t.Errorf("%s: stages %+v; want exactly one alias_add stage in staging", what, stages)
+	}
+}
+
+func TestTopicsBulk_StagedAliasAddOverThresholdOnBothSurfaces(t *testing.T) {
+	t.Parallel()
+	key, value := testkit.TopicKeyPlaceholder, testkit.TopicAddValueFirst
+	var mu sync.Mutex
+	results := map[string]testkit.TopicResult{}
+	t.Run("surfaces", func(t *testing.T) {
+		for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+			t.Run(surface, func(t *testing.T) {
+				t.Parallel()
+				ctx := bulkCtx(t)
+				d := startUnseededTopicDeployment(t, nil)
+				bot := kvBot(d)
+				items := bulkAliasItems(t)
+				capCreate(t, ctx, d, surface, key, value)
+				base := bulkAliasUsage(key, []string{value}, nil)
+				requireUsage(t, ctx, d, bot, "usage before the alias add", base)
+
+				req := capAliasInputReq(testkit.TopicOpAliasAdd, key, testkit.TopicInputFile, items)
+				first := d.TopicOn(t, ctx, surface, req, bot)
+				requireCanonical(t, "the staged alias add", first, bulkAliasAddedOf(len(items)))
+				mu.Lock()
+				results[surface] = first
+				mu.Unlock()
+
+				// One publish, no staging batch: the stage records are at most
+				// the one published alias add.
+				if stages := bulkStages(t, d); len(stages) > 1 || (len(stages) == 1 && (stages[0].Kind != store.TopicStageAliasAdd || stages[0].State != store.TopicStagePublished)) {
+					t.Errorf("stages after the alias add: %+v; want one published alias_add stage or none", stages)
+				}
+				counts := bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
+				if counts[store.TopicTxPublish] != 1 || counts[store.TopicTxStaging] != 0 {
+					t.Errorf("record: %d publishes and %d staging batches; want 1 and 0", counts[store.TopicTxPublish], counts[store.TopicTxStaging])
+				}
+				want := bulkAliasUsage(key, []string{value}, items)
+				requireUsage(t, ctx, d, bot, "usage after the alias add", want)
+				bulkWantAliases(t, ctx, d, "after the alias add", key, items, []string{value})
+				amWantHits(t, ctx, d, bot, "the word after the alias add", items[len(items)-1], kvHits(key, value)...)
+
+				repeat := d.TopicOn(t, ctx, surface, req, bot)
+				requireCanonical(t, "the repeat", repeat, core.TopicAliasAddResult{Found: true, Outcomes: testkit.TopicOutcomes(core.TopicOutcomeAlreadyKey, len(items))})
+				requireUsage(t, ctx, d, bot, "usage after the repeat", want)
+			})
+		}
+	})
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Errorf("the staged alias add differs between the surfaces: %v", err)
+	}
+}
+
+func TestTopicsBulk_HeldStagedAliasAddIsInvisibleAndHoldsTheOwnersWrites(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	// Serve reads a lease as held only within two of its own periods, so it
+	// runs under the same long period as the held call.
+	d := startUnseededTopicDeployment(t, nil, bulkLeaseEnv(testkit.TopicBulkLongLeasePeriod))
+	bot := kvBot(d)
+	key, value := testkit.TopicKeyPlaceholder, testkit.TopicAddValueFirst
+	items := bulkAliasItems(t)
+	word := items[len(items)-1]
+	viaAlias, viaWord := topicRuntimeValue(t, "v"), topicRuntimeValue(t, "v")
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, key, value)
+	base := bulkAliasUsage(key, []string{value}, nil)
+
+	proc, req, pause := bulkHeldAliasAdd(t, ctx, d, bot, key, items, testkit.TopicBulkLongLeasePeriod)
+	requireOnlyHeldAliasStage(t, d, "while held")
+
+	// Held before publish: no read shows an alias.
+	invisible := func(what string) {
+		t.Helper()
+		bulkWantAliases(t, ctx, d, what, key, nil, []string{value})
+		kvWantGone(t, ctx, d, word, items[0])
+		amWantList(t, ctx, d, what, testkit.TopicListItem(key, nil, 1))
+		requireUsage(t, ctx, d, bot, what+": usage", base)
+		amWantHits(t, ctx, d, bot, what+": the word", word)
+	}
+	invisible("while held")
+
+	// The owner's other writes, naming the Topic by an alias of the held call,
+	// wait for the lease: from serve over MCP and from another CLI process.
+	mcpCall := testkit.StartTopicMCPCall(ctx, bulkDial(t, ctx, d, bot), topicAddReq(items[0], viaAlias))
+	cliReq := topicAddReq(word, viaWord)
+	cliProc := testkit.StartTopicCLI(ctx, t, d.CLI, cliReq, bot, nil)
+	for deadline := time.Now().Add(bulkHoldWindow); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+		select {
+		case out := <-mcpCall:
+			t.Fatalf("the add over MCP returned during the hold: %+v, %v", out.Result, out.Err)
+		default:
+		}
+		if cliProc.Exited() {
+			t.Fatalf("the add from another CLI process exited during the hold")
+		}
+	}
+	invisible("after the hold window")
+
+	// Released: the publish makes every alias visible at once, and the waiting
+	// writes, which found the Topic by its new keys, add to it.
+	testkit.ReleaseTopicPause(t, pause)
+	requireCanonical(t, "the held alias add", proc.Result(t, req), bulkAliasAddedOf(len(items)))
+	out := testkit.WaitTopicCall(t, mcpCall)
+	if out.Err != nil {
+		t.Fatalf("the waiting add over MCP: %v", out.Err)
+	}
+	requireAddResult(t, "the waiting add over MCP", out.Result, bulkAddWant(false, core.TopicOutcomeAdded, 1))
+	requireAddResult(t, "the waiting add from the CLI", cliProc.Result(t, cliReq), bulkAddWant(false, core.TopicOutcomeAdded, 1))
+
+	values := []string{value, viaAlias, viaWord}
+	bulkWantAliases(t, ctx, d, "after the release", key, items, values)
+	requireUsage(t, ctx, d, bot, "usage after the release", bulkAliasUsage(key, values, items))
+	amWantHits(t, ctx, d, bot, "the word after the release", word, kvHits(key, values...)...)
+	counts := bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
+	if counts[store.TopicTxPublish] != 1 || counts[store.TopicTxStaging] != 0 {
+		t.Errorf("record: %d publishes and %d staging batches; want 1 and 0", counts[store.TopicTxPublish], counts[store.TopicTxStaging])
+	}
+}
+
+func TestTopicsBulk_KilledCLIStagedAliasAddLeavesNoAliasAndItsLeaseToExpire(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	d := startUnseededTopicDeployment(t, nil)
+	bot := kvBot(d)
+	period := testkit.TopicBulkKilledLeasePeriod
+	keys := testkit.TopicAddKeys(3)
+	value := testkit.TopicAddValueFirst
+	viaMCP, viaCLI := topicRuntimeValue(t, "v"), topicRuntimeValue(t, "v")
+	items := bulkAliasItems(t)
+	word := items[len(items)-1]
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, keys[0], value)
+	base := bulkAliasUsage(keys[0], []string{value}, nil)
+
+	proc, _, _ := bulkHeldAliasAdd(t, ctx, d, bot, keys[0], items, period)
+	proc.Kill(t)
+	// bulkHeldAliasAdd observed the live stage before the kill. The short
+	// lease may expire before this goroutine next runs; judge abandonment
+	// after the waiting writes finish, without requiring it to remain live.
+
+	// Nothing of the call was ever visible.
+	bulkWantAliases(t, ctx, d, "after the kill", keys[0], nil, []string{value})
+	kvWantGone(t, ctx, d, word, items[0])
+	requireUsage(t, ctx, d, bot, "usage after the kill", base)
+	amWantHits(t, ctx, d, bot, "the word after the kill", word)
+
+	// The owner's next writes, over MCP and from another CLI process, wait for
+	// the lease to expire and then succeed.
+	mcpCall := testkit.StartTopicMCPCall(ctx, bulkDial(t, ctx, d, bot), topicAddReq(keys[1], viaMCP))
+	cliReq := topicAddReq(keys[2], viaCLI)
+	cliProc := testkit.StartTopicCLI(ctx, t, d.CLI, cliReq, bot, nil)
+	out := testkit.WaitTopicCall(t, mcpCall)
+	if out.Err != nil {
+		t.Fatalf("the next add over MCP: %v", out.Err)
+	}
+	requireAddResult(t, "the next add over MCP", out.Result, bulkAddWant(true, core.TopicOutcomeAdded, 1))
+	requireAddResult(t, "the next add from the CLI", cliProc.Result(t, cliReq), bulkAddWant(true, core.TopicOutcomeAdded, 1))
+	if testkit.TopicStagedWrite(t, d.StateDir) {
+		t.Error("the waiting writes returned while the killed alias stage was still staging")
+	}
+
+	// The held aliases were never stored: the word adds afresh.
+	amWant(t, "the word after the expiry", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, keys[0], word), true, core.TopicOutcomeAdded)
+	bulkWantAliases(t, ctx, d, "after the word", keys[0], []string{word}, []string{value})
+	amWantHits(t, ctx, d, bot, "the word after its add", word, kvHits(keys[0], value)...)
+	bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
+}
+
+func TestTopicsBulk_AliasRemoveOverThresholdIsOneCommitAndWaitsForNoLease(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	// Serve reads a lease as held only within two of its own periods, so it
+	// runs under the same long period as A's held call: B's remove is then
+	// really passing a lease that serve sees as held.
+	d := startUnseededTopicDeployment(t, nil, bulkLeaseEnv(testkit.TopicBulkLongLeasePeriod))
+	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+	botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+	keys := testkit.TopicAddKeys(2)
+	value := testkit.TopicAddValueFirst
+	owned := testkit.TopicAliasKeysOfSize(testkit.TopicAliasOverThreshold, testkit.TopicAliasRouteKeySize)
+	absent := amWord(t)
+
+	// Owner B holds a Topic of 1,001 aliases, built by two alias adds each
+	// within the single-transaction threshold; owner A has a Topic too.
+	for _, c := range []struct {
+		bot testkit.SurfaceCaller
+		key string
+	}{{botA, keys[0]}, {botB, keys[1]}} {
+		if r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(c.key, value), c.bot); r.Rejected() || r.Add == nil || !r.Add.Created {
+			t.Fatalf("create %q: %+v (%q)", c.key, r.Add, r.ErrorText)
+		}
+	}
+	for _, items := range [][]string{owned[:testkit.TopicAliasAtThreshold], owned[testkit.TopicAliasAtThreshold:]} {
+		r := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, capAliasInputReq(testkit.TopicOpAliasAdd, keys[1], testkit.TopicInputFile, items), botB)
+		requireCanonical(t, "building B's aliases", r, bulkAliasAddedOf(len(items)))
+	}
+
+	// Owner A's staged alias add is held under a lease no wait outlasts.
+	proc, req, pause := bulkHeldAliasAdd(t, ctx, d, botA, keys[0], bulkAliasItems(t), testkit.TopicBulkLongLeasePeriod)
+	requireOnlyHeldAliasStage(t, d, "while A is held")
+	path := testkit.TopicTxLogPath(d.Env)
+	before := bulkTxCounts(t, path)
+
+	// B's remove of 1,001 aliases and one absent key is one visible commit: no
+	// stage, no lease and no wait for A's.
+	remove := capAliasInputReq(testkit.TopicOpAliasRemove, keys[1], testkit.TopicInputFile, append(slices.Clone(owned), absent))
+	callCtx, cancel := context.WithTimeout(ctx, topicStepTimeout)
+	defer cancel()
+	got := d.TopicOn(t, callCtx, testkit.StatusSurfaceMCP, remove, botB)
+	requireCanonical(t, "B's remove", got, core.TopicAliasRemoveResult{Found: true,
+		Outcomes: append(testkit.TopicOutcomes(core.TopicOutcomeRemoved, len(owned)), core.TopicOutcomeNotAKey)})
+	after := bulkTxCounts(t, path)
+	for kind, want := range map[store.TopicTxKind]int{store.TopicTxVisibleCommit: 1, store.TopicTxStaging: 0, store.TopicTxPublish: 0} {
+		if delta := after[kind] - before[kind]; delta != want {
+			t.Errorf("the remove committed %d %s transaction(s); want %d", delta, kind, want)
+		}
+	}
+	requireOnlyHeldAliasStage(t, d, "after the remove")
+	if !testkit.TopicLeaseUnexpired(t, d.StateDir, time.Now(), testkit.TopicBulkLongLeasePeriod) {
+		t.Errorf("A's lease is gone after B's remove; want it still held")
+	}
+	bulkWantAliasesAs(t, ctx, d, botB, "B after the remove", keys[1], nil, []string{value})
+	requireUsage(t, ctx, d, botB, "B's usage after the remove", bulkAliasUsage(keys[1], []string{value}, nil))
+
+	testkit.ReleaseTopicPause(t, pause)
+	requireCanonical(t, "A's alias add after the release", proc.Result(t, req), bulkAliasAddedOf(testkit.TopicAliasOverThreshold))
 }

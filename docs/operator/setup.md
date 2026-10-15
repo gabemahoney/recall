@@ -1531,7 +1531,8 @@ covers the mark and the refusal order). In a connector deployment:
   [Privacy and limits](#3b-privacy-and-limits));
 - the Topic commands (`recall topic usage`, `recall topic add`,
   `recall topic remove`, `recall topic delete`, `recall topic get`,
-  `recall topic search`, `recall topic list`, `recall topic owners` and their
+  `recall topic search`, `recall topic list`, `recall topic alias-add`,
+  `recall topic alias-remove`, `recall topic owners` and their
   `recall_topic_*` tools) identify
   the caller as an owner or admin in enforced and disabled mode and without
   `visibility.yaml` alike, and any other caller gets
@@ -2912,6 +2913,19 @@ nothing. The rules and texts are in
 [The embedding bound](../reference/surfaces.md#the-embedding-bound) of the
 Topics chapter.
 
+An alias add is checked against the same bound: the Topic's largest value, plus
+the key size it would have after the call, plus 64, must stay within B. The key
+size is the key bytes plus one per key after the first (see
+[Keys and aliases](../reference/surfaces.md#keys-and-aliases)). With the default
+caps (`max_value_bytes: 4096`, `max_key_bytes: 256`), a Topic holding a
+4,096-byte value leaves 8,000 - 64 - 4,096 = 3,840 bytes of key size, for example
+15 keys of 255 bytes (3,825 plus 14 separators is 3,839). A sixteenth 255-byte
+alias passes `max_key_bytes` and every other cap and is still refused, because the
+sum passes B: this is why an alias add can be refused within every cap. The
+refusal changes nothing, and removing keys never fails the bound. The text and
+the tier order are in
+[The alias-add bound](../reference/surfaces.md#the-alias-add-bound).
+
 ### Example file
 
 ```yaml
@@ -3000,13 +3014,14 @@ Topic writes never hold up message search, and the bounds need no setting:
 - Topic batch transactions leave at least 150 ms between them, across every
   process that writes Topics.
 - An add of more than 500 distinct values, and a remove of more than 1,000
-  distinct values, is staged under the bot's write lease: it runs in batches,
+  distinct values, and an alias add naming more than 1,000 distinct keys, is
+  staged under the bot's write lease: it runs in batches,
   then becomes visible in one small commit. That
   bot's other Topic writes wait for it, with no time limit. A 25,000-value
   add holds the lease for about 8 seconds or more. A delete is one
   transaction and never makes another write wait. Reads never wait, other
   bots' writes never wait, and message search keeps answering throughout.
-- A staged add or remove that is interrupted leaves nothing visible. One that is
+- A staged add, remove or alias add that is interrupted leaves nothing visible. One that is
   killed holds that bot's other writes for about 30 seconds after its last
   renewal of the lease, then they proceed.
 
@@ -3014,7 +3029,8 @@ What a caller sees while a write waits, and how an interrupted add ends, is
 in [Large adds](../reference/surfaces.md#large-adds); a staged remove behaves the
 same way, as
 [Removing values and deleting Topics](../reference/surfaces.md#removing-values-and-deleting-topics)
-says.
+says, and so does a staged alias add, as
+[Staged alias adds](../reference/surfaces.md#staged-alias-adds) says.
 
 **Space is reclaimed after the call returns.** A remove, a delete or an
 abandoned staged write takes the values out of every result at once. A remove

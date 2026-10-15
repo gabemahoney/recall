@@ -201,7 +201,12 @@ meaningful. Coverage comes from cases, not test count.
       `human_callers` fixed in a visibility-settings test; and adds each
       new Topic operation to the shared tables (identity matrix, parity,
       error tiers, rejection redaction, the never-exposed sweep, the
-      `mcp.Tools()` loops). A paged-read test builds paging parameters with
+      `mcp.Tools()` loops). Alias add and alias remove also join the caps,
+      bulk, admin, keys-and-values, pagination and isolation tables; their
+      runner rows (`TopicOpAliasAdd`, `TopicOpAliasRemove`) use `Aliases` and
+      `AliasInput`, and decode into `AliasAdd` and `AliasRemove`. Coverage
+      locations are in [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
+      A paged-read test builds paging parameters with
       `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`, follows a chain
       through `MatrixDeployment.TopicPages` or `TopicChainItems` and seeds its
       population from `testkit/topic_read_fixture.go`, never a loop, count or

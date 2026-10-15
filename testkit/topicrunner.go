@@ -3,10 +3,13 @@ package testkit
 // Cross-surface Topic runners (SR-17.4, SR-14.1; Epic 5b): sibling of
 // posterrunner.go, for the Topic operations `recall topic <op>` and
 // recall_topic_<op>. The tables hold every Topic operation so far; each later
-// operation Epic appends its rows (search, Epic 9, among them). An add or remove request carries the key,
+// operation Epic appends its rows (search, Epic 9, and alias add and alias
+// remove, Epic 10, among them). An add or remove request carries the key,
 // the values passed as arguments and the items a file or standard input
-// supplies on the CLI (TopicInput), which MCP receives as array elements; a
-// delete request carries the key only.
+// supplies on the CLI (TopicInput), which MCP receives as array elements; an
+// alias add or alias remove carries its key, then its aliases the same way
+// (Aliases and AliasInput, --aliases-file); a delete request carries the key
+// only.
 //
 // # Scope
 //
@@ -88,6 +91,11 @@ const (
 	TopicOpOwners TopicOp = "owners"
 	// TopicOpSearch is `recall topic search` / recall_topic_search.
 	TopicOpSearch TopicOp = "search"
+	// TopicOpAliasAdd is `recall topic alias-add` / recall_topic_alias_add.
+	TopicOpAliasAdd TopicOp = "alias-add"
+	// TopicOpAliasRemove is `recall topic alias-remove` /
+	// recall_topic_alias_remove.
+	TopicOpAliasRemove TopicOp = "alias-remove"
 )
 
 // TopicParam is an MCP property name of a Topic operation.
@@ -100,6 +108,9 @@ const (
 	// TopicParamValues is `values`: the CLI's positionals after the key and
 	// the items of --values-file; an array of strings on MCP.
 	TopicParamValues TopicParam = "values"
+	// TopicParamAliases is `aliases`: the CLI's positionals after the key and
+	// the items of --aliases-file; an array of strings on MCP.
+	TopicParamAliases TopicParam = "aliases"
 	// TopicParamOwner is `owner` (--owner): admin only, the bot a call
 	// acts on.
 	TopicParamOwner TopicParam = "owner"
@@ -137,7 +148,8 @@ const (
 	TopicInputStdin
 )
 
-// TopicInput is the items an add reads after TopicRequest.Values.
+// TopicInput is the items an add reads after TopicRequest.Values (an alias
+// operation's after TopicRequest.Aliases).
 type TopicInput struct {
 	// Mode is how the CLI receives them; MCP always receives them as array
 	// elements after Values, whatever the mode (the zero Mode sends them
@@ -165,6 +177,14 @@ type TopicRequest struct {
 	Values []string
 	// Input holds the items that follow Values, by file or standard input.
 	Input TopicInput
+
+	// Aliases are an alias add's or alias remove's aliases passed as arguments:
+	// the CLI's positionals after the key, the first elements of MCP's array.
+	// Nil is an absent `aliases` property on MCP; an empty non-nil slice is an
+	// empty array. AliasInput holds the items that follow them, by file
+	// (--aliases-file) or standard input.
+	Aliases    []string
+	AliasInput TopicInput
 
 	// Owner is `owner` / --owner; Intent is `intent` / --intent. A nil
 	// pointer is an absent parameter; a pointer to "" is a supplied
@@ -249,6 +269,18 @@ var TopicOperations = []TopicOperation{
 		Params: []TopicParam{TopicParamText, TopicParamKey, TopicParamMode, TopicParamK, TopicParamMaxTotal,
 			TopicParamCursor, TopicParamOwner, TopicParamIntent},
 	},
+	{
+		Op:      TopicOpAliasAdd,
+		Command: []string{topicGroupName, "alias-add"},
+		Tool:    "recall_topic_alias_add",
+		Params:  []TopicParam{TopicParamKey, TopicParamAliases, TopicParamOwner, TopicParamIntent},
+	},
+	{
+		Op:      TopicOpAliasRemove,
+		Command: []string{topicGroupName, "alias-remove"},
+		Tool:    "recall_topic_alias_remove",
+		Params:  []TopicParam{TopicParamKey, TopicParamAliases, TopicParamOwner, TopicParamIntent},
+	},
 }
 
 // TopicParamSpelling is one parameter's names: MCP is the property name;
@@ -273,6 +305,7 @@ var TopicParamSpellings = []TopicParamSpelling{
 	{MCP: TopicParamKey, CLI: "", CLIFor: map[TopicOp]string{TopicOpSearch: "--key"}, value: func(r TopicRequest) (any, bool) { return derefAny(r.Key) }},
 	{MCP: TopicParamMode, CLI: "--mode", value: func(r TopicRequest) (any, bool) { return derefAny(r.Mode) }},
 	{MCP: TopicParamValues, CLI: "--values-file", value: topicValuesValue},
+	{MCP: TopicParamAliases, CLI: "--aliases-file", value: topicAliasesValue},
 	{MCP: TopicParamK, CLI: "--k", value: func(r TopicRequest) (any, bool) { return derefAny(r.K) }},
 	{MCP: TopicParamMaxTotal, CLI: "--max-total", value: func(r TopicRequest) (any, bool) { return derefAny(r.MaxTotal) }},
 	{MCP: TopicParamCursor, CLI: "--cursor", value: func(r TopicRequest) (any, bool) { return derefAny(r.Cursor) }},
@@ -289,6 +322,24 @@ func topicValuesValue(r TopicRequest) (any, bool) {
 	return append(append([]string{}, r.Values...), r.Input.Items...), true
 }
 
+// topicAliasesValue is the MCP `aliases` array of r: Aliases then the items of
+// AliasInput; absent when neither is set.
+func topicAliasesValue(r TopicRequest) (any, bool) {
+	if r.Aliases == nil && r.AliasInput.Items == nil {
+		return nil, false
+	}
+	return append(append([]string{}, r.Aliases...), r.AliasInput.Items...), true
+}
+
+// topicInputOf is the file or standard-input input the CLI reads for r: the
+// aliases' for an alias operation, the values' for any other.
+func topicInputOf(r TopicRequest) TopicInput {
+	if r.Op == TopicOpAliasAdd || r.Op == TopicOpAliasRemove {
+		return r.AliasInput
+	}
+	return r.Input
+}
+
 // cliFor is the CLI spelling of the parameter under op: empty for a
 // positional.
 func (s TopicParamSpelling) cliFor(op TopicOp) string {
@@ -303,6 +354,12 @@ func TopicTextArg(v string) *string { return &v }
 
 // TopicModeArg returns a pointer to v, for TopicRequest.Mode.
 func TopicModeArg(v string) *string { return &v }
+
+// TopicAliasReq is an alias add or alias remove (op) of key with aliases as
+// arguments, the common case of TopicRequest.
+func TopicAliasReq(op TopicOp, key string, aliases ...string) TopicRequest {
+	return TopicRequest{Op: op, Key: &key, Aliases: aliases}
+}
 
 // TopicKeyArg returns a pointer to v, for TopicRequest.Key.
 func TopicKeyArg(v string) *string { return &v }
@@ -410,7 +467,7 @@ func TopicCLIArgs(stateDir string, req TopicRequest, asJSON bool) ([]string, err
 }
 
 // TopicCLIArgsFile is TopicCLIArgs with valuesFile the path --values-file
-// names in file mode.
+// (--aliases-file for an alias operation) names in file mode.
 func TopicCLIArgsFile(stateDir string, req TopicRequest, asJSON bool, valuesFile string) ([]string, error) {
 	op, err := TopicOperationFor(req.Op)
 	if err != nil {
@@ -430,17 +487,21 @@ func TopicCLIArgsFile(stateDir string, req TopicRequest, asJSON bool, valuesFile
 				positionals = append(positionals, v.(string))
 			}
 			continue
-		case TopicParamValues:
+		case TopicParamValues, TopicParamAliases:
 			if req.Key == nil {
-				return nil, errors.New("testkit: Topic CLI request has values but no key: the key is the first positional")
+				return nil, errors.New("testkit: Topic CLI request has items but no key: the key is the first positional")
 			}
-			positionals = append(positionals, req.Values...)
-			switch req.Input.Mode {
+			lead, in := req.Values, req.Input
+			if p.MCP == TopicParamAliases {
+				lead, in = req.Aliases, req.AliasInput
+			}
+			positionals = append(positionals, lead...)
+			switch in.Mode {
 			case TopicInputArgs:
-				positionals = append(positionals, req.Input.Items...)
+				positionals = append(positionals, in.Items...)
 			case TopicInputFile:
 				if valuesFile == "" {
-					return nil, errors.New("testkit: Topic CLI request reads a values file but names none")
+					return nil, errors.New("testkit: Topic CLI request reads an input file but names none")
 				}
 				flags = append(flags, p.CLI, valuesFile)
 			case TopicInputStdin:
@@ -473,10 +534,11 @@ func TopicCLIArgsFile(stateDir string, req TopicRequest, asJSON bool, valuesFile
 // TopicInputContent is the bytes a file or standard input carries for req:
 // Raw, or Items separated by U+0000 with no trailing U+0000.
 func TopicInputContent(req TopicRequest) []byte {
-	if req.Input.Raw != nil {
-		return req.Input.Raw
+	in := topicInputOf(req)
+	if in.Raw != nil {
+		return in.Raw
 	}
-	return []byte(strings.Join(req.Input.Items, "\x00"))
+	return []byte(strings.Join(in.Items, "\x00"))
 }
 
 // TopicResult is what one surface returned for one Topic request.
@@ -496,6 +558,11 @@ type TopicResult struct {
 
 	// Add is the decoded add result, on success.
 	Add *core.TopicAddResult
+
+	// AliasAdd and AliasRemove are the decoded alias add and alias remove
+	// results, on success.
+	AliasAdd    *core.TopicAliasAddResult
+	AliasRemove *core.TopicAliasRemoveResult
 
 	// Remove and Delete are the decoded remove and delete results, on success.
 	Remove *core.TopicRemoveResult
@@ -555,6 +622,18 @@ func decodeTopicOutput(res *TopicResult) error {
 			return err
 		}
 		res.Remove = &r
+	case TopicOpAliasAdd:
+		var a core.TopicAliasAddResult
+		if err := decodeTopicStrict(res, &a); err != nil {
+			return err
+		}
+		res.AliasAdd = &a
+	case TopicOpAliasRemove:
+		var a core.TopicAliasRemoveResult
+		if err := decodeTopicStrict(res, &a); err != nil {
+			return err
+		}
+		res.AliasRemove = &a
 	case TopicOpDelete:
 		var d core.TopicDeleteResult
 		if err := decodeTopicStrict(res, &d); err != nil {
@@ -810,7 +889,7 @@ func RunCLITopicTable(ctx context.Context, h *ServeHarness, req TopicRequest, ca
 func runCLITopicOutcome(ctx context.Context, h *ServeHarness, req TopicRequest, caller SurfaceCaller, asJSON bool) (CLIOutcome, error) {
 	var path string
 	var stdin []byte
-	switch req.Input.Mode {
+	switch topicInputOf(req).Mode {
 	case TopicInputFile:
 		dir, err := os.MkdirTemp("", "topic-values-*")
 		if err != nil {
@@ -875,7 +954,7 @@ func ParseTopicUsageTable(out string) (core.TopicUsageResult, error) {
 // topicMCPArgs maps req onto the tool's arguments: every set parameter
 // under its MCP name, so tests drive the real validation.
 func topicMCPArgs(req TopicRequest) (map[string]any, error) {
-	if req.Input.Raw != nil {
+	if req.Input.Raw != nil || req.AliasInput.Raw != nil {
 		return nil, errors.New("testkit: Topic request carries raw file content, which only the CLI reads")
 	}
 	args := map[string]any{}

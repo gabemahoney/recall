@@ -1307,8 +1307,9 @@ they take no decision and read through the unrestricted zero value:
   `ClassifyTopicCallerStateDir`, through `store.GetPoster` or
   `store.WithReadOnlyRecords`) and the Topic usage read (`TopicUsage` /
   `TopicUsageStateDir` → `store.Store.TopicUsage` /
-  `store.ReadTopicUsage`) and the Topic writes (`TopicAdd`, `TopicRemove`
-  and `TopicDelete`, each with its `...StateDir` form) and the Topic reads
+  `store.ReadTopicUsage`) and the Topic writes (`TopicAdd`, `TopicRemove`,
+  `TopicDelete`, `TopicAliasAdd` and `TopicAliasRemove`, each with its
+  `...StateDir` form) and the Topic reads
   (`TopicGet`, `TopicList`, `TopicOwners` and `TopicSearch`, each with its
   `...StateDir` form), which touch only poster records and Topic tables,
   never messages. Topic search runs its own lexical read over the owner's

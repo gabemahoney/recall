@@ -111,7 +111,8 @@ const (
 	TopicOutcomeAlreadyKey = "already_key"
 	// TopicOutcomeNotAKey: the listed key was not a key of the Topic (an
 	// unknown key, a key of another Topic, or a repeat of an earlier
-	// position), or the Topic was not found.
+	// position). It is never returned when the Topic was not found: the
+	// outcomes are then empty.
 	TopicOutcomeNotAKey = "not_a_key"
 )
 

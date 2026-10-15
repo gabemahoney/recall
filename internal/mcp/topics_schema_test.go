@@ -49,7 +49,7 @@ const topicSecretValue = "VALUE-NOT-TO-BE-ECHOED"
 // callToolRawArgs calls name over session with the exact argument bytes.
 func callToolRawArgs(t *testing.T, session *sdk.ClientSession, name string, args json.RawMessage) *sdk.CallToolResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
@@ -325,19 +325,23 @@ func startTopicHTTP(t *testing.T, rec *enforcementDeps, header string) *sdk.Clie
 	case err := <-done:
 		cancel()
 		t.Fatalf("Start returned before readiness: %v", err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		cancel()
 		t.Fatalf("MCP surface not ready")
 	}
 	t.Cleanup(func() {
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Minute)
 		defer shutdownCancel()
 		_ = srv.Shutdown(shutdownCtx)
 		cancel()
-		<-done
+		select {
+		case <-done:
+		case <-shutdownCtx.Done():
+			t.Error("MCP surface did not stop before the shutdown deadline")
+		}
 	})
 	client := sdk.NewClient(&sdk.Implementation{Name: "topics-schema-test", Version: "v0.0.1"}, nil)
-	connectCtx, connectCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	connectCtx, connectCancel := context.WithTimeout(context.Background(), time.Minute)
 	defer connectCancel()
 	session, err := client.Connect(connectCtx, &sdk.StreamableClientTransport{
 		Endpoint:             "http://" + srv.Addr() + "/",

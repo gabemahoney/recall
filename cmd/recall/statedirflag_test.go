@@ -167,6 +167,8 @@ func commandsSDF(port int) []commandSDF {
 		{name: "topic list", args: testkit.TopicCommand(testkit.TopicOpList)},
 		{name: "topic owners", args: testkit.TopicCommand(testkit.TopicOpOwners)},
 		{name: "topic search", args: testkit.TopicCommand(testkit.TopicOpSearch)},
+		{name: "topic alias-add", args: testkit.TopicCommand(testkit.TopicOpAliasAdd)},
+		{name: "topic alias-remove", args: testkit.TopicCommand(testkit.TopicOpAliasRemove)},
 	}
 }
 

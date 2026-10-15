@@ -97,8 +97,7 @@ package testkit
 // differs once bot B's data is there fails the comparison. A search step's
 // WantHits are the rows the pages deliver together, in order, as
 // TopicSearchHit (a within-Topic step's rows carry no display key, so its
-// hits carry none). The acceptance isolation test, whose surfaces have no
-// search yet, keeps running TopicIsolationBotACoreScript.
+// hits carry none).
 //
 // # The alias script (alias add and alias remove, Epic 4)
 //
@@ -114,9 +113,8 @@ package testkit
 // script with its own aliases written before its last step: the same aliases
 // on the same Topics' counterparts, and the key bot A will add as an alias.
 // A cross-owner key conflict check, key fold, key index or usage count makes a
-// response differ. The surfaces have no alias add or remove yet, so the
-// acceptance isolation test keeps running TopicIsolationBotACoreSearchScript;
-// the in-process test runs this script.
+// response differ. The acceptance isolation test runs this script on both
+// surfaces, as does the in-process test.
 //
 // Values are the placeholders of topic_add_fixture.go, never a real person's
 // text (REQ-0).
@@ -530,8 +528,8 @@ func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
 		{Name: "status owner block after the alias adds", Op: TopicIsolationStatusOwner,
 			WantTopicsStatus: isoAliasStatus(aliasBytes)},
 		{Name: "alias add refused at the storage cap: the usage it reports is bot A's alone", Op: TopicIsolationAliasAdd, Key: companion,
-			Aliases: []string{isoKeyBefore}, Caps: isoCaps(TopicsConfigKeyMaxStorageBytes, 0),
-			WantRefusal: core.TopicCapStorageError(isoAliasStatus(aliasBytes).BytesUsed, 0)},
+			Aliases: []string{isoKeyBefore}, Caps: isoCaps(TopicsConfigKeyMaxStorageBytes, topicAliasTinyStorage),
+			WantRefusal: core.TopicCapStorageError(isoAliasStatus(aliasBytes).BytesUsed, topicAliasTinyStorage)},
 		{Name: "alias remove: the display key and a key only bot B's Topic holds", Op: TopicIsolationAliasRemove, Key: TopicAliasWombat,
 			Aliases: []string{companion, isoKeyBefore}, WantFound: true,
 			WantOutcomes: []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey}},

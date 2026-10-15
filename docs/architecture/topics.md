@@ -361,8 +361,9 @@ constant, never retyped. Examples use placeholders only.
 ## 7. The CLI binding
 
 `recall topic` is a command group with the subcommands `add`, `remove`,
-`delete`, `get`, `search`, `list`, `usage` and `owners`, in that order (the
-unknown-subcommand text's), and each later operation joins at its place in it. The binding (`cmd/recall/topic.go`)
+`delete`, `get`, `search`, `list`, `usage`, `alias-add`, `alias-remove` and
+`owners`, in that order (the unknown-subcommand text's). The binding
+(`cmd/recall/topic.go`)
 parses, calls core's state-directory forms and renders. It checks no
 identity, emptiness or well-formedness: every rule from tier 2 down is
 core's, so the CLI and MCP texts cannot differ. `recall topic` alone
@@ -382,11 +383,12 @@ error:
 6. core's tiers 3 to 5 and the operation (§1 to §3);
 7. render.
 
-`recall topic add` and `recall topic remove` read their `--values-file`
-between steps 3 and 4 (below); `delete` has no such step.
+`recall topic add` and `recall topic remove` read their `--values-file`, and
+`alias-add` and `alias-remove` their `--aliases-file`, between steps 3 and 4
+(below); `delete` has no such step.
 So with several faults at once the caller sees the earliest: a parse
 error, then an invalid `topics.yaml`, then an invalid `RECALL_QUERY_LOG`,
-then an unreadable `--values-file`, then a database that cannot be read,
+then an unreadable input file, then a database that cannot be read,
 then the caller-identity and targeting refusals. A refusal at any step leaves the state directory
 unchanged: the enforcement latch stays unset and no database is created
 (opening an existing one read-only may leave empty `-shm`/`-wal` files).
@@ -453,6 +455,13 @@ text. Positions are
 0-based over that combined list. Core's accumulator, not the binding,
 computes every value fact, so the CLI and MCP agree on the same bytes.
 
+`alias-add` and `alias-remove` use the same reader with `--aliases-file` and
+`core.NewTopicAliasInput`, the accumulator's alias mode. It computes the key
+pipeline facts (§12) as the bytes arrive; the bindings never trim, repair or
+fold them. All the streaming, splitting and error-order rules below apply,
+with the alias command and its file flag in the unreadable-file text. The
+caller-facing input contract is [Topic input](../reference/surfaces.md#topic-input).
+
 - **Streaming.** The file is read in fixed-size chunks and handed to the
   accumulator as it goes; the binding never holds the whole input, and the
   accumulator retains nothing past the per-call limit, so memory does not
@@ -470,9 +479,10 @@ computes every value fact, so the CLI and MCP agree on the same bytes.
   `RECALL_QUERY_LOG` and before tier 2, so a run with no readable input never
   reaches the database. It carries no rejection class and writes no
   invocation-log row, like every error from step 1 on.
-- **No signal handling.** The command installs no handler: an add or a
-  staged remove killed mid-way leaves its lease to expire (§9). A killed
-  remove leaves every value live.
+- **No signal handling.** The command installs no handler: a staged add,
+  remove or alias add killed mid-way leaves its lease to expire (§9). A killed
+  remove leaves every value live, and a killed alias add leaves every key as
+  it was.
 
 `recall topic delete <key>` takes the key alone (one positional at most, so a
 second is `topic delete: too many arguments`), reads no input and has no step
@@ -566,7 +576,8 @@ beside the unknown-name rule it runs ahead of.
 the one for an add, `recall_topic_remove` and `recall_topic_delete` the ones
 for the two removing writes, and `recall_topic_get`, `recall_topic_search`,
 `recall_topic_list` and `recall_topic_owners` the ones for the four paged
-reads. The binding
+reads. `recall_topic_alias_add` and `recall_topic_alias_remove` bind the two
+key-changing writes. The binding
 (`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
 the caller from the request header, calls the closure and renders. Like
 the CLI binding it checks no identity, emptiness or well-formedness:
@@ -577,7 +588,8 @@ every rule from tier 2 down is core's.
 The tool is registered through the canonical tool list (`toolNames`), the
 one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
 is appended after the message and poster tools, in operation order (usage,
-add, remove, delete, get, list, owners, search), which makes sixteen tools in all. Its description is
+add, remove, delete, get, list, owners, search, alias add, alias remove), which
+makes eighteen tools in all. Its description is
 core's usage description (§6), byte for byte, and its input schema is
 hand-written: an object with `additionalProperties: false` and the string
 properties `owner` and `intent`, types only (no required, enum, length or
@@ -585,7 +597,9 @@ format), in documented order. `recall_topic_add`'s description is core's add des
 has `key` (string), `values` (array of strings), `owner` and `intent`
 (strings), in documented order and types only. `recall_topic_remove` has
 add's schema (the same constant) and `recall_topic_delete` has `key`, `owner`
-and `intent`. `recall_topic_get` has `key`
+and `intent`. Both alias tools share `topicAliasInputSchema`: `key` (string),
+`aliases` (array of strings), `owner` and `intent` (strings), in documented
+order, types only. `recall_topic_get` has `key`
 (string), `k` and `max_total` (integers), `cursor`, `owner` and `intent`
 (strings); `recall_topic_list` and `recall_topic_owners` have the same without
 `key`. `recall_topic_search` (`topicSearchInputSchema`) has `text`, `key`
@@ -596,7 +610,8 @@ no `enum` on `mode`. Its `text`, `key`, `mode` and `cursor` are decoded raw like
 every string argument. Each description is core's, byte for byte (the `Topic*Description`
 helpers), the one the CLI's long help shows. The closures
 (`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicRemove`, `Deps.TopicDelete`,
-`Deps.TopicGet`, `Deps.TopicSearch`, `Deps.TopicList`, `Deps.TopicOwners`) are required like every other closure,
+`Deps.TopicGet`, `Deps.TopicSearch`, `Deps.TopicList`, `Deps.TopicOwners`,
+`Deps.TopicAliasAdd`, `Deps.TopicAliasRemove`) are required like every other closure,
 so an assembler that omits one fails at construction. The handler runs behind the same panic guard as every tool.
 
 A call runs in this order: the schema check, the raw decode, the caller
@@ -609,11 +624,13 @@ Every string argument is decoded from the raw argument bytes by a scanner
 in `topics.go`, without repair: invalid UTF-8 inside a string reaches core
 as received, an unpaired surrogate escape becomes its three generalized
 UTF-8 bytes, a valid surrogate pair and every other escape decode as
-usual, and U+FFFD is never introduced. An array of strings, `values`, is decoded the
-same way, element by element, in order: each element is exact bytes, and an
+usual, and U+FFFD is never introduced. Arrays of strings, `values` and
+`aliases`, are decoded the same way, element by element, in order: each
+element is exact bytes, and an
 element that is not a string is the wrong type, so no element is dropped or
-coerced (remove's `values` decode the same way). The elements feed the same accumulator the CLI feeds, so positions,
-the per-call limit and every value rule are core's. A property is supplied whenever it
+coerced. The elements feed the same accumulator mode the CLI feeds (alias
+mode for `aliases`), so positions, the per-call limit and every value or key
+rule are core's. A property is supplied whenever it
 is present, the empty string included; absent, empty or `null` arguments
 are the empty object.
 
@@ -682,12 +699,14 @@ go-sdk runs a tool call on a context detached from the HTTP request, so a
 dropped POST would not cancel it, and serve has no event store to resume a
 result written to a request that has ended. For the Topic write tools
 (`topicWriteToolNames` in `internal/mcp/requestend.go`, today
-`recall_topic_add`, `recall_topic_remove` and `recall_topic_delete`) serve therefore ties the call's context to the POST's
-own: the moment the request ends before the result is written, the call is
-cancelled and a staged write (an add or a remove) abandons its stage and
-releases its lease (§9). A delete is one transaction and holds no lease; it
-is in the same set, so its context is tied the same way, but there is no stage
-to abandon.
+`recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`,
+`recall_topic_alias_add` and `recall_topic_alias_remove`) serve therefore ties
+the call's context to the POST's own: the moment the request ends before the
+result is written, the call is
+cancelled and a staged write (an add, remove or alias add) abandons its stage
+and releases its lease (§9). Delete and alias remove are one transaction and
+hold no lease; they are in the same set, so their contexts are tied the same
+way, but there is no stage to abandon.
 The mechanism has two halves. `trackRequestEnd` wraps serve's HTTP handler:
 it first deletes any `X-Recall-Request-End` header the client sent, then for
 a POST sets it to a fresh random token and records the request context under
@@ -706,8 +725,8 @@ retries it.
 The `recall mcp-stdio` bridge cancels its forwarded call when its client
 closes stdin, and a killed bridge drops its HTTP connection, which this tie
 notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`: add,
-remove or delete) after
-serve dies mid-call: the earlier attempt may or may not have taken effect, so
+remove, delete, alias add or alias remove) after serve dies mid-call: the
+earlier attempt may or may not have taken effect, so
 its caller gets the bridge's unavailable tool error. Reads, the four paged
 Topic reads (search included) keep the one retry: repeating a read is safe, and a
 cursor is stateless, so the retried page is the same page.
@@ -1281,6 +1300,33 @@ its sleep seam, which a test replaces beside the clock.
 
 ## 16. How it is verified
 
+Alias add and alias remove join the shared acceptance tables below: identity,
+parity, caps, bulk, admin, keys and values, pagination, isolation and the
+never-exposed sweep. Their rows cover owner targeting and refusals, exact
+storage deltas and lowered caps, file and standard-input forms, unrepaired
+bytes, durability and separation from message search. Pagination checks a get
+chain after its starting key is removed and reused, and list chains after a
+display-key promotion. Bulk checks staged alias adds under a held lease,
+reads seeing only published keys, another owner's writes proceeding, killed
+or disconnected calls and lease release. Alias rows also join the CLI and MCP
+rejection tests, tool-list and dependency checks, panic recovery and Topic
+write request-end and bridge-retry tables.
+
+- **`cmd/recall/topic_alias_test.go`**: both bindings' input forms and
+  splitting, streaming past the per-call limit, unreadable-file order, parse
+  texts, table and JSON rendering, shared help and the command inventory.
+- **`internal/mcp/topics_alias_test.go`**: both tools' schemas and descriptions,
+  schema refusal order, unrepaired scalar and array decoding, rendering,
+  required closures and caller-header handling, including the HTTP path.
+- **`test/acceptance/topics_aliases_merge_test.go`**: any key addressing the
+  Topic, folded matching, key order and display-key promotion, the CLI demo,
+  immediate lexical matching, equal aliases under separate owners, and
+  competing alias adds or an add racing an alias add.
+- **`testkit/topicrunner.go`**: both alias operations share the surface
+  runners, with `Aliases` and `AliasInput` and decoded `AliasAdd` and
+  `AliasRemove` results. Fixtures, raw-input builders and held-call collection
+  are documented in the [test writing guide](../guides/test-writing-guide.md#topics).
+
 - **`internal/core/topics_identity_test.go`**: every SR-1.1 deployment
   state against the whole caller roster (`testkit.CallerRosterEntry`'s
   Topic expectation), on both core forms; that message-visibility
@@ -1392,8 +1438,9 @@ its sleep seam, which a test replaces beside the clock.
   accumulator in order, bare rendering with the structured content built from
   core's bytes, a Deps without either closure refused at construction, the
   caller taken from the header and never an argument, and raw bytes surviving
-  the HTTP path. The Topic write set (add, remove, delete: cancelled when the
-  request ends, never retried by the bridge) is held by `requestend_test.go`
+  the HTTP path. The Topic write set (add, remove, delete, alias add and alias
+  remove: cancelled when the request ends, never retried by the bridge) is
+  held by `requestend_test.go`
   and `cmd/recall/mcpstdio_retry_test.go`.
 - **`internal/mcp/topics_read_test.go`**: `recall_topic_get`, `_list` and
   `_owners`: the advertised schemas and descriptions, the integer schema texts
@@ -1435,7 +1482,7 @@ its sleep seam, which a test replaces beside the clock.
   flag-before-positionals order); the remove and delete rows (refusals at
   tiers 3 to 5 with one text on both surfaces, nothing changed, and the raw key
   and value bytes of MCP matching the CLI over Streamable HTTP and the bridge);
-  the sixteen-tool list; and the read rows (get found, missing and a
+  the eighteen-tool list; and the read rows (get found, missing and a
   middle page, search, list, owners, each with an `intent`, and an unreadable
   database).
 - **`test/acceptance/topics_search_test.go`**: search over the real binaries

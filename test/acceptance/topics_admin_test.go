@@ -834,3 +834,196 @@ func TestTopicAdmin_SearchNoCallEchoesItsTarget(t *testing.T) {
 		}
 	}
 }
+
+// Alias rows (Epic 10, Task t2.f43.fz.mb; AD-2, AD-4, AD-6).
+//
+//   - TestTopicAdmin_AliasesActOnTheTargetOnly (AD-2): an admin alias add or
+//     alias remove with `owner` naming bot A changes bot A's Topic alone (bot
+//     B holds the same key and is unchanged), counts against bot A's storage
+//     cap and its key-size cap, and gives, step for step, exactly the result
+//     or error bot A's own identical call gives on a twin deployment.
+//   - TestTopicAdmin_AliasesNeedAnOwner (AD-4): an admin alias add or remove
+//     naming no owner or a malformed one is refused with the owner text, after
+//     the key's and the aliases' own tier-5 texts, and changes nothing.
+//   - TestTopicAdmin_AliasCallsNeverEchoTheirTarget (AD-6): no alias add or
+//     alias remove naming a target leaves its text in an output, an error, a
+//     query_log row or an invocation_log row.
+
+func TestTopicAdmin_AliasesActOnTheTargetOnly(t *testing.T) {
+	t.Parallel()
+	for _, surface := range topicAdminSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			sc := testkit.TopicAliasStorageScenario()
+			kc := testkit.TopicAliasKeyCapScenario()
+			base := int64(len(sc.Key) + len(sc.Value))
+			held, smaller := int64(len(sc.Held)), int64(len(sc.Smaller))
+			caps := kc.Caps.With(testkit.TopicsConfigKeyMaxStorageBytes, base+held)
+			cfg := testkit.TopicsConfigOfCaps(caps)
+			botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+			botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+			missing := topicAddKey(t)
+
+			d := startTopicAdminDeployment(t, surface, cfg)
+			tg := matrixTopicTarget(d)
+			tg.caps = caps
+			admin := d.Admin()
+			twin := startTopicAdminDeployment(t, surface, cfg)
+			ttg := matrixTopicTarget(twin)
+			ttg.caps = caps
+
+			// Bot B holds the same key and must be left alone by every step.
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(sc.Key, sc.Value), botB, true, testkit.TopicAddedOutcomes(1))
+			bFigures := topicUsageAfter(caps, []string{sc.Key, sc.Value})
+			tg.usage(t, ctx, topicUsageReq(), botB, bFigures)
+			aliased := func(op testkit.TopicOp, key string, items ...string) testkit.TopicRequest {
+				return testkit.TopicAliasReq(op, key, items...)
+			}
+			add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+			usageWith := func(aliasBytes int64) *core.TopicUsageResult {
+				u := topicUsageAfter(caps, []string{sc.Key, sc.Value})
+				u.BytesUsed += aliasBytes
+				return &u
+			}
+
+			steps := []struct {
+				name string
+				req  testkit.TopicRequest
+				// err is the refusal; else the result is found, outcomes.
+				err      *core.TopicError
+				found    bool
+				outcomes []string
+				// a, when set, is bot A's usage after the step.
+				a *core.TopicUsageResult
+			}{
+				{name: "create", req: topicAddReq(sc.Key, sc.Value), found: true, a: usageWith(0)},
+				{name: "alias add", req: aliased(add, sc.Key, sc.Held), found: true, outcomes: []string{core.TopicOutcomeAdded}, a: usageWith(held)},
+				{name: "alias add at the storage cap", req: aliased(add, sc.Key, sc.Refused), err: core.TopicCapStorageError(base+held, caps.MaxStorageBytes), a: usageWith(held)},
+				{name: "alias add over the key cap", req: aliased(add, sc.Key, kc.Over), err: core.TopicAliasTooLargeError(0, kc.OverSize, kc.Cap), a: usageWith(held)},
+				{name: "alias add to a missing Topic", req: aliased(add, missing, sc.Smaller), found: false},
+				{name: "alias remove of a missing Topic", req: aliased(remove, missing, sc.Held), found: false},
+				{name: "alias remove of a key and an absent one", req: aliased(remove, sc.Key, sc.Held, sc.Refused), found: true,
+					outcomes: []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey}, a: usageWith(0)},
+				{name: "alias remove of the last key", req: aliased(remove, sc.Key, sc.Key), err: core.ErrTopicAliasesLastKey, a: usageWith(0)},
+				{name: "alias add that fits", req: aliased(add, sc.Key, sc.Smaller), found: true, outcomes: []string{core.TopicOutcomeAdded}, a: usageWith(smaller)},
+				{name: "alias remove", req: aliased(remove, sc.Key, sc.Smaller), found: true, outcomes: []string{core.TopicOutcomeRemoved}, a: usageWith(0)},
+			}
+			for _, st := range steps {
+				asAdmin := tg.on(t, ctx, surface, topicNaming(st.req, testkit.TopicOwnerArg(testkit.TopicUsageBotOne.Owner)), admin)
+				own := ttg.on(t, ctx, surface, st.req, botA)
+				taRequireSameCall(t, st.name, asAdmin, own)
+				switch {
+				case st.err != nil:
+					amRefusedOn(t, st.name, asAdmin, st.err)
+				case st.req.Op == testkit.TopicOpAdd:
+					requireCreated(t, map[string]testkit.TopicResult{surface: asAdmin}, []string{sc.Value})
+				default:
+					amWant(t, st.name, asAdmin, st.found, st.outcomes...)
+				}
+				if st.a != nil {
+					tg.usage(t, ctx, topicUsageReq(), botA, *st.a)
+					tg.usage(t, ctx, topicOwnerReq(testkit.TopicUsageBotOne.Owner), admin, *st.a)
+				}
+				tg.usage(t, ctx, topicUsageReq(), botB, bFigures)
+			}
+			// Bot B's Topic gained and lost no key.
+			got := tg.on(t, ctx, surface, kvGetReq(sc.Key), botB)
+			if got.Rejected() || got.Get == nil || !got.Get.Found || len(got.Get.Aliases) != 0 || got.Get.DisplayKey != sc.Key {
+				t.Errorf("bot B's Topic: rejected %v (%q), get %+v; want it found with no alias", got.Rejected(), got.ErrorText, got.Get)
+			}
+		})
+	}
+}
+
+func TestTopicAdmin_AliasesNeedAnOwner(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
+	tg := matrixTopicTarget(d)
+	admin := d.Admin()
+	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+	key := topicAddKey(t)
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, testkit.TopicAddValueFirst), botA, true, testkit.TopicAddedOutcomes(1))
+	before := tg.snapshot(t, ctx, testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner)
+	aliases := []string{testkit.TopicAliasWombat}
+	for _, op := range []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
+		t.Run(string(op), func(t *testing.T) {
+			// A missing owner is refused at tier 4, before the aliases; a malformed
+			// one at tier 5, after them, so a call with no alias at all gets the
+			// aliases' text first.
+			tg.refusal(t, ctx, testkit.TopicAliasReq(op, key, aliases...), admin, core.TopicTextOwnerRequired)
+			tg.refusal(t, ctx, topicNaming(testkit.TopicAliasReq(op, key, aliases...), testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)), admin, core.TopicTextOwnerMalformed)
+			tg.refusal(t, ctx, testkit.TopicAliasReq(op, key), admin, core.TopicTextOwnerRequired)
+			tg.refusal(t, ctx, topicNaming(testkit.TopicAliasReq(op, key), testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)), admin, core.TopicTextAliasesNoneGiven)
+			tg.requireUnchanged(t, ctx, string(op), before)
+			// The same call naming a well-formed owner runs, on the owner's own
+			// (absent) Topic.
+			for surface, r := range tg.results(t, ctx, topicNaming(testkit.TopicAliasReq(op, key, aliases...), testkit.TopicOwnerArg(topicFreshOwner(t))), admin) {
+				amWant(t, surface+" naming a fresh owner", r, false)
+			}
+		})
+	}
+}
+
+func TestTopicAdmin_AliasCallsNeverEchoTheirTarget(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true})
+	tg := matrixTopicTarget(d)
+	admin := d.Admin()
+	bot := d.Caller(testkit.RosterBotFresh)
+	targets := []string{topicFreshOwner(t), testkit.CallerMalformedPosterID}
+	invBefore := invocationRows(t, ctx, d.StateDir)
+	aliases := []string{testkit.TopicAliasWombat, testkit.TopicAliasPlatypus}
+
+	for _, surface := range tg.names {
+		key := topicAddKey(t)
+		for _, target := range targets {
+			named := func(req testkit.TopicRequest) testkit.TopicRequest {
+				return topicNaming(req, testkit.TopicOwnerArg(target))
+			}
+			reqs := []testkit.TopicRequest{
+				topicAddOwnerReq(key, target, testkit.TopicAddValueFirst),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, aliases...)),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, aliases...)),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key)),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, "")),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, aliases[0], aliases[1])),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, aliases[0])),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, key)),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key)),
+				named(testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, "")),
+			}
+			for _, req := range reqs {
+				// Another caller naming the target is refused, and says nothing of it.
+				for _, c := range []testkit.SurfaceCaller{admin, bot} {
+					taRequireNoEcho(t, target, map[string]testkit.TopicResult{surface: tg.on(t, ctx, surface, req, c)})
+				}
+			}
+		}
+	}
+	rows, err := testkit.ReadInvocationLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("read invocation_log: %v", err)
+	}
+	if len(rows) != invBefore {
+		t.Errorf("invocation_log rows %d; want the %d before the calls", len(rows), invBefore)
+	}
+	log, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	if err != nil {
+		t.Fatalf("read query_log: %v", err)
+	}
+	for _, target := range targets {
+		for _, row := range rows {
+			if strings.Contains(fmt.Sprintf("%+v", row), target) {
+				t.Errorf("an invocation_log row holds the target %q: %+v", target, row)
+			}
+		}
+		for _, row := range log {
+			if strings.Contains(fmt.Sprintf("%+v", row), target) {
+				t.Errorf("a query_log row holds the target %q: %+v", target, row)
+			}
+		}
+	}
+}

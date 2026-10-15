@@ -1042,7 +1042,11 @@ repeat them.
   absent parameter apart from an explicit empty one). `TopicOperations` has a
   row for each of `remove` and `delete` (`TopicOpRemove` and `TopicOpDelete`,
   with remove's `values` and delete's key alone), and `TopicResult` decodes a
-  success into `Remove` or `Delete`. `RunCLITopic` runs
+  success into `Remove` or `Delete`. The alias rows are `TopicOpAliasAdd` and
+  `TopicOpAliasRemove`: `TopicRequest.Aliases` holds the arguments and
+  `AliasInput` the file or standard-input items (`--aliases-file`), using the
+  same `TopicInput` modes as values. Success decodes into `TopicResult.AliasAdd`
+  or `AliasRemove`. `RunCLITopic` runs
   the real binary with `--json`, `RunMCPTopic` calls the tool over serve's
   Streamable HTTP, and `RunTopic` runs one request on both. A refusal is a
   `TopicResult`, not a Go error. `CheckTopicEquivalence` compares the
@@ -1367,7 +1371,13 @@ repeat them.
   (`TopicAliasBoundScenario`), the per-call limit lists
   (`TopicAliasCallLimitCases`) and the CE-23 refusal pairs (`TopicAliasPairs`)
   are documented where they are declared; take sizes from them, never a
-  literal. The isolation alias scripts are `TopicIsolationBotACoreAliasScript`
+  literal. `testkit/topic_alias_caps_fixture.go` holds the cap and concurrent
+  write scenarios, invalid alias texts and raw-byte builder
+  `TopicRawArgsAliasBytes`; `TopicRawArgsAlias` in `topic_raw_args.go` builds
+  exact escaped payloads for `RunMCPTopicRaw`. A held CLI write's
+  `TopicCLIProc.Result` (`topic_bulk_alias.go`) collects and decodes its result
+  after the hold is released. The isolation alias scripts are
+  `TopicIsolationBotACoreAliasScript`
   and `TopicIsolationBotBAliasScript` in `testkit/topic_isolation_script.go`.
 - **Staged alias add inputs are named counts from the same alias fixtures.** An
   alias add naming `TopicInlineAliasKeys` distinct keys is one visible commit and
@@ -1401,6 +1411,10 @@ repeat them.
   caps, keys-and-values, bulk and isolation tests as well, and its own
   acceptance file, `topics_search_test.go`; the list is in
   [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
+  Alias add and alias remove join these tables and the caps, bulk, admin,
+  keys-and-values, pagination and isolation tables; their operation-specific
+  cases live in `topics_aliases_merge_test.go`. The same architecture inventory
+  records their binding tests and the cross-cutting coverage.
 
 ## Running
 

@@ -82,6 +82,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/topickey"
 )
 
 // callRawRecording drives one tool call through a fresh recording in-process
@@ -592,20 +593,24 @@ type boundaryDeps struct {
 	topicList           TopicListFunc
 	topicOwners         TopicOwnersFunc
 	topicSearch         TopicSearchFunc
+	topicAliasAdd       TopicAliasAddFunc
+	topicAliasRemove    TopicAliasRemoveFunc
 
-	topicGetCalls     int
-	topicListCalls    int
-	topicOwnersCalls  int
-	topicSearchCalls  int
-	topicUsageCalls   int
-	topicAddCalls     int
-	topicRemoveCalls  int
-	topicDeleteCalls  int
-	queryCalls        int
-	annotateCalls     int
-	posterListCalls   int
-	posterGetCalls    int
-	posterLookupCalls int
+	topicAliasAddCalls    int
+	topicAliasRemoveCalls int
+	topicGetCalls         int
+	topicListCalls        int
+	topicOwnersCalls      int
+	topicSearchCalls      int
+	topicUsageCalls       int
+	topicAddCalls         int
+	topicRemoveCalls      int
+	topicDeleteCalls      int
+	queryCalls            int
+	annotateCalls         int
+	posterListCalls       int
+	posterGetCalls        int
+	posterLookupCalls     int
 
 	posterConversationsCalls int
 	conversationMembersCalls int
@@ -698,6 +703,20 @@ func (d *boundaryDeps) deps() Deps {
 				return d.topicSearch(ctx, req)
 			}
 			return core.TopicSearchResult{}, nil
+		},
+		TopicAliasAdd: func(ctx context.Context, req core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+			d.topicAliasAddCalls++
+			if d.topicAliasAdd != nil {
+				return d.topicAliasAdd(ctx, req)
+			}
+			return core.TopicAliasAddResult{}, nil
+		},
+		TopicAliasRemove: func(ctx context.Context, req core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+			d.topicAliasRemoveCalls++
+			if d.topicAliasRemove != nil {
+				return d.topicAliasRemove(ctx, req)
+			}
+			return core.TopicAliasRemoveResult{}, nil
 		},
 		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
@@ -1343,6 +1362,85 @@ func TestMCPHandlerBoundaryRule_TopicReadRefusalsNoRow(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				res, cerr := session.CallTool(ctx, &sdk.CallToolParams{Name: tool.name, Arguments: json.RawMessage(`{"k":3,"intent":"i"}`)})
+				if cerr != nil {
+					t.Fatalf("CallTool transport error: %v", cerr)
+				}
+				if !res.IsError || textOfResult(res) != r.want {
+					t.Fatalf("IsError=%v text %q; want the bare %q", res.IsError, textOfResult(res), r.want)
+				}
+				if n := tool.calls(d); n != 1 {
+					t.Fatalf("closure ran %d times; want 1", n)
+				}
+				if len(d.rejections) != 0 {
+					t.Fatalf("a refusal after the closure recorded %d row(s); want 0: %+v", len(d.rejections), d.rejections)
+				}
+			})
+		}
+	}
+}
+
+// TestMCPHandlerBoundaryRule_TopicAliasRefusalsNoRow: recall_topic_alias_add
+// and recall_topic_alias_remove have no pre-closure raise site, so every
+// refusal they return (tiers 2 to 9, the alias texts at every position and a
+// plain error) comes after the closure ran and writes no row of any class
+// (no mcp_handler row at any tier).
+func TestMCPHandlerBoundaryRule_TopicAliasRefusalsNoRow(t *testing.T) {
+	refusals := []*core.TopicError{
+		core.ErrTopicDatabaseUnavailable,
+		core.ErrTopicCallerIdentityRequired,
+		core.ErrTopicAdminCallerRequired,
+		core.ErrTopicOwnerRequired,
+		core.ErrTopicOwnerMalformed,
+		core.ErrTopicKeyRequired,
+		core.ErrTopicKeyInvalidUTF8,
+		core.ErrTopicAliasesNoneGiven,
+		core.ErrTopicAliasesLastKey,
+		core.TopicAliasError(2, topickey.RuleEmpty),
+		core.TopicAliasesOverCallLimitError(1 << 21),
+		core.TopicAliasTooLargeError(1, 300, 256),
+		core.TopicAliasesBoundError(9000),
+		core.TopicAliasConflictError(3),
+	}
+	tools := []struct {
+		name  string
+		arm   func(d *boundaryDeps, err error)
+		calls func(d *boundaryDeps) int
+	}{
+		{topicAliasAddToolName, func(d *boundaryDeps, err error) {
+			d.topicAliasAdd = func(context.Context, core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+				return core.TopicAliasAddResult{}, err
+			}
+		}, func(d *boundaryDeps) int { return d.topicAliasAddCalls }},
+		{topicAliasRemoveToolName, func(d *boundaryDeps, err error) {
+			d.topicAliasRemove = func(context.Context, core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+				return core.TopicAliasRemoveResult{}, err
+			}
+		}, func(d *boundaryDeps) int { return d.topicAliasRemoveCalls }},
+	}
+	plain := errString("store closed")
+	for _, tool := range tools {
+		cases := []struct {
+			err  error
+			want string
+		}{{plain, core.TopicTextDatabaseUnavailable}}
+		for _, r := range refusals {
+			cases = append(cases, struct {
+				err  error
+				want string
+			}{r, r.Text()})
+		}
+		for _, r := range cases {
+			t.Run(tool.name+"/"+r.want, func(t *testing.T) {
+				d := &boundaryDeps{}
+				tool.arm(d, r.err)
+				session, closeFn, err := NewInProcess(context.Background(), d.deps())
+				if err != nil {
+					t.Fatalf("NewInProcess: %v", err)
+				}
+				t.Cleanup(closeFn)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				res, cerr := session.CallTool(ctx, &sdk.CallToolParams{Name: tool.name, Arguments: json.RawMessage(`{"key":"k","aliases":["a"]}`)})
 				if cerr != nil {
 					t.Fatalf("CallTool transport error: %v", cerr)
 				}

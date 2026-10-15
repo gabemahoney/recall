@@ -1,12 +1,15 @@
 package acceptance
 
 // Scope: Topic isolation over the real binaries (PRD II-7 for add, remove,
-// delete, usage and search, SR-17.6; Epics 6b, 8 and 9): bot A's responses to
-// the shared script (testkit.TopicIsolationBotACoreSearchScript: bot A's adds,
+// delete, usage, search, alias add and alias remove, SR-17.6; Epics 6b, 8, 9
+// and 4): bot A's responses to
+// the shared script (testkit.TopicIsolationBotACoreAliasScript: bot A's adds,
 // reads and status, then removes and deletes of keys and values bot B holds
-// too, then lexical searches whose words bot B's rows hold as well) are byte
+// too, then lexical searches whose words bot B's rows hold as well, then alias
+// adds and removes, the conflict and last-key refusals and reads by an alias,
+// whose aliases bot B holds as keys and aliases of its own Topics) are byte
 // for byte the same whether or not bot B's data
-// (testkit.TopicIsolationBotBScript) was written first.
+// (testkit.TopicIsolationBotBAliasScript) was written first.
 //
 // The script is run, not copied: each step's request is built from the
 // script's data, and each response is checked against what the script states
@@ -149,6 +152,33 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 				}
 			case res.Rejected() || res.Add == nil || res.Add.Created != step.WantCreated || !slices.Equal(res.Add.Outcomes, step.WantOutcomes):
 				t.Errorf("%s: %s: rejected %v (%q), add %+v; want created %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Add, step.WantCreated, step.WantOutcomes)
+			}
+		case testkit.TopicIsolationAliasAdd, testkit.TopicIsolationAliasRemove:
+			op, got := testkit.TopicOpAliasAdd, func(res testkit.TopicResult) (bool, []string, bool) {
+				if res.AliasAdd == nil {
+					return false, nil, false
+				}
+				return res.AliasAdd.Found, res.AliasAdd.Outcomes, true
+			}
+			if step.Op == testkit.TopicIsolationAliasRemove {
+				op, got = testkit.TopicOpAliasRemove, func(res testkit.TopicResult) (bool, []string, bool) {
+					if res.AliasRemove == nil {
+						return false, nil, false
+					}
+					return res.AliasRemove.Found, res.AliasRemove.Outcomes, true
+				}
+			}
+			res = r.run(t, ctx, testkit.TopicAliasReq(op, step.Key, step.Aliases...), c, false)
+			r.settle(t, step)
+			if step.WantRefusal != nil {
+				if !res.Rejected() || res.ErrorText == "" || !strings.HasSuffix(res.ErrorText, step.WantRefusal.Error()) {
+					t.Errorf("%s: %s: rejected %v, text %q; want the refusal %q", r.surface, step.Name, res.Rejected(), res.ErrorText, step.WantRefusal.Error())
+				}
+				break
+			}
+			found, outcomes, ok := got(res)
+			if res.Rejected() || !ok || found != step.WantFound || !slices.Equal(outcomes, step.WantOutcomes) {
+				t.Errorf("%s: %s: rejected %v (%q), found %v, outcomes %v; want found %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, found, outcomes, step.WantFound, step.WantOutcomes)
 			}
 		case testkit.TopicIsolationRemove:
 			res = r.run(t, ctx, topicRemoveReq(step.Key, testkit.TopicItemStrings(step.Items)...), c, false)
@@ -365,7 +395,7 @@ func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.Surfa
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.
 func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	t.Parallel()
-	scriptA, scriptB := testkit.TopicIsolationBotACoreSearchScript(), testkit.TopicIsolationBotBScript()
+	scriptA, scriptB := testkit.TopicIsolationBotACoreAliasScript(), testkit.TopicIsolationBotBAliasScript()
 	surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
 
 	var mu sync.Mutex

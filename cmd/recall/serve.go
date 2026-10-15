@@ -996,6 +996,26 @@ func buildTopicRemoveClosure(rt *serve.Runtime) mcp.TopicRemoveFunc {
 	}
 }
 
+// buildTopicAliasAddClosure and buildTopicAliasRemoveClosure bind the Runtime
+// into the core.TopicAliasAdd and core.TopicAliasRemove closures
+// recall_topic_alias_add and recall_topic_alias_remove consume, on the same
+// footing as buildTopicRemoveClosure: the runtime's store, the start-time
+// deployment and topics.yaml snapshot, and only the database probe; no
+// availability, ingest or embedder gate. The request's context reaches core
+// unchanged, so a client that goes away during a staged alias add abandons its
+// stage.
+func buildTopicAliasAddClosure(rt *serve.Runtime) mcp.TopicAliasAddFunc {
+	return func(ctx context.Context, req core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+		return core.TopicAliasAdd(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
+func buildTopicAliasRemoveClosure(rt *serve.Runtime) mcp.TopicAliasRemoveFunc {
+	return func(ctx context.Context, req core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+		return core.TopicAliasRemove(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
 func buildTopicDeleteClosure(rt *serve.Runtime) mcp.TopicDeleteFunc {
 	return func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
 		return core.TopicDelete(ctx, rt.Store, req, topicReadOptions(rt)...)
@@ -1073,6 +1093,8 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		TopicList:           buildTopicListClosure(rt),
 		TopicOwners:         buildTopicOwnersClosure(rt),
 		TopicSearch:         buildTopicSearchClosure(rt),
+		TopicAliasAdd:       buildTopicAliasAddClosure(rt),
+		TopicAliasRemove:    buildTopicAliasRemoveClosure(rt),
 		RecordRejection:     recordRejection,
 		Diagnostics:         diag,
 	}

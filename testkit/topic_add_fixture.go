@@ -258,6 +258,7 @@ const (
 	topicAddBypassAddValueCap    = 7000
 	topicAddBypassRefusedSize    = 4500
 	topicAddBypassAcceptedSize   = 3000
+	topicAddBypassAliasSize      = 10
 )
 
 // TopicAddBypass is the embedding-bound scenario (PRD CE-16): a Topic is
@@ -290,6 +291,17 @@ type TopicAddBypass struct {
 	// for OverSize.
 	FitSize, OverSize int
 	OverBound         int64
+
+	// The alias part (PRD CE-16): Alias is a key of AliasSize bytes added to
+	// the long Topic after the caps change (it passes AddCaps' key cap). With
+	// it a value of AliasFitSize bytes added through it passes the bound and
+	// one of AliasOverSize bytes fails it, reporting AliasOverBound. Sizes are
+	// computed from core's bound and overhead, never written.
+	Alias          string
+	AliasSize      int
+	AliasFitSize   int
+	AliasOverSize  int
+	AliasOverBound int64
 }
 
 // TopicAddBypassScenario returns the scenario; the reported sizes are
@@ -298,8 +310,12 @@ func TopicAddBypassScenario() TopicAddBypass {
 	const keySize = topicAddBypassKeySize
 	fit := core.TopicEmbeddingBound - keySize - core.TopicEmbeddingOverhead
 	defaults := TopicsConfigDefaults()
+	aliasFit := fit - 1 - topicAddBypassAliasSize
 	return TopicAddBypass{
-		KeySize: keySize, Key: TopicAddKeyOfSize(keySize),
+		Alias: TopicAliasKeysOfSize(1, topicAddBypassAliasSize)[0], AliasSize: topicAddBypassAliasSize,
+		AliasFitSize: aliasFit, AliasOverSize: aliasFit + 1,
+		AliasOverBound: int64(aliasFit + 1 + keySize + 1 + topicAddBypassAliasSize + core.TopicEmbeddingOverhead),
+		KeySize:        keySize, Key: TopicAddKeyOfSize(keySize),
 		FirstSize: topicAddBypassFirstSize,
 		CreateCaps: defaults.
 			With(TopicsConfigKeyMaxKeyBytes, topicAddBypassCreateKeyCap).

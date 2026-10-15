@@ -150,6 +150,10 @@ const (
 
 	// topicValuesFileFlagName is add's --values-file flag.
 	topicValuesFileFlagName = "values-file"
+
+	// topicAliasesFileFlagName is alias-add's and alias-remove's
+	// --aliases-file flag.
+	topicAliasesFileFlagName = "aliases-file"
 )
 
 // topicUnknownFlagClass is the problem class of an undefined flag, worded
@@ -199,6 +203,8 @@ func topicSubcommands(flags *rootFlags, stdout, stderr io.Writer) []*cobra.Comma
 		newTopicSearchCmd(flags, stdout, stderr),
 		newTopicListCmd(flags, stdout, stderr),
 		newTopicUsageCmd(flags, stdout, stderr),
+		newTopicAliasAddCmd(flags, stdout, stderr),
+		newTopicAliasRemoveCmd(flags, stdout, stderr),
 		newTopicOwnersCmd(flags, stdout, stderr),
 	}
 }
@@ -292,6 +298,13 @@ const topicValuesFileUnreadable = "topic add: --values-file: cannot read the inp
 
 // topicRemoveValuesFileUnreadable is the same fixed text for remove.
 const topicRemoveValuesFileUnreadable = "topic remove: --values-file: cannot read the input"
+
+// topicAliasAddFileUnreadable and topicAliasRemoveFileUnreadable are the same
+// fixed text for alias-add and alias-remove: the flag only, never the path.
+const (
+	topicAliasAddFileUnreadable    = "topic alias-add: --aliases-file: cannot read the input"
+	topicAliasRemoveFileUnreadable = "topic alias-remove: --aliases-file: cannot read the input"
+)
 
 // topicValuesChunk is the read size of a streamed values input.
 const topicValuesChunk = 32 * 1024
@@ -524,6 +537,172 @@ func newTopicDeleteCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 		"why the call is made (no effect on the result)")
 	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
 	return cmd
+}
+
+// topicAliasRequest builds an alias command's request: the key (the first
+// positional), then the positionals after it as the items of a fresh
+// alias-mode accumulator.
+func topicAliasRequest(flags *rootFlags, f *pflag.FlagSet, owner, intent string, args []string) (core.TopicRequest, string, bool, *core.TopicValueInput) {
+	tr := core.TopicRequest{
+		Caller:         flags.callerDeclaration(),
+		Owner:          owner,
+		OwnerSupplied:  f.Changed(topicOwnerFlagName),
+		Intent:         intent,
+		IntentSupplied: f.Changed(topicIntentFlagName),
+	}
+	in := core.NewTopicAliasInput()
+	if len(args) == 0 {
+		return tr, "", false, in
+	}
+	for _, a := range args[1:] {
+		in.AddItem([]byte(a))
+	}
+	return tr, args[0], true, in
+}
+
+// newTopicAliasAddCmd registers `recall topic alias-add <key> [<alias>...]`
+// (SR-5.1, SR-14.2). Its input is add's reader and counting, into the
+// accumulator's alias mode, and the call is core's state-directory form.
+//
+// Flag surface (CLI -> MCP recall_topic_alias_add):
+//
+//	<key>            key (the first positional; supplied whenever given)
+//	<alias>...       aliases (the positionals after the key), then the items
+//	                 of --aliases-file, one 0-based list
+//	--aliases-file   aliases (a path, or - for standard input)
+//	--owner          owner (admin only; supplied whenever given)
+//	--intent         intent (supplied whenever given; no effect)
+//	--json           CLI rendering only
+func newTopicAliasAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner       string
+		intent      string
+		aliasesFile string
+		asJSON      bool
+	)
+
+	cmd := &cobra.Command{
+		Use:           "alias-add <key> [<alias>...]",
+		Short:         core.TopicAliasAddShort,
+		Long:          core.TopicAliasAddDescription(),
+		Args:          cobra.ArbitraryArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			f := cmd.Flags()
+			var req core.TopicAliasAddRequest
+			req.TopicRequest, req.Key, req.KeySupplied, req.Aliases = topicAliasRequest(flags, f, owner, intent, args)
+			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+				if !f.Changed(topicAliasesFileFlagName) {
+					return nil
+				}
+				return feedTopicValuesFileAs(req.Aliases, aliasesFile, cmd.InOrStdin(), topicAliasAddFileUnreadable)
+			})
+			if err != nil {
+				return err
+			}
+			res, err := core.TopicAliasAddStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicAliasTable(stdout, res.Found, res.Outcomes)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topic to add aliases to (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.StringVar(&aliasesFile, topicAliasesFileFlagName, "",
+		"read aliases from this file, separated by U+0000 (- for standard input)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
+// newTopicAliasRemoveCmd registers `recall topic alias-remove <key>
+// [<alias>...]` (SR-5.1, SR-14.2). Its flags and input are alias-add's.
+//
+// Flag surface (CLI -> MCP recall_topic_alias_remove): as alias-add's, with
+// the keys to remove as the aliases.
+func newTopicAliasRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner       string
+		intent      string
+		aliasesFile string
+		asJSON      bool
+	)
+
+	cmd := &cobra.Command{
+		Use:           "alias-remove <key> [<alias>...]",
+		Short:         core.TopicAliasRemoveShort,
+		Long:          core.TopicAliasRemoveDescription(),
+		Args:          cobra.ArbitraryArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			f := cmd.Flags()
+			var req core.TopicAliasRemoveRequest
+			req.TopicRequest, req.Key, req.KeySupplied, req.Aliases = topicAliasRequest(flags, f, owner, intent, args)
+			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+				if !f.Changed(topicAliasesFileFlagName) {
+					return nil
+				}
+				return feedTopicValuesFileAs(req.Aliases, aliasesFile, cmd.InOrStdin(), topicAliasRemoveFileUnreadable)
+			})
+			if err != nil {
+				return err
+			}
+			res, err := core.TopicAliasRemoveStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicAliasTable(stdout, res.Found, res.Outcomes)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topic to remove keys from (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.StringVar(&aliasesFile, topicAliasesFileFlagName, "",
+		"read keys from this file, separated by U+0000 (- for standard input)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
+// renderTopicAliasTable writes the alias-add and alias-remove table: the line
+// `found: yes|no`, then columns POSITION and OUTCOME with one row per call
+// position (no rows when the Topic was not found).
+func renderTopicAliasTable(w io.Writer, found bool, outcomes []string) error {
+	if _, err := fmt.Fprintf(w, "found: %s\n", topicYesNo(found)); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "POSITION\tOUTCOME"); err != nil {
+		return err
+	}
+	for i, o := range outcomes {
+		if _, err := fmt.Fprintf(tw, "%d\t%s\n", i, o); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
 }
 
 // feedTopicValuesFile streams the content of path (or stdin when path is

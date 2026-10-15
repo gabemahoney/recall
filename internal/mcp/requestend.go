@@ -54,6 +54,9 @@ var topicWriteToolNames = map[string]bool{
 	topicAddToolName:    true,
 	topicRemoveToolName: true,
 	topicDeleteToolName: true,
+
+	topicAliasAddToolName:    true,
+	topicAliasRemoveToolName: true,
 }
 
 // IsTopicWriteTool reports whether name is a Topic write tool: one whose

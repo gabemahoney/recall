@@ -88,7 +88,17 @@ package acceptance
 //     semantic and hybrid modes, every declaration) and no output, error
 //     text, table or cursor holds it, nor the admin secret, the wrong
 //     secret or any declaration; one tier-1 rejection per surface carries
-//     the query text, and its invocation_log row must not hold it;
+//     the query text, and its invocation_log row must not hold it; then
+//     `topic alias-add` and `topic alias-remove` (SR-13.2, SP-3, AD-6) on both
+//     surfaces: run-time alias texts added and removed by the accepted bot
+//     and by admin naming an owner (the outcomes read back), refusals at
+//     tiers 4, 5 (an empty alias, none given, a malformed owner) and 8 (a
+//     conflict, removing every key), every declaration of the test each
+//     without and with the owner, the tables, and one tier-1 rejection per
+//     surface and operation carrying an alias text whose invocation_log row
+//     must not hold it. Like the Topic add's, this sweep covers every output,
+//     serve's output and argv and the log rows, not the state directory's
+//     files, which hold the aliases as keys while they exist;
 //   - the Slack token (SR-15.2): a served Slack instance pointed at the
 //     fake, started with a wrong-prefix token, then through serve
 //     restarts over the same state and secrets file the token the fake
@@ -1411,6 +1421,236 @@ func driveTopicRemoveDelete(t *testing.T, sw *neverExposedSweep, v neverExposedV
 	return rsw
 }
 
+// driveTopicAlias runs `topic alias-add` and `topic alias-remove` on both
+// surfaces of d and returns the sweep it used, which looks for sw's values and
+// for the calls' own: the run-time alias texts, the malformed-owner text and
+// the admin's target owner. Like driveTopicAdd's, the sweep is for the printed
+// and logged locations, never the state directory's tree, which holds the
+// aliases while they are keys. An alias's text is never echoed: the table, the
+// --json result and the MCP result carry positions and outcome words only, a
+// refusal a position at most, and the alias log rows hold none.
+//
+// Rows, each on both surfaces: the accepted bot adds aliases to a Topic of its
+// own (added, then already_key and duplicate_in_call) and removes them (removed
+// and not_a_key), and admin does both naming an owner, each outcome read back;
+// refusals at tier 4 (a bot's owner, admin without one), tier 5 (an empty
+// alias, none given, a malformed owner), tier 8 (an alias that is another
+// Topic's key, removing every key); no declaration, d's wrong secret and every
+// declaration of v, each without and with the owner; a table for each
+// operation; then one tier-1 rejection per surface and operation carrying an
+// alias text, each writing an invocation_log row that must not hold it.
+func driveTopicAlias(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *testkit.MatrixDeployment) *neverExposedSweep {
+	t.Helper()
+	text := func() testkit.TestSecret { return testkit.NewWrongSecret(t, d.Secrets.AdminSecret) }
+	malformed := text()
+	owner := testkit.NewWeakSecret(t, testkit.WeakSecretPosterID)
+	rsw := &neverExposedSweep{values: append(slices.Clone(sw.values), malformed, owner)}
+	// fresh makes n alias texts, swept from now on.
+	fresh := func(n int) []string {
+		var out []string
+		for range n {
+			a := text()
+			rsw.values = append(rsw.values, a)
+			out = append(out, a.Reveal())
+		}
+		return out
+	}
+	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
+	ctx := membershipStepCtx(t)
+	invBefore := invocationRows(t, ctx, d.StateDir)
+
+	runners := map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
+		testkit.StatusSurfaceCLI: testkit.RunCLITopic,
+		testkit.StatusSurfaceMCP: testkit.RunMCPTopic,
+	}
+	swept := func(where, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller) testkit.TopicResult {
+		t.Helper()
+		r, err := runners[surface](ctx, d.Serve, req, c)
+		if err != nil {
+			rsw.text(t, where+" runner error", err.Error())
+			t.Fatalf("%s: runner failed (its text is swept, not shown)", where)
+		}
+		rsw.bytes(t, where+" output", r.Output)
+		rsw.text(t, where+" error text", r.ErrorText)
+		return r
+	}
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	aliasReq := func(op testkit.TopicOp, key string, owner *string, aliases ...string) testkit.TopicRequest {
+		return topicNaming(testkit.TopicAliasReq(op, key, aliases...), owner)
+	}
+	// outcomes reads back an alias result's found flag and outcomes.
+	outcomes := func(r testkit.TopicResult) (bool, []string, bool) {
+		switch {
+		case r.AliasAdd != nil:
+			return r.AliasAdd.Found, r.AliasAdd.Outcomes, true
+		case r.AliasRemove != nil:
+			return r.AliasRemove.Found, r.AliasRemove.Outcomes, true
+		}
+		return false, nil, false
+	}
+
+	// The accepted calls.
+	for surface := range runners {
+		for _, w := range []struct {
+			name   string
+			caller testkit.SurfaceCaller
+			owner  *string
+		}{
+			{"accepted bot", bot, nil},
+			{"admin naming the owner", admin, testkit.TopicOwnerArg(owner.Reveal())},
+		} {
+			where := surface + " (" + w.name + ")"
+			key := topicAddKey(t)
+			if r := swept(where+" topic add", surface, topicNaming(topicAddReq(key, testkit.TopicAddValueFirst), w.owner), w.caller); r.Rejected() || r.Add == nil {
+				t.Fatalf("%s: seeding the Topic failed (error text swept, not shown)", where)
+			}
+			a := fresh(3)
+			for _, step := range []struct {
+				op      testkit.TopicOp
+				aliases []string
+				want    []string
+			}{
+				{add, []string{a[0], a[1], a[1]}, []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}},
+				{add, []string{a[0], a[2]}, []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAdded}},
+				{remove, []string{a[0], key, a[2], topicAddKey(t)}, []string{core.TopicOutcomeRemoved, core.TopicOutcomeRemoved, core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey}},
+			} {
+				r := swept(where+" topic "+string(step.op), surface, aliasReq(step.op, key, w.owner, step.aliases...), w.caller)
+				found, got, ok := outcomes(r)
+				if r.Rejected() || !ok || !found || !slices.Equal(got, step.want) {
+					t.Errorf("%s: %s: rejected %v, found %v, outcomes %v; want found with %v (error text swept, not shown)", where, step.op, r.Rejected(), found, got, step.want)
+				}
+			}
+		}
+	}
+
+	// The refusals: calls by every caller that cannot make them, and the
+	// tier 4 to 8 refusals of the accepted callers.
+	type refusal struct {
+		name    string
+		caller  testkit.SurfaceCaller
+		owner   *string
+		aliases []string
+		// want is the refusal text, when it is a known one; whole means the
+		// text is the call's own whole error (matched as a suffix).
+		want string
+	}
+	named := testkit.TopicOwnerArg(owner.Reveal())
+	a := fresh(1)
+	refusals := []refusal{
+		{"tier 4: a bot naming the owner", bot, named, a, core.TopicTextAdminCallerRequired},
+		{"tier 4: admin without an owner", admin, nil, a, core.TopicTextOwnerRequired},
+		{"tier 5: an empty alias", bot, nil, []string{a[0], ""}, testkit.TopicAliasRefusalOfRule(1, testkit.TopicKeyRuleEmpty).Error()},
+		{"tier 5: no alias given", bot, nil, []string{}, core.TopicTextAliasesNoneGiven},
+		{"tier 5: a malformed owner", admin, testkit.TopicOwnerArg(malformed.Reveal()), a, core.TopicTextOwnerMalformed},
+		{"no declaration", testkit.SurfaceCaller{}, nil, a, ""},
+		{"deployment's wrong secret", d.WrongSecret(), nil, a, ""},
+		{"deployment's wrong secret naming the owner", d.WrongSecret(), named, a, ""},
+	}
+	for _, c := range neverExposedCallers(v, v.admin, false) {
+		refusals = append(refusals,
+			refusal{c.name, c.caller, nil, a, ""},
+			refusal{c.name + " naming the owner", c.caller, named, a, ""})
+	}
+	for _, c := range refusals {
+		for surface := range runners {
+			for _, op := range []testkit.TopicOp{add, remove} {
+				where := surface + " topic " + string(op) + " (" + c.name + ")"
+				r := swept(where, surface, aliasReq(op, topicAddKey(t), c.owner, c.aliases...), c.caller)
+				switch {
+				case !r.Rejected():
+					t.Errorf("%s: accepted; want a refusal", where)
+				case c.want != "" && !strings.Contains(r.ErrorText, c.want):
+					t.Errorf("%s: refused with a text that is not %q (swept, not shown)", where, c.want)
+				}
+			}
+		}
+	}
+
+	// Tier 8, as the accepted bot: an alias that is another Topic's key, and
+	// removing every key of a Topic.
+	for surface := range runners {
+		where := surface + " (tier 8)"
+		first, second := topicAddKey(t), topicAddKey(t)
+		for _, k := range []string{first, second} {
+			if r := swept(where+" topic add", surface, topicAddReq(k, testkit.TopicAddValueFirst), bot); r.Rejected() {
+				t.Fatalf("%s: seeding a Topic failed (error text swept, not shown)", where)
+			}
+		}
+		extra := fresh(1)
+		for _, c := range []struct {
+			name string
+			req  testkit.TopicRequest
+			want string
+		}{
+			{"an alias that is another Topic's key", aliasReq(add, first, nil, extra[0], second), core.TopicAliasConflictError(1).Error()},
+			{"removing every key", aliasReq(remove, first, nil, first), core.ErrTopicAliasesLastKey.Error()},
+		} {
+			r := swept(where+" "+c.name, surface, c.req, bot)
+			if !r.Rejected() || !strings.Contains(r.ErrorText, c.want) {
+				t.Errorf("%s: %s: rejected %v; want the refusal %q (text swept, not shown)", where, c.name, r.Rejected(), c.want)
+			}
+		}
+	}
+
+	// The tables a person reads, for the accepted bot.
+	for _, op := range []testkit.TopicOp{add, remove} {
+		key := topicAddKey(t)
+		if r := swept("topic add (seeding the "+string(op)+" table)", testkit.StatusSurfaceCLI, topicAddReq(key, testkit.TopicAddValueFirst), bot); r.Rejected() {
+			t.Fatalf("seeding the %s table's Topic failed (error text swept, not shown)", op)
+		}
+		al := fresh(2)
+		if op == remove {
+			if r := swept("topic alias-add (seeding the table)", testkit.StatusSurfaceCLI, aliasReq(add, key, nil, al...), bot); r.Rejected() {
+				t.Fatalf("seeding the alias-remove table's aliases failed (error text swept, not shown)")
+			}
+		}
+		table, err := testkit.RunCLITopicTable(ctx, d.Serve, aliasReq(op, key, nil, al...), bot)
+		if err != nil {
+			rsw.text(t, "topic "+string(op)+" table runner error", err.Error())
+			t.Fatalf("topic %s table runner failed (its text is swept, not shown)", op)
+		}
+		rsw.text(t, "topic "+string(op)+" table stdout", table.Stdout)
+		rsw.text(t, "topic "+string(op)+" table stderr", table.Stderr)
+		if table.ExitCode != 0 {
+			t.Errorf("topic %s table: exit %d; want 0", op, table.ExitCode)
+		}
+	}
+
+	// The tier-1 rejections, each carrying an alias text: a CLI parse error
+	// and an MCP schema error per operation. Each writes an invocation_log row.
+	propName, flagName := topicRuntimeValue(t, "p"), topicRuntimeValue(t, "f")
+	for _, op := range []testkit.TopicOp{add, remove} {
+		al := fresh(1)
+		key := topicAddKey(t)
+		args := append(testkit.TopicCommand(op), key, al[0])
+		cli := runRecallCLI(t, d.StateDir, append(args, "--"+flagName))
+		rsw.text(t, "topic "+string(op)+" rejection CLI stdout", cli.stdout)
+		rsw.text(t, "topic "+string(op)+" rejection CLI stderr", cli.stderr)
+		raw, err := json.Marshal(map[string]any{
+			string(testkit.TopicParamKey):     key,
+			string(testkit.TopicParamAliases): al,
+			propName:                          1,
+		})
+		if err != nil {
+			t.Fatalf("marshal arguments: %v", err)
+		}
+		res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, op, raw, bot)
+		if err != nil {
+			rsw.text(t, "topic "+string(op)+" rejection MCP runner error", err.Error())
+			t.Fatalf("topic %s rejection MCP runner failed (its text is swept, not shown)", op)
+		}
+		rsw.bytes(t, "topic "+string(op)+" rejection MCP output", res.Output)
+		rsw.text(t, "topic "+string(op)+" rejection MCP error text", res.ErrorText)
+		if cli.exitCode == 0 || !res.Rejected() {
+			t.Errorf("the Topic %s rejections were accepted: CLI exit %d, MCP rejected %v", op, cli.exitCode, res.Rejected())
+		}
+	}
+	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 4 {
+		t.Errorf("the Topic alias rejections wrote %d invocation_log rows; want 4 (one per surface and operation, the refusals none)", got)
+	}
+	return rsw
+}
+
 // driveTopicSearch runs `topic search` on both surfaces of d and returns the
 // sweep it used, which looks for sw's values and for the calls' own: the query
 // text (a run-time value, so any echo of what was submitted shows) and the
@@ -2292,6 +2532,8 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		defer func() { sw.locations.Add(asw.locations.Load()) }()
 		rsw := driveTopicRemoveDelete(t, msw, v, d)
 		defer func() { sw.locations.Add(rsw.locations.Load()) }()
+		lsw := driveTopicAlias(t, msw, v, d)
+		defer func() { sw.locations.Add(lsw.locations.Load()) }()
 		driveTopicRead(t, msw, asw, v, d)
 		ssw := driveTopicSearch(t, msw, v, d)
 		defer func() { sw.locations.Add(ssw.locations.Load()) }()
@@ -2309,6 +2551,9 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		rsw.process(t, "membership reads serve (Topic remove and delete values)", d.Serve.Cmd.Process.Pid, true)
 		rsw.text(t, "membership reads serve output (Topic remove and delete values)", d.Serve.Output.String())
 		rsw.logTables(t, membershipStepCtx(t), d.StateDir)
+		lsw.process(t, "membership reads serve (Topic alias texts)", d.Serve.Cmd.Process.Pid, true)
+		lsw.text(t, "membership reads serve output (Topic alias texts)", d.Serve.Output.String())
+		lsw.logTables(t, membershipStepCtx(t), d.StateDir)
 		ssw.process(t, "membership reads serve (Topic search texts)", d.Serve.Cmd.Process.Pid, true)
 		ssw.text(t, "membership reads serve output (Topic search texts)", d.Serve.Output.String())
 		ssw.logTables(t, membershipStepCtx(t), d.StateDir)

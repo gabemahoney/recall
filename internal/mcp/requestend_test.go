@@ -156,6 +156,14 @@ func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 		gs.gates[req.Key].run(ctx)
 		return core.TopicDeleteResult{}, nil
 	}
+	deps.TopicAliasAdd = func(ctx context.Context, req core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+		gs.gates[req.Key].run(ctx)
+		return core.TopicAliasAddResult{}, nil
+	}
+	deps.TopicAliasRemove = func(ctx context.Context, req core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+		gs.gates[req.Key].run(ctx)
+		return core.TopicAliasRemoveResult{}, nil
+	}
 	deps.TopicUsage = func(ctx context.Context, _ core.TopicRequest) (core.TopicUsageResult, error) {
 		gs.gates["usage"].run(ctx)
 		return core.TopicUsageResult{}, nil
@@ -280,6 +288,8 @@ func TestRequestEnd_DroppedTopicWriteCancelsItsContext(t *testing.T) {
 		{topicAddToolName, `{"key":"k","values":["v"]}`},
 		{topicRemoveToolName, `{"key":"k","values":["v"]}`},
 		{topicDeleteToolName, `{"key":"k"}`},
+		{topicAliasAddToolName, `{"key":"k","aliases":["a"]}`},
+		{topicAliasRemoveToolName, `{"key":"k","aliases":["a"]}`},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			gs := startGatedHTTP(t, "k")
@@ -422,16 +432,18 @@ func TestRequestEnd_TrackStripsOrReplacesTheHeader(t *testing.T) {
 
 func TestRequestEnd_IsTopicWriteTool(t *testing.T) {
 	for name, want := range map[string]bool{
-		topicAddToolName:    true,
-		topicRemoveToolName: true,
-		topicDeleteToolName: true,
-		topicUsageToolName:  false,
-		topicGetToolName:    false,
-		topicListToolName:   false,
-		topicOwnersToolName: false,
-		topicSearchToolName: false,
-		"recall_query":      false,
-		"":                  false,
+		topicAddToolName:         true,
+		topicRemoveToolName:      true,
+		topicDeleteToolName:      true,
+		topicAliasAddToolName:    true,
+		topicAliasRemoveToolName: true,
+		topicUsageToolName:       false,
+		topicGetToolName:         false,
+		topicListToolName:        false,
+		topicOwnersToolName:      false,
+		topicSearchToolName:      false,
+		"recall_query":           false,
+		"":                       false,
 	} {
 		if got := IsTopicWriteTool(name); got != want {
 			t.Errorf("IsTopicWriteTool(%q) = %v; want %v", name, got, want)

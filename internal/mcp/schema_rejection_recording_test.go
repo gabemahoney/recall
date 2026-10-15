@@ -507,6 +507,71 @@ func TestMCPSchemaRecording_TopicRemoveDeleteRowsAreRedacted(t *testing.T) {
 	}
 }
 
+// TestMCPSchemaRecording_TopicAliasRowsAreRedacted: recall_topic_alias_add and
+// recall_topic_alias_remove schema rejections record one mcp_schema row holding
+// the submitted property names only (an aliases array is one redacted member,
+// never its items), the placeholder alone for a non-object body, and no
+// mcp_handler row.
+func TestMCPSchemaRecording_TopicAliasRowsAreRedacted(t *testing.T) {
+	const secret = "VALUE-NOT-TO-BE-RECORDED"
+	ph, err := json.Marshal(core.CallerPlaceholder)
+	if err != nil {
+		t.Fatalf("marshal placeholder: %v", err)
+	}
+	obj := func(names ...string) string {
+		parts := make([]string, len(names))
+		for i, n := range names {
+			k, _ := json.Marshal(n)
+			parts[i] = string(k) + ":" + string(ph)
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"unknown property", `{"key":"` + secret + `","bogus":1}`, obj("key", "bogus")},
+		{"aliases wrong type", `{"key":"k","aliases":"` + secret + `"}`, obj("key", "aliases")},
+		{"aliases element wrong type", `{"aliases":["` + secret + `",1],"key":"k"}`, obj("aliases", "key")},
+		{"aliases null", `{"aliases":null,"intent":"` + secret + `"}`, obj("aliases", "intent")},
+		{"owner and intent wrong type", `{"owner":1,"intent":"` + secret + `","key":2}`, obj("owner", "intent", "key")},
+		{"identity-shaped property", `{"caller":"` + secret + `"}`, obj("caller")},
+		{"array body", `["` + secret + `"]`, string(ph)},
+		{"string body", `"` + secret + `"`, string(ph)},
+	}
+	for _, tool := range []string{topicAliasAddToolName, topicAliasRemoveToolName} {
+		for _, tc := range cases {
+			t.Run(tool+"/"+tc.name, func(t *testing.T) {
+				session, rec := newEnforcementSessionRecording(t)
+				res := callSchemaTool(t, session, tool, json.RawMessage(tc.args))
+				if !res.IsError {
+					t.Fatalf("IsError=false; want a schema rejection. payload=%q", textOfResult(res))
+				}
+				if rec.rejectionCalls != 1 || len(rec.rejections) != 1 {
+					t.Fatalf("recorded %d rejection calls (%d rows); want exactly 1", rec.rejectionCalls, len(rec.rejections))
+				}
+				row := rec.rejections[0]
+				if row.class != core.RejectionMCPSchema || row.attempted != tool {
+					t.Errorf("row class %q, attempted %q; want %q and %q", row.class, row.attempted, core.RejectionMCPSchema, tool)
+				}
+				if string(row.rawArgs) != tc.want {
+					t.Errorf("row rawArgs = %s; want %s", row.rawArgs, tc.want)
+				}
+				if body := textOfResult(res); row.errText != body {
+					t.Errorf("row errText = %q; want byte-equal to returned text %q", row.errText, body)
+				}
+				if strings.Contains(string(row.rawArgs), secret) || strings.Contains(row.errText, secret) {
+					t.Errorf("the row carries a submitted value: args %s, text %q", row.rawArgs, row.errText)
+				}
+				if rec.coreCalls() != 0 {
+					t.Errorf("a closure ran on a recorded Topic rejection: %s", rec.describeCoreCalls())
+				}
+			})
+		}
+	}
+}
+
 // TestMCPSchemaRecording_TopicReadRowsAreRedacted: the get, list and owners
 // schema rejections record one mcp_schema row holding the submitted property
 // names only (every value, the integer, cursor and owner included, is the
