@@ -6,6 +6,7 @@ package testkit
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -125,4 +126,14 @@ func SeedTopicVectorsStateDir(tb testing.TB, stateDir, owner string, e core.Embe
 	defer s.Close()
 	RecordTopicTx(tb, s)
 	return SeedTopicVectors(tb, s, owner, e, choose)
+}
+
+// TopicSemanticBulkValues supplies distinct near-query values just beyond the
+// inline purge boundary, without expanding surface tests to store-scale data.
+func TopicSemanticBulkValues(n int) [][]byte {
+	out := make([][]byte, n)
+	for i := range out {
+		out[i] = []byte(fmt.Sprintf("%s %06d", TopicSemanticMeaning, i))
+	}
+	return out
 }

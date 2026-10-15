@@ -82,9 +82,10 @@ type ModelConfig struct {
 // when the error represents a definitive backend response (a served
 // identity that does not match the request, or a rejected request that
 // names the backend's message). A pure transport failure — DNS refused,
-// connection refused, 5xx, timeout — is INDETERMINATE and must not
-// refuse startup: E14's availability aggregator will report the
-// embedder down at runtime. The adapter that wraps a real backend
+// connection refused, 5xx, timeout — or no resolved client is
+// INDETERMINATE and must not refuse startup: E14's availability
+// aggregator will report the embedder down at runtime. The adapter
+// that wraps a real backend
 // signals that case by returning a Prober error that wraps
 // ErrProbeUnreachable; the loader detects it via errors.Is and skips
 // faults iii/iv for the boot.
@@ -97,8 +98,8 @@ type Prober interface {
 	ProbeModel(ctx context.Context) (modelID string, dim int, err error)
 }
 
-// ErrProbeUnreachable is the sentinel a Prober wraps around a genuine
-// transport failure (backend not reachable) so the loader can
+// ErrProbeUnreachable is the sentinel a Prober returns for an unavailable
+// backend (transport failure or no resolved client) so the loader can
 // distinguish "indeterminate" from "reachable but wrong model".
 // Adapters over core.Embedder translate core.BackendUnreachableError
 // into this sentinel; the loader checks errors.Is and defers the

@@ -1112,6 +1112,39 @@ repeat them.
   Repeated before/after owner-usage observers use served MCP when available,
   otherwise CLI. Mutations and dedicated usage parity still exercise both
   surfaces wherever served; retain every owner's side-effect comparison.
+- **Semantic seeds use the production embedding text.**
+  [`testkit/topic_vectors.go`](../../testkit/topic_vectors.go) supplies
+  `TopicSemanticSeeds`, `TopicSemanticRecordedValues` and `TopicSemanticEmbedder`.
+  Seed existing live values through `SeedTopicVectors` or
+  `SeedTopicVectorsStateDir`, never hand-built vector text or a hand-written
+  embedding-state record. The helpers use `core.TopicEmbeddingText` with the
+  exact visible keys and value bytes and the no-truncation context, then the
+  store's recorded vector seeder. Shared liveness and visible placement resolve
+  outstanding merged sources; the recorded write takes the survivor's key
+  version. Test model setup uses the production reconciliation/normal-start
+  writer. `TopicSemanticBulkValues` supplies the small deferred-purge population.
+- **Read model and purge state through the helpers.**
+  [`testkit/topic_state.go`](../../testkit/topic_state.go) holds `TopicCurrentModel`
+  (read-only, no creation or migration) and `TopicAwaitingPurge` (compares the
+  persisted count with an independent recomputation in one snapshot).
+  [`testkit/topics_fixture.go`](../../testkit/topics_fixture.go) derives
+  `TopicStoreRemoveVectorInlineValues`, `TopicStoreRemoveVectorDeferredValues`,
+  `TopicStoreDeleteVectorInlineValues` and `TopicStoreDeleteVectorDeferredValues`
+  from the row budget and inline vector limit for one current model and no
+  listed models. Use these counts rather than hard-coded boundaries. Poll the
+  state and transaction records under a deadline for deferred-purge tests;
+  never repair a production operation's counter to make an assertion pass.
+- **Store KNN tests assert the selected form.**
+  [`internal/store/topic_knn.go`](../../internal/store/topic_knn.go) exposes
+  `TopicKNNPage.Form`, `TopicKNNPartitionOnly` and `TopicKNNInSet` for store
+  verification. Assert the form as well as exact results for within-Topic,
+  deferred-purge and deep reads; the form is not a public surface field.
+- **Embedder-down rows extend one operation table.**
+  [`test/acceptance/topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go)
+  covers all eleven operations on both surfaces, semantic/hybrid refusals
+  despite a lexical match, and recovery. Keep the no-resolved-embedder binary
+  case with explicit model config and no Topic reconciliation, alongside
+  outage and one-shot no-current-model cases; one does not stand in for another.
 - **Query-log rows use `testkit/querylog.go`.** `ReadQueryLog` and
   `ReadQueryLogStateDir` return `QueryLogEntry.Operation` and
   `TopicParamsJSON` as nullable strings: both are SQL NULL on message rows.

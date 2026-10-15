@@ -141,7 +141,11 @@ func loggingCheck(t *testing.T, r testkit.TopicRequest, res testkit.TopicResult,
 			m = *r.Mode
 		}
 		if r.Cursor != nil && !res.Rejected() {
-			m = core.TopicSearchModeLexical
+			cursor, err := core.DecodeTopicSearchCursor(*r.Cursor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m = cursor.Mode
 		}
 		mode = sql.NullString{String: m, Valid: true}
 	}
@@ -232,6 +236,15 @@ func TestTopicsLogging_SuccessParityAndPrivacy(t *testing.T) {
 			owner := testkit.NewWeakSecret(t, testkit.WeakSecretPosterID).Reveal()
 			cli, mcp := loggingDeployment(t, true, nil), loggingDeployment(t, true, nil)
 			script := testkit.TopicLoggingSuccessScript(value, admin)
+			var embeddingRows []testkit.TopicRequest
+			for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+				for _, key := range []*string{nil, testkit.TopicKeyArg(testkit.TopicKeyPlaceholder)} {
+					r := tsInMode(testkit.TopicSearchWordA, testkit.TopicModeArg(mode))
+					r.Key = key
+					embeddingRows = append(embeddingRows, r)
+				}
+			}
+			script = append(script[:8], append(embeddingRows, script[8:]...)...)
 			seen := map[string]bool{}
 			var stderr []string
 			for i, r := range script {
@@ -240,6 +253,15 @@ func TestTopicsLogging_SuccessParityAndPrivacy(t *testing.T) {
 				}
 				t.Run(fmt.Sprintf("%02d_%s", i, r.Op), func(t *testing.T) {
 					ctx := topicStepCtx(t)
+					if i == 8 {
+						target := testkit.RosterBotFresh.Poster
+						if admin {
+							target = owner
+						}
+						for _, d := range []*testkit.MatrixDeployment{cli, mcp} {
+							testkit.SeedTopicVectorsStateDir(t, d.StateDir, target, testkit.TopicSemanticEmbedder(t), nil)
+						}
+					}
 					start := time.Now()
 					ca, ma := cli.Caller(testkit.RosterBotFresh), mcp.Caller(testkit.RosterBotFresh)
 					if admin {
@@ -367,11 +389,19 @@ func TestTopicsLogging_RefusalTable(t *testing.T) {
 			run(t, r, bot, core.TopicTierLimit, true, core.TopicValuesOverCallLimitError(lim.OverByOneTotal).Error())
 		})
 	}
+	embedderDown := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+	tei := testkit.StartFakeTEIServer(t)
+	testkit.WithConfigModel(t, embedderDown.StateDir, tei.ModelID())
+	testkit.WithActiveModelInDB(t, embedderDown.StateDir, tei.ModelID())
+	embedderDown.SetEnv(t, config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL)
+	embedderDown.Start(t)
+	tei.SetHealthy(false)
+	tei.SetEmbedOutage(true)
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
-		t.Run("search/noModel/"+mode, func(t *testing.T) {
+		t.Run("search/embedderDown/"+mode, func(t *testing.T) {
 			r := testkit.TopicLoggingBaseRequest(testkit.TopicOpSearch)
 			r.Mode = testkit.TopicModeArg(mode)
-			run(t, r, bot, core.TopicTierEmbedder, false, core.ErrTopicEmbedderUnavailable.Error())
+			loggingRefusalPair(t, embedderDown, r, kvBot(embedderDown), core.TopicTierEmbedder, false, core.ErrTopicEmbedderUnavailable.Error())
 		})
 	}
 	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners, testkit.TopicOpSearch} {
@@ -864,4 +894,83 @@ func TestTopicsLogging_BoundsAndCaps(t *testing.T) {
 		}
 		loggingRefusalPair(t, d, testkit.TopicMergeReq(sc.IntoKeys[0], sc.FromKeys[0]), bot, core.TopicTierLimit, false, core.TopicMergeBoundError(sc.Size).Error())
 	})
+}
+
+func TestTopicsLogging_EmbeddingFailuresAndPrivacy(t *testing.T) {
+	t.Parallel()
+	tei := testkit.StartFakeTEIServer(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+	testkit.WithConfigModel(t, d.StateDir, tei.ModelID())
+	testkit.WithActiveModelInDB(t, d.StateDir, tei.ModelID())
+	d.SetEnv(t, config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL)
+	d.Start(t)
+	query := testkit.TopicLogMarker(t)
+	for _, state := range []string{"whole input rejected", "overloaded", "outage"} {
+		tei.SetInputLimit(0)
+		tei.SetOverloaded(false)
+		tei.SetHealthy(true)
+		tei.SetEmbedOutage(false)
+		want := core.TopicTextEmbedderUnavailable
+		if state == "whole input rejected" {
+			tei.SetInputLimit(len(query) - 1)
+			want = testkit.TopicSemanticWantQueryTooLong
+		}
+		if state == "overloaded" {
+			tei.SetOverloaded(true)
+		}
+		if state == "outage" {
+			tei.SetHealthy(false)
+			tei.SetEmbedOutage(true)
+		}
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			t.Run(state+"/"+mode, func(t *testing.T) {
+				req := tsInMode(query, testkit.TopicModeArg(mode))
+				loggingRefusalPair(t, d, req, kvBot(d), core.TopicTierEmbedder, false, want)
+			})
+		}
+	}
+	// The query is allowed only in its designated query-log column. Every
+	// other column, invocation row and diagnostic remains free of it.
+	for _, row := range loggingRows(t, d) {
+		if !row.Text.Valid || row.Text.String != query {
+			t.Fatal("query log did not retain exact submitted query")
+		}
+		row.Text = sql.NullString{}
+		if strings.Contains(fmt.Sprintf("%+v", row), query) {
+			t.Fatal("query escaped its designated column")
+		}
+	}
+	if strings.Contains(d.Serve.Output.String(), query) {
+		t.Fatal("query appeared in diagnostics")
+	}
+	inv, err := testkit.ReadInvocationLogStateDir(topicStepCtx(t), d.StateDir)
+	if err != nil || len(inv) != 0 {
+		t.Fatalf("embedding refusal invocation log: %v %+v", err, inv)
+	}
+}
+
+func TestTopicsLogging_EmbeddingModeContinuations(t *testing.T) {
+	t.Parallel()
+	d := loggingDeployment(t, true, nil)
+	loggingSeed(t, d, testkit.TopicSemanticSeeds())
+	testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), func(_, value string) bool { return slices.Contains(testkit.TopicSemanticRecordedValues(), value) })
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+		req.K = testkit.TopicKArg(1)
+		for _, surface := range pgSurfaces {
+			before, start := len(loggingRows(t, d)), time.Now()
+			pages := d.TopicPages(t, topicStepCtx(t), req, kvBot(d), 0, surface)
+			end, rows := time.Now(), loggingRows(t, d)
+			if len(pages) < 2 || len(rows) != before+len(pages) {
+				t.Fatal("embedding pages did not each log a pair")
+			}
+			for i, page := range pages {
+				r := req
+				if i > 0 {
+					r = testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(pages[i-1].NextCursor())}
+				}
+				loggingCheck(t, r, page, rows[before+i], false, *req.K, start, end)
+			}
+		}
+	}
 }

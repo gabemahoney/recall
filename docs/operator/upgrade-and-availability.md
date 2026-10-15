@@ -365,6 +365,14 @@ different embedding dimension requires rebuilding the `vec0` embeddings table,
 which is not supported in v1. Pick a replacement model with dimension 1024, or
 plan a full table rebuild before attempting the upgrade.
 
+An unavailable backend, including an embedder that cannot be resolved, gives
+an indeterminate probe rather than a model or dimension verdict. A valid
+explicit model config permits a normal, first-run or cancel route to start
+degraded; upgrade and resume require a resolved embedder. When resolution and
+config validation both fail, the resolver error takes priority. The complete
+[startup rule](setup.md#four-startup-refusal-cases) also covers first-run model
+initialization and Topic reconciliation.
+
 ---
 
 ## Part 2: Availability Semantics
@@ -522,6 +530,39 @@ In a connector deployment whose embedder alone is down, poster and
 membership reads answer alongside browse and lexical (see
 [Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)).
 
+### Topic availability
+
+Topic operations have their own availability checks, independent of the
+message query and ingest paths. With the embedder down, `add`, `remove`,
+`delete`, `alias-add`, `alias-remove`, `merge`, `get`, `list`, `usage`, admin's
+`owners` and lexical `search` keep working on CLI and MCP. Semantic and hybrid
+searches are refused with exactly `embedding backend unavailable`, bare on
+MCP and after `recall: ` on the CLI. There is no probe-timeout suffix and no
+lexical substitution, even when hybrid's lexical leg would match.
+
+This tier-6 refusal applies when the embedder probe is down, an embed call
+ends as unavailable, no current Topic model has been recorded, serve resolved
+no embedder, or a one-shot CLI search cannot resolve one. A normal or first-run
+serve start that resolves an embedder records the active model as the current
+Topic model before Topic background work starts. One-shot calls only read
+that record. A start without a resolved embedder performs no reconciliation,
+leaves the record unchanged and still starts clean-up and the expired-lease
+sweep; supported startup routes require a valid explicit model config as
+described [above](#configuration-refusal-cases).
+
+Every Topic call requires an available database. An existing database that
+cannot be opened or read gives `database unavailable` at tier 2, before caller
+and argument checks. With the database available, caller and targeting checks
+and all tier-5 argument or cursor validation precede tier 6. The terminal
+whole-query rejection follows every other check; the exact texts and conditions
+are in the [Topic error catalogue](../reference/surfaces.md#errors).
+
+An upgrade, a down chunker or tail, no ingest source and connector health never
+refuse a Topic call. The message query-path state therefore does not determine
+Topic availability; the message-specific rules follow below. Recovery from an
+embedder outage permits semantic and hybrid queries again without restarting
+a serve whose embedder resolved.
+
 ### Query modes while the query path is down
 
 Which retrieval modes a `not_operational` query path still serves depends on
@@ -586,14 +627,14 @@ serve start; a one-shot `recall query` resolves the kind on each invocation.
 
 | Failure condition | Query path | Ingest path | Notes |
 |-------------------|-----------|-------------|-------|
-| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. Open mode refuses every query mode. A connector deployment (database available, no upgrade) serves browse and lexical, refuses semantic and hybrid, and lists `query_modes_served` in status ([Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)). |
+| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. Open mode refuses every query mode. A connector deployment (database available, no upgrade) serves browse and lexical, refuses semantic and hybrid, and lists `query_modes_served` in status ([Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)). Topics keep serving every operation except semantic/hybrid search ([Topic availability](#topic-availability)). |
 | Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. "not_operational" means the ingest pipeline is not draining — events are being durably queued, not dropped. The queue drains once the chunker recovers. |
 | Chunker or embedder up but refusing a chunk or summary row's requests (e.g. a prompt over the chunker's context) | `operational` | `operational` | Not shown in status; other rows keep draining. Chunk rows work around the refusal and complete; a summary row is marked failed after 3 refusals of its own. A sidecar that refuses every request fails no row: the rows wait until it is fixed. See [Chunk and summary worker log lines](setup.md#chunk-and-summary-worker-log-lines). |
 | No connector instance configured (open mode, a config error, or a connector deployment whose `connectors.yaml` lists no instance) | `operational` | `not_operational` — reason: `no ingest source configured` | Query is unaffected. Nothing ingests until an instance is declared in [`connectors.yaml`](setup.md#3a-connectorsyaml-and-the-jsonl-format) (or, under a config error, the file is fixed) and serve restarts. A deployment with at least one instance configured, enabled or not, never reports it. |
 | Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`, for admin and in open mode only; every other caller in a connector deployment gets the bare `upgrade in progress` ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). The `upgrade` field in the status JSON carries `{in_progress, done, total}`, or `{in_progress}` alone for those callers. |
 | Connector instance credentials refused (`auth`) | `operational` | `not_operational` — reason: `connector instance "<name>": auth error` | Indexed data stays queryable. The instance retries at most once every 5 minutes, re-reading the secrets file, and resumes on its own once the token is fixed; no restart is needed ([Connector health and backfilling](#connector-health-and-backfilling)). |
 | Connector instance rate limited | `operational` | `operational`, unless no successful cycle within 5 minutes | Status shows `rate_limited` while the instance waits out the source's retry instruction ([Connector health and backfilling](#connector-health-and-backfilling)). |
-| SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. |
+| SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. Every Topic call is refused ([Topic availability](#topic-availability)). |
 
 ### Chunker-down: pipeline not draining, not events dropped
 

@@ -278,7 +278,14 @@ meaningful. Coverage comes from cases, not test count.
       asserted). A search test takes its query words, seeds, tie sets and sizes
       from the search fixtures in `testkit/topics_fixture.go`, and a test that
       compares lexical scores first waits for the owner's staged writes and
-      clean-up to finish. An alias add or remove test takes its keys, bulk
+      clean-up to finish. Semantic tests seed through `SeedTopicVectors` or
+      `SeedTopicVectorsStateDir`, using the single production embedding-text
+      builder and shared live placement; they never hand-write model state.
+      Model/vector boundary/count helpers and store KNN form assertions follow
+      the [writing guide](test-writing-guide.md#topics). Deferred-purge checks
+      compare persisted and recomputed counts without repair; outage rows
+      extend `topics_embedding_test.go` on both surfaces and retain the real
+      no-resolved-embedder startup case. An alias add or remove test takes its keys, bulk
       sets, bound scenario, call-limit lists and CE-23 pairs from
       `testkit/topic_alias_fixture.go` (`TopicAliasKeys`, `TopicAliasKeysOfSize`,
       `TopicAliasBoundScenario`, `TopicAliasCallLimitCases`, `TopicAliasPairs`),

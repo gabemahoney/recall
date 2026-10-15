@@ -1324,8 +1324,8 @@ func renderTopicOwnersTable(w io.Writer, res core.TopicOwnersResult) error {
 
 // newTopicSearchCmd registers `recall topic search [<text>]` (SR-5.1,
 // SR-14.2). The binding validates nothing beyond tier 1: a blank text, an
-// unknown mode and --k 0 all reach core, and no embedder is resolved (tier 6
-// is core's).
+// unknown mode and --k 0 all reach core. Core calls the lazy embedder
+// resolver only for semantic and hybrid once tier 6 is reached.
 //
 // Flag surface (CLI → MCP recall_topic_search):
 //
@@ -1375,6 +1375,9 @@ func newTopicSearchCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 			}
 			res, err := core.TopicSearchStateDir(ctx, stateDir, req,
 				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicSearchEmbedderResolver(func(context.Context) (core.Embedder, error) {
+					return resolveEmbedder()
+				}),
 				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
@@ -1396,8 +1399,9 @@ func newTopicSearchCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 // renderTopicSearchTable writes the search table: columns SCORE and VALUE
 // within one Topic (found is present), SCORE, DISPLAY KEY and VALUE across
 // Topics. Scores print with four decimals as `recall query` prints them;
-// values and display keys are Go-quoted. The shared pagination trailer
-// follows. A Topic that was not found prints only `--- Topic not found`.
+// values and display keys are Go-quoted. Semantic and hybrid pages add the
+// not-yet-searchable count before the shared pagination trailer. A Topic
+// that was not found prints only `--- Topic not found`.
 func renderTopicSearchTable(w io.Writer, res core.TopicSearchResult) error {
 	if res.Found != nil && !*res.Found {
 		_, err := fmt.Fprintln(w, "--- Topic not found")
@@ -1425,6 +1429,11 @@ func renderTopicSearchTable(w io.Writer, res core.TopicSearchResult) error {
 	}
 	if err := tw.Flush(); err != nil {
 		return err
+	}
+	if res.NotYetSearchable != nil {
+		if _, err := fmt.Fprintf(w, "--- not yet searchable: %d\n", *res.NotYetSearchable); err != nil {
+			return err
+		}
 	}
 	return renderPaginationTrailer(w, res.HasMore, topicCursorPtr(res.Cursor), res.MoreBeyondBudget)
 }

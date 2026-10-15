@@ -690,6 +690,7 @@ func taRequireSameSearch(t *testing.T, label string, admin, own testkit.TopicRes
 	a, b := *admin.Search, *own.Search
 	a.Cursor, b.Cursor = "", ""
 	if !slices.Equal(a.Results, b.Results) || a.HasMore != b.HasMore || a.MoreBeyondBudget != b.MoreBeyondBudget ||
+		(a.NotYetSearchable == nil) != (b.NotYetSearchable == nil) || (a.NotYetSearchable != nil && *a.NotYetSearchable != *b.NotYetSearchable) ||
 		(a.Found == nil) != (b.Found == nil) || (a.Found != nil && *a.Found != *b.Found) || (admin.NextCursor() == "") != (own.NextCursor() == "") {
 		t.Errorf("%s: admin's page %+v differs from the bot's own %+v", label, admin.Search, own.Search)
 	}
@@ -799,6 +800,7 @@ func TestTopicAdmin_SearchNoCallEchoesItsTarget(t *testing.T) {
 			tsIn(tsLexical(within.Text), within.Key),
 			tsIn(tsLexical(within.Text), topicFreshOwner(t)),
 			semantic,
+			tsInMode(across.Text, testkit.TopicModeArg(core.TopicSearchModeHybrid)),
 			tsLexical(""),
 			{Op: testkit.TopicOpSearch},
 		} {
@@ -1091,5 +1093,43 @@ func TestTopicAdmin_MergeTargetsOnlyNamedOwner(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+func TestTopicAdmin_SemanticHybridTargetAndChains(t *testing.T) {
+	t.Parallel()
+	d, bot := tsSemanticStart(t, true)
+	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for _, key := range []string{"", testkit.TopicSemanticKeyA} {
+			t.Run(mode+"/"+key, func(t *testing.T) {
+				req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+				if key != "" {
+					req.Key = testkit.TopicKeyArg(key)
+				}
+				own := tg.results(t, ctx, req, bot)
+				named := taSearchNaming(req, testkit.RosterBotFresh.Poster)
+				for surface, r := range tg.results(t, ctx, named, d.Admin()) {
+					taRequireSameSearch(t, surface, r, own[surface])
+					if string(r.Output) != string(own[surface].Output) {
+						t.Fatal("admin target changed exact page")
+					}
+				}
+				tg.refusal(t, ctx, req, d.Admin(), core.TopicTextOwnerRequired)
+				tg.refusal(t, ctx, taSearchNaming(req, testkit.CallerMalformedPosterID), d.Admin(), core.TopicTextOwnerMalformed)
+				req.K = testkit.TopicKArg(1)
+				ownerPages := d.TopicPages(t, ctx, req, bot, 0, testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI)
+				adminPages := d.TopicPages(t, ctx, taSearchNaming(req, testkit.RosterBotFresh.Poster), d.Admin(), 0, testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP)
+				if len(ownerPages) < 2 || len(ownerPages) != len(adminPages) {
+					t.Fatal("target chain length changed")
+				}
+				for i := range ownerPages {
+					taRequireSameSearch(t, mode, adminPages[i], ownerPages[i])
+				}
+				cursor := adminPages[0].NextCursor()
+				tg.refusal(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(cursor), Owner: testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)}, d.Admin(), core.TopicCursorExclusiveError([]string{"owner"}).Error())
+				tg.refusal(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(cursor)}, bot, core.TopicTextAdminCallerRequired)
+			})
+		}
 	}
 }

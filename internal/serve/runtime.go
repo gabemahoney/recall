@@ -170,10 +170,15 @@ type Runtime struct {
 	TopicsConfig config.TopicsConfig
 
 	// TopicDatabaseProbe is the database probe of the availability probes
-	// serve built, and only that probe: the one signal a Topic call
-	// consults (SR-7.2, SR-7.5). cmd/recall/serve.go sets it with
+	// serve built: every Topic call consults it (SR-7.2, SR-7.5).
+	// cmd/recall/serve.go sets it with
 	// Availability. Nil means no probe.
 	TopicDatabaseProbe core.TopicDatabaseProbe
+
+	// TopicEmbedderProbe is only the embedder probe of those same probes.
+	// Semantic and hybrid Topic searches consult it after validation; every
+	// other Topic operation ignores it. Nil means no separate probe.
+	TopicEmbedderProbe core.TopicEmbedderProbe
 
 	// ingestSink is the canonical core-side ingest sink, built by
 	// SetSinkAvailability, which also binds its ingest-refusal gate

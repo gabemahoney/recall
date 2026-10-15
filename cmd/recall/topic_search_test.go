@@ -28,16 +28,125 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+func recordSearchModelSR(t *testing.T, dir string) {
+	t.Helper()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	testkit.RecordTopicTx(t, s)
+	if err := s.RecordTopicModelAtNormalStart(context.Background(), fake.ModelID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTopicSearch_LazyResolutionAndSemanticRendering(t *testing.T) {
+	w, s := prepareReadRT(t)
+	recordSearchModelSR(t, s.dir)
+	t.Setenv(config.EmbedderEnvVar, runToken(t))
+	// Every non-embedding operation still works with an invalid tier. The
+	// sequence exercises real writes, including alias changes and merge.
+	key, from, alias := runToken(t), runToken(t), testkit.TopicAliasWombat
+	for _, row := range []struct {
+		op   testkit.TopicOp
+		decl []string
+		args []string
+	}{
+		{testkit.TopicOpSearch, declBotTT, append([]string{testkit.TopicAddValueFirst}, lexicalSR()...)},
+		{testkit.TopicOpAdd, declBotTT, []string{key, testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}},
+		{testkit.TopicOpAdd, declBotTT, []string{from, testkit.TopicAddValueFirst}},
+		{testkit.TopicOpGet, declBotTT, []string{key}},
+		{testkit.TopicOpList, declBotTT, nil},
+		{testkit.TopicOpUsage, declBotTT, nil},
+		{testkit.TopicOpOwners, declAdminTT, nil},
+		{testkit.TopicOpAliasAdd, declBotTT, []string{key, alias}},
+		{testkit.TopicOpAliasRemove, declBotTT, []string{key, alias}},
+		{testkit.TopicOpMerge, declBotTT, []string{key, from}},
+		{testkit.TopicOpRemove, declBotTT, []string{key, testkit.TopicAddValueSecond}},
+		{testkit.TopicOpDelete, declBotTT, []string{key}},
+	} {
+		t.Run("unresolvable tier/"+string(row.op), func(t *testing.T) {
+			requireOKRT(t, w, readArgvRT(s.dir, row.decl, row.op, row.args...))
+		})
+	}
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		args := readArgvRT(s.dir, declBotTT, testkit.TopicOpSearch, testkit.TopicAddValueFirst, testkit.TopicFlag(testkit.TopicParamMode), mode)
+		code, out, stderr := runBounded(t, args...)
+		if code != 1 || out != "" || stderr != "recall: "+core.TopicTextEmbedderUnavailable+"\n" {
+			t.Fatalf("%s with an unresolvable tier: exit=%d out=%q stderr=%q", mode, code, out, stderr)
+		}
+	}
+	t.Setenv(config.EmbedderEnvVar, "fake")
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for _, within := range []bool{false, true} {
+			t.Run(mode+"/within="+strconv.FormatBool(within), func(t *testing.T) {
+				args := []string{testkit.TopicAddValueFirst, testkit.TopicFlag(testkit.TopicParamMode), mode}
+				wantPending := len(s.values) + 1
+				if within {
+					args = append(args, keyFlagSR(), s.keyDisplay)
+					wantPending = len(s.values)
+				}
+				argv := readArgvRT(s.dir, declBotTT, testkit.TopicOpSearch, args...)
+				out := requireOKRT(t, w, argv)
+				count := "--- not yet searchable: " + strconv.Itoa(wantPending) + "\n"
+				if strings.Count(out, count) != 1 || !strings.HasSuffix(out, count+"\n--- (no more results)\n") {
+					t.Errorf("table count must precede trailer: %q", out)
+				}
+				// A valid empty hybrid page still prints the count. Missing
+				// Topics retain their one-line table while JSON carries zero.
+				emptyArgs := slices.Clone(argv)
+				for i := range emptyArgs {
+					if emptyArgs[i] == testkit.TopicAddValueFirst {
+						emptyArgs[i] = testkit.TopicSearchWordE
+						break
+					}
+				}
+				if empty := requireOKRT(t, w, emptyArgs); !strings.HasSuffix(empty, count+"\n--- (no more results)\n") {
+					t.Errorf("empty page omitted count: %q", empty)
+				}
+				var page core.TopicSearchResult
+				decodeRT(t, requireOKRT(t, w, append(argv, testkit.TopicJSONFlag)), &page)
+				if page.NotYetSearchable == nil || *page.NotYetSearchable != int64(wantPending) || (mode == core.TopicSearchModeSemantic && len(page.Results) != 0) {
+					t.Errorf("page = %+v; want pending=%d and no unseeded semantic result", page, wantPending)
+				}
+			})
+		}
+	}
+}
+
+func TestRejectionTopic_SearchBackendTooLongWritesNoInvocationRow(t *testing.T) {
+	w, s := prepareReadRT(t)
+	recordSearchModelSR(t, s.dir)
+	t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+	t.Setenv(config.EmbedderEnvVar, "fake")
+	tei := testkit.StartFakeTEIServer(t)
+	tei.SetInputLimit(len(testkit.TopicSemanticQuery) - 1)
+	t.Setenv(config.EmbedderEnvVar, "tei")
+	t.Setenv(config.TEIEndpointEnvVar, tei.URL)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		code, out, stderr := runBounded(t, readArgvRT(s.dir, declBotTT, testkit.TopicOpSearch, testkit.TopicSemanticQuery, testkit.TopicFlag(testkit.TopicParamMode), mode)...)
+		assertRefusedTT(t, mode, code, out, stderr, testkit.TopicSemanticWantQueryTooLong, w)
+	}
+	if rows := rowsIn(t, s.dir); len(rows) != 0 {
+		t.Fatalf("backend length refusals wrote invocation rows: %+v", rows)
+	}
+}
 
 // keyFlagSR is search's --key flag; every other operation's key is positional.
 func keyFlagSR() string { return testkit.TopicFlagFor(testkit.TopicOpSearch, testkit.TopicParamKey) }
@@ -70,6 +179,9 @@ func TestTopicSearch_WithinOneTopicTableAndJSON(t *testing.T) {
 	}
 	var res core.TopicSearchResult
 	decodeRT(t, requireOKRT(t, w, argv(testkit.TopicJSONFlag)), &res)
+	if res.NotYetSearchable != nil {
+		t.Fatal("lexical JSON carries not_yet_searchable")
+	}
 	if res.Found == nil || !*res.Found || len(res.Results) < 2 {
 		t.Fatalf("json result = %+v; want found within one Topic and several matches", res)
 	}
@@ -216,7 +328,7 @@ func TestTopicSearch_RendererGivenEdgeResults(t *testing.T) {
 	}
 
 	b.Reset()
-	if err := renderTopicSearchTable(&b, core.TopicSearchResult{Found: &no, Results: []core.TopicSearchRow{{Value: value}}, HasMore: true, Cursor: "C2"}); err != nil {
+	if err := renderTopicSearchTable(&b, core.TopicSearchResult{Found: &no, Results: []core.TopicSearchRow{{Value: value}}, HasMore: true, Cursor: "C2", NotYetSearchable: new(int64)}); err != nil {
 		t.Fatal(err)
 	}
 	if b.String() != "--- Topic not found\n" {

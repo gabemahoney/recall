@@ -1842,3 +1842,42 @@ func TestTopicAliasRaw_InvalidUTF8MatchesTheCLI(t *testing.T) {
 	// Nothing was stored by any refusal.
 	kvWantUsage(t, ctx, d, 0, 0, 0)
 }
+
+func TestTopicSearch_SemanticHybridLivenessAfterEachWrite(t *testing.T) {
+	t.Parallel()
+	for _, surface := range pgSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			t.Parallel()
+			d, bot := tsSemanticStart(t, true)
+			ctx, tg := topicStepCtx(t), matrixTopicTarget(d)
+			for _, step := range []struct {
+				name      string
+				request   testkit.TopicRequest
+				remaining []string
+			}{
+				{"remove nearest vector", topicRemoveReq(testkit.TopicSemanticKeyA, testkit.TopicSemanticMeaning), []string{testkit.TopicSemanticNeither}},
+				{"delete remaining vector Topic", topicDeleteReq(testkit.TopicSemanticKeyA), nil},
+			} {
+				r := d.TopicOn(t, ctx, surface, step.request, bot)
+				if r.Rejected() {
+					t.Fatalf("%s refused: %s", step.name, r.ErrorText)
+				}
+				for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+					p := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), bot)
+					want := kvHits(testkit.TopicSemanticKeyA, step.remaining...)
+					if mode == core.TopicSearchModeHybrid {
+						want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond})
+						if step.request.Op != testkit.TopicOpDelete {
+							want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth})
+						}
+					}
+					tsRequireHits(t, step.name+"/"+mode, p, false, want)
+					within := tsSearch(t, ctx, tg, tsIn(tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), testkit.TopicSemanticKeyA), bot)
+					if step.request.Op == testkit.TopicOpDelete && (within.Search.Found == nil || *within.Search.Found || len(within.Search.Results) != 0 || within.Search.NotYetSearchable == nil || *within.Search.NotYetSearchable != 0) {
+						t.Fatalf("deleted Topic still visible: %+v", within.Search)
+					}
+				}
+			}
+		})
+	}
+}

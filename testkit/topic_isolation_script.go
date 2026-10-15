@@ -620,3 +620,17 @@ func TopicIsolationEmbeddingSearchSteps() []TopicIsolationStep {
 	}
 	return steps
 }
+
+// TopicIsolationBotAModelRecordedScript is the same mutation/status script
+// for a deployment with a current Topic model and no vectors yet. The default
+// semantic step answers an empty page; the older no-model script still refuses.
+func TopicIsolationBotAModelRecordedScript() []TopicIsolationStep {
+	steps := TopicIsolationBotAMergeScript()
+	for i := range steps {
+		if steps[i].WantRefusal == core.ErrTopicEmbedderUnavailable {
+			steps[i].WantRefusal = nil
+			steps[i].WantPages = 1
+		}
+	}
+	return steps
+}

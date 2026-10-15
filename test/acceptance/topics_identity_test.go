@@ -251,6 +251,9 @@ func checkTopicRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterE
 		for _, req := range topicReadIdentityReqs(t, bot) {
 			tg.refusal(t, ctx, req, c, want.Refusal)
 		}
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			tg.refusal(t, ctx, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), c, want.Refusal)
+		}
 	case testkit.TopicOwner:
 		own := topicUsageOf(want.Owner, tg.caps)
 		tg.usage(t, ctx, topicUsageReq(), c, own)
@@ -668,13 +671,24 @@ func topicVisibilityReqs() []testkit.TopicRequest {
 	for _, op := range []testkit.TopicOp{testkit.TopicOpUsage, testkit.TopicOpSearch} {
 		out = append(out, topicVisibilityReq(op, false), topicVisibilityReq(op, true))
 	}
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for _, named := range []bool{false, true} {
+			r := topicVisibilityReq(testkit.TopicOpSearch, named)
+			r.Mode = testkit.TopicModeArg(mode)
+			out = append(out, r)
+		}
+	}
 	return out
 }
 
 // topicVisibilityKey names req's row of the II-3 baseline: its operation and
 // whether it names an owner.
 func topicVisibilityKey(req testkit.TopicRequest) string {
-	return string(req.Op) + "/" + topicOwnerKey(req)
+	mode := ""
+	if req.Mode != nil {
+		mode = "/" + *req.Mode
+	}
+	return string(req.Op) + mode + "/" + topicOwnerKey(req)
 }
 
 func topicOwnerKey(req testkit.TopicRequest) string {
@@ -1266,6 +1280,30 @@ func checkTopicSearchRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerR
 	c := tg.caller(e)
 	all := testkit.TopicSearchCases[1]
 	req := tsLexical(all.Text)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		r := tsInMode(all.Text, testkit.TopicModeArg(mode))
+		switch e.TopicExpectation(state).Outcome {
+		case testkit.TopicAdmin:
+			tg.refusal(t, ctx, r, c, core.TopicTextOwnerRequired)
+			r.Owner = testkit.TopicOwnerArg(testkit.TopicUsageBotOne.Owner)
+		case testkit.TopicOwner:
+		default:
+			t.Fatal("search roster contains a refused caller")
+		}
+		p := tsSearch(t, ctx, tg, r, c)
+		var wantHits []testkit.TopicSearchHit
+		if mode == core.TopicSearchModeHybrid {
+			wantHits = all.Want
+		}
+		tsRequireHits(t, mode+"/"+e.Name, p, false, wantHits)
+		pending := int64(0)
+		for _, seed := range testkit.TopicSearchSeeds() {
+			pending += int64(len(seed.Values))
+		}
+		if p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != pending {
+			t.Fatalf("%s lost own pending count", mode)
+		}
+	}
 	switch e.TopicExpectation(state).Outcome {
 	case testkit.TopicOwner:
 		plain := tsSearch(t, ctx, tg, req, c)
@@ -1339,6 +1377,7 @@ func TestTopicIdentity_SearchRoster(t *testing.T) {
 		d := startBareConfigErrorTopicDeployment(t)
 		entries := topicSearchRosterAccepted(roster, testkit.TopicStateConfigError)
 		d.SeedTopics(t, testkit.TopicsConfigDefaults(), topicSearchRosterOwners(entries, testkit.TopicStateConfigError)...)
+		tsRecordModel(t, d)
 		runTopicSearchRoster(t, matrixTopicTarget(d), entries, testkit.TopicStateConfigError)
 	})
 }
@@ -1353,6 +1392,12 @@ func TestTopicIdentity_SearchBotsDoNotShareTopics(t *testing.T) {
 	d, botA := tsStart(t)
 	tg := matrixTopicTarget(d)
 	botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		p := tsSearch(t, ctx, tg, tsIn(tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), testkit.TopicSearchKeyHarbor), botB)
+		if p.Search.Found == nil || *p.Search.Found || len(p.Search.Results) != 0 || p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != 0 {
+			t.Fatalf("foreign Topic in %s: %+v", mode, p.Search)
+		}
+	}
 	within := testkit.TopicSearchCases[3]
 	acrossReq := tsLexical(within.Text)
 	withinReq := tsIn(acrossReq, within.Key)

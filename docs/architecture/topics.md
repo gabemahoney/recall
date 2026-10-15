@@ -224,7 +224,7 @@ order:
 8. **Conflict.** The key conflict and the last-key refusal.
 9. **Caps.** Topic, then value, then storage.
 
-An internal semantic or hybrid query refused whole by the embedding backend
+A semantic or hybrid query refused whole by the embedding backend
 has a terminal, tier-less refusal after every other check (§25). It adds no
 tier: `TopicErrorTier` reports no tier for it.
 
@@ -278,7 +278,7 @@ Topic calls never pass the message query availability gate
 usage never embeds. Topic operations take their own option type,
 `core.TopicOption`, so no message-path option (the `QueryOption`s,
 `AnnotateOption`s) can be given to one. Calls consult the database probe;
-the internal semantic and hybrid path can also consult its supplied embedder
+the semantic and hybrid path also consults its supplied embedder
 probe (§25). A model upgrade, an
 upgrade-in-progress status, a down chunker, a missing ingest source
 and connector health never refuse a Topic call.
@@ -764,17 +764,18 @@ same state; the difference is when a change is seen.
 
 ### Availability
 
-Serve builds each Topic closure (`buildTopicUsageClosure`,
-`buildTopicAddClosure`, `buildTopicRemoveClosure`, `buildTopicDeleteClosure`, `buildTopicGetClosure`, `buildTopicSearchClosure`, `buildTopicListClosure` and
-`buildTopicOwnersClosure`, beside the query closure) with the store, the start-time deployment, the Topics snapshot
-and the database probe, and nothing else (search resolves no embedder: its tier 6 is core's, §21). It never attaches the message
+Serve builds the eleven Topic closures beside the query closure with the
+store, the start-time deployment, the Topics snapshot and the database probe.
+Search also receives the runtime's raw embedder and embedder probe; core
+consults them only for semantic and hybrid, after validation (§25).
+It never attaches the message
 availability gate, the ingest gate or the embedder gate (§4). With the
 database probe down every Topic call gets exactly `database unavailable`;
-no other probe is consulted. Topic data is in the same database but no
+only semantic and hybrid search consult an additional probe. Topic data is in the same database but no
 message-side condition bears on it: a model upgrade in progress, a down
 chunker or a missing ingest source says nothing about whether a bot's
 Topics can be read, and refusing on one would take away a read that is
-safe. The probe is the one signal that the read cannot be answered.
+safe. The database probe is the shared signal that Topic work cannot be answered.
 
 ## 9. Staged writes and the owner lease
 
@@ -1164,6 +1165,14 @@ before routing and never reconciles this record; neither does a one-shot CLI
 call. This ordering lets the Topic record follow the routing decision rather
 than infer it before routing has happened.
 
+The binary can reach this no-embedder path with a valid explicit
+`model_config.yaml`: an unresolved client gives an indeterminate config probe,
+and normal, first-run and cancel routes can continue degraded. First-run
+initialization records the declared message model but does not reconcile a
+Topic model without an embedder. Upgrade and resume still require one. The
+[startup routing contract](model-upgrade.md#2-startup-routing) preserves
+configuration validation and resolver-error priority.
+
 ### The awaiting-purge count
 
 `topic_owners.awaiting_purge` is exactly the number of the owner's once-live
@@ -1506,7 +1515,7 @@ its sleep seam, which a test replaces beside the clock.
 
 ## 16. How it is verified
 
-The internal semantic and hybrid path (§25) uses `testkit/topic_vectors.go`'s
+The semantic and hybrid path (§25) uses `testkit/topic_vectors.go`'s
 recorded current-model seeds. The seeder resolves live values through the
 store's shared liveness and visible placement, including abandoned stage marks
 and outstanding merged sources. Recorded vectors for live merged-in values
@@ -1515,8 +1524,25 @@ carry the survivor's key version, matching their embedding text.
 forms, exact deep and tied cuts, snapshot consistency and awaiting-purge upkeep
 after every transaction. Core's search, error, identity, staging, isolation and
 query-log tables cover ranking, fusion, optional counts, cursors and refusals
-with explicitly supplied embedding inputs. Surface tests retain the unarmed
-semantic and hybrid refusal (§21).
+with explicitly supplied embedding inputs. Surface coverage includes:
+
+- `cmd/recall/topic_search_test.go`: lazy resolution, semantic/hybrid count
+  lines before the trailer (empty pages included), lexical omission, JSON
+  parity and no invocation rows for tier 6 or whole-query refusals.
+- `test/acceptance/topics_search_test.go`: seeded within/across ranking,
+  any-word hybrid, cross-surface cursor chains, per-page counts, unseeded
+  pages, whole-input rejection and singleton `truncate: false` wire calls
+  outside the embedder gate.
+- `test/acceptance/topics_bulk_test.go`: deferred remove/delete and merge
+  counts, exact semantic results and scores before and after clean-up, and
+  persisted counts checked against independent recomputation.
+- `test/acceptance/topics_embedding_test.go`: the eleven-operation
+  embedder-down table, no lexical fallback, recovery, and a running binary
+  with no resolved embedder and no Topic model reconciliation.
+- The shared identity, admin, parity, liveness, isolation, query-log and
+  never-exposed tables cover semantic and hybrid, counts and scores included.
+  Query text remains allowed only in the query log's designated field;
+  values, declarations and cursors never enter those logs.
 
 Alias add and alias remove join the shared acceptance tables below: identity,
 parity, caps, bulk, admin, keys and values, pagination, isolation, query logging and the
@@ -1743,8 +1769,9 @@ Its surface-specific coverage is:
   and `cmd/recall/mcpstdio_retry_test.go` hold that search is not a Topic write
   tool (not cancelled at request end, retried by the bridge).
 - **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the remove,
-  delete, merge and four read closures included, over a real store with only the database probe
-  bound, and the stdio bridge's tool list in
+  delete, merge and four read closures included, over a real store with the
+  database probe bound; search also checks its embedder probe and nil
+  embedder, with database-down taking priority. The stdio bridge's tool list is in
   `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
   real binary and the served tool, in an enforced deployment and in every
@@ -2567,11 +2594,9 @@ effective mode is semantic or hybrid, so an over-limit text beside `browse` repo
 the mode error and an invalid mode never triggers the limit. Tier 5 checks, in
 order: `text` (required, valid UTF-8, the limit), `key`, `mode`, `k`, `max_total`.
 
-The CLI and serve supply no Topic search embedder inputs. On both surfaces,
-semantic and hybrid are therefore unconditionally refused at tier 6 with
-`embedding backend unavailable`, after every tier-5 check and before any
-search read, even with a current Topic model recorded. Core can execute these
-modes when explicitly supplied embedding inputs; that internal path is §25.
+Both surfaces supply the embedding inputs for semantic and hybrid search;
+§25 defines their query embedding, tier-6 availability and terminal whole-input
+refusal. Lexical search consults no embedder.
 
 ### The read bound
 
@@ -2931,12 +2956,19 @@ usage are in the [test writing guide](../guides/test-writing-guide.md#topics).
 
 ## 25. Internal semantic and hybrid search
 
-The core paths in `topics_semantic.go` and the store KNN read exist behind
-explicit inputs; neither surface supplies them (§21, Modes and the refusal).
-The open-store form accepts `WithTopicSearchEmbedder` with an embedder and
-optional availability probe. The state-directory form can use
-`WithTopicSearchEmbedderResolver`, resolved lazily once at tier 6. Lexical
-search and other Topic operations never consult these inputs.
+CLI and MCP execute the same core paths in `topics_semantic.go` and the store
+KNN read. Serve's search closure passes `WithTopicSearchEmbedder` with
+`rt.Embedder` and `rt.TopicEmbedderProbe`. The CLI passes
+`WithTopicSearchEmbedderResolver` around the existing `resolveEmbedder`, called
+lazily once after all tier-5 checks. Core alone makes the mode decision;
+lexical search and other Topic operations never consult these inputs. The
+shared description in `topics_describe.go` is both CLI long help and the MCP
+tool description; no tool schema or registration differs by mode.
+
+There is no background Topic embedding worker. Production adds create no
+vectors, so semantic pages omit those values and count them as not yet
+searchable; hybrid can return their lexical matches. Seeded-vector tests
+exercise semantic ranking through the same core and surface paths.
 
 ### Query embedding and refusals
 

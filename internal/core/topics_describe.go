@@ -498,15 +498,14 @@ const TopicSearchShort = "Search a bot's Topic values by text"
 // recall_topic_search tool description and `recall topic search`'s long
 // help. It is built once, at package initialisation, from the figures it
 // quotes (DefaultK, MaxK, DefaultMaxTotal and the embedding bound); an
-// accessor so no caller can reassign it. It describes what search does
-// today: lexical results; semantic and hybrid are refused while no Topic
-// embedding model is recorded.
+// accessor so no caller can reassign it.
 func TopicSearchDescription() string { return topicSearchDescription }
 
 var topicSearchDescription = "Search the caller's Topic values by text, best match first, one page at a time. " +
 	"mode lexical matches words: every word of text must appear in a value or in the keys of the Topic that holds it, " +
 	"case- and accent-insensitively, and a result's score says how well it matches. " +
-	"mode semantic and mode hybrid (the default is " + TopicSearchDefaultMode + ") rank by meaning and need a Topic embedding model. " +
+	"mode semantic (the default) ranks by meaning over values together with all of their Topic's keys. " +
+	"mode hybrid fuses an any-word lexical match with semantic ranking. " +
 	"Search covers every Topic of the caller, or only one when key names it. An admin call searches the one bot it names.\n\n" +
 	"Parameters, in order:\n" +
 	"- text (the first argument): required. What to search for; not empty or only whitespace, valid UTF-8, " +
@@ -531,9 +530,12 @@ var topicSearchDescription = "Search the caller's Topic values by text, best mat
 	"Result: {\"found\", \"results\": [{\"value\", \"score\", \"display_key\"}], \"has_more\", " +
 	"\"more_beyond_budget\", \"cursor\"}. found appears only when key is given: it is false, with no results, " +
 	"when the key names no Topic. display_key, the Topic's display key, appears only on results of a search across Topics. " +
+	"Every semantic and hybrid page also has not_yet_searchable, the number of in-scope values without a vector from " +
+	"the current Topic model, which cannot yet rank semantically; it is 0 when none and absent on lexical pages. " +
 	"Results come in order of score, best first, then by the Topic's folded display key and the value's place in the Topic. " +
 	"Values are exact: with --json the CLI prints exactly this object; otherwise it prints a table with columns " +
-	"SCORE, VALUE and, across Topics, DISPLAY KEY, then the paging lines.\n\n" +
+	"SCORE, VALUE and, across Topics, DISPLAY KEY. Semantic and hybrid pages add --- not yet searchable: <n> " +
+	"after the rows and before the paging lines, including on an empty page.\n\n" +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
 	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
@@ -549,6 +551,8 @@ var topicSearchDescription = "Search the caller's Topic values by text, best mat
 	TopicSearchModeLexical + ", " + TopicSearchModeSemantic + ", " + TopicSearchModeHybrid + ")\", " +
 	"\"k: must be >= 1 (got <n>)\", \"k: must be <= " + strconv.Itoa(MaxK) + " (got <n>)\", " +
 	"\"max_total: must be >= 1 (got <n>)\", \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
-	"then \"" + TopicTextEmbedderUnavailable + "\" for semantic and hybrid while no Topic embedding model is recorded, " +
-	"so only lexical search answers for now. No refusal repeats what was submitted, but the refused mode.\n\n" +
+	"then \"" + TopicTextEmbedderUnavailable + "\" for semantic and hybrid when the embedder is down, an embed call ends as unavailable, " +
+	"serve has no embedder, the CLI cannot resolve one, or no current Topic embedding model is recorded; " +
+	"after every other check, \"" + TopicTextQueryTooLong + "\" when the embedding backend cannot take the query whole. " +
+	"Query text is never truncated. No refusal repeats what was submitted, but the refused mode.\n\n" +
 	topicReadClosing

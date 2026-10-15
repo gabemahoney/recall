@@ -148,6 +148,15 @@ func TestRuntimeTopicBackground_RunsInAServeWithNoEmbedder(t *testing.T) {
 	rec := testkit.RecordTopicTx(t, rt.Store)
 
 	rtcStart(t, rt, ctx, startup.KindNormalStartup, sink)
+	if model := testkit.TopicCurrentModel(t, dir); model != "" {
+		t.Fatalf("runtime without an embedder recorded Topic model %q", model)
+	}
+	for _, tx := range rec.Records() {
+		if tx.Kind == store.TopicTxEmbeddingState {
+			t.Fatal("runtime without an embedder reconciled Topic state")
+		}
+	}
+
 	rtcWaitNoStaging(t, dir)
 	testkit.WaitTopicCleanupDone(t, dir)
 	testkit.WaitTopicCondition(t, "the sweep's line in the sink", func() (bool, string) {

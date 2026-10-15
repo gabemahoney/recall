@@ -114,11 +114,22 @@ live only in `upgrade_schema.go`; nothing else spells them.
 ## 2. Startup routing
 
 `DecideStartup` runs in serve after `model_config.yaml` has been accepted and
-its model probed (a refusal there exits before the database is touched; see
+the model probe has either confirmed it or given an indeterminate result
+(a refusal there exits before the database is touched; see
 [Configuration refusal cases](../operator/upgrade-and-availability.md#configuration-refusal-cases)),
 after the store is open and the deployment resolved, and before the
 connector scheduler and the MCP host start. Its inputs are the
 configured model ID, the recorded active model and the `upgrade_state` row.
+
+A backend that cannot be reached, or no resolved embedder client, gives an
+indeterminate probe (`config.ErrProbeUnreachable`); it supplies no model or
+dimension verdict. A valid explicit config is still mandatory. Serve can
+route normal, first-run and cancel starts into the runtime's degraded path;
+first-run initialization uses the declared model, with no invented fallback.
+If resolution and config validation both fail, the original resolver error
+and its priority are preserved. A reachable backend's definitive model or
+dimension mismatch refuses startup. Upgrade and resume stop before the host starts when
+no embedder resolves, because the engine cannot run without one.
 
 Routing does not hold back the runtime's message background workers.
 `serve.OpenRuntime`, which opens the store, also starts them (embed, chunk,
@@ -176,7 +187,7 @@ Rules of the decision:
 | Normal | `upgrade.OrphanCleanup` (§6) | — | Orphan cleanup failure |
 | First-run init | Nothing further | — | — |
 | Cancel | `upgrade.CancelPendingUpgrade` (§5), then a log line built by `cancelledUpgradeSummary` | A cancel error that does not wrap `ErrAbandonedVectorsNotDeleted`: the row is still set, and the next start routes back here | An error wrapping `ErrAbandonedVectorsNotDeleted`: the cancellation took effect, and the next start's orphan cleanup deletes the leftovers |
-| Upgrade, resume | Launch `upgrade.Run` in a goroutine, concurrently with the host | No embedder resolved (a wiring gap; the config probe already passed) | — |
+| Upgrade, resume | Launch `upgrade.Run` in a goroutine, concurrently with the host | No embedder resolved: a valid config alone cannot run the engine | — |
 | Unrecognized kind | — | Always | — |
 
 A `DecideStartup` error is fatal before any route is taken. Every fatal exit
@@ -778,6 +789,10 @@ ordinary vector writes or the embed and chunk workers must preserve these:
 ## 9. How it is verified
 
 - Routing: `internal/startup/modelcheck_test.go`.
+- Indeterminate probes, resolver/config error priority, reachable-backend
+  refusals and no-embedder normal/first-run/cancel versus upgrade/resume:
+  `cmd/recall/serve_startup_failure_test.go`; running-binary Topic operation
+  coverage and no Topic reconciliation: `test/acceptance/topics_embedding_test.go`.
 - Serve's cancel route and its log line: `cmd/recall/serve_cancel_upgrade_test.go`.
 - The engine, entry, enumerator, re-embed, coverage check and flip,
   including the precondition, the keyed resume after deletes and edits below
