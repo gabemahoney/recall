@@ -8,7 +8,8 @@ package core
 // The staged remove (topicRemoveStaged, below) and the staged alias add
 // (topicAliasAddStaged) run the same flow over the store's
 // StagedTopicRemove (internal/store/topic_remove.go) and StagedTopicAliasAdd
-// (internal/store/topic_keys_staged.go). All three kinds go through the one
+// (internal/store/topic_keys_staged.go). The staged merge (topicMergeStaged)
+// uses StagedTopicMerge (internal/store/topic_merge.go). All kinds use the one
 // runTopicStaged, which holds the renewal routine, the checks hook, the pause
 // seam, the release on any unpublished exit and the error mapping; a kind
 // supplies only its steps. The remove has no refusal step and the alias add
@@ -74,7 +75,7 @@ package core
 // TopicPauseBeforePublishPollInterval, its renewal routine still running)
 // until the file exists, the call's context ends or the lease is lost. Unset
 // or empty, the default, means no pause: the gate reads one variable and
-// returns. The seam is read at each call, in the process that runs the add.
+// returns. The seam is read at each call, in the process that runs the write.
 
 import (
 	"context"
@@ -86,7 +87,7 @@ import (
 	"github.com/gabemahoney/recall/internal/topickey"
 )
 
-// TopicPauseBeforePublishEnvVar names the seam that holds a staged add
+// TopicPauseBeforePublishEnvVar names the seam that holds a staged write
 // before its publish until the named file exists (see the file comment).
 const TopicPauseBeforePublishEnvVar = "RECALL_TOPIC_PAUSE_BEFORE_PUBLISH"
 
@@ -192,7 +193,7 @@ type topicStagedSteps struct {
 }
 
 // runTopicStaged is the staged-write flow every kind shares (add, remove,
-// alias add; see the file comment): the renewal routine from the lease until
+// alias add and merge; see the file comment): the renewal routine from the lease until
 // just before the publish, the checks hook, the checks, the staging batches,
 // the pause seam, the publish, and the release of the stage on any exit before
 // the publish commits, on a context detached from the call's. Every failure,

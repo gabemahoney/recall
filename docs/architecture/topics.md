@@ -766,12 +766,12 @@ flow and the renewal routine),
 [`internal/store/topic_add.go`](../../internal/store/topic_add.go) (the steps)
 and [`internal/store/topic_lease.go`](../../internal/store/topic_lease.go)
 (the lease); their comments hold the code-level facts, and this section holds
-the design. Add, remove and alias add are the staged operations (a remove's own
-part is under The staged remove, below, an alias add's under The staged alias
-add); alias remove and delete are always one transaction and never stage. The
-three run one shared flow (`runTopicStaged`): the renewal routine, the check
-hook, the pause gate, the release on any exit before the publish commits and the
-error mapping are written once, and a kind supplies only its steps.
+the design. Add, remove, alias add and merge are the staged operations; their
+operation-specific steps are below. Alias remove and delete are always one
+transaction and never stage. All four run one shared flow (`runTopicStaged`):
+the renewal routine, the check hook, the pause gate, the release on any exit
+before the publish commits and the error mapping are written once, and a kind
+supplies only its steps.
 
 ### The four steps
 
@@ -912,10 +912,63 @@ steps are the lease, the checks and the publish.
    lease. A reader sees none of the new keys until the publish commits, then all
    of them at once.
 
-Abandonment (below) is the cheapest of the three kinds: a failure, a lost lease
+Abandonment (below) writes only bookkeeping: a failure, a lost lease
 or a caller that goes away only marks the stage abandoned and clears the lease,
 since nothing else was written, and clean-up deletes the finished stage record
 (§20). A holder that lost its lease fails with `database unavailable`.
+
+### The staged merge
+
+A merge runs staged when its source has more than 1,000 live values
+(`TopicInlineMergeValues`), when the source grows past that threshold before
+the single-transaction commit, or when that attempt rolls back because a read
+would pass a read bound (`store.ErrTopicMustStage`, §23). Exactly 1,000 source
+values can therefore stage too: source rows and duplicate-probe entries share
+one 1,000-entry allowance. The staged and single-transaction forms return the
+same outcomes, counts, positions, keys, errors and error order. The code is
+`StagedTopicMerge` in
+[`internal/store/topic_merge.go`](../../internal/store/topic_merge.go) and
+`topicMergeStaged` in `internal/core/topics_merge.go`, through the shared flow
+above. The owner lease, renewal, hold, failure and release rules below apply.
+
+1. **Lease and earlier moves.** The take records a merge stage naming both
+   resolved Topics in the lease transaction. Under the renewed lease, the
+   checks step re-resolves them and completes any outstanding move on either
+   with spaced `merge_completion` batches before checking the merge bound
+   (§23). Missing or same-Topic results release the lease without staging,
+   publishing or checking the bound.
+2. **Checks.** The shared merge-bound check reads both Topics' bounded key
+   rows and their largest live values. The largest-value walks continue across
+   bounded snapshots (§14). Source rows are read in source-position order in
+   bounded snapshots. After each source snapshot closes, duplicate candidates
+   are read through the hash index in separate bounded snapshots. Every snapshot
+   reads at most 1,000 value entries, including non-live and byte-unequal
+   candidates. A single collision bucket can continue across snapshots by
+   value number. Only one source chunk's bytes are held at a time; the plan
+   keeps value numbers and totals.
+3. **Staging.** The stage records both Topics' count and byte deltas and the
+   owner's usage deltas, even when nothing collapses. Collapsed source values
+   receive marks carrying the stage in spaced batches of at most 1,000 rows,
+   each confirming and renewing the lease. No value moves and no key changes
+   here. The marks have no effect until publish (§11).
+4. **Publish.** One spaced transaction confirms the lease and staging state
+   and verifies that neither Topic has an outstanding move. It publishes the
+   stage and applies its recorded deltas without reading values for usage.
+   The same helper as the single-transaction merge reserves positions, moves
+   keys, rewrites key documents, draws the survivor's key version and detaches
+   finished stages' obsolete source references. The moved-key count comes
+   from the bounded source key rows. This helper also makes the physical inline
+   decision of §23: move and purge everything when the row and vector limits
+   fit and no source row must be retained for an in-flight stage; otherwise
+   leave the source merged with its offset for deferred completion. Thus a
+   read-bound fallback can still publish inline. The transaction clears the
+   lease, and all placement, marks, keys, counts and usage become visible at
+   once.
+
+Abandoning a merge stage leaves its collapse marks without effect: both Topics,
+their values, keys and usage retain their visible state. Earlier physical move
+completion changes no visible state (§23). The abandoned marks remain stored
+without effect.
 
 ### The owner lease
 
@@ -947,8 +1000,9 @@ wait.
   transaction and proceeds: it records the stage abandoned, deletes a created
   staged Topic's key rows (so its key is free) and records that Topic deleted,
   and clears the lease. An add stage's value rows stay, without effect: they are
-  never live and never counted. A remove stage's marks stay too, and are not in
-  force (§11): its values remain live. An alias add stage left nothing behind. No write depends on a sweep to find an
+  never live and never counted. A remove or merge stage's marks stay too, and
+  are not in force (§11): its values remain live. An alias add stage left
+  nothing behind. No write depends on a sweep to find an
   expired lease; serve's expired-lease sweep (§20, The expired-lease sweep)
   abandons the ones no write meets.
 - **Release.** A refusal, a failure, or a caller that goes away abandons the
@@ -980,7 +1034,7 @@ transaction then finds its lease gone.
 
 `RECALL_TOPIC_LEASE_TTL_MS` replaces the lease period, and with it the renewal
 interval, so a test can expire a lease in milliseconds.
-`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; a staged add, remove or alias add
+`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; any staged write
 that has finished its staging (an alias add has none) holds before its publish,
 renewing its lease, until the file exists,
 its call ends or the lease is lost, so a test can observe a written, unpublished
@@ -1048,9 +1102,9 @@ propagation, connector cycles, the model upgrade engine and orphan clean-up
 never read or write a Topic table, and the chunk and summary workers never read
 one.
 
-**Durability.** An add, remove or delete that has returned is committed: a crash
-of the recall process afterwards loses nothing. A crash of a staged add or remove before its publish
-leaves nothing visible (§9).
+**Durability.** A Topic write commits its visible effects before returning
+success: a crash of the recall process afterwards loses nothing. A crash of any
+staged write before its publish leaves nothing visible (§9).
 
 ## 11. Liveness
 
@@ -1080,6 +1134,11 @@ marks and Topic state.
   An abandoned remove stage's marks never take effect, so its values stay live;
   clean-up later clears the marks. A staged remove of every live value of a
   Topic marks nothing; the publish's deletion of the Topic hides them.
+- A staged merge's collapse marks also carry the stage. They collapse values
+  only when the stage is published, atomically with the merge's placement,
+  keys, counts and usage. Staging or abandoned merge marks have no effect on
+  any read, count or check; their source values stay live until a visible
+  change makes them non-live.
 - The value-index statistics are the one exception: bm25 counts every row in the
   index, live or not, so search scores can shift while staged or purge-pending
   rows exist (§21).
@@ -1247,14 +1306,16 @@ back, having changed nothing, and runs staged, where its checks make the same
 lookups in read snapshots within the same bound per snapshot (§9). A remove that
 meets it rolls back and reports that it must stage (§19). So a lookup never
 reads a whole Topic. The one known limit of this design is in §9, When an add is
-staged. A merge's source rows and collapse probes share one counter (§23).
+staged. A single-transaction merge's source rows and collapse probes share one
+counter (§23); its staged form separates the scans into bounded snapshots and
+continues even one collision bucket across them (§9, The staged merge).
 The key-side reads (a Topic's key rows, an alias add's named keys and its
 largest-live-value lookup) are in §22.
 
-**The continued walk.** The alias add's largest-live-value lookup walks the
-Topic's length index from the largest value down. In a read snapshot it stops
-at the bound, and a staged alias add continues it in the next snapshot (§9, The
-staged alias add): the walk's order is (byte length, value number), descending,
+**The continued walk.** Alias add and merge share a largest-live-value lookup
+that walks the Topic's length index from the largest value down. In a read
+snapshot it stops at the bound, and either staged operation continues it in the next snapshot
+(§9): the walk's order is (byte length, value number), descending,
 and the next snapshot resumes strictly after the last entry the previous one
 examined. The resume is two statements, each one in-order index range with no
 sort: first the rest of the cursor's own byte length, then the shorter lengths.
@@ -1397,8 +1458,12 @@ write request-end and bridge-retry tables.
   no-op and refusal atomicity, the shared source/probe bound, count re-check,
   earlier-move completion, deferred get/list/lexical/status and lookup
   invariance, active marks, finished-stage detachment, empty-source retirement
-  and restart/resume. `schema_plan_test.go` pins the merge source and
-  merged-into discovery access paths. `testkit/topic_txlog_test.go` accepts
+  and restart/resume. Staged cases cover whole-result equivalence across the
+  source-count and read-bound routes, stage-state liveness, mark batches, atomic publish,
+  physical inline versus deferred placement, collision-bucket and largest-value
+  continuation, earlier moves under renewal, waiting writes, lost leases and
+  cancellation. `schema_plan_test.go` pins the merge source, continued hash
+  probe and merged-into discovery access paths. `testkit/topic_txlog_test.go` accepts
   only the qualified physical-merge UPDATE/DELETE pair, rejects other repeated
   forms and checks the merge-work marker's log round trip.
 - **`internal/store/topic_purge_test.go`**: linked-runtime production-SQL checks
@@ -2445,8 +2510,8 @@ Merge joins two different live Topics of one owner in one visible commit.
 The core forms are `TopicMerge` and `TopicMergeStateDir`
 (`internal/core/topics_merge.go`); store resolution, the commit and physical
 completion are in `internal/store/topic_merge.go`. These forms have no CLI or
-MCP binding. A merge outside the single-transaction limits signals that staging
-is required; there is no staged merge implementation on this branch.
+MCP binding. A merge outside the single-transaction limits runs through the
+shared staged-write flow (§9, The staged merge), with identical visible results.
 
 ### Positions, collapse and keys
 
@@ -2460,7 +2525,8 @@ while it is outstanding.
 
 Byte-identical source values collapse into the into-Topic's copies, which keep
 their positions. Collapse marks with no stage take effect in the visible
-commit. The into-Topic's counts gain only the non-collapsed source values and
+commit; a staged merge's marks take effect with its publish (§9, §11).
+The into-Topic's counts gain only the non-collapsed source values and
 bytes; the owner's Topic count drops by one, and its value and byte usage drop
 by exactly the collapsed values' count and bytes. Key bytes stay in usage
 because all source keys survive.
@@ -2506,9 +2572,11 @@ A successful merge never commits while an earlier move into or out of either
 Topic remains. Core completes earlier moves first with spaced
 `merge_completion` batches, re-resolving until the commit can proceed, and the
 store checks again inside the commit. Reads follow at most one redirect;
-unbounded merge chains never enter a read path. `same_topic` and `not_found`
-complete no earlier move and write nothing. A bound refusal can follow earlier
-physical completion, which changes no visible values, keys or usage.
+unbounded merge chains never enter a read path. A staged merge repeats the
+completion under its renewed lease before its checks (§9), and publish verifies
+that no move remains. `same_topic` and `not_found` complete no earlier move and
+change no visible state. A bound refusal can follow earlier physical completion,
+which changes no visible values, keys or usage.
 
 Each completion batch moves live rows and purges final non-live rows within
 the 1,000-row budget and 250-vector cap, with the 150 ms spacing of §15. A live
@@ -2516,9 +2584,9 @@ row carrying an in-flight stage's removal or collapse mark moves with that
 mark intact; a non-live row with any in-flight stage reference or mark is
 retained. The batch reads stage state only for the shared rule, never writes
 a stage or lease and never waits for a write lease. Thus moving a row changes
-neither a staged write's outcome nor its marks. The visible merge commit uses
-the normal owner-lease retry (§9). Serve's clean-up does not yet complete
-outstanding moves or retire merged records.
+neither a staged write's outcome nor its marks. The single-transaction merge
+and the staged merge's lease take use the normal owner-lease retry (§9).
+Serve's clean-up does not yet complete outstanding moves or retire merged records.
 
 ### The merge bound
 
@@ -2526,7 +2594,8 @@ For two different existing Topics, the largest live value of either Topic,
 plus the combined key size (including the separator between their key blocks),
 plus the 64-byte overhead must fit B, 8,000 bytes (§22, The alias-add bound).
 Every surviving value will share the combined key block, so the largest value
-from either side is the required check. The check runs in the visible commit;
+from either side is the required check. The check runs in the single-transaction
+visible commit, or in bounded read snapshots under the staged merge's lease;
 missing keys and two keys of the same Topic check no bound because they change
 no key block. Merge never checks a Topic, value or storage cap, or a key/value
 size cap, so lowered caps cannot prevent it. A refusal changes no visible state.
@@ -2548,7 +2617,8 @@ size cap, so lowered caps cannot prevent it. A refusal changes no visible state.
 - Key reads cover the two Topics' key rows, each bounded by the 2,668-key
   maximum in §22; neither reads the owner's key set.
 
-Passing any read bound rolls back the attempted commit and signals that the
-merge cannot run as a single transaction. The visible count re-check can give
-the same signal. None of these limits relaxes the write budget or the inline
-decision, and the shared source/probe allowance is the original read rule.
+Passing any read bound rolls back the attempted commit and routes the merge
+through the staged flow (§9). The visible count re-check can give the same
+signal. In that flow every source scan, duplicate-probe scan and largest-value
+walk stays bounded per snapshot; no snapshot gets a second source/probe
+allowance. None of these limits relaxes the write budget or the inline decision.

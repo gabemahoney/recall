@@ -275,6 +275,15 @@ type topicPlanCase struct {
 // topicPlanCases is the access-path table of record: every path the
 // later Epics query, sub-paths counted separately.
 var topicPlanCases = []topicPlanCase{
+	{"staged merge: source position continuation", "Epic 11", readTopicMergeSourceAfterSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
+	{"staged merge: collision bucket continuation", "Epic 11", readTopicMergeHashAfterSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=? AND hash=? AND rowid>?)"}, ordered: true}},
+	{"staged merge: persisted deltas by stage number", "Epic 11", recordMergeStageDeltasSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged merge: collapse marks by value number set", "Epic 11", markTopicValuesCollapsedByStageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+
 	{"merge: outstanding moves on either live Topic", "Epic 11", readTopicMergeMovesSQL,
 		topicPlanWant{uses: []string{"topics_by_merged_into"}}},
 	{"merge: bounded stored source entries", "Epic 11", readTopicMergeSourceSQL,

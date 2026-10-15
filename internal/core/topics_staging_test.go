@@ -81,6 +81,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2849,6 +2850,340 @@ func TestTopicsStagedAliasAdd_TheFullKeySetAtTheBound(t *testing.T) {
 			assertAliasErrorTS(t, "an alias add past the bound", res, err, core.TopicAliasesBoundError(set.OverSize))
 			e.talWantUnchanged(t, "an alias add past the bound", before, owner, set.Display)
 			e.stAliasNoStageLeftTS(t, "after the refusal")
+		})
+	}
+}
+
+// Merge uses the same held-stage flow as add/remove/alias add. These tests
+// cover its routing, visible reads and owner serialization; mark semantics
+// and physical row/vector limits are checked in store's merge tests.
+type stMergeCallTS struct {
+	done chan struct{}
+	res  core.TopicMergeResult
+	err  error
+}
+
+func (c *stMergeCallTS) wait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.done:
+	case <-time.After(testkit.TopicPauseWaitDeadline):
+		t.Fatal("merge did not finish")
+	}
+}
+
+func (e *addEnvTO) startMergeTS(ctx context.Context, owner, into, from string) *stMergeCallTS {
+	c := &stMergeCallTS{done: make(chan struct{})}
+	req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), into, from)
+	go func() {
+		defer close(c.done)
+		c.res, c.err = core.TopicMerge(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+	}()
+	return c
+}
+
+func stHeldMergeTS(t *testing.T, e *addEnvTO, ctx context.Context, owner string) (*stMergeCallTS, func()) {
+	t.Helper()
+	pause := testkit.SetTopicPause(t)
+	base := len(e.rec.Records())
+	heldCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
+	c := e.startMergeTS(heldCtx, owner, testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+	var once sync.Once
+	release := func() { once.Do(func() { testkit.ReleaseTopicPause(t, pause) }) }
+	t.Cleanup(func() { cancel(); release(); c.wait(t) })
+	testkit.WaitTopicCondition(t, "merge has finished its staging batch", func() (bool, string) {
+		select {
+		case <-c.done:
+			t.Fatalf("merge returned before hold: %+v %v", c.res, c.err)
+		default:
+		}
+		n := committedOfTS(e.rec.Records()[base:], store.TopicTxStaging)
+		return n > 0 && testkit.TopicStagedWrite(t, e.fx.h.StateDir), fmt.Sprintf("staging batches %d", n)
+	})
+	return c, release
+}
+
+func TestTopicsStagedMerge_ThresholdAndReadBoundRoutes(t *testing.T) {
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name             string
+				count, collapsed int
+				staged           bool
+			}{
+				{"under without collapse", testkit.TopicMergeUnderLimit, 0, false},
+				{"at without collapse", testkit.TopicMergeAtLimit, 0, false},
+				{"over without collapse", testkit.TopicMergeOverLimit, 0, true},
+				{"under with collapse", testkit.TopicMergeUnderLimit, 1, false},
+				{"at with collapse exceeds shared reads", testkit.TopicMergeAtLimit, 1, true},
+				{"over with collapse", testkit.TopicMergeOverLimit, 1, true},
+				{"read-bound fallback", testkit.TopicMergeCollapseOverBudget, testkit.TopicMergeCollapseOverBudget, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					e := newAddEnvTO(t)
+					owner := testkit.TopicUsageBotOne.Owner
+					into, from, want := testkit.TopicMergeCollapseSet(tc.count-tc.collapsed, tc.collapsed)
+					testkit.SeedTopicMergeValues(t, e.fx.h.Store, owner, into, from)
+					before := e.usageTO(t, owner)
+					stages, base := stagesTS(t, e, store.TopicStagePublished), e.txBaseTS(form)
+					req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+					res, err := mergeCallTO(t, e, form, req)
+					expected := core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(tc.count - tc.collapsed), ValuesCollapsed: int64(tc.collapsed), KeysMoved: 1}
+					if err != nil || res != expected {
+						t.Fatalf("merge %+v %v want %+v", res, err, expected)
+					}
+					view := e.viewTS(t, owner, testkit.TopicStoreKeys[1].Written)
+					if !slices.Equal(view.values, stringsTS(want)) || len(view.rows) != 1 || view.owner == nil || view.owner.Topics != 1 || view.owner.ValuesUsed != int64(len(want)) {
+						t.Fatalf("merged view: %d values %d topics owner %+v", len(view.values), len(view.rows), view.owner)
+					}
+					after := e.usageTO(t, owner)
+					if after.TopicsUsed != before.TopicsUsed-1 || after.ValuesUsed != before.ValuesUsed-int64(tc.collapsed) || after.BytesUsed != before.BytesUsed-int64(tc.collapsed*testkit.TopicStoreBulkValueSize) {
+						t.Fatalf("usage %+v -> %+v", before, after)
+					}
+					records := e.txSinceTS(t, form, base)
+					n := 0
+					if tc.staged {
+						n = 1
+					}
+					if got := stagesTS(t, e, store.TopicStagePublished) - stages; got != n || committedOfTS(records, store.TopicTxPublish) != n {
+						t.Fatalf("staging route: stages %d publish %d want %d", got, committedOfTS(records, store.TopicTxPublish), n)
+					}
+					e.stAliasNoStageLeftTS(t, "merged")
+				})
+			}
+		})
+	}
+}
+
+func TestTopicsStagedMerge_BoundRefusalsMatchAndRelease(t *testing.T) {
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			for _, count := range []int{testkit.TopicMergeUnderLimit, testkit.TopicMergeOverLimit} {
+				t.Run(fmt.Sprint(count), func(t *testing.T) {
+					e := newAddEnvTO(t)
+					owner := testkit.TopicUsageBotOne.Owner
+					into, from := testkit.TopicMergeBoundSet(count)
+					testkit.SeedTopicMergeValues(t, e.fx.h.Store, owner, into, from)
+					before, keys := e.viewTS(t, owner, testkit.TopicStoreKeys[0].Written), testkit.ReadTopicKeyState(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0].Written)
+					req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+					res, err := mergeCallTO(t, e, form, req)
+					want := core.TopicMergeBoundError(core.TopicEmbeddingBound + 1)
+					if res != (core.TopicMergeResult{}) || err == nil || err.Error() != want.Error() {
+						t.Fatalf("bound refusal %+v %v want %v", res, err, want)
+					}
+					if !reflect.DeepEqual(before, e.viewTS(t, owner, testkit.TopicStoreKeys[0].Written)) || !reflect.DeepEqual(keys, testkit.ReadTopicKeyState(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0].Written)) {
+						t.Fatal("bound refusal changed visible state")
+					}
+					e.stAliasNoStageLeftTS(t, "refusal")
+					// Key validation still precedes the embedding bound on the staged route.
+					req.IntoKeySupplied = false
+					res, err = mergeCallTO(t, e, form, req)
+					if res != (core.TopicMergeResult{}) || err != core.ErrTopicIntoKeyRequired {
+						t.Fatalf("key-before-bound ordering %+v %v", res, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// While held, all read families and status retain the old whole state.
+// Across publish each independent snapshot has either the old or new state.
+func TestTopicsStagedMerge_HeldPublishIsInvisibleToReaders(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	owner := testkit.TopicUsageBotOne.Owner
+	into, from, want := testkit.TopicMergeCollapseSet(testkit.TopicMergeAtLimit, 1)
+	testkit.SeedTopicMergeValues(t, e.fx.h.Store, owner, into, from)
+	key := testkit.TopicStoreKeys[0].Written
+	before, status := e.viewTS(t, owner, key), e.statusTS(t, owner)
+	call, release := stHeldMergeTS(t, e, context.Background(), owner)
+	if !reflect.DeepEqual(e.viewTS(t, owner, key), before) || e.statusTS(t, owner) != status {
+		t.Fatal("held merge changed get/list/owners/usage/status")
+	}
+	if got := e.viewTS(t, owner, testkit.TopicStoreKeys[1].Written); !slices.Equal(got.values, stringsTS(from)) {
+		t.Fatal("held source changed")
+	}
+	select {
+	case <-call.done:
+		t.Fatal("merge returned while held")
+	default:
+	}
+	// A background reader checks each atomic list snapshot across the publish.
+	done, stop := make(chan error, 1), make(chan struct{})
+	go func() {
+		for {
+			page, err := e.listPageTS(owner, stFullTS())
+			if err != nil {
+				done <- err
+				return
+			}
+			n := len(page.Results)
+			if (n != 2 && n != 1) || (n == 1 && page.Results[0].Values != int64(len(want))) {
+				done <- fmt.Errorf("partial merged list %+v", page)
+				return
+			}
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+		}
+	}()
+	release()
+	call.wait(t)
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if call.err != nil || call.res.ValuesCollapsed != 1 {
+		t.Fatalf("publish %+v %v", call.res, call.err)
+	}
+	after := e.viewTS(t, owner, key)
+	if !slices.Equal(after.values, stringsTS(want)) || len(after.rows) != 1 || after.owner == nil || after.owner.ValuesUsed != int64(len(want)) {
+		t.Fatal("published merge not visible whole")
+	}
+	if e.statusTS(t, owner) != stFiguresOfTS(e.usageTO(t, owner)) {
+		t.Fatal("published status differs from usage")
+	}
+	e.stAliasNoStageLeftTS(t, "published")
+}
+
+func TestTopicsStagedMerge_WaitingWritesAndDeferredMoveCompletion(t *testing.T) {
+	for _, op := range []string{"add", "remove", "alias", "merge into", "merge from"} {
+		t.Run(op, func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
+			defer cancel()
+			owner, other := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
+			into, from, _ := testkit.TopicMergeCollapseSet(testkit.TopicMergeAtLimit, 1)
+			testkit.SeedTopicMergeValues(t, e.fx.h.Store, owner, into, from)
+			e.rmSeedTO(t, owner, testkit.TopicStoreKeys[2].Written, []byte(testkit.TopicAddValueThird))
+			first, release := stHeldMergeTS(t, e, ctx, owner)
+			free, err := e.addCallTO(addFormsTO[0], other, testkit.TopicStoreKeys[1].Written, [][]byte{[]byte(testkit.TopicAddValueThird)})
+			if err != nil || !free.Created {
+				t.Fatalf("other owner blocked %+v %v", free, err)
+			}
+			base := len(e.rec.Records())
+			done := make(chan struct{})
+			var result any
+			var writeErr error
+			go func() {
+				defer close(done)
+				key := testkit.TopicStoreKeys[1].Written
+				opts := core.WithTopicDeployment(e.d)
+				switch op {
+				case "add":
+					result, writeErr = core.TopicAdd(ctx, e.fx.h.Store, e.adminReqTO(owner, key, []byte(testkit.TopicAddValueThird)), opts)
+				case "remove":
+					result, writeErr = core.TopicRemove(ctx, e.fx.h.Store, e.rmRemoveReqTO(owner, key, from[0]), opts)
+				case "alias":
+					req := testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), key, testkit.TopicAliasPlatypus)
+					result, writeErr = core.TopicAliasAdd(ctx, e.fx.h.Store, req, opts)
+				default:
+					intoKey, fromKey := key, testkit.TopicStoreKeys[2].Written
+					if op == "merge from" {
+						intoKey, fromKey = fromKey, key
+					}
+					result, writeErr = core.TopicMerge(ctx, e.fx.h.Store, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), intoKey, fromKey), opts)
+				}
+			}()
+			testkit.WaitTopicCondition(t, "owner write polls merge lease", func() (bool, string) {
+				for _, r := range e.rec.Records()[base:] {
+					if !r.Committed && !r.EarlyAttempt && (r.Kind == store.TopicTxVisibleCommit || r.Kind == store.TopicTxLease) {
+						return true, "write rolled back on held lease"
+					}
+				}
+				return false, "no blocked write attempt"
+			})
+			select {
+			case <-done:
+				t.Fatalf("write returned while held %+v %v", result, writeErr)
+			default:
+			}
+			release()
+			first.wait(t)
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("owner write did not resume")
+			}
+			if first.err != nil || writeErr != nil {
+				t.Fatalf("held %v waiter %v", first.err, writeErr)
+			}
+			switch got := result.(type) {
+			case core.TopicAddResult:
+				if got.Created || !slices.Equal(got.Outcomes, []string{core.TopicOutcomeAdded}) {
+					t.Fatalf("add %+v", got)
+				}
+			case core.TopicRemoveResult:
+				if !got.Found || !slices.Equal(got.Outcomes, []string{core.TopicOutcomeRemoved}) {
+					t.Fatalf("remove %+v", got)
+				}
+			case core.TopicAliasAddResult:
+				if !got.Found || !slices.Equal(got.Outcomes, []string{core.TopicOutcomeAdded}) {
+					t.Fatalf("alias %+v", got)
+				}
+			case core.TopicMergeResult:
+				if got.Outcome != core.TopicOutcomeMerged || committedOfTS(e.rec.Records()[base:], store.TopicTxMergeEnd) == 0 {
+					t.Fatalf("second merge did not complete deferred move %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestTopicsStagedMerge_LostLeaseAndCancellationRelease(t *testing.T) {
+	for _, where := range []string{"cancel held", "cancel checks", "expired abandoned by next write"} {
+		t.Run(where, func(t *testing.T) {
+			e, clock := stEnvTS(t, 0)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			owner, key := testkit.TopicUsageBotOne.Owner, testkit.TopicStoreKeys[0].Written
+			into, from, _ := testkit.TopicMergeCollapseSet(testkit.TopicMergeAtLimit, 1)
+			testkit.SeedTopicMergeValues(t, e.fx.h.Store, owner, into, from)
+			before := e.viewTS(t, owner, key)
+			var call *stMergeCallTS
+			release := func() {}
+			if where == "cancel checks" {
+				entered, unlock := stCheckHookTS(t)
+				release = unlock
+				call = e.startMergeTS(ctx, owner, key, testkit.TopicStoreKeys[1].Written)
+				waitEnteredTS(t, entered)
+			} else {
+				call, release = stHeldMergeTS(t, e, ctx, owner)
+			}
+			if where == "expired abandoned by next write" {
+				clock.Step(e.fx.h.Store.TopicLeasePeriod())
+				req := testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), key, testkit.TopicAliasPlatypus)
+				nextCtx, nextCancel := readCtxTS()
+				res, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+				nextCancel()
+				if err != nil || !res.Found {
+					t.Fatalf("next write %+v %v", res, err)
+				}
+			} else {
+				cancel()
+			}
+			release()
+			call.wait(t)
+			if call.res != (core.TopicMergeResult{}) || call.err != core.ErrTopicDatabaseUnavailable {
+				t.Fatalf("lost caller %+v %v", call.res, call.err)
+			}
+			e.stAliasNoStageLeftTS(t, "abandoned merge")
+			after := e.viewTS(t, owner, key)
+			if !slices.Equal(before.values, after.values) || len(after.rows) != len(before.rows) || !slices.Equal(e.viewTS(t, owner, testkit.TopicStoreKeys[1].Written).values, stringsTS(from)) {
+				t.Fatal("abandoned merge affected values")
+			}
+			if where != "expired abandoned by next write" && !reflect.DeepEqual(before, after) {
+				t.Fatal("cancelled merge changed visible state")
+			}
+			req := testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), key, testkit.TopicAliasCapybara)
+			nextCtx, nextCancel := readCtxTS()
+			defer nextCancel()
+			if next, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d)); err != nil || !next.Found {
+				t.Fatalf("write after abandonment %+v %v", next, err)
+			}
 		})
 	}
 }

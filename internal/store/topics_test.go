@@ -5879,3 +5879,359 @@ func tmContext(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return ctx
 }
+
+// tsmReady keeps store-level merge setup separate from flow assertions.
+func tsmReady(t *testing.T, s *store.Store, req store.TopicMergeRequest) *store.StagedTopicMerge {
+	t.Helper()
+	m, err := s.BeginStagedTopicMerge(tmContext(t), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Check(tmContext(t), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stage(tmContext(t)); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// Marks have no effect before publish or after abandonment. Publishing a
+// deferred merge changes placement, keys, counts and usage together, while
+// leaving physical marks and rows for completion.
+func TestTopicStagedMerge_MarksAcrossStageStatesAndBatchRenewal(t *testing.T) {
+	for _, state := range []store.TopicStageState{store.TopicStageStaging, store.TopicStagePublished, store.TopicStageAbandoned} {
+		t.Run(string(state), func(t *testing.T) {
+			s, rec, clock := tpOpenTimed(t)
+			into, from, want := testkit.TopicMergeCollapseSet(1, testkit.TopicMergeOverLimit)
+			testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+			tpDistinct(t, s, tpOwnerB, tpKeyOne, 1)
+			other, usage := trmSnap(t, s, tpOwnerB), trmUsage(t, s, tpOwnerA)
+			beforeGet, beforeAdmin := tstRead(t, s, tpOwnerA), tstAdmin(t, s)
+			fromID := tpTopicID(t, s, tpOwnerA, tpKeyTwo)
+			m := tsmReady(t, s, tmReq())
+			stage := m.Lease().StageID()
+			batches := tsOfKind(rec, store.TopicTxStaging)
+			if len(batches) != 2 || batches[0].BudgetRows() != store.TopicRowBudget || batches[1].BudgetRows() != 1 {
+				t.Fatalf("mark batches: %+v", batches)
+			}
+			tlWantLease(t, s, tpOwnerA, stage, tlExpiryAfter(batches[1].Began, s.TopicLeasePeriod()))
+			if len(clock.Waits()) == 0 {
+				t.Fatal("no batch spacing through sleep seam")
+			}
+			if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
+				t.Fatal(err)
+			}
+			if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE collapsed_by = ?`, stage); n != int64(len(from)-1) {
+				t.Fatalf("marks %d", n)
+			}
+			if tstRead(t, s, tpOwnerA) != beforeGet || tstAdmin(t, s) != beforeAdmin {
+				t.Fatal("staging changed status")
+			}
+			if got := trmUsage(t, s, tpOwnerA); got != usage {
+				t.Fatal("staging changed usage")
+			}
+			for _, v := range from {
+				if n, live := tsLive(t, s, tpOwnerA, fromID, v); n != 1 || !live {
+					t.Fatal("staging hid a value")
+				}
+			}
+			switch state {
+			case store.TopicStagePublished:
+				res, err := m.Publish(tmContext(t))
+				if err != nil || res.Inline || res.ValuesCollapsed != int64(len(from)-1) || res.ValuesMoved != 1 {
+					t.Fatalf("publish %+v %v", res, err)
+				}
+				tpPublished(t, rec, res.Tx)
+				if res.Tx.ValueRowsRead != 0 || res.Tx.BudgetRows() != 0 || res.Tx.MergeWork {
+					t.Fatalf("deferred publish touched values: %+v", res.Tx)
+				}
+				tmWalk(t, s, want)
+				if tpInt(t, s.DB(), `SELECT merged_into FROM topics WHERE topic_id = ?`, fromID) == 0 {
+					t.Fatal("deferred move missing")
+				}
+				trmWantNoLease(t, s, tpOwnerA)
+			case store.TopicStageAbandoned:
+				if err := m.Release(tmContext(t)); err != nil {
+					t.Fatal(err)
+				}
+				trmWantNoLease(t, s, tpOwnerA)
+			}
+			if got := tlStageState(t, s.DB(), stage); got != state {
+				t.Fatalf("stage %s want %s", got, state)
+			}
+			if state != store.TopicStagePublished {
+				trmWantReads(t, "unpublished source", s, tpOwnerA, tpKeyTwo, tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id = ?`, fromID), from)
+				if tstRead(t, s, tpOwnerA) != beforeGet || trmUsage(t, s, tpOwnerA) != usage {
+					t.Fatal("unpublished stage changed visible state")
+				}
+			}
+			tmCounters(t, s)
+			if trmSnap(t, s, tpOwnerB) != other {
+				t.Fatal("other owner changed")
+			}
+			trmCheckCounters(t, s, tpOwnerB)
+		})
+	}
+}
+
+// The forced staged route and the ordinary commit share every persisted
+// visible effect, including key version and document. Larger read-bound
+// fallbacks may still move inline when their physical work fits.
+func TestTopicStagedMerge_PublishMatchesVisibleCommitAndInlineLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		moved, collapsed int
+		fallback, inline bool
+	}{
+		{"mixed inline equivalence", 1, 1, false, true},
+		{"shared read bound mixed deferred", 1, testkit.TopicMergeCollapseAtBudget, true, false},
+		{"shared read bound physical deferred", 1, testkit.TopicMergeCollapseOverBudget, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec, _ := tpOpenTimed(t)
+			into, from, want := testkit.TopicMergeCollapseSet(tc.moved, tc.collapsed)
+			testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+			if tc.fallback {
+				out, err := s.MergeTopics(tmContext(t), tmReq(), nil)
+				if !errors.Is(err, store.ErrTopicMustStage) || out.Tx.Committed || out.Tx.ValueRowsRead != store.TopicValueReadBound {
+					t.Fatalf("fallback %+v %v", out, err)
+				}
+			}
+			m := tsmReady(t, s, tmReq())
+			res, err := m.Publish(tmContext(t))
+			if err != nil || res.Inline != tc.inline || res.ValuesMoved != int64(tc.moved) || res.ValuesCollapsed != int64(tc.collapsed) || res.KeysMoved != 1 {
+				t.Fatalf("publish %+v %v", res, err)
+			}
+			tpPublished(t, rec, res.Tx)
+			tmWalk(t, s, want)
+			tmCounters(t, s)
+			trmWantNoLease(t, s, tpOwnerA)
+			if !tc.fallback {
+				ordinary := tpOpen(t)
+				testkit.SeedTopicMergeValues(t, ordinary, tpOwnerA, into, from)
+				single, err := ordinary.MergeTopics(tmContext(t), tmReq(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				single.Tx, res.Tx = store.TopicTxStats{}, store.TopicTxStats{}
+				if !reflect.DeepEqual(tpValueRows(t, ordinary.DB(), tpTopicID(t, ordinary, tpOwnerA, tpKeyOne)), tpValueRows(t, s.DB(), tpTopicID(t, s, tpOwnerA, tpKeyOne))) {
+					t.Fatal("staged positions or value records differ from single commit")
+				}
+				if !reflect.DeepEqual(single, res) || trmUsage(t, ordinary, tpOwnerA) != trmUsage(t, s, tpOwnerA) || !reflect.DeepEqual(testkit.ReadTopicKeyState(t, ordinary, tpOwnerA, tpKeyOne.Written), testkit.ReadTopicKeyState(t, s, tpOwnerA, tpKeyOne.Written)) {
+					t.Fatal("staged and ordinary effects differ")
+				}
+			}
+		})
+	}
+}
+
+// A single collision bucket continues across snapshots and only byte-equal
+// live values collapse, including a match after the first bounded window.
+func TestTopicStagedMerge_ContinuesCollisionBucket(t *testing.T) {
+	s := tpOpen(t)
+	collision := testkit.TopicStoreHashCollisions()
+	collision.Values = append(append([][]byte{[]byte(testkit.TopicAddValueFirst)}, collision.Values[1:]...), collision.Target)
+	testkit.SeedTopicHashCollisions(t, s, tpOwnerA, tpKeyOne, collision)
+	tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues([][]byte{collision.Target, []byte(testkit.TopicAddValueThird)}))
+	out, err := s.MergeTopics(tmContext(t), tmReq(), nil)
+	if !errors.Is(err, store.ErrTopicMustStage) || out.Tx.Committed {
+		t.Fatalf("fallback %+v %v", out, err)
+	}
+	m := tsmReady(t, s, tmReq())
+	res, err := m.Publish(tmContext(t))
+	if err != nil || res.ValuesMoved != 1 || res.ValuesCollapsed != 1 || !res.Inline {
+		t.Fatalf("publish %+v %v", res, err)
+	}
+	tmWalk(t, s, append(slices.Clone(collision.Values), []byte(testkit.TopicAddValueThird)))
+	tmCounters(t, s)
+}
+
+// Checks complete older physical moves on either endpoint under the held
+// lease, before the bound callback. No earlier move can survive publish.
+func TestTopicStagedMerge_CompletesEarlierMovesBeforeChecks(t *testing.T) {
+	for _, source := range []bool{false, true} {
+		t.Run(fmt.Sprint(source), func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			_, oldFrom, _ := tmOutstanding(t, s, testkit.TopicMergeDeferredCount)
+			tpDistinct(t, s, tpOwnerA, tpKeys3, 1)
+			req := store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeyOne.Folded, FoldedFromKey: tpKeys3.Folded}
+			if source {
+				req.FoldedIntoKey, req.FoldedFromKey = req.FoldedFromKey, req.FoldedIntoKey
+			}
+			m, err := s.BeginStagedTopicMerge(tmContext(t), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			err = m.Check(tmContext(t), func(store.TopicMergeFacts) bool {
+				called = true
+				if tpInt(t, s.DB(), `SELECT count(*) FROM topics WHERE topic_id = ?`, oldFrom) != 0 {
+					t.Fatal("bound ran before physical completion")
+				}
+				if state, err := s.ReadTopicLease(tmContext(t), tpOwnerA); err != nil || state != store.TopicLeaseHeld {
+					t.Fatalf("lease during checks %v %v", state, err)
+				}
+				return true
+			})
+			if err != nil || !called {
+				t.Fatalf("check %v called %v", err, called)
+			}
+			if err := m.Stage(tmContext(t)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Publish(tmContext(t)); err != nil {
+				t.Fatal(err)
+			}
+			tmCounters(t, s)
+		})
+	}
+}
+
+func TestTopicStagedMerge_NoOpsAndLostLeaseDoNotPublish(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		req     store.TopicMergeRequest
+		outcome string
+	}{
+		{"missing", store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeyOne.Folded, FoldedFromKey: tpKeys3.Folded}, "not_found"},
+		{"same", store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeyOne.Folded, FoldedFromKey: tpKeyOne.Folded}, "same_topic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tpOpen(t)
+			into, from, _ := testkit.TopicMergeCollapseSet(1, 1)
+			testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+			m, err := s.BeginStagedTopicMerge(tmContext(t), tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Stage(tmContext(t)); err == nil {
+				t.Fatal("staged before check")
+			}
+			if _, err := m.Publish(tmContext(t)); err == nil {
+				t.Fatal("published before check")
+			}
+			if err := m.Check(tmContext(t), func(store.TopicMergeFacts) bool { t.Fatal("no-op checked bound"); return false }); err != nil {
+				t.Fatal(err)
+			}
+			if !m.Nothing() || m.Result().Outcome != tc.outcome {
+				t.Fatalf("no-op %+v", m.Result())
+			}
+			if err := m.Release(tmContext(t)); err != nil {
+				t.Fatal(err)
+			}
+			trmWantNoLease(t, s, tpOwnerA)
+			tmCounters(t, s)
+		})
+	}
+	for _, loss := range tsLosses {
+		t.Run(loss.name, func(t *testing.T) {
+			s, rec, clock := tpOpenTimed(t)
+			into, from, _ := testkit.TopicMergeCollapseSet(1, testkit.TopicMergeOverLimit)
+			testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+			m := tsmReady(t, s, tmReq())
+			usage := trmUsage(t, s, tpOwnerA)
+			loss.cause(t, s, clock, m.Lease(), m.Lease().StageID())
+			res, err := m.Publish(tmContext(t))
+			if !errors.Is(err, store.ErrTopicLeaseLost) || res.Tx.Committed || tlLast(t, rec).Committed {
+				t.Fatalf("lost publish %+v %v", res, err)
+			}
+			if trmUsage(t, s, tpOwnerA) != usage {
+				t.Fatal("lost holder changed usage")
+			}
+			tmCounters(t, s)
+		})
+	}
+}
+
+// Inline publish counts every potential model vector before deleting any.
+// At the inline vector limit it uses point deletes; one vector over it
+// defers all physical work, even though its row budget still fits.
+func TestTopicStagedMerge_PublishHonorsVectorLimit(t *testing.T) {
+	for _, count := range []int{store.TopicInlineVectorLimit, store.TopicInlineVectorLimit + 1} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			s, rec, _ := tpOpenTimed(t)
+			into, from, want := testkit.TopicMergeCollapseSet(1, count)
+			seeds := testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+			model := testkit.UpgradeFakeModelIDAlpha
+			tstSetModel(t, s.DB(), model)
+			for _, seed := range seeds {
+				if _, err := s.TestOnlySeedTopicVectors(tmContext(t), tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := tsmReady(t, s, tmReq())
+			before := tpVectorCount(t, s.DB())
+			out, err := m.Publish(tmContext(t))
+			inline := count == store.TopicInlineVectorLimit
+			if err != nil || out.Inline != inline {
+				t.Fatalf("publish %+v %v", out, err)
+			}
+			deleted := int64(0)
+			if inline {
+				deleted = int64(count)
+			}
+			if out.Tx.VectorsRemoved != deleted || tpVectorCount(t, s.DB()) != before-deleted {
+				t.Fatalf("vectors removed %d want %d", out.Tx.VectorsRemoved, deleted)
+			}
+			if out.Tx.MergeWork != inline {
+				t.Fatal("physical merge marker differs from inline work")
+			}
+			for _, n := range seeds[0].ValueNumbers {
+				if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(n, model)); !ok {
+					t.Fatal("target vector removed")
+				}
+			}
+			if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(seeds[1].ValueNumbers[0], model)); !ok {
+				t.Fatal("moved vector removed")
+			}
+			tmWalk(t, s, want)
+			tmCounters(t, s)
+			if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Dead entries above the largest live value charge the bound and continue
+// across snapshots for either endpoint, without treating a dead size as live.
+func TestTopicStagedMerge_ContinuesLargestLiveValueWalk(t *testing.T) {
+	for _, key := range []store.TopicSeedKey{tpKeyOne, tpKeyTwo} {
+		t.Run(key.Folded, func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			scenario := testkit.SeedTopicAliasReadBound(t, s, tpOwnerA, key.Written)
+			other := tpKeyTwo
+			if key == tpKeyTwo {
+				other = tpKeyOne
+			}
+			tpSeed(t, s, tpOwnerA, other, tpSeedValues([][]byte{scenario.Live}))
+			out, err := s.MergeTopics(tmContext(t), tmReq(), nil)
+			if !errors.Is(err, store.ErrTopicMustStage) || out.Tx.Committed {
+				t.Fatalf("largest fallback %+v %v", out, err)
+			}
+			m, err := s.BeginStagedTopicMerge(tmContext(t), tmReq())
+			if err != nil {
+				t.Fatal(err)
+			}
+			checked := false
+			if err := m.Check(tmContext(t), func(f store.TopicMergeFacts) bool {
+				checked = true
+				if f.LargestValue != int64(len(scenario.Live)) {
+					t.Fatalf("largest %+v", f)
+				}
+				return true
+			}); err != nil || !checked {
+				t.Fatalf("continued check %v", err)
+			}
+			if err := m.Stage(tmContext(t)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Publish(tmContext(t)); err != nil {
+				t.Fatal(err)
+			}
+			tmWalk(t, s, [][]byte{scenario.Live})
+			tmCounters(t, s)
+		})
+	}
+}

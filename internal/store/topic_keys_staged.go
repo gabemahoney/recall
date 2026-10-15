@@ -217,10 +217,17 @@ func (a *StagedTopicAliasAdd) classify(ctx context.Context, ownerID, topicID int
 // snapshots, each at most TopicValueReadBound index entries, resuming after
 // the last entry examined, to the answer of one unbounded walk.
 func (a *StagedTopicAliasAdd) largestLiveValue(ctx context.Context, ownerID, topicID int64) (int64, error) {
+	return largestLiveTopicValueSnapshots(ctx, ownerID, topicID, a.s.inReadSnapshot)
+}
+
+// largestLiveTopicValueSnapshots is the continued length-index walk shared by
+// staged key changes. A lease holder can confirm its lease in snapshot as well.
+func largestLiveTopicValueSnapshots(ctx context.Context, ownerID, topicID int64,
+	snapshot func(context.Context, func(rowQueryer) error) error) (int64, error) {
 	cursor := topicLargestStart
 	for {
 		var step topicLargestStep
-		if err := a.s.inReadSnapshot(ctx, func(q rowQueryer) error {
+		if err := snapshot(ctx, func(q rowQueryer) error {
 			var rc topicReadCounter
 			var err error
 			step, err = largestLiveTopicValueAfter(ctx, q, &rc, ownerID, topicID, cursor)

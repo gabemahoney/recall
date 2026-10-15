@@ -831,7 +831,8 @@ figure.
   `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
   stops and returns `ErrTopicReadBound`; the operation rolls back and signals
   that staging is required (a delete, which never stages, leaves its rows to
-  clean-up instead). Merge's staged path is not implemented yet.
+  clean-up instead). A merge uses the shared staged flow on either its source
+  count threshold or a read-bound fallback.
   Status figures are the one whole-owner (and, for admin, whole-table) read:
   they count from covering indexes and subtract the sparse non-live sets,
   reading no value rows one by one, and are bounded by the probe deadline
@@ -844,9 +845,12 @@ figure.
   reads the entries of one hash under the owner, compares the bytes in Go
   (a hash match is only a candidate) and counts every entry it reads against
   the bound, matching or not. Both by-bytes and largest-live-value lookups
-  include a live Topic's outstanding merged sources. A merge's source rows
-  and collapse-probe entries share one counter; its two largest-live-value
-  lookups have one bounded counter each
+  include a live Topic's outstanding merged sources. A single-transaction
+  merge's source rows and collapse-probe entries share one counter; its two
+  largest-live-value lookups have one bounded counter each. The staged merge
+  closes each bounded source snapshot before probing in separate bounded
+  snapshots, continues even one collision bucket, and shares the staged alias
+  add's continued largest-value walk
   ([topics.md §23](topics.md#23-merge-placement)). Flag any by-bytes read that bypasses
   `topic_values_by_hash` or the counter, and any change to the hash function
   (it invalidates every stored hash).
@@ -913,8 +917,10 @@ figure.
 - **A merge completes earlier moves with the spaced `merge_completion`
   kind.** It finishes moves on both Topics before the visible commit so reads
   follow at most one redirect. Move batches preserve in-flight marks and
-  never write a stage or lease or wait for one; only the visible merge waits
-  through the owner's normal retry. The design and retirement invariants
+  never write a stage or lease or wait for one. The single-transaction commit
+  waits through the owner's normal retry; a staged merge takes and renews that
+  lease, then rechecks and completes moves before its bound checks. Publish
+  verifies that none remains. The design and retirement invariants
   are in [topics.md §23](topics.md#23-merge-placement).
 - **Time and waiting go through the store's seams.** The spacing reads
   `Store.now` and waits through the store's sleep seam, and lease expiry
@@ -940,9 +946,17 @@ contents [§13](topics.md#13-the-row-budget).
   across it. A test of a new add check covers both sides.
 - **An alias add stages nothing.** Its staged form (`StagedTopicAliasAdd`) takes
   the lease, reads in snapshots within the read bounds and writes only at its
-  publish; the three staged kinds share `runTopicStaged`, so a new staged kind
+  publish; all four staged kinds share `runTopicStaged`, so a new staged kind
   supplies steps and does not copy the flow. Flag a staged alias-add step that
   writes before the publish or a snapshot that passes a read bound.
+- **A merge stages collapse marks that carry its stage.** Completing prior
+  physical moves changes no visible state; the new marks affect no read, count
+  or check until the stage is published.
+  Publish applies recorded deltas without reading values for usage and shares
+  the single-transaction merge's visible effects and physical inline decision;
+  a read-bound fallback may still move and purge inline. Abandoned marks have
+  no effect. The lease and lifecycle are in
+  [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease).
 - **A Topic write tool is tied to its request and never retried by the
   bridge.** Every Topic write tool is in `topicWriteToolNames`
   (`internal/mcp/requestend.go`, which `mcp.IsTopicWriteTool` reads), so serve
@@ -958,7 +972,8 @@ contents [§13](topics.md#13-the-row-budget).
   who renews, when the lease is released and what a killed process leaves, is
   [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease); the doc
   comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`,
-  `internal/store/topic_keys_staged.go` and `internal/store/topic_lease.go` hold the code-level facts.
+  `internal/store/topic_keys_staged.go`, `internal/store/topic_merge.go` and
+  `internal/store/topic_lease.go` hold the code-level facts.
 
 ### vec0 deletes
 

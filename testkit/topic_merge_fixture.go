@@ -28,8 +28,8 @@ func CoreTopicMergeRequest(caller core.CallerDeclaration, into, from string) cor
 }
 
 // SeedTopicOutstandingMerge builds a valid committed deferred snapshot without
-// invoking the staged-merge implementation (which arrives in Task5). Inputs
-// may overlap. It seeds ordinary rows through the store's test entry point
+// invoking the staged-merge implementation. Inputs may overlap. It seeds
+// ordinary rows through the store's test entry point
 // then reserves positions, moves keys and counters, and leaves physical rows
 // under their merged-away Topic. Tests exercise production reads and completion.
 func SeedTopicOutstandingMerge(tb testing.TB, s *store.Store, owner string, into, from [][]byte) (intoID, fromID int64) {
@@ -91,5 +91,33 @@ func SeedTopicOutstandingMerge(tb testing.TB, s *store.Store, owner string, into
 	if err := tx.Commit(); err != nil {
 		tb.Fatal(err)
 	}
+	return
+}
+
+// SeedTopicMergeValues seeds both ordinary Topics without invoking staged add,
+// so merge tests can exercise large inputs and collision buckets independently.
+func SeedTopicMergeValues(tb testing.TB, s *store.Store, owner string, into, from [][]byte) [2]store.TopicSeedResult {
+	tb.Helper()
+	var out [2]store.TopicSeedResult
+	for i, values := range [][][]byte{into, from} {
+		seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{TopicStoreKeys[i]}}
+		for _, v := range values {
+			seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: v})
+		}
+		var err error
+		out[i], err = s.TestOnlySeedTopicValues(context.Background(), seed)
+		if err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return out
+}
+
+// TopicMergeBoundSet fits each original Topic separately, but the combined
+// key document puts the largest value one byte past the merge bound.
+func TopicMergeBoundSet(count int) (into, from [][]byte) {
+	size := core.TopicEmbeddingBound - core.TopicEmbeddingOverhead - int64(len(TopicStoreKeys[0].Written)+len(TopicStoreKeys[1].Written)+1) + 1
+	into = [][]byte{TopicAddValueOfSize(0, int(size))}
+	from = TopicStoreBulkValues(count)
 	return
 }

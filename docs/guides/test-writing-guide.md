@@ -1409,6 +1409,27 @@ repeat them.
   The shared source-plus-probe read bound applies even below the live-source
   threshold: the over-budget fully duplicated no-model case signals staging,
   rather than reaching a single-transaction deferred merge.
+- **Staged merges compare whole results with the single-transaction form.**
+  Use the named merge counts above on both core entry forms, with and without
+  collapse, and compare outcomes, counts, visible positions, keys, key order,
+  key documents, versions and recomputed usage. `SeedTopicMergeValues` in
+  `testkit/topic_merge_fixture.go` seeds both Topics without staged add, so a
+  merge test can exercise large inputs and collision buckets independently of
+  add's bucket limit. `TopicMergeBoundSet` supplies inputs that fit separately
+  but exceed the combined merge bound; compare bound refusals and error order
+  across both routes. Exactly `TopicMergeAtLimit` source values may stage when
+  a duplicate probe takes the shared source-plus-probe allowance past its bound.
+  Cover continuation through a collision bucket and each Topic's largest-value
+  walk, and assert physical inline or deferred placement separately from the
+  routing choice. Store tests cover staging, published and abandoned marks,
+  spaced mark batches with lease renewal, atomic publish and usage. Core tests
+  use the shared pause and fake-clock seams to observe invisibility before
+  publish, waiting same-owner writes, independent other-owner writes,
+  cancellation and lease loss. Complete earlier moves under the lease before
+  checks and verify a waiting second merge completes a published deferred move.
+  Record every transaction with `RecordTopicTx`; waits observe state under a
+  deadline. The design is [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
+  The staged merge.
 - **Outstanding-move tests compare reads before and after completion.**
   `SeedTopicOutstandingMerge` in `testkit/topic_merge_fixture.go` builds a valid
   committed deferred snapshot through the ordinary test seed and explicit

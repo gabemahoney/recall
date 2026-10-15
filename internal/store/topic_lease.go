@@ -229,6 +229,11 @@ func leaseExpired(expiresMs int64, now time.Time, period time.Duration) bool {
 // ErrTopicLeaseHeld, changing nothing, while another stage holds an
 // unexpired lease. A take is a spaced batch transaction (TopicTxLease).
 func (s *Store) TakeTopicLease(ctx context.Context, owner string, kind TopicStageKind) (TopicLease, error) {
+	return s.takeTopicLease(ctx, owner, kind, nil)
+}
+
+// takeTopicLease also lets a kind attach its resolved Topics in the take itself.
+func (s *Store) takeTopicLease(ctx context.Context, owner string, kind TopicStageKind, init func(*topicTx, TopicLease) error) (TopicLease, error) {
 	if !kind.valid() {
 		return TopicLease{}, errors.New("store.TakeTopicLease: unknown stage kind")
 	}
@@ -253,6 +258,9 @@ func (s *Store) TakeTopicLease(ctx context.Context, owner string, kind TopicStag
 		if _, err := t.execBookkeeping(ctx, TopicBookLease, TopicStmtUpdate,
 			setTopicLeaseSQL, lease.stageID, leaseExpiryMs(s.now(), s.TopicLeasePeriod()), rec.OwnerID); err != nil {
 			return fmt.Errorf("set lease: %w", err)
+		}
+		if init != nil {
+			return init(t, lease)
 		}
 		return nil
 	})
@@ -363,7 +371,7 @@ func (s *Store) ReadTopicLease(ctx context.Context, owner string) (TopicLeaseSta
 
 // confirmTopicLease confirms, in t, that lease is still the owner's lease,
 // unexpired, and that its stage is still staging; else ErrTopicLeaseLost.
-func (s *Store) confirmTopicLease(ctx context.Context, t *topicTx, lease TopicLease) error {
+func (s *Store) confirmTopicLease(ctx context.Context, t rowQueryer, lease TopicLease) error {
 	var holder, expires sql.NullInt64
 	var state string
 	err := t.QueryRowContext(ctx, confirmTopicLeaseSQL, lease.stageID, lease.ownerID).Scan(&holder, &expires, &state)

@@ -4,10 +4,17 @@ package core
 // byte-identical values collapse into the target's copies, and its other
 // values follow at reserved positions. Reads apply any deferred placement at
 // once. Before committing, core finishes earlier moves on both Topics in
-// bounded spaced batches, without taking or waiting for a write lease.
+// bounded spaced batches. The initial completion takes no write lease; a
+// staged merge rechecks and completes moves under its renewed owner lease.
 // Missing/same-Topic results do no physical work and check no bound. A bound
 // refusal can follow completion of earlier moves, which changes no visible
 // result. Caps and size caps never participate in merge.
+//
+// A source over TopicInlineMergeValues, a source that grows past it before
+// commit, or a read-bound fallback uses runTopicStaged. Its checks use the
+// same bound function in bounded snapshots, its collapse marks stay invisible
+// until publish, and publish shares the single commit's visible effects and
+// physical inline decision. The shared flow owns renewal, hold and release.
 //
 // Open-store and state-directory forms share validation in parameter order:
 // into_key, from_key, owner, intent. Store failures are dropped in favor of
@@ -110,10 +117,6 @@ func parseTopicMergeKey(param, value string, supplied bool) (topickey.Key, error
 	return key, nil
 }
 
-// Replaced by the shared staged-write flow in the next implementation Task;
-// it remains internal until merge's surfaces ship.
-var errTopicMergeStagingUnavailable = errors.New("topic merge staging is not available yet")
-
 func topicMerge(ctx context.Context, s *store.Store, pending PendingTopicTarget, req TopicMergeRequest) (TopicMergeResult, error) {
 	into, err := parseTopicMergeKey(topickey.ParamIntoKey, req.IntoKey, req.IntoKeySupplied)
 	if err != nil {
@@ -139,9 +142,6 @@ func topicMerge(ctx context.Context, s *store.Store, pending PendingTopicTarget,
 		if read.Outcome != "" {
 			return TopicMergeResult{Outcome: read.Outcome, Missing: read.Missing}, nil
 		}
-		if read.FromValues > store.TopicInlineMergeValues {
-			return TopicMergeResult{}, errTopicMergeStagingUnavailable
-		}
 		if len(read.Moves) > 0 {
 			for _, move := range read.Moves {
 				if _, err := s.RunTopicMergeBatch(ctx, move, store.TopicTxMergeEnd); err != nil {
@@ -150,18 +150,19 @@ func topicMerge(ctx context.Context, s *store.Store, pending PendingTopicTarget,
 			}
 			continue
 		}
+		if read.FromValues > store.TopicInlineMergeValues {
+			return topicMergeStaged(ctx, s, write)
+		}
 		var refusal error
 		res, err := s.MergeTopics(ctx, write, func(f store.TopicMergeFacts) bool {
-			if size := f.LargestValue + f.KeySize + TopicEmbeddingOverhead; size > TopicEmbeddingBound {
-				refusal = TopicMergeBoundError(size)
-			}
+			refusal = checkTopicMerge(f)
 			return refusal == nil
 		})
 		switch {
 		case errors.Is(err, store.ErrTopicMergeMoves):
 			continue
 		case errors.Is(err, store.ErrTopicMustStage):
-			return TopicMergeResult{}, errTopicMergeStagingUnavailable
+			return topicMergeStaged(ctx, s, write)
 		case errors.Is(err, store.ErrTopicMergeRefused) && refusal != nil:
 			return TopicMergeResult{}, refusal
 		case err != nil:
@@ -170,4 +171,50 @@ func topicMerge(ctx context.Context, s *store.Store, pending PendingTopicTarget,
 		return TopicMergeResult{Outcome: res.Outcome, Missing: res.Missing, ValuesMoved: res.ValuesMoved,
 			ValuesCollapsed: res.ValuesCollapsed, KeysMoved: res.KeysMoved}, nil
 	}
+}
+
+// checkTopicMerge is the one bound check for both forms; merge checks no cap.
+func checkTopicMerge(f store.TopicMergeFacts) error {
+	if size := f.LargestValue + f.KeySize + TopicEmbeddingOverhead; size > TopicEmbeddingBound {
+		return TopicMergeBoundError(size)
+	}
+	return nil
+}
+
+func topicMergeStaged(ctx context.Context, s *store.Store, req store.TopicMergeRequest) (TopicMergeResult, error) {
+	sm, err := s.BeginStagedTopicMerge(ctx, req)
+	if err != nil {
+		return TopicMergeResult{}, ErrTopicDatabaseUnavailable
+	}
+	var res store.TopicMergeResult
+	published, err := runTopicStaged(ctx, s, topicStagedSteps{
+		lease:   sm.Lease(),
+		release: sm.Release,
+		check: func(ctx context.Context) (error, error) {
+			var refusal error
+			err := sm.Check(ctx, func(f store.TopicMergeFacts) bool {
+				refusal = checkTopicMerge(f)
+				return refusal == nil
+			})
+			if errors.Is(err, store.ErrTopicMergeRefused) && refusal != nil {
+				return refusal, nil
+			}
+			return nil, err
+		},
+		nothing: sm.Nothing,
+		stage:   sm.Stage,
+		publish: func(ctx context.Context) error {
+			var err error
+			res, err = sm.Publish(ctx)
+			return err
+		},
+	})
+	if err != nil {
+		return TopicMergeResult{}, err
+	}
+	if !published {
+		res = sm.Result()
+	}
+	return TopicMergeResult{Outcome: res.Outcome, Missing: res.Missing, ValuesMoved: res.ValuesMoved,
+		ValuesCollapsed: res.ValuesCollapsed, KeysMoved: res.KeysMoved}, nil
 }
