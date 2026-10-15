@@ -362,8 +362,9 @@ actionable.
   panic: it is logged once per streak with fixed text and retried, and stops
   nothing ([topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)).
   Topic model reconciliation is a synchronous startup check, before Topic
-  clean-up or its sweep starts: a returned error fails startup, and a panic
-  is not recovered. Without a resolved embedder it reads and writes nothing
+  clean-up, its sweep or the upgrade engine starts: a returned error fails
+  startup, and a panic is not recovered. Without a resolved embedder it reads
+  and writes nothing
   ([topics.md, The current Topic model](topics.md#the-current-topic-model)).
   The one overlap is the ingest availability gate: every ingest
   `Emit` runs the `Status` probe fan-out (via `IngestRefusalReason`, which
@@ -908,6 +909,10 @@ figure.
   record (`TopicTxStats`) lists each statement with its table class and rows,
   and the per-test hook in `testkit/topic_txlog.go` fails the test on a
   violation. Do not assert the budget from counts a test computes itself.
+  The flip's conditional phase start is the sole message-transaction
+  exception: it changes only the embedding singleton and emits no Topic
+  record. Its tests prove atomicity alongside the active model and upgrade
+  row ([topics.md §13](topics.md#13-the-row-budget)).
 
 ### Batch spacing
 

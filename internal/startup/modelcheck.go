@@ -119,9 +119,8 @@ const (
 	// the flip changes it), so the pending upgrade is abandoned: the
 	// caller clears the upgrade-state row and deletes the abandoned
 	// target's partial vectors (upgrade.CancelPendingUpgrade), then
-	// proceeds as a normal startup on the active model. Resuming
-	// instead could never finish — the engine cannot re-embed under,
-	// or flip to, the model that is already active.
+	// proceeds as a normal startup on the active model. The abandoned target's
+	// work is discarded rather than resumed under the already-active model.
 	KindCancelUpgrade
 )
 

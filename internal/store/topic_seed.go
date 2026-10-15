@@ -68,8 +68,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
+
+// TestOnlySeedTopicEmbeddingState replaces the whole embedding state record
+// in one seeding transaction. Use it only for starting records that cannot be
+// reached through production transitions, such as pass progress or a former
+// model already removed from the list. The current model cannot be listed.
+// Existing value rows and vectors are untouched. TEST ONLY.
+func (s *Store) TestOnlySeedTopicEmbeddingState(ctx context.Context, state TopicEmbeddingState) (TopicTxStats, error) {
+	if state.CurrentModel != "" && slices.Contains(state.ModelList, state.CurrentModel) {
+		return TopicTxStats{}, errors.New("store.TestOnlySeedTopicEmbeddingState: current model must not be listed")
+	}
+	stats, err := s.runTopicTx(ctx, TopicTxSeeding, func(t *topicTx) error {
+		return writeTopicEmbeddingState(ctx, t, state)
+	})
+	if err != nil {
+		return stats, fmt.Errorf("store.TestOnlySeedTopicEmbeddingState: %w", err)
+	}
+	return stats, nil
+}
 
 // Seeding batch sizes, each within the row budget and the vector cap.
 const (

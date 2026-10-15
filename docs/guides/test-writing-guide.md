@@ -1139,6 +1139,38 @@ repeat them.
   `TopicKNNPage.Form`, `TopicKNNPartitionOnly` and `TopicKNNInSet` for store
   verification. Assert the form as well as exact results for within-Topic,
   deferred-purge and deep reads; the form is not a public surface field.
+- **Model lifecycle tests read and wait through `testkit/topic_state.go`.**
+  `TopicEmbeddingSnapshot(tb, stateDir)` reads the complete
+  `store.TopicEmbeddingState` through the read-only store accessor, including
+  model list, note, phase/start numbers and both pass positions. It creates
+  or migrates nothing. `WaitTopicEmbeddingState(tb, stateDir, condition,
+  accepts)` polls that snapshot under `TopicPauseWaitDeadline` and returns
+  the accepted state; the named condition and last complete snapshot identify
+  a timeout. `TopicCurrentModel` is the narrower read when only the model
+  matters. Store tests can use `Store.ReadTopicEmbeddingState` directly.
+- **Reach model state through production transitions.** Use normal-start,
+  upgrade-start, phase-start and abandonment paths for records they can
+  produce. `Store.TestOnlySeedTopicEmbeddingState(ctx, state)` is only for
+  starting records those paths cannot produce, such as pass progress or a
+  former model already removed from the list. It replaces the whole singleton
+  in one seeding transaction, rejects a listed current model, and leaves
+  values and vectors untouched. Take progress positions from
+  `TopicModelDeletionProgress` and `TopicModelStaleProgress` in
+  `testkit/topic_model_fixture.go`; never hand-write state-record SQL.
+- **Use shared data fixtures to prove model bookkeeping touches no data.**
+  `SeedTopicModelData(tb, s)` in `testkit/topic_model_fixture.go` seeds a
+  live value and its lexical documents, a recorded model A vector and an
+  unrecorded model B vector; it leaves embedding state to the caller.
+  `ReadTopicDataSnapshot(tb, s)` in `testkit/topic_data_snapshot.go` captures
+  exact logical Topic data, per-owner indexes, value metadata and vector
+  bytes, excluding embedding state. Compare before and after bookkeeping
+  with writers stopped; it is not a single concurrent read snapshot.
+- **Three named upgrade models come from `testkit/upgrade_embedder.go`.**
+  Use `UpgradeFakeModelIDAlpha`, `UpgradeFakeModelIDBeta` and
+  `UpgradeFakeModelIDGamma`, with their corresponding `UpgradeFakeSeedAlpha`,
+  `UpgradeFakeSeedBeta` and `UpgradeFakeSeedGamma`, for upgrade, superseding
+  and return-to-earlier-model cases. The Gamma pair supplies a third model
+  without a local model ID or seed literal.
 - **Embedder-down rows extend one operation table.**
   [`test/acceptance/topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go)
   covers all eleven operations on both surfaces, semantic/hybrid refusals

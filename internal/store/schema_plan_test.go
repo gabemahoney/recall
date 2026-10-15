@@ -916,6 +916,8 @@ var topicStorePlanCases = []topicPlanCase{
 			"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
 	{"model upgrade: the embedding state record", "Epic 8", readTopicEmbeddingStateSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"model upgrade: conditional phase start", "Epic 15c", startTopicReembedPhaseSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	// Test support (a read-only reader of testkit/topic_state.go, never a
 	// production path): any unexpired lease, by the sweep's expiry index.
 	{"test support: any unexpired lease", "Epic 6a", anyUnexpiredTopicLeaseSQL,

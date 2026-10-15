@@ -5,7 +5,8 @@ Topics are a store separate from messages: they live in their own
 tables in `recall.db` (migration
 [`015_topics.sql`](../../internal/store/migrations/015_topics.sql),
 whose header documents the schema), never in the message tables, and
-no message read, message write or message worker touches them. Every
+ordinary message reads, writes and workers leave them untouched. The message
+upgrade flip writes only their embedding-state singleton (§10). Every
 Topic belongs to exactly one owner, the accepted caller identity that
 keeps it, and admin owns none. Topics are unrelated to the
 `topic_summary` field of message search results, which is a chunk's
@@ -1066,8 +1067,9 @@ stage. Both are read where the write runs and are documented for operators in
 
 Topic data lives in its own tables in `recall.db`, created by migration
 [`015_topics.sql`](../../internal/store/migrations/015_topics.sql), whose header
-documents every column and index. No Topic table is in the message tables, and
-no message statement names one. In prose:
+documents every column and index. Topic tables are separate from message
+tables; the flip's embedding-state write is their one upgrade-engine
+connection. In prose:
 
 - **Owner record.** One row per owner that has ever written a Topic: its
   identity (compared bytewise), the usage counters (Topics, values, bytes), the
@@ -1124,9 +1126,9 @@ on the write lock: the second finds the record and creates nothing.
 **Who touches the tables.** Only the Topic operations, status's Topic
 figures (§18), serve's Topic model reconciliation and its clean-up and
 expired-lease sweep (§20) do. Edit and delete
-propagation, connector cycles, the model upgrade engine and orphan clean-up
-never read or write a Topic table, and the chunk and summary workers never read
-one.
+propagation, connector cycles and orphan clean-up never read or write a Topic
+table, and the chunk and summary workers never read one. The model upgrade
+engine's sole exception is the flip's conditional embedding-state write below.
 
 **Durability.** A Topic write commits its visible effects before returning
 success: a crash of the recall process afterwards loses nothing. A crash of any
@@ -1136,9 +1138,10 @@ staged write before its publish leaves nothing visible (§9).
 
 The durable `topic_embedding_state` singleton records the current Topic model:
 the model used to judge a value's recorded vector and searchable state (§18),
-and one of the models whose vectors a purge deletes (§19). Normal-start
-reconciliation takes it from the active message model. Keeping it in the database gives
-one-shot CLI calls the same model as serve. `store.ReadTopicEmbeddingState`
+and one of the models whose vectors a purge deletes (§19). At an upgrade or
+resume start it is the configured incoming model, even while the active message
+model is still the outgoing one. Keeping it in the database gives one-shot CLI
+searches the same incoming Topic model as serve. `store.ReadTopicEmbeddingState`
 reads the whole record in the caller's snapshot;
 `ReadTopicEmbeddingStateFromDir` opens only an existing database, read-only,
 and never creates or migrates it.
@@ -1147,23 +1150,79 @@ Migration 015 seeds a steady record with no current model and an empty model
 list. With none recorded, every live value is pending (§18); the search refusal
 is described in [Modes and the refusal](#modes-and-the-refusal).
 
-`Runtime.StartTopicBackground` runs `worker.ReconcileTopicModel` synchronously
-after startup routing, using the durable active model, before the Topic
-clean-up worker or its first expired-lease sweep starts. A normal, first-run or
-cancelled-upgrade start makes that model current when the record is steady;
-an unchanged model or a non-steady record needs no write. A switch is one
-bookkeeping write: the incoming model leaves the model list, the outgoing model
-joins it, and the stale-vector note is set to the incoming model exactly when
-it was listed, otherwise cleared. The switch clears pass progress and preserves
-the phase and its numbers.
+The record holds these related facts:
 
-Upgrade and resume decisions leave the Topic record unchanged. Without a
-resolved embedder reconciliation reads and writes nothing; clean-up and every
-operation other than semantic and hybrid search still run. Any reconciliation
-failure stops startup before Topic background work starts. `OpenRuntime` runs
-before routing and never reconciles this record; neither does a one-shot CLI
-call. This ordering lets the Topic record follow the routing decision rather
-than infer it before routing has happened.
+| Field | Meaning |
+|---|---|
+| Current model | The model Topic reads use; never a member of the model list |
+| Phase | `steady`, `message_upgrade` or `topic_reembed` |
+| Phase number | Advances once for an upgrade start and once for its Topic phase start |
+| Upgrade start number | The phase number saved at upgrade start, retained across the flip |
+| Model list | Other models whose Topic vectors may still exist |
+| Stale-vector note | The current model when it became current from the list; otherwise empty |
+| Deletion and stale pass progress | Positions belonging to the list and note they were made for |
+
+The start number distinguishes values first given an embedding outcome before
+an upgrade from those first given one during it. The phase and progress fields
+are durable bookkeeping; recording `topic_reembed` does not itself process values.
+
+`Runtime.StartTopicBackground` runs `worker.ReconcileTopicModel` synchronously
+after routing, and after a cancel has cleared the message upgrade row. It
+commits before the Topic clean-up worker, its first expired-lease sweep and
+`upgrade.Run` start. Thus the incoming model is recorded before any Topic
+embedding with it, and the engine never waits for this start write.
+
+Reconciliation reads the singleton once under the write lock and applies at
+most one write on that snapshot. In the table, **active** is the durable
+message model after routing and **incoming** is the configured model.
+
+| Routing decision | Recorded phase and model | Reconciliation |
+|---|---|---|
+| Normal, first-run or cancel | `steady`, current equals active | Keep the whole record |
+| Normal, first-run or cancel | `steady`, current differs from active or is absent | Make active current using the list-and-note rule; preserve phase and numbers |
+| Normal, first-run or cancel | `message_upgrade`, current equals active | Start `topic_reembed` and increment the phase number; preserve every other field |
+| Normal, first-run or cancel | `message_upgrade`, current differs from active | Abandon the upgrade: make active current using the list-and-note rule and return to `steady`; preserve phase and start numbers |
+| Normal, first-run or cancel | `topic_reembed` | Keep the whole record |
+| Upgrade or resume | `message_upgrade` for the same incoming model | Keep the whole record, including progress and numbers |
+| Upgrade or resume | Any other record | Supersede it: apply the list-and-note rule for incoming, set `message_upgrade`, increment the phase number and save that number as the upgrade start number |
+
+A config reverted to the active model mid-upgrade routes to cancel; a Topic
+record still targeting the abandoned model takes the abandoned row above and
+returns to steady. An upgrade or resume decision targeting the active model
+uses the same incoming-model rule defensively, but actual routing produces
+cancel instead; no Topic phase after such a reverted resume is assumed.
+
+**The list-and-note rule.** In one bookkeeping write, remove incoming from the
+list, add the outgoing current model when it is present and different, and
+make incoming current. Set the note to incoming exactly when it came off the
+list; otherwise clear it. The current model is never listed, and outgoing
+models stay listed while their vectors may still exist. For example, after
+model A gives way to model B, A is listed. Switching back to A while it is
+listed removes A, lists B and sets the note to A. If A has already left the
+list, switching back lists B and leaves the note clear. The note records that
+old vectors of the newly current model may still exist without current value
+metadata. Pass progress belongs to its list or note: every write setting or
+clearing the note, or adding a model, discards both progress positions, even
+when a note's text happens to stay equal.
+
+**The flip.** In the same real-table transaction that changes the active
+message model and clears the message upgrade row, `upgrade.Flip` conditionally
+starts `topic_reembed` when the Topic record is in `message_upgrade` for that
+target. It increments only the phase number and preserves the current model,
+list, note, start number and pass progress. The defensive `ErrNothingToFlip`
+branch applies the same conditional write while clearing the upgrade row.
+A nonmatching Topic record is untouched; a storage error rolls back all of
+the transaction's changes. This singleton write is the engine's only Topic
+write and waits for no Topic work, owner lease or batch spacing. No transition
+writes a value row, lexical index or vector. A later normal start finding
+`message_upgrade` for an already active incoming model makes the same phase
+start through reconciliation.
+
+Without a resolved embedder reconciliation reads and writes nothing; clean-up
+and every operation other than semantic and hybrid search still run. Any
+reconciliation failure stops startup before Topic background work and the
+upgrade engine start. `OpenRuntime` runs before routing and never reconciles
+this record; neither does a one-shot CLI call.
 
 The binary can reach this no-embedder path with a valid explicit
 `model_config.yaml`: an unresolved client gives an indeterminate config probe,
@@ -1375,13 +1434,18 @@ removes at most 250 vectors that exist, and a visible commit at most 64 (the
 inline vector limit, §19) because it does the rest of its write in the same
 transaction. A single add never writes a vector.
 
-**The wrapper.** Every Topic table is touched only through the transaction
-wrapper, so every statement declares its table class (value table, the owner's
+**The wrapper.** Topic writes use the transaction wrapper, except the flip's
+singleton write described below. Each wrapped statement declares its table
+class (value table, the owner's
 value index, the owner's key index, the vector table or bookkeeping), its kind
 and the rows it changed. The wrapper enforces the budget as a backstop: a
 statement that takes a transaction past it fails with `ErrTopicRowBudget` and the
 transaction rolls back. The error maps to an error tier and is never control
-flow; code sizes its batches so it never fires.
+flow; code sizes its batches so it never fires. The flip's conditional phase
+start belongs to the message transaction's commit boundary, so it opens no
+Topic transaction and emits no `TopicTxStats`. It can change only the embedding
+singleton, with no value, index or vector work; its atomicity is verified with
+the active-model and upgrade-row changes together.
 
 **The transaction record.** Each transaction yields exactly one record, a
 rolled-back one included, except a successful embedding-state reconciliation

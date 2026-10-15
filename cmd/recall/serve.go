@@ -464,10 +464,9 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q, D6)\n",
 					decision.ConfigModelID)
 			case startup.KindCancelUpgrade:
-				// b.8cm rollback: resuming could never finish (the
-				// engine cannot re-embed under, or flip to, the model
-				// that is already active), so cancel the pending
-				// upgrade and serve on the active model. A failure to
+				// b.8cm rollback: the config names the active model,
+				// so abandon the pending target, cancel the upgrade
+				// and continue serving on the active model. A failure to
 				// clear the upgrade-state row is fatal: exit non-zero;
 				// the row is still set, so the next boot routes back
 				// here. A failure to delete the abandoned target's
@@ -575,6 +574,9 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// an embedder. They start here, after routing has finished its
 			// work (a cancelled upgrade's row is cleared, the normal
 			// route's orphan cleanup has run) and never from OpenRuntime.
+			// With a resolved embedder, reconciliation commits the Topic
+			// model state before this returns and before upgrade.Run is
+			// launched below; the engine never waits for that start write.
 			// An upgrade or resume decision holds clean-up batches until
 			// the engine returns successfully (released below). The
 			// runtime stops them before the store closes.

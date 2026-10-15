@@ -2,10 +2,12 @@ package store
 
 // The Topic embedding state singleton (SR-8.4, SR-11.1, SR-11.2) holds the
 // current model, phase and phase/start numbers, model list, stale-vector note
-// and both vector-pass progress positions. This file owns its Go reader and
-// normal-start write. The current model is never listed. Each change is one
-// write of the singleton and writes no value row. Switching models discards
-// pass progress and sets the note exactly when the incoming model was listed.
+// and both vector-pass progress positions. Its writes record normal starts,
+// upgrade starts, superseding upgrades, phase starts and abandoned upgrades.
+// The current model is never listed. Each change is one write of the singleton
+// and writes no value row: the re-embed backlog is derived from phase numbers.
+// Switching models discards pass progress and sets the note exactly when the
+// incoming model was listed. Starting the re-embed phase preserves those facts.
 // Design: docs/architecture/topics.md.
 
 import (
@@ -37,6 +39,79 @@ const (
 	TopicPhaseMessageUpgrade = "message_upgrade"
 	TopicPhaseReembed        = "topic_reembed"
 )
+
+// TopicEmbeddingTransition names a conditional state-record transition.
+// Reconciliation chooses one from the record read under the write lock.
+type TopicEmbeddingTransition int
+
+const (
+	TopicEmbeddingKeep TopicEmbeddingTransition = iota
+	TopicEmbeddingRecordActive
+	TopicEmbeddingStartUpgrade
+	TopicEmbeddingStartReembed
+	TopicEmbeddingAbandonUpgrade
+)
+
+// ReconcileTopicEmbeddingState reads the singleton once under the write lock,
+// then applies choose's transition for model. choose must only inspect the
+// supplied state; it must not access the database or retain the state's slices.
+// The transition is conditional and idempotent, changes at most one record and
+// emits no transaction record when it changes nothing. No lease or spacing is
+// taken. This lets startup routing choose its path on the same snapshot that
+// the store changes, without a second read or a stale branch decision.
+func (s *Store) ReconcileTopicEmbeddingState(ctx context.Context, model string, choose func(TopicEmbeddingState) (TopicEmbeddingTransition, error)) error {
+	if model == "" || choose == nil {
+		return errors.New("store.ReconcileTopicEmbeddingState: model and transition chooser are required")
+	}
+	_, err := s.runTopicTx(ctx, TopicTxEmbeddingState, func(t *topicTx) error {
+		state, err := ReadTopicEmbeddingState(ctx, t)
+		if err != nil {
+			return err
+		}
+		transition, err := choose(state)
+		if err != nil {
+			return err
+		}
+		switch transition {
+		case TopicEmbeddingKeep:
+			return nil
+		case TopicEmbeddingRecordActive:
+			if state.Phase != TopicPhaseSteady || state.CurrentModel == model {
+				return nil
+			}
+			state = state.withCurrentModel(model)
+		case TopicEmbeddingStartUpgrade:
+			if state.Phase == TopicPhaseMessageUpgrade && state.CurrentModel == model {
+				return nil
+			}
+			state = state.withCurrentModel(model)
+			state.Phase = TopicPhaseMessageUpgrade
+			state.PhaseNumber++
+			start := state.PhaseNumber
+			state.UpgradeStartNumber = &start
+		case TopicEmbeddingStartReembed:
+			if state.Phase != TopicPhaseMessageUpgrade || state.CurrentModel != model {
+				return nil
+			}
+			_, err := t.execBookkeeping(ctx, TopicBookEmbeddingState, TopicStmtUpdate,
+				startTopicReembedPhaseSQL, TopicPhaseReembed, TopicPhaseMessageUpgrade, model)
+			return err
+		case TopicEmbeddingAbandonUpgrade:
+			if state.Phase != TopicPhaseMessageUpgrade || state.CurrentModel == model {
+				return nil
+			}
+			state = state.withCurrentModel(model)
+			state.Phase = TopicPhaseSteady
+		default:
+			return errors.New("unrecognized Topic embedding state transition")
+		}
+		return writeTopicEmbeddingState(ctx, t, state)
+	})
+	if err != nil {
+		return fmt.Errorf("store.ReconcileTopicEmbeddingState: %w", err)
+	}
+	return nil
+}
 
 // topicModels are the models a value's vectors may be of: the current Topic
 // model, when one is recorded, and the listed models. The current model is
@@ -154,33 +229,118 @@ func (s *Store) RecordTopicModelAtNormalStart(ctx context.Context, activeModel s
 	if activeModel == "" {
 		return errors.New("store.RecordTopicModelAtNormalStart: active model is required")
 	}
-	_, err := s.runTopicTx(ctx, TopicTxEmbeddingState, func(t *topicTx) error {
-		state, err := ReadTopicEmbeddingState(ctx, t)
-		if err != nil {
-			return err
-		}
-		if state.Phase != TopicPhaseSteady || state.CurrentModel == activeModel {
-			return nil
-		}
-		state = state.withCurrentModel(activeModel)
-		list, err := json.Marshal(state.ModelList)
-		if err != nil {
-			return fmt.Errorf("encode topic model list: %w", err)
-		}
-		var note any
-		if state.StaleVectorModel != "" {
-			note = state.StaleVectorModel
-		}
-		_, err = t.execBookkeeping(ctx, TopicBookEmbeddingState, TopicStmtUpdate,
-			`UPDATE topic_embedding_state SET current_model = ?, model_list = ?, stale_vector_model = ?,
-			 deletion_pass_progress = NULL, stale_pass_progress = NULL WHERE id = 1`,
-			state.CurrentModel, string(list), note)
-		return err
+	err := s.ReconcileTopicEmbeddingState(ctx, activeModel, func(TopicEmbeddingState) (TopicEmbeddingTransition, error) {
+		return TopicEmbeddingRecordActive, nil
 	})
 	if err != nil {
 		return fmt.Errorf("store.RecordTopicModelAtNormalStart: %w", err)
 	}
 	return nil
+}
+
+// RecordTopicModelAtUpgradeStart records the incoming model before the message
+// engine starts. It supersedes every phase except a message upgrade already
+// targeting that model, which it keeps without writing or recording anything.
+// A start advances the phase number and uses it as the upgrade start number.
+func (s *Store) RecordTopicModelAtUpgradeStart(ctx context.Context, incomingModel string) error {
+	if incomingModel == "" {
+		return errors.New("store.RecordTopicModelAtUpgradeStart: incoming model is required")
+	}
+	err := s.ReconcileTopicEmbeddingState(ctx, incomingModel, func(TopicEmbeddingState) (TopicEmbeddingTransition, error) {
+		return TopicEmbeddingStartUpgrade, nil
+	})
+	if err != nil {
+		return fmt.Errorf("store.RecordTopicModelAtUpgradeStart: %w", err)
+	}
+	return nil
+}
+
+// StartTopicReembedPhaseTx conditionally starts the re-embed phase inside the
+// caller's transaction. Only a message upgrade whose current model matches
+// model changes; it advances the phase number, preserving every other field.
+// The message flip owns this transaction's commit and recording boundary, so
+// this form neither opens a Topic transaction nor publishes a TopicTxStats.
+func StartTopicReembedPhaseTx(ctx context.Context, tx *sql.Tx, model string) (bool, error) {
+	if tx == nil || model == "" {
+		return false, errors.New("store.StartTopicReembedPhaseTx: transaction and model are required")
+	}
+	result, err := tx.ExecContext(ctx, startTopicReembedPhaseSQL,
+		TopicPhaseReembed, TopicPhaseMessageUpgrade, model)
+	if err != nil {
+		return false, fmt.Errorf("store.StartTopicReembedPhaseTx: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store.StartTopicReembedPhaseTx: rows affected: %w", err)
+	}
+	return n != 0, nil
+}
+
+const startTopicReembedPhaseSQL = `UPDATE topic_embedding_state
+	SET phase = ?, phase_number = phase_number + 1
+	WHERE id = 1 AND phase = ? AND current_model = ?`
+
+// StartTopicReembedPhase is the standalone phase start used after routing
+// finds a completed message upgrade still recorded in the Topic state.
+// A nonmatching state changes nothing and emits no transaction record.
+func (s *Store) StartTopicReembedPhase(ctx context.Context, model string) (bool, error) {
+	if model == "" {
+		return false, errors.New("store.StartTopicReembedPhase: model is required")
+	}
+	var acted bool
+	err := s.ReconcileTopicEmbeddingState(ctx, model, func(state TopicEmbeddingState) (TopicEmbeddingTransition, error) {
+		acted = state.Phase == TopicPhaseMessageUpgrade && state.CurrentModel == model
+		return TopicEmbeddingStartReembed, nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("store.StartTopicReembedPhase: %w", err)
+	}
+	return acted, nil
+}
+
+// AbandonTopicModelUpgrade returns an unfinished message upgrade to steady
+// state with activeModel current. It lists the abandoned model, applies the
+// shared list-and-note rule and discards pass progress. Other phases, and a
+// message upgrade whose current model is already active, change nothing.
+func (s *Store) AbandonTopicModelUpgrade(ctx context.Context, activeModel string) error {
+	if activeModel == "" {
+		return errors.New("store.AbandonTopicModelUpgrade: active model is required")
+	}
+	err := s.ReconcileTopicEmbeddingState(ctx, activeModel, func(TopicEmbeddingState) (TopicEmbeddingTransition, error) {
+		return TopicEmbeddingAbandonUpgrade, nil
+	})
+	if err != nil {
+		return fmt.Errorf("store.AbandonTopicModelUpgrade: %w", err)
+	}
+	return nil
+}
+
+// writeTopicEmbeddingState writes the complete record in one bookkeeping
+// statement. Transition callers decide whether a change is needed first.
+func writeTopicEmbeddingState(ctx context.Context, t *topicTx, state TopicEmbeddingState) error {
+	models := state.ModelList
+	if models == nil {
+		models = []string{}
+	}
+	list, err := json.Marshal(models)
+	if err != nil {
+		return fmt.Errorf("encode topic model list: %w", err)
+	}
+	_, err = t.execBookkeeping(ctx, TopicBookEmbeddingState, TopicStmtUpdate,
+		`UPDATE topic_embedding_state SET current_model = ?, phase = ?, phase_number = ?,
+		 upgrade_start_number = ?, model_list = ?, stale_vector_model = ?,
+		 deletion_pass_progress = ?, stale_pass_progress = ? WHERE id = 1`,
+		nullTopicModel(state.CurrentModel), state.Phase, state.PhaseNumber,
+		state.UpgradeStartNumber, string(list), nullTopicModel(state.StaleVectorModel),
+		state.DeletionPassProgress, state.StalePassProgress)
+	return err
+}
+
+func nullTopicModel(model string) any {
+	if model == "" {
+		return nil
+	}
+	return model
 }
 
 // readTopicModels reads the current Topic model and the model list over q,

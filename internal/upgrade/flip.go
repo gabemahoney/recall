@@ -6,13 +6,17 @@ package upgrade
 //
 // # D2: one real-table transaction
 //
-// The "flip" is a two-write atomic step: update the singleton active-
-// model row in service_metadata AND clear the singleton upgrade_state
-// row. Both are REAL SQLite tables, so a plain BeginTx / Commit is a
-// strict all-or-nothing publish. The vec0 embeddings table is a
-// virtual table whose write atomicity we do NOT rely on — D2 rules
-// that out. Deletion of the old-model vectors is a SEPARATE step run
+// The flip updates the singleton active-model row in service_metadata,
+// clears the singleton upgrade_state row and conditionally starts the Topic
+// re-embed phase in its state record. These are real SQLite tables, so a
+// plain BeginTx / Commit is a strict all-or-nothing publish. The phase starts
+// exactly when the incoming message model becomes active, without waiting on
+// Topic work, a lease or batch spacing. The nothing-to-flip branch applies
+// the same conditional phase start when clearing upgrade_state. The vec0
+// embeddings table is a virtual table whose write atomicity we do NOT rely on
+// — D2 rules that out. Deletion of the old-model vectors is a SEPARATE step run
 // after the flip commits.
+// Design: docs/architecture/model-upgrade.md and docs/architecture/topics.md.
 //
 // A crash between the flip commit and the deletion pass leaves the
 // DB in a safe state: old-model rows sit in vec0 tagged with the
@@ -89,16 +93,21 @@ func WaitForFlipPauseGate(ctx context.Context) error {
 // ErrNothingToFlip is returned (wrapped) by Flip when the recorded
 // active model already equals the upgrade's target. That is a
 // finished (or cancelled) upgrade, not a failure: Flip has already
-// committed the upgrade_state clear when it returns this, so the
-// caller treats it as success. It is a sentinel rather than nil
-// because the caller must NOT run the superseded-model deletion
+// committed the upgrade_state clear and any matching Topic phase start when
+// it returns this, so the caller treats it as success. It is a sentinel rather
+// than nil because the caller must NOT run the superseded-model deletion
 // afterwards — the "old" model it would delete may be the active one.
 var ErrNothingToFlip = errors.New("upgrade.Flip: recorded active model already equals the upgrade target (nothing to flip)")
 
 // Flip performs the atomic D2 handoff: set active_embedding_model_id
 // to newModelID AND clear the upgrade_state singleton, in ONE
-// real-table transaction. The vec0 table is NOT read or written by
-// this call — deletion of the superseded-model rows is a distinct,
+// real-table transaction. In that transaction it also starts the Topic
+// re-embed phase if the Topic state records a message upgrade for newModelID.
+// A nonmatching Topic record is unchanged; a storage failure rolls back the
+// entire transaction. This message-side transaction is outside the Topic
+// transaction recorder: its only Topic write is the state record, and it
+// takes no Topic lease or batch spacing. The vec0 table is NOT read or written
+// by this call — deletion of the superseded-model rows is a distinct,
 // idempotent follow-up step (see DeleteSupersededVectors).
 //
 // # Guardrails
@@ -107,7 +116,8 @@ var ErrNothingToFlip = errors.New("upgrade.Flip: recorded active model already e
 //   - The DB's current active model already equals newModelID: there
 //     is nothing to flip. The upgrade is finished (or was cancelled by
 //     a config revert), so Flip clears the upgrade_state singleton,
-//     commits, and returns ErrNothingToFlip — non-fatal; the active
+//     conditionally starts the same Topic phase, commits, and returns
+//     ErrNothingToFlip — non-fatal; the active
 //     row is untouched. Checked before the expected-old guardrail so
 //     an already-reached target never reads as a wrong direction.
 //   - Otherwise the DB's current active model must equal
@@ -154,6 +164,9 @@ func Flip(ctx context.Context, db *sql.DB, expectedOldModelID, newModelID string
 		if err := clearUpgradeStateTx(ctx, tx); err != nil {
 			return err
 		}
+		if _, err := store.StartTopicReembedPhaseTx(ctx, tx, newModelID); err != nil {
+			return fmt.Errorf("upgrade.Flip: start Topic re-embed phase: %w", err)
+		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("upgrade.Flip: commit nothing-to-flip clear: %w", err)
 		}
@@ -177,6 +190,11 @@ func Flip(ctx context.Context, db *sql.DB, expectedOldModelID, newModelID string
 	// 2) Clear the upgrade_state singleton in the same tx.
 	if err := clearUpgradeStateTx(ctx, tx); err != nil {
 		return err
+	}
+	// 3) Start the matching Topic phase in the same publish. It writes no
+	// values, vectors, owners or spacing record and waits on no Topic work.
+	if _, err := store.StartTopicReembedPhaseTx(ctx, tx, newModelID); err != nil {
+		return fmt.Errorf("upgrade.Flip: start Topic re-embed phase: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {

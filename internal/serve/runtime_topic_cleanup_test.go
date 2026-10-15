@@ -94,7 +94,7 @@ func rtcStart(t *testing.T, rt *serve.Runtime, ctx context.Context, kind startup
 			t.Fatal(err)
 		}
 	}
-	if err := rt.StartTopicBackground(ctx, startup.Decision{Kind: kind}, sink); err != nil {
+	if err := rt.StartTopicBackground(ctx, startup.Decision{Kind: kind, ConfigModelID: fake.ModelID}, sink); err != nil {
 		t.Fatalf("StartTopicBackground: %v", err)
 	}
 }

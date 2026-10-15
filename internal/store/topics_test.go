@@ -6862,48 +6862,7 @@ func TestTopicEmbeddingState_NormalStartsAndReadOnlyPersistence(t *testing.T) {
 	}
 	// Snapshot logical tables and owner indexes, including exact value and
 	// vector bytes, while excluding only the singleton this test changes.
-	snapshot := func() map[string]string {
-		t.Helper()
-		tables := append([]string{"topics", "topic_owners", "topic_values", "topic_keys", "topic_stages", "topic_vectors", "topic_batch_spacing", "topic_key_version_counter"}, tpIndexTables(t, s.DB())...)
-		out := map[string]string{}
-		for _, table := range tables {
-			rows, err := s.DB().Query(`SELECT * FROM ` + table)
-			if err != nil {
-				t.Fatal(err)
-			}
-			columns, err := rows.Columns()
-			if err != nil {
-				rows.Close()
-				t.Fatal(err)
-			}
-			var contents []string
-			for rows.Next() {
-				values := make([]any, len(columns))
-				targets := make([]any, len(columns))
-				for i := range values {
-					targets[i] = &values[i]
-				}
-				if err := rows.Scan(targets...); err != nil {
-					rows.Close()
-					t.Fatal(err)
-				}
-				encoded, err := json.Marshal(values)
-				if err != nil {
-					rows.Close()
-					t.Fatal(err)
-				}
-				contents = append(contents, string(encoded))
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			slices.Sort(contents)
-			out[table] = strings.Join(contents, "\n")
-		}
-		return out
-	}
+	snapshot := func() map[string]string { return testkit.ReadTopicDataSnapshot(t, s) }
 	before := snapshot()
 	vectors := tpVectorCount(t, s.DB())
 	want := store.TopicEmbeddingState{Phase: store.TopicPhaseSteady, ModelList: []string{}}
@@ -6971,6 +6930,57 @@ func TestTopicEmbeddingState_NormalStartsAndReadOnlyPersistence(t *testing.T) {
 	}
 	s, _ = tpOpenIn(t, dir)
 	assertState()
+}
+
+// The whole-record seed supports unreachable lifecycle fixtures, but cannot
+// violate the invariant that the current model is absent from the model list.
+func TestTopicEmbeddingState_WholeRecordSeed(t *testing.T) {
+	ctx := context.Background()
+	s, rec := tpOpenRecorded(t)
+	a := testkit.UpgradeFakeModelIDAlpha
+	start, deletion, stale := int64(0), testkit.TopicModelDeletionProgress, testkit.TopicModelStaleProgress
+	want := store.TopicEmbeddingState{
+		CurrentModel: a, Phase: store.TopicPhaseMessageUpgrade,
+		UpgradeStartNumber: &start, ModelList: []string{testkit.UpgradeFakeModelIDBeta},
+		StaleVectorModel: a, DeletionPassProgress: &deletion, StalePassProgress: &stale,
+	}
+	testkit.SeedTopicModelData(t, s)
+	data := testkit.ReadTopicDataSnapshot(t, s)
+	count := len(rec.Records())
+	stats, err := s.TestOnlySeedTopicEmbeddingState(ctx, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Kind != store.TopicTxSeeding || !stats.Committed || len(stats.Statements) != 1 ||
+		stats.BookkeepingRows(store.TopicBookEmbeddingState) != 1 || len(rec.Records()) != count+1 {
+		t.Fatalf("seed transaction=%+v", stats)
+	}
+	got, err := s.ReadTopicEmbeddingState(ctx)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("seed=%+v, %v; want %+v", got, err, want)
+	}
+	invalid := want
+	invalid.ModelList = append(slices.Clone(want.ModelList), a)
+	count = len(rec.Records())
+	if _, err := s.TestOnlySeedTopicEmbeddingState(ctx, invalid); err == nil {
+		t.Fatal("seed accepted a listed current model")
+	}
+	got, err = s.ReadTopicEmbeddingState(ctx)
+	if err != nil || !reflect.DeepEqual(got, want) || len(rec.Records()) != count {
+		t.Fatalf("invalid seed changed state=%+v, %v", got, err)
+	}
+	if !reflect.DeepEqual(testkit.ReadTopicDataSnapshot(t, s), data) {
+		t.Fatal("state seed touched Topic data")
+	}
+	// SQL NULL and zero progress/start are distinct and must round-trip.
+	want = store.TopicEmbeddingState{Phase: store.TopicPhaseSteady, ModelList: []string{}}
+	if _, err := s.TestOnlySeedTopicEmbeddingState(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.ReadTopicEmbeddingState(ctx)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("nullable seed=%+v, %v; want %+v", got, err, want)
+	}
 }
 
 func TestTopicEmbeddingState_ReadOnlyMissingDatabaseCreatesNothing(t *testing.T) {

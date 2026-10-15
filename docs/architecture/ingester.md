@@ -2195,9 +2195,12 @@ and the ingest-path rules are in
   `recall serve: connector instance "<name>" (<kind>) started: cycle interval <d>`.
   After routing and the scheduler start, `Runtime.StartTopicBackground`
   reconciles the durable Topic model before starting Topic clean-up or its
-  expired-lease sweep. A reconciliation failure stops startup and uses the
-  same teardown as every other startup error. Without a resolved embedder it
-  skips reconciliation and starts Topic clean-up; the routing rules are in
+  expired-lease sweep, and before the upgrade engine is launched. Upgrade and
+  resume starts record the incoming model; other starts use the durable active
+  model after any cancel has cleared the upgrade row. A reconciliation failure
+  stops startup and uses the same teardown as every other startup error.
+  Without a resolved embedder it skips reconciliation and starts Topic
+  clean-up; the routing rules are in
   [topics.md, The current Topic model](topics.md#the-current-topic-model).
   On shutdown serve first waits for the upgrade engine
   ([The store closes after its writers stop](#serve-posture-the-store-closes-after-its-writers-stop));

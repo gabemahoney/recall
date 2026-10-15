@@ -121,3 +121,64 @@ func TestRuntimeTopicModel_FailureStartsNoTopicWorkAndCloses(t *testing.T) {
 		t.Fatal("failed start ran cleanup")
 	}
 }
+
+// SR-11.1: routing's incoming model is durable when the Runtime method
+// returns, before a caller can launch the message upgrade engine.
+func TestRuntimeTopicModel_UpgradeResumeCancelAreCommittedBeforeReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		kind                 startup.DecisionKind
+		wantModel, wantPhase string
+	}{
+		{"upgrade", startup.KindUpgrade, testkit.UpgradeFakeModelIDBeta, store.TopicPhaseMessageUpgrade},
+		{"resume", startup.KindResumeUpgrade, testkit.UpgradeFakeModelIDBeta, store.TopicPhaseMessageUpgrade},
+		{"cancel", startup.KindCancelUpgrade, testkit.UpgradeFakeModelIDAlpha, store.TopicPhaseSteady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			rt, sink, ctx := rtcOpen(t, dir)
+			table, err := testkit.NewFakeConceptTable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt.Embedder, err = testkit.NewUpgradeFakeEmbedder(tc.wantModel, table)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := testkit.RecordTopicTx(t, rt.Store)
+			if err := rt.Store.SetActiveModelID(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Store.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+				t.Fatal(err)
+			}
+			if tc.kind != startup.KindUpgrade {
+				if err := rt.Store.RecordTopicModelAtUpgradeStart(ctx, testkit.UpgradeFakeModelIDBeta); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := rt.StartTopicBackground(ctx, startup.Decision{Kind: tc.kind, ConfigModelID: tc.wantModel}, sink); err != nil {
+				t.Fatal(err)
+			}
+			got, err := rt.Store.ReadTopicEmbeddingState(ctx)
+			if err != nil || got.CurrentModel != tc.wantModel || got.Phase != tc.wantPhase {
+				t.Fatalf("state immediately on return=%+v, %v; want model %q phase %q", got, err, tc.wantModel, tc.wantPhase)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			count := len(rec.Records())
+			// Close is a join boundary. A second close and an ordinary state read
+			// must find no remaining Topic worker transactions.
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ReadTopicEmbeddingStateFromDir(context.Background(), dir); err != nil {
+				t.Fatal(err)
+			}
+			if len(rec.Records()) != count {
+				t.Fatal("Topic transaction after Close returned")
+			}
+		})
+	}
+}

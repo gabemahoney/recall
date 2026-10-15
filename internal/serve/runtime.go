@@ -62,9 +62,10 @@ package serve
 // cannot start the Topic background work, because the routing decision,
 // and so the upgrade hold, is not known yet. StartTopicBackground is
 // phase two and runs after routing: it sets the upgrade hold, then
-// synchronously reconciles the Topic model using the durable active model
-// when an embedder resolved. Without an embedder reconciliation reads and
-// writes nothing. A reconciliation error fails startup before the Topic
+// synchronously reconciles the Topic model using the configured incoming
+// model for upgrade/resume and the durable active model otherwise, when an
+// embedder resolved. Without an embedder reconciliation reads and writes
+// nothing. A reconciliation error fails startup before the Topic
 // clean-up worker or its expired-lease sweep starts. See
 // docs/architecture/topics.md, "The current Topic model". Close stops the
 // workers in reverse start order, before the store closes.
@@ -347,8 +348,11 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 //     the decision and not from that row). It stays set until
 //     ReleaseTopicUpgradeHold.
 //  2. Topic model reconciliation runs synchronously, when an embedder is
-//     resolved, using the durable active model after routing. An error
-//     fails the start before any Topic worker or sweep starts.
+//     resolved, using the configured incoming model for upgrade/resume and
+//     the durable active model otherwise, after a cancel's upgrade-row clear
+//     has committed. Its write commits before this method returns, before
+//     serve launches upgrade.Run and before any Topic worker or sweep starts.
+//     An error fails the start. Without an embedder it reads and writes nothing.
 //  3. The clean-up worker (worker.TopicCleanup) starts: its expired-lease
 //     sweep runs at once and every third of the lease period, never held;
 //     its clean-up batches wait while the hold is set (and for the

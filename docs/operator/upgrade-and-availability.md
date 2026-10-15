@@ -544,9 +544,12 @@ This tier-6 refusal applies when the embedder probe is down, an embed call
 ends as unavailable, no current Topic model has been recorded, serve resolved
 no embedder, or a one-shot CLI search cannot resolve one. A normal or first-run
 serve start that resolves an embedder records the active model as the current
-Topic model before Topic background work starts. One-shot calls only read
-that record. A start without a resolved embedder performs no reconciliation,
-leaves the record unchanged and still starts clean-up and the expired-lease
+Topic model before Topic background work starts. An upgrade or resume start
+records the incoming model before the message upgrade engine starts; Topic
+semantic and hybrid searches on CLI and MCP use that model during the upgrade.
+One-shot calls only read that record. Stored Topic keys and values are
+preserved across model switches. A start without a resolved embedder performs
+no reconciliation, leaves the record unchanged and still starts clean-up and the expired-lease
 sweep; supported startup routes require a valid explicit model config as
 described [above](#configuration-refusal-cases).
 

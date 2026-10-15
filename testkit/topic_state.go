@@ -69,6 +69,31 @@ import (
 // test instead of passing slowly.
 const topicStateReadTimeout = 2 * time.Second
 
+// TopicEmbeddingSnapshot reads the complete durable embedding record through
+// the read-only store accessor. No database is created or migrated.
+func TopicEmbeddingSnapshot(tb testing.TB, stateDir string) store.TopicEmbeddingState {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	state, err := store.ReadTopicEmbeddingStateFromDir(ctx, stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.TopicEmbeddingSnapshot: %v", err)
+	}
+	return state
+}
+
+// WaitTopicEmbeddingState waits for a named condition and reports the last
+// complete snapshot if its wall-clock deadline expires.
+func WaitTopicEmbeddingState(tb testing.TB, stateDir, condition string, accepts func(store.TopicEmbeddingState) bool) store.TopicEmbeddingState {
+	tb.Helper()
+	var last store.TopicEmbeddingState
+	WaitTopicCondition(tb, condition, func() (bool, string) {
+		last = TopicEmbeddingSnapshot(tb, stateDir)
+		return accepts(last), fmt.Sprintf("last embedding state: %+v", last)
+	})
+	return last
+}
+
 // TopicCurrentModel reads only an existing database through the store's
 // read-only accessor. It never creates or migrates a missing database.
 func TopicCurrentModel(tb testing.TB, stateDir string) string {

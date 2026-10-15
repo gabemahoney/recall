@@ -281,6 +281,10 @@ meaningful. Coverage comes from cases, not test count.
       clean-up to finish. Semantic tests seed through `SeedTopicVectors` or
       `SeedTopicVectorsStateDir`, using the single production embedding-text
       builder and shared live placement; they never hand-write model state.
+      Model lifecycle tests reach state through production transitions and
+      use `TestOnlySeedTopicEmbeddingState` only for starting records those
+      paths cannot produce (pass progress or an earlier model off the list);
+      snapshots and bounded waits use the shared state helpers.
       Model/vector boundary/count helpers and store KNN form assertions follow
       the [writing guide](test-writing-guide.md#topics). Deferred-purge checks
       compare persisted and recomputed counts without repair; outage rows

@@ -1221,8 +1221,8 @@ operation while the process is stopped.
 Topics cannot be rebuilt from any source, so a backup of the state directory
 is their only protection.
 Back up only by copying the stopped state directory, SQLite's backup API or `VACUUM INTO`; never by an SQL dump and restore.
-A message re-ingest, a connector cycle and a model upgrade leave Topics
-untouched.
+A message re-ingest, a connector cycle and a model upgrade preserve stored
+Topic keys and values.
 
 ---
 
