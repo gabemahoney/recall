@@ -13,9 +13,10 @@ package config
 // # What counts as a match
 //
 // Each value is searched for as its raw bytes and, when it differs, as
-// its JSON string encoding without the surrounding quotes (the form a
-// value takes inside a JSON document such as an invocation-log argv or
-// status JSON). The URL-safe admin secret and the usual token shapes
+// its JSON string encodings, with and without HTML escaping, without
+// the surrounding quotes (the forms a value takes inside a JSON document
+// such as an invocation-log argv, Topic parameters or status JSON).
+// The URL-safe admin secret and the usual token shapes
 // encode identically, so for them only the raw form is searched. No
 // other encoding (base64, URL escaping, hex) is searched.
 //
@@ -80,19 +81,24 @@ func (f *SecretsFile) Matcher() *SecretMatcher {
 		seenValue[v] = true
 		m.values++
 		add([]byte(v))
-		add(jsonStringBody(v))
+		add(jsonStringBody(v, true))
+		add(jsonStringBody(v, false))
 	}
 	return m
 }
 
-// jsonStringBody returns v's JSON string encoding without the quotes.
-func jsonStringBody(v string) []byte {
-	b, err := json.Marshal(v)
-	if err != nil || len(b) < 2 {
-		// A string always marshals; nothing to add otherwise.
+// jsonStringBody returns v's JSON string encoding without the quotes,
+// using the requested HTML escaping mode.
+func jsonStringBody(v string, escapeHTML bool) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(v); err != nil {
+		// A string always encodes to a bytes.Buffer; nothing to add otherwise.
 		return nil
 	}
-	return b[1 : len(b)-1]
+	b := buf.Bytes()
+	return b[1 : len(b)-2] // Strip the quotes and Encode's trailing newline.
 }
 
 // Values returns how many distinct non-empty values the matcher holds.

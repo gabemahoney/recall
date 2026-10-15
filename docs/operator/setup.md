@@ -2014,12 +2014,14 @@ entry, and no MCP config ever contains the secret.
 ### Secrets-exposure check
 
 **Operator-only.** `recall secrets check-exposure` searches recall's own logs,
-its `query_log`, `query_results` and `invocation_log` tables, status output on
-both surfaces (undeclared and as admin), and the command line and environment
-of the respawn loop, the supervisor and each child for every non-empty value
-in the secrets file, and prints only a count per location. It reads the
+its `query_log`, `query_results`, `topic_query_log` and `invocation_log`
+tables, status output on both surfaces (undeclared and as admin), and the
+command line and environment of the respawn loop, the supervisor and each
+child for every non-empty value in the secrets file, and prints only a count
+per location. It reads the
 secrets file itself, which makes it the one documented exception to the
-[reader list](#who-reads-it). The locations and output are in the
+[reader list](#who-reads-it). The full matching, location and output contract
+is in the
 [surface reference](../reference/surfaces.md#recall-secrets-check-exposure-cli-only-operator-only).
 
 Run it with recall running under the supervisor, so every location can be

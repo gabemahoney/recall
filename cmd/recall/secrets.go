@@ -146,7 +146,7 @@ func newSecretsCheckExposureCmd(flags *rootFlags, stdout io.Writer) *cobra.Comma
 		Short: "Count where the secrets file's values appear, never printing one (operator only)",
 		Long: "Read the secrets file (" + config.SecretsFileEnvVar + ", else the default location) with its usual load checks " +
 			"and search recall's own logs (supervisor, serve, embedder, chunker and respawn loop, rotated files included), " +
-			"the query_log, query_results and invocation_log tables, status output on the CLI and over MCP (undeclared " +
+			"the query_log, query_results, topic_query_log and invocation_log tables, status output on the CLI and over MCP (undeclared " +
 			"and as admin), and the arguments and environment of the respawn loop, the supervisor and each child for " +
 			"every non-empty value in it. Prints exactly one line per location, \"<location>: <count>\" or " +
 			"\"<location>: not searched (<reason>)\", and nothing else; never prints a value and writes nothing. " +

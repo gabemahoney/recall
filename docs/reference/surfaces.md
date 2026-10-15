@@ -3423,14 +3423,17 @@ value in it, whatever its key:
 |----------|------------------|
 | `supervisor log`, `serve log`, `embedder log`, `chunker log` | Each writer's `<name>.log` and rotated `<name>.log.<n>` files, in `log_dir` from `supervisor.yaml`, in the running supervisor's log directory and in `logs` inside the state directory |
 | `respawn loop log` | `loop.log` in the supervisor's control directory |
-| `query_log`, `query_results`, `invocation_log` | The tables of the state directory's database, opened read-only |
+| `query_log`, `query_results`, `topic_query_log`, `invocation_log` | Every cell of the state directory's log tables, opened read-only without migration; `topic_query_log.topic_params_json` includes submitted Topic keys and aliases |
 | `CLI status, undeclared`, `CLI status, as admin` | `recall status` output, table and JSON, produced in-process |
 | `MCP status, undeclared`, `MCP status, as admin` | `recall_status` called on `127.0.0.1:<serve.mcp_port>`, the second time with the admin secret in the `X-Recall-Principal` header, sent only to that host and port; a redirect is never followed |
 | `respawn loop arguments`, `respawn loop environment`, `supervisor arguments`, `supervisor environment` | The running respawn loop's and supervisor's command line and environment |
 | `serve arguments`, `serve environment`, `embedder arguments`, `embedder environment`, `chunker arguments`, `chunker environment` | Each supervised child's command line and environment |
 
-Each value is matched as written and, where it differs, in its
-JSON-escaped form. The state directory is `--state-dir` when given, else
+Each value is matched as written and in its JSON string forms without the
+surrounding quotes, with and without HTML escaping. Identical forms are
+searched only once. This includes a secret pasted as a Topic key or alias,
+even when it combines quotes or backslashes with `<`, `>` or `&`.
+The state directory is `--state-dir` when given, else
 `serve.state_dir` from `supervisor.yaml`, else the default. Processes are
 found only through the supervisor's own records, never by name.
 
@@ -3443,7 +3446,10 @@ and nothing else:
 ```
 
 A location that cannot be found or read is reported `not searched` with a
-fixed reason, never `0`. The "as admin" locations are not searched unless the
+fixed reason, never `0`. A missing table reports
+`not searched (the table is not in the database)` without preventing searches
+of the other tables.
+The "as admin" locations are not searched unless the
 admin secret is `present`. A run that searches writes no file, no database
 row and no `invocation_log` row; SQLite may create the database's empty
 `-wal` and `-shm` files when serve is not running.
