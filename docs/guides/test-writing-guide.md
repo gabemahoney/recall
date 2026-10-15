@@ -1314,7 +1314,9 @@ repeat them.
   and across the input and text-byte bounds, including maximum legal texts.
   `TopicWorkerFailureValues` supplies ordinary batch mates around refusal or
   charged-failure markers; `TopicWorkerInputLimit` and
-  `TopicWorkerOverLimitValue` supply whole-input limit cases. In
+  `TopicWorkerOverLimitValue` supply whole-input limit cases;
+  `TopicWorkerOverLimitLexicalValue` keeps a failed HTTP input in hybrid's
+  lexical leg while its ordinary batch mates gain semantic vectors. In
   `testkit/embed_gate.go`, `GateTopicInputViolations` checks the input cap on
   in-process or decoded records. Run it explicitly through `CheckGate` in
   addition to the five fairness checks in `GateTopicChecks`; worker tests
@@ -1341,8 +1343,57 @@ repeat them.
   not sleep for that probe backoff. No served test waits a real minute;
   demonstrate failed values with the fake's refusal marker. When pending is
   the subject, use the one-shot CLI with no serve running, a fake TEI outage,
-  or the fake's existing pause seam. There is no worker-pause seam. A clean-up
-  hold does not hold embedding.
+  or `NewTopicEmbedPause` from `testkit/topic_embed_fixture.go`. Its `Env`,
+  `Wait` and `Release` wrap the fake's existing pause controls and test-owned
+  files, with cleanup releasing a held call. It adds no worker-pause seam.
+  A clean-up hold does not hold embedding. Compare served semantic/hybrid
+  pages only after the relevant drain; the message-separation check waits
+  for actual worker vectors, and the isolation transcript waits before every
+  semantic/hybrid step.
+- **Release Topic tests use the shared release fixtures.**
+  `ReleaseHarnessOptions.Connectors`, `Visibility`, `Secrets` and
+  `TopicsConfig` feed the same fixture writers as `ServeOptions`; never
+  hand-write YAML or JSON. `BeforeStart` runs after the model configuration
+  is written and before resident workers start, for seeding only the harness's
+  fresh, test-owned state directory. Nil fields preserve the harness defaults.
+  The release-only `testkit/topic_release.go` supplies:
+
+  - `TopicReleaseDeployment`: the connector, visibility, generated-secret
+    and Topics-config fixtures, the admin caller and the owner-seeding hook.
+    Its disabled JSONL connector creates no message work in the idle case.
+  - `SeedTopicReleaseOwners` and `TopicReleaseOwners`: seven accepted
+    placeholder bot records and their identities.
+  - `TopicReleaseValue`, `TopicReleaseKey` and `TopicReleaseBacklog`: distinct
+    English values of at most 1 KiB, small keys within the 768-byte key-size
+    condition, and owner-grouped add requests for up to 1,000 values.
+    Include the measured value in that population ceiling.
+  - `SeedTopicReleaseMessageBackfill`: 50,000 real queued message embed items,
+    seeded and checked before serve starts; it composes with the owner hook.
+  - `TopicReleaseDisplayRanking` and `TopicReleaseRankingFixture`: 250 target
+    values and 250 unrelated-control values, with a query naming only the
+    target's display key.
+  - `TopicTimeToSearchable`: the measured owner's own within-Topic semantic
+    search, timed from add return until the target appears and
+    `not_yet_searchable` is zero. It polls MCP during drain, then compares
+    the settled page on CLI and MCP through `RunTopic` and
+    `CheckTopicEquivalence`; comparing two changing pages would race the worker.
+
+  `TestTopicsRelease_NewValueFreshness` retains the 60-second idle and
+  120-second backfill targets. Its gate record checks the measured window:
+  no message batch or intersecting/open stretch for idle, and message
+  admissions before, within and after the backfill window, with message work
+  still pending when the value becomes searchable.
+  `TestTopicsRelease_DisplayKeySemanticRanking` waits for drain and admin
+  pending zero, then checks both surfaces for every target ahead of any control.
+  Keep gate fairness and the separate input-cap check, transaction limits and
+  spacing; record write-lock hold, never assert it as a per-transaction bound.
+
+  Follow the [release validation procedure](../release.md#2-validate-that-exact-commit)
+  and the [long-suite disk pre-flight](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite),
+  subject to the Task's execution authorization and pre-flight requirements.
+  Compilation and vetting do not establish real-backend freshness or ranking.
+  Put measured results and release wall time in the ticket only, never in
+  tracked files; an unperformed measurement stays explicitly unperformed.
 - **Prove the background selection exception from raw work and read-only facts.**
   Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-selection):
   assert exact per-owner `ValueRowsRead`, including exclusions, and retain

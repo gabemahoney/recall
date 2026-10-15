@@ -445,7 +445,7 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 						// Bot A's run left bot B's data as it was.
 						r.script(t, ctx, botB, scriptB[len(scriptB)-1:])
 					}
-					// Append the seeded semantic transcript only after the
+					// Append the worker-embedded semantic transcript after the
 					// original staged writes, cleanup and status checks.
 					addWorld := func(c testkit.SurfaceCaller) {
 						for _, seed := range testkit.TopicSemanticSeeds() {
@@ -460,6 +460,7 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 					addWorld(botA)
 					testkit.WaitTopicEmbedded(t, d.StateDir)
 					for _, step := range testkit.TopicIsolationEmbeddingSearchSteps() {
+						testkit.WaitTopicEmbedded(t, d.StateDir)
 						req := tsInMode(step.Text, nil)
 						if step.Mode != "" {
 							req.Mode = testkit.TopicModeArg(step.Mode)

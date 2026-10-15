@@ -266,7 +266,19 @@ meaningful. Coverage comes from cases, not test count.
       exists. Retry due times use the store clock; outage re-probe delays use
       the worker clock in process. No served real-minute waits or worker-pause
       seam; hold pending with CLI before serve, fake TEI outage or the fake's
-      existing pause seam, and show failure through the refusal marker.
+      existing pause seam (`NewTopicEmbedPause` owns its files and release),
+      and show failure through the refusal marker. Message-separation checks
+      wait for worker vectors; isolation waits before each semantic/hybrid read.
+      Release Topic tests use `ReleaseHarnessOptions` configuration fixtures
+      and the [shared release helpers](test-writing-guide.md#topics), with
+      `BeforeStart` seeding only fresh test-owned state. Freshness measures the
+      owner's own Topic from add return through the target hit and zero
+      `not_yet_searchable`, then compares settled CLI/MCP pages. Check idle and
+      backfill gate windows, the seven-owner population ceiling and display-key
+      target-before-control ranking. Transaction limits and spacing remain
+      strict; write-lock hold is recorded, not asserted. Real-backend evidence
+      requires an authorized release run: compilation/vetting alone proves no
+      freshness or ranking result. Measurements belong only in the ticket.
       Merge tests use the named counts and collapse builder in the writing
       guide; cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and

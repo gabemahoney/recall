@@ -839,9 +839,9 @@ figure.
 
 ### The read bounds
 
-- **No Topic transaction scans a whole Topic or a whole owner.** Beyond
-  single-record reads, a Topic transaction or read snapshot reads at most
-  `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
+- **No Topic write transaction scans a whole Topic or a whole owner.** Beyond
+  single-record reads, a Topic write transaction or ordinary read snapshot
+  reads at most `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
   stops and returns `ErrTopicReadBound`; the operation rolls back and signals
   that staging is required (a delete, which never stages, leaves its rows to
   clean-up instead). A merge uses the shared staged flow on either its source
@@ -855,6 +855,9 @@ figure.
   only its top `max_total` + 1
   ([topics.md §21](topics.md#21-lexical-matching-and-scoring),
   [§25](topics.md#25-internal-semantic-and-hybrid-search)).
+  Indexed owner-scoped background selection has the narrow read-only exception
+  [below](#the-row-budget), with its exact scope in
+  [topics.md §14](topics.md#owner-scoped-background-selection).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go

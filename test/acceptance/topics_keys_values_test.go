@@ -744,6 +744,9 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[0], word))
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(testkit.TopicAddKeys(3)[1], word+" "+word, testkit.TopicAddValueFirst))
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[2], testkit.TopicSeparationTextFirst, testkit.TopicSeparationTextSecond))
+	// Compare message pages only after every newly added Topic value has
+	// a worker-produced current-model vector (SP-1/SP-2).
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 	// SP-2: alias adds and an alias remove change no message result either,
 	// whether the alias is a word or a message's own text.
 	keys3 := testkit.TopicAddKeys(3)

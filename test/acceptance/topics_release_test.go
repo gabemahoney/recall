@@ -13,14 +13,232 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/tei"
+	"github.com/gabemahoney/recall/internal/embedgate"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// Freshness uses the full seven-owner backlog in two deliberately separate
+// windows. These real-backend measurements run only with the release tier.
+func TestTopicsRelease_NewValueFreshness(t *testing.T) {
+	for _, backfill := range []bool{false, true} {
+		name, bound := "no message work", testkit.TopicReleaseFreshnessIdle
+		if backfill {
+			name, bound = "during message backfill", testkit.TopicReleaseFreshnessBackfill
+		}
+		t.Run(name, func(t *testing.T) {
+			opts, admin := testkit.TopicReleaseDeployment(t)
+			gatePath := embedGateLogPath(t)
+			txPath := filepath.Join(t.TempDir(), store.TopicTxLogEnvVar)
+			t.Cleanup(func() { trCheckTx(t, txPath) })
+			opts.ExtraEnv = []string{embedgate.EnvLog + "=" + gatePath, store.TopicTxLogEnvVar + "=" + txPath}
+			if backfill {
+				prepare := opts.BeforeStart
+				opts.BeforeStart = func(tb testing.TB, dir string) { prepare(tb, dir); testkit.SeedTopicReleaseMessageBackfill(tb, dir) }
+			}
+			h, err := testkit.StartReleaseServe(t, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			insp := testkit.OpenStateForInspection(t, h.StateDir)
+			if backfill {
+				waitEmbedGateLog(t, h.ServeHarness, gatePath, "backfill message admission", func(rec testkit.GateRecord) bool {
+					for _, b := range rec.Batches {
+						if b.Kind == embedgate.KindMessage {
+							return true
+						}
+					}
+					return false
+				})
+			} else {
+				// No message queue exists in a fresh connector deployment, but
+				// observe the queue before starting the measured workload.
+				for _, kind := range serveWorkKinds {
+					c := countWork(t, insp, kind)
+					if c.Pending != 0 || c.InProgress != 0 {
+						t.Fatalf("message work before idle freshness: %s %+v", kind, c)
+					}
+				}
+			}
+			for _, req := range testkit.TopicReleaseBacklog(testkit.TopicReleaseBacklogSize - testkit.TopicEmbedSingle) {
+				if len(req.Values) == 0 {
+					continue
+				}
+				out, err := testkit.RunMCPTopic(topicStepCtx(t), h.ServeHarness, req, admin)
+				if err != nil || out.Rejected() {
+					t.Fatalf("backlog add: %v %s", err, out.ErrorText)
+				}
+			}
+			owner, key, value := testkit.TopicReleaseOwners()[0], testkit.TopicReleaseKey(0), testkit.TopicReleaseValue(testkit.TopicReleaseBacklogSize)
+			req := topicAddReq(key, value)
+			req.Owner = testkit.TopicOwnerArg(owner)
+			out, err := testkit.RunCLITopic(topicStepCtx(t), h.ServeHarness, req, admin)
+			added := time.Now()
+			if err != nil || out.Rejected() {
+				t.Fatalf("measured add: %v %s", err, out.ErrorText)
+			}
+			elapsed := testkit.TopicTimeToSearchable(t, h.ServeHarness, owner, key, value, added, bound)
+			found := added.Add(elapsed)
+			if elapsed > bound {
+				t.Fatalf("freshness %s exceeds %s", elapsed, bound)
+			}
+			if backfill {
+				c := countWork(t, insp, coretype.PendingEmbed)
+				if c.Pending+c.InProgress == 0 {
+					t.Fatal("message backfill finished before measured value became searchable")
+				}
+				// Await a completion after the search; this closes the log's
+				// observation window without waiting for the backfill to drain.
+				waitEmbedGateLog(t, h.ServeHarness, gatePath, "message admission after searchable observation", func(rec testkit.GateRecord) bool {
+					for _, b := range rec.Batches {
+						if b.Kind == embedgate.KindMessage && !b.Admitted.Before(found) {
+							return true
+						}
+					}
+					return false
+				})
+			}
+			if err := h.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rec, err := testkit.ReadGateLogFile(gatePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			testkit.CheckGate(t, rec, testkit.GateTopicChecks...)
+			testkit.CheckGate(t, rec, testkit.GateTopicInputViolations)
+			messages, before, after := 0, false, false
+			for _, b := range rec.Batches {
+				if b.Kind != embedgate.KindMessage {
+					continue
+				}
+				before = before || !b.Admitted.After(added)
+				after = after || !b.Admitted.Before(found)
+				if !b.Completed.Before(added) && !b.Reached.After(found) {
+					messages++
+				}
+			}
+			if backfill {
+				if messages == 0 || !before || !after {
+					t.Fatalf("backfill did not span the complete freshness window: %s", embedGateLogSummary(rec))
+				}
+			} else {
+				for _, stretch := range rec.Stretches {
+					if !stretch.Start.After(found) && (stretch.Open() || !stretch.End.Before(added)) {
+						t.Fatalf("message stretch appeared in idle freshness window: %+v", stretch)
+					}
+				}
+				if messages != 0 {
+					t.Fatalf("message batch appeared in idle freshness window: %s", embedGateLogSummary(rec))
+				}
+			}
+			t.Logf("Topic freshness (%s): %s; gate: %s", name, elapsed, embedGateLogSummary(rec))
+		})
+	}
+}
+
+// The query names only the display key. Every target value precedes every
+// unrelated control value after actual resident-worker embedding.
+func TestTopicsRelease_DisplayKeySemanticRanking(t *testing.T) {
+	opts, admin := testkit.TopicReleaseDeployment(t)
+	txPath := filepath.Join(t.TempDir(), store.TopicTxLogEnvVar)
+	t.Cleanup(func() { trCheckTx(t, txPath) })
+	opts.ExtraEnv = []string{store.TopicTxLogEnvVar + "=" + txPath}
+	h, err := testkit.StartReleaseServe(t, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := testkit.TopicReleaseDisplayRanking()
+	owner := testkit.TopicReleaseOwners()[0]
+	adds := map[string]testkit.TopicResult{}
+	for i, surface := range pgSurfaces {
+		key, values := f.Key, f.Values
+		if i != 0 {
+			key, values = f.ControlKey, f.Controls
+		}
+		req := topicAddReq(key, values...)
+		req.Owner = testkit.TopicOwnerArg(owner)
+		if surface == testkit.StatusSurfaceCLI {
+			adds[surface], err = testkit.RunCLITopic(topicStepCtx(t), h.ServeHarness, req, admin)
+		} else {
+			adds[surface], err = testkit.RunMCPTopic(topicStepCtx(t), h.ServeHarness, req, admin)
+		}
+		if err != nil || adds[surface].Rejected() {
+			t.Fatalf("ranking add: %v %s", err, adds[surface].ErrorText)
+		}
+	}
+	if err := testkit.CheckTopicEquivalence(adds); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitTopicEmbedded(t, h.StateDir)
+	statuses, err := statusUntilProbesAnswer(t, topicStepCtx(t), h.ServeHarness, admin, func(st availability.Status) string {
+		if st.Topics == nil || st.Topics.Admin == nil {
+			return "no Topic admin counts"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
+		t.Fatal(err)
+	}
+	for surface, st := range statuses {
+		if st.Topics.Admin.Pending != 0 {
+			t.Fatalf("%s ranking pending=%d", surface, st.Topics.Admin.Pending)
+		}
+	}
+	r := teSearch(t, h.ServeHarness, testkit.TopicRequest{Op: testkit.TopicOpSearch, Text: testkit.TopicTextArg(f.Query), Mode: testkit.TopicModeArg(core.TopicSearchModeSemantic), K: testkit.TopicKArg(int64(len(f.Values) + len(f.Controls))), MaxTotal: testkit.TopicMaxTotalArg(int64(len(f.Values) + len(f.Controls)))}, testkit.CallerLiteral(owner))
+	if len(r.Search.Results) < len(f.Values) {
+		t.Fatalf("only %d hits for %d target values", len(r.Search.Results), len(f.Values))
+	}
+	wanted := map[string]bool{}
+	for _, v := range f.Values {
+		wanted[v] = true
+	}
+	for i, hit := range r.Search.Results {
+		if i < len(f.Values) {
+			if hit.DisplayKey != f.Key || !wanted[hit.Value] {
+				t.Fatalf("control or missing target at rank %d: %+v", i, hit)
+			}
+			delete(wanted, hit.Value)
+		}
+	}
+	if len(wanted) != 0 {
+		t.Fatalf("%d target values missing ahead of controls", len(wanted))
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Hold times are recorded as measurements; the release fairness/freshness
+// assertions do not turn SR-8.5's separate p95 gate into a per-TX bound.
+func trCheckTx(t *testing.T, path string) {
+	t.Helper()
+	recs, err := testkit.ReadTopicTxLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(testkit.CheckTopicTxLimits(recs), testkit.CheckTopicTxSpacing(recs)); err != nil {
+		t.Fatal(err)
+	}
+	var longest time.Duration
+	for _, rec := range recs {
+		longest = max(longest, rec.LockHold)
+	}
+	t.Logf("Topic transaction records %d; maximum observed write-lock hold %s", len(recs), longest)
+}
 
 // TestTopicsRelease_TEINoTruncation pins the SRD's verified behaviour
 // "TEI truncation" (SR-10.8, SR-10.7's refused-whole class) against this

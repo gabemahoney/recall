@@ -1404,8 +1404,12 @@ func TopicWorkerFailureValues(charged bool) []string {
 var TopicWorkerInputLimit = len(TopicStoreKeys[0].Written) + 2 + len(TopicAddValueFirst) + 1
 var TopicWorkerOverLimitValue = string(TopicAddValueOfSize(0, TopicWorkerInputLimit*2))
 
+// The failed HTTP input still has a real lexical match, proving hybrid
+// keeps its lexical-only member beside worker-produced semantic matches.
+var TopicWorkerOverLimitLexicalValue = TopicWorkerOverLimitValue + " " + TopicSemanticQuery
+
 func init() {
-	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, fake.EnvFakeRefuseMarker, fake.EnvFakeChargedFailureMarker, TopicWorkerOverLimitValue)
+	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, fake.EnvFakeRefuseMarker, fake.EnvFakeChargedFailureMarker, TopicWorkerOverLimitValue, TopicWorkerOverLimitLexicalValue)
 }
 
 func stringsFromTopicBytes(values [][]byte) []string {

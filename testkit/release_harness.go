@@ -74,6 +74,17 @@ const releaseProbeTimeout = 10 * time.Second
 // fields are optional; the zero value produces a ready-to-run harness
 // against the env-configured backends.
 type ReleaseHarnessOptions struct {
+	// Configuration fixtures are written by StartServe in the fresh state
+	// directory, exactly as for the untagged harness.
+	Connectors   *ConnectorsFixture
+	Visibility   *VisibilityFixture
+	Secrets      *SecretsFixture
+	TopicsConfig *TopicsConfigFixture
+
+	// BeforeStart seeds test-owned state before any resident worker starts.
+	// It runs after the real model configuration has been written.
+	BeforeStart func(testing.TB, string)
+
 	// ReadinessTimeout overrides DefaultReleaseReadinessTimeout when
 	// non-zero. Applied to the resident process's readiness poll.
 	ReadinessTimeout time.Duration
@@ -165,6 +176,9 @@ func StartReleaseServe(tb testing.TB, opts ReleaseHarnessOptions) (*ReleaseHarne
 	if err := os.WriteFile(config.ModelConfigPath(stateDir), []byte(body), 0o600); err != nil {
 		return nil, fmt.Errorf("release harness: write model_config.yaml: %w", err)
 	}
+	if opts.BeforeStart != nil {
+		opts.BeforeStart(tb, stateDir)
+	}
 
 	// Release-tier env. Order matters: opts.ExtraEnv is appended AFTER
 	// our tier-selection env so a caller who needs to override a knob
@@ -186,6 +200,10 @@ func StartReleaseServe(tb testing.TB, opts ReleaseHarnessOptions) (*ReleaseHarne
 		StateDir:         stateDir,
 		Env:              env,
 		ReadinessTimeout: readiness,
+		Connectors:       opts.Connectors,
+		Visibility:       opts.Visibility,
+		Secrets:          opts.Secrets,
+		TopicsConfig:     opts.TopicsConfig,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("release harness: StartServe: %w", err)

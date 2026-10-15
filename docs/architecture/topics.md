@@ -1881,8 +1881,9 @@ alone and cancellation/join before close. Served search, status, isolation,
 logging, bulk and privacy fixtures wait for worker outcomes; stale-key and
 upgrade backlog counts remain separate from pending drain.
 
-The semantic and hybrid path (§25) uses `testkit/topic_vectors.go`'s
-recorded current-model seeds. The seeder resolves live values through the
+Store and core semantic/hybrid tests (§25) use `testkit/topic_vectors.go`'s
+recorded current-model seeds where a specific vector state is required.
+The seeder resolves live values through the
 store's shared liveness and visible placement, including abandoned stage marks
 and outstanding merged sources. Recorded vectors for live merged-in values
 carry the survivor's key version, matching their embedding text.
@@ -1911,12 +1912,35 @@ with explicitly supplied embedding inputs. Surface coverage includes:
 - `test/acceptance/topics_bulk_test.go`: deferred remove/delete and merge
   counts, exact semantic results and scores before and after clean-up, and
   persisted counts checked against independent recomputation.
-- `test/acceptance/topics_embedding_test.go`: the eleven-operation
-  embedder-down table, no lexical fallback, recovery, and a running binary
-  with no resolved embedder and no Topic model reconciliation; a real message
-  upgrade, resume, flip and cancel with all eleven Topic operations on both
-  surfaces, message-only progress and reasons, incoming-model ranking and
-  lexical-only hybrid contributions for values without an incoming vector.
+- `test/acceptance/topics_embedding_test.go`: worker-produced semantic/hybrid
+  membership and exact cross-owner scores, drain to admin pending zero,
+  standalone CLI adds making no embed call, and both add surfaces returning
+  with immediate lexical matches while an actual fake embed call is paused.
+  Immediate whole-input refusals show failed, never pending, in admin status
+  and contribute to the owner's not-yet-searchable count. Real HTTP client
+  calls to fake TEI prove `truncate: false` on a refused mixed batch and its
+  split singles, preserving ordinary mates and the failed value's lexical
+  hybrid match. The eleven-operation embedder-down table retains no lexical
+  fallback, pending rather than failed during an outage, automatic recovery,
+  and a running binary with no resolved embedder or Topic reconciliation.
+  A served message upgrade, resume, flip and cancel exercise both surfaces:
+  new and pre-upgrade pending values gain incoming-model vectors while old
+  embedded and failed backlog values receive no attempt. The recorded Topic
+  admission occurs between message batches; message progress and reasons
+  remain message-only. The flip checks phase start, not backlog processing.
+- `test/acceptance/embed_gate_test.go`: an actual served message backfill
+  alongside multiple Topic work batches, with all five fairness checks in
+  `GateTopicChecks` and the separate `GateTopicInputViolations` input-cap
+  check. The no-Topic transparency case remains separate.
+- `test/acceptance/topics_release_test.go`: real-backend acceptance assertions
+  for new-value freshness with seven owners, idle or during a 50,000-item
+  message backfill, and display-key semantic ranking with every target value
+  ahead of any unrelated control. The shared release fixtures and measured
+  window rules are in the [test writing guide](../guides/test-writing-guide.md#topics).
+  These assertions retain the declared 60/120-second freshness targets;
+  compilation and vetting provide no real-backend measurement. Freshness,
+  ranking, write-lock holds and release wall time remain unmeasured until an
+  authorized release run, with results recorded only in its ticket.
 - The shared identity, admin, parity, liveness, isolation, query-log and
   never-exposed tables cover semantic and hybrid, counts and scores included.
   Query text remains allowed only in the query log's designated field;
@@ -2185,7 +2209,8 @@ Its surface-specific coverage is:
   UTF-8 and unpaired surrogates over MCP matching the CLI, the input forms
   (arguments, file, standard input), the table and `--json`, durability across
   restarts, a killed serve, a connector cycle, edit and delete propagation and a
-  completed model upgrade, and that message search never sees a Topic; and the
+  completed model upgrade, and byte-identical message results, ranking and
+  message-query log rows after Topic values gain actual worker vectors; and the
   read-back groups, where get returns every value byte for byte in add order,
   the display key is the creating add's written form, list is in folded key
   order, and a staged add shows nowhere until it publishes; and remove and
@@ -2239,13 +2264,15 @@ Its surface-specific coverage is:
   included), their survival across a serve restart, and the Topic operations as issuers and targets in
   the operation-binding table (§17).
 - **`test/acceptance/topics_isolation_test.go`**: the isolation script over
-  the real binaries, its get and list chains included. It is now the core
+  the real binaries, its get and list chains included. It is the core
   script (`testkit.TopicIsolationBotACoreScript`), whose steps include removes
   and deletes of keys and values bot B holds too; over MCP each write step
   also waits for serve's clean-up to finish. Search chains join the script
   (`testkit.TopicIsolationBotACoreSearchScript`), with lexical words bot B's
   rows hold too; a search step waits for staged writes and clean-up first, as
-  scores depend on the owner's statistics (§21).
+  scores depend on the owner's statistics (§21). Worker-produced semantic and
+  hybrid steps wait for drain before every read, and compare responses,
+  counts and scores byte for byte with and without the other owner's Topics.
 - **`test/acceptance/invocation_log_cli_rows_test.go`**,
   **`mcp_invocation_log_test.go`**, **`mcp_stdio_dispatch_test.go`**,
   **`mcp_stdio_test.go`** and **`secrets_never_exposed_test.go`**: the
@@ -3064,8 +3091,9 @@ feed and the extra line feed use two of the 64 overhead bytes; the remaining
 62 cover the embedder's special tokens. Text size is therefore value bytes
 plus key size plus two, at most B − 62 = 7,938 bytes
 (`core.TopicMaxEmbeddingTextBytes`) for a value within the embedding bound.
-Every producer of Topic embedding inputs uses this one builder. Tests install
-vectors through `store.TestOnlySeedTopicVectors`; an add never embeds a value.
+Every producer of Topic embedding inputs uses this one builder. Tests that
+require a specific vector state seed through `store.TestOnlySeedTopicVectors`;
+served drain proofs use actual worker vectors. An add never embeds a value.
 
 ### The key document
 

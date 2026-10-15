@@ -26,8 +26,9 @@ package acceptance
 //     with no wait behind Topic work. This is cmd/recall/serve.go handing
 //     the runtime's gate to the upgrade engine.
 //
-// No Topic-side producer exists yet, so every batch in either log is a
-// message batch admitted at once. Both sidecars stay pinned closed by
+// The no-Topic cases retain message-only admission. The additional Topic
+// case checks both producers while a real served message backfill drains.
+// Both sidecars stay pinned closed by
 // testkit's launchers apart from the fake llama-server each test starts;
 // the embedder is the in-process fake tier.
 
@@ -304,6 +305,68 @@ func TestEmbedGate_ServedUpgrade_ReembedBatchesAreMessageBatches(t *testing.T) {
 	if covered != seed.EmbeddingCount {
 		t.Errorf("re-embed batches cover %d entries; want the corpus's %d (items and chunk)", covered, seed.EmbeddingCount)
 	}
+}
+
+// The existing message corpus and a just-over-one-batch Topic population
+// exercise actual served producers together, under all five fairness checks.
+func TestEmbedGate_ServedBackfill_AlternatesWithTopicWork(t *testing.T) {
+	t.Parallel()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}, Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct}, Drain: &testkit.DrainOptions{Mode: testkit.DrainNone}})
+	if countWork(t, h.Store, coretype.PendingEmbed).Pending == 0 {
+		t.Fatal("message backfill was not queued")
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	connectors := testkit.ConnectorsSingleDisabled(filepath.Join(t.TempDir(), "source.jsonl"))
+	connectors.Write(t, h.StateDir)
+	visibility := testkit.VisibilityEnforced()
+	visibility.Write(t, h.StateDir)
+	cli, err := testkit.NewCLIOnlyHarness(h.StateDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := testkit.TopicWorkerBounds()[1].Values
+	caller := testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLBotOne))
+	added, err := testkit.RunCLITopic(topicStepCtx(t), cli, topicAddReq(testkit.TopicStoreKeys[0].Written, values...), caller)
+	if err != nil || added.Rejected() {
+		t.Fatalf("queue Topic work: %v %s", err, added.ErrorText)
+	}
+	llama := testkit.StartFakeLlamaServer(t)
+	logPath := embedGateLogPath(t)
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: h.StateDir, Env: []string{config.LLMEndpointEnvVar + "=" + llama.URL, embedgate.EnvLog + "=" + logPath, fake.EnvFakeSlowMs + "=" + fmt.Sprint(testkit.TopicServedEmbedDelay.Milliseconds())}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitTopicEmbedded(t, h.StateDir)
+	insp := testkit.OpenStateForInspection(t, h.StateDir)
+	_, rec := waitEmbedGateBackfillSettled(t, srv, insp, logPath)
+	testkit.CheckGate(t, rec, testkit.GateTopicChecks...)
+	testkit.CheckGate(t, rec, testkit.GateTopicInputViolations)
+	inputs, topicBatches, messages, alongside := 0, 0, 0, false
+	for _, batch := range rec.Batches {
+		if batch.Kind == embedgate.KindMessage {
+			messages++
+		}
+		if batch.Kind != embedgate.KindTopicWork {
+			continue
+		}
+		topicBatches++
+		inputs += batch.Inputs
+		for _, stretch := range rec.Stretches {
+			if !batch.Admitted.Before(stretch.Start) && batch.Admitted.Before(stretch.End) {
+				alongside = true
+			}
+		}
+	}
+	if inputs != len(values) || topicBatches < 2 || messages == 0 || !alongside {
+		t.Fatalf("did not exercise multiple Topic batches alongside waiting message work: %s", embedGateLogSummary(rec))
+	}
+	t.Logf("Topic/message backfill gate log: %s", embedGateLogSummary(rec))
 }
 
 // embedGateLogPath is a test-owned path for serve's RECALL_EMBED_GATE_LOG
