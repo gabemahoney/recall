@@ -192,7 +192,11 @@ meaningful. Coverage comes from cases, not test count.
 - [ ] **Topic tests follow the Topics section.** A Topic test runs both
       surfaces through `testkit.RunTopic` and compares them with
       `testkit.CheckTopicEquivalence`; builds argv and tool names from
-      `TopicOperations` and `TopicParamSpellings`; holds no key, alias,
+      `TopicOperations` and `TopicParamSpellings`; follows the writing
+      guide's byte-preserving MCP runners, roster sampling and usage
+      observers, and complete bulk snapshots with
+      operation-specific pagination fixtures
+      ([Topics conventions](test-writing-guide.md#topics)); holds no key, alias,
       value, owner, size or limit literal and no inline YAML or JSON
       outside `testkit/`; waits on an observable state, never a fixed
       sleep; starts its availability fixture from

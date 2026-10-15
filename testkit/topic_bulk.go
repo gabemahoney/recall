@@ -221,7 +221,7 @@ type TopicCallOutcome struct {
 // returns a channel that receives the outcome once. ctx bounds the call.
 func StartTopicMCPCall(ctx context.Context, session *sdk.ClientSession, req TopicRequest) <-chan TopicCallOutcome {
 	out := make(chan TopicCallOutcome, 1)
-	args, err := topicMCPArgs(req)
+	args, err := topicMCPWireArgs(req)
 	var o TopicOperation
 	if err == nil {
 		o, err = TopicOperationFor(req.Op)

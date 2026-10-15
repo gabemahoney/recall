@@ -16,10 +16,64 @@ package testkit
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/topickey"
 )
+
+// topicMCPWireArgs keeps the request's types and presence while quoting strings
+// byte for byte. encoding/json's ordinary string encoder repairs invalid UTF-8
+// before the server can validate it; RawMessage carries these bytes through the
+// SDK transport to the real Topic decoder. Use the same parameter table as the
+// ordinary mapping, including input-file items after positional items.
+func topicMCPWireArgs(req TopicRequest) (json.RawMessage, error) {
+	args, err := topicMCPArgs(req)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	b.WriteByte('{')
+	first := true
+	writeString := func(s string) {
+		b.WriteByte('"')
+		b.WriteString(topicRawJSONBody(s))
+		b.WriteByte('"')
+	}
+	for _, p := range TopicParamSpellings {
+		v, ok := args[string(p.MCP)]
+		if !ok {
+			continue
+		}
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
+		writeString(string(p.MCP))
+		b.WriteByte(':')
+		switch v := v.(type) {
+		case string:
+			writeString(v)
+		case []string:
+			b.WriteByte('[')
+			for i, s := range v {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				writeString(s)
+			}
+			b.WriteByte(']')
+		default:
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return nil, err
+			}
+			b.Write(raw)
+		}
+	}
+	b.WriteByte('}')
+	return json.RawMessage(b.String()), nil
+}
 
 // TopicRawOwnerCase is one raw argument payload carrying `owner`, with
 // the exact bytes the Topic handler must hand the closure and whether the

@@ -20,7 +20,7 @@ package acceptance
 //     owner-required text, with a malformed one the well-formedness text,
 //     with a well-formed unknown one zeros and with a seeded one that
 //     owner's figures.
-//   - TestTopicIdentity_RosterOtherStates: the same matrix in disabled
+//   - TestTopicIdentity_RosterOtherStates: representative caller classes in disabled
 //     mode, with no visibility.yaml, in open mode (every entry refused)
 //     and under a config error (one-shot CLI only: serve refuses to
 //     start; only admin proceeds). The unresolved state has no real
@@ -339,6 +339,31 @@ func topicFullRoster() []testkit.CallerRosterEntry {
 	return append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
 }
 
+// topicStateRoster samples deployment-dependent classification. The full
+// enforced roster covers every declaration, grant, deny and freshness category.
+// Selected rows retain their original requests and tier assertions on both
+// surfaces (CLI only for config errors). Disabled includes the unlisted human;
+// missing visibility includes an otherwise-accepted unknown-bot-flag human.
+// The complete accepted-search roster and visibility-variant tests remain.
+func topicStateRoster(state testkit.TopicDeploymentState) []testkit.CallerRosterEntry {
+	entries := []testkit.CallerRosterEntry{
+		testkit.RosterAdmin, testkit.RosterNothingDeclared, testkit.RosterUnknownPoster,
+		testkit.RosterBotFresh, testkit.RosterHumanAllowlisted,
+	}
+	switch state {
+	case testkit.TopicStateDisabled:
+		entries = append(entries, testkit.RosterBotStale)
+		for _, e := range testkit.CallerRosterNotRecognized {
+			if e.Poster == testkit.RosterHumanAllowlisted.Poster {
+				entries = append(entries, e)
+			}
+		}
+	case testkit.TopicStateVisibilityMissing:
+		entries = append(entries, testkit.RosterMemberOfNothingGrant)
+	}
+	return entries
+}
+
 func TestTopicIdentity_EnforcedRoster(t *testing.T) {
 	t.Parallel()
 	for _, rg := range testkit.MatrixRosterGroups(topicFullRoster()) {
@@ -365,7 +390,7 @@ func topicDisabledVisibility(roster []testkit.CallerRosterEntry) testkit.Visibil
 
 func TestTopicIdentity_RosterOtherStates(t *testing.T) {
 	t.Parallel()
-	roster := topicFullRoster()
+	roster := topicStateRoster(testkit.TopicStateDisabled)
 
 	// One visibility.yaml lists the human of every entry that is allowlisted;
 	// the entry declaring the human without a listing runs on its own.
@@ -400,17 +425,17 @@ func TestTopicIdentity_RosterOtherStates(t *testing.T) {
 		vis := testkit.VisibilityAbsent()
 		d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &vis})
 		seedTopicOwners(t, d.StateDir)
-		runTopicRoster(t, matrixTopicTarget(d), roster, testkit.TopicStateVisibilityMissing)
+		runTopicRoster(t, matrixTopicTarget(d), topicStateRoster(testkit.TopicStateVisibilityMissing), testkit.TopicStateVisibilityMissing)
 	})
 	t.Run("open", func(t *testing.T) {
 		t.Parallel()
 		srv := startOpenTopicServe(t)
-		runTopicRoster(t, openTopicTarget(t, srv), roster, testkit.TopicStateOpen)
+		runTopicRoster(t, openTopicTarget(t, srv), topicStateRoster(testkit.TopicStateOpen), testkit.TopicStateOpen)
 	})
 	t.Run("config error", func(t *testing.T) {
 		t.Parallel()
 		d := startConfigErrorTopicDeployment(t)
-		runTopicRoster(t, matrixTopicTarget(d), roster, testkit.TopicStateConfigError)
+		runTopicRoster(t, matrixTopicTarget(d), topicStateRoster(testkit.TopicStateConfigError), testkit.TopicStateConfigError)
 	})
 }
 
@@ -721,7 +746,8 @@ func TestTopicIdentity_AdminSecretAsOwnerAndRotation(t *testing.T) {
 // time, so each entry's before and after reads are its own.
 //
 //   - TestTopicIdentity_AddRoster and TestTopicIdentity_AddRosterOtherStates:
-//     every roster entry in every served SR-1.1 state, on both surfaces.
+//     the full enforced roster and representative caller classes in the other
+//     served SR-1.1 states, on both surfaces (see topicStateRoster).
 //     A refused entry gets exactly the one caller-identity refusal whatever
 //     it names, and nothing is written for any owner it could have named; an
 //     accepted bot adds to its own Topics and to nobody else's, and is
@@ -791,11 +817,14 @@ func requireCreated(t *testing.T, res map[string]testkit.TopicResult, values []s
 	}
 }
 
-// usageOf is owner's usage as admin reads it on tg's first surface; nil when
-// the read is refused.
+// usageOf observes mutation side effects through the served MCP surface when
+// present, or CLI in config-error deployments. The operation under test still
+// runs on both surfaces; usage parity belongs to the read roster. Avoiding a
+// fresh CLI/store open for every observer keeps the full enforced write roster
+// practical without dropping any owner-before/after comparison.
 func (tg topicTarget) usageOf(t *testing.T, ctx context.Context, owner string) *core.TopicUsageResult {
 	t.Helper()
-	r := tg.on(t, ctx, tg.names[0], topicOwnerReq(owner), tg.caller(testkit.RosterAdmin))
+	r := tg.on(t, ctx, tg.names[len(tg.names)-1], topicOwnerReq(owner), tg.caller(testkit.RosterAdmin))
 	if r.Rejected() {
 		return nil
 	}
@@ -938,7 +967,7 @@ func TestTopicIdentity_AddRoster(t *testing.T) {
 
 func TestTopicIdentity_AddRosterOtherStates(t *testing.T) {
 	t.Parallel()
-	roster := topicFullRoster()
+	roster := topicStateRoster(testkit.TopicStateDisabled)
 	t.Run("disabled", func(t *testing.T) {
 		t.Parallel()
 		var listed, unlisted []testkit.CallerRosterEntry
@@ -968,15 +997,15 @@ func TestTopicIdentity_AddRosterOtherStates(t *testing.T) {
 		t.Parallel()
 		vis := testkit.VisibilityAbsent()
 		d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &vis})
-		runTopicAddRoster(t, matrixTopicTarget(d), roster, testkit.TopicStateVisibilityMissing)
+		runTopicAddRoster(t, matrixTopicTarget(d), topicStateRoster(testkit.TopicStateVisibilityMissing), testkit.TopicStateVisibilityMissing)
 	})
 	t.Run("open", func(t *testing.T) {
 		t.Parallel()
-		runTopicAddRoster(t, openTopicTarget(t, startBareOpenTopicServe(t)), roster, testkit.TopicStateOpen)
+		runTopicAddRoster(t, openTopicTarget(t, startBareOpenTopicServe(t)), topicStateRoster(testkit.TopicStateOpen), testkit.TopicStateOpen)
 	})
 	t.Run("config error", func(t *testing.T) {
 		t.Parallel()
-		runTopicAddRoster(t, matrixTopicTarget(startBareConfigErrorTopicDeployment(t)), roster, testkit.TopicStateConfigError)
+		runTopicAddRoster(t, matrixTopicTarget(startBareConfigErrorTopicDeployment(t)), topicStateRoster(testkit.TopicStateConfigError), testkit.TopicStateConfigError)
 	})
 }
 

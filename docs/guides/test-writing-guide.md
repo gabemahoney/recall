@@ -1061,12 +1061,16 @@ repeat them.
   environment that could reach a live sidecar (`CheckSidecarEnv`) and
   declare callers only as a `SurfaceCaller`, so a secret never reaches
   argv.
-- **Other runners.** `RunMCPTopicRaw` sends exact argument bytes, for a
-  payload no Go map can carry (invalid UTF-8, a lone surrogate escape);
-  the raw builders in `testkit/topic_raw_args.go` assemble each escape
-  with an escape helper and are the only place such bytes are written.
-  `RunCLITopicHelp` reads a command's `--help` (compare it with the tool
-  description), `RunCLITopicTable` returns the table a person reads and
+- **Preserve MCP argument bytes before transport.** `RunMCPTopic` and
+  `StartTopicMCPCall` use the shared encoder in `testkit/topic_raw_args.go`
+  to preserve string and array bytes, parameter types and absent versus
+  empty fields. Ordinary JSON string encoding repairs invalid UTF-8 before
+  the server can validate it. Literal U+FFFD remains valid UTF-8.
+  `RunMCPTopicRaw` sends exact argument JSON for explicit wire spellings,
+  such as a lone surrogate escape; the raw builders in the same file
+  assemble those escapes with the shared escape helper.
+- **Other runners.** `RunCLITopicHelp` reads a command's `--help` (compare
+  it with the tool description), `RunCLITopicTable` returns the table a person reads and
   `ParseTopicUsageTable` parses it, and `TopicToolSchema` reads the
   advertised input schema.
 - **Raw remove and delete payloads.** `testkit/topic_accept_remove.go` maps
@@ -1096,7 +1100,18 @@ repeat them.
   missing, config error, unresolved), computed from fixture constants, so a
   test compares a row's outcome with the roster, never with a literal.
   `MatrixDeployment.Topic` runs a request on both surfaces and `TopicOn` on
-  one, with roster callers and `Admin`.
+  one, with roster callers and `Admin`. Read and write identity matrices
+  retain the full enforced roster. Other deployment states use
+  `topicStateRoster` in
+  [`topics_identity_test.go`](../../test/acceptance/topics_identity_test.go)
+  to select representative caller classes, retaining each selected row's
+  requests and tier assertions; config-error deployments use CLI only.
+  Keep the complete search roster and visibility variants. All eleven
+  operations are covered across shared and dedicated tests; admin read
+  roster rows cover usage and search, with get/list/owners in dedicated tests.
+  Repeated before/after owner-usage observers use served MCP when available,
+  otherwise CLI. Mutations and dedicated usage parity still exercise both
+  surfaces wherever served; retain every owner's side-effect comparison.
 - **Query-log rows use `testkit/querylog.go`.** `ReadQueryLog` and
   `ReadQueryLogStateDir` return `QueryLogEntry.Operation` and
   `TopicParamsJSON` as nullable strings: both are SQL NULL on message rows.
@@ -1131,8 +1146,12 @@ repeat them.
   derive from core's `DefaultK` and `MaxK` (`TopicReadChainSize`,
   `TopicReadLargeSize`, `TopicReadBudget`), and `MatrixDeployment.SeedTopics`
   writes a population through core add as admin before serve starts, so a
-  test holds no count of its own. The file's header comment lists each
-  helper.
+  test holds no count of its own. `TopicReadPagePopulation` supplies only
+  the population an operation reads: get uses one owner's one Topic with
+  many values, list one owner's many Topics, and owners many real owners
+  with Topics. Largest-page cases start these fixtures sequentially and
+  retain the `MaxK`/`MaxK+1` checks and complete second page on both surfaces.
+  The file's header comment lists each helper.
 - **Seed usage with the usage-only owner seed.** `SeedTopicUsage`,
   `SeedTopicUsageStateDir` and `SeedTopicUsageOwners`
   (`testkit/topic_usage_seed.go`) give each fixture owner a distinct figure
@@ -1331,7 +1350,10 @@ repeat them.
   unexpired. Pair them with the pause seam above and a lease period from
   `TopicBulkLongLeasePeriod` (nothing waits it out) or
   `TopicBulkKilledLeasePeriod` (a test waits it out). Every wait polls under
-  a deadline.
+  a deadline. Observe a killed holder's lease immediately after the kill,
+  before an expensive snapshot can outlast it. For a killed merge, after
+  expiry and the waiting writer's result, verify both original Topics'
+  complete contents plus exactly the waiting write, then check consistency.
 - **Every launched Topic process records `RECALL_TOPIC_TX_LOG`.**
   `testkit/topic_launch.go` gives each serve and each CLI child of a harness
   one test-owned record file; at the launching test's cleanup the merged
@@ -1486,6 +1508,11 @@ repeat them.
   `ReleaseTopicCleanupHold`, wait through `WaitTopicCleanupDone`, then compare
   the same reads and call `CheckTopicConsistency`. Lexical score comparisons
   retain the statistics exception above; compare match sets across clean-up.
+  Full bulk snapshots use `K=core.MaxK` and `MaxTotal=math.MaxInt64` to
+  retain every item with fewer CLI launches; compare both surfaces on every
+  page. Keep the threshold and collapse cases, clean-up holds and transaction
+  checks, plus dedicated small-page and deferred-cursor tests. Start bounded
+  read contexts in their owning phases, after fixture startup.
 - **Concurrent merge tests need a serial-order oracle.**
   [`TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder`](../../test/acceptance/topics_aliases_merge_test.go)
   runs merge against add, remove, delete, alias add, alias remove and merge.

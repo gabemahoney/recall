@@ -1661,10 +1661,14 @@ func TestTopicParity_MergeValidationRawTextAndIntent(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) { tg.refusal(t, topicStepCtx(t), tc.req, tc.c, tc.want.Text()) })
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tg.refusal(t, topicStepCtx(t), tc.req, tc.c, tc.want.Text())
+		})
 	}
 	for _, tc := range testkit.TopicMergeRawCases() {
 		t.Run(tc.Name, func(t *testing.T) {
+			t.Parallel()
 			ctx := topicStepCtx(t)
 			cli, err := testkit.RunCLITopic(ctx, d.CLI, tc.Request, bot)
 			if err != nil {
@@ -1680,6 +1684,13 @@ func TestTopicParity_MergeValidationRawTextAndIntent(t *testing.T) {
 			amRefusedOn(t, "raw malformed key", cli, tc.Want)
 		})
 	}
+	t.Run("literal replacement character is a valid key", func(t *testing.T) {
+		t.Parallel()
+		req := testkit.TopicMergeReq(testkit.TopicLiteralReplacementKey, testkit.TopicStoreKeys[1].Written)
+		for surface, result := range d.Topic(t, topicStepCtx(t), req, bot) {
+			requireCanonical(t, surface, result, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth})
+		}
+	})
 	baseline := d.Topic(t, topicStepCtx(t), good, bot)
 	good.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
 	withIntent := d.Topic(t, topicStepCtx(t), good, bot)

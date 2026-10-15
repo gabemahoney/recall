@@ -264,6 +264,12 @@ func TopicMergeRawCases() []TopicMergeRawCase {
 const TopicMergeDemoAlias = "Example Alias"
 const TopicMergeDemoFrom = "Example Nickname"
 
+// TopicLiteralReplacementKey is valid UTF-8. It must stay distinguishable from
+// malformed bytes repaired by an encoder before the server receives them.
+const TopicLiteralReplacementKey = "\uFFFD"
+
 func init() {
+	// U+FFFD is a standard decoder sentinel already asserted across the raw
+	// binding tests, not a distinctive fixture literal for the deny-set.
 	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, TopicMergeDemoAlias, TopicMergeDemoFrom)
 }

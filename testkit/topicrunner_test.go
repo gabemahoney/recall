@@ -10,10 +10,18 @@ package testkit
 // acceptance tests that use them.
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
@@ -61,6 +69,74 @@ func TestTopicMCPArgs_SupplyEachSetParameterOnly(t *testing.T) {
 	}
 	if v, ok := got[string(TopicParamIntent)]; !ok || v != "" {
 		t.Errorf("an empty intent must be sent as supplied, got %v", got)
+	}
+}
+
+// Exercise the SDK's real HTTP encoding and handler dispatch, rather than only
+// inspecting an intermediate map: an ordinary map repairs invalid UTF-8 there.
+// Both synchronous and staged calls must deliver all string fields unchanged.
+func TestTopicMCPWireArgs_ReachesHTTPHandlerUnchanged(t *testing.T) {
+	t.Parallel()
+	const input = "a\xff\"\\\n"
+	const quoted = `"a` + "\xff" + `\u0022\u005c\u000a"`
+	tool, _ := TopicOperationFor(TopicOpMerge)
+	received := make(chan json.RawMessage, 1)
+	server := sdk.NewServer(&sdk.Implementation{Name: "topic-wire", Version: "0"}, nil)
+	server.AddTool(&sdk.Tool{Name: tool.Tool, InputSchema: map[string]any{"type": "object"}},
+		func(_ context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			received <- bytes.Clone(req.Params.Arguments)
+			return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: core.TopicTextOwnerRequired}}}, nil
+		})
+	srv := httptest.NewServer(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, nil))
+	t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+	h := &ServeHarness{MCPURL: srv.URL}
+	cases := []struct {
+		name string
+		req  TopicRequest
+		want string
+	}{
+		{"absent", TopicRequest{Op: TopicOpMerge}, `{}`},
+		{"explicit empty", TopicRequest{Op: TopicOpMerge, IntoKey: TopicKeyArg(""), Values: []string{}, Aliases: []string{}, Owner: TopicOwnerArg("")}, `{"into_key":"","values":[],"aliases":[],"owner":""}`},
+		{"all string bytes and numeric types", TopicRequest{
+			Op: TopicOpMerge, IntoKey: TopicKeyArg(input), FromKey: TopicKeyArg(input),
+			Key: TopicKeyArg(input), Text: TopicTextArg(input), Mode: TopicModeArg(input),
+			Values: []string{input}, Input: TopicInput{Items: []string{input}},
+			Aliases: []string{input}, AliasInput: TopicInput{Items: []string{input}},
+			K: TopicKArg(0), MaxTotal: TopicMaxTotalArg(math.MaxInt64), Cursor: TopicCursorArg(input), Owner: TopicOwnerArg(input), Intent: TopicIntentArg(input),
+		}, `{"into_key":` + quoted + `,"from_key":` + quoted + `,"text":` + quoted + `,"key":` + quoted + `,"mode":` + quoted + `,"values":[` + quoted + `,` + quoted + `],"aliases":[` + quoted + `,` + quoted + `],"k":0,"max_total":9223372036854775807,"cursor":` + quoted + `,"owner":` + quoted + `,"intent":` + quoted + `}`},
+		{"literal replacement character", TopicRequest{Op: TopicOpMerge, IntoKey: TopicKeyArg("\uFFFD")}, `{"into_key":"` + "\uFFFD" + `"}`},
+	}
+	for _, tc := range cases {
+		for _, staged := range []bool{false, true} {
+			name := tc.name + "/sync"
+			if staged {
+				name = tc.name + "/staged"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				if staged {
+					session, err := dialForCaller(ctx, h, SurfaceCaller{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer session.Close()
+					if out := WaitTopicCall(t, StartTopicMCPCall(ctx, session, tc.req)); out.Err != nil || !out.Result.Rejected() {
+						t.Fatalf("staged call: rejected %v, error %v", out.Result.Rejected(), out.Err)
+					}
+				} else if got, err := RunMCPTopic(ctx, h, tc.req, SurfaceCaller{}); err != nil || !got.Rejected() {
+					t.Fatalf("call: rejected %v, error %v", got.Rejected(), err)
+				}
+				select {
+				case got := <-received:
+					if !bytes.Equal(got, []byte(tc.want)) {
+						t.Errorf("handler received %q; want exact bytes %q", got, tc.want)
+					}
+				case <-ctx.Done():
+					t.Fatal("handler did not receive arguments")
+				}
+			})
+		}
 	}
 }
 

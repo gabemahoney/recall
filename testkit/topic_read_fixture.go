@@ -51,6 +51,27 @@ func TopicReadValueSeeds(key string, n int) []TopicCoreSeed {
 // value; their display keys sort in index order.
 func TopicReadTopicSeeds(n int) []TopicCoreSeed { return TopicCoreSeedsOfKeys(TopicAddKeys(n)) }
 
+// TopicReadPagePopulation gives one read exactly n items, without building
+// populations the operation never reads. Owners still have real Topics and
+// indexes; get needs only one owner and Topic, list only one owner.
+func TopicReadPagePopulation(op TopicOp, n int) ([]TopicOwnerSeed, []string) {
+	switch op {
+	case TopicOpGet:
+		return []TopicOwnerSeed{{Owner: RosterBotFresh.Poster, Seeds: TopicReadValueSeeds(TopicKeyPlaceholder, n)}}, TopicItemStrings(TopicReadValues(n))
+	case TopicOpList:
+		var items []string
+		for _, key := range TopicAddKeys(n) {
+			items = append(items, TopicListItem(key, nil, 1))
+		}
+		return []TopicOwnerSeed{{Owner: RosterBotFresh.Poster, Seeds: TopicReadTopicSeeds(n)}}, items
+	case TopicOpOwners:
+		sets := TopicReadOwnerSets(n)
+		return sets, TopicReadOwnerItems(sets...)
+	default:
+		panic("testkit.TopicReadPagePopulation: not a paged read")
+	}
+}
+
 // TopicOwnerSeed is one owner's Topics to seed.
 type TopicOwnerSeed struct {
 	Owner string

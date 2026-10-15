@@ -209,16 +209,26 @@ func TestTopicPagination_DefaultChains(t *testing.T) {
 func TestTopicPagination_LargestPage(t *testing.T) {
 	t.Parallel()
 	large := testkit.TopicReadLargeSize()
-	e := pgStart(t, testkit.TopicReadLargeCaps(), large, large)
 	for _, op := range pgOps {
 		t.Run(string(op), func(t *testing.T) {
-			t.Parallel()
+			// Keep these heavy starts sequential, each with only the population
+			// this operation pages. In particular, get/list do not need the
+			// thousand other owners' lexical schemas on every CLI open.
+			caps := testkit.TopicReadLargeCaps()
+			cfg := testkit.TopicsConfigOfCaps(caps)
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{TopicsConfig: &cfg, NoStart: true})
+			sets, want := testkit.TopicReadPagePopulation(op, large)
+			d.SeedTopics(t, caps, sets...)
+			d.Start(t)
+			tg := matrixTopicTarget(d)
 			ctx := topicStepCtx(t)
-			c := e.caller(op)
-			want := e.want(op)
+			c := d.Caller(testkit.RosterBotFresh)
+			if op == testkit.TopicOpOwners {
+				c = d.Admin()
+			}
 			req := pgFirst(op)
 			req.K = testkit.TopicKArg(core.MaxK)
-			first := e.tg.results(t, ctx, req, c)
+			first := tg.results(t, ctx, req, c)
 			cli := first[testkit.StatusSurfaceCLI]
 			if cli.Rejected() {
 				t.Fatalf("k at the largest page is rejected: %q", cli.ErrorText)
@@ -229,14 +239,14 @@ func TestTopicPagination_LargestPage(t *testing.T) {
 			if hasMore, _ := cli.TopicPageMeta(); !hasMore || cli.NextCursor() == "" {
 				t.Errorf("page 1 of %d items at k=%d: has_more %v, cursor %q; want has_more and a cursor", len(want), core.MaxK, hasMore, cli.NextCursor())
 			}
-			rest := e.tg.results(t, ctx, testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(cli.NextCursor())}, c)
+			rest := tg.results(t, ctx, testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(cli.NextCursor())}, c)
 			if got := testkit.TopicPageItems(rest[testkit.StatusSurfaceCLI]); !slices.Equal(got, want[core.MaxK:]) {
 				t.Errorf("page 2 holds %v, want the remaining %d items", clip(got), len(want)-core.MaxK)
 			}
 
 			over := pgFirst(op)
 			over.K = testkit.TopicKArg(core.MaxK + 1)
-			e.tg.refusal(t, ctx, over, c, core.TopicKTooLargeError(core.MaxK+1).Error())
+			tg.refusal(t, ctx, over, c, core.TopicKTooLargeError(core.MaxK+1).Error())
 		})
 	}
 }

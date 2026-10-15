@@ -994,7 +994,7 @@ func RunMCPTopic(ctx context.Context, h *ServeHarness, req TopicRequest, caller 
 	if h == nil {
 		return TopicResult{}, errors.New("testkit.RunMCPTopic: nil harness")
 	}
-	args, err := topicMCPArgs(req)
+	args, err := topicMCPWireArgs(req)
 	if err != nil {
 		return TopicResult{}, err
 	}
