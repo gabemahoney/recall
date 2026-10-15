@@ -135,6 +135,7 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 	var transcript []string
 	for _, step := range steps {
 		r.setCaps(t, step)
+		testkit.WaitTopicEmbedded(t, r.d.StateDir)
 		var res testkit.TopicResult
 		switch step.Op {
 		case testkit.TopicIsolationMerge:
@@ -282,6 +283,7 @@ func (r *isolationRun) chain(t *testing.T, ctx context.Context, c testkit.Surfac
 // must be the step's (count and rows together, in order).
 func (r *isolationRun) searchChain(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
 	t.Helper()
+	testkit.WaitTopicEmbedded(t, r.d.StateDir)
 	testkit.WaitTopicCondition(t, "no stage in staging before "+step.Name, func() (bool, string) {
 		staged := testkit.TopicStagedWrite(t, r.d.StateDir)
 		return !staged, fmt.Sprintf("a stage in staging: %v", staged)
@@ -352,6 +354,7 @@ func (r *isolationRun) searchChain(t *testing.T, ctx context.Context, c testkit.
 // surfaces.
 func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
 	t.Helper()
+	testkit.WaitTopicEmbedded(t, r.d.StateDir)
 	read := func(surface string) (string, availability.Status) {
 		t.Helper()
 		var raw []byte
@@ -403,7 +406,7 @@ func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.Surfa
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.
 func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	t.Parallel()
-	scriptA, scriptB := testkit.TopicIsolationBotAModelRecordedScript(), testkit.TopicIsolationBotBAliasScript()
+	scriptA, scriptB := testkit.TopicIsolationBotADrainedScript(), testkit.TopicIsolationBotBAliasScript()
 	names := make([]string, 0, len(scriptA))
 	for _, step := range scriptA {
 		names = append(names, step.Name)
@@ -429,6 +432,7 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 					} else {
 						d = testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 						tsRecordModel(t, d)
+						d.Start(t)
 					}
 					r := &isolationRun{d: d, surface: surface, caps: testkit.TopicsConfigDefaults()}
 					botA := d.Caller(testkit.RosterBotFresh)
@@ -443,17 +447,18 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 					}
 					// Append the seeded semantic transcript only after the
 					// original staged writes, cleanup and status checks.
-					addWorld := func(c testkit.SurfaceCaller, owner string) {
+					addWorld := func(c testkit.SurfaceCaller) {
 						for _, seed := range testkit.TopicSemanticSeeds() {
 							out := r.run(t, ctx, topicAddReq(seed.Key, testkit.TopicItemStrings(seed.Values)...), c, false)
 							requireAddResult(t, "semantic isolation seed", out, bulkAddWant(true, core.TopicOutcomeAdded, len(seed.Values)))
 						}
-						testkit.SeedTopicVectorsStateDir(t, d.StateDir, owner, testkit.TopicSemanticEmbedder(t), func(_, value string) bool { return slices.Contains(testkit.TopicSemanticRecordedValues(), value) })
+						// The running worker supplies all current-model vectors below.
 					}
 					if withB {
-						addWorld(botB, testkit.TopicUsageBotTwo.Owner)
+						addWorld(botB)
 					}
-					addWorld(botA, testkit.RosterBotFresh.Poster)
+					addWorld(botA)
+					testkit.WaitTopicEmbedded(t, d.StateDir)
 					for _, step := range testkit.TopicIsolationEmbeddingSearchSteps() {
 						req := tsInMode(step.Text, nil)
 						if step.Mode != "" {
@@ -462,20 +467,13 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 						if step.Key != "" {
 							req.Key = testkit.TopicKeyArg(step.Key)
 						}
-						if step.Mode == core.TopicSearchModeSemantic && step.Key == "" {
-							req.K = testkit.TopicKArg(1)
+						if step.Key == "" {
+							req.K = testkit.TopicKArg(core.MaxK / 2)
+							req.MaxTotal = testkit.TopicMaxTotalArg(core.MaxK)
 						}
 						var lines []string
 						var rows []core.TopicSearchRow
-						pending := scriptA[len(scriptA)-1].WantTopicsStatus.ValuesUsed
-						added := 0
-						for _, seed := range testkit.TopicSemanticSeeds() {
-							added += len(seed.Values)
-						}
-						pending += int64(added - len(testkit.TopicSemanticRecordedValues()))
-						if step.Key != "" {
-							pending = int64(len(testkit.TopicSemanticSeeds()[0].Values) - len(testkit.TopicSemanticRecordedValues()))
-						}
+						pending := int64(0)
 						for _, page := range d.TopicPages(t, ctx, req, botA, 0, surface) {
 							if page.Rejected() || page.Search == nil || page.Search.NotYetSearchable == nil {
 								t.Fatal("semantic isolation read did not answer")
@@ -490,12 +488,12 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 							}
 							lines = append(lines, text)
 						}
-						want := kvHits(testkit.TopicSemanticKeyA, testkit.TopicSemanticMeaning, testkit.TopicSemanticNeither)
-						if step.Mode == core.TopicSearchModeHybrid {
-							want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth})
-							if step.Key == "" {
-								want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond})
-							}
+						want := kvHits(testkit.TopicSemanticKeyA, testkit.TopicSemanticMeaning, testkit.TopicSemanticNeither, testkit.TopicSemanticBoth)
+						if step.Key == "" {
+							want = append(want, kvHits(testkit.TopicSemanticKeyB, testkit.TopicSemanticFirst, testkit.TopicSemanticSecond)...)
+						}
+						if step.Key == "" {
+							want = append(want, testkit.TopicIsolationDrainedHits()...)
 						}
 						tsRequireHits(t, step.Name, testkit.TopicResult{Search: &core.TopicSearchResult{Results: rows}}, step.Key != "", want)
 						got = append(got, step.Name+": "+strings.Join(lines, "\n"))

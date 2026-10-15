@@ -48,8 +48,8 @@ package serve
 // internal/embedgate) before any worker starts, whether or not an
 // embedder resolved, with its log sink built from the
 // RECALL_EMBED_GATE_LOG test seam (an unopenable path is silent). The
-// embed and chunk workers receive it; EmbedGate exposes it for
-// cmd/recall/serve.go (the upgrade engine) and later producers. Only
+// embed, chunk and Topic embed workers receive it; EmbedGate exposes it for
+// cmd/recall/serve.go (the upgrade engine). Only
 // background embed calls pass the gate: Runtime.Embedder, which serves
 // semantic and hybrid queries, and every availability probe stay on the
 // raw, ungated embedder. With no embedder the gate exists but stays
@@ -66,7 +66,7 @@ package serve
 // model for upgrade/resume and the durable active model otherwise, when an
 // embedder resolved. Without an embedder reconciliation reads and writes
 // nothing. A reconciliation error fails startup before the Topic
-// clean-up worker or its expired-lease sweep starts. See
+// clean-up worker, its expired-lease sweep or the Topic embed worker starts. See
 // docs/architecture/topics.md, "The current Topic model". Close stops the
 // workers in reverse start order, before the store closes.
 
@@ -204,10 +204,9 @@ type Runtime struct {
 	// every worker has stopped.
 	embedGateLog *embedgate.LogSink
 
-	// workers holds the started background workers in construction
-	// order. Close stops them in REVERSE order (summary before
-	// chunk before embed) so upstream drainers finish before their
-	// producers wind down.
+	// workers holds the background workers in start order. Close stops
+	// them in reverse, including the post-routing Topic workers before
+	// those started by OpenRuntime; every worker stops before Store closes.
 	workers []stoppable
 
 	// workerStopTimeout is the per-worker Stop budget used by
@@ -227,6 +226,10 @@ type Runtime struct {
 	// upgrade or a resume) and ReleaseTopicUpgradeHold clears it. It is
 	// never set on a normal, first-run or cancelled-upgrade start.
 	topicUpgradeHold atomic.Bool
+
+	// The Topic embed worker subscribes only after reconciliation. Close
+	// removes the subscription after stopping workers, before closing Store.
+	topicEmbedUnsubscribe func()
 
 	closed bool
 }
@@ -259,7 +262,7 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 	rt := &Runtime{Store: s, workerStopTimeout: DefaultWorkerStopTimeout, stateDir: stateDir}
 
 	// The embedder gate (SR-10.5) exists before any worker starts and
-	// whether or not an embedder resolves: later producers take it from
+	// whether or not an embedder resolves: phase-two producers take it from
 	// the runtime, and with no embedder it simply stays idle. Its log
 	// sink is the RECALL_EMBED_GATE_LOG test seam (nil when unset; an
 	// unopenable path is silent).
@@ -357,6 +360,9 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 //     sweep runs at once and every third of the lease period, never held;
 //     its clean-up batches wait while the hold is set (and for the
 //     RECALL_TOPIC_CLEANUP_PAUSE seam). It is registered with rt.workers.
+//  4. With a resolved embedder, the Topic embed worker subscribes to visible
+//     writes and starts with the runtime's gate. Without one, no worker or
+//     subscription is created. Close stops it before closing the store.
 func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.Decision, logSink io.Writer) error {
 	if rt == nil || rt.Store == nil {
 		return errors.New("serve.Runtime.StartTopicBackground: runtime has no open store")
@@ -394,6 +400,23 @@ func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.De
 		return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
 	}
 	rt.workers = append(rt.workers, w)
+	if rt.Embedder != nil {
+		wake, unsubscribe := rt.Store.SubscribeTopicWrites()
+		embedWorker, err := worker.NewTopicEmbed(worker.TopicEmbedOptions{
+			Store: rt.Store, Embedder: rt.Embedder, Gate: rt.embedGate,
+			Wake: wake, Log: prefixWriter{w: logSink, prefix: "recall serve: "},
+		})
+		if err != nil {
+			unsubscribe()
+			return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
+		}
+		if err := embedWorker.Start(ctx); err != nil {
+			unsubscribe()
+			return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
+		}
+		rt.topicEmbedUnsubscribe = unsubscribe
+		rt.workers = append(rt.workers, embedWorker)
+	}
 	return nil
 }
 
@@ -427,7 +450,7 @@ func (p prefixWriter) Write(b []byte) (int, error) {
 // by OpenRuntime before any worker started and already handed to the
 // embed and chunk workers. Every other background embed producer in
 // serve passes it too: cmd/recall/serve.go hands it to the upgrade
-// engine, and later producers take it from here. Query embeds
+// engine, and StartTopicBackground hands it to the Topic embed worker. Query embeds
 // (Runtime.Embedder) and availability probes never pass it. It is
 // non-nil on every Runtime OpenRuntime returned, with or without an
 // embedder (with none it stays idle), and stays valid after Close. A
@@ -459,11 +482,9 @@ func (rt *Runtime) Close() error {
 	rt.closed = true
 
 	var firstErr error
-	// Reverse stop order: summary → chunk → embed. Matches the
-	// enqueue-order producer/consumer topology (chunker enqueues
-	// summary work; the embed worker is independent but shares the
-	// pending-work queue) — stopping downstream first minimises
-	// churn on the pending_work queue during teardown.
+	// Stop the post-routing Topic workers first, then the workers
+	// OpenRuntime started in reverse order. Chunker enqueues summary
+	// work, so downstream stops before its producer.
 	for i := len(rt.workers) - 1; i >= 0; i-- {
 		stopCtx, cancel := context.WithTimeout(context.Background(), rt.workerStopTimeout)
 		if err := rt.workers[i].Stop(stopCtx); err != nil && firstErr == nil {
@@ -472,6 +493,10 @@ func (rt *Runtime) Close() error {
 		cancel()
 	}
 	rt.workers = nil
+	if rt.topicEmbedUnsubscribe != nil {
+		rt.topicEmbedUnsubscribe()
+		rt.topicEmbedUnsubscribe = nil
+	}
 
 	// Every gate producer has stopped, so no batch or stretch line can
 	// follow: close the gate's log sink. Its close error is swallowed,

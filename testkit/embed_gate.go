@@ -21,8 +21,8 @@ package testkit
 // real gate from its own goroutine and returns a GateSubmission, which
 // observes the admission, holds the batch in flight and completes it
 // on command. SubmitTopicWork and SubmitBacklog are the synthetic
-// Topic-side producer: until the Topic embed worker exists (Epic 15b)
-// every Topic-side batch in a test comes from them.
+// Topic-side producer when a test needs to control an admission beside
+// the real worker.
 //
 // What it computes: GateWaitBehindTopic, a message batch's wait behind
 // Topic work, which is the part of its gate wait (reached to admitted)
@@ -58,7 +58,7 @@ package testkit
 // listed in GateProducers) and the input count of each kind (GateInputs)
 // are constants here, so no gate test holds a literal label or count.
 //
-// This file imports internal/embedgate only. It must never import
+// This file uses embedgate and worker's exported batch bound. It must never import
 // internal/upgrade, whose in-package tests import testkit.
 //
 // SR-10.1 deny-set: buildDenySet (lint_test.go) needs no change. The
@@ -82,6 +82,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/embedgate"
+	"github.com/gabemahoney/recall/internal/worker"
 )
 
 // Synthetic message producer labels for gate tests. Labels are
@@ -97,10 +98,10 @@ var GateProducers = []embedgate.Producer{GateProducerA, GateProducerB, GateProdu
 
 // Synthetic input counts, distinct per kind so that a record entry's
 // count also shows which admit call it came from. GateTopicWorkInputs
-// is SR-10.4's 32-input batch bound.
+// is SR-10.4's exported batch bound.
 const (
 	GateMessageInputs   = 8
-	GateTopicWorkInputs = 32
+	GateTopicWorkInputs = worker.TopicEmbedMaxInputs
 	GateBacklogInputs   = 16
 )
 
@@ -652,4 +653,16 @@ func gateTime(t time.Time) string {
 		return "never"
 	}
 	return t.Format(time.RFC3339Nano)
+}
+
+// GateTopicInputViolations checks both in-process and decoded log records.
+// Records contain input counts only: worker tests prove the byte bound.
+func GateTopicInputViolations(rec GateRecord) []string {
+	var out []string
+	for _, b := range rec.Batches {
+		if b.Side == embedgate.SideTopic && b.Inputs > worker.TopicEmbedMaxInputs {
+			out = append(out, fmt.Sprintf("Topic input bound: batch %d has %d inputs, limit %d", b.Seq, b.Inputs, worker.TopicEmbedMaxInputs))
+		}
+	}
+	return out
 }

@@ -471,8 +471,8 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   `recall topic search` (and the `recall_topic_search` tool) finds its values
   by meaning by default, by words with `--mode lexical`, or by both with
   `--mode hybrid`. Semantic and hybrid pages count values without a current
-  Topic model vector as `not_yet_searchable`; stored values remain pending
-  without automatic value embedding. `recall topic alias-add` and
+  Topic model vector as `not_yet_searchable`; `recall serve` embeds new and
+  pending values in the background with its resolved embedder. `recall topic alias-add` and
   `recall topic alias-remove` (and the `recall_topic_alias_add` and
   `recall_topic_alias_remove` tools) give a Topic more keys or take them away,
   `recall topic merge` (and `recall_topic_merge`) combines two Topics while

@@ -252,6 +252,21 @@ meaningful. Coverage comes from cases, not test count.
       while a writer commits, held-lease progress and strict read-only records.
       Only `worker_selection_read` with every read-only fact intact escapes
       the ordinary raw-entry ceiling; every write check stays strict.
+      Worker cases use `TopicWorkerBounds`, `TopicWorkerFailureValues` and
+      the named over-limit fixtures; gate records run the five fairness checks
+      in `GateTopicChecks` plus an explicit `CheckGate` call with
+      `GateTopicInputViolations` to check the input cap. Retain Topic progress
+      and message wait-bound assertions together, including actual concurrent
+      no-op item producers opening no stretches and gate completion before
+      probes/writes on normal, cancelled and panicking exits. Served tests
+      wait on status, the gate record or
+      `WaitTopicEmbeddingCounts`/`WaitTopicEmbedded` and
+      assert drained outcomes. The drain wait covers pending and failed,
+      not stale-key or upgrade backlog work; no exact backlog-count helper
+      exists. Retry due times use the store clock; outage re-probe delays use
+      the worker clock in process. No served real-minute waits or worker-pause
+      seam; hold pending with CLI before serve, fake TEI outage or the fake's
+      existing pause seam, and show failure through the refusal marker.
       Merge tests use the named counts and collapse builder in the writing
       guide; cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and

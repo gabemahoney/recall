@@ -927,6 +927,7 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 			}
 			if sc.served {
 				d.Start(t)
+				testkit.WaitTopicEmbedded(t, d.StateDir)
 			}
 			secrets := []testkit.TestSecret{d.Secrets.AdminSecret, d.WrongSecretValue()}
 			forbidden := append(append([]string(nil), testkit.StatusFixtureRefs...), testkit.StatusFixtureConversationNames...)
@@ -941,6 +942,9 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 				r := readScoped(t, ctx, d, c)
 				reads[c.name] = r
 				v := sc.view(c)
+				if sc.served {
+					v.topics = scopedDrainedTopics(v.topics)
+				}
 				for surface, raw := range r.raw {
 					what := fmt.Sprintf("%s status (%s)", surface, c.name)
 					testkit.AssertNoSecrets(t, what, raw, secrets...)
@@ -953,7 +957,7 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 						assertFixtureRows(t, what, r.statuses[surface].Conversations)
 					}
 				}
-				assertTopicsTableLine(t, ctx, d, c, sc.view(c).topics, topicLeaks)
+				assertTopicsTableLine(t, ctx, d, c, v.topics, topicLeaks)
 			}
 			if sc.name != "disabled" {
 				// No rows on either side, so no now-relative value: the
@@ -1027,6 +1031,7 @@ func TestStatus_CrossSurfaceConversationRowsDurable(t *testing.T) {
 	started := time.Now().UTC().Truncate(time.Second)
 	d.StartWithoutWait(t)
 	waitConnectorStates(t, ctx, d.Serve, map[string]string{testkit.JSONLInstance: testkit.ConnectorStateOK})
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 
 	// Both surfaces are compared, so status is read again while either
 	// shows a probe's timeout result, the enabled instance's connector
@@ -1063,7 +1068,7 @@ func TestStatus_CrossSurfaceConversationRowsDurable(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CLI rows and Topic block with serve stopped differ from what serve reported: %v", err)
 	}
-	if want := scopedTopics(scopedCaller{admin: true}, false); !reflect.DeepEqual(after.Topics, want) {
+	if want := scopedDrainedTopics(scopedTopics(scopedCaller{admin: true}, false)); !reflect.DeepEqual(after.Topics, want) {
 		t.Errorf("Topic block with serve stopped %s; want %s", scopedTopicsLine(after.Topics), scopedTopicsLine(want))
 	}
 	t.Logf("%d rows written by serve, equal on both surfaces and after serve stopped", len(rows))
@@ -1855,4 +1860,24 @@ func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
 	t.Run("dm_bots_only_unset", func(t *testing.T) {
 		readAll(t, []string{"undeclared", "admin"}, false)
 	})
+}
+
+// scopedDrainedTopics preserves usage and caller shape after the resident
+// worker drains the same fixture a CLI-only state still reports pending.
+func scopedDrainedTopics(in *availability.TopicsStatus) *availability.TopicsStatus {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.Owner != nil {
+		v := *in.Owner
+		v.NotYetSearchable = 0
+		out.Owner = &v
+	}
+	if in.Admin != nil {
+		v := *in.Admin
+		v.Pending = 0
+		out.Admin = &v
+	}
+	return &out
 }

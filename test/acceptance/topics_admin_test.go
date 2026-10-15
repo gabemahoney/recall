@@ -1098,7 +1098,7 @@ func TestTopicAdmin_MergeTargetsOnlyNamedOwner(t *testing.T) {
 
 func TestTopicAdmin_SemanticHybridTargetAndChains(t *testing.T) {
 	t.Parallel()
-	d, bot := tsSemanticStart(t, true)
+	d, bot := tsSemanticStart(t)
 	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		for _, key := range []string{"", testkit.TopicSemanticKeyA} {

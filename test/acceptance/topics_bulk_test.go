@@ -2005,10 +2005,7 @@ func TestTopicsBulk_SemanticResultsAndPurgeCountsWhileHeld(t *testing.T) {
 				seeds = append(seeds, testkit.TopicCoreSeed{Key: key, Values: stored})
 			}
 			d := bulkSeeded(t, seeds, testkit.TopicCleanupHoldEnv(hold))
-			e := testkit.TopicSemanticEmbedder(t)
-			testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, e, func(key, value string) bool {
-				return key == testkit.TopicSemanticKeyA || !remove || value == string(values[0])
-			})
+			testkit.WaitTopicEmbedded(t, d.StateDir)
 			ctx, bot, tg := bulkCtx(t), kvBot(d), matrixTopicTarget(d)
 			initial := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeSemantic)), bot)
 			if initial.Search.Results[0].DisplayKey == testkit.TopicSemanticKeyA {
@@ -2026,18 +2023,22 @@ func TestTopicsBulk_SemanticResultsAndPurgeCountsWhileHeld(t *testing.T) {
 					requireCanonical(t, "delete deferred Topic", r, core.TopicDeleteResult{Found: true, ValuesRemoved: int64(n)})
 				}
 				if count := testkit.TopicAwaitingPurge(t, d.StateDir, testkit.RosterBotFresh.Poster).Count; count != int64((i+1)*n) {
-					t.Fatalf("awaiting count=%d, want %d including unseeded values", count, (i+1)*n)
+					t.Fatalf("awaiting count=%d, want %d including every removed value", count, (i+1)*n)
 				}
 			}
 			held := map[string]testkit.TopicResult{}
 			for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 				req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
 				p := tsSearch(t, ctx, tg, req, bot)
-				tsRequireHits(t, mode+" with cleanup held", p, false, []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticNeither}})
-				pending := int64(0)
+				want := []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticNeither}}
 				if remove {
-					pending = int64(len(keys))
+					for _, key := range keys {
+						want = append(want, testkit.TopicSearchHit{DisplayKey: key, Value: testkit.TopicSemanticNeither})
+					}
 				}
+				tsRequireHits(t, mode+" with cleanup held", p, false, want)
+				pending := int64(0)
+
 				if p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != pending {
 					t.Fatalf("non-live rows changed pending count: %+v", p.Search)
 				}
@@ -2088,7 +2089,7 @@ func TestTopicsBulk_MergeCollapsePurgeCountWithVectors(t *testing.T) {
 			t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
 			n := testkit.TopicStoreDeleteVectorDeferredValues
 			d, _, _, _ := bulkMergeSeeded(t, 0, n, testkit.TopicCleanupHoldEnv(hold))
-			testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), nil)
+			testkit.WaitTopicEmbedded(t, d.StateDir)
 			keys := testkit.TopicStoreKeys
 			r := amMergeOn(t, d, surface, keys[0].Written, keys[1].Written)
 			requireCanonical(t, "collapse", r, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: int64(n), KeysMoved: 1})

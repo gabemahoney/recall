@@ -1777,6 +1777,11 @@ for availability and search behavior on both surfaces.
   `pending`, `failed` and `awaiting_reembed`, and an owner's
   `not_yet_searchable` and `awaiting_reembed` never share a value. Each
   figure is counted from value rows.
+- **Background progress.** With a resolved embedder, serve drains new and
+  pending values; failed values retry after their durable backoff. A failed
+  value with a recorded current-model vector remains searchable and does not
+  count in `not_yet_searchable`. See
+  [How Topics share the embedder](../operator/setup.md#how-topics-share-the-embedder).
 - **Only live values count.** A value staged by a write that has not
   published, a value removed but not yet purged, and a collapsed value are
   never counted. Usage is the counters that visible commits keep, so a
@@ -5778,9 +5783,12 @@ the [too-long refusal](#errors); configure its limits using the
 See [Topic availability](../operator/upgrade-and-availability.md#topic-availability)
 for dependency requirements.
 
-There is no automatic Topic value embedding worker. Stored values remain
-pending without vectors: semantic pages count them without returning them,
-and hybrid can return their lexical matches.
+Serve embeds new and pending values in the background with its resolved
+embedder, as described in
+[How Topics share the embedder](../operator/setup.md#how-topics-share-the-embedder).
+Until a current-model vector is recorded, semantic pages count a value without
+returning it, and hybrid can return its lexical match. Failed values with a
+current-model vector remain eligible for semantic and hybrid ranking.
 
 **What a lexical query matches.** The query is split on whitespace into words.
 A value matches when every word appears in the value or in the keys of the Topic

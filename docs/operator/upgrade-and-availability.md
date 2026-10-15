@@ -219,10 +219,17 @@ figures separately: the `upgrade` line and JSON block, its done and total
 counts, and the upgrade reason count messages and their chunks only. Message
 upgrade completion does not wait for Topic work.
 
-An existing value needs a vector recorded under the new model before it is
-semantically searchable again. There is no automatic Topic value embedding
-worker, including after the message upgrade completes; completion alone does
-not make those values searchable.
+New values, and values still pending when the upgrade begins, are embedded
+with the incoming model during the message upgrade. They share the embedder
+with message re-embedding through the
+[fair interleaving](setup.md#how-topics-share-the-embedder). Existing backlog
+values wait for the Topic phase; backlog processing is not implemented, so
+message upgrade completion alone does not make those values searchable.
+
+Failed Topic values appear in admin status's `failed`, never `pending`, and
+retry with growing backoff from 1 minute up to 30 minutes. A failed value
+with a current-model vector stays searchable on it; without one it counts in
+its owner's `not_yet_searchable`.
 
 ### Step 4 — Run release validation
 
@@ -572,6 +579,10 @@ message query and ingest paths. With the embedder down, `add`, `remove`,
 searches are refused with exactly `embedding backend unavailable`, bare on
 MCP and after `recall: ` on the CLI. There is no probe-timeout suffix and no
 lexical substitution, even when hybrid's lexical leg would match.
+
+New values added during an outage wait as pending and are embedded when the
+embedder returns, without caller action. Serve must have resolved an embedder
+at startup for its background embedding worker to run.
 
 This tier-6 refusal applies when the embedder probe is down, an embed call
 ends as unavailable, no current Topic model has been recorded, serve resolved

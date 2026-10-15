@@ -9187,3 +9187,94 @@ func TestTopicEmbedOutcomes_CleanupRetryRechecksPreviouslyReadOwnersAndGuards(t 
 		}
 	}
 }
+
+// Visible commit notification is coalesced, content-free and sent only after
+// commit. Neither a rolled-back attempt nor background work is a write wake.
+func TestTopicWriteNotifications(t *testing.T) {
+	dir := t.TempDir()
+	s, rec, _ := tpTimedIn(t, dir)
+	ctx := context.Background()
+	a, stopA := s.SubscribeTopicWrites()
+	defer stopA()
+	b, stopB := s.SubscribeTopicWrites()
+	defer stopB()
+	wantWake := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		default:
+			t.Fatal("visible commit did not notify")
+		}
+	}
+	noWake := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+			t.Fatal("non-visible work notified")
+		default:
+		}
+	}
+	// More writes than channel capacity must finish without a reader.
+	tpAdd(t, s, tpOwnerA, tpKeyOne, [][]byte{[]byte(testkit.TopicAddValueFirst)})
+	tpAdd(t, s, tpOwnerB, tpKeyOne, [][]byte{[]byte(testkit.TopicAddValueSecond)})
+	wantWake(a)
+	wantWake(b)
+	noWake(a)
+	noWake(b)
+	// The notification implies committed values can already be read by a
+	// separate read-only connection.
+	p, err := store.ReadTopicGetStateDir(ctx, dir, store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, AfterPosition: -1, Limit: 1})
+	if err != nil || len(p.Values) != 1 {
+		t.Fatalf("notified before visibility: %+v %v", p, err)
+	}
+	_, err = tpBatch(ctx, s, store.TopicTxVisibleCommit, func(*store.TopicTx) error { noWake(a); noWake(b); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWake(a)
+	wantWake(b)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.AddTopicValues(canceled, tpAddReq(tpOwnerA, tpKeyOne, [][]byte{[]byte(testkit.TopicAddValueSecond)}), nil); err == nil {
+		t.Fatal("canceled write succeeded")
+	}
+	noWake(a)
+	noWake(b)
+	stopA()
+	stopA()
+	tpAdd(t, s, tpOwnerA, tpKeyOne, [][]byte{[]byte(testkit.TopicAddValueSecond)})
+	noWake(a)
+	wantWake(b)
+	_, err = tpBatch(ctx, s, store.TopicTxVisibleCommit, func(*store.TopicTx) error { return errors.New("rollback") })
+	if err == nil {
+		t.Fatal("rollback unexpectedly committed")
+	}
+	noWake(b)
+	for _, kind := range []store.TopicTxKind{store.TopicTxCleanup, store.TopicTxWorker, store.TopicTxSeeding} {
+		if _, err := tpBatch(ctx, s, kind, nil); err != nil {
+			t.Fatal(err)
+		}
+		noWake(b)
+	}
+	if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+		t.Fatal(err)
+	}
+	noWake(b)
+	// Staging is private; only publication wakes subscribers.
+	stage, err := s.BeginStagedTopicAdd(ctx, tpAddReq(tpOwnerB, tpKeyTwo, [][]byte{[]byte(testkit.TopicAddValueFirst)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Check(ctx, func(store.TopicAddFacts) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Stage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	noWake(b)
+	if _, err := stage.Publish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wantWake(b)
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}

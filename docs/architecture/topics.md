@@ -24,9 +24,7 @@ bounds and the hash index (§14), batch spacing (§15), how it is verified
 delete and deferred physical work (§19) and clean-up with the expired-lease
 sweep (§20) and lexical matching and scoring (§21), keys, aliases and key versions (§22),
 merge placement (§23), query logging (§24) and internal semantic and hybrid search
-(§25). Each section covers one concern. The
-embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
-comment.
+(§25) and [the embedder gate](#the-embedder-gate). Each section covers one concern.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_querylog.go`, `topics_add.go`,
@@ -35,7 +33,7 @@ The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_knn.go`, `topic_awaiting.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
 `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`, `topic_embedwork.go`), `internal/worker`
-(`topic_cleanup.go`, `topic_model.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
+(`topic_cleanup.go`, `topic_model.go`, `topic_embed.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
 `internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
@@ -1194,8 +1192,10 @@ are durable bookkeeping; recording `topic_reembed` does not itself process value
 
 `Runtime.StartTopicBackground` runs `worker.ReconcileTopicModel` synchronously
 after routing, and after a cancel has cleared the message upgrade row. It
-commits before the Topic clean-up worker, its first expired-lease sweep and
-`upgrade.Run` start. Thus the incoming model is recorded before any Topic
+commits before the Topic clean-up worker and its expired-lease sweep start,
+then the Topic embed worker starts when an embedder resolved, before
+`upgrade.Run`. The embed worker does not wait for the sweep to finish.
+Thus the incoming model is recorded before any Topic
 embedding with it, and the engine never waits for this start write.
 
 Reconciliation reads the singleton once under the write lock and applies at
@@ -1281,16 +1281,17 @@ upgrade completion never waits for Topic work. Every Topic call keeps
 answering under its own availability checks, on CLI and MCP, and receives no
 upgrade reason. From the upgrade's start, semantic and hybrid searches use
 the incoming model; old-model vectors never supply a semantic rank (§25).
-There is no automatic Topic value embedding worker; recording a phase does
-not re-embed values.
+The Topic embed worker processes new values and values still pending at
+upgrade start with the incoming model. Existing backlog members wait;
+recording a phase does not itself re-embed them, and backlog processing is
+not implemented.
 
 ### Background embedding store APIs
 
 `internal/store/topic_embedwork.go` supplies `SelectTopicEmbedWork` and
-`WriteTopicEmbedOutcomes`. These are store primitives without a production
-worker caller. The store accepts already-classified outcomes; the worker loop,
-answer classifier, gate integration, batch splitting and backlog processing
-are outside these APIs.
+`WriteTopicEmbedOutcomes`, used by the [Topic embed worker](#the-topic-embed-worker).
+The store accepts already-classified outcomes; selection and durable writes
+remain separate from network calls, classification and gate admission.
 
 **States and selection.** States come from the value row, its effective Topic
 and the current Topic model. Status and selection share the pending, failed
@@ -1383,6 +1384,73 @@ failed retry, refused or charged. It determines delays of 1, 2, 4, 8, 16, 30,
 30… minutes from the attempt's store-clock time. Both counters and the due
 time are durable value-row facts, so reopening neither loses a failure nor
 retries it early.
+
+### The Topic embed worker
+
+`internal/worker/topic_embed.go` runs one serial loop per serve with a resolved
+embedder. `Runtime.StartTopicBackground` starts it after routing, synchronous
+model reconciliation and clean-up startup, using the runtime's store, local
+embedder, shared gate and log sink. `OpenRuntime` starts none of this work.
+Shutdown cancels gate waits, embeds, probes and clock waits, joins the worker,
+then unsubscribes its wake signal before the store closes. The one-shot CLI
+never embeds values. Without a resolved embedder there is no embed worker:
+new values stay pending, reconciliation leaves the state record untouched,
+semantic and hybrid searches refuse at tier 6, and clean-up still runs.
+
+The worker polls at intervals of at most one second. A same-process visible
+Topic commit also wakes it immediately. `Store.SubscribeTopicWrites` supplies
+independent capacity-one signals: notifications coalesce, contain no content,
+and send without blocking the writer. They follow a successful visible commit,
+including a staged publish, never a rollback, private staging, clean-up,
+lease bookkeeping or worker outcome write. Unsubscribe is idempotent and does
+not close a channel that an in-progress notification may still use. Writes by
+other processes are discovered by polling.
+
+Each round selects through the store API above and builds
+`core.TopicEmbeddingText` from the selected keys and exact value bytes. It
+takes the longest in-order prefix within both `TopicEmbedMaxInputs` (32) and
+`TopicEmbedMaxBytes` (65,536 bytes of embedding text). The input cap matches
+the client's 32-input batch size; the byte cap keeps a request under TEI's
+default 2,000,000-byte payload limit even with JSON escaping.
+Every call, including every split single-input call, is a separate Topic work
+batch through [the gate](#the-embedder-gate), with `core.WithNoTruncation`.
+No truncated embedding is stored. Values and keys go only to serve's resolved
+local embedder. The worker trusts the selection's recorded current Topic model
+and does not compare it with the embedder's reported model; startup's
+[model reconciliation](#the-current-topic-model) owns that choice, including
+the incoming model during the message upgrade.
+
+`ClassifyTopicEmbed` classifies the answer before producing store outcomes:
+
+| Class | Condition and outcome |
+|---|---|
+| Success | Exactly one store-dimension vector per input, with finite components |
+| Refused whole | Only HTTP 400, 413 or 422; a single-input refusal fails that value immediately |
+| Malformed | An undecodable answer (rejected status 0), wrong vector count or dimension, or a nonfinite component; a single input is charged only after the raw embedder probe succeeds |
+| Unavailable | Other 4xx (including 429), 5xx, transport errors and timeouts, or a failed probe after a single malformed answer; no attempt or charge for that call |
+| Shutdown | The worker's own context ended; abandon the round's collected outcomes |
+
+The message worker's `rejectedStatus` is unsuitable here: its status-zero rule
+does not distinguish malformed Topic answers from explicit input refusals.
+Refused or malformed multi-input batches split into single-input calls in
+original order before charging any value. One oversized or malformed input
+therefore cannot fail its otherwise acceptable batch mates. If a split later
+encounters unavailability, already completed, independently classified outcomes
+may commit; the unavailable call and unvisited inputs have no outcome. Shutdown
+drops the collected batch before writing. Each admitted gate handle completes
+immediately when its embed returns, before classification, probes or outcome
+writes; deferred completion covers cancellation and panic too. No database
+transaction spans a gate wait, embed or probe. Mixed outcomes use the atomic,
+conditional, spaced store write above.
+
+Unavailability pauses further selection and embedding. The background loop
+waits 100 ms before its first raw probe, doubles the worker-clock delay after
+failed probes, and caps it at 5 seconds. A successful probe clears that pause;
+write wakeups cannot bypass it, and no gate handle is held while probing or
+waiting. This transient probe backoff is distinct from failed values' durable
+1-to-30-minute retry times on the store clock. `TopicEmbed.Round` is the
+synchronous single-round test entry point: while paused it probes once before
+selection and never sleeps for the loop's probe backoff.
 
 ### The awaiting-purge count
 
@@ -1799,6 +1867,19 @@ all write checks; `internal/store/schema_plan_test.go` pins the production
 selection/outcome SQL and migration 017's index. The
 [Topics test conventions](../guides/test-writing-guide.md#topics) describe
 fixtures, placement and the explicitly requested performance regression.
+
+`internal/worker/topic_embed_test.go` covers classification, bounded batches,
+ordered splitting, no truncation, outage probes and both clocks, conditional
+write races, gate completion and progress, wakeups, polling and lifecycle.
+`internal/worker/embed_worker_test.go` checks actual concurrent no-op item
+producers alongside Topic progress and the message wait bound.
+`internal/store/topics_test.go` checks visible-commit-only notifications,
+coalescing, independent subscribers and safe unsubscribe.
+`internal/serve/runtime_topic_embed_test.go` checks real resolved TEI wiring,
+reconciliation ordering, the no-embedder route, no startup from `OpenRuntime`
+alone and cancellation/join before close. Served search, status, isolation,
+logging, bulk and privacy fixtures wait for worker outcomes; stale-key and
+upgrade backlog counts remain separate from pending drain.
 
 The semantic and hybrid path (§25) uses `testkit/topic_vectors.go`'s
 recorded current-model seeds. The seeder resolves live values through the
@@ -3277,10 +3358,10 @@ lexical search and other Topic operations never consult these inputs. The
 shared description in `topics_describe.go` is both CLI long help and the MCP
 tool description; no tool schema or registration differs by mode.
 
-There is no background Topic embedding worker. Production adds create no
-vectors, so semantic pages omit those values and count them as not yet
-searchable; hybrid can return their lexical matches. Seeded-vector tests
-exercise semantic ranking through the same core and surface paths.
+Adds create no vectors inline. The [Topic embed worker](#the-topic-embed-worker)
+embeds eligible values in the background; until a current-model vector is
+recorded, semantic pages omit the value and count it as not yet searchable,
+while hybrid can return its lexical match.
 
 ### Query embedding and refusals
 
@@ -3336,3 +3417,187 @@ on its value row does not make it searchable or change its derived state
 counts every live in-scope value, while core refuses the search. An unknown
 owner or Topic gives no hits and a zero count; a within-Topic chain whose Topic
 disappears returns the not-found page with count 0.
+
+## The embedder gate
+
+### One gate per serve
+
+recall serve has exactly one gate. serve.OpenRuntime creates it, with
+its log sink, before any worker starts, whether or not an embedder
+resolved, and Runtime.EmbedGate returns it. Every producer of the
+process shares that one gate.
+
+### Who passes the gate
+
+Message batches (SideMessage, KindMessage) come from three producers:
+
+  - the item embed worker (ProducerItemEmbed);
+  - the chunk worker (ProducerChunk), for its chunk-text embeds and
+    for its embed-health re-send, the re-send of the latest answered
+    chunk text that the embedder's health breaker uses as its probe;
+  - the upgrade engine (ProducerUpgradeReembed), for its re-embed loop
+    and its coverage check, which receive the gate through
+    upgrade.EngineDeps.EmbedGate (the check through
+    upgrade.CoverageConfig.EmbedGate, which Run fills from it).
+
+Topic-side batches (SideTopic) are Topic work batches (KindTopicWork)
+and backlog batches (KindBacklog), admitted with AdmitTopicWork and
+AdmitBacklog. The Topic embed worker calls AdmitTopicWork for each call, including
+failed-value retries and split calls. Backlog admission is defined and tested
+synthetically; no backlog producer runs in serve.
+
+Query embeds (message and Topic searches, in serve and on the CLI)
+and availability probes never pass the gate and are never counted as
+batches: Runtime.Embedder and every probe use the raw embedder.
+The tier-2 Resolver and the summary worker do not pass it either.
+
+The gate is optional on every producer: a producer built without one
+(a nil *Gate) is ungated and behaves exactly as with no gate at all.
+Every nil-receiver method is a no-op, admission returns at once, and
+nothing is recorded or logged. Serve always supplies its gate.
+
+### Stretches
+
+A message producer reports each of its embedding stretches with
+StartStretch and Stretch.End. A stretch runs from the moment the
+producer holds work it will embed next until that work's embed call
+has returned and its result has been written or abandoned, whatever
+the outcome. The producers open one:
+
+  - the item embed worker, once actual nonempty item text is resolved,
+    immediately before admission, until the row's queue outcome is recorded;
+    deleted items, empty text and malformed payloads open no stretch;
+  - the chunk worker, once a chunk span's text is built, until the
+    chunk write commits, is refused or the span is abandoned; the
+    embed-health re-send runs in a stretch of its own;
+  - the upgrade re-embed loop, once a non-empty batch is enumerated,
+    until the batch's write and progress publish, or its halt, error
+    or cancellation;
+  - the upgrade coverage check, once a batch of entries with no vector
+    under the new model is full (or the walk ends with a partial one),
+    until the batch's write, or its halt, error or cancellation.
+
+A claimed row alone is not work to embed. Overlapping no-op attempts must
+not keep stretches open: they would hold Topic work without a message batch
+advancing the turn. Producers close stretches with a deferred End, which is idempotent,
+so a stretch ends on every path. No stretch spans a retry backoff, an
+idle poll or an upgrade hold: between its stretches a producer's
+message work is not waiting, even when its queue is not empty.
+Several stretches may be open at once. Inside a stretch, each embed
+call is admitted as one batch immediately before the call and
+completed with Batch.Done as soon as the call returns.
+
+### Waiting, in flight and the message turn
+
+All four are evaluated under the gate's own mutex:
+
+  - message work is waiting while any stretch is open or a message
+    batch waits at the gate;
+  - Topic work is waiting while a Topic work batch waits at the gate;
+    a backlog batch is considered only while no Topic work waits;
+  - a batch is in flight from its admission until Batch.Done;
+  - the message turn is the set of message batches admitted since the
+    last Topic-side batch completed; the first turn starts at New.
+
+A batch waits at the gate from its admit call until it is admitted or
+its context ends. Waiting reports the count per kind, so tests poll
+for "held at the gate" instead of sleeping.
+
+### Admission rules
+
+The gate re-evaluates the rules on every stretch start and end, every
+arrival, every completion and every waiter leaving:
+
+ 1. At most one Topic-side batch is in flight, and only while no
+    message batch is.
+ 2. When a Topic-side batch completes, a new message turn starts and
+    every message batch then waiting is admitted at once.
+ 3. Any other message batch is admitted at once, unless a Topic-side
+    batch is in flight, or a Topic work batch is waiting and the
+    current turn already holds a batch.
+ 4. A Topic work batch is admitted when nothing is in flight and
+    either no message work is waiting or the current turn holds a
+    batch.
+ 5. A backlog batch is admitted only when nothing is in flight, no
+    message work is waiting and no Topic work is waiting.
+
+Waiting batches of one kind are admitted in arrival order. The rules
+guarantee:
+
+  - while message work is waiting, the admitted sequence never has
+    two Topic-side batches in a row: after a Topic-side batch
+    completes, the next admission is a message batch (rules 2, 4
+    and 5);
+  - a message batch waits behind at most one Topic-side batch: the
+    one in flight when it reaches the gate, or the one Topic work
+    batch admitted once its turn's in-flight batches drain; it is
+    admitted when that batch completes (rule 2);
+  - while message work is waiting it gets at least every other batch,
+    and a turn may hold several message batches, so concurrent
+    message producers keep their concurrency;
+  - a backlog batch starts only when no message work and no Topic
+    work is waiting; while it runs it is the one Topic-side batch a
+    message batch reaching the gate waits behind, and when it
+    completes the next batch is a message batch whenever message work
+    is then waiting;
+  - when only one side has work, its batches run back to back.
+
+### The two kinds of wait
+
+A message batch's wait behind Topic work is the time it waits at the
+gate while a Topic-side batch is in flight. It is the wait the gate
+bounds: rule 2 ends it when that one Topic-side batch completes. The
+record and the log carry the times it is computed from, and testkit's
+gate checks compute it per message batch.
+
+The rest of a message batch's gate wait, while in-flight message
+batches drain before a waiting Topic work batch, is message-on-message
+wait and is not counted (Resolution 20). TEI serves concurrent
+requests from one first-in, first-out queue, so a message batch sent
+beside in-flight message batches waits behind them inside the
+embedder anyway, exactly as it does with no gate.
+
+### Transparency with no Topic-side work
+
+With no Topic-side batch waiting or in flight, rule 3 admits every
+message batch at its arrival, with no limit on concurrent message
+batches, and stretches change nothing for message admission: they
+only hold back Topic-side batches. Message embedding then runs with
+no added wait and with its producers' concurrency unchanged.
+
+### No database lock
+
+The gate sees input counts only, never embed input text. It imports
+no store, worker, upgrade or serve package and holds no database lock
+or transaction; its only lock is its own mutex, never held across an
+embed call or a wait.
+
+### Cancellation
+
+Each admit call takes a context. When the context ends while the
+batch waits, the batch leaves the gate without being admitted or
+recorded, the rules are re-evaluated so it holds up neither side, and
+the call returns an error wrapping the context's (errors.Is works).
+A batch admitted before the cancellation is seen is returned as
+admitted, and its caller completes it as usual. A batch admissible
+at its arrival is admitted even if its context has already ended.
+Every admitted batch must be completed with Batch.Done, idempotent,
+immediately when its embed call ends and before any probe or store write,
+including on cancellation and panic: a batch never completed stays in
+flight and holds every Topic-side batch.
+
+### The record
+
+The gate keeps a bounded in-memory record for in-process tests: the
+admitted batches (BatchRecord: sequence number, side, kind, input
+count, and the times the batch reached the gate, was admitted and
+completed) and the stretch starts and ends (StretchEvent: producer,
+stretch identity, edge and time). Each list holds at most
+Options.RecordLimit entries, DefaultRecordLimit when it is not
+positive, and drops its oldest entries first. Snapshot returns a copy.
+Times are wall-clock UTC with no monotonic reading. The wait behind
+Topic work is not stored; it is computed from these times.
+
+The opt-in `RECALL_EMBED_GATE_LOG` test seam records these same events without
+input text. It is off when unset; the strict JSON line format, append behavior
+and failure contract remain in the [`internal/embedgate` package comment](../../internal/embedgate/doc.go).

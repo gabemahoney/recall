@@ -629,5 +629,8 @@ func (s *Store) runTopicAttempt(ctx context.Context, kind TopicTxKind, gate func
 	if err := tx.Commit(); err != nil {
 		return finish(false), false, fmt.Errorf("commit topic tx: %w", err)
 	}
+	if kind.IsVisibleCommit() {
+		s.notifyTopicWrite()
+	}
 	return finish(true), false, nil
 }

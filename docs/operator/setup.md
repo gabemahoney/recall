@@ -479,7 +479,7 @@ The `embedder.args` above are the ones to use for TEI's flashless GPU build
 on a 24 GB device with the chunker in `cpu` or `dedicated` mode; `shared`
 mode on a 24 GB device takes `"--max-batch-tokens", "4096"` instead (see
 [§5](#5-chunking-sidecar-chunker)); that limit is below the
-[Topic query deployment rule](#topic-query-deployment-rule). With no `embedder.args`, TEI runs
+[Topic query deployment rule](#topic-query-deployment-rule) for values and queries. With no `embedder.args`, TEI runs
 float16 at its default `--max-batch-tokens` of 16384, and the embedder died
 at model warm-up with `CUDA_ERROR_INVALID_VALUE`. With `--dtype float32` at
 16384 it ran out of memory (`CUDA_ERROR_OUT_OF_MEMORY`). `--dtype float32`
@@ -796,6 +796,11 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
    `method`, its requests in the last 60 minutes (`last_60_minutes`) and
    its busiest single minute (`busiest_minute`). Compare them with the
    [request budget](#the-request-budget).
+5. **Topic values become searchable.** With a resolved embedder, `topics.pending`
+   drains as new values are embedded. `topics.failed` counts failed values
+   separately; they retry after backoff and never count as pending. A failed
+   value with a current-model vector remains searchable. The sharing and
+   freshness targets are in [How Topics share the embedder](#how-topics-share-the-embedder).
 
 Without `--json` the same values are in the conversation table's `BACKFILL`,
 `FETCHED`, `STORED` and `LAG` columns, and the request counts in the
@@ -2954,8 +2959,38 @@ fits whole.
 Semantic and hybrid Topic queries forbid truncation. A deployment that cannot
 accept the query whole refuses it with
 `text: too long for the embedding backend; shorten the query`; it never
-truncates it. Shared mode's `--max-batch-tokens 4096` does not meet this rule:
-longer queries that exceed that deployment's limit receive this refusal.
+truncates it. Value embedding also forbids truncation: a value whose embedding
+text exceeds the deployment's per-input limit enters the failed state.
+Shared mode's `--max-batch-tokens 4096` does not meet this rule: queries over
+that limit receive the refusal, and values whose embedding text exceeds 4,096
+tokens fail whole. Typical English values are unaffected.
+
+### How Topics share the embedder
+
+`recall serve` embeds new and pending Topic values in the background, never
+during the add. They become searchable by meaning without caller action.
+Values added while no serve runs, or while its embedder is down, wait as
+pending and catch up once serve and the embedder are available.
+
+New and pending values come first. Retries of failed values come last and
+only after their backoff has elapsed. Each Topic-side batch holds at most
+32 inputs. While message work waits, at most one Topic-side batch runs
+between message batches; either side runs alone when the other has no work.
+The gate record verifies that a message batch never waits behind more than
+one Topic-side batch. Embedding a Topic search's query is outside this rule.
+
+With a healthy embedder, the declared freshness targets for a new value are
+60 seconds while no message work waits throughout that window and 120 seconds
+otherwise. They apply to values of at most 1 KiB of English text, key size at
+most 768 bytes and at most 1,000 values in the freshness backlog. These are
+SRD targets, not measured results. Watch `pending` drain and check `failed` through the
+existing [admin status check](#admin-status-check).
+
+Serve logs numeric worker events as
+`recall serve: topic embed: class=<class> count=<n>`. Classes are `success`,
+`refused_whole`, `malformed`, `unavailable`, `applied`, `discarded`,
+`selection_failed` and `write_failed`. These lines never contain key, alias
+or value text, or backend error text.
 
 ### Example file
 
@@ -3233,7 +3268,7 @@ chunker with the caps below holds about 6 GB, and the embedder's peak
 depends on its `--max-batch-tokens` (see [Config file](#config-file)). On a
 24 GB device, `shared` mode takes `"--max-batch-tokens", "4096"` in
 `embedder.args`, with its other two arguments unchanged; this is below the
-[Topic query deployment rule](#topic-query-deployment-rule):
+[Topic query deployment rule](#topic-query-deployment-rule) for values and queries:
 
 ```yaml
 embedder:

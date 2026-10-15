@@ -361,8 +361,13 @@ actionable.
   sweep recover nothing. A batch or sweep that returns an error is not a
   panic: it is logged once per streak with fixed text and retried, and stops
   nothing ([topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)).
+  The Topic embed worker (`internal/worker/topic_embed.go`) also recovers
+  nothing: a panic is a process fault. Its deferred gate completion still
+  releases admission on unwinding. Returned selection or write errors are
+  logged as fixed classes and retried; backend errors are classified without
+  logging their text ([Topic embed worker](topics.md#the-topic-embed-worker)).
   Topic model reconciliation is a synchronous startup check, before Topic
-  clean-up, its sweep or the upgrade engine starts: a returned error fails
+  clean-up, its sweep, embedding or the upgrade engine starts: a returned error fails
   startup, and a panic is not recovered. Without a resolved embedder it reads
   and writes nothing
   ([topics.md, The current Topic model](topics.md#the-current-topic-model)).

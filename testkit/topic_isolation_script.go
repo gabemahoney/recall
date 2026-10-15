@@ -120,6 +120,8 @@ package testkit
 // text (REQ-0).
 
 import (
+	"strings"
+
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 )
@@ -630,6 +632,44 @@ func TopicIsolationBotAModelRecordedScript() []TopicIsolationStep {
 		if steps[i].WantRefusal == core.ErrTopicEmbedderUnavailable {
 			steps[i].WantRefusal = nil
 			steps[i].WantPages = 1
+		}
+	}
+	return steps
+}
+
+// TopicIsolationDrainedHits is bot A's complete final semantic population
+// from the mutation script, before the appended semantic world is added.
+func TopicIsolationDrainedHits() []TopicSearchHit {
+	out := make([]TopicSearchHit, 0, len(isoACoreValues()))
+	for _, v := range isoACoreValues() {
+		out = append(out, TopicSearchHit{DisplayKey: TopicAliasWombat, Value: v})
+	}
+	return out
+}
+
+// TopicIsolationBotADrainedScript keeps the same mutations and exact owner
+// figures once serve owns embedding. The default-mode search uses the single
+// companion value; appended semantic reads cover every Topic and both owners.
+func TopicIsolationBotADrainedScript() []TopicIsolationStep {
+	steps := TopicIsolationBotAModelRecordedScript()
+	for i := range steps {
+		if steps[i].WantTopicsStatus != nil {
+			v := *steps[i].WantTopicsStatus
+			v.NotYetSearchable = 0
+			v.AwaitingReembed = 0
+			if strings.Contains(steps[i].Name, "alias") {
+				v.AwaitingReembed = 1
+			}
+			if steps[i].Op == TopicIsolationStatusOwner && strings.Contains(steps[i].Name, "merged") {
+				v.AwaitingReembed = v.ValuesUsed
+			}
+			steps[i].WantTopicsStatus = &v
+		}
+		if steps[i].Op == TopicIsolationSearchChain && steps[i].Mode == "" {
+			steps[i].Key = TopicAddCapKeys()[1]
+			steps[i].K = 1
+			steps[i].WantPages = 1
+			steps[i].WantHits = []TopicSearchHit{{Value: string(isoValue1)}}
 		}
 	}
 	return steps

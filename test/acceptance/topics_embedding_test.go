@@ -127,10 +127,11 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 	tsRequireHits(t, "lexical survives", tsSearch(t, ctx, tg, tsLexical(testkit.TopicSemanticQuery), kvBot(d)), false, []testkit.TopicSearchHit{{DisplayKey: key, Value: testkit.TopicSemanticQuery}})
 	tei.SetHealthy(true)
 	tei.SetEmbedOutage(false)
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		p := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), kvBot(d))
-		if p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != 1 {
-			t.Fatal("recovery did not answer pending page without restart")
+		if p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != 0 {
+			t.Fatal("recovery did not drain pending values without restart")
 		}
 	}
 }
@@ -342,10 +343,11 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 				}
 				return result
 			}
-			incoming := []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticMeaning}}
+			testkit.WaitTopicEmbedded(t, d.StateDir)
+			incoming := []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticMeaning}, {DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticNeither}}
 			oldLexical := testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth}
-			search(core.TopicSearchModeSemantic, incoming, testkit.TopicUpgradeNotYetSearchable)
-			hybrid := search(core.TopicSearchModeHybrid, append(slices.Clone(incoming), oldLexical), testkit.TopicUpgradeNotYetSearchable)
+			search(core.TopicSearchModeSemantic, incoming, testkit.TopicUpgradeNotYetSearchable-1)
+			hybrid := search(core.TopicSearchModeHybrid, append(slices.Clone(incoming), oldLexical), testkit.TopicUpgradeNotYetSearchable-1)
 			// The A-only row has just the lexical leg's first RRF rank.
 			for _, hit := range hybrid.Search.Results {
 				if hit.Value == oldLexical.Value && hit.Score != 1/float64(testkit.TopicSemanticRRF+1) {
@@ -364,7 +366,8 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 				if got.Phase != store.TopicPhaseSteady || got.CurrentModel != a || got.StaleVectorModel != a || !slices.Equal(got.ModelList, []string{b}) || !reflect.DeepEqual(got.UpgradeStartNumber, held.UpgradeStartNumber) || got.PhaseNumber != held.PhaseNumber {
 					t.Fatalf("cancel=%+v", got)
 				}
-				search(core.TopicSearchModeSemantic, []testkit.TopicSearchHit{oldLexical}, testkit.TopicUpgradeNotYetSearchable)
+				testkit.WaitTopicEmbedded(t, d.StateDir)
+				search(core.TopicSearchModeSemantic, append(slices.Clone(incoming), oldLexical), 0)
 				operations()
 				if after := testkit.TopicEmbeddingSnapshot(t, d.StateDir); after.Phase != store.TopicPhaseSteady || after.PhaseNumber != got.PhaseNumber {
 					t.Fatalf("cancel created a Topic phase: %+v", after)

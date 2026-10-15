@@ -1848,7 +1848,7 @@ func TestTopicSearch_SemanticHybridLivenessAfterEachWrite(t *testing.T) {
 	for _, surface := range pgSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
-			d, bot := tsSemanticStart(t, true)
+			d, bot := tsSemanticStart(t)
 			ctx, tg := topicStepCtx(t), matrixTopicTarget(d)
 			for _, step := range []struct {
 				name      string
@@ -1865,7 +1865,7 @@ func TestTopicSearch_SemanticHybridLivenessAfterEachWrite(t *testing.T) {
 				for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 					p := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), bot)
 					want := kvHits(testkit.TopicSemanticKeyA, step.remaining...)
-					if mode == core.TopicSearchModeHybrid {
+					{
 						want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond})
 						if step.request.Op != testkit.TopicOpDelete {
 							want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth})

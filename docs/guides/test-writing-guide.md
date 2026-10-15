@@ -1204,8 +1204,9 @@ repeat them.
   restart with the old model to exercise cancellation. Compare CLI and MCP
   operations with `RunTopic` and `CheckTopicEquivalence`, including semantic
   and hybrid ranks, missing-vector counts and message-only status/reasons.
-  Poll observable state rather than sleeping; the phase record alone does
-  not imply an automatic Topic value embedding worker.
+  Poll observable state rather than sleeping. New and pending values drain
+  through the worker during the upgrade; the phase record alone does not
+  imply processing of existing backlog members.
 - **Embedder-down rows extend one operation table.**
   [`test/acceptance/topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go)
   covers all eleven operations on both surfaces, semantic/hybrid refusals
@@ -1308,6 +1309,40 @@ repeat them.
   and the performance allowance come from `testkit/topic_embed_fixture.go`.
   Step the store clock for retry due times, including exclusion immediately
   before due and eligibility at due; reopen to prove durability.
+- **Drive the Topic embed worker with shared fixtures and observable waits.**
+  `TopicWorkerBounds` in `testkit/topics_fixture.go` supplies populations at
+  and across the input and text-byte bounds, including maximum legal texts.
+  `TopicWorkerFailureValues` supplies ordinary batch mates around refusal or
+  charged-failure markers; `TopicWorkerInputLimit` and
+  `TopicWorkerOverLimitValue` supply whole-input limit cases. In
+  `testkit/embed_gate.go`, `GateTopicInputViolations` checks the input cap on
+  in-process or decoded records. Run it explicitly through `CheckGate` in
+  addition to the five fairness checks in `GateTopicChecks`; worker tests
+  prove the text-byte cap separately. Keep Topic progress assertions
+  beside message wait-bound checks: rule 3's hold must prevent starvation,
+  and concurrent actual no-op item producers must open no stretches.
+  Assert that each gate handle completes when the embed returns, before a
+  probe or outcome write, including cancellation and panic paths.
+
+  `TopicEmbeddingCounts` in `testkit/topic_state.go` reads the existing exact
+  admin `Pending`, `Failed` and `AwaitingReembed` figures read-only.
+  `WaitTopicEmbeddingCounts` polls a named predicate with last-count timeout
+  diagnostics; `WaitTopicEmbedded` waits for zero pending and zero failed.
+  It does not prove that stale-key work or upgrade backlog has drained, and
+  these helpers do not expose an exact backlog count. Wait through these
+  helpers, status or the gate record under a deadline, never a fixed sleep.
+  Use drained expected memberships and figures in served tests, including
+  isolation, logging and privacy tests; do not seed duplicate vectors over
+  worker-produced state.
+
+  Retry and backoff tests run in process: step the store `Clock` for durable
+  retry due times and the worker `Clock` for the 100 ms-to-5-second outage
+  re-probe backoff. `TopicEmbed.Round` runs one synchronous round and does
+  not sleep for that probe backoff. No served test waits a real minute;
+  demonstrate failed values with the fake's refusal marker. When pending is
+  the subject, use the one-shot CLI with no serve running, a fake TEI outage,
+  or the fake's existing pause seam. There is no worker-pause seam. A clean-up
+  hold does not hold embedding.
 - **Prove the background selection exception from raw work and read-only facts.**
   Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-selection):
   assert exact per-owner `ValueRowsRead`, including exclusions, and retain

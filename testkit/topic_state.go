@@ -440,3 +440,44 @@ func TopicAwaitingPurge(tb testing.TB, stateDir, owner string) store.TopicAwaiti
 	}
 	return v
 }
+
+// TopicEmbeddingCounts uses the existing status predicates through a read-only
+// open. The admin status exposes pending, failed and awaiting re-embedding;
+// backlog membership stays in the store's model lifecycle/status logic.
+func TopicEmbeddingCounts(tb testing.TB, stateDir string) store.TopicAdminStatus {
+	tb.Helper()
+	s, err := store.OpenReadOnly(stateDir)
+	if errors.Is(err, store.ErrNoDatabase) {
+		return store.TopicAdminStatus{}
+	}
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	counts, err := s.ReadTopicAdminStatus(ctx)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return counts
+}
+
+// WaitTopicEmbeddingCounts reports the target and last figures on timeout.
+func WaitTopicEmbeddingCounts(tb testing.TB, stateDir, target string, accepts func(store.TopicAdminStatus) bool) store.TopicAdminStatus {
+	tb.Helper()
+	var last store.TopicAdminStatus
+	WaitTopicCondition(tb, target, func() (bool, string) {
+		last = TopicEmbeddingCounts(tb, stateDir)
+		return accepts(last), fmt.Sprintf("last counts: %+v", last)
+	})
+	return last
+}
+
+// WaitTopicEmbedded waits until live pending values have a current vector.
+// Key-change re-embedding and upgrade backlog are separate producers; callers
+// asserting failed or stale outcomes use WaitTopicEmbeddingCounts.
+func WaitTopicEmbedded(tb testing.TB, stateDir string) {
+	tb.Helper()
+	WaitTopicEmbeddingCounts(tb, stateDir, "Topic values embedded", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == 0 })
+}

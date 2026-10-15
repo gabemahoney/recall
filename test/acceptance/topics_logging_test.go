@@ -259,7 +259,11 @@ func TestTopicsLogging_SuccessParityAndPrivacy(t *testing.T) {
 							target = owner
 						}
 						for _, d := range []*testkit.MatrixDeployment{cli, mcp} {
-							testkit.SeedTopicVectorsStateDir(t, d.StateDir, target, testkit.TopicSemanticEmbedder(t), nil)
+							if d.Serve == nil {
+								testkit.SeedTopicVectorsStateDir(t, d.StateDir, target, testkit.TopicSemanticEmbedder(t), nil)
+							} else {
+								testkit.WaitTopicEmbedded(t, d.StateDir)
+							}
 						}
 					}
 					start := time.Now()
@@ -953,7 +957,7 @@ func TestTopicsLogging_EmbeddingModeContinuations(t *testing.T) {
 	t.Parallel()
 	d := loggingDeployment(t, true, nil)
 	loggingSeed(t, d, testkit.TopicSemanticSeeds())
-	testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), func(_, value string) bool { return slices.Contains(testkit.TopicSemanticRecordedValues(), value) })
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
 		req.K = testkit.TopicKArg(1)
