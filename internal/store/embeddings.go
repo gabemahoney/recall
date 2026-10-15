@@ -20,12 +20,12 @@ package store
 //   • Get/SetActiveModelID — the singleton service_metadata row that
 //     gates every read and write.
 //
-//   • KNNSearch — the SINGLE construction site for the vec0 KNN SQL
+//   • KNNSearch — the SINGLE construction site for message vec0 KNN SQL
 //     (grep-audit target). Structural, not conventional, active-model
 //     enforcement: the query builder ALWAYS adds `model_id = <active>`
 //     and ALWAYS applies a kind constraint (the ticket's requirement).
-//     No other file in this repo issues a KNN SELECT — future scoring
-//     paths route through here or violate SR-1.4.
+//     Message scoring paths route through here; Topic KNN is constructed
+//     separately in topic_knn.go, under its owner and Topic model partitions.
 
 import (
 	"context"
@@ -529,10 +529,10 @@ type KNNQuery struct {
 	K             int
 }
 
-// KNNSearch is the SINGLE construction site for the vec0 KNN SQL.
-// Grep-audit target for SR-1.4: `grep -n "embedding MATCH"
-// internal/store/*.go` must return exactly this file, no other. Every
-// future retrieval path that scores embeddings routes through here.
+// KNNSearch is the SINGLE construction site for message vec0 KNN SQL.
+// The SR-1.4 grep audit for "embedding MATCH" permits this file and
+// topic_knn.go only. Message retrieval paths route here; Topic retrieval
+// uses its own owner and current-model partitions in topic_knn.go.
 //
 // The constructed query ALWAYS applies, in order:
 //

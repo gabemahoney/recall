@@ -76,10 +76,16 @@ import (
 // case via errors.Is and skip fault iii/iv rather than refuse startup.
 // E14's availability aggregator then reports the embedder-down state
 // at runtime, matching the pre-E15 "come up degraded" contract.
+// A failed resolver likewise supplies no backend verdict. Its nil client
+// lets the loader validate the declared model before runtime starts
+// degraded; it never substitutes a model ID for a missing configuration.
 type coreEmbedderProber struct{ e core.Embedder }
 
 // ProbeModel satisfies config.Prober.
 func (a coreEmbedderProber) ProbeModel(ctx context.Context) (string, int, error) {
+	if a.e == nil {
+		return "", 0, fmt.Errorf("%w: no embedder resolved", config.ErrProbeUnreachable)
+	}
 	p, err := a.e.Probe(ctx)
 	if err != nil {
 		if core.IsBackendUnreachable(err) {
@@ -263,15 +269,19 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// The first consumer of the snapshot is the MCP Topic closure
 			// (buildTopicUsageClosure), through rt.TopicsConfig below.
 
-			mcProber, err := resolveEmbedder()
-			if err != nil {
-				return fmt.Errorf("resolve embedder for model_config probe: %w", err)
-			}
+			mcProber, mcResolveErr := resolveEmbedder()
 			mcResult, err := config.LoadModelConfig(
 				cmd.Context(), stateDir, serve.RequiredEmbeddingDim,
 				coreEmbedderProber{e: mcProber},
 			)
 			if err != nil {
+				// Preserve the resolver's existing error priority and text
+				// when no valid declared model is available. Only a valid
+				// config can proceed without a resolved embedder; the
+				// runtime logs that failure and disables its producers.
+				if mcResolveErr != nil {
+					return fmt.Errorf("resolve embedder for model_config probe: %w", mcResolveErr)
+				}
 				var lce *config.LoadModelConfigError
 				if errors.As(err, &lce) {
 					// Refusal: print the operator-facing message
@@ -454,10 +464,9 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q, D6)\n",
 					decision.ConfigModelID)
 			case startup.KindCancelUpgrade:
-				// b.8cm rollback: resuming could never finish (the
-				// engine cannot re-embed under, or flip to, the model
-				// that is already active), so cancel the pending
-				// upgrade and serve on the active model. A failure to
+				// b.8cm rollback: the config names the active model,
+				// so abandon the pending target, cancel the upgrade
+				// and continue serving on the active model. A failure to
 				// clear the upgrade-state row is fatal: exit non-zero;
 				// the row is still set, so the next boot routes back
 				// here. A failure to delete the abandoned target's
@@ -486,8 +495,9 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// Validate: rt.Embedder must be bound to the incoming
 				// (config-declared) model since the engine calls
 				// through it under the new model ID. Config already
-				// probed successfully (mcResult); a nil Embedder here
-				// is a wiring gap, not an operator-recoverable state.
+				// validated the declared model (mcResult). An unresolved
+				// embedder permits a degraded normal or first-run start,
+				// but cannot perform an upgrade or resume one.
 				if rt.Embedder == nil {
 					return fmt.Errorf("recall serve: upgrade required but no embedder resolved (config=%q, active=%q) — cannot proceed",
 						decision.ConfigModelID, decision.PriorActiveModelID)
@@ -535,9 +545,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			// Topic calls consult neither that gate nor the ingest gate
 			// nor the embedder gate: the Topics snapshot loaded above and
-			// the database probe alone reach the MCP Topic closures.
+			// the database probe reach every MCP Topic closure. Search also
+			// receives the embedder probe, consulted only for semantic/hybrid.
 			rt.TopicsConfig = topicsConfig
 			rt.TopicDatabaseProbe = func(ctx context.Context) bool { return availProbes.ProbeDB(ctx).Up }
+			rt.TopicEmbedderProbe = func(ctx context.Context) bool { return availProbes.ProbeEmbedder(ctx).Up }
 
 			// SR-8 ingest-refusal gate wiring (E15 D4): bind the SAME
 			// provider onto the runtime's canonical ingest sink, which
@@ -562,6 +574,9 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// an embedder. They start here, after routing has finished its
 			// work (a cancelled upgrade's row is cleared, the normal
 			// route's orphan cleanup has run) and never from OpenRuntime.
+			// With a resolved embedder, reconciliation commits the Topic
+			// model state before this returns and before upgrade.Run is
+			// launched below; the engine never waits for that start write.
 			// An upgrade or resume decision holds clean-up batches until
 			// the engine returns successfully (released below). The
 			// runtime stops them before the store closes.
@@ -954,10 +969,10 @@ func buildConversationMembersClosure(rt *serve.Runtime) func(ctx context.Context
 // ingest gate or the embedder gate (a TopicOption cannot carry them), so
 // a model upgrade, an upgrade-in-progress status, a down chunker, a
 // missing ingest source and connector health never refuse a Topic call:
-// with the probe down every call gets exactly "database unavailable" and
-// no other probe or gate is consulted. Later Topic operations add their
-// closures beside this one (buildTopicAddClosure and the read closures
-// follow).
+// with the database probe down every call gets exactly "database unavailable".
+// Semantic and hybrid search also consult the embedder probe. Later Topic
+// operations add their closures beside this one (buildTopicAddClosure and
+// the read closures follow).
 func buildTopicUsageClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicUsageFunc {
 	return func(ctx context.Context, req core.TopicRequest) (core.TopicUsageResult, error) {
 		return core.TopicUsage(ctx, rt.Store, req,
@@ -1034,10 +1049,10 @@ func buildTopicDeleteClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnab
 // core.TopicList, core.TopicOwners and core.TopicSearch closures the Topic read tools consume, on the same
 // footing as buildTopicUsageClosure: the runtime's store, the start-time
 // deployment and topics.yaml snapshot (list's usage limits come from it),
-// and only the database probe. They attach no message availability gate,
+// and the database probe. They attach no message availability gate,
 // no ingest gate and no embedder gate; cursors are core's, and serve holds no
-// state for them. Search resolves no embedder here: tier 6 (the embedding-backend
-// refusal for semantic and hybrid) is core's.
+// state for them. Search also receives the raw runtime embedder and its
+// probe; core alone decides when to consult them at tier 6.
 func buildTopicGetClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicGetFunc {
 	return func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
 		return core.TopicGet(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
@@ -1052,7 +1067,9 @@ func buildTopicListClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnable
 
 func buildTopicSearchClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicSearchFunc {
 	return func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error) {
-		return core.TopicSearch(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
+		opts := append(topicOptions(rt, diag, queryLoggingEnabled),
+			core.WithTopicSearchEmbedder(rt.Embedder, rt.TopicEmbedderProbe))
+		return core.TopicSearch(ctx, rt.Store, req, opts...)
 	}
 }
 

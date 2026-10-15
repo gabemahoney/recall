@@ -1759,16 +1759,19 @@ The owner block:
 | Key | Meaning |
 |-----|---------|
 | `topics_used`, `values_used`, `bytes_used` | The caller's Topic usage, as [`recall topic usage`](#recall-topic-usage) reports it, without the limits. |
-| `not_yet_searchable` | The caller's values that have no embedding from the current Topic model yet, whether or not they failed. |
+| `not_yet_searchable` | The caller's live values with no recorded vector from the current Topic model (the incoming model during a message upgrade), whether or not they failed. |
 | `awaiting_reembed` | The caller's values that have a current-model embedding made before a Topic key change and await a new one. |
 
 Admin's block:
 
 | Key | Meaning |
 |-----|---------|
-| `pending` | Values, across every owner, with no embedding from the current Topic model that have not failed. |
+| `pending` | Live values, across every owner, with no recorded vector from the current Topic model that have not failed and are outside the upgrade backlog. |
 | `failed` | Values, across every owner, in the failed state. |
 | `awaiting_reembed` | Values, across every owner, awaiting re-embedding after a Topic key change: the sum of every owner's `awaiting_reembed`. |
+
+See [Topics during a model upgrade](../operator/upgrade-and-availability.md#topics-during-a-model-upgrade)
+for availability and search behavior on both surfaces.
 
 - **The states exclude each other.** A value is in at most one of
   `pending`, `failed` and `awaiting_reembed`, and an owner's
@@ -2754,7 +2757,7 @@ command is unrelated to the `topic_summary` field of message results.
 |------------------|---------------|---------|-------|
 | `<text>` | `text` | — | Fresh. Required without a cursor, and then at most one argument. Not empty or only whitespace, and valid UTF-8; for `semantic` and `hybrid`, at most 8,000 bytes. A text that begins with `-` goes after `--`. |
 | `--key <key>` | `key` | every Topic | Fresh. Searches only the Topic this key names, any key of it, in any case (see [Keys and aliases](#keys-and-aliases)). The empty string is a supplied key and is refused by the key rules. |
-| `--mode <mode>` | `mode` | `semantic` | Fresh. `lexical`, `semantic` or `hybrid`. Only `lexical` answers while no Topic embedding model is recorded (see [Search modes](#search-modes)), so pass `--mode lexical`. |
+| `--mode <mode>` | `mode` | `semantic` | Fresh. `semantic` ranks by meaning; `hybrid` fuses semantic ranking with an any-word lexical match; `lexical` matches every query word. See [Search modes](#search-modes). |
 | `--k <n>` | `k` | `25` | Fresh. Results per page, at most `1000`. |
 | `--max-total <n>` | `max_total` | `100` | Fresh. The most results the whole chain delivers. Unlike the other Topic reads, a default chain stops here and says so. |
 | `--cursor <c>` | `cursor` | — | Continues a chain, and is exclusive with every fresh parameter (see [Cursor exclusivity](#cursor-exclusivity)). |
@@ -2775,7 +2778,8 @@ the Topic's, never an alias. Scores print with four decimals, as `recall query`
 prints them, and values and display keys are Go-quoted. On a small Topic store
 a lexical score can print as `0.0000`, because FTS5 weights a word found in
 more than half of a bot's rows at 1e-6; `--json` carries the exact score. The
-trailer follows. A
+trailer follows. Semantic and hybrid pages print `--- not yet searchable: <n>`
+after the rows and before the trailer, including on an empty page. A
 `--key` that names no Topic is not an error: the command prints only
 `--- Topic not found` and exits 0.
 
@@ -2795,12 +2799,21 @@ SCORE   VALUE
 --- (no more results)
 ```
 
+Semantic is the default; hybrid also includes lexical matches:
+
+```
+recall --principal work:U0EXAMPLE01 topic search "warm drink"
+recall --principal work:U0EXAMPLE01 topic search "warm drink" --mode hybrid
+```
+
 The trailer lines and the continuation, `recall --principal work:U0EXAMPLE01
 topic search --cursor <c>`, are `get`'s; the
 `--- delivery budget (max-total) reached; …` line is what ends a default chain
 of 100 results with more left. `--json` prints the object
 [`recall_topic_search`](#recall_topic_search) returns, `{"found", "results",
-"has_more", "more_beyond_budget", "cursor"}`, plus one final newline. Values are
+"has_more", "more_beyond_budget", "cursor"}`, with `not_yet_searchable` on every
+semantic and hybrid page (including 0), plus one final newline. The count is
+defined in [Search modes](#search-modes). Values are
 exact there, so use `--json` when reading values back to act on them. No result
 carries a position, timestamp, internal ID or request id.
 
@@ -2827,17 +2840,19 @@ apart from the row marked CLI only, and each is in the
 | 5, without | `--key`, in check order | `key: empty after trimming whitespace`; `key: not valid UTF-8`; `key: contains a control or format character` |
 | 5, without | `--mode` is none of the three | `mode "<m>": not a Topic search mode (want one of: lexical, semantic, hybrid)` |
 | 5, without | `--k`, `--max-total` out of range; admin's `--owner` is not a poster ID | The `get` texts |
-| 6 | `semantic` or `hybrid`, while no Topic embedding model is recorded | `embedding backend unavailable` |
+| 6 | `semantic` or `hybrid` when the embedder probe is down, an embed call ends as unavailable, no current Topic model is recorded, serve resolved no embedder, or the CLI cannot resolve one | The [catalogue's availability refusal](#errors) |
+| After every other check (no tier) | The backend refuses the query whole | The [catalogue's too-long refusal](#errors) |
 
 The 8,000-byte limit follows the effective mode, the one given or else the
 default `semantic`: an over-limit text beside an invalid mode gets the mode
-error, and a `lexical` search has no such limit. Tier 6 comes after every tier 5 check and before any
-read, so a `semantic` or `hybrid` search with a valid call is always refused
-today. The mode text quotes the mode as submitted, Go-quoted; no other text
+error, and a `lexical` search has no such limit. Tier 6 follows every tier 5
+check; the whole-query refusal follows every other check and never truncates
+the text. The mode text quotes the mode as submitted, Go-quoted; no other text
 repeats what was submitted. The refusals are not rejections and write no
 `invocation_log` row; only the parse errors do, with names and `[redacted]`
-only. The availability rules are `get`'s: no model upgrade, down chunker,
-missing ingest source, unhealthy connector or down embedder refuses a read.
+only. See [Topic availability](../operator/upgrade-and-availability.md#topic-availability)
+for the independent database and embedder rules; message-side conditions never
+refuse a Topic call.
 
 ---
 
@@ -4179,7 +4194,7 @@ and serve does not cancel it when the request ends.
 |-----------|------|---------|----------|-------|
 | `text` | string | — | first argument | Fresh. Required by the call, not the schema, unless a cursor is given. |
 | `key` | string | every Topic | `--key` | Fresh. |
-| `mode` | string | `semantic` | `--mode` | Fresh. `lexical`, `semantic` or `hybrid`; pass `lexical`, the only mode that answers while no Topic embedding model is recorded. |
+| `mode` | string | `semantic` | `--mode` | Fresh. Semantic ranks by meaning; hybrid combines it with an any-word lexical match; lexical matches every query word. See [Search modes](#search-modes). |
 | `k` | integer | `25` | `--k` | Fresh. At most `1000`. |
 | `max_total` | integer | `100` | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
@@ -4192,7 +4207,13 @@ are enforced by the call. The paging rules are the
 [Shared pagination contract](#shared-pagination-contract)'s. Example arguments:
 
 ```json
-{"text": "tea", "mode": "lexical"}
+{"text": "warm drink", "mode": "hybrid"}
+```
+
+To restrict it to one Topic:
+
+```json
+{"text": "warm drink", "mode": "hybrid", "key": "Example Person"}
 ```
 
 Response, as JSON, in `structuredContent` and as the text of one `TextContent`,
@@ -4204,12 +4225,13 @@ search across Topics:
   "results": [
     {
       "value": "likes tea",
-      "score": 0.9031207,
+      "score": 0.01639344262295082,
       "display_key": "Example Person"
     }
   ],
   "has_more": false,
-  "more_beyond_budget": false
+  "more_beyond_budget": false,
+  "not_yet_searchable": 1
 }
 ```
 
@@ -4221,8 +4243,11 @@ key and never an alias, appears only on results of a search across Topics.
 ID or request id. A refusal is a tool error (`isError`) whose text is the bare
 catalogue text, for example `text: not valid UTF-8`; arguments that fail the
 schema get the texts in [Argument validation](#argument-validation). The tool
-description is the command's long help, and it too says that semantic and
-hybrid need a Topic embedding model.
+description is the command's long help. `not_yet_searchable` is present on every
+semantic and hybrid page, including 0, and absent on lexical pages; its meaning
+is in [Search modes](#search-modes). The CLI section's ordered refusals apply:
+validation first, then tier 6's availability conditions, then the terminal
+whole-query refusal. Topic errors have no request id or probe-timeout suffix.
 
 ### `recall_topic_alias_add`
 
@@ -5344,7 +5369,7 @@ parameter presence and encoding, privacy implications and inspection.
 ### Errors
 
 A refused call reports one error, the earliest that applies. The tier 1 texts
-differ by surface; the texts of tiers 2 to 5 are the same bytes on both
+differ by surface; every text from tier 2 down is the same bytes on both
 surfaces. The CLI prints them after `recall: ` and exits 1, and MCP returns
 them bare as a tool error. No text repeats what was submitted: the same text
 answers every owner, and the declaration is never echoed.
@@ -5371,8 +5396,9 @@ answers every owner, and the declaration is never echoed.
 | 5 | `max_total: must be >= 1 (got <n>)` | A fresh `max_total` below 1 |
 | 5 | `owner: not a well-formed caller identity` | Admin's `owner` is not a poster ID, the empty value and the admin secret included |
 | 5 | `owner: not accepted by this operation` | Admin supplied `owner` to `owners` |
-| 6 | `embedding backend unavailable` | A `search` whose mode is `semantic` or `hybrid`, after every tier 5 check and before any read, while no Topic embedding model is recorded; `lexical` search is never refused by it |
+| 6 | `embedding backend unavailable` | A semantic or hybrid `search` after every tier 5 check: embedder probe down, an embed call ending as unavailable, no recorded current Topic model, serve with no resolved embedder, or a CLI that cannot resolve one. No probe-timeout suffix; lexical never gets it |
 | 7 | `from_key: <size> bytes with the merged keys exceeds the 8000-byte embedding bound` | Two different existing Topics fail [the merge bound](#the-merge-bound), after every tier 5 check |
+| After every other check (no tier) | `text: too long for the embedding backend; shorten the query` | A semantic or hybrid query is refused whole by a single-input embed call with status 400, 413 or 422; never truncated. Every other embed failure, including status 0 or a malformed answer, means tier 6 unavailable |
 
 The tier 5 key and value texts, the tier 7 limit and bound texts and the tier 9
 cap texts of an add are in the
@@ -5723,10 +5749,38 @@ until the merge finishes.
 [`recall topic search`](#recall-topic-search) and
 [`recall_topic_search`](#recall_topic_search) take a `mode`: `lexical`,
 `semantic` or `hybrid`, and the default is `semantic`, as in message search.
-`browse`, and any other mode, is refused. Only `lexical` answers while no Topic
-embedding model is recorded: `semantic` and `hybrid` are refused with
-`embedding backend unavailable`, so pass `--mode lexical` (on MCP, a `mode` of
-`lexical`).
+`browse`, and any other mode, is refused.
+
+**Semantic.** Matches by meaning over each value together with all its Topic's
+keys, aliases included. Every live in-scope value with a recorded vector from
+the current Topic model ranks, with no similarity cutoff. Values without one
+are absent from semantic results and counted in `not_yet_searchable`. That
+field appears on every semantic and hybrid page, including 0, and is absent
+on lexical pages. It uses the page's own snapshot and the same current-model
+definition as the owner's [status field](#topic-block), restricted to the
+search's scope. Removed values and deleted Topics never appear after the
+removal or deletion returns.
+
+**Hybrid.** Combines an any-word lexical match with semantic search using
+reciprocal-rank fusion, as message hybrid does, with constant 60. A value
+without a current-model vector can appear through its lexical match. An
+unavailable embedder refuses hybrid; there is no lexical fallback.
+
+During a model upgrade, semantic and hybrid search on CLI and MCP use the
+new model and report values without a recorded vector of it in
+`not_yet_searchable`; see [Topics during a model upgrade](../operator/upgrade-and-availability.md#topics-during-a-model-upgrade).
+
+Semantic and hybrid query text is at most 8,000 bytes (the [query limit](#recall-topic-search)).
+Each page embeds the query once with truncation forbidden, outside the
+background embedder gate. A backend that cannot accept the query whole gets
+the [too-long refusal](#errors); configure its limits using the
+[Topic query deployment rule](../operator/setup.md#topic-query-deployment-rule).
+See [Topic availability](../operator/upgrade-and-availability.md#topic-availability)
+for dependency requirements.
+
+There is no automatic Topic value embedding worker. Stored values remain
+pending without vectors: semantic pages count them without returning them,
+and hybrid can return their lexical matches.
 
 **What a lexical query matches.** The query is split on whitespace into words.
 A value matches when every word appears in the value or in the keys of the Topic
@@ -5748,8 +5802,10 @@ returns Topic data.
 
 **Order.** Results come best first: by score descending, then by the Topic's
 display key (in folded form), then by the order the values were added, with no
-recency weighting. Scores are BM25 over the value and its Topic's keys,
-comparable to message lexical search. On a small Topic store a score can be
+recency weighting. Semantic scores are negated vector distances, so higher is
+closer; hybrid scores are fused ranks. Scores from different modes are not
+comparable. Lexical scores are BM25 over the value and its Topic's keys,
+comparable to message lexical search. On a small Topic store a lexical score can be
 near zero (the CLI table prints `0.0000`), because FTS5 weights a word found in
 more than half of a bot's rows at 1e-6; the JSON carries the exact score. A repeat of a search over unchanged data
 returns the same results in the same order; scores may shift while a large write
@@ -5781,7 +5837,8 @@ guarantees:
 - **`search`:** results come in the [order of a search](#search-modes). Every
   page re-runs the search with the chain's frozen parameters and resumes after
   the last result, so a chain over unchanged data returns each match once, but
-  one over data that changes may skip or repeat results. A chain within one
+  one over data that changes may skip or repeat results, including when values
+  gain or lose vectors. A chain within one
   Topic follows that Topic and reports not found if it is gone.
 - **Staged writes:** a [staged add](#large-adds)'s Topics and values appear in
   no read until it publishes, and a read never waits for it. A page read after
@@ -6010,7 +6067,8 @@ cursor: not valid for this call; re-issue the call without a cursor
 causes are an empty cursor, a malformed one, one of another version, one that
 another operation issued (a message cursor included), another bot's cursor,
 and a bot's cursor presented by admin. A payload that is inconsistent, such as
-a delivered count past its `max_total`, gets it too. It names none of them, so it says
+a delivered count past its `max_total` or semantic/hybrid search text over
+8,000 bytes, gets it too. It names none of them, so it says
 nothing about another bot. Topic cursor refusals write no `invocation_log`
 row.
 
@@ -6065,7 +6123,12 @@ continuation is refused like a fresh query, with the
 once the embedder is back. In open mode every continuation is refused while
 the query path is down.
 
-Lexical Topic search chains are unaffected.
+Every semantic or hybrid Topic search continuation embeds its frozen query
+once, just as a fresh call does. It is refused at tier 6 during an embedder
+outage, with the bare [Topic catalogue text](#errors), and can resume after
+recovery. Lexical Topic search chains are unaffected. Each semantic or hybrid
+page's `not_yet_searchable` counts that page's snapshot; gaining or losing
+vectors mid-chain can skip or repeat results (see [Topic pagination](#topic-pagination)).
 
 ### has-more and final-page cursor
 

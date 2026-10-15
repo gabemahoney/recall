@@ -67,12 +67,13 @@ import (
 // topicClosureRig is serve's Topic closure over a real store, with its
 // database probe behind a fault.
 type topicClosureRig struct {
-	store  *store.Store
-	deps   mcp.Deps
-	fault  *testkit.DBFault
-	admin  testkit.TestSecret
-	caps   testkit.TopicsCaps
-	probes int
+	runtime *serve.Runtime
+	store   *store.Store
+	deps    mcp.Deps
+	fault   *testkit.DBFault
+	admin   testkit.TestSecret
+	caps    testkit.TopicsCaps
+	probes  int
 }
 
 func newTopicClosureRig(t *testing.T) *topicClosureRig {
@@ -124,6 +125,7 @@ func newTopicClosureRigSeed(t *testing.T, seed bool) *topicClosureRig {
 			return p.ProbeDB(ctx).Up
 		},
 	}
+	rig.runtime = rt
 	rig.deps = buildMCPDeps(rt, nil, io.Discard, false, nil)
 	return rig
 }
@@ -570,5 +572,55 @@ func TestServeTopicClosure_Merge(t *testing.T) {
 	rig.fault.SetDown(true)
 	if _, err := rig.deps.TopicMerge(ctx, req); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
 		t.Fatalf("probe must be read on each merge: %v", err)
+	}
+}
+
+func TestServeTopicClosure_SemanticProbeAndMissingEmbedder(t *testing.T) {
+	rig := newTopicClosureRigSeed(t, false)
+	e := testkit.TopicSemanticEmbedder(t)
+	ctx := context.Background()
+	p, err := e.Probe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.RecordTopicTx(t, rig.store)
+	if err := rig.store.RecordTopicModelAtNormalStart(ctx, p.ModelID); err != nil {
+		t.Fatal(err)
+	}
+	owner := testkit.TopicUsageBotOne.Owner
+	if _, err := rig.deps.TopicAdd(ctx, rig.addAs(owner, testkit.TopicAddValueFirst)); err != nil {
+		t.Fatal(err)
+	}
+	testkit.SeedTopicVectors(t, rig.store, owner, e, nil)
+	up := true
+	rig.runtime.Embedder = e
+	rig.runtime.TopicEmbedderProbe = func(context.Context) bool { return up }
+	search := buildTopicSearchClosure(rig.runtime, io.Discard, false)
+	req := core.TopicSearchRequest{TopicRequest: core.TopicRequest{Caller: core.DeclareCaller(owner)}, Text: testkit.TopicSemanticQuery, TextSupplied: true}
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		req.Mode, req.ModeSupplied = mode, true
+		up = true
+		if p, err := search(ctx, req); err != nil || len(p.Results) != 1 {
+			t.Fatalf("%s up: %+v %v", mode, p, err)
+		}
+		up = false
+		if _, err := search(ctx, req); !errors.Is(err, core.ErrTopicEmbedderUnavailable) {
+			t.Fatalf("%s down: %v", mode, err)
+		}
+		rig.runtime.Embedder = nil
+		if _, err := buildTopicSearchClosure(rig.runtime, io.Discard, false)(ctx, req); !errors.Is(err, core.ErrTopicEmbedderUnavailable) {
+			t.Fatalf("%s missing embedder: %v", mode, err)
+		}
+		rig.runtime.Embedder = e
+	}
+	req.Mode = core.TopicSearchModeLexical
+	req.Text = testkit.TopicAddValueFirst
+	if p, err := search(ctx, req); err != nil || len(p.Results) != 1 {
+		t.Fatalf("lexical while probe down: %+v %v", p, err)
+	}
+	rig.fault.SetDown(true)
+	req.Mode = core.TopicSearchModeSemantic
+	if _, err := search(ctx, req); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+		t.Fatalf("database before embedder: %v", err)
 	}
 }

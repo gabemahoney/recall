@@ -148,10 +148,13 @@ type topicConfig struct {
 	deployment Deployment
 
 	// dbProbe, when set, is consulted first (tier 2).
-	dbProbe         TopicDatabaseProbe
-	loggingDisabled bool
-	queryLogDiag    io.Writer
-	surface         Surface
+	dbProbe                TopicDatabaseProbe
+	loggingDisabled        bool
+	queryLogDiag           io.Writer
+	surface                Surface
+	searchEmbedder         Embedder
+	searchEmbedderProbe    TopicEmbedderProbe
+	searchEmbedderResolver TopicSearchEmbedderResolver
 }
 
 // WithTopicsConfig sets the Topics config (topics.yaml) whose limits the

@@ -84,6 +84,7 @@ package acceptance
 // served row, and the add's tier 2 is driven through the CLI alone).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -511,6 +512,14 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		lexical.Owner = testkit.TopicOwnerArg(owner)
 		if found := tsSearch(t, ctx, tg, lexical, admin); len(found.Search.Results) == 0 {
 			t.Errorf("lexical search found nothing of the values just added")
+		}
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			r := lexical
+			r.Mode = testkit.TopicModeArg(mode)
+			page := tsSearch(t, ctx, tg, r, admin)
+			if page.Search.NotYetSearchable == nil || *page.Search.NotYetSearchable == 0 || (mode == core.TopicSearchModeHybrid && len(page.Search.Results) == 0) {
+				t.Fatalf("%s while message query unavailable: %+v", mode, page.Search)
+			}
 		}
 	}
 	// The upgrade's progress detail varies by surface, and an MCP refusal
@@ -1016,6 +1025,7 @@ func TestTopicParity_SearchDatabaseUnavailable(t *testing.T) {
 		"no text":                {tsLexical(""), d.Caller(testkit.RosterBotFresh)},
 		"the default mode":       {tsInMode(word, nil), d.Caller(testkit.RosterBotFresh)},
 		"semantic":               {tsInMode(word, testkit.TopicModeArg(core.TopicSearchModeSemantic)), d.Caller(testkit.RosterBotFresh)},
+		"hybrid":                 {tsInMode(word, testkit.TopicModeArg(core.TopicSearchModeHybrid)), d.Caller(testkit.RosterBotFresh)},
 		"browse":                 {tsInMode(word, testkit.TopicModeArg("browse")), d.Caller(testkit.RosterBotFresh)},
 		"browse and an empty key": {func() testkit.TopicRequest {
 			r := tsInMode(word, testkit.TopicModeArg("browse"))
@@ -1041,6 +1051,25 @@ func TestTopicParity_SearchEmbedderDown(t *testing.T) {
 	tei.SetHealthy(false)
 	d, bot := tsStart(t, config.EmbedderEnvVar+"=", config.TEIEndpointEnvVar+"="+tei.URL)
 	tg := matrixTopicTarget(d)
+	tei.SetEmbedOutage(true)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for _, row := range []struct {
+			name string
+			req  testkit.TopicRequest
+			want string
+		}{
+			{"key before unavailable", tsIn(tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), ""), core.ErrTopicKeyEmpty.Error()},
+			{"k before unavailable", func() testkit.TopicRequest {
+				r := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+				r.K = testkit.TopicKArg(0)
+				return r
+			}(), core.TopicKTooSmallError(0).Error()},
+			{"byte limit before unavailable", tsInMode(tsOverBound(t), testkit.TopicModeArg(mode)), core.TopicSearchTextTooLargeError(int64(len(tsOverBound(t)))).Error()},
+			{"unavailable before missing Topic", tsIn(tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), testkit.TopicKeyPlaceholder), core.TopicTextEmbedderUnavailable},
+		} {
+			t.Run(mode+"/"+row.name, func(t *testing.T) { tg.refusal(t, ctx, row.req, bot, row.want) })
+		}
+	}
 	semantic := testkit.TopicModeArg(core.TopicSearchModeSemantic)
 
 	emptyKey := tsInMode(testkit.TopicSearchWordA, semantic)
@@ -1735,5 +1764,38 @@ func TestTopicParity_MergeDatabaseUnavailable(t *testing.T) {
 	}
 	for _, r := range results {
 		amRefusedOn(t, "merge cannot acquire write transaction", r, core.ErrTopicDatabaseUnavailable)
+	}
+}
+
+func TestTopicParity_SemanticHybridIntentAndValidation(t *testing.T) {
+	t.Parallel()
+	d, bot := tsSemanticStart(t, true)
+	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+		plain := tsSearch(t, ctx, tg, req, bot)
+		req.Intent = testkit.TopicIntentArg(testkit.TopicLogMarker(t))
+		if p := tsSearch(t, ctx, tg, req, bot); !bytes.Equal(bytes.TrimSpace(p.Output), bytes.TrimSpace(plain.Output)) {
+			t.Fatal("intent changed embedding search")
+		}
+		for _, row := range []struct {
+			name   string
+			req    testkit.TopicRequest
+			caller testkit.SurfaceCaller
+			want   string
+		}{
+			{"identity before empty text", tsInMode("", testkit.TopicModeArg(mode)), d.Caller(testkit.RosterUnknownPoster), core.RefusalAcceptedCallerIdentityRequired},
+			{"admin before empty text", tsInMode("", testkit.TopicModeArg(mode)), d.Admin(), core.TopicTextOwnerRequired},
+			{"text", tsInMode("", testkit.TopicModeArg(mode)), bot, core.TopicTextTextRequired},
+			{"mode", tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg("")), bot, core.TopicModeError("").Error()},
+			{"B", tsInMode(tsOverBound(t), testkit.TopicModeArg(mode)), bot, core.TopicSearchTextTooLargeError(int64(len(tsOverBound(t)))).Error()},
+			{"query length before malformed owner", func() testkit.TopicRequest {
+				r := tsInMode(tsOverBound(t), testkit.TopicModeArg(mode))
+				r.Owner = testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)
+				return r
+			}(), d.Admin(), core.TopicSearchTextTooLargeError(int64(len(tsOverBound(t)))).Error()},
+		} {
+			t.Run(mode+"/"+row.name, func(t *testing.T) { tg.refusal(t, ctx, row.req, row.caller, row.want) })
+		}
 	}
 }

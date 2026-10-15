@@ -6,7 +6,7 @@ package testkit
 // store.AnyTopicLeaseUnexpired), never raw SQL, so the schema's table and
 // column names stay inside internal/store.
 //
-// Scope of this file: the owner write lease and its stages.
+// Scope of this file: the owner write lease, its stages and model bookkeeping.
 //
 //   - TopicStagedWrite: whether any owner has a staged write.
 //   - TopicLeaseUnexpired: whether any owner holds an unexpired lease as of
@@ -48,8 +48,8 @@ package testkit
 //     and no clean-up is outstanding. It
 //     reads in several snapshots, so call it when no writer or clean-up runs.
 //
-// Later Epics add the embedding-state and chunk reads beside these, each a
-// function over a state directory on the same pattern.
+// TopicCurrentModel reads the durable current Topic model; an empty string
+// means none has been recorded. Chunk reads join these when needed.
 
 import (
 	"context"
@@ -68,6 +68,44 @@ import (
 // store.BusyTimeout, so a read that waited on the write lock would fail the
 // test instead of passing slowly.
 const topicStateReadTimeout = 2 * time.Second
+
+// TopicEmbeddingSnapshot reads the complete durable embedding record through
+// the read-only store accessor. No database is created or migrated.
+func TopicEmbeddingSnapshot(tb testing.TB, stateDir string) store.TopicEmbeddingState {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	state, err := store.ReadTopicEmbeddingStateFromDir(ctx, stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.TopicEmbeddingSnapshot: %v", err)
+	}
+	return state
+}
+
+// WaitTopicEmbeddingState waits for a named condition and reports the last
+// complete snapshot if its wall-clock deadline expires.
+func WaitTopicEmbeddingState(tb testing.TB, stateDir, condition string, accepts func(store.TopicEmbeddingState) bool) store.TopicEmbeddingState {
+	tb.Helper()
+	var last store.TopicEmbeddingState
+	WaitTopicCondition(tb, condition, func() (bool, string) {
+		last = TopicEmbeddingSnapshot(tb, stateDir)
+		return accepts(last), fmt.Sprintf("last embedding state: %+v", last)
+	})
+	return last
+}
+
+// TopicCurrentModel reads only an existing database through the store's
+// read-only accessor. It never creates or migrates a missing database.
+func TopicCurrentModel(tb testing.TB, stateDir string) string {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), topicStateReadTimeout)
+	defer cancel()
+	state, err := store.ReadTopicEmbeddingStateFromDir(ctx, stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.TopicCurrentModel: %v", err)
+	}
+	return state.CurrentModel
+}
 
 // TopicStagedWrite reports whether any owner has a stage still staging in
 // stateDir's database. It fails tb on a read error.
@@ -387,4 +425,18 @@ func SeedTopicBackgroundWork(tb testing.TB, stateDir string) {
 	if err := stage(JSONLPosterID(JSONLBotOne)).Release(ctx); err != nil {
 		tb.Fatalf("testkit.SeedTopicBackgroundWork: release: %v", err)
 	}
+}
+
+// TopicAwaitingPurge verifies the persisted counter against the independent
+// recomputation in the same read-only snapshot, without repairing either.
+func TopicAwaitingPurge(tb testing.TB, stateDir, owner string) store.TopicAwaitingPurgeVerification {
+	tb.Helper()
+	v, err := store.ReadTopicAwaitingPurgeStateDir(context.Background(), stateDir, owner)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if v.Count != v.Recomputed {
+		tb.Fatal(fmt.Sprintf("awaiting purge: persisted %d, recomputed %d", v.Count, v.Recomputed))
+	}
+	return v
 }

@@ -1321,10 +1321,14 @@ type bulkDeferredKind struct {
 	del     bool
 }
 
-func bulkDeferredKinds() []bulkDeferredKind {
+func bulkDeferredKinds(currentModel bool) []bulkDeferredKind {
+	deleteCount, removeCount := testkit.TopicStoreDeleteDeferredValues, testkit.TopicStoreRemoveDeferredValues
+	if currentModel {
+		deleteCount, removeCount = testkit.TopicStoreDeleteVectorDeferredValues, testkit.TopicStoreRemoveVectorDeferredValues
+	}
 	return []bulkDeferredKind{
-		{name: "delete past the inline limit", stored: testkit.TopicStoreDeleteDeferredValues, removed: testkit.TopicStoreDeleteDeferredValues, del: true},
-		{name: "remove past the inline limit", stored: testkit.TopicStoreRemoveDeferredValues + 3, removed: testkit.TopicStoreRemoveDeferredValues},
+		{name: "delete past the inline limit", stored: deleteCount, removed: deleteCount, del: true},
+		{name: "remove past the inline limit", stored: removeCount + 3, removed: removeCount},
 		{name: "staged remove", stored: testkit.TopicStoreRemoveOverLimit + 3, removed: testkit.TopicStoreRemoveOverLimit},
 	}
 }
@@ -1347,7 +1351,7 @@ func (k bulkDeferredKind) want() core.TopicResult {
 
 func TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld(t *testing.T) {
 	t.Parallel()
-	for _, kind := range bulkDeferredKinds() {
+	for _, kind := range bulkDeferredKinds(true) {
 		t.Run(kind.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := bulkCtx(t)
@@ -1424,7 +1428,7 @@ func TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld(t *testing.T) {
 
 func TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe(t *testing.T) {
 	t.Parallel()
-	for _, kind := range bulkDeferredKinds()[:2] {
+	for _, kind := range bulkDeferredKinds(false)[:2] {
 		t.Run(kind.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := bulkCtx(t)
@@ -1978,4 +1982,125 @@ func bulkMergeStatus(t *testing.T, d *testkit.MatrixDeployment) []string {
 		out = append(out, string(b))
 	}
 	return out
+}
+
+// Only one value beyond the inline vector limit is needed to prove the
+// caller-visible rule; deep KNN and multi-batch arithmetic live in store tests.
+func TestTopicsBulk_SemanticResultsAndPurgeCountsWhileHeld(t *testing.T) {
+	t.Parallel()
+	for _, remove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remove=%v", remove), func(t *testing.T) {
+			t.Parallel()
+			hold := testkit.TopicCleanupHoldFile(t)
+			t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+			n := testkit.TopicStoreDeleteVectorDeferredValues
+			values := testkit.TopicSemanticBulkValues(n)
+			keys := []string{testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written}
+			seeds := []testkit.TopicCoreSeed{{Key: testkit.TopicSemanticKeyA, Values: [][]byte{[]byte(testkit.TopicSemanticNeither)}}}
+			for _, key := range keys {
+				stored := slices.Clone(values)
+				if remove {
+					stored = append(stored, []byte(testkit.TopicSemanticNeither))
+				}
+				seeds = append(seeds, testkit.TopicCoreSeed{Key: key, Values: stored})
+			}
+			d := bulkSeeded(t, seeds, testkit.TopicCleanupHoldEnv(hold))
+			e := testkit.TopicSemanticEmbedder(t)
+			testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, e, func(key, value string) bool {
+				return key == testkit.TopicSemanticKeyA || !remove || value == string(values[0])
+			})
+			ctx, bot, tg := bulkCtx(t), kvBot(d), matrixTopicTarget(d)
+			initial := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeSemantic)), bot)
+			if initial.Search.Results[0].DisplayKey == testkit.TopicSemanticKeyA {
+				t.Fatal("premise: removed value must be nearer than survivor")
+			}
+			for i, surface := range pgSurfaces {
+				req := topicDeleteReq(keys[i])
+				if remove {
+					req = bulkRemoveReq(keys[i], testkit.TopicItemStrings(values))
+				}
+				r := d.TopicOn(t, ctx, surface, req, bot)
+				if remove {
+					requireCanonical(t, "remove deferred values", r, bulkRemovedOf(n))
+				} else {
+					requireCanonical(t, "delete deferred Topic", r, core.TopicDeleteResult{Found: true, ValuesRemoved: int64(n)})
+				}
+				if count := testkit.TopicAwaitingPurge(t, d.StateDir, testkit.RosterBotFresh.Poster).Count; count != int64((i+1)*n) {
+					t.Fatalf("awaiting count=%d, want %d including unseeded values", count, (i+1)*n)
+				}
+			}
+			held := map[string]testkit.TopicResult{}
+			for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+				req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+				p := tsSearch(t, ctx, tg, req, bot)
+				tsRequireHits(t, mode+" with cleanup held", p, false, []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticNeither}})
+				pending := int64(0)
+				if remove {
+					pending = int64(len(keys))
+				}
+				if p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != pending {
+					t.Fatalf("non-live rows changed pending count: %+v", p.Search)
+				}
+				held[mode] = p
+			}
+			testkit.ReleaseTopicCleanupHold(t, hold)
+			testkit.WaitTopicCleanupDone(t, d.StateDir)
+			if count := testkit.TopicAwaitingPurge(t, d.StateDir, testkit.RosterBotFresh.Poster).Count; count != 0 {
+				t.Fatal("cleanup did not lower count to zero")
+			}
+			for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+				p := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), bot)
+				if mode == core.TopicSearchModeSemantic && string(p.Output) != string(held[mode].Output) {
+					t.Fatal("cleanup changed semantic results or scores")
+				}
+				if !slices.Equal(testkit.TopicSearchHits(p), testkit.TopicSearchHits(held[mode])) || p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != *held[mode].Search.NotYetSearchable {
+					t.Fatal("cleanup changed hybrid membership or count")
+				}
+			}
+			records, err := testkit.ReadTopicTxLog(testkit.TopicTxLogPath(d.Env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			purged := int64(0)
+			for _, tx := range records {
+				if tx.Committed && tx.Kind == store.TopicTxCleanup {
+					for _, stmt := range tx.Statements {
+						if stmt.Table == store.TopicTableValues && stmt.Kind == store.TopicStmtDelete {
+							purged += stmt.Rows
+						}
+					}
+				}
+			}
+			if purged != int64(len(keys)*n) {
+				t.Fatalf("cleanup record purged=%d, awaiting rows=%d", purged, len(keys)*n)
+			}
+			requireCleanupRecord(t, testkit.TopicTxLogPath(d.Env), 0)
+		})
+	}
+}
+
+func TestTopicsBulk_MergeCollapsePurgeCountWithVectors(t *testing.T) {
+	t.Parallel()
+	for _, surface := range pgSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			t.Parallel()
+			hold := testkit.TopicCleanupHoldFile(t)
+			t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+			n := testkit.TopicStoreDeleteVectorDeferredValues
+			d, _, _, _ := bulkMergeSeeded(t, 0, n, testkit.TopicCleanupHoldEnv(hold))
+			testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), nil)
+			keys := testkit.TopicStoreKeys
+			r := amMergeOn(t, d, surface, keys[0].Written, keys[1].Written)
+			requireCanonical(t, "collapse", r, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: int64(n), KeysMoved: 1})
+			if count := testkit.TopicAwaitingPurge(t, d.StateDir, testkit.RosterBotFresh.Poster).Count; count != int64(n) {
+				t.Fatalf("collapse count=%d, want %d", count, n)
+			}
+			testkit.ReleaseTopicCleanupHold(t, hold)
+			testkit.WaitTopicCleanupDone(t, d.StateDir)
+			if count := testkit.TopicAwaitingPurge(t, d.StateDir, testkit.RosterBotFresh.Poster).Count; count != 0 {
+				t.Fatal("merge completion did not lower collapse count")
+			}
+			testkit.CheckTopicConsistency(t, d.StateDir)
+		})
+	}
 }

@@ -42,6 +42,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/store"
@@ -241,7 +242,7 @@ func (call *topicQueryCall) finish(ctx context.Context, caller TopicCaller, resu
 	rec := call.rec
 	if outcome != nil {
 		tier, ok := TopicErrorTier(outcome)
-		if !ok || tier < TopicTierAdmin || tier > TopicTierCap {
+		if !errors.Is(outcome, ErrTopicQueryTooLong) && (!ok || tier < TopicTierAdmin || tier > TopicTierCap) {
 			return
 		}
 		rec.Refused = true

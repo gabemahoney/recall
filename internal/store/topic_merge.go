@@ -1,5 +1,11 @@
 package store
 
+// Awaiting-purge upkeep follows docs/architecture/topics.md: deferred
+// collapse raises the owner's count; physical completion lowers it only
+// for once-live non-live rows actually deleted. Never-live staged rows do
+// not count. Rows without vectors still count, so the safety fact may be
+// overstated but never understated.
+
 // Merge placement is one level deep: a merged source's live values belong
 // to its target at stored position plus merge_offset. A new merge completes
 // earlier moves on both Topics first. Its visible commit advances the target
@@ -556,6 +562,13 @@ func (t *topicTx) publishTopicMerge(ctx context.Context, r topicMergeResolved,
 		 from_topic_id = CASE WHEN from_topic_id = ?2 THEN NULL ELSE from_topic_id END
 		 WHERE owner_id = ?1 AND state <> 'staging' AND (topic_id = ?2 OR from_topic_id = ?2)`, r.owner.OwnerID, r.fromID); err != nil {
 		return TopicMergeResult{}, err
+	}
+	// Published staged marks already make the collapsed rows non-live.
+	// Inline un-staged collapses are deleted while still live and need no raise.
+	if !inline || !markCollapsed {
+		if err := t.changeTopicAwaitingPurge(ctx, r.owner.OwnerID, plan.collapsedValues); err != nil {
+			return TopicMergeResult{}, err
+		}
 	}
 	if inline {
 		if err := t.applyTopicMergeMove(ctx, r.owner.OwnerID, r.fromID, r.intoID, offset, models, plan.moved, plan.purged); err != nil {

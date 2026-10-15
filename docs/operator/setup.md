@@ -478,7 +478,8 @@ With these caps the chunker uses about 7 GB of RAM in `cpu` mode, or about
 The `embedder.args` above are the ones to use for TEI's flashless GPU build
 on a 24 GB device with the chunker in `cpu` or `dedicated` mode; `shared`
 mode on a 24 GB device takes `"--max-batch-tokens", "4096"` instead (see
-[§5](#5-chunking-sidecar-chunker)). With no `embedder.args`, TEI runs
+[§5](#5-chunking-sidecar-chunker)); that limit is below the
+[Topic query deployment rule](#topic-query-deployment-rule). With no `embedder.args`, TEI runs
 float16 at its default `--max-batch-tokens` of 16384, and the embedder died
 at model warm-up with `CUDA_ERROR_INVALID_VALUE`. With `--dtype float32` at
 16384 it ran out of memory (`CUDA_ERROR_OUT_OF_MEMORY`). `--dtype float32`
@@ -1220,8 +1221,8 @@ operation while the process is stopped.
 Topics cannot be rebuilt from any source, so a backup of the state directory
 is their only protection.
 Back up only by copying the stopped state directory, SQLite's backup API or `VACUUM INTO`; never by an SQL dump and restore.
-A message re-ingest, a connector cycle and a model upgrade leave Topics
-untouched.
+A message re-ingest, a connector cycle and a model upgrade preserve stored
+Topic keys and values.
 
 ---
 
@@ -1256,11 +1257,21 @@ to the database.
 | (iii) Unservable | The embedder responds with an error | `embedding model "<name>" is not servable: backend responded: <error>` |
 | (iv) Dimension mismatch | Probed dimension differs from the required 1024 | `embedding model "<name>" produces dimension <N> but the embeddings table requires dimension 1024: a dimension-changing model requires rebuilding the vec0 embeddings table, which is out of scope for v1 — pick a model with dimension 1024 or plan a full rebuild` |
 
-If the embedder is simply unreachable at startup (connection refused, 5xx,
-timeout), the process accepts the config and comes up with the embedder
-reported as down on the availability surface; which query modes it serves
-meanwhile is in [Query modes while the query path is down](upgrade-and-availability.md#query-modes-while-the-query-path-is-down). Faults (iii) and (iv) only fire
-when the embedder responds definitively.
+An unreachable backend (connection refused, 5xx or timeout), or an embedder
+that cannot be resolved, gives no definitive model or dimension verdict.
+A valid explicit `model_config.yaml` remains mandatory: serve accepts it and
+can start degraded on a normal, first-run or cancelled-upgrade route. First-run
+initialization uses that declared model; it invents no model or database
+fallback. An upgrade or resume still requires a resolved embedder and stops
+startup without one. If resolution and config validation both fail, the
+original `resolve embedder for model_config probe: <error>` takes priority.
+Faults (iii) and (iv) still refuse a definitive backend response.
+
+With no resolved embedder, no Topic model reconciliation runs; Topic clean-up
+and the expired-lease sweep still run. See
+[Topic availability](upgrade-and-availability.md#topic-availability) for the
+Topic rules and [Query modes while the query path is down](upgrade-and-availability.md#query-modes-while-the-query-path-is-down)
+for message queries.
 
 ---
 
@@ -2893,7 +2904,7 @@ The bound behind it is explained in [The embedding bound](#the-embedding-bound).
 
 ### The embedding bound
 
-Every Topic value is embedded together with its Topic's keys. The bound B is
+The Topic embedding input combines each value with its Topic's keys. The bound B is
 8,000 bytes and the overhead is 64 bytes, the same for every model and
 deployment; neither is configured. An add stores a value only when
 
@@ -2931,6 +2942,20 @@ the tier order are in
 A merge can also be refused within every cap: the largest value of either
 Topic, both Topics' keys (including separators), and the overhead must fit
 within B. See [The merge bound](../reference/surfaces.md#the-merge-bound).
+
+### Topic query deployment rule
+
+The embedder must accept at least B + 64 = **8,064 tokens per input, whole**.
+For TEI, set `--max-batch-tokens` and any `--max-input-length` to at least
+8,064. The dedicated-mode `--max-batch-tokens 8192` documented here complies.
+On a compliant deployment, every valid Topic query of at most 8,000 bytes
+fits whole.
+
+Semantic and hybrid Topic queries forbid truncation. A deployment that cannot
+accept the query whole refuses it with
+`text: too long for the embedding backend; shorten the query`; it never
+truncates it. Shared mode's `--max-batch-tokens 4096` does not meet this rule:
+longer queries that exceed that deployment's limit receive this refusal.
 
 ### Example file
 
@@ -3113,7 +3138,7 @@ The supervisor points supervised serve at the embedder on `embedder.port`
 (see [Child environments](#child-environments)); to move it, change
 `embedder.port` and restart the supervisor. `RECALL_TEI_ENDPOINT` applies
 only to a foreground `recall serve` (§6) and one-shot commands such as
-`recall query` and `recall status`, when the embedder is not on the default
+`recall query`, `recall topic search` and `recall status`, when the embedder is not on the default
 port:
 
 ```
@@ -3131,9 +3156,17 @@ Non-loopback endpoints are refused at construction.
 |-------------------------|------|-------------|
 | unset or `tei` | Real TEI (default) | Connects to the loopback TEI sidecar. Production path. |
 | `fake` | Deterministic fake | In-process concept-basis fake embedder. Offline / test use only. |
-| Any other value | Unknown | `recall serve` and `recall query` exit non-zero with an error containing `RECALL_EMBEDDER="<value>": unknown tier (want "tei" or "fake")` and run nothing. A one-shot `recall status` reports the embedder down. |
+| Any other value | Unknown | Resolution fails with `RECALL_EMBEDDER="<value>": unknown tier (want "tei" or "fake")`. Command behavior is described below. |
 
 **Default:** When `RECALL_EMBEDDER` is unset or empty, the real TEI tier is used.
+
+`recall topic search` resolves an embedder lazily, only for semantic and hybrid
+after argument and cursor validation. A resolution failure produces the fixed
+Topic refusal `embedding backend unavailable`, without resolver details.
+Lexical search and every other Topic command never consult embedder settings.
+`recall query` resolves eagerly and exits on a resolution error; a one-shot
+`recall status` reports the embedder down. `recall serve` follows the
+[explicit model-config startup rule](#four-startup-refusal-cases).
 
 **Fake tier (`RECALL_EMBEDDER=fake`):**
 
@@ -3149,10 +3182,7 @@ export RECALL_FAKE_CONCEPT_TABLE=/path/to/concepts.json
 If `RECALL_EMBEDDER=fake` but `RECALL_FAKE_CONCEPT_TABLE` is unset or the file is
 missing or malformed, the behavior differs by command:
 
-- **`recall serve` and `recall query`:** `resolveEmbedder` in `cmd/recall/query.go`
-  treats this as a hard construction error; the command exits non-zero and runs
-  nothing (`recall serve` prefixes the error with
-  `resolve embedder for model_config probe: `).
+- **`recall query`:** exits non-zero on this construction error.
   If `RECALL_FAKE_CONCEPT_TABLE` is unset, the error contains both env vars:
 
   ```
@@ -3161,6 +3191,10 @@ missing or malformed, the behavior differs by command:
 
   If the path is set but the file is missing or malformed, `fake.LoadConceptTable`
   returns the underlying I/O or JSON parse error.
+- **`recall serve`:** a valid explicit model config permits the degraded
+  startup routes above; without it, the original resolver error takes priority.
+- **`recall topic search`:** semantic and hybrid give the fixed Topic
+  unavailable refusal; lexical and other Topic commands are unaffected.
 - **One-shot `recall status`:** the embedder health seam is disabled and status
   reports the embedder down, the same as an unreachable TEI sidecar.
 
@@ -3198,7 +3232,8 @@ a host with one GPU whose memory holds both sidecars at their peaks: the
 chunker with the caps below holds about 6 GB, and the embedder's peak
 depends on its `--max-batch-tokens` (see [Config file](#config-file)). On a
 24 GB device, `shared` mode takes `"--max-batch-tokens", "4096"` in
-`embedder.args`, with its other two arguments unchanged:
+`embedder.args`, with its other two arguments unchanged; this is below the
+[Topic query deployment rule](#topic-query-deployment-rule):
 
 ```yaml
 embedder:

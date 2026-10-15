@@ -94,7 +94,10 @@ meaningful. Coverage comes from cases, not test count.
       deadline; no fixed sleep, yield count or retry count stands in for
       it. A window set by the code's own schedule (a logged backoff) is
       counted from the observed event that opens it, and "B follows A" is
-      checked by log order, not a latency bound. A harness or test that
+      checked by log order, not a latency bound. The explicit
+      [startup schema scaling regression](test-writing-guide.md#startup-schema-scaling)
+      alone uses its documented broad comparative performance budget;
+      transaction hold times remain observational. A harness or test that
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
       deadline, including the default a zero `Probes.Timeout` selects)
@@ -278,7 +281,18 @@ meaningful. Coverage comes from cases, not test count.
       asserted). A search test takes its query words, seeds, tie sets and sizes
       from the search fixtures in `testkit/topics_fixture.go`, and a test that
       compares lexical scores first waits for the owner's staged writes and
-      clean-up to finish. An alias add or remove test takes its keys, bulk
+      clean-up to finish. Semantic tests seed through `SeedTopicVectors` or
+      `SeedTopicVectorsStateDir`, using the single production embedding-text
+      builder and shared live placement; they never hand-write model state.
+      Model lifecycle tests reach state through production transitions and
+      use `TestOnlySeedTopicEmbeddingState` only for starting records those
+      paths cannot produce (pass progress or an earlier model off the list);
+      snapshots and bounded waits use the shared state helpers.
+      Model/vector boundary/count helpers and store KNN form assertions follow
+      the [writing guide](test-writing-guide.md#topics). Deferred-purge checks
+      compare persisted and recomputed counts without repair; outage rows
+      extend `topics_embedding_test.go` on both surfaces and retain the real
+      no-resolved-embedder startup case. An alias add or remove test takes its keys, bulk
       sets, bound scenario, call-limit lists and CE-23 pairs from
       `testkit/topic_alias_fixture.go` (`TopicAliasKeys`, `TopicAliasKeysOfSize`,
       `TopicAliasBoundScenario`, `TopicAliasCallLimitCases`, `TopicAliasPairs`),

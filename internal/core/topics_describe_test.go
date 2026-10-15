@@ -507,3 +507,30 @@ func TestTopicsDescribe_ShortSummaries(t *testing.T) {
 		})
 	}
 }
+
+func TestTopicsDescribe_SearchEmbeddingModesAndRefusals(t *testing.T) {
+	runDescribeCases(t, core.TopicSearchDescription(), []describeCase{
+		{"semantic default meaning", func(s string) error {
+			return describeContainsFold(s, "semantic (the default)", "ranks by meaning", "all of their Topic's keys")
+		}},
+		{"hybrid any-word fusion", func(s string) error {
+			return describeContainsFold(s, "hybrid", "any-word lexical match", "semantic ranking")
+		}},
+		{"count on every embedding page", func(s string) error {
+			return describeContainsFold(s, "Every semantic and hybrid page", "not_yet_searchable", "current Topic model", "0 when none", "absent on lexical pages")
+		}},
+		{"all unavailable causes", func(s string) error {
+			return describeContainsFold(s, "embedder is down", "embed call ends as unavailable", "serve has no embedder", "CLI cannot resolve one", "no current Topic embedding model is recorded")
+		}},
+		{"terminal whole-input refusal", func(s string) error {
+			return describeContainsExact(s, "after every other check", core.TopicTextQueryTooLong, "Query text is never truncated")
+		}},
+		{"refusal tier order", func(s string) error {
+			_, tail, ok := strings.Cut(s, "Refusals, earliest first:")
+			if !ok {
+				return fmt.Errorf("missing ordered refusal catalogue")
+			}
+			return describeInOrder(tail, core.TopicTextDatabaseUnavailable, core.RefusalAcceptedCallerIdentityRequired, core.TopicTextAdminCallerRequired, core.TopicTextOwnerRequired, core.TopicTextCursorInvalid, core.TopicTextTextRequired, core.TopicTextKeyEmpty, core.TopicTextOwnerMalformed, core.TopicTextEmbedderUnavailable, core.TopicTextQueryTooLong)
+		}},
+	})
+}

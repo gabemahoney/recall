@@ -42,11 +42,14 @@ package upgrade
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -146,6 +149,7 @@ type flipSnap struct {
 	active string
 	ok     bool
 	row    availability.UpgradeStateRow
+	topic  string
 }
 
 func snapshotFlipState(t *testing.T, s *store.Store) flipSnap {
@@ -159,7 +163,38 @@ func snapshotFlipState(t *testing.T, s *store.Store) flipSnap {
 	if err != nil {
 		t.Fatalf("read upgrade_state: %v", err)
 	}
-	return flipSnap{active: active, ok: ok, row: row}
+	topic, err := s.ReadTopicEmbeddingState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(topic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return flipSnap{active: active, ok: ok, row: row, topic: string(encoded)}
+}
+
+// SR-2.4: model-switch fixtures use the real start writes and retain Topic
+// vectors of both the active message model and its upgrade target.
+func seedFlipTopicData(t *testing.T, s *store.Store) map[string]string {
+	t.Helper()
+	testkit.RecordTopicTx(t, s)
+	ctx := context.Background()
+	if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordTopicModelAtUpgradeStart(ctx, testkit.UpgradeFakeModelIDBeta); err != nil {
+		t.Fatal(err)
+	}
+	testkit.SeedTopicModelData(t, s)
+	return testkit.ReadTopicDataSnapshot(t, s)
+}
+
+func requireFlipTopicData(t *testing.T, s *store.Store, want map[string]string) {
+	t.Helper()
+	if got := testkit.ReadTopicDataSnapshot(t, s); !reflect.DeepEqual(got, want) {
+		t.Fatal("SR-2.4: message upgrade changed Topic values, indexes, vectors, leases or spacing")
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -171,6 +206,12 @@ func snapshotFlipState(t *testing.T, s *store.Store) flipSnap {
 // cleared, both in one transaction.
 func TestFlip_HappyPath_ActiveSwitchedAndStateCleared(t *testing.T) {
 	s := openFlipStore(t)
+	data := seedFlipTopicData(t, s)
+	want, err := s.ReadTopicEmbeddingState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Phase, want.PhaseNumber = store.TopicPhaseReembed, want.PhaseNumber+1
 
 	if err := Flip(context.Background(), s.DB(),
 		testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta,
@@ -185,6 +226,11 @@ func TestFlip_HappyPath_ActiveSwitchedAndStateCleared(t *testing.T) {
 	if got.row.InProgress || got.row.Done != 0 || got.row.Total != 0 {
 		t.Fatalf("post-flip upgrade_state = %+v, want zero row (cleared)", got.row)
 	}
+	after, err := s.ReadTopicEmbeddingState(context.Background())
+	if err != nil || !reflect.DeepEqual(after, want) {
+		t.Fatalf("SR-11.3: phase state=%+v, %v; want %+v", after, err, want)
+	}
+	requireFlipTopicData(t, s, data)
 }
 
 // TestFlip_ExpectedOldEmpty_SkipsGuardrail pins the documented
@@ -224,10 +270,11 @@ func TestFlip_ArgumentGuards(t *testing.T) {
 // singleton changes: the atomicity guarantee at the guardrail level.
 func TestFlip_MismatchedExpectedOld_RollsBack(t *testing.T) {
 	s := openFlipStore(t)
+	data := seedFlipTopicData(t, s)
 	before := snapshotFlipState(t, s)
 
 	err := Flip(context.Background(), s.DB(),
-		"some-other-old", testkit.UpgradeFakeModelIDBeta,
+		testkit.UpgradeFakeModelIDGamma, testkit.UpgradeFakeModelIDBeta,
 	)
 	if err == nil {
 		t.Fatalf("mismatch accepted")
@@ -239,6 +286,7 @@ func TestFlip_MismatchedExpectedOld_RollsBack(t *testing.T) {
 	if before != after {
 		t.Fatalf("state changed on rejected Flip: before=%+v after=%+v", before, after)
 	}
+	requireFlipTopicData(t, s, data)
 }
 
 // TestFlip_ActiveEqualsNew_NothingToFlip pins the "recorded active
@@ -254,24 +302,137 @@ func TestFlip_ActiveEqualsNew_NothingToFlip(t *testing.T) {
 		expectedOld string
 	}{
 		{"expected old is the active model", testkit.UpgradeFakeModelIDAlpha},
-		{"expected old is another model", "some-other-old"},
+		{"expected old is another model", testkit.UpgradeFakeModelIDGamma},
 		{"expected old left empty", ""},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := openFlipStore(t)
-			before := snapshotFlipState(t, s)
+		for _, record := range []string{"matching message upgrade", "other message upgrade", "steady", "reembed"} {
+			t.Run(tc.name+"/"+record, func(t *testing.T) {
+				s := openFlipStore(t)
+				data := seedFlipTopicData(t, s)
+				ctx := context.Background()
+				switch record {
+				case "matching message upgrade":
+					if err := s.RecordTopicModelAtUpgradeStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+						t.Fatal(err)
+					}
+				case "steady":
+					if err := s.AbandonTopicModelUpgrade(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+						t.Fatal(err)
+					}
+				case "reembed":
+					if changed, err := s.StartTopicReembedPhase(ctx, testkit.UpgradeFakeModelIDBeta); err != nil || !changed {
+						t.Fatalf("phase=%v, %v", changed, err)
+					}
+				}
+				before := snapshotFlipState(t, s)
+				want, err := s.ReadTopicEmbeddingState(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if record == "matching message upgrade" {
+					want.Phase, want.PhaseNumber = store.TopicPhaseReembed, want.PhaseNumber+1
+				}
+				err = Flip(ctx, s.DB(), tc.expectedOld, testkit.UpgradeFakeModelIDAlpha)
+				if !errors.Is(err, ErrNothingToFlip) {
+					t.Fatalf("Flip active==new: %v; want ErrNothingToFlip", err)
+				}
+				after := snapshotFlipState(t, s)
+				if after.active != before.active || after.ok != before.ok {
+					t.Fatalf("active changed: before=%+v after=%+v", before, after)
+				}
+				if after.row != (availability.UpgradeStateRow{}) {
+					t.Fatalf("upgrade_state=%+v; want cleared", after.row)
+				}
+				got, err := s.ReadTopicEmbeddingState(ctx)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("SR-11.3 nothing-to-flip state=%+v, %v; want %+v", got, err, want)
+				}
+				requireFlipTopicData(t, s, data)
+			})
+		}
+	}
+}
 
-			err := Flip(context.Background(), s.DB(), tc.expectedOld, testkit.UpgradeFakeModelIDAlpha)
-			if !errors.Is(err, ErrNothingToFlip) {
-				t.Fatalf("Flip active==new: err = %v, want ErrNothingToFlip", err)
+// SR-11.3: a completed message upgrade starts no unrelated Topic phase.
+func TestFlip_OtherTopicStatesAreKept(t *testing.T) {
+	for _, record := range []string{"steady", "different incoming model", "already reembedding"} {
+		t.Run(record, func(t *testing.T) {
+			s := openFlipStore(t)
+			data := seedFlipTopicData(t, s)
+			ctx := context.Background()
+			switch record {
+			case "steady":
+				if err := s.AbandonTopicModelUpgrade(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+					t.Fatal(err)
+				}
+			case "different incoming model":
+				if err := s.RecordTopicModelAtUpgradeStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+					t.Fatal(err)
+				}
+			case "already reembedding":
+				if changed, err := s.StartTopicReembedPhase(ctx, testkit.UpgradeFakeModelIDBeta); err != nil || !changed {
+					t.Fatalf("phase=%v, %v", changed, err)
+				}
 			}
-			after := snapshotFlipState(t, s)
-			if after.active != before.active || after.ok != before.ok {
-				t.Fatalf("active changed on nothing-to-flip: before=%+v after=%+v", before, after)
+			before := snapshotFlipState(t, s).topic
+			if err := Flip(ctx, s.DB(), testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta); err != nil {
+				t.Fatal(err)
 			}
-			if after.row != (availability.UpgradeStateRow{}) {
-				t.Fatalf("upgrade_state = %+v on nothing-to-flip; want cleared", after.row)
+			if got := snapshotFlipState(t, s); got.topic != before || got.active != testkit.UpgradeFakeModelIDBeta || got.row != (availability.UpgradeStateRow{}) {
+				t.Fatalf("SR-11.3 unrelated state changed or message flip failed: %+v", got)
 			}
+			requireFlipTopicData(t, s, data)
+		})
+	}
+}
+
+// SR-11.3: fail after the phase UPDATE actually reaches SQLite, with a
+// live context. Both flip branches must roll back the already executed
+// message-row changes along with the attempted Topic phase write.
+func TestFlip_TopicPhaseWriteFailureRollsBackSharedTransaction(t *testing.T) {
+	for _, nothing := range []bool{false, true} {
+		name := "normal flip"
+		if nothing {
+			name = "nothing to flip"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := openFlipStore(t)
+			data := seedFlipTopicData(t, s)
+			ctx := context.Background()
+			target := testkit.UpgradeFakeModelIDBeta
+			if nothing {
+				target = testkit.UpgradeFakeModelIDAlpha
+				if err := s.RecordTopicModelAtUpgradeStart(ctx, target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := snapshotFlipState(t, s)
+			s.DB().SetMaxOpenConns(1)
+			const message = "testkit: Topic phase update blocked"
+			clear := testkit.InstallFault(t, s, testkit.FaultSpec{
+				Table: "topic_embedding_state", Event: testkit.FaultEventUpdate,
+				When: testkit.FaultAfter, Message: message, Name: "flip_topic_phase_fault",
+			})
+			err := Flip(ctx, s.DB(), testkit.UpgradeFakeModelIDAlpha, target)
+			clear()
+			if err == nil || errors.Is(err, ErrNothingToFlip) || !strings.Contains(err.Error(), message) || !strings.Contains(err.Error(), "start Topic re-embed phase") {
+				t.Fatalf("phase write error=%v; want injected storage failure", err)
+			}
+			if after := snapshotFlipState(t, s); after != before {
+				t.Fatalf("shared transaction partially committed: before=%+v after=%+v", before, after)
+			}
+			requireFlipTopicData(t, s, data)
+			// Removing only the fault lets the same operation commit its complete
+			// state, proving the failed attempt reached a matching phase UPDATE.
+			err = Flip(ctx, s.DB(), testkit.UpgradeFakeModelIDAlpha, target)
+			if (!nothing && err != nil) || (nothing && !errors.Is(err, ErrNothingToFlip)) {
+				t.Fatalf("retry=%v", err)
+			}
+			state, err := s.ReadTopicEmbeddingState(ctx)
+			if err != nil || state.Phase != store.TopicPhaseReembed {
+				t.Fatalf("retry phase=%+v, %v", state, err)
+			}
+			requireFlipTopicData(t, s, data)
 		})
 	}
 }
@@ -324,6 +485,8 @@ func TestFlip_ActiveUnset_Errors(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
+	data := seedFlipTopicData(t, s)
+	before := snapshotFlipState(t, s)
 	// Fresh DB: 002_embeddings seeded the row with a NULL value.
 	err = Flip(context.Background(), s.DB(),
 		testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta,
@@ -335,6 +498,10 @@ func TestFlip_ActiveUnset_Errors(t *testing.T) {
 	if got.ok {
 		t.Fatalf("active model became set on failed Flip: %+v", got)
 	}
+	if got != before {
+		t.Fatalf("SR-11.3: failed flip changed state: before=%+v after=%+v", before, got)
+	}
+	requireFlipTopicData(t, s, data)
 }
 
 // TestFlip_CanceledContext_NoPartialState covers the injected-failure
@@ -343,6 +510,7 @@ func TestFlip_ActiveUnset_Errors(t *testing.T) {
 // rolls back and neither the active model nor upgrade_state changes.
 func TestFlip_CanceledContext_NoPartialState(t *testing.T) {
 	s := openFlipStore(t)
+	data := seedFlipTopicData(t, s)
 	before := snapshotFlipState(t, s)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -357,6 +525,7 @@ func TestFlip_CanceledContext_NoPartialState(t *testing.T) {
 	if before != after {
 		t.Fatalf("state changed on canceled Flip: before=%+v after=%+v", before, after)
 	}
+	requireFlipTopicData(t, s, data)
 }
 
 // TestFlip_ClosedDB_NoPartialState covers a second failure-injection
@@ -375,6 +544,7 @@ func TestFlip_ClosedDB_NoPartialState(t *testing.T) {
 	if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgress(3, 5); err != nil {
 		t.Fatalf("seed upgrade_state: %v", err)
 	}
+	data := seedFlipTopicData(t, s)
 	before := snapshotFlipState(t, s)
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -397,6 +567,7 @@ func TestFlip_ClosedDB_NoPartialState(t *testing.T) {
 	if before != after {
 		t.Fatalf("state changed on closed-DB Flip: before=%+v after=%+v", before, after)
 	}
+	requireFlipTopicData(t, s2, data)
 }
 
 // -----------------------------------------------------------------------------
@@ -409,6 +580,8 @@ func TestFlip_ClosedDB_NoPartialState(t *testing.T) {
 // active model) are byte-identical afterwards.
 func TestDeleteSupersededVectors_RemovesExactlyTargetModel(t *testing.T) {
 	s := openFlipStore(t)
+	data := seedFlipTopicData(t, s)
+	topicBefore := snapshotFlipState(t, s).topic
 	// Two Alpha (old) rows and two Beta (new) rows, both under valid
 	// items so the store's non-embedding invariants stay intact.
 	itemA := seedItemDB(t, s.DB(), "it-a", "a")
@@ -441,6 +614,10 @@ func TestDeleteSupersededVectors_RemovesExactlyTargetModel(t *testing.T) {
 			t.Fatalf("beta row %d rewritten: before=%q after=%q",
 				i, betaBefore[i], betaAfter[i])
 		}
+	}
+	requireFlipTopicData(t, s, data)
+	if got := snapshotFlipState(t, s).topic; got != topicBefore {
+		t.Fatal("SR-2.4: cleanup changed Topic model state")
 	}
 }
 
@@ -504,6 +681,8 @@ func rowKeysByModel(t *testing.T, s *store.Store, modelID string) []string {
 // in vec0; OrphanCleanup removes them.
 func TestOrphanCleanup_RemovesEveryNonActiveModel(t *testing.T) {
 	s := openFlipStore(t)
+	data := seedFlipTopicData(t, s)
+	topicBefore := snapshotFlipState(t, s).topic
 	itemA := seedItemDB(t, s.DB(), "it-a", "a")
 	itemB := seedItemDB(t, s.DB(), "it-b", "b")
 	// Under simulated post-flip state: active = Beta, but Alpha rows
@@ -524,6 +703,10 @@ func TestOrphanCleanup_RemovesEveryNonActiveModel(t *testing.T) {
 	}
 	if got := countRowsByModel(t, s, testkit.UpgradeFakeModelIDBeta); got != 2 {
 		t.Fatalf("post-cleanup beta rows = %d, want 2", got)
+	}
+	requireFlipTopicData(t, s, data)
+	if got := snapshotFlipState(t, s).topic; got != topicBefore {
+		t.Fatal("SR-2.4: cleanup changed Topic model state")
 	}
 }
 
@@ -651,7 +834,7 @@ func (f *failingVectorDeleter) DeleteEmbeddingsByModel(ctx context.Context, mode
 // tModelGamma is a third model ID, neither the active (Alpha) model nor
 // the Beta upgrade target: an earlier abandoned upgrade's target, or a
 // config changed to a third model mid-upgrade.
-const tModelGamma = "upgrade-unit-model-gamma"
+const tModelGamma = testkit.UpgradeFakeModelIDGamma
 
 // TestCancelPendingUpgrade_ClearsStateAndDeletesNonActiveVectors pins
 // the cancellation of an upgrade whose config was reverted to the
@@ -672,6 +855,8 @@ func TestCancelPendingUpgrade_ClearsStateAndDeletesNonActiveVectors(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := openFlipStore(t) // active Alpha, upgrade_state in progress
+			data := seedFlipTopicData(t, s)
+			topicBefore := snapshotFlipState(t, s).topic
 			itemA := seedItemDB(t, s.DB(), "it-a", "a")
 			itemB := seedItemDB(t, s.DB(), "it-b", "b")
 			seedVecUnderModel(t, s, testkit.UpgradeFakeModelIDAlpha, itemA, 0)
@@ -707,9 +892,17 @@ func TestCancelPendingUpgrade_ClearsStateAndDeletesNonActiveVectors(t *testing.T
 				t.Errorf("active-model rows changed: before=%q after=%q", alphaBefore, after)
 			}
 
+			requireFlipTopicData(t, s, data)
+			if snapshotFlipState(t, s).topic != topicBefore {
+				t.Fatal("SR-2.4: cancel changed Topic model state")
+			}
 			again, err := CancelPendingUpgrade(ctx, s, state)
 			if err != nil || len(again) != 0 {
 				t.Errorf("second CancelPendingUpgrade = (%q, %v); want (none, nil)", again, err)
+			}
+			requireFlipTopicData(t, s, data)
+			if snapshotFlipState(t, s).topic != topicBefore {
+				t.Fatal("SR-2.4: repeated cancel changed Topic model state")
 			}
 		})
 	}

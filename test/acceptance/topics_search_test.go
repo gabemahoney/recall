@@ -1,6 +1,6 @@
 package acceptance
 
-// Lexical Topic search over the real binaries (Topics PRD RS-3 to RS-8,
+// Topic search over the real binaries (Topics PRD RS-3 to RS-8,
 // RS-10 part, RS-11 part, AD-1, CE-3, CE-11 part, CE-20, CE-23, SP-1 search
 // part; SRD SR-6, SR-7.1, SR-7.5, SR-11.1, SR-14.4; Epic 9): `recall topic
 // search` as a one-shot CLI child and recall_topic_search over a real `recall
@@ -29,7 +29,7 @@ package acceptance
 //     and the tier order of tier 5, the effective-mode rule included.
 //   - TestTopicSearch_EmbeddingBackendUnavailable (SR-11.1, CE-3): semantic,
 //     hybrid and the default mode get `embedding backend unavailable` with a
-//     healthy embedder configured, and the embedder is never called.
+//     recorded model during a full outage; lexical sends no embed request.
 //   - TestTopicSearch_EmbeddingByteLimit (CE-20, SR-7.5): the 8,000-byte
 //     limit for semantic and hybrid text, with the embedder up and down;
 //     lexical search is not bound by it and needs no embedder.
@@ -54,6 +54,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/gabemahoney/recall/internal/embedgate"
+	"github.com/gabemahoney/recall/internal/store"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -81,6 +85,7 @@ func tsStartModel(t *testing.T, model string, env ...string) (*testkit.MatrixDep
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	if model != "" {
 		testkit.WithConfigModel(t, d.StateDir, model)
+		testkit.WithActiveModelInDB(t, d.StateDir, model)
 	}
 	if len(env) > 0 {
 		d.SetEnv(t, env...)
@@ -402,7 +407,6 @@ func TestTopicSearch_Tables(t *testing.T) {
 			want string
 		}{
 			{"a mode that is no Topic mode", tsInMode(testkit.TopicSearchWordA, testkit.TopicModeArg(testkit.StatusQueryModeBrowse)), core.TopicModeError(testkit.StatusQueryModeBrowse).Error()},
-			{"the default mode", tsInMode(testkit.TopicSearchWordA, nil), core.TopicTextEmbedderUnavailable},
 		} {
 			out, err := testkit.RunCLITopicTable(ctx, d.CLI, row.req, bot)
 			if err != nil {
@@ -512,6 +516,8 @@ func TestTopicSearch_EmbeddingBackendUnavailable(t *testing.T) {
 	d, bot := tsStartModel(t, tei.ModelID(), config.EmbedderEnvVar+"=", config.TEIEndpointEnvVar+"="+tei.URL)
 	tg := matrixTopicTarget(d)
 	before := tsSettledEmbeds(t, ctx, tei)
+	tei.SetHealthy(false)
+	tei.SetEmbedOutage(true)
 
 	for _, row := range []struct {
 		name string
@@ -527,10 +533,16 @@ func TestTopicSearch_EmbeddingBackendUnavailable(t *testing.T) {
 			tg.refusal(t, ctx, tsIn(tsInMode(testkit.TopicSearchWordA, row.mode), testkit.TopicSearchKeyHarbor), bot, core.TopicTextEmbedderUnavailable)
 		})
 	}
-	// Lexical is served all the while.
+	// Lexical is served all the while and sends no embed request.
+	beforeLexical := tei.EmbedRequests()
 	tsRequireHits(t, "lexical", tsSearch(t, ctx, tg, tsLexical(testkit.TopicSearchWordC), bot), false, testkit.TopicSearchCases[2].Want)
-	if after := tei.EmbedRequests(); after != before {
-		t.Errorf("the embedder received %d embed request(s) during the searches; want none", after-before)
+	if after := tei.EmbedRequests(); after != beforeLexical {
+		t.Errorf("lexical sent %d embed requests", after-beforeLexical)
+	}
+	for _, entry := range tei.EmbedRequestLog()[before:] {
+		if entry.Inputs != 1 || entry.Truncate != testkit.TEITruncateFalse || entry.Status != 503 {
+			t.Errorf("outage query wire: %+v", entry)
+		}
 	}
 }
 
@@ -565,6 +577,13 @@ func TestTopicSearch_EmbeddingByteLimit(t *testing.T) {
 						want = core.TopicSearchTextTooLargeError(int64(size.Size)).Error()
 					}
 					for name, mode := range modes {
+						if !over && embedder == "embedder up" {
+							r := tsSearch(t, ctx, tg, tsInMode(size.Text, mode), bot)
+							if r.Search.NotYetSearchable == nil || len(r.Search.Results) != 0 {
+								t.Errorf("%s at bound: %+v", name, r.Search)
+							}
+							continue
+						}
 						tg.refusal(t, ctx, tsInMode(size.Text, mode), bot, want)
 						if over && !strings.Contains(want, strconv.Itoa(core.TopicEmbeddingBound)+"-byte") {
 							t.Errorf("%s: the refusal %q does not name the %d-byte limit", name, want, core.TopicEmbeddingBound)
@@ -709,5 +728,192 @@ func TestTopicSearch_MessageCorpusSeparation(t *testing.T) {
 	slices.Sort(wantValues)
 	if !slices.Equal(got, wantValues) {
 		t.Errorf("the Topic search for the marker returned %q; want the three Topic values added %q", got, wantValues)
+	}
+}
+
+// tsSemanticStart reuses the shared five-value world. Only two values have
+// vectors initially, so lexical-only members distinguish the hybrid leg.
+func tsSemanticStart(t *testing.T, recorded bool) (*testkit.MatrixDeployment, testkit.SurfaceCaller) {
+	t.Helper()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicSemanticSeeds()})
+	d.Start(t)
+	if recorded {
+		testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), func(_, value string) bool { return slices.Contains(testkit.TopicSemanticRecordedValues(), value) })
+	}
+	return d, kvBot(d)
+}
+
+func TestTopicSearch_SemanticHybridMatchesCountsAndChains(t *testing.T) {
+	t.Parallel()
+	d, bot := tsSemanticStart(t, true)
+	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for _, key := range []string{"", testkit.TopicSemanticKeyA} {
+			t.Run(mode+"/"+key, func(t *testing.T) {
+				req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+				pending := int64(3)
+				want := []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticMeaning}, {DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticNeither}}
+				if mode == core.TopicSearchModeHybrid {
+					want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth})
+					if key == "" {
+						want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond})
+					}
+				}
+				if key != "" {
+					req.Key = testkit.TopicKeyArg(key)
+					pending = 1
+				}
+				full := tsSearch(t, ctx, tg, req, bot)
+				tsRequireHits(t, mode, full, key != "", want)
+				if full.Search.NotYetSearchable == nil || *full.Search.NotYetSearchable != pending {
+					t.Fatalf("pending count: %+v; want %d", full.Search, pending)
+				}
+				if mode == core.TopicSearchModeSemantic && full.Search.Results[0].Value != testkit.TopicSemanticMeaning {
+					t.Fatal("semantic-only match must rank nearest")
+				}
+				for i := 1; i < len(full.Search.Results); i++ {
+					if full.Search.Results[i].Score > full.Search.Results[i-1].Score {
+						t.Fatal("scores rise down the page")
+					}
+				}
+				if again := tsSearch(t, ctx, tg, req, bot); string(again.Output) != string(full.Output) {
+					t.Fatal("repeat changed order or scores")
+				}
+				// Both directions hand off the same cursor to the other surface. Compare
+				// every full page, including exact score bits, count and next cursor.
+				req.K = testkit.TopicKArg(1)
+				var firstChain []testkit.TopicResult
+				for _, surfaces := range [][]string{{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}, {testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI}} {
+					pages := d.TopicPages(t, ctx, req, bot, 0, surfaces...)
+					var rows []core.TopicSearchRow
+					for i, page := range pages {
+						if page.Search.NotYetSearchable == nil || *page.Search.NotYetSearchable != pending {
+							t.Fatalf("page %d lost count", i)
+						}
+						rows = append(rows, page.Search.Results...)
+						if firstChain != nil && !bytes.Equal(bytes.TrimSuffix(page.Output, []byte("\n")), bytes.TrimSuffix(firstChain[i].Output, []byte("\n"))) {
+							t.Fatalf("cross-surface page %d differs", i)
+						}
+					}
+					if !slices.Equal(rows, full.Search.Results) {
+						t.Fatal("chain repeated, skipped or changed scores")
+					}
+					firstChain = pages
+				}
+				table, err := testkit.RunCLITopicTable(ctx, d.CLI, req, bot)
+				if err != nil || table.ExitCode != 0 || !strings.Contains(table.Stdout, fmt.Sprintf("--- not yet searchable: %d\n\n--- ", pending)) {
+					t.Fatalf("table count: %+v %v", table, err)
+				}
+			})
+		}
+	}
+	// A complete recording reports explicit zero, rather than omitting the field.
+	testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), func(_, value string) bool { return !slices.Contains(testkit.TopicSemanticRecordedValues(), value) })
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		page := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), bot)
+		if page.Search.NotYetSearchable == nil || *page.Search.NotYetSearchable != 0 {
+			t.Fatalf("fully seeded: %+v", page.Search)
+		}
+	}
+}
+
+func TestTopicSearch_InterimWithoutVectorsAndNoCurrentModel(t *testing.T) {
+	t.Parallel()
+	d, bot := tsSemanticStart(t, false)
+	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	semantic := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, nil), bot)
+	if len(semantic.Search.Results) != 0 || semantic.Search.NotYetSearchable == nil || *semantic.Search.NotYetSearchable != 5 {
+		t.Fatalf("default interim page: %+v", semantic.Search)
+	}
+	hybrid := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeHybrid)), bot)
+	tsRequireHits(t, "hybrid any-word interim", hybrid, false, []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth}, {DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, {DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond}})
+	if hybrid.Search.NotYetSearchable == nil || *hybrid.Search.NotYetSearchable != 5 {
+		t.Fatal("interim hybrid count")
+	}
+	fresh := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	for _, mode := range []*string{nil, testkit.TopicModeArg(core.TopicSearchModeHybrid)} {
+		matrixTopicTarget(fresh).refusal(t, ctx, tsInMode(testkit.TopicSemanticQuery, mode), kvBot(fresh), core.TopicTextEmbedderUnavailable)
+	}
+}
+
+func TestTopicSearch_QueryWireAndWholeInputRefusalOutsideGate(t *testing.T) {
+	t.Parallel()
+	tei := testkit.StartFakeTEIServer(t)
+	gate := filepath.Join(t.TempDir(), embedgate.EnvLog)
+	d, bot := tsStartModel(t, tei.ModelID(), config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL, embedgate.EnvLog+"="+gate)
+	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	before := tsSettledEmbeds(t, ctx, tei)
+	readGate := func() []byte {
+		b, err := os.ReadFile(gate)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return b
+	}
+	gateBefore := readGate()
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for _, surface := range pgSurfaces {
+			req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+			n := len(tei.EmbedRequestLog())
+			r := d.TopicOn(t, ctx, surface, req, bot)
+			if r.Rejected() || r.Search == nil {
+				t.Fatalf("%s/%s: %s; model=%q wire=%+v", surface, mode, r.ErrorText, testkit.TopicCurrentModel(t, d.StateDir), tei.EmbedRequestLog())
+			}
+			log := tei.EmbedRequestLog()
+			queries, probes := 0, 0
+			for _, entry := range log[n:] {
+				if entry.Inputs != 1 {
+					t.Fatalf("query/probe was batched: %+v", entry)
+				}
+				if entry.Truncate == testkit.TEITruncateFalse {
+					queries++
+				} else if entry.Truncate == testkit.TEITruncateAbsent {
+					probes++
+				} else {
+					t.Fatalf("truncation permitted: %+v", entry)
+				}
+			}
+			wantProbes := 0
+			if surface == testkit.StatusSurfaceMCP {
+				wantProbes = 1
+			}
+			if queries != 1 || probes != wantProbes {
+				t.Fatalf("%s/%s query wire: %+v", surface, mode, log[n:])
+			}
+		}
+	}
+	tsSearch(t, ctx, tg, tsLexical(testkit.TopicSearchWordA), bot)
+	if tei.EmbedRequests() != before+6 {
+		t.Fatal("lexical embedded or a query embedded more than once")
+	}
+	if !bytes.Equal(gateBefore, readGate()) {
+		t.Fatal("interactive Topic search admitted background gate work")
+	}
+	tei.SetInputLimit(len(testkit.TopicSemanticQuery) - 1)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+		tg.refusal(t, ctx, req, bot, testkit.TopicSemanticWantQueryTooLong)
+		tg.refusal(t, ctx, tsIn(req, ""), bot, core.ErrTopicKeyEmpty.Error())
+	}
+}
+
+// tsRecordModel prepares a one-shot-only fixture. Production CLI calls never
+// reconcile; served fixtures let startup record the model instead.
+func tsRecordModel(t *testing.T, d *testkit.MatrixDeployment) {
+	t.Helper()
+	e := testkit.TopicSemanticEmbedder(t)
+	p, err := e.Probe(topicStepCtx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	testkit.RecordTopicTx(t, s)
+	if err := s.RecordTopicModelAtNormalStart(topicStepCtx(t), p.ModelID); err != nil {
+		t.Fatal(err)
 	}
 }

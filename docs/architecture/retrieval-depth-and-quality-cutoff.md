@@ -1,5 +1,7 @@
 # Retrieval depth and quality cutoffs: why ranked search stops at 101 candidates, and where to draw the line instead
 
+Scope: message search; Topic leg depth, fusion and exact boundary ties are in [topics.md §25](topics.md#25-internal-semantic-and-hybrid-search).
+
 **Status: research analysis, 2026-09-20.** Written in response to the product
 owner's question about `retrievalLimit := maxTotal + 1`
 (internal/core/pagination_engine.go QueryPage): *"for ranked search the system never

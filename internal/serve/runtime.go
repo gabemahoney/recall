@@ -61,9 +61,14 @@ package serve
 // before startup routing: it opens the store and builds the runtime. It
 // cannot start the Topic background work, because the routing decision,
 // and so the upgrade hold, is not known yet. StartTopicBackground is
-// phase two and runs after routing, with the decision, so the hold is
-// known before the Topic clean-up worker starts. Close stops the workers
-// in reverse start order, before the store closes.
+// phase two and runs after routing: it sets the upgrade hold, then
+// synchronously reconciles the Topic model using the configured incoming
+// model for upgrade/resume and the durable active model otherwise, when an
+// embedder resolved. Without an embedder reconciliation reads and writes
+// nothing. A reconciliation error fails startup before the Topic
+// clean-up worker or its expired-lease sweep starts. See
+// docs/architecture/topics.md, "The current Topic model". Close stops the
+// workers in reverse start order, before the store closes.
 
 import (
 	"context"
@@ -166,10 +171,15 @@ type Runtime struct {
 	TopicsConfig config.TopicsConfig
 
 	// TopicDatabaseProbe is the database probe of the availability probes
-	// serve built, and only that probe: the one signal a Topic call
-	// consults (SR-7.2, SR-7.5). cmd/recall/serve.go sets it with
+	// serve built: every Topic call consults it (SR-7.2, SR-7.5).
+	// cmd/recall/serve.go sets it with
 	// Availability. Nil means no probe.
 	TopicDatabaseProbe core.TopicDatabaseProbe
+
+	// TopicEmbedderProbe is only the embedder probe of those same probes.
+	// Semantic and hybrid Topic searches consult it after validation; every
+	// other Topic operation ignores it. Nil means no separate probe.
+	TopicEmbedderProbe core.TopicEmbedderProbe
 
 	// ingestSink is the canonical core-side ingest sink, built by
 	// SetSinkAvailability, which also binds its ingest-refusal gate
@@ -337,8 +347,12 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 //     inside the engine's goroutine, after this call, so the hold comes from
 //     the decision and not from that row). It stays set until
 //     ReleaseTopicUpgradeHold.
-//  2. (Reserved: the start-up reconciliation of Epics 15a and 15c runs
-//     here, after the hold is set and before any clean-up batch.)
+//  2. Topic model reconciliation runs synchronously, when an embedder is
+//     resolved, using the configured incoming model for upgrade/resume and
+//     the durable active model otherwise, after a cancel's upgrade-row clear
+//     has committed. Its write commits before this method returns, before
+//     serve launches upgrade.Run and before any Topic worker or sweep starts.
+//     An error fails the start. Without an embedder it reads and writes nothing.
 //  3. The clean-up worker (worker.TopicCleanup) starts: its expired-lease
 //     sweep runs at once and every third of the lease period, never held;
 //     its clean-up batches wait while the hold is set (and for the
@@ -352,7 +366,21 @@ func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.De
 	}
 	rt.topicUpgradeHold.Store(decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade)
 
-	// Step 2 (Epics 15a and 15c) goes here.
+	var activeModel string
+	if rt.Embedder != nil {
+		var ok bool
+		var err error
+		activeModel, ok, err = rt.Store.GetActiveModelID(ctx)
+		if err != nil {
+			return fmt.Errorf("serve.Runtime.StartTopicBackground: reconcile Topic model: read active model: %w", err)
+		}
+		if !ok {
+			return errors.New("serve.Runtime.StartTopicBackground: reconcile Topic model: active model is unset")
+		}
+	}
+	if err := worker.ReconcileTopicModel(ctx, rt.Store, decision, activeModel, rt.Embedder); err != nil {
+		return fmt.Errorf("serve.Runtime.StartTopicBackground: reconcile Topic model: %w", err)
+	}
 
 	w, err := worker.NewTopicCleanup(worker.TopicCleanupOptions{
 		Store:       rt.Store,

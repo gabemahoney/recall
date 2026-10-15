@@ -607,3 +607,30 @@ func TopicIsolationBotAMergeScript() []TopicIsolationStep {
 		{Name: "merged owner status", Op: TopicIsolationStatusOwner, WantTopicsStatus: &status},
 	}...)
 }
+
+// TopicIsolationEmbeddingSearchSteps extends the settled isolation transcript
+// with the armed default mode, scoped semantic reads and hybrid chains. Its
+// owner populations come from TopicSemanticSeeds; each page is compared whole.
+func TopicIsolationEmbeddingSearchSteps() []TopicIsolationStep {
+	var steps []TopicIsolationStep
+	for _, mode := range []string{"", core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for _, key := range []string{"", TopicSemanticKeyA} {
+			steps = append(steps, TopicIsolationStep{Name: "embedding search " + mode + " " + key, Op: TopicIsolationSearchChain, Text: TopicSemanticQuery, Mode: mode, Key: key, K: 1})
+		}
+	}
+	return steps
+}
+
+// TopicIsolationBotAModelRecordedScript is the same mutation/status script
+// for a deployment with a current Topic model and no vectors yet. The default
+// semantic step answers an empty page; the older no-model script still refuses.
+func TopicIsolationBotAModelRecordedScript() []TopicIsolationStep {
+	steps := TopicIsolationBotAMergeScript()
+	for i := range steps {
+		if steps[i].WantRefusal == core.ErrTopicEmbedderUnavailable {
+			steps[i].WantRefusal = nil
+			steps[i].WantPages = 1
+		}
+	}
+	return steps
+}

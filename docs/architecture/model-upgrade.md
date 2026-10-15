@@ -13,6 +13,11 @@ what connector ingest does during the window is in
 [ingester.md §2](ingester.md#2-the-upgrade-window). None of that is repeated
 here.
 
+The query and vector-write rules below concern messages; Topic model reads
+and search are in [topics.md §10](topics.md#10-storage-and-isolation) and
+[§25](topics.md#25-internal-semantic-and-hybrid-search). The flip's conditional
+Topic state write is described in §5 below.
+
 | File | Owns |
 |------|------|
 | `internal/startup/modelcheck.go` | `DecideStartup`: the routing decision |
@@ -33,10 +38,11 @@ here.
 
 ## 1. Durable state
 
-Three pieces of database state drive everything below.
+The message engine uses three pieces of database state. The flip also writes
+the Topic bookkeeping singleton (§5).
 
 - **The active model**: the `active_embedding_model_id` row of
-  `service_metadata`. Every query's KNN filter scores only vectors under it
+  `service_metadata`. Every message query's KNN filter scores only vectors under it
   (`store.KNNSearch` is the single construction site), and the ordinary
   vector writes (`WriteEmbedding`, and `WriteChunk` for a new chunk) refuse
   any other model. Exactly two
@@ -112,13 +118,24 @@ live only in `upgrade_schema.go`; nothing else spells them.
 ## 2. Startup routing
 
 `DecideStartup` runs in serve after `model_config.yaml` has been accepted and
-its model probed (a refusal there exits before the database is touched; see
+the model probe has either confirmed it or given an indeterminate result
+(a refusal there exits before the database is touched; see
 [Configuration refusal cases](../operator/upgrade-and-availability.md#configuration-refusal-cases)),
 after the store is open and the deployment resolved, and before the
 connector scheduler and the MCP host start. Its inputs are the
 configured model ID, the recorded active model and the `upgrade_state` row.
 
-Routing does not hold back the runtime's background workers.
+A backend that cannot be reached, or no resolved embedder client, gives an
+indeterminate probe (`config.ErrProbeUnreachable`); it supplies no model or
+dimension verdict. A valid explicit config is still mandatory. Serve can
+route normal, first-run and cancel starts into the runtime's degraded path;
+first-run initialization uses the declared model, with no invented fallback.
+If resolution and config validation both fail, the original resolver error
+and its priority are preserved. A reachable backend's definitive model or
+dimension mismatch refuses startup. Upgrade and resume stop before the host starts when
+no embedder resolves, because the engine cannot run without one.
+
+Routing does not hold back the runtime's message background workers.
 `serve.OpenRuntime`, which opens the store, also starts them (embed, chunk,
 summary, edit-propagate and delete-propagate, each when its dependencies
 resolve), so they are running before `DecideStartup` and keep running on
@@ -130,9 +147,19 @@ workers, which write ordinary vectors (`WriteEmbedding` for an item,
 nothing until the flip or a cancel removes it
 ([Ordinary vector writes during the window](#ordinary-vector-writes-during-the-window)).
 
+Topic background work starts separately, after routing, through
+`Runtime.StartTopicBackground`: it reconciles the durable Topic model before
+starting clean-up and the expired-lease sweep. A reconciliation failure is
+fatal before the host starts; without a resolved embedder it performs no
+reconciliation. On upgrade and resume it records the incoming model before
+`upgrade.Run` is launched; the engine never waits for that write. Other routes
+reconcile against the durable active model, after a cancel's clear commits.
+The record's rules are in
+[topics.md, The current Topic model](topics.md#the-current-topic-model).
+
 | `upgrade_state` row | Recorded active model | Route (`startup.Kind…`) | Reason |
 |---------------------|-----------------------|-------------------------|--------|
-| In progress | Set and equal to the configured model | `KindCancelUpgrade` | The operator reverted the config mid-upgrade. Only the flip changes the active model, so the active model never changed; resuming could never finish, because the engine cannot re-embed under, or flip to, the model that is already active. Applies whatever target the row recorded. |
+| In progress | Set and equal to the configured model | `KindCancelUpgrade` | The operator reverted the config mid-upgrade. Cancel abandons the pending target and continues serving on the active model, which only the flip can change. Applies whatever target the row recorded. |
 | In progress | Anything else (differs from the configured model, or unset) | `KindResumeUpgrade` | An interrupted upgrade owns the routing. The engine, not the router, decides whether the saved progress is reusable: it resumes toward the recorded target and restarts from 0 when the config names a third model (§4). |
 | Absent | Unset | `KindFirstRunInit` | Nothing has ever been embedded. `DecideStartup` records the configured model as the active one. This is initialization, not an upgrade: no upgrade state is written. |
 | Absent | Equal to the configured model | `KindNormalStartup` | Config and database agree. |
@@ -166,7 +193,7 @@ Rules of the decision:
 | Normal | `upgrade.OrphanCleanup` (§6) | — | Orphan cleanup failure |
 | First-run init | Nothing further | — | — |
 | Cancel | `upgrade.CancelPendingUpgrade` (§5), then a log line built by `cancelledUpgradeSummary` | A cancel error that does not wrap `ErrAbandonedVectorsNotDeleted`: the row is still set, and the next start routes back here | An error wrapping `ErrAbandonedVectorsNotDeleted`: the cancellation took effect, and the next start's orphan cleanup deletes the leftovers |
-| Upgrade, resume | Launch `upgrade.Run` in a goroutine, concurrently with the host | No embedder resolved (a wiring gap; the config probe already passed) | — |
+| Upgrade, resume | Launch `upgrade.Run` in a goroutine, concurrently with the host | No embedder resolved: a valid config alone cannot run the engine | — |
 | Unrecognized kind | — | Always | — |
 
 A `DecideStartup` error is fatal before any route is taken. Every fatal exit
@@ -231,7 +258,7 @@ configured model as `NewModelID`. Its stages run in this order:
 | 2. Re-embed | `ReEmbed` over the entries after the resume position, counting `done` up to `total` | Vector batches, then `SetInProgressAt(NewModelID, done, total, key)` per batch |
 | 2b. Coverage check | `CoverMissing`: re-embeds every entry of the pass that has no vector under `NewModelID` | Vector batches only; no progress |
 | 3. Pause seam | Blocks while `RECALL_UPGRADE_PAUSE_BEFORE_FLIP` names a file that does not exist yet (acceptance tests only; unset in production) | None |
-| 4. Flip | `Flip(OldModelID, NewModelID)`: one transaction (§5) | Active model and row |
+| 4. Flip | `Flip(OldModelID, NewModelID)`: one transaction (§5) | Active model, upgrade row and conditional Topic phase start |
 | 5. Superseded deletion | `DeleteSupersededVectors(OldModelID)` | Vector deletes |
 
 ### The precondition
@@ -557,17 +584,28 @@ therefore lands while the row is in progress:
 
 ### The flip
 
-`Flip` is one transaction over two real tables (decision D2 in the code
+`Flip` is one transaction over three real tables (decision D2 in the code
 comments):
 
 1. Read the active model. An absent or empty row is an error (a startup
    ordering bug).
-2. If the active model already equals the target: delete the row, commit, and
-   return `ErrNothingToFlip` (wrapped).
+2. If the active model already equals the target: delete the upgrade row,
+   conditionally start the Topic phase as below, commit, and return
+   `ErrNothingToFlip` (wrapped).
 3. If the active model is not the expected old model: roll back with an error
    (routing chose the wrong direction).
-4. Otherwise set the active model to the target and delete the row, then
-   commit.
+4. Otherwise set the active model to the target, delete the upgrade row and
+   conditionally start the Topic phase, then commit.
+
+The conditional write changes `topic_embedding_state` only when it records
+`message_upgrade` for the target: set `topic_reembed` and increment the phase
+number, preserving every other field. A nonmatching record is untouched; a
+storage failure aborts the whole transaction, leaving active model, upgrade
+row and Topic state unchanged. This is the engine's only Topic-table write.
+It waits for no Topic work, owner lease or batch spacing and changes no Topic
+value, index or vector. The transaction belongs to the message path and emits
+no Topic transaction record; the shared bookkeeping rules are in
+[The current Topic model](topics.md#the-current-topic-model).
 
 The vec0 table is neither read nor written inside it, because vec0 writes are
 not relied on for transactional atomicity. The old model's vectors are
@@ -580,7 +618,10 @@ already reached never reads as a wrong direction.
 ### Nothing to flip
 
 `ErrNothingToFlip` means the upgrade is finished: the row is already cleared
-and committed, and the active model is untouched. `Run` treats it as success.
+and committed, including any matching Topic phase start, and the active model
+is untouched. `Run` treats it as success. It is defensive: a real config
+rollback routes to cancel. A restart after a committed flip routes to normal,
+where Topic reconciliation handles any outstanding phase start.
 It must not run `DeleteSupersededVectors`, because the "old" model it would
 delete may be the active one. It runs `OrphanCleanup` instead, which deletes
 only non-active vectors; a failure there is logged, not returned.
@@ -648,7 +689,7 @@ upgrade.)
 | Crash or halt point | Durable state left | Next start routes | Outcome |
 |-------------|--------------------|-------------------|---------|
 | First-run init, after the active-model write | Active model set, no row | Normal | Nothing else to do |
-| Upgrade route, before the entry commits | No row; nothing written | Upgrade | Starts the upgrade afresh |
+| Upgrade route, before the entry commits | No upgrade row; Topic start record may already be committed | Upgrade | Starts the message upgrade afresh; Topic reconciliation keeps a matching start record |
 | After stage 0's progress reset, before the entry | Row in progress, `done = 0`, no key, abandoned target | Resume | Fresh entry toward the configured model; the abandoned vectors are deleted as foreign |
 | Entry, between its first row write and the rewrite (the second snapshot changed `done` or `total`) | Row with the new target, the first snapshot's `done` and `total`, and on a keyed resume the saved key | Resume | The entry snapshots and counts again, with the gate already up, and the row takes that `done` and `total` |
 | After the entry, before foreign deletion | Row with the new target | Resume | Stage 0 finds the same foreign vectors; stage 1b deletes them |
@@ -658,8 +699,8 @@ upgrade.)
 | Re-embed complete, before the coverage check | `done = total`, key at the pass's last entry | Resume | Resumes after the saved key: nothing to re-embed but entries created since the previous entry; runs the coverage check; flips |
 | During the coverage check, by crash or `HaltError` | Row as the re-embed left it; the check's committed batches written | Resume | As after a completed re-embed; the check re-embeds only what is still missing. A halt also exits this process non-zero |
 | Coverage check complete, before the flip commits | Row as the re-embed left it; every surviving entry of the pass has a `NewModelID` vector | Resume | As after a completed re-embed; the check finds nothing missing unless an item was edited since; flips |
-| After the flip commits, before superseded deletion | New active model, no row, old vectors | Normal | Orphan cleanup deletes the old vectors |
-| Nothing to flip, after the clear commits | No row | Normal | Orphan cleanup |
+| After the flip commits, before superseded deletion | New active model, no row, old message vectors; matching Topic record in `topic_reembed` | Normal | Orphan cleanup deletes the old message vectors; Topic reconciliation retains the phase |
+| Nothing to flip, after the clear commits | No upgrade row; matching Topic record in `topic_reembed` | Normal | Orphan cleanup; Topic reconciliation retains the phase |
 | Cancel, before the clear commits | Row still set | Cancel | Cancels again |
 | Cancel, after the clear, before or during vector deletion | No row, non-active vectors | Normal | Orphan cleanup deletes them |
 
@@ -689,7 +730,8 @@ ordinary vector writes or the embed and chunk workers must preserve these:
 1. **Only first-run initialization and the flip set the active model.** No
    worker, write path or other step sets it.
 2. **The flip is one real-table transaction.** It sets the active model and
-   deletes the `upgrade_state` row together, and never reads or writes vec0.
+   deletes the `upgrade_state` row and conditionally starts the Topic phase
+   together, and never reads or writes vec0.
    Vector deletion is a separate, idempotent step after it commits.
 3. **Vectors are written before progress is saved.** `done` and the resume
    key advance only after the batch's vector transaction committed, so
@@ -768,12 +810,25 @@ ordinary vector writes or the embed and chunk workers must preserve these:
 ## 9. How it is verified
 
 - Routing: `internal/startup/modelcheck_test.go`.
+- Indeterminate probes, resolver/config error priority, reachable-backend
+  refusals and no-embedder normal/first-run/cancel versus upgrade/resume:
+  `cmd/recall/serve_startup_failure_test.go`; running-binary Topic operation
+  coverage and no Topic reconciliation: `test/acceptance/topics_embedding_test.go`.
 - Serve's cancel route and its log line: `cmd/recall/serve_cancel_upgrade_test.go`.
 - The engine, entry, enumerator, re-embed, coverage check and flip,
   including the precondition, the keyed resume after deletes and edits below
   the saved progress, a row with no key, rows committed just before the
   gate, third-model handling, nothing to flip and cancel:
   `internal/upgrade/*_test.go`.
+- Topic model reconciliation, resume and superseding paths, and state-only
+  writes: `internal/worker/topic_embed_test.go`; immediate runtime startup
+  ordering: `internal/serve/runtime_topic_model_test.go`. The flip's matching
+  and nonmatching Topic records, and failures after its Topic update in both
+  flip branches, are covered in `internal/upgrade/flip_test.go`.
+- Real-HTTP startup across Topic counts and owner schemas, plus steady
+  restart and model/data preservation: `cmd/recall/serve_startup_scale_test.go`.
+  See the [test writing guide](../guides/test-writing-guide.md#startup-schema-scaling)
+  for the comparative timing contract and opt-in diagnostics.
 - An entry edited or deleted between its read and its batch's write:
   `internal/store/vec_test.go` and the re-embed, coverage and engine tests
   in `internal/upgrade/`.

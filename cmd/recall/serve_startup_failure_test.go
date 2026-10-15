@@ -1,6 +1,6 @@
 package main
 
-// Startup of the resident `recall serve`, in three scopes:
+// Startup of the resident `recall serve`, in four scopes:
 //
 //   - Teardown when startup fails after the runtime has started its
 //     background workers (b.pea): the first part of this file.
@@ -11,6 +11,9 @@ package main
 //     no line about the removed Socket Mode tail or its slackdump
 //     cold-start backfill, whatever legacy variables the environment
 //     holds: the last part.
+//   - An unresolved embedder preserves the original resolver refusal when
+//     model config is invalid, refuses upgrades/resumes, and permits
+//     cancelling a reverted upgrade with valid declared model config.
 //
 // # Teardown after the runtime is up
 //
@@ -143,11 +146,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/serve"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -696,6 +701,108 @@ func TestServeStartup_DeploymentConfigGateRunsBeforeTopicsGate(t *testing.T) {
 	}
 	if diffs := before.Diff(testkit.SnapshotDir(t, stateDir)); len(diffs) > 0 {
 		t.Errorf("a refused serve wrote under the state directory:\n  %s", strings.Join(diffs, "\n  "))
+	}
+}
+
+// Serial: isolate and the missing concept-table fixture use t.Setenv.
+// No valid declared model means the original resolver refusal still wins
+// and serve never opens or changes the state directory.
+func TestServeStartup_UnresolvedEmbedderKeepsConfigRefusalPriority(t *testing.T) {
+	isolate(t)
+	t.Setenv(config.FakeConceptTablePathEnvVar, "")
+	_, resolveErr := resolveEmbedder()
+	if resolveErr == nil {
+		t.Fatal("premise: fake embedder resolved without a concept table")
+	}
+	for _, tc := range []struct {
+		name      string
+		configure func(testing.TB, string)
+	}{
+		{"missing model config", testkit.WithMissingConfig},
+		{"invalid model config", testkit.WithUnparsableConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.configure(t, dir)
+			before := testkit.SnapshotDir(t, dir)
+			got := runServeTopicsGate(t, dir)
+			want := "recall: resolve embedder for model_config probe: " + resolveErr.Error() + "\n"
+			if got.code != 1 || got.stdout != "" || got.stderr != want {
+				t.Fatalf("serve = (%d, %q, %q); want (1, empty, %q)", got.code, got.stdout, got.stderr, want)
+			}
+			if diff := before.Diff(testkit.SnapshotDir(t, dir)); len(diff) != 0 {
+				t.Fatalf("refused startup changed state: %v", diff)
+			}
+		})
+	}
+}
+
+// Serial: isolate and the missing concept-table fixture use t.Setenv.
+// Valid config permits degradation, but an upgrade/resume still requires
+// an embedder. Reverting to the active model may cancel and reach the host.
+func TestServeStartup_UnresolvedEmbedderUpgradeRoutes(t *testing.T) {
+	isolate(t)
+	t.Setenv(config.FakeConceptTablePathEnvVar, "")
+	for _, tc := range []struct {
+		name    string
+		pending bool
+		cancel  bool
+	}{
+		{name: "new upgrade"},
+		{name: "resume upgrade", pending: true},
+		{name: "cancel reverted upgrade", pending: true, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const active = testkit.UpgradeFakeModelIDAlpha
+			const target = testkit.UpgradeFakeModelIDBeta
+			declared := target
+			if tc.cancel {
+				declared = active
+			}
+			testkit.WithConfigModel(t, dir, declared)
+			testkit.WithActiveModelInDB(t, dir, active)
+			s, err := store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.pending {
+				testkit.SeedUpgradeStateFor(t, s.DB(), target, 0, 0)
+			}
+			before := testkit.ReadUpgradeStateRow(t, s.DB())
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got := runServeTopicsGate(t, dir)
+			if got.code != 1 || got.stdout != "" {
+				t.Fatalf("serve = (%d, %q); want startup refusal", got.code, got.stdout)
+			}
+			if tc.cancel {
+				if !strings.Contains(got.stderr, "cancelled pending upgrade") || !testkit.ServePortLost(testkit.ErrProcessExited, got.stderr, got.port) {
+					t.Fatalf("cancel without an embedder did not reach host bind: %s", got.stderr)
+				}
+			} else if !strings.Contains(got.stderr, "upgrade required but no embedder resolved") {
+				t.Fatalf("upgrade did not retain its missing-embedder refusal: %s", got.stderr)
+			}
+			s, err = store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if id, ok := testkit.ReadActiveModelIDFromDB(t, s); !ok || id != active {
+				t.Fatalf("startup changed active model to (%q, %v)", id, ok)
+			}
+			want := before
+			if tc.cancel {
+				want = availability.UpgradeStateRow{}
+			}
+			if row := testkit.ReadUpgradeStateRow(t, s.DB()); row != want {
+				t.Fatalf("durable upgrade state = %+v; want %+v", row, want)
+			}
+			if model := testkit.TopicCurrentModel(t, dir); model != "" {
+				t.Fatalf("startup without an embedder reconciled Topic model %q", model)
+			}
+		})
 	}
 }
 

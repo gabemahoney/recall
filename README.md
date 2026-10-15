@@ -206,6 +206,9 @@ at about 7 GB beside the chunker's 6 GB, while at 8192 it peaks at about
 20 GB and runs out of memory. It peaks at warm-up and on every input of
 that many tokens or more;
 [§5](docs/operator/setup.md#5-chunking-sidecar-chunker) compares the modes.
+That shared-mode limit is below the
+[Topic query deployment rule](docs/operator/setup.md#topic-query-deployment-rule);
+Topic queries exceeding it are refused whole.
 
 ### 6. Write `model_config.yaml`
 
@@ -466,7 +469,10 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   read its Topic usage and limits; `recall topic get` and `list` (and the
   `recall_topic_get` and `recall_topic_list` tools) read its Topics back,
   `recall topic search` (and the `recall_topic_search` tool) finds its values
-  by words (pass `--mode lexical`), `recall topic alias-add` and
+  by meaning by default, by words with `--mode lexical`, or by both with
+  `--mode hybrid`. Semantic and hybrid pages count values without a current
+  Topic model vector as `not_yet_searchable`; stored values remain pending
+  without automatic value embedding. `recall topic alias-add` and
   `recall topic alias-remove` (and the `recall_topic_alias_add` and
   `recall_topic_alias_remove` tools) give a Topic more keys or take them away,
   `recall topic merge` (and `recall_topic_merge`) combines two Topics while

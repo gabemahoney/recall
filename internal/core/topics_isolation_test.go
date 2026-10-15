@@ -39,6 +39,10 @@ package core_test
 // clean-up passes (no loop runs in process) and polls
 // testkit.WaitTopicCleanupDone, so it reads the settled state.
 //
+// The embedding transcript uses TopicIsolationEmbeddingSearchSteps, seeded
+// vectors and a settled staged add; it compares default/semantic/hybrid pages
+// in both forms, including exact scores, nonzero counts and cursor bytes.
+//
 // Not here: the per-operation behaviour of add and usage
 // (topics_ops_test.go) and the store's own owner scoping (internal/store).
 
@@ -569,6 +573,80 @@ func TestTopicsIsolation_MergeResponsesIgnoreOtherOwners(t *testing.T) {
 			with := run(t, true)
 			if !slices.Equal(with, without) {
 				t.Fatalf("merge isolation transcripts differ: %s", isoFirstDiffTIS(with, without))
+			}
+		})
+	}
+}
+
+// The same settled script now answers the default mode and adds semantic
+// and hybrid chains. Entire JSON pages, including scores/counts/cursors, must
+// survive another owner's identical keys and vectors byte for byte.
+func TestTopicsIsolation_EmbeddingResponsesIgnoreOtherOwners(t *testing.T) {
+	for _, form := range searchFormsTQ {
+		t.Run(form.name, func(t *testing.T) {
+			run := func(withOther bool) []string {
+				t.Helper()
+				e, embed := semanticEnvTQ(t)
+				if withOther {
+					e.seedTQ(t, e.other, testkit.TopicSemanticSeeds())
+					testkit.SeedTopicVectors(t, e.fx.h.Store, e.other, embed.Embedder, nil)
+				}
+				// Include a real staged write and complete its physical work
+				// before comparing ranked pages, as the shared isolation runner.
+				for _, owner := range []string{e.owner} {
+					pause := testkit.SetTopicPause(t)
+					values := testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
+					call := e.startTS(context.Background(), owner, testkit.TopicStoreKeys[0].Written, values)
+					existing := 0
+					for _, seed := range testkit.TopicSemanticSeeds() {
+						existing += len(seed.Values)
+					}
+					e.waitHeldTS(t, owner, int64(len(values)+existing))
+					testkit.ReleaseTopicPause(t, pause)
+					call.wait(t, "isolation staged publish")
+					if call.err != nil {
+						t.Fatal(call.err)
+					}
+				}
+				isoCleanUpTIS(t, e.fx, "embedding isolation")
+				var transcript []string
+				for _, step := range testkit.TopicIsolationEmbeddingSearchSteps() {
+					mode, key := step.Mode, step.Key
+					req := reqTQ(e.owner, step.Text, pagingTQ(step.K, core.DefaultMaxTotal))
+					if mode == "" {
+						req.Mode, req.ModeSupplied = "", false
+					} else {
+						modeTQ(mode)(&req)
+					}
+					if key != "" {
+						inTopicTQ(key)(&req)
+					}
+					var all []core.TopicSearchRow
+					for {
+						p := semanticRunTQ(t, e, form, embed, req)
+						if p.NotYetSearchable == nil || *p.NotYetSearchable == 0 {
+							t.Fatal("nonzero isolation count missing")
+						}
+						b, err := json.Marshal(p)
+						if err != nil {
+							t.Fatal(err)
+						}
+						transcript = append(transcript, string(b))
+						all = append(all, p.Results...)
+						if p.Cursor == "" {
+							break
+						}
+						req = cursorReqTQ(e.owner, p.Cursor)
+					}
+					if len(all) == 0 {
+						t.Fatal("isolation search was vacuous")
+					}
+				}
+				return transcript
+			}
+			without, with := run(false), run(true)
+			if !slices.Equal(without, with) {
+				t.Fatalf("embedding transcripts differ with another owner's identical vectors:\nwithout %v\nwith %v", without, with)
 			}
 		})
 	}

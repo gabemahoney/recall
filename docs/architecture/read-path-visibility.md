@@ -1314,9 +1314,9 @@ they take no decision and read through the unrestricted zero value:
   `...StateDir` form), whose own work touches only poster records and Topic
   tables, never messages. Their shared logging step writes `query_log` and
   `topic_query_log` after the outcome ([topics.md §24](topics.md#24-query-logging)).
-  Topic search runs its own lexical read over the owner's
-  Topic indexes, not the message lexical path, so none of this document's
-  lexical-path rules apply to it. Topics are scoped by owner, not by message
+  Topic search has its own lexical indexes and semantic/hybrid path on both surfaces
+  ([topics.md §25](topics.md#25-internal-semantic-and-hybrid-search)); this document's message-leg rules do not apply.
+  Topics are scoped by owner, not by message
   visibility, and Topic calls never pass this gate
   ([topics.md](topics.md)).
 

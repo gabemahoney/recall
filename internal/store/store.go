@@ -8,9 +8,10 @@
 //
 // We use github.com/ncruces/go-sqlite3 (pure-Go, WebAssembly-hosted
 // SQLite via wazero) paired with the /ncruces variant of
-// github.com/asg017/sqlite-vec-go-bindings. The bindings embed a
-// SQLite WASM build that already includes both the sqlite-vec extension
-// and FTS5, so extension loading is compile-time rather than a runtime
+// github.com/asg017/sqlite-vec-go-bindings. internal/sqlitewasm rebuilds
+// that same SQLite WASM bundle with a source fix for repeated hash-table
+// rebuilding during schema initialization. It includes sqlite-vec and
+// FTS5, so extension loading is compile-time rather than a runtime
 // dlopen — an outright win on a pod that must remain buildable without
 // cgo (recall ships as a static binary and gcc-free CI is a soft goal).
 //
@@ -43,12 +44,10 @@ import (
 	// and provides the WASM host wired to wazero.
 	_ "github.com/ncruces/go-sqlite3/driver"
 
-	// The blank import wires the sqlite-vec-enabled WASM binary into the
-	// ncruces host by setting sqlite3.Binary at init time. It MUST appear
-	// before the driver is used.
-	_ "github.com/asg017/sqlite-vec-go-bindings/ncruces"
-
 	"github.com/gabemahoney/recall/internal/config"
+
+	// Select the source-patched sqlite-vec bundle before opening the driver.
+	_ "github.com/gabemahoney/recall/internal/sqlitewasm"
 )
 
 // BusyTimeout is the SQLite `busy_timeout` applied to every connection.

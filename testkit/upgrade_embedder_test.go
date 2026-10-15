@@ -144,7 +144,7 @@ func TestUpgradeFakeEmbedder_ProbeReportsServedIdentity(t *testing.T) {
 	}
 }
 
-// TestUpgradeFakeEmbedder_RejectsUnknownModelID pins that only the two
+// TestUpgradeFakeEmbedder_RejectsUnknownModelID pins that only the named
 // exported IDs are accepted at construction. A test typo lands as a
 // loud error, not a silent fall-through to the default seed.
 func TestUpgradeFakeEmbedder_RejectsUnknownModelID(t *testing.T) {

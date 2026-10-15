@@ -1,7 +1,8 @@
 package store
 
 // Scope: the read-only Topic state readers (ReadTopicStages,
-// AnyTopicStageStaging, AnyTopicLeaseUnexpired in topic_lease.go) over a
+// AnyTopicStageStaging, AnyTopicLeaseUnexpired in topic_lease.go and
+// ReadTopicEmbeddingStateFromDir in topic_embedstate.go) over a
 // database that predates migration 015: each reads empty or false with no
 // error, and the file's bytes and user_version are unchanged.
 //
@@ -10,6 +11,7 @@ package store
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -35,6 +37,9 @@ func TestTopicStateReaders_PreTopicDatabaseReadsNothingUntouched(t *testing.T) {
 	}
 	if got, err := AnyTopicLeaseUnexpired(ctx, dir, time.Now(), 0); err != nil || got {
 		t.Errorf("AnyTopicLeaseUnexpired = (%v, %v), want false and no error", got, err)
+	}
+	if got, err := ReadTopicEmbeddingStateFromDir(ctx, dir); err != nil || !reflect.DeepEqual(got, TopicEmbeddingState{Phase: TopicPhaseSteady, ModelList: []string{}}) {
+		t.Errorf("ReadTopicEmbeddingStateFromDir = (%+v, %v), want empty steady state", got, err)
 	}
 	roAssertFileUnchanged(t, dir, before, version)
 }

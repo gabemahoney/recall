@@ -5,7 +5,8 @@ Topics are a store separate from messages: they live in their own
 tables in `recall.db` (migration
 [`015_topics.sql`](../../internal/store/migrations/015_topics.sql),
 whose header documents the schema), never in the message tables, and
-no message read, message write or message worker touches them. Every
+ordinary message reads, writes and workers leave them untouched. The message
+upgrade flip writes only their embedding-state singleton (§10). Every
 Topic belongs to exactly one owner, the accepted caller identity that
 keeps it, and admin owns none. Topics are unrelated to the
 `topic_summary` field of message search results, which is a chunk's
@@ -22,18 +23,19 @@ bounds and the hash index (§14), batch spacing (§15), how it is verified
 (§16), the reads and Topic cursors (§17), the status figures (§18) and remove,
 delete and deferred physical work (§19) and clean-up with the expired-lease
 sweep (§20) and lexical matching and scoring (§21), keys, aliases and key versions (§22),
-merge placement (§23) and query logging (§24). Each section covers one concern. The
+merge placement (§23), query logging (§24) and internal semantic and hybrid search
+(§25). Each section covers one concern. The
 embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `topics_describe.go`, `topics_usage.go`, `topics_querylog.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_alias.go`, `topics_merge.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
+`topics_add_input.go`, `topics_embedtext.go`, `topics_alias.go`, `topics_merge.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_semantic.go`, `topics_remove.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
-`topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
+`topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_knn.go`, `topic_awaiting.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
 `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/worker`
-(`topic_cleanup.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
+(`topic_cleanup.go`, `topic_model.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
 `internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
@@ -223,6 +225,10 @@ order:
 8. **Conflict.** The key conflict and the last-key refusal.
 9. **Caps.** Topic, then value, then storage.
 
+A semantic or hybrid query refused whole by the embedding backend
+has a terminal, tier-less refusal after every other check (§25). It adds no
+tier: `TopicErrorTier` reports no tier for it.
+
 The catalogue holds the texts of tiers 2 to 5 that usage needs and the
 texts add needs (tier 5 key and value rules, tier 7 limits, tier 9
 caps); each operation adds its own texts, in tier order, as it is
@@ -244,8 +250,8 @@ texts (`caller identity missing`, `caller not recognized`,
 
 Every text from tier 2 down is one constant in
 [`internal/core/topics_errors.go`](../../internal/core/topics_errors.go),
-identical on both surfaces. A refusal is a `core.TopicError`: a tier
-and a catalogue text. Its `Error()` is exactly the text, with no
+identical on both surfaces. A refusal is a `core.TopicError`: a catalogue text
+and its tier, or the terminal tier-less query refusal. Its `Error()` is exactly the text, with no
 prefix, request id or wrapping prose, so a surface renders it
 unchanged. Only core builds one, and only from the catalogue. Every
 `TopicError` unwraps to `core.ErrTopicRefused`, and `errors.Is`
@@ -272,8 +278,9 @@ Topic calls never pass the message query availability gate
 (`core.WithAvailability`), the ingest gate or the embedder gate, and
 usage never embeds. Topic operations take their own option type,
 `core.TopicOption`, so no message-path option (the `QueryOption`s,
-`AnnotateOption`s) can be given to one. The database probe is the only
-availability signal a Topic call consults. A model upgrade, an
+`AnnotateOption`s) can be given to one. Calls consult the database probe;
+the semantic and hybrid path also consults its supplied embedder
+probe (§25). A model upgrade, an
 upgrade-in-progress status, a down chunker, a missing ingest source
 and connector health never refuse a Topic call.
 
@@ -758,17 +765,18 @@ same state; the difference is when a change is seen.
 
 ### Availability
 
-Serve builds each Topic closure (`buildTopicUsageClosure`,
-`buildTopicAddClosure`, `buildTopicRemoveClosure`, `buildTopicDeleteClosure`, `buildTopicGetClosure`, `buildTopicSearchClosure`, `buildTopicListClosure` and
-`buildTopicOwnersClosure`, beside the query closure) with the store, the start-time deployment, the Topics snapshot
-and the database probe, and nothing else (search resolves no embedder: its tier 6 is core's, §21). It never attaches the message
+Serve builds the eleven Topic closures beside the query closure with the
+store, the start-time deployment, the Topics snapshot and the database probe.
+Search also receives the runtime's raw embedder and embedder probe; core
+consults them only for semantic and hybrid, after validation (§25).
+It never attaches the message
 availability gate, the ingest gate or the embedder gate (§4). With the
 database probe down every Topic call gets exactly `database unavailable`;
-no other probe is consulted. Topic data is in the same database but no
+only semantic and hybrid search consult an additional probe. Topic data is in the same database but no
 message-side condition bears on it: a model upgrade in progress, a down
 chunker or a missing ingest source says nothing about whether a bot's
 Topics can be read, and refusing on one would take away a read that is
-safe. The probe is the one signal that the read cannot be answered.
+safe. The database probe is the shared signal that Topic work cannot be answered.
 
 ## 9. Staged writes and the owner lease
 
@@ -1059,12 +1067,14 @@ stage. Both are read where the write runs and are documented for operators in
 
 Topic data lives in its own tables in `recall.db`, created by migration
 [`015_topics.sql`](../../internal/store/migrations/015_topics.sql), whose header
-documents every column and index. No Topic table is in the message tables, and
-no message statement names one. In prose:
+documents every column and index. Topic tables are separate from message
+tables; the flip's embedding-state write is their one upgrade-engine
+connection. In prose:
 
 - **Owner record.** One row per owner that has ever written a Topic: its
   identity (compared bytewise), the usage counters (Topics, values, bytes), the
-  Topic counter, the internal owner number, the write lease and its stage.
+  Topic counter, the internal owner number, the write lease and its stage,
+  and the awaiting-purge count below.
 - **Topic record.** One row per Topic: its owner, an owner-local number, its
   state (live, staged, deleted or merged), its key version, its position
   counter and its live value count and bytes.
@@ -1081,14 +1091,17 @@ no message statement names one. In prose:
   Topic embedding state, the batch-spacing record (§15) and the key-version
   counter. An add never writes a vector.
 
-**Owner scoping is structural.** Every Topic statement takes the owner's
-internal number and applies it in the same statement as any match, count or
+**Owner scoping is structural.** Topic value and index statements take the owner's
+internal number and apply it in the same statement as any match, count or
 `LIMIT`, never as a filter after the read. The number is resolved from the
 identity by one lookup, is never exposed in a response, cursor or error, and
 names the owner's indexes. The identity is only ever a statement argument, so no
-error text holds it. No Topic read or write spans owners, except admin's two cross-owner reads
-(the owners listing and status's totals, §18): the batch-spacing record is the
-only Topic row owners share.
+error text holds it. Foreground owner-data reads and writes never span owners,
+except admin's two cross-owner reads (the owners listing and status's totals,
+§18). The embedding-state record, batch-spacing record and key-version counter
+are service-wide bookkeeping shared across owners. KNN binds the resolved
+owner identity as its vector partition; vector point deletes derive their
+keys from owner-scoped value reads (§19).
 
 **Two lexical indexes per owner.** bm25 statistics are table-wide, so each
 owner has its own value index and its own key index, both FTS5 tables with the
@@ -1110,15 +1123,222 @@ carries an identity. They are never shared between owners, and never dropped
 while the owner record exists. Two handles creating one owner at once serialize
 on the write lock: the second finds the record and creates nothing.
 
+Connection initialization loads this per-owner schema even for singleton
+bookkeeping reads. The store selects the pinned source-built SQLite bundle
+whose hash guard avoids rebuilding an already sufficient capped allocation;
+its provenance, maintenance constraints and rebuild procedure live in
+[internal/sqlitewasm](../../internal/sqlitewasm/README.md).
+
 **Who touches the tables.** Only the Topic operations, status's Topic
-figures (§18) and serve's clean-up and expired-lease sweep (§20) do. Edit and delete
-propagation, connector cycles, the model upgrade engine and orphan clean-up
-never read or write a Topic table, and the chunk and summary workers never read
-one.
+figures (§18), serve's Topic model reconciliation and its clean-up and
+expired-lease sweep (§20) do. Edit and delete
+propagation, connector cycles and orphan clean-up never read or write a Topic
+table, and the chunk and summary workers never read one. The model upgrade
+engine's sole exception is the flip's conditional embedding-state write below.
 
 **Durability.** A Topic write commits its visible effects before returning
 success: a crash of the recall process afterwards loses nothing. A crash of any
 staged write before its publish leaves nothing visible (§9).
+
+### The current Topic model
+
+The durable `topic_embedding_state` singleton records the current Topic model:
+the model used to judge a value's recorded vector and searchable state (§18),
+and one of the models whose vectors a purge deletes (§19). At an upgrade or
+resume start it is the configured incoming model, even while the active message
+model is still the outgoing one. Keeping it in the database gives one-shot CLI
+searches the same incoming Topic model as serve. `store.ReadTopicEmbeddingState`
+reads the whole record in the caller's snapshot;
+`ReadTopicEmbeddingStateFromDir` opens only an existing database, read-only,
+and never creates or migrates it.
+
+Migration 015 seeds a steady record with no current model and an empty model
+list. With none recorded, every live value is pending (§18); the search refusal
+is described in [Modes and the refusal](#modes-and-the-refusal).
+
+The record holds these related facts:
+
+| Field | Meaning |
+|---|---|
+| Current model | The model Topic reads use; never a member of the model list |
+| Phase | `steady`, `message_upgrade` or `topic_reembed` |
+| Phase number | Advances once for an upgrade start and once for its Topic phase start |
+| Upgrade start number | The phase number saved at upgrade start, retained across the flip |
+| Model list | Other models whose Topic vectors may still exist |
+| Stale-vector note | The current model when it became current from the list; otherwise empty |
+| Deletion and stale pass progress | Positions belonging to the list and note they were made for |
+
+The start number distinguishes values first given an embedding outcome before
+an upgrade from those first given one during it. The phase and progress fields
+are durable bookkeeping; recording `topic_reembed` does not itself process values.
+
+`Runtime.StartTopicBackground` runs `worker.ReconcileTopicModel` synchronously
+after routing, and after a cancel has cleared the message upgrade row. It
+commits before the Topic clean-up worker, its first expired-lease sweep and
+`upgrade.Run` start. Thus the incoming model is recorded before any Topic
+embedding with it, and the engine never waits for this start write.
+
+Reconciliation reads the singleton once under the write lock and applies at
+most one write on that snapshot. It does not scan Topic values or indexes or
+wait for the clean-up worker's first sweep. In the table, **active** is the
+durable message model after routing and **incoming** is the configured model.
+
+| Routing decision | Recorded phase and model | Reconciliation |
+|---|---|---|
+| Normal, first-run or cancel | `steady`, current equals active | Keep the whole record |
+| Normal, first-run or cancel | `steady`, current differs from active or is absent | Make active current using the list-and-note rule; preserve phase and numbers |
+| Normal, first-run or cancel | `message_upgrade`, current equals active | Start `topic_reembed` and increment the phase number; preserve every other field |
+| Normal, first-run or cancel | `message_upgrade`, current differs from active | Abandon the upgrade: make active current using the list-and-note rule and return to `steady`; preserve phase and start numbers |
+| Normal, first-run or cancel | `topic_reembed` | Keep the whole record |
+| Upgrade or resume | `message_upgrade` for the same incoming model | Keep the whole record, including progress and numbers |
+| Upgrade or resume | Any other record | Supersede it: apply the list-and-note rule for incoming, set `message_upgrade`, increment the phase number and save that number as the upgrade start number |
+
+A config reverted to the active model mid-upgrade routes to cancel; a Topic
+record still targeting the abandoned model takes the abandoned row above and
+returns to steady. An upgrade or resume decision targeting the active model
+uses the same incoming-model rule defensively, but actual routing produces
+cancel instead; no Topic phase after such a reverted resume is assumed.
+
+**The list-and-note rule.** In one bookkeeping write, remove incoming from the
+list, add the outgoing current model when it is present and different, and
+make incoming current. Set the note to incoming exactly when it came off the
+list; otherwise clear it. The current model is never listed, and outgoing
+models stay listed while their vectors may still exist. For example, after
+model A gives way to model B, A is listed. Switching back to A while it is
+listed removes A, lists B and sets the note to A. If A has already left the
+list, switching back lists B and leaves the note clear. The note records that
+old vectors of the newly current model may still exist without current value
+metadata. Pass progress belongs to its list or note: every write setting or
+clearing the note, or adding a model, discards both progress positions, even
+when a note's text happens to stay equal.
+
+**The flip.** In the same real-table transaction that changes the active
+message model and clears the message upgrade row, `upgrade.Flip` conditionally
+starts `topic_reembed` when the Topic record is in `message_upgrade` for that
+target. It increments only the phase number and preserves the current model,
+list, note, start number and pass progress. The defensive `ErrNothingToFlip`
+branch applies the same conditional write while clearing the upgrade row.
+A nonmatching Topic record is untouched; a storage error rolls back all of
+the transaction's changes. This singleton write is the engine's only Topic
+write and waits for no Topic work, owner lease or batch spacing. No transition
+writes a value row, lexical index or vector. A later normal start finding
+`message_upgrade` for an already active incoming model makes the same phase
+start through reconciliation.
+
+Without a resolved embedder reconciliation reads and writes nothing; clean-up
+and every operation other than semantic and hybrid search still run. Any
+reconciliation failure stops startup before Topic background work and the
+upgrade engine start. `OpenRuntime` runs before routing and never reconciles
+this record; neither does a one-shot CLI call.
+
+The binary can reach this no-embedder path with a valid explicit
+`model_config.yaml`: an unresolved client gives an indeterminate config probe,
+and normal, first-run and cancel routes can continue degraded. First-run
+initialization records the declared message model but does not reconcile a
+Topic model without an embedder. Upgrade and resume still require one. The
+[startup routing contract](model-upgrade.md#2-startup-routing) preserves
+configuration validation and resolver-error priority.
+
+### The derived backlog
+
+During `message_upgrade` and `topic_reembed`, a backlog member is a live
+value whose non-NULL first-outcome phase number is below the recorded upgrade
+start number: a value that had a vector of any model, or was failed, when the
+upgrade began. A NULL first outcome, an outcome equal to or above the start
+number, and the `steady` phase never qualify. Membership is derived by the
+shared predicate in `topic_embedstate.go`; the upgrade-start write touches no
+value row.
+
+Backlog members are never pending. During the message upgrade, a member with
+no incoming-model vector counts in its owner's `not_yet_searchable`, failed
+or not. Having an incoming-model vector makes it searchable even while it
+remains a backlog member. Status derives these facts from value rows and the
+state record, never the vector table (§18).
+
+Topic values are outside `EnterUpgradeMode`'s total, the message re-embed
+loop's done count, the `upgrade` status block and its reason text. Message
+upgrade completion never waits for Topic work. Every Topic call keeps
+answering under its own availability checks, on CLI and MCP, and receives no
+upgrade reason. From the upgrade's start, semantic and hybrid searches use
+the incoming model; old-model vectors never supply a semantic rank (§25).
+There is no automatic Topic value embedding worker; recording a phase does
+not re-embed values.
+
+### The awaiting-purge count
+
+`topic_owners.awaiting_purge` is exactly the number of the owner's once-live
+value rows that are no longer live and still await physical deletion. It is
+kept after every committed transaction without reading vector records. A row
+staged by an unpublished or abandoned add was never live and never embedded,
+so it never counts. Unpublished or abandoned remove and collapse marks do not
+make a live row count either (§11).
+
+Visible remove, last-value remove and delete commits, staged-remove publishes,
+and merge collapse commits or publishes raise it by the once-live rows they
+leave non-live. Rows deleted inline leave no increase. A row already non-live
+is never counted twice. The shared purge primitive lowers it by exactly the
+once-live non-live rows it deletes, including earlier awaiting rows removed by
+an inline commit, clean-up batches and physical merge completion. A staged
+publish can raise and lower within the same transaction. Clearing abandoned
+marks or moving live merged-in rows changes nothing. An underflow fails and
+rolls back the transaction; it is never clamped.
+
+Lowering comes from the existing set value-row DELETE's `RETURNING` facts,
+with Topic and stage bookkeeping lookups, not another value-row scan or a
+vector read. The count includes awaiting rows with no vector, so it may
+over-state the number of non-live values with vectors but can never
+under-state it. A zero count supplies the non-live-vector safety fact for
+partition-only KNN below; the stale-vector note must also be clear. The
+independent verification reads in `topic_awaiting.go` compare
+the stored count and a recomputation in one read-only snapshot; they are never
+request-path reads and the state-directory form creates or migrates nothing.
+`TestOnlyReconcileTopicAwaitingPurge` is solely for manually seeded test setup,
+never production upkeep or verification of a production operation.
+
+### Vector partitions and KNN forms
+
+`topic_knn.go` is the sole construction site of Topic vec0 KNN. Every
+statement binds the resolved owner and the snapshot's current Topic model as
+partition keys. No top-k spans owners. Candidates are the owner's live
+in-scope values whose rows record a current-model vector; the shared liveness
+and merge placement determine their Topic and visible position.
+
+Cross-Topic KNN starts partition-only when the awaiting-purge count is zero,
+the stale-vector note is clear and the requested depth is at most 4,096.
+Otherwise, and for every within-Topic search, it passes the candidate vector
+keys as one JSON array through
+`json_each`. The same statement restricts those keys to entries present in
+`topic_vectors_rowids`: sqlite-vec v0.1.6 can silently return no KNN hits if an
+IN-set includes absent keys. An empty set never widens to an unrestricted read.
+
+While the note is set, every search in the current model uses the IN-set,
+within one Topic and across Topics, even with a zero awaiting-purge count.
+Stale vectors of a model that became current from the list can remain for
+value rows that no longer record that model; partition-only KNN could rank
+them. Both forms return exact results.
+
+The current model, note, count, candidates, KNN statements, not-yet-searchable
+count and hybrid's lexical leg share one read snapshot. Reads deeper than vec0's
+4,096-per-statement limit use successive IN-set statements over candidates not
+returned earlier, giving exact top-k without repeats. Equal-distance cuts
+expand before applying score descending, folded display key ascending and
+visible position ascending, independent of internal numbering. A shallow
+partition-only read first overfetches and can expand to 4,096; if a tie needs a
+deeper effective read, continuation uses the remaining candidate IN-set. This
+follows the same deep-read rule even for a shallow requested depth; the
+store's verification report then records `in_set`. Smaller tied cuts can
+remain partition-only. A requested depth of exactly 4,096 with more candidates
+also requires an IN-set continuation for boundary lookahead, even when the cut
+is untied; the effective read crosses 4,096 and the report records `in_set`.
+An unmappable KNN hit is an invariant error, never a
+silently dropped result. Internal value numbers, owner numbers and row IDs do
+not leave the store.
+
+Every KNN statement reads every chunk of its partition, so depth paging repeats
+that scan. Design measurements on recall's linked runtime give about 44 ms p95
+for partition-only k = 100, about 212 ms for a 25,000-key IN-set, and about
+327 ms at k = 4,096, within the 1 s target. These are design measurements,
+not a latency guarantee for an arbitrary number of deep-read statements.
 
 ## 11. Liveness
 
@@ -1254,16 +1474,23 @@ removes at most 250 vectors that exist, and a visible commit at most 64 (the
 inline vector limit, §19) because it does the rest of its write in the same
 transaction. A single add never writes a vector.
 
-**The wrapper.** Every Topic table is touched only through the transaction
-wrapper, so every statement declares its table class (value table, the owner's
+**The wrapper.** Topic writes use the transaction wrapper, except the flip's
+singleton write described below. Each wrapped statement declares its table
+class (value table, the owner's
 value index, the owner's key index, the vector table or bookkeeping), its kind
 and the rows it changed. The wrapper enforces the budget as a backstop: a
 statement that takes a transaction past it fails with `ErrTopicRowBudget` and the
 transaction rolls back. The error maps to an error tier and is never control
-flow; code sizes its batches so it never fires.
+flow; code sizes its batches so it never fires. The flip's conditional phase
+start belongs to the message transaction's commit boundary, so it opens no
+Topic transaction and emits no `TopicTxStats`. It can change only the embedding
+singleton, with no value, index or vector work; its atomicity is verified with
+the active-model and upgrade-row changes together.
 
 **The transaction record.** Each transaction yields exactly one record, a
-rolled-back one included. A record holds the transaction's kind, every statement
+rolled-back one included, except a successful embedding-state reconciliation
+that needs no write emits none. A record holds the transaction's kind, every
+statement
 in order with its class, kind and rows, the value rows it read, when it began
 (the lock taken) and ended (commit or rollback), the lock hold, whether it
 committed, whether it performs physical merge work (`MergeWork`), whether it was
@@ -1276,7 +1503,9 @@ spacing from the record, never from counts they compute themselves.
 The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
 a write's effect visible to callers; a publish is both. A single-transaction add
 is a visible commit and not a batch, as are a single-transaction remove and a
-delete (§19) and a single-transaction merge (§23). A lease release and test seeding are neither.
+delete (§19) and a single-transaction merge (§23). A lease release, test seeding
+and the `embedding_state` reconciliation are neither. A changed reconciliation
+records one bookkeeping UPDATE and no value rows.
 
 The store hands each record to an observer when one is set (a test's hook) and
 appends it to the file named by `RECALL_TOPIC_TX_LOG` when that variable is
@@ -1295,8 +1524,9 @@ Beyond single-record reads, a Topic transaction or read snapshot reads at most
 1,000 value rows (`TopicValueReadBound`). The wrapper holds a per-transaction
 counter that lookups charge, and a read snapshot makes its own with the same
 bound. No Topic transaction scans a whole Topic or a whole owner.
-Search is the exception to the bound: it is limited by the index matches of its
-words, not by the counter (§21, The read bound).
+Search is the exception to the bound: lexical matching and semantic candidate
+reads cover the owner's live scope rather than charging this counter
+(§21, The read bound; §25).
 
 **The hash.** Every stored value carries a 64-bit hash of its exact bytes,
 computed by one function (FNV-1a, written out in the store, not seeded and the
@@ -1381,12 +1611,54 @@ A merge completes earlier physical moves with the `merge_completion` batch kind
 (§23), under the same spacing rule.
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
-lease releases and seeding are not spaced and never wait. The transaction runner
+lease releases, embedding-state reconciliations and seeding are not spaced
+and never wait for spacing. The transaction runner
 sends exactly the batch kinds through the spacing runner, so a batch kind cannot
 run unspaced. Every time comes from the store's clock and every wait goes through
 its sleep seam, which a test replaces beside the clock.
 
 ## 16. How it is verified
+
+The semantic and hybrid path (§25) uses `testkit/topic_vectors.go`'s
+recorded current-model seeds. The seeder resolves live values through the
+store's shared liveness and visible placement, including abandoned stage marks
+and outstanding merged sources. Recorded vectors for live merged-in values
+carry the survivor's key version, matching their embedding text.
+`internal/store/topics_test.go` covers both KNN
+forms, exact deep and tied cuts, snapshot consistency and awaiting-purge upkeep
+after every transaction, the stale-vector note's IN-set choice and exclusion
+of unrecorded vectors, and listed-model deletes at inline and purge boundaries.
+`internal/core/status_scoping_test.go` checks derived backlog membership,
+incoming-model vectors, failed and non-live corrections in each phase.
+Core's search, error, identity, staging, isolation and
+query-log tables cover ranking, fusion, optional counts, cursors and refusals
+with explicitly supplied embedding inputs. Surface coverage includes:
+
+- `cmd/recall/topic_search_test.go`: lazy resolution, semantic/hybrid count
+  lines before the trailer (empty pages included), lexical omission, JSON
+  parity and no invocation rows for tier 6 or whole-query refusals.
+- `cmd/recall/serve_startup_scale_test.go`: comparative real-HTTP startup
+  coverage for a small control, many Topics under one owner and many owners,
+  including a steady restart, model records, logical data and per-owner indexes.
+  The [test writing guide](../guides/test-writing-guide.md#startup-schema-scaling)
+  describes its timing exception and opt-in repeated measurements.
+- `test/acceptance/topics_search_test.go`: seeded within/across ranking,
+  any-word hybrid, cross-surface cursor chains, per-page counts, unseeded
+  pages, whole-input rejection and singleton `truncate: false` wire calls
+  outside the embedder gate.
+- `test/acceptance/topics_bulk_test.go`: deferred remove/delete and merge
+  counts, exact semantic results and scores before and after clean-up, and
+  persisted counts checked against independent recomputation.
+- `test/acceptance/topics_embedding_test.go`: the eleven-operation
+  embedder-down table, no lexical fallback, recovery, and a running binary
+  with no resolved embedder and no Topic model reconciliation; a real message
+  upgrade, resume, flip and cancel with all eleven Topic operations on both
+  surfaces, message-only progress and reasons, incoming-model ranking and
+  lexical-only hybrid contributions for values without an incoming vector.
+- The shared identity, admin, parity, liveness, isolation, query-log and
+  never-exposed tables cover semantic and hybrid, counts and scores included.
+  Query text remains allowed only in the query log's designated field;
+  values, declarations and cursors never enter those logs.
 
 Alias add and alias remove join the shared acceptance tables below: identity,
 parity, caps, bulk, admin, keys and values, pagination, isolation, query logging and the
@@ -1613,8 +1885,9 @@ Its surface-specific coverage is:
   and `cmd/recall/mcpstdio_retry_test.go` hold that search is not a Topic write
   tool (not cancelled at request end, retried by the bridge).
 - **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the remove,
-  delete, merge and four read closures included, over a real store with only the database probe
-  bound, and the stdio bridge's tool list in
+  delete, merge and four read closures included, over a real store with the
+  database probe bound; search also checks its embedder probe and nil
+  embedder, with database-down taking priority. The stdio bridge's tool list is in
   `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
   real binary and the served tool, in an enforced deployment and in every
@@ -1893,7 +2166,8 @@ encoding, the CLI's with one added newline.
 Reading the survivor through any of its keys includes outstanding merged-in
 rows (§23). Completing their physical move changes neither positions nor the
 get/list keysets. Reads use the shared query-log step (§24) and never consult
-the message availability gate, the ingest gate or the embedder.
+the message availability gate or the ingest gate. Get, list and owners never
+consult the embedder; search's explicitly supplied embedding inputs are §25.
 
 ## 18. Status figures
 
@@ -1932,7 +2206,8 @@ Status answers within the 500 ms probe deadline at 175,000 values, so no
 statement reads value rows one by one. Each figure is the wide set counted from
 covering indexes (a Topic's or the table's value rows, and those with a
 current-model vector), less the sparse sets: failed values, counted through the
-partial failed indexes, and the non-live values among the rest. The non-live
+partial failed indexes, and the non-live values among the rest. Pending also
+subtracts the derived backlog below. The non-live
 candidates come from the places a value stops being live (a removed or
 collapsed mark, a stage still staging or abandoned, a deleted or merged-away
 Topic) and each candidate goes through the one liveness rule (§11), negated,
@@ -1958,8 +2233,13 @@ probe deadline, which then omits the block.
   live-only without a count.
 - **Staged and removed values** are never counted: liveness is the rule of
   §11, not a second spelling of it.
-- **Backlog membership** is not subtracted from pending yet; the epic that
-  adds the backlog removes it in the same statements.
+- **Backlog members are never pending.** The [derived backlog](#the-derived-backlog)
+  is counted from the covering model/first-outcome index during
+  `message_upgrade` and `topic_reembed`. Sparse non-live and failed corrections
+  prevent double subtraction; the wide count never reads value rows one by
+  one. Only pending subtracts the backlog; failed, awaiting-re-embedding and
+  owner figures use their own predicates. A member without an incoming-model vector is
+  not yet searchable during the message upgrade, whether failed or not.
 
 ### Owner scoping and the cross-owner read
 
@@ -1998,6 +2278,9 @@ is `internal/core/topics_remove.go` and, in `internal/store`, `topic_remove.go`
 (each write kind's visible commit), `topic_purge.go` (the row count and the one
 row-deletion function) and `topic_embedstate.go` (the read of the current Topic
 model and the model list); each file's header states its part at code level.
+
+These commits and publishes maintain the
+[awaiting-purge count](#the-awaiting-purge-count) alongside their visible changes.
 
 ### What the caller sees at once
 
@@ -2070,8 +2353,14 @@ values and the rows of abandoned stages not yet cleaned included).
 row and up to one vector per model: the current Topic model, when one is
 recorded, and each model on the model list (§10). Which vectors exist is never
 read; the count assumes every one may, so it is an upper bound read from the
-embedding-state record alone. With no model recorded no value has a vector and
-the count is the two rows per value.
+embedding-state record alone. With no current or listed model the count is the
+two rows per value. With a current model and none listed, every value counts as
+one possible vector even when no vector exists: 64 values can be deleted inline,
+and 65 leave every value, index and vector row to clean-up.
+Each listed model adds one possible vector per value to that count, so the
+inline limit permits proportionally fewer values with one or two models
+listed. The [database review rule](engineering-best-practices.md#vec0-deletes)
+defines the vector-table constraints.
 
 **Three conditions, all of which must hold.**
 
@@ -2111,16 +2400,17 @@ by-bytes bucket's read bound (§9, When an add is staged).
 ### The purge primitive
 
 One function deletes the rows of a set of one owner's value numbers, whoever
-calls it (a visible commit or a clean-up batch), so bookkeeping added to the
-deleting commits lands in the callers and never in a second copy of the
-deletion:
+calls it (a visible commit or a clean-up batch). It also owns the
+[awaiting-purge lowering](#the-awaiting-purge-count), so every deletion path
+keeps the count exact without a second copy of deletion:
 
 - the value rows by one set statement and the value-index rows by one set
   statement, whatever the number of values; one statement per table, never one
   per row, and the numbers travel as one JSON array argument, so no number of SQL
   variables bounds a batch;
-- each vector by one prepared point delete on its derived key, built from the
-  value number and the model.
+- each value's current-model vector and every listed-model vector by one
+  prepared point delete on its derived key, built from the value number and
+  the model. Inline deletes and clean-up use this same primitive.
 
 **Vectors are deleted only by primary key.** vec0 answers a delete by a set of
 keys or by a partition filter with a scan of the whole vector table, whatever the
@@ -2165,6 +2455,9 @@ Topic worker (`internal/worker/topic_cleanup.go`) whose other job is the
 expired-lease sweep. The batches are in `internal/store/topic_purge.go` and the
 sweep in `internal/store/topic_lease.go`; each file's header states its part at
 code level.
+
+Physical deletions use the shared
+[awaiting-purge lowering](#the-awaiting-purge-count); mark clearing never changes it.
 
 ### The kinds
 
@@ -2258,6 +2551,10 @@ Freed pages go to SQLite's freelist and later writes reuse them; the file does
 not shrink without VACUUM.
 
 ### The loop
+
+The loop and its first expired-lease sweep start only after startup's Topic model
+reconciliation succeeds, or is skipped because no embedder resolved
+([The current Topic model](#the-current-topic-model)).
 
 The worker rechecks the pause and upgrade holds after discovery, before starting
 any kind of batch. It loops until nothing is outstanding, running the next
@@ -2361,7 +2658,7 @@ names.
 - **All words.** A live value matches when every remaining word matches its own
   row or its Topic's key document. Different words may match different rows.
 - **Any word.** The store also offers the form where one matching word is enough.
-  No search mode calls it while semantic and hybrid are refused.
+  The internal hybrid path uses it (§25).
 - **A word never spans the two rows.** A word that tokenizes to several tokens is
   one phrase and matches inside a single row; its tokens are not split between
   the value and the key document, because each (word, row) pair is its own match.
@@ -2423,10 +2720,9 @@ effective mode is semantic or hybrid, so an over-limit text beside `browse` repo
 the mode error and an invalid mode never triggers the limit. Tier 5 checks, in
 order: `text` (required, valid UTF-8, the limit), `key`, `mode`, `k`, `max_total`.
 
-Semantic and hybrid are refused at tier 6 with `embedding backend unavailable`,
-after every tier-5 check and before any read, while no Topic embedding model is
-recorded. The refusal lives in one function (`topicSearchTier6`) and resolves and
-contacts no embedder.
+Both surfaces supply the embedding inputs for semantic and hybrid search;
+§25 defines their query embedding, tier-6 availability and terminal whole-input
+refusal. Lexical search consults no embedder.
 
 ### The read bound
 
@@ -2486,6 +2782,23 @@ bytes with no separators, so adding an alias raises it by exactly the alias's
 bytes and removing one lowers it by exactly that. The key size, which the
 embedding bound reads, adds one separator byte per key after the first.
 Key rows are bookkeeping and do not count against the row budget (§13).
+
+### Embedding text
+
+`core.TopicEmbeddingText` builds the embedding input from each key's exact
+written bytes in key order, each followed by U+000A, then one extra U+000A,
+then the exact value bytes. Keys exclude Cc characters (§12), so a line feed
+cannot be part of a key and the key block's end is unambiguous. The builder
+does no trimming, normalization or validation. Its input contains no owner,
+so identical keys and value produce byte-identical text across owners.
+
+Key size already counts the separators between keys. The final key's line
+feed and the extra line feed use two of the 64 overhead bytes; the remaining
+62 cover the embedder's special tokens. Text size is therefore value bytes
+plus key size plus two, at most B − 62 = 7,938 bytes
+(`core.TopicMaxEmbeddingTextBytes`) for a value within the embedding bound.
+Every producer of Topic embedding inputs uses this one builder. Tests install
+vectors through `store.TestOnlySeedTopicVectors`; an add never embeds a value.
 
 ### The key document
 
@@ -2590,6 +2903,9 @@ The core forms are `TopicMerge` and `TopicMergeStateDir`
 completion are in `internal/store/topic_merge.go`. The CLI and MCP bindings
 (§7, §8) call these core forms. A merge outside the single-transaction limits runs through the
 shared staged-write flow (§9, The staged merge), with identical visible results.
+
+Collapse and physical completion maintain the
+[awaiting-purge count](#the-awaiting-purge-count) through the shared deletion primitive.
 
 ### Positions, collapse and keys
 
@@ -2751,7 +3067,9 @@ input is discarded. Bounded memory takes precedence over logging
 pathological input; retaining discarded bytes would violate that bound.
 The actual error text and tier, every limit, within-bound alias logging and
 all no-row gates are preserved. Per-call-limit refusals also record `{}`;
-embedding-bound refusals otherwise keep submitted parameters.
+embedding-bound refusals otherwise keep submitted parameters. The terminal
+tier-less whole-query refusal (§25) is explicitly eligible for this same
+finalizer and its privacy gates, despite having no numeric tier.
 
 Verification spans `internal/store/topic_querylog_test.go` (atomic row pairs
 and NULLs), `internal/core/topics_querylog_test.go` (all operations and both
@@ -2761,3 +3079,74 @@ forms, no-row gates, staged outcomes and failure isolation),
 parity table). Every new operation or search mode extends that table. The
 never-exposed sweep reads companion columns too; testkit helpers and their
 usage are in the [test writing guide](../guides/test-writing-guide.md#topics).
+
+## 25. Internal semantic and hybrid search
+
+CLI and MCP execute the same core paths in `topics_semantic.go` and the store
+KNN read. Serve's search closure passes `WithTopicSearchEmbedder` with
+`rt.Embedder` and `rt.TopicEmbedderProbe`. The CLI passes
+`WithTopicSearchEmbedderResolver` around the existing `resolveEmbedder`, called
+lazily once after all tier-5 checks. Core alone makes the mode decision;
+lexical search and other Topic operations never consult these inputs. The
+shared description in `topics_describe.go` is both CLI long help and the MCP
+tool description; no tool schema or registration differs by mode.
+
+There is no background Topic embedding worker. Production adds create no
+vectors, so semantic pages omit those values and count them as not yet
+searchable; hybrid can return their lexical matches. Seeded-vector tests
+exercise semantic ranking through the same core and surface paths.
+
+### Query embedding and refusals
+
+After all tier-5 checks, absent inputs, failed resolution, a down probe or no
+recorded current Topic model give `embedding backend unavailable` without an
+embed call. Backend details never reach the caller. An available query is
+embedded once per page as one input with `WithNoTruncation`, directly outside
+the embedder gate, so it is not queued behind background embedding. Embedding
+precedes the page's read snapshot to avoid holding that snapshot during a slow
+backend call; the snapshot re-reads the current Topic model and refuses if none
+is recorded.
+
+Only a single-input rejection with status 400, 413 or 422 gives
+`text: too long for the embedding backend; shorten the query`. This terminal,
+tier-less refusal follows every other check, and returns no answer or truncated
+text. Every other failure means `embedding backend unavailable`: status 0
+(an undecodable rejection), other 4xx statuses, 5xx statuses, transport errors,
+timeouts, a wrong vector count or dimension, and non-finite vectors. Status 0
+cannot establish that the backend refused the input whole; query classification
+therefore has its own rule rather than the worker retry classifier.
+
+### Legs, ordering and chains
+
+Semantic search ranks the live in-scope candidates described in
+[Vector partitions and KNN forms](#vector-partitions-and-knn-forms) by negated
+vector distance, with no cutoff or recency weighting. Values awaiting
+re-embedding after a key change, or failed values with a recorded current-model
+vector, rank on that existing vector.
+
+Hybrid reads the [any-word lexical leg](#matching) and the semantic leg in the
+same snapshot. Each leg ranks the top `max_total` + 1 candidates, saturating,
+on every page. Core fuses their ranks with the message constant `rrfK` = 60;
+a value in both legs adds both reciprocal-rank contributions. Values without
+a recorded current-model vector participate only through lexical matching.
+Hybrid never falls back to lexical when embedding fails.
+
+Both modes use §21's total order, frozen chain parameters, exact score-bit
+cursor encoding and strict resume after the previous result. Page size, the
+remaining delivery budget, `has_more` and `more_beyond_budget` use the same
+rules as lexical search. Admin with a target reads that owner's scope exactly
+as the owner would.
+
+### Not-yet-searchable count
+
+Every semantic and hybrid page includes `not_yet_searchable`, including 0;
+lexical pages omit it. It counts live in-scope value rows without a recorded
+current-model vector in the page's snapshot, using the same
+`topicNoCurrentVectorSQL` predicate as status (§18). Values awaiting purge never
+count. Values awaiting re-embedding, and failed values that still have a
+current-model vector, do not count. A physically present vector not recorded
+on its value row does not make it searchable or change its derived state
+(§18). With no recorded model the store
+counts every live in-scope value, while core refuses the search. An unknown
+owner or Topic gives no hits and a zero count; a within-Topic chain whose Topic
+disappears returns the not-found page with count 0.

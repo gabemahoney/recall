@@ -21,8 +21,8 @@ database under the new model. `recall` handles this automatically on startup:
 it compares the `model_config.yaml` against the recorded active model in the
 database and enters upgrade mode when they differ.
 
-During the upgrade window, both the query path and the ingest path are
-`not_operational`. All queries and ingest calls are refused with the reason
+During the upgrade window, both the message query path and the ingest path are
+`not_operational`. Message queries and ingest calls are refused with the reason
 `upgrade in progress: re-embedded X of Y`, or the bare
 `upgrade in progress` for callers the counts are withheld from (see
 [Upgrade counts are admin-only](#upgrade-counts-are-admin-only)), and
@@ -103,8 +103,10 @@ the embedder must report the new hub ID.
 While the upgrade is running:
 
 - Both paths report `not_operational`.
-- **Queries** on both surfaces (CLI, MCP) are refused with the
+- **Message queries** on both surfaces (CLI, MCP) are refused with the
   reason: `upgrade in progress: re-embedded X of Y`
+- **Topic calls** keep answering on both surfaces, including a standalone CLI
+  process, as described in [Topics during a model upgrade](#topics-during-a-model-upgrade).
 - **Ingest calls** (annotate) on both surfaces are refused with the same
   reason string.
 - **Status** always answers regardless of path state. Monitor via the CLI:
@@ -189,8 +191,8 @@ When the upgrade completes:
   re-delivery is idempotent, so that is harmless.
 - Chunking and embedding that waited through the window resume under the
   new model. No restart is needed.
-- Old-model vectors are deleted from the database. If that deletion fails,
-  the upgrade still completes and serve keeps running on the new model. It
+- Old-model message vectors are deleted from the database. If that deletion
+  fails, the upgrade still completes and serve keeps running on the new model. It
   logs this line before the `upgrade complete` line:
   ```
   recall serve: upgrade engine: delete superseded-model vectors (model="<old>"): <error>; the upgrade is complete and the leftover vectors are never queried; the next start on model "<new>" deletes them
@@ -200,6 +202,27 @@ When the upgrade completes:
   [rollback to the old model](#after-the-upgrade-completed) re-embeds over
   them instead, and an upgrade to a third model deletes them when it starts.
 - After this point, no query can be satisfied by an old-model vector.
+
+### Topics during a model upgrade
+
+All Topic calls keep answering throughout the message upgrade, on CLI and
+MCP, including standalone `recall topic` commands while serve runs the
+upgrade. They carry no upgrade reason and follow their own
+[availability checks](#topic-availability).
+
+From the upgrade's start, semantic and hybrid Topic search use the new model
+on both surfaces. A value without a recorded vector of that model is counted
+in `not_yet_searchable` and has no semantic rank; hybrid can still return its
+lexical match. Lexical search and every other Topic call remain available.
+The [Topic status block](../reference/surfaces.md#topic-block) reports Topic
+figures separately: the `upgrade` line and JSON block, its done and total
+counts, and the upgrade reason count messages and their chunks only. Message
+upgrade completion does not wait for Topic work.
+
+An existing value needs a vector recorded under the new model before it is
+semantically searchable again. There is no automatic Topic value embedding
+worker, including after the message upgrade completes; completion alone does
+not make those values searchable.
 
 ### Step 4 — Run release validation
 
@@ -233,7 +256,8 @@ If `recall serve` is stopped mid-upgrade and started again with
   line counts only the re-embedded items and chunks that still exist, so `D`
   can be lower than `N` when messages were deleted in the meantime.
   `recall status` shows the engine's count from then on.
-- The service stays offline (`not_operational`) until the upgrade completes.
+- The message paths stay `not_operational` until the upgrade completes;
+  [Topic calls keep answering](#topics-during-a-model-upgrade).
 
 This holds across any number of restarts. The operator does not need to take
 any additional action; just restart `recall serve`. To abandon the upgrade
@@ -309,6 +333,9 @@ The cancellation:
 Then run the [post-provisioning check](setup.md#post-provisioning-check): the
 embedder must report the old hub ID.
 
+Topic search uses the old model again from that restart; values without a
+recorded vector of it count as not yet searchable.
+
 ### During the upgrade: switch to a different model
 
 To move to a third model, neither the active model nor the upgrade's target,
@@ -335,15 +362,21 @@ wrote are still deleted, with the same `deleted vectors` line. Everything under
 [Completion](#completion) applies, then
 [Step 4](#step-4--run-release-validation).
 
+Topic search uses the newly chosen model from that restart, with the
+[same not-yet-searchable rule](#topics-during-a-model-upgrade).
+
 ### After the upgrade completed
 
 Once the upgrade has completed, the new model is the active model and the old
-model's vectors are deleted (or, if that deletion failed, left in place and
-never queried; see [Completion](#completion)). Rolling back is then another
+model's message vectors are deleted (or, if that deletion failed, left in place
+and never queried; see [Completion](#completion)). Rolling back is then another
 upgrade, from the new model back to the old one: follow this runbook from
 [Preconditions](#preconditions) with the old model's hub ID. Serve logs
 `upgrade required (old="<new>", new="<old>")` and re-embeds the whole corpus
 under the old model, with the same downtime as the first upgrade.
+
+[Topics during a model upgrade](#topics-during-a-model-upgrade) applies to
+every upgrade, including one back to an earlier model.
 
 ---
 
@@ -364,6 +397,14 @@ Case (iv) is a documented limitation: changing to a model that produces a
 different embedding dimension requires rebuilding the `vec0` embeddings table,
 which is not supported in v1. Pick a replacement model with dimension 1024, or
 plan a full table rebuild before attempting the upgrade.
+
+An unavailable backend, including an embedder that cannot be resolved, gives
+an indeterminate probe rather than a model or dimension verdict. A valid
+explicit model config permits a normal, first-run or cancel route to start
+degraded; upgrade and resume require a resolved embedder. When resolution and
+config validation both fail, the resolver error takes priority. The complete
+[startup rule](setup.md#four-startup-refusal-cases) also covers first-run model
+initialization and Topic reconciliation.
 
 ---
 
@@ -522,6 +563,42 @@ In a connector deployment whose embedder alone is down, poster and
 membership reads answer alongside browse and lexical (see
 [Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)).
 
+### Topic availability
+
+Topic operations have their own availability checks, independent of the
+message query and ingest paths. With the embedder down, `add`, `remove`,
+`delete`, `alias-add`, `alias-remove`, `merge`, `get`, `list`, `usage`, admin's
+`owners` and lexical `search` keep working on CLI and MCP. Semantic and hybrid
+searches are refused with exactly `embedding backend unavailable`, bare on
+MCP and after `recall: ` on the CLI. There is no probe-timeout suffix and no
+lexical substitution, even when hybrid's lexical leg would match.
+
+This tier-6 refusal applies when the embedder probe is down, an embed call
+ends as unavailable, no current Topic model has been recorded, serve resolved
+no embedder, or a one-shot CLI search cannot resolve one. A normal or first-run
+serve start that resolves an embedder records the active model as the current
+Topic model before Topic background work starts. An upgrade or resume start
+records the incoming model before the message upgrade engine starts; Topic
+semantic and hybrid searches on CLI and MCP use that model during the upgrade.
+One-shot calls only read that record. Stored Topic keys and values are
+preserved across model switches. A start without a resolved embedder performs
+no reconciliation, leaves the record unchanged and still starts clean-up and the expired-lease
+sweep; supported startup routes require a valid explicit model config as
+described [above](#configuration-refusal-cases).
+
+Every Topic call requires an available database. An existing database that
+cannot be opened or read gives `database unavailable` at tier 2, before caller
+and argument checks. With the database available, caller and targeting checks
+and all tier-5 argument or cursor validation precede tier 6. The terminal
+whole-query rejection follows every other check; the exact texts and conditions
+are in the [Topic error catalogue](../reference/surfaces.md#errors).
+
+An upgrade, a down chunker or tail, no ingest source and connector health never
+refuse a Topic call. The message query-path state therefore does not determine
+Topic availability; the message-specific rules follow below. Recovery from an
+embedder outage permits semantic and hybrid queries again without restarting
+a serve whose embedder resolved.
+
 ### Query modes while the query path is down
 
 Which retrieval modes a `not_operational` query path still serves depends on
@@ -586,14 +663,14 @@ serve start; a one-shot `recall query` resolves the kind on each invocation.
 
 | Failure condition | Query path | Ingest path | Notes |
 |-------------------|-----------|-------------|-------|
-| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. Open mode refuses every query mode. A connector deployment (database available, no upgrade) serves browse and lexical, refuses semantic and hybrid, and lists `query_modes_served` in status ([Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)). |
+| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. Open mode refuses every query mode. A connector deployment (database available, no upgrade) serves browse and lexical, refuses semantic and hybrid, and lists `query_modes_served` in status ([Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)). Topics keep serving every operation except semantic/hybrid search ([Topic availability](#topic-availability)). |
 | Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. "not_operational" means the ingest pipeline is not draining — events are being durably queued, not dropped. The queue drains once the chunker recovers. |
 | Chunker or embedder up but refusing a chunk or summary row's requests (e.g. a prompt over the chunker's context) | `operational` | `operational` | Not shown in status; other rows keep draining. Chunk rows work around the refusal and complete; a summary row is marked failed after 3 refusals of its own. A sidecar that refuses every request fails no row: the rows wait until it is fixed. See [Chunk and summary worker log lines](setup.md#chunk-and-summary-worker-log-lines). |
 | No connector instance configured (open mode, a config error, or a connector deployment whose `connectors.yaml` lists no instance) | `operational` | `not_operational` — reason: `no ingest source configured` | Query is unaffected. Nothing ingests until an instance is declared in [`connectors.yaml`](setup.md#3a-connectorsyaml-and-the-jsonl-format) (or, under a config error, the file is fixed) and serve restarts. A deployment with at least one instance configured, enabled or not, never reports it. |
 | Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`, for admin and in open mode only; every other caller in a connector deployment gets the bare `upgrade in progress` ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). The `upgrade` field in the status JSON carries `{in_progress, done, total}`, or `{in_progress}` alone for those callers. |
 | Connector instance credentials refused (`auth`) | `operational` | `not_operational` — reason: `connector instance "<name>": auth error` | Indexed data stays queryable. The instance retries at most once every 5 minutes, re-reading the secrets file, and resumes on its own once the token is fixed; no restart is needed ([Connector health and backfilling](#connector-health-and-backfilling)). |
 | Connector instance rate limited | `operational` | `operational`, unless no successful cycle within 5 minutes | Status shows `rate_limited` while the instance waits out the source's retry instruction ([Connector health and backfilling](#connector-health-and-backfilling)). |
-| SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. |
+| SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. Every Topic call is refused ([Topic availability](#topic-availability)). |
 
 ### Chunker-down: pipeline not draining, not events dropped
 

@@ -461,10 +461,10 @@ func TopicStoreRepeatedItems() [][]byte {
 	return append(items, items[:TopicStoreRepeatedTail]...)
 }
 
-// The inline limit's named counts (SR-8.1, SR-17.4), with no model listed, so
-// no vector counts: a value costs a value row and a value-index row, and a
-// visible commit deletes rows inline only when they fit TopicRowBudget. The
-// vector-count variants arrive with the Epics that record models.
+// The inline limit's named counts (SR-8.1, SR-17.4): without a current or
+// listed model a value costs its value and value-index rows. The vector
+// variants also count one possible current-model vector per value. Both
+// families derive their thresholds from the store's exported limits.
 const (
 	// topicStoreRowsPerValue is the rows one value has when no model is
 	// listed: its value row and its value-index row.
@@ -485,6 +485,27 @@ const (
 	// deletes no value, index or vector row.
 	TopicStoreDeleteDeferredValues = TopicStoreDeleteInlineValues + 1
 
+	// TopicStoreRemoveVectorInlineValues is the largest inline remove with
+	// one current model and no listed models: one possible vector per value,
+	// plus its value and index rows, constrained by both exported limits.
+	TopicStoreRemoveVectorInlineValues = min(store.TopicInlineVectorLimit, store.TopicRowBudget/(topicStoreRowsPerValue+1))
+	// TopicStoreRemoveVectorDeferredValues is one value beyond that limit.
+	TopicStoreRemoveVectorDeferredValues = TopicStoreRemoveVectorInlineValues + 1
+	// TopicStoreDeleteVectorInlineValues is the largest inline delete with
+	// one current model and no listed models, including every stored value.
+	TopicStoreDeleteVectorInlineValues = TopicStoreRemoveVectorInlineValues
+	// TopicStoreDeleteVectorDeferredValues is one value beyond that limit.
+	TopicStoreDeleteVectorDeferredValues = TopicStoreDeleteVectorInlineValues + 1
+
+	// Listed-model boundaries conservatively charge every possible vector,
+	// including absent rows, as well as each value and lexical-index row.
+	TopicStoreOneListedInlineValues   = min(store.TopicInlineVectorLimit/2, store.TopicRowBudget/(topicStoreRowsPerValue+2))
+	TopicStoreOneListedDeferredValues = TopicStoreOneListedInlineValues + 1
+	TopicStoreTwoListedInlineValues   = min(store.TopicInlineVectorLimit/3, store.TopicRowBudget/(topicStoreRowsPerValue+3))
+	TopicStoreTwoListedDeferredValues = TopicStoreTwoListedInlineValues + 1
+	TopicStoreOneListedPurgeValues    = min(store.TopicVectorCap/2, store.TopicRowBudget/(topicStoreRowsPerValue+2))
+	TopicStoreTwoListedPurgeValues    = min(store.TopicVectorCap/3, store.TopicRowBudget/(topicStoreRowsPerValue+3))
+
 	// TopicStoreRemoveUnderLimit is one under the remove staging threshold
 	// (store.TopicInlineRemoveValues distinct values): a single-transaction
 	// remove.
@@ -496,6 +517,31 @@ const (
 	// remove needs staging.
 	TopicStoreRemoveOverLimit = store.TopicInlineRemoveValues + 1
 )
+
+// TopicListedModelBoundary supplies the same conservative counts to remove,
+// delete, merge-collapse and clean-up tests. Models are switched in this order;
+// the last is current and the others are listed through production writes.
+type TopicListedModelBoundary struct {
+	Name                                      string
+	Models                                    []string
+	InlineValues, DeferredValues, PurgeValues int
+}
+
+func TopicListedModelBoundaries() []TopicListedModelBoundary {
+	return []TopicListedModelBoundary{
+		{"one listed", []string{UpgradeFakeModelIDAlpha, UpgradeFakeModelIDBeta}, TopicStoreOneListedInlineValues, TopicStoreOneListedDeferredValues, TopicStoreOneListedPurgeValues},
+		{"two listed", []string{UpgradeFakeModelIDAlpha, UpgradeFakeModelIDBeta, UpgradeFakeModelIDGamma}, TopicStoreTwoListedInlineValues, TopicStoreTwoListedDeferredValues, TopicStoreTwoListedPurgeValues},
+	}
+}
+
+// Values builds an inline boundary population or its first deferred neighbor.
+func (b TopicListedModelBoundary) Values(deferred bool) [][]byte {
+	n := b.InlineValues
+	if deferred {
+		n = b.DeferredValues
+	}
+	return TopicStoreBulkValues(n)
+}
 
 // TopicStoreCollision is a value set that reaches the read bound through hash
 // collisions: Target is looked up by bytes, and Values (Target first, then

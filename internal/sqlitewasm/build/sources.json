@@ -1,0 +1,41 @@
+{
+  "inputs": [
+    {
+      "file": "go-sqlite3-v0.20.0.tar.gz",
+      "url": "https://codeload.github.com/ncruces/go-sqlite3/tar.gz/refs/tags/v0.20.0",
+      "sha256": "7854dd16e4802cdabae146b02879b53e1b621d6845afee642a07ad3ae7d5c29c"
+    },
+    {
+      "file": "sqlite-vec-v0.1.6.tar.gz",
+      "url": "https://codeload.github.com/asg017/sqlite-vec/tar.gz/refs/tags/v0.1.6",
+      "sha256": "2df2c99d8ac53f88b0944bbca078993b348ae3f1a164bc97570d47b9563effea"
+    },
+    {
+      "file": "sqlite-vec-go-bindings-v0.1.6.tar.gz",
+      "url": "https://codeload.github.com/asg017/sqlite-vec-go-bindings/tar.gz/refs/tags/v0.1.6",
+      "sha256": "f1ebd496ac9133de560f766e33a932dc4d2608185a80799ed56e77a4ae5d6cab"
+    },
+    {
+      "file": "sqlite-amalgamation-3470000.zip",
+      "url": "https://sqlite.org/2024/sqlite-amalgamation-3470000.zip",
+      "sha256": "2842fddbb1cc33f66c7da998a57535f14a6bfee159676a07bb4bf3e59375d93e"
+    },
+    {
+      "file": "sqlite-src-3470000.zip",
+      "url": "https://sqlite.org/2024/sqlite-src-3470000.zip",
+      "sha256": "f59c349bedb470203586a6b6d10adb35f2afefa49f91e55a672a36a09a8fedf7"
+    },
+    {
+      "file": "wasi-sdk-24.0-x86_64-linux.tar.gz",
+      "url": "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-24/wasi-sdk-24.0-x86_64-linux.tar.gz",
+      "sha256": "c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5"
+    },
+    {
+      "file": "binaryen-version_119-x86_64-linux.tar.gz",
+      "url": "https://github.com/WebAssembly/binaryen/releases/download/version_119/binaryen-version_119-x86_64-linux.tar.gz",
+      "sha256": "716bcf9f5f36a6f466239fbb09a925eeaf54c46411ccefac979ec649e7c06d2d"
+    }
+  ],
+  "unpatched_sha256": "dac8517a5acacef8974f98c20a1933cb4962260e6c20701c2c86ff8444214385",
+  "patched_sha256": "cf01beddc76e95d16365df869551ad02fa3bceb5221f94196977b5c5549b73ec"
+}

@@ -1760,6 +1760,42 @@ func driveTopicSearch(t *testing.T, sw *neverExposedSweep, v neverExposedValues,
 		}
 	}
 
+	testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), func(k, _ string) bool { return k == key })
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		for surface := range runners {
+			req := search(query.Reveal(), testkit.TopicModeArg(mode), nil)
+			page := swept(surface+" "+mode+" JSON", surface, req, bot)
+			if page.Rejected() || page.Search == nil || page.Search.NotYetSearchable == nil {
+				t.Fatalf("%s missing embedding page", mode)
+			}
+			// Cursor payloads intentionally carry the query. Use fixture
+			// text for this chain, then sweep its decoded binding and fields.
+			req = search(testkit.TopicAddValueSharedWord(), testkit.TopicModeArg(mode), nil)
+			req.Key = testkit.TopicKeyArg(key)
+			req.K = testkit.TopicKArg(1)
+			pages := d.TopicPages(t, ctx, req, bot, 0, surface)
+			if len(pages) < 2 {
+				t.Fatal("secret sweep has no embedding cursor")
+			}
+			for _, p := range pages {
+				ssw.bytes(t, surface+" "+mode+" chain", p.Output)
+				ssw.text(t, "embedding error", p.ErrorText)
+				if p.NextCursor() != "" {
+					ssw.topicCursor(t, surface+" "+mode, testkit.TopicOpSearch, p.NextCursor(), testkit.RosterBotFresh.Poster, readBot)
+				}
+			}
+			table, err := testkit.RunCLITopicTable(ctx, d.CLI, req, bot)
+			if err != nil {
+				ssw.runnerErr(t, mode+" table", err)
+			}
+			ssw.text(t, mode+" table stdout", table.Stdout)
+			ssw.text(t, mode+" table stderr", table.Stderr)
+			if err != nil || table.ExitCode != 0 || !strings.Contains(table.Stdout, "--- not yet searchable: ") {
+				t.Fatal("embedding table missing count")
+			}
+		}
+	}
+
 	// The refusals: the same calls by every caller that cannot make them, and
 	// every call the mode refuses.
 	type refusal struct {
@@ -1770,15 +1806,10 @@ func driveTopicSearch(t *testing.T, sw *neverExposedSweep, v neverExposedValues,
 		// want is the refusal text, when it is a known one.
 		want string
 	}
-	unavailable := core.ErrTopicEmbedderUnavailable.Error()
 	refusals := []refusal{
 		{"tier 4: a bot naming the owner", bot, named, lexical, core.TopicTextAdminCallerRequired},
 		{"tier 4: admin without an owner", admin, nil, lexical, core.TopicTextOwnerRequired},
 		{"tier 5: a malformed owner", admin, testkit.TopicOwnerArg(malformed.Reveal()), lexical, core.TopicTextOwnerMalformed},
-		{"tier 6: the default mode", bot, nil, nil, unavailable},
-		{"tier 6: semantic", bot, nil, testkit.TopicModeArg(core.TopicSearchModeSemantic), unavailable},
-		{"tier 6: hybrid", bot, nil, testkit.TopicModeArg(core.TopicSearchModeHybrid), unavailable},
-		{"tier 6: the default mode, admin naming the owner", admin, named, nil, unavailable},
 		{"no declaration", testkit.SurfaceCaller{}, nil, lexical, ""},
 		{"deployment's wrong secret", d.WrongSecret(), nil, lexical, ""},
 		{"deployment's wrong secret naming the owner", d.WrongSecret(), named, lexical, ""},
@@ -1811,7 +1842,7 @@ func driveTopicSearch(t *testing.T, sw *neverExposedSweep, v neverExposedValues,
 			req.Key = testkit.TopicKeyArg(key)
 			return req
 		}()},
-		{"refused", search(query.Reveal(), nil, nil)},
+		{"refused", search(strings.Repeat(query.Reveal(), core.TopicEmbeddingBound/len(query.Reveal())+1), nil, nil)},
 	} {
 		table, err := testkit.RunCLITopicTable(ctx, d.Serve, tb.req, bot)
 		if err != nil {
@@ -2779,4 +2810,51 @@ func driveTopicMerge(t *testing.T, sw *neverExposedSweep, d *testkit.MatrixDeplo
 	}
 	msw.logTables(t, ctx, d.StateDir)
 	return msw
+}
+
+func TestSecretsNeverExposed_TopicEmbeddingFailures(t *testing.T) {
+	t.Parallel()
+	v := newNeverExposedValues(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+	tei := testkit.StartFakeTEIServer(t)
+	testkit.WithConfigModel(t, d.StateDir, tei.ModelID())
+	testkit.WithActiveModelInDB(t, d.StateDir, tei.ModelID())
+	d.SetEnv(t, config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL)
+	d.Start(t)
+	query := testkit.NewWrongSecret(t, d.Secrets.AdminSecret)
+	sw := &neverExposedSweep{values: append(v.all(), d.Secrets.AdminSecret, query), topicLogAllowedText: []testkit.TestSecret{query}}
+	for _, outage := range []bool{false, true} {
+		tei.SetHealthy(!outage)
+		tei.SetEmbedOutage(outage)
+		tei.SetInputLimit(len(query.Reveal()) - 1)
+		want := testkit.TopicSemanticWantQueryTooLong
+		if outage {
+			want = core.TopicTextEmbedderUnavailable
+		}
+		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			req := tsInMode(query.Reveal(), testkit.TopicModeArg(mode))
+			for surface, r := range matrixTopicTarget(d).results(t, topicStepCtx(t), req, kvBot(d)) {
+				sw.bytes(t, surface+" embedding refusal", r.Output)
+				sw.text(t, surface+" embedding error", r.ErrorText)
+				text, refused, _, err := testkit.TopicCanonical(r)
+				if err != nil || !refused || text != want {
+					t.Fatal("embedding failure did not return fixed refusal")
+				}
+			}
+			table, err := testkit.RunCLITopicTable(topicStepCtx(t), d.CLI, req, kvBot(d))
+			if err != nil {
+				sw.runnerErr(t, "embedding refusal table", err)
+			}
+			sw.text(t, "embedding refusal stdout", table.Stdout)
+			sw.text(t, "embedding refusal stderr", table.Stderr)
+			if err != nil || table.ExitCode != 1 || table.Stdout != "" {
+				t.Fatal("embedding failure table accepted")
+			}
+		}
+	}
+	sw.text(t, "embedding diagnostics", d.Serve.Output.String())
+	sw.logTables(t, topicStepCtx(t), d.StateDir)
+	if n := invocationRows(t, topicStepCtx(t), d.StateDir); n != 0 {
+		t.Fatalf("later-tier failures wrote %d invocation rows", n)
+	}
 }

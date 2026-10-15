@@ -11,10 +11,10 @@ package core
 // descending, then the folded display key, then the position. Every word of
 // `text` must match the value or its Topic's keys (store.ReadTopicLexical,
 // the all-words form), so a Topic's keys act as part of each of its values.
-// Semantic and hybrid are served by Epic 15a; until then they are refused at
-// tier 6 (topicSearchTier6). Search never touches the embedder, the
-// availability gate or the ingest gate. Shared query logging runs after the
-// final outcome, without changing Topic data.
+// Semantic and hybrid use topics_semantic.go when embedding inputs are
+// supplied; otherwise they are refused at tier 6. Search never touches the
+// message availability gate or the ingest gate. Shared query logging runs
+// after the final outcome, without changing Topic data.
 //
 // # Two forms
 //
@@ -45,10 +45,9 @@ package core
 //	  3. `mode`.
 //	  4. `k`, then 5. `max_total`; then `owner` (admin's well-formedness
 //	     check) and `intent`, which has no rule.
-//	tier 6: semantic and hybrid are refused with `embedding backend
-//	  unavailable`, after every tier-5 check (a cursor's included), before
-//	  any read. topicSearchTier6 is the one place Epic 15a replaces with the
-//	  current-model read and the two other legs.
+//	tier 6: semantic and hybrid require usable embedding inputs and a
+//	  recorded current model. Query embedding then precedes the snapshot.
+//	  The backend's whole-query refusal follows every other check.
 //	the read, in one snapshot. A failure is tier 2.
 //
 // # Paging and chains
@@ -66,7 +65,7 @@ package core
 // Cursor binding and admin targeting are get's and list's (see
 // topics_read.go): the cursor's binding names the acting owner.
 // Everything is read in one store snapshot per page, scoped to the owner in
-// every statement. No merge handling is here (Epic 11).
+// every statement. Store reads share merge-aware placement and liveness.
 
 import (
 	"context"
@@ -148,13 +147,14 @@ type TopicSearchRow struct {
 // order. Found is present only within one Topic (a key, or a cursor that
 // follows one); a Topic that does not exist gives Found false, no results,
 // both flags false and no cursor. Results is never nil; Cursor is absent on
-// a final page. Epic 15a adds `not_yet_searchable`.
+// a final page. NotYetSearchable is present only for semantic and hybrid.
 type TopicSearchResult struct {
 	Found            *bool            `json:"found,omitempty"`
 	Results          []TopicSearchRow `json:"results"`
 	HasMore          bool             `json:"has_more"`
 	MoreBeyondBudget bool             `json:"more_beyond_budget"`
 	Cursor           string           `json:"cursor,omitempty"`
+	NotYetSearchable *int64           `json:"not_yet_searchable,omitempty"`
 }
 
 func (TopicSearchResult) isTopicResult() {}
@@ -174,18 +174,6 @@ type topicSearchPlan struct {
 
 	resume bool
 	after  store.TopicLexicalPosition
-}
-
-// topicSearchTier6 is the tier-6 step: the one place the embedding-backend
-// refusal lives. Until Epic 15a records a current Topic model, semantic and
-// hybrid get ErrTopicEmbedderUnavailable without resolving or contacting an
-// embedder. Epic 15a replaces this with the current-model read and the
-// semantic and hybrid legs; lexical returns nil.
-func topicSearchTier6(mode string) error {
-	if topicSearchUsesEmbedding(mode) {
-		return ErrTopicEmbedderUnavailable
-	}
-	return nil
 }
 
 func planTopicSearch(caller TopicCaller, req TopicSearchRequest) (topicSearchPlan, error) {
@@ -292,11 +280,8 @@ func topicSearchExclusivity(req TopicSearchRequest) error {
 }
 
 // topicSearch runs a planned search through read, which answers one store
-// query. Tier 6 runs first, after the plan's tier-5 checks.
+// lexical query. Embedding modes dispatch through topics_semantic.go.
 func topicSearch(plan topicSearchPlan, read func(store.TopicLexicalQuery) (store.TopicLexicalPage, error)) (TopicSearchResult, error) {
-	if err := topicSearchTier6(plan.mode); err != nil {
-		return TopicSearchResult{}, err
-	}
 	limit := plan.paging.limit()
 	depth := plan.paging.maxTotal
 	if depth < math.MaxInt64 {
@@ -310,6 +295,12 @@ func topicSearch(plan topicSearchPlan, read func(store.TopicLexicalQuery) (store
 	if err != nil {
 		return TopicSearchResult{}, ErrTopicDatabaseUnavailable
 	}
+	return topicSearchResult(plan, page)
+}
+
+// topicSearchResult applies the shared paging and cursor rules to ranked hits.
+func topicSearchResult(plan topicSearchPlan, page store.TopicLexicalPage) (TopicSearchResult, error) {
+	limit := plan.paging.limit()
 	res := TopicSearchResult{Results: []TopicSearchRow{}}
 	if !plan.allTopics {
 		found := page.Found
@@ -360,6 +351,11 @@ func TopicSearch(ctx context.Context, s *store.Store, req TopicSearchRequest, op
 			return TopicSearchResult{}, err
 		}
 		call.useSearch(plan)
+		if topicSearchUsesEmbedding(plan.mode) {
+			return topicSearchEmbedding(ctx, plan, cfg,
+				func() (store.TopicEmbeddingState, error) { return s.ReadTopicEmbeddingState(ctx) },
+				func(q store.TopicKNNQuery) (store.TopicKNNPage, error) { return s.ReadTopicKNN(ctx, q) })
+		}
 		return topicSearch(plan, func(q store.TopicLexicalQuery) (store.TopicLexicalPage, error) {
 			return s.ReadTopicLexical(ctx, q)
 		})
@@ -376,6 +372,13 @@ func TopicSearchStateDir(ctx context.Context, stateDir string, req TopicSearchRe
 			return TopicSearchResult{}, err
 		}
 		call.useSearch(plan)
+		if topicSearchUsesEmbedding(plan.mode) {
+			return topicSearchEmbedding(ctx, plan, cfg,
+				func() (store.TopicEmbeddingState, error) { return store.ReadTopicEmbeddingStateFromDir(ctx, stateDir) },
+				func(q store.TopicKNNQuery) (store.TopicKNNPage, error) {
+					return store.ReadTopicKNNStateDir(ctx, stateDir, q)
+				})
+		}
 		return topicSearch(plan, func(q store.TopicLexicalQuery) (store.TopicLexicalPage, error) {
 			return store.ReadTopicLexicalStateDir(ctx, stateDir, q)
 		})

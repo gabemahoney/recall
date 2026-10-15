@@ -1,0 +1,20 @@
+--- sqlite3.c
++++ sqlite3.c
+@@ -37099,7 +37099,7 @@
+ /* Resize the hash table so that it contains "new_size" buckets.
+ **
+ ** The hash table might fail to resize if sqlite3_malloc() fails or
+-** if the new size is the same as the prior size.
++** if allocator rounding already made it at least as large as requested.
+ ** Return TRUE if the resize occurs and false if not.
+ */
+ static int rehash(Hash *pH, unsigned int new_size){
+@@ -37110,7 +37110,7 @@
+   if( new_size*sizeof(struct _ht)>SQLITE_MALLOC_SOFT_LIMIT ){
+     new_size = SQLITE_MALLOC_SOFT_LIMIT/sizeof(struct _ht);
+   }
+-  if( new_size==pH->htsize ) return 0;
++  if( new_size<=pH->htsize ) return 0;
+ #endif
+ 
+   /* The inability to allocates space for a larger hash table is

@@ -5,7 +5,7 @@ package testkit
 // # Purpose
 //
 // E15's model-upgrade acceptance tests need an in-process embedder that
-// can (a) pretend to be two distinguishable models that produce
+// can (a) pretend to be three distinguishable models that produce
 // different deterministic vector spaces — so a "config names model B,
 // DB records model A" mismatch is visible in rankings and by identity
 // string — and (b) simulate the four backend failure modes E15 must
@@ -34,13 +34,13 @@ package testkit
 // model ID and enters the requested fault mode — that piece is scoped
 // to a follow-up landing (Engineer-owned when Task 2 lands) because it
 // requires a change under internal/. Until then, this file gives the
-// unit-tier tests all their needed knobs, and the two exported model
+// unit-tier tests all their needed knobs, and the exported model
 // IDs / seeds pin the identifiers the subprocess seams must honour so
 // there is one source of truth for the model-A / model-B contract.
 //
 // # Determinism
 //
-// Two distinct PRNG seeds produce two mutually-independent orthonormal
+// Distinct PRNG seeds produce mutually-independent orthonormal
 // bases from fake.generateBasis (modified Gram-Schmidt over a seeded
 // stream — same seed produces the same basis on every build). Given
 // the same concept table but different bases, the same query text
@@ -61,7 +61,7 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// UpgradeFakeModelIDAlpha / UpgradeFakeModelIDBeta are the two named
+// UpgradeFakeModelIDAlpha / UpgradeFakeModelIDBeta / UpgradeFakeModelIDGamma are named
 // model modes E15 upgrade tests use. Deliberately prefixed
 // "recall-fake-upgrade-" so the identifiers cannot collide with the
 // default fake.ModelID ("recall-fake-embedder-v1") that the SR-8
@@ -71,24 +71,27 @@ import (
 const (
 	UpgradeFakeModelIDAlpha = "recall-fake-upgrade-alpha"
 	UpgradeFakeModelIDBeta  = "recall-fake-upgrade-beta"
+	UpgradeFakeModelIDGamma = "recall-fake-upgrade-gamma"
 )
 
-// UpgradeFakeSeedAlpha / UpgradeFakeSeedBeta are the two PRNG seeds
-// paired with the two model IDs. Distinct high-entropy values so the
+// UpgradeFakeSeedAlpha / UpgradeFakeSeedBeta / UpgradeFakeSeedGamma are PRNG seeds
+// paired with the model IDs. Distinct high-entropy values so the
 // Gram-Schmidt basis for each is independent of the other — the
 // property that makes the two vector spaces produce different rankings
 // for the same query.
 const (
 	UpgradeFakeSeedAlpha uint64 = 0xA1FA_5EED_A1FA_5EED
 	UpgradeFakeSeedBeta  uint64 = 0xBE7A_5EED_BE7A_5EED
+	UpgradeFakeSeedGamma uint64 = 0x6A33_5EED_6A33_5EED
 )
 
 // UpgradeFakeAllModelIDs enumerates every model ID this file exposes
-// in a stable order. Kept so tests iterate the pair without repeating
+// in a stable order. Kept so tests iterate the models without repeating
 // literals.
 var UpgradeFakeAllModelIDs = []string{
 	UpgradeFakeModelIDAlpha,
 	UpgradeFakeModelIDBeta,
+	UpgradeFakeModelIDGamma,
 }
 
 // upgradeFakeSeedFor maps a supported model ID to its paired seed.
@@ -100,6 +103,8 @@ func upgradeFakeSeedFor(modelID string) (uint64, bool) {
 		return UpgradeFakeSeedAlpha, true
 	case UpgradeFakeModelIDBeta:
 		return UpgradeFakeSeedBeta, true
+	case UpgradeFakeModelIDGamma:
+		return UpgradeFakeSeedGamma, true
 	}
 	return 0, false
 }
@@ -199,12 +204,12 @@ func UpgradeFakeFailAfterProbe() UpgradeFakeOption {
 }
 
 // UpgradeFakeEmbedder is a testkit-side core.Embedder that impersonates
-// one of two named model modes and can be armed with the fault modes
+// one of the named model modes and can be armed with the fault modes
 // E15 acceptance tests need. Constructed via NewUpgradeFakeEmbedder.
 type UpgradeFakeEmbedder struct {
 	// servedModelID is the identity Probe reports and the identity
 	// against which the SR-1.4 active-model gate compares. One of
-	// UpgradeFakeModelIDAlpha / UpgradeFakeModelIDBeta.
+	// UpgradeFakeAllModelIDs.
 	servedModelID string
 
 	// configModelID is what the caller thinks the CONFIG names. When

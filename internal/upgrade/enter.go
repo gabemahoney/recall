@@ -33,6 +33,12 @@
 // open" — a keyset cursor over primary keys does not need one, and
 // avoiding it lets mid-upgrade item arrivals be excluded naturally by
 // the snapshot upper bounds captured at entry.
+//
+// The only Topic write is Flip's conditional start of the re-embed phase in
+// the state record, inside both its model-switch and nothing-to-flip
+// transactions. It takes no Topic lease or spacing and never waits for Topic
+// work. Topic values, vectors and upgrade counts are untouched. See
+// docs/architecture/model-upgrade.md and docs/architecture/topics.md.
 package upgrade
 
 import (

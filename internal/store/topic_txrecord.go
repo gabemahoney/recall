@@ -16,14 +16,16 @@ package store
 // or a member of a closed enumeration. Every transaction run through
 // runTopicTx yields exactly one record, a rolled-back one included, which is
 // returned, published to the observer (SetTopicTxObserver) and appended to
-// the RECALL_TOPIC_TX_LOG file when either is set.
+// the RECALL_TOPIC_TX_LOG file when either is set. A successful embedding-state
+// reconciliation that changed nothing emits no record.
 //
 // The transaction kinds are a closed set, extended only when the SRD adds
 // one: batch kinds are spaced (topic_spacing.go), visible commits make a
-// write's effect visible, a publish is both, a lease release and seeding are
-// neither. The row budget, the vector cap and the inline vector limit are
-// enforced here and by the point delete (topic_lookup.go); the read bound is
-// a per-transaction counter that lookups charge.
+// write's effect visible, a publish is both, a lease release, embedding-state
+// reconciliation and seeding are neither. The row budget, the vector cap and
+// the inline vector limit are enforced here and by the point delete
+// (topic_lookup.go); the read bound is a per-transaction counter that lookups
+// charge.
 //
 // The design, the record's contents and the log's file form are in
 // docs/architecture/topics.md, sections "The row budget" and "The read
@@ -199,13 +201,17 @@ const (
 	TopicTxStalePass     TopicTxKind = "stale_pass_batch"
 	// TopicTxWorker is the embed worker's write.
 	TopicTxWorker TopicTxKind = "worker_write"
+	// TopicTxEmbeddingState is an unspaced embedding-state reconciliation,
+	// neither a batch nor a visible commit.
+	TopicTxEmbeddingState TopicTxKind = "embedding_state"
 	// TopicTxSeeding is the test-only seeding entry point's transaction.
 	TopicTxSeeding TopicTxKind = "seeding"
 )
 
 // IsBatch reports whether the kind is a batch transaction, kept 150 ms
 // apart from the previous one (SR-8.1). A publish is a batch and a
-// visible commit; a release and seeding are neither.
+// visible commit; a release, embedding-state reconciliation and seeding are
+// neither.
 func (k TopicTxKind) IsBatch() bool {
 	switch k {
 	case TopicTxLease, TopicTxRenewal, TopicTxStaging, TopicTxPublish,
@@ -579,7 +585,11 @@ func (s *Store) runTopicAttempt(ctx context.Context, kind TopicTxKind, gate func
 			t.stats.SpacingEnd = time.Time{} // nothing recorded it
 		}
 		t.stats.ValueRowsRead = t.reads.n
-		s.publishTopicTx(t.stats)
+		// An idempotent reconciliation is only a locked read. Decide under
+		// the same lock as a change, without emitting an empty state write.
+		if !(committed && kind == TopicTxEmbeddingState && len(t.stats.Statements) == 0) {
+			s.publishTopicTx(t.stats)
+		}
 		return t.stats
 	}
 	if gate != nil {

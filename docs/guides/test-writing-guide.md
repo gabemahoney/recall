@@ -1112,6 +1112,106 @@ repeat them.
   Repeated before/after owner-usage observers use served MCP when available,
   otherwise CLI. Mutations and dedicated usage parity still exercise both
   surfaces wherever served; retain every owner's side-effect comparison.
+- **Semantic seeds use the production embedding text.**
+  [`testkit/topic_vectors.go`](../../testkit/topic_vectors.go) supplies
+  `TopicSemanticSeeds`, `TopicSemanticRecordedValues` and `TopicSemanticEmbedder`.
+  Seed existing live values through `SeedTopicVectors` or
+  `SeedTopicVectorsStateDir`, never hand-built vector text or a hand-written
+  embedding-state record. The helpers use `core.TopicEmbeddingText` with the
+  exact visible keys and value bytes and the no-truncation context, then the
+  store's recorded vector seeder. Shared liveness and visible placement resolve
+  outstanding merged sources; the recorded write takes the survivor's key
+  version. Test model setup uses the production reconciliation/normal-start
+  writer. `TopicSemanticBulkValues` supplies the small deferred-purge population.
+- **Read model and purge state through the helpers.**
+  [`testkit/topic_state.go`](../../testkit/topic_state.go) holds `TopicCurrentModel`
+  (read-only, no creation or migration) and `TopicAwaitingPurge` (compares the
+  persisted count with an independent recomputation in one snapshot).
+  [`testkit/topics_fixture.go`](../../testkit/topics_fixture.go) derives
+  `TopicStoreRemoveVectorInlineValues`, `TopicStoreRemoveVectorDeferredValues`,
+  `TopicStoreDeleteVectorInlineValues` and `TopicStoreDeleteVectorDeferredValues`
+  from the row budget and inline vector limit for one current model and no
+  listed models. Use these counts rather than hard-coded boundaries. Poll the
+  state and transaction records under a deadline for deferred-purge tests;
+  never repair a production operation's counter to make an assertion pass.
+- **Listed-model boundaries come from `testkit/topics_fixture.go`.**
+  `TopicListedModelBoundaries()` returns the one- and two-listed-model cases
+  as `TopicListedModelBoundary`: `Models` gives the production switch order
+  (last current, earlier models listed), and `InlineValues`, `DeferredValues`
+  and `PurgeValues` give the conservative limits. `Values(deferred bool)`
+  builds either the inline population or its first deferred neighbor for
+  remove, delete and merge-collapse tests. The underlying counts are
+  `TopicStoreOneListedInlineValues`, `TopicStoreOneListedDeferredValues`,
+  `TopicStoreOneListedPurgeValues`, `TopicStoreTwoListedInlineValues`,
+  `TopicStoreTwoListedDeferredValues` and `TopicStoreTwoListedPurgeValues`.
+  They charge each value's possible current and listed vectors, including
+  absent vectors, against the row budget and vector limits. Actual deletion
+  records count only vectors that existed and were deleted.
+- **Store KNN tests assert the selected form.**
+  [`internal/store/topic_knn.go`](../../internal/store/topic_knn.go) exposes
+  `TopicKNNPage.Form`, `TopicKNNPartitionOnly` and `TopicKNNInSet` for store
+  verification. Assert the form as well as exact results for within-Topic,
+  deferred-purge and deep reads; the form is not a public surface field.
+- **Model lifecycle tests read and wait through `testkit/topic_state.go`.**
+  `TopicEmbeddingSnapshot(tb, stateDir)` reads the complete
+  `store.TopicEmbeddingState` through the read-only store accessor, including
+  model list, note, phase/start numbers and both pass positions. It creates
+  or migrates nothing. `WaitTopicEmbeddingState(tb, stateDir, condition,
+  accepts)` polls that snapshot under `TopicPauseWaitDeadline` and returns
+  the accepted state; the named condition and last complete snapshot identify
+  a timeout. `TopicCurrentModel` is the narrower read when only the model
+  matters. Store tests can use `Store.ReadTopicEmbeddingState` directly.
+- **Reach model state through production transitions.** Use normal-start,
+  upgrade-start, phase-start and abandonment paths for records they can
+  produce. `Store.TestOnlySeedTopicEmbeddingState(ctx, state)` is only for
+  starting records those paths cannot produce, such as pass progress or a
+  former model already removed from the list. It replaces the whole singleton
+  in one seeding transaction, rejects a listed current model, and leaves
+  values and vectors untouched. Take progress positions from
+  `TopicModelDeletionProgress` and `TopicModelStaleProgress` in
+  `testkit/topic_model_fixture.go`; never hand-write state-record SQL.
+- **Use shared data fixtures to prove model bookkeeping touches no data.**
+  `SeedTopicModelData(tb, s)` in `testkit/topic_model_fixture.go` seeds a
+  live value and its lexical documents, a recorded model A vector and an
+  unrecorded model B vector; it leaves embedding state to the caller.
+  `ReadTopicDataSnapshot(tb, s)` in `testkit/topic_data_snapshot.go` captures
+  exact logical Topic data, per-owner indexes, value metadata and vector
+  bytes, excluding embedding state. Compare before and after bookkeeping
+  with writers stopped; it is not a single concurrent read snapshot.
+- **Three named upgrade models come from `testkit/upgrade_embedder.go`.**
+  Use `UpgradeFakeModelIDAlpha`, `UpgradeFakeModelIDBeta` and
+  `UpgradeFakeModelIDGamma`, with their corresponding `UpgradeFakeSeedAlpha`,
+  `UpgradeFakeSeedBeta` and `UpgradeFakeSeedGamma`, for upgrade, superseding
+  and return-to-earlier-model cases. The Gamma pair supplies a third model
+  without a local model ID or seed literal.
+- **Drive Topic upgrade tests through a real message upgrade.** Follow
+  `TestTopicsEmbedding_UpgradeResumeFlipAndCancel` in
+  [`topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go):
+  start `StartStatusDeployment` with `MatrixOptions.NoStart`, seed the small
+  message corpus with `SeedUpgradeCorpus`, and use the two-model fake's named
+  models and basis seeds. `WithConfigModel` and the deployment's fake-model
+  environment must agree on each start. Seed earlier-model Topic vectors
+  through `SeedTopicVectorsStateDir`; the compact mixed-model ranking fixture
+  `SeedTopicUpgradeRanking(tb, stateDir, owner)` in
+  `testkit/topic_model_fixture.go` supplies one incoming candidate, an
+  old-model lexical candidate and a nearer unrecorded old-model vector.
+  `TopicUpgradeNotYetSearchable` is its expected missing-current-vector count,
+  and `TopicUpgradeMessageCount(tb, stateDir)` reads the message-only upgrade
+  total independently of Topic values. Hold the engine before its flip with
+  `upgrade.PauseBeforeFlipEnvVar`, then read `TopicEmbeddingSnapshot` and poll
+  with `WaitTopicEmbeddingState` or `WaitTopicCondition` for durable progress.
+  Resume with the incoming model, release the hold to observe the flip, or
+  restart with the old model to exercise cancellation. Compare CLI and MCP
+  operations with `RunTopic` and `CheckTopicEquivalence`, including semantic
+  and hybrid ranks, missing-vector counts and message-only status/reasons.
+  Poll observable state rather than sleeping; the phase record alone does
+  not imply an automatic Topic value embedding worker.
+- **Embedder-down rows extend one operation table.**
+  [`test/acceptance/topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go)
+  covers all eleven operations on both surfaces, semantic/hybrid refusals
+  despite a lexical match, and recovery. Keep the no-resolved-embedder binary
+  case with explicit model config and no Topic reconciliation, alongside
+  outage and one-shot no-current-model cases; one does not stand in for another.
 - **Query-log rows use `testkit/querylog.go`.** `ReadQueryLog` and
   `ReadQueryLogStateDir` return `QueryLogEntry.Operation` and
   `TopicParamsJSON` as nullable strings: both are SQL NULL on message rows.
@@ -1144,7 +1244,8 @@ repeat them.
   `CheckTopicEquivalence`.
 - **Read populations come from `testkit/topic_read_fixture.go`.** Its sizes
   derive from core's `DefaultK` and `MaxK` (`TopicReadChainSize`,
-  `TopicReadLargeSize`, `TopicReadBudget`), and `MatrixDeployment.SeedTopics`
+  `TopicReadLargeSize`, `TopicReadBudget`); `TopicReadSmallSize` supplies the
+  minimal control population. `MatrixDeployment.SeedTopics`
   writes a population through core add as admin before serve starts, so a
   test holds no count of its own. `TopicReadPagePopulation` supplies only
   the population an operation reads: get uses one owner's one Topic with
@@ -1286,7 +1387,7 @@ repeat them.
   Topic whose single-commit reads pass the read bound.
 - **Remove and delete inputs are named counts and a collision set.**
   `TopicStoreRemoveInlineValues` and `TopicStoreRemoveDeferredValues` (the most
-  values a remove's visible commit deletes inline, with no model listed, and
+  values a remove's visible commit deletes inline, with no current or listed model, and
   one more), `TopicStoreDeleteInlineValues` and `TopicStoreDeleteDeferredValues`
   (the same for the stored values of a delete, removed-but-unpurged ones
   included) and `TopicStoreRemoveAtLimit` / `TopicStoreRemoveOverLimit` (the
@@ -1300,7 +1401,14 @@ repeat them.
   by-bytes read passes the bound. `CoreTopicRemoveRequest` and
   `CoreTopicDeleteRequest` build the core requests. The design is
   [topics.md §19](../architecture/topics.md#19-remove-delete-and-deferred-physical-work).
-  With no Topic model recorded these counts carry no vectors.
+  With no current or listed Topic model these counts carry no vectors. For a
+  current model and no listed models, use `TopicStoreRemoveVectorInlineValues`
+  / `TopicStoreRemoveVectorDeferredValues` and `TopicStoreDeleteVectorInlineValues`
+  / `TopicStoreDeleteVectorDeferredValues` instead: the inline limit counts
+  every possible vector, including absent ones. Served fixtures with a resolved
+  embedder have a current model after normal or first-run startup; they use
+  the vector counts. `TopicCurrentModel` reads that fact through the store's
+  read-only accessor without creating or migrating a database.
 - **Staged-remove inputs are the same named counts.** A remove of
   `TopicStoreRemoveAtLimit` distinct values is one visible commit and one of
   `TopicStoreRemoveOverLimit` runs staged; `TopicStoreRemoveUnderLimit` and
@@ -1359,8 +1467,10 @@ repeat them.
   one test-owned record file; at the launching test's cleanup the merged
   record is read and the test fails on any row-budget, vector-cap,
   inline-limit, point-delete, chunk or batch-spacing violation. The 250 ms
-  lock hold is recorded, not asserted: no untagged test asserts a latency
-  bound. A caller that already sets the variable keeps its own file
+  lock hold is recorded, not asserted. The only comparative startup timing
+  exception is described under [Startup schema scaling](#startup-schema-scaling);
+  it does not permit transaction hold-time assertions. A caller that already
+  sets the variable keeps its own file
   (`TopicTxLogPath` finds it). `testkit.StartStatusDeployment` honours
   `MatrixOptions.TopicsConfig` as `StartVisibilityMatrix` does.
 - **Read tests take their order and identities from the read-order
@@ -1565,6 +1675,96 @@ repeat them.
   [`topics_aliases_merge_test.go`](../../test/acceptance/topics_aliases_merge_test.go),
   and its threshold, held-stage and outstanding-move cases in
   [`topics_bulk_test.go`](../../test/acceptance/topics_bulk_test.go).
+
+## Startup schema scaling
+
+`cmd/recall/serve_startup_scale_test.go` contains
+`TestServeStartup_ScalesWithOwnerSchemaAndTopicCount`, an explicit performance
+regression for schema growth before the MCP listener answers. It is the narrow
+exception to the ordinary rule against latency assertions: the large pristine
+starts and steady restart must fit `4 * small-control duration + 3 seconds`,
+with a generous multiplier and scheduling allowance on the same host. This is
+not a general constant-time guarantee or permission to time Topic operations.
+Each launch also retains `testkit.DefaultReadinessTimeout` (15 seconds), checks
+that the child owns the listener and requires a real HTTP response from `/mcp`.
+No failed launch is retried and no readiness deadline is increased.
+
+The serial regression uses `TopicReadPagePopulation`, `TopicReadSmallSize`,
+`TopicReadLargeSize` and `TopicReadLargeCaps` from
+`testkit/topic_read_fixture.go`. Its controls distinguish Topic-count growth
+within one owner (`list`) from owner/schema growth (`owners`). The latter two
+use `MaxK+1` Topics: currently 1,001 Topics under one owner, or one Topic each
+under 1,001 owners. Fixture creation and shutdown are outside the startup
+timer. The ordinary test makes four starts: a pristine small control, pristine
+list and owners cases, and a steady restart of the successful owners database.
+It checks the durable current-model record, complete logical Topic data and
+per-owner indexes, and every launched process's Topic transaction limits.
+
+Run the focused regression with:
+
+```sh
+go test ./cmd/recall -run '^TestServeStartup_ScalesWithOwnerSchemaAndTopicCount$' -count=1 -v -timeout=4m
+```
+
+### Repeated measurements
+
+The `startupmeasure` build tag adds two serial diagnostics in
+`cmd/recall/serve_startup_measure_test.go`. Ordinary suite runs do not execute
+the repeated measurement matrix.
+
+| Test | Measures |
+|------|----------|
+| `TestServeStartupMeasure` | One pristine serve launch and a distinct steady restart of the same successful database per iteration; a failed pristine launch omits its restart |
+| `TestServeSQLiteOpenMeasure` | `InstanceDataNames`, `Store.Open` and three separately held connections followed by an embedding-state singleton read, without background workers or competing write transactions; no latency assertion |
+
+Create a private evidence directory before running either test. Both require
+`STARTUP_ARTIFACT_DIR`; `STARTUP_FIXTURE` selects `owners` (default), `list` or
+`small`. The harness caches stopped fixture files and copies them to fresh
+test state outside each startup timer. It uses fake sidecars and hermetic
+test environments.
+
+On Linux, choose four CPUs allowed by the current affinity and use that same
+set for every comparison. The following example uses CPUs 0–3:
+
+```sh
+startup_artifacts=$(mktemp -d)
+env STARTUP_ARTIFACT_DIR="$startup_artifacts" STARTUP_FIXTURE=owners GOMAXPROCS=4 \
+  taskset -c 0-3 go test -tags startupmeasure ./cmd/recall \
+  -run '^TestServeStartupMeasure$' -count=20 -v -timeout=25m > "$startup_artifacts/run.log" 2>&1
+```
+
+Run the same command in a distinct evidence directory under controlled CPU
+load: two owned, bounded CPU burners on those same four CPUs, with their PIDs
+recorded and both stopped and reaped afterwards. Preserve the same Go build,
+affinity and `GOMAXPROCS=4` in both modes. Twenty iterations in each mode
+produce 80 starts across pristine/restart and idle/loaded, provided every
+pristine start succeeds. Run `small` and `list` controls under both modes too.
+Record the exact command, source revision and bundle hash, environment,
+affinity, CPU quota and pressure/load counters alongside the logs. The outer
+25-minute test timeout bounds the measurement run; each launch still has the
+15-second readiness bound.
+
+Each serve start logs `STARTUP_METRIC` JSON with phase, duration, readiness,
+exit result, PID, CPU usage and peak RSS. The evidence directory holds copied
+fixtures, timestamped child stderr, Topic transaction logs, readiness-time
+`/proc` snapshots and goroutine stacks when startup reaches the diagnostic
+sampling points. `STARTUP_PROFILE=1` additionally captures child CPU profiles.
+Keep raw failures in the report; summarize each mode/phase separately with
+sample count, min/median/p95/max and timeout count. Do not replace a failed
+sample with a successful relaunch.
+
+For isolated connection measurements, use the same environment and fixture
+selection, but select `'^TestServeSQLiteOpenMeasure$'` and `-count=1`; inspect
+its `STARTUP_SQLITE` lines. This separates connection/schema initialization
+from the singleton query's own work.
+
+`RECALL_TEST_STARTUP_SQLITE_WASM` is a test-child-only regression sensitivity
+seam: it selects an explicitly supplied WASM file before that child's first
+connection. The parent fixture builder keeps the shipped bundle. An
+[unpatched source rebuild](../../internal/sqlitewasm/README.md#rebuild-and-verify)
+can demonstrate that the comparative regression detects the guard problem.
+`TestServeStartupMeasure` refuses this override; normal measurements use the
+shipped bundle, with build overlays and bundle overrides cleared.
 
 ## Running
 

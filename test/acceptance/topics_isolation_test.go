@@ -62,6 +62,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -402,7 +403,14 @@ func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.Surfa
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.
 func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	t.Parallel()
-	scriptA, scriptB := testkit.TopicIsolationBotAMergeScript(), testkit.TopicIsolationBotBAliasScript()
+	scriptA, scriptB := testkit.TopicIsolationBotAModelRecordedScript(), testkit.TopicIsolationBotBAliasScript()
+	names := make([]string, 0, len(scriptA))
+	for _, step := range scriptA {
+		names = append(names, step.Name)
+	}
+	for _, step := range testkit.TopicIsolationEmbeddingSearchSteps() {
+		names = append(names, step.Name)
+	}
 	surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
 
 	var mu sync.Mutex
@@ -420,6 +428,7 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 						d = startUnseededTopicDeployment(t, nil)
 					} else {
 						d = testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+						tsRecordModel(t, d)
 					}
 					r := &isolationRun{d: d, surface: surface, caps: testkit.TopicsConfigDefaults()}
 					botA := d.Caller(testkit.RosterBotFresh)
@@ -432,6 +441,65 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 						// Bot A's run left bot B's data as it was.
 						r.script(t, ctx, botB, scriptB[len(scriptB)-1:])
 					}
+					// Append the seeded semantic transcript only after the
+					// original staged writes, cleanup and status checks.
+					addWorld := func(c testkit.SurfaceCaller, owner string) {
+						for _, seed := range testkit.TopicSemanticSeeds() {
+							out := r.run(t, ctx, topicAddReq(seed.Key, testkit.TopicItemStrings(seed.Values)...), c, false)
+							requireAddResult(t, "semantic isolation seed", out, bulkAddWant(true, core.TopicOutcomeAdded, len(seed.Values)))
+						}
+						testkit.SeedTopicVectorsStateDir(t, d.StateDir, owner, testkit.TopicSemanticEmbedder(t), func(_, value string) bool { return slices.Contains(testkit.TopicSemanticRecordedValues(), value) })
+					}
+					if withB {
+						addWorld(botB, testkit.TopicUsageBotTwo.Owner)
+					}
+					addWorld(botA, testkit.RosterBotFresh.Poster)
+					for _, step := range testkit.TopicIsolationEmbeddingSearchSteps() {
+						req := tsInMode(step.Text, nil)
+						if step.Mode != "" {
+							req.Mode = testkit.TopicModeArg(step.Mode)
+						}
+						if step.Key != "" {
+							req.Key = testkit.TopicKeyArg(step.Key)
+						}
+						if step.Mode == core.TopicSearchModeSemantic && step.Key == "" {
+							req.K = testkit.TopicKArg(1)
+						}
+						var lines []string
+						var rows []core.TopicSearchRow
+						pending := scriptA[len(scriptA)-1].WantTopicsStatus.ValuesUsed
+						added := 0
+						for _, seed := range testkit.TopicSemanticSeeds() {
+							added += len(seed.Values)
+						}
+						pending += int64(added - len(testkit.TopicSemanticRecordedValues()))
+						if step.Key != "" {
+							pending = int64(len(testkit.TopicSemanticSeeds()[0].Values) - len(testkit.TopicSemanticRecordedValues()))
+						}
+						for _, page := range d.TopicPages(t, ctx, req, botA, 0, surface) {
+							if page.Rejected() || page.Search == nil || page.Search.NotYetSearchable == nil {
+								t.Fatal("semantic isolation read did not answer")
+							}
+							if *page.Search.NotYetSearchable != pending {
+								t.Fatalf("isolation count=%d, want %d", *page.Search.NotYetSearchable, pending)
+							}
+							rows = append(rows, page.Search.Results...)
+							text, _, _, err := testkit.TopicCanonical(page)
+							if err != nil {
+								t.Fatal(err)
+							}
+							lines = append(lines, text)
+						}
+						want := kvHits(testkit.TopicSemanticKeyA, testkit.TopicSemanticMeaning, testkit.TopicSemanticNeither)
+						if step.Mode == core.TopicSearchModeHybrid {
+							want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth})
+							if step.Key == "" {
+								want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond})
+							}
+						}
+						tsRequireHits(t, step.Name, testkit.TopicResult{Search: &core.TopicSearchResult{Results: rows}}, step.Key != "", want)
+						got = append(got, step.Name+": "+strings.Join(lines, "\n"))
+					}
 					mu.Lock()
 					transcripts[key(surface, withB)] = got
 					mu.Unlock()
@@ -441,17 +509,17 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	})
 
 	base := transcripts[key(testkit.StatusSurfaceCLI, false)]
-	if len(base) != len(scriptA) {
-		t.Fatalf("the CLI transcript has %d lines; want %d", len(base), len(scriptA))
+	if len(base) != len(names) {
+		t.Fatalf("the CLI transcript has %d lines; want %d", len(base), len(names))
 	}
 	for k, got := range transcripts {
-		if len(got) != len(scriptA) {
-			t.Errorf("%s: %d lines; want %d", k, len(got), len(scriptA))
+		if len(got) != len(names) {
+			t.Errorf("%s: %d lines; want %d", k, len(got), len(names))
 			continue
 		}
-		for i := range scriptA {
+		for i := range names {
 			if got[i] != base[i] {
-				t.Errorf("step %q: %s answers\n  %s\nthe CLI without bot B's data answers\n  %s", scriptA[i].Name, k, got[i], base[i])
+				t.Errorf("step %q: %s answers\n  %s\nthe CLI without bot B's data answers\n  %s", names[i], k, got[i], base[i])
 			}
 		}
 	}
