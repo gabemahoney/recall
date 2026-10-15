@@ -3,8 +3,9 @@ package store
 // The one home of a Topic's key writes: key rows, the key document and the
 // key version (SR-2.1, SR-2.2, SR-3.3, SR-5.6, SR-5.7, SR-10.6; migration 015's
 // key-place rule). The add (topic_add.go), the delete (topic_remove.go) and the
-// alias add and alias remove below write keys only through this file, so the
-// key order, the document format and the version rule each have one spelling.
+// merge (topic_merge.go), alias add and alias remove below write keys only
+// through this file, so key order, the document format and the version rule
+// each have one spelling.
 //
 // # Key rows and key order
 //
@@ -36,8 +37,8 @@ package store
 //
 // A Topic's key version comes from the one counter (takeTopicKeyVersion): at
 // creation, and again in every visible commit that changes its keys (alias
-// add of at least one new key, alias remove of at least one key). A unique
-// index over live Topics' versions means every key change takes a fresh
+// add of at least one new key, alias remove of at least one key, or merge).
+// A unique index over live Topics' versions means every key change takes a fresh
 // value. A call that changes no key changes neither the version nor the
 // document. applyTopicKeyChange is the one function of a key change's
 // version, document and usage.
@@ -253,6 +254,28 @@ func (t *topicTx) rewriteTopicKeyDocument(ctx context.Context, names topicIndexN
 		return errors.New("rewrite key document: the topic has no key document")
 	}
 	return nil
+}
+
+// mergeTopicKeys appends the source's keys without changing their written
+// forms or relative order, rewrites the survivor's document and removes the
+// source's. The caller sets the returned fresh version with its Topic counts.
+func (t *topicTx) mergeTopicKeys(ctx context.Context, ownerID, intoID, fromID int64,
+	into, from []topicKeyRow) (int64, error) {
+	first := into[len(into)-1].Place + 1
+	if _, err := t.execBookkeeping(ctx, TopicBookKey, TopicStmtUpdate,
+		`UPDATE topic_keys SET topic_id = ?, place = place + ? WHERE owner_id = ? AND topic_id = ?`,
+		intoID, first, ownerID, fromID); err != nil {
+		return 0, err
+	}
+	names := topicIndexTables(ownerID)
+	written := append(topicKeyRowsWritten(into), topicKeyRowsWritten(from)...)
+	if err := t.rewriteTopicKeyDocument(ctx, names, intoID, written); err != nil {
+		return 0, err
+	}
+	if _, err := t.execKeyIndex(ctx, TopicStmtDelete, deleteTopicKeyDocumentSQL(names), fromID); err != nil {
+		return 0, err
+	}
+	return t.takeTopicKeyVersion(ctx)
 }
 
 // deleteAllTopicKeys deletes every key row of a Topic and its key-document

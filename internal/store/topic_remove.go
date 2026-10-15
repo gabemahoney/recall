@@ -113,11 +113,14 @@ const (
 		SELECT tp.topic_id, tp.live_values, tp.live_bytes
 		FROM topic_keys k JOIN topics tp ON tp.topic_id = k.topic_id AND tp.owner_id = k.owner_id
 		WHERE k.owner_id = ? AND k.folded = ? AND ` + topicLiveSQL
-	// readTopicStoredValuesSQL reads the value numbers of the rows stored
-	// under a Topic, live or not, through the stored-Topic index entries
-	// (topic_id is the leading column of every index of the table) (args:
-	// owner, topic, limit).
-	readTopicStoredValuesSQL = `SELECT value_number FROM topic_values WHERE owner_id = ? AND topic_id = ? LIMIT ?`
+	// readTopicStoredValuesSQL reads every stored source of a Topic, live
+	// or not, through the stored-Topic indexes. A delete is all-or-none
+	// across these sources (args: owner, topic, owner, topic, limit).
+	readTopicStoredValuesSQL = `SELECT value_number FROM topic_values
+		WHERE owner_id = ? AND topic_id = ?
+		UNION ALL SELECT v.value_number FROM topics tp CROSS JOIN topic_values v
+		ON v.topic_id = tp.topic_id AND v.owner_id = tp.owner_id
+		WHERE tp.owner_id = ? AND tp.merged_into = ? LIMIT ?`
 	// recordTopicDeletedSQL records a live Topic deleted and zeroes its
 	// counts, which its deletion freed from the owner's usage (args: topic,
 	// owner); no row means the Topic was not live.
@@ -189,7 +192,7 @@ func (t *topicTx) deleteTopicRowsInline(ctx context.Context, ownerID int64, name
 		return false, err
 	}
 	maxInline := maxInlinePurgeValues(models)
-	rows, err := t.QueryContext(ctx, readTopicStoredValuesSQL, ownerID, topicID, maxInline+1)
+	rows, err := t.QueryContext(ctx, readTopicStoredValuesSQL, ownerID, topicID, ownerID, topicID, maxInline+1)
 	if err != nil {
 		return false, fmt.Errorf("read stored values: %w", err)
 	}

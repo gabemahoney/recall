@@ -482,3 +482,94 @@ func TestTopicsIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 		})
 	}
 }
+
+// The fixed merge script includes a committed deferred snapshot, its reads,
+// a merge with collapse after completing that move, and every no-op result.
+// Whole core responses (including lexical scores) are compared byte for byte.
+func TestTopicsIsolation_MergeResponsesIgnoreOtherOwners(t *testing.T) {
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			run := func(t *testing.T, withOther bool) []string {
+				t.Helper()
+				e := newAddEnvTO(t)
+				a, b := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
+				into, from, _ := testkit.TopicMergeCollapseSet(2, 0)
+				seed := func(owner string) {
+					testkit.SeedTopicOutstandingMerge(t, e.fx.h.Store, owner, into, from)
+					testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, []testkit.TopicCoreSeed{{Key: testkit.TopicStoreKeys[2].Written, Values: [][]byte{from[0]}}})
+				}
+				if withOther {
+					seed(b)
+				}
+				seed(a)
+				var otherBefore string
+				if withOther {
+					otherBefore = isoOwnerBlockJSONTIS(t, e.fx, e.d, core.DeclareCaller(b), "before merge")
+				}
+				var lines []string
+				record := func(v any) {
+					raw, err := json.Marshal(v)
+					if err != nil {
+						t.Fatal(err)
+					}
+					lines = append(lines, string(raw))
+				}
+				read := func() {
+					testkit.WaitTopicCondition(t, "no staging before merge-script read", func() (bool, string) { return !testkit.TopicStagedWrite(t, e.fx.h.StateDir), "stage still active" })
+					ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+					defer cancel()
+					base := core.TopicRequest{Caller: core.DeclareCaller(a)}
+					opts := []core.TopicOption{core.WithTopicDeployment(e.d)}
+					for _, key := range []string{testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, testkit.TopicStoreKeys[2].Written} {
+						record(mergeGetTO(t, e, a, key))
+					}
+					list, err := core.TopicList(ctx, e.fx.h.Store, core.TopicListRequest{TopicRequest: base}, opts...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					record(list)
+					u, err := core.TopicUsage(ctx, e.fx.h.Store, base, opts...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					record(u)
+					search, err := core.TopicSearch(ctx, e.fx.h.Store, reqTQ(a, testkit.TopicStoreKeys[0].Written), opts...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					record(search)
+					lines = append(lines, isoOwnerBlockJSONTIS(t, e.fx, e.d, base.Caller, "after merge step"))
+				}
+				read() // Reads while the physical move remains outstanding.
+				for _, tc := range []struct{ into, from, outcome, missing string }{
+					{testkit.TopicStoreKeys[2].Written, testkit.TopicStoreKeys[0].Written, core.TopicOutcomeMerged, ""},
+					{testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, core.TopicOutcomeSameTopic, ""},
+					{testkit.TopicAliasPlatypus, testkit.TopicStoreKeys[0].Written, core.TopicOutcomeNotFound, core.TopicMissingIntoKey},
+					{testkit.TopicStoreKeys[0].Written, testkit.TopicAliasPlatypus, core.TopicOutcomeNotFound, core.TopicMissingFromKey},
+					{testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara, core.TopicOutcomeNotFound, core.TopicMissingBoth},
+				} {
+					res, err := mergeCallTO(t, e, form, testkit.CoreTopicMergeRequest(core.DeclareCaller(a), tc.into, tc.from))
+					if err != nil || res.Outcome != tc.outcome || res.Missing != tc.missing {
+						t.Fatalf("merge script %+v %v", res, err)
+					}
+					if tc.outcome == core.TopicOutcomeMerged && res.ValuesCollapsed != 1 {
+						t.Fatal("script did not collapse its shared value")
+					}
+					record(res)
+					read()
+				}
+				if withOther {
+					if got := isoOwnerBlockJSONTIS(t, e.fx, e.d, core.DeclareCaller(b), "after merge"); got != otherBefore {
+						t.Fatal("other owner's status changed")
+					}
+				}
+				return lines
+			}
+			without := run(t, false)
+			with := run(t, true)
+			if !slices.Equal(with, without) {
+				t.Fatalf("merge isolation transcripts differ: %s", isoFirstDiffTIS(with, without))
+			}
+		})
+	}
+}

@@ -223,6 +223,46 @@ func TestTopicsSearch_MatchingCases(t *testing.T) {
 	}
 }
 
+func TestTopicsSearch_MergedKeyDocumentsMatchAllAndOnlyMergedValues(t *testing.T) {
+	for form, f := range searchFormsTQ {
+		t.Run(f.name, func(t *testing.T) {
+			e := &searchEnvTQ{addEnvTO: newAddEnvTO(t), owner: testkit.TopicUsageBotOne.Owner, other: testkit.TopicUsageBotTwo.Owner}
+			into, from, want := testkit.TopicMergeCollapseSet(2, 2)
+			mergeSeedTO(t, e.addEnvTO, e.owner, into, from)
+			if _, err := mergeCallTO(t, e.addEnvTO, form, testkit.CoreTopicMergeRequest(core.DeclareCaller(e.owner), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)); err != nil {
+				t.Fatal(err)
+			}
+			for _, text := range []string{testkit.TopicAliasCapybara, testkit.TopicAliasPlatypus} {
+				for _, within := range []bool{false, true} {
+					r := reqTQ(e.owner, text)
+					if within {
+						inTopicTQ(testkit.TopicAliasCapybara)(&r)
+					}
+					got := e.runTQ(t, f, r)
+					if len(got.Results) != len(want) {
+						t.Fatalf("search returned %d values, want %d", len(got.Results), len(want))
+					}
+					seen := map[string]bool{}
+					for _, hit := range got.Results {
+						if seen[hit.Value] {
+							t.Fatal("collapsed value returned twice")
+						}
+						seen[hit.Value] = true
+						if !within && hit.DisplayKey != testkit.TopicStoreKeys[0].Written {
+							t.Fatal("former source document yielded a row")
+						}
+					}
+					for _, v := range want {
+						if !seen[string(v)] {
+							t.Fatal("merged value absent from key-only query")
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestTopicsSearch_Tokenless(t *testing.T) {
 	e := newSearchEnvTQ(t)
 	wa := testkit.TopicSearchWordA

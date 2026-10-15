@@ -13,9 +13,8 @@ package store
 // statement, compares the bytes of every candidate, charges every entry it
 // reads to the read bound (TopicValueReadBound) and returns ErrTopicReadBound
 // rather than read the 1,001st. The caller decides liveness by the definition
-// in topic_live.go. A lookup takes the stored Topics to read as a list, so
-// rows under a Topic merged into the named Topic can be added without
-// changing its shape.
+// in topic_live.go. A lookup expands its resolved live Topics through the
+// shared placement rule, including rows still stored under merged sources.
 //
 // The design is in docs/architecture/topics.md, section "The read bounds and
 // the hash index".
@@ -113,6 +112,22 @@ const lookupByBytesSQL = `
 // wrap and never hold value bytes.
 func lookupTopicValuesByBytes(ctx context.Context, q rowQueryer, rc *topicReadCounter,
 	ownerID int64, topicIDs []int64, values [][]byte) ([][]topicValueMatch, error) {
+	// Expand each resolved live Topic through the shared placement source.
+	var stored []int64
+	seenTopics := make(map[int64]bool)
+	for _, id := range topicIDs {
+		ids, err := topicStoredTopics(ctx, q, ownerID, id)
+		if err != nil {
+			return nil, err
+		}
+		for _, source := range ids {
+			if !seenTopics[source] {
+				stored = append(stored, source)
+				seenTopics[source] = true
+			}
+		}
+	}
+	topicIDs = stored
 	result := make([][]topicValueMatch, len(values))
 	byHash := make(map[int64][]int, len(values))
 	var order []int64
@@ -235,8 +250,9 @@ type topicLargestStep struct {
 }
 
 // largestLiveTopicValue returns the byte length of the largest live value
-// stored under topicID, a Topic of ownerID the caller resolved as live (the
-// alias add's bound, SR-4.4). It reads the Topic's entries of
+// belonging to topicID, a Topic of ownerID the caller resolved as live (the
+// alias-add and merge bounds, SR-4.4). Outstanding merged sources share the
+// same counter. It reads the stored sources' entries of
 // topic_values_by_length from the largest down, skips every row that is no
 // longer live (topicValueLive, the shared definition) and stops at the first
 // live one. Every entry read is charged to rc, so it reads at most the
@@ -251,7 +267,11 @@ func largestLiveTopicValue(ctx context.Context, q rowQueryer, rc *topicReadCount
 	if left <= 0 {
 		return 0, ErrTopicReadBound
 	}
-	step, err := scanLargestLive(ctx, q, rc, ownerID, topicID, left, largestLiveValueSQL, ownerID, topicID, left)
+	query, args, err := largestLiveSourcesSQL(ctx, q, ownerID, topicID, "", topicLargestStart, left)
+	if err != nil {
+		return 0, err
+	}
+	step, err := scanLargestLive(ctx, q, rc, ownerID, topicID, left, query, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -259,6 +279,45 @@ func largestLiveTopicValue(ctx context.Context, q rowQueryer, rc *topicReadCount
 		return 0, ErrTopicReadBound
 	}
 	return step.length, nil
+}
+
+// largestLiveSourcesSQL merges the stored sources in byte-length/number
+// order. Each branch is an indexed range; UNION ALL merges those ordered
+// ranges, and LIMIT bounds the entries delivered to the shared counter.
+// The global cursor remains valid when a physical move changes the source.
+func largestLiveSourcesSQL(ctx context.Context, q rowQueryer, ownerID, topicID int64,
+	part string, after topicLargestCursor, limit int64) (string, []any, error) {
+	ids, err := topicStoredTopics(ctx, q, ownerID, topicID)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(ids) == 1 {
+		switch part {
+		case "same":
+			return largestLiveSameLengthSQL, []any{ownerID, topicID, after.byteLength, after.valueNumber, limit}, nil
+		case "shorter":
+			return largestLiveShorterSQL, []any{ownerID, topicID, after.byteLength, limit}, nil
+		default:
+			return largestLiveValueSQL, []any{ownerID, topicID, limit}, nil
+		}
+	}
+	var parts []string
+	var args []any
+	for _, id := range ids {
+		query := `SELECT byte_length, value_number, position, staged_by, removed, removed_by, collapsed, collapsed_by
+		FROM topic_values WHERE owner_id = ? AND topic_id = ?`
+		args = append(args, ownerID, id)
+		switch part {
+		case "same":
+			query += ` AND byte_length = ? AND value_number < ?`
+			args = append(args, after.byteLength, after.valueNumber)
+		case "shorter":
+			query += ` AND byte_length < ?`
+			args = append(args, after.byteLength)
+		}
+		parts = append(parts, query)
+	}
+	return strings.Join(parts, " UNION ALL ") + ` ORDER BY byte_length DESC, value_number DESC LIMIT ?`, append(args, limit), nil
 }
 
 // largestLiveTopicValueAfter is one snapshot of the walk continued across
@@ -273,18 +332,24 @@ func largestLiveTopicValueAfter(ctx context.Context, q rowQueryer, rc *topicRead
 	if left <= 0 {
 		return topicLargestStep{}, ErrTopicReadBound
 	}
-	same, err := scanLargestLive(ctx, q, rc, ownerID, topicID, left, largestLiveSameLengthSQL,
-		ownerID, topicID, after.byteLength, after.valueNumber, left)
+	query, args, err := largestLiveSourcesSQL(ctx, q, ownerID, topicID, "same", after, left)
+	if err != nil {
+		return topicLargestStep{}, err
+	}
+	same, err := scanLargestLive(ctx, q, rc, ownerID, topicID, left, query, args...)
 	if err != nil || same.live || !same.exhausted {
 		return same, err
 	}
 	rest := left - same.read
-	shorter, err := scanLargestLive(ctx, q, rc, ownerID, topicID, rest, largestLiveShorterSQL,
-		ownerID, topicID, after.byteLength, rest)
+	query, args, err = largestLiveSourcesSQL(ctx, q, ownerID, topicID, "shorter", after, rest)
 	if err != nil {
 		return topicLargestStep{}, err
 	}
-	shorter.read += same.read // an undecided shorter step read its whole limit, so last is its own
+	shorter, err := scanLargestLive(ctx, q, rc, ownerID, topicID, rest, query, args...)
+	if err != nil {
+		return topicLargestStep{}, err
+	}
+	shorter.read += same.read
 	return shorter, nil
 }
 

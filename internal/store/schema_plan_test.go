@@ -105,6 +105,20 @@ func topicPlanObjects(stmt string) []string {
 // with the placeholder value 1 bound to each ?, in plan order.
 func topicPlan(t *testing.T, db *sql.DB, stmt string) []string {
 	t.Helper()
+	var plan []string
+	for _, node := range topicPlanNodes(t, db, stmt) {
+		plan = append(plan, node.detail)
+	}
+	return plan
+}
+
+type topicPlanNode struct {
+	parent int
+	detail string
+}
+
+func topicPlanNodes(t *testing.T, db *sql.DB, stmt string) []topicPlanNode {
+	t.Helper()
 	args := make([]any, strings.Count(stmt, "?"))
 	for i := range args {
 		args[i] = 1
@@ -114,14 +128,14 @@ func topicPlan(t *testing.T, db *sql.DB, stmt string) []string {
 		t.Fatalf("EXPLAIN QUERY PLAN %s: %v", stmt, err)
 	}
 	defer rows.Close()
-	var plan []string
+	var plan []topicPlanNode
 	for rows.Next() {
 		var id, parent, notUsed int
 		var detail string
 		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
 			t.Fatalf("scan plan row: %v", err)
 		}
-		plan = append(plan, detail)
+		plan = append(plan, topicPlanNode{parent, detail})
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("plan rows of %s: %v", stmt, err)
@@ -162,13 +176,21 @@ func topicPlanPartial(t *testing.T, db *sql.DB, index string) bool {
 // ordered path; and an index of want.uses the plan does not use.
 func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant) (plan, problems []string) {
 	t.Helper()
-	plan = topicPlan(t, db, stmt)
+	nodes := topicPlanNodes(t, db, stmt)
+	coroutineConsumers := make(map[topicPlanNode]int)
+	for _, node := range nodes {
+		plan = append(plan, node.detail)
+		if strings.HasPrefix(node.detail, "CO-ROUTINE ") {
+			coroutineConsumers[node]++
+		}
+	}
 	objects := topicPlanObjects(stmt)
 	upper := strings.ToUpper(strings.Join(strings.Fields(stmt), " "))
 	sorts := slices.ContainsFunc(plan, func(l string) bool { return strings.HasPrefix(l, "USE TEMP B-TREE") })
 	limitBound := strings.Contains(upper, " ORDER BY ") && strings.Contains(upper, " LIMIT ") && !sorts
 	firstLoop := true
-	for _, line := range plan {
+	for _, node := range nodes {
+		line := node.detail
 		if strings.HasPrefix(line, "USE TEMP B-TREE") {
 			if want.ordered && line != want.sort {
 				problems = append(problems, "temporary B-tree on an ordered path: "+line)
@@ -182,6 +204,14 @@ func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant
 		outermost := firstLoop
 		firstLoop = false
 		if !slices.Contains(objects, f[1]) {
+			continue
+		}
+		// A coroutine is a derived row stream, not a Topic table. Its
+		// consumer shares its parent scope; a real table scan inside the
+		// coroutine has a different parent even when its alias is reused.
+		consumer := topicPlanNode{node.parent, "CO-ROUTINE " + f[1]}
+		if line == "SCAN "+f[1] && coroutineConsumers[consumer] > 0 {
+			coroutineConsumers[consumer]--
 			continue
 		}
 		use := planIndexUse(line)
@@ -245,6 +275,12 @@ type topicPlanCase struct {
 // topicPlanCases is the access-path table of record: every path the
 // later Epics query, sub-paths counted separately.
 var topicPlanCases = []topicPlanCase{
+	{"merge: outstanding moves on either live Topic", "Epic 11", readTopicMergeMovesSQL,
+		topicPlanWant{uses: []string{"topics_by_merged_into"}}},
+	{"merge: bounded stored source entries", "Epic 11", readTopicMergeSourceSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"merge: get keyset on each stored source", "Epic 11", topicGetValuesSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
 	// Owner records, stages and leases.
 	{"owner record by identity", "Epic 5b",
 		`SELECT owner_id, topics_used, values_used, bytes_used, topic_counter, lease_stage_id, lease_expires_ms, awaiting_purge
@@ -597,6 +633,14 @@ func TestTopicPlan_HelperRejectsBadPlans(t *testing.T) {
 		{"aliased Topic table read without an index", db,
 			`SELECT v.value_number FROM topics t CROSS JOIN topic_values v WHERE t.topic_id = ? AND v.bytes = ?`,
 			topicPlanWant{}, "reads Topic table v without an index"},
+		{"table scan inside a coroutine reusing its alias", db,
+			`SELECT v.value_number FROM (SELECT v.value_number FROM topic_values v NOT INDEXED LIMIT ?) v CROSS JOIN topics tp ON tp.topic_id = v.value_number`,
+			topicPlanWant{}, "reads Topic table v without an index"},
+		{"table scan beside a coroutine reusing its alias", db,
+			`SELECT count(*) FROM (SELECT v.value_number FROM topic_values v WHERE v.value_number = ? LIMIT ?) v CROSS JOIN topic_values v NOT INDEXED`,
+			topicPlanWant{}, "reads Topic table v without an index"},
+		{"indexed coroutine reusing its table alias", db, selectTopicPurgeValuesSQL,
+			topicPlanWant{}, ""},
 		{"whole non-partial index read", db,
 			`SELECT count(*) FROM topic_values`, topicPlanWant{}, "reads the whole non-partial index"},
 		{"whole non-partial index read in order without a LIMIT", db,
@@ -620,6 +664,28 @@ func TestTopicPlan_HelperRejectsBadPlans(t *testing.T) {
 					problems, tc.problem, tc.stmt, strings.Join(plan, "\n  "))
 			}
 		})
+	}
+}
+
+// TestTopicPlan_PurgeCandidateStream checks the production purge statement:
+// every stored-table branch is indexed and the bounded candidate relation is
+// consumed as a coroutine, without an eager UNION distinct or materialization.
+func TestTopicPlan_PurgeCandidateStream(t *testing.T) {
+	db := cs015SeededStore(t)
+	assertTopicPlan(t, db, "purge candidate stream", selectTopicPurgeValuesSQL, topicPlanWant{
+		uses: []string{"topics_deleted (owner_id=?)", "topic_values_removed (owner_id=?)",
+			"topic_values_collapsed (owner_id=?)", "topic_values_by_length (topic_id=?)",
+			"topic_stages_by_owner_state (owner_id=? AND state=?)",
+			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}})
+	plan := topicPlan(t, db, selectTopicPurgeValuesSQL)
+	if !slices.Contains(plan, "CO-ROUTINE v") {
+		t.Fatalf("purge candidates are not streamed through a coroutine: %v", plan)
+	}
+	for _, line := range plan {
+		if strings.HasPrefix(line, "MATERIALIZE ") || strings.Contains(line, "TEMP B-TREE") ||
+			(strings.HasPrefix(line, "UNION") && line != "UNION ALL") {
+			t.Errorf("purge eagerly accumulates candidates: %s", line)
+		}
 	}
 }
 

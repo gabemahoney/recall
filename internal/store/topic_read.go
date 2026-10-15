@@ -54,6 +54,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 )
 
 // topicSchemaVersion is the user_version at which the Topic tables
@@ -194,11 +195,10 @@ func ReadTopicUsage(ctx context.Context, stateDir, owner string) (TopicUsage, er
 //     folded)), then its values by position (topic_values UNIQUE
 //     (topic_id, position)). The visible position of a value is its
 //     stored position plus its stored Topic's merge offset; with no merge
-//     the two are equal, which is all this read yields today. A read
-//     through an outstanding merge adds a second source of values to
-//     topicGetValuesSQL (the merged-away Topic's, at stored position plus
-//     the merge offset) and merges the two by visible position, with the
-//     keyset contract (visible position, strictly after) unchanged.
+//     the two are equal. A read through an outstanding merge reads each
+//     stored source through topicGetValuesSQL, seeking before adding its
+//     offset, then merges the short streams by visible position. The
+//     keyset contract (visible position, strictly after) stays unchanged.
 //   - list: the display key's folded form (topic_keys_display, a partial
 //     index on place = 0), bytewise, which is code-point order.
 //   - owners: owner identity bytewise (topic_owners_with_topics, a partial
@@ -437,21 +437,44 @@ func readTopicGet(ctx context.Context, db *sql.DB, q TopicGetQuery) (TopicGetPag
 		return TopicGetPage{}, err
 	}
 
-	rows, err := tx.QueryContext(ctx, topicGetValuesSQL, rec.OwnerID, topicID, q.AfterPosition, pageFetch(q.Limit))
+	sources, err := topicValueSources(ctx, tx, rec.OwnerID, topicID)
 	if err != nil {
-		return TopicGetPage{}, fmt.Errorf("topic values: %w", err)
+		return TopicGetPage{}, err
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var v TopicGetValue
-		if err := rows.Scan(&v.Position, &v.Bytes); err != nil {
+	for _, source := range sources {
+		// Seek in stored-position order before adding the constant offset.
+		// Every source contributes at most one page plus its extra row;
+		// merging those short streams preserves the visible-position keyset.
+		rows, err := tx.QueryContext(ctx, topicGetValuesSQL, rec.OwnerID, source.topicID, q.AfterPosition-source.offset, pageFetch(q.Limit))
+		if err != nil {
 			return TopicGetPage{}, fmt.Errorf("topic values: %w", err)
 		}
-		page.Values = append(page.Values, v)
+		for rows.Next() {
+			var v TopicGetValue
+			if err := rows.Scan(&v.Position, &v.Bytes); err != nil {
+				_ = rows.Close()
+				return TopicGetPage{}, fmt.Errorf("topic values: %w", err)
+			}
+			v.Position += source.offset
+			page.Values = append(page.Values, v)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return TopicGetPage{}, fmt.Errorf("topic values: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return TopicGetPage{}, err
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return TopicGetPage{}, fmt.Errorf("topic values: %w", err)
-	}
+	slices.SortFunc(page.Values, func(a, b TopicGetValue) int {
+		if a.Position < b.Position {
+			return -1
+		}
+		if a.Position > b.Position {
+			return 1
+		}
+		return 0
+	})
 	if int64(len(page.Values)) > max(q.Limit, 0) {
 		page.More = true
 		page.Values = page.Values[:max(q.Limit, 0)]

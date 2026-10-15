@@ -555,3 +555,29 @@ func TopicAliasConflictError(i int64) *TopicError {
 // TopicAliasParams is alias add's and alias remove's parameters in documented
 // order (SR-5.1). Each call returns a new slice.
 func TopicAliasParams() []string { return []string{"key", "aliases", "owner", "intent"} }
+
+// Merge's parameter and bound texts (SR-5.1, SR-4.4). No submitted text
+// enters the catalogue; the only formatted field is the computed byte size.
+const (
+	TopicTextIntoKeyRequired = topickey.ParamIntoKey + ": required"
+	TopicTextFromKeyRequired = topickey.ParamFromKey + ": required"
+)
+
+var (
+	ErrTopicIntoKeyRequired = newTopicError(TopicTierValidation, TopicTextIntoKeyRequired)
+	ErrTopicFromKeyRequired = newTopicError(TopicTierValidation, TopicTextFromKeyRequired)
+)
+
+// TopicMergeBoundError reports the merged keys and largest value's size.
+func TopicMergeBoundError(size int64) *TopicError {
+	return newTopicError(TopicTierLimit, topickey.ParamFromKey+": "+strconv.FormatInt(size, 10)+
+		" bytes with the merged keys exceeds the "+strconv.Itoa(TopicEmbeddingBound)+"-byte embedding bound")
+}
+
+// TopicMergeKeyError labels a key-rule failure at merge's parameter.
+func TopicMergeKeyError(param string, rule topickey.Rule) *TopicError {
+	return newTopicError(TopicTierValidation, param+": "+rule.Text())
+}
+
+// TopicMergeParams is merge's documented parameter order.
+func TopicMergeParams() []string { return []string{"into_key", "from_key", "owner", "intent"} }

@@ -2,7 +2,7 @@ package store
 
 // Test shims: the unexported Topic store primitives (topic_txrecord.go,
 // topic_owner.go, topic_lookup.go) that package store_test cannot reach.
-// Only topics_test.go uses them. Nothing here holds logic: each name
+// The external Topic tests use them. Nothing here holds logic: each name
 // forwards to the production function it is named for.
 
 import (
@@ -179,6 +179,13 @@ func (s *Store) TopicValueLive(ctx context.Context, ownerID, topicID int64, valu
 // set form) over a topic_values row aliased v and its Topic row aliased tp,
 // for a test that recomputes counts from the rows the rule keeps live.
 const TopicValueLiveSQL = topicValueLiveSQL
+
+// TopicPurgeCandidatesSQL and FindTopicPurgeSQL expose the production cleanup
+// reads for linked-runtime candidate counts and statement-status measurements.
+const (
+	TopicPurgeCandidatesSQL = selectTopicPurgeValuesSQL
+	FindTopicPurgeSQL       = findTopicPurgeSQL
+)
 
 // TopicLargestSnapshot is one read snapshot of the largest-live-value walk
 // the staged alias add runs (topic_lookup.go): the entries it examined, and,

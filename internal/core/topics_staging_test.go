@@ -1462,6 +1462,98 @@ func TestTopicsStaging_RemoveAndDeleteWaitOnTheOwnersHeldLease(t *testing.T) {
 	}
 }
 
+func TestTopicsStaging_MergeWaitsForOwnersPublishedState(t *testing.T) {
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			e, _ := stEnvTS(t, 0)
+			owner, other := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			seed := stSeedTS(0, 3)
+			keys := testkit.TopicStoreKeys
+			for _, who := range []string{owner, other} {
+				testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), who, []testkit.TopicCoreSeed{{Key: keys[1].Written, Values: [][]byte{[]byte(testkit.TopicAddValueThird)}}})
+			}
+			testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), other, []testkit.TopicCoreSeed{{Key: keys[0].Written, Values: seed}})
+			_, vals, holder, release := stPausedExistingTS(t, e, owner, seed)
+			defer release()
+			free := testkit.CoreTopicMergeRequest(core.DeclareCaller(other), keys[1].Written, keys[0].Written)
+			if res, err := mergeCallTO(t, e, form, free); err != nil || res.Outcome != core.TopicOutcomeMerged {
+				t.Fatalf("other owner blocked/refused: %+v %v", res, err)
+			}
+			base := len(e.rec.Records())
+			done := make(chan struct{})
+			var res core.TopicMergeResult
+			var err error
+			req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), keys[1].Written, keys[0].Written)
+			go func() {
+				opts := []core.TopicOption{core.WithTopicDeployment(e.d)}
+				if form == 0 {
+					res, err = core.TopicMerge(ctx, e.fx.h.Store, req, opts...)
+				} else {
+					res, err = core.TopicMergeStateDir(ctx, e.fx.h.StateDir, req, opts...)
+				}
+				close(done)
+			}()
+			testkit.WaitTopicCondition(t, "merge polls owner's held lease", func() (bool, string) {
+				recs := e.rec.Records()[base:]
+				if form == 1 {
+					recs, _ = testkit.ReadTopicTxLog(e.txLog)
+				}
+				for _, r := range recs {
+					if r.Kind == store.TopicTxVisibleCommit && !r.Committed {
+						return true, "rolled back"
+					}
+				}
+				return false, "no rolled-back writer yet"
+			})
+			select {
+			case <-done:
+				t.Fatalf("merge returned while stage held: %+v %v", res, err)
+			default:
+			}
+			release()
+			holder.wait(t, "staged add publish")
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("merge did not resume after publish")
+			}
+			if err != nil || res.ValuesMoved != int64(len(seed)+len(vals)) {
+				t.Fatalf("merge did not see published state: %+v %v", res, err)
+			}
+		})
+	}
+}
+
+func TestTopicsStaging_MergeAbandonsExpiredLeaseInOwnCommit(t *testing.T) {
+	e, clock := stEnvTS(t, 0)
+	owner := testkit.TopicUsageBotOne.Owner
+	key := testkit.TopicStoreKeys[1].Written
+	testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, []testkit.TopicCoreSeed{{Key: key, Values: [][]byte{[]byte(testkit.TopicAddValueThird)}}})
+	_, _, holder, release := stPausedExistingTS(t, e, owner, stSeedTS(0, 3))
+	defer release()
+	clock.Step(e.fx.h.Store.TopicLeasePeriod())
+	base := len(e.rec.Records())
+	res, err := mergeCallTO(t, e, 0, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), key, testkit.TopicStoreKeys[0].Written))
+	if err != nil || res.ValuesMoved != 3 {
+		t.Fatalf("expired lease merge %+v %v", res, err)
+	}
+	if stagesTS(t, e, store.TopicStageAbandoned) != 1 {
+		t.Fatal("expired stage not abandoned")
+	}
+	for _, tx := range e.rec.Records()[base:] {
+		if tx.Committed && tx.Kind != store.TopicTxVisibleCommit {
+			t.Fatal("abandonment used a separate transaction")
+		}
+	}
+	release()
+	holder.wait(t, "holder whose lease expired")
+	if !errorsIsTopicTIS(holder.err, core.ErrTopicDatabaseUnavailable) {
+		t.Fatalf("expired holder: %v", holder.err)
+	}
+}
+
 // TestTopicsStaging_RemoveAndDeleteAbandonAnExpiredLeaseInTheirOwnTransaction:
 // once the held stage's lease has expired, the owner's remove or delete runs
 // without waiting, abandons the stage, and sees only the values published

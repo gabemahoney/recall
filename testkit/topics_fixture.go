@@ -418,6 +418,38 @@ func TopicStoreBulkValues(count int) [][]byte {
 	return TopicStoreValues(count, TopicStoreBulkValueSize)
 }
 
+// Merge source counts surround the single-transaction live-value threshold.
+const (
+	// TopicMergeUnderLimit is one under the source live-value limit.
+	TopicMergeUnderLimit = store.TopicInlineMergeValues - 1
+	// TopicMergeAtLimit is exactly the source live-value limit.
+	TopicMergeAtLimit = store.TopicInlineMergeValues
+	// TopicMergeOverLimit requires staging by its live count alone.
+	TopicMergeOverLimit = store.TopicInlineMergeValues + 1
+	// TopicMergeCollapseAtBudget deletes exactly the row budget without models.
+	TopicMergeCollapseAtBudget = store.TopicRowBudget / topicStoreRowsPerValue
+	// TopicMergeCollapseOverBudget also exceeds the shared source/probe read bound.
+	TopicMergeCollapseOverBudget = TopicMergeCollapseAtBudget + 1
+	// TopicMergeDeferredCount requires several physical completion batches.
+	TopicMergeDeferredCount = store.TopicRowBudget + 1
+)
+
+// TopicMergeCollapseSet returns differently ordered inputs sharing collapsed
+// byte-identical values, and the expected merged order. Existing placeholders
+// supply all bytes; no merge-specific corpus literals are introduced.
+func TopicMergeCollapseSet(moved, collapsed int) (into, from, want [][]byte) {
+	all := TopicStoreBulkValues(moved + collapsed + 1)
+	into = append(into, all[len(all)-1])
+	into = append(into, all[:collapsed]...)
+	from = append(from, all[collapsed:len(all)-1]...)
+	for i := collapsed - 1; i >= 0; i-- {
+		from = append(from, all[i])
+	}
+	want = append(want, into...)
+	want = append(want, all[collapsed:len(all)-1]...)
+	return
+}
+
 // TopicStoreRepeatedItems builds an add's items that number more than the
 // threshold and hold exactly TopicStoreAtThreshold distinct values: that
 // many distinct values, then the first TopicStoreRepeatedTail of them again.

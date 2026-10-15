@@ -48,8 +48,8 @@ package store
 // Topic states; a change to the rule changes both.
 //
 // The Topic part of the row form is a parameter, because a by-bytes
-// lookup is made under a Topic the caller already resolved as live (or, in a
-// later Epic, under a Topic merged into it whose move is outstanding).
+// lookup is made under a Topic the caller already resolved as live, including
+// its merged-in stored sources whose physical moves are outstanding.
 
 import (
 	"context"
@@ -72,6 +72,48 @@ const topicLiveSQL = `tp.` + topicLiveCond
 // aliased m, the Topic a merged Topic was merged into.
 const topicMergedIntoLiveSQL = `m.` + topicLiveCond
 
+// Placement follows exactly one merge. All set reads use these expressions
+// with tp as the stored Topic; keysets seek on stored positions before adding
+// the offset, so the stored-Topic position index remains usable.
+const topicValueTopicSQL = `CASE WHEN tp.state = 'merged' THEN tp.merged_into ELSE tp.topic_id END`
+const topicValuePositionSQL = `v.position + CASE WHEN tp.state = 'merged' THEN tp.merge_offset ELSE 0 END`
+
+// topicStoredTopics returns the stored sources of a live Topic, including
+// earlier merges whose physical moves still have rows. No key of a merged
+// Topic resolves: key resolution independently requires topicLiveSQL.
+func topicStoredTopics(ctx context.Context, q rowQueryer, ownerID, topicID int64) ([]int64, error) {
+	sources, err := topicValueSources(ctx, q, ownerID, topicID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, len(sources))
+	for i, source := range sources {
+		ids[i] = source.topicID
+	}
+	return ids, nil
+}
+
+type topicValueSource struct{ topicID, offset int64 }
+
+// topicValueSources is the row form of placement. Its offsets are exactly
+// topicValuePositionSQL's, used for indexed per-source keyset reads.
+func topicValueSources(ctx context.Context, q rowQueryer, ownerID, topicID int64) ([]topicValueSource, error) {
+	rows, err := q.QueryContext(ctx, `SELECT topic_id, merge_offset FROM topics WHERE owner_id = ? AND merged_into = ?`, ownerID, topicID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	sources := []topicValueSource{{topicID: topicID}}
+	for rows.Next() {
+		var source topicValueSource
+		if err := rows.Scan(&source.topicID, &source.offset); err != nil {
+			return nil, err
+		}
+		sources = append(sources, source)
+	}
+	return sources, rows.Err()
+}
+
 // topicValueLiveSQL is the set form of the liveness rule: true for a
 // topic_values row aliased v whose stored Topic is the topics row aliased
 // tp. Every stage and Topic it reads is the row's own owner's (v.owner_id);
@@ -88,6 +130,13 @@ const topicValueLiveSQL = `(
 	AND (` + topicLiveSQL + ` OR (tp.state = 'merged'
 	     AND EXISTS (SELECT 1 FROM topics m
 	          WHERE m.topic_id = tp.merged_into AND m.owner_id = v.owner_id AND ` + topicMergedIntoLiveSQL + `))))`
+
+// A final non-live row may be purged. An in-flight stage's rows and marks
+// are retained even if another fact already makes the row non-live.
+const topicValuePurgeSQL = `NOT coalesce(` + topicValueLiveSQL + `, 0)
+	AND NOT EXISTS (SELECT 1 FROM topic_stages active
+	 WHERE active.owner_id = v.owner_id AND active.state = 'staging'
+	 AND active.stage_id IN (v.staged_by, v.removed_by, v.collapsed_by))`
 
 // readTopicStageStateSQL reads one stage's state through the stage table's
 // primary key, owner-scoped.

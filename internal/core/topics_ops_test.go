@@ -95,6 +95,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2584,5 +2585,179 @@ func TestTopicsOps_RemovePerCallLimitIsTheOnlyLimit(t *testing.T) {
 				t.Errorf("delete under lowered caps: (%+v, %v), want found with 1 value", dres, err)
 			}
 		})
+	}
+}
+
+// All core merge calls use a fresh per-call deadline, including subtests.
+func mergeCallTO(t *testing.T, e *addEnvTO, form int, req core.TopicMergeRequest, opts ...core.TopicOption) (core.TopicMergeResult, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+	defer cancel()
+	opts = append([]core.TopicOption{core.WithTopicDeployment(e.d)}, opts...)
+	if form == 0 {
+		return core.TopicMerge(ctx, e.fx.h.Store, req, opts...)
+	}
+	return core.TopicMergeStateDir(ctx, e.fx.h.StateDir, req, opts...)
+}
+
+func mergeSeedTO(t *testing.T, e *addEnvTO, owner string, into, from [][]byte) {
+	t.Helper()
+	testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, []testkit.TopicCoreSeed{
+		{Key: testkit.TopicStoreKeys[0].Written, Values: into},
+		{Key: testkit.TopicStoreKeys[1].Written, Values: from},
+	})
+	for i, alias := range []string{testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara} {
+		req := testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), testkit.TopicStoreKeys[i].Written, alias)
+		if _, err := core.TopicAliasAdd(context.Background(), e.fx.h.Store, req, core.WithTopicDeployment(e.d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func mergeGetTO(t *testing.T, e *addEnvTO, owner, key string) core.TopicGetResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+	defer cancel()
+	r, err := core.TopicGet(ctx, e.fx.h.Store, core.TopicGetRequest{TopicRequest: core.TopicRequest{Caller: core.DeclareCaller(owner)}, Key: key, KeySupplied: true}, core.WithTopicDeployment(e.d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestTopicsOps_MergeResultsKeysAndOrder(t *testing.T) {
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			e := newAddEnvTO(t)
+			owner := testkit.TopicUsageBotOne.Owner
+			into, from, want := testkit.TopicMergeCollapseSet(2, 2)
+			mergeSeedTO(t, e, owner, into, from)
+			before := e.usageTO(t, owner)
+			req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara)
+			r, err := mergeCallTO(t, e, form, req)
+			if err != nil || r != (core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 2, ValuesCollapsed: 2, KeysMoved: 2}) {
+				t.Fatalf("merge %+v %v", r, err)
+			}
+			for _, key := range []string{testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, strings.ToUpper(testkit.TopicAliasCapybara), testkit.TopicAliasPlatypus} {
+				g := mergeGetTO(t, e, owner, key)
+				var values []string
+				for _, v := range g.Results {
+					values = append(values, v.Value)
+				}
+				var expected []string
+				for _, v := range want {
+					expected = append(expected, string(v))
+				}
+				if !slices.Equal(values, expected) || g.DisplayKey != testkit.TopicStoreKeys[0].Written || !slices.Equal(g.Aliases, []string{testkit.TopicAliasPlatypus, testkit.TopicStoreKeys[1].Written, testkit.TopicAliasCapybara}) {
+					t.Fatalf("get through merged key %+v", g)
+				}
+			}
+			after := e.usageTO(t, owner)
+			if after.TopicsUsed != before.TopicsUsed-1 || after.ValuesUsed != before.ValuesUsed-r.ValuesCollapsed || after.BytesUsed != before.BytesUsed-int64(2*testkit.TopicStoreBulkValueSize) {
+				t.Fatalf("usage %+v -> %+v", before, after)
+			}
+			list, err := core.TopicList(context.Background(), e.fx.h.Store, core.TopicListRequest{TopicRequest: core.TopicRequest{Caller: core.DeclareCaller(owner)}}, core.WithTopicDeployment(e.d))
+			if err != nil || len(list.Results) != 1 || list.Results[0].DisplayKey != testkit.TopicStoreKeys[0].Written {
+				t.Fatalf("list %+v %v", list, err)
+			}
+			if _, err = e.addCallTO(addFormsTO[form], owner, testkit.TopicStoreKeys[0].Written, [][]byte{[]byte(testkit.TopicAddValueThird)}); err != nil {
+				t.Fatal(err)
+			}
+			g := mergeGetTO(t, e, owner, testkit.TopicAliasCapybara)
+			if g.Results[len(g.Results)-1].Value != testkit.TopicAddValueThird {
+				t.Fatal("new add did not follow merged values")
+			}
+			b, err := core.EncodeTopicResult(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err = json.Unmarshal(b, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if len(fields) != 4 || fields["missing"] != nil {
+				t.Fatalf("result shape %s", b)
+			}
+		})
+	}
+}
+
+func TestTopicsOps_MergeNoOpNeverCompletesOutstandingWork(t *testing.T) {
+	for form, f := range addFormsTO {
+		for _, tc := range []struct{ name, into, from, outcome, missing string }{
+			{"same former source key", testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, core.TopicOutcomeSameTopic, ""},
+			{"same casing", testkit.TopicKeyPlaceholder, testkit.TopicKeyPlaceholderUpper, core.TopicOutcomeSameTopic, ""},
+			{"missing from", testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[2].Written, core.TopicOutcomeNotFound, core.TopicMissingFromKey},
+			{"missing into", testkit.TopicStoreKeys[2].Written, testkit.TopicStoreKeys[0].Written, core.TopicOutcomeNotFound, core.TopicMissingIntoKey},
+			{"both missing", testkit.TopicStoreKeys[2].Written, testkit.TopicAliasPlatypus, core.TopicOutcomeNotFound, core.TopicMissingBoth},
+		} {
+			t.Run(f.name+"/"+tc.name, func(t *testing.T) {
+				e := newAddEnvTO(t)
+				owner := testkit.TopicUsageBotOne.Owner
+				into, from, _ := testkit.TopicMergeCollapseSet(2, 0)
+				_, source := testkit.SeedTopicOutstandingMerge(t, e.fx.h.Store, owner, into, from)
+				before := e.usageTO(t, owner)
+				rows := testkit.TopicValueRowsOf(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0].Written)
+				base := len(e.rec.Records())
+				r, err := mergeCallTO(t, e, form, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), tc.into, tc.from))
+				if err != nil || r != (core.TopicMergeResult{Outcome: tc.outcome, Missing: tc.missing}) {
+					t.Fatalf("no-op %+v %v", r, err)
+				}
+				if len(e.rec.Records()) != base || e.usageTO(t, owner) != before || !slices.Equal(rows, testkit.TopicValueRowsOf(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0].Written)) {
+					t.Fatal("no-op performed physical work")
+				}
+				if form == 1 {
+					logged, logErr := testkit.ReadTopicTxLog(e.txLog)
+					if logErr != nil && !errors.Is(logErr, os.ErrNotExist) {
+						t.Fatal(logErr)
+					}
+					if len(logged) != 0 {
+						t.Fatal("state-directory no-op recorded a transaction")
+					}
+				}
+				var n int
+				if err = e.fx.h.Store.DB().QueryRow(`SELECT count(*) FROM topics WHERE topic_id = ? AND state = 'merged'`, source).Scan(&n); err != nil || n != 1 {
+					t.Fatal("outstanding source completed")
+				}
+				b, _ := core.EncodeTopicResult(r)
+				var fields map[string]json.RawMessage
+				json.Unmarshal(b, &fields)
+				if (fields["missing"] != nil) != (tc.missing != "") {
+					t.Fatalf("missing JSON field %s", b)
+				}
+				wantFields := 4
+				if tc.missing != "" {
+					wantFields++
+				}
+				if len(fields) != wantFields {
+					t.Fatalf("unexpected result fields %s", b)
+				}
+			})
+		}
+	}
+}
+
+func TestTopicsOps_MergeCompletesMovesBeforeBoundRefusal(t *testing.T) {
+	e := newAddEnvTO(t)
+	owner := testkit.TopicUsageBotOne.Owner
+	into, from, _ := testkit.TopicMergeCollapseSet(2, 0)
+	_, source := testkit.SeedTopicOutstandingMerge(t, e.fx.h.Store, owner, into, from)
+	// Seed a valid third Topic whose value only exceeds the combined-key bound.
+	key := testkit.TopicStoreKeys[2]
+	size := core.TopicEmbeddingBound - core.TopicEmbeddingOverhead - int64(len(testkit.TopicStoreKeys[0].Written)+len(testkit.TopicStoreKeys[1].Written)+len(key.Written)+2) + 1
+	if _, err := e.fx.h.Store.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{key}, Values: []store.TopicSeedValue{{Bytes: testkit.TopicAddValueOfSize(0, int(size))}}}); err != nil {
+		t.Fatal(err)
+	}
+	before := e.usageTO(t, owner)
+	r, err := mergeCallTO(t, e, 0, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), key.Written, testkit.TopicStoreKeys[0].Written))
+	if !reflect.DeepEqual(r, core.TopicMergeResult{}) || err == nil || err.Error() != core.TopicMergeBoundError(core.TopicEmbeddingBound+1).Error() {
+		t.Fatalf("refusal %+v %v", r, err)
+	}
+	var n int
+	if err = e.fx.h.Store.DB().QueryRow(`SELECT count(*) FROM topics WHERE topic_id = ?`, source).Scan(&n); err != nil || n != 0 {
+		t.Fatal("earlier move not completed")
+	}
+	if e.usageTO(t, owner) != before {
+		t.Fatal("bound refusal changed visible usage")
 	}
 }

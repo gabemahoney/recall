@@ -5263,3 +5263,619 @@ func TestTopicStagedRemove_NothingAndOutOfOrderCallsChangeNothing(t *testing.T) 
 		}
 	})
 }
+
+func tmReq() store.TopicMergeRequest {
+	return store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeyOne.Folded, FoldedFromKey: tpKeyTwo.Folded}
+}
+
+// tmCounters independently groups live rows by their visible placement.
+func tmCounters(t *testing.T, s *store.Store) {
+	t.Helper()
+	db, owner := s.DB(), tpOwnerID(t, s, tpOwnerA)
+	u := trmUsage(t, s, tpOwnerA)
+	n := tpInt(t, db, `SELECT COUNT(*) FROM topic_values v JOIN topics tp ON tp.topic_id = v.topic_id WHERE v.owner_id = ? AND `+store.TopicValueLiveSQL, owner)
+	b := tpInt(t, db, `SELECT coalesce(SUM(v.byte_length), 0) FROM topic_values v JOIN topics tp ON tp.topic_id = v.topic_id WHERE v.owner_id = ? AND `+store.TopicValueLiveSQL, owner)
+	b += tpInt(t, db, `SELECT coalesce(SUM(key_bytes), 0) FROM topic_keys WHERE owner_id = ?`, owner)
+	if u.ValuesUsed != n || u.BytesUsed != b || u.TopicsUsed != tpInt(t, db, `SELECT count(*) FROM topics WHERE owner_id = ? AND state = 'live'`, owner) {
+		t.Fatalf("usage %+v, recomputed values=%d bytes=%d", u, n, b)
+	}
+	if n := tpInt(t, db, `SELECT count(*) FROM topic_values v LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id WHERE tp.topic_id IS NULL`); n != 0 {
+		t.Fatalf("%d orphan value rows", n)
+	}
+	rows, err := db.Query(`SELECT topic_id, live_values, live_bytes FROM topics WHERE owner_id = ? AND state = 'live'`, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, count, size int64
+		if err := rows.Scan(&id, &count, &size); err != nil {
+			t.Fatal(err)
+		}
+		predicate := ` FROM topic_values v JOIN topics tp ON tp.topic_id = v.topic_id WHERE v.owner_id = ? AND (tp.topic_id = ? OR tp.merged_into = ?) AND ` + store.TopicValueLiveSQL
+		if got := tpInt(t, db, `SELECT count(*)`+predicate, owner, id, id); got != count {
+			t.Errorf("topic count=%d, rows=%d", count, got)
+		}
+		if got := tpInt(t, db, `SELECT coalesce(sum(v.byte_length),0)`+predicate, owner, id, id); got != size {
+			t.Errorf("topic bytes=%d, rows=%d", size, got)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func tmWalk(t *testing.T, s *store.Store, want [][]byte) {
+	t.Helper()
+	q := store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, AfterPosition: -1, Limit: 2}
+	var got [][]byte
+	last := int64(-1)
+	for {
+		p, err := s.ReadTopicGet(tmContext(t), q)
+		if err != nil || !p.Found {
+			t.Fatalf("get: %+v, %v", p, err)
+		}
+		for _, v := range p.Values {
+			if v.Position <= last {
+				t.Fatal("keyset repeated or reversed position")
+			}
+			last = v.Position
+			got = append(got, v.Bytes)
+		}
+		if !p.More {
+			break
+		}
+		if len(p.Values) == 0 {
+			t.Fatal("empty page with more")
+		}
+		q.AfterPosition = last
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("get has %d values, want exact ordered %d", len(got), len(want))
+	}
+}
+
+func TestTopicMerge_VisibleCommitAndSharedReadBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		moved, collapsed int
+		stage            bool
+	}{
+		{"none collapse", 2, 0, false}, {"some collapse", 2, 2, false}, {"all collapse", 0, 2, false},
+		{"collapse exactly row and read budgets", 0, testkit.TopicMergeCollapseAtBudget, false},
+		{"collapse over shared read budget stages", 0, testkit.TopicMergeCollapseOverBudget, true},
+		{"source under live limit", testkit.TopicMergeUnderLimit, 0, false},
+		{"source at live limit", testkit.TopicMergeAtLimit, 0, false},
+		{"source above live limit", testkit.TopicMergeOverLimit, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(tmContext(t), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			s := tpOpen(t)
+			into, from, want := testkit.TopicMergeCollapseSet(tc.moved, tc.collapsed)
+			tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(into))
+			seed := tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues(from))
+			fromID, intoID := tpTopicID(t, s, tpOwnerA, tpKeyTwo), tpTopicID(t, s, tpOwnerA, tpKeyOne)
+			oldInto, oldFrom := testkit.ReadTopicKeyState(t, s, tpOwnerA, tpKeyOne.Written), testkit.ReadTopicKeyState(t, s, tpOwnerA, tpKeyTwo.Written)
+			tpSeed(t, s, tpOwnerB, tpKeyOne, tpSeedValues(into))
+			tpSeed(t, s, tpOwnerB, tpKeyTwo, tpSeedValues(from))
+			other, before := trmSnap(t, s, tpOwnerB), trmSnap(t, s, tpOwnerA)
+			res, err := s.MergeTopics(ctx, tmReq(), nil)
+			if tc.stage {
+				if !errors.Is(err, store.ErrTopicMustStage) || res.Tx.Committed {
+					t.Fatalf("got %+v, %v; want stage rollback", res, err)
+				}
+				if trmSnap(t, s, tpOwnerA) != before {
+					t.Fatal("stage signal changed rows/counters")
+				}
+				if tc.collapsed > 0 && res.Tx.ValueRowsRead != store.TopicValueReadBound {
+					t.Fatalf("read %d, want shared bound", res.Tx.ValueRowsRead)
+				}
+				return
+			}
+			if err != nil || !res.Inline || res.ValuesMoved != int64(tc.moved) || res.ValuesCollapsed != int64(tc.collapsed) {
+				t.Fatalf("merge %+v, %v", res, err)
+			}
+			if tc.collapsed == testkit.TopicMergeCollapseAtBudget && res.Tx.BudgetRows() != store.TopicRowBudget {
+				t.Fatal("did not reach row budget exactly")
+			}
+			if tpInt(t, s.DB(), `SELECT count(*) FROM topics WHERE topic_id = ?`, fromID) != 0 || trmKeyDocs(t, s, tpOwnerA, fromID) != 0 {
+				t.Fatal("source record/document remains")
+			}
+			for i, num := range seed.ValueNumbers[:tc.moved] {
+				if p := tpInt(t, s.DB(), `SELECT position FROM topic_values WHERE value_number = ? AND topic_id = ?`, num, intoID); p != int64(len(into)+i) {
+					t.Fatalf("moved position %d", p)
+				}
+			}
+			keys := testkit.ReadTopicKeyState(t, s, tpOwnerA, tpKeyTwo.Written)
+			if keys.Version <= max(oldInto.Version, oldFrom.Version) || !slices.Equal(keys.Written, []string{tpKeyOne.Written, tpKeyTwo.Written}) {
+				t.Fatalf("merged key state %+v", keys)
+			}
+			if keys.Document != tpKeyOne.Written+"\n"+tpKeyTwo.Written {
+				t.Fatal("merged key document differs")
+			}
+			tmWalk(t, s, want)
+			tmCounters(t, s)
+			trmWantOther(t, s, other)
+			extra := []byte(testkit.TopicAddValueThird)
+			tpAdd(t, s, tpOwnerA, tpKeyOne, [][]byte{extra})
+			if p := tpInt(t, s.DB(), `SELECT position FROM topic_values WHERE topic_id = ? AND bytes = ?`, intoID, extra); p != int64(len(into)+len(from)) {
+				t.Fatal("add did not follow reserved positions")
+			}
+			tmCounters(t, s)
+		})
+	}
+}
+
+func tmOutstanding(t *testing.T, s *store.Store, count int) (int64, int64, [][]byte) {
+	t.Helper()
+	into, from, want := testkit.TopicMergeCollapseSet(count, 0)
+	a, b := testkit.SeedTopicOutstandingMerge(t, s, tpOwnerA, into, from)
+	return a, b, want
+}
+
+func tmMove(t *testing.T, s *store.Store) store.TopicMergeMove {
+	t.Helper()
+	read, err := s.ReadTopicMerge(tmContext(t), store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeyOne.Folded, FoldedFromKey: tpKeys3.Folded})
+	if err != nil || len(read.Moves) != 1 {
+		t.Fatalf("read work %+v %v", read, err)
+	}
+	return read.Moves[0]
+}
+
+func TestTopicMerge_DeferredReadsAndCompletion(t *testing.T) {
+	s, rec, _ := tpOpenTimed(t)
+	into, from, want := tmOutstanding(t, s, testkit.TopicMergeDeferredCount)
+	tpDistinct(t, s, tpOwnerA, tpKeys3, 1)
+	move := tmMove(t, s)
+	number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id = ?`, from)
+	p, err := s.ReadTopicGet(tmContext(t), store.TopicGetQuery{Owner: tpOwnerA, ByNumber: true, TopicNumber: number, AfterPosition: -1, Limit: 1})
+	if err != nil || p.Found {
+		t.Fatal("merged-away number remains live")
+	}
+	beforeStatus, beforeAdmin := tstRead(t, s, tpOwnerA), tstAdmin(t, s)
+	for _, req := range []store.TopicMergeRequest{tmReq(), {Owner: tpOwnerA, FoldedIntoKey: tpKeys3.Folded, FoldedFromKey: tpKeyOne.Folded}} {
+		// tmReq resolves both former keys to the same Topic, hence no completion.
+		if req.FoldedFromKey == tpKeyTwo.Folded {
+			req.FoldedFromKey = tpKeys3.Folded
+		}
+		state := trmSnap(t, s, tpOwnerA)
+		if _, err := s.MergeTopics(tmContext(t), req, nil); !errors.Is(err, store.ErrTopicMergeMoves) {
+			t.Fatalf("complete-first err=%v", err)
+		}
+		if trmSnap(t, s, tpOwnerA) != state {
+			t.Fatal("complete-first changed rows")
+		}
+	}
+	base := len(rec.Records())
+	var batches int
+	for {
+		ctx, cancel := context.WithTimeout(tmContext(t), testkit.ProbeBackstopTimeout)
+		out, err := s.RunTopicMergeBatch(ctx, move, store.TopicTxMergeEnd)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		batches++
+		if out.Tx.Kind != store.TopicTxMergeEnd || !out.Tx.MergeWork {
+			t.Fatalf("unclassified batch %+v", out.Tx)
+		}
+		tmWalk(t, s, want)
+		tmCounters(t, s)
+		if got := tstRead(t, s, tpOwnerA); got != beforeStatus {
+			t.Fatalf("status changed: %+v -> %+v", beforeStatus, got)
+		}
+		if got := tstAdmin(t, s); got != beforeAdmin {
+			t.Fatal("admin status changed")
+		}
+		if out.Done {
+			break
+		}
+	}
+	if batches <= 1 || tpInt(t, s.DB(), `SELECT count(*) FROM topics WHERE topic_id = ?`, from) != 0 {
+		t.Fatal("source not retired over multiple batches")
+	}
+	if err := testkit.CheckTopicTxSpacing(rec.Records()[base:]); err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.RunTopicMergeBatch(tmContext(t), move, store.TopicTxCleanup)
+	if err != nil || !out.Done || out.Moved != 0 || out.Purged != 0 {
+		t.Fatalf("stale move %+v, %v", out, err)
+	}
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id = ?`, into); n != int64(len(want)) {
+		t.Fatal("physical values lost")
+	}
+}
+
+func TestTopicMerge_OutstandingLookupsAndOtherWrites(t *testing.T) {
+	for _, op := range []string{"add", "remove", "delete", "lookup", "lexical", "largest"} {
+		t.Run(op, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(tmContext(t), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			s, _, _ := tpOpenTimed(t)
+			into, from, want := tmOutstanding(t, s, 2)
+			target := want[len(want)-1]
+			switch op {
+			case "add":
+				r := tpAdd(t, s, tpOwnerA, tpKeyOne, [][]byte{target})
+				if !slices.Equal(r.Present, []bool{true}) {
+					t.Fatal("moved-in duplicate not found")
+				}
+			case "remove":
+				r := trmRemove(t, s, tpOwnerA, tpKeyOne, [][]byte{target})
+				if !r.Removed[0] {
+					t.Fatal("moved-in remove not found")
+				}
+				want = want[:len(want)-1]
+			case "delete":
+				trmDelete(t, s, tpOwnerA, tpKeyOne)
+				if got, found := trmGet(t, s, tpOwnerA, tpKeyOne); found || len(got) != 0 {
+					t.Fatal("deleted merged topic visible")
+				}
+				tmCounters(t, s)
+				return
+			case "lookup":
+				n, live, err := s.TopicValueLive(ctx, tpOwnerID(t, s, tpOwnerA), into, target)
+				if err != nil || n != 1 || !live {
+					t.Fatalf("lookup %d/%v %v", n, live, err)
+				}
+			case "largest":
+				walk, err := s.WalkLargestLive(ctx, tpOwnerID(t, s, tpOwnerA), into)
+				if err != nil || walk[len(walk)-1].Length != int64(len(target)) {
+					t.Fatalf("largest %+v %v", walk, err)
+				}
+			case "lexical":
+				q := store.TopicLexicalQuery{Owner: tpOwnerA, FoldedKey: tpKeyTwo.Folded, Text: tpKeyTwo.Written, Depth: store.TopicValueReadBound, Take: store.TopicValueReadBound}
+				p, err := s.ReadTopicLexical(ctx, q)
+				if err != nil || len(p.Hits) != len(want) {
+					t.Fatalf("lexical %+v %v", p, err)
+				}
+				for _, h := range p.Hits {
+					if h.DisplayKey != tpKeyOne.Written {
+						t.Fatal("source display key leaked")
+					}
+				}
+				q.ByNumber = true
+				q.TopicNumber = tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id = ?`, from)
+				p, err = s.ReadTopicLexical(ctx, q)
+				if err != nil || p.Found || len(p.Hits) != 0 {
+					t.Fatal("source lexical scope still live")
+				}
+			}
+			tmWalk(t, s, want)
+			tmCounters(t, s)
+			if _, found, err := s.FindTopicCleanup(ctx); err != nil || found {
+				t.Fatalf("live merged rows are purge candidates: %v %v", found, err)
+			}
+		})
+	}
+}
+
+func TestTopicMerge_StageSignalsRollBack(t *testing.T) {
+	for _, scenario := range []string{"hash collision", "largest dead prefix"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := tpOpen(t)
+			target := []byte(testkit.TopicAddValueFirst)
+			if scenario == "hash collision" {
+				testkit.SeedTopicReadBoundBucket(t, s, tpOwnerA, tpKeyOne, target, 0)
+			} else {
+				testkit.SeedTopicAliasReadBound(t, s, tpOwnerA, tpKeyOne.Written)
+			}
+			tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues([][]byte{target}))
+			before := trmSnap(t, s, tpOwnerA)
+			res, err := s.MergeTopics(tmContext(t), tmReq(), nil)
+			if !errors.Is(err, store.ErrTopicMustStage) || res.Tx.Committed {
+				t.Fatalf("stage signal %+v %v", res, err)
+			}
+			if trmSnap(t, s, tpOwnerA) != before {
+				t.Fatal("read-bound refusal changed state")
+			}
+		})
+	}
+}
+
+func TestTopicMerge_ActiveRemoveMarksSurvivePhysicalMove(t *testing.T) {
+	for _, publish := range []bool{false, true} {
+		t.Run(fmt.Sprintf("publish=%v", publish), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(tmContext(t), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			s, rec, _ := tpOpenTimed(t)
+			_, _, want := tmOutstanding(t, s, 2)
+			tpDistinct(t, s, tpOwnerA, tpKeys3, 1)
+			move := tmMove(t, s)
+			r, err := s.BeginStagedTopicRemove(ctx, store.TopicRemoveRequest{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, Values: want[1:]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Release(tmContext(t))
+			if err = r.Check(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = r.Stage(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tmWalk(t, s, want)
+			base := len(rec.Records())
+			if _, err = s.RunTopicMergeBatch(ctx, move, store.TopicTxCleanup); err != nil {
+				t.Fatal(err)
+			}
+			for _, tx := range rec.Records()[base:] {
+				for _, st := range tx.Statements {
+					if st.Bookkeeping == store.TopicBookStage || st.Bookkeeping == store.TopicBookLease {
+						t.Fatal("move changed stage or lease")
+					}
+				}
+			}
+			tmWalk(t, s, want)
+			if publish {
+				if _, err = r.Publish(ctx); err != nil {
+					t.Fatal(err)
+				}
+				want = want[:1]
+			} else if err = r.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tmWalk(t, s, want)
+			tmCounters(t, s)
+		})
+	}
+}
+
+func TestTopicMerge_DeferredCollapseMixedBatchAndResume(t *testing.T) {
+	dir := t.TempDir()
+	s, rec, clock := tpTimedIn(t, dir)
+	into, from, want := testkit.TopicMergeCollapseSet(testkit.TopicMergeDeferredCount, 2)
+	_, source := testkit.SeedTopicOutstandingMerge(t, s, tpOwnerA, into, from)
+	tpDistinct(t, s, tpOwnerA, tpKeys3, 1)
+	move := tmMove(t, s)
+	// Collapse visibility is immediate, although every physical row remains.
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id = ? AND collapsed = 1`, source); n != 2 {
+		t.Fatalf("collapsed rows=%d", n)
+	}
+	tmWalk(t, s, want)
+	tmCounters(t, s)
+	if _, found, err := s.FindTopicCleanup(tmContext(t)); err != nil || !found {
+		t.Fatalf("collapsed rows undiscovered: %v %v", found, err)
+	}
+	base := len(rec.Records())
+	out, err := s.RunTopicMergeBatch(tmContext(t), move, store.TopicTxMergeEnd)
+	if err != nil || out.Done {
+		t.Fatalf("first partial batch %+v %v", out, err)
+	}
+	tmWalk(t, s, want)
+	tmCounters(t, s)
+	// A new store handle resumes committed state; no in-memory cursor survives.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, rec2, clock2 := tpTimedIn(t, dir)
+	clock2.Set(clock.Now())
+	var purged int64
+	purged += out.Purged
+	var moved int64
+	moved += out.Moved
+	for !out.Done {
+		ctx, cancel := context.WithTimeout(tmContext(t), testkit.ProbeBackstopTimeout)
+		out, err = s.RunTopicMergeBatch(ctx, move, store.TopicTxCleanup)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		purged += out.Purged
+		moved += out.Moved
+		tmWalk(t, s, want)
+		tmCounters(t, s)
+	}
+	if purged != 2 || moved != testkit.TopicMergeDeferredCount {
+		t.Fatalf("completion moved=%d purged=%d", moved, purged)
+	}
+	if tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id = ?`, source) != 0 {
+		t.Fatal("source rows remain")
+	}
+	if err := testkit.CheckTopicTxSpacing(append(rec.Records()[base:], rec2.Records()...)); err != nil {
+		t.Fatal(err)
+	}
+	mixed := false
+	for _, tx := range append(rec.Records()[base:], rec2.Records()...) {
+		update, del := false, false
+		for _, st := range tx.Statements {
+			if st.Table == store.TopicTableValues {
+				update = update || st.Kind == store.TopicStmtUpdate
+				del = del || st.Kind == store.TopicStmtDelete
+			}
+		}
+		mixed = mixed || update && del
+	}
+	if !mixed {
+		t.Fatal("fixture did not exercise mixed move/purge set statements")
+	}
+}
+
+func TestTopicMerge_LookupCollisionEntriesAcrossBothStoredTopics(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	into, _, want := tmOutstanding(t, s, 2)
+	target := want[len(want)-1]
+	// A wrong-bytes candidate in the target's stored Topic shares the moved
+	// value's hash. Both index entries must be read, only exact bytes match.
+	if _, err := s.DB().Exec(`UPDATE topic_values SET hash = ? WHERE topic_id = ?`, store.TopicValueHash(target), into); err != nil {
+		t.Fatal(err)
+	}
+	var matches [][]store.TopicValueMatch
+	tx, err := s.RunTopicTx(tmContext(t), store.TopicTxVisibleCommit, func(x *store.TopicTx) error {
+		var err error
+		matches, err = x.LookupByBytes(tmContext(t), tpOwnerID(t, s, tpOwnerA), []int64{into}, [][]byte{target})
+		return err
+	})
+	if err != nil || tx.ValueRowsRead != 2 || len(matches) != 1 || len(matches[0]) != 1 {
+		t.Fatalf("lookup entries=%d matches=%v err=%v", tx.ValueRowsRead, matches, err)
+	}
+	if got := tpStrings(t, s.DB(), `SELECT CAST(bytes AS TEXT) FROM topic_values WHERE value_number = ?`, matches[0][0].ValueNumber); len(got) != 1 || got[0] != string(target) {
+		t.Fatal("hash collision returned wrong bytes")
+	}
+}
+
+func TestTopicMerge_NoOpRowsAndRefusalAreAtomic(t *testing.T) {
+	s := tpOpen(t)
+	into, from, _ := testkit.TopicMergeCollapseSet(2, 1)
+	tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(into))
+	tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues(from))
+	for _, tc := range []struct {
+		into, from, outcome, missing string
+		refuse                       bool
+	}{
+		{tpKeyOne.Folded, tpKeyOne.Folded, "same_topic", "", false},
+		{tpKeyOne.Folded, tpKeys3.Folded, "not_found", "from_key", false},
+		{tpKeys3.Folded, tpKeyOne.Folded, "not_found", "into_key", false},
+		{tpKeys3.Folded, testkit.TopicAliasPlatypus, "not_found", "both", false},
+		{tpKeyOne.Folded, tpKeyTwo.Folded, "", "", true},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/%v", tc.outcome, tc.missing, tc.refuse), func(t *testing.T) {
+			beforeA, beforeB := tkSnap(t, s, tpOwnerA, tpKeyOne.Written), tkSnap(t, s, tpOwnerA, tpKeyTwo.Written)
+			r, err := s.MergeTopics(tmContext(t), store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tc.into, FoldedFromKey: tc.from}, func(store.TopicMergeFacts) bool { return false })
+			if tc.refuse {
+				if !errors.Is(err, store.ErrTopicMergeRefused) || r.Tx.Committed {
+					t.Fatalf("refusal %+v %v", r, err)
+				}
+			} else if err != nil || r.Outcome != tc.outcome || r.Missing != tc.missing || r.ValuesMoved != 0 || r.ValuesCollapsed != 0 || r.KeysMoved != 0 {
+				t.Fatalf("no-op %+v %v", r, err)
+			}
+			tkSame(t, "into", beforeA, tkSnap(t, s, tpOwnerA, tpKeyOne.Written))
+			tkSame(t, "from", beforeB, tkSnap(t, s, tpOwnerA, tpKeyTwo.Written))
+			tmCounters(t, s)
+		})
+	}
+}
+
+func TestTopicMerge_FinishedStageReferencesDetachBeforeSourceRetirement(t *testing.T) {
+	for _, publish := range []bool{false, true} {
+		t.Run(fmt.Sprintf("published=%v", publish), func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			ctx := tmContext(t)
+			into, from, _ := testkit.TopicMergeCollapseSet(2, 0)
+			tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(into))
+			tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues(from))
+			stage, err := s.BeginStagedTopicRemove(ctx, store.TopicRemoveRequest{Owner: tpOwnerA, FoldedKey: tpKeyTwo.Folded, Values: from[:1]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = stage.Check(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = stage.Stage(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if publish {
+				_, err = stage.Publish(ctx)
+			} else {
+				err = stage.Release(ctx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res, err := s.MergeTopics(ctx, tmReq(), nil); err != nil || res.Outcome != "merged" {
+				t.Fatalf("finished reference blocks merge %+v %v", res, err)
+			}
+			if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_stages WHERE topic_id IS NOT NULL OR from_topic_id IS NOT NULL`); n != 0 {
+				t.Fatal("finished stage retains source reference")
+			}
+			tmCounters(t, s)
+		})
+	}
+}
+
+func TestTopicMerge_EmptySourceRecordRetiresBeforeTargetMergesAway(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	into, source, _ := tmOutstanding(t, s, 1)
+	tpDistinct(t, s, tpOwnerA, tpKeys3, 1)
+	move := tmMove(t, s)
+	// Independent cleanup can empty a merged-away record before the move
+	// runner retires it. The FK still requires complete-first handling.
+	trmRemove(t, s, tpOwnerA, tpKeyOne, [][]byte{testkit.TopicStoreBulkValues(2)[0]})
+	if tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id = ?`, source) != 0 {
+		t.Fatal("source not emptied")
+	}
+	if _, err := s.MergeTopics(tmContext(t), store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeys3.Folded, FoldedFromKey: tpKeyOne.Folded}, nil); !errors.Is(err, store.ErrTopicMergeMoves) {
+		t.Fatalf("empty source missing complete-first signal: %v", err)
+	}
+	if out, err := s.RunTopicMergeBatch(tmContext(t), move, store.TopicTxMergeEnd); err != nil || !out.Done {
+		t.Fatalf("empty retirement %+v %v", out, err)
+	}
+	if _, err := s.MergeTopics(tmContext(t), store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeys3.Folded, FoldedFromKey: tpKeyOne.Folded}, nil); err != nil {
+		t.Fatalf("target merge after retirement: %v (into %d)", err, into)
+	}
+	tmCounters(t, s)
+}
+
+func TestTopicMerge_DeferredDeleteCountsAllStoredSources(t *testing.T) {
+	for _, count := range []int{testkit.TopicStoreDeleteInlineValues - 1, testkit.TopicStoreDeleteDeferredValues - 1} {
+		t.Run(fmt.Sprintf("source=%d", count), func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			into, from, want := tmOutstanding(t, s, count)
+			out := trmDelete(t, s, tpOwnerA, tpKeyOne)
+			if out.ValuesRemoved != int64(len(want)) || out.RowsDeleted != (len(want) == testkit.TopicStoreDeleteInlineValues) {
+				t.Fatalf("delete %+v for %d total stored rows", out, len(want))
+			}
+			if got, found := trmGet(t, s, tpOwnerA, tpKeyOne); found || len(got) != 0 {
+				t.Fatal("deleted merged values visible")
+			}
+			for _, id := range []int64{into, from} {
+				if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values v JOIN topics tp ON tp.topic_id = v.topic_id WHERE v.topic_id = ? AND `+store.TopicValueLiveSQL, id); n != 0 {
+					t.Fatal("deleted source still live")
+				}
+			}
+			tmCounters(t, s)
+			if !out.RowsDeleted {
+				if _, found, err := s.FindTopicCleanup(tmContext(t)); err != nil || !found {
+					t.Fatalf("deleted source rows not discoverable: %v %v", found, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTopicMerge_AliasBoundIncludesMovedInLargestValue(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	into := testkit.TopicStoreValues(1, testkit.TopicStoreValueMinSize)
+	from := testkit.TopicStoreBulkValues(1)
+	testkit.SeedTopicOutstandingMerge(t, s, tpOwnerA, into, from)
+	alias := store.TopicAddKey{Written: testkit.TopicAliasPlatypus, Folded: strings.ToLower(testkit.TopicAliasPlatypus)}
+	_, facts, err := tkAddAliases(t, s, tpOwnerA, tpKeyOne.Written, []store.TopicAddKey{alias}, false)
+	if !errors.Is(err, store.ErrTopicAliasAddRefused) || len(facts) != 1 || facts[0].LargestValue != int64(len(from[0])) {
+		t.Fatalf("alias bound facts %+v err %v", facts, err)
+	}
+	tmCounters(t, s)
+}
+
+func TestTopicMerge_ReservesCountersIncludingRemovedPositions(t *testing.T) {
+	s := tpOpen(t)
+	into := testkit.TopicStoreValues(3, testkit.TopicStoreValueMinSize)
+	from := testkit.TopicStoreBulkValues(3)
+	tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(into))
+	seed := tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues(from))
+	trmRemove(t, s, tpOwnerA, tpKeyOne, into[1:2])
+	trmRemove(t, s, tpOwnerA, tpKeyTwo, from[1:2])
+	id := tpTopicID(t, s, tpOwnerA, tpKeyOne)
+	res, err := s.MergeTopics(tmContext(t), tmReq(), nil)
+	if err != nil || res.ValuesMoved != int64(len(from)-1) {
+		t.Fatalf("merge with gaps %+v %v", res, err)
+	}
+	for _, i := range []int{0, len(from) - 1} {
+		if p := tpInt(t, s.DB(), `SELECT position FROM topic_values WHERE value_number = ? AND topic_id = ?`, seed.ValueNumbers[i], id); p != int64(len(into)+i) {
+			t.Fatalf("moved position %d, want stored position plus counter offset %d", p, len(into)+i)
+		}
+	}
+	extra := []byte(testkit.TopicAddValueThird)
+	tpAdd(t, s, tpOwnerA, tpKeyOne, [][]byte{extra})
+	if p := tpInt(t, s.DB(), `SELECT position FROM topic_values WHERE topic_id = ? AND bytes = ?`, id, extra); p != int64(len(into)+len(from)) {
+		t.Fatal("add reused a removed or reserved position")
+	}
+	tmCounters(t, s)
+}
+
+// tmContext gives each merge test operation its own wall-clock backstop.
+func tmContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}

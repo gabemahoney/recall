@@ -39,9 +39,10 @@ package store
 // matches inside a single row, never across the two, because each (word,
 // row) pair is its own MATCH. The statement is topicLexicalSQL: the hits CTE
 // pairs each word index with the value rows that match it (value index) or
-// that belong to a Topic whose key document matches it (key index, joined to
-// the Topic's stored values by the topic_values UNIQUE (topic_id, position)
-// index), and the candidates are the values with enough distinct words
+// that belong to a Topic whose key document matches it, including values
+// still stored under its merged sources. Shared placement joins those values
+// to the survivor's keys and reports their visible positions. The candidates
+// are the values with enough distinct words
 // (every remaining word, or one).
 //
 // # Score
@@ -90,9 +91,9 @@ package store
 // CTEs below), never per candidate. A word in a Topic's keys makes each of
 // that Topic's live values a match, and the statement ranks them all and
 // returns only the top Depth.
-// No merge write exists yet: a value is read under its stored Topic, as
-// get reads it, and Epic 11 extends the Topic a value belongs to (and its
-// position) in one place, topicLexicalSQL, as it extends get's.
+// While a physical merge is outstanding, the shared placement rule supplies
+// each value's Topic and position. Both key matching and scoring use the
+// target's key document, including for rows still stored under the source.
 //
 // No hit carries a row ID, value number or the owner number; errors never
 // hold the owner, a query word or a value.
@@ -137,6 +138,12 @@ const topicLexicalSQLTemplate = `
 		FROM json_each(?2) AS w CROSS JOIN {K} CROSS JOIN topic_values AS v
 			ON v.topic_id = {K}.rowid AND v.owner_id = ?1
 		WHERE {K} MATCH w.value AND (?5 = 1 OR {K}.rowid = ?6)
+		UNION
+		SELECT v.value_number, w.key
+		FROM json_each(?2) AS w CROSS JOIN {K}
+		CROSS JOIN topics tp ON tp.merged_into = {K}.rowid AND tp.owner_id = ?1
+		CROSS JOIN topic_values v ON v.topic_id = tp.topic_id AND v.owner_id = ?1
+		WHERE {K} MATCH w.value AND (?5 = 1 OR {K}.rowid = ?6)
 	), cand(vn) AS (
 		SELECT vn FROM hits GROUP BY vn HAVING COUNT(*) >= ?3
 	), vscore(rid, s) AS MATERIALIZED (
@@ -144,15 +151,16 @@ const topicLexicalSQLTemplate = `
 	), kscore(rid, s) AS MATERIALIZED (
 		SELECT rowid, -bm25({K}) FROM {K} WHERE {K} MATCH ?4
 	), ranked AS (
-		SELECT v.bytes AS bytes, tp.topic_number AS topic_number, k.written AS display_key,
-		       k.folded AS folded, v.position AS position,
+		SELECT v.bytes AS bytes, target.topic_number AS topic_number, k.written AS display_key,
+		       k.folded AS folded, ` + topicValuePositionSQL + ` AS position,
 		       COALESCE((SELECT s FROM vscore WHERE rid = v.value_number), 0.0)
-		     + COALESCE((SELECT s FROM kscore WHERE rid = tp.topic_id), 0.0) AS score
+		     + COALESCE((SELECT s FROM kscore WHERE rid = target.topic_id), 0.0) AS score
 		FROM cand c
 		JOIN topic_values v ON v.value_number = c.vn
 		JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
-		JOIN topic_keys k ON k.topic_id = tp.topic_id AND k.owner_id = tp.owner_id AND k.place = 0
-		WHERE v.owner_id = ?1 AND (?5 = 1 OR tp.topic_id = ?6) AND ` + topicValueLiveSQL + `
+		JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
+		JOIN topic_keys k ON k.topic_id = target.topic_id AND k.owner_id = target.owner_id AND k.place = 0
+		WHERE v.owner_id = ?1 AND (?5 = 1 OR target.topic_id = ?6) AND ` + topicValueLiveSQL + `
 		ORDER BY score DESC, folded, position LIMIT ?7
 	)
 	SELECT bytes, score, topic_number, display_key, folded, position FROM ranked

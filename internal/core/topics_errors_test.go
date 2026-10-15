@@ -72,6 +72,7 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ident"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/topickey"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -88,6 +89,148 @@ func distinctTE(t *testing.T) string {
 		t.Fatalf("crypto/rand: %v", err)
 	}
 	return hex.EncodeToString(b)
+}
+
+// Merge extends the shared error-tier table: parameter order and every key
+// rule, identity/targeting precedence, and the only tier-7 check (the bound).
+func TestTopicsErrors_MergeRows(t *testing.T) {
+	e := newAddEnvTO(t)
+	owner := testkit.TopicUsageBotOne.Owner
+	good := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+	type row struct {
+		name string
+		edit func(*core.TopicMergeRequest)
+		want *core.TopicError
+		opts []core.TopicOption
+	}
+	rows := []row{
+		{"into required before from", func(r *core.TopicMergeRequest) { r.IntoKeySupplied = false; r.FromKeySupplied = false }, core.ErrTopicIntoKeyRequired, nil},
+		{"from required", func(r *core.TopicMergeRequest) { r.FromKeySupplied = false }, core.ErrTopicFromKeyRequired, nil},
+		{"identity before validation", func(r *core.TopicMergeRequest) {
+			r.Caller = core.DeclareCaller(e.fx.secrets.wrong.Reveal())
+			r.IntoKeySupplied = false
+		}, core.ErrTopicCallerIdentityRequired, nil},
+		{"targeting before validation", func(r *core.TopicMergeRequest) { r.OwnerSupplied = true; r.IntoKeySupplied = false }, core.ErrTopicAdminCallerRequired, nil},
+		{"database before identity", func(r *core.TopicMergeRequest) { r.Caller = core.DeclareCaller(e.fx.secrets.wrong.Reveal()) }, core.ErrTopicDatabaseUnavailable, []core.TopicOption{probeDownTE()}},
+		{"admin malformed owner", func(r *core.TopicMergeRequest) {
+			r.Caller = core.DeclareCaller(e.fx.secrets.admin.Reveal())
+			r.OwnerSupplied = true
+			r.Owner = testkit.CallerMalformedPosterID
+		}, core.ErrTopicOwnerMalformed, nil},
+	}
+	for _, set := range []struct {
+		cases []testkit.TopicKeyRefusal
+		rule  topickey.Rule
+	}{
+		{testkit.TopicKeyRefusedEmpty, topickey.RuleEmpty}, {testkit.TopicKeyRefusedInvalidUTF8, topickey.RuleInvalidUTF8}, {testkit.TopicKeyRefusedControlOrFormat, topickey.RuleControlOrFormat},
+	} {
+		for _, c := range set.cases {
+			for _, param := range []string{topickey.ParamIntoKey, topickey.ParamFromKey} {
+				rows = append(rows, row{param + "/" + c.Name, func(r *core.TopicMergeRequest) {
+					if param == topickey.ParamIntoKey {
+						r.IntoKey = c.Input
+						r.FromKeySupplied = false
+					} else {
+						r.FromKey = c.Input
+					}
+				}, core.TopicMergeKeyError(param, set.rule), nil})
+			}
+		}
+	}
+	for form, f := range addFormsTO {
+		for _, tc := range rows {
+			t.Run(f.name+"/"+tc.name, func(t *testing.T) {
+				r := good
+				tc.edit(&r)
+				before := e.usageTO(t, owner)
+				res, err := mergeCallTO(t, e, form, r, tc.opts...)
+				if res != (core.TopicMergeResult{}) || !errorsIsTopicTIS(err, tc.want) {
+					t.Fatalf("got %+v %v, want %v", res, err, tc.want)
+				}
+				if e.usageTO(t, owner) != before {
+					t.Fatal("refused merge wrote usage")
+				}
+				for _, text := range []string{owner, r.IntoKey, r.FromKey} {
+					if len(text) > 0 && strings.Contains(err.Error(), text) {
+						t.Fatal("submitted text in merge error")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestTopicsErrors_MergeBoundOnlyAndBothLargestValues(t *testing.T) {
+	for form, f := range addFormsTO {
+		for _, largeSide := range []int{0, 1} {
+			for _, over := range []int{0, 1} {
+				t.Run(fmt.Sprintf("%s/side=%d/over=%d", f.name, largeSide, over), func(t *testing.T) {
+					e := newAddEnvTO(t)
+					owner := testkit.TopicUsageBotOne.Owner
+					keys := testkit.TopicStoreKeys
+					size := int(core.TopicEmbeddingBound-core.TopicEmbeddingOverhead) - len(keys[0].Written) - len(keys[1].Written) - 1 + over
+					for i := range 2 {
+						v := []byte(testkit.TopicAddValueFirst)
+						if i == largeSide {
+							v = testkit.TopicAddValueOfSize(0, size)
+						}
+						if _, err := e.fx.h.Store.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{keys[i]}, Values: []store.TopicSeedValue{{Bytes: v}}}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					before := e.usageTO(t, owner)
+					req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), keys[0].Written, keys[1].Written)
+					// same/not-found skip the bound even with the large value present.
+					for _, pair := range [][2]string{{keys[largeSide].Written, keys[largeSide].Written}, {keys[largeSide].Written, keys[2].Written}} {
+						noop := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), pair[0], pair[1])
+						if _, err := mergeCallTO(t, e, form, noop); err != nil {
+							t.Fatal(err)
+						}
+					}
+					res, err := mergeCallTO(t, e, form, req, capOptTO(capsZeroTE()))
+					if over == 0 {
+						if err != nil || res.Outcome != core.TopicOutcomeMerged {
+							t.Fatalf("at bound %+v %v", res, err)
+						}
+					} else {
+						if !errorsIsTopicTIS(err, core.TopicMergeBoundError(core.TopicEmbeddingBound+1)) || res != (core.TopicMergeResult{}) {
+							t.Fatalf("over bound %+v %v", res, err)
+						}
+						if e.usageTO(t, owner) != before {
+							t.Fatal("bound refusal changed usage")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestTopicsErrors_MergeTier2MidCall(t *testing.T) {
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			e := newAddEnvTO(t)
+			owner := testkit.TopicUsageBotOne.Owner
+			into, from, _ := testkit.TopicMergeCollapseSet(1, 0)
+			mergeSeedTO(t, e, owner, into, from)
+			testkit.HoldStoreWriteLock(t, e.fx.h.StateDir)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+			// The deadline expires while the writer waits on the held lock;
+			// its duration is not asserted.
+			var r core.TopicMergeResult
+			var err error
+			if form == 0 {
+				r, err = core.TopicMerge(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
+			} else {
+				r, err = core.TopicMergeStateDir(ctx, e.fx.h.StateDir, req, core.WithTopicDeployment(e.d))
+			}
+			if r != (core.TopicMergeResult{}) || !errorsIsTopicTIS(err, core.ErrTopicDatabaseUnavailable) {
+				t.Fatalf("write lock %+v %v", r, err)
+			}
+		})
+	}
 }
 
 // distinctPosterTE is a fresh well-formed poster ID of the JSONL

@@ -1856,3 +1856,81 @@ func aliasOutcomesTI(res any) []string {
 	}
 	return nil
 }
+
+// Merge joins every deployment/roster row. Successful callers target an
+// unknown pair (no write), while admin's mutation is proven separately below.
+func TestTopicsIdentity_MergeByDeploymentStateAndRoster(t *testing.T) {
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := loadOpenTopicFixtureTI(t, secrets)
+	entries := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+	for _, state := range testkit.TopicDeploymentStates {
+		for _, entry := range entries {
+			sfx, d := fx.stateTI(t, state, entry, open)
+			exp := entry.TopicExpectation(state)
+			for form, f := range topicFormsTI {
+				if f.stateDir && state == testkit.TopicStateUnresolved {
+					continue
+				}
+				t.Run(state.String()+"/"+entry.Name+"/"+f.name, func(t *testing.T) {
+					e := &addEnvTO{fx: sfx, d: d}
+					req := testkit.CoreTopicMergeRequest(sfx.secrets.declareCV(entry), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+					if exp.Outcome == testkit.TopicAdmin {
+						req.Owner, req.OwnerSupplied = testkit.TopicUsageBotOne.Owner, true
+					}
+					res, err := mergeCallTO(t, e, form, req)
+					if exp.Outcome == testkit.TopicRefused {
+						if !errorsIsTopicTIS(err, core.ErrTopicCallerIdentityRequired) || res != (core.TopicMergeResult{}) {
+							t.Fatalf("refused merge %+v %v", res, err)
+						}
+					} else if err != nil || res != (core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth}) {
+						t.Fatalf("accepted merge %+v %v", res, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestTopicsIdentity_MergeTargetingAndAdminOwnerIsolation(t *testing.T) {
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			e := newAddEnvTO(t)
+			a, b := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
+			into, from, _ := testkit.TopicMergeCollapseSet(1, 1)
+			mergeSeedTO(t, e, a, into, from)
+			mergeSeedTO(t, e, b, into, from)
+			base := usageSnapshotTI(t, e.fx)
+			for _, tc := range []struct {
+				name, caller, owner string
+				supplied            bool
+				want                *core.TopicError
+			}{
+				{"admin owner required", e.fx.secrets.admin.Reveal(), "", false, core.ErrTopicOwnerRequired},
+				{"non-admin empty owner", a, "", true, core.ErrTopicAdminCallerRequired},
+				{"non-admin own owner", a, a, true, core.ErrTopicAdminCallerRequired},
+				{"admin malformed owner", e.fx.secrets.admin.Reveal(), testkit.CallerMalformedPosterID, true, core.ErrTopicOwnerMalformed},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					r := testkit.CoreTopicMergeRequest(core.DeclareCaller(tc.caller), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+					r.Owner, r.OwnerSupplied = tc.owner, tc.supplied
+					res, err := mergeCallTO(t, e, form, r)
+					if res != (core.TopicMergeResult{}) || !errorsIsTopicTIS(err, tc.want) {
+						t.Fatalf("targeting %+v %v", res, err)
+					}
+				})
+			}
+			r := testkit.CoreTopicMergeRequest(core.DeclareCaller(e.fx.secrets.admin.Reveal()), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+			r.Owner, r.OwnerSupplied = a, true
+			if res, err := mergeCallTO(t, e, form, r); err != nil || res.Outcome != core.TopicOutcomeMerged {
+				t.Fatalf("admin merge %+v %v", res, err)
+			}
+			if got := e.usageTO(t, b); got != base[b] {
+				t.Fatal("admin merge changed other owner")
+			}
+			if got := mergeGetTO(t, e, b, testkit.TopicStoreKeys[1].Written); got.DisplayKey != testkit.TopicStoreKeys[1].Written {
+				t.Fatal("other owner source was merged")
+			}
+		})
+	}
+}

@@ -228,6 +228,11 @@ func (k TopicTxKind) IsVisibleCommit() bool {
 // this type.
 type TopicTxStats struct {
 	Kind TopicTxKind `json:"kind"`
+	// MergeWork identifies physical merge work, including a merge's inline
+	// publish. Only a batch with this flag may use one set UPDATE and one set
+	// DELETE on a table. Ordinary cleanup and publish leave it false. It does
+	// not relax row, vector, read, inline or spacing limits.
+	MergeWork bool `json:"merge_work,omitempty"`
 	// Batch and VisibleCommit are Kind's IsBatch and IsVisibleCommit.
 	Batch         bool `json:"batch"`
 	VisibleCommit bool `json:"visible_commit"`

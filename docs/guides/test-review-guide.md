@@ -217,8 +217,20 @@ meaningful. Coverage comes from cases, not test count.
       production SQL constant, not a copy. A Topic store test installs
       `testkit.RecordTopicTx` on its store (it fails the test on any
       violation of the limit checks `topicTxLimitChecks` lists in
-      `testkit/topic_txlog.go`),
-      and a batch-spacing test steps a fake `Clock` and the store's sleep
+      `testkit/topic_txlog.go`). Check that the UPDATE/DELETE pair exception is
+      limited to qualified `MergeWork` batches
+      ([topics.md, The purge primitive](../architecture/topics.md#the-purge-primitive)).
+      Merge tests use the named counts and collapse builder in the writing
+      guide; cases above the shared source-plus-probe read bound assert the
+      staging signal, and valid deferred fixtures compare reads before and
+      after completion while preserving active marks and stage/lease state.
+      Purge regressions use the linked SQLite runtime and production SQL to
+      prove live-source growth does not increase scan work, charge protected
+      and duplicate candidates within the read bound, and show rechecked seeds
+      make progress through a protected prefix. Plan checks require a bounded
+      coroutine stream and still reject table scans when aliases collide
+      (see the writing guide's purge and plan rules).
+      A batch-spacing test steps a fake `Clock` and the store's sleep
       seam instead of sleeping. A lease-expiry test steps the fake `Clock`
       in process, or sets `RECALL_TOPIC_LEASE_TTL_MS` in a launched process
       (`testkit.TopicStoreShortLeasePeriod`), never a fixed sleep, and

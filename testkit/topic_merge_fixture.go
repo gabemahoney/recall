@@ -1,0 +1,95 @@
+package testkit
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+const (
+	// TopicPurgeSmallMergedValues is a live source below the candidate bound.
+	TopicPurgeSmallMergedValues = store.TopicValueReadBound / 10
+	// TopicPurgeLargeMergedValues would require many candidate windows if
+	// cleanup walked the live source before applying its limit.
+	TopicPurgeLargeMergedValues = 20 * store.TopicValueReadBound
+	// TopicPurgeProtectedPrefix fills several candidate windows with active
+	// remove marks before cleanup reaches the final non-live rows.
+	TopicPurgeProtectedPrefix = 5 * store.TopicValueReadBound
+)
+
+// CoreTopicMergeRequest supplies both keys, including deliberately empty ones.
+func CoreTopicMergeRequest(caller core.CallerDeclaration, into, from string) core.TopicMergeRequest {
+	return core.TopicMergeRequest{TopicRequest: core.TopicRequest{Caller: caller}, IntoKey: into, IntoKeySupplied: true, FromKey: from, FromKeySupplied: true}
+}
+
+// SeedTopicOutstandingMerge builds a valid committed deferred snapshot without
+// invoking the staged-merge implementation (which arrives in Task5). Inputs
+// may overlap. It seeds ordinary rows through the store's test entry point
+// then reserves positions, moves keys and counters, and leaves physical rows
+// under their merged-away Topic. Tests exercise production reads and completion.
+func SeedTopicOutstandingMerge(tb testing.TB, s *store.Store, owner string, into, from [][]byte) (intoID, fromID int64) {
+	tb.Helper()
+	ctx := context.Background()
+	for i, values := range [][][]byte{into, from} {
+		seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{TopicStoreKeys[i]}}
+		for _, v := range values {
+			seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: v})
+		}
+		if _, err := s.TestOnlySeedTopicValues(ctx, seed); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	tx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer tx.Rollback()
+	var ownerID int64
+	if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM topic_owners WHERE owner = ?`, owner).Scan(&ownerID); err != nil {
+		tb.Fatal(err)
+	}
+	for i, id := range []*int64{&intoID, &fromID} {
+		if err := tx.QueryRowContext(ctx, `SELECT topic_id FROM topic_keys WHERE owner_id = ? AND folded = ?`, ownerID, TopicStoreKeys[i].Folded).Scan(id); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	var collapsed, collapsedBytes int64
+	for _, v := range from {
+		for _, existing := range into {
+			if bytes.Equal(v, existing) {
+				collapsed++
+				collapsedBytes += int64(len(v))
+				break
+			}
+		}
+	}
+	queries := []struct {
+		q    string
+		args []any
+	}{
+		{`UPDATE topics SET position_counter = position_counter + (SELECT position_counter FROM topics WHERE topic_id = ?), live_values = live_values + (SELECT live_values FROM topics WHERE topic_id = ?), live_bytes = live_bytes + (SELECT live_bytes FROM topics WHERE topic_id = ?), key_version = (SELECT last_value + 1 FROM topic_key_version_counter) WHERE topic_id = ?`, []any{fromID, fromID, fromID, intoID}},
+		{`UPDATE topic_key_version_counter SET last_value = last_value + 1`, nil},
+		{`UPDATE topic_values SET collapsed = 1 WHERE topic_id = ? AND bytes IN (SELECT bytes FROM topic_values WHERE topic_id = ?)`, []any{fromID, intoID}},
+		{`UPDATE topics SET live_values = live_values - ?, live_bytes = live_bytes - ? WHERE topic_id = ?`, []any{collapsed, collapsedBytes, intoID}},
+		{`UPDATE topic_owners SET values_used = values_used - ?, bytes_used = bytes_used - ? WHERE owner_id = ?`, []any{collapsed, collapsedBytes, ownerID}},
+		{`UPDATE topics SET state = 'merged', merged_into = ?, merge_offset = ?, live_values = 0, live_bytes = 0 WHERE topic_id = ?`, []any{intoID, len(into), fromID}},
+		{`UPDATE topic_keys SET topic_id = ?, place = place + 1 WHERE topic_id = ?`, []any{intoID, fromID}},
+		{`UPDATE topic_owners SET topics_used = topics_used - 1 WHERE owner_id = ?`, []any{ownerID}},
+		{fmt.Sprintf(`UPDATE topic_key_fts_%d SET text = ? WHERE rowid = ?`, ownerID), []any{strings.Join([]string{TopicStoreKeys[0].Written, TopicStoreKeys[1].Written}, "\n"), intoID}},
+		{fmt.Sprintf(`DELETE FROM topic_key_fts_%d WHERE rowid = ?`, ownerID), []any{fromID}},
+	}
+	for _, q := range queries {
+		if _, err := tx.ExecContext(ctx, q.q, q.args...); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatal(err)
+	}
+	return
+}

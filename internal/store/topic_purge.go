@@ -6,7 +6,8 @@ package store
 //
 // Several transactions delete the same rows: a delete, a single-transaction
 // remove and a last-value remove (topic_remove.go, in their visible commits),
-// a staged remove's publish and the clean-up batches. They all call the
+// a staged remove's publish, inline merge work, merge completion and the
+// clean-up batches. They all call the
 // three functions below, so a later Epic's bookkeeping change (the
 // awaiting-purge count of Epic 15a) lands in the callers' visible-commit
 // functions, never in a second copy of the deletion.
@@ -182,7 +183,10 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 //     vector, through deleteTopicValueRows, the one deletion function) of
 //     values that are no longer live: removed by a visible commit
 //     (removed = 1, no stage) or by a published remove stage, stored under a
-//     deleted Topic, or staged by an abandoned stage. A batch takes as many
+//     deleted Topic, staged by an abandoned stage, or finally collapsed by
+//     a merge. Merged-source candidates pass the shared purge rule, so live
+//     merged-in rows and all in-flight stage references/marks are retained.
+//     A batch takes as many
 //     values as fit the row budget and the vector cap together
 //     (topicPurgeBatchValues), counting every vector a value may have;
 //   - TopicCleanupRemoveMarks clears the marks of abandoned remove stages
@@ -197,7 +201,7 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 //
 // Never touched: a stage still staging (its lease may be unexpired; an
 // expired one is abandoned first, by the sweep, before any of its rows
-// qualifies), collapsed marks and merged Topics (Epic 11), owner records and
+// qualifies), live merged-in rows, merged Topic records, owner records and
 // their lexical indexes, and vector space (Epic 19).
 //
 // # Discovery and the batch
@@ -228,35 +232,48 @@ const (
 	TopicCleanupTopics      TopicCleanupKind = "delete_topics"
 )
 
-// The statement parts of the clean-up. Each part selects (owner_id,
-// value_number) of the values one kind of non-live or marked value; the
-// owner scope appended to a part is the owner term of its alias.
+// The statement parts of the clean-up select candidate rows' liveness facts
+// (or just owner_id and value_number for mark clearing). The owner scope
+// appended to a part is the owner term of its alias.
 const (
+	topicPurgeValueColumnsSQL = `v.owner_id, v.value_number, v.topic_id,
+		v.staged_by, v.removed, v.removed_by, v.collapsed, v.collapsed_by`
+
 	// topicPurgeDeletedSQL: values stored under a deleted Topic, from topics
-	// through topics_deleted (its owner_id prefix serves the owner form). A
-	// value still staged by a stage that is staging is never a candidate.
-	topicPurgeDeletedSQL = `SELECT v.owner_id AS owner_id, v.value_number AS value_number
+	// through topics_deleted (its owner_id prefix serves the owner form).
+	// Stage protection is checked after the candidate read has been bounded.
+	topicPurgeDeletedSQL = `SELECT ` + topicPurgeValueColumnsSQL + `
 		FROM topics tp CROSS JOIN topic_values v ON v.topic_id = tp.topic_id
-		WHERE tp.state = 'deleted' AND (v.staged_by IS NULL OR NOT EXISTS
-		      (SELECT 1 FROM topic_stages ss WHERE ss.stage_id = v.staged_by AND ss.owner_id = v.owner_id
-		       AND ss.state = 'staging'))`
+		WHERE tp.state = 'deleted'`
 	topicPurgeDeletedScope = ` AND tp.owner_id = ?`
 
-	// topicPurgeRemovedSQL: values removed by a visible commit, through
-	// topic_values_removed.
-	topicPurgeRemovedSQL = `SELECT v.owner_id AS owner_id, v.value_number AS value_number
-		FROM topic_values v WHERE v.removed = 1 AND v.removed_by IS NULL`
+	// topicPurgeRemovedSQL: removal marks, through topic_values_removed.
+	// Read the mark's stage only after bounding the candidate read.
+	topicPurgeRemovedSQL = `SELECT ` + topicPurgeValueColumnsSQL + `
+		FROM topic_values v WHERE v.removed = 1`
 	topicPurgeRemovedScope = ` AND v.owner_id = ?`
+
+	// Collapse marks and merged sources are candidates, not verdicts: the
+	// shared purge rule below protects live merged-in rows and stages in flight.
+	topicPurgeCollapsedSQL = `SELECT ` + topicPurgeValueColumnsSQL + `
+		FROM topic_values v WHERE v.collapsed = 1`
+	// Check the target before entering a source's value index. A live target's
+	// final non-live rows are found by the sparse mark/stage branches instead.
+	topicPurgeMergedSQL = `SELECT ` + topicPurgeValueColumnsSQL + `
+		FROM topics tp CROSS JOIN topic_values v ON v.topic_id = tp.topic_id AND v.owner_id = tp.owner_id
+		WHERE tp.merged_into IS NOT NULL
+		AND NOT EXISTS (SELECT 1 FROM topics m WHERE m.topic_id = tp.merged_into
+		    AND m.owner_id = tp.owner_id AND ` + topicMergedIntoLiveSQL + `)`
 
 	// topicPurgeRemovedPublishedSQL: values removed by a published remove
 	// stage, from the finished stages through topic_values_by_removing_stage.
-	topicPurgeRemovedPublishedSQL = `SELECT v.owner_id AS owner_id, v.value_number AS value_number
+	topicPurgeRemovedPublishedSQL = `SELECT ` + topicPurgeValueColumnsSQL + `
 		FROM topic_stages s CROSS JOIN topic_values v ON v.removed_by = s.stage_id
 		WHERE s.state <> 'staging' AND s.state = 'published'`
 
 	// topicPurgeAbandonedSQL: values staged by an abandoned stage, through
 	// topic_values_by_staging_stage.
-	topicPurgeAbandonedSQL = `SELECT v.owner_id AS owner_id, v.value_number AS value_number
+	topicPurgeAbandonedSQL = `SELECT ` + topicPurgeValueColumnsSQL + `
 		FROM topic_stages s CROSS JOIN topic_values v ON v.staged_by = s.stage_id
 		WHERE s.state <> 'staging' AND s.state = 'abandoned'`
 
@@ -293,32 +310,46 @@ const (
 )
 
 // The discovery statements (no args): one owner number with work of the
-// kind, or no row. The four parts over a stage alias s carry `s.state <>
+// kind, or no row. Purge also returns a qualifying row as a progress hint.
+// The four parts over a stage alias s carry `s.state <>
 // 'staging'` beside the exact-state test: the inequality is what lets SQLite
 // choose the partial index topic_stages_finished (finished stages only),
 // which it will not infer from the equality alone.
 const (
-	findTopicPurgeSQL = `SELECT owner_id FROM (` +
+	findTopicPurgeSQL = `SELECT v.owner_id, v.value_number FROM (` +
 		topicPurgeDeletedSQL + ` UNION ALL ` +
 		topicPurgeRemovedSQL + ` UNION ALL ` +
 		topicPurgeRemovedPublishedSQL + ` UNION ALL ` +
-		topicPurgeAbandonedSQL + `) LIMIT 1`
+		topicPurgeAbandonedSQL + ` UNION ALL ` + topicPurgeCollapsedSQL + ` UNION ALL ` + topicPurgeMergedSQL + `) v
+		JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+		WHERE ` + topicValuePurgeSQL + ` LIMIT 1`
 	findTopicRemoveMarksSQL = `SELECT owner_id FROM (` + topicRemoveMarksSQL + `) LIMIT 1`
 	findTopicStageRefsSQL   = `SELECT owner_id FROM (` + topicStageRefsSQL + `) LIMIT 1`
 	findTopicStagesSQL      = `SELECT s.owner_id FROM topic_stages s WHERE ` + topicStageFinishedSQL + ` LIMIT 1`
 	findTopicTopicsSQL      = `SELECT tp.owner_id FROM topics tp WHERE ` + topicDeletedEmptySQL + ` LIMIT 1`
 )
 
-// The batch statements. The value-number selects take the owner once per part
-// (as many times as the part count), then the limit.
+// The batch statements. The candidate selects take the owner once per part
+// (as many times as the part count), plus a purge seed, then the limit.
 const (
-	// selectTopicPurgeValuesSQL selects up to limit non-live values of the
-	// owner (args: owner x4, limit).
-	selectTopicPurgeValuesSQL = `SELECT value_number FROM (` +
-		topicPurgeDeletedSQL + topicPurgeDeletedScope + ` UNION ` +
-		topicPurgeRemovedSQL + topicPurgeRemovedScope + ` UNION ` +
-		topicPurgeRemovedPublishedSQL + topicStageScope + ` UNION ` +
-		topicPurgeAbandonedSQL + topicStageScope + `) LIMIT ?`
+	// Bound candidates BEFORE evaluating liveness, counting protected rows and
+	// duplicates too. UNION ALL streams; UNION would materialize every branch
+	// before the LIMIT. Discovery's first qualifying row comes first so a long
+	// prefix of protected marks cannot prevent progress. It is rechecked just
+	// like every other candidate (args: seed owner, seed number, owner x6, limit).
+	// CROSS JOIN keeps the limited candidate stream as the outer loop, so it
+	// runs as a coroutine rather than materializing candidates ahead of Go's
+	// per-row accounting and early stop at the deletion limit.
+	selectTopicPurgeValuesSQL = `SELECT v.value_number, coalesce(` + topicValuePurgeSQL + `, 0) FROM (
+		SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_values v
+		WHERE v.owner_id = ? AND v.value_number = ? UNION ALL ` +
+		topicPurgeDeletedSQL + topicPurgeDeletedScope + ` UNION ALL ` +
+		topicPurgeRemovedSQL + topicPurgeRemovedScope + ` UNION ALL ` +
+		topicPurgeRemovedPublishedSQL + topicStageScope + ` UNION ALL ` +
+		topicPurgeAbandonedSQL + topicStageScope + ` UNION ALL ` +
+		topicPurgeCollapsedSQL + topicPurgeRemovedScope + ` UNION ALL ` +
+		topicPurgeMergedSQL + topicPurgeDeletedScope + ` LIMIT ?) v
+		CROSS JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id`
 	// clearTopicRemoveMarksSQL clears the marks of abandoned remove stages
 	// of up to limit values of the owner (args: owner, owner, limit).
 	clearTopicRemoveMarksSQL = `
@@ -374,6 +405,9 @@ func topicPurgeBatchValues(models topicModels) int64 {
 type TopicCleanupWork struct {
 	Kind    TopicCleanupKind
 	ownerID int64
+	// A discovered purgeable row seeds the bounded candidate walk. It is a
+	// hint only: the write transaction rechecks its liveness and stage marks.
+	purgeSeed int64
 }
 
 // TopicCleanupBatch reports one committed batch.
@@ -407,14 +441,21 @@ func (s *Store) FindTopicCleanup(ctx context.Context) (work TopicCleanupWork, fo
 		{TopicCleanupTopics, findTopicTopicsSQL},
 	} {
 		var owner int64
-		err := tx.QueryRowContext(ctx, k.query).Scan(&owner)
+		var seed int64
+		row := tx.QueryRowContext(ctx, k.query)
+		var err error
+		if k.kind == TopicCleanupPurge {
+			err = row.Scan(&owner, &seed)
+		} else {
+			err = row.Scan(&owner)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return TopicCleanupWork{}, false, fmt.Errorf("store.FindTopicCleanup: %w", err)
 		}
-		return TopicCleanupWork{Kind: k.kind, ownerID: owner}, true, nil
+		return TopicCleanupWork{Kind: k.kind, ownerID: owner, purgeSeed: seed}, true, nil
 	}
 	return TopicCleanupWork{}, false, nil
 }
@@ -424,7 +465,7 @@ func (s *Store) FindTopicCleanup(ctx context.Context) (work TopicCleanupWork, fo
 func (s *Store) RunTopicCleanupBatch(ctx context.Context, work TopicCleanupWork) (TopicCleanupBatch, error) {
 	switch work.Kind {
 	case TopicCleanupPurge:
-		return s.purgeTopicValuesBatch(ctx, work.ownerID)
+		return s.purgeTopicValuesBatch(ctx, work.ownerID, work.purgeSeed)
 	case TopicCleanupRemoveMarks:
 		return s.clearTopicRemoveMarksBatch(ctx, work.ownerID)
 	case TopicCleanupStageRefs:
@@ -453,7 +494,9 @@ func (s *Store) runTopicCleanup(ctx context.Context, kind TopicCleanupKind,
 // transaction, through deleteTopicValueRows: one set statement for the value
 // rows, one for the index rows and one prepared point delete per vector key,
 // at most TopicVectorCap. Epic 15a's awaiting-purge lowering lands here.
-func (s *Store) purgeTopicValuesBatch(ctx context.Context, ownerID int64) (TopicCleanupBatch, error) {
+// At most TopicValueReadBound candidates are examined, including duplicates
+// and protected stage marks; only the final deletion set is deduplicated.
+func (s *Store) purgeTopicValuesBatch(ctx context.Context, ownerID, seed int64) (TopicCleanupBatch, error) {
 	return s.runTopicCleanup(ctx, TopicCleanupPurge,
 		func(st TopicTxStats) int64 { return st.Rows(TopicTableValues) },
 		func(t *topicTx) error {
@@ -462,18 +505,31 @@ func (s *Store) purgeTopicValuesBatch(ctx context.Context, ownerID int64) (Topic
 				return err
 			}
 			rows, err := t.QueryContext(ctx, selectTopicPurgeValuesSQL,
-				ownerID, ownerID, ownerID, ownerID, topicPurgeBatchValues(models))
+				ownerID, seed, ownerID, ownerID, ownerID, ownerID, ownerID, ownerID,
+				TopicValueReadBound-t.reads.n)
 			if err != nil {
 				return fmt.Errorf("select values to purge: %w", err)
 			}
 			defer func() { _ = rows.Close() }()
 			var numbers []int64
+			seen := make(map[int64]bool)
+			limit := topicPurgeBatchValues(models)
 			for rows.Next() {
+				if err := t.reads.charge(); err != nil {
+					return err
+				}
 				var n int64
-				if err := rows.Scan(&n); err != nil {
+				var purge bool
+				if err := rows.Scan(&n, &purge); err != nil {
 					return fmt.Errorf("select values to purge: scan: %w", err)
 				}
-				numbers = append(numbers, n)
+				if purge && !seen[n] {
+					seen[n] = true
+					numbers = append(numbers, n)
+					if int64(len(numbers)) == limit {
+						break
+					}
+				}
 			}
 			if err := rows.Err(); err != nil {
 				return fmt.Errorf("select values to purge: %w", err)

@@ -1398,9 +1398,47 @@ repeat them.
   for identical whole results: the same call, run once on each side of the
   threshold over equal Topics, gives the same outcomes, positions, errors and
   final keys, key order, key document and usage.
+- **Merge counts and collapse inputs come from `testkit/topics_fixture.go`.**
+  Use `TopicMergeUnderLimit`, `TopicMergeAtLimit` and `TopicMergeOverLimit`
+  around the source-count threshold, `TopicMergeCollapseAtBudget` and
+  `TopicMergeCollapseOverBudget` for collapse reads/work, and
+  `TopicMergeDeferredCount` for several completion batches. Build differently
+  ordered inputs with `TopicMergeCollapseSet`, which returns target/source
+  values and the expected merged order. `CoreTopicMergeRequest` in
+  `testkit/topic_merge_fixture.go` supplies both keys, including empty ones.
+  The shared source-plus-probe read bound applies even below the live-source
+  threshold: the over-budget fully duplicated no-model case signals staging,
+  rather than reaching a single-transaction deferred merge.
+- **Outstanding-move tests compare reads before and after completion.**
+  `SeedTopicOutstandingMerge` in `testkit/topic_merge_fixture.go` builds a valid
+  committed deferred snapshot through the ordinary test seed and explicit
+  placement/key/counter setup, without requiring a staged merge. Derive its
+  sizes and overlapping inputs from the named counts and collapse builder
+  above; store tests can arrange equivalent state directly to exercise stage
+  marks. Compare values and visible positions, key order/documents, usage,
+  get/list pages, lexical matches and status across bounded
+  `RunTopicMergeBatch` calls and a reopen/resume. Lexical scores retain the
+  non-live-index statistics exception above. An in-flight removal/collapse
+  mark must move intact, with unchanged stage and lease state. Apply
+  `RecordTopicTx` to completion transactions and use the fake clock for spacing.
+- **Purge bounds cover examined candidates, not just deleted rows.** In
+  `internal/store/topic_purge_test.go`, run the production SQL through the
+  store's linked SQLite runtime and compare VM/full-scan steps for the named
+  small and large live-source counts in `testkit/topic_merge_fixture.go`.
+  Live-source growth must not increase candidate or discovery work. Use its
+  protected-prefix count to exceed the read allowance, check every examined
+  row (protected rows and duplicates included) in `ValueRowsRead`, and drain
+  through repeated discovery seeds while preserving active marks, stages and
+  leases. Recheck seeds that became protected or disappeared; cover sparse
+  finished-stage branches and deleted or missing owner-scoped targets. Compare
+  reads and counters before and after; duplicate candidates delete once.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
-  constant, never a copy of the text (see the plan rule above).
+  constant, never a copy of the text (see the plan rule above). Purge's bounded
+  candidate stream must use the indexed branches, `CO-ROUTINE` and `UNION ALL`,
+  without materialization or a temporary B-tree. A derived coroutine consumer
+  is allowed only in its matching parent scope; negative cases must still
+  reject real table scans when a table and coroutine reuse an alias.
 - **Every new Topic operation joins the shared tables:** the identity
   matrix and the parity test (`test/acceptance/topics_identity_test.go`,
   `topics_parity_test.go`), the error-tier table, rejection redaction

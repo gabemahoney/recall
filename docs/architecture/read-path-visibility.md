@@ -1308,7 +1308,7 @@ they take no decision and read through the unrestricted zero value:
   `store.WithReadOnlyRecords`) and the Topic usage read (`TopicUsage` /
   `TopicUsageStateDir` → `store.Store.TopicUsage` /
   `store.ReadTopicUsage`) and the Topic writes (`TopicAdd`, `TopicRemove`,
-  `TopicDelete`, `TopicAliasAdd` and `TopicAliasRemove`, each with its
+  `TopicDelete`, `TopicAliasAdd`, `TopicAliasRemove` and `TopicMerge`, each with its
   `...StateDir` form) and the Topic reads
   (`TopicGet`, `TopicList`, `TopicOwners` and `TopicSearch`, each with its
   `...StateDir` form), which touch only poster records and Topic tables,
