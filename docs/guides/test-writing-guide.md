@@ -1244,7 +1244,8 @@ repeat them.
   `CheckTopicEquivalence`.
 - **Read populations come from `testkit/topic_read_fixture.go`.** Its sizes
   derive from core's `DefaultK` and `MaxK` (`TopicReadChainSize`,
-  `TopicReadLargeSize`, `TopicReadBudget`), and `MatrixDeployment.SeedTopics`
+  `TopicReadLargeSize`, `TopicReadBudget`); `TopicReadSmallSize` supplies the
+  minimal control population. `MatrixDeployment.SeedTopics`
   writes a population through core add as admin before serve starts, so a
   test holds no count of its own. `TopicReadPagePopulation` supplies only
   the population an operation reads: get uses one owner's one Topic with
@@ -1466,8 +1467,10 @@ repeat them.
   one test-owned record file; at the launching test's cleanup the merged
   record is read and the test fails on any row-budget, vector-cap,
   inline-limit, point-delete, chunk or batch-spacing violation. The 250 ms
-  lock hold is recorded, not asserted: no untagged test asserts a latency
-  bound. A caller that already sets the variable keeps its own file
+  lock hold is recorded, not asserted. The only comparative startup timing
+  exception is described under [Startup schema scaling](#startup-schema-scaling);
+  it does not permit transaction hold-time assertions. A caller that already
+  sets the variable keeps its own file
   (`TopicTxLogPath` finds it). `testkit.StartStatusDeployment` honours
   `MatrixOptions.TopicsConfig` as `StartVisibilityMatrix` does.
 - **Read tests take their order and identities from the read-order
@@ -1672,6 +1675,96 @@ repeat them.
   [`topics_aliases_merge_test.go`](../../test/acceptance/topics_aliases_merge_test.go),
   and its threshold, held-stage and outstanding-move cases in
   [`topics_bulk_test.go`](../../test/acceptance/topics_bulk_test.go).
+
+## Startup schema scaling
+
+`cmd/recall/serve_startup_scale_test.go` contains
+`TestServeStartup_ScalesWithOwnerSchemaAndTopicCount`, an explicit performance
+regression for schema growth before the MCP listener answers. It is the narrow
+exception to the ordinary rule against latency assertions: the large pristine
+starts and steady restart must fit `4 * small-control duration + 3 seconds`,
+with a generous multiplier and scheduling allowance on the same host. This is
+not a general constant-time guarantee or permission to time Topic operations.
+Each launch also retains `testkit.DefaultReadinessTimeout` (15 seconds), checks
+that the child owns the listener and requires a real HTTP response from `/mcp`.
+No failed launch is retried and no readiness deadline is increased.
+
+The serial regression uses `TopicReadPagePopulation`, `TopicReadSmallSize`,
+`TopicReadLargeSize` and `TopicReadLargeCaps` from
+`testkit/topic_read_fixture.go`. Its controls distinguish Topic-count growth
+within one owner (`list`) from owner/schema growth (`owners`). The latter two
+use `MaxK+1` Topics: currently 1,001 Topics under one owner, or one Topic each
+under 1,001 owners. Fixture creation and shutdown are outside the startup
+timer. The ordinary test makes four starts: a pristine small control, pristine
+list and owners cases, and a steady restart of the successful owners database.
+It checks the durable current-model record, complete logical Topic data and
+per-owner indexes, and every launched process's Topic transaction limits.
+
+Run the focused regression with:
+
+```sh
+go test ./cmd/recall -run '^TestServeStartup_ScalesWithOwnerSchemaAndTopicCount$' -count=1 -v -timeout=4m
+```
+
+### Repeated measurements
+
+The `startupmeasure` build tag adds two serial diagnostics in
+`cmd/recall/serve_startup_measure_test.go`. Ordinary suite runs do not execute
+the repeated measurement matrix.
+
+| Test | Measures |
+|------|----------|
+| `TestServeStartupMeasure` | One pristine serve launch and a distinct steady restart of the same successful database per iteration; a failed pristine launch omits its restart |
+| `TestServeSQLiteOpenMeasure` | `InstanceDataNames`, `Store.Open` and three separately held connections followed by an embedding-state singleton read, without background workers or competing write transactions; no latency assertion |
+
+Create a private evidence directory before running either test. Both require
+`STARTUP_ARTIFACT_DIR`; `STARTUP_FIXTURE` selects `owners` (default), `list` or
+`small`. The harness caches stopped fixture files and copies them to fresh
+test state outside each startup timer. It uses fake sidecars and hermetic
+test environments.
+
+On Linux, choose four CPUs allowed by the current affinity and use that same
+set for every comparison. The following example uses CPUs 0–3:
+
+```sh
+startup_artifacts=$(mktemp -d)
+env STARTUP_ARTIFACT_DIR="$startup_artifacts" STARTUP_FIXTURE=owners GOMAXPROCS=4 \
+  taskset -c 0-3 go test -tags startupmeasure ./cmd/recall \
+  -run '^TestServeStartupMeasure$' -count=20 -v -timeout=25m > "$startup_artifacts/run.log" 2>&1
+```
+
+Run the same command in a distinct evidence directory under controlled CPU
+load: two owned, bounded CPU burners on those same four CPUs, with their PIDs
+recorded and both stopped and reaped afterwards. Preserve the same Go build,
+affinity and `GOMAXPROCS=4` in both modes. Twenty iterations in each mode
+produce 80 starts across pristine/restart and idle/loaded, provided every
+pristine start succeeds. Run `small` and `list` controls under both modes too.
+Record the exact command, source revision and bundle hash, environment,
+affinity, CPU quota and pressure/load counters alongside the logs. The outer
+25-minute test timeout bounds the measurement run; each launch still has the
+15-second readiness bound.
+
+Each serve start logs `STARTUP_METRIC` JSON with phase, duration, readiness,
+exit result, PID, CPU usage and peak RSS. The evidence directory holds copied
+fixtures, timestamped child stderr, Topic transaction logs, readiness-time
+`/proc` snapshots and goroutine stacks when startup reaches the diagnostic
+sampling points. `STARTUP_PROFILE=1` additionally captures child CPU profiles.
+Keep raw failures in the report; summarize each mode/phase separately with
+sample count, min/median/p95/max and timeout count. Do not replace a failed
+sample with a successful relaunch.
+
+For isolated connection measurements, use the same environment and fixture
+selection, but select `'^TestServeSQLiteOpenMeasure$'` and `-count=1`; inspect
+its `STARTUP_SQLITE` lines. This separates connection/schema initialization
+from the singleton query's own work.
+
+`RECALL_TEST_STARTUP_SQLITE_WASM` is a test-child-only regression sensitivity
+seam: it selects an explicitly supplied WASM file before that child's first
+connection. The parent fixture builder keeps the shipped bundle. An
+[unpatched source rebuild](../../internal/sqlitewasm/README.md#rebuild-and-verify)
+can demonstrate that the comparative regression detects the guard problem.
+`TestServeStartupMeasure` refuses this override; normal measurements use the
+shipped bundle, with build overlays and bundle overrides cleared.
 
 ## Running
 

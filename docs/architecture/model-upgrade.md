@@ -825,6 +825,10 @@ ordinary vector writes or the embed and chunk workers must preserve these:
   ordering: `internal/serve/runtime_topic_model_test.go`. The flip's matching
   and nonmatching Topic records, and failures after its Topic update in both
   flip branches, are covered in `internal/upgrade/flip_test.go`.
+- Real-HTTP startup across Topic counts and owner schemas, plus steady
+  restart and model/data preservation: `cmd/recall/serve_startup_scale_test.go`.
+  See the [test writing guide](../guides/test-writing-guide.md#startup-schema-scaling)
+  for the comparative timing contract and opt-in diagnostics.
 - An entry edited or deleted between its read and its batch's write:
   `internal/store/vec_test.go` and the re-embed, coverage and engine tests
   in `internal/upgrade/`.

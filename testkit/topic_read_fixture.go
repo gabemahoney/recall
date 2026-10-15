@@ -20,6 +20,9 @@ import (
 // pages: two full pages and a short third.
 func TopicReadChainSize() int { return 2*core.DefaultK + 3 }
 
+// TopicReadSmallSize is the single-Topic, single-owner startup control.
+func TopicReadSmallSize() int { return 1 }
+
 // TopicReadLargeSize is one more than the largest page, so a page of the
 // largest size has_more and a second page holds one item.
 func TopicReadLargeSize() int { return core.MaxK + 1 }

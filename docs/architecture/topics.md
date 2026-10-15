@@ -1123,6 +1123,12 @@ carries an identity. They are never shared between owners, and never dropped
 while the owner record exists. Two handles creating one owner at once serialize
 on the write lock: the second finds the record and creates nothing.
 
+Connection initialization loads this per-owner schema even for singleton
+bookkeeping reads. The store selects the pinned source-built SQLite bundle
+whose hash guard avoids rebuilding an already sufficient capped allocation;
+its provenance, maintenance constraints and rebuild procedure live in
+[internal/sqlitewasm](../../internal/sqlitewasm/README.md).
+
 **Who touches the tables.** Only the Topic operations, status's Topic
 figures (§18), serve's Topic model reconciliation and its clean-up and
 expired-lease sweep (§20) do. Edit and delete
@@ -1173,8 +1179,9 @@ commits before the Topic clean-up worker, its first expired-lease sweep and
 embedding with it, and the engine never waits for this start write.
 
 Reconciliation reads the singleton once under the write lock and applies at
-most one write on that snapshot. In the table, **active** is the durable
-message model after routing and **incoming** is the configured model.
+most one write on that snapshot. It does not scan Topic values or indexes or
+wait for the clean-up worker's first sweep. In the table, **active** is the
+durable message model after routing and **incoming** is the configured model.
 
 | Routing decision | Recorded phase and model | Reconciliation |
 |---|---|---|
@@ -1630,6 +1637,11 @@ with explicitly supplied embedding inputs. Surface coverage includes:
 - `cmd/recall/topic_search_test.go`: lazy resolution, semantic/hybrid count
   lines before the trailer (empty pages included), lexical omission, JSON
   parity and no invocation rows for tier 6 or whole-query refusals.
+- `cmd/recall/serve_startup_scale_test.go`: comparative real-HTTP startup
+  coverage for a small control, many Topics under one owner and many owners,
+  including a steady restart, model records, logical data and per-owner indexes.
+  The [test writing guide](../guides/test-writing-guide.md#startup-schema-scaling)
+  describes its timing exception and opt-in repeated measurements.
 - `test/acceptance/topics_search_test.go`: seeded within/across ranking,
   any-word hybrid, cross-surface cursor chains, per-page counts, unseeded
   pages, whole-input rejection and singleton `truncate: false` wire calls
