@@ -12,6 +12,15 @@ package store
 // changing only phase. The end condition only moves toward true within a phase:
 // new values are not members, failed attempts cannot go backwards, and removing
 // values removes blockers. Thus its read check precedes the write transaction.
+// Pass progress is the last completed value number, or NULL to start at the
+// first row. Deletion can commit part of the next row without advancing it;
+// retries revisit that unfinished row before later rows, with obsolete-vector
+// record clears atomic with their deletes. Only pass batches advance progress
+// (test seeding aside). Numbers are never reused; a later row cannot carry an
+// old listed/noted vector, so increasing number order covers every required
+// row, live or not. Setting or
+// clearing the note, or adding a listed model, discards both positions through
+// discardPassProgress. Removing covered models resets only deletion progress.
 // Design: docs/architecture/topics.md.
 
 import (
@@ -269,8 +278,14 @@ func (state TopicEmbeddingState) withCurrentModel(model string) TopicEmbeddingSt
 	if listed {
 		state.StaleVectorModel = model
 	}
-	state.DeletionPassProgress, state.StalePassProgress = nil, nil
+	state.discardPassProgress()
 	return state
+}
+
+// discardPassProgress is the shared rule for every model switch and every
+// note set/clear. Removing only covered listed models does not call it.
+func (state *TopicEmbeddingState) discardPassProgress() {
+	state.DeletionPassProgress, state.StalePassProgress = nil, nil
 }
 
 // RecordTopicModelAtNormalStart makes the active model current in a steady

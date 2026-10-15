@@ -536,16 +536,13 @@ var topicPlanCases = []topicPlanCase{
 
 	// The passes (cross-owner), in value-number order from their progress.
 	{"vector-deletion pass", "Epic 17",
-		`SELECT value_number, owner_id, vector_model FROM topic_values WHERE value_number > ? ORDER BY value_number LIMIT ?`,
+		selectTopicPassValuesSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
 	{"vector-deletion pass: a batch's clearing of listed models' vector records", "Epic 17",
-		`UPDATE topic_values SET vector_model = NULL, vector_key_version = NULL,
-		   first_outcome_phase = CASE WHEN failed = 0 THEN NULL ELSE first_outcome_phase END
-		 WHERE value_number > ? AND value_number <= ? AND +vector_model IN (?, ?)`,
-		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>? AND rowid<?)"}}},
+		clearTopicPassRecordsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	{"stale-vector pass", "Epic 17",
-		`SELECT value_number, owner_id, vector_model, vector_key_version FROM topic_values
-		 WHERE value_number > ? ORDER BY value_number LIMIT ?`,
+		selectTopicPassValuesSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
 }
 
@@ -984,6 +981,23 @@ func TestTopicPlan_VectorPointDelete(t *testing.T) {
 		if got := vecPlan(stmt); !strings.HasPrefix(got, "0:") {
 			t.Errorf("%s plans INDEX %s, want vec0's whole-table scan (INDEX 0:...)", name, got)
 		}
+	}
+}
+
+// Epic 17's near-cap admission probe must use vec0's derived-key lookup.
+// The generic Topic plan helper handles ordinary SQLite tables; vec0
+// announces its access strategy through its virtual-table index number.
+func TestTopicPlan_PassVectorPointProbe(t *testing.T) {
+	db := cs015SeededStore(t)
+	plan := topicPlan(t, db, topicVectorExistsSQL)
+	var probes []string
+	for _, line := range plan {
+		if strings.HasPrefix(line, "SCAN topic_vectors ") {
+			probes = append(probes, line)
+		}
+	}
+	if len(probes) != 1 || !strings.HasPrefix(probes[0], "SCAN topic_vectors VIRTUAL TABLE INDEX 1:") {
+		t.Fatalf("Epic 17 vector admission probe lacks primary-key access: %v", plan)
 	}
 }
 

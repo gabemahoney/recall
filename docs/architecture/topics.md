@@ -1114,13 +1114,15 @@ names the owner's indexes. The identity is only ever a statement argument, so no
 error text holds it. Foreground owner-data reads and writes never span owners,
 except admin's two cross-owner reads (the owners listing and status's totals,
 §18). Background ordinary-work and backlog selection, the phase-end check,
-and the clean-up and expired-lease sweeps are also sanctioned cross-owner
-reads. Selection and phase checking compose owner-qualified value
-passes in one snapshot (§14); it never scans an unqualified cross-owner value
+the vector-pass batches, and the clean-up and expired-lease sweeps are also
+sanctioned cross-owner reads. Vector passes use bounded primary-key ranges
+under their write transaction; selection and phase checking compose
+owner-qualified value passes in one snapshot (§14), never an unqualified cross-owner value
 index. The embedding-state record, batch-spacing record and key-version counter
 are service-wide bookkeeping shared across owners. KNN binds the resolved
-owner identity as its vector partition; vector point deletes derive their
-keys from owner-scoped value reads (§19).
+owner identity as its vector partition. Vector point deletes derive their
+keys from owner-scoped value reads (§19), or the vector passes' sanctioned
+cross-owner ranges below.
 
 **Two lexical indexes per owner.** bm25 statistics are table-wide, so each
 owner has its own value index and its own key index, both FTS5 tables with the
@@ -1187,7 +1189,7 @@ The record holds these related facts:
 | Upgrade start number | The phase number saved at upgrade start, retained across the flip |
 | Model list | Other models whose Topic vectors may still exist |
 | Stale-vector note | The current model when it became current from the list; otherwise empty |
-| Deletion and stale pass progress | Positions belonging to the list and note they were made for |
+| Deletion and stale pass progress | Last fully completed value numbers, belonging to their list and note; NULL starts at the first row |
 
 The start number distinguishes values first given an embedding outcome before
 an upgrade from those first given one during it. The phase and progress fields
@@ -1366,6 +1368,80 @@ the phase and derives its backlog anew, including values completed for the
 intervening model. No backlog runs during that message upgrade or after the
 phase becomes steady. The [reconciliation table](#the-current-topic-model)
 defines these starts and the abandoned-upgrade path.
+
+### Vector-pass store APIs
+
+`Store.RunTopicVectorDeletionBatch` and `Store.RunTopicStaleVectorBatch` in
+`topic_passes.go` provide individual durable batches. Serve does not schedule
+these passes. Each batch reads the embedding state and at most 250 value rows,
+live or not and across owners, in value-number order through the primary-key
+range after its progress. Every selected row counts against the ordinary
+1,000-value read bound (§14); the background read-only checks exception does
+not apply. The retained row slice closes the cursor before vector mutation.
+Each active batch uses its own transaction kind (`vector_deletion_pass_batch`
+or `stale_pass_batch`), the row budget (§13), point deletes of derived keys
+and the 150 ms spacing (§15).
+
+**Deletion.** A deletion batch acts only in `steady` with a nonempty model
+list, after the Topic phase's steady commit. It rejects a listed current
+model before mutation, so no current-model vector, recorded or unrecorded,
+can be deleted. Clearing first outcomes during either upgrade phase would
+change derived backlog membership, which is why this pass is steady-only.
+For each selected row it deletes listed-model vectors and clears the record
+only when that record's derived key is among the keys deleted in this batch.
+One value-table set UPDATE, with one JSON array of value numbers, clears the
+model and key version together. It also clears a nonfailed value's
+first-outcome phase number; a failed value retains its first outcome.
+
+**Approved SRD deviation: partial-row obsolete-vector deletion.** The model
+list has no size bound. Across 252 models, one value can retain 251 obsolete
+vectors alongside its current vector. Whole-row admission cannot
+make progress on that value within the unchanged 250-vector cap. The deletion
+pass therefore admits the longest derived-key prefix within the remaining
+cap of actual existing vectors, using primary-key existence probes when
+needed. Absent keys cost zero. This narrow exception permits one value's
+obsolete vectors to span batches; it preserves every read, row, vector,
+inline and spacing limit, and the one-set-statement, one-JSON-array and
+point-delete rules. In particular, the 251 obsolete vectors take two data
+batches, removing 250 then 1; final state completion is a separate empty batch.
+
+A partial batch atomically clears an obsolete vector's record in the batch
+that deletes its key, including when the row remains unfinished. If the
+recorded obsolete key lies beyond the admitted prefix, its vector and record
+both remain until that key's deleting batch. Progress stays at the last
+**fully completed** row, or NULL if none has completed. The batch stops before
+any later row, and continuation or restart selects the unfinished row first.
+Already deleted keys are absent and count zero on retry, so there is no
+double counting or vector left behind advanced progress. Current-model
+vectors and every read-visible value remain intact at every commit: the row
+stays live and read-correct, with unchanged placement, indexes, keys, usage
+and awaiting-purge count.
+
+**Stale vectors.** A stale batch acts with the note set in `steady` or
+`topic_reembed`, never during `message_upgrade`. It reads each row's recorded
+model and deletes the current model's derived key only when the row does not
+record that model. The read and delete share the write lock, so a recorded
+current vector cannot be lost to a concurrent embed write. This pass writes
+no value row and changes no backlog membership.
+
+**Progress and completion.** Only pass batches advance their positions.
+Value numbers are never reused, and a value created after the list or note
+was established cannot carry an earlier listed or noted vector. Increasing
+value-number order therefore covers every required row. Model switches
+discard progress through the [shared list-and-note rule](#the-current-topic-model).
+The final batch finds no row beyond its progress: deletion clears the list
+and only its own position, preserving the note and stale position; stale
+clears the note and both positions through the shared reset, preserving the
+list. With awaiting-purge at zero, clearing the note allows the usual
+[partition-only KNN form](#vector-partitions-and-knn-forms).
+
+An inactive guard rolls back, including the durable spacing-end write.
+Every active batch, including a partial or final empty batch, commits normal
+spacing. `TopicPassBatch` returns counts and outcomes only: `RowsCovered`
+counts completed rows, while `DidWork` is true even for a partial batch with
+zero completed rows. `VectorsRemoved` counts actual deletions,
+`RecordsCleared` counts cleared rows, and `Ended` identifies the final write.
+No pass deletes value rows or changes the awaiting-purge count.
 
 ### Background embedding store APIs
 
@@ -1952,6 +2028,16 @@ run unspaced. Every time comes from the store's clock and every wait goes throug
 its sleep seam, which a test replaces beside the clock.
 
 ## 16. How it is verified
+
+`internal/store/topic_passes_test.go` covers both store passes, phase guards,
+end writes, bounded records, rollback, current-vector protection and read-only
+support readers. Its partial-row regressions use real model transitions,
+exact 250-plus-1 deletion counts and a real store close/reopen between batches.
+Early and late obsolete records, failed and nonfailed outcomes, later-row
+ordering, current-vector bytes, live reads and zero missing records are
+checked at every boundary. Production plan assertions pin the value-number
+range, point probes and set clear. These tests cover store primitives;
+worker scheduling is separate.
 
 `internal/store/topics_test.go` tests embedding work order, eligibility,
 effective merge placement, conditional mixed outcomes, atomic replacement,

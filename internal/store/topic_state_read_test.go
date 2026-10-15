@@ -41,5 +41,11 @@ func TestTopicStateReaders_PreTopicDatabaseReadsNothingUntouched(t *testing.T) {
 	if got, err := ReadTopicEmbeddingStateFromDir(ctx, dir); err != nil || !reflect.DeepEqual(got, TopicEmbeddingState{Phase: TopicPhaseSteady, ModelList: []string{}}) {
 		t.Errorf("ReadTopicEmbeddingStateFromDir = (%+v, %v), want empty steady state", got, err)
 	}
+	if got, err := TestOnlyTopicVectorCountFromDir(ctx, dir, ""); err != nil || got != 0 {
+		t.Errorf("pre-Topics vector count=%d %v", got, err)
+	}
+	if got, err := TestOnlyTopicMissingVectorCountFromDir(ctx, dir); err != nil || got != 0 {
+		t.Errorf("pre-Topics missing count=%d %v", got, err)
+	}
 	roAssertFileUnchanged(t, dir, before, version)
 }

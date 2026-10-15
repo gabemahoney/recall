@@ -1153,6 +1153,21 @@ repeat them.
   They charge each value's possible current and listed vectors, including
   absent vectors, against the row budget and vector limits. Actual deletion
   records count only vectors that existed and were deleted.
+- **Vector-pass tests prove partial-row durability at each commit.**
+  `internal/store/topic_passes_test.go` owns store batch behavior. Use
+  [`testkit/topic_pass_fixture.go`](../../testkit/topic_pass_fixture.go)'s
+  `TopicPassRetainedModels`, `TopicPassRecordCases` and `TopicPassGuardRows`
+  to reach the over-cap row through production model transitions. Close and
+  reopen the real store after a partial commit; assert last-completed-row
+  progress, no later-row processing before completion, exact actual deletes,
+  atomic early/late obsolete-record clears and current-vector/live-read
+  preservation at every boundary. The approved exception is in
+  [topics.md](../architecture/topics.md#vector-pass-store-apis).
+  `store.TestOnlyTopicVectorCountFromDir` counts one model's existing vectors;
+  `store.TestOnlyTopicMissingVectorCountFromDir` counts rows recording absent
+  derived keys in one snapshot. Both return counts only, open read-only,
+  create or migrate nothing, and return zero for missing or pre-Topics
+  databases. They are test support only, with no production callers.
 - **Store KNN tests assert the selected form.**
   [`internal/store/topic_knn.go`](../../internal/store/topic_knn.go) exposes
   `TopicKNNPage.Form`, `TopicKNNPartitionOnly` and `TopicKNNInSet` for store

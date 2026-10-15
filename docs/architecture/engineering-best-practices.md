@@ -887,7 +887,10 @@ figure.
   the read. Admin's owners read and status totals name no owner
   ([topics.md §18](topics.md#18-status-figures)). Background selection and
   phase checking compose owner-qualified streams in one snapshot; they do
-  not scan unqualified cross-owner value rows.
+  not scan unqualified cross-owner value rows. Vector-pass batches instead
+  use their sanctioned, bounded cross-owner primary-key ranges under the
+  write lock; they keep the ordinary read bound
+  ([topics.md](topics.md#vector-pass-store-apis)).
 - **Topic reads page by keyset, never offset,** over an index the schema
   already holds, and a Topic cursor is bound to the caller it was issued to
   and holds only that caller's own data. Flag a Topic page read that uses
@@ -966,6 +969,10 @@ figure.
   commit, takes no owner lease and writes no value or vector row. Its write
   gains no read-bound exemption
   ([topics.md](topics.md#the-topic-re-embed-phase)).
+- **Vector-pass batches use the normal spacing and write limits.** Active
+  partial and final empty batches commit spacing; inactive guards roll back
+  without changing its durable end. Their phase, record-clear and completion
+  rules are in [topics.md](topics.md#vector-pass-store-apis).
 - **A merge completes earlier moves with the spaced `merge_completion`
   kind.** It finishes moves on both Topics before the visible commit so reads
   follow at most one redirect. Move batches preserve in-flight marks and
@@ -1049,9 +1056,9 @@ Vector rows are deleted by primary key only: one prepared point delete per
 derived key (`DELETE FROM topic_vectors WHERE vector_key = ?`). Flag any
 vector delete by a key set (`IN (...)`) or a partition filter, because vec0
 v0.1.6 answers those with a scan of the whole table whatever the set's size.
-The point delete carries no owner predicate; owner scoping comes from
-deriving the keys only from owner-scoped value reads, so do not flag its
-absence.
+The point delete carries no owner predicate; its keys come from owner-scoped
+value reads or the vector passes' sanctioned bounded cross-owner primary-key
+ranges, so do not flag its absence.
 
 Embedding replacement uses the same prepared point delete, even for a vector
 not recorded on its value row, followed by an insert under that derived key.
@@ -1080,9 +1087,17 @@ in the deleting transaction's snapshot, before it deletes, and deletes none of
 the rows when the count passes
 either inline limit. A clean-up purge batch counts the same way and sizes its
 values so the row budget and `TopicVectorCap` both hold. Both limits are
-ceilings: a batch may take fewer rows or vectors, never more. Flag a deletion
-that counts only the vectors it finds, and one that deletes part of the rows. The design is
+ceilings: a batch may take fewer rows or vectors, never more. For value-row
+purges, flag a deletion that counts only the vectors it finds, or deletes
+part of the admitted rows. The design is
 [topics.md §19](topics.md#19-remove-delete-and-deferred-physical-work).
+Vector-only passes preserve value rows and count actual existing vectors
+against the same cap. The approved partial-row obsolete-vector exception
+allows a deletion batch to stop within one value's derived keys, with progress
+at the last completed row and any obsolete record cleared atomically with
+its key's deletion. Review its exact scope and rationale in
+[topics.md](topics.md#vector-pass-store-apis); it adds no model-list bound and
+relaxes no numeric limit or statement rule.
 A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
 catches a form that loses its index or point plan.
 
