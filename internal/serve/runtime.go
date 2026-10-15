@@ -66,9 +66,12 @@ package serve
 // model for upgrade/resume and the durable active model otherwise, when an
 // embedder resolved. Without an embedder reconciliation reads and writes
 // nothing. A reconciliation error fails startup before the Topic
-// clean-up worker, its expired-lease sweep or the Topic embed worker starts. See
-// docs/architecture/topics.md, "The current Topic model". Close stops the
-// workers in reverse start order, before the store closes.
+// clean-up worker, its expired-lease sweep, vector passes or embedding starts.
+// Clean-up and vector passes then start in every serve; Topic embedding starts
+// only with an embedder. See docs/architecture/topics.md, "The current Topic
+// model" and "Vector-pass store APIs". Close stops Topic embedding, vector
+// passes and clean-up in that order, then earlier runtime workers, before the
+// store closes. The one-shot CLI starts no Topic background work.
 
 import (
 	"context"
@@ -221,7 +224,7 @@ type Runtime struct {
 	stateDir string
 
 	// topicUpgradeHold is the message-upgrade signal the Topic clean-up
-	// worker reads (and Epic 17's passes will): true while a message upgrade
+	// and vector-pass workers read: true while a message upgrade
 	// runs. StartTopicBackground sets it from the routing decision (an
 	// upgrade or a resume) and ReleaseTopicUpgradeHold clears it. It is
 	// never set on a normal, first-run or cancelled-upgrade start.
@@ -340,8 +343,8 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 // (Close then stops it, before the store closes); logSink receives the
 // worker's fixed-text lines (nil is io.Discard). It is called once, by
 // serve; it is never called from OpenRuntime or by a one-shot command. Design:
-// docs/architecture/topics.md, section 20 "Clean-up and the expired-lease
-// sweep".
+// docs/architecture/topics.md, "Clean-up and the expired-lease sweep" and
+// "Vector-pass store APIs".
 //
 // The sequence, in order:
 //
@@ -360,11 +363,19 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 //     sweep runs at once and every third of the lease period, never held;
 //     its clean-up batches wait while the hold is set (and for the
 //     RECALL_TOPIC_CLEANUP_PAUSE seam). It is registered with rt.workers.
-//  4. With a resolved embedder, the Topic embed worker subscribes to visible
+//  4. The vector-pass worker (worker.TopicPasses) starts in every serve,
+//     without needing an embedder. Both passes wait while the same upgrade
+//     hold is set. It discovers deletion after a steady commit within its
+//     idle interval; stale removal may run during Topic re-embedding. Each
+//     batch rechecks durable state. It is registered with rt.workers too.
+//  5. With a resolved embedder, the Topic embed worker subscribes to visible
 //     writes and starts with the runtime's gate. It produces Topic work and
 //     idle-only backlog, and checks phase end every 10 seconds even during
 //     embedder unavailability. Without one, no worker or
-//     subscription is created. Close stops it before closing the store.
+//     subscription is created. Close stops embedding, vector passes and
+//     clean-up in reverse start order before the store closes, including
+//     when a later startup step fails. No dataset pass runs synchronously
+//     here or delays listener startup.
 func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.Decision, logSink io.Writer) error {
 	if rt == nil || rt.Store == nil {
 		return errors.New("serve.Runtime.StartTopicBackground: runtime has no open store")
@@ -402,6 +413,19 @@ func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.De
 		return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
 	}
 	rt.workers = append(rt.workers, w)
+	passes, err := worker.NewTopicPasses(worker.TopicPassesOptions{
+		Store:       rt.Store,
+		UpgradeHold: rt.topicUpgradeHold.Load,
+		Clock:       worker.RealClock{},
+		Log:         prefixWriter{w: logSink, prefix: "recall serve: "},
+	})
+	if err != nil {
+		return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
+	}
+	if err := passes.Start(ctx); err != nil {
+		return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
+	}
+	rt.workers = append(rt.workers, passes)
 	if rt.Embedder != nil {
 		wake, unsubscribe := rt.Store.SubscribeTopicWrites()
 		embedWorker, err := worker.NewTopicEmbed(worker.TopicEmbedOptions{
@@ -423,10 +447,11 @@ func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.De
 }
 
 // ReleaseTopicUpgradeHold clears the message-upgrade hold
-// StartTopicBackground set, so clean-up batches may run. serve calls it where
-// the upgrade engine's successful return is handled, after the flip has
-// committed. On an engine failure serve shuts down and the hold stays until
-// exit. It is safe on a runtime that never held, and more than once.
+// StartTopicBackground set, so clean-up and vector-pass batches may run.
+// Serve calls it where the upgrade engine's successful return is handled,
+// after the flip has committed. On an engine failure serve shuts down and
+// the hold stays until exit. It is safe on a runtime that never held, and
+// more than once.
 func (rt *Runtime) ReleaseTopicUpgradeHold() {
 	if rt == nil {
 		return
@@ -465,7 +490,8 @@ func (rt *Runtime) EmbedGate() *embedgate.Gate {
 	return rt.embedGate
 }
 
-// Close stops the background workers (in reverse start order), then
+// Close stops the background workers (Topic embedding, vector passes and
+// clean-up first, then earlier runtime workers in reverse start order), then
 // closes the embedder gate's log sink and the store. Errors from any
 // stop or the close are folded into a single returned error (first
 // non-nil wins); subsequent Close calls are no-ops.
@@ -484,8 +510,8 @@ func (rt *Runtime) Close() error {
 	rt.closed = true
 
 	var firstErr error
-	// Stop the post-routing Topic workers first, then the workers
-	// OpenRuntime started in reverse order. Chunker enqueues summary
+	// Stop Topic embedding, vector passes and clean-up first, then earlier
+	// runtime workers in reverse order. Chunker enqueues summary
 	// work, so downstream stops before its producer.
 	for i := len(rt.workers) - 1; i >= 0; i-- {
 		stopCtx, cancel := context.WithTimeout(context.Background(), rt.workerStopTimeout)

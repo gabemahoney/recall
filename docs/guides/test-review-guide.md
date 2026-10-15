@@ -347,6 +347,9 @@ meaningful. Coverage comes from cases, not test count.
       use `TestOnlySeedTopicEmbeddingState` only for starting records those
       paths cannot produce (pass progress or an earlier model off the list);
       snapshots and bounded waits use the shared state helpers.
+      Pass completion uses `WaitTopicPassesDone` (both list empty and note
+      clear); a served kill confirms an unfinished committed prefix and never
+      retries with a larger fixture.
       Model/vector boundary/count helpers and store KNN form assertions follow
       the [writing guide](test-writing-guide.md#topics). Deferred-purge checks
       compare persisted and recomputed counts without repair; outage rows

@@ -691,10 +691,20 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 			d.Start(t)
 			if cancelUpgrade {
 				got := testkit.TopicEmbeddingSnapshot(t, d.StateDir)
-				if got.Phase != store.TopicPhaseSteady || got.CurrentModel != a || got.StaleVectorModel != a || !slices.Equal(got.ModelList, []string{b}) || !reflect.DeepEqual(got.UpgradeStartNumber, held.UpgradeStartNumber) || got.PhaseNumber != held.PhaseNumber {
+				// Background passes may already have cleared the note/list by
+				// listener readiness. Only A's note and B's obsolete model are
+				// permitted while work remains; completion is required below.
+				if got.Phase != store.TopicPhaseSteady || got.CurrentModel != a || (got.StaleVectorModel != "" && got.StaleVectorModel != a) || (len(got.ModelList) != 0 && !slices.Equal(got.ModelList, []string{b})) || !reflect.DeepEqual(got.UpgradeStartNumber, held.UpgradeStartNumber) || got.PhaseNumber != held.PhaseNumber {
 					t.Fatalf("cancel=%+v", got)
 				}
 				testkit.WaitTopicEmbeddingCounts(t, d.StateDir, "A resumes normal Topic work after cancel", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == testkit.TopicEmbedSingle })
+				testkit.WaitTopicPassesDone(t, d.StateDir)
+				if n := testkit.TopicVectorCount(t, d.StateDir, b); n != 0 {
+					t.Fatalf("cancel left %d abandoned-model vectors", n)
+				}
+				if n := testkit.TopicMissingVectorCount(t, d.StateDir); n != 0 {
+					t.Fatalf("cancel left %d missing-vector records", n)
+				}
 				search(core.TopicSearchModeSemantic, append(slices.Clone(incoming), oldLexical), testkit.TopicEmbedSingle)
 				operations()
 				if after := testkit.TopicEmbeddingSnapshot(t, d.StateDir); after.Phase != store.TopicPhaseSteady || after.PhaseNumber != got.PhaseNumber {

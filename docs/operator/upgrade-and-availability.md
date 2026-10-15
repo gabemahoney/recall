@@ -263,6 +263,10 @@ startup. Restarting such a serve resumes its remaining work. Starting a new
 model upgrade during the phase replaces it; existing values are re-embedded
 with the newest model after that message upgrade completes.
 
+Once the phase ends, the replaced models' Topic vectors are deleted in the
+background without operator action (see [Topic vector storage](setup.md#topic-vector-storage))
+and are never used meanwhile, including after an upgrade back to an earlier model.
+
 #### Failed Topic values around an upgrade
 
 A value already failed when an upgrade starts is not retried during the

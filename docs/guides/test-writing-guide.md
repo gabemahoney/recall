@@ -1182,6 +1182,48 @@ repeat them.
   the accepted state; the named condition and last complete snapshot identify
   a timeout. `TopicCurrentModel` is the narrower read when only the model
   matters. Store tests can use `Store.ReadTopicEmbeddingState` directly.
+- **Pass observations use the shared read-only helpers.** The same snapshot
+  carries `DeletionPassProgress` and `StalePassProgress`: NULL means no row
+  completed, otherwise the value number is the last fully completed row,
+  including after a partial-row commit. `TopicVectorCount(tb, stateDir,
+  model)` counts existing vectors of one model across owners;
+  `TopicMissingVectorCount(tb, stateDir)` counts value rows recording an
+  absent derived vector. They call the store's read-only readers, create or
+  migrate nothing and retain no transaction between observations.
+  `WaitTopicPassesDone(tb, stateDir)` polls the existing snapshot under its
+  wall-clock deadline until **both** the model list is empty and the stale
+  note is clear; its timeout names the condition and last full snapshot.
+- **Pass tests reach state through real writes and wait on evidence.** Seed
+  earlier-model and stale vectors only through the `TestOnly` vector-seeding
+  entry points described below. Reach model state through
+  `Store.RecordTopicModelAtNormalStart`, `RecordTopicModelAtUpgradeStart`,
+  `StartTopicReembedPhase`, then `EndTopicReembedPhase` with the recorded
+  phase number; these real transitions make passes eligible or discard
+  progress. Step the worker and store clocks, block on observable signals or
+  poll state under a deadline, never
+  sleep for an assumed completion. Use the per-test transaction-record hook
+  for the strict read, row, vector and shared spacing bounds. A productive
+  partial batch can have `RowsCovered == 0`; the loop must continue on
+  `DidWork`, without an idle wait or progress advance past that row.
+  Test homes separate the proofs: `internal/store/topic_passes_test.go`
+  owns per-batch effects, partial-row durability and KNN form;
+  `internal/worker/topic_passes_test.go` owns scheduling, holds, restart and
+  reset, embed/cleanup races, logs and stop;
+  `internal/serve/runtime_topic_passes_test.go` owns runtime wiring;
+  `test/acceptance/topics_passes_test.go` owns the served upgrade and
+  confirmed mid-pass kill/restart. The dedicated worker home instead of
+  `topic_embed_test.go` and the served home instead of `topics_upgrade_test.go`
+  are approved SR-17.5 placement deviations. For the served case,
+  `SeedTopicPassUpgrade` in `testkit/topic_pass_fixture.go` seeds two owners'
+  recorded model-A vectors before the first serve using production embedding
+  text. `TopicPassServedValuesPerOwner` derives the multibatch population
+  from `store.TopicVectorCap`; `TopicPassServedUpgradeWait` is a wall-clock
+  backstop for spaced processing, never a latency assertion. Confirm an
+  unfinished committed prefix before killing, keep `RECALL_TOPIC_TX_LOG`
+  in every child, compare searches through `RunTopic` and
+  `CheckTopicEquivalence`, then require obsolete-vector and missing-record
+  counts of zero. Vector-row counts prove deletion; they do not prove
+  chunk reclamation or file-size reduction.
 - **Reach model state through production transitions.** Use normal-start,
   upgrade-start, phase-start and abandonment paths for records they can
   produce. `Store.TestOnlySeedTopicEmbeddingState(ctx, state)` is only for

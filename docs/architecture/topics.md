@@ -1198,8 +1198,9 @@ are durable bookkeeping; recording `topic_reembed` does not itself process value
 `Runtime.StartTopicBackground` runs `worker.ReconcileTopicModel` synchronously
 after routing, and after a cancel has cleared the message upgrade row. It
 commits before the Topic clean-up worker and its expired-lease sweep start,
-then the Topic embed worker starts when an embedder resolved, before
-`upgrade.Run`. The embed worker does not wait for the sweep to finish.
+then the vector-pass worker starts in every serve, followed by the Topic
+embed worker when an embedder resolved, before `upgrade.Run`. The embed
+worker does not wait for the sweep to finish.
 Thus the incoming model is recorded before any Topic
 embedding with it, and the engine never waits for this start write.
 
@@ -1250,9 +1251,9 @@ writes a value row, lexical index or vector. A later normal start finding
 `message_upgrade` for an already active incoming model makes the same phase
 start through reconciliation.
 
-Without a resolved embedder reconciliation reads and writes nothing; clean-up
-and every operation other than semantic and hybrid search still run. Any
-reconciliation failure stops startup before Topic background work and the
+Without a resolved embedder reconciliation reads and writes nothing; clean-up,
+vector passes and every operation other than semantic and hybrid search still
+run. Any reconciliation failure stops startup before Topic background work and the
 upgrade engine start. `OpenRuntime` runs before routing and never reconciles
 this record; neither does a one-shot CLI call.
 
@@ -1372,8 +1373,28 @@ defines these starts and the abandoned-upgrade path.
 ### Vector-pass store APIs
 
 `Store.RunTopicVectorDeletionBatch` and `Store.RunTopicStaleVectorBatch` in
-`topic_passes.go` provide individual durable batches. Serve does not schedule
-these passes. Each batch reads the embedding state and at most 250 value rows,
+`internal/store/topic_passes.go` provide individual durable batches.
+`worker.TopicPasses` runs them one at a time as the Topic counterpart of
+`upgrade.OrphanCleanup`. `Runtime.StartTopicBackground` starts it in every
+serve, with or without an embedder, after reconciliation and clean-up start
+and before optional Topic embedding. Neither `OpenRuntime` nor a one-shot
+CLI call starts it. The passes touch only Topic vectors, value-row vector
+records and the embedding singleton, never message data.
+
+Each round selects eligible work from one singleton read snapshot, released
+before batch work. The runtime's message-upgrade hold prevents both passes
+and is rechecked after selection; each store batch independently rechecks
+its durable phase and list or note under the write lock. When both qualify,
+rounds alternate, including after an error. Committed work continues
+immediately, even when a partial row completes no rows; the store owns
+spacing. Idle, held and failed rounds wait the worker-clock interval
+`DefaultTopicPassIdleInterval` (2 seconds). Subject to the hold and store
+contention, deletion is discovered within one interval of the phase's steady
+commit. `Start` launches one loop; `Stop` cancels its waits and store work
+and joins it within the caller's stop context. Runtime close stops optional
+Topic embedding, passes, then clean-up, before closing the store.
+
+Each batch reads the embedding state and at most 250 value rows,
 live or not and across owners, in value-number order through the primary-key
 range after its progress. Every selected row counts against the ordinary
 1,000-value read bound (§14); the background read-only checks exception does
@@ -1382,8 +1403,8 @@ Each active batch uses its own transaction kind (`vector_deletion_pass_batch`
 or `stale_pass_batch`), the row budget (§13), point deletes of derived keys
 and the 150 ms spacing (§15).
 
-**Deletion.** A deletion batch acts only in `steady` with a nonempty model
-list, after the Topic phase's steady commit. It rejects a listed current
+**The deletion pass.** A deletion batch acts only in `steady` with a nonempty
+model list, after the Topic phase's steady commit. It rejects a listed current
 model before mutation, so no current-model vector, recorded or unrecorded,
 can be deleted. Clearing first outcomes during either upgrade phase would
 change derived backlog membership, which is why this pass is steady-only.
@@ -1417,14 +1438,15 @@ vectors and every read-visible value remain intact at every commit: the row
 stays live and read-correct, with unchanged placement, indexes, keys, usage
 and awaiting-purge count.
 
-**Stale vectors.** A stale batch acts with the note set in `steady` or
+**The stale-vector pass.** A stale batch acts with the note set in `steady` or
 `topic_reembed`, never during `message_upgrade`. It reads each row's recorded
 model and deletes the current model's derived key only when the row does not
 record that model. The read and delete share the write lock, so a recorded
 current vector cannot be lost to a concurrent embed write. This pass writes
 no value row and changes no backlog membership.
 
-**Progress and completion.** Only pass batches advance their positions.
+**Pass progress.** Only pass batches advance their positions in the durable
+embedding singleton; the worker holds no separate durable cursor.
 Value numbers are never reused, and a value created after the list or note
 was established cannot carry an earlier listed or noted vector. Increasing
 value-number order therefore covers every required row. Model switches
@@ -1434,6 +1456,11 @@ and only its own position, preserving the note and stale position; stale
 clears the note and both positions through the shared reset, preserving the
 list. With awaiting-purge at zero, clearing the note allows the usual
 [partition-only KNN form](#vector-partitions-and-knn-forms).
+The list clears only after a pass begun with that list has covered every
+required row; the same rule applies to the note. A crash or restart resumes
+the committed position unless a shared reset discarded it, revisiting an
+unfinished row first. Vectors awaiting deletion never supply search ranks: reads use only
+recorded current-model vectors (§25).
 
 An inactive guard rolls back, including the durable spacing-end write.
 Every active batch, including a partial or final empty batch, commits normal
@@ -1442,6 +1469,19 @@ counts completed rows, while `DidWork` is true even for a partial batch with
 zero completed rows. `VectorsRemoved` counts actual deletions,
 `RecordsCleared` counts cleared rows, and `Ended` identifies the final write.
 No pass deletes value rows or changes the awaiting-purge count.
+
+**Logs and failures.** The worker logs fixed `deletion` or `stale` kinds and
+`started`, `ended` or `progress` classes with rows covered, vectors removed
+and records cleared. The first successful active commit logs start and an
+`Ended` commit logs end, including an empty pass; progress is logged at most
+once per 10 seconds per active pass (`TopicPassLogInterval`). Counts cover
+this worker's successful commits, restart with a new worker and may include rows revisited after a
+durable reset; they are work counts, not durable coverage. Returned selection
+and batch errors produce fixed `state_read_failed` (kind `state`) and
+`batch_failed` classes once per failure streak and retry on later rounds
+without advancing progress. Cancellation produces no failure line. Logs
+contain no identifiers, positions or raw errors. The loop has no `recover`; a panic crashes the
+process.
 
 ### Background embedding store APIs
 
@@ -1668,6 +1708,9 @@ within one Topic and across Topics, even with a zero awaiting-purge count.
 Stale vectors of a model that became current from the list can remain for
 value rows that no longer record that model; partition-only KNN could rank
 them. Both forms return exact results.
+After the [stale-vector pass](#vector-pass-store-apis) clears the note,
+cross-Topic searches return to the partition-only form when awaiting-purge is
+zero and the depth permits it.
 
 The current model, note, count, candidates, KNN statements, not-yet-searchable
 count and hybrid's lexical leg share one read snapshot. Reads deeper than vec0's
@@ -2039,6 +2082,18 @@ checked at every boundary. Production plan assertions pin the value-number
 range, point probes and set clear. These tests cover store primitives;
 worker scheduling is separate.
 
+`internal/worker/topic_passes_test.go` covers the running loops, hold and
+phase guards, phase-end discovery, alternation on failure, real store reopen
+and progress discard, partial rows with zero completed rows, current-vector
+protection in both orders of an embed race, cleanup interleaving and shared
+spacing. Worker-clock tests cover idle waits, fixed count-only logs and
+deduplicated failures; cancellation and stop tests prove joining.
+`internal/serve/runtime_topic_passes_test.go` covers reconciliation ordering,
+normal and cancelled starts, no-embedder startup, upgrade/resume holds, no
+pass from `OpenRuntime` and joining before store close. The
+[Topics test conventions](../guides/test-writing-guide.md#topics) catalogue
+the read-only pass helpers and the approved test-placement deviations.
+
 `internal/store/topics_test.go` tests embedding work order, eligibility,
 effective merge placement, conditional mixed outcomes, atomic replacement,
 durable retries and the key-version seeder. It proves the owner-qualified
@@ -2136,6 +2191,12 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   phase open until the required incoming-model attempt succeeds. The
   [Topics test conventions](../guides/test-writing-guide.md#topics) define
   observable waits and the one served backoff exception.
+- `test/acceptance/topics_passes_test.go`: one served model A-to-B upgrade
+  through phase end, a confirmed kill during an unfinished deletion pass and
+  normal restart from durable progress. Both surfaces return the same
+  current-model search page during and after deletion; final vector and
+  missing-record counts prove completion. Every launched process records
+  its transactions for the strict budget and spacing checks.
 - `test/acceptance/topics_release_test.go`: real-backend acceptance assertions
   for new-value freshness with seven owners, idle or during a 50,000-item
   message backfill, and display-key semantic ranking with every target value
@@ -3122,8 +3183,8 @@ calls it once, in `cmd/recall/serve.go`, after startup routing has finished its
 work (a cancelled upgrade's row cleared, the normal route's orphan cleanup run)
 and after the connectors start. It is never called from `OpenRuntime`: that
 runs before routing, when the upgrade hold is not yet known, and it is also what
-every command that opens a runtime calls, so none of them starts background
-writes. It runs in every serve,
+every command that opens a runtime calls, so none of them starts Topic
+background writes. It runs in every serve,
 with or without an embedder, because it needs only the store.
 
 The worker is a runtime worker started with serve's run context. On shutdown serve

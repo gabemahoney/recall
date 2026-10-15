@@ -368,9 +368,14 @@ actionable.
   logged as fixed classes and retried, as are returned phase-check errors;
   backend errors are classified without
   logging their text ([Topic embed worker](topics.md#the-topic-embed-worker)).
+  The Topic vector-pass worker (`internal/worker/topic_passes.go`), the Topic
+  counterpart of orphan cleanup, also recovers nothing. Returned read or
+  batch errors are retried with fixed count-only classes, once per failure
+  streak; cancellation logs no failure
+  ([Vector passes](topics.md#vector-pass-store-apis)).
   Topic model reconciliation is a synchronous startup check, before Topic
-  clean-up, its sweep, embedding or the upgrade engine starts: a returned error fails
-  startup, and a panic is not recovered. Without a resolved embedder it reads
+  clean-up, its sweep, vector passes, embedding or the upgrade engine starts:
+  a returned error fails startup, and a panic is not recovered. Without a resolved embedder it reads
   and writes nothing
   ([topics.md, The current Topic model](topics.md#the-current-topic-model)).
   The one overlap is the ingest availability gate: every ingest

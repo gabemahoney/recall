@@ -3014,6 +3014,11 @@ Serve logs numeric worker events as
 `phase_check_failed`. These lines never contain key, alias
 or value text, or backend error text.
 
+### Topic vector storage
+
+Topic vector storage roughly doubles for a time during a model upgrade,
+until the background deletion pass after the Topic re-embed phase has run.
+
 ### Example file
 
 ```yaml

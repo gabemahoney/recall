@@ -149,8 +149,12 @@ nothing until the flip or a cancel removes it
 
 Topic background work starts separately, after routing, through
 `Runtime.StartTopicBackground`: it reconciles the durable Topic model before
-starting clean-up and the expired-lease sweep, then the Topic embed worker
-when an embedder resolved. That worker embeds new and pending values with
+starting clean-up and the expired-lease sweep, then vector passes in every
+serve, then the Topic embed worker when an embedder resolved. The passes
+share clean-up's message-upgrade hold and recheck their durable phase guards;
+their eligibility and restart rules are in
+[topics.md, Vector-pass store APIs](topics.md#vector-pass-store-apis).
+The embed worker embeds new and pending values with
 the recorded incoming model during the message upgrade; existing backlog
 members wait for its [Topic re-embed phase](topics.md#the-topic-re-embed-phase)
 after the flip. A reconciliation failure is

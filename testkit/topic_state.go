@@ -94,6 +94,42 @@ func WaitTopicEmbeddingState(tb testing.TB, stateDir, condition string, accepts 
 	return last
 }
 
+// TopicVectorCount reads existing vectors for model across all owners without
+// creating a database or retaining a transaction between observations.
+func TopicVectorCount(tb testing.TB, stateDir, model string) int64 {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	n, err := store.TestOnlyTopicVectorCountFromDir(ctx, stateDir, model)
+	if err != nil {
+		tb.Fatalf("testkit.TopicVectorCount: %v", err)
+	}
+	return n
+}
+
+// TopicMissingVectorCount reads value records whose recorded vector is absent,
+// across all owners, from an existing database through the read-only reader.
+func TopicMissingVectorCount(tb testing.TB, stateDir string) int64 {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	n, err := store.TestOnlyTopicMissingVectorCountFromDir(ctx, stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.TopicMissingVectorCount: %v", err)
+	}
+	return n
+}
+
+// WaitTopicPassesDone waits for both the obsolete-model list and stale note to
+// clear. The existing snapshot includes both last-completed-row positions;
+// timeout diagnostics name the condition and print that last full snapshot.
+func WaitTopicPassesDone(tb testing.TB, stateDir string) store.TopicEmbeddingState {
+	tb.Helper()
+	return WaitTopicEmbeddingState(tb, stateDir, "Topic vector passes finished", func(s store.TopicEmbeddingState) bool {
+		return len(s.ModelList) == 0 && s.StaleVectorModel == ""
+	})
+}
+
 // TopicCurrentModel reads only an existing database through the store's
 // read-only accessor. It never creates or migrates a missing database.
 func TopicCurrentModel(tb testing.TB, stateDir string) string {

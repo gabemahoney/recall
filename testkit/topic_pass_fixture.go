@@ -1,10 +1,58 @@
 package testkit
 
 import (
+	"context"
 	"fmt"
+	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/store"
 )
+
+// TopicPassServedValuesPerOwner requires twelve full vector-deletion batches
+// per owner, while keeping the served re-embedding fixture below store scale.
+const TopicPassServedValuesPerOwner = 12 * store.TopicVectorCap
+
+// TopicPassServedUpgradeWait allows the production-spaced backlog batches and
+// phase checker to finish; it is a wall-clock backstop, never a timing assertion.
+const TopicPassServedUpgradeWait = 3 * time.Minute
+
+// SeedTopicPassUpgrade seeds recorded model-A vectors for two owners before
+// serve starts. The normal embedding-text helper produces each vector, using
+// the same model basis the upgrade subprocess uses.
+func SeedTopicPassUpgrade(tb testing.TB, stateDir string) int64 {
+	tb.Helper()
+	s, err := store.Open(stateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	RecordTopicTx(tb, s)
+	ctx := context.Background()
+	if err := s.RecordTopicModelAtNormalStart(ctx, UpgradeFakeModelIDAlpha); err != nil {
+		tb.Fatal(err)
+	}
+	ct, err := NewFakeConceptTable()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	e, err := NewUpgradeFakeEmbedder(UpgradeFakeModelIDAlpha, ct)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	var total int64
+	for _, owner := range []string{JSONLPosterID(JSONLBotOne), JSONLPosterID(JSONLBotTwo)} {
+		in := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{TopicStoreKeys[0]}}
+		for _, value := range TopicSemanticBulkValues(TopicPassServedValuesPerOwner) {
+			in.Values = append(in.Values, store.TopicSeedValue{Bytes: value})
+		}
+		if _, err := s.TestOnlySeedTopicValues(ctx, in); err != nil {
+			tb.Fatal(err)
+		}
+		total += int64(SeedTopicVectors(tb, s, owner, e, nil))
+	}
+	return total
+}
 
 // TopicPassGuardRows bracket unfinished rows with recorded current vectors.
 const TopicPassGuardRows = 2
