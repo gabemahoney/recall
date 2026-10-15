@@ -195,25 +195,34 @@ func CheckTopicTxRowBudget(rec store.TopicTxStats) error {
 
 // CheckTopicTxOneSetStatement fails a batch transaction that ran more than
 // one update or delete statement on a value or value-index table. Inserts,
-// bookkeeping, the vector table and the key index are exempt (a staged
-// merge's publish may delete one key document and rewrite another).
+// bookkeeping, the vector table and the key index are exempt. Physical merge
+// batches alone may run exactly one UPDATE and one DELETE on each table.
 func CheckTopicTxOneSetStatement(rec store.TopicTxStats) error {
 	if !rec.Batch {
 		return nil
 	}
-	counts := map[store.TopicTable]int{}
+	counts := map[store.TopicTable]map[store.TopicStmtKind]int{}
 	for _, st := range rec.Statements {
 		if st.Kind == store.TopicStmtInsert {
 			continue
 		}
 		switch st.Table {
 		case store.TopicTableValues, store.TopicTableValueIndex:
-			counts[st.Table]++
+			if counts[st.Table] == nil {
+				counts[st.Table] = map[store.TopicStmtKind]int{}
+			}
+			counts[st.Table][st.Kind]++
 		}
 	}
 	for _, table := range []store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex} {
-		if counts[table] > 1 {
-			return violate(TopicRuleOneSetStatement, "%d update or delete statements on table class %q", counts[table], table)
+		n := 0
+		for _, count := range counts[table] {
+			n += count
+		}
+		mergePair := rec.MergeWork && (rec.Kind == store.TopicTxMergeEnd || rec.Kind == store.TopicTxCleanup || rec.Kind == store.TopicTxPublish) &&
+			n == 2 && counts[table][store.TopicStmtUpdate] == 1 && counts[table][store.TopicStmtDelete] == 1
+		if n > 1 && !mergePair {
+			return violate(TopicRuleOneSetStatement, "%d update or delete statements on table class %q", n, table)
 		}
 	}
 	return nil

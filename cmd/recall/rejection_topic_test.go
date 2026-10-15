@@ -41,14 +41,81 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/topickey"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// tier1CaseTT is one tier-1 shape of a Topic command: the arguments, the
+// recorded argv and the printed text.
+type tier1CaseTT struct {
+	name string
+	args []string // after --state-dir <dir>
+	raw  []string // the recorded argv, --state-dir pair included
+	text string
+	// own, when set, is the whole argv for the state directory (no
+	// leading --state-dir pair), and class is the expected rejection
+	// class (cli_parse when empty).
+	own   func(dir string) []string
+	class core.RejectionClass
+}
+
+// aliasTier1CasesTT are the tier-1 shapes of alias-add and alias-remove: the
+// key, every alias, the values of --aliases-file, --owner and --intent and
+// every token after -- are the placeholder, with each flag's name kept; an
+// alias spelled like a flag or a command name is the placeholder too, and
+// --values-file is an undefined flag.
+func aliasTier1CasesTT(a, b, c string) []tier1CaseTT {
+	ph := core.CallerPlaceholder
+	stateDir := "--state-dir"
+	owner := testkit.TopicFlag(testkit.TopicParamOwner)
+	intentFlag := testkit.TopicFlag(testkit.TopicParamIntent)
+	aliasesFlag := testkit.TopicFlag(testkit.TopicParamAliases)
+	valuesFlag := testkit.TopicFlag(testkit.TopicParamValues)
+	asJSON := testkit.TopicJSONFlag
+	var out []tier1CaseTT
+	for _, o := range []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
+		op := testkit.TopicCommand(o)
+		s := strings.Join(op, " ")
+		unknown := s + `: unknown flag; a value that begins with "-" goes after "--"`
+		needs := func(flag string) string { return s + ": flag " + flag + " needs a value" }
+		invalidJSON := s + ": invalid value for flag " + asJSON
+		out = append(out,
+			tier1CaseTT{name: s + ": positionals, an unknown flag and the token after it", args: join(op, a, b, "--"+c, a),
+				raw: join(stateDir, ph, op, ph, ph, ph, ph), text: unknown},
+			tier1CaseTT{name: s + ": --aliases-file spaced keeps the flag and drops the path", args: join(op, a, aliasesFlag, b, "--"+c),
+				raw: join(stateDir, ph, op, ph, aliasesFlag, ph, ph), text: unknown},
+			tier1CaseTT{name: s + ": --aliases-file= keeps the flag and drops the path", args: join(op, a, aliasesFlag+"="+b, "--"+c),
+				raw: join(stateDir, ph, op, ph, aliasesFlag+"="+ph, ph), text: unknown},
+			tier1CaseTT{name: s + ": --aliases-file reading standard input", args: join(op, a, aliasesFlag, "-", "--"+c),
+				raw: join(stateDir, ph, op, ph, aliasesFlag, ph, ph), text: unknown},
+			tier1CaseTT{name: s + ": --aliases-file with no value", args: join(op, a, aliasesFlag),
+				raw: join(stateDir, ph, op, ph, aliasesFlag), text: needs(aliasesFlag)},
+			tier1CaseTT{name: s + ": --owner and --intent targets", args: join(op, a, owner, b, intentFlag, c, aliasesFlag),
+				raw: join(stateDir, ph, op, ph, owner, ph, intentFlag, ph, aliasesFlag), text: needs(aliasesFlag)},
+			tier1CaseTT{name: s + ": --owner= and --intent= targets", args: join(op, a, owner+"="+b, intentFlag+"="+c, aliasesFlag),
+				raw: join(stateDir, ph, op, ph, owner+"="+ph, intentFlag+"="+ph, aliasesFlag), text: needs(aliasesFlag)},
+			tier1CaseTT{name: s + ": tokens after --", args: join(op, asJSON+"="+a, "--", b, c),
+				raw: join(stateDir, ph, op, asJSON+"="+ph, "--", ph, ph), text: invalidJSON},
+			tier1CaseTT{name: s + ": an alias spelled like a flag name after --", args: join(op, asJSON+"="+a, "--", a, aliasesFlag, asJSON),
+				raw: join(stateDir, ph, op, asJSON+"="+ph, "--", ph, ph, ph), text: invalidJSON},
+			tier1CaseTT{name: s + ": an alias spelled like a subcommand name", args: join(op, a, op[1], asJSON+"="+b),
+				raw: join(stateDir, ph, op, ph, ph, asJSON+"="+ph), text: invalidJSON},
+			tier1CaseTT{name: s + ": a flag value spelled like a flag name", args: join(op, aliasesFlag, aliasesFlag, "--"+a),
+				raw: join(stateDir, ph, op, aliasesFlag, ph, ph), text: unknown},
+			tier1CaseTT{name: s + ": --values-file is not defined", args: join(op, a, valuesFlag, b),
+				raw: join(stateDir, ph, op, ph, ph, ph), text: unknown},
+		)
+	}
+	return out
+}
 
 // TestRejectionTopic_Tier1RowsAreKeepRuled: each tier-1 shape writes one
 // cli_parse row holding only recall's own names.
@@ -79,17 +146,7 @@ func TestRejectionTopic_Tier1RowsAreKeepRuled(t *testing.T) {
 	rmUnknown := rmS + `: unknown flag; a value that begins with "-" goes after "--"`
 	intentFlag := testkit.TopicFlag(testkit.TopicParamIntent)
 
-	cases := []struct {
-		name string
-		args []string // after --state-dir <dir>
-		raw  []string // the recorded argv, --state-dir pair included
-		text string
-		// own, when set, is the whole argv for the state directory (no
-		// leading --state-dir pair), and class is the expected rejection
-		// class (cli_parse when empty).
-		own   func(dir string) []string
-		class core.RejectionClass
-	}{
+	cases := []tier1CaseTT{
 		{"an unknown flag and the token after it", join(op, "--"+a, b),
 			join(stateDir, ph, op, ph, ph), unknownFlag, nil, ""},
 		{"an unknown flag with =", join(op, "--"+a+"="+b),
@@ -179,6 +236,8 @@ func TestRejectionTopic_Tier1RowsAreKeepRuled(t *testing.T) {
 				return join(op, principal, testkit.RosterBotFresh.Poster, principalEnv, adminVarTT, owner+"="+b, stateDir, dir)
 			}},
 	}
+	cases = append(cases, aliasTier1CasesTT(a, b, c)...)
+	cases = append(cases, mergeTier1CasesTT(a, b, c)...)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
@@ -212,7 +271,7 @@ func TestRejectionTopic_Tier1RowsAreKeepRuled(t *testing.T) {
 			if row.ErrorText != tc.text {
 				t.Errorf("error_text = %q, want the printed text %q", row.ErrorText, tc.text)
 			}
-			for _, tok := range []string{a, b, dir, testkit.RosterBotFresh.Poster, adminVarTT, w.AdminSecret.Reveal()} {
+			for _, tok := range []string{a, b, c, dir, testkit.RosterBotFresh.Poster, adminVarTT, w.AdminSecret.Reveal()} {
 				if strings.Contains(row.RawInput, tok) || strings.Contains(row.ErrorText, tok) {
 					t.Errorf("the row holds %q: raw_input=%s error_text=%q", tok, row.RawInput, row.ErrorText)
 				}
@@ -443,5 +502,223 @@ func TestRejectionTopic_RemoveDeleteLaterErrorsWriteNoRow(t *testing.T) {
 				t.Errorf("%d rows, want none: %+v", len(rows), rows)
 			}
 		})
+	}
+}
+
+// aliasLaterRowTT is one later-tier case of an alias command.
+type aliasLaterRowTT struct {
+	name   string
+	op     testkit.TopicOp
+	topics *testkit.TopicsConfigFixture
+	qlog   bool // an invalid RECALL_QUERY_LOG (the query log stays on otherwise)
+	dbDown bool
+	decl   []string
+	args   []string
+	file   []byte // written to a file and passed to --aliases-file
+	seeds  [][]string
+	want   string // the printed text, when the case pins one
+	code   int
+}
+
+// TestRejectionTopic_AliasLaterErrorsWriteNoRow: every refusal of `topic
+// alias-add` and `topic alias-remove` past tier 1 is unstamped and writes no
+// row: the topics.yaml, the RECALL_QUERY_LOG and an unreadable --aliases-file
+// (all read before tier 2), then tiers 2 to 5 and 7, alias add's tier-7 key
+// cap, tier-8 conflict and tier-9 storage cap, and alias remove's tier-8 last
+// key; and a success writes none. A row that names its text must print it, so
+// the refusal under test is the one reached.
+func TestRejectionTopic_AliasLaterErrorsWriteNoRow(t *testing.T) {
+	topicSecretsTT(t)
+	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+	owner := testkit.TopicFlag(testkit.TopicParamOwner)
+	aliasesFlag := testkit.TopicFlag(testkit.TopicParamAliases)
+	keys := testkit.TopicAddKeys(2)
+	key, other, alias := keys[0], keys[1], testkit.TopicAliasWombat
+	limits := testkit.TopicAliasCallLimitCases()
+	invalid := testkit.TopicsConfigInvalidNotPositive()
+	keyCap := testkit.TopicsConfigWith(testkit.TopicsCapsSpec{MaxKeyBytes: testkit.TopicsCap(1)})
+	storageCap := testkit.TopicsConfigWith(testkit.TopicsCapsSpec{MaxStorageBytes: testkit.TopicsCap(testkit.TopicAliasTinyStorage)})
+	missing := filepath.Join(t.TempDir(), "no-such-input")
+	overLimit := make([][]byte, len(limits.Over))
+	for i, it := range limits.Over {
+		overLimit[i] = []byte(it)
+	}
+	add, rm := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+
+	// shared are the cases both commands get.
+	shared := []aliasLaterRowTT{
+		{name: "an invalid topics.yaml", topics: &invalid, decl: declBotTT, args: []string{key, alias}, code: 1},
+		{name: "an invalid RECALL_QUERY_LOG", qlog: true, decl: declBotTT, args: []string{key, alias}, code: 1},
+		{name: "an unreadable --aliases-file", decl: declBotTT, args: []string{key, aliasesFlag, missing}, code: 1},
+		{name: "tier 2, the database is down", dbDown: true, decl: declBotTT, args: []string{key, alias}, code: 1},
+		{name: "tier 3, no caller", args: []string{key, alias}, want: core.ErrTopicCallerIdentityRequired.Error(), code: 1},
+		{name: "tier 4, a bot supplies an owner", decl: declBotTT, args: []string{key, alias, owner, runToken(t)}, code: 1},
+		{name: "tier 4, admin names no owner", decl: declAdminTT, args: []string{key, alias}, code: 1},
+		{name: "tier 5, no key", decl: declBotTT, want: core.ErrTopicKeyRequired.Error(), code: 1},
+		{name: "tier 5, no aliases", decl: declBotTT, args: []string{key}, want: core.ErrTopicAliasesNoneGiven.Error(), code: 1},
+		{name: "tier 5, an empty alias", decl: declBotTT, args: []string{key, alias, ""},
+			want: core.TopicAliasError(1, topickey.RuleEmpty).Error(), code: 1},
+		{name: "tier 5, an invalid alias", decl: declBotTT, args: []string{key, "a\xffb"},
+			want: core.TopicAliasError(0, topickey.RuleInvalidUTF8).Error(), code: 1},
+		{name: "tier 7, past the per-call limit", decl: declBotTT, args: []string{key}, file: joinItemsTT(overLimit),
+			want: core.TopicAliasesOverCallLimitError(limits.OverTotal).Error(), code: 1},
+		{name: "a success on a Topic that is not found", decl: declBotTT, args: []string{key, alias}, code: 0},
+		{name: "a success on a Topic", decl: declBotTT, args: []string{key, alias}, seeds: [][]string{{key, testkit.TopicAliasValue}}, code: 0},
+	}
+	seeded := [][]string{{key, testkit.TopicAliasValue}}
+	var rows []aliasLaterRowTT
+	for _, op := range []testkit.TopicOp{add, rm} {
+		for _, c := range shared {
+			c.name, c.op = string(op)+": "+c.name, op
+			rows = append(rows, c)
+		}
+	}
+	rows = append(rows,
+		aliasLaterRowTT{name: "alias-add: tier 7, an alias over the key cap", op: add, topics: &keyCap, decl: declBotTT,
+			args: []string{key, alias}, seeds: seeded, want: core.TopicAliasTooLargeError(0, int64(len(alias)), 1).Error(), code: 1},
+		aliasLaterRowTT{name: "alias-add: tier 8, an alias that is a key of another Topic", op: add, decl: declBotTT,
+			args: []string{key, other, alias}, seeds: [][]string{{key, testkit.TopicAliasValue}, {other, testkit.TopicAliasValue}},
+			want: core.TopicAliasConflictError(0).Error(), code: 1},
+		aliasLaterRowTT{name: "alias-add: tier 9, past the storage cap", op: add, topics: &storageCap, decl: declBotTT,
+			args: []string{key, alias}, seeds: seeded,
+			want: core.TopicCapStorageError(int64(len(key)+len(testkit.TopicAliasValue)), testkit.TopicAliasTinyStorage).Error(), code: 1},
+		aliasLaterRowTT{name: "alias-remove: tier 8, the last key", op: rm, decl: declBotTT,
+			args: []string{key, key}, seeds: seeded, want: core.ErrTopicAliasesLastKey.Error(), code: 1},
+	)
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := copyStateTT(t, tpl)
+			for _, s := range tc.seeds {
+				seedTopicTT(t, dir, s[0], s[1:]...)
+			}
+			if tc.topics != nil {
+				tc.topics.Write(t, dir)
+			}
+			if tc.dbDown {
+				dbDownTT(t, dir)
+			}
+			t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+			if tc.qlog {
+				t.Setenv(config.QueryLogEnvVar, runToken(t))
+			}
+			args := tc.args
+			if tc.file != nil {
+				args = append(append([]string(nil), args...), aliasesFlag, valuesFileTT(t, tc.file))
+			}
+			before := snapTT(t, dir)
+			code, _, stderr := runBounded(t, opArgvTT(tc.op, dir, tc.decl, args...)...)
+			if code != tc.code {
+				t.Fatalf("exit %d, want %d (stderr %q)", code, tc.code, stderr)
+			}
+			if tc.want != "" && stderr != "recall: "+tc.want+"\n" {
+				t.Errorf("stderr %q; want %q", stderr, "recall: "+tc.want+"\n")
+			}
+			if tc.dbDown {
+				// No log can be read, and none could be written: the
+				// directory is unchanged.
+				if diff := before.Diff(snapTT(t, dir)); len(diff) != 0 {
+					t.Errorf("the state directory changed: %v", diff)
+				}
+				return
+			}
+			if rows := rowsIn(t, dir); len(rows) != 0 {
+				t.Errorf("%d rows, want none: %+v", len(rows), rows)
+			}
+		})
+	}
+}
+
+// mergeTier1CasesTT exercises the two positional keys and the defined flags.
+func mergeTier1CasesTT(a, b, c string) []tier1CaseTT {
+	op := testkit.TopicCommand(testkit.TopicOpMerge)
+	ph := core.CallerPlaceholder
+	owner, intent := testkit.TopicFlag(testkit.TopicParamOwner), testkit.TopicFlag(testkit.TopicParamIntent)
+	cmd := strings.Join(op, " ")
+	return []tier1CaseTT{
+		{name: "merge too many keys", args: join(op, a, b, c), raw: join("--state-dir", ph, op, ph, ph, ph), text: cmd + ": too many arguments"},
+		{name: "merge unknown flag", args: join(op, a, b, "--"+c), raw: join("--state-dir", ph, op, ph, ph, ph), text: cmd + `: unknown flag; a value that begins with "-" goes after "--"`},
+		{name: "merge targets are redacted", args: join(op, a, b, owner, c, intent, a, testkit.TopicJSONFlag+"="+b), raw: join("--state-dir", ph, op, ph, ph, owner, ph, intent, ph, testkit.TopicJSONFlag+"="+ph), text: cmd + ": invalid value for flag " + testkit.TopicJSONFlag},
+		{name: "merge tokens after separator", args: join(op, "--", owner, intent, op[1]), raw: join("--state-dir", ph, op, "--", ph, ph, ph), text: cmd + ": too many arguments"},
+	}
+}
+
+func TestRejectionTopic_MergeLaterErrorsWriteNoRow(t *testing.T) {
+	topicSecretsTT(t)
+	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+	keys := testkit.TopicAddKeys(2)
+	owner := testkit.TopicFlag(testkit.TopicParamOwner)
+	invalid := testkit.TopicsConfigInvalidNotPositive()
+	cases := []aliasLaterRowTT{
+		{name: "config before database", topics: &invalid, decl: declBotTT, args: keys, code: 1},
+		{name: "query log config", qlog: true, decl: declBotTT, args: keys, code: 1},
+		{name: "database", dbDown: true, decl: declBotTT, args: keys, code: 1},
+		{name: "identity", args: keys, want: core.ErrTopicCallerIdentityRequired.Text(), code: 1},
+		{name: "targeting", decl: declBotTT, args: append(slices.Clone(keys), owner, testkit.TopicUsageBotTwo.Owner), want: core.ErrTopicAdminCallerRequired.Text(), code: 1},
+		{name: "admin owner", decl: declAdminTT, args: keys, want: core.ErrTopicOwnerRequired.Text(), code: 1},
+		{name: "into absent", decl: declBotTT, want: core.ErrTopicIntoKeyRequired.Text(), code: 1},
+		{name: "from absent", decl: declBotTT, args: keys[:1], want: core.ErrTopicFromKeyRequired.Text(), code: 1},
+		{name: "not found", decl: declBotTT, args: keys, code: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := copyStateTT(t, tpl)
+			if tc.topics != nil {
+				tc.topics.Write(t, dir)
+			}
+			if tc.dbDown {
+				dbDownTT(t, dir)
+			}
+			t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+			if tc.qlog {
+				t.Setenv(config.QueryLogEnvVar, runToken(t))
+			}
+			before := snapTT(t, dir)
+			code, _, stderr := runBounded(t, opArgvTT(testkit.TopicOpMerge, dir, tc.decl, tc.args...)...)
+			if code != tc.code {
+				t.Fatalf("exit %d want %d", code, tc.code)
+			}
+			if tc.want != "" && stderr != "recall: "+tc.want+"\n" {
+				t.Fatalf("stderr %q want %q", stderr, tc.want)
+			}
+			if tc.dbDown {
+				if len(before.Diff(snapTT(t, dir))) != 0 {
+					t.Error("database refusal changed state")
+				}
+				return
+			}
+			if len(rowsIn(t, dir)) != 0 {
+				t.Error("later merge result wrote an invocation row")
+			}
+		})
+	}
+}
+
+func TestRejectionTopic_MergeBoundAndSuccessWriteNoRow(t *testing.T) {
+	topicSecretsTT(t)
+	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+	for _, accepted := range []bool{false, true} {
+		for _, asJSON := range []bool{false, true} {
+			t.Run(fmt.Sprint("accepted-", accepted, "/json-", asJSON), func(t *testing.T) {
+				dir := copyStateTT(t, tpl)
+				sc := testkit.TopicMergeBoundScenario(accepted)
+				testkit.SeedTopicMergeBoundState(t, dir, testkit.RosterBotFresh.Poster, sc)
+				t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+				args := []string{sc.IntoKeys[0], sc.FromKeys[0]}
+				if asJSON {
+					args = append(args, testkit.TopicJSONFlag)
+				}
+				code, _, stderr := runBounded(t, opArgvTT(testkit.TopicOpMerge, dir, declBotTT, args...)...)
+				if accepted {
+					if code != 0 || stderr != "" {
+						t.Fatal("merge success refused")
+					}
+				} else if code != 1 || stderr != "recall: "+core.TopicMergeBoundError(sc.Size).Text()+"\n" {
+					t.Fatal("merge did not return its bound refusal")
+				}
+				if len(rowsIn(t, dir)) != 0 {
+					t.Error("merge result/refusal wrote an invocation row")
+				}
+			})
+		}
 	}
 }

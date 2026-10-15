@@ -20,7 +20,8 @@ package main
 //     file is its typed error, unwrapped, printed as `recall: <line>`,
 //     with nothing else read or opened (SR-4.2);
 //  3. resolve RECALL_QUERY_LOG (config.ResolveQueryLogging): an invalid
-//     value is its existing message;
+//     value is its existing message; pass the resolved switch and stderr
+//     to core for shared Topic query logging;
 //     (add and remove: between steps 3 and 4 they read --values-file, see below);
 //  4. tier 2: resolve the deployment read-only
 //     (core.ResolveTopicDeploymentStateDir), which never sets the
@@ -150,6 +151,10 @@ const (
 
 	// topicValuesFileFlagName is add's --values-file flag.
 	topicValuesFileFlagName = "values-file"
+
+	// topicAliasesFileFlagName is alias-add's and alias-remove's
+	// --aliases-file flag.
+	topicAliasesFileFlagName = "aliases-file"
 )
 
 // topicUnknownFlagClass is the problem class of an undefined flag, worded
@@ -199,6 +204,9 @@ func topicSubcommands(flags *rootFlags, stdout, stderr io.Writer) []*cobra.Comma
 		newTopicSearchCmd(flags, stdout, stderr),
 		newTopicListCmd(flags, stdout, stderr),
 		newTopicUsageCmd(flags, stdout, stderr),
+		newTopicAliasAddCmd(flags, stdout, stderr),
+		newTopicAliasRemoveCmd(flags, stdout, stderr),
+		newTopicMergeCmd(flags, stdout, stderr),
 		newTopicOwnersCmd(flags, stdout, stderr),
 	}
 }
@@ -293,6 +301,13 @@ const topicValuesFileUnreadable = "topic add: --values-file: cannot read the inp
 // topicRemoveValuesFileUnreadable is the same fixed text for remove.
 const topicRemoveValuesFileUnreadable = "topic remove: --values-file: cannot read the input"
 
+// topicAliasAddFileUnreadable and topicAliasRemoveFileUnreadable are the same
+// fixed text for alias-add and alias-remove: the flag only, never the path.
+const (
+	topicAliasAddFileUnreadable    = "topic alias-add: --aliases-file: cannot read the input"
+	topicAliasRemoveFileUnreadable = "topic alias-remove: --aliases-file: cannot read the input"
+)
+
 // topicValuesChunk is the read size of a streamed values input.
 const topicValuesChunk = 32 * 1024
 
@@ -346,7 +361,7 @@ func newTopicAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					req.Values.AddItem([]byte(v))
 				}
 			}
-			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepareReading(ctx, flags, stderr, func() error {
 				if !f.Changed(topicValuesFileFlagName) {
 					return nil
 				}
@@ -356,7 +371,8 @@ func newTopicAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 			res, err := core.TopicAddStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -428,7 +444,7 @@ func newTopicRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 					req.Values.AddItem([]byte(v))
 				}
 			}
-			stateDir, cfg, dep, err := topicPrepareReading(ctx, flags, stderr, func() error {
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepareReading(ctx, flags, stderr, func() error {
 				if !f.Changed(topicValuesFileFlagName) {
 					return nil
 				}
@@ -438,7 +454,8 @@ func newTopicRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 				return err
 			}
 			res, err := core.TopicRemoveStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -486,7 +503,7 @@ func newTopicDeleteCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -504,7 +521,8 @@ func newTopicDeleteCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 				req.Key, req.KeySupplied = args[0], true
 			}
 			res, err := core.TopicDeleteStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -524,6 +542,176 @@ func newTopicDeleteCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 		"why the call is made (no effect on the result)")
 	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
 	return cmd
+}
+
+// topicAliasRequest builds an alias command's request: the key (the first
+// positional), then the positionals after it as the items of a fresh
+// alias-mode accumulator.
+func topicAliasRequest(flags *rootFlags, f *pflag.FlagSet, owner, intent string, args []string) (core.TopicRequest, string, bool, *core.TopicValueInput) {
+	tr := core.TopicRequest{
+		Caller:         flags.callerDeclaration(),
+		Owner:          owner,
+		OwnerSupplied:  f.Changed(topicOwnerFlagName),
+		Intent:         intent,
+		IntentSupplied: f.Changed(topicIntentFlagName),
+	}
+	in := core.NewTopicAliasInput()
+	if len(args) == 0 {
+		return tr, "", false, in
+	}
+	for _, a := range args[1:] {
+		in.AddItem([]byte(a))
+	}
+	return tr, args[0], true, in
+}
+
+// newTopicAliasAddCmd registers `recall topic alias-add <key> [<alias>...]`
+// (SR-5.1, SR-14.2). Its input is add's reader and counting, into the
+// accumulator's alias mode, and the call is core's state-directory form.
+//
+// Flag surface (CLI -> MCP recall_topic_alias_add):
+//
+//	<key>            key (the first positional; supplied whenever given)
+//	<alias>...       aliases (the positionals after the key), then the items
+//	                 of --aliases-file, one 0-based list
+//	--aliases-file   aliases (a path, or - for standard input)
+//	--owner          owner (admin only; supplied whenever given)
+//	--intent         intent (supplied whenever given; no effect)
+//	--json           CLI rendering only
+func newTopicAliasAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner       string
+		intent      string
+		aliasesFile string
+		asJSON      bool
+	)
+
+	cmd := &cobra.Command{
+		Use:           "alias-add <key> [<alias>...]",
+		Short:         core.TopicAliasAddShort,
+		Long:          core.TopicAliasAddDescription(),
+		Args:          cobra.ArbitraryArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			f := cmd.Flags()
+			var req core.TopicAliasAddRequest
+			req.TopicRequest, req.Key, req.KeySupplied, req.Aliases = topicAliasRequest(flags, f, owner, intent, args)
+			req.AliasesSupplied = len(args) > 1 || f.Changed(topicAliasesFileFlagName)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepareReading(ctx, flags, stderr, func() error {
+				if !f.Changed(topicAliasesFileFlagName) {
+					return nil
+				}
+				return feedTopicValuesFileAs(req.Aliases, aliasesFile, cmd.InOrStdin(), topicAliasAddFileUnreadable)
+			})
+			if err != nil {
+				return err
+			}
+			res, err := core.TopicAliasAddStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicAliasTable(stdout, res.Found, res.Outcomes)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topic to add aliases to (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.StringVar(&aliasesFile, topicAliasesFileFlagName, "",
+		"read aliases from this file, separated by U+0000 (- for standard input)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
+// newTopicAliasRemoveCmd registers `recall topic alias-remove <key>
+// [<alias>...]` (SR-5.1, SR-14.2). Its flags and input are alias-add's.
+//
+// Flag surface (CLI -> MCP recall_topic_alias_remove): as alias-add's, with
+// the keys to remove as the aliases.
+func newTopicAliasRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner       string
+		intent      string
+		aliasesFile string
+		asJSON      bool
+	)
+
+	cmd := &cobra.Command{
+		Use:           "alias-remove <key> [<alias>...]",
+		Short:         core.TopicAliasRemoveShort,
+		Long:          core.TopicAliasRemoveDescription(),
+		Args:          cobra.ArbitraryArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			f := cmd.Flags()
+			var req core.TopicAliasRemoveRequest
+			req.TopicRequest, req.Key, req.KeySupplied, req.Aliases = topicAliasRequest(flags, f, owner, intent, args)
+			req.AliasesSupplied = len(args) > 1 || f.Changed(topicAliasesFileFlagName)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepareReading(ctx, flags, stderr, func() error {
+				if !f.Changed(topicAliasesFileFlagName) {
+					return nil
+				}
+				return feedTopicValuesFileAs(req.Aliases, aliasesFile, cmd.InOrStdin(), topicAliasRemoveFileUnreadable)
+			})
+			if err != nil {
+				return err
+			}
+			res, err := core.TopicAliasRemoveStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicAliasTable(stdout, res.Found, res.Outcomes)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topic to remove keys from (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.StringVar(&aliasesFile, topicAliasesFileFlagName, "",
+		"read keys from this file, separated by U+0000 (- for standard input)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
+// renderTopicAliasTable writes the alias-add and alias-remove table: the line
+// `found: yes|no`, then columns POSITION and OUTCOME with one row per call
+// position (no rows when the Topic was not found).
+func renderTopicAliasTable(w io.Writer, found bool, outcomes []string) error {
+	if _, err := fmt.Fprintf(w, "found: %s\n", topicYesNo(found)); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "POSITION\tOUTCOME"); err != nil {
+		return err
+	}
+	for i, o := range outcomes {
+		if _, err := fmt.Fprintf(tw, "%d\t%s\n", i, o); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
 }
 
 // feedTopicValuesFile streams the content of path (or stdin when path is
@@ -640,6 +828,82 @@ func renderTopicDeleteTable(w io.Writer, res core.TopicDeleteResult) error {
 	return err
 }
 
+// newTopicMergeCmd registers `recall topic merge <into-key> <from-key>`.
+// Missing positionals and supplied empty strings reach core with distinct
+// presence flags; the binding enforces only the two-argument maximum.
+func newTopicMergeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner  string
+		intent string
+		asJSON bool
+	)
+	cmd := &cobra.Command{
+		Use:           "merge <into-key> <from-key>",
+		Short:         core.TopicMergeShort,
+		Long:          core.TopicMergeDescription(),
+		Args:          topicMaxArgs(2),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
+			if err != nil {
+				return err
+			}
+			f := cmd.Flags()
+			req := core.TopicMergeRequest{
+				TopicRequest: core.TopicRequest{
+					Caller:         flags.callerDeclaration(),
+					Owner:          owner,
+					OwnerSupplied:  f.Changed(topicOwnerFlagName),
+					Intent:         intent,
+					IntentSupplied: f.Changed(topicIntentFlagName),
+				},
+			}
+			if len(args) > 0 {
+				req.IntoKey, req.IntoKeySupplied = args[0], true
+			}
+			if len(args) > 1 {
+				req.FromKey, req.FromKeySupplied = args[1], true
+			}
+			res, err := core.TopicMergeStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicMergeTable(stdout, res)
+		},
+	}
+	cmd.SetContext(context.Background())
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topics to merge (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
+// renderTopicMergeTable writes the outcome, the missing parameter only for
+// not_found, and all three counts. No submitted key is rendered.
+func renderTopicMergeTable(w io.Writer, res core.TopicMergeResult) error {
+	if _, err := fmt.Fprintf(w, "outcome: %s\n", res.Outcome); err != nil {
+		return err
+	}
+	if res.Outcome == core.TopicOutcomeNotFound {
+		if _, err := fmt.Fprintf(w, "missing: %s\n", res.Missing); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, "values moved: %d\nvalues collapsed: %d\nkeys moved: %d\n",
+		res.ValuesMoved, res.ValuesCollapsed, res.KeysMoved)
+	return err
+}
+
 // newTopicUsageCmd registers `recall topic usage` (SR-5.9).
 //
 // Flag surface (CLI → MCP recall_topic_usage):
@@ -667,7 +931,7 @@ func newTopicUsageCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -680,7 +944,8 @@ func newTopicUsageCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 				IntentSupplied: f.Changed(topicIntentFlagName),
 			}
 			res, err := core.TopicUsageStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -705,37 +970,38 @@ func newTopicUsageCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 // topicPrepare runs steps 1 to 5 of a one-shot Topic call (see the file
 // comment): the state directory, topics.yaml, RECALL_QUERY_LOG, the
 // read-only deployment resolution (tier 2) and the admin secret, in that
-// order, returning the first error unwrapped.
-func topicPrepare(ctx context.Context, flags *rootFlags, stderr io.Writer) (string, config.TopicsConfig, core.Deployment, error) {
+// order, returning the resolved query-log switch or the first error unwrapped.
+func topicPrepare(ctx context.Context, flags *rootFlags, stderr io.Writer) (string, config.TopicsConfig, core.Deployment, bool, error) {
 	return topicPrepareReading(ctx, flags, stderr, nil)
 }
 
 // topicPrepareReading is topicPrepare with a step between RECALL_QUERY_LOG
 // and tier 2: read, when not nil, runs there and its error is returned
 // unwrapped (add reads --values-file in it).
-func topicPrepareReading(ctx context.Context, flags *rootFlags, stderr io.Writer, read func() error) (string, config.TopicsConfig, core.Deployment, error) {
+func topicPrepareReading(ctx context.Context, flags *rootFlags, stderr io.Writer, read func() error) (string, config.TopicsConfig, core.Deployment, bool, error) {
 	stateDir, err := resolveStateDir(flags)
 	if err != nil {
-		return "", config.TopicsConfig{}, core.Deployment{}, err
+		return "", config.TopicsConfig{}, core.Deployment{}, false, err
 	}
 	cfg, err := config.ReadTopicsConfig(stateDir)
 	if err != nil {
-		return "", config.TopicsConfig{}, core.Deployment{}, err
+		return "", config.TopicsConfig{}, core.Deployment{}, false, err
 	}
-	if _, err := config.ResolveQueryLogging(); err != nil {
-		return "", config.TopicsConfig{}, core.Deployment{}, err
+	loggingEnabled, err := config.ResolveQueryLogging()
+	if err != nil {
+		return "", config.TopicsConfig{}, core.Deployment{}, false, err
 	}
 	if read != nil {
 		if err := read(); err != nil {
-			return "", config.TopicsConfig{}, core.Deployment{}, err
+			return "", config.TopicsConfig{}, core.Deployment{}, false, err
 		}
 	}
 	dep, err := core.ResolveTopicDeploymentStateDir(ctx, stateDir)
 	if err != nil {
-		return "", config.TopicsConfig{}, core.Deployment{}, err
+		return "", config.TopicsConfig{}, core.Deployment{}, false, err
 	}
 	dep = loadAdminSecret(dep, stateDir, stderr, "recall:")
-	return stateDir, cfg, dep, nil
+	return stateDir, cfg, dep, loggingEnabled, nil
 }
 
 // renderTopicJSON writes core's one encoding of a Topic result plus one
@@ -859,7 +1125,7 @@ func newTopicGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -871,7 +1137,8 @@ func newTopicGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				req.Key, req.KeySupplied = args[0], true
 			}
 			res, err := core.TopicGetStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -899,7 +1166,7 @@ func newTopicListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -908,7 +1175,8 @@ func newTopicListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 				TopicPageParams: c.page.params(cmd.Flags()),
 			}
 			res, err := core.TopicListStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -937,7 +1205,7 @@ func newTopicOwnersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -946,7 +1214,8 @@ func newTopicOwnersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 				TopicPageParams: c.page.params(cmd.Flags()),
 			}
 			res, err := core.TopicOwnersStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}
@@ -1088,7 +1357,7 @@ func newTopicSearchCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			stateDir, cfg, dep, loggingEnabled, err := topicPrepare(ctx, flags, stderr)
 			if err != nil {
 				return err
 			}
@@ -1105,7 +1374,8 @@ func newTopicSearchCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 				req.Text, req.TextSupplied = args[0], true
 			}
 			res, err := core.TopicSearchStateDir(ctx, stateDir, req,
-				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicQueryLogging(loggingEnabled), core.WithTopicQueryLogDiagnostics(stderr), core.WithTopicSurface(core.SurfaceCLI))
 			if err != nil {
 				return err
 			}

@@ -49,6 +49,9 @@ func AliasParam(i int) string {
 // Rule identifies which key rule a refused key broke.
 type Rule int
 
+// RuleNone is the verdict of a valid key: no rule broken.
+const RuleNone Rule = 0
+
 // The key rules, in the order the checks run.
 const (
 	// RuleEmpty: the key is empty after trimming White_Space.
@@ -132,7 +135,7 @@ func check(s string) Rule {
 		return RuleInvalidUTF8
 	}
 	for _, r := range s {
-		if unicode.In(r, unicode.Cc, unicode.Cf) {
+		if classify(r)&classControlOrFormat != 0 {
 			return RuleControlOrFormat
 		}
 	}
@@ -143,7 +146,7 @@ func check(s string) Rule {
 // Invalid UTF-8 decodes to utf8.RuneError, which does not, so trimming
 // stops at an invalid byte and never repairs it.
 func isWhiteSpace(r rune) bool {
-	return unicode.Is(unicode.White_Space, r)
+	return classify(r)&classWhiteSpace != 0
 }
 
 // Names of the Unicode data the pipeline uses, as reported in

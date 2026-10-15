@@ -16,9 +16,64 @@ package testkit
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/topickey"
 )
+
+// topicMCPWireArgs keeps the request's types and presence while quoting strings
+// byte for byte. encoding/json's ordinary string encoder repairs invalid UTF-8
+// before the server can validate it; RawMessage carries these bytes through the
+// SDK transport to the real Topic decoder. Use the same parameter table as the
+// ordinary mapping, including input-file items after positional items.
+func topicMCPWireArgs(req TopicRequest) (json.RawMessage, error) {
+	args, err := topicMCPArgs(req)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	b.WriteByte('{')
+	first := true
+	writeString := func(s string) {
+		b.WriteByte('"')
+		b.WriteString(topicRawJSONBody(s))
+		b.WriteByte('"')
+	}
+	for _, p := range TopicParamSpellings {
+		v, ok := args[string(p.MCP)]
+		if !ok {
+			continue
+		}
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
+		writeString(string(p.MCP))
+		b.WriteByte(':')
+		switch v := v.(type) {
+		case string:
+			writeString(v)
+		case []string:
+			b.WriteByte('[')
+			for i, s := range v {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				writeString(s)
+			}
+			b.WriteByte(']')
+		default:
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return nil, err
+			}
+			b.Write(raw)
+		}
+	}
+	b.WriteByte('}')
+	return json.RawMessage(b.String()), nil
+}
 
 // TopicRawOwnerCase is one raw argument payload carrying `owner`, with
 // the exact bytes the Topic handler must hand the closure and whether the
@@ -221,5 +276,60 @@ func TopicRawDeleteCases() []TopicRawAddCase {
 		{Name: "invalid bytes in the key", Args: TopicRawArgsDelete("a\xff\xfeb"), WantText: keyInvalid},
 		{Name: "a lone high surrogate in the key", Args: TopicRawArgsDelete("x" + rawUEsc("d800") + "y"), WantText: keyInvalid},
 		{Name: "a lone low surrogate in the key", Args: TopicRawArgsDelete("x" + rawUEsc("dc00") + "y"), WantText: keyInvalid},
+	}
+}
+
+// ---------------------------------------------------------------------
+// recall_topic_alias_add and recall_topic_alias_remove (SR-14.4)
+// ---------------------------------------------------------------------
+
+// TopicRawArgsAlias returns an argument object holding `key` and an `aliases`
+// array, each as the exact bytes between a string's quotes. A nil aliasBodies
+// leaves out `aliases`; an empty non-nil one is an empty array.
+func TopicRawArgsAlias(keyBody string, aliasBodies []string) json.RawMessage {
+	out := `{"` + string(TopicParamKey) + `":"` + keyBody + `"`
+	if aliasBodies != nil {
+		out += `,"` + string(TopicParamAliases) + `":[`
+		for i, b := range aliasBodies {
+			if i > 0 {
+				out += ","
+			}
+			out += `"` + b + `"`
+		}
+		out += "]"
+	}
+	return json.RawMessage(out + "}")
+}
+
+// TopicRawAliasCase is one raw alias payload that refuses (KV-5): the exact
+// MCP argument bytes, the CLI request whose argv holds the bytes the payload
+// decodes to, and the one refusal text both get.
+type TopicRawAliasCase struct {
+	Name     string
+	Args     json.RawMessage
+	CLI      TopicRequest
+	WantText string
+}
+
+// TopicRawAliasCases is the raw-decoding table for an alias operation op:
+// invalid UTF-8 bytes in the second alias, and a lone high and a lone low
+// surrogate escape in it. A lone surrogate decodes to the generalized UTF-8
+// bytes of its code point, which are invalid UTF-8 too, so every case gets the
+// text of the invalid bytes at position 1; the key is valid and names no
+// Topic, so nothing but the refusal is possible.
+func TopicRawAliasCases(op TopicOp) []TopicRawAliasCase {
+	key := TopicKeyPlaceholder
+	want := core.TopicAliasError(1, topickey.RuleInvalidUTF8).Error()
+	row := func(name, body, decoded string) TopicRawAliasCase {
+		return TopicRawAliasCase{
+			Name: name, WantText: want,
+			Args: TopicRawArgsAlias(key, []string{TopicAliasWombat, body}),
+			CLI:  TopicAliasReq(op, key, TopicAliasWombat, decoded),
+		}
+	}
+	return []TopicRawAliasCase{
+		row("invalid bytes in the second alias", "a\xff\xfeb", "a\xff\xfeb"),
+		row("a lone high surrogate in the second alias", "x"+rawUEsc("d800")+"y", "x\xed\xa0\x80y"),
+		row("a lone low surrogate in the second alias", "x"+rawUEsc("dc00")+"y", "x\xed\xb0\x80y"),
 	}
 }

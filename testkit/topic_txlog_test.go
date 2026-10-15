@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +22,53 @@ import (
 )
 
 var txlogBase = time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+// Only physical merge work receives the approved UPDATE + DELETE exception.
+// Rollbacks still obey the statement rule; unrelated limits remain enforced.
+func TestTopicTxLogChecks_MergeSetStatementException(t *testing.T) {
+	for _, table := range []store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex} {
+		for _, kind := range []store.TopicTxKind{store.TopicTxMergeEnd, store.TopicTxCleanup, store.TopicTxPublish, store.TopicTxStaging, store.TopicTxCompaction, store.TopicTxVectorPass, store.TopicTxStalePass, store.TopicTxWorker} {
+			for _, marked := range []bool{false, true} {
+				for _, committed := range []bool{false, true} {
+					for _, shape := range []struct {
+						name  string
+						kinds []store.TopicStmtKind
+						pair  bool
+					}{
+						{"single", []store.TopicStmtKind{store.TopicStmtUpdate}, false},
+						{"pair", []store.TopicStmtKind{store.TopicStmtUpdate, store.TopicStmtDelete}, true},
+						{"reverse pair", []store.TopicStmtKind{store.TopicStmtDelete, store.TopicStmtUpdate}, true},
+						{"two updates", []store.TopicStmtKind{store.TopicStmtUpdate, store.TopicStmtUpdate}, false},
+						{"two deletes", []store.TopicStmtKind{store.TopicStmtDelete, store.TopicStmtDelete}, false},
+						{"three", []store.TopicStmtKind{store.TopicStmtUpdate, store.TopicStmtDelete, store.TopicStmtDelete}, false},
+					} {
+						t.Run(fmt.Sprintf("%s/%s/merge=%v/committed=%v/%s", table, kind, marked, committed, shape.name), func(t *testing.T) {
+							r := txOf(kind)
+							r.MergeWork, r.Committed = marked, committed
+							for _, k := range shape.kinds {
+								r.Statements = append(r.Statements, rows(table, k, 1))
+							}
+							allowed := len(shape.kinds) == 1 || shape.pair && marked && (kind == store.TopicTxMergeEnd || kind == store.TopicTxCleanup || kind == store.TopicTxPublish)
+							if got := CheckTopicTxOneSetStatement(r); (got == nil) != allowed {
+								t.Fatalf("accepted=%v, want %v: %v", got == nil, allowed, got)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+	r := txOf(store.TopicTxMergeEnd, rows(store.TopicTableValues, store.TopicStmtUpdate, store.TopicRowBudget), rows(store.TopicTableValues, store.TopicStmtDelete, 1))
+	r.MergeWork = true
+	if ruleOf(t, CheckTopicTxRowBudget(r)) != TopicRuleRowBudget {
+		t.Fatal("merge exemption weakened row budget")
+	}
+	r = txOf(store.TopicTxMergeEnd, vecStmt(store.TopicStmtDelete, store.TopicVectorOther, 1))
+	r.MergeWork = true
+	if ruleOf(t, CheckTopicTxPointDelete(r)) != TopicRulePointDelete {
+		t.Fatal("merge exemption weakened vector form")
+	}
+}
 
 // txOf builds a committed record of kind, with the batch and visible-commit
 // flags the store derives from the kind.
@@ -309,6 +357,22 @@ func TestTopicTxLogReaders(t *testing.T) {
 	a.Began = txlogBase.Add(time.Second)
 	b.Began = txlogBase.Add(3 * time.Second)
 	c.Began = txlogBase.Add(2 * time.Second)
+
+	t.Run("physical merge discriminator survives the log", func(t *testing.T) {
+		merge := txOf(store.TopicTxMergeEnd, rows(store.TopicTableValues, store.TopicStmtUpdate, 1), rows(store.TopicTableValues, store.TopicStmtDelete, 1))
+		merge.MergeWork = true
+		got, err := ReadTopicTxLog(writeLog(t, "merge.jsonl", marshalLines(t, merge)))
+		if err != nil || len(got) != 1 || !got[0].MergeWork {
+			t.Fatalf("merge discriminator missing: %+v %v", got, err)
+		}
+		if err := CheckTopicTxLimits(got); err != nil {
+			t.Fatal(err)
+		}
+		got[0].MergeWork = false
+		if ruleOf(t, CheckTopicTxOneSetStatement(got[0])) != TopicRuleOneSetStatement {
+			t.Fatal("unmarked cleanup received merge exception")
+		}
+	})
 
 	t.Run("a file round-trips every field", func(t *testing.T) {
 		got, err := ReadTopicTxLog(writeLog(t, "one.jsonl", marshalLines(t, a, b)))

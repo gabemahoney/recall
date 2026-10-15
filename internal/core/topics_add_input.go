@@ -42,9 +42,24 @@ package core
 // and retained items. The accessors read the state after the last item has
 // ended.
 //
+// # Alias mode
+//
+// NewTopicAliasInput returns the same accumulator for an alias list (alias add
+// and alias remove). The counting, the retention rule and the feeding are the
+// same; only the per-item rules differ: an alias item is checked by the key
+// pipeline's rules (empty after trimming, not valid UTF-8, a Cc or Cf
+// character; internal/topickey's streaming Validator, so an item past the
+// per-call limit still gets its verdict at its position), and Failure returns
+// the `aliases[<i>]: <rule text>` error. The retained items are the raw,
+// untrimmed bytes; the caller runs topickey.Parse on them.
+//
 // A TopicValueInput is not safe for concurrent use. The zero value is ready.
 
-import "unicode/utf8"
+import (
+	"unicode/utf8"
+
+	"github.com/gabemahoney/recall/internal/topickey"
+)
 
 // TopicValueInput accumulates a call's value items (see the file comment).
 type TopicValueInput struct {
@@ -62,11 +77,20 @@ type TopicValueInput struct {
 	curNUL  bool
 	curUTF8 utf8Stream
 
+	// Alias mode: the key rules replace the value rules.
+	alias   bool
+	curKey  topickey.Validator
+	failKey topickey.Rule
+
 	// The lowest-position failure.
 	failed   bool
 	failPos  int64
 	failRule TopicValueRule
 }
+
+// NewTopicAliasInput returns an accumulator in alias mode (see the file
+// comment).
+func NewTopicAliasInput() *TopicValueInput { return &TopicValueInput{alias: true} }
 
 // BeginItem starts the next item. An item still open is ended first.
 func (a *TopicValueInput) BeginItem() {
@@ -78,6 +102,7 @@ func (a *TopicValueInput) BeginItem() {
 	a.curLen = 0
 	a.curNUL = false
 	a.curUTF8 = utf8Stream{}
+	a.curKey.Reset()
 	if !a.over {
 		a.cur = []byte{}
 	}
@@ -95,15 +120,19 @@ func (a *TopicValueInput) Write(p []byte) {
 	} else {
 		a.total += int64(len(p))
 	}
-	if !a.curNUL {
-		for _, c := range p {
-			if c == 0 {
-				a.curNUL = true
-				break
+	if a.alias {
+		a.curKey.Write(p)
+	} else {
+		if !a.curNUL {
+			for _, c := range p {
+				if c == 0 {
+					a.curNUL = true
+					break
+				}
 			}
 		}
+		a.curUTF8.write(p)
 	}
-	a.curUTF8.write(p)
 	if a.over {
 		return
 	}
@@ -127,7 +156,11 @@ func (a *TopicValueInput) EndItem() {
 	a.open = false
 	pos := a.count
 	a.count++
-	if !a.failed {
+	if !a.failed && a.alias {
+		if r := a.curKey.Verdict(); r != topickey.RuleNone {
+			a.failed, a.failPos, a.failKey = true, pos, r
+		}
+	} else if !a.failed {
 		switch {
 		case a.curLen == 0:
 			a.fail(pos, TopicValueEmpty)
@@ -164,10 +197,13 @@ func (a *TopicValueInput) Total() int64 { return a.total }
 func (a *TopicValueInput) OverLimit() bool { return a.over }
 
 // Failure returns the tier-5 error of the lowest-position item that broke
-// a value rule, or nil when every item is valid.
+// a value rule (in alias mode, a key rule), or nil when every item is valid.
 func (a *TopicValueInput) Failure() *TopicError {
 	if !a.failed {
 		return nil
+	}
+	if a.alias {
+		return TopicAliasError(a.failPos, a.failKey)
 	}
 	return TopicValueError(a.failPos, a.failRule)
 }

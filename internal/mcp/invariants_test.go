@@ -103,12 +103,18 @@ type invariantDeps struct {
 	topicRemove         TopicRemoveFunc
 	topicDelete         TopicDeleteFunc
 	topicSearch         TopicSearchFunc
+	topicAliasAdd       TopicAliasAddFunc
+	topicAliasRemove    TopicAliasRemoveFunc
+	topicMerge          TopicMergeFunc
+	topicMergeCalls     int
 
 	topicUsageCalls          int
 	topicAddCalls            int
 	topicRemoveCalls         int
 	topicDeleteCalls         int
 	topicSearchCalls         int
+	topicAliasAddCalls       int
+	topicAliasRemoveCalls    int
 	posterLookupCalls        int
 	posterConversationsCalls int
 	conversationMembersCalls int
@@ -221,6 +227,27 @@ func (d *invariantDeps) deps() Deps {
 			}
 			return core.TopicSearchResult{}, nil
 		},
+		TopicAliasAdd: func(ctx context.Context, req core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+			d.topicAliasAddCalls++
+			if d.topicAliasAdd != nil {
+				return d.topicAliasAdd(ctx, req)
+			}
+			return core.TopicAliasAddResult{}, nil
+		},
+		TopicAliasRemove: func(ctx context.Context, req core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+			d.topicAliasRemoveCalls++
+			if d.topicAliasRemove != nil {
+				return d.topicAliasRemove(ctx, req)
+			}
+			return core.TopicAliasRemoveResult{}, nil
+		},
+		TopicMerge: func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error) {
+			d.topicMergeCalls++
+			if d.topicMerge != nil {
+				return d.topicMerge(ctx, req)
+			}
+			return core.TopicMergeResult{}, nil
+		},
 		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
 			d.rejections = append(d.rejections, rejectionRecord{
 				class:     class,
@@ -250,6 +277,12 @@ func (d *invariantDeps) countedCalls(tool string) (n int, counted bool) {
 		return d.topicRemoveCalls, true
 	case topicDeleteToolName:
 		return d.topicDeleteCalls, true
+	case topicAliasAddToolName:
+		return d.topicAliasAddCalls, true
+	case topicMergeToolName:
+		return d.topicMergeCalls, true
+	case topicAliasRemoveToolName:
+		return d.topicAliasRemoveCalls, true
 	case topicSearchToolName:
 		return d.topicSearchCalls, true
 	}
@@ -442,6 +475,16 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 			args: map[string]any{"key": "k", "values": []any{"v"}},
 		},
 		{
+			name: "recall_topic_alias_add/unknown-property",
+			tool: topicAliasAddToolName,
+			args: map[string]any{"key": "k", "bogus": true},
+		},
+		{
+			name: "recall_topic_alias_remove/aliases-wrong-type",
+			tool: topicAliasRemoveToolName,
+			args: map[string]any{"key": "k", "aliases": "a"},
+		},
+		{
 			name: "recall_topic_get/k-wrong-type",
 			tool: topicGetToolName,
 			args: map[string]any{"key": "k", "k": "5"},
@@ -477,7 +520,7 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 					tc.tool, got, rec.rejections)
 			}
 			// The rejection is the handler's: no counted closure ran.
-			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicSearchToolName} {
+			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName, topicSearchToolName} {
 				if n, _ := rec.countedCalls(counted); n != 0 {
 					t.Fatalf("%s validation rejection invoked the %s closure %d time(s); want 0", tc.tool, counted, n)
 				}
@@ -717,6 +760,38 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 				},
 			}
 		},
+	}, struct {
+		name string
+		tool string
+		args map[string]any
+		rec  func() *invariantDeps
+	}{
+		name: "recall_topic_alias_add/plain-error",
+		tool: topicAliasAddToolName,
+		args: map[string]any{"key": "k", "aliases": []any{"a"}},
+		rec: func() *invariantDeps {
+			return &invariantDeps{
+				topicAliasAdd: func(context.Context, core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+					return core.TopicAliasAddResult{}, execErr
+				},
+			}
+		},
+	}, struct {
+		name string
+		tool string
+		args map[string]any
+		rec  func() *invariantDeps
+	}{
+		name: "recall_topic_alias_remove/plain-error",
+		tool: topicAliasRemoveToolName,
+		args: map[string]any{"key": "k", "aliases": []any{"a"}},
+		rec: func() *invariantDeps {
+			return &invariantDeps{
+				topicAliasRemove: func(context.Context, core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+					return core.TopicAliasRemoveResult{}, execErr
+				},
+			}
+		},
 	})
 	// Every Topic refusal the closure can return is an execution failure
 	// of the tool, not a rejection of any class.
@@ -838,6 +913,16 @@ func TestSR43Invariants_Success(t *testing.T) {
 			name: "recall_topic_delete/key",
 			tool: topicDeleteToolName,
 			args: map[string]any{"key": "k"},
+		},
+		{
+			name: "recall_topic_alias_add/key-and-aliases",
+			tool: topicAliasAddToolName,
+			args: map[string]any{"key": "k", "aliases": []any{"a"}},
+		},
+		{
+			name: "recall_topic_alias_remove/key-and-aliases",
+			tool: topicAliasRemoveToolName,
+			args: map[string]any{"key": "k", "aliases": []any{"a"}},
 		},
 		{
 			name: "recall_topic_get/key",

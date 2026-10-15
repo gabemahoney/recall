@@ -400,7 +400,7 @@ func TestTopicsDescribe_AddDescription(t *testing.T) {
 			return describeContainsExact(s, "--json", "created: yes", "created: no", "POSITION", "OUTCOME")
 		}},
 		{"all or nothing", func(s string) error {
-			return describeContainsFold(s, "all or nothing", "stores nothing")
+			return describeContainsFold(s, "all or nothing", "changes no Topic data")
 		}},
 		{"refusals quoted verbatim from the catalogue, in tier order", func(s string) error {
 			return describeInOrder(s, quotedWrapped...)

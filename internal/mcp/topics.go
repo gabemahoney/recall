@@ -162,6 +162,58 @@ const topicDeleteInputSchema = `{
   }
 }`
 
+// TopicAliasAddFunc is the Topic alias add closure the assembler binds
+// (cmd/recall/serve.go): core.TopicAliasAdd over the open store with serve's
+// start-time deployment, admin secret and Topics config, and only the
+// database probe (no availability, ingest or embedder gate). The call's
+// context reaches core unchanged, so a client that goes away during a staged
+// alias add abandons its stage.
+type TopicAliasAddFunc func(ctx context.Context, req core.TopicAliasAddRequest) (core.TopicAliasAddResult, error)
+
+// TopicAliasRemoveFunc is the Topic alias remove closure (see
+// TopicAliasAddFunc).
+type TopicAliasRemoveFunc func(ctx context.Context, req core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error)
+
+// The wire names of the Topic alias tools.
+const (
+	topicAliasAddToolName    = "recall_topic_alias_add"
+	topicAliasRemoveToolName = "recall_topic_alias_remove"
+)
+
+// topicAliasInputSchema is recall_topic_alias_add's and
+// recall_topic_alias_remove's hand-written schema: types only, properties in
+// documented order.
+const topicAliasInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "key":     {"type": "string"},
+    "aliases": {"type": "array", "items": {"type": "string"}},
+    "owner":   {"type": "string"},
+    "intent":  {"type": "string"}
+  }
+}`
+
+// TopicMergeFunc binds core.TopicMerge over serve's store, deployment,
+// Topics config and database probe. It receives the request context unchanged
+// so cancellation abandons a staged merge; no message gate participates.
+type TopicMergeFunc func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error)
+
+const topicMergeToolName = "recall_topic_merge"
+
+// topicMergeInputSchema declares types only, in documented parameter order.
+// Presence, key validity and owner targeting are core's checks.
+const topicMergeInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "into_key": {"type": "string"},
+    "from_key": {"type": "string"},
+    "owner":    {"type": "string"},
+    "intent":   {"type": "string"}
+  }
+}`
+
 // TopicGetFunc is the Topic get closure the assembler binds
 // (cmd/recall/serve.go): core.TopicGet over the open store with serve's
 // start-time deployment, admin secret and Topics config, and only the
@@ -293,6 +345,23 @@ var topicUsageProperties = []topicProperty{
 var topicAddProperties = []topicProperty{
 	{name: "key", kind: topicKindString},
 	{name: "values", kind: topicKindArray, elem: topicKindString},
+	{name: "owner", kind: topicKindString},
+	{name: "intent", kind: topicKindString},
+}
+
+// topicAliasProperties are the alias tools' properties in documented order
+// (SR-5.1).
+var topicAliasProperties = []topicProperty{
+	{name: "key", kind: topicKindString},
+	{name: "aliases", kind: topicKindArray, elem: topicKindString},
+	{name: "owner", kind: topicKindString},
+	{name: "intent", kind: topicKindString},
+}
+
+// topicMergeProperties are merge's properties in documented order.
+var topicMergeProperties = []topicProperty{
+	{name: "into_key", kind: topicKindString},
+	{name: "from_key", kind: topicKindString},
 	{name: "owner", kind: topicKindString},
 	{name: "intent", kind: topicKindString},
 }
@@ -856,6 +925,78 @@ func handleTopicRemove(ctx context.Context, req *sdk.CallToolRequest, fn TopicRe
 		return renderTopicError(err), nil
 	}
 	return renderTopicResult(topicRemoveToolName, res)
+}
+
+// handleTopicAliasAdd serves one recall_topic_alias_add call (see
+// handleTopicAdd): key, aliases, owner and intent decode raw, the aliases feed
+// core's alias-mode accumulator in order, and the closure gets the call's
+// context unchanged.
+func handleTopicAliasAdd(ctx context.Context, req *sdk.CallToolRequest, fn TopicAliasAddFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		// Unreachable after the schema check; never echo arguments.
+		return toolError(topicAliasAddToolName + ": " + internalErrorText), nil
+	}
+	areq := core.TopicAliasAddRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	areq.Key, areq.KeySupplied = args.str("key")
+	areq.Owner, areq.OwnerSupplied = args.str("owner")
+	areq.Intent, areq.IntentSupplied = args.str("intent")
+	items, supplied := args.strs("aliases")
+	areq.AliasesSupplied = supplied
+	areq.Aliases = core.NewTopicAliasInput()
+	for _, it := range items {
+		areq.Aliases.AddItem(it)
+	}
+
+	res, err := fn(ctx, areq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicAliasAddToolName, res)
+}
+
+// handleTopicAliasRemove serves one recall_topic_alias_remove call (see
+// handleTopicAliasAdd).
+func handleTopicAliasRemove(ctx context.Context, req *sdk.CallToolRequest, fn TopicAliasRemoveFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		return toolError(topicAliasRemoveToolName + ": " + internalErrorText), nil
+	}
+	rreq := core.TopicAliasRemoveRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	rreq.Key, rreq.KeySupplied = args.str("key")
+	rreq.Owner, rreq.OwnerSupplied = args.str("owner")
+	rreq.Intent, rreq.IntentSupplied = args.str("intent")
+	items, supplied := args.strs("aliases")
+	rreq.AliasesSupplied = supplied
+	rreq.Aliases = core.NewTopicAliasInput()
+	for _, it := range items {
+		rreq.Aliases.AddItem(it)
+	}
+
+	res, err := fn(ctx, rreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicAliasRemoveToolName, res)
+}
+
+// handleTopicMerge decodes every string unrepaired with its presence flag,
+// passes through the request context and uses the shared Topic renderer.
+func handleTopicMerge(ctx context.Context, req *sdk.CallToolRequest, fn TopicMergeFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		return toolError(topicMergeToolName + ": " + internalErrorText), nil
+	}
+	mreq := core.TopicMergeRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	mreq.IntoKey, mreq.IntoKeySupplied = args.str("into_key")
+	mreq.FromKey, mreq.FromKeySupplied = args.str("from_key")
+	mreq.Owner, mreq.OwnerSupplied = args.str("owner")
+	mreq.Intent, mreq.IntentSupplied = args.str("intent")
+	res, err := fn(ctx, mreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicMergeToolName, res)
 }
 
 // handleTopicDelete serves one recall_topic_delete call (see handleTopicAdd).

@@ -538,6 +538,15 @@
 // SR-14.4 are topic_accept_search.go's TopicRawSearchCases, each with the
 // CLI request that carries the same decoded bytes.
 //
+// Alias add and alias remove (Epic 10) join the same tables:
+// TopicOpAliasAdd and TopicOpAliasRemove, with `aliases` (TopicParamAliases)
+// as the positionals after the key and --aliases-file, TopicRequest.Aliases
+// and AliasInput (the same three input modes as the values'; TopicAliasReq
+// builds the common request), TopicResult.AliasAdd and AliasRemove, and the
+// raw alias bytes of topic_raw_args.go (TopicRawArgsAlias, TopicRawAliasCases).
+// The bound-bypass scenario (TopicAddBypass) carries its alias part. The
+// alias fixtures are topic_alias_fixture.go's.
+//
 // # The fake Slack Web API and run-time tokens
 //
 // The fake Slack Web API (SR-18.4) is the leaf package

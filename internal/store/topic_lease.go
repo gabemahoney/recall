@@ -201,11 +201,6 @@ const (
 	readLeaseStageSQL = `SELECT kind, topic_id FROM topic_stages WHERE stage_id = ? AND owner_id = ?`
 	// abandonTopicStageSQL records a still-staging stage abandoned.
 	abandonTopicStageSQL = `UPDATE topic_stages SET state = 'abandoned' WHERE stage_id = ? AND owner_id = ? AND state = 'staging'`
-	// deleteStagedTopicKeysSQL frees the keys of a Topic that is still
-	// staged (args: topic, owner, topic, owner).
-	deleteStagedTopicKeysSQL = `
-		DELETE FROM topic_keys WHERE topic_id = ? AND owner_id = ?
-		AND EXISTS (SELECT 1 FROM topics WHERE topic_id = ? AND owner_id = ? AND state = 'staged')`
 	// deleteStagedTopicSQL records a still-staged Topic deleted.
 	deleteStagedTopicSQL = `UPDATE topics SET state = 'deleted' WHERE topic_id = ? AND owner_id = ? AND state = 'staged'`
 )
@@ -234,6 +229,11 @@ func leaseExpired(expiresMs int64, now time.Time, period time.Duration) bool {
 // ErrTopicLeaseHeld, changing nothing, while another stage holds an
 // unexpired lease. A take is a spaced batch transaction (TopicTxLease).
 func (s *Store) TakeTopicLease(ctx context.Context, owner string, kind TopicStageKind) (TopicLease, error) {
+	return s.takeTopicLease(ctx, owner, kind, nil)
+}
+
+// takeTopicLease also lets a kind attach its resolved Topics in the take itself.
+func (s *Store) takeTopicLease(ctx context.Context, owner string, kind TopicStageKind, init func(*topicTx, TopicLease) error) (TopicLease, error) {
 	if !kind.valid() {
 		return TopicLease{}, errors.New("store.TakeTopicLease: unknown stage kind")
 	}
@@ -258,6 +258,9 @@ func (s *Store) TakeTopicLease(ctx context.Context, owner string, kind TopicStag
 		if _, err := t.execBookkeeping(ctx, TopicBookLease, TopicStmtUpdate,
 			setTopicLeaseSQL, lease.stageID, leaseExpiryMs(s.now(), s.TopicLeasePeriod()), rec.OwnerID); err != nil {
 			return fmt.Errorf("set lease: %w", err)
+		}
+		if init != nil {
+			return init(t, lease)
 		}
 		return nil
 	})
@@ -368,7 +371,7 @@ func (s *Store) ReadTopicLease(ctx context.Context, owner string) (TopicLeaseSta
 
 // confirmTopicLease confirms, in t, that lease is still the owner's lease,
 // unexpired, and that its stage is still staging; else ErrTopicLeaseLost.
-func (s *Store) confirmTopicLease(ctx context.Context, t *topicTx, lease TopicLease) error {
+func (s *Store) confirmTopicLease(ctx context.Context, t rowQueryer, lease TopicLease) error {
 	var holder, expires sql.NullInt64
 	var state string
 	err := t.QueryRowContext(ctx, confirmTopicLeaseSQL, lease.stageID, lease.ownerID).Scan(&holder, &expires, &state)
@@ -453,8 +456,7 @@ func abandonTopicLease(ctx context.Context, t *topicTx, ownerID, stageID int64) 
 		return fmt.Errorf("abandon stage: %w", err)
 	}
 	if kind == string(TopicStageAdd) && topic.Valid {
-		if _, err := t.execBookkeeping(ctx, TopicBookKey, TopicStmtDelete,
-			deleteStagedTopicKeysSQL, topic.Int64, ownerID, topic.Int64, ownerID); err != nil {
+		if err := t.deleteStagedTopicKeys(ctx, topic.Int64, ownerID); err != nil {
 			return fmt.Errorf("free abandoned topic keys: %w", err)
 		}
 		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate,

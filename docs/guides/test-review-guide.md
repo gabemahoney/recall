@@ -192,16 +192,37 @@ meaningful. Coverage comes from cases, not test count.
 - [ ] **Topic tests follow the Topics section.** A Topic test runs both
       surfaces through `testkit.RunTopic` and compares them with
       `testkit.CheckTopicEquivalence`; builds argv and tool names from
-      `TopicOperations` and `TopicParamSpellings`; holds no key, alias,
+      `TopicOperations` and `TopicParamSpellings`; follows the writing
+      guide's byte-preserving MCP runners, roster sampling and usage
+      observers, and complete bulk snapshots with
+      operation-specific pagination fixtures
+      ([Topics conventions](test-writing-guide.md#topics)); holds no key, alias,
       value, owner, size or limit literal and no inline YAML or JSON
       outside `testkit/`; waits on an observable state, never a fixed
       sleep; starts its availability fixture from
       `testkit.StartStatusDeployment` (never `testkit.Load`, which is open
       mode) and seeds an upgrade after serve started; keeps
       `human_callers` fixed in a visibility-settings test; and adds each
-      new Topic operation to the shared tables (identity matrix, parity,
-      error tiers, rejection redaction, the never-exposed sweep, the
-      `mcp.Tools()` loops). A paged-read test builds paging parameters with
+      new Topic operation or search mode to the shared tables (identity matrix, parity,
+      error tiers, rejection redaction, the never-exposed sweep, the query-log
+      table in `topics_logging_test.go`, the
+      `mcp.Tools()` loops). Alias add and alias remove also join the caps,
+      bulk, admin, keys-and-values, pagination and isolation tables; their
+      runner rows (`TopicOpAliasAdd`, `TopicOpAliasRemove`) use `Aliases` and
+      `AliasInput`, and decode into `AliasAdd` and `AliasRemove`. Coverage
+      for `TopicOpMerge` uses `IntoKey` and `FromKey`, decodes into `Merge`,
+      and joins the same shared tables. Its CE-18 bound inputs come from
+      `TopicMergeBoundScenario` and `SeedTopicMergeBoundState`, including each
+      lowered cap. The helper and coverage
+      locations are in [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
+      Query-log checks use `QueryLogEntry.Operation` and `TopicParamsJSON`
+      (both SQL NULL for message rows), `DecodeTopicLogParams` for presence,
+      `CountTopicQueryLog` / `CountTopicQueryLogStateDir` for whole-table
+      companion counts, and `BreakTopicQueryLog` / `RestoreTopicQueryLog`
+      for real write failures. The [writing guide](test-writing-guide.md#topics)
+      describes expected-JSON, TEXT-storage, foreign-key and marker helpers;
+      check atomic row pairs, privacy-safe diagnostics and unchanged outcomes.
+      A paged-read test builds paging parameters with
       `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`, follows a chain
       through `MatrixDeployment.TopicPages` or `TopicChainItems` and seeds its
       population from `testkit/topic_read_fixture.go`, never a loop, count or
@@ -212,8 +233,35 @@ meaningful. Coverage comes from cases, not test count.
       production SQL constant, not a copy. A Topic store test installs
       `testkit.RecordTopicTx` on its store (it fails the test on any
       violation of the limit checks `topicTxLimitChecks` lists in
-      `testkit/topic_txlog.go`),
-      and a batch-spacing test steps a fake `Clock` and the store's sleep
+      `testkit/topic_txlog.go`). Check that the UPDATE/DELETE pair exception is
+      limited to qualified `MergeWork` batches
+      ([topics.md, The purge primitive](../architecture/topics.md#the-purge-primitive)).
+      Merge tests use the named counts and collapse builder in the writing
+      guide; cases above the shared source-plus-probe read bound assert the
+      staging signal, and valid deferred fixtures compare reads before and
+      after completion while preserving active marks and stage/lease state.
+      Foreground completion moves live marked rows intact; clean-up leaves
+      staging-stage values in place and protects anomalously finished leased
+      stages. Both modes and their interleaving need coverage.
+      Acceptance compares whole get/list/usage/status reads and lexical match
+      sets while clean-up is held with the same reads after clean-up, using
+      `TopicCleanupHoldFile`, `ReleaseTopicCleanupHold` and
+      `WaitTopicCleanupDone`. Concurrent merge results and final state must
+      match one serial order against each mutation family; after clean-up,
+      `CheckTopicConsistency` proves usage equals stored data and no orphan
+      rows remain. Follow the named cases and helpers in the
+      [writing guide](test-writing-guide.md#topics).
+      Purge regressions use the linked SQLite runtime and production SQL to
+      prove live-source growth does not increase scan work, charge protected
+      and duplicate candidates within the read bound, and show rechecked seeds
+      make progress through a protected prefix. Plan checks require a bounded
+      coroutine stream for purge; mark and stage-reference clearing may use a
+      flattened `UNION ALL` stream, still bounded before filtering and without
+      materialization or sorting. Their production-SQL tests charge all raw
+      candidates and check stale seeds and protected-prefix progress. Checks
+      still reject table scans when aliases collide
+      (see the writing guide's purge and plan rules).
+      A batch-spacing test steps a fake `Clock` and the store's sleep
       seam instead of sleeping. A lease-expiry test steps the fake `Clock`
       in process, or sets `RECALL_TOPIC_LEASE_TTL_MS` in a launched process
       (`testkit.TopicStoreShortLeasePeriod`), never a fixed sleep, and
@@ -230,7 +278,20 @@ meaningful. Coverage comes from cases, not test count.
       asserted). A search test takes its query words, seeds, tie sets and sizes
       from the search fixtures in `testkit/topics_fixture.go`, and a test that
       compares lexical scores first waits for the owner's staged writes and
-      clean-up to finish. See [test-writing-guide.md](test-writing-guide.md#topics).
+      clean-up to finish. An alias add or remove test takes its keys, bulk
+      sets, bound scenario, call-limit lists and CE-23 pairs from
+      `testkit/topic_alias_fixture.go` (`TopicAliasKeys`, `TopicAliasKeysOfSize`,
+      `TopicAliasBoundScenario`, `TopicAliasCallLimitCases`, `TopicAliasPairs`),
+      and extends the isolation alias scripts
+      (`TopicIsolationBotACoreAliasScript`, `TopicIsolationBotBAliasScript`)
+      rather than copying them. A staged alias add test takes its threshold
+      counts (`TopicAliasAtThreshold`, `TopicAliasOverThreshold`), call items
+      and outcomes (`TopicAliasRouteItems`, `TopicAliasRouteOutcomes`,
+      `TopicAliasRepeatedItems`), refusal cases (`TopicAliasRefusals`) and
+      read-bound Topic (`SeedTopicAliasReadBound`, `TopicAliasReadBound`) from
+      the same alias fixtures, covers both sides of the threshold and the
+      read-bound fallback, and compares the staged and single-transaction
+      results whole. See [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

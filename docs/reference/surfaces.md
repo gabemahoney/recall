@@ -42,9 +42,12 @@ with the exceptions noted:
 A caller declares who it is with `--principal <id>` or `--principal-env <VAR>`.
 These commands use the declaration: `recall query`, `recall annotate`,
 `recall status`, the membership reads `recall poster conversations` and
-`recall conversation members`, `recall topic usage`, `recall topic add`,
-`recall topic remove`, `recall topic delete`, and `recall mcp-stdio`,
-which forwards it. Every other command that accepts the flags ignores them.
+`recall conversation members`, `recall topic add`, `recall topic remove`,
+`recall topic delete`, `recall topic get`, `recall topic search`,
+`recall topic list`, `recall topic usage`, `recall topic alias-add`,
+`recall topic alias-remove`, `recall topic merge`, `recall topic owners`,
+and `recall mcp-stdio`, which forwards it. Every other command that accepts the
+flags ignores them.
 
 ```
 recall query "release status" --principal work:U0EXAMPLE01
@@ -113,6 +116,8 @@ text. `off` suppresses all capture writes; the query still runs and returns a
 schema-identical response (the page-level `request_id` is still minted). What is
 recorded, the privacy implication, and how to inspect the log are documented in
 the [operator setup guide](../operator/setup.md#8-query-log-recall_query_log).
+Topic calls are recorded too, with a companion row and never with values;
+see [Topic query logging](#topic-query-logging).
 The poster reads and the membership reads are not queries and write no
 `query_log` rows (see
 [Poster availability and logging](#poster-availability-and-logging) and
@@ -136,8 +141,8 @@ and `off` suppresses those rows too. The two surfaces are at parity here:
   surface — not gaps.
 - **Topic rows keep names only.** A Topic rejection records recall's own
   command, flag and property names and replaces every other token or value
-  with `[redacted]`; the Topic refusals write no row (see
-  [Topics](#topics) and the evidence contract above).
+  with `[redacted]`; Topic refusals write no `invocation_log` row (see
+  [Topic query logging](#topic-query-logging) for their query-log records).
 
 The `invocation_log` row schema, the closed set of rejection classes, and the
 per-surface column semantics are the
@@ -233,7 +238,7 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 Bridge a stdio MCP client to the `recall serve` MCP surface at
 `127.0.0.1:<--mcp-port>`. The bridge serves the MCP surface over its own
 stdin/stdout and forwards tool calls to the resident process, so a
-standard stdio MCP client drives the same sixteen tools against live resident
+standard stdio MCP client drives the same nineteen tools against live resident
 state. The bridge carries no tool logic of its own:
 
 - **`initialize`, `server/discover` and `tools/list` are answered by the
@@ -335,7 +340,9 @@ restarts, and its stdio client never has to reconnect.
   included, and the idempotent annotate that fails at the connection level is
   retried once on a fresh session; a `recall_query` that serve was running
   when it died may run twice and appear twice in `query_log`. A Topic write
-  (`recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`) is not retried: if serve dies while it is running, its
+  (`recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`,
+  `recall_topic_alias_add`, `recall_topic_alias_remove`, `recall_topic_merge`) is not retried: if serve
+  dies while it is running, its
   caller gets the unavailable tool error above instead, whose text says to
   call the tool again shortly. The earlier attempt may or may not have taken
   effect, so read back first (for example with `recall_topic_usage` or
@@ -2282,6 +2289,9 @@ recall topic get
 recall topic search
 recall topic list
 recall topic usage
+recall topic alias-add
+recall topic alias-remove
+recall topic merge
 recall topic owners
 ```
 
@@ -2291,13 +2301,15 @@ subcommand, with or without arguments or a flag error after it, is the
 `cli_parse` rejection
 
 ```
-recall: topic: unknown subcommand (want one of: add, remove, delete, get, search, list, usage, owners)
+recall: topic: unknown subcommand (want one of: add, remove, delete, get, search, list, usage, alias-add, alias-remove, merge, owners)
 ```
 
 which lists the subcommands the group has, never the name given. The
 subcommands are [`add`](#recall-topic-add), [`remove`](#recall-topic-remove),
 [`delete`](#recall-topic-delete), [`get`](#recall-topic-get),
-[`search`](#recall-topic-search), [`list`](#recall-topic-list), [`usage`](#recall-topic-usage) and
+[`search`](#recall-topic-search), [`list`](#recall-topic-list), [`usage`](#recall-topic-usage),
+[`alias-add`](#recall-topic-alias-add), [`alias-remove`](#recall-topic-alias-remove),
+[`merge`](#recall-topic-merge) and
 [`owners`](#recall-topic-owners).
 
 ---
@@ -2324,7 +2336,7 @@ the display key. Values are distinct by exact bytes within a Topic.
 | `<value>...` | `values` | — | The arguments after the key. |
 | `--values-file <path>` | `values` | — | More values, after the arguments: the content of the file, or of standard input for `-`, split on U+0000. At least one value must come from the arguments and the file together. See [Topic input](#topic-input). |
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topics to add to, for example `work:U0EXAMPLE01`. It need not be known to recall. Any other caller that supplies it, empty or its own identity included, is refused. An admin add [counts against the target](#admin-writes). |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2440,7 +2452,7 @@ Remove values from one of the caller's [Topics](#topics), named by `key`. Each
 value is matched by its exact bytes against the Topic's values: there is no
 removal by position, and no trimming or case folding. Removing the Topic's last
 value deletes the Topic, with its keys. A key that names no Topic is not an
-error: the call reports `found: no`, writes nothing, and never creates
+error: the call reports `found: no`, changes no Topic data, and never creates
 anything.
 
 | Argument or flag | MCP parameter | Default | Notes |
@@ -2449,7 +2461,7 @@ anything.
 | `<value>...` | `values` | — | The arguments after the key. |
 | `--values-file <path>` | `values` | — | More values, after the arguments, with `add`'s [Topic input](#topic-input) rules. At least one value must come from the arguments and the file together. |
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topic to remove from, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2557,7 +2569,7 @@ every key and value it holds. It is one transaction however large the Topic,
 and it never makes the bot's other writes wait. The values are gone from every
 read and from [usage](#recall-topic-usage) the moment the call returns: usage
 drops by the Topic's values, its value bytes and its key bytes. A key that names
-no Topic gives `found: no` and writes nothing, so deleting twice ends in the
+no Topic gives `found: no` and changes no Topic data, so deleting twice ends in the
 same state. The deleted Topic's keys are free: a later `add` creates a new
 Topic and its first written form becomes the display key. Delete checks no cap
 or bound.
@@ -2566,7 +2578,7 @@ or bound.
 |------------------|---------------|---------|-------|
 | `<key>` | `key` | — | Required, the one argument. Any key of the Topic, in any case. |
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topic to delete, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2627,12 +2639,12 @@ results.
 
 | Argument or flag | MCP parameter | Default | Notes |
 |------------------|---------------|---------|-------|
-| `<key>` | `key` | — | Fresh. Required without a cursor, and then at most one argument. Any key of the Topic, in any case. The empty string is a supplied key and is refused by the key rules (see [Keys and the display key](#keys-and-the-display-key)). |
+| `<key>` | `key` | — | Fresh. Required without a cursor, and then at most one argument. Any key of the Topic, in any case. The empty string is a supplied key and is refused by the key rules (see [Keys and aliases](#keys-and-aliases)). |
 | `--k <n>` | `k` | `25` | Fresh. Values per page, at most `1000`. |
 | `--max-total <n>` | `max_total` | unbounded | Fresh. The most values the whole chain delivers; a default chain delivers all. |
 | `--cursor <c>` | `cursor` | — | Continues a chain, and is exclusive with every fresh parameter (see [Cursor exclusivity](#cursor-exclusivity)). |
 | `--owner <id>` | `owner` | — | Fresh. Admin only, and then required unless a cursor is given: the poster ID of the bot whose Topic to read, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2741,13 +2753,13 @@ command is unrelated to the `topic_summary` field of message results.
 | Argument or flag | MCP parameter | Default | Notes |
 |------------------|---------------|---------|-------|
 | `<text>` | `text` | — | Fresh. Required without a cursor, and then at most one argument. Not empty or only whitespace, and valid UTF-8; for `semantic` and `hybrid`, at most 8,000 bytes. A text that begins with `-` goes after `--`. |
-| `--key <key>` | `key` | every Topic | Fresh. Searches only the Topic this key names, any key of it, in any case (see [Keys and the display key](#keys-and-the-display-key)). The empty string is a supplied key and is refused by the key rules. |
+| `--key <key>` | `key` | every Topic | Fresh. Searches only the Topic this key names, any key of it, in any case (see [Keys and aliases](#keys-and-aliases)). The empty string is a supplied key and is refused by the key rules. |
 | `--mode <mode>` | `mode` | `semantic` | Fresh. `lexical`, `semantic` or `hybrid`. Only `lexical` answers while no Topic embedding model is recorded (see [Search modes](#search-modes)), so pass `--mode lexical`. |
 | `--k <n>` | `k` | `25` | Fresh. Results per page, at most `1000`. |
 | `--max-total <n>` | `max_total` | `100` | Fresh. The most results the whole chain delivers. Unlike the other Topic reads, a default chain stops here and says so. |
 | `--cursor <c>` | `cursor` | — | Continues a chain, and is exclusive with every fresh parameter (see [Cursor exclusivity](#cursor-exclusivity)). |
 | `--owner <id>` | `owner` | — | Fresh. Admin only, and then required unless a cursor is given: the poster ID of the bot whose Topics to search, for example `work:U0EXAMPLE01`. An unknown, well-formed target has no results. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Fresh. Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2894,7 +2906,7 @@ positional argument.
 | Flag | MCP parameter | Default | Notes |
 |------|---------------|---------|-------|
 | `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose usage to show, for example `work:U0EXAMPLE01`. It need not be known to recall: an owner with no Topics reads as zeros. Any other caller that supplies it, empty or its own identity included, is refused. |
-| `--intent <text>` | `intent` | — | Why the call is made. Accepted and has no effect on the result. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
 | `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
@@ -2987,11 +2999,298 @@ admin disabled and the outcome otherwise unchanged (see
 **Availability.** The only availability refusal is `database unavailable`.
 A model upgrade, a down chunker, a missing ingest source, unhealthy
 connectors and a down embedder never refuse the command, and it never
-embeds. A missing database reads as zeros; the call never creates,
-migrates or writes the database, never marks a state directory a
-connector deployment, and never prints the disabled-mode warning. Opening an
-existing database read-only may leave empty `-shm` and `-wal` files beside
-it.
+embeds. A missing database reads as zeros and is never created for usage
+or logging. Usage reads through a read-only open; after its outcome,
+[Topic query logging](#topic-query-logging) may open an existing database
+for its log row. The call never marks a state directory a connector
+deployment or prints the disabled-mode warning. A read-only open may leave
+empty `-shm` and `-wal` files.
+
+---
+
+### `recall topic alias-add`
+
+```
+recall topic alias-add <key> [<alias>...] [--aliases-file <path>]
+                       [--owner <id>] [--intent <text>] [--json]
+                       [--state-dir <path>]
+                       [--principal <id> | --principal-env <VAR>]
+```
+
+Give one of the caller's [Topics](#topics), named by any of its keys, more keys.
+Each alias becomes a key equal to the Topic's others, after them in call order,
+in the form written (see [Keys and aliases](#keys-and-aliases)). Alias add never
+creates a Topic: a key that names no Topic is not an error, the call reports
+`found: no`, and no Topic data changes. A new alias is matched by lexical search
+the moment the call returns.
+
+| Argument or flag | MCP parameter | Default | Notes |
+|------------------|---------------|---------|-------|
+| `<key>` | `key` | — | Required, the first argument. Any key of the Topic, in any case. |
+| `<alias>...` | `aliases` | — | The arguments after the key. |
+| `--aliases-file <path>` | `aliases` | — | More aliases, after the arguments: the content of the file, or of standard input for `-`, split on U+0000, with the [Topic input](#topic-input) rules. At least one alias must come from the arguments and the file together. |
+| `--owner <id>` | `owner` | — | Admin only, and then required: the poster ID of the bot whose Topic to add aliases to, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. An admin alias add [counts against the target](#admin-writes). |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
+| `--json` | — | Off | Emit the result as JSON instead of a table. CLI rendering only. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
+
+A flag given with an empty value counts as supplied. Positions are 0-based
+over the arguments, then the file's items. Every position gets one outcome:
+
+| Outcome | Meaning |
+|---------|---------|
+| `added` | The alias is new to the Topic and is now a key. |
+| `already_key` | The alias is already a key of this Topic, in any casing. |
+| `duplicate_in_call` | The alias is new to the Topic, and an earlier position of this call repeats it (that position reads `added`). |
+
+An alias add is all or nothing: one refusal rejects the whole call and stores
+nothing. An alias that is already a key of another of the bot's Topics is
+refused, not skipped: merge the two Topics instead. Alias bytes count toward
+storage, each new alias is checked against `max_key_bytes`, and the
+[alias-add bound](#the-alias-add-bound) can refuse a call within every cap.
+An alias add naming more than 1,000 distinct keys is
+[staged](#staged-alias-adds): it makes the bot's other Topic writes wait for it,
+and reads never wait. The results are the same either way. The command is
+unrelated to the `topic_summary` field of message results.
+
+The table is a line `found: yes` or `found: no` (`yes` when the key named one
+of the owner's Topics), then the columns `POSITION` and `OUTCOME`, one row per
+position, and no rows when the Topic was not found. `--json` prints the object
+[`recall_topic_alias_add`](#recall_topic_alias_add) returns, `{"found",
+"outcomes"}`, plus one final newline.
+
+Worked example, an alias add and its repeat in other casing:
+
+```
+$ recall --principal work:U0EXAMPLE01 topic alias-add "Example Person" "Example Alias"
+found: yes
+POSITION  OUTCOME
+0         added
+$ recall --principal work:U0EXAMPLE01 topic alias-add "example alias" "EXAMPLE ALIAS" "Another Alias"
+found: yes
+POSITION  OUTCOME
+0         already_key
+1         already_key
+2         added
+$ recall --principal work:U0EXAMPLE01 topic alias-add "Nobody Here" "Example Alias"
+found: no
+POSITION  OUTCOME
+```
+
+Aliases from a file or standard input, with U+0000 between items (see
+[Topic input](#topic-input)):
+
+```
+printf '%s\0' "Example Alias" "Another Alias" | recall --principal work:U0EXAMPLE01 topic alias-add "Example Person" --aliases-file -
+```
+
+Exit codes: `0` on success; `1` on any error, which prints `recall: <text>` on
+stderr and nothing on stdout.
+
+**Parse errors** are `add`'s, with `topic alias-add:` as the command and
+`--aliases-file` as the file flag:
+
+```
+recall: topic alias-add: unknown flag; a value that begins with "-" goes after "--"
+recall: topic alias-add: flag --aliases-file needs a value
+recall: topic alias-add: invalid value for flag --json
+recall: topic alias-add: cannot parse the flags
+```
+
+The command takes any number of arguments. **Refusals, earliest first** are
+[`add`'s](#recall-topic-add), with `aliases` where `add` has `values`, and these
+tier 7 to 9 texts. The unreadable `--aliases-file` text is `topic alias-add:
+--aliases-file: cannot read the input`. A key that names no Topic is refused at
+tiers 1 to 5 and by the per-call limit only; every other check needs the Topic.
+
+| Order | Condition | Text (after `recall: `) |
+|-------|-----------|-------------------------|
+| After 1 (CLI only) | `topics.yaml` is invalid; `RECALL_QUERY_LOG` has an invalid value | The `topics config … invalid: …` line; the [`RECALL_QUERY_LOG`](#caller-declaration) message |
+| After 1 (CLI only) | `--aliases-file` cannot be opened or read | `topic alias-add: --aliases-file: cannot read the input` |
+| 2 | An existing database cannot be opened or read | `database unavailable` |
+| 3 | The caller is neither an accepted owner nor admin | `accepted caller identity required` |
+| 4 | A non-admin supplied `--owner` | `admin caller required` |
+| 4 | Admin supplied no `--owner` | `owner required: name the bot whose Topics this admin call acts on` |
+| 5 | No key | `key: required` |
+| 5 | The key, in check order | `key: empty after trimming whitespace`; `key: not valid UTF-8`; `key: contains a control or format character` |
+| 5 | No alias from arguments and file | `aliases: none given` |
+| 5 | The lowest position with a bad alias, in check order | `aliases[<i>]: empty after trimming whitespace`; `aliases[<i>]: not valid UTF-8`; `aliases[<i>]: contains a control or format character` |
+| 5 | Admin's `--owner` is not a poster ID | `owner: not a well-formed caller identity` |
+| 7 | The aliases total more than the per-call limit | `aliases: <n> bytes in this call exceeds the 1048576-byte per-call limit` |
+| 7 | A new alias is over `max_key_bytes` (the lowest position) | `aliases[<i>]: <n> bytes exceeds the <limit>-byte key limit` |
+| 7 | The call adds a key and the Topic is over [the alias-add bound](#the-alias-add-bound) | `aliases: <size> bytes with the Topic's keys exceeds the 8000-byte embedding bound` |
+| 8 | An alias is already a key of another of the bot's Topics, in any casing (the lowest position) | `aliases[<i>]: already a key of another Topic; merge the two Topics instead` |
+| 9 | The new alias bytes would pass `max_storage_bytes` | `storage cap reached: <n> of <limit> bytes` |
+
+`<i>` is 0-based. An alias that is already a key of another Topic is left out of
+the tier 7 size checks, so the call reports the conflict; an alias that is
+already a key of this Topic is not new and is left out too. A call that adds
+nothing checks no cap. No text repeats what was submitted, the conflicting alias
+included. The refusals are not rejections and write no `invocation_log` row;
+only the parse errors do. The secrets-file lines and the availability rules are
+those of [`recall topic usage`](#recall-topic-usage): no model upgrade, down
+chunker, missing ingest source, unhealthy connector or down embedder refuses an
+alias add.
+
+---
+
+### `recall topic alias-remove`
+
+```
+recall topic alias-remove <key> [<alias>...] [--aliases-file <path>]
+                          [--owner <id>] [--intent <text>] [--json]
+                          [--state-dir <path>]
+                          [--principal <id> | --principal-env <VAR>]
+```
+
+Remove keys from one of the caller's [Topics](#topics), named by any of its
+keys; the key that names the Topic may be among those removed. Keys match
+case-insensitively, and a key of another Topic is never touched. Removing the
+display key makes the Topic's next key, in order, its display key; the last key
+of a Topic cannot be removed (see [Keys and aliases](#keys-and-aliases)). A key
+that names no Topic is not an error: the call reports `found: no` and writes
+nothing. The removed keys stop matching in every operation and in lexical search
+the moment the call returns, and are free for any Topic of the bot.
+
+The arguments, flags and MCP parameters are
+[`alias-add`'s](#recall-topic-alias-add), with the keys to remove as the
+aliases: `<alias>...` and `--aliases-file <path>` are the `aliases` parameter,
+and `--owner` names the bot whose Topic to remove keys from. Every position gets
+one outcome:
+
+| Outcome | Meaning |
+|---------|---------|
+| `removed` | The key is a key of the Topic, and this is its first position in the call: it is removed. |
+| `not_a_key` | The key is not a key of the Topic (it names no key, or a key of another Topic); or an earlier position of this call already named it. |
+
+A remove is all or nothing and one transaction, and it never makes the bot's
+other writes wait. It checks no Topic, value, storage or key cap and no
+embedding bound, so a bot over every limit can remove keys; only the per-call
+limit applies (see [Topic input](#topic-input)), and a call that would leave
+the Topic with no keys is refused. The table and `--json` are `alias-add`'s: the
+line `found: yes` or `found: no`, then `POSITION` and `OUTCOME` with no rows when
+the Topic was not found. `--json` prints the object
+[`recall_topic_alias_remove`](#recall_topic_alias_remove) returns, `{"found",
+"outcomes"}`, plus one final newline.
+
+Worked example (the Topic held the keys `Example Person` and `Example Alias`):
+
+```
+$ recall --principal work:U0EXAMPLE01 topic alias-remove "Example Person" "example alias" "Unknown Key"
+found: yes
+POSITION  OUTCOME
+0         removed
+1         not_a_key
+$ recall --principal work:U0EXAMPLE01 topic alias-remove "Example Person" "EXAMPLE PERSON"
+recall: aliases: removing every key of the Topic is not allowed; delete the Topic instead
+```
+
+Exit codes and parse errors (with `topic alias-remove:` as the command) are
+`alias-add`'s. **Refusals, earliest first** are `alias-add`'s through the
+per-call limit, with the unreadable-file text `topic alias-remove:
+--aliases-file: cannot read the input`, and no other tier 7 text, no tier 9 text
+and no bound text, then:
+
+| Order | Condition | Text (after `recall: `) |
+|-------|-----------|-------------------------|
+| 8 | The call would leave the Topic with no keys | `aliases: removing every key of the Topic is not allowed; delete the Topic instead` |
+
+A key that names no Topic is refused at tiers 1 to 5 and by the per-call limit
+only. No text repeats what was submitted, and the refusals write no
+`invocation_log` row.
+
+---
+
+### `recall topic merge`
+
+```
+recall topic merge <into-key> <from-key> [--owner <id>] [--intent <text>]
+                   [--json] [--state-dir <path>]
+                   [--principal <id> | --principal-env <VAR>]
+```
+
+[Merge two Topics](#merging-topics) of one owner atomically, keeping the
+into-Topic's display key. Either argument may name any key of its Topic, in any
+case. A merge cannot be undone. Topics are private to their owner and readable
+by admin, and are unrelated to the `topic_summary` field of message results.
+
+| Argument or flag | MCP parameter | Default | Meaning |
+|------------------|---------------|---------|---------|
+| `<into-key>` | `into_key` | — | Required by the call. Any key of the Topic that survives. |
+| `<from-key>` | `from_key` | — | Required by the call. Any key of the Topic merged away. |
+| `--owner <id>` | `owner` | — | [Admin only](#admin-writes), and then required: the bot whose Topics to merge, for example `work:U0EXAMPLE01`. Any other caller that supplies it, empty or its own identity included, is refused. |
+| `--intent <text>` | `intent` | — | Why the call is made. Recorded only in the query log; no effect on results. |
+| `--json` | — | `false` | Print the exact object [`recall_topic_merge`](#recall_topic_merge) returns, plus one final newline. |
+
+The [Topic input](#topic-input) key rules apply to both arguments. Zero or one
+positional argument parses: the missing parameter is a tier-5 refusal, in
+`into_key`, `from_key`, `owner` order. More than two is the fixed tier-1 error
+`recall: topic merge: too many arguments`. Other parse errors are
+[`add`'s](#recall-topic-add), with `topic merge:` as the command and only
+`--owner`, `--intent` and `--json` as its own flags.
+
+The result has `outcome`, `values_moved`, `values_collapsed` and `keys_moved`:
+
+| Outcome | Meaning |
+|---------|---------|
+| `merged` | The from-Topic's other values and all its keys moved into the into-Topic. |
+| `same_topic` | Both keys name one Topic; nothing changes. |
+| `not_found` | Either key names no Topic; nothing changes. `missing` is `into_key`, `from_key` or `both`, never a submitted key. |
+
+`missing` is present only for `not_found`. The counts are respectively the
+from-Topic's values appended, its byte-identical values collapsed into the
+into-Topic's copies, and its keys appended. All counts are zero unless merged.
+All three outcomes exit 0; a refusal exits 1 with no stdout. The
+[secrets reader's fixed admin-secret line](#caller-declaration) may precede
+other stderr output as for the other Topic calls.
+Without `--json`, the lines appear in this order: `outcome: <outcome>`,
+`missing: <parameter>` (only for `not_found`), `values moved: <n>`,
+`values collapsed: <n>`, `keys moved: <n>`.
+
+For example, create the two Topics and the survivor's alias:
+
+```sh
+recall --principal work:U0EXAMPLE01 topic add "Example Person" "likes tea"
+recall --principal work:U0EXAMPLE01 topic alias-add "Example Person" "Example Alias"
+recall --principal work:U0EXAMPLE01 topic add "Example Nickname" "likes tea" "likes cats"
+```
+
+Then:
+
+```
+$ recall --principal work:U0EXAMPLE01 topic merge "Example Alias" "Example Nickname"
+outcome: merged
+values moved: 1
+values collapsed: 1
+keys moved: 1
+$ recall --principal work:U0EXAMPLE01 topic merge "Example Person" "Example Nickname"
+outcome: same_topic
+values moved: 0
+values collapsed: 0
+keys moved: 0
+$ recall --principal work:U0EXAMPLE01 topic merge "Example Person" "Example Missing"
+outcome: not_found
+missing: from_key
+values moved: 0
+values collapsed: 0
+keys moved: 0
+```
+
+`topic list` now shows one Topic, display key `Example Person`, with aliases
+`Example Alias` and `Example Nickname`; `topic get "Example Alias"` shows
+`likes tea`, then `likes cats`.
+
+**Refusals, earliest first:** tier 1 parsing, tier 2 database, tier 3 caller,
+tier 4 admin targeting, then tier 5 `into_key`, `from_key` and admin's `owner`,
+then only the tier-7 [merge bound](#the-merge-bound), for two different existing
+Topics. The exact key and bound texts are in the [catalogue](#errors).
+`same_topic` and `not_found` check no bound. No Topic, value, storage or size
+cap is checked, so merge works over lowered caps; there is no tier 6, 8 or 9
+refusal. No refusal repeats what was submitted, and tiers 2 onward write no
+`invocation_log` row. [Staged merges](#staged-merges) have the same results and
+refusals. Serve cancels a merge when its HTTP request ends, and the stdio bridge
+never retries it.
 
 ---
 
@@ -3124,14 +3423,17 @@ value in it, whatever its key:
 |----------|------------------|
 | `supervisor log`, `serve log`, `embedder log`, `chunker log` | Each writer's `<name>.log` and rotated `<name>.log.<n>` files, in `log_dir` from `supervisor.yaml`, in the running supervisor's log directory and in `logs` inside the state directory |
 | `respawn loop log` | `loop.log` in the supervisor's control directory |
-| `query_log`, `query_results`, `invocation_log` | The tables of the state directory's database, opened read-only |
+| `query_log`, `query_results`, `topic_query_log`, `invocation_log` | Every cell of the state directory's log tables, opened read-only without migration; `topic_query_log.topic_params_json` includes submitted Topic keys and aliases |
 | `CLI status, undeclared`, `CLI status, as admin` | `recall status` output, table and JSON, produced in-process |
 | `MCP status, undeclared`, `MCP status, as admin` | `recall_status` called on `127.0.0.1:<serve.mcp_port>`, the second time with the admin secret in the `X-Recall-Principal` header, sent only to that host and port; a redirect is never followed |
 | `respawn loop arguments`, `respawn loop environment`, `supervisor arguments`, `supervisor environment` | The running respawn loop's and supervisor's command line and environment |
 | `serve arguments`, `serve environment`, `embedder arguments`, `embedder environment`, `chunker arguments`, `chunker environment` | Each supervised child's command line and environment |
 
-Each value is matched as written and, where it differs, in its
-JSON-escaped form. The state directory is `--state-dir` when given, else
+Each value is matched as written and in its JSON string forms without the
+surrounding quotes, with and without HTML escaping. Identical forms are
+searched only once. This includes a secret pasted as a Topic key or alias,
+even when it combines quotes or backslashes with `<`, `>` or `&`.
+The state directory is `--state-dir` when given, else
 `serve.state_dir` from `supervisor.yaml`, else the default. Processes are
 found only through the supervisor's own records, never by name.
 
@@ -3144,7 +3446,10 @@ and nothing else:
 ```
 
 A location that cannot be found or read is reported `not searched` with a
-fixed reason, never `0`. The "as admin" locations are not searched unless the
+fixed reason, never `0`. A missing table reports
+`not searched (the table is not in the database)` without preventing searches
+of the other tables.
+The "as admin" locations are not searched unless the
 admin secret is `present`. A run that searches writes no file, no database
 row and no `invocation_log` row; SQLite may create the database's empty
 `-wal` and `-shm` files when serve is not running.
@@ -3256,14 +3561,15 @@ The MCP surface is served over two transports:
   the request size limit above, which it answers itself (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
-Both transports carry the same sixteen tools via the official
+Both transports carry the same nineteen tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
-both. Sixteen tools: `recall_query`, `recall_annotate`, `recall_status`,
+both. Nineteen tools: `recall_query`, `recall_annotate`, `recall_status`,
 `recall_poster_list`, `recall_poster_get`, `recall_poster_lookup`,
 `recall_poster_conversations`, `recall_conversation_members`,
 `recall_topic_usage`, `recall_topic_add`, `recall_topic_remove`,
 `recall_topic_delete`, `recall_topic_get`, `recall_topic_list`,
-`recall_topic_owners` and `recall_topic_search`.
+`recall_topic_owners`, `recall_topic_search`, `recall_topic_alias_add`,
+`recall_topic_alias_remove` and `recall_topic_merge`.
 
 **Caller declaration.** An MCP caller declares who it is with the
 `X-Recall-Principal` HTTP request header, never with a tool argument: no tool
@@ -3279,7 +3585,8 @@ callers. An absent or empty header declares nothing. `recall_query`,
 (`recall_poster_conversations`, `recall_conversation_members`) and
 the Topic tools (`recall_topic_usage`, `recall_topic_add`,
 `recall_topic_remove`, `recall_topic_delete`, `recall_topic_get`,
-`recall_topic_list`, `recall_topic_owners`, `recall_topic_search`) read it; the
+`recall_topic_list`, `recall_topic_owners`, `recall_topic_search`,
+`recall_topic_alias_add`, `recall_topic_alias_remove`, `recall_topic_merge`) read it; the
 poster record tools (`recall_poster_list`, `recall_poster_get`,
 `recall_poster_lookup`) accept and ignore it. The
 declaration's meaning is the CLI's ([Caller declaration](#caller-declaration))
@@ -3549,7 +3856,7 @@ caller is declared through the `X-Recall-Principal` header (see
 | `key` | string | — | first argument | Required by the call, not the schema. |
 | `values` | array of strings | — | arguments after the key, then `--values-file` | At least one is required by the call. Each element is one value, kept exactly. |
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 All four parameters are optional in the schema, which is hand-written and
 declares types only: no `required`, enum, length or format, and unknown
@@ -3602,7 +3909,7 @@ the caller is declared through the `X-Recall-Principal` header (see
 | `key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic. |
 | `values` | array of strings | — | arguments after the key, then `--values-file` | At least one is required by the call. Each element is one value, matched by its exact bytes. |
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 The schema is hand-written and declares types only, as for
 [`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
@@ -3647,7 +3954,7 @@ same state, and the refusals in tier order. There is no identity parameter.
 |-----------|------|---------|----------|-------|
 | `key` | string | — | the argument | Required by the call, not the schema. |
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 Response: `{"found", "values_removed"}` as JSON, in `structuredContent` and as
 the text of one `TextContent`, byte-identical to `recall topic delete --json`
@@ -3680,7 +3987,7 @@ caller is declared through the `X-Recall-Principal` header (see
 | Parameter | Type | Default | CLI form | Notes |
 |-----------|------|---------|----------|-------|
 | `owner` | string | — | `--owner` | Admin only, and then required. |
-| `intent` | string | — | `--intent` | Accepted, no effect. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
 Both parameters are optional in the schema, which declares types only; the
 rules above are enforced by the call, not the schema.
@@ -3730,7 +4037,7 @@ order) are the CLI section's. The caller is declared through the
 | `max_total` | integer | unbounded | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
 | `owner` | string | — | `--owner` | Fresh. Admin only, and then required unless a cursor is given. |
-| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+| `intent` | string | — | `--intent` | Fresh. Recorded only in the query log; no effect on results. |
 
 All six are optional in the schema, which declares types only; the rules above
 are enforced by the call. The paging rules are the
@@ -3790,7 +4097,7 @@ value count, with the caller's usage on every page. The parameters are
 | `max_total` | integer | unbounded | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
 | `owner` | string | — | `--owner` | Fresh. Admin only, and then required unless a cursor is given. |
-| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+| `intent` | string | — | `--intent` | Fresh. Recorded only in the query log; no effect on results. |
 
 Response, byte-identical to `recall topic list --json` without its final
 newline (`usage` is the object [`recall_topic_usage`](#recall_topic_usage)
@@ -3834,7 +4141,7 @@ are those of `recall_topic_list`, and `owner` is refused; the semantics are
 | `max_total` | integer | unbounded | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
 | `owner` | string | — | `--owner` | Fresh. Not accepted: admin supplying it gets `owner: not accepted by this operation`. |
-| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+| `intent` | string | — | `--intent` | Fresh. Recorded only in the query log; no effect on results. |
 
 Response, byte-identical to `recall topic owners --json` without its final
 newline:
@@ -3877,7 +4184,7 @@ and serve does not cancel it when the request ends.
 | `max_total` | integer | `100` | `--max-total` | Fresh. |
 | `cursor` | string | — | `--cursor` | Continues a chain. Exclusive with every fresh parameter. |
 | `owner` | string | — | `--owner` | Fresh. Admin only, and then required unless a cursor is given. |
-| `intent` | string | — | `--intent` | Fresh. Accepted, no effect. |
+| `intent` | string | — | `--intent` | Fresh. Recorded only in the query log; no effect on results. |
 
 All eight are optional in the schema, which declares types only (`mode` has no
 enum, so a bad mode is the call's refusal, not a schema error); the rules above
@@ -3917,9 +4224,163 @@ schema get the texts in [Argument validation](#argument-validation). The tool
 description is the command's long help, and it too says that semantic and
 hybrid need a Topic embedding model.
 
+### `recall_topic_alias_add`
+
+Give one of the caller's Topics more keys. The semantics are those of
+[`recall topic alias-add`](#recall-topic-alias-add): any key of the Topic
+addresses it, aliases are equal keys, the outcomes and their 0-based positions,
+all-or-nothing, the [alias-add bound](#the-alias-add-bound) and the refusals in
+tier order. Alias add never creates a Topic. There is no identity parameter: the
+caller is declared through the `X-Recall-Principal` header (see
+[MCP tools](#mcp-tools)).
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic. |
+| `aliases` | array of strings | — | arguments after the key, then `--aliases-file` | At least one is required by the call. Each element is one alias. |
+| `owner` | string | — | `--owner` | Admin only, and then required. An admin alias add [counts against the target](#admin-writes). |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
+
+The schema is hand-written and declares types only, as for
+[`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
+conveniences and the per-call limit apply here, with `aliases` for `values`.
+
+Response: `{"found", "outcomes"}` as JSON, in `structuredContent` and as the text
+of one `TextContent`, byte-identical to `recall topic alias-add --json` without
+its final newline:
+
+```json
+{
+  "found": true,
+  "outcomes": [
+    "added",
+    "already_key"
+  ]
+}
+```
+
+Example arguments:
+
+```json
+{"key": "Example Person", "aliases": ["Example Alias", "example person"]}
+```
+
+A key that names no Topic gives `"found": false` and `"outcomes": []`. Refusals
+are tool errors with the bare catalogue text, as for `recall_topic_add`, for
+example `aliases[0]: already a key of another Topic; merge the two Topics
+instead`. Alias add is a Topic write: serve cancels it when the call's HTTP
+request ends, and the stdio bridge does not retry it (see
+[Staged alias adds](#staged-alias-adds)).
+
+The tool description is the command's long help: it states the parameters, the
+outcomes, the result, the input rules, the refusals in tier order, the
+staged-alias-add note, that Topics are private to their owner and readable by
+admin, and that Topics are unrelated to the `topic_summary` field.
+
+### `recall_topic_alias_remove`
+
+Remove keys from one of the caller's Topics. The semantics are those of
+[`recall topic alias-remove`](#recall-topic-alias-remove): the key that names the
+Topic may be among those removed, a key repeated in the call is removed at its
+first position and `not_a_key` after, the display key's promotion, the last key
+kept, the outcomes and their 0-based positions, all-or-nothing, and the refusals
+in tier order. There is no identity parameter.
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic. |
+| `aliases` | array of strings | — | arguments after the key, then `--aliases-file` | At least one is required by the call. Each element is one key to remove. |
+| `owner` | string | — | `--owner` | Admin only, and then required. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
+
+The schema and the input notes are those of `recall_topic_alias_add`.
+
+Response: `{"found", "outcomes"}` as JSON, in `structuredContent` and as the text
+of one `TextContent`, byte-identical to `recall topic alias-remove --json`
+without its final newline:
+
+```json
+{
+  "found": true,
+  "outcomes": [
+    "removed",
+    "not_a_key"
+  ]
+}
+```
+
+Example arguments:
+
+```json
+{"key": "Example Person", "aliases": ["Example Alias", "Unknown Key"]}
+```
+
+A key that names no Topic gives `"found": false` and `"outcomes": []`. Refusals
+are tool errors with the bare catalogue text, with no cap or bound text among
+them. Alias remove is a Topic write: serve cancels it when the call's HTTP
+request ends, and the stdio bridge does not retry it. The tool description
+states the parameters, the outcomes, the result, the input rules, the refusals
+in tier order, that an alias remove is all or nothing and one transaction and
+never makes the bot's other writes wait, that Topics are private to their owner
+and readable by admin, and that Topics are unrelated to the `topic_summary`
+field.
+
 Pagination for `recall_query`, `recall_poster_list`, `recall_poster_lookup`,
 `recall_poster_conversations`, `recall_conversation_members` and the four
 Topic reads is a `cursor` parameter on the tool itself, not a separate tool.
+
+### `recall_topic_merge`
+
+[Merge two Topics](#merging-topics) of the caller atomically, keeping the
+into-Topic's display key. The parameters and semantics are
+[`recall topic merge`](#recall-topic-merge)'s: the outcomes, counts, irreversible
+effect, [admin targeting](#admin-writes), key rules and refusals in tier order.
+Topics are unrelated to `topic_summary`. The caller is declared through the
+`X-Recall-Principal` header, never a tool argument.
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `into_key` | string | — | first argument | Required by the call, not the schema. Any key of the Topic that survives. |
+| `from_key` | string | — | second argument | Required by the call, not the schema. Any key of the Topic merged away. |
+| `owner` | string | — | `--owner` | Admin only, and then required. |
+| `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
+
+The schema declares types only, as for [`recall_topic_add`](#recall_topic_add):
+all four properties are optional in the schema, with no enum, length or format
+constraints, and unknown properties are rejected. Strings reach the call as
+submitted, without repairing invalid UTF-8 or surrogate escapes, with absence
+kept distinct from an explicit empty string.
+
+For the CLI example's initial Topics, arguments are:
+
+```json
+{"into_key":"Example Alias","from_key":"Example Nickname"}
+```
+
+An admin instead supplies `owner` as well, for example:
+
+```json
+{"into_key":"Example Alias","from_key":"Example Nickname","owner":"work:U0EXAMPLE01","intent":"combine these Topics"}
+```
+
+Response, as JSON in `structuredContent` and as the text of one `TextContent`,
+byte-identical to `recall topic merge --json` without its final newline:
+
+```json
+{"outcome":"merged","values_moved":1,"values_collapsed":1,"keys_moved":1}
+```
+
+`same_topic` and `not_found` are non-error tool results, with zero counts;
+`missing` appears only for `not_found`. The CLI section gives the outcome and
+missing words and the corresponding output lines. A refusal is a tool error
+with the bare [catalogue](#errors) text, without `recall: ` or a request id;
+tier-1 schema errors use [Argument validation](#argument-validation). No cap
+or size cap is checked; the bound is checked only for two different existing
+Topics. Merge is a Topic write: serve cancels it when the call's HTTP request
+ends, abandoning an unfinished stage, and the stdio bridge never retries it.
+
+The tool description is the command's long help, byte for byte, including the
+parameters, results, refusals, staging and privacy rules.
 
 ### Argument validation
 
@@ -3976,7 +4437,7 @@ the MCP boundary, before the handler runs. This holds for every tool:
   its value is never included. Absent, empty and `null` arguments are the
   empty object.
 - **Topic string arguments are decoded raw.** The Topic tools read their
-  strings (`values` elements included) from
+  strings (`values` and `aliases` elements included) from
   the argument bytes without repair: invalid UTF-8 and an
   unpaired surrogate escape reach validation as sent, and get the CLI's
   error for the same bytes (a malformed `owner` from admin is
@@ -4779,6 +5240,12 @@ message results, which is a chunk's summary. The commands are
 [`recall_topic_get`](#recall_topic_get), which read a Topic's values back;
 [`recall topic search`](#recall-topic-search) and
 [`recall_topic_search`](#recall_topic_search), which search the values by text;
+[`recall topic alias-add`](#recall-topic-alias-add) and
+[`recall_topic_alias_add`](#recall_topic_alias_add), which give a Topic more keys;
+[`recall topic alias-remove`](#recall-topic-alias-remove) and
+[`recall_topic_alias_remove`](#recall_topic_alias_remove), which take keys away;
+[`recall topic merge`](#recall-topic-merge) and
+[`recall_topic_merge`](#recall_topic_merge), which combine two Topics;
 [`recall topic list`](#recall-topic-list) and
 [`recall_topic_list`](#recall_topic_list), which list Topics;
 [`recall topic usage`](#recall-topic-usage) and
@@ -4801,7 +5268,8 @@ and acts on one owner's Topics at a time, and must name that owner with
 `owner` (`--owner` on the CLI). The parameter is admin only, and every
 other caller that supplies it is refused, whatever the value. Admin can
 read, modify and delete any owner's Topics (see
-[Privacy and limits](#privacy-and-limits)).
+[Privacy and limits](#privacy-and-limits)). The durable record of these
+calls follows [Topic query logging](#topic-query-logging).
 
 An admin read of a target (`get` and `list`) reads that owner's Topics as the
 owner would, and `list`'s `usage` describes the target, not admin. A target
@@ -4831,6 +5299,48 @@ scoped by owner, not by message visibility, so grants, denies, memberships,
 Open mode refuses every caller because it does not tell callers apart. A
 wrong admin secret is an unknown caller, refused like any other.
 
+### Topic query logging
+
+With the query log on, each Topic call that passes the caller-identity check
+writes one `query_log` row and one `topic_query_log` companion row on the CLI
+and MCP. Each page, including a cursor continuation, is a separate logged
+call. The companion identifies the operation (the tool name without
+`recall_`) and holds submitted keys and aliases; a fresh search also records
+its submitted text in `query_log`. Topic rows are exactly the rows with a
+companion. Message rows are unchanged and have no companion.
+
+Successes and refusals at tiers 4 to 9 are recorded, with the actual error
+text as `refusal_reason`. The [error catalogue](#errors) keeps submitted
+keys, aliases, values, owners, search text, cursors and declarations out of
+errors; an invalid search mode is the documented exception. Values, `owner`
+text, cursor text and the caller's declaration never enter a Topic log row.
+Topic calls write no `query_results` rows. Optional `intent` is trimmed and
+recorded only in the query log, with no effect on results; whitespace-only
+intent is SQL NULL.
+
+No query-log row is written when capture is off (`RECALL_QUERY_LOG=off`), at
+tiers 1 to 3, for a database failure (including one after classification),
+for admin under a deployment config error, or when invalid `topics.yaml` or
+an invalid query-log switch stops the CLI call. A CLI call never creates a
+database solely for logging. A successful add may log into the database it
+created for its own work; a refused call cannot log into a database that
+same call created. Tier-1 rejections instead follow the names-only
+[`invocation_log` evidence contract](../operator/setup.md#the-invocation-log--evidence-contract).
+A failed log write never changes the response.
+
+A per-call-limit refusal records `{}` for its key and alias parameters.
+There is an approved deviation from the submitted-alias logging rule: if
+alias input exceeds 1,048,576 bytes, **any otherwise-loggable refusal**
+records `{}`, including an earlier tier-4 or tier-5 refusal. Input counting
+and validation continue while excess bytes are discarded. Bounded memory
+takes precedence over retaining pathological input for logging; the real
+error text, tier and every limit stay intact. Within-bound aliases retain
+the usual logging rules, and this exception creates no additional rows.
+Embedding-bound refusals otherwise retain their parameters.
+
+See [setup §8](../operator/setup.md#8-query-log-recall_query_log) for columns,
+parameter presence and encoding, privacy implications and inspection.
+
 ### Errors
 
 A refused call reports one error, the earliest that applies. The tier 1 texts
@@ -4846,7 +5356,11 @@ answers every owner, and the declaration is never echoed.
 | 2 | `database unavailable` | An existing database cannot be opened or read |
 | 3 | `accepted caller identity required` | The caller is neither an accepted owner nor admin, for every cause: nothing declared, an unknown poster, a wrong secret, open mode, a config problem |
 | 4 | `admin caller required` | A non-admin supplied `owner`; a non-admin called `owners`; a bot presented an [admin's cursor](#cursor-binding) |
-| 4 | `owner required: name the bot whose Topics this admin call acts on` | Admin supplied no `owner` and no cursor to `get`, `list` or `search` |
+| 4 | `owner required: name the bot whose Topics this admin call acts on` | Admin supplied no `owner` to a write or `usage`, or neither `owner` nor a cursor to `get`, `list` or `search` |
+| 5 | `into_key: required` | Merge supplied no `into_key` |
+| 5 | `into_key: empty after trimming whitespace`; `into_key: not valid UTF-8`; `into_key: contains a control or format character` | Merge's `into_key`, in check order |
+| 5 | `from_key: required` | Merge supplied no `from_key` |
+| 5 | `from_key: empty after trimming whitespace`; `from_key: not valid UTF-8`; `from_key: contains a control or format character` | Merge's `from_key`, in check order, after every `into_key` check |
 | 5 | `cursor is exclusive with fresh-query parameters; remove: <names>` | A Topic read supplied a cursor beside a fresh parameter; the first tier 5 check, [by MCP name](#cursor-exclusivity) |
 | 5 | `cursor: not valid for this call; re-issue the call without a cursor` | Every [unusable Topic cursor](#malformed-or-version-mismatched-cursor) |
 | 5 | `text: required; use recall topic get or recall_topic_get to retrieve a Topic in full` | A fresh `search` supplied no `text`, or one that is empty or only whitespace |
@@ -4858,17 +5372,20 @@ answers every owner, and the declaration is never echoed.
 | 5 | `owner: not a well-formed caller identity` | Admin's `owner` is not a poster ID, the empty value and the admin secret included |
 | 5 | `owner: not accepted by this operation` | Admin supplied `owner` to `owners` |
 | 6 | `embedding backend unavailable` | A `search` whose mode is `semantic` or `hybrid`, after every tier 5 check and before any read, while no Topic embedding model is recorded; `lexical` search is never refused by it |
+| 7 | `from_key: <size> bytes with the merged keys exceeds the 8000-byte embedding bound` | Two different existing Topics fail [the merge bound](#the-merge-bound), after every tier 5 check |
 
 The tier 5 key and value texts, the tier 7 limit and bound texts and the tier 9
 cap texts of an add are in the
 [`recall topic add` refusals](#recall-topic-add); those of a remove and a delete
 are in [`recall topic remove`](#recall-topic-remove) and
-[`recall topic delete`](#recall-topic-delete), and hold no cap or bound text. A fresh read checks, in
+[`recall topic delete`](#recall-topic-delete), and hold no cap or bound text. The alias texts (`aliases: none given`, the `aliases[<i>]` and `aliases:` limit, bound and last-key texts, and the tier 8 key conflict) are in the [`recall topic alias-add`](#recall-topic-alias-add) and [`recall topic alias-remove`](#recall-topic-alias-remove) refusals. A fresh read checks, in
 documented order, `text` (`search`), `key` (`get` and `search`, whose key texts
 are the three after `key: required`), `mode` (`search`), `k`, `max_total` and
 `owner`. A `k` or
 `max_total` beyond the signed 64-bit range is a tier 1 error with each
 surface's own text (see [Defaults and limits](#defaults-and-limits)).
+Merge checks `into_key`, `from_key` and admin's `owner` in that order, then
+only its tier-7 bound; it has no tier 6, 8 or 9 refusal.
 
 `accepted caller identity required` mentions neither admin nor any owner and
 is byte-identical for every cause. Topic calls never use the message
@@ -4887,14 +5404,14 @@ same state; they differ in when a change is seen.
 
 ### Data model
 
-An owner holds Topics. A Topic has keys (an add creates a Topic with its
-display key as its only key) and an ordered list of values, in the order they were added. Within a Topic,
+An owner holds Topics. A Topic has one or more keys (an add creates a Topic with its
+display key as its only key; [alias add](#recall-topic-alias-add) gives it more) and an ordered list of values, in the order they were added. Within a Topic,
 byte-identical values are one value; the same bytes in two Topics are two
 values. Values are kept until removed and are never expired or evicted. Two
 callers that share one identity share its Topics and its caps, and one bot on
 two connector instances is two owners (see [Owners](#owners)).
 
-### Keys and the display key
+### Keys and aliases
 
 A key names a Topic. recall trims Unicode whitespace from both ends of a key
 and matches keys by their NFC form with full case folding, so `Example Person`,
@@ -4916,6 +5433,35 @@ of its written form. A Topic's key size is its keys' bytes plus one for each key
 after the first, which counts toward [the embedding bound](#the-embedding-bound);
 storage usage counts each key's bytes once, with the value bytes.
 
+**Aliases.** A Topic can have several keys, and they are equal: any key
+addresses the Topic in `add`, `remove`, `delete`, `get`, `search` within a Topic,
+alias add and alias remove, matched by the folding above, so aliases are
+case-insensitive. [`recall topic alias-add`](#recall-topic-alias-add) gives a
+Topic more keys and [`recall topic alias-remove`](#recall-topic-alias-remove)
+takes them away. The rules:
+
+- **Order and display key.** Keys are in the order they joined: the key of the
+  creating add, then each alias in call order, kept as written. An alias in other
+  casing of a key the Topic has is not added again, and never changes a written
+  form. Removing the display key makes the oldest remaining key the display key.
+  `get` and `list` show the display key and the other keys as aliases.
+- **Another Topic's key.** An alias that is already a key of another of the
+  owner's Topics, in any casing, is refused with
+  `aliases[<i>]: already a key of another Topic; merge the two Topics instead`.
+  Two bots can hold the same key on unrelated Topics, because another owner's
+  keys never conflict.
+- **The last key.** A Topic's last key cannot be removed: the call is refused
+  with `aliases: removing every key of the Topic is not allowed; delete the Topic
+  instead`.
+- **Removed keys** stop addressing the Topic at once and are free for any Topic
+  of the owner, and lexical search stops matching them (see
+  [Search modes](#search-modes)).
+- **Caps.** Alias bytes count toward storage usage, each key once with no
+  separator, and leave it at once on removal. A new alias is subject to
+  `max_key_bytes` and `max_storage_bytes` and to
+  [the alias-add bound](#the-alias-add-bound); alias remove is subject to
+  neither cap nor the bound.
+
 ### Values
 
 A value is exact text: kept byte for byte, never trimmed, normalized or
@@ -4929,11 +5475,14 @@ in [Topic input](#topic-input).
 
 Values for `recall topic add` and `recall topic remove` come from their
 arguments after the key, then from
-`--values-file <path>`, where `-` means standard input. The two are combined in
+`--values-file <path>`, where `-` means standard input. The aliases of
+`recall topic alias-add` and `recall topic alias-remove` come the same way, from
+`--aliases-file <path>`, and every rule below holds for them with `aliases` in
+the place of `values`. The two are combined in
 that order and numbered from 0. Pass a few values as arguments; pass large
 input through a file or standard input. The same rules serve every Topic
 command that takes values from a file; the unreadable-file text of
-`recall topic remove` names `topic remove:` instead of `topic add:`.
+`recall topic remove` names `topic remove:` instead of `topic add:`, and those of the alias commands name `topic alias-add:` or `topic alias-remove:` and `--aliases-file`.
 
 Items in a file or on standard input are separated by U+0000, and bytes are
 taken exactly:
@@ -4959,7 +5508,8 @@ trailing newline. A value that begins with `-` goes after `--`:
 recall --principal work:U0EXAMPLE01 topic add "Example Person" -- "-5 degrees"
 ```
 
-The per-call limit is 1,048,576 bytes of value text, every item counted as
+The per-call limit is 1,048,576 bytes of value text (alias text for the alias
+commands), every item counted as
 received, duplicates included. A call over it is refused with its true total in
 `values: <n> bytes in this call exceeds the 1048576-byte per-call limit`, and an
 item that is empty or invalid is still reported at its position first, because
@@ -4981,7 +5531,7 @@ value, the Topic cap against a Topic it creates, the value and storage caps
 against the new values (and a created key's bytes). So an add made only of
 values already in the Topic succeeds even over a cap that was lowered, and a
 value stored under an earlier, larger cap reports `already_present` rather than
-being refused. Lowering a cap deletes nothing. At a cap nothing is written or
+being refused. Lowering a cap deletes nothing. At a cap no Topic data is added or
 evicted: the add is refused, and works again once there is room. The Topic
 cap's refusal suggests deleting or merging Topics.
 
@@ -5002,9 +5552,48 @@ refused within every cap. For example, a Topic with a 4,000-byte key, under
 `max_value_bytes: 7000`: a 4,500-byte value passes the value cap and is refused
 as `values[<i>]: 8564 bytes with the Topic's keys exceeds the 8000-byte
 embedding bound` (4,500 + 4,000 + 64), while a 3,000-byte value is accepted.
-Nothing is written by a refused call. For a Topic the add creates, the key size
+A refused call changes no Topic data. For a Topic the add creates, the key size
 is the new key's bytes. The operator-side explanation is in
 [the embedding bound](../operator/setup.md#the-embedding-bound).
+
+### The alias-add bound
+
+Keys count toward the bound, so an alias add can break it for values the Topic
+already holds. An alias add is refused when
+
+```
+the Topic's largest live value + the key size it would have after the call + 64 > 8000
+```
+
+where the key size after the call is the Topic's keys' bytes plus the new
+aliases' bytes plus one for each key after the first. It is checked once, only
+when at least one alias is new, so every value stays storable together with every
+key, and it can refuse within every cap. For example, with the default caps, a
+Topic whose largest value is 4,096 bytes can hold 3,840 bytes of key size. Fifteen
+keys of 255 bytes are 3,825 bytes plus 14 separators, 3,839; a sixteenth 255-byte
+alias would make the key size 4,095 and is refused as
+`aliases: 8255 bytes with the Topic's keys exceeds the 8000-byte embedding bound`
+(4,096 + 4,095 + 64). A new alias over `max_key_bytes` is refused first, by its
+position, and an alias that is already a key of another Topic is left out of both
+checks, so the call reports the conflict. Alias remove never fails the bound. The
+operator-side explanation, with the same arithmetic, is in
+[the embedding bound](../operator/setup.md#the-embedding-bound).
+
+### The merge bound
+
+For two different existing Topics, the merge bound refuses the call when:
+
+```
+the largest live value of either Topic + the merged key size + 64 > 8000
+```
+
+The merged key size is both Topics' key bytes plus one per key after the first.
+No cap or size cap is checked. For example, a 4,096-byte largest value and
+3,900 bytes of keys across sixteen keys give 4,096 + 3,900 + 15 + 64 = 8,075,
+so merge is refused; reducing the key bytes to 3,825 gives exactly 8,000 and
+is accepted, including over lowered caps. The [catalogue](#errors) gives the
+one bound text. `same_topic` and `not_found` never check the bound. Operator
+context is in [setup.md](../operator/setup.md#the-embedding-bound).
 
 ### Admin writes
 
@@ -5014,8 +5603,31 @@ that is well formed but mistyped is not refused: the add creates its first Topic
 under that identity, which a bot of that identity would own, so check the poster
 ID before adding. Admin can delete the Topics a mistyped target created, one at
 a time, with [`recall topic delete`](#recall-topic-delete) and `--owner`.
-Admin's remove and delete name the target the same way and have the owner's own
-results and errors.
+Admin's remove, delete, alias add, alias remove and merge name the target the same way
+and have the owner's own results and errors; an admin alias add counts against
+the target's caps.
+
+### Merging Topics
+
+[`recall topic merge`](#recall-topic-merge) and
+[`recall_topic_merge`](#recall_topic_merge) fold the from-Topic into the
+into-Topic; either may be named by any of its keys. The into-Topic's values
+keep their positions, and the from-Topic's other values follow in their order.
+A byte-identical value collapses into the into-Topic's copy, and its value
+count and bytes leave usage at once. The from-Topic's keys follow the
+into-Topic's keys in order as aliases; the display key stays. The from-Topic
+no longer exists, so the Topic count drops by one and a new Topic can be
+created at once. All its keys now address the survivor.
+
+The command and tool sections define the result shape and counts:
+`same_topic` and `not_found` change nothing. Merge checks no cap or size cap,
+so it works over lowered caps; only [the merge bound](#the-merge-bound) can
+refuse two different existing Topics (operator context:
+[setup.md](../operator/setup.md#the-embedding-bound)). A merge cannot be undone.
+The result is the same whatever the Topics' sizes, and every read reflects it
+when the call returns. Lexical search matches the merged keys at once, and
+message search is unaffected. [Admin](#admin-writes) merges a named owner's
+Topics with identical checks and results.
 
 ### Removing values and deleting Topics
 
@@ -5080,6 +5692,32 @@ nothing visible:
 Waiting is per bot. How the waiting is built and bounded is in
 [setup.md](../operator/setup.md#how-topic-writes-are-bounded).
 
+### Staged alias adds
+
+An alias add naming more than 1,000 distinct keys (compared folded) is staged
+like a [large add](#large-adds): it makes the bot's other Topic writes wait for
+it, with no time limit, while reads never wait and other bots' writes never wait.
+A waiting write is not refused: it runs when the alias add finishes and answers
+as it would have without the wait. An alias add of 1,000 distinct keys or fewer
+is staged only when its checks would read more than one transaction may (rare),
+and otherwise makes no write wait. A staged alias add returns the results,
+positions and errors, in the same order, that the same call would as a single
+transaction. None of its new keys is visible until it finishes, and one that is
+interrupted leaves every key as it was, with the cancelling and holding rules of
+[large adds](#large-adds). Alias remove is never staged.
+
+### Staged merges
+
+A merge of a from-Topic holding more than 1,000 live values is staged like a
+[large add](#large-adds): the bot's other Topic writes wait until it finishes,
+with no time limit, while reads never wait and other bots' writes never wait.
+A write behind several staged writes waits for all of them, as in the timing
+example there; the cancellation and killed-process rules apply to merge too.
+Merges at or below 1,000 source values can also stage when their
+checks would exceed a transaction's read bounds. Staged and single-transaction
+merges have the same results and refusals; neither Topic changes in any read
+until the merge finishes.
+
 ### Search modes
 
 [`recall topic search`](#recall-topic-search) and
@@ -5092,11 +5730,13 @@ embedding model is recorded: `semantic` and `hybrid` are refused with
 
 **What a lexical query matches.** The query is split on whitespace into words.
 A value matches when every word appears in the value or in the keys of the Topic
-that holds it, so a query that names only a Topic's key returns all of that
-Topic's values. Matching ignores case and accents, with no full case folding, so
+that holds it, so a query that names only a Topic's key, an alias included,
+returns all of that Topic's values. A new alias is matched the moment its alias
+add returns, and a removed key stops matching the moment its alias remove
+returns. Message search is unchanged by alias changes. Matching ignores case and accents, with no full case folding, so
 `person` finds `Persón`. Key matching is different: it folds case fully and keeps
 accents, so `Example Persón` is another key (see
-[Keys and the display key](#keys-and-the-display-key)). A word made only of
+[Keys and aliases](#keys-and-aliases)). A word made only of
 punctuation or emoji is ignored, and a query made only of such words matches
 nothing: an empty page, not an error. A value is searchable as soon as its add
 returns.
@@ -5126,10 +5766,17 @@ defaults, cursor, binding and exclusivity rules are there. What a chain
 guarantees:
 
 - **`list`:** every Topic present for the whole chain is returned exactly
-  once, in folded display key order.
+  once, in folded display key order; a Topic whose display key changes
+  during the chain (its display key removed, so the next key takes over), or
+  that takes part in a merge mid-chain, may be skipped or repeated.
 - **`get`:** the chain follows its Topic, and every value present for the
   whole chain is returned exactly once, in the order the values were added.
-  The display key and aliases are read again on every page.
+  The display key and aliases are read again on every page, and the chain
+  follows its Topic after its starting key is removed or later names another
+  Topic.
+  A chain whose Topic receives a merge continues: values moved in during the
+  chain may or may not appear, and every value present for the whole chain
+  appears once.
 - **`owners`:** owners come in identity order, bytewise.
 - **`search`:** results come in the [order of a search](#search-modes). Every
   page re-runs the search with the chain's frozen parameters and resumes after
@@ -5141,17 +5788,21 @@ guarantees:
   the publish shows them, wherever the chain's position allows.
 - **Staged removes:** a staged remove's values stay in every read until it
   publishes, then leave every read at once; a read never waits for it.
+- **Staged merges:** both Topics stay as they were in every read until the
+  merge finishes, then every read reflects the merge; a read never waits for it.
 
 Each page is read from one snapshot of the database. A Topic or value added
 during a chain appears if it sorts after the chain's position (a value's
 position for `get`, the folded display key for `list`, the identity for
 `owners`) and is otherwise not shown to that chain.
 
-Removes and deletes during a chain:
+Removes, deletes and merges during a chain:
 
 - A value [removed](#removing-values-and-deleting-topics) during a `get` chain
   is not shown on a page read after the remove.
 - A `get` chain whose Topic is deleted reports not found on its next page.
+- A `get` chain whose Topic is merged away as the from-Topic reports not found
+  on its next page, even though its starting key now names the survivor.
 - A `list` chain keeps its place when a Topic is deleted and re-created under
   the same folded display key: the new Topic is listed in the old one's place,
   with the display key of its first add.
@@ -5182,6 +5833,9 @@ one that issued the page. [Browse total_matching](#browse-total_matching),
 [half_life_days validation](#half_life_days-validation) and
 [Chunk-vs-constituent deduplication](#chunk-vs-constituent-deduplication)
 apply to queries only.
+
+The effects of merging a Topic during a `get` or `list` chain are in
+[Topic pagination](#topic-pagination).
 
 ### Pagination unit
 

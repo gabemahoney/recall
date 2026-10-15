@@ -1285,7 +1285,7 @@ they take no decision and read through the unrestricted zero value:
 - `store.ChunksByIDs`, `store.ChunksForItems` and `store.ItemsByIDs`,
   whose only callers are tests (the query path uses
   `ChunksByIDsWithin` and the two restricted snapshot readers);
-- the write-only `query_log` and `invocation_log` tables, which no
+- the write-only `query_log`, `topic_query_log` and `invocation_log` tables, which no
   read path returns;
 - poster-filter resolution (`ResolvePosterFilter` → `store.GetPoster`,
   then `store.LookupNamesExact`), which runs after the caller gate on a
@@ -1307,11 +1307,14 @@ they take no decision and read through the unrestricted zero value:
   `ClassifyTopicCallerStateDir`, through `store.GetPoster` or
   `store.WithReadOnlyRecords`) and the Topic usage read (`TopicUsage` /
   `TopicUsageStateDir` → `store.Store.TopicUsage` /
-  `store.ReadTopicUsage`) and the Topic writes (`TopicAdd`, `TopicRemove`
-  and `TopicDelete`, each with its `...StateDir` form) and the Topic reads
+  `store.ReadTopicUsage`) and the Topic writes (`TopicAdd`, `TopicRemove`,
+  `TopicDelete`, `TopicAliasAdd`, `TopicAliasRemove` and `TopicMerge`, each with its
+  `...StateDir` form) and the Topic reads
   (`TopicGet`, `TopicList`, `TopicOwners` and `TopicSearch`, each with its
-  `...StateDir` form), which touch only poster records and Topic tables,
-  never messages. Topic search runs its own lexical read over the owner's
+  `...StateDir` form), whose own work touches only poster records and Topic
+  tables, never messages. Their shared logging step writes `query_log` and
+  `topic_query_log` after the outcome ([topics.md §24](topics.md#24-query-logging)).
+  Topic search runs its own lexical read over the owner's
   Topic indexes, not the message lexical path, so none of this document's
   lexical-path rules apply to it. Topics are scoped by owner, not by message
   visibility, and Topic calls never pass this gate

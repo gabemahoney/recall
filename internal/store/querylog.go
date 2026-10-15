@@ -3,8 +3,12 @@ package store
 // Query-log write API (SR-1.1, SR-3.3, SR-3.5). Migration 005 lays down
 // query_log (one row per executed query or fresh-query refusal) and
 // query_results (one row per delivered envelope). This file is the sole
-// production write path for both tables; QueryPage (Epic 3) is its one
-// caller. The read side lives elsewhere.
+// production write path for these tables. QueryPage writes message rows,
+// unchanged and without a companion; core's Topic logging step writes Topic
+// rows with nullable fields and NULL filters_json and half_life_days. Each
+// Topic row and its topic_query_log companion share one transaction, with
+// no query_results rows. Topic capture never stores values, owner text,
+// cursor text or the caller's declaration. The read side lives elsewhere.
 //
 // # Caller-supplied time and counts
 //
@@ -17,11 +21,12 @@ package store
 //
 // # Atomicity (SR-3.5)
 //
-// Each operation runs in ONE transaction via BeginTx with a deferred
+// Each write runs in ONE transaction via BeginTx with a deferred
 // rollback. A failure before commit leaves neither the query_log row nor
 // any query_results rows on disk — no half-written record is possible.
-// Both operations tolerate zero result rows (a refusal carries none per
-// SR-3.2).
+// Both message operations tolerate zero result rows (a refusal carries none
+// per SR-3.2). A Topic write instead pairs its log row with its companion
+// row, and a failure before commit leaves neither row on disk.
 //
 // # Failure isolation (SR-3.4)
 //
@@ -202,4 +207,55 @@ func boolToInt(b bool) int64 {
 		return 1
 	}
 	return 0
+}
+
+// TopicQueryLogRecord is a Topic query_log row and its companion. Absent
+// fields are SQL NULL; filters_json and half_life_days are always NULL.
+// TopicParamsJSON is text, never a byte slice (which SQLite stores as BLOB).
+type TopicQueryLogRecord struct {
+	RequestID       string
+	Timestamp       int64
+	Surface         string
+	Text            sql.NullString
+	Intent          sql.NullString
+	Mode            sql.NullString
+	K               sql.NullInt64
+	Refused         bool
+	RefusalReason   sql.NullString
+	LatencyMS       int64
+	ResultCount     sql.NullInt64
+	HasMore         sql.NullBool
+	Operation       string
+	TopicParamsJSON string
+}
+
+// InsertTopicQueryLog atomically inserts a Topic row and its companion,
+// outside any Topic transaction. Errors name the step, never a bound value.
+func (s *Store) InsertTopicQueryLog(ctx context.Context, rec TopicQueryLogRecord) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store.InsertTopicQueryLog: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `INSERT INTO query_log (
+ request_id, timestamp, surface, text, intent, mode, k, refused,
+ refusal_reason, latency_ms, result_count, has_more
+ ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.RequestID, rec.Timestamp, rec.Surface, rec.Text, rec.Intent, rec.Mode, rec.K,
+		boolToInt(rec.Refused), rec.RefusalReason, rec.LatencyMS, rec.ResultCount, rec.HasMore)
+	if err != nil {
+		return fmt.Errorf("store.InsertTopicQueryLog: insert log: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("store.InsertTopicQueryLog: log id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO topic_query_log
+ (query_log_id, operation, topic_params_json) VALUES (?, ?, ?)`, id, rec.Operation, rec.TopicParamsJSON); err != nil {
+		return fmt.Errorf("store.InsertTopicQueryLog: insert companion: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store.InsertTopicQueryLog: commit: %w", err)
+	}
+	return nil
 }

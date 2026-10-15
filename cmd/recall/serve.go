@@ -949,7 +949,8 @@ func buildConversationMembersClosure(rt *serve.Runtime) func(ctx context.Context
 // secret it loaded (the caller is classified against that start-time
 // deployment, so a config edit reaches it only at the next start), the
 // topics.yaml snapshot loaded at start, and the database probe of the
-// availability probes. They never attach core.WithAvailability, the
+// availability probes, plus the resolved query-log switch, diagnostics writer
+// and MCP label for shared core logging. They never attach core.WithAvailability, the
 // ingest gate or the embedder gate (a TopicOption cannot carry them), so
 // a model upgrade, an upgrade-in-progress status, a down chunker, a
 // missing ingest source and connector health never refuse a Topic call:
@@ -957,12 +958,10 @@ func buildConversationMembersClosure(rt *serve.Runtime) func(ctx context.Context
 // no other probe or gate is consulted. Later Topic operations add their
 // closures beside this one (buildTopicAddClosure and the read closures
 // follow).
-func buildTopicUsageClosure(rt *serve.Runtime) mcp.TopicUsageFunc {
+func buildTopicUsageClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicUsageFunc {
 	return func(ctx context.Context, req core.TopicRequest) (core.TopicUsageResult, error) {
 		return core.TopicUsage(ctx, rt.Store, req,
-			core.WithTopicDeployment(rt.Deployment),
-			core.WithTopicsConfig(rt.TopicsConfig),
-			core.WithTopicDatabaseProbe(rt.TopicDatabaseProbe))
+			topicOptions(rt, diag, queryLoggingEnabled)...)
 	}
 }
 
@@ -974,12 +973,10 @@ func buildTopicUsageClosure(rt *serve.Runtime) mcp.TopicUsageFunc {
 // down and with a model upgrade recorded. The request's context reaches
 // core unchanged, so a cancelled call or a closed session reaches a staged
 // add's flow.
-func buildTopicAddClosure(rt *serve.Runtime) mcp.TopicAddFunc {
+func buildTopicAddClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicAddFunc {
 	return func(ctx context.Context, req core.TopicAddRequest) (core.TopicAddResult, error) {
 		return core.TopicAdd(ctx, rt.Store, req,
-			core.WithTopicDeployment(rt.Deployment),
-			core.WithTopicsConfig(rt.TopicsConfig),
-			core.WithTopicDatabaseProbe(rt.TopicDatabaseProbe))
+			topicOptions(rt, diag, queryLoggingEnabled)...)
 	}
 }
 
@@ -990,15 +987,45 @@ func buildTopicAddClosure(rt *serve.Runtime) mcp.TopicAddFunc {
 // and only the database probe; no availability, ingest or embedder gate. The
 // request's context reaches core unchanged, so a client that goes away during
 // a staged remove abandons its stage.
-func buildTopicRemoveClosure(rt *serve.Runtime) mcp.TopicRemoveFunc {
+func buildTopicRemoveClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicRemoveFunc {
 	return func(ctx context.Context, req core.TopicRemoveRequest) (core.TopicRemoveResult, error) {
-		return core.TopicRemove(ctx, rt.Store, req, topicReadOptions(rt)...)
+		return core.TopicRemove(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
 	}
 }
 
-func buildTopicDeleteClosure(rt *serve.Runtime) mcp.TopicDeleteFunc {
+// buildTopicAliasAddClosure and buildTopicAliasRemoveClosure bind the Runtime
+// into the core.TopicAliasAdd and core.TopicAliasRemove closures
+// recall_topic_alias_add and recall_topic_alias_remove consume, on the same
+// footing as buildTopicRemoveClosure: the runtime's store, the start-time
+// deployment and topics.yaml snapshot, and only the database probe; no
+// availability, ingest or embedder gate. The request's context reaches core
+// unchanged, so a client that goes away during a staged alias add abandons its
+// stage.
+func buildTopicAliasAddClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicAliasAddFunc {
+	return func(ctx context.Context, req core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+		return core.TopicAliasAdd(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
+	}
+}
+
+func buildTopicAliasRemoveClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicAliasRemoveFunc {
+	return func(ctx context.Context, req core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+		return core.TopicAliasRemove(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
+	}
+}
+
+// buildTopicMergeClosure passes the request context through to core so a
+// cancelled call, ended session or dropped HTTP request abandons its stage.
+// Like the other Topic closures, it attaches only Topic configuration,
+// deployment and the database probe, with no message or embedding gate.
+func buildTopicMergeClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicMergeFunc {
+	return func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error) {
+		return core.TopicMerge(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
+	}
+}
+
+func buildTopicDeleteClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicDeleteFunc {
 	return func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
-		return core.TopicDelete(ctx, rt.Store, req, topicReadOptions(rt)...)
+		return core.TopicDelete(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
 	}
 }
 
@@ -1011,36 +1038,40 @@ func buildTopicDeleteClosure(rt *serve.Runtime) mcp.TopicDeleteFunc {
 // no ingest gate and no embedder gate; cursors are core's, and serve holds no
 // state for them. Search resolves no embedder here: tier 6 (the embedding-backend
 // refusal for semantic and hybrid) is core's.
-func buildTopicGetClosure(rt *serve.Runtime) mcp.TopicGetFunc {
+func buildTopicGetClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicGetFunc {
 	return func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
-		return core.TopicGet(ctx, rt.Store, req, topicReadOptions(rt)...)
+		return core.TopicGet(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
 	}
 }
 
-func buildTopicListClosure(rt *serve.Runtime) mcp.TopicListFunc {
+func buildTopicListClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicListFunc {
 	return func(ctx context.Context, req core.TopicListRequest) (core.TopicListResult, error) {
-		return core.TopicList(ctx, rt.Store, req, topicReadOptions(rt)...)
+		return core.TopicList(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
 	}
 }
 
-func buildTopicSearchClosure(rt *serve.Runtime) mcp.TopicSearchFunc {
+func buildTopicSearchClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicSearchFunc {
 	return func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error) {
-		return core.TopicSearch(ctx, rt.Store, req, topicReadOptions(rt)...)
+		return core.TopicSearch(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
 	}
 }
 
-func buildTopicOwnersClosure(rt *serve.Runtime) mcp.TopicOwnersFunc {
+func buildTopicOwnersClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicOwnersFunc {
 	return func(ctx context.Context, req core.TopicOwnersRequest) (core.TopicOwnersResult, error) {
-		return core.TopicOwners(ctx, rt.Store, req, topicReadOptions(rt)...)
+		return core.TopicOwners(ctx, rt.Store, req, topicOptions(rt, diag, queryLoggingEnabled)...)
 	}
 }
 
-// topicReadOptions are the options every Topic read closure attaches.
-func topicReadOptions(rt *serve.Runtime) []core.TopicOption {
+// topicOptions are the runtime and logging options every Topic closure
+// attaches; core owns every capture decision.
+func topicOptions(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) []core.TopicOption {
 	return []core.TopicOption{
 		core.WithTopicDeployment(rt.Deployment),
 		core.WithTopicsConfig(rt.TopicsConfig),
 		core.WithTopicDatabaseProbe(rt.TopicDatabaseProbe),
+		core.WithTopicQueryLogging(queryLoggingEnabled),
+		core.WithTopicQueryLogDiagnostics(diag),
+		core.WithTopicSurface(core.SurfaceMCP),
 	}
 }
 
@@ -1065,14 +1096,17 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		PosterLookup:        buildPosterLookupClosure(rt),
 		PosterConversations: buildPosterConversationsClosure(rt),
 		ConversationMembers: buildConversationMembersClosure(rt),
-		TopicUsage:          buildTopicUsageClosure(rt),
-		TopicAdd:            buildTopicAddClosure(rt),
-		TopicRemove:         buildTopicRemoveClosure(rt),
-		TopicDelete:         buildTopicDeleteClosure(rt),
-		TopicGet:            buildTopicGetClosure(rt),
-		TopicList:           buildTopicListClosure(rt),
-		TopicOwners:         buildTopicOwnersClosure(rt),
-		TopicSearch:         buildTopicSearchClosure(rt),
+		TopicUsage:          buildTopicUsageClosure(rt, diag, queryLoggingEnabled),
+		TopicAdd:            buildTopicAddClosure(rt, diag, queryLoggingEnabled),
+		TopicRemove:         buildTopicRemoveClosure(rt, diag, queryLoggingEnabled),
+		TopicDelete:         buildTopicDeleteClosure(rt, diag, queryLoggingEnabled),
+		TopicGet:            buildTopicGetClosure(rt, diag, queryLoggingEnabled),
+		TopicList:           buildTopicListClosure(rt, diag, queryLoggingEnabled),
+		TopicOwners:         buildTopicOwnersClosure(rt, diag, queryLoggingEnabled),
+		TopicSearch:         buildTopicSearchClosure(rt, diag, queryLoggingEnabled),
+		TopicAliasAdd:       buildTopicAliasAddClosure(rt, diag, queryLoggingEnabled),
+		TopicAliasRemove:    buildTopicAliasRemoveClosure(rt, diag, queryLoggingEnabled),
+		TopicMerge:          buildTopicMergeClosure(rt, diag, queryLoggingEnabled),
 		RecordRejection:     recordRejection,
 		Diagnostics:         diag,
 	}

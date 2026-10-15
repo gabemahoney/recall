@@ -1173,6 +1173,15 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		TopicSearch: func(context.Context, core.TopicSearchRequest) (core.TopicSearchResult, error) {
 			return core.TopicSearchResult{}, nil
 		},
+		TopicAliasAdd: func(context.Context, core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+			return core.TopicAliasAddResult{}, nil
+		},
+		TopicAliasRemove: func(context.Context, core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+			return core.TopicAliasRemoveResult{}, nil
+		},
+		TopicMerge: func(context.Context, core.TopicMergeRequest) (core.TopicMergeResult, error) {
+			return core.TopicMergeResult{}, nil
+		},
 	}
 	session, closeFn, err := mcp.NewInProcess(ctx, deps)
 	if err != nil {

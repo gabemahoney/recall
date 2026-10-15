@@ -24,8 +24,8 @@
 //     respawn loop's log is in the control directory. Only files with
 //     those names are opened, so a log_dir shared with other programs
 //     is never read beyond recall's own files.
-//   - The query_log, query_results and invocation_log tables of the
-//     state directory's database, opened read-only through core.
+//   - The query_log, query_results, topic_query_log and invocation_log
+//     tables of the state directory's database, opened read-only through core.
 //   - Status output on the CLI and over MCP, undeclared and as admin,
 //     produced by the caller (Options.Status).
 //   - The arguments and environment of the respawn loop, the supervisor
@@ -69,6 +69,7 @@ const (
 
 	LocationQueryLog      = Location(core.LogTableQueryLog)
 	LocationQueryResults  = Location(core.LogTableQueryResults)
+	LocationTopicQueryLog = Location(core.LogTableTopicQueryLog)
 	LocationInvocationLog = Location(core.LogTableInvocationLog)
 
 	LocationCLIStatus      = Location("CLI status, undeclared")
@@ -93,7 +94,7 @@ const (
 func Locations() []Location {
 	return []Location{
 		LocationSupervisorLog, LocationServeLog, LocationEmbedderLog, LocationChunkerLog, LocationLoopLog,
-		LocationQueryLog, LocationQueryResults, LocationInvocationLog,
+		LocationQueryLog, LocationQueryResults, LocationTopicQueryLog, LocationInvocationLog,
 		LocationCLIStatus, LocationCLIStatusAdmin, LocationMCPStatus, LocationMCPStatusAdmin,
 		LocationLoopArgs, LocationLoopEnv,
 		LocationSupervisorArgs, LocationSupervisorEnv,

@@ -28,7 +28,7 @@ package main
 //
 // Read-only effects. Over an existing database, and over a state directory
 // with no database at all, a tier-3 refusal, a tier-4 refusal and a
-// successful call each leave the directory byte-identical, the enforcement
+// successful call, with query logging off, each leave the directory byte-identical, the enforcement
 // latch unset and no database created.
 //
 // Not here: the loader's rules (internal/config), that no other command
@@ -198,7 +198,9 @@ func TestTopicOrder_EditBetweenCallsChangesLimits(t *testing.T) {
 // enforcement latch unset and no database created, over an existing
 // database and over none.
 func TestTopicOrder_ReadOnlyEffects(t *testing.T) {
+	// Isolate the operation and deployment resolution from optional log writes.
 	topicSecretsTT(t)
+	t.Setenv(config.QueryLogEnvVar, "off")
 	tpl := prepareTopicStateTT(t, deployEnforcedTT)
 	owner := testkit.TopicFlag(testkit.TopicParamOwner)
 	other := testkit.TopicUsageBotTwo.Owner

@@ -14,13 +14,14 @@ package main
 // supervisor.yaml is a testkit fixture whose serve.mcp_port is a test
 // serve's port or a closed one; the control directory is a test-owned
 // XDG_STATE_HOME. Every secret is generated at run time and reaches a
-// process only through its environment or the MCP request body of a
-// test serve, never an argument. Every run's stdout and stderr are
+// declaration only through its environment or the MCP request body of a
+// test serve. The pasted-key/alias regression intentionally submits a
+// secret as Topic input through the CLI. Every run's stdout and stderr are
 // checked with testkit.AssertNoSecrets, and a report is shown in a
 // failure message only when it holds no secret.
 //
 // Covered here:
-//   - the report: exactly 22 lines, one per documented location in the
+//   - the report: exactly 23 lines, one per documented location in the
 //     documented order, "<location>: <count>" or "<location>: not
 //     searched (<reason>)", nothing else on stdout and nothing on stderr;
 //     exit 0 only when every location was searched with a count of 0;
@@ -57,6 +58,10 @@ package main
 //     the respawn loop and supervisor environments, the serve log and
 //     query_log non-zero with their counts, and exit 1; the check adds no
 //     invocation_log row; serve's MCP tool list has no exposure tool.
+//   - Topic CLI calls with logging on: a secret pasted as a key and as
+//     an alias is counted only in topic_query_log, including mixed JSON
+//     and HTML-sensitive characters; no command or report echoes it;
+//   - help names every log table in report order.
 //
 // Not here: the per-location search rules and their reasons
 // (internal/exposure), the matcher (internal/config secretsmatch_test.go),
@@ -90,13 +95,13 @@ import (
 )
 
 // exposureReportLines is the documented report length.
-const exposureReportLines = 22
+const exposureReportLines = 23
 
 // documentedExposureLocations are the report's locations in their
 // documented order, spelled as the operator reads them.
 var documentedExposureLocations = []string{
 	"supervisor log", "serve log", "embedder log", "chunker log", "respawn loop log",
-	"query_log", "query_results", "invocation_log",
+	"query_log", "query_results", "topic_query_log", "invocation_log",
 	"CLI status, undeclared", "CLI status, as admin", "MCP status, undeclared", "MCP status, as admin",
 	"respawn loop arguments", "respawn loop environment",
 	"supervisor arguments", "supervisor environment",
@@ -178,7 +183,7 @@ func assertExposureRun(t *testing.T, got exposureRun, wantCode int, want string,
 }
 
 // TestSecretsCheckExposure_DocumentedLocations: the report's locations
-// are the documented 22, in order.
+// are the documented 23, in order.
 func TestSecretsCheckExposure_DocumentedLocations(t *testing.T) {
 	got := exposure.Locations()
 	if len(got) != exposureReportLines || len(documentedExposureLocations) != exposureReportLines {
@@ -188,6 +193,103 @@ func TestSecretsCheckExposure_DocumentedLocations(t *testing.T) {
 		if string(loc) != documentedExposureLocations[i] {
 			t.Errorf("location %d is %q, documented %q", i, loc, documentedExposureLocations[i])
 		}
+	}
+}
+
+// TestSecretsCheckExposure_Help: every searched table is named in report order.
+func TestSecretsCheckExposure_Help(t *testing.T) {
+	isolate(t)
+	code, out, errout := runBounded(t, "secrets", "check-exposure", "--help")
+	if code != 0 || errout != "" {
+		t.Fatalf("help: exit %d, stderr %q", code, errout)
+	}
+	// Find table names as words: topic_query_log also contains query_log.
+	words := strings.FieldsFunc(out, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r == '_')
+	})
+	last := -1
+	for _, table := range core.LogTables() {
+		i := slices.Index(words, table)
+		if i <= last {
+			t.Fatalf("help omits or misorders table %q", table)
+		}
+		last = i
+	}
+}
+
+// TestSecretsCheckExposure_TopicInputs: submit secrets to real one-shot
+// Topic commands, then find their submitted bytes in the companion only.
+func TestSecretsCheckExposure_TopicInputs(t *testing.T) {
+	// Build before isolate changes HOME, keeping the Go cache test-owned.
+	if _, err := testkit.EnsureRecallBinary(); err != nil {
+		t.Fatalf("build recall: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		secret func(testing.TB) testkit.TestSecret
+	}{
+		{"URL-safe secret", testkit.NewAdminSecret},
+		{"mixed JSON and HTML characters", testkit.NewJSONEscapingSecret},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			s := tc.secret(t)
+			w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{
+				Tokens: []testkit.SecretsToken{{Key: testkit.SecretsTokenKey, Value: s}},
+			})
+			w.Setenv(t)
+			f, err := config.LoadSecretsFile(w.Path, config.SecretsLoadOptions{})
+			if err != nil || f == nil {
+				t.Fatal("load test secrets for output checks")
+			}
+			matcher := f.Matcher()
+			dir := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+			env := append(append([]string{}, w.Env...), config.QueryLogEnvVar+"="+config.QueryLogOn)
+			h, err := testkit.NewCLIOnlyHarness(dir, env)
+			if err != nil {
+				t.Fatal("prepare isolated CLI harness")
+			}
+			// Both calls find no Topic, so their successful replies contain
+			// no key/alias data, while the query log retains submitted input.
+			requests := []testkit.TopicRequest{
+				{Op: testkit.TopicOpGet, Key: testkit.TopicKeyArg(s.Reveal())},
+				testkit.TopicAliasReq(testkit.TopicOpAliasAdd, testkit.TopicKeyPlaceholder, s.Reveal()),
+			}
+			for _, req := range requests {
+				ctx, cancel := context.WithTimeout(context.Background(), exposureBound)
+				got, err := testkit.RunCLITopic(ctx, h, req, testkit.CallerLiteral(testkit.RosterBotFresh.Poster))
+				cancel()
+				testkit.AssertNoSecrets(t, "Topic stdout", got.Output, s, w.AdminSecret)
+				testkit.AssertNoSecrets(t, "Topic stderr", []byte(got.ErrorText), s, w.AdminSecret)
+				if n := matcher.Count(got.Output) + matcher.Count([]byte(got.ErrorText)); n != 0 {
+					t.Fatalf("Topic output holds %d raw or JSON-encoded secret matches", n)
+				}
+				if err != nil || got.ExitCode != 0 || got.ErrorText != "" {
+					t.Fatalf("Topic %s: run error %v, exit %d, stderr bytes %d", req.Op, err != nil, got.ExitCode, len(got.ErrorText))
+				}
+			}
+			rows := logRowsTQ(t, dir)
+			if len(rows) != len(requests) {
+				t.Fatalf("query-log pairs = %d, want %d", len(rows), len(requests))
+			}
+			key := testkit.DecodeTopicLogParams(t, rows[0])
+			alias := testkit.DecodeTopicLogParams(t, rows[1])
+			if key.Key == nil || *key.Key != s.Reveal() || alias.Aliases == nil ||
+				len(*alias.Aliases) != 1 || (*alias.Aliases)[0] != s.Reveal() {
+				t.Fatal("companion rows did not retain the submitted key and alias")
+			}
+			got := runExposureCheck(t, dir, s, w.AdminSecret)
+			if n := matcher.Count([]byte(got.stdout)) + matcher.Count([]byte(got.stderr)); n != 0 {
+				t.Fatalf("exposure report holds %d raw or JSON-encoded secret matches", n)
+			}
+			assertExposureRun(t, got, 1, nothingRunningReport(map[string]string{
+				"query_log": "0", "query_results": "0", "topic_query_log": strconv.Itoa(len(requests)), "invocation_log": "0",
+				"CLI status, undeclared": "0", "CLI status, as admin": "0",
+			}), s, w.AdminSecret)
+			if after := logRowsTQ(t, dir); len(after) != len(rows) {
+				t.Errorf("check added query-log pairs: %d before, %d after", len(rows), len(after))
+			}
+		})
 	}
 }
 
@@ -310,6 +412,7 @@ func nothingRunningReport(over map[string]string) string {
 		"respawn loop log":         notSearchedText(exposure.ReasonNoLogDir),
 		"query_log":                notSearchedText(exposure.ReasonNoDatabase),
 		"query_results":            notSearchedText(exposure.ReasonNoDatabase),
+		"topic_query_log":          notSearchedText(exposure.ReasonNoDatabase),
 		"invocation_log":           notSearchedText(exposure.ReasonNoDatabase),
 		"CLI status, undeclared":   notSearchedText(exposure.ReasonNoDatabase),
 		"CLI status, as admin":     notSearchedText(exposure.ReasonNoDatabase),
@@ -444,6 +547,7 @@ func TestSecretsCheckExposure_NothingRunning(t *testing.T) {
 				return stateDir, stateDir, []testkit.TestSecret{w.AdminSecret}, nothingRunningReport(map[string]string{
 					"query_log":              "0",
 					"query_results":          "0",
+					"topic_query_log":        "0",
 					"invocation_log":         "0",
 					"CLI status, undeclared": "0",
 					"CLI status, as admin":   "0",

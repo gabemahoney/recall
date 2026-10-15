@@ -13,7 +13,8 @@ package core
 // the all-words form), so a Topic's keys act as part of each of its values.
 // Semantic and hybrid are served by Epic 15a; until then they are refused at
 // tier 6 (topicSearchTier6). Search never touches the embedder, the
-// availability gate or the ingest gate, and writes nothing.
+// availability gate or the ingest gate. Shared query logging runs after the
+// final outcome, without changing Topic data.
 //
 // # Two forms
 //
@@ -353,40 +354,30 @@ func topicSearch(plan topicSearchPlan, read func(store.TopicLexicalQuery) (store
 // TopicSearch is the search operation over the open store s, the form
 // serve's closure calls (see the file comment for the order).
 func TopicSearch(ctx context.Context, s *store.Store, req TopicSearchRequest, opts ...TopicOption) (TopicSearchResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicSearchResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicSearchResult{}, err
-	}
-	plan, err := planTopicSearch(caller, req)
-	if err != nil {
-		return TopicSearchResult{}, err
-	}
-	return topicSearch(plan, func(q store.TopicLexicalQuery) (store.TopicLexicalPage, error) {
-		return s.ReadTopicLexical(ctx, q)
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicSearchResult, error) {
+		plan, err := planTopicSearch(caller, req)
+		if err != nil {
+			return TopicSearchResult{}, err
+		}
+		call.useSearch(plan)
+		return topicSearch(plan, func(q store.TopicLexicalQuery) (store.TopicLexicalPage, error) {
+			return s.ReadTopicLexical(ctx, q)
+		})
 	})
 }
 
 // TopicSearchStateDir is the search operation over the database of
-// stateDir, the form the one-shot CLI calls. It reads only; a missing
-// database reads as an empty page (not found within one Topic).
+// stateDir, the form the one-shot CLI calls. Its search read is read-only; a
+// missing database reads as an empty page and is never created for logging.
 func TopicSearchStateDir(ctx context.Context, stateDir string, req TopicSearchRequest, opts ...TopicOption) (TopicSearchResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicSearchResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicSearchResult{}, err
-	}
-	plan, err := planTopicSearch(caller, req)
-	if err != nil {
-		return TopicSearchResult{}, err
-	}
-	return topicSearch(plan, func(q store.TopicLexicalQuery) (store.TopicLexicalPage, error) {
-		return store.ReadTopicLexicalStateDir(ctx, stateDir, q)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicSearchResult, error) {
+		plan, err := planTopicSearch(caller, req)
+		if err != nil {
+			return TopicSearchResult{}, err
+		}
+		call.useSearch(plan)
+		return topicSearch(plan, func(q store.TopicLexicalQuery) (store.TopicLexicalPage, error) {
+			return store.ReadTopicLexicalStateDir(ctx, stateDir, q)
+		})
 	})
 }

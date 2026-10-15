@@ -12,9 +12,10 @@ package config_test
 // Covered here:
 //   - which values are matched: every non-empty value of every key, a
 //     value shared by two keys once, empty values never;
-//   - forms: the raw bytes, plus the JSON string form when it differs
-//     (a quote, a backslash, '<'), and nothing else (no base64, URL or
-//     hex form); a value inside another value counts in both;
+//   - forms: the raw bytes, plus both JSON string bodies (HTML escaping
+//     on and off), including mixed quotes, backslashes, '<', '>' and
+//     '&'; equal forms across values count once, and nothing else (no
+//     base64, URL or hex form); a value inside another value counts in both;
 //   - CountReader agrees with Count across its read-chunk boundary,
 //     including a match that straddles it, and returns the count so far
 //     with a read error;
@@ -55,13 +56,15 @@ func matcherOf(t *testing.T, lines ...string) *config.SecretMatcher {
 func entry(key string, s testkit.TestSecret) string { return key + "=" + s.Reveal() }
 
 // jsonBody is s's JSON string form without the quotes.
-func jsonBody(t *testing.T, s testkit.TestSecret) string {
+func jsonBody(t *testing.T, s testkit.TestSecret, escapeHTML bool) string {
 	t.Helper()
-	b, err := json.Marshal(s.Reveal())
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+	var b bytes.Buffer
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(escapeHTML)
+	if err := e.Encode(s.Reveal()); err != nil {
+		t.Fatalf("encode string: %v", err)
 	}
-	return string(b[1 : len(b)-1])
+	return b.String()[1 : b.Len()-2]
 }
 
 // TestSecretMatcher_Values: which values the matcher holds.
@@ -94,6 +97,10 @@ func TestSecretMatcher_Count(t *testing.T) {
 	quoted := testkit.SecretWithAt(t, testkit.NewAdminSecret(t), 5, `"`)
 	backslash := testkit.SecretWithAt(t, testkit.NewAdminSecret(t), 7, `\`)
 	angle := testkit.SecretWithAt(t, testkit.NewAdminSecret(t), 9, "<")
+	mixed := testkit.NewJSONEscapingSecret(t)
+	// A different value's raw bytes equal mixed's HTML-escaped JSON body.
+	// Its shared pattern must still be searched only once.
+	encoded := testkit.SecretWithAt(t, testkit.NewAdminSecretOfLength(t, 1), 0, jsonBody(t, mixed, true))
 	// inner is a prefix of outer's value: a separate secret in its own
 	// right.
 	outer := testkit.NewAdminSecret(t)
@@ -121,7 +128,7 @@ func TestSecretMatcher_Count(t *testing.T) {
 		{
 			name:  "a URL-safe value has one form",
 			lines: []string{entry(config.AdminSecretKey, admin)},
-			data:  func(t *testing.T) string { return jsonBody(t, admin) },
+			data:  func(t *testing.T) string { return jsonBody(t, admin, true) },
 			want:  1,
 		},
 		{
@@ -136,14 +143,28 @@ func TestSecretMatcher_Count(t *testing.T) {
 		{
 			name:  "backslash: JSON form",
 			lines: []string{entry(config.AdminSecretKey, backslash)},
-			data:  func(t *testing.T) string { return jsonBody(t, backslash) },
+			data:  func(t *testing.T) string { return jsonBody(t, backslash, true) },
 			want:  1,
 		},
 		{
 			name:  "angle bracket: JSON form escapes it",
 			lines: []string{entry(config.AdminSecretKey, angle)},
-			data:  func(t *testing.T) string { return jsonBody(t, angle) + " " + angle.Reveal() },
+			data:  func(t *testing.T) string { return jsonBody(t, angle, true) + " " + angle.Reveal() },
 			want:  2,
+		},
+		{
+			name:  "mixed characters: raw and both JSON encodings, duplicate value once",
+			lines: []string{entry(config.AdminSecretKey, mixed), entry(testkit.SecretsUnusedKey, mixed)},
+			data: func(t *testing.T) string {
+				return mixed.Reveal() + "\n" + jsonBody(t, mixed, true) + "\n" + jsonBody(t, mixed, false)
+			},
+			want: 3,
+		},
+		{
+			name:  "a JSON body shared with another value's raw form counts once",
+			lines: []string{entry(config.AdminSecretKey, mixed), entry(testkit.SecretsUnusedKey, encoded)},
+			data:  func(t *testing.T) string { return jsonBody(t, mixed, true) },
+			want:  1,
 		},
 		{
 			name:  "other encodings are not searched",
@@ -221,7 +242,8 @@ func (f *failingReader) Read(p []byte) (int, error) {
 func TestSecretMatcher_CountReaderAcrossChunks(t *testing.T) {
 	s := testkit.NewAdminSecret(t)
 	quoted := testkit.SecretWithAt(t, testkit.NewAdminSecret(t), 3, `"`)
-	m := matcherOf(t, entry(config.AdminSecretKey, s), entry(testkit.SecretsUnusedKey, quoted))
+	mixed := testkit.NewJSONEscapingSecret(t)
+	m := matcherOf(t, entry(config.AdminSecretKey, s), entry(testkit.SecretsUnusedKey, quoted), entry(testkit.SecretsTokenKey, mixed))
 	v := s.Reveal()
 
 	var b bytes.Buffer
@@ -239,13 +261,19 @@ func TestSecretMatcher_CountReaderAcrossChunks(t *testing.T) {
 	b.WriteString(v)
 	pad(3 * countReaderChunk)
 	b.WriteString(v)
-	q := jsonBody(t, quoted)
+	q := jsonBody(t, quoted, true)
 	pad(4*countReaderChunk - 2)
 	b.WriteString(q)
+	// Each mixed-character form also crosses a separate chunk boundary;
+	// the HTML-escaped body is the longest pattern carried between reads.
+	for i, form := range []string{jsonBody(t, mixed, true), jsonBody(t, mixed, false), mixed.Reveal()} {
+		pad((5+i)*countReaderChunk - len(form)/2)
+		b.WriteString(form)
+	}
 	b.WriteString(strings.Repeat(".", 100))
 	data := b.Bytes()
 
-	const want = 4
+	const want = 7
 	if got := m.Count(data); got != want {
 		t.Fatalf("Count = %d, want %d", got, want)
 	}
@@ -283,7 +311,7 @@ func TestSecretMatcher_NilAndRendering(t *testing.T) {
 	}
 
 	s := testkit.NewAdminSecret(t)
-	quoted := testkit.SecretWithAt(t, testkit.NewAdminSecret(t), 3, `"`)
+	quoted := testkit.NewJSONEscapingSecret(t)
 	m := matcherOf(t, entry(config.AdminSecretKey, s), entry(testkit.SecretsUnusedKey, quoted))
 	holder := struct{ M *config.SecretMatcher }{m}
 	var out strings.Builder

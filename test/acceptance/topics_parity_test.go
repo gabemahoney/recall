@@ -20,7 +20,7 @@ package acceptance
 //   - TestTopicParity_HelpAndSchema: SD-4, each Topic CLI long help is
 //     the MCP tool description, which says Topics are unrelated to
 //     topic_summary and the group help is reachable; tools/list
-//     of serve and of the bridge both equal mcp.Tools(), sixteen tools with
+//     of serve and of the bridge both equal mcp.Tools(), nineteen tools with
 //     the Topic tools last, in testkit.TopicOperations order; SD-2, each Topic tool's
 //     advertised schema's properties are exactly its operation's
 //     parameters (testkit.TopicOperations over TopicParamSpellings), an
@@ -86,6 +86,7 @@ package acceptance
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"slices"
@@ -99,13 +100,15 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/mcp"
+	"github.com/gabemahoney/recall/internal/topickey"
 	"github.com/gabemahoney/recall/testkit"
 )
 
 // topicToolCount is how many tools serve and the bridge list: the eight
 // earlier tools and the Topic tools, in testkit.TopicOperations order
-// (usage, add, remove, delete, get, list, owners, search), last.
-const topicToolCount = 16
+// (usage, add, remove, delete, get, list, owners, search, alias add, alias
+// remove and merge), last.
+const topicToolCount = 19
 
 // startTopicDeployment starts a static connector deployment, with caps
 // written first when given, and seeds the owners after serve started. env
@@ -123,7 +126,8 @@ func startTopicDeployment(t *testing.T, caps *testkit.TopicsConfigFixture, env .
 // environment is applied.
 func startUnseededTopicDeployment(t *testing.T, caps *testkit.TopicsConfigFixture, env ...string) *testkit.MatrixDeployment {
 	t.Helper()
-	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{TopicsConfig: caps, NoStart: len(env) > 0})
+	vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{TopicsConfig: caps, Visibility: &vis, NoStart: len(env) > 0})
 	if len(env) > 0 {
 		d.SetEnv(t, env...)
 		d.Start(t)
@@ -348,18 +352,45 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 		for name, args := range testkit.TopicRawNonObjectArgs {
 			raw["non-object "+name] = args
 		}
-		for name, args := range raw {
-			t.Run(name, func(t *testing.T) {
-				res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpUsage, args, admin)
-				if err != nil {
-					t.Fatalf("RunMCPTopicRaw: %v", err)
-				}
-				text, rejected, tier1, err := testkit.TopicCanonical(res)
-				if err != nil || !rejected || !tier1 {
-					t.Errorf("%q, rejected %v, tier 1 %v, err %v; want the tool's schema error", text, rejected, tier1, err)
-				}
-			})
+		// The alias operations' schemas refuse the same shapes (SD-2).
+		for _, op := range []testkit.TopicOp{testkit.TopicOpUsage, testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove, testkit.TopicOpMerge} {
+			for name, args := range raw {
+				t.Run(string(op)+" "+name, func(t *testing.T) {
+					res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, op, args, admin)
+					if err != nil {
+						t.Fatalf("RunMCPTopicRaw: %v", err)
+					}
+					text, rejected, tier1, err := testkit.TopicCanonical(res)
+					if err != nil || !rejected || !tier1 {
+						t.Errorf("%q, rejected %v, tier 1 %v, err %v; want the tool's schema error", text, rejected, tier1, err)
+					}
+				})
+			}
 		}
+		// Nothing else about the aliases is checked by the schema (SD-2): an
+		// absent or an empty list and a malformed text reach core's tier 5.
+		t.Run("the aliases are checked by core, not the schema", func(t *testing.T) {
+			bot := d.Caller(testkit.RosterBotFresh)
+			key := topicAddKey(t)
+			for _, op := range topicAliasOps {
+				for name, c := range map[string]struct {
+					args json.RawMessage
+					want string
+				}{
+					"absent":    {testkit.TopicRawArgsAlias(key, nil), core.TopicTextAliasesNoneGiven},
+					"empty":     {testkit.TopicRawArgsAlias(key, []string{}), core.TopicTextAliasesNoneGiven},
+					"malformed": {testkit.TopicRawArgsAlias(key, []string{testkit.TopicAliasBadTexts()[0].Alias}), testkit.TopicAliasBadTexts()[0].Err(0).Error()},
+				} {
+					res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, op, c.args, bot)
+					if err != nil {
+						t.Fatalf("%s %s: RunMCPTopicRaw: %v", op, name, err)
+					}
+					if text, rejected, tier1, err := testkit.TopicCanonical(res); err != nil || !rejected || tier1 || text != c.want {
+						t.Errorf("%s %s: %q, rejected %v, tier 1 %v, err %v; want core's refusal %q", op, name, text, rejected, tier1, err, c.want)
+					}
+				}
+			}
+		})
 		t.Run("well-typed malformed owner", func(t *testing.T) {
 			tg := matrixTopicTarget(d)
 			tg.refusal(t, ctx, topicOwnerReq(topicRuntimeValue(t, "")), admin, core.TopicTextOwnerMalformed)
@@ -452,6 +483,9 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		// Remove and delete are served the same way, writing to an owner of
 		// their own.
 		tg.topicWriteCycle(t, ctx, admin, testkit.TopicOwnerArg(topicFreshOwner(t)), topicAddValues())
+		// Alias add and alias remove are served the same way (SR-7.5): a
+		// recorded model upgrade and a down chunker refuse neither.
+		tg.topicAliasCycle(t, ctx, admin, testkit.TopicOwnerArg(topicFreshOwner(t)), topicAddValues())
 		// The reads are served the same way, and read what the add wrote.
 		listed := tg.results(t, ctx, taNamed(testkit.TopicOpList, owner, 0), admin)
 		for surface, r := range listed {
@@ -756,6 +790,27 @@ func TestTopicParity_AddDatabaseUnavailable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tg.refusal(t, ctx, row.req, row.c, core.TopicTextDatabaseUnavailable)
 		})
+	}
+	// Alias add and alias remove answer the same, before any other check
+	// (EA-15): whoever calls and however the call is malformed.
+	for _, op := range topicAliasOps {
+		aliasReq := func(items ...string) testkit.TopicRequest { return testkit.TopicAliasReq(op, key, items...) }
+		for name, row := range map[string]struct {
+			req testkit.TopicRequest
+			c   testkit.SurfaceCaller
+		}{
+			"by a bot":                  {aliasReq(topicAddKey(t)), d.Caller(testkit.RosterBotFresh)},
+			"by admin":                  {topicNaming(aliasReq(topicAddKey(t)), testkit.TopicOwnerArg(topicFreshOwner(t))), d.Admin()},
+			"by an unaccepted caller":   {aliasReq(topicAddKey(t)), d.Caller(testkit.RosterUnknownPoster)},
+			"of an invalid alias":       {aliasReq(testkit.TopicAliasBadTexts()[0].Alias), d.Caller(testkit.RosterBotFresh)},
+			"with none given":           {aliasReq(), d.Caller(testkit.RosterBotFresh)},
+			"naming an owner as a bot":  {topicNaming(aliasReq(topicAddKey(t)), testkit.TopicOwnerArg(topicFreshOwner(t))), d.Caller(testkit.RosterBotFresh)},
+			"by admin without an owner": {aliasReq(topicAddKey(t)), d.Admin()},
+		} {
+			t.Run(string(op)+" "+name, func(t *testing.T) {
+				tg.refusal(t, ctx, row.req, row.c, core.TopicTextDatabaseUnavailable)
+			})
+		}
 	}
 }
 
@@ -1234,4 +1289,451 @@ func TestTopicParity_RemoveDeleteRawText(t *testing.T) {
 			t.Errorf("usage %+v; want none stored", got)
 		}
 	})
+}
+
+// Alias add and alias remove rows (SD-1, SD-2, SD-4, KV-7, CE-23 to CE-25,
+// RS-9, EA-15, II-1; Epic 10, Task t2.f43.fz.mb): the same tables as the add's,
+// run for both alias operations through testkit.RunTopic and
+// testkit.CheckTopicEquivalence. The cap rows are topics_caps_test.go's; the
+// tiers' order is core's (topics_alias_errors_test.go), run here over the real
+// binaries.
+//
+//   - TestTopicParity_AliasOutcomesAndRefusals: every outcome word of both
+//     operations, found false, and a refusal at tiers 3, 4, 5, 7 and 8 (the
+//     last-key refusal included), with identical text on both surfaces, the
+//     usage unchanged, no submitted text (key, alias or owner) in any error
+//     (CE-25), the lowest failing position reported (CE-24), and an `intent`
+//     changing nothing (RS-9).
+//   - TestTopicParity_AliasTierPairs (CE-23): the alias-bound scenario's
+//     refused alias, then each testkit.TopicAliasPairs row, a call that two
+//     refusals could report, gets the one error the tiers' order says.
+//   - TestTopicParity_AliasRefusalsOnTheStagedRoute (CE-23): the same refusals
+//     of testkit.TopicAliasRefusals on either side of the staging threshold.
+//   - The database-unavailable rows are in TestTopicParity_AddDatabaseUnavailable,
+//     the availability rows in TestTopicParity_ServedWhileQueriesAreNot, the
+//     help, description and schema rows in TestTopicParity_HelpAndSchema.
+
+// topicSubmittedTexts are the texts req submits that an error must not echo
+// (CE-25): its key, aliases and owner, those that are more than white space.
+func topicSubmittedTexts(req testkit.TopicRequest) []string {
+	var out []string
+	for _, s := range slices.Concat(req.Aliases, req.AliasInput.Items, []string{derefString(req.Key), derefString(req.Owner)}) {
+		if strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func TestTopicParity_AliasOutcomesAndRefusals(t *testing.T) {
+	t.Parallel()
+	d := startUnseededTopicDeployment(t, nil)
+	tg := matrixTopicTarget(d)
+	bot := d.Caller(testkit.RosterBotFresh)
+	admin := d.Admin()
+	owner := testkit.RosterBotFresh.Poster
+	first := testkit.TopicAddValueFirst
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	added, already, dup := core.TopicOutcomeAdded, core.TopicOutcomeAlreadyKey, core.TopicOutcomeDuplicateInCall
+	removed, notAKey := core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey
+
+	// Each surface gets Topics of its own, so the results are comparable.
+	type world struct{ key, a, b, absent, missing string }
+	worlds := map[string]world{}
+	var topics [][]string
+	for _, name := range tg.names {
+		w := world{topicAddKey(t), topicAddKey(t), topicAddKey(t), topicAddKey(t), topicAddKey(t)}
+		worlds[name] = w
+		topics = append(topics, []string{w.key, first})
+	}
+	each := func(t *testing.T, ctx context.Context, op testkit.TopicOp, items func(world) []string, key func(world) string) map[string]testkit.TopicResult {
+		t.Helper()
+		return tg.eachOn(t, ctx, bot, func(s string) testkit.TopicRequest {
+			return testkit.TopicAliasReq(op, key(worlds[s]), items(worlds[s])...)
+		})
+	}
+	keyOf := func(w world) string { return w.key }
+	missingOf := func(w world) string { return w.missing }
+
+	t.Run("outcomes", func(t *testing.T) {
+		ctx := topicStepCtx(t)
+		requireCreated(t, tg.eachOn(t, ctx, bot, func(s string) testkit.TopicRequest { return topicAddReq(worlds[s].key, first) }), []string{first})
+		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, keyOf), true, added)
+		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, keyOf), true, already)
+		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{strings.ToUpper(w.a), w.b, w.b, w.key} }, keyOf), true, already, added, dup, already)
+		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a, w.absent} }, keyOf), true, removed, notAKey)
+		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a} }, keyOf), true, notAKey)
+		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, missingOf), false)
+		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a} }, missingOf), false)
+		// The Topic holds its key and the one alias still; the usage counts the
+		// alias bytes once each.
+		want := topicUsageAfter(tg.caps, topics...)
+		for _, w := range worlds {
+			want.BytesUsed += int64(len(w.b))
+		}
+		tg.usage(t, ctx, topicUsageReq(), bot, want)
+	})
+
+	// The refusals share one Topic of key holding the alias held, and a second
+	// Topic taken, so every row's request can run on both surfaces.
+	key, held, taken := topicAddKey(t), topicAddKey(t), topicAddKey(t)
+	fresh := func() string { return topicAddKey(t) }
+	bad, limits := testkit.TopicAliasBadTexts(), testkit.TopicAliasCallLimitCases()
+	type refusal struct {
+		name   string
+		req    testkit.TopicRequest
+		caller testkit.SurfaceCaller
+		want   string
+	}
+	var rows []refusal
+	for _, op := range []testkit.TopicOp{add, remove} {
+		label := string(op) + ": "
+		aliasReq := func(items ...string) testkit.TopicRequest { return testkit.TopicAliasReq(op, key, items...) }
+		// The lists over the per-call limit are bigger than an argument list.
+		stdinReq := func(items []string) testkit.TopicRequest {
+			return capAliasInputReq(op, key, testkit.TopicInputStdin, items)
+		}
+		own := func(req testkit.TopicRequest) testkit.TopicRequest {
+			return topicNaming(req, testkit.TopicOwnerArg(owner))
+		}
+		malformed := func(req testkit.TopicRequest) testkit.TopicRequest {
+			return topicNaming(req, testkit.TopicOwnerArg(testkit.CallerMalformedPosterID))
+		}
+		rows = append(rows,
+			refusal{label + "tier 3: not an accepted caller", aliasReq(fresh()), d.Caller(testkit.RosterUnknownPoster), core.RefusalAcceptedCallerIdentityRequired},
+			refusal{label + "tier 3 before an invalid alias", aliasReq(bad[0].Alias), d.Caller(testkit.RosterUnknownPoster), core.RefusalAcceptedCallerIdentityRequired},
+			refusal{label + "tier 4: owner from a bot", own(aliasReq(fresh())), bot, core.TopicTextAdminCallerRequired},
+			refusal{label + "tier 4: admin without an owner", aliasReq(fresh()), admin, core.TopicTextOwnerRequired},
+			refusal{label + "tier 5: aliases none given", aliasReq(), bot, core.TopicTextAliasesNoneGiven},
+			refusal{label + "tier 5: a key that is empty", testkit.TopicAliasReq(op, "", fresh()), bot, core.ErrTopicKeyEmpty.Error()},
+			refusal{label + "tier 5: a key with a format character", testkit.TopicAliasReq(op, bad[0].Alias, fresh()), bot, core.ErrTopicKeyControlOrFormat.Error()},
+			refusal{label + "tier 5: the key before the aliases", testkit.TopicAliasReq(op, bad[0].Alias), bot, core.ErrTopicKeyControlOrFormat.Error()},
+			refusal{label + "tier 5: the aliases before the owner", malformed(aliasReq()), admin, core.TopicTextAliasesNoneGiven},
+			refusal{label + "tier 5: a malformed owner", malformed(aliasReq(fresh())), admin, core.TopicTextOwnerMalformed},
+		)
+		for _, b := range bad {
+			rows = append(rows,
+				refusal{label + "tier 5: an alias with " + b.Name, aliasReq(fresh(), b.Alias), bot, b.Err(1).Error()},
+				// CE-24: the lowest failing position, beside valid aliases and a
+				// later failure; and an invalid alias past the per-call limit.
+				refusal{label + "tier 5: the lowest position of two failures, " + b.Name, aliasReq(fresh(), fresh(), b.Alias, fresh(), bad[len(bad)-1].Alias), bot, b.Err(2).Error()},
+				refusal{label + "tier 5 before 7: " + b.Name + " past the per-call limit", stdinReq(append(slices.Clone(limits.Over), b.Alias)), bot, b.Err(int64(len(limits.Over))).Error()},
+			)
+		}
+	}
+	rows = append(rows,
+		refusal{"alias add tier 8: another Topic's key", testkit.TopicAliasReq(add, key, taken), bot, core.TopicAliasConflictError(0).Error()},
+		refusal{"alias add tier 8: the lowest conflicting position", testkit.TopicAliasReq(add, key, fresh(), strings.ToUpper(taken), taken), bot, core.TopicAliasConflictError(1).Error()},
+		refusal{"alias remove tier 8: every key of the Topic", testkit.TopicAliasReq(remove, key, held, strings.ToUpper(key)), bot, core.ErrTopicAliasesLastKey.Error()},
+	)
+
+	t.Run("refusals", func(t *testing.T) {
+		ctx := topicStepCtx(t)
+		requireCreated(t, map[string]testkit.TopicResult{"mcp": tg.on(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, first), bot)}, []string{first})
+		requireCreated(t, map[string]testkit.TopicResult{"cli": tg.on(t, ctx, testkit.StatusSurfaceCLI, topicAddReq(taken, first), bot)}, []string{first})
+		amWant(t, "the held alias", tg.on(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, key, held), bot), true, added)
+		before := tg.snapshot(t, ctx, owner)
+		for _, row := range rows {
+			t.Run(row.name, func(t *testing.T) {
+				ctx := topicStepCtx(t)
+				for surface, r := range tg.results(t, ctx, row.req, row.caller) {
+					text, rejected, _, err := testkit.TopicCanonical(r)
+					if err != nil || !rejected || text != row.want {
+						t.Errorf("%s: text %q, rejected %v, err %v; want the refusal %q", surface, text, rejected, err, row.want)
+					}
+					// CE-25: nothing the call submitted comes back in the error.
+					for _, sub := range topicSubmittedTexts(row.req) {
+						if strings.Contains(text, sub) || strings.Contains(r.ErrorText, sub) {
+							t.Errorf("%s: the refusal %q echoes the submitted text %q", surface, text, sub)
+						}
+					}
+				}
+				tg.requireUnchanged(t, ctx, row.name, before)
+			})
+		}
+		// None of the refusals changed the Topics' keys.
+		amGetsKeys := func(k string, aliases ...string) {
+			for surface, r := range tg.results(t, ctx, kvGetReq(k), bot) {
+				if r.Rejected() || r.Get == nil || !r.Get.Found || !slices.Equal(r.Get.Aliases, aliases) {
+					t.Errorf("%s: get of %q after the refusals: rejected %v (%q), get %+v; want aliases %q", surface, k, r.Rejected(), r.ErrorText, r.Get, aliases)
+				}
+			}
+		}
+		amGetsKeys(key, held)
+		amGetsKeys(taken)
+	})
+
+	t.Run("intent changes nothing", func(t *testing.T) {
+		ctx := topicStepCtx(t)
+		intent := testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+		for _, name := range tg.names {
+			plainKey, intentKey := topicAddKey(t), topicAddKey(t)
+			for _, k := range []string{plainKey, intentKey} {
+				requireAddOutcome(t, ctx, tg, name, topicAddReq(k, first), bot, true, testkit.TopicAddedOutcomes(1))
+			}
+			// An alias is unique among the owner's keys: each Topic has its own.
+			aliasOf := map[string]string{plainKey: topicAddKey(t), intentKey: topicAddKey(t)}
+			run := func(op testkit.TopicOp, k string, withIntent bool, items ...string) string {
+				req := testkit.TopicAliasReq(op, k, items...)
+				if items != nil {
+					req = testkit.TopicAliasReq(op, k, aliasOf[k])
+				}
+				if withIntent {
+					req.Intent = intent
+				}
+				text, _, _, err := testkit.TopicCanonical(tg.on(t, ctx, name, req, bot))
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				return text
+			}
+			// Each operation, with the intent on either side of the plain call:
+			// creating a key, finding it, removing it, finding it gone, and a
+			// refusal.
+			for _, step := range []struct {
+				label string
+				op    testkit.TopicOp
+				items []string
+			}{
+				// A non-nil list stands for the Topic's own alias.
+				{"alias add", add, []string{""}},
+				{"repeated alias add", add, []string{""}},
+				{"alias remove", remove, []string{""}},
+				{"repeated alias remove", remove, []string{""}},
+				{"refused alias add", add, nil},
+				{"refused alias remove", remove, nil},
+			} {
+				if a, b := run(step.op, plainKey, false, step.items...), run(step.op, intentKey, true, step.items...); a != b {
+					t.Errorf("%s, %s: %q without intent, %q with", name, step.label, a, b)
+				}
+			}
+		}
+	})
+}
+
+func TestTopicParity_AliasTierPairs(t *testing.T) {
+	t.Parallel()
+	sc := testkit.TopicAliasBoundScenario()
+	d := kvStart(t, nil)
+	add := testkit.TopicOpAliasAdd
+	value := string(testkit.TopicAddValueOfSize(0, sc.ValueSize))
+	setup := topicStepCtx(t)
+
+	// The bound scenario's Topic at the bound with its largest value, and another
+	// Topic keyed with the fixture alias holding the long key.
+	capCreate(t, setup, d, testkit.StatusSurfaceMCP, sc.Key, value)
+	amWant(t, "the key set", amAliasOn(t, setup, d, testkit.StatusSurfaceCLI, add, sc.Key, sc.Aliases...), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(sc.Aliases))...)
+	capCreate(t, setup, d, testkit.StatusSurfaceCLI, testkit.TopicAliasWombat, testkit.TopicAliasValue)
+	amWant(t, "the other Topic's long key", amAliasOn(t, setup, d, testkit.StatusSurfaceMCP, add, testkit.TopicAliasWombat, sc.LongKey), true, core.TopicOutcomeAdded)
+	before := kvUsage(t, setup, d)
+	unchanged := func(t *testing.T, ctx context.Context, label string) {
+		t.Helper()
+		if got := kvUsage(t, ctx, d); got.BytesUsed != before.BytesUsed || got.TopicsUsed != before.TopicsUsed || got.ValuesUsed != before.ValuesUsed {
+			t.Errorf("%s: usage %+v; want the bytes %d, Topics %d and values %d it had", label, got, before.BytesUsed, before.TopicsUsed, before.ValuesUsed)
+		}
+		amWantGet(t, ctx, d, label, sc.Key, sc.Key, sc.Aliases, []string{value})
+	}
+
+	t.Run("the refused alias of the bound scenario", func(t *testing.T) {
+		ctx := topicStepCtx(t)
+		capRefused(t, ctx, d, "the alias one byte over the bound", testkit.TopicAliasReq(add, sc.Key, sc.OverAlias), core.TopicAliasesBoundError(sc.OverSize))
+		unchanged(t, ctx, "after the refusal")
+	})
+	for _, p := range testkit.TopicAliasPairs() {
+		t.Run(p.Name, func(t *testing.T) {
+			ctx := topicStepCtx(t)
+			capRestart(t, d, p.Caps)
+			capRefused(t, ctx, d, p.Name, testkit.TopicAliasReq(add, sc.Key, p.Aliases...), p.Want)
+			unchanged(t, ctx, p.Name)
+		})
+	}
+	t.Run("the alias that fits the bound exactly", func(t *testing.T) {
+		ctx := topicStepCtx(t)
+		capRestart(t, d, sc.Caps)
+		amWant(t, "the fitting alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, sc.Key, sc.FitAlias), true, core.TopicOutcomeAdded)
+		testkit.CheckTopicConsistency(t, d.StateDir)
+	})
+}
+
+func TestTopicParity_AliasRefusalsOnTheStagedRoute(t *testing.T) {
+	t.Parallel()
+	key := testkit.TopicKeyPlaceholder
+	add := testkit.TopicOpAliasAdd
+	d := kvStart(t, nil)
+	setup := topicStepCtx(t)
+	capCreate(t, setup, d, testkit.StatusSurfaceMCP, key, testkit.TopicAliasValue)
+	capCreate(t, setup, d, testkit.StatusSurfaceCLI, testkit.TopicAliasWombat, testkit.TopicAliasValue)
+	used := int64(len(key) + len(testkit.TopicAliasValue) + len(testkit.TopicAliasWombat) + len(testkit.TopicAliasValue))
+	capWantUsage(t, setup, d, testkit.TopicsConfigDefaults(), 2, 2, used)
+
+	// A call either side of the staging threshold gets the same refusal.
+	const small = 40
+	counts := []int{small, testkit.TopicAliasOverThreshold}
+	var tables [][]testkit.TopicAliasRefusal
+	for _, n := range counts {
+		tables = append(tables, testkit.TopicAliasRefusals(key, n))
+	}
+	for i := range tables[0] {
+		t.Run(tables[0][i].Name, func(t *testing.T) {
+			ctx := topicStepCtx(t)
+			capRestart(t, d, tables[0][i].Caps)
+			for j, n := range counts {
+				r := tables[j][i]
+				capRefused(t, ctx, d, fmt.Sprintf("%d distinct keys", n), capAliasInputReq(add, key, testkit.TopicInputStdin, r.Items), r.Want(used))
+			}
+			if got := kvUsage(t, ctx, d); got.BytesUsed != used || got.TopicsUsed != 2 {
+				t.Errorf("usage %+v after the refusals; want %d bytes in 2 Topics", got, used)
+			}
+		})
+	}
+	t.Run("nothing is held afterwards", func(t *testing.T) {
+		ctx := topicStepCtx(t)
+		capRestart(t, d, testkit.TopicsConfigDefaults())
+		amWant(t, "an alias add once the refusals are over", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, add, key, testkit.TopicAliasCapybara), true, core.TopicOutcomeAdded)
+		testkit.CheckTopicConsistency(t, d.StateDir)
+	})
+}
+
+func TestTopicParity_MergeValidationRawTextAndIntent(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	tg := matrixTopicTarget(d)
+	bot := kvBot(d)
+	good := testkit.TopicMergeReq(testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+	cases := []struct {
+		name string
+		req  testkit.TopicRequest
+		c    testkit.SurfaceCaller
+		want *core.TopicError
+	}{
+		{"identity before missing keys", testkit.TopicRequest{Op: testkit.TopicOpMerge}, d.Caller(testkit.RosterNothingDeclared), core.ErrTopicCallerIdentityRequired},
+		{"target before missing keys", testkit.TopicRequest{Op: testkit.TopicOpMerge, Owner: testkit.TopicOwnerArg("")}, bot, core.ErrTopicAdminCallerRequired},
+		{"into before from", testkit.TopicRequest{Op: testkit.TopicOpMerge}, bot, core.ErrTopicIntoKeyRequired},
+		{"from required", testkit.TopicRequest{Op: testkit.TopicOpMerge, IntoKey: good.IntoKey}, bot, core.ErrTopicFromKeyRequired},
+		{"admin missing target before validation", testkit.TopicRequest{Op: testkit.TopicOpMerge}, d.Admin(), core.ErrTopicOwnerRequired},
+		{"admin malformed owner", topicNaming(good, testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)), d.Admin(), core.ErrTopicOwnerMalformed},
+	}
+	for _, set := range []struct {
+		items []testkit.TopicKeyRefusal
+		rule  topickey.Rule
+	}{
+		{testkit.TopicKeyRefusedEmpty, topickey.RuleEmpty}, {testkit.TopicKeyRefusedInvalidUTF8, topickey.RuleInvalidUTF8}, {testkit.TopicKeyRefusedControlOrFormat, topickey.RuleControlOrFormat},
+	} {
+		for _, it := range set.items {
+			// exec cannot carry U+0000 in an argv element. Other key rules
+			// and raw invalid UTF-8 are compared on both surfaces below.
+			if strings.ContainsRune(it.Input, 0) {
+				continue
+			}
+			for _, param := range []testkit.TopicParam{testkit.TopicParamIntoKey, testkit.TopicParamFromKey} {
+				req := good
+				if param == testkit.TopicParamIntoKey {
+					req.IntoKey = testkit.TopicKeyArg(it.Input)
+					req.FromKey = nil
+				} else {
+					req.FromKey = testkit.TopicKeyArg(it.Input)
+				}
+				// The invalid first parameter wins over the absent second, and both
+				// key parameters precede malformed admin targeting within tier five.
+				for _, admin := range []bool{false, true} {
+					c := bot
+					r := req
+					if admin {
+						c = d.Admin()
+						r.Owner = testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)
+					}
+					cases = append(cases, struct {
+						name string
+						req  testkit.TopicRequest
+						c    testkit.SurfaceCaller
+						want *core.TopicError
+					}{fmt.Sprint(param, "/", it.Name, "/admin-", admin), r, c, core.TopicMergeKeyError(string(param), set.rule)})
+				}
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tg.refusal(t, topicStepCtx(t), tc.req, tc.c, tc.want.Text())
+		})
+	}
+	for _, tc := range testkit.TopicMergeRawCases() {
+		t.Run(tc.Name, func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			cli, err := testkit.RunCLITopic(ctx, d.CLI, tc.Request, bot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mcp, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpMerge, tc.Args, bot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: mcp}); err != nil {
+				t.Error(err)
+			}
+			amRefusedOn(t, "raw malformed key", cli, tc.Want)
+		})
+	}
+	t.Run("literal replacement character is a valid key", func(t *testing.T) {
+		t.Parallel()
+		req := testkit.TopicMergeReq(testkit.TopicLiteralReplacementKey, testkit.TopicStoreKeys[1].Written)
+		for surface, result := range d.Topic(t, topicStepCtx(t), req, bot) {
+			requireCanonical(t, surface, result, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth})
+		}
+	})
+	baseline := d.Topic(t, topicStepCtx(t), good, bot)
+	good.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+	withIntent := d.Topic(t, topicStepCtx(t), good, bot)
+	for _, surface := range amSurfaces {
+		a, _, _, _ := testkit.TopicCanonical(baseline[surface])
+		b, _, _, _ := testkit.TopicCanonical(withIntent[surface])
+		if a != b {
+			t.Error("intent changed merge")
+		}
+	}
+}
+
+func TestTopicParity_MergeWhileMessageQueriesUnavailable(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	req := testkit.TopicMergeReq(testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+	for _, upgrading := range []bool{false, true} {
+		if upgrading {
+			d.SeedUpgrade(t, 1, 2)
+		}
+		results := d.Topic(t, topicStepCtx(t), req, kvBot(d))
+		if err := testkit.CheckTopicEquivalence(results); err != nil {
+			t.Error(err)
+		}
+		for _, r := range results {
+			requireCanonical(t, "merge with chunker down or upgrade", r, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth})
+		}
+	}
+}
+
+func TestTopicParity_MergeDatabaseUnavailable(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	keys := testkit.TopicAddKeys(2)
+	for _, k := range keys {
+		kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
+	}
+	testkit.HoldStoreWriteLock(t, d.StateDir)
+	results := d.Topic(t, bulkCtx(t), testkit.TopicMergeReq(keys[0], keys[1]), kvBot(d))
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Error(err)
+	}
+	for _, r := range results {
+		amRefusedOn(t, "merge cannot acquire write transaction", r, core.ErrTopicDatabaseUnavailable)
+	}
 }

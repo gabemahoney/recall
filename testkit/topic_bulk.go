@@ -141,7 +141,8 @@ func StartTopicCLI(ctx context.Context, tb testing.TB, h *ServeHarness, req Topi
 	if h == nil {
 		tb.Fatalf("testkit.StartTopicCLI: nil harness")
 	}
-	if req.Input.Mode == TopicInputFile {
+	in := topicInputOf(req)
+	if in.Mode == TopicInputFile {
 		tb.Fatalf("testkit.StartTopicCLI: file input is not supported")
 	}
 	args, err := TopicCLIArgsFile(h.StateDir, req, true, "")
@@ -157,7 +158,7 @@ func StartTopicCLI(ctx context.Context, tb testing.TB, h *ServeHarness, req Topi
 	p := &TopicCLIProc{cmd: cmd, done: make(chan struct{}), caller: caller}
 	cmd.Stdout = &p.stdout
 	cmd.Stderr = &p.stderr
-	if req.Input.Mode == TopicInputStdin {
+	if in.Mode == TopicInputStdin {
 		cmd.Stdin = bytes.NewReader(TopicInputContent(req))
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
@@ -220,7 +221,7 @@ type TopicCallOutcome struct {
 // returns a channel that receives the outcome once. ctx bounds the call.
 func StartTopicMCPCall(ctx context.Context, session *sdk.ClientSession, req TopicRequest) <-chan TopicCallOutcome {
 	out := make(chan TopicCallOutcome, 1)
-	args, err := topicMCPArgs(req)
+	args, err := topicMCPWireArgs(req)
 	var o TopicOperation
 	if err == nil {
 		o, err = TopicOperationFor(req.Op)

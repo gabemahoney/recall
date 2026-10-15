@@ -466,8 +466,12 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   read its Topic usage and limits; `recall topic get` and `list` (and the
   `recall_topic_get` and `recall_topic_list` tools) read its Topics back,
   `recall topic search` (and the `recall_topic_search` tool) finds its values
-  by words (pass `--mode lexical`), and `recall topic owners` lets admin list
-  the bots that hold Topics. A bot sees
+  by words (pass `--mode lexical`), `recall topic alias-add` and
+  `recall topic alias-remove` (and the `recall_topic_alias_add` and
+  `recall_topic_alias_remove` tools) give a Topic more keys or take them away,
+  `recall topic merge` (and `recall_topic_merge`) combines two Topics while
+  keeping the into-Topic's display key, and `recall topic owners` lets admin
+  list the bots that hold Topics. A bot sees
   only its own Topics. Except for `owners`, admin must
   name one bot with `--owner` (MCP `owner`). Every caller that is neither an
   accepted bot nor admin, and every call in open mode, gets

@@ -2,8 +2,9 @@ package main
 
 // Scope: what the `recall mcp-stdio` bridge does when its upstream dies in
 // the middle of a tools/call (upstream.callTool). A Topic write
-// (mcp.IsTopicWriteTool: recall_topic_add, recall_topic_remove and
-// recall_topic_delete) is forwarded exactly once and
+// (mcp.IsTopicWriteTool: recall_topic_add, recall_topic_remove,
+// recall_topic_delete, recall_topic_alias_add and recall_topic_alias_remove)
+// is forwarded exactly once and
 // returns the upstream-unavailable tool error, and the dropped session is
 // redialled for the next call; a read, recall_topic_usage and the Topic search included, is
 // retried once on a fresh session and is served. The no-attached-session
@@ -46,7 +47,7 @@ func retryTopicWriteTools() []string {
 	var names []string
 	for _, op := range testkit.TopicOperations {
 		switch op.Op {
-		case testkit.TopicOpAdd, testkit.TopicOpRemove, testkit.TopicOpDelete:
+		case testkit.TopicOpAdd, testkit.TopicOpRemove, testkit.TopicOpDelete, testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove, testkit.TopicOpMerge:
 			names = append(names, op.Tool)
 		}
 	}
@@ -185,12 +186,12 @@ func attachedUpstream(t *testing.T, d *dyingUpstream) (*upstream, context.Contex
 }
 
 // TestMCPStdio_TopicWriteNotRetriedAfterUpstreamDies: the upstream cuts the
-// connection in the middle of a Topic write (add, remove or delete). The write
+// connection in the middle of a Topic write (add, remove, delete, alias add or alias remove). The write
 // reaches it exactly once and the caller gets the unavailable tool error; the
 // dropped session is replaced for the next call.
 func TestMCPStdio_TopicWriteNotRetriedAfterUpstreamDies(t *testing.T) {
-	if got := len(retryTopicWriteTools()); got != 3 {
-		t.Fatalf("test-setup: %d Topic write tools in testkit's table, want 3", got)
+	if got := len(retryTopicWriteTools()); got != 6 {
+		t.Fatalf("test-setup: %d Topic write tools in testkit's table, want 6", got)
 	}
 	for _, tool := range retryTopicWriteTools() {
 		t.Run(tool, func(t *testing.T) {

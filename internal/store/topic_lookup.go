@@ -13,9 +13,8 @@ package store
 // statement, compares the bytes of every candidate, charges every entry it
 // reads to the read bound (TopicValueReadBound) and returns ErrTopicReadBound
 // rather than read the 1,001st. The caller decides liveness by the definition
-// in topic_live.go. A lookup takes the stored Topics to read as a list, so
-// rows under a Topic merged into the named Topic can be added without
-// changing its shape.
+// in topic_live.go. A lookup expands its resolved live Topics through the
+// shared placement rule, including rows still stored under merged sources.
 //
 // The design is in docs/architecture/topics.md, section "The read bounds and
 // the hash index".
@@ -58,6 +57,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -112,6 +112,22 @@ const lookupByBytesSQL = `
 // wrap and never hold value bytes.
 func lookupTopicValuesByBytes(ctx context.Context, q rowQueryer, rc *topicReadCounter,
 	ownerID int64, topicIDs []int64, values [][]byte) ([][]topicValueMatch, error) {
+	// Expand each resolved live Topic through the shared placement source.
+	var stored []int64
+	seenTopics := make(map[int64]bool)
+	for _, id := range topicIDs {
+		ids, err := topicStoredTopics(ctx, q, ownerID, id)
+		if err != nil {
+			return nil, err
+		}
+		for _, source := range ids {
+			if !seenTopics[source] {
+				stored = append(stored, source)
+				seenTopics[source] = true
+			}
+		}
+	}
+	topicIDs = stored
 	result := make([][]topicValueMatch, len(values))
 	byHash := make(map[int64][]int, len(values))
 	var order []int64
@@ -165,6 +181,215 @@ func readByHash(ctx context.Context, q rowQueryer, rc *topicReadCounter, ownerID
 		return fmt.Errorf("by-bytes lookup: %w", err)
 	}
 	return nil
+}
+
+// largestLiveValueSQL is the "largest live value (stored Topic, byte
+// length)" access path (schema_plan_test.go): the stored Topic's entries of
+// topic_values_by_length from the largest down, with the owner in the
+// statement, no sort. It carries the row facts liveness depends on. LIMIT
+// bounds it to the reads the counter has left (args: owner, topic, limit).
+const largestLiveValueSQL = `
+	SELECT byte_length, value_number, position, staged_by, removed, removed_by,
+	       collapsed, collapsed_by
+	FROM topic_values WHERE owner_id = ? AND topic_id = ?
+	ORDER BY byte_length DESC
+	LIMIT ?`
+
+// The largest-live-value walk's continuation form (the staged alias add's, one
+// read snapshot at a time): the same entries of topic_values_by_length from the
+// largest down, in the total order (byte_length, value_number) descending,
+// resumed strictly after a cursor, the last entry an earlier snapshot examined.
+// The index's entries are ordered by (topic_id, byte_length, rowid) and rowid is
+// value_number. A row-value comparison would seek only to the cursor's byte
+// length and filter the rest, re-reading every entry of that length already
+// examined, so the resume is two statements, each one in-order index range with
+// no sort: first the rest of the cursor's own length, then the shorter lengths.
+// Each carries the row facts liveness depends on; LIMIT bounds it to the reads
+// the counter has left.
+const (
+	// largestLiveSameLengthSQL (args: owner, topic, cursor byte length, cursor
+	// value number, limit).
+	largestLiveSameLengthSQL = `
+		SELECT byte_length, value_number, position, staged_by, removed, removed_by,
+		       collapsed, collapsed_by
+		FROM topic_values WHERE owner_id = ? AND topic_id = ?
+		  AND byte_length = ? AND value_number < ?
+		ORDER BY value_number DESC
+		LIMIT ?`
+	// largestLiveShorterSQL (args: owner, topic, cursor byte length, limit).
+	largestLiveShorterSQL = `
+		SELECT byte_length, value_number, position, staged_by, removed, removed_by,
+		       collapsed, collapsed_by
+		FROM topic_values WHERE owner_id = ? AND topic_id = ?
+		  AND byte_length < ?
+		ORDER BY byte_length DESC, value_number DESC
+		LIMIT ?`
+)
+
+// topicLargestCursor is the point a largest-live-value walk has reached: the
+// last entry examined, in (byte length, value number) descending order.
+type topicLargestCursor struct{ byteLength, valueNumber int64 }
+
+// topicLargestStart is the cursor before the first entry.
+var topicLargestStart = topicLargestCursor{byteLength: math.MaxInt64, valueNumber: math.MaxInt64}
+
+// topicLargestStep is what one snapshot of the walk found.
+type topicLargestStep struct {
+	// length is the largest live value's byte length when live; 0 otherwise.
+	length int64
+	// live: a live value was found, so the walk is decided.
+	live bool
+	// exhausted: no entry is left after the cursor, so with live false the
+	// Topic has no live value (length 0) and the walk is decided.
+	exhausted bool
+	// last is the last entry examined: the next snapshot resumes after it. It
+	// is meaningful only when neither live nor exhausted.
+	last topicLargestCursor
+	// read is the entries examined.
+	read int64
+}
+
+// largestLiveTopicValue returns the byte length of the largest live value
+// belonging to topicID, a Topic of ownerID the caller resolved as live (the
+// alias-add and merge bounds, SR-4.4). Outstanding merged sources share the
+// same counter. It reads the stored sources' entries of
+// topic_values_by_length from the largest down, skips every row that is no
+// longer live (topicValueLive, the shared definition) and stops at the first
+// live one. Every entry read is charged to rc, so it reads at most the
+// TopicValueReadBound entries rc has left and never the one after: when they
+// are used up without a live row it returns ErrTopicReadBound (a live Topic
+// holds a live value, so a Topic with no more entries has none to skip past
+// the bound). A Topic with no live value, after its last entry, gives 0.
+// q is a write transaction's topicTx or a read snapshot's transaction.
+// Errors are unprefixed for the caller to wrap and never hold value bytes.
+func largestLiveTopicValue(ctx context.Context, q rowQueryer, rc *topicReadCounter, ownerID, topicID int64) (int64, error) {
+	left := TopicValueReadBound - rc.n
+	if left <= 0 {
+		return 0, ErrTopicReadBound
+	}
+	query, args, err := largestLiveSourcesSQL(ctx, q, ownerID, topicID, "", topicLargestStart, left)
+	if err != nil {
+		return 0, err
+	}
+	step, err := scanLargestLive(ctx, q, rc, ownerID, topicID, left, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	if !step.live && !step.exhausted {
+		return 0, ErrTopicReadBound
+	}
+	return step.length, nil
+}
+
+// largestLiveSourcesSQL merges the stored sources in byte-length/number
+// order. Each branch is an indexed range; UNION ALL merges those ordered
+// ranges, and LIMIT bounds the entries delivered to the shared counter.
+// The global cursor remains valid when a physical move changes the source.
+func largestLiveSourcesSQL(ctx context.Context, q rowQueryer, ownerID, topicID int64,
+	part string, after topicLargestCursor, limit int64) (string, []any, error) {
+	ids, err := topicStoredTopics(ctx, q, ownerID, topicID)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(ids) == 1 {
+		switch part {
+		case "same":
+			return largestLiveSameLengthSQL, []any{ownerID, topicID, after.byteLength, after.valueNumber, limit}, nil
+		case "shorter":
+			return largestLiveShorterSQL, []any{ownerID, topicID, after.byteLength, limit}, nil
+		default:
+			return largestLiveValueSQL, []any{ownerID, topicID, limit}, nil
+		}
+	}
+	var parts []string
+	var args []any
+	for _, id := range ids {
+		query := `SELECT byte_length, value_number, position, staged_by, removed, removed_by, collapsed, collapsed_by
+		FROM topic_values WHERE owner_id = ? AND topic_id = ?`
+		args = append(args, ownerID, id)
+		switch part {
+		case "same":
+			query += ` AND byte_length = ? AND value_number < ?`
+			args = append(args, after.byteLength, after.valueNumber)
+		case "shorter":
+			query += ` AND byte_length < ?`
+			args = append(args, after.byteLength)
+		}
+		parts = append(parts, query)
+	}
+	return strings.Join(parts, " UNION ALL ") + ` ORDER BY byte_length DESC, value_number DESC LIMIT ?`, append(args, limit), nil
+}
+
+// largestLiveTopicValueAfter is one snapshot of the walk continued across
+// snapshots: it examines the entries after the cursor, at most the
+// TopicValueReadBound rc has left, and reports where it stopped (see
+// topicLargestStep) instead of failing at the bound. Run to a decided step
+// from topicLargestStart in successive snapshots, it reaches the answer of one
+// unbounded walk. q is a read snapshot's transaction.
+func largestLiveTopicValueAfter(ctx context.Context, q rowQueryer, rc *topicReadCounter, ownerID, topicID int64,
+	after topicLargestCursor) (topicLargestStep, error) {
+	left := TopicValueReadBound - rc.n
+	if left <= 0 {
+		return topicLargestStep{}, ErrTopicReadBound
+	}
+	query, args, err := largestLiveSourcesSQL(ctx, q, ownerID, topicID, "same", after, left)
+	if err != nil {
+		return topicLargestStep{}, err
+	}
+	same, err := scanLargestLive(ctx, q, rc, ownerID, topicID, left, query, args...)
+	if err != nil || same.live || !same.exhausted {
+		return same, err
+	}
+	rest := left - same.read
+	query, args, err = largestLiveSourcesSQL(ctx, q, ownerID, topicID, "shorter", after, rest)
+	if err != nil {
+		return topicLargestStep{}, err
+	}
+	shorter, err := scanLargestLive(ctx, q, rc, ownerID, topicID, rest, query, args...)
+	if err != nil {
+		return topicLargestStep{}, err
+	}
+	shorter.read += same.read
+	return shorter, nil
+}
+
+// scanLargestLive runs one largest-live-value statement of at most limit
+// entries and walks its rows: the shared body of both forms.
+func scanLargestLive(ctx context.Context, q rowQueryer, rc *topicReadCounter, ownerID, topicID, limit int64,
+	query string, args ...any) (topicLargestStep, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return topicLargestStep{}, fmt.Errorf("largest live value: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var read int64
+	var step topicLargestStep
+	for rows.Next() {
+		if err := rc.charge(); err != nil {
+			return topicLargestStep{}, err
+		}
+		read++
+		var length int64
+		m := topicValueMatch{TopicID: topicID}
+		if err := rows.Scan(&length, &m.ValueNumber, &m.Position, &m.StagedBy, &m.Removed, &m.RemovedBy,
+			&m.Collapsed, &m.CollapsedBy); err != nil {
+			return topicLargestStep{}, fmt.Errorf("largest live value: scan: %w", err)
+		}
+		live, err := topicValueLive(ctx, q, ownerID, m, true)
+		if err != nil {
+			return topicLargestStep{}, err
+		}
+		if live {
+			return topicLargestStep{length: length, live: true}, nil
+		}
+		step.last = topicLargestCursor{byteLength: length, valueNumber: m.ValueNumber}
+	}
+	if err := rows.Err(); err != nil {
+		return topicLargestStep{}, fmt.Errorf("largest live value: %w", err)
+	}
+	step.read = read
+	step.exhausted = read < limit
+	return step, nil
 }
 
 // topicVectorKey is the derived primary key of the vector of a value

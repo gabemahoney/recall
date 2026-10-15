@@ -29,6 +29,7 @@ import (
 	"strconv"
 
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/topickey"
 )
 
 // TopicGroupShort is the `recall topic` group's one-line summary.
@@ -46,6 +47,7 @@ const TopicGroupHelp = "A Topic is a named list of text values that one bot keep
 	"A caller that is neither an accepted owner nor admin is refused with \"" +
 	RefusalAcceptedCallerIdentityRequired + "\"; so is every call in open mode, where recall " +
 	"does not tell callers apart.\n\n" +
+	"Subcommands: add, remove, delete, get, search, list, usage, alias-add, alias-remove, merge, owners.\n\n" +
 	topicValueInputRules + "\n\n" +
 	"Topics are unrelated to the topic_summary field of message search results."
 
@@ -53,8 +55,8 @@ const TopicGroupHelp = "A Topic is a named list of text values that one bot keep
 // group help and in add's description, the first operation that takes
 // values.
 const topicValueInputRules = "Value input: a value is exact text, kept byte for byte with no trimming or repair. " +
-	"Pass a few values as arguments after the key; pass large input through --values-file <path>, " +
-	"with - for standard input. Items in a file are separated by U+0000, and one trailing U+0000 is dropped. " +
+	"Pass a few values as arguments after the key; pass large input through --values-file <path> " +
+	"(or --aliases-file <path> for alias-add and alias-remove), with - for standard input. Items in a file are separated by U+0000, and one trailing U+0000 is dropped. " +
 	"echo and here-strings add a trailing newline that becomes part of the last value, " +
 	"while printf '%s\\0' ... writes items exactly. " +
 	"A value that starts with - goes after --. " +
@@ -112,7 +114,7 @@ var topicAddDescription = "Add values to one of the caller's Topics, named by ke
 	TopicOutcomeAlreadyPresent + "\" (already in the Topic) or \"" + TopicOutcomeDuplicateInCall +
 	"\" (new, but an earlier position of this call repeats it). On the CLI, --json prints exactly this object; " +
 	"otherwise a line created: yes or created: no, then a table with columns POSITION and OUTCOME.\n\n" +
-	"An add is all or nothing: one refusal rejects the whole call and stores nothing. " +
+	"An add is all or nothing: one refusal rejects the whole call and changes no Topic data. " +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
 	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
@@ -148,7 +150,7 @@ func TopicRemoveDescription() string { return topicRemoveDescription }
 var topicRemoveDescription = "Remove values from one of the caller's Topics, named by key. Each value is matched by its exact bytes " +
 	"against the Topic's values: there is no removal by position, and no trimming or case folding. " +
 	"Removing the Topic's last value deletes the Topic, with its keys. A key that names no Topic gives found false " +
-	"and writes nothing; remove never creates anything.\n\n" +
+	"and changes no Topic data; remove never creates a Topic.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
 	"- values (the arguments after the key, and --values-file): the values to remove. At least one is required. " +
@@ -195,7 +197,7 @@ func TopicDeleteDescription() string { return topicDeleteDescription }
 
 var topicDeleteDescription = "Delete one of the caller's Topics, named by any of its keys, together with every key and value it holds. " +
 	"The Topic's values vanish from every read and from usage the moment the call returns. " +
-	"A key that names no Topic gives found false and writes nothing, so deleting twice ends in the same state. " +
+	"A key that names no Topic gives found false and changes no Topic data, so deleting twice ends in the same state. " +
 	"The keys are free for a new Topic, whose first add sets its own display key.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
@@ -216,6 +218,149 @@ var topicDeleteDescription = "Delete one of the caller's Topics, named by any of
 	TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID). No refusal repeats what was submitted.\n\n" +
 	"A delete is one transaction, however large the Topic; it never makes the bot's other writes wait. " +
 	"Admin can delete any bot's Topic, naming it with owner.\n\n" +
+	"Topics are private to their owner and readable by admin. " +
+	"Topics are unrelated to the topic_summary field of message search results."
+
+// TopicAliasAddShort is `recall topic alias-add`'s one-line summary.
+const TopicAliasAddShort = "Give a Topic more keys (aliases)"
+
+// TopicAliasAddDescription returns the alias add operation's description: the
+// recall_topic_alias_add tool description and `recall topic alias-add`'s long
+// help. It is built once, at package initialisation, from the figures it
+// quotes; an accessor so no caller can reassign it.
+func TopicAliasAddDescription() string { return topicAliasAddDescription }
+
+var topicAliasAddDescription = "Give one of the caller's Topics more keys, named by any of its keys. Each alias becomes a key " +
+	"equal to the Topic's others: any key addresses the Topic in every operation, in any case, and the display key does not change. " +
+	"Aliases are compared case-insensitively. A key that names no Topic gives found false and changes no Topic data; " +
+	"alias add never creates a Topic. A new alias is matched by lexical search the moment the call returns.\n\n" +
+	"Parameters, in order:\n" +
+	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
+	"- aliases (the arguments after the key, and --aliases-file): the aliases to add. At least one is required. " +
+	"On MCP, an array of strings.\n" +
+	"- owner (--owner): admin only, and then required: the bot whose Topic to add aliases to, a poster ID such as " +
+	"work:U0EXAMPLE01. An admin alias add counts against the target's caps. No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	topicValueInputRules + " Positions are 0-based over the arguments, then the file or standard input.\n\n" +
+	"Result: {\"found\", \"outcomes\"}: found is true when the key named one of the owner's Topics, and outcomes " +
+	"holds one word per call position, in order: \"" + TopicOutcomeAdded + "\" (the first position of a new alias, now a key), \"" +
+	TopicOutcomeAlreadyKey + "\" (already a key of this Topic, in any case) or \"" + TopicOutcomeDuplicateInCall +
+	"\" (new, but an earlier position of this call repeats it); outcomes is empty when the Topic was not found. " +
+	"On the CLI, --json prints exactly this object; otherwise the line found: yes or found: no, then a table with " +
+	"columns POSITION and OUTCOME.\n\n" +
+	"An alias add is all or nothing: one refusal rejects the whole call and changes no Topic data. " +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave no owner); " +
+	"then, in parameter order, \"" + TopicTextKeyRequired + "\", \"" + TopicTextKeyEmpty + "\", \"" +
+	TopicTextKeyInvalidUTF8 + "\", \"" + TopicTextKeyControlOrFormat + "\" (the key), \"" +
+	TopicTextAliasesNoneGiven + "\", \"aliases[<i>]: " + topickey.RuleTextEmpty + "\", \"aliases[<i>]: " +
+	topickey.RuleTextInvalidUTF8 + "\", \"aliases[<i>]: " + topickey.RuleTextControlOrFormat +
+	"\" (the lowest position first), \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
+	"then the limits: \"aliases: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
+	"-byte per-call limit\", \"aliases[<i>]: <n> bytes exceeds the <limit>-byte key limit\", " +
+	"\"aliases: <size> bytes with the Topic's keys exceeds the " + strconv.Itoa(TopicEmbeddingBound) +
+	"-byte embedding bound\"; " +
+	"then the conflict, \"aliases[<i>]: " + topicTextAliasConflict + "\" (an alias that is already a key of another of the bot's Topics); " +
+	"then the cap, \"storage cap reached: <n> of <limit> bytes\". No refusal repeats what was submitted.\n\n" +
+	"An alias add naming more than " + strconv.Itoa(store.TopicInlineAliasKeys) + " distinct keys is staged: it makes the bot's other Topic writes wait for it, " +
+	"with no time limit, while reads never wait; results are the same either way. Smaller alias adds are staged only when " +
+	"their checks would exceed a transaction's read bounds; otherwise they do not make other writes wait.\n\n" +
+	"Topics are private to their owner and readable by admin. " +
+	"Topics are unrelated to the topic_summary field of message search results."
+
+// TopicAliasRemoveShort is `recall topic alias-remove`'s one-line summary.
+const TopicAliasRemoveShort = "Remove keys from a Topic; its last key stays"
+
+// TopicAliasRemoveDescription returns the alias remove operation's
+// description: the recall_topic_alias_remove tool description and `recall
+// topic alias-remove`'s long help. An accessor so no caller can reassign it.
+func TopicAliasRemoveDescription() string { return topicAliasRemoveDescription }
+
+var topicAliasRemoveDescription = "Remove keys from one of the caller's Topics, named by any of its keys; the key that names " +
+	"the Topic may be among those removed. Keys are matched case-insensitively. A key of another Topic is never touched. " +
+	"Removing the display key promotes the Topic's next key, in order, to display key. " +
+	"A key that names no Topic gives found false and changes no Topic data; alias remove never creates a Topic.\n\n" +
+	"Parameters, in order:\n" +
+	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
+	"- aliases (the arguments after the key, and --aliases-file): the keys to remove. At least one is required. " +
+	"On MCP, an array of strings.\n" +
+	"- owner (--owner): admin only, and then required: the bot whose Topic to remove keys from, a poster ID such as " +
+	"work:U0EXAMPLE01. No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	topicValueInputRules + " Positions are 0-based over the arguments, then the file or standard input.\n\n" +
+	"Result: {\"found\", \"outcomes\"}: found is true when the key named one of the owner's Topics, and outcomes " +
+	"holds one word per call position, in order: \"" + TopicOutcomeRemoved + "\" (the first position of a key of the Topic, " +
+	"now removed) or \"" + TopicOutcomeNotAKey + "\" (not a key of the Topic, an earlier position of this call already " +
+	"named it); outcomes is empty when the Topic was not found. " +
+	"On the CLI, --json prints exactly this object; otherwise the line found: yes or found: no, then a table with " +
+	"columns POSITION and OUTCOME.\n\n" +
+	"No Topic cap, value cap, storage cap, size cap or embedding bound is checked on alias remove. " +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave no owner); " +
+	"then, in parameter order, \"" + TopicTextKeyRequired + "\", \"" + TopicTextKeyEmpty + "\", \"" +
+	TopicTextKeyInvalidUTF8 + "\", \"" + TopicTextKeyControlOrFormat + "\" (the key), \"" +
+	TopicTextAliasesNoneGiven + "\", \"aliases[<i>]: " + topickey.RuleTextEmpty + "\", \"aliases[<i>]: " +
+	topickey.RuleTextInvalidUTF8 + "\", \"aliases[<i>]: " + topickey.RuleTextControlOrFormat +
+	"\" (the lowest position first), \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
+	"then the one limit, \"aliases: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
+	"-byte per-call limit\"; then \"" + TopicTextAliasesLastKey + "\" (the call would leave the Topic with no keys). " +
+	"No refusal repeats what was submitted.\n\n" +
+	"An alias remove is all or nothing and one transaction; it never makes the bot's other writes wait. " +
+	"Admin can remove keys from any bot's Topic, naming it with owner.\n\n" +
+	"Topics are private to their owner and readable by admin. " +
+	"Topics are unrelated to the topic_summary field of message search results."
+
+// TopicMergeShort is `recall topic merge`'s one-line summary.
+const TopicMergeShort = "Merge two Topics, keeping the into-Topic's display key"
+
+// TopicMergeDescription returns the shared CLI and MCP merge description.
+// It is built once from the bound and staging constants; callers cannot
+// reassign it.
+func TopicMergeDescription() string { return topicMergeDescription }
+
+var topicMergeDescription = "Merge the from-Topic into the into-Topic atomically. The into-Topic's values keep their positions; " +
+	"the from-Topic's other values follow in their order, and byte-identical values collapse into the into-Topic's copy. " +
+	"The from-Topic's keys become aliases after the into-Topic's keys, in their order. " +
+	"The into-Topic's display key stays, and the Topic count drops by one. A merge cannot be undone.\n\n" +
+	"Parameters, in order:\n" +
+	"- into_key (the first argument): required. Any key of the Topic that survives, in any case. No default.\n" +
+	"- from_key (the second argument): required. Any key of the Topic merged away, in any case. No default.\n" +
+	"- owner (--owner): admin only, and then required: the bot whose Topics to merge, a poster ID such as " +
+	"work:U0EXAMPLE01. No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	topicValueInputRules + "\n\n" +
+	"Result: {\"outcome\", \"missing\", \"values_moved\", \"values_collapsed\", \"keys_moved\"}. outcome is \"" +
+	TopicOutcomeMerged + "\" when two Topics merged, \"" + TopicOutcomeSameTopic + "\" when both keys name one Topic, or \"" +
+	TopicOutcomeNotFound + "\" when either key names no Topic. missing appears only for not_found and is \"" +
+	TopicMissingIntoKey + "\", \"" + TopicMissingFromKey + "\" or \"" + TopicMissingBoth + "\", never a submitted key. " +
+	"values_moved counts the from-Topic's values appended, values_collapsed its duplicates of the into-Topic's values, " +
+	"and keys_moved its keys appended. same_topic and not_found change no Topic data, check no bound, and return all counts as zero. " +
+	"On the CLI, --json prints exactly this object; otherwise the lines outcome: <outcome>, missing: <parameter> " +
+	"(only for not_found), values moved: <n>, values collapsed: <n> and keys moved: <n>.\n\n" +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave no owner); " +
+	"then, in parameter order, \"" + TopicTextIntoKeyRequired + "\", \"into_key: " + topickey.RuleTextEmpty +
+	"\", \"into_key: " + topickey.RuleTextInvalidUTF8 + "\", \"into_key: " + topickey.RuleTextControlOrFormat +
+	"\" (the into key), \"" + TopicTextFromKeyRequired + "\", \"from_key: " + topickey.RuleTextEmpty +
+	"\", \"from_key: " + topickey.RuleTextInvalidUTF8 + "\", \"from_key: " + topickey.RuleTextControlOrFormat +
+	"\" (the from key), \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
+	"then the only limit, \"from_key: <size> bytes with the merged keys exceeds the " + strconv.Itoa(TopicEmbeddingBound) +
+	"-byte embedding bound\": the merged Topic's largest live value plus its key size plus " +
+	strconv.Itoa(TopicEmbeddingOverhead) + " must fit the bound. No cap or size cap is checked, so merge works over lowered caps. " +
+	"No refusal repeats what was submitted.\n\n" +
+	"A merge of a from-Topic with more than " + strconv.Itoa(store.TopicInlineMergeValues) +
+	" live values is staged: it makes the bot's other Topic writes wait for it, with no time limit, while reads never wait. " +
+	"Merges at or below that size can also be staged when their checks would exceed a transaction's read bounds; results are the same either way. " +
+	"Admin can merge any bot's Topics, naming it with owner.\n\n" +
 	"Topics are private to their owner and readable by admin. " +
 	"Topics are unrelated to the topic_summary field of message search results."
 

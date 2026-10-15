@@ -20,7 +20,8 @@ package exposure_test
 //     directory reached twice is counted once; the respawn loop's log is
 //     read from the control directory only; no directory, an unreadable
 //     directory and an unreadable file are "not searched";
-//   - tables: per-table counts over every cell; a missing table, no
+//   - tables: per-table counts over every cell, including secrets pasted
+//     as a Topic key and alias in topic_query_log; a missing table, no
 //     database and an unreadable database are "not searched"; the
 //     database file is left byte-identical and none is created;
 //   - status: each of the four runs is asked for with its surface and
@@ -52,6 +53,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/exposure"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/supervise"
@@ -373,14 +375,17 @@ func TestCheck_Logs(t *testing.T) {
 	}
 }
 
-// tableLocations are the three table locations.
-var tableLocations = []exposure.Location{exposure.LocationQueryLog, exposure.LocationQueryResults, exposure.LocationInvocationLog}
+// tableLocations are the four table locations.
+var tableLocations = []exposure.Location{exposure.LocationQueryLog, exposure.LocationQueryResults, exposure.LocationTopicQueryLog, exposure.LocationInvocationLog}
 
 // seedTables creates the database in stateDir and writes one harmless
 // query_log row with two query_results rows, one query_log row whose
 // text holds s, and one invocation_log row holding s in its raw input
-// and its error text. The store is closed before it returns.
-func seedTables(t *testing.T, stateDir string, s testkit.TestSecret, breakQueryLog bool) {
+// and its error text. Two Topic rows have a companion: one holding s as
+// both key and alias, and one harmless. missingTable optionally removes a
+// table through the reversible failure fixture. The store is closed
+// before it returns.
+func seedTables(t *testing.T, stateDir string, s testkit.TestSecret, missingTable string) {
 	t.Helper()
 	ctx := context.Background()
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -417,9 +422,27 @@ func seedTables(t *testing.T, stateDir string, s testkit.TestSecret, breakQueryL
 	if err := st.InsertInvocationLog(ctx, inv, 100); err != nil {
 		t.Fatalf("insert invocation_log row: %v", err)
 	}
-	if breakQueryLog {
+	for i, key := range []string{s.Reveal(), testkit.TopicKeyPlaceholder} {
+		aliases := []string{key}
+		rec := store.TopicQueryLogRecord{
+			RequestID: "exposure-topic-" + strconv.Itoa(i), Timestamp: 1, Surface: "cli",
+			Operation: core.TopicOperationAliasAdd,
+			TopicParamsJSON: testkit.EncodeTopicLogParams(t, testkit.TopicLogParams{
+				Key: testkit.TopicKeyArg(key), Aliases: &aliases,
+			}),
+		}
+		if err := st.InsertTopicQueryLog(ctx, rec); err != nil {
+			t.Fatalf("insert Topic query-log pair: %v", err)
+		}
+	}
+	switch missingTable {
+	case store.TableQueryLog:
 		if err := testkit.BreakQueryLog(ctx, st); err != nil {
 			t.Fatalf("break query_log: %v", err)
+		}
+	case store.TableTopicQueryLog:
+		if err := testkit.BreakTopicQueryLog(ctx, st); err != nil {
+			t.Fatalf("break topic_query_log: %v", err)
 		}
 	}
 }
@@ -441,19 +464,31 @@ func TestCheck_Tables(t *testing.T) {
 	}{
 		{
 			name:  "every cell is counted per table",
-			setup: func(t *testing.T, stateDir string) { seedTables(t, stateDir, s, false) },
+			setup: func(t *testing.T, stateDir string) { seedTables(t, stateDir, s, "") },
 			want: map[exposure.Location]exposure.Result{
 				exposure.LocationQueryLog:      searched(1),
 				exposure.LocationQueryResults:  searched(0),
+				exposure.LocationTopicQueryLog: searched(2),
 				exposure.LocationInvocationLog: searched(2),
 			},
 		},
 		{
 			name:  "a missing table is not searched",
-			setup: func(t *testing.T, stateDir string) { seedTables(t, stateDir, s, true) },
+			setup: func(t *testing.T, stateDir string) { seedTables(t, stateDir, s, store.TableQueryLog) },
 			want: map[exposure.Location]exposure.Result{
 				exposure.LocationQueryLog:      notSearched(exposure.ReasonTableMissing),
 				exposure.LocationQueryResults:  searched(0),
+				exposure.LocationTopicQueryLog: searched(2),
+				exposure.LocationInvocationLog: searched(2),
+			},
+		},
+		{
+			name:  "a missing companion table leaves the other tables searchable",
+			setup: func(t *testing.T, stateDir string) { seedTables(t, stateDir, s, store.TableTopicQueryLog) },
+			want: map[exposure.Location]exposure.Result{
+				exposure.LocationQueryLog:      searched(1),
+				exposure.LocationQueryResults:  searched(0),
+				exposure.LocationTopicQueryLog: notSearched(exposure.ReasonTableMissing),
 				exposure.LocationInvocationLog: searched(2),
 			},
 		},

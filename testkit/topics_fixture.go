@@ -1,11 +1,14 @@
 package testkit
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -416,6 +419,38 @@ const (
 // TopicStoreBulkValueSize bytes.
 func TopicStoreBulkValues(count int) [][]byte {
 	return TopicStoreValues(count, TopicStoreBulkValueSize)
+}
+
+// Merge source counts surround the single-transaction live-value threshold.
+const (
+	// TopicMergeUnderLimit is one under the source live-value limit.
+	TopicMergeUnderLimit = store.TopicInlineMergeValues - 1
+	// TopicMergeAtLimit is exactly the source live-value limit.
+	TopicMergeAtLimit = store.TopicInlineMergeValues
+	// TopicMergeOverLimit requires staging by its live count alone.
+	TopicMergeOverLimit = store.TopicInlineMergeValues + 1
+	// TopicMergeCollapseAtBudget deletes exactly the row budget without models.
+	TopicMergeCollapseAtBudget = store.TopicRowBudget / topicStoreRowsPerValue
+	// TopicMergeCollapseOverBudget also exceeds the shared source/probe read bound.
+	TopicMergeCollapseOverBudget = TopicMergeCollapseAtBudget + 1
+	// TopicMergeDeferredCount requires several physical completion batches.
+	TopicMergeDeferredCount = store.TopicRowBudget + 1
+)
+
+// TopicMergeCollapseSet returns differently ordered inputs sharing collapsed
+// byte-identical values, and the expected merged order. Existing placeholders
+// supply all bytes; no merge-specific corpus literals are introduced.
+func TopicMergeCollapseSet(moved, collapsed int) (into, from, want [][]byte) {
+	all := TopicStoreBulkValues(moved + collapsed + 1)
+	into = append(into, all[len(all)-1])
+	into = append(into, all[:collapsed]...)
+	from = append(from, all[collapsed:len(all)-1]...)
+	for i := collapsed - 1; i >= 0; i-- {
+		from = append(from, all[i])
+	}
+	want = append(want, into...)
+	want = append(want, all[collapsed:len(all)-1]...)
+	return
 }
 
 // TopicStoreRepeatedItems builds an add's items that number more than the
@@ -1104,6 +1139,12 @@ func TopicSearchOwnerSeeds(i int) []TopicCoreSeed {
 // lone character, an invisible character, an escape-only string, a
 // rule text, a parameter label or a short common word.
 var AllTopicFixtureLiterals = []string{
+	TopicCleanupMergeKeys[0].Written,
+	TopicCleanupMergeKeys[1].Written,
+	TopicCleanupMergeKeys[2].Written,
+	TopicCleanupMergeKeys[3].Written,
+	TopicCleanupMergeKeys[4].Written,
+	TopicCleanupMergeKeys[5].Written,
 	TopicKeyPlaceholder,
 	TopicKeyPlaceholderUpper,
 	TopicKeyPlaceholderLower,
@@ -1145,4 +1186,123 @@ var AllTopicFixtureLiterals = []string{
 	TopicSearchKeyOrchard,
 	topicSearchValueNest,
 	topicSearchValueRoams,
+	// The alias world: the alias keys, their search words and the value.
+	TopicAliasWombat,
+	TopicAliasPlatypus,
+	TopicAliasCapybara,
+	TopicAliasWombatUpper,
+	TopicAliasPadded,
+	TopicAliasPlatypusUpper,
+	TopicAliasWordWombat,
+	TopicAliasWordPlatypus,
+	TopicAliasWordCapybara,
+	TopicAliasValue,
+}
+
+// TopicMergeBound is CE-18's pair of independently legal Topics.
+type TopicMergeBound struct {
+	IntoKeys, FromKeys []string
+	Value              []byte
+	Size               int64
+}
+
+// TopicMergeBoundScenario computes the accepted boundary or refused variant
+// from the key bytes, separators, largest value and the shared overhead.
+func TopicMergeBoundScenario(accepted bool) TopicMergeBound {
+	const keyCount = 8
+	intoTotal, fromTotal := 2000, 1900
+	if accepted {
+		fromTotal = 1825
+	}
+	keys := func(prefix string, total int) []string {
+		out := make([]string, keyCount)
+		for i := range out {
+			n := total / keyCount
+			if i < total%keyCount {
+				n++
+			}
+			head := prefix + strconv.Itoa(i)
+			out[i] = head + strings.Repeat("x", n-len(head))
+		}
+		return out
+	}
+	sc := TopicMergeBound{IntoKeys: keys("Merge Destination ", intoTotal), FromKeys: keys("Merge Source ", fromTotal), Value: TopicAddValueOfSize(0, int(TopicsConfigDefaults().MaxValueBytes))}
+	for _, k := range append(append([]string{}, sc.IntoKeys...), sc.FromKeys...) {
+		sc.Size += int64(len(k))
+	}
+	sc.Size += int64(len(sc.IntoKeys)+len(sc.FromKeys)-1) + int64(len(sc.Value)) + core.TopicEmbeddingOverhead
+	return sc
+}
+
+func init() {
+	for _, accepted := range []bool{false, true} {
+		sc := TopicMergeBoundScenario(accepted)
+		AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, sc.IntoKeys...)
+		AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, sc.FromKeys...)
+	}
+}
+
+// TopicLogMarker returns distinct text for privacy tests, separate from keys,
+// aliases and query words. Owner markers use the existing poster-ID generator.
+func TopicLogMarker(tb testing.TB) string {
+	tb.Helper()
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		tb.Fatal(err)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// TopicLoggingSuccessScript exercises all operations in a deterministic order.
+// Repeat it on independent deployments to compare mutable responses exactly.
+func TopicLoggingSuccessScript(value string, admin bool) []TopicRequest {
+	key, from, alias := TopicKeyPlaceholder, TopicKeyAccented, TopicMarkupKey
+	add := func(k string) TopicRequest {
+		return TopicRequest{Op: TopicOpAdd, Key: TopicKeyArg(k), Values: []string{value}}
+	}
+	search := func(k *string) TopicRequest {
+		return TopicRequest{Op: TopicOpSearch, Key: k, Text: TopicTextArg(TopicSearchWordA), Mode: TopicModeArg(core.TopicSearchModeLexical)}
+	}
+	script := []TopicRequest{
+		{Op: TopicOpUsage}, add(key), add(from),
+		TopicAliasReq(TopicOpAliasAdd, key, alias, alias),
+		{Op: TopicOpGet, Key: TopicKeyArg(key)},
+		{Op: TopicOpList}, search(nil), search(TopicKeyArg(key)),
+		TopicAliasReq(TopicOpAliasRemove, key, alias, alias),
+		{Op: TopicOpRemove, Key: TopicKeyArg(key), Values: []string{value, value}},
+		add(key), TopicMergeReq(key, from),
+		{Op: TopicOpDelete, Key: TopicKeyArg(key)},
+		TopicAliasReq(TopicOpAliasAdd, key, alias, alias),
+		TopicAliasReq(TopicOpAliasRemove, key, alias, alias),
+	}
+	if admin {
+		script = append(script, TopicRequest{Op: TopicOpOwners})
+	}
+	for i := range script {
+		script[i].Intent = TopicIntentArg(TopicKeyPlaceholder)
+		if admin && script[i].Op != TopicOpOwners {
+			script[i].Owner = TopicOwnerArg(RosterBotFresh.Poster)
+		}
+	}
+	return script
+}
+
+// TopicLoggingBaseRequest supplies valid inputs with no persisted-state needs.
+func TopicLoggingBaseRequest(op TopicOp) TopicRequest {
+	r := TopicRequest{Op: op}
+	switch op {
+	case TopicOpAdd, TopicOpRemove:
+		r.Key = TopicKeyArg(TopicKeyPlaceholder)
+		r.Values = []string{TopicAddValueFirst}
+	case TopicOpGet, TopicOpDelete:
+		r.Key = TopicKeyArg(TopicKeyPlaceholder)
+	case TopicOpAliasAdd, TopicOpAliasRemove:
+		r = TopicAliasReq(op, TopicKeyPlaceholder, TopicAliasWombat)
+	case TopicOpMerge:
+		r = TopicMergeReq(TopicKeyPlaceholder, TopicAliasWombat)
+	case TopicOpSearch:
+		r.Text = TopicTextArg(TopicSearchWordA)
+		r.Mode = TopicModeArg(core.TopicSearchModeLexical)
+	}
+	return r
 }

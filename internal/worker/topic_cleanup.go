@@ -10,10 +10,11 @@ package worker
 //   - the expired-lease sweep (store.SweepExpiredTopicLeases), once at start
 //     and then every TopicCleanupOptions.SweepInterval (the store's TopicLeaseSweepInterval,
 //     a third of the lease period, by default);
-//   - clean-up of what removes, deletes and abandoned stages leave behind,
+//   - clean-up of what merges, removes, deletes and abandoned stages leave behind,
 //     one batch at a time across owners, each committed before the next
 //     (store.FindTopicCleanup and store.RunTopicCleanupBatch, which own the
-//     kinds, the row budget, the vector cap and the 150 ms spacing).
+//     kinds, the row budget, the vector cap and the 150 ms spacing). Moves
+//     precede purge, so a move normally deletes its own collapsed rows.
 //
 // # The loop
 //
@@ -26,8 +27,10 @@ package worker
 // seam waits 50 ms; less when the sweep is due sooner) and tries again.
 // Nothing here remembers anything between passes: every pass re-discovers the
 // work from what is committed, so a stop, a crash or a restart at any point
-// leaves a state the next run finishes, and no batch changes what a read
-// returns (the rows it removes are not live already).
+// leaves a state the next run finishes. Moves write the placement reads already
+// expose, and removed rows are already non-live, so visible values and usage
+// stay unchanged; purging retained index rows can change lexical statistics
+// (docs/architecture/topics.md, section 11).
 //
 // # What is held
 //
@@ -43,6 +46,9 @@ package worker
 //     batch starts while it reports one, so clean-up never competes with the
 //     upgrade for the write lock. serve.Runtime sets it for an upgrade or a
 //     resume and releases it when the upgrade engine returns successfully.
+//
+// Both holds are rechecked after discovery, before starting any batch kind,
+// including physical merge completion.
 //
 // The sweep is never held by either: a dead call's lease must expire whether
 // or not clean-up may run. It abandons the stage and leaves its rows for
@@ -209,6 +215,11 @@ func (w *TopicCleanup) Step(ctx context.Context) (ran bool, err error) {
 	}
 	work, found, err := w.store.FindTopicCleanup(ctx)
 	if err == nil && found {
+		// Discovery is a read snapshot. Recheck holds before starting any
+		// kind, including a merge, if one was raised while it was open.
+		if w.Held() {
+			return false, nil
+		}
 		var batch store.TopicCleanupBatch
 		batch, err = w.store.RunTopicCleanupBatch(ctx, work)
 		if err == nil {

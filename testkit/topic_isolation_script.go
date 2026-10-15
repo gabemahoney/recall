@@ -97,8 +97,24 @@ package testkit
 // differs once bot B's data is there fails the comparison. A search step's
 // WantHits are the rows the pages deliver together, in order, as
 // TopicSearchHit (a within-Topic step's rows carry no display key, so its
-// hits carry none). The acceptance isolation test, whose surfaces have no
-// search yet, keeps running TopicIsolationBotACoreScript.
+// hits carry none).
+//
+// # The alias script (alias add and alias remove, Epic 4)
+//
+// TopicIsolationBotACoreAliasScript is the search script followed by bot A's
+// key changes on its companion Topic: an alias add (one alias a Topic of bot B
+// holds as its key), a repeat through an alias in another casing (already a
+// key, a new key and a duplicate in the call), the refusal of a key of
+// another of bot A's Topics (tier 8), reads by an alias (get, search by an
+// alias-only word, list), the removal of the display key (promoting the lowest
+// remaining key) with a key only bot B's Topic holds, the refusal of removing
+// every key, reads showing the removed key gone, and an alias add and remove on
+// a key only bot B has (found false). TopicIsolationBotBAliasScript is bot B's
+// script with its own aliases written before its last step: the same aliases
+// on the same Topics' counterparts, and the key bot A will add as an alias.
+// A cross-owner key conflict check, key fold, key index or usage count makes a
+// response differ. The acceptance isolation test runs this script on both
+// surfaces, as does the in-process test.
 //
 // Values are the placeholders of topic_add_fixture.go, never a real person's
 // text (REQ-0).
@@ -134,12 +150,21 @@ const (
 	// empty), within the Topic of Key (every Topic when empty), at page size K
 	// (the default when zero), and follows every cursor.
 	TopicIsolationSearchChain
+	// TopicIsolationAliasAdd adds Aliases to the Topic addressed by Key.
+	TopicIsolationAliasAdd
+	// TopicIsolationAliasRemove removes the keys Aliases from the Topic
+	// addressed by Key.
+	TopicIsolationAliasRemove
+	// TopicIsolationMerge combines Key and FromKey.
+	TopicIsolationMerge
 )
 
 // TopicIsolationStep is one request and the response it must get.
 type TopicIsolationStep struct {
-	Name string
-	Op   TopicIsolationOp
+	FromKey   string
+	WantMerge *core.TopicMergeResult
+	Name      string
+	Op        TopicIsolationOp
 
 	// Add: the key (as written) and the value items.
 	Key   string
@@ -181,6 +206,11 @@ type TopicIsolationStep struct {
 	Text     string
 	Mode     string
 	WantHits []TopicSearchHit
+
+	// Alias add and remove: the aliases (the keys to remove), with Key the
+	// key addressing the Topic; WantFound, WantOutcomes and WantRefusal state
+	// the response.
+	Aliases []string
 }
 
 // The values and keys of the script, named by role.
@@ -462,4 +492,118 @@ func isoAdded(n int) []string {
 		out[i] = core.TopicOutcomeAdded
 	}
 	return out
+}
+
+// isoAliasSearchWord is the query word only an alias of the companion Topic
+// holds (the first alias, the wombat).
+const isoAliasSearchWord = TopicAliasWordWombat
+
+// TopicIsolationBotACoreAliasScript is TopicIsolationBotACoreSearchScript and
+// then bot A's alias add and alias remove steps (see the header's alias script
+// section). It ends with two Topics: the multi-value Topic and the companion
+// Topic, now keyed by its first alias (the display key) and the three others.
+func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
+	keyA := TopicKeyAccented
+	capKeys := TopicAddCapKeys()
+	companion := capKeys[1]
+	value1 := string(isoValue1)
+	over := int64(TopicStoreOverThreshold)
+	left := int64(len(isoACoreValues()))
+	k := isoGetK()
+	aliasBytes := int64(len(TopicAliasWombat) + len(TopicAliasPlatypus) + len(isoKeyAfter) + len(TopicAliasCapybara))
+	return append(TopicIsolationBotACoreSearchScript(), []TopicIsolationStep{
+		{Name: "alias add: a free alias, a key only bot B's Topic holds, and one more", Op: TopicIsolationAliasAdd, Key: companion,
+			Aliases: []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter}, WantFound: true, WantOutcomes: isoAdded(3)},
+		{Name: "alias add through an alias in another casing: already a key, new, a duplicate", Op: TopicIsolationAliasAdd,
+			Key: TopicAliasPlatypusUpper, Aliases: []string{TopicAliasWombatUpper, TopicAliasCapybara, TopicAliasCapybara},
+			WantFound: true, WantOutcomes: []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}},
+		{Name: "alias add refused: a key of another Topic of bot A", Op: TopicIsolationAliasAdd, Key: companion,
+			Aliases: []string{keyA}, WantRefusal: core.TopicAliasConflictError(0)},
+		{Name: "get by an alias in another casing", Op: TopicIsolationGetChain, Key: TopicAliasWombatUpper, K: k,
+			WantPages: 1, WantFound: true, WantItems: []string{value1}},
+		{Name: "search by a word only an alias holds", Op: TopicIsolationSearchChain, Text: isoAliasSearchWord,
+			Mode: core.TopicSearchModeLexical, WantPages: 1, WantHits: []TopicSearchHit{{companion, value1}}},
+		{Name: "list chain with the aliases, one Topic a page", Op: TopicIsolationListChain, K: 1, WantPages: 2,
+			WantItems: []string{
+				TopicListItem(companion, []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara}, 1),
+				TopicListItem(keyA, nil, left),
+			}},
+		{Name: "usage after the alias adds", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
+		{Name: "status owner block after the alias adds", Op: TopicIsolationStatusOwner,
+			WantTopicsStatus: isoAliasStatus(aliasBytes)},
+		{Name: "alias add refused at the storage cap: the usage it reports is bot A's alone", Op: TopicIsolationAliasAdd, Key: companion,
+			Aliases: []string{isoKeyBefore}, Caps: isoCaps(TopicsConfigKeyMaxStorageBytes, topicAliasTinyStorage),
+			WantRefusal: core.TopicCapStorageError(isoAliasStatus(aliasBytes).BytesUsed, topicAliasTinyStorage)},
+		{Name: "alias remove: the display key and a key only bot B's Topic holds", Op: TopicIsolationAliasRemove, Key: TopicAliasWombat,
+			Aliases: []string{companion, isoKeyBefore}, WantFound: true,
+			WantOutcomes: []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey}},
+		{Name: "alias remove refused: every key of the Topic", Op: TopicIsolationAliasRemove, Key: TopicAliasWombatUpper,
+			Aliases:     []string{TopicAliasWombatUpper, TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara},
+			WantRefusal: core.ErrTopicAliasesLastKey},
+		{Name: "search for the removed key's word", Op: TopicIsolationSearchChain, Text: isoSearchKeyWordOne,
+			Mode: core.TopicSearchModeLexical, WantPages: 1},
+		{Name: "get by the removed key", Op: TopicIsolationGetChain, Key: companion, K: k, WantPages: 1},
+		{Name: "get by a remaining alias", Op: TopicIsolationGetChain, Key: TopicAliasPlatypus, K: k,
+			WantPages: 1, WantFound: true, WantItems: []string{value1}},
+		{Name: "list chain after the display key went, one Topic a page", Op: TopicIsolationListChain, K: 1, WantPages: 2,
+			WantItems: []string{
+				TopicListItem(keyA, nil, left),
+				TopicListItem(TopicAliasWombat, []string{TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara}, 1),
+			}},
+		{Name: "alias add to a key only bot B holds", Op: TopicIsolationAliasAdd, Key: isoKeyBefore,
+			Aliases: []string{TopicAliasWombat}, WantOutcomes: []string{}},
+		{Name: "alias remove from a key only bot B holds", Op: TopicIsolationAliasRemove, Key: isoKeyBefore,
+			Aliases: []string{isoKeyBefore}, WantOutcomes: []string{}},
+		{Name: "usage after the alias removes", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
+		{Name: "status owner block after the alias removes", Op: TopicIsolationStatusOwner,
+			WantTopicsStatus: isoAliasStatus(aliasBytes - int64(len(companion)))},
+	}...)
+}
+
+// isoAliasStatus is isoACoreStatus with extra key bytes (the aliases written,
+// less the keys removed).
+func isoAliasStatus(extra int64) *availability.TopicsOwnerStatus {
+	s := *isoACoreStatus()
+	s.BytesUsed += extra
+	return &s
+}
+
+// TopicIsolationBotBAliasScript is TopicIsolationBotBScript with bot B's
+// aliases written before its usage step (which stays last): bot A's first
+// aliases on bot B's companion Topic, and the alias bot A adds second on bot
+// B's multi-value Topic, so bot A's alias adds would meet a conflict, a fold
+// or a search hit if they reached bot B's rows.
+func TopicIsolationBotBAliasScript() []TopicIsolationStep {
+	b := TopicIsolationBotBScript()
+	capKeys := TopicAddCapKeys()
+	last := len(b) - 1
+	out := append([]TopicIsolationStep{}, b[:last]...)
+	out = append(out,
+		TopicIsolationStep{Name: "aliases on the companion Topic", Op: TopicIsolationAliasAdd, Key: capKeys[1],
+			Aliases: []string{TopicAliasWombat, TopicAliasPlatypus}, WantFound: true, WantOutcomes: isoAdded(2)},
+		TopicIsolationStep{Name: "an alias bot A adds, on the multi-value Topic", Op: TopicIsolationAliasAdd, Key: TopicKeyAccented,
+			Aliases: []string{TopicAliasCapybara}, WantFound: true, WantOutcomes: isoAdded(1)},
+	)
+	return append(out, b[last])
+}
+
+// TopicIsolationBotAMergeScript extends the existing alias script with a
+// collapse, same-Topic/missing outcomes and the deferred move's reads.
+func TopicIsolationBotAMergeScript() []TopicIsolationStep {
+	vals := isoACoreValues()
+	keys := []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara, TopicKeyAccented}
+	count := int64(len(vals) - 1)
+	status := *isoAliasStatus(int64(len(TopicAliasWombat) + len(TopicAliasPlatypus) + len(isoKeyAfter) + len(TopicAliasCapybara) - len(TopicAddCapKeys()[1])))
+	status.TopicsUsed--
+	status.ValuesUsed--
+	status.NotYetSearchable--
+	status.BytesUsed -= int64(len(isoValue1))
+	return append(TopicIsolationBotACoreAliasScript(), []TopicIsolationStep{
+		{Name: "merge missing other-owner key", Op: TopicIsolationMerge, Key: keys[0], FromKey: isoKeyBefore, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingFromKey}},
+		{Name: "merge aliases of same Topic", Op: TopicIsolationMerge, Key: keys[0], FromKey: keys[1], WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeSameTopic}},
+		{Name: "merge with collapse and deferred placement", Op: TopicIsolationMerge, Key: keys[0], FromKey: TopicKeyAccented, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: count, ValuesCollapsed: 1, KeysMoved: 1}},
+		{Name: "merged usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: int64(len(vals))},
+		{Name: "merged list", Op: TopicIsolationListChain, K: 1, WantPages: 1, WantItems: []string{TopicListItem(keys[0], keys[1:], int64(len(vals)))}},
+		{Name: "merged owner status", Op: TopicIsolationStatusOwner, WantTopicsStatus: &status},
+	}...)
 }

@@ -47,10 +47,12 @@ import (
 	"context"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -207,16 +209,26 @@ func TestTopicPagination_DefaultChains(t *testing.T) {
 func TestTopicPagination_LargestPage(t *testing.T) {
 	t.Parallel()
 	large := testkit.TopicReadLargeSize()
-	e := pgStart(t, testkit.TopicReadLargeCaps(), large, large)
 	for _, op := range pgOps {
 		t.Run(string(op), func(t *testing.T) {
-			t.Parallel()
+			// Keep these heavy starts sequential, each with only the population
+			// this operation pages. In particular, get/list do not need the
+			// thousand other owners' lexical schemas on every CLI open.
+			caps := testkit.TopicReadLargeCaps()
+			cfg := testkit.TopicsConfigOfCaps(caps)
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{TopicsConfig: &cfg, NoStart: true})
+			sets, want := testkit.TopicReadPagePopulation(op, large)
+			d.SeedTopics(t, caps, sets...)
+			d.Start(t)
+			tg := matrixTopicTarget(d)
 			ctx := topicStepCtx(t)
-			c := e.caller(op)
-			want := e.want(op)
+			c := d.Caller(testkit.RosterBotFresh)
+			if op == testkit.TopicOpOwners {
+				c = d.Admin()
+			}
 			req := pgFirst(op)
 			req.K = testkit.TopicKArg(core.MaxK)
-			first := e.tg.results(t, ctx, req, c)
+			first := tg.results(t, ctx, req, c)
 			cli := first[testkit.StatusSurfaceCLI]
 			if cli.Rejected() {
 				t.Fatalf("k at the largest page is rejected: %q", cli.ErrorText)
@@ -227,14 +239,14 @@ func TestTopicPagination_LargestPage(t *testing.T) {
 			if hasMore, _ := cli.TopicPageMeta(); !hasMore || cli.NextCursor() == "" {
 				t.Errorf("page 1 of %d items at k=%d: has_more %v, cursor %q; want has_more and a cursor", len(want), core.MaxK, hasMore, cli.NextCursor())
 			}
-			rest := e.tg.results(t, ctx, testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(cli.NextCursor())}, c)
+			rest := tg.results(t, ctx, testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(cli.NextCursor())}, c)
 			if got := testkit.TopicPageItems(rest[testkit.StatusSurfaceCLI]); !slices.Equal(got, want[core.MaxK:]) {
 				t.Errorf("page 2 holds %v, want the remaining %d items", clip(got), len(want)-core.MaxK)
 			}
 
 			over := pgFirst(op)
 			over.K = testkit.TopicKArg(core.MaxK + 1)
-			e.tg.refusal(t, ctx, over, c, core.TopicKTooLargeError(core.MaxK+1).Error())
+			tg.refusal(t, ctx, over, c, core.TopicKTooLargeError(core.MaxK+1).Error())
 		})
 	}
 }
@@ -913,4 +925,353 @@ func TestTopicPagination_SearchCursorExclusivity(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Alias changes between pages (PC-5, PC-6; Epic 10, Task t2.f43.fz.mb), with
+// the cursors crossing surfaces on every page and the writes running on the
+// surface the next page is read on:
+//
+//   - TestTopicPagination_AliasChangesWhileChaining: a get chain started
+//     through an alias continues on its Topic after that alias is removed
+//     mid-chain, and after the alias is then added to another Topic (PC-5);
+//     aliases added to and removed from a Topic mid-chain never make a get
+//     chain skip or repeat a value, or a list chain a Topic present for the
+//     whole chain (PC-6).
+//   - TestTopicPagination_ListChainWhoseTopicChangesDisplayKey (PC-6): the
+//     Topics whose display key is stable are each delivered once, in order,
+//     and the one whose display key changes is asserted only as "may be
+//     skipped or repeated".
+
+// pgSeedValue is the one value of the i-th seeded Topic of testkit.TopicAddKeys.
+func pgSeedValue(i int) string {
+	return string(testkit.TopicAddValueOfSize(i, testkit.TopicStoreValueMinSize))
+}
+
+// pgAlias runs an alias add or remove of items on key on surface and requires
+// the Topic found and every outcome the same word.
+func pgAlias(t *testing.T, ctx context.Context, e *pgEnv, surface string, op testkit.TopicOp, key string, word string, items ...string) {
+	t.Helper()
+	amWant(t, string(op)+" of "+key+" on "+surface, e.tg.on(t, ctx, surface, testkit.TopicAliasReq(op, key, items...), e.bot), true, testkit.TopicOutcomes(word, len(items))...)
+}
+
+// pgDisplayKeys returns the display keys of every row of the list pages, in
+// order.
+func pgDisplayKeys(pages []testkit.TopicResult) []string {
+	var out []string
+	for _, p := range pages {
+		if p.List != nil {
+			for _, r := range p.List.Results {
+				out = append(out, r.DisplayKey)
+			}
+		}
+	}
+	return out
+}
+
+func TestTopicPagination_AliasChangesWhileChaining(t *testing.T) {
+	t.Parallel()
+	n := testkit.TopicReadChainSize()
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	added, removed := core.TopicOutcomeAdded, core.TopicOutcomeRemoved
+	for _, order := range pgOrders {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			t.Parallel()
+			other := order[1]
+			t.Run("get chain started through an alias that is removed", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				alias := topicAddKey(t)
+				pgAlias(t, ctx, e, order[0], add, testkit.TopicKeyPlaceholder, added, alias)
+				// Another Topic of the population takes the alias after the
+				// Topic loses it.
+				taker := testkit.TopicAddKeys(n)[0]
+				req := pgFirst(testkit.TopicOpGet)
+				req.Key = testkit.TopicKeyArg(alias)
+				pages := pgChainAcross(t, ctx, e.d, order, req, e.bot, func(page int) {
+					switch page {
+					case 1:
+						pgAlias(t, ctx, e, other, remove, testkit.TopicKeyPlaceholder, removed, alias)
+					case 2:
+						pgAlias(t, ctx, e, order[0], add, taker, added, alias)
+					}
+				})
+				if len(pages) < 3 {
+					t.Fatalf("premise: the chain has %d pages; want at least three", len(pages))
+				}
+				// Every page is the Topic the chain started on, and the values
+				// are delivered once each, in order.
+				for i, p := range pages {
+					if p.Get == nil || !p.Get.Found || p.Get.DisplayKey != testkit.TopicKeyPlaceholder {
+						t.Errorf("page %d: %+v; want the Topic the chain started on", i+1, p.Get)
+					}
+				}
+				pgRequireStable(t, "get chain while its alias is removed and given away", testkit.TopicChainItems(pages), e.want(testkit.TopicOpGet), nil)
+				// The alias now names the other Topic.
+				amWantGet(t, ctx, e.d, "after the chain", alias, taker, []string{alias}, []string{pgSeedValue(0)})
+			})
+
+			t.Run("get chain while aliases are added and removed", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				kept, gone := topicAddKey(t), topicAddKey(t)
+				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpGet), e.bot, func(page int) {
+					switch page {
+					case 1:
+						pgAlias(t, ctx, e, other, add, testkit.TopicKeyPlaceholder, added, kept, gone)
+					case 2:
+						pgAlias(t, ctx, e, other, remove, testkit.TopicKeyPlaceholder, removed, gone)
+					}
+				})
+				pgRequireStable(t, "get chain while aliases change", testkit.TopicChainItems(pages), e.want(testkit.TopicOpGet), nil)
+				for i, p := range pages {
+					if p.Get == nil || !p.Get.Found {
+						t.Errorf("page %d: %+v; want found", i+1, p.Get)
+					}
+				}
+				// A get is one page: the Topic's first values.
+				amWantGet(t, ctx, e.d, "after the chain", kept, testkit.TopicKeyPlaceholder, []string{kept}, e.want(testkit.TopicOpGet)[:core.DefaultK])
+			})
+
+			t.Run("list chain while aliases are added and removed", func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				keys := testkit.TopicAddKeys(n)
+				// A Topic already delivered and one still to come get and lose
+				// non-display aliases between the pages.
+				earlier, later := keys[2], keys[core.DefaultK+4]
+				first, second, third := topicAddKey(t), topicAddKey(t), topicAddKey(t)
+				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
+					switch page {
+					case 1:
+						pgAlias(t, ctx, e, other, add, earlier, added, first)
+						pgAlias(t, ctx, e, order[0], add, later, added, second, third)
+					case 2:
+						pgAlias(t, ctx, e, other, remove, later, removed, second)
+						pgAlias(t, ctx, e, order[0], remove, earlier, removed, first)
+					}
+				})
+				want := []string{testkit.TopicKeyPlaceholder}
+				want = append(want, keys...)
+				if got := pgDisplayKeys(pages); !slices.Equal(got, want) {
+					t.Errorf("list chain while aliases change: %d Topics; want the %d present throughout, each once and in order\n got %q\nwant %q", len(got), len(want), clip(got), clip(want))
+				}
+			})
+		})
+	}
+}
+
+func TestTopicPagination_ListChainWhoseTopicChangesDisplayKey(t *testing.T) {
+	t.Parallel()
+	n := testkit.TopicReadChainSize()
+	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
+	for _, order := range pgOrders {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			other := order[1]
+			e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+			keys := testkit.TopicAddKeys(n)
+			// Topics after the first page and one before it each get an alias
+			// first, then lose their display key between the pages: the alias
+			// becomes the display key and the Topic changes its place.
+			changingAt := []int{core.DefaultK + 4, 2}
+			var changing []string
+			for _, i := range changingAt {
+				changing = append(changing, keys[i])
+			}
+			promoted := map[string]string{}
+			for _, k := range changing {
+				a := topicAddKey(t)
+				promoted[k] = a
+				pgAlias(t, ctx, e, order[0], add, k, core.TopicOutcomeAdded, a)
+			}
+			pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
+				if page != 1 {
+					return
+				}
+				for _, k := range changing {
+					pgAlias(t, ctx, e, other, remove, k, core.TopicOutcomeRemoved, k)
+				}
+			})
+			got := pgDisplayKeys(pages)
+			// Every Topic whose display key is stable is delivered once, in order.
+			var stable, present []string
+			stable = append(stable, testkit.TopicKeyPlaceholder)
+			for _, k := range keys {
+				if !slices.Contains(changing, k) {
+					stable = append(stable, k)
+				}
+			}
+			for _, g := range got {
+				if slices.Contains(stable, g) {
+					present = append(present, g)
+				}
+			}
+			if !slices.Equal(present, stable) {
+				t.Errorf("the Topics with a stable display key are not each delivered once, in order: %d delivered of %d", len(present), len(stable))
+			}
+			// A Topic that changes its display key may be skipped or repeated,
+			// and nothing else may appear.
+			for _, k := range changing {
+				seen := 0
+				for _, g := range got {
+					if g == k || g == promoted[k] {
+						seen++
+					}
+				}
+				if seen > 2 {
+					t.Errorf("the Topic %q that changed its display key came %d times; want at most twice", k, seen)
+				}
+			}
+			for _, g := range got {
+				known := slices.Contains(stable, g)
+				for _, k := range changing {
+					known = known || g == k || g == promoted[k]
+				}
+				if !known {
+					t.Errorf("%q was never in the population", g)
+				}
+			}
+			// The Topics read back by their new display keys.
+			for i, k := range changing {
+				amWantGet(t, ctx, e.d, "after the display key change", promoted[k], promoted[k], nil, []string{pgSeedValue(changingAt[i])})
+			}
+		})
+	}
+}
+
+func TestTopicPagination_ChainsAcrossMerges(t *testing.T) {
+	t.Parallel()
+	for _, order := range pgOrders {
+		for _, receives := range []bool{false, true} {
+			t.Run(order[0]+"/receives-"+strconv.FormatBool(receives), func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				n := testkit.TopicReadChainSize()
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				large := testkit.TopicKeyPlaceholder
+				small := testkit.TopicAddKeys(n)[0]
+				req := pgFirst(testkit.TopicOpGet)
+				original := e.want(testkit.TopicOpGet)
+				pages := pgChainAcross(t, ctx, e.d, order, req, e.bot, func(page int) {
+					if page == 1 {
+						into, from := small, large
+						if receives {
+							into, from = large, small
+						}
+						r := amMergeOn(t, e.d, order[1], into, from)
+						if r.Rejected() || r.Merge == nil || r.Merge.Outcome != core.TopicOutcomeMerged {
+							t.Fatal("mid-chain merge failed")
+						}
+					}
+				})
+				if receives {
+					pgRequireStable(t, "survivor chain", testkit.TopicChainItems(pages), original, []string{pgSeedValue(0)})
+				} else {
+					if len(pages) != 2 || pages[1].Get == nil || pages[1].Get.Found {
+						t.Fatal("merged-away get chain must end not found on next page")
+					}
+				}
+			})
+		}
+		t.Run(order[0]+"/survivor across physical cleanup", func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			hold := testkit.TopicCleanupHoldFile(t)
+			t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+			// The source exceeds the physical row budget. The destination's
+			// original values span cleanup, including values not yet delivered
+			// when the second page releases the hold.
+			moved, collapsed := testkit.TopicMergeDeferredCount, testkit.TopicReadChainSize()
+			d, into, from, _ := bulkMergeSeeded(t, moved, collapsed, testkit.TopicCleanupHoldEnv(hold))
+			keys := testkit.TopicStoreKeys
+			req := testkit.TopicRequest{Op: testkit.TopicOpGet, Key: testkit.TopicKeyArg(keys[0].Written)}
+			cleanupCompleted := false
+			pages := pgChainAcross(t, ctx, d, order, req, kvBot(d), func(page int) {
+				switch page {
+				case 1:
+					r := amMergeOn(t, d, order[1], keys[0].Written, keys[1].Written)
+					requireCanonical(t, "mid-chain deferred merge", r, core.TopicMergeResult{
+						Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(moved), ValuesCollapsed: int64(collapsed), KeysMoved: 1,
+					})
+				case 2:
+					// This chain has now read before publish and while the
+					// committed move is outstanding. Its next cursor must also
+					// survive the physical relocation of the source's rows.
+					if kind, outstanding := testkit.TopicCleanupOutstandingForOwner(t, d.StateDir, testkit.RosterBotFresh.Poster); !outstanding || kind != store.TopicCleanupMoves {
+						t.Fatalf("before releasing cleanup: kind %q, outstanding %v; want an outstanding physical move", kind, outstanding)
+					}
+					testkit.ReleaseTopicCleanupHold(t, hold)
+					testkit.WaitTopicCleanupDoneForOwner(t, d.StateDir, testkit.RosterBotFresh.Poster)
+					cleanupCompleted = true
+				}
+			})
+			if !cleanupCompleted {
+				t.Fatal("survivor chain ended before cleanup could run between its pages")
+			}
+			pgRequireStable(t, "survivor chain across physical cleanup", testkit.TopicChainItems(pages), testkit.TopicItemStrings(into), testkit.TopicItemStrings(from))
+		})
+	}
+	for _, order := range pgOrders {
+		t.Run(order[0]+"/list", func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			n := testkit.TopicReadChainSize()
+			e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+			keys := testkit.TopicAddKeys(n)
+			into, from := keys[0], keys[len(keys)-1]
+			pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
+				if page == 1 {
+					r := amMergeOn(t, e.d, order[1], into, from)
+					if r.Rejected() {
+						t.Fatal("merge failed")
+					}
+				}
+			})
+			counts := map[string]int{}
+			for _, k := range pgDisplayKeys(pages) {
+				counts[k]++
+			}
+			for _, k := range append([]string{testkit.TopicKeyPlaceholder}, keys...) {
+				if k != into && k != from && counts[k] != 1 {
+					t.Errorf("unaffected Topic delivered %d times", counts[k])
+				}
+				delete(counts, k)
+			}
+			if len(counts) != 0 {
+				t.Error("chain returned an unknown Topic")
+			}
+		})
+	}
+}
+
+func TestTopicPagination_MergedAwaySearchChainEndsNotFound(t *testing.T) {
+	t.Parallel()
+	for _, order := range pgOrders {
+		t.Run(order[0], func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			e := psStart(t)
+			key := testkit.TopicSearchKeyHarbor
+			into := topicAddKey(t)
+			kvAddOn(t, ctx, e.d, testkit.StatusSurfaceCLI, topicAddReq(into, testkit.TopicAddValueFirst))
+			req := psFirst(key)
+			req.K = testkit.TopicKArg(core.DefaultK)
+			first := e.d.TopicOn(t, ctx, order[0], req, e.bot)
+			if first.Rejected() || first.NextCursor() == "" {
+				t.Fatal("search fixture needs a second page")
+			}
+			r := amMergeOn(t, e.d, order[1], into, key)
+			if r.Rejected() {
+				t.Fatal("merge failed")
+			}
+			next := e.d.TopicOn(t, ctx, order[1], testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(first.NextCursor())}, e.bot)
+			if next.Rejected() || next.Search == nil || next.Search.Found == nil || *next.Search.Found || next.NextCursor() != "" {
+				t.Fatal("merged-away search chain did not end not found")
+			}
+		})
+	}
 }

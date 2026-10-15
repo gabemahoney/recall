@@ -46,11 +46,28 @@ package acceptance
 //     TestTopicCaps_RemoveJustUnderThePerCallLimitOnEveryTransport (CE-6).
 //   - TestTopicCapsConcurrent_AddsAndDeletesKeepUsageExact (CE-14).
 //
+// Aliases over the caps (Epic 10, Task t2.f43.fz.mb; CE-1, CE-2, CE-3, CE-5,
+// CE-6, CE-7, CE-9, CE-10, CE-12, CE-13, CE-16 and AM-16), at the end of the
+// file: alias add and alias remove as CLI children and over MCP.
+//
+//   - TestTopicCaps_AliasBytesAreCountedInUsageExactly (CE-9, AM-16).
+//   - TestTopicCaps_AliasAddAtTheStorageCap (CE-1, CE-10).
+//   - TestTopicCaps_AliasesAtTheTopicCap (CE-2) and
+//     TestTopicCaps_AliasesBelowALoweredTopicCap (CE-3).
+//   - TestTopicCaps_AliasKeyCapAndInvalidAliasesChangeNothing (CE-5, CE-7,
+//     AM-16).
+//   - TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal (CE-6).
+//   - TestTopicCaps_AliasEmbeddingBoundAfterTheCapsChange (CE-16, alias part).
+//   - TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap (CE-12)
+//     and TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound (CE-13).
+//
 // Every test starts its own deployment and calls t.Parallel().
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -916,6 +933,469 @@ func TestTopicCapsConcurrent_AddsAndDeletesKeepUsageExact(t *testing.T) {
 		t.Run("round "+strconv.Itoa(round), func(t *testing.T) {
 			t.Parallel()
 			capMixedRace(t)
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// Aliases over the caps (Epic 10, Task t2.f43.fz.mb; PRD CE-1, CE-2, CE-3,
+// CE-5, CE-6, CE-7, CE-9, CE-10, CE-12, CE-13, CE-16 and AM-16)
+// ---------------------------------------------------------------------
+
+// capAliasInputReq is an alias add or alias remove (op) of key whose aliases
+// the CLI reads from a file or standard input and MCP receives as array
+// elements.
+func capAliasInputReq(op testkit.TopicOp, key string, mode testkit.TopicInputMode, items []string) testkit.TopicRequest {
+	req := testkit.TopicAliasReq(op, key)
+	req.AliasInput = testkit.TopicInput{Mode: mode, Items: items}
+	return req
+}
+
+// capCreate adds the Topic of key and value over surface and requires it
+// created.
+func capCreate(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surface, key string, values ...string) {
+	t.Helper()
+	kvWantAdd(t, "create "+key, kvAddOn(t, ctx, d, surface, topicAddReq(key, values...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(values)))
+}
+
+// TestTopicCaps_AliasBytesAreCountedInUsageExactly (CE-9, AM-16): an alias add
+// raises the owner's storage usage by exactly the alias's bytes and an alias
+// remove lowers it by exactly those bytes, at once, on both surfaces; the
+// Topic and value counts never move, and a call that adds or removes nothing
+// leaves the usage alone.
+func TestTopicCaps_AliasBytesAreCountedInUsageExactly(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	sc := testkit.TopicAliasStorageScenario()
+	caps := testkit.TopicsConfigDefaults()
+	d := kvStart(t, nil)
+	otherKey, otherValue := testkit.TopicAddKeys(2)[1], testkit.TopicAddValueSecond
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, sc.Key, sc.Value)
+	capCreate(t, ctx, d, testkit.StatusSurfaceCLI, otherKey, otherValue)
+	base := int64(len(sc.Key) + len(sc.Value) + len(otherKey) + len(otherValue))
+	held, smaller := int64(len(sc.Held)), int64(len(sc.Smaller))
+	capWantUsage(t, ctx, d, caps, 2, 2, base)
+
+	amWant(t, "add the first alias on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, sc.Key, sc.Held), true, core.TopicOutcomeAdded)
+	capWantUsage(t, ctx, d, caps, 2, 2, base+held)
+	amWant(t, "add the second alias over MCP", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, sc.Key, sc.Smaller), true, core.TopicOutcomeAdded)
+	capWantUsage(t, ctx, d, caps, 2, 2, base+held+smaller)
+
+	// Keys the Topic already answers to are no new bytes.
+	amWant(t, "add keys it already has", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, sc.Key, strings.ToUpper(sc.Held), strings.ToUpper(sc.Key)), true, core.TopicOutcomeAlreadyKey, core.TopicOutcomeAlreadyKey)
+	capWantUsage(t, ctx, d, caps, 2, 2, base+held+smaller)
+
+	amWant(t, "remove the first alias on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, sc.Key, sc.Held), true, core.TopicOutcomeRemoved)
+	capWantUsage(t, ctx, d, caps, 2, 2, base+smaller)
+	amWant(t, "remove it again", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasRemove, sc.Key, sc.Held), true, core.TopicOutcomeNotAKey)
+	capWantUsage(t, ctx, d, caps, 2, 2, base+smaller)
+	amWant(t, "remove the second alias over MCP", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasRemove, sc.Key, strings.ToUpper(sc.Smaller)), true, core.TopicOutcomeRemoved)
+	capWantUsage(t, ctx, d, caps, 2, 2, base)
+	testkit.CheckTopicConsistency(t, d.StateDir)
+}
+
+// TestTopicCaps_AliasAddAtTheStorageCap (CE-1, CE-10): at the storage cap an
+// alias add of a new key is refused naming the usage and the limit, with
+// nothing written, alone or in a call that also names keys the Topic has; a
+// call that adds nothing new checks no cap. After the cap is lowered below the
+// usage, alias remove works, an alias add that would raise the usage is
+// refused, and one that fits works again once there is room.
+func TestTopicCaps_AliasAddAtTheStorageCap(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	sc := testkit.TopicAliasStorageScenario()
+	base := int64(len(sc.Key) + len(sc.Value))
+	held, smaller, refused := int64(len(sc.Held)), int64(len(sc.Smaller)), int64(len(sc.Refused))
+	caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxStorageBytes, base+held)
+	d := kvStart(t, &caps)
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, sc.Key, sc.Value)
+	amWant(t, "the alias that fills the cap exactly", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, sc.Key, sc.Held), true, core.TopicOutcomeAdded)
+	capWantUsage(t, ctx, d, caps, 1, 1, base+held)
+
+	full := core.TopicCapStorageError(caps.MaxStorageBytes, caps.MaxStorageBytes)
+	capRefused(t, ctx, d, "a new alias at the cap", testkit.TopicAliasReq(testkit.TopicOpAliasAdd, sc.Key, sc.Refused), full)
+	capRefused(t, ctx, d, "a mixed call at the cap", testkit.TopicAliasReq(testkit.TopicOpAliasAdd, sc.Key, strings.ToUpper(sc.Held), sc.Refused), full)
+	amWant(t, "a call that adds nothing new", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, sc.Key, sc.Held), true, core.TopicOutcomeAlreadyKey)
+	capWantUsage(t, ctx, d, caps, 1, 1, base+held)
+	amWantGet(t, ctx, d, "after the refusals", sc.Key, sc.Key, []string{sc.Held}, []string{sc.Value})
+
+	// The cap lowered below the usage: nothing is deleted, an alias add that
+	// would raise the usage is refused with the real usage, an alias remove works.
+	lowered := caps.With(testkit.TopicsConfigKeyMaxStorageBytes, base+smaller)
+	capRestart(t, d, lowered)
+	capWantUsage(t, ctx, d, lowered, 1, 1, base+held)
+	capRefused(t, ctx, d, "an alias add over the lowered cap", testkit.TopicAliasReq(testkit.TopicOpAliasAdd, sc.Key, sc.Smaller), core.TopicCapStorageError(base+held, lowered.MaxStorageBytes))
+	amWant(t, "an alias remove over the lowered cap", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasRemove, sc.Key, sc.Held), true, core.TopicOutcomeRemoved)
+	capWantUsage(t, ctx, d, lowered, 1, 1, base)
+
+	// Room again: the alias that fits is added, the next one is refused.
+	amWant(t, "an alias that fits the lowered cap", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, sc.Key, sc.Smaller), true, core.TopicOutcomeAdded)
+	capWantUsage(t, ctx, d, lowered, 1, 1, base+smaller)
+	capRefused(t, ctx, d, "an alias that does not fit", testkit.TopicAliasReq(testkit.TopicOpAliasAdd, sc.Key, sc.Refused), core.TopicCapStorageError(base+smaller, lowered.MaxStorageBytes))
+	raised := caps.With(testkit.TopicsConfigKeyMaxStorageBytes, base+smaller+refused)
+	capRestart(t, d, raised)
+	amWant(t, "the same alias once the cap is raised", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, sc.Key, sc.Refused), true, core.TopicOutcomeAdded)
+	capWantUsage(t, ctx, d, raised, 1, 1, base+smaller+refused)
+	testkit.CheckTopicConsistency(t, d.StateDir)
+}
+
+// capSeededUsage is the bytes of seeds: each key and each value.
+func capSeededUsage(seeds []testkit.TopicCoreSeed) (bytes, values int64) {
+	for _, s := range seeds {
+		bytes += int64(len(s.Key))
+		for _, v := range s.Values {
+			bytes += int64(len(v))
+			values++
+		}
+	}
+	return bytes, values
+}
+
+// TestTopicCaps_AliasesAtTheTopicCap (CE-2): with the owner at 100 Topics a
+// new Topic is refused, and alias add, add through the alias and alias remove
+// all work, since none creates a Topic.
+func TestTopicCaps_AliasesAtTheTopicCap(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	caps := testkit.TopicsConfigDefaults()
+	keys := testkit.TopicAddDefaultCapKeys()
+	seeds := testkit.TopicCoreSeedsOfKeys(keys[:caps.MaxTopics])
+	d := bulkSeeded(t, seeds)
+	bytes, values := capSeededUsage(seeds)
+	capWantUsage(t, ctx, d, caps, caps.MaxTopics, values, bytes)
+	capRefused(t, ctx, d, "a new Topic at the cap", topicAddReq(keys[caps.MaxTopics], testkit.TopicAddValueFirst), core.TopicCapTopicsError(caps.MaxTopics, caps.MaxTopics))
+
+	aliases := testkit.TopicAliasKeys(2)
+	amWant(t, "alias add at the cap on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, keys[0], aliases[0]), true, core.TopicOutcomeAdded)
+	kvWantAdd(t, "a value added through the alias", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(aliases[0], testkit.TopicAddValueSecond)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	amWant(t, "alias add at the cap over MCP", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys[1], aliases[1]), true, core.TopicOutcomeAdded)
+	amWant(t, "alias remove at the cap on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, keys[0], aliases[0]), true, core.TopicOutcomeRemoved)
+	capWantUsage(t, ctx, d, caps, caps.MaxTopics, values+1, bytes+int64(len(testkit.TopicAddValueSecond))+int64(len(aliases[1])))
+	capRefused(t, ctx, d, "a new Topic, still at the cap", topicAddReq(keys[caps.MaxTopics], testkit.TopicAddValueFirst), core.TopicCapTopicsError(caps.MaxTopics, caps.MaxTopics))
+}
+
+// TestTopicCaps_AliasesBelowALoweredTopicCap (CE-3): with the Topic cap lowered
+// below the Topics already stored nothing is deleted, and alias add and alias
+// remove still work.
+func TestTopicCaps_AliasesBelowALoweredTopicCap(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	lowered := testkit.TopicAddLoweredTopicCap()
+	d := kvStart(t, &lowered.Caps)
+	keys, value := lowered.Keys, testkit.TopicAddValueFirst
+	var bytes int64
+	for i, key := range keys[:lowered.Limit] {
+		capCreate(t, ctx, d, capSurface(i), key, value)
+		bytes += int64(len(key) + len(value))
+	}
+	below := lowered.Caps.With(testkit.TopicsConfigKeyMaxTopics, lowered.Limit-1)
+	capRestart(t, d, below)
+	capWantUsage(t, ctx, d, below, lowered.Limit, lowered.Limit, bytes)
+
+	aliases := testkit.TopicAliasKeys(2)
+	amWant(t, "alias add below the cap on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, keys[0], aliases...), true, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
+	amWant(t, "alias remove below the cap over MCP", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasRemove, keys[1], aliases[0]), true, core.TopicOutcomeNotAKey)
+	amWant(t, "alias remove below the cap on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, keys[0], aliases[0]), true, core.TopicOutcomeRemoved)
+	capWantUsage(t, ctx, d, below, lowered.Limit, lowered.Limit, bytes+int64(len(aliases[1])))
+	capRefused(t, ctx, d, "creating a Topic below the cap", topicAddReq(keys[lowered.Limit], value), core.TopicCapTopicsError(lowered.Limit, below.MaxTopics))
+}
+
+// TestTopicCaps_AliasKeyCapRefusalChangesNothing (CE-5, CE-7, AM-16): an alias
+// over the per-key cap is refused with its size and the limit, and a call that
+// holds one such alias among valid ones changes nothing; the usage and the
+// Topic are identical before and after. The cap applies to a new alias only, so
+// an alias stored under a higher cap can be added again and removed after the
+// cap is lowered below it. (Invalid alias texts are TestTopicParity_
+// AliasOutcomesAndRefusals' rows.)
+func TestTopicCaps_AliasKeyCapRefusalChangesNothing(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	sc := testkit.TopicAliasKeyCapScenario()
+	value := testkit.TopicAddValueFirst
+	key := testkit.TopicAddKeys(1)[0]
+	base := int64(len(key) + len(value))
+	d := kvStart(t, &sc.Caps)
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, key, value)
+	unchanged := func(label string) {
+		t.Helper()
+		capWantUsage(t, ctx, d, sc.Caps, 1, 1, base)
+		amWantGet(t, ctx, d, label, key, key, nil, []string{value})
+	}
+
+	tooLarge := func(pos int64) *core.TopicError { return core.TopicAliasTooLargeError(pos, sc.OverSize, sc.Cap) }
+	capRefused(t, ctx, d, "an alias over the cap", testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, sc.Over), tooLarge(0))
+	capRefused(t, ctx, d, "a valid alias before one over the cap", testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, sc.Other, sc.Over), tooLarge(1))
+	unchanged("after the over-cap refusals")
+
+	// An alias of exactly the cap is accepted.
+	amWant(t, "an alias of exactly the cap", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, key, sc.Fit), true, core.TopicOutcomeAdded)
+	capWantUsage(t, ctx, d, sc.Caps, 1, 1, base+sc.Cap)
+
+	// Lowered below the stored alias: it is no new key, so adding it again is
+	// no refusal, and removing it works; adding it afresh is refused.
+	lowered := sc.Caps.With(testkit.TopicsConfigKeyMaxKeyBytes, sc.Cap-1)
+	capRestart(t, d, lowered)
+	amWant(t, "the stored alias again over the lowered cap", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, key, sc.Fit), true, core.TopicOutcomeAlreadyKey)
+	amWant(t, "remove the over-cap alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, key, sc.Fit), true, core.TopicOutcomeRemoved)
+	capRefused(t, ctx, d, "the same alias afresh over the lowered cap", testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, sc.Fit), core.TopicAliasTooLargeError(0, sc.Cap, sc.Cap-1))
+	capWantUsage(t, ctx, d, lowered, 1, 1, base)
+	testkit.CheckTopicConsistency(t, d.StateDir)
+}
+
+// TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal (CE-6): an alias add
+// or alias remove carrying more than the per-call limit of alias text is
+// refused with the true total, before anything is read, and changes nothing;
+// the CLI reads the aliases from a file and from standard input.
+func TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	cases := testkit.TopicAliasCallLimitCases()
+	key, value, alias := testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst, testkit.TopicAliasKeys(1)[0]
+	d := kvStart(t, nil)
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, key, value)
+	amWant(t, "a stored alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, key, alias), true, core.TopicOutcomeAdded)
+	bytes := int64(len(key) + len(value) + len(alias))
+
+	for _, op := range []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
+		capRefused(t, ctx, d, string(op)+" over by one byte, from a file", capAliasInputReq(op, key, testkit.TopicInputFile, cases.Over), core.TopicAliasesOverCallLimitError(cases.OverTotal))
+		capRefused(t, ctx, d, string(op)+" far over, from standard input", capAliasInputReq(op, key, testkit.TopicInputStdin, cases.Far), core.TopicAliasesOverCallLimitError(cases.FarTotal))
+	}
+	capWantUsage(t, ctx, d, testkit.TopicsConfigDefaults(), 1, 1, bytes)
+	amWantGet(t, ctx, d, "after the refusals", key, key, []string{alias}, []string{value})
+}
+
+// TestTopicCaps_AliasEmbeddingBoundAfterTheCapsChange (CE-16, alias part): the
+// Topic with the long key is created under caps that pass the bound, then the
+// caps change; the 10-byte alias is accepted (the cap applies to new keys
+// only), a value added through the alias that would pass the bound with the
+// alias counted is refused reporting the size, a smaller one is accepted, and
+// so is the largest that fits.
+func TestTopicCaps_AliasEmbeddingBoundAfterTheCapsChange(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	s := testkit.TopicAddBypassScenario()
+	d := kvStart(t, &s.CreateCaps)
+	val := func(i, size int) string { return string(testkit.TopicAddValueOfSize(i, size)) }
+	first, over, accepted, fit := val(0, s.FirstSize), val(1, s.AliasOverSize), val(2, s.AcceptedSize), val(3, s.AliasFitSize)
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, s.Key, first)
+
+	capRestart(t, d, s.AddCaps)
+	amWant(t, "the alias under the new caps", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, s.Key, s.Alias), true, core.TopicOutcomeAdded)
+	capRefused(t, ctx, d, "a value over the bound through the alias", topicAddReq(s.Alias, over), core.TopicValueBoundError(0, s.AliasOverBound))
+	kvWantAdd(t, "a smaller value through the alias", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(s.Alias, accepted)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "the largest value that fits through the alias", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Alias, fit)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	capWantUsage(t, ctx, d, s.AddCaps, 1, 3, int64(len(s.Key)+len(s.Alias)+len(first)+len(accepted)+len(fit)))
+	testkit.CheckTopicConsistency(t, d.StateDir)
+}
+
+// capAliasRaceSet is the sorted aliases and values of key's Topic.
+func capAliasRaceSet(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, key string) (aliases, values []string) {
+	t.Helper()
+	g := amGet(t, ctx, d, key)
+	for _, v := range g.Results {
+		values = append(values, v.Value)
+	}
+	aliases = slices.Clone(g.Aliases)
+	slices.Sort(aliases)
+	slices.Sort(values)
+	return aliases, values
+}
+
+// capAliasStorageRace is one round of CE-12: alias adds and value adds to one
+// Topic, together more than the storage cap holds, all at once over both
+// surfaces. Exactly the calls that fit succeed, each other call gets the
+// refusal naming the cap, the usage ends at the cap and never above it, and
+// what is stored is exactly what the successes wrote.
+func capAliasStorageRace(t *testing.T, round int) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	s := testkit.TopicAliasStorageRaceScenario()
+	d := kvStart(t, &s.Caps)
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, s.Key, s.Value)
+	results := amConcurrent(t, ctx, d, round%2 == 1, s.Requests...)
+
+	wantAliases, wantValues := []string{}, []string{s.Value}
+	var refused []testkit.TopicRequest
+	for i, r := range results {
+		req, label := s.Requests[i], fmt.Sprintf("call %d (%s)", i, s.Requests[i].Op)
+		if r.Rejected() {
+			amRefusedOn(t, label, r, s.Refusal)
+			refused = append(refused, req)
+			continue
+		}
+		if req.Op == testkit.TopicOpAliasAdd {
+			amWant(t, label, r, true, core.TopicOutcomeAdded)
+			wantAliases = append(wantAliases, req.Aliases...)
+			continue
+		}
+		if r.Add == nil {
+			t.Errorf("%s: result %+v; want an add result", label, r)
+			continue
+		}
+		kvWantAdd(t, label, *r.Add, false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		wantValues = append(wantValues, req.Values...)
+	}
+	if got := len(results) - len(refused); got != s.Fit {
+		t.Errorf("%d calls succeeded; want exactly the %d that fit", got, s.Fit)
+	}
+	slices.Sort(wantAliases)
+	slices.Sort(wantValues)
+	gotAliases, gotValues := capAliasRaceSet(t, ctx, d, s.Key)
+	if !slices.Equal(gotAliases, wantAliases) || !slices.Equal(gotValues, wantValues) {
+		t.Errorf("stored aliases %q and values %q; want %q and %q", gotAliases, gotValues, wantAliases, wantValues)
+	}
+	capWantUsage(t, ctx, d, s.Caps, 1, int64(len(wantValues)), s.Caps.MaxStorageBytes)
+	for i, req := range refused {
+		capRefused(t, ctx, d, "repeat of refused call "+strconv.Itoa(i), req, s.Refusal)
+	}
+	capWantUsage(t, ctx, d, s.Caps, 1, int64(len(wantValues)), s.Caps.MaxStorageBytes)
+	testkit.CheckTopicConsistency(t, d.StateDir)
+}
+
+// TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap (CE-12).
+func TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap(t *testing.T) {
+	t.Parallel()
+	for round := range capRaceRounds {
+		t.Run("round "+strconv.Itoa(round), func(t *testing.T) {
+			t.Parallel()
+			capAliasStorageRace(t, round)
+		})
+	}
+}
+
+// capAliasBoundRace is one round of CE-13: a large value add and an alias add
+// to one Topic, each within the embedding bound alone and over it together,
+// at once. Exactly one succeeds; the loser is refused at tier 7 naming the size
+// the other order would have produced; and every stored value, with the
+// Topic's keys, stays within the bound.
+func capAliasBoundRace(t *testing.T, round int) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	s := testkit.TopicAliasBoundRaceScenario()
+	d := kvStart(t, &s.Bound.Caps)
+	key := s.Bound.Key
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, key, s.Small)
+	amWant(t, "the key set before the race", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, key, s.Bound.Aliases...), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(s.Bound.Aliases))...)
+
+	results := amConcurrent(t, ctx, d, round%2 == 1, topicAddReq(key, s.Large), testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, s.Bound.OverAlias))
+	add, alias := results[0], results[1]
+	switch {
+	case add.Rejected() && alias.Rejected():
+		t.Fatalf("both calls were refused (%q and %q); want one success", add.ErrorText, alias.ErrorText)
+	case !add.Rejected() && !alias.Rejected():
+		t.Fatalf("both calls succeeded; want one refused at tier 7")
+	case alias.Rejected():
+		amRefusedOn(t, "the alias add after the large value", alias, s.AliasRefusal)
+		if add.Add == nil {
+			t.Fatalf("the add: %+v; want an add result", add)
+		}
+		kvWantAdd(t, "the large value", *add.Add, false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	default:
+		amRefusedOn(t, "the large value after the alias add", add, s.AddRefusal)
+		amWant(t, "the alias add", alias, true, core.TopicOutcomeAdded)
+	}
+
+	g := amGet(t, ctx, d, key)
+	keys := testkit.TopicAliasKeysSize(g.DisplayKey, g.Aliases)
+	for _, v := range g.Results {
+		if !testkit.TopicWithinBound(len(v.Value), keys) {
+			t.Errorf("a stored value of %d bytes with keys of %d bytes passes the embedding bound", len(v.Value), keys)
+		}
+	}
+	testkit.CheckTopicConsistency(t, d.StateDir)
+}
+
+// TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound (CE-13).
+func TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound(t *testing.T) {
+	t.Parallel()
+	for round := range capRaceRounds {
+		t.Run("round "+strconv.Itoa(round), func(t *testing.T) {
+			t.Parallel()
+			capAliasBoundRace(t, round)
+		})
+	}
+}
+
+func TestTopicsCaps_MergeBoundAndLoweredCaps(t *testing.T) {
+	t.Parallel()
+	configs := []*testkit.TopicsConfigFixture{nil}
+	for _, c := range testkit.TopicMergeLoweredCaps() {
+		cfg := c
+		configs = append(configs, &cfg)
+	}
+	for i, cfg := range configs {
+		for _, accepted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("caps-%d/accepted-%v", i, accepted), func(t *testing.T) {
+				t.Parallel()
+				results := map[string]testkit.TopicResult{}
+				for _, surface := range amSurfaces {
+					t.Run(surface, func(t *testing.T) {
+						ctx := topicStepCtx(t)
+						vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
+						d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &vis, TopicsConfig: cfg})
+						sc := testkit.TopicMergeBoundScenario(accepted)
+						testkit.SeedTopicMergeBoundState(t, d.StateDir, testkit.RosterBotFresh.Poster, sc)
+						d.Start(t)
+						before := bulkSnapshot(t, ctx, d, kvBot(d), sc.IntoKeys[0], sc.FromKeys[0])
+						got := amMergeOn(t, d, surface, sc.IntoKeys[0], sc.FromKeys[0])
+						results[surface] = got
+						if accepted {
+							requireCanonical(t, "exact merge bound", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: 1, KeysMoved: int64(len(sc.FromKeys))})
+							amWantGet(t, ctx, d, "merged bound", sc.FromKeys[0], sc.IntoKeys[0], append(slices.Clone(sc.IntoKeys[1:]), sc.FromKeys...), []string{string(sc.Value)})
+						} else {
+							amRefusedOn(t, "over merge bound", got, core.TopicMergeBoundError(sc.Size))
+							requireSnapshot(t, "refused merge", bulkSnapshot(t, ctx, d, kvBot(d), sc.IntoKeys[0], sc.FromKeys[0]), before)
+						}
+						testkit.WaitTopicCleanupDone(t, d.StateDir)
+						testkit.CheckTopicConsistency(t, d.StateDir)
+					})
+				}
+				if err := testkit.CheckTopicEquivalence(results); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+}
+
+func TestTopicsCaps_MergeFreesTopicCapacity(t *testing.T) {
+	t.Parallel()
+	for _, lowered := range []bool{false, true} {
+		t.Run(fmt.Sprint(lowered), func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			caps := testkit.TopicsConfigDefaults()
+			caps.MaxTopics = testkit.TopicMergeCapacity
+			d := kvStart(t, &caps)
+			keys := testkit.TopicAddKeys(3)
+			for _, k := range keys[:2] {
+				kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
+			}
+			if lowered {
+				caps.MaxTopics = testkit.TopicMergeLoweredCapacity
+				d.Stop(t)
+				testkit.TopicsConfigOfCaps(caps).Write(t, d.StateDir)
+				d.Start(t)
+			}
+			refused := d.Topic(t, ctx, topicAddReq(keys[2], testkit.TopicAddValueSecond), kvBot(d))
+			if err := testkit.CheckTopicEquivalence(refused); err != nil {
+				t.Error(err)
+			}
+			for _, r := range refused {
+				if !r.Rejected() {
+					t.Fatal("new Topic accepted at or above cap")
+				}
+			}
+			requireCanonical(t, "merge over Topic cap", amMergeOn(t, d, testkit.StatusSurfaceMCP, keys[0], keys[1]), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: 1, KeysMoved: 1})
+			if lowered {
+				for _, r := range d.Topic(t, ctx, topicAddReq(keys[2], testkit.TopicAddValueSecond), kvBot(d)) {
+					if !r.Rejected() {
+						t.Fatal("new Topic accepted while still at lowered cap")
+					}
+				}
+				kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(keys[0]))
+			}
+			kvWantAdd(t, "capacity released", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[2], testkit.TopicAddValueSecond)), true, []string{core.TopicOutcomeAdded})
 		})
 	}
 }

@@ -44,6 +44,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
@@ -64,7 +66,7 @@ const (
 	tcwStopAfter = 2
 	// tcwKinds is how many clean-up kinds the seeded state holds work of, at
 	// least one batch each.
-	tcwKinds = 5
+	tcwKinds = 8
 )
 
 var (
@@ -211,6 +213,11 @@ func tcwNew(t *testing.T) *tcwWorld {
 	clock := &tcwClock{now: testkit.TopicStoreClockBase, waiters: map[*tcwWaiter]struct{}{}}
 	s.SetClock(clock.Now)
 	s.SetTopicSleep(clock.StoreSleep)
+	for _, owner := range []string{tcwOwnerA, tcwOwnerB} {
+		if err := s.ApplyPosterReport(context.Background(), owner, "", testkit.JSONLBool(true), nil, clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return &tcwWorld{t: t, dir: dir, s: s, rec: testkit.RecordTopicTx(t, s), clock: clock, log: &tcwLog{}}
 }
 
@@ -252,6 +259,9 @@ func (w *tcwWorld) waitIdle() {
 // waitDone waits until nothing is outstanding and the loop is asleep.
 func (w *tcwWorld) waitDone() {
 	w.t.Helper()
+	for _, owner := range []string{tcwOwnerA, tcwOwnerB} {
+		testkit.WaitTopicCleanupDoneForOwner(w.t, w.dir, owner)
+	}
 	testkit.WaitTopicCleanupDone(w.t, w.dir)
 	w.waitIdle()
 }
@@ -303,7 +313,7 @@ func (w *tcwWorld) reads() string {
 	ctx := context.Background()
 	var out []string
 	for _, owner := range []string{tcwOwnerA, tcwOwnerB} {
-		page, err := w.s.ReadTopicList(ctx, store.TopicListQuery{Owner: owner, Limit: int64(len(testkit.TopicStoreKeys))})
+		page, err := w.s.ReadTopicList(ctx, store.TopicListQuery{Owner: owner, Limit: store.TopicValueReadBound})
 		if err != nil {
 			w.t.Fatalf("list: %v", err)
 		}
@@ -316,6 +326,37 @@ func (w *tcwWorld) reads() string {
 			w.t.Fatalf("usage: %v", err)
 		}
 		out = append(out, fmt.Sprintf("%+v|%+v|%+v", page, status, usage))
+		deployment := core.Deployment{Kind: core.DeploymentConnector, Config: core.DeploymentConfig{Connectors: config.ConnectorsConfig{Instances: []config.ConnectorInstanceConfig{{Name: testkit.JSONLInstance}}}}}
+		opts := core.WithTopicDeployment(deployment)
+		request := core.TopicRequest{Caller: core.DeclareCaller(owner)}
+		list, err := core.TopicList(ctx, w.s, core.TopicListRequest{TopicRequest: request}, opts)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		liveUsage, err := core.TopicUsage(ctx, w.s, request, opts)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("%+v|%+v", list, liveUsage))
+
+		for _, row := range page.Topics {
+			get, err := core.TopicGet(ctx, w.s, core.TopicGetRequest{TopicRequest: request, Key: row.FoldedKey, KeySupplied: true}, opts)
+			if err != nil {
+				w.t.Fatal(err)
+			}
+			out = append(out, fmt.Sprintf("%+v", get))
+			for after := int64(-1); ; {
+				got, err := w.s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: owner, FoldedKey: row.FoldedKey, AfterPosition: after, Limit: store.TopicValueReadBound})
+				if err != nil {
+					w.t.Fatal(err)
+				}
+				out = append(out, fmt.Sprintf("%+v", got))
+				if !got.More || len(got.Values) == 0 {
+					break
+				}
+				after = got.Values[len(got.Values)-1].Position
+			}
+		}
 	}
 	return strings.Join(out, "\n")
 }
@@ -401,13 +442,24 @@ func (w *tcwWorld) seed() {
 	if _, err := tcwStageAdd(t, w.s, tcwOwnerA, keys[0], tcwVals(tcwKept + tcwWork)[tcwKept:]).Publish(ctx); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
+
+	for _, owner := range []string{tcwOwnerA, tcwOwnerB} {
+		into, from, _ := testkit.TopicMergeCollapseSet(testkit.TopicMergeDeferredCount, tcwWork)
+		mergeKeys := testkit.TopicCleanupMergeKeys
+		testkit.SeedTopicOutstandingMergeKeys(t, w.s, owner, [2]store.TopicSeedKey{mergeKeys[0], mergeKeys[1]}, into, from)
+		// A separate empty source exercises record deletion independently of moves.
+		testkit.SeedTopicOutstandingMergeKeys(t, w.s, owner, [2]store.TopicSeedKey{mergeKeys[4], mergeKeys[5]}, tcwVals(tcwKept), nil)
+		if err := testkit.SeedTopicCleanupMergeStage(t, w.s, owner).Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
-// expiredStage leaves owner's add stage staging with its lease recorded
+// expiredStage leaves owner's merge stage staging with its lease recorded
 // expired, for the sweep to abandon.
 func (w *tcwWorld) expiredStage(owner string) {
 	w.t.Helper()
-	tcwStageAdd(w.t, w.s, owner, testkit.TopicStoreKeys[2], tcwVals(tcwWork))
+	testkit.SeedTopicCleanupMergeStage(w.t, w.s, owner)
 	gone := w.clock.Now().Add(-w.s.TopicLeasePeriod()).UnixMilli()
 	if _, err := w.s.DB().Exec(`UPDATE topic_owners SET lease_expires_ms = ? WHERE owner = ?`, gone, owner); err != nil {
 		w.t.Fatalf("expire the lease: %v", err)
@@ -724,7 +776,7 @@ func TestTopicCleanup_ABatchFailingOnALockWaitIsRetriedAndLoggedOnce(t *testing.
 	t.Cleanup(func() { _ = tx.Rollback() })
 
 	w.start(w.worker(worker.TopicCleanupOptions{}))
-	want := fmt.Sprintf("topic clean-up: %s batch failed, retrying", store.TopicCleanupPurge)
+	want := fmt.Sprintf("topic clean-up: %s batch failed, retrying", store.TopicCleanupMoves)
 	testkit.WaitTopicCondition(t, "the failure logged", func() (bool, string) {
 		return len(w.log.Lines()) > 0, "nothing logged"
 	})

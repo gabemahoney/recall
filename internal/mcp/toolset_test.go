@@ -18,7 +18,8 @@ package mcp
 //     queryToolName/annotateToolName/statusToolName/posterListToolName/
 //     posterGetToolName/posterLookupToolName/posterConversationsToolName/
 //     conversationMembersToolName/topicUsageToolName/topicAddToolName/
-//     topicRemoveToolName/topicDeleteToolName/topicGetToolName/topicListToolName/topicOwnersToolName/topicSearchToolName constants, the
+//     topicRemoveToolName/topicDeleteToolName/topicGetToolName/topicListToolName/topicOwnersToolName/topicSearchToolName/
+//     topicAliasAddToolName/topicAliasRemoveToolName/topicMergeToolName constants, the
 //     Topic tools last in that order (appended after the message and poster
 //     tools).
 //
@@ -66,7 +67,7 @@ func TestToolset_MembershipPredicateMatchesCollection(t *testing.T) {
 // TestToolset_CollectionIsExactlyTheToolConstants pins the collection's
 // contents to exactly the current tools (SR-8.1 added the poster reads and
 // the membership reads; the Topic usage read, the Topic add and the get, list and
-// owners reads and the Topic search are the last eight), named through the existing constants — no tool-name
+// owners reads, the Topic search and the two alias writes and merge are the last eleven), named through the existing constants — no tool-name
 // literals and no count literal. If a constant is added to the collection (or one is
 // dropped) without updating this expectation, the set-equality assertion
 // fails, forcing the change to be deliberate.
@@ -77,6 +78,7 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 		posterConversationsToolName, conversationMembersToolName,
 		topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName,
 		topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName,
+		topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName,
 	}
 
 	if !equalStringSets(toolNames, expected) {
@@ -86,7 +88,8 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 
 	// Topic tools are appended after every message and poster tool, in
 	// this order.
-	topicTools := []string{topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName}
+	topicTools := []string{topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName,
+		topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName}
 	if got := toolNames[len(toolNames)-len(topicTools):]; !slices.Equal(got, topicTools) {
 		t.Errorf("last %d tools are %q; want %q", len(topicTools), got, topicTools)
 	}

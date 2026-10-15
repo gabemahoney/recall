@@ -1531,7 +1531,8 @@ covers the mark and the refusal order). In a connector deployment:
   [Privacy and limits](#3b-privacy-and-limits));
 - the Topic commands (`recall topic usage`, `recall topic add`,
   `recall topic remove`, `recall topic delete`, `recall topic get`,
-  `recall topic search`, `recall topic list`, `recall topic owners` and their
+  `recall topic search`, `recall topic list`, `recall topic alias-add`,
+  `recall topic alias-remove`, `recall topic merge`, `recall topic owners` and their
   `recall_topic_*` tools) identify
   the caller as an owner or admin in enforced and disabled mode and without
   `visibility.yaml` alike, and any other caller gets
@@ -2013,12 +2014,14 @@ entry, and no MCP config ever contains the secret.
 ### Secrets-exposure check
 
 **Operator-only.** `recall secrets check-exposure` searches recall's own logs,
-its `query_log`, `query_results` and `invocation_log` tables, status output on
-both surfaces (undeclared and as admin), and the command line and environment
-of the respawn loop, the supervisor and each child for every non-empty value
-in the secrets file, and prints only a count per location. It reads the
+its `query_log`, `query_results`, `topic_query_log` and `invocation_log`
+tables, status output on both surfaces (undeclared and as admin), and the
+command line and environment of the respawn loop, the supervisor and each
+child for every non-empty value in the secrets file, and prints only a count
+per location. It reads the
 secrets file itself, which makes it the one documented exception to the
-[reader list](#who-reads-it). The locations and output are in the
+[reader list](#who-reads-it). The full matching, location and output contract
+is in the
 [surface reference](../reference/surfaces.md#recall-secrets-check-exposure-cli-only-operator-only).
 
 Run it with recall running under the supervisor, so every location can be
@@ -2912,6 +2915,23 @@ nothing. The rules and texts are in
 [The embedding bound](../reference/surfaces.md#the-embedding-bound) of the
 Topics chapter.
 
+An alias add is checked against the same bound: the Topic's largest value, plus
+the key size it would have after the call, plus 64, must stay within B. The key
+size is the key bytes plus one per key after the first (see
+[Keys and aliases](../reference/surfaces.md#keys-and-aliases)). With the default
+caps (`max_value_bytes: 4096`, `max_key_bytes: 256`), a Topic holding a
+4,096-byte value leaves 8,000 - 64 - 4,096 = 3,840 bytes of key size, for example
+15 keys of 255 bytes (3,825 plus 14 separators is 3,839). A sixteenth 255-byte
+alias passes `max_key_bytes` and every other cap and is still refused, because the
+sum passes B: this is why an alias add can be refused within every cap. The
+refusal changes nothing, and removing keys never fails the bound. The text and
+the tier order are in
+[The alias-add bound](../reference/surfaces.md#the-alias-add-bound).
+
+A merge can also be refused within every cap: the largest value of either
+Topic, both Topics' keys (including separators), and the overhead must fit
+within B. See [The merge bound](../reference/surfaces.md#the-merge-bound).
+
 ### Example file
 
 ```yaml
@@ -3000,13 +3020,17 @@ Topic writes never hold up message search, and the bounds need no setting:
 - Topic batch transactions leave at least 150 ms between them, across every
   process that writes Topics.
 - An add of more than 500 distinct values, and a remove of more than 1,000
-  distinct values, is staged under the bot's write lease: it runs in batches,
+  distinct values, an alias add naming more than 1,000 distinct keys, or a
+  merge whose from-Topic holds more than 1,000 live values, is
+  staged under the bot's write lease: it runs in batches,
   then becomes visible in one small commit. That
   bot's other Topic writes wait for it, with no time limit. A 25,000-value
   add holds the lease for about 8 seconds or more. A delete is one
   transaction and never makes another write wait. Reads never wait, other
   bots' writes never wait, and message search keeps answering throughout.
-- A staged add or remove that is interrupted leaves nothing visible. One that is
+  Adds, alias adds and merges can also stage at or below their thresholds
+  when their checks would exceed a transaction's read bounds.
+- A staged add, remove, alias add or merge that is interrupted leaves nothing visible. One that is
   killed holds that bot's other writes for about 30 seconds after its last
   renewal of the lease, then they proceed.
 
@@ -3014,13 +3038,16 @@ What a caller sees while a write waits, and how an interrupted add ends, is
 in [Large adds](../reference/surfaces.md#large-adds); a staged remove behaves the
 same way, as
 [Removing values and deleting Topics](../reference/surfaces.md#removing-values-and-deleting-topics)
-says.
+says, and so does a staged alias add, as
+[Staged alias adds](../reference/surfaces.md#staged-alias-adds) says. Merges follow
+[Staged merges](../reference/surfaces.md#staged-merges).
 
-**Space is reclaimed after the call returns.** A remove, a delete or an
-abandoned staged write takes the values out of every result at once. A remove
-within the inline limits deletes its rows at once; the rows of larger removes,
-of deletes and of abandoned stages are reclaimed afterwards by background
-clean-up in `recall serve`, in small spaced batches. Clean-up pauses while a
+**Space is reclaimed after the call returns.** A remove or delete takes values
+out of every result at once, and a merge collapses duplicate values and removes
+the from-Topic at once. Abandoned staged values are never visible. A remove
+within the inline limits deletes its rows at once; rows left by larger removes,
+deletes, merges and abandoned stages are reclaimed by background clean-up in
+`recall serve`, in small spaced batches. Clean-up pauses while a
 message upgrade runs and continues when it completes. It never changes a result
 or a usage figure. Freed pages go to SQLite's free list and later writes reuse
 them; the database file does not shrink unless it is vacuumed. A deployment that
@@ -4610,9 +4637,9 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_FAKE_INJECTION_RELEASE_FILE` | `RECALL_EMBEDDER=fake` | File path | Once a file exists at this path, both markers stop for good and marked inputs embed normally. |
 | `RECALL_EMBED_GATE_LOG` | `recall serve`, any embedder tier | File path | Serve appends one line to this file for each embed batch its embedder gate admitted, written when the batch's embed call returns, and one for each embedding stretch's start or end. A path that cannot be written gets no lines, and serve runs as normal. It changes nothing else. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
-| `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add` run | File path; empty counts as unset | A staged Topic add that has staged all its values holds before it publishes, with its lease still renewed, until a file exists at this path, so a test can observe a written, unpublished stage. The add polls for the file every 50 ms and reads the variable at each call, in the process that runs the add. Unset, an add publishes at once. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add`, `recall topic remove`, `recall topic alias-add` and `recall topic merge` run | File path; empty counts as unset | A staged Topic write that has finished its staging (an alias add has none) holds before it publishes, with its lease still renewed, until a file exists at this path, the call ends or the lease is lost, so a test can observe a written, unpublished stage. The write polls for the file every 50 ms and reads the variable at each call, in the process that runs the write. Unset, a staged write publishes at once. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
-| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics and abandoned stages runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics, merges and abandoned stages runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
 
 The fake tier is described in
 [Embedder tier selection](#embedder-tier-selection); the full rules for the
@@ -4667,14 +4694,14 @@ release-tagged test passed and the deployment is valid to ship.
 
 ## 8. Query log (`RECALL_QUERY_LOG`)
 
-`recall` records every executed query — and every fresh-query refusal — to the
+`recall` records every executed message query — and every fresh-query refusal — to the
 state-directory database (`recall.db`, §1). The one exception is a refusal for
 a [config problem](#invalid-or-missing-file), which is not recorded. A fresh
 query refused in a [connector deployment](#a-connector-deployment-is-permanent)
 with `visibility config missing`, `caller identity missing` or
 `caller not recognized` is recorded as one
 refused row with that text as its `refusal_reason` and no `query_results`
-rows; the caller's declaration is never stored. Refused continuations and
+rows; the caller's declaration is never stored. Refused message continuations and
 refused annotates write no row. Poster reads (`recall poster list|get|lookup`,
 `recall_poster_list|get|lookup`) and membership reads
 (`recall poster conversations`, `recall conversation members` and their MCP
@@ -4686,10 +4713,16 @@ The log lets feedback and eval
 tooling attribute a result back to the request that produced it, and lets an
 operator audit what was searched.
 
-Three tables hold the log — the two query tables below, plus `invocation_log`
+Topic calls also write a `query_log` row and a `topic_query_log` companion
+after the caller-identity check, including refusals at tiers 4 to 9 with their
+error text. Each page gets its own row pair. The no-row cases and refusal
+parameter exceptions are in [Topic query logging](../reference/surfaces.md#topic-query-logging).
+
+Four tables hold the log — the three query tables below, plus `invocation_log`
 for rejected invocations (documented under the evidence contract further down):
 
-- `query_log` — one row per executed query or fresh refusal: `request_id`,
+- `query_log` — one row per executed message query, fresh message refusal or
+  logged Topic call: `id`, `request_id`,
   `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`; `rest` appears only
   on historical rows recorded before the REST surface was removed — idea b.256),
   the query `text`,
@@ -4701,12 +4734,48 @@ for rejected invocations (documented under the evidence contract further down):
 - `query_results` — one row per delivered result envelope, keyed to its
   `query_log` row: `rank` (1-based delivery order), `item_id` (the envelope's
   smallest constituent item ID), and the final delivered `score`.
+- `topic_query_log` — one companion per Topic `query_log` row:
+  `query_log_id` (unique, referencing `query_log.id`), `operation` (the MCP
+  tool name without `recall_`) and `topic_params_json` (a JSON object stored
+  as SQLite TEXT). A `query_log` row with a companion is a Topic row;
+  message rows have no companion, and Topic rows have no `query_results`.
+
+### Topic columns and parameters
+
+Every Topic row has a fresh `request_id`, entry-time Unix-seconds
+`timestamp`, `surface`, entry-to-outcome `latency_ms`, and `refused`.
+`refusal_reason` is the actual error text for a refusal and NULL on success.
+Other columns follow these rules:
+
+| Column | Topic contents |
+|--------|----------------|
+| `text` | Submitted fresh search text only, including an explicitly empty string; NULL when absent, on continuations and for other operations. |
+| `intent` | Submitted intent trimmed of whitespace; NULL when absent or empty after trimming. It has no effect on results. |
+| `mode` | Search only: effective mode after a validated plan (including a continuation); otherwise submitted mode or the default `semantic`. NULL for other operations. |
+| `k` | Paginated reads only: the resolved page size once available; otherwise submitted `k` or the fresh-call default `100`. NULL for an unusable cursor with no submitted `k`, and for other operations. |
+| `result_count` | On success, rows delivered on this page for get/list/owners/search, submitted values for add/remove, submitted aliases for alias-add/remove (including duplicates and not-found results), `0` for delete/merge, NULL for usage. Every refusal records `0`. |
+| `has_more` | The page's value for paginated reads, `false` on a refused read; NULL for other operations. |
+| `filters_json`, `half_life_days` | Always NULL. |
+
+The companion's `topic_params_json` permits only `key`, `into_key`,
+`from_key` and `aliases`, in that deterministic order. Strings retain their
+submitted form, before trimming or folding; alias arrays retain order and
+duplicates. Absent fields are omitted, explicitly empty strings and `[]`
+are preserved. A valid cursor continuation supplies none of these and
+records `{}`. Refusal exceptions are defined in
+[Topic query logging](../reference/surfaces.md#topic-query-logging).
+JSON uses normal string escaping with HTML escaping off. Invalid UTF-8
+bytes become U+FFFD in the log only; validation and returned errors are
+unchanged. Values, `owner` text, cursor text and the declaration are never
+recorded in Topic rows.
 
 **Privacy implication.** The raw query and intent text is persisted in the state
 directory in cleartext, and `query_results` rows outlive the items they reference
 (deleting an item does not purge log rows). On a shared box, a
 privacy-sensitive corpus, or an ephemeral debugging run, treat the state
-directory as containing a durable record of every search.
+directory as containing a durable record of every search. Topic keys, aliases
+and search text are cleartext too, and their log rows outlive the Topics
+they name.
 
 ### The switch
 
@@ -4734,15 +4803,16 @@ RECALL_QUERY_LOG="maybe": unknown value (want "on" or "off")
 `recall topic` command, after an invalid `topics.yaml`. In none of these cases
 does the command proceed with a misconfigured audit knob.
 
-A log-write failure never affects a query response: the served page and error
+A log-write failure never affects a query or Topic response: the served page and error
 are returned unchanged, and at most one diagnostic line is written to the
-`recall serve` log (or the `recall query` stderr) per failed write.
+`recall serve` log (or the one-shot command's stderr) per failed write.
+For Topic calls, that diagnostic contains no submitted text.
 
 ### Inspecting the log
 
 `sqlite3` against `recall.db` is the supported access path. Stop `recall serve`
 first if you need a consistent read of a WAL database (§1). Example — the 10
-most recent queries with their delivered result counts:
+most recent logged calls with their result counts:
 
 ```
 sqlite3 "$RECALL_STATE_DIR/recall.db" \
@@ -4761,6 +4831,18 @@ sqlite3 "$RECALL_STATE_DIR/recall.db" \
      JOIN query_log q ON q.id = r.query_log_id
     WHERE q.request_id = '<uuid>'
     ORDER BY r.rank;"
+```
+
+To list the ten most recent Topic calls and their operations:
+
+```
+sqlite3 "$RECALL_STATE_DIR/recall.db" \
+  "SELECT datetime(q.timestamp,'unixepoch') AS ts, q.surface,
+          t.operation, t.topic_params_json, q.result_count, q.refusal_reason
+     FROM query_log q
+     JOIN topic_query_log t ON t.query_log_id = q.id
+    ORDER BY q.id DESC
+    LIMIT 10;"
 ```
 
 ### The invocation log — evidence contract

@@ -105,7 +105,36 @@ func topicPlanObjects(stmt string) []string {
 // with the placeholder value 1 bound to each ?, in plan order.
 func topicPlan(t *testing.T, db *sql.DB, stmt string) []string {
 	t.Helper()
-	args := make([]any, strings.Count(stmt, "?"))
+	var plan []string
+	for _, node := range topicPlanNodes(t, db, stmt) {
+		plan = append(plan, node.detail)
+	}
+	return plan
+}
+
+type topicPlanNode struct {
+	parent int
+	detail string
+}
+
+func topicPlanNodes(t *testing.T, db *sql.DB, stmt string) []topicPlanNode {
+	t.Helper()
+	// SQLite numbered parameters can recur; only their highest index is bound.
+	count := 0
+	for _, match := range regexp.MustCompile(`\?([0-9]*)`).FindAllStringSubmatch(stmt, -1) {
+		if match[1] == "" {
+			count++
+			continue
+		}
+		index := 0
+		for _, digit := range match[1] {
+			index = index*10 + int(digit-'0')
+		}
+		if index > count {
+			count = index
+		}
+	}
+	args := make([]any, count)
 	for i := range args {
 		args[i] = 1
 	}
@@ -114,14 +143,14 @@ func topicPlan(t *testing.T, db *sql.DB, stmt string) []string {
 		t.Fatalf("EXPLAIN QUERY PLAN %s: %v", stmt, err)
 	}
 	defer rows.Close()
-	var plan []string
+	var plan []topicPlanNode
 	for rows.Next() {
 		var id, parent, notUsed int
 		var detail string
 		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
 			t.Fatalf("scan plan row: %v", err)
 		}
-		plan = append(plan, detail)
+		plan = append(plan, topicPlanNode{parent, detail})
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("plan rows of %s: %v", stmt, err)
@@ -162,13 +191,21 @@ func topicPlanPartial(t *testing.T, db *sql.DB, index string) bool {
 // ordered path; and an index of want.uses the plan does not use.
 func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant) (plan, problems []string) {
 	t.Helper()
-	plan = topicPlan(t, db, stmt)
+	nodes := topicPlanNodes(t, db, stmt)
+	coroutineConsumers := make(map[topicPlanNode]int)
+	for _, node := range nodes {
+		plan = append(plan, node.detail)
+		if strings.HasPrefix(node.detail, "CO-ROUTINE ") {
+			coroutineConsumers[node]++
+		}
+	}
 	objects := topicPlanObjects(stmt)
 	upper := strings.ToUpper(strings.Join(strings.Fields(stmt), " "))
 	sorts := slices.ContainsFunc(plan, func(l string) bool { return strings.HasPrefix(l, "USE TEMP B-TREE") })
 	limitBound := strings.Contains(upper, " ORDER BY ") && strings.Contains(upper, " LIMIT ") && !sorts
 	firstLoop := true
-	for _, line := range plan {
+	for _, node := range nodes {
+		line := node.detail
 		if strings.HasPrefix(line, "USE TEMP B-TREE") {
 			if want.ordered && line != want.sort {
 				problems = append(problems, "temporary B-tree on an ordered path: "+line)
@@ -182,6 +219,14 @@ func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant
 		outermost := firstLoop
 		firstLoop = false
 		if !slices.Contains(objects, f[1]) {
+			continue
+		}
+		// A coroutine is a derived row stream, not a Topic table. Its
+		// consumer shares its parent scope; a real table scan inside the
+		// coroutine has a different parent even when its alias is reused.
+		consumer := topicPlanNode{node.parent, "CO-ROUTINE " + f[1]}
+		if line == "SCAN "+f[1] && coroutineConsumers[consumer] > 0 {
+			coroutineConsumers[consumer]--
 			continue
 		}
 		use := planIndexUse(line)
@@ -245,6 +290,21 @@ type topicPlanCase struct {
 // topicPlanCases is the access-path table of record: every path the
 // later Epics query, sub-paths counted separately.
 var topicPlanCases = []topicPlanCase{
+	{"staged merge: source position continuation", "Epic 11", readTopicMergeSourceAfterSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
+	{"staged merge: collision bucket continuation", "Epic 11", readTopicMergeHashAfterSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=? AND hash=? AND rowid>?)"}, ordered: true}},
+	{"staged merge: persisted deltas by stage number", "Epic 11", recordMergeStageDeltasSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"staged merge: collapse marks by value number set", "Epic 11", markTopicValuesCollapsedByStageSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+
+	{"merge: outstanding moves on either live Topic", "Epic 11", readTopicMergeMovesSQL,
+		topicPlanWant{uses: []string{"topics_by_merged_into"}}},
+	{"merge: bounded stored source entries", "Epic 11", readTopicMergeSourceSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"merge: get keyset on each stored source", "Epic 11", topicGetValuesSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
 	// Owner records, stages and leases.
 	{"owner record by identity", "Epic 5b",
 		`SELECT owner_id, topics_used, values_used, bytes_used, topic_counter, lease_stage_id, lease_expires_ms, awaiting_purge
@@ -597,6 +657,14 @@ func TestTopicPlan_HelperRejectsBadPlans(t *testing.T) {
 		{"aliased Topic table read without an index", db,
 			`SELECT v.value_number FROM topics t CROSS JOIN topic_values v WHERE t.topic_id = ? AND v.bytes = ?`,
 			topicPlanWant{}, "reads Topic table v without an index"},
+		{"table scan inside a coroutine reusing its alias", db,
+			`SELECT v.value_number FROM (SELECT v.value_number FROM topic_values v NOT INDEXED LIMIT ?) v CROSS JOIN topics tp ON tp.topic_id = v.value_number`,
+			topicPlanWant{}, "reads Topic table v without an index"},
+		{"table scan beside a coroutine reusing its alias", db,
+			`SELECT count(*) FROM (SELECT v.value_number FROM topic_values v WHERE v.value_number = ? LIMIT ?) v CROSS JOIN topic_values v NOT INDEXED`,
+			topicPlanWant{}, "reads Topic table v without an index"},
+		{"indexed coroutine reusing its table alias", db, selectTopicPurgeValuesSQL,
+			topicPlanWant{}, ""},
 		{"whole non-partial index read", db,
 			`SELECT count(*) FROM topic_values`, topicPlanWant{}, "reads the whole non-partial index"},
 		{"whole non-partial index read in order without a LIMIT", db,
@@ -620,6 +688,28 @@ func TestTopicPlan_HelperRejectsBadPlans(t *testing.T) {
 					problems, tc.problem, tc.stmt, strings.Join(plan, "\n  "))
 			}
 		})
+	}
+}
+
+// TestTopicPlan_PurgeCandidateStream checks the production purge statement:
+// every stored-table branch is indexed and the bounded candidate relation is
+// consumed as a coroutine, without an eager UNION distinct or materialization.
+func TestTopicPlan_PurgeCandidateStream(t *testing.T) {
+	db := cs015SeededStore(t)
+	assertTopicPlan(t, db, "purge candidate stream", selectTopicPurgeValuesSQL, topicPlanWant{
+		uses: []string{"topics_deleted (owner_id=?)", "topic_values_removed (owner_id=?)",
+			"topic_values_collapsed (owner_id=?)", "topic_values_by_length (topic_id=?)",
+			"topic_stages_by_owner_state (owner_id=? AND state=?)",
+			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}})
+	plan := topicPlan(t, db, selectTopicPurgeValuesSQL)
+	if !slices.Contains(plan, "CO-ROUTINE v") {
+		t.Fatalf("purge candidates are not streamed through a coroutine: %v", plan)
+	}
+	for _, line := range plan {
+		if strings.HasPrefix(line, "MATERIALIZE ") || strings.Contains(line, "TEMP B-TREE") ||
+			(strings.HasPrefix(line, "UNION") && line != "UNION ALL") {
+			t.Errorf("purge eagerly accumulates candidates: %s", line)
+		}
 	}
 }
 
@@ -728,6 +818,34 @@ var topicStorePlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}}},
 	{"delete: a Topic's key rows", "Epic 8", deleteTopicKeysSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
+	// The single-transaction alias add and remove (Epic 10: topic_keys.go,
+	// topic_lookup.go): the production statements. The one multi-row key
+	// insert reads no Topic table, so it has no plan case.
+	{"alias: the largest live value of a Topic, bounded", "Epic 10", largestLiveValueSQL,
+		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}, ordered: true}},
+	// The staged alias add's continuation of that walk (Epic 4 Part 10): the
+	// rest of the cursor's own length, then the shorter lengths, each one
+	// in-order range of the same index with no sort.
+	{"staged alias add: the rest of the cursor's length in the largest-value walk", "Epic 4", largestLiveSameLengthSQL,
+		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=? AND byte_length=? AND rowid<?)"}, ordered: true}},
+	{"staged alias add: the shorter lengths in the largest-value walk", "Epic 4", largestLiveShorterSQL,
+		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=? AND byte_length<?)"}, ordered: true}},
+	{"alias: a Topic's key rows in key order", "Epic 10", readTopicKeyRowsSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}, ordered: true}},
+	{"alias add: the Topics of a set of folded keys", "Epic 10", lookupTopicKeysByFoldedSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)"}}},
+	{"alias remove: delete key rows by id", "Epic 10", deleteTopicKeysByIDSQL,
+		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
+	{"alias remove: promote the display key", "Epic 10", promoteTopicDisplayKeySQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"alias: take the key version", "Epic 10", takeTopicKeyVersionSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"alias: read the key version", "Epic 10", readTopicKeyVersionSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"alias: give the Topic its key version", "Epic 10", setTopicKeyVersionSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"alias: change the owner's key bytes", "Epic 10", updateOwnerKeyBytesSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	{"delete: record the Topic deleted", "Epic 8", recordTopicDeletedSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	{"delete: free the owner's usage", "Epic 8", freeOwnerUsageForDeleteSQL,
@@ -750,6 +868,22 @@ var topicStorePlanCases = []topicPlanCase{
 	{"sweep: owners with an expired lease", "Epic 8", findExpiredTopicLeasesSQL,
 		topicPlanWant{uses: []string{
 			"topic_owners_by_lease_expiry (lease_expires_ms<?)", "topic_owners_by_lease_expiry (lease_expires_ms>?)"}}},
+	{"clean-up discovery: merge moves", "Epic 11", findTopicMovesSQL,
+		topicPlanWant{uses: []string{"topics_by_merged_into", "topic_values_by_hash (topic_id=?)"}}},
+	{"clean-up batch: bounded merge move candidates", "Epic 11", readTopicCleanupMoveSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up batch: rediscover a stale move seed", "Epic 11", findTopicCleanupMoveSeedSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up discovery: abandoned merge marks", "Epic 11", findTopicMergeMarksSQL,
+		topicPlanWant{uses: []string{"topic_stages_finished", "topic_values_by_collapsing_stage (collapsed_by=?)"}}},
+	{"clean-up batch: bounded merge mark candidates", "Epic 11", selectTopicMergeMarksSQL,
+		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_collapsing_stage (collapsed_by=?)"}}},
+	{"clean-up batch: clear abandoned merge marks", "Epic 11", clearTopicMergeMarksSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up discovery: empty merged Topics", "Epic 11", findTopicMergedTopicsSQL,
+		topicPlanWant{uses: []string{"topics_by_merged_into", "topic_stages_by_from_topic (from_topic_id=?)", "topic_stages_by_topic (topic_id=?)"}}},
+	{"clean-up batch: delete empty merged Topics", "Epic 11", deleteTopicMergedTopicsSQL,
+		topicPlanWant{uses: []string{"topics_by_merged_into", "sqlite_autoindex_topics_1 (owner_id=?)"}}},
 	{"clean-up discovery: values to purge", "Epic 8", findTopicPurgeSQL,
 		topicPlanWant{uses: []string{"topics_deleted", "topic_values_removed",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
@@ -767,9 +901,13 @@ var topicStorePlanCases = []topicPlanCase{
 			"topic_stages_by_owner_state (owner_id=? AND state=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
 	{"clean-up batch: clear an owner's abandoned remove marks", "Epic 8", clearTopicRemoveMarksSQL,
-		topicPlanWant{uses: []string{"topic_values_by_removing_stage (removed_by=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up batch: bounded remove mark candidates", "Epic 8", selectTopicRemoveMarksSQL,
+		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_removing_stage (removed_by=?)"}}},
 	{"clean-up batch: clear an owner's published stage references", "Epic 8", clearTopicStageRefsSQL,
-		topicPlanWant{uses: []string{"topic_values_by_staging_stage (staged_by=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up batch: bounded stage reference candidates", "Epic 8", selectTopicStageRefsSQL,
+		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
 	{"clean-up batch: delete an owner's finished stages", "Epic 8", deleteTopicStagesSQL,
 		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=?)", "topic_values_by_staging_stage (staged_by=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_owners_by_lease_stage (lease_stage_id=?)"}}},
@@ -991,5 +1129,26 @@ func TestTopicPlan_LexicalRead(t *testing.T) {
 		if n != 1 {
 			t.Errorf("score CTE %s is materialized %d times in the plan, want once:\n  %s", cte, n, strings.Join(plan, "\n  "))
 		}
+	}
+}
+
+// Cleanup candidates must stream the bounded raw read, just like purge.
+func TestTopicPlan_MergeCleanupCandidateStreams(t *testing.T) {
+	db := cs015SeededStore(t)
+	for name, stmt := range map[string]string{"moves": readTopicCleanupMoveSQL, "marks": selectTopicMergeMarksSQL, "remove marks": selectTopicRemoveMarksSQL, "stage refs": selectTopicStageRefsSQL} {
+		t.Run(name, func(t *testing.T) {
+			assertTopicPlan(t, db, name, stmt, topicPlanWant{})
+			plan := topicPlan(t, db, stmt)
+			// SQLite may flatten the bounded read into a streamed compound
+			// query instead of representing it as a coroutine.
+			if !slices.Contains(plan, "CO-ROUTINE v") && !slices.Contains(plan, "COMPOUND QUERY") {
+				t.Fatalf("candidates not streamed: %v", plan)
+			}
+			for _, line := range plan {
+				if strings.HasPrefix(line, "MATERIALIZE ") || strings.Contains(line, "TEMP B-TREE") || (strings.HasPrefix(line, "UNION") && line != "UNION ALL") {
+					t.Errorf("eager candidates: %s", line)
+				}
+			}
+		})
 	}
 }

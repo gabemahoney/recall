@@ -12,7 +12,7 @@ package core
 // last live value deletes the Topic in the same commit (`deleted: true`).
 // Delete deletes a Topic, through any of its keys, with every key and value.
 // Neither creates anything: a key that resolves to no live Topic gives
-// `found: false` and nothing is written.
+// `found: false` and no Topic data changes.
 //
 // # Results
 //
@@ -149,85 +149,61 @@ func (TopicDeleteResult) isTopicResult() {}
 // TopicRemove is the remove operation over the open store s, the form
 // serve's closure calls (see the file comment).
 func TopicRemove(ctx context.Context, s *store.Store, req TopicRemoveRequest, opts ...TopicOption) (TopicRemoveResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicRemoveResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicRemoveResult{}, err
-	}
-	return topicRemove(ctx, s, pending, req)
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicRemoveResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicRemoveResult{}, err
+		}
+		return topicRemove(ctx, s, pending, req)
+	})
 }
 
 // TopicRemoveStateDir is the remove operation over the database of stateDir,
 // the form the one-shot CLI calls. The store is opened for writing only after
 // tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicRemoveStateDir(ctx context.Context, stateDir string, req TopicRemoveRequest, opts ...TopicOption) (TopicRemoveResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicRemoveResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicRemoveResult{}, err
-	}
-	s, err := store.Open(stateDir)
-	if err != nil {
-		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
-	}
-	defer func() { _ = s.Close() }()
-	return topicRemove(ctx, s, pending, req)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicRemoveResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicRemoveResult{}, err
+		}
+		s, err := store.Open(stateDir)
+		if err != nil {
+			return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
+		}
+		call.store, call.closeStore = s, true
+		return topicRemove(ctx, s, pending, req)
+	})
 }
 
 // TopicDelete is the delete operation over the open store s, the form
 // serve's closure calls (see the file comment).
 func TopicDelete(ctx context.Context, s *store.Store, req TopicDeleteRequest, opts ...TopicOption) (TopicDeleteResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicDeleteResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicDeleteResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicDeleteResult{}, err
-	}
-	return topicDelete(ctx, s, pending, req)
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicDeleteResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicDeleteResult{}, err
+		}
+		return topicDelete(ctx, s, pending, req)
+	})
 }
 
 // TopicDeleteStateDir is the delete operation over the database of stateDir,
 // the form the one-shot CLI calls. The store is opened for writing only after
 // tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicDeleteStateDir(ctx context.Context, stateDir string, req TopicDeleteRequest, opts ...TopicOption) (TopicDeleteResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicDeleteResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicDeleteResult{}, err
-	}
-	pending, err := caller.Target(req.targeting())
-	if err != nil {
-		return TopicDeleteResult{}, err
-	}
-	s, err := store.Open(stateDir)
-	if err != nil {
-		return TopicDeleteResult{}, ErrTopicDatabaseUnavailable
-	}
-	defer func() { _ = s.Close() }()
-	return topicDelete(ctx, s, pending, req)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicDeleteResult, error) {
+		pending, err := caller.Target(req.targeting())
+		if err != nil {
+			return TopicDeleteResult{}, err
+		}
+		s, err := store.Open(stateDir)
+		if err != nil {
+			return TopicDeleteResult{}, ErrTopicDatabaseUnavailable
+		}
+		call.store, call.closeStore = s, true
+		return topicDelete(ctx, s, pending, req)
+	})
 }
 
 // parseTopicKeyParam is tier 5's `key` check shared by every operation that

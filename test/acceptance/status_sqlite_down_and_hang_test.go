@@ -323,6 +323,18 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 			t.Errorf("Deps.TopicSearch invoked from a status-only test")
 			return core.TopicSearchResult{}, errStatusOnlyStubInvoked
 		},
+		TopicAliasAdd: func(context.Context, core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
+			t.Errorf("Deps.TopicAliasAdd invoked from a status-only test")
+			return core.TopicAliasAddResult{}, errStatusOnlyStubInvoked
+		},
+		TopicAliasRemove: func(context.Context, core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
+			t.Errorf("Deps.TopicAliasRemove invoked from a status-only test")
+			return core.TopicAliasRemoveResult{}, errStatusOnlyStubInvoked
+		},
+		TopicMerge: func(context.Context, core.TopicMergeRequest) (core.TopicMergeResult, error) {
+			t.Errorf("Deps.TopicMerge invoked from a status-only test")
+			return core.TopicMergeResult{}, errStatusOnlyStubInvoked
+		},
 	}
 	mcpSrv := mcp.New(0, mcpDeps)
 	mcpReady := make(chan struct{})

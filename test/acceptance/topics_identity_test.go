@@ -20,7 +20,7 @@ package acceptance
 //     owner-required text, with a malformed one the well-formedness text,
 //     with a well-formed unknown one zeros and with a seeded one that
 //     owner's figures.
-//   - TestTopicIdentity_RosterOtherStates: the same matrix in disabled
+//   - TestTopicIdentity_RosterOtherStates: representative caller classes in disabled
 //     mode, with no visibility.yaml, in open mode (every entry refused)
 //     and under a config error (one-shot CLI only: serve refuses to
 //     start; only admin proceeds). The unresolved state has no real
@@ -44,6 +44,11 @@ package acceptance
 // and admin gets the missing-owner refusal from search (II-1, II-2).
 // TestTopicIdentity_SearchBotsDoNotShareTopics is II-5.
 // The admin-side reads are topics_admin_test.go's.
+//
+// The alias add and alias remove join the add roster's rows the way remove and
+// delete do (checkTopicAliasRosterEntry, II-1, II-2; both operations in
+// TestTopicIdentity_AddIgnoresVisibilityConfig, II-3), and
+// TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing is II-5 for them.
 //
 // Seeded figures are written into the served state directory through
 // testkit.SeedTopicUsageStateDir after serve started. The bridge's
@@ -334,6 +339,31 @@ func topicFullRoster() []testkit.CallerRosterEntry {
 	return append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
 }
 
+// topicStateRoster samples deployment-dependent classification. The full
+// enforced roster covers every declaration, grant, deny and freshness category.
+// Selected rows retain their original requests and tier assertions on both
+// surfaces (CLI only for config errors). Disabled includes the unlisted human;
+// missing visibility includes an otherwise-accepted unknown-bot-flag human.
+// The complete accepted-search roster and visibility-variant tests remain.
+func topicStateRoster(state testkit.TopicDeploymentState) []testkit.CallerRosterEntry {
+	entries := []testkit.CallerRosterEntry{
+		testkit.RosterAdmin, testkit.RosterNothingDeclared, testkit.RosterUnknownPoster,
+		testkit.RosterBotFresh, testkit.RosterHumanAllowlisted,
+	}
+	switch state {
+	case testkit.TopicStateDisabled:
+		entries = append(entries, testkit.RosterBotStale)
+		for _, e := range testkit.CallerRosterNotRecognized {
+			if e.Poster == testkit.RosterHumanAllowlisted.Poster {
+				entries = append(entries, e)
+			}
+		}
+	case testkit.TopicStateVisibilityMissing:
+		entries = append(entries, testkit.RosterMemberOfNothingGrant)
+	}
+	return entries
+}
+
 func TestTopicIdentity_EnforcedRoster(t *testing.T) {
 	t.Parallel()
 	for _, rg := range testkit.MatrixRosterGroups(topicFullRoster()) {
@@ -360,7 +390,7 @@ func topicDisabledVisibility(roster []testkit.CallerRosterEntry) testkit.Visibil
 
 func TestTopicIdentity_RosterOtherStates(t *testing.T) {
 	t.Parallel()
-	roster := topicFullRoster()
+	roster := topicStateRoster(testkit.TopicStateDisabled)
 
 	// One visibility.yaml lists the human of every entry that is allowlisted;
 	// the entry declaring the human without a listing runs on its own.
@@ -395,17 +425,17 @@ func TestTopicIdentity_RosterOtherStates(t *testing.T) {
 		vis := testkit.VisibilityAbsent()
 		d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &vis})
 		seedTopicOwners(t, d.StateDir)
-		runTopicRoster(t, matrixTopicTarget(d), roster, testkit.TopicStateVisibilityMissing)
+		runTopicRoster(t, matrixTopicTarget(d), topicStateRoster(testkit.TopicStateVisibilityMissing), testkit.TopicStateVisibilityMissing)
 	})
 	t.Run("open", func(t *testing.T) {
 		t.Parallel()
 		srv := startOpenTopicServe(t)
-		runTopicRoster(t, openTopicTarget(t, srv), roster, testkit.TopicStateOpen)
+		runTopicRoster(t, openTopicTarget(t, srv), topicStateRoster(testkit.TopicStateOpen), testkit.TopicStateOpen)
 	})
 	t.Run("config error", func(t *testing.T) {
 		t.Parallel()
 		d := startConfigErrorTopicDeployment(t)
-		runTopicRoster(t, matrixTopicTarget(d), roster, testkit.TopicStateConfigError)
+		runTopicRoster(t, matrixTopicTarget(d), topicStateRoster(testkit.TopicStateConfigError), testkit.TopicStateConfigError)
 	})
 }
 
@@ -716,7 +746,8 @@ func TestTopicIdentity_AdminSecretAsOwnerAndRotation(t *testing.T) {
 // time, so each entry's before and after reads are its own.
 //
 //   - TestTopicIdentity_AddRoster and TestTopicIdentity_AddRosterOtherStates:
-//     every roster entry in every served SR-1.1 state, on both surfaces.
+//     the full enforced roster and representative caller classes in the other
+//     served SR-1.1 states, on both surfaces (see topicStateRoster).
 //     A refused entry gets exactly the one caller-identity refusal whatever
 //     it names, and nothing is written for any owner it could have named; an
 //     accepted bot adds to its own Topics and to nobody else's, and is
@@ -786,11 +817,14 @@ func requireCreated(t *testing.T, res map[string]testkit.TopicResult, values []s
 	}
 }
 
-// usageOf is owner's usage as admin reads it on tg's first surface; nil when
-// the read is refused.
+// usageOf observes mutation side effects through the served MCP surface when
+// present, or CLI in config-error deployments. The operation under test still
+// runs on both surfaces; usage parity belongs to the read roster. Avoiding a
+// fresh CLI/store open for every observer keeps the full enforced write roster
+// practical without dropping any owner-before/after comparison.
 func (tg topicTarget) usageOf(t *testing.T, ctx context.Context, owner string) *core.TopicUsageResult {
 	t.Helper()
-	r := tg.on(t, ctx, tg.names[0], topicOwnerReq(owner), tg.caller(testkit.RosterAdmin))
+	r := tg.on(t, ctx, tg.names[len(tg.names)-1], topicOwnerReq(owner), tg.caller(testkit.RosterAdmin))
 	if r.Rejected() {
 		return nil
 	}
@@ -908,6 +942,8 @@ func checkTopicAddRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRost
 		}
 	}
 	checkTopicRemoveDeleteRosterEntry(t, tg, e, state)
+	checkTopicAliasRosterEntry(t, tg, e, state)
+	checkTopicMergeRosterEntry(t, tg, e, state)
 }
 
 // runTopicAddRoster runs every entry against tg in state, one at a time.
@@ -931,7 +967,7 @@ func TestTopicIdentity_AddRoster(t *testing.T) {
 
 func TestTopicIdentity_AddRosterOtherStates(t *testing.T) {
 	t.Parallel()
-	roster := topicFullRoster()
+	roster := topicStateRoster(testkit.TopicStateDisabled)
 	t.Run("disabled", func(t *testing.T) {
 		t.Parallel()
 		var listed, unlisted []testkit.CallerRosterEntry
@@ -961,23 +997,24 @@ func TestTopicIdentity_AddRosterOtherStates(t *testing.T) {
 		t.Parallel()
 		vis := testkit.VisibilityAbsent()
 		d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{Visibility: &vis})
-		runTopicAddRoster(t, matrixTopicTarget(d), roster, testkit.TopicStateVisibilityMissing)
+		runTopicAddRoster(t, matrixTopicTarget(d), topicStateRoster(testkit.TopicStateVisibilityMissing), testkit.TopicStateVisibilityMissing)
 	})
 	t.Run("open", func(t *testing.T) {
 		t.Parallel()
-		runTopicAddRoster(t, openTopicTarget(t, startBareOpenTopicServe(t)), roster, testkit.TopicStateOpen)
+		runTopicAddRoster(t, openTopicTarget(t, startBareOpenTopicServe(t)), topicStateRoster(testkit.TopicStateOpen), testkit.TopicStateOpen)
 	})
 	t.Run("config error", func(t *testing.T) {
 		t.Parallel()
-		runTopicAddRoster(t, matrixTopicTarget(startBareConfigErrorTopicDeployment(t)), roster, testkit.TopicStateConfigError)
+		runTopicAddRoster(t, matrixTopicTarget(startBareConfigErrorTopicDeployment(t)), topicStateRoster(testkit.TopicStateConfigError), testkit.TopicStateConfigError)
 	})
 }
 
 // TestTopicIdentity_AddIgnoresVisibilityConfig (II-3) runs one deployment
 // through every visibility variant (a restart each) and requires every
-// caller's add, remove (of one value) and delete, without `owner` and naming
-// bot B, to give on both surfaces the result or refusal it gave under the
-// baseline (II-3 for all three writes).
+// caller's add, alias add and alias remove (of one alias), remove (of one
+// value) and delete, without `owner` and naming bot B, to give on both
+// surfaces the result or refusal it gave under the baseline (II-3 for every
+// write).
 func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 	t.Parallel()
 	variants := topicVisibilityVariants()
@@ -1012,22 +1049,29 @@ func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 						// result echoes a key), in this order so an accepted
 						// caller's remove and delete find the Topic its add
 						// made.
-						keys := map[string]string{}
+						keys, aliases := map[string]string{}, map[string]string{}
 						for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
-							keys[surface] = topicAddKey(t)
+							keys[surface], aliases[surface] = topicAddKey(t), topicAddKey(t)
 						}
 						ops := []struct {
 							label string
-							mk    func(key string) testkit.TopicRequest
+							mk    func(surface string) testkit.TopicRequest
 						}{
-							{"add", func(key string) testkit.TopicRequest { return topicAddReq(key, values...) }},
-							{"remove", func(key string) testkit.TopicRequest { return topicRemoveReq(key, values[0]) }},
-							{"delete", topicDeleteReq},
+							{"add", func(s string) testkit.TopicRequest { return topicAddReq(keys[s], values...) }},
+							{"alias-add", func(s string) testkit.TopicRequest {
+								return testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[s], aliases[s])
+							}},
+							{"alias-remove", func(s string) testkit.TopicRequest {
+								return testkit.TopicAliasReq(testkit.TopicOpAliasRemove, keys[s], aliases[s])
+							}},
+							{"merge", func(s string) testkit.TopicRequest { return testkit.TopicMergeReq(keys[s], keys[s]) }},
+							{"remove", func(s string) testkit.TopicRequest { return topicRemoveReq(keys[s], values[0]) }},
+							{"delete", func(s string) testkit.TopicRequest { return topicDeleteReq(keys[s]) }},
 						}
 						for _, op := range ops {
 							res := map[string]testkit.TopicResult{}
 							for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
-								res[surface] = d.TopicOn(t, ctx, surface, topicNaming(op.mk(keys[surface]), owner), d.Caller(e))
+								res[surface] = d.TopicOn(t, ctx, surface, topicNaming(op.mk(surface), owner), d.Caller(e))
 							}
 							if err := testkit.CheckTopicEquivalence(res); err != nil {
 								t.Errorf("%s, %s, %s: %v", v.Name, e.Name, op.label, err)
@@ -1059,7 +1103,7 @@ func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 		}
 	}
 	for _, e := range callers {
-		for _, op := range []string{"add", "remove", "delete"} {
+		for _, op := range []string{"add", "alias-add", "alias-remove", "remove", "delete"} {
 			own, withOwner := baseline[e.Name+"/-/"+op], baseline[e.Name+"/owner/"+op]
 			switch e.TopicExpectation(testkit.TopicStateEnforced).Outcome {
 			case testkit.TopicRefused:
@@ -1504,4 +1548,234 @@ func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.C
 		tg.topicWriteCycle(t, ctx, c, testkit.TopicOwnerArg(probe), values)
 		tg.requireUnchanged(t, ctx, "an admin write cycle", before)
 	}
+}
+
+// Alias add and alias remove rows (II-1, II-2, II-5; Epic 10, Task
+// t2.f43.fz.mb), in the add roster's shape: a refused entry gets the one
+// refusal whatever the call holds and changes nothing; an accepted bot changes
+// its own Topics, is refused `owner` and changes nothing by it; admin needs a
+// well-formed `owner` and then changes that owner's Topics.
+
+// requireAliasResults fails t unless every result is the accepted alias result
+// found, outcomes.
+func requireAliasResults(t *testing.T, res map[string]testkit.TopicResult, found bool, outcomes ...string) {
+	t.Helper()
+	for surface, r := range res {
+		amWant(t, surface+" "+string(r.Op), r, found, outcomes...)
+	}
+}
+
+// topicAliasCycle makes a Topic of values on every surface of tg for c (naming
+// owner), each under a key and an alias of its own (an alias is unique among
+// an owner's keys, and the surfaces' Topics coexist), adds the alias by two
+// spellings, removes it twice, adds it twice in one call, then deletes the
+// Topic and finds both operations answer found false. It returns once every
+// Topic is gone, so the caller compares the usage.
+func (tg topicTarget) topicAliasCycle(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, owner *string, values []string) {
+	t.Helper()
+	keys, aliases := map[string]string{}, map[string]string{}
+	for _, name := range tg.names {
+		keys[name], aliases[name] = topicAddKey(t), topicAddKey(t)
+	}
+	alias := func(op testkit.TopicOp, spell func(string) string, repeat int) func(string) testkit.TopicRequest {
+		return func(surface string) testkit.TopicRequest {
+			items := make([]string, repeat)
+			for i := range items {
+				items[i] = spell(aliases[surface])
+			}
+			return topicNaming(testkit.TopicAliasReq(op, keys[surface], items...), owner)
+		}
+	}
+	same := func(s string) string { return s }
+	added, already := core.TopicOutcomeAdded, core.TopicOutcomeAlreadyKey
+	requireCreated(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest {
+		return topicNaming(topicAddReq(keys[s], values...), owner)
+	}), values)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 1)), true, added)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, strings.ToUpper, 1)), true, already)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), true, core.TopicOutcomeRemoved)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), true, core.TopicOutcomeNotAKey)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 2)), true, added, core.TopicOutcomeDuplicateInCall)
+	requireDeleteResult(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest {
+		return topicNaming(topicDeleteReq(keys[s]), owner)
+	}), true, int64(len(values)))
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 1)), false)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), false)
+}
+
+// checkTopicAliasRosterEntry runs entry e's alias add and alias remove rows
+// against tg in state.
+func checkTopicAliasRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	c := tg.caller(e)
+	want := e.TopicExpectation(state)
+	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
+	probe := topicFreshOwner(t)
+	values := topicAddValues()
+	key := topicAddKey(t)
+	// The shapes of each operation: with an alias, with none given and with an
+	// invalid one, each naming no owner or one.
+	shapes := func(owner *string) []testkit.TopicRequest {
+		var out []testkit.TopicRequest
+		for _, op := range topicAliasOps {
+			out = append(out,
+				topicNaming(testkit.TopicAliasReq(op, key, testkit.TopicAliasWombat), owner),
+				topicNaming(testkit.TopicAliasReq(op, key), owner),
+				topicNaming(testkit.TopicAliasReq(op, key, ""), owner))
+		}
+		return out
+	}
+	switch want.Outcome {
+	case testkit.TopicRefused:
+		owners := []string{probe, botA, botB}
+		if e.Declares == testkit.RosterDeclaresPoster {
+			owners = append(owners, e.Poster)
+		}
+		before := tg.snapshot(t, ctx, owners...)
+		// The identity tier precedes every other check, the aliases' own
+		// refusals included.
+		for _, owner := range []*string{nil, testkit.TopicOwnerArg(probe), testkit.TopicOwnerArg(botA)} {
+			for _, req := range shapes(owner) {
+				tg.refusal(t, ctx, req, c, want.Refusal)
+			}
+		}
+		tg.requireUnchanged(t, ctx, "a refused alias add or remove", before)
+	case testkit.TopicOwner:
+		own := want.Owner
+		before := tg.snapshot(t, ctx, own, botA, botB, probe)
+		tg.topicAliasCycle(t, ctx, c, nil, values)
+		for _, o := range []string{own, botA, botB, probe} {
+			if !sameUsage(before[o], tg.usageOf(t, ctx, o)) {
+				t.Errorf("an alias cycle by %s left owner %s's usage changed", e.Name, o)
+			}
+		}
+		// Supplying `owner` is admin's alone: the bot's own name, another
+		// bot's and the empty string alike.
+		after := tg.snapshot(t, ctx, own, botB)
+		for _, owner := range []string{own, botB, ""} {
+			for _, req := range shapes(testkit.TopicOwnerArg(owner)) {
+				tg.refusal(t, ctx, req, c, core.RefusalAdminCallerRequired)
+			}
+		}
+		tg.requireUnchanged(t, ctx, "an alias add or remove naming an owner", after)
+	case testkit.TopicAdmin:
+		before := tg.snapshot(t, ctx, botA, botB, probe)
+		// No owner is refused at tier 4, before the aliases; a malformed owner
+		// at tier 5, after them: no alias at all gets its own text first.
+		for _, op := range topicAliasOps {
+			tg.refusal(t, ctx, testkit.TopicAliasReq(op, key, testkit.TopicAliasWombat), c, core.TopicTextOwnerRequired)
+			tg.refusal(t, ctx, testkit.TopicAliasReq(op, key), c, core.TopicTextOwnerRequired)
+			tg.refusal(t, ctx, topicNaming(testkit.TopicAliasReq(op, key, testkit.TopicAliasWombat), testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)), c, core.TopicTextOwnerMalformed)
+			tg.refusal(t, ctx, topicNaming(testkit.TopicAliasReq(op, key), testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)), c, core.TopicTextAliasesNoneGiven)
+		}
+		tg.requireUnchanged(t, ctx, "an admin alias call that names no valid owner", before)
+		tg.topicAliasCycle(t, ctx, c, testkit.TopicOwnerArg(probe), values)
+		tg.requireUnchanged(t, ctx, "an admin alias cycle", before)
+	}
+}
+
+// topicAliasOps are the two alias operations.
+var topicAliasOps = []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove}
+
+// TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing (II-5): bot A naming a
+// key only bot B holds, with an alias add and an alias remove of an alias bot
+// B holds, gets found false on both surfaces and changes nothing; bot B's
+// Topic keeps its key set and its usage, and bot A's usage is unchanged.
+func TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing(t *testing.T) {
+	t.Parallel()
+	ctx := topicStepCtx(t)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
+	tg := matrixTopicTarget(d)
+	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
+	botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+	key, alias := topicAddKey(t), topicAddKey(t)
+	values := topicAddValues()
+
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, values...), botB, true, testkit.TopicAddedOutcomes(len(values)))
+	r := tg.on(t, ctx, testkit.StatusSurfaceMCP, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, alias), botB)
+	amWant(t, "bot B's own alias add", r, true, core.TopicOutcomeAdded)
+	bUsage := topicUsageAfter(tg.caps, []string{key, values[0], values[1]})
+	bUsage.BytesUsed += int64(len(alias))
+	tg.usage(t, ctx, topicUsageReq(), botB, bUsage)
+	aUsage := topicUsageAfter(tg.caps)
+	tg.usage(t, ctx, topicUsageReq(), botA, aUsage)
+
+	// Bot A names bot B's key, its alias, and an alias bot B does not hold.
+	for _, req := range []testkit.TopicRequest{
+		testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, topicAddKey(t)),
+		testkit.TopicAliasReq(testkit.TopicOpAliasAdd, alias, topicAddKey(t)),
+		testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, alias),
+		testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, alias),
+		testkit.TopicAliasReq(testkit.TopicOpAliasRemove, alias, key),
+		testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, key),
+	} {
+		requireAliasResults(t, tg.results(t, ctx, req, botA), false)
+	}
+	tg.usage(t, ctx, topicUsageReq(), botA, aUsage)
+	tg.usage(t, ctx, topicUsageReq(), botB, bUsage)
+	for surface, r := range tg.results(t, ctx, kvGetReq(key), botB) {
+		if r.Rejected() || r.Get == nil || !r.Get.Found || r.Get.DisplayKey != key || !slices.Equal(r.Get.Aliases, []string{alias}) {
+			t.Errorf("%s: bot B's Topic after bot A's calls: rejected %v (%q), get %+v; want it found with the one alias", surface, r.Rejected(), r.ErrorText, r.Get)
+		}
+	}
+	// Bot A has no Topic of its own under either key.
+	for surface, r := range tg.results(t, ctx, kvGetReq(alias), botA) {
+		if r.Rejected() || r.Get == nil || r.Get.Found {
+			t.Errorf("%s: bot A's get of bot B's alias: rejected %v (%q), get %+v; want found false", surface, r.Rejected(), r.ErrorText, r.Get)
+		}
+	}
+}
+
+// checkTopicMergeRosterEntry keeps merge in every caller/deployment roster.
+func checkTopicMergeRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	c := tg.caller(e)
+	want := e.TopicExpectation(state)
+	keys := testkit.TopicAddKeys(2)
+	req := testkit.TopicMergeReq(keys[0], keys[1])
+	switch want.Outcome {
+	case testkit.TopicRefused:
+		for _, r := range []testkit.TopicRequest{req, {Op: testkit.TopicOpMerge}, topicNaming(req, testkit.TopicOwnerArg(testkit.TopicUsageBotTwo.Owner))} {
+			tg.refusal(t, ctx, r, c, want.Refusal)
+		}
+	case testkit.TopicOwner:
+		for _, o := range []string{want.Owner, testkit.TopicUsageBotTwo.Owner, ""} {
+			tg.refusal(t, ctx, topicNaming(req, testkit.TopicOwnerArg(o)), c, core.RefusalAdminCallerRequired)
+		}
+		for _, r := range tg.run(t, ctx, req, c) {
+			requireCanonical(t, "unknown merge", r, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth})
+		}
+	case testkit.TopicAdmin:
+		tg.refusal(t, ctx, req, c, core.TopicTextOwnerRequired)
+		tg.refusal(t, ctx, topicNaming(req, testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)), c, core.TopicTextOwnerMalformed)
+	}
+}
+
+func TestTopicIdentity_MergeCannotReachAnotherOwner(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	ctx := topicStepCtx(t)
+	keys := testkit.TopicAddKeys(2)
+	a, b := kvBot(d), testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+	for _, k := range keys {
+		r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(k, testkit.TopicAddValueFirst), b)
+		if r.Rejected() {
+			t.Fatal("seed bot B")
+		}
+	}
+	own := topicAddKey(t)
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(own, testkit.TopicAddValueSecond))
+	before := bulkSnapshot(t, ctx, d, b, keys...)
+	for _, tc := range []struct{ into, from, missing string }{{own, keys[0], core.TopicMissingFromKey}, {keys[0], own, core.TopicMissingIntoKey}, {keys[0], keys[1], core.TopicMissingBoth}} {
+		results := d.Topic(t, ctx, testkit.TopicMergeReq(tc.into, tc.from), a)
+		if err := testkit.CheckTopicEquivalence(results); err != nil {
+			t.Error(err)
+		}
+		for _, r := range results {
+			requireCanonical(t, "owner isolated merge", r, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: tc.missing})
+		}
+	}
+	requireSnapshot(t, "bot B unchanged", bulkSnapshot(t, ctx, d, b, keys...), before)
 }

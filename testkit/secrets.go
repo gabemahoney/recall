@@ -43,6 +43,8 @@ package testkit
 //     i replaced by fragment ('-', '_', a space, a non-ASCII letter), for
 //     a value with a chosen character at a chosen position. The rest is
 //     s's random value, so the result is never a constant.
+//   - NewJSONEscapingSecret: a fresh value mixing a quote and backslash
+//     with HTML-sensitive characters, valid as a Topic key or alias.
 //
 // # The secrets file: WriteSecretsFile
 //
@@ -258,6 +260,15 @@ func NewAdminSecretOfLength(tb testing.TB, n int) TestSecret {
 		tb.Fatalf("testkit.NewAdminSecretOfLength: length %d, want at least 1", n)
 	}
 	return newTestSecret(base64.RawURLEncoding.EncodeToString(randomBytes(tb, n*3/4+1))[:n])
+}
+
+// NewJSONEscapingSecret returns a fresh secret whose JSON string bodies
+// differ from its raw bytes and from each other with HTML escaping on or
+// off. It contains no whitespace or control characters, so Topic keys and
+// aliases preserve it. It is not a strong admin declaration value.
+func NewJSONEscapingSecret(tb testing.TB) TestSecret {
+	tb.Helper()
+	return SecretWithAt(tb, NewAdminSecret(tb), 8, "\"\\<>&")
 }
 
 // SecretWithAt returns a new TestSecret holding s's value with the byte

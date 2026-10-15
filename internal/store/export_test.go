@@ -2,11 +2,13 @@ package store
 
 // Test shims: the unexported Topic store primitives (topic_txrecord.go,
 // topic_owner.go, topic_lookup.go) that package store_test cannot reach.
-// Only topics_test.go uses them. Nothing here holds logic: each name
+// The external Topic tests use them. Nothing here holds logic: each name
 // forwards to the production function it is named for.
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -179,3 +181,65 @@ func (s *Store) TopicValueLive(ctx context.Context, ownerID, topicID int64, valu
 // set form) over a topic_values row aliased v and its Topic row aliased tp,
 // for a test that recomputes counts from the rows the rule keeps live.
 const TopicValueLiveSQL = topicValueLiveSQL
+
+// TopicPurgeCandidatesSQL and FindTopicPurgeSQL expose the production cleanup
+// reads for linked-runtime candidate counts and statement-status measurements.
+const (
+	TopicPurgeCandidatesSQL = selectTopicPurgeValuesSQL
+	FindTopicPurgeSQL       = findTopicPurgeSQL
+	FindTopicMovesSQL       = findTopicMovesSQL
+	TopicCleanupMoveSQL     = readTopicCleanupMoveSQL
+	FindTopicMergeMarksSQL  = findTopicMergeMarksSQL
+	TopicMergeMarksSQL      = selectTopicMergeMarksSQL
+	TopicRemoveMarksSQL     = selectTopicRemoveMarksSQL
+	TopicStageRefsSQL       = selectTopicStageRefsSQL
+)
+
+// TopicLargestSnapshot is one read snapshot of the largest-live-value walk
+// the staged alias add runs (topic_lookup.go): the entries it examined, and,
+// once the walk is decided, the largest live value's byte length.
+type TopicLargestSnapshot struct {
+	Read    int64
+	Decided bool
+	Length  int64
+}
+
+// WalkLargestLive runs the largest-live-value walk of a Topic of ownerID one
+// read snapshot at a time, each from a fresh read counter and resuming after
+// the entry the previous one examined last, to its end, and returns what each
+// snapshot read. It is the staged alias add's loop (largestLiveValue) with the
+// reads shown; the production loop's answer is what Check reports.
+func (s *Store) WalkLargestLive(ctx context.Context, ownerID, topicID int64) ([]TopicLargestSnapshot, error) {
+	var out []TopicLargestSnapshot
+	cursor := topicLargestStart
+	for {
+		var step topicLargestStep
+		var read int64
+		if err := s.inReadSnapshot(ctx, func(q rowQueryer) error {
+			var rc topicReadCounter
+			var err error
+			step, err = largestLiveTopicValueAfter(ctx, q, &rc, ownerID, topicID, cursor)
+			read = rc.n
+			return err
+		}); err != nil {
+			return out, err
+		}
+		decided := step.live || step.exhausted
+		out = append(out, TopicLargestSnapshot{Read: read, Decided: decided, Length: step.length})
+		if decided {
+			return out, nil
+		}
+		cursor = step.last
+	}
+}
+
+// FindTopicPurgeWork isolates purge's candidate-bound regressions from the
+// dispatcher's priority order, using the production discovery statement.
+func (s *Store) FindTopicPurgeWork(ctx context.Context) (work TopicCleanupWork, found bool, err error) {
+	work.Kind = TopicCleanupPurge
+	err = s.db.QueryRowContext(ctx, findTopicPurgeSQL).Scan(&work.ownerID, &work.purgeSeed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return work, false, nil
+	}
+	return work, err == nil, err
+}

@@ -3,7 +3,7 @@ package store
 // Read-only access for the operator's secrets-exposure check (`recall
 // secrets check-exposure`), which must write nothing.
 //
-//   - ScanLogTable hands every cell of one of the three log tables to a
+//   - ScanLogTable hands every cell of one of the four log tables to a
 //     callback, through withReadOnlyDB (no migration, nothing created).
 //   - OpenReadOnly opens the existing database read-only as a *Store, so
 //     the one-shot status pipeline can run against it without the
@@ -30,6 +30,7 @@ import (
 const (
 	TableQueryLog      = "query_log"
 	TableQueryResults  = "query_results"
+	TableTopicQueryLog = "topic_query_log"
 	TableInvocationLog = "invocation_log"
 )
 
@@ -45,11 +46,12 @@ var ErrTableMissing = errors.New("table not in the database")
 var scanTables = map[string]bool{
 	TableQueryLog:      true,
 	TableQueryResults:  true,
+	TableTopicQueryLog: true,
 	TableInvocationLog: true,
 }
 
 // ScanLogTable calls fn with the bytes of every non-NULL cell of every
-// row of table, one of TableQueryLog, TableQueryResults and
+// row of table, one of TableQueryLog, TableQueryResults, TableTopicQueryLog and
 // TableInvocationLog; a number is passed as its text. The cell's bytes
 // are valid only during the call. The database of stateDir is opened
 // read-only and never migrated or created. It returns ErrNoDatabase when

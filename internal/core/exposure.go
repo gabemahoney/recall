@@ -16,12 +16,13 @@ import (
 const (
 	LogTableQueryLog      = store.TableQueryLog
 	LogTableQueryResults  = store.TableQueryResults
+	LogTableTopicQueryLog = store.TableTopicQueryLog
 	LogTableInvocationLog = store.TableInvocationLog
 )
 
-// LogTables returns the three log tables in report order.
+// LogTables returns the four log tables in report order.
 func LogTables() []string {
-	return []string{LogTableQueryLog, LogTableQueryResults, LogTableInvocationLog}
+	return []string{LogTableQueryLog, LogTableQueryResults, LogTableTopicQueryLog, LogTableInvocationLog}
 }
 
 // Errors ScanLogTableStateDir returns, matched with errors.Is.

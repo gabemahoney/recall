@@ -21,15 +21,16 @@ key pipeline and the Unicode freeze (§12), the row budget (§13), the read
 bounds and the hash index (§14), batch spacing (§15), how it is verified
 (§16), the reads and Topic cursors (§17), the status figures (§18) and remove,
 delete and deferred physical work (§19) and clean-up with the expired-lease
-sweep (§20) and lexical matching and scoring (§21). Each section covers one concern. The
+sweep (§20) and lexical matching and scoring (§21), keys, aliases and key versions (§22),
+merge placement (§23) and query logging (§24). Each section covers one concern. The
 embedder gate is documented in the [`internal/embedgate`](../../internal/embedgate/doc.go) package
 comment.
 
 The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
-`topics_describe.go`, `topics_usage.go`, `topics_add.go`,
-`topics_add_input.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
+`topics_describe.go`, `topics_usage.go`, `topics_querylog.go`, `topics_add.go`,
+`topics_add_input.go`, `topics_alias.go`, `topics_merge.go`, `topics_staged.go`, `topics_read.go`, `topics_search.go`, `topics_remove.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
-`topic_add.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
+`topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
 `topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`), `internal/worker`
 (`topic_cleanup.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
@@ -295,7 +296,7 @@ configured in `topics.yaml`.
 
 Both take a `core.TopicRequest` (the declaration, `owner`, `intent`,
 each with whether it was supplied), which later operations' requests
-extend. `intent` is accepted and has no effect on the result.
+extend. `intent` is recorded only in the query log and has no effect on the result.
 
 ### Call order
 
@@ -323,12 +324,12 @@ reads as all zero, and the read never creates the record.
 
 ### The read-only form
 
-`TopicUsageStateDir` never opens the database for writing, creates it
-or migrates it: classification reads through the read-only records
-view and usage through `store.ReadTopicUsage`, which opens the existing
+`TopicUsageStateDir` does its own work without a writer: classification
+reads through the read-only records view and usage through `store.ReadTopicUsage`, which opens the existing
 database read-only. A missing database, or one whose `user_version` is
 below 15 (before migration 015 created the owner table), reads as all
-zero with no error, and its bytes and `user_version` stay as they were.
+zero with no error. The shared logging step (§24) may open an existing
+database for writing after the outcome; it never creates one for logging.
 An existing database that cannot be opened or read is tier 2.
 
 ### The result
@@ -361,8 +362,9 @@ constant, never retyped. Examples use placeholders only.
 ## 7. The CLI binding
 
 `recall topic` is a command group with the subcommands `add`, `remove`,
-`delete`, `get`, `search`, `list`, `usage` and `owners`, in that order (the
-unknown-subcommand text's), and each later operation joins at its place in it. The binding (`cmd/recall/topic.go`)
+`delete`, `get`, `search`, `list`, `usage`, `alias-add`, `alias-remove`, `merge` and
+`owners`, in that order (the unknown-subcommand text's). The binding
+(`cmd/recall/topic.go`)
 parses, calls core's state-directory forms and renders. It checks no
 identity, emptiness or well-formedness: every rule from tier 2 down is
 core's, so the CLI and MCP texts cannot differ. `recall topic` alone
@@ -382,14 +384,17 @@ error:
 6. core's tiers 3 to 5 and the operation (§1 to §3);
 7. render.
 
-`recall topic add` and `recall topic remove` read their `--values-file`
-between steps 3 and 4 (below); `delete` has no such step.
+`recall topic add` and `recall topic remove` read their `--values-file`, and
+`alias-add` and `alias-remove` their `--aliases-file`, between steps 3 and 4
+(below); `delete` has no such step.
 So with several faults at once the caller sees the earliest: a parse
 error, then an invalid `topics.yaml`, then an invalid `RECALL_QUERY_LOG`,
-then an unreadable `--values-file`, then a database that cannot be read,
-then the caller-identity and targeting refusals. A refusal at any step leaves the state directory
-unchanged: the enforcement latch stays unset and no database is created
-(opening an existing one read-only may leave empty `-shm`/`-wal` files).
+then an unreadable input file, then a database that cannot be read,
+then the caller-identity and targeting refusals. The enforcement latch stays
+unset. An operation may create an empty migrated database before a late
+refusal; that call cannot log into the database it created. A late refusal
+may log into an existing database (§24). Read-only opens may leave empty
+`-shm`/`-wal` files.
 
 ### `topics.yaml`
 
@@ -453,6 +458,13 @@ text. Positions are
 0-based over that combined list. Core's accumulator, not the binding,
 computes every value fact, so the CLI and MCP agree on the same bytes.
 
+`alias-add` and `alias-remove` use the same reader with `--aliases-file` and
+`core.NewTopicAliasInput`, the accumulator's alias mode. It computes the key
+pipeline facts (§12) as the bytes arrive; the bindings never trim, repair or
+fold them. All the streaming, splitting and error-order rules below apply,
+with the alias command and its file flag in the unreadable-file text. The
+caller-facing input contract is [Topic input](../reference/surfaces.md#topic-input).
+
 - **Streaming.** The file is read in fixed-size chunks and handed to the
   accumulator as it goes; the binding never holds the whole input, and the
   accumulator retains nothing past the per-call limit, so memory does not
@@ -470,9 +482,10 @@ computes every value fact, so the CLI and MCP agree on the same bytes.
   `RECALL_QUERY_LOG` and before tier 2, so a run with no readable input never
   reaches the database. It carries no rejection class and writes no
   invocation-log row, like every error from step 1 on.
-- **No signal handling.** The command installs no handler: an add or a
-  staged remove killed mid-way leaves its lease to expire (§9). A killed
-  remove leaves every value live.
+- **No signal handling.** The command installs no handler: a staged add,
+  remove or alias add killed mid-way leaves its lease to expire (§9). A killed
+  remove leaves every value live, and a killed alias add leaves every key as
+  it was.
 
 `recall topic delete <key>` takes the key alone (one positional at most, so a
 second is `topic delete: too many arguments`), reads no input and has no step
@@ -536,7 +549,9 @@ involved, and the problem class: an unknown flag (with the hint that a
 value beginning with `-` goes after `--`), a flag that needs a value, an
 invalid flag value, and unparsable flags. A command's positional maximum
 (zero for `usage`, `list` and `owners`; one for `get`, `delete` and `search`;
-`add` and `remove` take any number) gives `<command>: too many arguments`. A stray name
+two for `merge`; `add`, `remove` and both alias commands take any number)
+gives `<command>: too many arguments`. Missing merge arguments reach core with
+their presence flags unset. A stray name
 under the group gives `topic: unknown subcommand (want one of: <names>)`,
 which lists the subcommands the group has, in the documented operation
 order, and never the name given, whether the parse otherwise succeeded or
@@ -551,6 +566,9 @@ delete the lines `found: yes|no` and `values removed: <n>`, or a read's
 table (above), or with
 `--json` `core.EncodeTopicResult`'s bytes plus one newline, the text the
 matching MCP tool returns.
+Merge uses `renderTopicMergeTable` for the outcome, optional missing parameter
+and three counts, or the same JSON renderer; its caller contract is in
+[surfaces.md](../reference/surfaces.md#recall-topic-merge).
 
 ### Rejection records
 
@@ -566,7 +584,8 @@ beside the unknown-name rule it runs ahead of.
 the one for an add, `recall_topic_remove` and `recall_topic_delete` the ones
 for the two removing writes, and `recall_topic_get`, `recall_topic_search`,
 `recall_topic_list` and `recall_topic_owners` the ones for the four paged
-reads. The binding
+reads. `recall_topic_alias_add` and `recall_topic_alias_remove` bind the two
+key-changing writes; `recall_topic_merge` binds merge. The binding
 (`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
 the caller from the request header, calls the closure and renders. Like
 the CLI binding it checks no identity, emptiness or well-formedness:
@@ -577,7 +596,8 @@ every rule from tier 2 down is core's.
 The tool is registered through the canonical tool list (`toolNames`), the
 one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
 is appended after the message and poster tools, in operation order (usage,
-add, remove, delete, get, list, owners, search), which makes sixteen tools in all. Its description is
+add, remove, delete, get, list, owners, search, alias add, alias remove, merge), which
+makes nineteen tools in all. Its description is
 core's usage description (§6), byte for byte, and its input schema is
 hand-written: an object with `additionalProperties: false` and the string
 properties `owner` and `intent`, types only (no required, enum, length or
@@ -585,7 +605,9 @@ format), in documented order. `recall_topic_add`'s description is core's add des
 has `key` (string), `values` (array of strings), `owner` and `intent`
 (strings), in documented order and types only. `recall_topic_remove` has
 add's schema (the same constant) and `recall_topic_delete` has `key`, `owner`
-and `intent`. `recall_topic_get` has `key`
+and `intent`. Both alias tools share `topicAliasInputSchema`: `key` (string),
+`aliases` (array of strings), `owner` and `intent` (strings), in documented
+order, types only. `recall_topic_get` has `key`
 (string), `k` and `max_total` (integers), `cursor`, `owner` and `intent`
 (strings); `recall_topic_list` and `recall_topic_owners` have the same without
 `key`. `recall_topic_search` (`topicSearchInputSchema`) has `text`, `key`
@@ -596,8 +618,16 @@ no `enum` on `mode`. Its `text`, `key`, `mode` and `cursor` are decoded raw like
 every string argument. Each description is core's, byte for byte (the `Topic*Description`
 helpers), the one the CLI's long help shows. The closures
 (`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicRemove`, `Deps.TopicDelete`,
-`Deps.TopicGet`, `Deps.TopicSearch`, `Deps.TopicList`, `Deps.TopicOwners`) are required like every other closure,
+`Deps.TopicGet`, `Deps.TopicSearch`, `Deps.TopicList`, `Deps.TopicOwners`,
+`Deps.TopicAliasAdd`, `Deps.TopicAliasRemove`, `Deps.TopicMerge`) are required like every other closure,
 so an assembler that omits one fails at construction. The handler runs behind the same panic guard as every tool.
+
+`recall_topic_merge` uses `topicMergeInputSchema`: `into_key`, `from_key`,
+`owner` and `intent`, all strings, in documented order and types only. Its
+description is `core.TopicMergeDescription()`, shared unchanged with the CLI.
+Serve's `buildTopicMergeClosure` calls the store form with `topicReadOptions`,
+including the deployment, config and database probe; it passes the request
+context through and adds no message availability, ingest or embedder gate.
 
 A call runs in this order: the schema check, the raw decode, the caller
 from the request header (never an argument, as for every tool), the
@@ -609,11 +639,13 @@ Every string argument is decoded from the raw argument bytes by a scanner
 in `topics.go`, without repair: invalid UTF-8 inside a string reaches core
 as received, an unpaired surrogate escape becomes its three generalized
 UTF-8 bytes, a valid surrogate pair and every other escape decode as
-usual, and U+FFFD is never introduced. An array of strings, `values`, is decoded the
-same way, element by element, in order: each element is exact bytes, and an
+usual, and U+FFFD is never introduced. Arrays of strings, `values` and
+`aliases`, are decoded the same way, element by element, in order: each
+element is exact bytes, and an
 element that is not a string is the wrong type, so no element is dropped or
-coerced (remove's `values` decode the same way). The elements feed the same accumulator the CLI feeds, so positions,
-the per-call limit and every value rule are core's. A property is supplied whenever it
+coerced. The elements feed the same accumulator mode the CLI feeds (alias
+mode for `aliases`), so positions, the per-call limit and every value or key
+rule are core's. A property is supplied whenever it
 is present, the empty string included; absent, empty or `null` arguments
 are the empty object.
 
@@ -682,12 +714,14 @@ go-sdk runs a tool call on a context detached from the HTTP request, so a
 dropped POST would not cancel it, and serve has no event store to resume a
 result written to a request that has ended. For the Topic write tools
 (`topicWriteToolNames` in `internal/mcp/requestend.go`, today
-`recall_topic_add`, `recall_topic_remove` and `recall_topic_delete`) serve therefore ties the call's context to the POST's
-own: the moment the request ends before the result is written, the call is
-cancelled and a staged write (an add or a remove) abandons its stage and
-releases its lease (§9). A delete is one transaction and holds no lease; it
-is in the same set, so its context is tied the same way, but there is no stage
-to abandon.
+`recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`,
+`recall_topic_alias_add`, `recall_topic_alias_remove` and `recall_topic_merge`) serve therefore ties
+the call's context to the POST's own: the moment the request ends before the
+result is written, the call is
+cancelled and a staged write (an add, remove, alias add or merge) abandons its stage
+and releases its lease (§9). Delete and alias remove are one transaction and
+hold no lease; they are in the same set, so their contexts are tied the same
+way, but there is no stage to abandon.
 The mechanism has two halves. `trackRequestEnd` wraps serve's HTTP handler:
 it first deletes any `X-Recall-Request-End` header the client sent, then for
 a POST sets it to a fresh random token and records the request context under
@@ -706,8 +740,8 @@ retries it.
 The `recall mcp-stdio` bridge cancels its forwarded call when its client
 closes stdin, and a killed bridge drops its HTTP connection, which this tie
 notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`: add,
-remove or delete) after
-serve dies mid-call: the earlier attempt may or may not have taken effect, so
+remove, delete, alias add or alias remove) after serve dies mid-call: the
+earlier attempt may or may not have taken effect, so
 its caller gets the bridge's unavailable tool error. Reads, the four paged
 Topic reads (search included) keep the one retry: repeating a read is safe, and a
 cursor is stateless, so the retried page is the same page.
@@ -746,9 +780,12 @@ flow and the renewal routine),
 [`internal/store/topic_add.go`](../../internal/store/topic_add.go) (the steps)
 and [`internal/store/topic_lease.go`](../../internal/store/topic_lease.go)
 (the lease); their comments hold the code-level facts, and this section holds
-the design. Add and remove are the staged operations (a remove's own part is
-under The staged remove, below); delete is always one transaction and never
-stages.
+the design. Add, remove, alias add and merge are the staged operations; their
+operation-specific steps are below. Alias remove and delete are always one
+transaction and never stage. All four run one shared flow (`runTopicStaged`):
+the renewal routine, the check hook, the pause gate, the release on any exit
+before the publish commits and the error mapping are written once, and a kind
+supplies only its steps.
 
 ### The four steps
 
@@ -842,6 +879,111 @@ The known limit above applies to a remove too: a remove of a value whose own
 bucket passes the read bound cannot be split by the staged check, and fails the
 same way, with `database unavailable`, nothing changed and the lease released.
 
+### The staged alias add
+
+An alias add runs staged, on the same lease and flow, when it names more than
+1,000 distinct folded keys (`TopicInlineAliasKeys`, the most one statement
+probes), or when its single-transaction attempt rolls back because its reads
+would pass a read bound (`store.ErrTopicMustStage`; in practice the walk for
+the Topic's largest live value passing 1,000 entries, §22). Tier 5 and the
+per-call limit have passed before the choice, and, as for an add, the caller
+cannot tell which side fell where: results, outcomes, positions and errors, and
+their order, are identical. The code is `StagedTopicAliasAdd` in
+[`internal/store/topic_keys_staged.go`](../../internal/store/topic_keys_staged.go)
+and `topicAliasAddStaged` in `internal/core/topics_staged.go`. Alias remove has
+no staged form: it reads at most the Topic's key rows (§22).
+
+An alias add **stages nothing**. It writes no key, value or Topic before its
+publish, so there is no staging step and no stage content to abandon: the
+steps are the lease, the checks and the publish.
+
+1. **Lease.** The lease is taken with an alias-add stage and waits as any write
+   of the owner does. The take creates the owner's record for an owner that has
+   none, as a staged add's does, so even a call that finds nothing to add
+   briefly holds the lease.
+2. **Checks.** Under the lease, in read snapshots, each within the read bounds,
+   the call's key is resolved to a live Topic and the Topic's key size and the
+   owner's usage are read. The named distinct folded keys are classified (free,
+   already a key of this Topic, or a key of another Topic of the owner) in
+   snapshots of at most 1,000 folded forms each. When at least one alias is
+   free, the Topic's largest live value is walked from the largest down,
+   continued across snapshots (§14): each snapshot examines at most 1,000 index
+   entries and the next resumes strictly after the last entry the previous one
+   examined, so no snapshot passes the bound and no examined entry is read
+   twice, and the answer is the one an unbounded walk would give. The verdicts
+   (tiers 7, 8 and 9) come from the check function the single-transaction alias
+   add runs, so the verdict, text and position are identical. A key that
+   resolves to no live Topic, or an alias add that adds nothing, publishes
+   nothing: the lease is released at once and the single-transaction result
+   returned.
+3. **Publish.** One small spaced transaction is the visible commit. It confirms
+   the lease and the stage, marks the stage published, reads the Topic's key
+   rows for the next place and the key document, appends the new key rows in
+   call order, in chunks of at most 1,000 per statement (a Topic can still take
+   up to 2,667 new keys, §22; key rows are bookkeeping and do not count against
+   the row budget, §13), rewrites the key document, draws the key version and
+   updates the owner's storage usage by the new keys' bytes (§22), and clears the
+   lease. A reader sees none of the new keys until the publish commits, then all
+   of them at once.
+
+Abandonment (below) writes only bookkeeping: a failure, a lost lease
+or a caller that goes away only marks the stage abandoned and clears the lease,
+since nothing else was written, and clean-up deletes the finished stage record
+(§20). A holder that lost its lease fails with `database unavailable`.
+
+### The staged merge
+
+A merge runs staged when its source has more than 1,000 live values
+(`TopicInlineMergeValues`), when the source grows past that threshold before
+the single-transaction commit, or when that attempt rolls back because a read
+would pass a read bound (`store.ErrTopicMustStage`, §23). Exactly 1,000 source
+values can therefore stage too: source rows and duplicate-probe entries share
+one 1,000-entry allowance. The staged and single-transaction forms return the
+same outcomes, counts, positions, keys, errors and error order. The code is
+`StagedTopicMerge` in
+[`internal/store/topic_merge.go`](../../internal/store/topic_merge.go) and
+`topicMergeStaged` in `internal/core/topics_merge.go`, through the shared flow
+above. The owner lease, renewal, hold, failure and release rules below apply.
+
+1. **Lease and earlier moves.** The take records a merge stage naming both
+   resolved Topics in the lease transaction. Under the renewed lease, the
+   checks step re-resolves them and completes any outstanding move on either
+   with spaced `merge_completion` batches before checking the merge bound
+   (§23). Missing or same-Topic results release the lease without staging,
+   publishing or checking the bound.
+2. **Checks.** The shared merge-bound check reads both Topics' bounded key
+   rows and their largest live values. The largest-value walks continue across
+   bounded snapshots (§14). Source rows are read in source-position order in
+   bounded snapshots. After each source snapshot closes, duplicate candidates
+   are read through the hash index in separate bounded snapshots. Every snapshot
+   reads at most 1,000 value entries, including non-live and byte-unequal
+   candidates. A single collision bucket can continue across snapshots by
+   value number. Only one source chunk's bytes are held at a time; the plan
+   keeps value numbers and totals.
+3. **Staging.** The stage records both Topics' count and byte deltas and the
+   owner's usage deltas, even when nothing collapses. Collapsed source values
+   receive marks carrying the stage in spaced batches of at most 1,000 rows,
+   each confirming and renewing the lease. No value moves and no key changes
+   here. The marks have no effect until publish (§11).
+4. **Publish.** One spaced transaction confirms the lease and staging state
+   and verifies that neither Topic has an outstanding move. It publishes the
+   stage and applies its recorded deltas without reading values for usage.
+   The same helper as the single-transaction merge reserves positions, moves
+   keys, rewrites key documents, draws the survivor's key version and detaches
+   finished stages' obsolete source references. The moved-key count comes
+   from the bounded source key rows. This helper also makes the physical inline
+   decision of §23: move and purge everything when the row and vector limits
+   fit and no source row must be retained for an in-flight stage; otherwise
+   leave the source merged with its offset for deferred completion. Thus a
+   read-bound fallback can still publish inline. The transaction clears the
+   lease, and all placement, marks, keys, counts and usage become visible at
+   once.
+
+Abandoning a merge stage leaves its collapse marks without effect: both Topics,
+their values, keys and usage retain their visible state. Earlier physical move
+completion changes no visible state (§23). The abandoned marks remain stored
+without effect.
+
 ### The owner lease
 
 The owner record holds at most one lease holder, its stage and the expiry of
@@ -872,8 +1014,9 @@ wait.
   transaction and proceeds: it records the stage abandoned, deletes a created
   staged Topic's key rows (so its key is free) and records that Topic deleted,
   and clears the lease. An add stage's value rows stay, without effect: they are
-  never live and never counted. A remove stage's marks stay too, and are not in
-  force (§11): its values remain live. No write depends on a sweep to find an
+  never live and never counted. A remove or merge stage's marks stay too, and
+  are not in force (§11): its values remain live. An alias add stage left
+  nothing behind. No write depends on a sweep to find an
   expired lease; serve's expired-lease sweep (§20, The expired-lease sweep)
   abandons the ones no write meets.
 - **Release.** A refusal, a failure, or a caller that goes away abandons the
@@ -905,8 +1048,9 @@ transaction then finds its lease gone.
 
 `RECALL_TOPIC_LEASE_TTL_MS` replaces the lease period, and with it the renewal
 interval, so a test can expire a lease in milliseconds.
-`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; a staged add or remove that has staged
-everything holds before its publish, renewing its lease, until the file exists,
+`RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` names a file; any staged write
+that has finished its staging (an alias add has none) holds before its publish,
+renewing its lease, until the file exists,
 its call ends or the lease is lost, so a test can observe a written, unpublished
 stage. Both are read where the write runs and are documented for operators in
 [setup.md](../operator/setup.md#test-seams).
@@ -955,8 +1099,9 @@ tokenizer of `search_fts` (`unicode61 remove_diacritics 2`).
   that stores or stages the value.
 - The key index holds one row per live Topic, its row id the Topic's internal
   number and its text the Topic's keys in key order, written form, separated by
-  a line feed. A created Topic's row is written in its visible commit and deleted
-in the one that deletes the Topic (§19).
+  a line feed. A created Topic's row is written in its visible commit, rewritten
+  whole in every visible commit that changes the Topic's keys (§22) and deleted
+  in the one that deletes the Topic (§19).
 
 Both are created in the transaction that creates the owner record, so an owner
 record never exists without them and a rolled-back creation leaves neither. They
@@ -971,9 +1116,9 @@ propagation, connector cycles, the model upgrade engine and orphan clean-up
 never read or write a Topic table, and the chunk and summary workers never read
 one.
 
-**Durability.** An add, remove or delete that has returned is committed: a crash
-of the recall process afterwards loses nothing. A crash of a staged add or remove before its publish
-leaves nothing visible (§9).
+**Durability.** A Topic write commits its visible effects before returning
+success: a crash of the recall process afterwards loses nothing. A crash of any
+staged write before its publish leaves nothing visible (§9).
 
 ## 11. Liveness
 
@@ -986,10 +1131,15 @@ marks and Topic state.
 - A Topic is live when its state is live. A deleted Topic is not, so no value
   stored under it is, whatever its own marks.
 - A value is live when no unpublished or abandoned stage staged it, no
-  published stage removed or collapsed it, no visible commit marked it removed
+  published stage removed or collapsed it, no visible commit marked it removed or collapsed
   (a mark with no stage), and its stored Topic is live or is merged into one that
   is. Only a published stage's marks count; a mark of a stage still staging or
   abandoned is not in force, and a visible commit's mark is in force at once.
+- A live value stored under a merged-away Topic belongs to its live into-Topic,
+  at its stored position plus that source's merge offset. The source's keys have
+  moved to the into-Topic, so those keys address the survivor. Liveness and
+  placement are shared by reads, lookups, counts and clean-up discovery; a live
+  merged-in value is never eligible for purge. Placement is one level deep (§23).
 - So a staged write's rows are not live until its publish, and the rows of an
   abandoned stage never become live. A created Topic is not live while staged.
 - A staged remove works the other way round: its marks carry the stage, a
@@ -998,11 +1148,16 @@ marks and Topic state.
   An abandoned remove stage's marks never take effect, so its values stay live;
   clean-up later clears the marks. A staged remove of every live value of a
   Topic marks nothing; the publish's deletion of the Topic hides them.
+- A staged merge's collapse marks also carry the stage. They collapse values
+  only when the stage is published, atomically with the merge's placement,
+  keys, counts and usage. Staging or abandoned merge marks have no effect on
+  any read, count or check; their source values stay live until a visible
+  change makes them non-live.
 - The value-index statistics are the one exception: bm25 counts every row in the
   index, live or not, so search scores can shift while staged or purge-pending
   rows exist (§21).
 - The usage counters change only in visible commits (a single-transaction
-  add's commit, a remove's, a delete's and a publish) and always equal the totals
+  add's commit, a remove's, a delete's, a merge's and a publish) and always equal the totals
   recomputed from live rows. Remove and delete are in §19.
 
 ## 12. The key pipeline and the Unicode freeze
@@ -1073,7 +1228,8 @@ tier 5. The written form is stored byte for byte as the display key of a Topic
 the add creates. The folded form resolves the key through the unique
 `(owner, folded)` index to one of the owner's live Topics, and a fold-equal key
 of a live Topic appends to it and never changes its display key. A key's
-validity texts are core constants built from the package's.
+validity texts are core constants built from the package's. Alias add and alias
+remove use the same pipeline and add the streaming check of §22.
 
 ## 13. The row budget
 
@@ -1110,16 +1266,17 @@ flow; code sizes its batches so it never fires.
 rolled-back one included. A record holds the transaction's kind, every statement
 in order with its class, kind and rows, the value rows it read, when it began
 (the lock taken) and ended (commit or rollback), the lock hold, whether it
-committed, whether it was an early spacing attempt (§15) and, for a batch, the
-end it wrote into the batch-spacing record. Every field is a number, a time or a
-member of a closed enumeration, so no key, value, owner or cursor text can leak
+committed, whether it performs physical merge work (`MergeWork`), whether it was
+an early spacing attempt (§15) and, for a batch, the
+end it wrote into the batch-spacing record. Every field is a number, a time, a
+boolean or a member of a closed enumeration, so no key, value, owner or cursor text can leak
 through it. Tests prove the row budget, the vector cap, the lock hold and the
 spacing from the record, never from counts they compute themselves.
 
 The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
 a write's effect visible to callers; a publish is both. A single-transaction add
 is a visible commit and not a batch, as are a single-transaction remove and a
-delete (§19). A lease release and test seeding are neither.
+delete (§19) and a single-transaction merge (§23). A lease release and test seeding are neither.
 
 The store hands each record to an observer when one is set (a test's hook) and
 appends it to the file named by `RECALL_TOPIC_TX_LOG` when that variable is
@@ -1146,12 +1303,15 @@ computed by one function (FNV-1a, written out in the store, not seeded and the
 same in every process and run). It is never changed in place, because a by-bytes
 lookup finds a value only through the hash it was stored with.
 
-**By-bytes lookups.** An add's already-present check and a remove's matching of
-its values read through the index on (stored Topic, hash), with the owner in the
+**By-bytes lookups.** An add's already-present check, a remove's matching of
+its values and a merge's collapse check read through the index on (stored Topic, hash), with the owner in the
 same statement. A hash match is only a candidate: the lookup compares the bytes of every candidate in Go, so two
 values with one hash are told apart and a collision never reports a value that
 is not there. Each match is returned with the row facts liveness depends on, and
 liveness is decided by the shared definition (§11).
+The lookup expands a resolved live Topic to its stored sources, including
+merged-away Topics whose moves are outstanding. The largest-live-value lookup
+likewise covers these sources; all entries in one lookup share its counter.
 
 **The bound.** Every index entry a lookup reads counts toward the bound, whether
 or not its bytes match. A lookup that would read the 1,001st entry stops and
@@ -1160,7 +1320,24 @@ back, having changed nothing, and runs staged, where its checks make the same
 lookups in read snapshots within the same bound per snapshot (§9). A remove that
 meets it rolls back and reports that it must stage (§19). So a lookup never
 reads a whole Topic. The one known limit of this design is in §9, When an add is
-staged.
+staged. A single-transaction merge's source rows and collapse probes share one
+counter (§23); its staged form separates the scans into bounded snapshots and
+continues even one collision bucket across them (§9, The staged merge).
+The key-side reads (a Topic's key rows, an alias add's named keys and its
+largest-live-value lookup) are in §22.
+
+**The continued walk.** Alias add and merge share a largest-live-value lookup
+that walks the Topic's length index from the largest value down. In a read
+snapshot it stops at the bound, and either staged operation continues it in the next snapshot
+(§9): the walk's order is (byte length, value number), descending,
+and the next snapshot resumes strictly after the last entry the previous one
+examined. The resume is two statements, each one in-order index range with no
+sort: first the rest of the cursor's own byte length, then the shorter lengths.
+A single row-value comparison would seek only to the cursor's length and
+re-read every entry of that length already examined, so the walk would pass the
+bound again. Every snapshot reads at most 1,000 entries, the walk reads each
+entry once, and the largest live value it finds is the one a walk with no bound
+would find.
 
 ## 15. Batch spacing
 
@@ -1196,10 +1373,12 @@ recorded one. A recorded end in the future therefore delays a batch by 150 ms
 only. If another batch wrote a newer end meanwhile, the rules apply afresh.
 
 **The batch kinds.** The closed set of transaction kinds, and which of them are
-batches, is in `internal/store/topic_txrecord.go` (`TopicTxKind.IsBatch`). This
-document names only the kinds the staged writes use, whose lease, renewal, staging
-and publish transactions are batches, and the two serve's background work uses
+batches, is in `internal/store/topic_txrecord.go` (`TopicTxKind.IsBatch`). The
+staged writes' lease, renewal, staging and publish transactions are batches,
+as are the two serve's background work uses
 (§20): the clean-up batch and the expired-lease sweep's one transaction per owner.
+A merge completes earlier physical moves with the `merge_completion` batch kind
+(§23), under the same spacing rule.
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
 lease releases and seeding are not spaced and never wait. The transaction runner
@@ -1208,6 +1387,65 @@ run unspaced. Every time comes from the store's clock and every wait goes throug
 its sleep seam, which a test replaces beside the clock.
 
 ## 16. How it is verified
+
+Alias add and alias remove join the shared acceptance tables below: identity,
+parity, caps, bulk, admin, keys and values, pagination, isolation, query logging and the
+never-exposed sweep. Their rows cover owner targeting and refusals, exact
+storage deltas and lowered caps, file and standard-input forms, unrepaired
+bytes, durability and separation from message search. Pagination checks a get
+chain after its starting key is removed and reused, and list chains after a
+display-key promotion. Bulk checks staged alias adds under a held lease,
+reads seeing only published keys, another owner's writes proceeding, killed
+or disconnected calls and lease release. Alias rows also join the CLI and MCP
+rejection tests, tool-list and dependency checks, panic recovery and Topic
+write request-end and bridge-retry tables.
+
+Merge joins the same shared tables, including lowered caps, owner isolation,
+admin targeting, cursor chains, raw-byte parity and message-search invariance.
+Its surface-specific coverage is:
+
+- **[`cmd/recall/topic_merge_test.go`](../../cmd/recall/topic_merge_test.go)**:
+  positional presence and the two-argument maximum, flag binding, fixed parse
+  texts, table and exact JSON rendering, and shared help.
+- **[`internal/mcp/topics_merge_test.go`](../../internal/mcp/topics_merge_test.go)**:
+  the types-only schema, shared description, unrepaired string bytes, presence
+  flags, bare errors, exact result encoding and required dependency. Merge also
+  joins the registration, rejection, panic, request-end and bridge no-retry
+  tables, with serve's closure checked against the database probe alone.
+- **[`test/acceptance/topics_aliases_merge_test.go`](../../test/acceptance/topics_aliases_merge_test.go)**:
+  the merge demo, former-source keys, both arguments addressing aliases,
+  unchanged snapshots for no-op outcomes, and concurrent merge versus each
+  mutation family. The concurrency oracle compares results and state with both
+  serial orders, then checks usage against storage and absence of orphan rows
+  through `testkit.CheckTopicConsistency`.
+- **[`test/acceptance/topics_caps_test.go`](../../test/acceptance/topics_caps_test.go)**:
+  the shared `TopicMergeBoundScenario`'s refused and accepted boundaries, each
+  lowered cap, and immediate capacity release.
+- **[`test/acceptance/topics_bulk_test.go`](../../test/acceptance/topics_bulk_test.go)**:
+  source-count threshold and read-bound routes, held and killed stages, waiting
+  writes, and a later CLI-only merge completing an earlier move. Held-clean-up
+  reads (whole get chains, list, usage, status and lexical match sets) are
+  compared with the same reads after clean-up; results are final on return.
+- **[`testkit/topicrunner.go`](../../testkit/topicrunner.go)**:
+  `TopicOpMerge`, `IntoKey` and `FromKey`, and the decoded `Merge` result;
+  [`testkit/topics_fixture.go`](../../testkit/topics_fixture.go) and
+  [`testkit/topic_merge_fixture.go`](../../testkit/topic_merge_fixture.go)
+  hold the shared bound scenario, seeds, lowered caps, demo keys and raw cases.
+
+- **`cmd/recall/topic_alias_test.go`**: both bindings' input forms and
+  splitting, streaming past the per-call limit, unreadable-file order, parse
+  texts, table and JSON rendering, shared help and the command inventory.
+- **`internal/mcp/topics_alias_test.go`**: both tools' schemas and descriptions,
+  schema refusal order, unrepaired scalar and array decoding, rendering,
+  required closures and caller-header handling, including the HTTP path.
+- **`test/acceptance/topics_aliases_merge_test.go`**: any key addressing the
+  Topic, folded matching, key order and display-key promotion, the CLI demo,
+  immediate lexical matching, equal aliases under separate owners, and
+  competing alias adds or an add racing an alias add.
+- **`testkit/topicrunner.go`**: both alias operations share the surface
+  runners, with `Aliases` and `AliasInput` and decoded `AliasAdd` and
+  `AliasRemove` results. Fixtures, raw-input builders and held-call collection
+  are documented in the [test writing guide](../guides/test-writing-guide.md#topics).
 
 - **`internal/core/topics_identity_test.go`**: every SR-1.1 deployment
   state against the whole caller roster (`testkit.CallerRosterEntry`'s
@@ -1259,6 +1497,39 @@ its sleep seam, which a test replaces beside the clock.
   `schema_plan_test.go` their plans; `topics_test.go` also holds the status
   figures (§18): owner scoping, staged, removed and collapsed values never
   counted, the pending, failed and awaiting states, and the statements' plans.
+- **Merge cases in `internal/store/topics_test.go` and core's shared tables**
+  (`topics_ops_test.go`, `topics_errors_test.go`, `topics_identity_test.go`,
+  `topics_isolation_test.go`, `topics_staging_test.go`, `topics_search_test.go`):
+  collapse and key order, reserved positions including gaps, cap independence,
+  no-op and refusal atomicity, the shared source/probe bound, count re-check,
+  earlier-move completion, deferred get/list/lexical/status and lookup
+  invariance, active marks, finished-stage detachment, empty-source retirement
+  and restart/resume. Staged cases cover whole-result equivalence across the
+  source-count and read-bound routes, stage-state liveness, mark batches, atomic publish,
+  physical inline versus deferred placement, collision-bucket and largest-value
+  continuation, earlier moves under renewal, waiting writes, lost leases and
+  cancellation. `schema_plan_test.go` pins the merge source, continued hash
+  probe and merged-into discovery access paths. `testkit/topic_txlog_test.go` accepts
+  only the qualified physical-merge UPDATE/DELETE pair, rejects other repeated
+  forms and checks the merge-work marker's log round trip.
+- **Merge clean-up cases in `internal/store/topics_test.go` and
+  `internal/worker/topic_cleanup_test.go`**: every kind drains and replays
+  idempotently across owners; multibatch moves and foreground/background
+  interleaving preserve reads, value numbers and embedding facts. Cases cover
+  stale handles, staging and leased-stage protection, reference-safe record
+  retirement, pause and upgrade holds, and restart from partial progress with
+  no embedder. Global and owner-scoped read-only testkit waits prove drain.
+- **`internal/store/topic_purge_test.go`**: linked-runtime production-SQL checks
+  that live merged-source growth leaves discovery and candidate VM work fixed,
+  protected candidates and duplicates count against the read bound, and
+  rechecked discovery seeds drain work behind a protected prefix. Stale seeds,
+  sparse finished-stage candidates, deleted or missing owner-scoped targets,
+  active marks, read invariance and single deletion of duplicate candidates
+  are covered. Remove-mark and stage-reference clearing also have bounded raw
+  candidate, protected-prefix, stale-seed and VM-work regressions.
+  `schema_plan_test.go` requires indexed branches and bounded streaming
+  (a coroutine for purge; mark clearing can flatten as `UNION ALL`),
+  primary-key set updates, and rejects true table scans despite reused aliases.
 - **`internal/store/topic_remove_test.go`**: the remove and delete visible
   commits against the transaction record: inline deletion exactly at the row
   budget and none one value over, marks otherwise, the last value deleting the
@@ -1305,7 +1576,8 @@ its sleep seam, which a test replaces beside the clock.
   keep-rule.
 - **`cmd/recall/topic_order_test.go`**: the pre-tier-2 order (the first
   error wins, an unreadable `--values-file` included), that an edit to `topics.yaml` shows on the next call, and
-  the state directory's effects (latch unset, no database created).
+  the state directory's effects with logging off (latch unset, no database
+  created, existing data unchanged).
 - **`cmd/recall/rejection_topic_test.go`**: the Topic keep-rule's rows
   for tier-1 rejections and that later errors and successes write none.
 - **`cmd/recall/secrets_readers_test.go`**: the Topic commands as secrets
@@ -1320,8 +1592,9 @@ its sleep seam, which a test replaces beside the clock.
   accumulator in order, bare rendering with the structured content built from
   core's bytes, a Deps without either closure refused at construction, the
   caller taken from the header and never an argument, and raw bytes surviving
-  the HTTP path. The Topic write set (add, remove, delete: cancelled when the
-  request ends, never retried by the bridge) is held by `requestend_test.go`
+  the HTTP path. The Topic write set (add, remove, delete, alias add, alias
+  remove and merge: cancelled when the request ends, never retried by the bridge) is
+  held by `requestend_test.go`
   and `cmd/recall/mcpstdio_retry_test.go`.
 - **`internal/mcp/topics_read_test.go`**: `recall_topic_get`, `_list` and
   `_owners`: the advertised schemas and descriptions, the integer schema texts
@@ -1340,7 +1613,7 @@ its sleep seam, which a test replaces beside the clock.
   and `cmd/recall/mcpstdio_retry_test.go` hold that search is not a Topic write
   tool (not cancelled at request end, retried by the bridge).
 - **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the remove,
-  delete and four read closures included, over a real store with only the database probe
+  delete, merge and four read closures included, over a real store with only the database probe
   bound, and the stdio bridge's tool list in
   `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
@@ -1363,7 +1636,7 @@ its sleep seam, which a test replaces beside the clock.
   flag-before-positionals order); the remove and delete rows (refusals at
   tiers 3 to 5 with one text on both surfaces, nothing changed, and the raw key
   and value bytes of MCP matching the CLI over Streamable HTTP and the bridge);
-  the sixteen-tool list; and the read rows (get found, missing and a
+  the nineteen-tool list; and the read rows (get found, missing and a
   middle page, search, list, owners, each with an `intent`, and an unreadable
   database).
 - **`test/acceptance/topics_search_test.go`**: search over the real binaries
@@ -1549,8 +1822,11 @@ already holds (the plan tests pin them):
 
 - get follows the Topic by its owner-local number, then its values by position.
   Display key and aliases are re-read on every page, as they stand at that page,
-  and a Topic no longer live reads as not found. A chain reads no value through
-  a merge.
+  and a Topic no longer live reads as not found. Values are ordered by the
+  caller-visible positions of §11, including merged-in rows: each stored source
+  seeks by its stored position before its offset is added, then the short
+  streams are combined in visible order. A cursor for the from-Topic is not
+  redirected after that Topic merges away; its old Topic number is no longer live.
 - list follows the folded display key, bytewise, which is code-point order. A
   Topic deleted and re-created under the same folded display key keeps its place
   in a chain.
@@ -1614,10 +1890,10 @@ encoding, the CLI's with one added newline.
 
 ### Not here
 
-No read follows a merge: a merged-away Topic is not read through its survivor.
-The get keyset is built so that reading through a merge changes neither the
-cursor nor the key. Reads write no query-log row and never consult the
-message availability gate, the ingest gate or the embedder.
+Reading the survivor through any of its keys includes outstanding merged-in
+rows (§23). Completing their physical move changes neither positions nor the
+get/list keysets. Reads use the shared query-log step (§24) and never consult
+the message availability gate, the ingest gate or the embedder.
 
 ## 18. Status figures
 
@@ -1854,11 +2130,28 @@ under the owner, and the keys are derived from them. Every statement is in the
 transaction record (§13) with its table class, kind and rows, so the tests prove
 the limits from the record.
 
+**Recorded SRD deviation: merge-batch set statements (SR-8.1).** A batch
+performing physical merge work may use one set UPDATE plus one set DELETE per
+value or value-index table. The original rule's purpose is to prevent per-row
+statements; the set pair preserves that purpose while allowing live rows to
+move and final non-live rows to be purged in the same bounded batch. Numbers
+still travel as one JSON array per set statement, never as per-row statements,
+and vectors still use only the derived-key point deletes above.
+
+The transaction checker admits exactly this pair only when the record is a
+batch, `MergeWork` is true, and its kind is `merge_completion`, `cleanup_batch`
+or `publish`. A kind alone grants no exemption: ordinary cleanup and publish
+records have no merge-work marker. Two UPDATEs, two DELETEs, larger combinations
+and an UPDATE/DELETE pair in any unrelated batch remain invalid. The 1,000-row
+budget, 250-vector cap, 64-vector inline limit, read bounds and 150 ms batch
+spacing are unchanged. The shared source-and-probe read bound (§23) enforces
+SR-8.1; it is not a further deviation.
+
 ### Who deletes a Topic
 
 The Topic deletion step is one function shared by delete and a last-value remove:
 it records the state `deleted`, deletes the key
-rows and the key document and frees the owner's usage, reading no value. A
+rows and the key document through the key helpers of §22 and frees the owner's usage, reading no value. A
 Topic is never deleted automatically: only an explicit delete, a remove of its
 last value or the abandonment of the stage that created it (§9) records one
 deleted.
@@ -1878,31 +2171,65 @@ code level.
 Discovery reports the first kind with work, in this order, so each kind makes
 the next possible:
 
-1. **Purge** deletes the rows of values that are not live (§11): removed by a
+1. **Complete moves** (`complete_moves`) re-stores eligible live values at their
+   reserved positions and purges final non-live rows through the shared
+   `RunTopicMergeBatch`, with the clean-up transaction kind. The placement and
+   mark-preservation invariant is in [§23](#one-level-deep). Moves precede purge,
+   so a move normally purges its own collapsed rows.
+2. **Purge** deletes the rows of values that are not live (§11): removed by a
    visible commit or a published remove stage, stored under a deleted Topic, or
-   staged by an abandoned stage. It uses the one row-deletion function (§19, The
+   staged by an abandoned stage, or finally collapsed by a merge. The general
+   merged-source branch checks the owner-scoped target before reading source
+   values and excludes sources whose target is live. Their final non-live rows
+   are found through the sparse mark and finished-stage branches. The shared
+   purge rule rejects live merged-in rows and every row carrying an in-flight
+   stage's reference or mark.
+   It uses the one row-deletion function (§19, The
    purge primitive), so a purge batch deletes the value, index and vector rows
    exactly as an inline commit does.
-2. **Abandoned removes' marks** are cleared (`removed` and `removed_by`): the
+3. **Abandoned removes' marks** are cleared (`removed` and `removed_by`): the
    values were live all along and stay live.
-3. **A published add's stage references** (`staged_by`) are cleared, which
+4. **Abandoned merges' collapse marks** (`clear_merge_marks`) are cleared
+   (`collapsed` and `collapsed_by`): they already have no effect on liveness.
+5. **A published add's stage references** (`staged_by`) are cleared, which
    liveness already reads as no stage.
-4. **Finished stages** (published or abandoned) that no value mark and no lease
-   references are deleted.
-5. **Deleted Topics** that no value, stage, merge or key references are deleted.
+6. **Finished stages** (published or abandoned), including merge stages, are
+   deleted when no value reference, mark or lease refers to them (`delete_stages`).
+7. **Deleted Topics** that no value, stage, merge or key references are deleted.
+8. **Empty merged-away Topics** (`delete_merged_topics`) are deleted once no
+   value is stored under them and no stage, merge or key references them. A
+   move batch also retires its emptied source when these reference checks pass.
 
-Never touched: a stage still staging (its lease may be unexpired; an expired one
-is abandoned by the sweep or a write before any of its rows qualifies), owner
-records and their indexes, merged Topics and vector space.
+Never touched: a staging stage or any value carrying its stage reference or
+mark, including a live value. A lease reference protects its stage and the
+values referring to that stage even if the stage is anomalously finished;
+clean-up leaves them for the holder or expired-lease sweep to resolve. Owner
+records and their indexes and vector space are also untouched.
 
 ### Batches
 
 Discovery is one read snapshot across owners, outside any write transaction. It
-finds the first kind with work and one owner it is outstanding for. The batch
-then runs as one transaction of the clean-up kind under that owner, and re-selects
-its rows inside the transaction from the same statement parts discovery used, so
-a candidate that stopped qualifying meanwhile is not touched and a batch with
-nothing left changes nothing.
+finds the first kind with work and one owner it is outstanding for.
+`FindTopicCleanupForOwner` shares this discovery restricted to one owner,
+resolved by the owner index in the same read-only snapshot; a missing owner is
+never created. For moves, purge, mark clearing and stage-reference clearing,
+discovery also returns a qualifying value as a progress seed. The batch runs as
+one transaction of the clean-up kind under that owner and re-selects its rows
+from the same statement parts. It rechecks the seed's current liveness and stage
+protection like every candidate, so a candidate that stopped qualifying meanwhile
+is not touched and a batch with nothing left changes nothing. Putting the seed
+first lets successive discoveries make progress even when protected marks fill
+more than a batch's read allowance.
+
+Move, purge, mark-clearing and stage-reference-clearing transactions stream raw
+candidates with `UNION ALL`, with the read limit before the safety verdict. Every
+examined candidate charges the shared `TopicValueReadBound` (§14), including
+protected rows and repeated appearances of the same value. Only the final set
+of mutation numbers is deduplicated. The bounded stream stops when the read
+allowance or mutation limits are reached; neither a whole-source scan nor
+distinct accumulation precedes that limit. Mark and reference clearing use one
+set UPDATE with one JSON-array argument; physical merge work follows the
+qualified statement exception in [§19](#the-purge-primitive).
 
 - **Within the limits.** A batch changes at most 1,000 budgeted rows (§13) and
   deletes at most 250 existing vectors (`TopicVectorCap`), by point deletes
@@ -1915,23 +2242,26 @@ nothing left changes nothing.
 - **Idempotent.** Run twice, or stopped by a crash at any point, a batch leaves
   the same state: a transaction that did not commit changed nothing, and the next
   discovery finds the rest. The worker keeps nothing between passes.
-- **Never changing a read.** Every batch acts only on rows that liveness already
-  treats as not there, or on marks and references that have no effect, so no
+- **Never changing a read.** A move writes the placement already exposed to
+  readers; other changes act only on rows that liveness already treats as not
+  there, or on marks and references that have no effect, so no
   read, count, usage figure or check returns anything different before and
   after, with the one exception in §11: the value-index statistics count rows
   awaiting purge, so lexical search scores can shift as purge deletes them. Only
   the cost of a read otherwise changes: the by-bytes read bound (§9, When an
   add is staged) and the status read (§18) get cheaper as rows go.
-- **Never touching an unexpired stage.** A stage that is staging is never
-  finished, and a value it staged is never a purge candidate while it stages.
+- **Stage and lease protection is rechecked.** All value-changing kinds apply
+  the protection above inside the write transaction, including when the
+  discovery handle is stale. Move batches never change a stage or lease.
 
 Freed pages go to SQLite's freelist and later writes reuse them; the file does
 not shrink without VACUUM.
 
 ### The loop
 
-The worker loops until nothing is outstanding, running the next batch at once
-after each, and then polls every 2 seconds. It checks the sweep's due time
+The worker rechecks the pause and upgrade holds after discovery, before starting
+any kind of batch. It loops until nothing is outstanding, running the next
+batch at once after each, and then polls every 2 seconds. It checks the sweep's due time
 between batches, so a long drain cannot starve the sweep. A failed batch or
 discovery is logged once per streak, with fixed text and the clean-up kind
 (`topic clean-up: <kind> batch failed, retrying`), and retried on a later pass;
@@ -1987,9 +2317,10 @@ cancels that context, which ends an in-flight transaction (rolled back), waits
 for the upgrade engine, and closes the runtime, which stops its workers
 before the store closes (ingester.md, Serve posture).
 
-The one-shot CLI runs neither the sweep nor clean-up. A CLI-only deployment
-never reclaims deferred rows; until a serve runs, they stay without effect on
-any result, only costing reads (§18).
+The one-shot CLI runs neither the sweep nor clean-up. It completes physical
+merge moves only within a merge call (§23). Other deferred work waits for a
+serve, without affecting visible values or usage; its retained rows can cost
+reads (§18) and affect lexical statistics (§11).
 
 ## 21. Lexical matching and scoring
 
@@ -2005,7 +2336,8 @@ this section is the matching and scoring design.
 A value's lexical document is two rows matched and scored as one: its own row in
 the owner's value index and its Topic's one row in the owner's key index, the
 Topic's key document (§10). Keys live in one document per Topic, so a change to a
-Topic's keys rewrites at most two index rows, whatever the Topic's size; a
+Topic's keys (an alias add or alias remove, §22, or a merge, §23) rewrites at most two index rows,
+whatever the Topic's size; a
 per-value copy of the keys would rewrite a row for every value. A Topic's keys therefore act as part of each of
 its values for search, and a query naming only a key reaches the values the key
 names.
@@ -2116,3 +2448,316 @@ text, keep a key change cheap at the price of a heavier read. The measured cost 
 the all-words form with key documents, over a population of tens of thousands of
 values (about 100 ms at 25,000), stays well inside the 200 ms search budget, and the any-word form costs
 somewhat more than message-style search over one combined document.
+
+## 22. Keys, aliases and key versions
+
+A Topic has one or more keys, and any of them addresses it in every operation. Alias
+add gives a Topic more keys and alias remove takes them away. The code is
+`internal/core/topics_alias.go` and the store's `topic_keys.go`, the one home of
+every key-row write, key-document write and key version: the single-transaction
+add, the staged add's publish, the staged alias add's publish, the merge, the Topic deletion and an abandoned stage's
+delete of its staged Topics' keys (`deleteStagedTopicKeys`) all write keys
+through its helpers, so key order, the document format and the version rule each
+have one spelling. (The staged-write code of §9 calls those helpers; it holds no
+key SQL of its own.) The key pipeline (§12) decides what a key is;
+this section is what a Topic does with several.
+
+### Key order and the display key
+
+A Topic's keys are its key rows in ascending place. The key at place 0 is the
+display key, the one reads show first. A Topic's first key takes place 0, and an
+alias add appends its new keys at the Topic's highest place plus 1, plus 2 and so
+on, in call order, each in the written form of its first occurrence in the call.
+An alias that is already a key of the Topic in any casing is not added again, and
+a repeat of a new alias within one call is added once.
+
+Removing a key deletes its row, and when the display key is among those removed
+the remaining key with the lowest place is set to place 0 (one row, place 0
+being free), so the oldest remaining key becomes the display key. Places may have
+gaps and nothing renumbers a key, so no statement meets a transient UNIQUE
+(Topic, place) failure. The last key of a Topic cannot be removed: an alias remove
+that would leave none changes nothing and is refused at tier 8 (§3); delete the
+Topic instead.
+
+### Key bytes and key size
+
+The owner's storage usage counts every live Topic's key bytes, the written forms'
+bytes with no separators, so adding an alias raises it by exactly the alias's
+bytes and removing one lowers it by exactly that. The key size, which the
+embedding bound reads, adds one separator byte per key after the first.
+Key rows are bookkeeping and do not count against the row budget (§13).
+
+### The key document
+
+A Topic's one row in its owner's key index holds its keys' written forms in key
+order, joined by a line feed (§10). Every key change rewrites that row whole from
+the Topic's key rows as they stand after the change, in the same visible commit
+as the key rows, so it never drifts from them. Lexical search (§21) therefore
+matches a new alias the moment the call returns and stops matching a removed key
+at once, and a key change rewrites one index row whatever the Topic's size.
+
+### Key versions
+
+Every Topic has a key version drawn from the one key-version counter: at its
+creation, and again in every visible commit that changes its keys (an alias add
+of at least one new key, an alias remove of at least one key, or a merge). A unique index
+over live Topics' versions means each change takes a fresh value. A call that
+changes no key (every alias already a key, no named key a key of the Topic)
+changes neither the version nor the document, and checks no cap. The version is
+stored and changes with the keys; nothing in this design reads it yet beyond
+that.
+
+### The alias-add bound
+
+An alias add is refused at tier 7 when the Topic's largest live value, plus the
+key size the Topic would have after the call, plus the 64-byte overhead, is over
+B (8,000 bytes; `TopicEmbeddingBound` and `TopicEmbeddingOverhead`). This is the
+bound that already limits an add: a Topic's key block is embedded with each of
+its values, so the keys and the largest value must fit together. It can refuse within every configured cap. The bound is
+checked once, only when at least one alias is free, and the per-key size cap is
+checked on each new alias by position first.
+
+An alias that is already a key of another of the owner's Topics, in any casing, is
+refused at tier 8 at the lowest such position, with advice to merge the two
+Topics. Such an alias is left out of the bound and of the per-key cap, so the
+call reports the conflict, not a size problem the call would never have reached.
+An alias that is already a key of this Topic is not new and is left out too. The
+storage cap (tier 9) counts only the bytes the call newly writes.
+
+All of this is decided in the visible commit, on facts the store reads there, so
+a concurrent write cannot slip between the check and the write. The key
+conflict is also backstopped by the unique `(owner, folded)` index: a conflict
+that raced past the check fails the commit, nothing is visible and the caller
+sees the database-unavailable error (tier 2).
+
+### Validating an alias past the per-call limit
+
+An alias add's items together carry at most 1,048,576 bytes (`TopicPerCallLimit`),
+and the tier-5 verdict of every item is reported at its position before the limit
+is, so an item past the limit is judged although its bytes were not kept. The
+`internal/topickey` package's streaming `Validator` gives that verdict: fed an
+item in chunks split anywhere, it reports the same first rule as `Parse` does for
+the concatenated bytes, in constant memory, because both classify each character
+through one function. It produces no written or folded form.
+
+### The read bounds
+
+- **A Topic's keys.** A Topic holds at most 2,668 keys, so reading its key rows
+  reads at most 2,668 rows. Alias add and alias remove each read one Topic's; a
+  conflicting alias's Topic is found by the folded-form lookup below and none of
+  its keys is read. The figure follows from B: a Topic holds at least one value of
+  at least 1 byte, so its key size is at most 8,000 - 64 - 1 = 7,935 bytes. The
+  cheapest keys are the 68 distinct one-byte folded keys (the 94 ASCII graphic
+  characters, the 26 uppercase letters folding onto the lowercase), at 2 bytes
+  each with their separators, then two-byte keys at 3 bytes each: 68 one-byte keys
+  and 2,600 two-byte keys total 7,935 bytes, 2,668 keys.
+- **Named keys.** An alias add looks up the owner's keys of at most 1,000 distinct
+  folded forms (`TopicInlineAliasKeys`) in one statement of at most 1,000 probes of
+  the unique `(owner, folded)` index. An alias add naming more distinct keys is
+  not a single commit: it changes nothing and takes the staged path.
+- **The largest live value.** The bound needs the Topic's largest live value, read
+  from the length index of the Topic's values from the largest down, skipping
+  entries that are no longer live (the shared liveness definition, §11) and
+  stopping at the first live one. Every entry read counts toward §14's 1,000-entry
+  bound. An alias add whose lookup would pass it changes nothing and takes the
+  staged path.
+- **Alias remove.** It compares its named keys with the Topic's key rows in
+  memory, so it reads no more than the key rows, takes any number of keys and
+  never stages.
+
+The staged path of an alias add is one routing point in core, reached by both of
+the last two limits: it runs the shared staged flow (§9, The staged alias add).
+There the named keys are classified in read snapshots of at most 1,000 folded
+forms each and the largest-live-value walk is continued across snapshots (§14,
+The continued walk), so every snapshot stays within the same bounds and the
+result is identical to the single commit's.
+
+### Waiting and visibility
+
+Each operation ends in one visible commit (an alias add that stages, §9, ends in
+its publish), each through the owner's write-lease retry like every Topic write,
+so while another write of the owner holds the lease they wait for it. Neither
+creates a Topic: a key that resolves to no live Topic gives `found: false` and
+no key or Topic is written. A single-transaction alias add or remove never
+creates an owner record; a staged alias add's lease take creates an empty one for
+an owner with none, as any staged write's does (§9).
+
+## 23. Merge placement
+
+Merge joins two different live Topics of one owner in one visible commit.
+The core forms are `TopicMerge` and `TopicMergeStateDir`
+(`internal/core/topics_merge.go`); store resolution, the commit and physical
+completion are in `internal/store/topic_merge.go`. The CLI and MCP bindings
+(§7, §8) call these core forms. A merge outside the single-transaction limits runs through the
+shared staged-write flow (§9, The staged merge), with identical visible results.
+
+### Positions, collapse and keys
+
+The into-Topic keeps its values and their positions. The source's other live
+values follow in source order. The commit takes the into-Topic's position
+counter as the merge offset, then advances that counter by the source's entire
+counter, including gaps. Each retained source position plus the offset is
+therefore distinct from every target position and from later appends. A
+physical move merely writes that reserved position; §11 defines what reads see
+while it is outstanding.
+
+Byte-identical source values collapse into the into-Topic's copies, which keep
+their positions. Collapse marks with no stage take effect in the visible
+commit; a staged merge's marks take effect with its publish (§9, §11).
+The into-Topic's counts gain only the non-collapsed source values and
+bytes; the owner's Topic count drops by one, and its value and byte usage drop
+by exactly the collapsed values' count and bytes. Key bytes stay in usage
+because all source keys survive.
+
+The source's keys follow the into-Topic's keys in their existing order, and
+the into-Topic keeps its display key. The key helpers (§22) move the keys,
+rewrite the survivor's key document, delete the source's document and give the
+survivor a fresh key version in the same commit. At most two key-index rows
+change, regardless of value count: keeping one key document per Topic avoids
+rewriting a copy of the keys on every value. Lexical matching joins even a
+still-stored source value to the survivor's key document and visible position.
+
+### Inline or deferred placement
+
+The commit counts the physical rows before changing any. A moved live value
+costs one value-row update; every collapsed or already-final non-live value
+costs its value row, value-index row and all possible model vectors, counted
+by the purge primitive (§19). It moves and purges inline exactly when the
+total is at most 1,000 rows and at most 64 possible deleted vectors, and no
+source row must be retained for an in-flight stage. Otherwise it performs none
+of that physical work: it marks the collapsed values and records the source
+as merged into the survivor with the offset. The row and vector limits are
+those of §13 and §19; all reads must also fit the bounds below.
+
+After a complete inline move the source record is deleted in the visible
+commit. A deferred source record remains merged until the batch moving or
+purging its last stored row deletes it. Finished stages' obsolete source-Topic
+references are detached in the merge commit so they cannot block retirement;
+their states and the values' stage references and marks keep their meaning.
+Completing an already-empty source retires its record too, before its target
+can merge away and leave a foreign-key reference behind.
+
+Physical movement preserves the value number, value-index row, vectors and
+embedding facts. Reads and usage see the merged result at once on either path;
+the usual lexical-statistics exception for non-live index rows still applies
+(§11, §21). The get and list keysets use visible placement (§17), both the
+by-bytes and largest-live-value lookups include outstanding sources (§14), and
+status applies the shared liveness rule (§18).
+
+### One level deep
+
+A successful merge never commits while an earlier move into or out of either
+Topic remains. Core completes earlier moves first with spaced
+`merge_completion` batches, re-resolving until the commit can proceed, and the
+store checks again inside the commit. Reads follow at most one redirect;
+unbounded merge chains never enter a read path. A staged merge repeats the
+completion under its renewed lease before its checks (§9), and publish verifies
+that no move remains. `same_topic` and `not_found` complete no earlier move and
+change no visible state. A bound refusal can follow earlier physical completion,
+which changes no visible values, keys or usage.
+
+Foreground completion and serve's clean-up use the same `RunTopicMergeBatch`,
+so either can finish eligible work the other started. Each batch moves live
+rows and purges final non-live rows within the 1,000-row budget and 250-vector
+cap, with the 150 ms spacing of §15. A live
+row carrying an in-flight stage's removal or collapse mark moves with that
+mark intact during foreground `merge_completion`; a non-live row with any
+in-flight stage reference or mark is retained. Background `cleanup_batch`
+additionally leaves every value with a staging-stage reference or mark in
+place, live or not, and protects stages referenced by a lease even if their
+state is anomalously finished ([§20](#the-kinds)). Both modes preserve the
+marks and embedding facts of moved values, never write a stage or lease and
+never wait for a write lease. Thus moving a row changes neither a staged
+write's outcome nor its marks. The single-transaction merge and the staged
+merge's lease take use the normal owner-lease retry (§9).
+
+### The merge bound
+
+For two different existing Topics, the largest live value of either Topic,
+plus the combined key size (including the separator between their key blocks),
+plus the 64-byte overhead must fit B, 8,000 bytes (§22, The alias-add bound).
+Every surviving value will share the combined key block, so the largest value
+from either side is the required check. The check runs in the single-transaction
+visible commit, or in bounded read snapshots under the staged merge's lease;
+missing keys and two keys of the same Topic check no bound because they change
+no key block. Merge never checks a Topic, value or storage cap, or a key/value
+size cap, so lowered caps cannot prevent it. A refusal changes no visible state.
+
+### Single-transaction read bounds
+
+- The source has at most 1,000 live values (`TopicInlineMergeValues`), read
+  first from its counter and checked again inside the visible commit. A larger
+  count cannot take this path.
+- Source value rows, including non-live rows still stored there, and every
+  hash-index entry read by the collapse by-bytes probes share one 1,000-entry
+  counter. Hash collisions and non-live probe candidates count too (§14).
+  Separate source and probe allowances would violate the bound. With no model,
+  500 fully duplicated source values use the entire read allowance; 501 need
+  staging even though the live-source threshold alone would allow them.
+- Two largest-live-value lookups use the length index, one for each Topic,
+  with a separate allowance of at most 1,000 entries per lookup. Each lookup
+  spans that Topic's outstanding stored sources with one shared counter.
+- Key reads cover the two Topics' key rows, each bounded by the 2,668-key
+  maximum in §22; neither reads the owner's key set.
+
+Passing any read bound rolls back the attempted commit and routes the merge
+through the staged flow (§9). The visible count re-check can give the same
+signal. In that flow every source scan, duplicate-probe scan and largest-value
+walk stays bounded per snapshot; no snapshot gets a second source/probe
+allowance. None of these limits relaxes the write budget or the inline decision.
+
+## 24. Query logging
+
+Every operation, including any added later, routes both its open-store and
+state-directory forms through `runTopicCall` in `topics_querylog.go`. The
+single preamble classifies the caller once; its finalizer observes the final
+outcome after Topic transactions have committed or rolled back. CLI and
+serve bindings pass the resolved query-log switch, diagnostics writer and
+surface. Logging is separate from the Topic transaction record and batch
+spacing and never changes a result or error.
+
+`store.InsertTopicQueryLog` inserts `query_log` and `topic_query_log` in one
+transaction: either both rows commit or neither does. The companion carries
+Topic facts without changing the message table's columns or message rows;
+message writes have no companion and Topic writes have no `query_results`.
+Each logged Topic call gets a fresh internal request ID, including each page of a
+cursor chain. There is no cumulative update of a preceding page's row.
+
+The captured record accepts only submitted keys and aliases, optional
+intent, fresh search text, mode and paging facts. The store logging boundary
+must never receive values, owner text, cursor text or the declaration. Diagnostics must also
+exclude keys, aliases and query text. Failures are swallowed with at most
+one privacy-safe diagnostic. The exact caller contract and no-row cases
+are in [Topic query logging](../reference/surfaces.md#topic-query-logging);
+[setup §8](../operator/setup.md#8-query-log-recall_query_log) owns column,
+encoding and inspection details.
+
+No row is attempted with capture off, before successful classification
+(tiers 1–3), on a database failure, or for admin under a deployment config
+error. Invalid CLI configuration also stops before logging. A CLI call
+records original database existence before classification or an operation
+can open a writer. Its own read work stays read-only. For logging it reuses
+an operation's writer, or opens a writer only for a database that existed
+at entry. Successful work that created a database may log there, but a
+refusal may not. This prevents logging from creating a database solely to
+record a read or refusal, including a refused write that created an empty
+database for its checks.
+
+The approved deviation from retaining submitted aliases is deliberately
+bounded: any otherwise-loggable refusal with alias input over 1,048,576
+bytes records `{}` for parameters, even if a tier-4 or tier-5 error precedes
+the per-call-limit check. Counting and validation continue while excess
+input is discarded. Bounded memory takes precedence over logging
+pathological input; retaining discarded bytes would violate that bound.
+The actual error text and tier, every limit, within-bound alias logging and
+all no-row gates are preserved. Per-call-limit refusals also record `{}`;
+embedding-bound refusals otherwise keep submitted parameters.
+
+Verification spans `internal/store/topic_querylog_test.go` (atomic row pairs
+and NULLs), `internal/core/topics_querylog_test.go` (all operations and both
+forms, no-row gates, staged outcomes and failure isolation),
+`cmd/recall/topic_querylog_test.go` (switch and database-existence rules) and
+`test/acceptance/topics_logging_test.go` (shared surface row-content and
+parity table). Every new operation or search mode extends that table. The
+never-exposed sweep reads companion columns too; testkit helpers and their
+usage are in the [test writing guide](../guides/test-writing-guide.md#topics).

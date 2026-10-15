@@ -169,28 +169,15 @@ const (
 		SELECT tp.topic_id, tp.position_counter
 		FROM topic_keys k JOIN topics tp ON tp.topic_id = k.topic_id AND tp.owner_id = k.owner_id
 		WHERE k.owner_id = ? AND k.folded = ? AND ` + topicLiveSQL
-	// readTopicKeySizeSQL reads the key bytes and key count of one Topic
-	// through topic_keys' UNIQUE (topic_id, place) index (args: topic,
-	// owner); at most 2,668 rows.
-	readTopicKeySizeSQL = `SELECT COALESCE(SUM(key_bytes), 0), COUNT(*) FROM topic_keys WHERE topic_id = ? AND owner_id = ?`
 	// readTopicValueCounterSQL reads the value table's last number, under
 	// the write lock.
 	readTopicValueCounterSQL = `SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'topic_values'`
-	// takeTopicKeyVersionSQL and readTopicKeyVersionSQL take and read the
-	// one key-version counter (SR-10.6).
-	takeTopicKeyVersionSQL = `UPDATE topic_key_version_counter SET last_value = last_value + 1 WHERE id = 1`
-	readTopicKeyVersionSQL = `SELECT last_value FROM topic_key_version_counter WHERE id = 1`
 	// insertCreatedTopicSQL writes a created Topic with its counts (args:
 	// owner, number, key version, position counter, live values, live
 	// bytes).
 	insertCreatedTopicSQL = `
 		INSERT INTO topics (owner_id, topic_number, state, key_version, position_counter, live_values, live_bytes)
 		VALUES (?, ?, 'live', ?, ?, ?, ?)`
-	// insertTopicDisplayKeySQL writes a created Topic's key row at place 0
-	// (args: topic, owner, written, folded, key bytes).
-	insertTopicDisplayKeySQL = `
-		INSERT INTO topic_keys (topic_id, owner_id, written, folded, place, key_bytes)
-		VALUES (?, ?, ?, ?, 0, ?)`
 	// advanceTopicForAddSQL advances an existing Topic by the new values
 	// (args: values, values, bytes, topic, owner); the first argument
 	// advances the position counter.
@@ -212,12 +199,6 @@ const (
 	// group carries one more argument, the staging stage (staged_by).
 	insertStagedTopicValuesHeadSQL = `INSERT INTO topic_values (value_number, owner_id, topic_id, position, bytes, byte_length, hash, staged_by) VALUES `
 )
-
-// insertTopicKeyDocumentSQL is the key-document insert into the owner's key
-// index named by names (args: topic, document).
-func insertTopicKeyDocumentSQL(names topicIndexNames) string {
-	return `INSERT INTO ` + names.Key + ` (rowid, text) VALUES (?, ?)`
-}
 
 // insertTopicValueIndexHeadSQL starts the one multi-row value-index insert
 // into the owner's value index named by names; one "(?, ?)" group per new
@@ -403,12 +384,9 @@ func (s *Store) addTopicValuesTx(ctx context.Context, t *topicTx, req TopicAddRe
 	// The Topic and, when created, its key and key document.
 	var ownerTopics, ownerBytes int64
 	if created {
-		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate, takeTopicKeyVersionSQL); err != nil {
-			return TopicAddResult{}, fmt.Errorf("take key version: %w", err)
-		}
-		var version int64
-		if err := t.QueryRowContext(ctx, readTopicKeyVersionSQL).Scan(&version); err != nil {
-			return TopicAddResult{}, fmt.Errorf("read key version: %w", err)
+		version, err := t.takeTopicKeyVersion(ctx)
+		if err != nil {
+			return TopicAddResult{}, err
 		}
 		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtInsert, insertCreatedTopicSQL,
 			owner.OwnerID, owner.TopicCounter+1, version, n, n, newBytes); err != nil {
@@ -417,13 +395,11 @@ func (s *Store) addTopicValuesTx(ctx context.Context, t *topicTx, req TopicAddRe
 		topicID = t.lastInsertID
 		positionCounter = 0
 		keyBytes := int64(len(req.Key.Written))
-		if _, err := t.execBookkeeping(ctx, TopicBookKey, TopicStmtInsert, insertTopicDisplayKeySQL,
-			topicID, owner.OwnerID, req.Key.Written, req.Key.Folded, keyBytes); err != nil {
-			return TopicAddResult{}, fmt.Errorf("create key row: %w", err)
+		if err := t.appendTopicKeys(ctx, topicID, owner.OwnerID, 0, []TopicAddKey{req.Key}); err != nil {
+			return TopicAddResult{}, err
 		}
-		if _, err := t.execKeyIndex(ctx, TopicStmtInsert, insertTopicKeyDocumentSQL(names),
-			topicID, req.Key.Written); err != nil {
-			return TopicAddResult{}, fmt.Errorf("write key document: %w", err)
+		if err := t.writeTopicKeyDocument(ctx, names, topicID, []string{req.Key.Written}); err != nil {
+			return TopicAddResult{}, err
 		}
 		ownerTopics, ownerBytes = 1, keyBytes
 	} else if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate, advanceTopicForAddSQL,
@@ -443,10 +419,6 @@ func (s *Store) addTopicValuesTx(ctx context.Context, t *topicTx, req TopicAddRe
 	}
 	return res, nil
 }
-
-// topicKeySize is a Topic's key size (SR-3.5) from its keys' bytes and key
-// count: the bytes plus one per key after the first.
-func topicKeySize(keyBytes, keys int64) int64 { return keyBytes + max(keys-1, 0) }
 
 // newTopicValues returns the indexes into values of those not present, in
 // order, and their total bytes.
@@ -791,12 +763,9 @@ func (a *StagedTopicAdd) openStage(ctx context.Context, t *topicTx) error {
 		if err != nil {
 			return err
 		}
-		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate, takeTopicKeyVersionSQL); err != nil {
-			return fmt.Errorf("take key version: %w", err)
-		}
-		var version int64
-		if err := t.QueryRowContext(ctx, readTopicKeyVersionSQL).Scan(&version); err != nil {
-			return fmt.Errorf("read key version: %w", err)
+		version, err := t.takeTopicKeyVersion(ctx)
+		if err != nil {
+			return err
 		}
 		if _, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtInsert, insertStagedTopicSQL,
 			ownerID, rec.TopicCounter+1, version, n); err != nil {
@@ -804,9 +773,8 @@ func (a *StagedTopicAdd) openStage(ctx context.Context, t *topicTx) error {
 		}
 		a.topicID, a.position = t.lastInsertID, 0
 		keyBytes := int64(len(a.req.Key.Written))
-		if _, err := t.execBookkeeping(ctx, TopicBookKey, TopicStmtInsert, insertTopicDisplayKeySQL,
-			a.topicID, ownerID, a.req.Key.Written, a.req.Key.Folded, keyBytes); err != nil {
-			return fmt.Errorf("create key row: %w", err)
+		if err := t.appendTopicKeys(ctx, a.topicID, ownerID, 0, []TopicAddKey{a.req.Key}); err != nil {
+			return err
 		}
 		if _, err := t.execBookkeeping(ctx, TopicBookOwner, TopicStmtUpdate, bumpOwnerTopicCounterSQL, ownerID); err != nil {
 			return fmt.Errorf("take topic number: %w", err)
@@ -883,9 +851,8 @@ func (a *StagedTopicAdd) applyDeltas(ctx context.Context, t *topicTx) error {
 		return errors.New("apply topic counts: topic is not in the expected state")
 	}
 	if ownerTopics > 0 {
-		if _, err := t.execKeyIndex(ctx, TopicStmtInsert, insertTopicKeyDocumentSQL(topicIndexTables(ownerID)),
-			topicID.Int64, a.req.Key.Written); err != nil {
-			return fmt.Errorf("write key document: %w", err)
+		if err := t.writeTopicKeyDocument(ctx, topicIndexTables(ownerID), topicID.Int64, []string{a.req.Key.Written}); err != nil {
+			return err
 		}
 	}
 	if _, err := t.execBookkeeping(ctx, TopicBookOwner, TopicStmtUpdate, publishOwnerUsageSQL,

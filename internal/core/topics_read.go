@@ -22,8 +22,9 @@ package core
 // a state directory (TopicGetStateDir, TopicListStateDir,
 // TopicOwnersStateDir; the one-shot CLI). The state-directory form
 // classifies and reads through read-only opens, never sets the enforcement
-// latch, never creates or migrates a database, and reads a missing database
-// as empty.
+// latch and reads a missing database as empty. After the outcome, shared
+// query logging may open an existing database for writing; logging never
+// creates one.
 //
 // # Order
 //
@@ -84,7 +85,7 @@ package core
 // # Availability
 //
 // Like usage, these never consult the message availability gate, the ingest
-// gate or the embedder, and write no query-log row (Epic 20).
+// gate or the embedder. Shared query logging runs after the final outcome.
 
 import (
 	"context"
@@ -429,39 +430,29 @@ func topicGet(plan topicGetPlan, read func(store.TopicGetQuery) (store.TopicGetP
 // TopicGet is the get operation over the open store s, the form serve's
 // closure calls (see the file comment for the order).
 func TopicGet(ctx context.Context, s *store.Store, req TopicGetRequest, opts ...TopicOption) (TopicGetResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicGetResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicGetResult{}, err
-	}
-	plan, err := planTopicGet(caller, req)
-	if err != nil {
-		return TopicGetResult{}, err
-	}
-	return topicGet(plan, func(q store.TopicGetQuery) (store.TopicGetPage, error) { return s.ReadTopicGet(ctx, q) })
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicGetResult, error) {
+		plan, err := planTopicGet(caller, req)
+		if err != nil {
+			return TopicGetResult{}, err
+		}
+		call.usePaging(plan.paging)
+		return topicGet(plan, func(q store.TopicGetQuery) (store.TopicGetPage, error) { return s.ReadTopicGet(ctx, q) })
+	})
 }
 
 // TopicGetStateDir is the get operation over the database of stateDir, the
-// form the one-shot CLI calls. It reads only; a missing database reads as
-// no Topic.
+// form the one-shot CLI calls. Its Topic read is read-only; a missing
+// database reads as no Topic and is never created for logging.
 func TopicGetStateDir(ctx context.Context, stateDir string, req TopicGetRequest, opts ...TopicOption) (TopicGetResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicGetResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicGetResult{}, err
-	}
-	plan, err := planTopicGet(caller, req)
-	if err != nil {
-		return TopicGetResult{}, err
-	}
-	return topicGet(plan, func(q store.TopicGetQuery) (store.TopicGetPage, error) {
-		return store.ReadTopicGetStateDir(ctx, stateDir, q)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicGetResult, error) {
+		plan, err := planTopicGet(caller, req)
+		if err != nil {
+			return TopicGetResult{}, err
+		}
+		call.usePaging(plan.paging)
+		return topicGet(plan, func(q store.TopicGetQuery) (store.TopicGetPage, error) {
+			return store.ReadTopicGetStateDir(ctx, stateDir, q)
+		})
 	})
 }
 
@@ -548,37 +539,27 @@ func topicList(plan topicListPlan, cfg topicConfig, read func(store.TopicListQue
 
 // TopicList is the list operation over the open store s.
 func TopicList(ctx context.Context, s *store.Store, req TopicListRequest, opts ...TopicOption) (TopicListResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicListResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicListResult{}, err
-	}
-	plan, err := planTopicList(caller, req)
-	if err != nil {
-		return TopicListResult{}, err
-	}
-	return topicList(plan, cfg, func(q store.TopicListQuery) (store.TopicListPage, error) { return s.ReadTopicList(ctx, q) })
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicListResult, error) {
+		plan, err := planTopicList(caller, req)
+		if err != nil {
+			return TopicListResult{}, err
+		}
+		call.usePaging(plan.paging)
+		return topicList(plan, cfg, func(q store.TopicListQuery) (store.TopicListPage, error) { return s.ReadTopicList(ctx, q) })
+	})
 }
 
 // TopicListStateDir is the list operation over the database of stateDir.
 func TopicListStateDir(ctx context.Context, stateDir string, req TopicListRequest, opts ...TopicOption) (TopicListResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicListResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicListResult{}, err
-	}
-	plan, err := planTopicList(caller, req)
-	if err != nil {
-		return TopicListResult{}, err
-	}
-	return topicList(plan, cfg, func(q store.TopicListQuery) (store.TopicListPage, error) {
-		return store.ReadTopicListStateDir(ctx, stateDir, q)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicListResult, error) {
+		plan, err := planTopicList(caller, req)
+		if err != nil {
+			return TopicListResult{}, err
+		}
+		call.usePaging(plan.paging)
+		return topicList(plan, cfg, func(q store.TopicListQuery) (store.TopicListPage, error) {
+			return store.ReadTopicListStateDir(ctx, stateDir, q)
+		})
 	})
 }
 
@@ -653,36 +634,26 @@ func topicOwners(plan topicOwnersPlan, read func(store.TopicOwnersQuery) (store.
 
 // TopicOwners is the owners operation (admin only) over the open store s.
 func TopicOwners(ctx context.Context, s *store.Store, req TopicOwnersRequest, opts ...TopicOption) (TopicOwnersResult, error) {
-	cfg := newTopicConfig(opts)
-	if s == nil || cfg.databaseDown(ctx) {
-		return TopicOwnersResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCaller(ctx, s, req.Caller)
-	if err != nil {
-		return TopicOwnersResult{}, err
-	}
-	plan, err := planTopicOwners(caller, req)
-	if err != nil {
-		return TopicOwnersResult{}, err
-	}
-	return topicOwners(plan, func(q store.TopicOwnersQuery) (store.TopicOwnersPage, error) { return s.ReadTopicOwners(ctx, q) })
+	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicOwnersResult, error) {
+		plan, err := planTopicOwners(caller, req)
+		if err != nil {
+			return TopicOwnersResult{}, err
+		}
+		call.usePaging(plan.paging)
+		return topicOwners(plan, func(q store.TopicOwnersQuery) (store.TopicOwnersPage, error) { return s.ReadTopicOwners(ctx, q) })
+	})
 }
 
 // TopicOwnersStateDir is the owners operation over the database of stateDir.
 func TopicOwnersStateDir(ctx context.Context, stateDir string, req TopicOwnersRequest, opts ...TopicOption) (TopicOwnersResult, error) {
-	cfg := newTopicConfig(opts)
-	if cfg.databaseDown(ctx) {
-		return TopicOwnersResult{}, ErrTopicDatabaseUnavailable
-	}
-	caller, err := cfg.deployment.ClassifyTopicCallerStateDir(ctx, stateDir, req.Caller)
-	if err != nil {
-		return TopicOwnersResult{}, err
-	}
-	plan, err := planTopicOwners(caller, req)
-	if err != nil {
-		return TopicOwnersResult{}, err
-	}
-	return topicOwners(plan, func(q store.TopicOwnersQuery) (store.TopicOwnersPage, error) {
-		return store.ReadTopicOwnersStateDir(ctx, stateDir, q)
+	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicOwnersResult, error) {
+		plan, err := planTopicOwners(caller, req)
+		if err != nil {
+			return TopicOwnersResult{}, err
+		}
+		call.usePaging(plan.paging)
+		return topicOwners(plan, func(q store.TopicOwnersQuery) (store.TopicOwnersPage, error) {
+			return store.ReadTopicOwnersStateDir(ctx, stateDir, q)
+		})
 	})
 }

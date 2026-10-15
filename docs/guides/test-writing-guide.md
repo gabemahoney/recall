@@ -1042,7 +1042,14 @@ repeat them.
   absent parameter apart from an explicit empty one). `TopicOperations` has a
   row for each of `remove` and `delete` (`TopicOpRemove` and `TopicOpDelete`,
   with remove's `values` and delete's key alone), and `TopicResult` decodes a
-  success into `Remove` or `Delete`. `RunCLITopic` runs
+  success into `Remove` or `Delete`. The alias rows are `TopicOpAliasAdd` and
+  `TopicOpAliasRemove`: `TopicRequest.Aliases` holds the arguments and
+  `AliasInput` the file or standard-input items (`--aliases-file`), using the
+  same `TopicInput` modes as values. Success decodes into `TopicResult.AliasAdd`
+  or `AliasRemove`. Merge's row is `TopicOpMerge`: `IntoKey` and `FromKey`
+  keep each positional's presence, `TopicParamSpellings` spells `into_key`
+  and `from_key`, `TopicMergeReq` supplies both keys, and success decodes into
+  `TopicResult.Merge`. `RunCLITopic` runs
   the real binary with `--json`, `RunMCPTopic` calls the tool over serve's
   Streamable HTTP, and `RunTopic` runs one request on both. A refusal is a
   `TopicResult`, not a Go error. `CheckTopicEquivalence` compares the
@@ -1054,12 +1061,16 @@ repeat them.
   environment that could reach a live sidecar (`CheckSidecarEnv`) and
   declare callers only as a `SurfaceCaller`, so a secret never reaches
   argv.
-- **Other runners.** `RunMCPTopicRaw` sends exact argument bytes, for a
-  payload no Go map can carry (invalid UTF-8, a lone surrogate escape);
-  the raw builders in `testkit/topic_raw_args.go` assemble each escape
-  with an escape helper and are the only place such bytes are written.
-  `RunCLITopicHelp` reads a command's `--help` (compare it with the tool
-  description), `RunCLITopicTable` returns the table a person reads and
+- **Preserve MCP argument bytes before transport.** `RunMCPTopic` and
+  `StartTopicMCPCall` use the shared encoder in `testkit/topic_raw_args.go`
+  to preserve string and array bytes, parameter types and absent versus
+  empty fields. Ordinary JSON string encoding repairs invalid UTF-8 before
+  the server can validate it. Literal U+FFFD remains valid UTF-8.
+  `RunMCPTopicRaw` sends exact argument JSON for explicit wire spellings,
+  such as a lone surrogate escape; the raw builders in the same file
+  assemble those escapes with the shared escape helper.
+- **Other runners.** `RunCLITopicHelp` reads a command's `--help` (compare
+  it with the tool description), `RunCLITopicTable` returns the table a person reads and
   `ParseTopicUsageTable` parses it, and `TopicToolSchema` reads the
   advertised input schema.
 - **Raw remove and delete payloads.** `testkit/topic_accept_remove.go` maps
@@ -1089,7 +1100,35 @@ repeat them.
   missing, config error, unresolved), computed from fixture constants, so a
   test compares a row's outcome with the roster, never with a literal.
   `MatrixDeployment.Topic` runs a request on both surfaces and `TopicOn` on
-  one, with roster callers and `Admin`.
+  one, with roster callers and `Admin`. Read and write identity matrices
+  retain the full enforced roster. Other deployment states use
+  `topicStateRoster` in
+  [`topics_identity_test.go`](../../test/acceptance/topics_identity_test.go)
+  to select representative caller classes, retaining each selected row's
+  requests and tier assertions; config-error deployments use CLI only.
+  Keep the complete search roster and visibility variants. All eleven
+  operations are covered across shared and dedicated tests; admin read
+  roster rows cover usage and search, with get/list/owners in dedicated tests.
+  Repeated before/after owner-usage observers use served MCP when available,
+  otherwise CLI. Mutations and dedicated usage parity still exercise both
+  surfaces wherever served; retain every owner's side-effect comparison.
+- **Query-log rows use `testkit/querylog.go`.** `ReadQueryLog` and
+  `ReadQueryLogStateDir` return `QueryLogEntry.Operation` and
+  `TopicParamsJSON` as nullable strings: both are SQL NULL on message rows.
+  `DecodeTopicLogParams` decodes the allowlisted `TopicLogParams`, preserving
+  absent versus explicitly empty strings and alias lists; use
+  `EncodeTopicLogParams` for expected JSON. `CountTopicQueryLog` and
+  `CountTopicQueryLogStateDir` count the whole companion table, so atomicity
+  checks detect orphan rows as well as missing companions.
+  `BreakTopicQueryLog` / `RestoreTopicQueryLog` force and recover a real
+  companion-write failure; `DBFault` tests availability, not a failed log
+  insert. `QueryLogForeignKeys` and `TopicParamsStorageClass` check the
+  restored references and TEXT storage without copying SQL into tests.
+  `TopicLogMarker`, `TopicLoggingSuccessScript` and
+  `TopicLoggingBaseRequest` in `testkit/topics_fixture.go` build runtime
+  markers and shared calls. Assert row pairs, NULLs, no `query_results`,
+  unchanged outcomes and privacy-safe diagnostics using these helpers;
+  [topics.md §24](../architecture/topics.md#24-query-logging) lists the suites.
 - **Paged reads (get, list, owners) go through the paging helpers.**
   `TopicRequest` carries `K`, `MaxTotal` and `Cursor` as pointers (build them
   with `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`), so an absent
@@ -1107,8 +1146,12 @@ repeat them.
   derive from core's `DefaultK` and `MaxK` (`TopicReadChainSize`,
   `TopicReadLargeSize`, `TopicReadBudget`), and `MatrixDeployment.SeedTopics`
   writes a population through core add as admin before serve starts, so a
-  test holds no count of its own. The file's header comment lists each
-  helper.
+  test holds no count of its own. `TopicReadPagePopulation` supplies only
+  the population an operation reads: get uses one owner's one Topic with
+  many values, list one owner's many Topics, and owners many real owners
+  with Topics. Largest-page cases start these fixtures sequentially and
+  retain the `MaxK`/`MaxK+1` checks and complete second page on both surfaces.
+  The file's header comment lists each helper.
 - **Seed usage with the usage-only owner seed.** `SeedTopicUsage`,
   `SeedTopicUsageStateDir` and `SeedTopicUsageOwners`
   (`testkit/topic_usage_seed.go`) give each fixture owner a distinct figure
@@ -1218,9 +1261,14 @@ repeat them.
 - **Clean-up tests read, wait and hold through `testkit/topic_state.go`; they
   never sleep.** `TopicCleanupOutstanding` reports whether any owner has
   clean-up outstanding, and the first kind, over a state directory (the
-  loop's own discovery, across owners). `WaitTopicCleanupDone` polls it under
-  `TopicPauseWaitDeadline` and names the kind still outstanding on the
-  deadline. `CheckTopicConsistency` is the consistency read: it fails unless
+  loop's own discovery, across owners), including deferred merge moves,
+  abandoned merge stages' collapse marks and empty merged-away records.
+  `TopicCleanupOutstandingForOwner(tb, stateDir, owner)` scopes the same
+  read-only discovery to one owner without creating a missing owner.
+  `WaitTopicCleanupDone` and `WaitTopicCleanupDoneForOwner(tb, stateDir, owner)`
+  poll their respective reads under `TopicPauseWaitDeadline`; both name the
+  kind still outstanding on the deadline. `CheckTopicConsistency` is the
+  consistency read: it fails unless
   each owner's usage equals the totals recomputed from its live values and
   keys, no row lacks its Topic record and no clean-up is outstanding; call it
   after the wait, with no writer running. A test that must see the rows before
@@ -1302,7 +1350,10 @@ repeat them.
   unexpired. Pair them with the pause seam above and a lease period from
   `TopicBulkLongLeasePeriod` (nothing waits it out) or
   `TopicBulkKilledLeasePeriod` (a test waits it out). Every wait polls under
-  a deadline.
+  a deadline. Observe a killed holder's lease immediately after the kill,
+  before an expensive snapshot can outlast it. For a killed merge, after
+  expiry and the waiting writer's result, verify both original Topics'
+  complete contents plus exactly the waiting write, then check consistency.
 - **Every launched Topic process records `RECALL_TOPIC_TX_LOG`.**
   `testkit/topic_launch.go` gives each serve and each CLI child of a harness
   one test-owned record file; at the launching test's cleanup the merged
@@ -1357,19 +1408,163 @@ repeat them.
   `WaitTopicCleanupDone` and the stage-state waits above, never a sleep.
 - **Store tests of the lexical read live in
   `internal/store/topic_lexical_test.go`.**
+- **Alias add and remove take their inputs from
+  `testkit/topic_alias_fixture.go`** ([topics.md §22](../architecture/topics.md#22-keys-aliases-and-key-versions)
+  gives the design). The alias placeholders (`TopicAliasWombat`,
+  `TopicAliasPlatypus`, `TopicAliasCapybara`, their `...Upper` spellings that
+  fold equal, their `TopicAliasWord...` search words, and `TopicAliasPadded`),
+  the bulk builders `TopicAliasKeys` and `TopicAliasKeysOfSize`, the 2,668-key
+  set (`TopicAliasFullSetOf`), the CE-17 embedding-bound scenario
+  (`TopicAliasBoundScenario`), the per-call limit lists
+  (`TopicAliasCallLimitCases`) and the CE-23 refusal pairs (`TopicAliasPairs`)
+  are documented where they are declared; take sizes from them, never a
+  literal. `testkit/topic_alias_caps_fixture.go` holds the cap and concurrent
+  write scenarios, invalid alias texts and raw-byte builder
+  `TopicRawArgsAliasBytes`; `TopicRawArgsAlias` in `topic_raw_args.go` builds
+  exact escaped payloads for `RunMCPTopicRaw`. A held CLI write's
+  `TopicCLIProc.Result` (`topic_bulk_alias.go`) collects and decodes its result
+  after the hold is released. The isolation alias scripts are
+  `TopicIsolationBotACoreAliasScript`
+  and `TopicIsolationBotBAliasScript` in `testkit/topic_isolation_script.go`.
+- **Staged alias add inputs are named counts from the same alias fixtures.** An
+  alias add naming `TopicInlineAliasKeys` distinct keys is one visible commit and
+  one naming a key more runs staged (design: [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
+  The staged alias add); a test takes both counts (`TopicAliasAtThreshold`,
+  `TopicAliasOverThreshold`), the call that has exactly a given count of
+  distinct folded keys and its expected outcomes (`TopicAliasRouteItems`,
+  `TopicAliasRouteOutcomes`), the call with more items than distinct keys that
+  stays one commit (`TopicAliasRepeatedItems`), the error-order cases that fall
+  the same on both sides (`TopicAliasRefusals`), and the Topic whose
+  largest-live-value walk passes the read bound (so a small alias add stages for
+  the read bound, and the walk is continued across snapshots:
+  `SeedTopicAliasReadBound`, `TopicAliasReadBound`), from the
+  `testkit/topic_alias_fixture.go` fixtures, never a figure of its own. An alias
+  add stages nothing, so a test that holds one before its publish (the pause
+  seam, as for a staged add) asserts no read, key or usage shows any new alias
+  until the publish. The staged and the single-transaction alias add are compared
+  for identical whole results: the same call, run once on each side of the
+  threshold over equal Topics, gives the same outcomes, positions, errors and
+  final keys, key order, key document and usage.
+- **Merge counts and collapse inputs come from `testkit/topics_fixture.go`.**
+  Use `TopicMergeUnderLimit`, `TopicMergeAtLimit` and `TopicMergeOverLimit`
+  around the source-count threshold, `TopicMergeCollapseAtBudget` and
+  `TopicMergeCollapseOverBudget` for collapse reads/work, and
+  `TopicMergeDeferredCount` for several completion batches. Build differently
+  ordered inputs with `TopicMergeCollapseSet`, which returns target/source
+  values and the expected merged order. `CoreTopicMergeRequest` in
+  `testkit/topic_merge_fixture.go` supplies both keys, including empty ones.
+  The shared source-plus-probe read bound applies even below the live-source
+  threshold: the over-budget fully duplicated no-model case signals staging,
+  rather than reaching a single-transaction deferred merge.
+- **Staged merges compare whole results with the single-transaction form.**
+  Use the named merge counts above on both core entry forms, with and without
+  collapse, and compare outcomes, counts, visible positions, keys, key order,
+  key documents, versions and recomputed usage. `SeedTopicMergeValues` in
+  `testkit/topic_merge_fixture.go` seeds both Topics without staged add, so a
+  merge test can exercise large inputs and collision buckets independently of
+  add's bucket limit. `TopicMergeBoundSet` supplies inputs that fit separately
+  but exceed the combined merge bound; compare bound refusals and error order
+  across both routes. Exactly `TopicMergeAtLimit` source values may stage when
+  a duplicate probe takes the shared source-plus-probe allowance past its bound.
+  Cover continuation through a collision bucket and each Topic's largest-value
+  walk, and assert physical inline or deferred placement separately from the
+  routing choice. Store tests cover staging, published and abandoned marks,
+  spaced mark batches with lease renewal, atomic publish and usage. Core tests
+  use the shared pause and fake-clock seams to observe invisibility before
+  publish, waiting same-owner writes, independent other-owner writes,
+  cancellation and lease loss. Complete earlier moves under the lease before
+  checks and verify a waiting second merge completes a published deferred move.
+  Record every transaction with `RecordTopicTx`; waits observe state under a
+  deadline. The design is [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
+  The staged merge.
+- **Outstanding-move tests compare reads before and after completion.**
+  `SeedTopicOutstandingMerge` in `testkit/topic_merge_fixture.go` builds a valid
+  committed deferred snapshot through the ordinary test seed and explicit
+  placement/key/counter setup, without requiring a staged merge. Derive its
+  sizes and overlapping inputs from the named counts and collapse builder
+  above; store tests can arrange equivalent state directly to exercise stage
+  marks. Compare values and visible positions, key order/documents, usage,
+  get/list pages, lexical matches and status across bounded
+  `RunTopicMergeBatch` calls and a reopen/resume. Lexical scores retain the
+  non-live-index statistics exception above. Foreground completion moves an
+  in-flight removal/collapse mark intact, with unchanged stage and lease state;
+  clean-up leaves values with staging-stage references or marks in place and
+  also protects anomalously finished leased stages. Test both modes and their
+  interleaving through the shared batch. Apply
+  `RecordTopicTx` to completion transactions and use the fake clock for spacing.
+- **Surface merge bounds share the CE-18 scenario.**
+  [`TopicMergeBoundScenario`](../../testkit/topics_fixture.go) computes the
+  8,075-byte refusal and exactly 8,000-byte acceptance from the shared bound,
+  keys and value. Seed it with `SeedTopicMergeBoundState` and take lowered caps
+  from `TopicMergeLoweredCaps` in
+  [`testkit/topic_merge_fixture.go`](../../testkit/topic_merge_fixture.go).
+  Compare both surfaces at default caps and each lowered cap; derive counts
+  and sizes from the scenario, never duplicate its arithmetic in a test.
+- **Acceptance reads across an outstanding move compare whole snapshots.**
+  [`TestTopicsBulk_MergeRoutesAndDeferredReads`](../../test/acceptance/topics_bulk_test.go)
+  seeds through `SeedTopicMergeState`, holds serve's clean-up with
+  `TopicCleanupHoldFile` / `TopicCleanupHoldEnv`, and reads whole get chains,
+  list, usage, status and lexical match sets. Release with
+  `ReleaseTopicCleanupHold`, wait through `WaitTopicCleanupDone`, then compare
+  the same reads and call `CheckTopicConsistency`. Lexical score comparisons
+  retain the statistics exception above; compare match sets across clean-up.
+  Full bulk snapshots use `K=core.MaxK` and `MaxTotal=math.MaxInt64` to
+  retain every item with fewer CLI launches; compare both surfaces on every
+  page. Keep the threshold and collapse cases, clean-up holds and transaction
+  checks, plus dedicated small-page and deferred-cursor tests. Start bounded
+  read contexts in their owning phases, after fixture startup.
+- **Concurrent merge tests need a serial-order oracle.**
+  [`TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder`](../../test/acceptance/topics_aliases_merge_test.go)
+  runs merge against add, remove, delete, alias add, alias remove and merge.
+  Compare the concurrent results and final snapshot with both sequential
+  orders, including result outcomes, rather than replaying one completed merge.
+  Wait for clean-up and use `CheckTopicConsistency` to prove usage equals
+  stored data and no orphan rows remain. Keep each process's transaction
+  recording and limit checks enabled.
+- **Purge bounds cover examined candidates, not just deleted rows.** In
+  `internal/store/topic_purge_test.go`, run the production SQL through the
+  store's linked SQLite runtime and compare VM/full-scan steps for the named
+  small and large live-source counts in `testkit/topic_merge_fixture.go`.
+  Live-source growth must not increase candidate or discovery work. Use its
+  protected-prefix count to exceed the read allowance, check every examined
+  row (protected rows and duplicates included) in `ValueRowsRead`, and drain
+  through repeated discovery seeds while preserving active marks, stages and
+  leases. Recheck seeds that became protected or disappeared; cover sparse
+  finished-stage branches and deleted or missing owner-scoped targets. Compare
+  reads and counters before and after; duplicate candidates delete once.
+  Move, abandoned-mark and published-stage-reference batches also charge every
+  raw candidate before filtering; verify protected-prefix progress, stale seeds
+  and fixed VM work for their bounded production streams.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
-  constant, never a copy of the text (see the plan rule above).
-- **Every new Topic operation joins the shared tables:** the identity
+  constant, never a copy of the text (see the plan rule above). Purge's bounded
+  candidate stream must use the indexed branches, `CO-ROUTINE` and `UNION ALL`,
+  without materialization or a temporary B-tree. A derived coroutine consumer
+  is allowed only in its matching parent scope; negative cases must still
+  reject real table scans when a table and coroutine reuse an alias.
+  Mark-clearing and stage-reference-clearing streams may appear as a flattened
+  `COMPOUND QUERY` with `UNION ALL` instead of a coroutine; require bounded,
+  indexed streaming without materialization or a temporary B-tree, and primary-key
+  access for their set UPDATEs.
+- **Every new Topic operation or search mode joins the shared tables:** the identity
   matrix and the parity test (`test/acceptance/topics_identity_test.go`,
   `topics_parity_test.go`), the error-tier table, rejection redaction
   (`invocation_log_cli_rows_test.go`, `mcp_invocation_log_test.go`,
   `mcp_stdio_dispatch_test.go`), the never-exposed sweep
-  (`secrets_never_exposed_test.go`) and every loop over `mcp.Tools()`. Search
+  (`secrets_never_exposed_test.go`), the query-log table
+  (`topics_logging_test.go`) and every loop over `mcp.Tools()`. Search
   has rows in each of them, in the pagination, cross-surface cursor, admin,
   caps, keys-and-values, bulk and isolation tests as well, and its own
   acceptance file, `topics_search_test.go`; the list is in
   [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
+  Alias add and alias remove join these tables and the caps, bulk, admin,
+  keys-and-values, pagination and isolation tables; their operation-specific
+  cases live in `topics_aliases_merge_test.go`. The same architecture inventory
+  records their binding tests and the cross-cutting coverage.
+  Merge joins the same tables; its demo, no-op and concurrent cases live in
+  [`topics_aliases_merge_test.go`](../../test/acceptance/topics_aliases_merge_test.go),
+  and its threshold, held-stage and outstanding-move cases in
+  [`topics_bulk_test.go`](../../test/acceptance/topics_bulk_test.go).
 
 ## Running
 

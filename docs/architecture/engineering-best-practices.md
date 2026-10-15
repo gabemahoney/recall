@@ -193,7 +193,10 @@ Invariants an engineer must preserve:
     `mcp_handler` rows still store the submitted arguments verbatim.
   - **The MCP Topic rule.** A rejection of a Topic tool
     (`recall_topic_usage`, `recall_topic_add`, `recall_topic_remove`,
-    `recall_topic_delete`, and the four paged reads, search included) at the schema check writes an `mcp_schema` row that keeps the argument
+    `recall_topic_delete`, `recall_topic_alias_add`, `recall_topic_alias_remove`,
+    `recall_topic_merge`,
+    and the four paged reads, search included) at the schema check writes an
+    `mcp_schema` row that keeps the argument
     object's property names, in object order, and replaces every value
     with `core.CallerPlaceholder`; arguments that are not an object
     record the placeholder alone. The error text is the fixed schema text,
@@ -219,7 +222,8 @@ Invariants an engineer must preserve:
   placeholder; a reflective print of an unexported field holding one
   shows only an address, because the claim sits behind a pointer. Keep
   the claim behind that pointer. It is never part of a cursor or a
-  `query_log` input. (A Topic cursor holds the owner's own identity or an
+  `query_log` or `topic_query_log` input. (A Topic cursor holds the owner's
+  own identity or an
   admin marker flag, never the declaration or the admin secret; see
   [topics.md §17](topics.md#17-reads-and-topic-cursors).) A secret declaration is supplied only through the
   named-variable form, never on argv.
@@ -298,7 +302,8 @@ actionable.
   output, serve's argv and environment, the stdio bridge's argv and stderr
   (including a bridge whose upstream is unreachable) and that unreachable
   bridge's raw stdout with its unavailable tool error, every file under the state
-  directory, every `query_log`, `query_results` and `invocation_log` column,
+  directory, every `query_log`, `query_results`, `topic_query_log` and
+  `invocation_log` column,
   and the supervisor's and its children's output, logs, argv and
   environment. Add any new place a value could surface to that sweep.
 - Topic errors are fixed texts from one catalogue in core
@@ -335,7 +340,7 @@ actionable.
   per-probe deadline and recover for themselves. A recovered panic, a failed
   read and an overrun all omit the block and never fail the status. See
   [topics.md §18](topics.md#18-status-figures).
-- A staged Topic add's lease-renewal routine (`internal/core/topics_staged.go`)
+- A staged Topic write's lease-renewal routine (`internal/core/topics_staged.go`)
   is such a goroutine and recovers for itself. A recovered panic is not logged
   and its value is dropped (SR-13.2); the routine cancels the call's context,
   and the call fails with the tier-2 database-unavailable error and abandons
@@ -809,7 +814,8 @@ store's design for them is in [topics.md](topics.md): storage and isolation
 ([§15](topics.md#15-batch-spacing)), the staged writes and owner lease
 ([§9](topics.md#9-staged-writes-and-the-owner-lease)) and remove, delete and
 deferred physical work
-([§19](topics.md#19-remove-delete-and-deferred-physical-work)). The doc
+([§19](topics.md#19-remove-delete-and-deferred-physical-work)) and keys, aliases
+and key versions ([§22](topics.md#22-keys-aliases-and-key-versions)). The doc
 comments of `internal/store/topic_*.go` hold the code-level facts.
 
 ### Why Topic transactions are bounded by design
@@ -826,8 +832,10 @@ figure.
 - **No Topic transaction scans a whole Topic or a whole owner.** Beyond
   single-record reads, a Topic transaction or read snapshot reads at most
   `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
-  stops and returns `ErrTopicReadBound`; the operation rolls back and runs
-  staged (a delete, which never stages, leaves its rows to clean-up instead).
+  stops and returns `ErrTopicReadBound`; the operation rolls back and signals
+  that staging is required (a delete, which never stages, leaves its rows to
+  clean-up instead). A merge uses the shared staged flow on either its source
+  count threshold or a read-bound fallback.
   Status figures are the one whole-owner (and, for admin, whole-table) read:
   they count from covering indexes and subtract the sparse non-live sets,
   reading no value rows one by one, and are bounded by the probe deadline
@@ -839,9 +847,25 @@ figure.
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
   (a hash match is only a candidate) and counts every entry it reads against
-  the bound, matching or not. Flag any by-bytes read that bypasses
+  the bound, matching or not. Both by-bytes and largest-live-value lookups
+  include a live Topic's outstanding merged sources. A single-transaction
+  merge's source rows and collapse-probe entries share one counter; its two
+  largest-live-value lookups have one bounded counter each. The staged merge
+  closes each bounded source snapshot before probing in separate bounded
+  snapshots, continues even one collision bucket, and shares the staged alias
+  add's continued largest-value walk
+  ([topics.md §23](topics.md#23-merge-placement)). Flag any by-bytes read that bypasses
   `topic_values_by_hash` or the counter, and any change to the hash function
   (it invalidates every stored hash).
+- **Key reads are bounded by what a Topic can hold, and alias add's lookups by
+  named keys.** A Topic's key rows are read whole (at most 2,668), an alias add
+  names at most `TopicInlineAliasKeys` (1,000) distinct folded keys, its
+  largest-live-value lookup counts every entry against the read bound, and alias
+  remove compares in memory ([topics.md §22](topics.md#22-keys-aliases-and-key-versions)).
+  Flag a key read that scans the owner's keys, and any key write
+  outside `internal/store/topic_keys.go` (test-only seeding aside): every key
+  row, key document and key version has one writer, the staged add's, the staged
+  alias add's (its publish calls the helpers), merge's and lease abandonment's included.
 - **Owner scoping is part of each statement,** never a filter applied after
   the read. The exceptions are admin's cross-owner reads: the owners read,
   and the status totals, which name no owner
@@ -855,7 +879,9 @@ figure.
 - **Liveness is decided in one place.** Which Topics and values a read,
   check or count covers is defined once, in `internal/store/topic_live.go`,
   in a set form and a row form that a test pins equal. Flag a Topic read
-  that spells its own liveness predicate.
+  that spells its own liveness predicate. Use its shared placement too:
+  a live merged-in value belongs to the survivor at stored position plus
+  offset; physically completing its move must not change a get/list keyset.
 
 ### The row budget
 
@@ -891,6 +917,22 @@ figure.
   exactly the batch kinds through the spacing runner, so a new batch kind
   needs no wiring of its own and a non-batch kind never waits. Flag a batch
   write that opens its own transaction around the wrapper.
+- **A merge completes earlier moves with the spaced `merge_completion`
+  kind.** It finishes moves on both Topics before the visible commit so reads
+  follow at most one redirect. Move batches preserve in-flight marks and
+  never write a stage or lease or wait for one. The single-transaction commit
+  waits through the owner's normal retry; a staged merge takes and renews that
+  lease, then rechecks and completes moves before its bound checks. Publish
+  verifies that none remains. The design and retirement invariants
+  are in [topics.md §23](topics.md#23-merge-placement).
+- **Clean-up completes moves through that same batch with `cleanup_batch`.**
+  Its protection is stricter than foreground completion: it leaves values
+  carrying any staging-stage reference or mark in place, even when live, and
+  protects a leased stage even if anomalously finished. All value-changing
+  clean-up kinds recheck that protection inside the write transaction. Seeded
+  candidate streams limit raw reads before filtering, charge protected rows
+  and duplicates, and deduplicate only mutation IDs. See
+  [topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep).
 - **Time and waiting go through the store's seams.** The spacing reads
   `Store.now` and waits through the store's sleep seam, and lease expiry
   reads `Store.now` too, so a test steps the fake `Clock` and never sleeps
@@ -903,7 +945,8 @@ contents [§13](topics.md#13-the-row-budget).
 
 - **Every Topic write of an owner waits for that owner's lease through
   `Store.RetryTopicWrite`,** never a loop of its own, and never while holding
-  a transaction. Reads never wait and no write waits for another owner's
+  a transaction. Physical merge completion has the exception described above.
+  Reads never wait and no write waits for another owner's
   lease. Flag a write that does not check the lease in its own transaction.
 - **A staged add reserves no cap usage.** The lease serialises the owner's
   writes, and publish applies recorded deltas without reading a value. Flag a
@@ -912,6 +955,19 @@ contents [§13](topics.md#13-the-row-budget).
 - **Results do not depend on the threshold.** The staged flow reuses the
   visible commit's check function, so results, positions and errors match
   across it. A test of a new add check covers both sides.
+- **An alias add stages nothing.** Its staged form (`StagedTopicAliasAdd`) takes
+  the lease, reads in snapshots within the read bounds and writes only at its
+  publish; all four staged kinds share `runTopicStaged`, so a new staged kind
+  supplies steps and does not copy the flow. Flag a staged alias-add step that
+  writes before the publish or a snapshot that passes a read bound.
+- **A merge stages collapse marks that carry its stage.** Completing prior
+  physical moves changes no visible state; the new marks affect no read, count
+  or check until the stage is published.
+  Publish applies recorded deltas without reading values for usage and shares
+  the single-transaction merge's visible effects and physical inline decision;
+  a read-bound fallback may still move and purge inline. Abandoned marks have
+  no effect. The lease and lifecycle are in
+  [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease).
 - **A Topic write tool is tied to its request and never retried by the
   bridge.** Every Topic write tool is in `topicWriteToolNames`
   (`internal/mcp/requestend.go`, which `mcp.IsTopicWriteTool` reads), so serve
@@ -926,8 +982,9 @@ contents [§13](topics.md#13-the-row-budget).
   [setup.md](../operator/setup.md#test-seams)). The flow's design, including
   who renews, when the lease is released and what a killed process leaves, is
   [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease); the doc
-  comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`
-  and `internal/store/topic_lease.go` hold the code-level facts.
+  comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`,
+  `internal/store/topic_keys_staged.go`, `internal/store/topic_merge.go` and
+  `internal/store/topic_lease.go` hold the code-level facts.
 
 ### vec0 deletes
 
@@ -942,6 +999,11 @@ Row deletion has one function (`deleteTopicValueRows`,
 `internal/store/topic_purge.go`): one set statement per table per batch for the
 value rows and the value-index rows, and the point deletes for the vectors.
 Flag a second copy of it, and a per-row delete of a value or index row.
+The approved SR-8.1 merge-batch exception permits exactly one set UPDATE plus
+one set DELETE per value/value-index table only for qualified physical merge
+work; it does not exempt cleanup or publish by kind alone. Review its
+`MergeWork` marker and exact-pair check against the canonical rule and rationale
+in [topics.md, The purge primitive](topics.md#the-purge-primitive).
 
 Two vector limits, both constants in `internal/store/topic_txrecord.go`: a
 transaction deletes at most `TopicVectorCap` (250) vectors, and a visible

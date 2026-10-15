@@ -65,9 +65,10 @@ package core
 // reference internal/topickey's constants) and the per-call limit, size,
 // bound and cap texts, and so are get, list and owners' (the `k`,
 // `max_total`, cursor and `owners` texts), and so are search's (the `text`
-// and `mode` texts and the tier-6 refusal). The alias and conflict texts
-// (tier 8) are not here yet; the operation that raises them adds them.
-// Each text is defined once, here, and every description quoting it
+// and `mode` texts and the tier-6 refusal), and so are alias add's and alias
+// remove's (the alias texts, the tier-8 key conflict and the last-key
+// refusal). Merge's texts are not here yet; the operation that raises them
+// adds them. Each text is defined once, here, and every description quoting it
 // (topics_describe.go) uses the constant.
 
 import (
@@ -300,7 +301,13 @@ func topicValuePos(i int64) string { return "values[" + strconv.FormatInt(i, 10)
 // values total n bytes: `values: <n> bytes in this call exceeds the
 // 1048576-byte per-call limit`.
 func TopicValuesOverCallLimitError(n int64) *TopicError {
-	return newTopicError(TopicTierLimit, "values: "+strconv.FormatInt(n, 10)+
+	return topicOverCallLimitError("values", n)
+}
+
+// topicOverCallLimitError is the tier-7 per-call-limit error of the item
+// list label (`values` or `aliases`) whose items total n bytes.
+func topicOverCallLimitError(label string, n int64) *TopicError {
+	return newTopicError(TopicTierLimit, label+": "+strconv.FormatInt(n, 10)+
 		" bytes in this call exceeds the "+strconv.Itoa(TopicPerCallLimit)+"-byte per-call limit")
 }
 
@@ -472,3 +479,105 @@ func TopicSearchParams() []string {
 func TopicSearchFreshParams() []string {
 	return []string{"text", "key", "mode", "k", "max_total", "owner", "intent"}
 }
+
+// Alias add's and alias remove's texts (SR-3.1, SR-4.3 to SR-4.5, SR-5.1,
+// SR-5.6, SR-5.7, SR-7.2). Numbers are figures recall writes itself: the
+// call's own counts and sizes, the configured limits, B and the per-call
+// limit. Positions are 0-based. A text never holds a submitted byte. The
+// per-call-limit text is values' with the label `aliases`; the storage-cap
+// text (tier 9) is the add's (TopicCapStorageError).
+
+// TopicAliasesParam is the label of the alias list in the texts that name it
+// as a whole (`aliases: none given`, the per-call limit and the bound).
+const TopicAliasesParam = "aliases"
+
+const (
+	// TopicTextAliasesNoneGiven (tier 5): an alias add or alias remove with
+	// no alias items.
+	TopicTextAliasesNoneGiven = TopicAliasesParam + ": none given"
+
+	// topicTextAliasConflict is the part after `aliases[<i>]: ` of the
+	// tier-8 key conflict.
+	topicTextAliasConflict = "already a key of another Topic; merge the two Topics instead"
+
+	// TopicTextAliasesLastKey (tier 8): an alias remove that would leave the
+	// Topic with no keys.
+	TopicTextAliasesLastKey = TopicAliasesParam + ": removing every key of the Topic is not allowed; delete the Topic instead"
+)
+
+// ErrTopicAliasesNoneGiven is the tier-5 `aliases: none given` error.
+var ErrTopicAliasesNoneGiven = newTopicError(TopicTierValidation, TopicTextAliasesNoneGiven)
+
+// ErrTopicAliasesLastKey is the tier-8 last-key refusal.
+var ErrTopicAliasesLastKey = newTopicError(TopicTierConflict, TopicTextAliasesLastKey)
+
+// TopicAliasError returns the tier-5 error of the alias at position i that
+// broke key rule r: `aliases[<i>]: <rule text>`, the rule texts being
+// internal/topickey's. An unknown rule returns nil.
+func TopicAliasError(i int64, r topickey.Rule) *TopicError {
+	if r.Text() == "" {
+		return nil
+	}
+	return newTopicError(TopicTierValidation, topickey.AliasParam(int(i))+": "+r.Text())
+}
+
+// TopicAliasesOverCallLimitError returns the tier-7 error of a call whose
+// aliases total n bytes: `aliases: <n> bytes in this call exceeds the
+// 1048576-byte per-call limit`.
+func TopicAliasesOverCallLimitError(n int64) *TopicError {
+	return topicOverCallLimitError(TopicAliasesParam, n)
+}
+
+// TopicAliasTooLargeError returns the tier-7 error of the new alias at
+// position i of n bytes over the key-size cap limit: `aliases[<i>]: <n> bytes
+// exceeds the <limit>-byte key limit`.
+func TopicAliasTooLargeError(i, n, limit int64) *TopicError {
+	return newTopicError(TopicTierLimit, topickey.AliasParam(int(i))+": "+strconv.FormatInt(n, 10)+
+		" bytes exceeds the "+strconv.FormatInt(limit, 10)+"-byte key limit")
+}
+
+// TopicAliasesBoundError returns the tier-7 error of an alias add whose size
+// (the Topic's largest live value plus the key size the Topic would have
+// plus TopicEmbeddingOverhead) is over TopicEmbeddingBound: `aliases: <size>
+// bytes with the Topic's keys exceeds the 8000-byte embedding bound`.
+func TopicAliasesBoundError(size int64) *TopicError {
+	return newTopicError(TopicTierLimit, TopicAliasesParam+": "+strconv.FormatInt(size, 10)+
+		" bytes with the Topic's keys exceeds the "+strconv.Itoa(TopicEmbeddingBound)+"-byte embedding bound")
+}
+
+// TopicAliasConflictError returns the tier-8 error of the alias at position
+// i, already a key of another Topic of the owner: `aliases[<i>]: already a
+// key of another Topic; merge the two Topics instead`. Never quotes the alias.
+func TopicAliasConflictError(i int64) *TopicError {
+	return newTopicError(TopicTierConflict, topickey.AliasParam(int(i))+": "+topicTextAliasConflict)
+}
+
+// TopicAliasParams is alias add's and alias remove's parameters in documented
+// order (SR-5.1). Each call returns a new slice.
+func TopicAliasParams() []string { return []string{"key", "aliases", "owner", "intent"} }
+
+// Merge's parameter and bound texts (SR-5.1, SR-4.4). No submitted text
+// enters the catalogue; the only formatted field is the computed byte size.
+const (
+	TopicTextIntoKeyRequired = topickey.ParamIntoKey + ": required"
+	TopicTextFromKeyRequired = topickey.ParamFromKey + ": required"
+)
+
+var (
+	ErrTopicIntoKeyRequired = newTopicError(TopicTierValidation, TopicTextIntoKeyRequired)
+	ErrTopicFromKeyRequired = newTopicError(TopicTierValidation, TopicTextFromKeyRequired)
+)
+
+// TopicMergeBoundError reports the merged keys and largest value's size.
+func TopicMergeBoundError(size int64) *TopicError {
+	return newTopicError(TopicTierLimit, topickey.ParamFromKey+": "+strconv.FormatInt(size, 10)+
+		" bytes with the merged keys exceeds the "+strconv.Itoa(TopicEmbeddingBound)+"-byte embedding bound")
+}
+
+// TopicMergeKeyError labels a key-rule failure at merge's parameter.
+func TopicMergeKeyError(param string, rule topickey.Rule) *TopicError {
+	return newTopicError(TopicTierValidation, param+": "+rule.Text())
+}
+
+// TopicMergeParams is merge's documented parameter order.
+func TopicMergeParams() []string { return []string{"into_key", "from_key", "owner", "intent"} }
