@@ -1083,8 +1083,10 @@ read with an empty set returns no row, never every row.
   too. Open mode, a refused caller and an undeclared caller get none.
   The block is not an admin-only field: `withholdAdminOnly` never touches it,
   and admin and owner differ by shape, an owner's own figures against
-  admin's totals across every owner (a sanctioned cross-owner read). It is
-  read in one bounded recovering probe and a failure omits it, so status
+  admin's totals across every owner (a sanctioned cross-owner read), including
+  phase progress only during the Topic re-embed phase. An owner's shape
+  cannot carry phase progress. It is read in one bounded recovering probe
+  and a failure omits it, so status
   still answers. Fields and tiers are in
   [Caller-scoped status](../reference/surfaces.md#caller-scoped-status), the
   read in [topics.md §18](topics.md#18-status-figures).

@@ -442,7 +442,7 @@ func TopicAwaitingPurge(tb testing.TB, stateDir, owner string) store.TopicAwaiti
 }
 
 // TopicEmbeddingCounts uses the existing status predicates through a read-only
-// open. The admin status exposes pending, failed and awaiting re-embedding;
+// open. It includes exact optional phase progress from the public API;
 // backlog membership stays in the store's model lifecycle/status logic.
 func TopicEmbeddingCounts(tb testing.TB, stateDir string) store.TopicAdminStatus {
 	tb.Helper()
@@ -469,7 +469,7 @@ func WaitTopicEmbeddingCounts(tb testing.TB, stateDir, target string, accepts fu
 	var last store.TopicAdminStatus
 	WaitTopicCondition(tb, target, func() (bool, string) {
 		last = TopicEmbeddingCounts(tb, stateDir)
-		return accepts(last), fmt.Sprintf("last counts: %+v", last)
+		return accepts(last), fmt.Sprintf("last counts: %+v; phase: %+v", last, last.ReembedPhase)
 	})
 	return last
 }
@@ -480,4 +480,14 @@ func WaitTopicEmbeddingCounts(tb testing.TB, stateDir, target string, accepts fu
 func WaitTopicEmbedded(tb testing.TB, stateDir string) {
 	tb.Helper()
 	WaitTopicEmbeddingCounts(tb, stateDir, "Topic values embedded", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == 0 })
+}
+
+// WaitTopicReembedded waits for exact current-phase progress from the public
+// admin status read. It includes key-change work and failures; it never derives
+// backlog membership from SQL or treats a missing phase as an empty backlog.
+func WaitTopicReembedded(tb testing.TB, stateDir string) store.TopicAdminStatus {
+	tb.Helper()
+	return WaitTopicEmbeddingCounts(tb, stateDir, "Topic phase backlog and foreground work embedded", func(s store.TopicAdminStatus) bool {
+		return s.ReembedPhase != nil && s.ReembedPhase.Awaiting == 0 && s.Pending == 0 && s.Failed == 0 && s.AwaitingReembed == 0
+	})
 }

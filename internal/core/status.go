@@ -88,9 +88,11 @@ type StatusProvider interface {
 // Independently of all of the above, the Topic block (availability.Status.Topics,
 // status_topics.go) follows the Topic caller classification: an accepted
 // owner's own figures (beside caller not_recognized when visibility.yaml is
-// missing), admin's totals (under a config error too), and nothing in open
-// mode or for a refused or undeclared caller. A read that fails, times out
-// or panics omits it.
+// missing), admin's totals (under a config error too), with reembed_phase
+// progress only during the Topic re-embed phase, and nothing in open mode
+// or for a refused or undeclared caller. Owners never receive phase progress.
+// A read that fails, times out or panics omits the whole block. See
+// docs/architecture/topics.md for its presence and counting rules.
 //
 // Every audience but admin and open mode goes through withholdAdminOnly,
 // so no upgrade count reaches it in any field or reason. Lag and the

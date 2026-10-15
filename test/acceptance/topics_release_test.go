@@ -352,3 +352,148 @@ func requireTEIVectors(t *testing.T, vecs [][]float32, err error, want, dim int)
 		}
 	}
 }
+
+// Serial: the release upgrade owns the real sidecars for its complete
+// message-work and phase windows. Merely compiling this code proves no target.
+func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
+	opts, admin := testkit.TopicReleaseDeployment(t)
+	gatePath := embedGateLogPath(t)
+	txPath := filepath.Join(t.TempDir(), store.TopicTxLogEnvVar)
+	t.Cleanup(func() { trCheckTx(t, txPath) })
+	opts.ExtraEnv = []string{embedgate.EnvLog + "=" + gatePath, store.TopicTxLogEnvVar + "=" + txPath}
+	prepare := opts.BeforeStart
+	opts.BeforeStart = func(tb testing.TB, dir string) {
+		prepare(tb, dir)
+		testkit.SeedTopicReleaseUpgradeCorpus(tb, dir)
+		testkit.SeedTopicReleaseUpgradeBacklog(tb, dir)
+	}
+	initial, err := testkit.StartReleaseFakeServe(t, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitTopicEmbedded(t, initial.StateDir)
+	if err := initial.Close(); err != nil {
+		t.Fatal(err)
+	}
+	owners := testkit.TopicReleaseOwners()
+	pendingKey := testkit.TopicReleaseKey(len(owners))
+	pendingValue := testkit.TopicReleaseValue(testkit.TopicReleaseUpgradeBacklog)
+	req := topicAddReq(pendingKey, pendingValue)
+	req.Owner = testkit.TopicOwnerArg(owners[0])
+	result, err := testkit.RunCLITopic(topicStepCtx(t), initial, req, admin)
+	if err != nil || result.Rejected() {
+		t.Fatalf("pending before upgrade: %v %s", err, result.ErrorText)
+	}
+	// Start before the launcher/probe: a conservative baseline includes the
+	// complete interval during which pending work can first become eligible.
+	started := time.Now()
+	h, err := testkit.StartReleaseUpgrade(t, initial, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.StateDir != initial.StateDir {
+		t.Fatal("upgrade discarded fake-model state")
+	}
+	insp := testkit.OpenStateForInspection(t, h.StateDir)
+	upgradeWaiting := func() {
+		t.Helper()
+		s := testkit.ReadUpgradeStateRow(t, insp.DB())
+		if !s.InProgress || s.Done >= s.Total {
+			t.Fatalf("message upgrade no longer has waiting work: %+v", s)
+		}
+		state := testkit.TopicEmbeddingSnapshot(t, h.StateDir)
+		if state.Phase != store.TopicPhaseMessageUpgrade || state.CurrentModel != h.TEIModelID {
+			t.Fatalf("real-model message phase %+v", state)
+		}
+	}
+	upgradeWaiting()
+	messageKey := testkit.TopicReleaseKey(len(owners) + testkit.TopicEmbedSingle)
+	messageValue := testkit.TopicReleaseValue(testkit.TopicReleaseUpgradeBacklog + testkit.TopicEmbedSingle)
+	req = topicAddReq(messageKey, messageValue)
+	req.Owner = testkit.TopicOwnerArg(owners[1])
+	result, err = testkit.RunMCPTopic(topicStepCtx(t), h.ServeHarness, req, admin)
+	added := time.Now()
+	if err != nil || result.Rejected() {
+		t.Fatalf("during-upgrade add: %v %s", err, result.ErrorText)
+	}
+	pendingElapsed := testkit.TopicTimeToSearchable(t, h.ServeHarness, owners[0], pendingKey, pendingValue, started, testkit.TopicReleaseFreshnessBackfill)
+	messageElapsed := testkit.TopicTimeToSearchable(t, h.ServeHarness, owners[1], messageKey, messageValue, added, testkit.TopicReleaseFreshnessBackfill)
+	if pendingElapsed > testkit.TopicReleaseFreshnessBackfill || messageElapsed > testkit.TopicReleaseFreshnessBackfill {
+		t.Fatalf("message freshness pending=%s added=%s", pendingElapsed, messageElapsed)
+	}
+	// Waiting work must span the whole 120s window, even if both values
+	// become searchable early. No held flip is allowed to stand in for work.
+	windowEnd := added.Add(testkit.TopicReleaseFreshnessBackfill)
+	for {
+		upgradeWaiting()
+		if !time.Now().Before(windowEnd) {
+			break
+		}
+		<-time.After(testkit.TopicReleaseWindowPoll)
+	}
+	deadline := time.Now().Add(testkit.TopicReleaseUpgradeWait)
+	for {
+		s := testkit.TopicEmbeddingSnapshot(t, h.StateDir)
+		if s.Phase == store.TopicPhaseReembed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no Topic phase after message upgrade: %+v", s)
+		}
+		<-time.After(testkit.TopicReleaseWindowPoll)
+	}
+	phaseStart := time.Now()
+	for _, kind := range serveWorkKinds {
+		c := countWork(t, insp, kind)
+		if c.Pending+c.InProgress != 0 {
+			t.Fatalf("message queue during phase %s: %+v", kind, c)
+		}
+	}
+	phaseKey := testkit.TopicReleaseKey(len(owners) + testkit.TopicEmbedSingle + testkit.TopicEmbedSingle)
+	phaseValue := testkit.TopicReleaseValue(testkit.TopicReleaseUpgradeBacklog + testkit.TopicEmbedSingle + testkit.TopicEmbedSingle)
+	req = topicAddReq(phaseKey, phaseValue)
+	req.Owner = testkit.TopicOwnerArg(owners[2])
+	result, err = testkit.RunCLITopic(topicStepCtx(t), h.ServeHarness, req, admin)
+	phaseAdded := time.Now()
+	if err != nil || result.Rejected() {
+		t.Fatalf("during-phase add: %v %s", err, result.ErrorText)
+	}
+	phaseElapsed := testkit.TopicTimeToSearchable(t, h.ServeHarness, owners[2], phaseKey, phaseValue, phaseAdded, testkit.TopicReleaseFreshnessIdle)
+	phaseFound := phaseAdded.Add(phaseElapsed)
+	if phaseElapsed > testkit.TopicReleaseFreshnessIdle {
+		t.Fatalf("phase freshness %s", phaseElapsed)
+	}
+	if s := testkit.TopicEmbeddingSnapshot(t, h.StateDir); s.Phase != store.TopicPhaseReembed {
+		t.Fatalf("phase ended before measured value was searchable: %+v", s)
+	}
+	rec, err := testkit.ReadGateLogFile(gatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backlog, work := false, false
+	for _, b := range rec.Batches {
+		if b.Kind == embedgate.KindBacklog && !b.Completed.Before(phaseStart) && !b.Reached.After(phaseFound) {
+			backlog = true
+		}
+		if b.Kind == embedgate.KindTopicWork && !b.Reached.Before(phaseStart) && !b.Admitted.After(phaseFound) {
+			work = true
+		}
+		if b.Kind == embedgate.KindMessage && !b.Completed.Before(phaseStart) && !b.Reached.After(phaseFound) {
+			t.Fatalf("message batch overlaps no-message phase window: %+v", b)
+		}
+	}
+	for _, stretch := range rec.Stretches {
+		if !stretch.Start.After(phaseFound) && (stretch.Open() || !stretch.End.Before(phaseStart)) {
+			t.Fatalf("message stretch overlaps phase freshness: %+v", stretch)
+		}
+	}
+	if !backlog || !work {
+		t.Fatalf("phase freshness lacks backlog/foreground evidence: %s", embedGateLogSummary(rec))
+	}
+	testkit.CheckGate(t, rec, testkit.GateTopicChecks...)
+	testkit.CheckGate(t, rec, testkit.GateTopicInputViolations)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Topic upgrade freshness pending=%s message-upgrade=%s phase=%s; gate=%s", pendingElapsed, messageElapsed, phaseElapsed, embedGateLogSummary(rec))
+}

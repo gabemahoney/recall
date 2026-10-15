@@ -9601,3 +9601,200 @@ func TestTopicReembedCheck_OneSnapshotOwnerCountsWriterAndLeaseIndependence(t *t
 		})
 	}
 }
+
+// The class table is the independent phase partition oracle; vec0 presence
+// is deliberately different from the recorded model on one member.
+func TestTopicStatus_ReembedPhasePartition(t *testing.T) {
+	dir := t.TempDir()
+	s, rec, clock := tpTimedIn(t, dir)
+	ctx := context.Background()
+	a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	if got := tstAdmin(t, s); got.ReembedPhase != nil {
+		t.Fatal("phase progress without a current model")
+	}
+	teModel(t, s, a)
+	type phaseClass struct {
+		name                                                   string
+		owner                                                  string
+		backlog, current, unrecorded, failed, oldKeys, removed bool
+	}
+	classes := []phaseClass{
+		{name: "old recorded", owner: tpOwnerA, backlog: true},
+		{name: "current recorded", owner: tpOwnerA, backlog: true, current: true},
+		{name: "current unrecorded", owner: tpOwnerA, backlog: true, unrecorded: true},
+		{name: "failed old", owner: tpOwnerA, backlog: true, failed: true},
+		{name: "failed current", owner: tpOwnerA, backlog: true, current: true, failed: true},
+		{name: "retry success", owner: tpOwnerB, backlog: true, failed: true},
+		{name: "current old keys", owner: tpOwnerB, backlog: true, current: true, oldKeys: true},
+		{name: "work pending", owner: tpOwnerB},
+		{name: "work embedded", owner: tpOwnerB, current: true},
+		{name: "work failed", owner: tpOwnerB, failed: true},
+		{name: "removed awaiting", owner: tpOwnerB, backlog: true, removed: true},
+		{name: "removed failed current", owner: tpOwnerB, backlog: true, current: true, failed: true, removed: true},
+	}
+	type member struct {
+		phaseClass
+		number    int64
+		candidate store.TopicEmbedCandidate
+	}
+	rows := []member{}
+	for i, c := range classes {
+		key := tpKeyOne
+		if c.oldKeys {
+			key = tpKeyTwo
+		}
+		seed := tpSeed(t, s, c.owner, key, []store.TopicSeedValue{{Bytes: testkit.TopicStoreBulkValues(len(classes))[i]}})
+		rows = append(rows, member{phaseClass: c, number: seed.ValueNumbers[0]})
+	}
+	old := teWork(t, s, store.TopicValueReadBound)
+	for i := range rows {
+		for _, c := range old.Candidates {
+			if c.ValueNumber == rows[i].number {
+				rows[i].candidate = c
+				if rows[i].backlog {
+					teWrite(t, s, teOutcome(c, a, store.TopicEmbedSuccess))
+				}
+				break
+			}
+		}
+	}
+	checkAbsent := func(label string) {
+		t.Helper()
+		if got := tstAdmin(t, s); got.ReembedPhase != nil {
+			t.Fatalf("%s: unexpected phase %+v", label, got)
+		}
+	}
+	checkAbsent("steady")
+	if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.current {
+			if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(r.owner, b, []int64{r.number}, tpVectorOf)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r.unrecorded {
+			if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(r.owner, b, []int64{r.number}, tpVectorOf)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r.failed {
+			teWrite(t, s, teOutcome(r.candidate, b, store.TopicEmbedRefused))
+		}
+		if r.oldKeys {
+			if _, _, err := s.TestOnlySeedTopicKeyVersion(ctx, r.owner, tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, r.owner, tpKeyTwo))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r.removed {
+			teExec(t, s, `UPDATE topic_values SET removed=1,collapsed=1 WHERE value_number=?`, r.number)
+		}
+	}
+	checkAbsent("message upgrade")
+	if ok, err := s.StartTopicReembedPhase(ctx, b); err != nil || !ok {
+		t.Fatalf("start phase %t %v", ok, err)
+	}
+	check := func() store.TopicAdminStatus {
+		t.Helper()
+		want := store.TopicAdminStatus{ReembedPhase: &store.TopicReembedPhaseStatus{}}
+		var liveBacklog, failedBacklog int64
+		for _, r := range rows {
+			if r.removed {
+				continue
+			}
+			if r.failed {
+				want.Failed++
+				if r.backlog {
+					liveBacklog++
+					failedBacklog++
+				}
+				continue
+			}
+			if r.backlog {
+				liveBacklog++
+				if r.current {
+					want.ReembedPhase.ReEmbedded++
+				} else {
+					want.ReembedPhase.Awaiting++
+				}
+			} else if !r.current {
+				want.Pending++
+			}
+			if r.current && r.oldKeys {
+				want.AwaitingReembed++
+			}
+		}
+		got := tstAdmin(t, s)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("partition got=%+v phase=%+v want=%+v phase=%+v", got, got.ReembedPhase, want, want.ReembedPhase)
+		}
+		if got.ReembedPhase.ReEmbedded+got.ReembedPhase.Awaiting+failedBacklog != liveBacklog {
+			t.Fatal("phase partition does not equal live backlog")
+		}
+		var awaiting int64
+		for _, owner := range []string{tpOwnerA, tpOwnerB} {
+			st, err := s.ReadTopicOwnerStatus(ctx, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			awaiting += st.AwaitingReembed
+		}
+		if awaiting != got.AwaitingReembed {
+			t.Fatal("admin old-key total differs from owner sum")
+		}
+		return got
+	}
+	before := check()
+	// Public read-only API returns exact progress; cancellation yields no partial totals.
+	ro, err := store.OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if got, err := ro.ReadTopicAdminStatus(ctx); err != nil || !reflect.DeepEqual(got, before) {
+		t.Fatalf("read-only counts %+v %v", got, err)
+	}
+	for _, expired := range []bool{false, true} {
+		var c context.Context
+		var cancel context.CancelFunc
+		if expired {
+			c, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		} else {
+			c, cancel = context.WithCancel(ctx)
+			cancel()
+		}
+		got, err := ro.ReadTopicAdminStatus(c)
+		cancel()
+		if err == nil || !reflect.DeepEqual(got, store.TopicAdminStatus{}) {
+			t.Fatalf("cancelled/expired counts %+v %v", got, err)
+		}
+	}
+	clock.Advance(time.Minute)
+	for i := range rows {
+		if rows[i].name == "retry success" {
+			teWrite(t, s, teOutcome(rows[i].candidate, b, store.TopicEmbedSuccess))
+			rows[i].failed = false
+			rows[i].current = true
+		}
+	}
+	complete := check()
+	// Removing vec0 cannot change a status count: recorded value rows alone
+	// define the partition, including the deliberately unrecorded B vector.
+	teExec(t, s, `DROP TABLE topic_vectors`)
+	if got := tstAdmin(t, s); !reflect.DeepEqual(got, complete) {
+		t.Fatalf("status read vector table: %+v / %+v", got, complete)
+	}
+	state, err := s.ReadTopicEmbeddingState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.EndTopicReembedPhase(ctx, state.PhaseNumber); err != nil || !ok {
+		t.Fatalf("end phase %t %v", ok, err)
+	}
+	checkAbsent("phase ended")
+	if got := tstAdmin(t, s); got.Failed != before.Failed-1 {
+		t.Fatalf("phase end changed remaining failures %+v", got)
+	}
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}

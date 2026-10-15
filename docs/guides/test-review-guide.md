@@ -269,9 +269,12 @@ meaningful. Coverage comes from cases, not test count.
       wait on status, the gate record or
       `WaitTopicEmbeddingCounts`/`WaitTopicEmbedded` and
       assert drained outcomes. The drain wait covers pending and failed,
-      not stale-key or upgrade backlog work; no exact backlog-count helper
-      exists. Retry due times use the store clock; outage re-probe delays use
-      the worker clock in process. No served real-minute waits or worker-pause
+      while `WaitTopicReembedded` uses exact public phase counts as described
+      in the [Topics guide](test-writing-guide.md#topics). Check whole served
+      phase coverage and its single top-level failed-retry backoff exception
+      there; phase status partitions belong in store tests, audience and
+      mapping in core. Retry due times use the store clock; outage re-probe
+      delays use the worker clock in process. No worker-pause
       seam; hold pending with CLI before serve, fake TEI outage or the fake's
       existing pause seam (`NewTopicEmbedPause` owns its files and release),
       and show failure through the refusal marker. Message-separation checks

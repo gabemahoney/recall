@@ -19,7 +19,12 @@ package store
 //     over every owner's live values. It is one of SR-2.3's sanctioned
 //     cross-owner reads (with the owners listing, the worker's selection and
 //     the sweeps): admin's status is a total, and no owner's figure or
-//     identity can be told apart in it.
+//     identity can be told apart in it. Only during the Topic re-embed phase
+//     it also reads phase progress in that same snapshot. Every live backlog
+//     member counts exactly once as re-embedded, awaiting the phase or failed;
+//     a failed member counts only as failed, even with a current-model vector.
+//     A nonfailed member with such a vector counts as re-embedded even when
+//     its keys changed, in which case it also counts as awaiting re-embedding.
 //
 // Every figure is counted from value rows, Topic rows, stage rows and the
 // Topic embedding state record. The vector table (vec0) is never read: the
@@ -79,6 +84,10 @@ package store
 // sparse non-live and failed sets. The awaiting count is small by nature (the
 // values of Topics whose keys changed since their vectors were made) and
 // applies the rule row by row.
+// Phase progress uses the same covering model/first-outcome index, correcting
+// the union of sparse non-live candidates and failed rows exactly once.
+// Its awaiting correction uses topicValueBacklogStateSQL, the same predicate
+// as the phase-end check. No background read-bound exception applies here.
 //
 // # Owner scoping
 //
@@ -133,6 +142,20 @@ type TopicAdminStatus struct {
 
 	// AwaitingReembed is as for TopicOwnerStatus, across every owner.
 	AwaitingReembed int64
+
+	// ReembedPhase is present only during the Topic re-embed phase, in the
+	// same snapshot as the other totals; it is nil during the message upgrade
+	// and steady state, including when no current model is recorded.
+	ReembedPhase *TopicReembedPhaseStatus
+}
+
+// TopicReembedPhaseStatus is admin's progress over live backlog members.
+// Failed members appear only in TopicAdminStatus.Failed. Counts come from
+// recorded value-row models, never vector rows. See the file comment and
+// docs/architecture/topics.md for the exactly-once partition.
+type TopicReembedPhaseStatus struct {
+	ReEmbedded int64
+	Awaiting   int64
 }
 
 // The embedding-state facts every status statement shares (see the file
@@ -309,6 +332,37 @@ const topicAdminStatusSQL = `
 		` + topicAwaitingAdminSQL + `
 	FROM nl`
 
+// topicAdminReembedPhaseSQL counts the wide current-model and other-model
+// backlog ranges from migration 015's covering model/first-outcome index.
+// The union of non-live candidates and failed rows contains every possible
+// exclusion; UNION removes duplicates before either correction. Applying the
+// shared full membership/state predicates to these sparse candidates avoids
+// a second spelling of liveness or of the phase-end check's awaiting state.
+// Rows with no first outcome (Topic work) never enter either wide set.
+const topicAdminReembedPhaseSQL = `
+	WITH excluded(value_number) AS (
+		` + topicNonLiveCandidatesAdminSQL + `
+		UNION SELECT value_number FROM topic_values WHERE failed = 1),
+	corrections(re_embedded, awaiting) AS (
+		SELECT count(CASE WHEN v.vector_model = ` + topicCurrentModelSQL + `
+		                   AND NOT (` + topicValueBacklogSQL + ` AND v.failed = 0) THEN 1 END),
+		       count(CASE WHEN ` + topicNoCurrentVectorSQL + `
+		                   AND NOT coalesce(` + topicValueBacklogStateSQL + `, 0) THEN 1 END)
+		FROM excluded c
+		CROSS JOIN topic_values v ON v.value_number = c.value_number
+		CROSS JOIN topics tp ON tp.topic_id = v.topic_id
+		WHERE ` + topicValueBacklogOutcomeSQL + `)
+	SELECT
+		(SELECT count(*) FROM topic_values v
+		 WHERE v.vector_model = ` + topicCurrentModelSQL + ` AND ` + topicValueBacklogOutcomeSQL + `)
+		- corrections.re_embedded,
+		(SELECT count(*) FROM topic_values v
+		 WHERE (v.vector_model IS NULL OR v.vector_model < ` + topicCurrentModelSQL + `
+		        OR v.vector_model > ` + topicCurrentModelSQL + `)
+		   AND ` + topicValueBacklogOutcomeSQL + `)
+		- corrections.awaiting
+	FROM corrections`
+
 // readTopicOwnerStatus reads owner's status figures on db in one read
 // snapshot.
 func readTopicOwnerStatus(ctx context.Context, db *sql.DB, owner string) (TopicOwnerStatus, error) {
@@ -345,6 +399,19 @@ func readTopicAdminStatus(ctx context.Context, db *sql.DB) (TopicAdminStatus, er
 	if err := tx.QueryRowContext(ctx, topicAdminStatusSQL).Scan(&st.Pending, &st.Failed, &st.AwaitingReembed); err != nil {
 		return TopicAdminStatus{}, fmt.Errorf("topic admin status: %w", err)
 	}
+	var phase string
+	if err := tx.QueryRowContext(ctx, `SELECT phase FROM topic_embedding_state WHERE id = 1`).Scan(&phase); err != nil {
+		return TopicAdminStatus{}, fmt.Errorf("topic admin status phase: %w", err)
+	}
+	if phase == TopicPhaseReembed {
+		st.ReembedPhase = &TopicReembedPhaseStatus{}
+		if err := tx.QueryRowContext(ctx, topicAdminReembedPhaseSQL).Scan(&st.ReembedPhase.ReEmbedded, &st.ReembedPhase.Awaiting); err != nil {
+			return TopicAdminStatus{}, fmt.Errorf("topic admin status progress: %w", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return TopicAdminStatus{}, err
+	}
 	return st, nil
 }
 
@@ -363,6 +430,9 @@ func (s *Store) ReadTopicOwnerStatus(ctx context.Context, owner string) (TopicOw
 
 // ReadTopicAdminStatus returns admin's Topic status totals over every
 // owner's live values (SR-2.3's cross-owner read), read in one snapshot.
+// ReembedPhase is non-nil only during the Topic re-embed phase; its awaiting
+// count uses the phase-end check's shared backlog-state predicate. An error,
+// including context cancellation or expiry, returns no partial figures.
 func (s *Store) ReadTopicAdminStatus(ctx context.Context) (TopicAdminStatus, error) {
 	st, err := readTopicAdminStatus(ctx, s.db)
 	if err != nil {

@@ -22,6 +22,8 @@ package main
 // config problem, the caller line (and its zero-count warning) and the
 // conversation rows the caller may see, then, only when the status carries
 // a Topic block (an owner's figures or admin's totals), the topics line,
+// directly followed by admin's Topic re-embed phase progress line when the
+// block carries it (only during that phase),
 // then, only when a supervisor has
 // written state to the state directory, the supervisor block (verdict
 // line and one row per child). The --json mode emits the shared
@@ -75,7 +77,7 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"When a configured DM list leaves out bots whose DM would otherwise be included, every caller sees that instance's DM-list warning " +
 			"with the number of bots; only admin sees their poster IDs. " +
 			"For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period. " +
-			"An accepted Topic owner, or admin, also sees a topics line: an owner sees its own Topic figures (Topics, values and bytes used, not yet searchable, awaiting re-embedding), and admin sees the pending, failed and awaiting re-embedding totals across every owner, with no limits shown. Open mode and a refused caller see none.",
+			"An accepted Topic owner, or admin, also sees a topics line: an owner sees its own Topic figures (Topics, values and bytes used, not yet searchable, awaiting re-embedding), and admin sees the pending, failed and awaiting re-embedding totals across every owner, with no limits shown. During a Topic re-embed phase, admin also sees its progress (re-embedded and awaiting). Open mode and a refused caller see none.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -225,7 +227,8 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 // searchable <n>; awaiting re-embedding <n>" or admin "topics: pending <n>,
 // failed <n>, awaiting re-embedding <n>", in plain decimals. A nil
 // block (open mode, a refused caller, a failed read) writes nothing, so
-// those tables are unchanged.
+// those tables are unchanged. Only admin's block can carry phase progress;
+// when present, its line follows the topics line directly.
 func renderTopicsLine(w io.Writer, t *availability.TopicsStatus) error {
 	var line string
 	switch {
@@ -241,8 +244,15 @@ func renderTopicsLine(w io.Writer, t *availability.TopicsStatus) error {
 	default:
 		return nil
 	}
-	_, err := fmt.Fprintln(w, line)
-	return err
+	if _, err := fmt.Fprintln(w, line); err != nil {
+		return err
+	}
+	if t.Owner == nil && t.Admin != nil && t.Admin.ReembedPhase != nil {
+		p := t.Admin.ReembedPhase
+		_, err := fmt.Fprintf(w, "topic re-embed phase: re-embedded %d, awaiting %d\n", p.ReEmbedded, p.Awaiting)
+		return err
+	}
+	return nil
 }
 
 // renderCallerLines appends the caller block (SR-14.2) after the

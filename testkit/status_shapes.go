@@ -1313,15 +1313,20 @@ const (
 	TopicsFieldNotYetSearchable = "not_yet_searchable"
 	TopicsFieldAwaitingReembed  = "awaiting_reembed"
 
-	TopicsFieldPending = "pending"
-	TopicsFieldFailed  = "failed"
+	TopicsFieldPending           = "pending"
+	TopicsFieldFailed            = "failed"
+	TopicsFieldReembedPhase      = "reembed_phase"
+	TopicsReembedFieldReEmbedded = "re_embedded"
+	TopicsReembedFieldAwaiting   = "awaiting"
 
 	// Table rendering (`recall status` without --json): one line, after
 	// the conversation rows (after the caller lines when there are none)
 	// and before the supervisor block, only when the block is present. The
 	// figures are plain decimals.
-	StatusTableTopicsOwnerFormat = "topics: %d Topics, %d values, %d bytes; not yet searchable %d; awaiting re-embedding %d"
-	StatusTableTopicsAdminFormat = "topics: pending %d, failed %d, awaiting re-embedding %d"
+	StatusTableTopicsOwnerFormat        = "topics: %d Topics, %d values, %d bytes; not yet searchable %d; awaiting re-embedding %d"
+	StatusTableTopicsAdminFormat        = "topics: pending %d, failed %d, awaiting re-embedding %d"
+	StatusTableTopicsReembedPhaseFormat = "topic re-embed phase: re-embedded %d, awaiting %d"
+	StatusTableTopicsReembedPhasePrefix = "topic re-embed phase: "
 
 	// StatusTableTopicsPrefix starts either line.
 	StatusTableTopicsPrefix = "topics: "
@@ -1390,3 +1395,9 @@ var (
 	StatusTopLevelKeysConfigProblemAdminTopics       = StatusKeysWith(StatusTopLevelKeysConfigProblemCaller, StatusFieldConversations, StatusFieldTopics)
 	StatusTopLevelKeysConfigProblemAdminTopicsNoRows = StatusKeysWith(StatusTopLevelKeysConfigProblemCaller, StatusFieldTopics)
 )
+
+// TopicsStatusKeysAdminPhase adds the optional progress object to the admin set.
+var TopicsStatusKeysAdminPhase = StatusKeysWith(TopicsStatusKeysAdmin, TopicsFieldReembedPhase)
+
+// TopicsReembedPhaseKeys are the exact integer fields, including zeroes.
+var TopicsReembedPhaseKeys = []string{TopicsReembedFieldReEmbedded, TopicsReembedFieldAwaiting}

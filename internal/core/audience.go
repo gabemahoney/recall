@@ -311,8 +311,10 @@ type StatusAudience struct {
 //
 // The Topic block follows the Topic caller classification, independent of
 // the above (statusTopics): an owner's figures, admin's totals (under a
-// config error too), nothing in open mode or for a refused caller. It is
-// read in one bounded recovering probe; a failed read omits the block.
+// config error too) with phase progress only during the Topic re-embed phase,
+// nothing in open mode or for a refused caller. Owners never receive phase
+// progress. It is read in one bounded recovering probe; a failed read omits
+// the whole block. See docs/architecture/topics.md for the counting rules.
 //
 // Serve passes its open store; the one-shot CLI passes its one-shot
 // store through serve.OneshotAvailability.StatusAudience.

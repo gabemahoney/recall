@@ -799,7 +799,9 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
 5. **Topic values become searchable.** With a resolved embedder, `topics.pending`
    drains as new values are embedded. `topics.failed` counts failed values
    separately; they retry after backoff and never count as pending. A failed
-   value with a current-model vector remains searchable. The sharing and
+   value with a current-model vector remains searchable. During a model
+   upgrade, watch [Topic phase progress](upgrade-and-availability.md#during-the-topic-re-embed-phase)
+   separately from pending. The sharing and
    freshness targets are in [How Topics share the embedder](#how-topics-share-the-embedder).
 
 Without `--json` the same values are in the conversation table's `BACKFILL`,

@@ -1998,8 +1998,13 @@ carry the survivor's key version, matching their embedding text.
 forms, exact deep and tied cuts, snapshot consistency and awaiting-purge upkeep
 after every transaction, the stale-vector note's IN-set choice and exclusion
 of unrecorded vectors, and listed-model deletes at inline and purge boundaries.
-`internal/core/status_scoping_test.go` checks derived backlog membership,
-incoming-model vectors, failed and non-live corrections in each phase.
+`internal/core/status_scoping_test.go` checks audience and phase-object
+presence, with a nonzero store-to-wire mapping.
+`internal/store/topics_test.go` owns the count partitions, incoming-model
+vectors, failed and non-live corrections, old-key overlap, read-only and
+context behavior, and independence from vec0. The status plan test references
+the production aggregate SQL and requires its covering model/outcome ranges
+and sparse correction indexes.
 Core's search, error, identity, staging, isolation and
 query-log tables cover ranking, fusion, optional counts, cursors and refusals
 with explicitly supplied embedding inputs. Surface coverage includes:
@@ -2039,10 +2044,18 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   alongside multiple Topic work batches, with all five fairness checks in
   `GateTopicChecks` and the separate `GateTopicInputViolations` input-cap
   check. The no-Topic transparency case remains separate.
+- `test/acceptance/topics_upgrade_test.go`: whole served phase lifecycle,
+  caller-scoped progress, Topic calls and current-model search, gate sharing,
+  restart and superseding upgrades. Its separate failed-retry case keeps the
+  phase open until the required incoming-model attempt succeeds. The
+  [Topics test conventions](../guides/test-writing-guide.md#topics) define
+  observable waits and the one served backoff exception.
 - `test/acceptance/topics_release_test.go`: real-backend acceptance assertions
   for new-value freshness with seven owners, idle or during a 50,000-item
   message backfill, and display-key semantic ranking with every target value
-  ahead of any unrelated control. The shared release fixtures and measured
+  ahead of any unrelated control, plus a fake-to-real upgrade on one test-owned
+  state directory with additions during message upgrade and the Topic phase.
+  The shared release fixtures and measured
   window rules are in the [test writing guide](../guides/test-writing-guide.md#topics).
   These assertions retain the declared 60/120-second freshness targets;
   compilation and vetting provide no real-backend measurement. Freshness,
@@ -2587,7 +2600,10 @@ block:
   owner still gets its block, because Topic calls resolve the owner anyway
   (§1).
 - **Admin** gets totals across every owner, under a config error too, because
-  the config-error row of the Topic outcome table admits admin.
+  the config-error row of the Topic outcome table admits admin. Only during
+  `topic_reembed`, with a current model recorded, its shape also carries
+  `reembed_phase`; the object is absent during `message_upgrade`, in steady
+  state and without a current model. Owners never receive it.
 - **Open mode, a refused caller and an undeclared caller** get no block. Open
   mode stays byte-identical, and a refused caller learns nothing it was not
   told. A classification that cannot complete gives no block.
@@ -2610,6 +2626,19 @@ Topic) and each candidate goes through the one liveness rule (§11), negated,
 so only a value the rule rejects is subtracted. A value in several sets is
 counted once. The awaiting count is small by nature and applies the rule row
 by row.
+
+Admin's phase progress uses the covering model/first-outcome index to count
+current-model and other-model backlog ranges, then corrects the union of
+sparse non-live and failed candidates once. Membership follows the
+[derived backlog](#the-derived-backlog): each live member counts exactly
+once among re-embedded, phase-awaiting and failed. Failure takes precedence
+even with a current-model vector. A nonfailed member with an old-key
+current-model vector counts as re-embedded and awaiting key re-embedding.
+The phase-awaiting correction uses `topicValueBacklogStateSQL`, the same
+predicate as [the phase-end check](#the-topic-re-embed-phase). The phase
+figures and other admin totals share one read-only snapshot inside the
+existing bounded recovering probe. This status read uses no background
+read-bound exception.
 
 The read's cost grows with the number of value rows awaiting clean-up (rows of
 deleted Topics and removed values not yet purged), measured at about 1.5 ms per

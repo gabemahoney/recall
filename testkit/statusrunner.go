@@ -558,6 +558,11 @@ func (w *statusDiffWalker) topics(path string, a, b *availability.TopicsStatus) 
 		w.str(p+TopicsFieldPending, fmt.Sprint(x.Pending), fmt.Sprint(y.Pending))
 		w.str(p+TopicsFieldFailed, fmt.Sprint(x.Failed), fmt.Sprint(y.Failed))
 		w.str(p+TopicsFieldAwaitingReembed, fmt.Sprint(x.AwaitingReembed), fmt.Sprint(y.AwaitingReembed))
+		phasePath := p + TopicsFieldReembedPhase
+		if w.presence(phasePath, x.ReembedPhase != nil, y.ReembedPhase != nil) {
+			w.str(phasePath+"."+TopicsReembedFieldReEmbedded, fmt.Sprint(x.ReembedPhase.ReEmbedded), fmt.Sprint(y.ReembedPhase.ReEmbedded))
+			w.str(phasePath+"."+TopicsReembedFieldAwaiting, fmt.Sprint(x.ReembedPhase.Awaiting), fmt.Sprint(y.ReembedPhase.Awaiting))
+		}
 	}
 }
 

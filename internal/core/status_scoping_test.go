@@ -1526,3 +1526,90 @@ func TestStatusScoping_TopicsFailedStatesAndOwnerIsolation(t *testing.T) {
 		})
 	}
 }
+
+// The roster supplies audience expectations in every deployment state. Store
+// tests own the count partition; here only presence and mapping are checked.
+func TestStatusScoping_TopicsReembedPhaseAudienceAndPresence(t *testing.T) {
+	ctx := context.Background()
+	secrets := topicSecretsTI(t)
+	fx := loadTopicFixtureTI(t, secrets, false)
+	open := loadOpenTopicFixtureTI(t, secrets)
+	seedTopicsWorldSS(t, fx)
+	s := fx.h.Store
+	testkit.RecordTopicTx(t, s)
+	a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	if err := s.RecordTopicModelAtNormalStart(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	testkit.SeedTopicModelData(t, s)
+	for _, phase := range []string{store.TopicPhaseSteady, store.TopicPhaseMessageUpgrade, store.TopicPhaseReembed, "ended"} {
+		switch phase {
+		case store.TopicPhaseMessageUpgrade:
+			if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+		case store.TopicPhaseReembed:
+			if ok, err := s.StartTopicReembedPhase(ctx, b); err != nil || !ok {
+				t.Fatalf("start phase %t %v", ok, err)
+			}
+		case "ended":
+			state, err := s.ReadTopicEmbeddingState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := s.EndTopicReembedPhase(ctx, state.PhaseNumber); err != nil || !ok {
+				t.Fatalf("end phase %t %v", ok, err)
+			}
+		}
+		totals, err := s.ReadTopicAdminStatus(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, state := range testkit.TopicDeploymentStates {
+			for _, entry := range slices.Concat(testkit.CallerRoster, testkit.CallerRosterNotRecognized) {
+				t.Run(phase+"/"+state.String()+"/"+entry.Name, func(t *testing.T) {
+					sfx, d := fx.stateTI(t, state, entry, open)
+					got := core.Status(ctx, topicsProviderSS(), d.StatusAudience(ctx, sfx.h.Store, secrets.declareCV(entry)))
+					exp := entry.TopicExpectation(state)
+					absent := state == testkit.TopicStateOpen || state == testkit.TopicStateUnresolved || exp.Outcome != testkit.TopicOwner && exp.Outcome != testkit.TopicAdmin
+					if absent {
+						if got.Topics != nil {
+							t.Fatalf("refused/open caller got Topic block %+v", got.Topics)
+						}
+						return
+					}
+					if got.Topics == nil {
+						t.Fatal("accepted Topic audience lost block")
+					}
+					if exp.Outcome == testkit.TopicOwner {
+						if got.Topics.Admin != nil || got.Topics.Owner == nil {
+							t.Fatal("owner received admin form")
+						}
+						own, err := sfx.h.Store.ReadTopicOwnerStatus(ctx, exp.Owner)
+						if err != nil {
+							t.Fatal(err)
+						}
+						want := availability.TopicsOwnerStatus{TopicsUsed: own.Usage.TopicsUsed, ValuesUsed: own.Usage.ValuesUsed, BytesUsed: own.Usage.BytesUsed, NotYetSearchable: own.NotYetSearchable, AwaitingReembed: own.AwaitingReembed}
+						if *got.Topics.Owner != want {
+							t.Fatalf("owner figures changed: %+v want %+v", got.Topics.Owner, want)
+						}
+						return
+					}
+					if got.Topics.Admin == nil || got.Topics.Owner != nil {
+						t.Fatal("admin lost admin form")
+					}
+					admin := got.Topics.Admin
+					if admin.Pending != totals.Pending || admin.Failed != totals.Failed || admin.AwaitingReembed != totals.AwaitingReembed {
+						t.Fatalf("mapping changed base totals %+v / %+v", admin, totals)
+					}
+					if (admin.ReembedPhase != nil) != (phase == store.TopicPhaseReembed) {
+						t.Fatalf("phase presence: %+v", admin)
+					}
+					if admin.ReembedPhase != nil && (admin.ReembedPhase.ReEmbedded != totals.ReembedPhase.ReEmbedded || admin.ReembedPhase.Awaiting != totals.ReembedPhase.Awaiting) {
+						t.Fatalf("phase mapping %+v store %+v", admin.ReembedPhase, totals.ReembedPhase)
+					}
+				})
+			}
+		}
+	}
+}

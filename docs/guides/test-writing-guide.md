@@ -343,18 +343,24 @@ binds or dials port 8080 or 8081.
   mode, refused callers and undeclared callers never carry the block, so
   their sets are unchanged, and `StatusScopedKeys` includes it. The block's
   own keys are `TopicsStatusKeysOwner` and `TopicsStatusKeysAdmin` (the
-  `TopicsField*` constants), and its table lines are the formats
+  `TopicsField*` constants). Only admin during the Topic re-embed phase uses
+  `TopicsStatusKeysAdminPhase`, composed with `StatusKeysWith` from the admin
+  keys and `TopicsFieldReembedPhase`; its nested keys are
+  `TopicsReembedPhaseKeys`. The table lines are the formats
   `StatusTableTopicsOwnerFormat` and `StatusTableTopicsAdminFormat`
-  (`StatusTableTopicsPrefix` starts either). `CheckStatusEquivalence`
+  (`StatusTableTopicsPrefix` starts either); admin's optional phase line is
+  `StatusTableTopicsReembedPhaseFormat`, directly after its Topics line and
+  before supervisor. `CheckStatusEquivalence`
   compares the block exactly, with no age tolerance, and names a
-  divergence by its path (`topics.not_yet_searchable`). A test that needs
+  divergence by its path (`topics.not_yet_searchable` or
+  `topics.reembed_phase.awaiting`). A test that needs
   the Topic status read to fail, overrun the probe deadline or panic uses
   core's seam `core.SetTopicsStatusHook` (`internal/core/export_test.go`)
   and adds no hook of its own. Caller-scoped status is asserted per tier through the status
   runners' caller siblings (below), usually over the connector-deployment
   status fixture (`testkit.StartStatusDeployment`). Admin-only fields
-  (row `lag`, upgrade done and total) are asserted present for admin and
-  absent for every other tier, and the caller-scoped keys
+  (row `lag`, upgrade done and total, Topic phase progress) are asserted
+  present for admin and absent for every other tier, and the caller-scoped keys
   (`StatusScopedKeys`) absent in open mode. A row's `lag` and snapshot
   age are compared across surfaces within `StatusAgeTolerance`, which
   `CheckStatusEquivalence` applies; every other value compares exactly.
@@ -1334,12 +1340,16 @@ repeat them.
   probe or outcome write, including cancellation and panic paths.
 
   `TopicEmbeddingCounts` in `testkit/topic_state.go` reads the existing exact
-  admin `Pending`, `Failed` and `AwaitingReembed` figures read-only.
+  admin `Pending`, `Failed`, `AwaitingReembed` and optional `ReembedPhase`
+  figures through the public store API read-only, without copied SQL or
+  membership predicates.
   `WaitTopicEmbeddingCounts` polls a named predicate with last-count timeout
-  diagnostics; `WaitTopicEmbedded` waits for zero pending and zero failed.
-  It does not prove that stale-key work or upgrade backlog has drained, and
-  these helpers do not expose an exact backlog count. Wait through these
-  helpers, status or the gate record under a deadline, never a fixed sleep.
+  diagnostics, including phase figures; `WaitTopicEmbedded` waits for zero
+  pending and zero failed, which does not prove stale-key or upgrade backlog
+  drain. `WaitTopicReembedded` requires a present phase with zero awaiting,
+  pending, failed and awaiting-re-embedding counts; an absent phase never
+  means an empty backlog. Wait through these helpers, status or the gate
+  record under a deadline, never a fixed sleep.
   Use drained expected memberships and figures in served tests, including
   isolation, logging and privacy tests; do not seed duplicate vectors over
   worker-produced state.
@@ -1347,9 +1357,9 @@ repeat them.
   Retry and backoff tests run in process: step the store `Clock` for durable
   retry due times and the worker `Clock` for the 100 ms-to-5-second outage
   re-probe backoff. `TopicEmbed.Round` runs one synchronous round and does
-  not sleep for that probe backoff. No served test waits a real minute;
-  demonstrate failed values with the fake's refusal marker. When pending is
-  the subject, use the one-shot CLI with no serve running, a fake TEI outage,
+  not sleep for that probe backoff. The served phase retry exception is
+  described below; demonstrate failed values with the fake's refusal marker.
+  When pending is the subject, use the one-shot CLI with no serve running, a fake TEI outage,
   or `NewTopicEmbedPause` from `testkit/topic_embed_fixture.go`. Its `Env`,
   `Wait` and `Release` wrap the fake's existing pause controls and test-owned
   files, with cleanup releasing a held call. It adds no worker-pause seam.
@@ -1378,6 +1388,20 @@ repeat them.
   spacing bookkeeping, preserves all other singleton fields and value data,
   and is one committed spaced `TopicTxPhaseEnd`, not a visible commit.
   Keep its record separate from read-only `TopicTxPhaseCheck` observations.
+- **Whole served phases belong in `test/acceptance/topics_upgrade_test.go`.**
+  Use `TopicUpgradeServedValues` for the small backlog, the existing fake
+  controls for observable holds, and status or `WaitTopicEmbeddingState` to
+  poll phase start and end under deadlines allowing the 10-second checker.
+  Cover calls and search through the upgrade and phase, admin-only progress,
+  gate sharing, restart without repeating completed values and a superseding
+  upgrade. Check each serve launch's gate log separately because sequence
+  numbers restart with the process. Compare surfaces while the observed
+  state is held still. Counting partitions belong in
+  `internal/store/topics_test.go`; core status tests cover audience, presence
+  and store-to-wire mapping. A reverted resume or cancel never implies a
+  Topic phase. `TestTopicsUpgrade_FailedRetrySuccess` is its own top-level
+  parallel test and the sole served case that waits one real first-step
+  backoff; all other retry cases use clocks in process.
 - **Release Topic tests use the shared release fixtures.**
   `ReleaseHarnessOptions.Connectors`, `Visibility`, `Secrets` and
   `TopicsConfig` feed the same fixture writers as `ServeOptions`; never
@@ -1413,6 +1437,16 @@ repeat them.
   still pending when the value becomes searchable.
   `TestTopicsRelease_DisplayKeySemanticRanking` waits for drain and admin
   pending zero, then checks both surfaces for every target ahead of any control.
+  `StartReleaseFakeServe` and `StartReleaseUpgrade` run the fake-to-real
+  upgrade on the same test-owned state directory; the initial `BeforeStart`
+  hook is not repeated. `SeedTopicReleaseUpgradeCorpus` seeds actual messages
+  with fake-model vectors, and `SeedTopicReleaseUpgradeBacklog` supplies the
+  seven-owner Topic backlog using `TopicReleaseUpgradeBacklog`, with room for
+  measured additions. `TestTopicsRelease_ModelUpgradeFreshness` covers
+  values pending at upgrade start and added during message upgrade or phase.
+  It keeps message work waiting through the complete 120-second upgrade
+  window. The phase measurement requires no message work and retains the
+  60-second target, with the phase still running when the new value is found.
   Keep gate fairness and the separate input-cap check, transaction limits and
   spacing; record write-lock hold, never assert it as a per-transaction bound.
 

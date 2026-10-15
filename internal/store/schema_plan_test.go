@@ -1174,3 +1174,20 @@ func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { assertTopicPlan(t, db, tc.name, tc.sql, tc.want) })
 	}
 }
+
+// Phase progress uses indexed model/outcome aggregates and sparse corrections,
+// never a table walk or vec0. The only broad scan is the owners identity set.
+func TestTopicPlan_AdminReembedPhaseCountsFromIndexes(t *testing.T) {
+	db := cs015SeededStore(t)
+	want := topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)", "topic_values_failed_by_owner", "topic_values_removed", "topic_values_collapsed", "topic_stages_by_owner_state", "topic_values_by_staging_stage (staged_by=?)", "topics_deleted", "topics_by_merged_into"}}
+	plan, problems := topicPlanProblems(t, db, topicAdminReembedPhaseSQL, want)
+	accepted := "reads the whole non-partial index sqlite_autoindex_topic_owners_1 without an in-order LIMIT: SCAN o USING COVERING INDEX sqlite_autoindex_topic_owners_1"
+	for _, p := range problems {
+		if p != accepted {
+			t.Errorf("phase access: %s\nplan:\n%s", p, strings.Join(plan, "\n"))
+		}
+	}
+	if !slices.Contains(problems, accepted) {
+		t.Fatalf("owners covering scan changed; revisit allowance: %v", plan)
+	}
+}

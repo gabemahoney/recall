@@ -2204,6 +2204,10 @@ func topicsAdminSerStatus(a availability.TopicsAdminStatus) availability.Status 
 func assertTopicsSerIntegers(t *testing.T, label, raw string, block map[string]any) {
 	t.Helper()
 	for k, v := range block {
+		if nested, ok := v.(map[string]any); ok {
+			assertTopicsSerIntegers(t, label+"."+k, raw, nested)
+			continue
+		}
 		f, ok := v.(float64)
 		if !ok || f != float64(int64(f)) {
 			t.Fatalf("%s: %q = %#v, want a JSON integer\nraw: %s", label, k, v, raw)
@@ -2224,12 +2228,17 @@ func TestStatusJSON_TopicsBlockShape(t *testing.T) {
 		{"owner all zero", topicsOwnerSerStatus(availability.TopicsOwnerStatus{}), testkit.TopicsStatusKeysOwner},
 		{"admin", topicsAdminSerStatus(availability.TopicsAdminStatus{Pending: 1, Failed: 2, AwaitingReembed: 3}), testkit.TopicsStatusKeysAdmin},
 		{"admin all zero", topicsAdminSerStatus(availability.TopicsAdminStatus{}), testkit.TopicsStatusKeysAdmin},
+		{"admin phase", topicsAdminSerStatus(availability.TopicsAdminStatus{Pending: 1, Failed: 2, AwaitingReembed: 3, ReembedPhase: &availability.TopicsReembedPhase{ReEmbedded: 4, Awaiting: 5}}), testkit.TopicsStatusKeysAdminPhase},
+		{"admin phase all zero", topicsAdminSerStatus(availability.TopicsAdminStatus{ReembedPhase: &availability.TopicsReembedPhase{}}), testkit.TopicsStatusKeysAdminPhase},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			raw, m := decode(t, c.s)
 			block := mustPath(t, c.name, m, testkit.StatusFieldTopics)
 			assertKeySet(t, c.name+" topics", block, c.want)
 			assertTopicsSerIntegers(t, c.name, raw, block)
+			if c.s.Topics.Admin != nil && c.s.Topics.Admin.ReembedPhase != nil {
+				assertKeySet(t, c.name+" phase", mustPath(t, c.name, block, testkit.TopicsFieldReembedPhase), testkit.TopicsReembedPhaseKeys)
+			}
 		})
 	}
 
@@ -2257,10 +2266,12 @@ func TestStatusJSON_TopicsBlockShape(t *testing.T) {
 // back equal, and an owner never decodes as admin or the reverse.
 func TestStatusJSON_TopicsBlockRoundTrips(t *testing.T) {
 	for name, s := range map[string]availability.Status{
-		"owner":          topicsOwnerSerStatus(availability.TopicsOwnerStatus{TopicsUsed: 1, ValuesUsed: 2, BytesUsed: 3, NotYetSearchable: 4, AwaitingReembed: 5}),
-		"owner all zero": topicsOwnerSerStatus(availability.TopicsOwnerStatus{}),
-		"admin":          topicsAdminSerStatus(availability.TopicsAdminStatus{Pending: 1, Failed: 2, AwaitingReembed: 3}),
-		"admin all zero": topicsAdminSerStatus(availability.TopicsAdminStatus{}),
+		"owner":                topicsOwnerSerStatus(availability.TopicsOwnerStatus{TopicsUsed: 1, ValuesUsed: 2, BytesUsed: 3, NotYetSearchable: 4, AwaitingReembed: 5}),
+		"owner all zero":       topicsOwnerSerStatus(availability.TopicsOwnerStatus{}),
+		"admin":                topicsAdminSerStatus(availability.TopicsAdminStatus{Pending: 1, Failed: 2, AwaitingReembed: 3}),
+		"admin all zero":       topicsAdminSerStatus(availability.TopicsAdminStatus{}),
+		"admin phase":          topicsAdminSerStatus(availability.TopicsAdminStatus{ReembedPhase: &availability.TopicsReembedPhase{ReEmbedded: 4, Awaiting: 5}}),
+		"admin phase all zero": topicsAdminSerStatus(availability.TopicsAdminStatus{ReembedPhase: &availability.TopicsReembedPhase{}}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw, _ := decode(t, s)
@@ -2288,6 +2299,10 @@ func TestStatusJSON_TopicsJSONTagsMatchTestkit(t *testing.T) {
 	if got, want := f.Tag.Get("json"), testkit.StatusFieldTopics+",omitempty"; got != want {
 		t.Fatalf("Status.Topics json tag = %q, want %q", got, want)
 	}
+	phase, ok := reflect.TypeOf(availability.TopicsAdminStatus{}).FieldByName("ReembedPhase")
+	if !ok || phase.Tag.Get("json") != testkit.TopicsFieldReembedPhase+",omitempty" {
+		t.Fatalf("phase tag = %q, want optional progress", phase.Tag.Get("json"))
+	}
 	tags := func(v any) []string {
 		var out []string
 		typ := reflect.TypeOf(v)
@@ -2308,7 +2323,8 @@ func TestStatusJSON_TopicsJSONTagsMatchTestkit(t *testing.T) {
 		want []string
 	}{
 		{"TopicsOwnerStatus", tags(availability.TopicsOwnerStatus{}), sorted(testkit.TopicsStatusKeysOwner)},
-		{"TopicsAdminStatus", tags(availability.TopicsAdminStatus{}), sorted(testkit.TopicsStatusKeysAdmin)},
+		{"TopicsAdminStatus", tags(availability.TopicsAdminStatus{}), sorted(testkit.TopicsStatusKeysAdminPhase)},
+		{"TopicsReembedPhase", tags(availability.TopicsReembedPhase{}), sorted(testkit.TopicsReembedPhaseKeys)},
 	} {
 		if strings.Join(c.got, ",") != strings.Join(c.want, ",") {
 			t.Fatalf("%s json keys = %v, want %v", c.name, c.got, c.want)

@@ -2708,7 +2708,7 @@ func TestStatusCLI_OpenModeEmbedderDownNoServedModes(t *testing.T) {
 // `recall status --help`.
 const statusHelpTopicsSentence = "An accepted Topic owner, or admin, also sees a topics line: an owner sees its own Topic figures " +
 	"(Topics, values and bytes used, not yet searchable, awaiting re-embedding), and admin sees the pending, failed " +
-	"and awaiting re-embedding totals across every owner, with no limits shown. Open mode and a refused caller see none."
+	"and awaiting re-embedding totals across every owner, with no limits shown. During a Topic re-embed phase, admin also sees its progress (re-embedded and awaiting). Open mode and a refused caller see none."
 
 // TestStatusCLI_HelpAddsTopicsSentence pins that `recall status --help`
 // appends the topics sentence right after the rescan sentence, once.
@@ -2734,6 +2734,7 @@ type topicsStatusCase struct {
 	name      string
 	in        availability.Status
 	wantLine  string
+	phaseLine string
 	wantKeys  []string
 	blockKeys []string
 }
@@ -2824,6 +2825,20 @@ func topicsStatusCases() []topicsStatusCase {
 			wantLine:  adminLine,
 			wantKeys:  testkit.StatusKeysWith(testkit.StatusTopLevelKeysAdminTopics, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor, testkit.StatusFieldConnectors),
 			blockKeys: testkit.TopicsStatusKeysAdmin,
+		},
+		{
+			name: "admin_phase_zero", in: availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerAdmin}, Topics: &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{ReembedPhase: &availability.TopicsReembedPhase{}}}},
+			wantLine: fmt.Sprintf(testkit.StatusTableTopicsAdminFormat, 0, 0, 0), phaseLine: fmt.Sprintf(testkit.StatusTableTopicsReembedPhaseFormat, 0, 0),
+			wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysEveryCaller, testkit.StatusFieldTopics), blockKeys: testkit.TopicsStatusKeysAdminPhase,
+		},
+		{
+			name: "admin_phase_rows_upgrade_supervisor_combination",
+			in: availability.Status{Query: counted, Ingest: counted, Upgrade: &prog, Supervisor: sup, Mode: availability.ModeEnforced, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerAdmin}, Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLDM, false, &availability.ConversationLag{})},
+				Topics: &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{Pending: 7, ReembedPhase: &availability.TopicsReembedPhase{ReEmbedded: 4, Awaiting: 5}}}},
+			wantLine: adminLine, phaseLine: fmt.Sprintf(testkit.StatusTableTopicsReembedPhaseFormat, 4, 5),
+			wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysAdminTopics, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor), blockKeys: testkit.TopicsStatusKeysAdminPhase,
 		},
 		{
 			name: "owner_upgrade_withheld",
@@ -2934,12 +2949,21 @@ func TestStatusCLI_TopicsTable(t *testing.T) {
 			} else if !strings.HasPrefix(prev, testkit.StatusTableCallerPrefix) && !strings.HasPrefix(prev, testkit.StatusTableCallerWarningPrefix) {
 				t.Fatalf("line before the topics line = %q, want a caller line:\n%s", prev, out)
 			}
+			next := i + 1
+			if tc.phaseLine != "" {
+				if lines[next] != tc.phaseLine+"\n" || strings.Count(out, testkit.StatusTableTopicsReembedPhasePrefix) != 1 {
+					t.Fatalf("phase line not exactly once directly after topics: %s", out)
+				}
+				next++
+			} else if strings.Contains(out, testkit.StatusTableTopicsReembedPhasePrefix) {
+				t.Fatalf("unexpected phase line: %s", out)
+			}
 			// Before the supervisor block, or last.
 			if tc.in.Supervisor != nil {
-				if !strings.HasPrefix(lines[i+1], testkit.SupervisorTableLinePrefix) {
-					t.Fatalf("line after the topics line = %q, want the supervisor block:\n%s", lines[i+1], out)
+				if !strings.HasPrefix(lines[next], testkit.SupervisorTableLinePrefix) {
+					t.Fatalf("line after the topics line = %q, want the supervisor block:\n%s", lines[next], out)
 				}
-			} else if i+2 != len(lines) || lines[i+1] != "" {
+			} else if next+1 != len(lines) || lines[next] != "" {
 				t.Fatalf("the topics line is not the table's last line:\n%s", out)
 			}
 
@@ -2949,7 +2973,7 @@ func TestStatusCLI_TopicsTable(t *testing.T) {
 			if err := renderStatusTable(&plain, noBlock); err != nil {
 				t.Fatalf("renderStatusTable(without block): %v", err)
 			}
-			if cut := strings.Join(lines[:i], "") + strings.Join(lines[i+1:], ""); cut != plain.String() {
+			if cut := strings.Join(lines[:i], "") + strings.Join(lines[next:], ""); cut != plain.String() {
 				t.Fatalf("table differs beyond the topics line\n--- cut ---\n%s\n--- without block ---\n%s", cut, plain.String())
 			}
 		})

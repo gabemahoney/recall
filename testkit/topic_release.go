@@ -17,6 +17,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/topickey"
 )
 
 const (
@@ -197,6 +198,108 @@ func TopicTimeToSearchable(tb testing.TB, h *ServeHarness, owner, key, value str
 		case <-ctx.Done():
 			tb.Fatalf("value not searchable within %s: %s", bound, last)
 		case <-time.After(topicReleasePoll):
+		}
+	}
+}
+
+// This larger phase population keeps Topic backlog observable through the
+// measured foreground window; it is independent of the new-value benchmark.
+const TopicReleaseUpgradeBacklog = TopicReleaseOwnerCount * (int(TopicsConfigDefaultMaxValues) - 3)
+const TopicReleaseUpgradeWait = 30 * time.Minute
+const TopicReleaseWindowPoll = 25 * time.Millisecond
+
+// SeedTopicReleaseUpgradeCorpus writes actual English messages and fake-model
+// vectors before serve starts. There is no synthetic pending queue: the real
+// startup upgrade derives its message backlog from these durable rows.
+func SeedTopicReleaseUpgradeCorpus(tb testing.TB, dir string) {
+	tb.Helper()
+	ct, err := NewFakeConceptTable()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	emb, err := NewUpgradeFakeEmbedder(UpgradeFakeModelIDAlpha, ct)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	s, err := store.Open(dir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), topicReleaseSeedTimeout)
+	defer cancel()
+	if err := s.SetActiveModelID(ctx, UpgradeFakeModelIDAlpha); err != nil {
+		tb.Fatal(err)
+	}
+	for i := 0; i < TopicReleaseMessageBackfill; i++ {
+		text := TopicReleaseValue(i)
+		item, err := s.InsertItem(ctx, coretype.Item{Source: UpgradeCorpusSource, ExternalID: fmt.Sprintf("topic-release-upgrade-%06d", i), Scope: JSONLConversationRef(JSONLChannelOne), Timestamp: ContractEpoch.Add(time.Duration(i) * time.Second), Author: JSONLBotOne, Text: text})
+		if err != nil {
+			tb.Fatal(err)
+		}
+		vector, err := emb.EmbedOne(ctx, text)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		if skipped, err := s.WriteEmbedding(ctx, store.Embedding{ID: item.ID, Kind: store.EmbeddingKindItem, Source: UpgradeCorpusSource, Scope: item.Scope, ModelID: UpgradeFakeModelIDAlpha, Text: text, Vector: vector}); err != nil || skipped {
+			tb.Fatalf("seed message embedding skipped=%t err=%v", skipped, err)
+		}
+	}
+}
+
+// SeedTopicReleaseUpgradeBacklog uses the ordinary seed entry point and the
+// public Topic embedding text builder, with one bounded value/vector batch
+// per owner at a time. Every owner retains room for its measured new values.
+func SeedTopicReleaseUpgradeBacklog(tb testing.TB, dir string) {
+	tb.Helper()
+	s, err := store.Open(dir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	RecordTopicTx(tb, s)
+	ctx, cancel := context.WithTimeout(context.Background(), topicReleaseSeedTimeout)
+	defer cancel()
+	if err := s.RecordTopicModelAtNormalStart(ctx, UpgradeFakeModelIDAlpha); err != nil {
+		tb.Fatal(err)
+	}
+	ct, err := NewFakeConceptTable()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	emb, err := NewUpgradeFakeEmbedder(UpgradeFakeModelIDAlpha, ct)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	perOwner := TopicReleaseUpgradeBacklog / TopicReleaseOwnerCount
+	for i, owner := range TopicReleaseOwners() {
+		key, err := topickey.Parse("key", TopicReleaseKey(i))
+		if err != nil {
+			tb.Fatal(err)
+		}
+		for start := 0; start < perOwner; start += TopicEmbedMixedBatch {
+			n := min(TopicEmbedMixedBatch, perOwner-start)
+			values := make([]store.TopicSeedValue, n)
+			vectors := map[int][]float32{}
+			for j := range values {
+				text := TopicReleaseValue(start + j)
+				values[j] = store.TopicSeedValue{Bytes: []byte(text)}
+				vectors[j], err = emb.EmbedOne(ctx, core.TopicEmbeddingText([]string{key.Written}, text))
+				if err != nil {
+					tb.Fatal(err)
+				}
+			}
+			seed, err := s.TestOnlySeedTopicValues(ctx, store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{{Written: key.Written, Folded: key.Folded}}, Values: values})
+			if err != nil {
+				tb.Fatal(err)
+			}
+			byNumber := map[int64][]float32{}
+			for j, number := range seed.ValueNumbers {
+				byNumber[number] = vectors[j]
+			}
+			if _, err := s.TestOnlySeedTopicVectors(ctx, store.TopicVectorSeed{Owner: owner, Model: UpgradeFakeModelIDAlpha, ValueNumbers: seed.ValueNumbers, Vector: func(number int64) []float32 { return byNumber[number] }}); err != nil {
+				tb.Fatal(err)
+			}
 		}
 	}
 }

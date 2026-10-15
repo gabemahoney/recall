@@ -1769,6 +1769,9 @@ Admin's block:
 | `pending` | Live values, across every owner, with no recorded vector from the current Topic model that have not failed and are outside the upgrade backlog. |
 | `failed` | Values, across every owner, in the failed state. |
 | `awaiting_reembed` | Values, across every owner, awaiting re-embedding after a Topic key change: the sum of every owner's `awaiting_reembed`. |
+| `reembed_phase` | Admin-only progress during the [Topic re-embed phase](../operator/upgrade-and-availability.md#during-the-topic-re-embed-phase), with a current Topic model recorded. Absent during the message upgrade, outside the phase and for every owner. |
+| `reembed_phase.re_embedded` | Live upgrade-backlog values with a recorded current-model vector that have not failed. |
+| `reembed_phase.awaiting` | Live upgrade-backlog values without a recorded current-model vector that have not failed. |
 
 See [Topics during a model upgrade](../operator/upgrade-and-availability.md#topics-during-a-model-upgrade)
 for availability and search behavior on both surfaces.
@@ -1777,6 +1780,13 @@ for availability and search behavior on both surfaces.
   `pending`, `failed` and `awaiting_reembed`, and an owner's
   `not_yet_searchable` and `awaiting_reembed` never share a value. Each
   figure is counted from value rows.
+- **Phase progress partitions the backlog.** Every live backlog value counts
+  exactly once in `reembed_phase.re_embedded`, `reembed_phase.awaiting` or
+  `failed`; failure takes precedence even with a current-model vector.
+  Backlog values never count as `pending`. A nonfailed backlog value whose
+  current-model vector was made before a key change counts in both
+  `reembed_phase.re_embedded` and `awaiting_reembed`, never in the other
+  phase figure or in `pending` or `failed`.
 - **Background progress.** With a resolved embedder, serve drains new and
   pending values; failed values retry after their durable backoff. A failed
   value with a recorded current-model vector remains searchable and does not
@@ -1801,7 +1811,11 @@ The CLI prints one line after the conversation rows and before the
 supervisor block: an owner's
 `topics: <n> Topics, <n> values, <n> bytes; not yet searchable <n>; awaiting re-embedding <n>`,
 admin's `topics: pending <n>, failed <n>, awaiting re-embedding <n>`, in plain
-decimals. The line is absent whenever the block is. For owner
+decimals. When admin's block carries `reembed_phase`, the line
+`topic re-embed phase: re-embedded <n>, awaiting <n>` follows the admin
+`topics:` line directly, before the supervisor block. Both figures print
+even when zero. The phase line is absent whenever the object is; the
+`topics:` line is absent whenever the block is. For owner
 `work:U0EXAMPLE01` without `visibility.yaml`:
 
 ```
@@ -1819,6 +1833,27 @@ topics: 2 Topics, 5 values, 321 bytes; not yet searchable 5; awaiting re-embeddi
   "bytes_used": 321,
   "not_yet_searchable": 5,
   "awaiting_reembed": 0
+}
+```
+
+For admin during the Topic re-embed phase, with illustrative counts:
+
+```
+topics: pending 2, failed 1, awaiting re-embedding 0
+topic re-embed phase: re-embedded 3, awaiting 4
+```
+
+The matching JSON fragment, also returned by `recall_status`:
+
+```json
+"topics": {
+  "pending": 2,
+  "failed": 1,
+  "awaiting_reembed": 0,
+  "reembed_phase": {
+    "re_embedded": 3,
+    "awaiting": 4
+  }
 }
 ```
 

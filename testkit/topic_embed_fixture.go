@@ -65,3 +65,13 @@ func (p *TopicEmbedPause) Release(tb testing.TB) {
 		tb.Fatal(err)
 	}
 }
+
+// A single successful backlog batch leaves another to hold across a restart.
+const TopicUpgradeServedBacklog = GateTopicWorkInputs + TopicEmbedSingle
+const TopicUpgradeFailedWait = 3 * time.Minute
+const TopicUpgradePollInterval = 25 * time.Millisecond
+
+// TopicUpgradeServedValues names the small whole-phase acceptance population.
+func TopicUpgradeServedValues() []string {
+	return TopicItemStrings(TopicStoreBulkValues(TopicUpgradeServedBacklog))
+}

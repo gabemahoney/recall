@@ -253,9 +253,8 @@ type Status struct {
 // structs at one depth both carry. It encodes exactly the keys of the shape
 // it holds, in SR-12's order, zeros included, and decodes back to an equal
 // value: a block with a "topics_used" key is an owner's, any other an
-// admin's. Epic 16 later adds admin's "reembed_phase" object to
-// TopicsAdminStatus, present only during the Topic re-embed phase; neither
-// shape emits it today, and adding it changes neither shape's other keys.
+// admin's. Only admin can carry "reembed_phase", and only during the Topic
+// re-embed phase. Its absence preserves both shapes' other keys and bytes.
 type TopicsStatus struct {
 	Owner *TopicsOwnerStatus
 	Admin *TopicsAdminStatus
@@ -281,7 +280,8 @@ type TopicsOwnerStatus struct {
 // TopicsAdminStatus is admin's Topic totals across every owner's live
 // values (SR-12). The states are SR-10.2's and mutually exclusive.
 type TopicsAdminStatus struct {
-	// Pending is the live values with no current-model vector, not failed.
+	// Pending is the live values with no current-model vector, not failed
+	// and not members of the upgrade backlog.
 	Pending int64 `json:"pending"`
 
 	// Failed is the live values in the failed state.
@@ -290,6 +290,21 @@ type TopicsAdminStatus struct {
 	// AwaitingReembed is the live values awaiting re-embedding after a key
 	// change: the sum of every owner's AwaitingReembed.
 	AwaitingReembed int64 `json:"awaiting_reembed"`
+
+	// ReembedPhase is present only during the Topic re-embed phase, never
+	// during the message upgrade. The owner shape cannot carry it.
+	ReembedPhase *TopicsReembedPhase `json:"reembed_phase,omitempty"`
+}
+
+// TopicsReembedPhase is admin's progress over live backlog members. Each
+// member counts exactly once among ReEmbedded, Awaiting and the admin
+// block's Failed, with failure taking precedence even with a current-model
+// vector. A nonfailed member with a current-model vector made at an older
+// key version also counts in AwaitingReembed. All figures come from value
+// rows and the state record, never from the vector table.
+type TopicsReembedPhase struct {
+	ReEmbedded int64 `json:"re_embedded"`
+	Awaiting   int64 `json:"awaiting"`
 }
 
 // MarshalJSON writes the held shape's keys alone, or an empty object for a

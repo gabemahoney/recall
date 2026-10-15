@@ -245,6 +245,15 @@ matches. Values added during the upgrade or the phase are embedded as usual;
 the [freshness targets](setup.md#how-topics-share-the-embedder) apply to new
 values.
 
+Watch the phase with `recall status` as admin
+([Admin through the CLI](setup.md#admin-through-the-cli)). The line
+`topic re-embed phase: re-embedded <n>, awaiting <n>` appears while the
+phase runs and disappears when it ends. Failed values are counted under
+the `topics:` line's `failed`, never as awaiting. Bots never see phase
+progress. During the message upgrade itself, progress is the message
+`upgrade:` line only. The same admin progress is available through MCP;
+field definitions are in [Caller-scoped status](../reference/surfaces.md#caller-scoped-status).
+
 The phase ends automatically after the live backlog values have new-model
 vectors or are failed and the required failed-value attempts below are
 complete. Every nonfailed backlog value then has a new-model vector; new and
@@ -583,6 +592,9 @@ has counted its work (total 0), everyone sees the bare reason. In a
 connector deployment, monitor the upgrade by running `recall status` as
 admin
 ([Admin through the CLI](setup.md#admin-through-the-cli)).
+
+Topic phase progress is admin-only too, including in disabled mode; open
+mode has no Topic block. See [During the Topic re-embed phase](#during-the-topic-re-embed-phase).
 
 ### Poster and membership reads keep answering
 
