@@ -34,14 +34,13 @@ package store
 //   - no current-model vector (topicNoCurrentVectorSQL): the value row
 //     records no vector model, or one other than the current Topic model.
 //     The current model is read from the Topic embedding state record inside
-//     the statement (topicCurrentModelSQL); this file has no Go reader of
-//     that record, which a later Epic owns. While no model is recorded
+//     the statement (topicCurrentModelSQL). While no model is recorded
 //     (current_model is NULL) no value has a current-model vector, so every
 //     live value is pending and not yet searchable, and none awaits
 //     re-embedding;
-//   - pending: no current-model vector and not failed. Backlog membership
-//     (SR-11.2) is Epic 15c's work: it removes backlog members from the
-//     pending count here, in topicNoCurrentVectorSQL's callers;
+//   - pending: no current-model vector, not failed and not a backlog member.
+//     topicValueBacklogSQL (topic_embedstate.go) defines membership once from
+//     liveness, the first-outcome phase and the record's upgrade phase/start;
 //   - failed: the value row's failed flag, with or without a vector;
 //   - awaiting re-embedding: a current-model vector made at a key version
 //     below that of the Topic the value belongs to (its stored Topic, or the
@@ -75,7 +74,9 @@ package store
 // only a value the rule rejects is subtracted. Candidates are a superset of
 // the non-live values and the rule decides each, so a candidate that is
 // live (a published stage's value, a removed mark whose stage is still
-// staging) is never subtracted. The awaiting count is small by nature (the
+// staging) is never subtracted. Backlog subtraction counts non-current-model
+// ranges from the covering model/first-outcome index and corrects the same
+// sparse non-live and failed sets. The awaiting count is small by nature (the
 // values of Topics whose keys changed since their vectors were made) and
 // applies the rule row by row.
 //
@@ -123,7 +124,8 @@ type TopicOwnerStatus struct {
 // values (SR-2.3's cross-owner read). AwaitingReembed equals the sum of every
 // owner's.
 type TopicAdminStatus struct {
-	// Pending is the live values with no current-model vector, not failed.
+	// Pending is the live values with no current-model vector, not failed
+	// and not members of an upgrade backlog.
 	Pending int64
 
 	// Failed is the live values in the failed state.
@@ -263,11 +265,18 @@ const topicOwnerStatusSQL = `
 // (columns in that order). Pending is every value row, less those with a
 // current-model vector, less the failed values among the rest (the sparse
 // failed index), less the non-live not-failed values among what remains;
-// failed is the failed rows less the non-live ones.
+// failed is the failed rows less the non-live ones. The wide backlog/outcome
+// set is also subtracted from pending through the covering model/outcome
+// index. Its non-live rows are added back (nl.backlog), and failed rows are
+// subtracted only outside the live backlog, so neither set is deducted twice.
+// The explicit model ranges keep the wide backlog count covering-index-only.
+// A non-steady phase always has a current model (migration 015's CHECK), so
+// the ranges cover every missing-current-vector case with backlog members.
 const topicAdminStatusSQL = `
-	WITH nl(pending, failed) AS (
+	WITH nl(pending, failed, backlog) AS (
 		SELECT count(CASE WHEN v.failed = 0 AND ` + topicNoCurrentVectorSQL + ` THEN 1 END),
-		       count(CASE WHEN v.failed = 1 THEN 1 END)
+		       count(CASE WHEN v.failed = 1 THEN 1 END),
+		       count(CASE WHEN ` + topicNoCurrentVectorSQL + ` AND ` + topicValueBacklogOutcomeSQL + ` THEN 1 END)
 		FROM (` + topicNonLiveCandidatesAdminSQL + `) c
 		CROSS JOIN topic_values v ON v.value_number = c.value_number
 		CROSS JOIN topics tp ON tp.topic_id = v.topic_id
@@ -275,8 +284,15 @@ const topicAdminStatusSQL = `
 	SELECT
 		(SELECT count(*) FROM topic_values)
 		- (SELECT count(*) FROM topic_values WHERE vector_model = ` + topicCurrentModelSQL + `)
-		- (SELECT count(*) FROM topic_values v WHERE v.failed = 1 AND ` + topicNoCurrentVectorSQL + `)
-		- nl.pending,
+		- (SELECT count(*) FROM topic_values v
+		   CROSS JOIN topics tp ON tp.topic_id = v.topic_id
+		   WHERE v.failed = 1 AND ` + topicNoCurrentVectorSQL + ` AND NOT ` + topicValueBacklogSQL + `)
+		- nl.pending
+		- (SELECT count(*) FROM topic_values v
+		   WHERE (v.vector_model IS NULL OR v.vector_model < ` + topicCurrentModelSQL + `
+		          OR v.vector_model > ` + topicCurrentModelSQL + `)
+		     AND ` + topicValueBacklogOutcomeSQL + `)
+		+ nl.backlog,
 		(SELECT count(*) FROM topic_values WHERE failed = 1) - nl.failed,
 		` + topicAwaitingAdminSQL + `
 	FROM nl`

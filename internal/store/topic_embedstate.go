@@ -40,6 +40,23 @@ const (
 	TopicPhaseReembed        = "topic_reembed"
 )
 
+// topicValueBacklogSQL is the shared derived backlog membership predicate
+// for a value aliased v and its stored Topic aliased tp. A member is live and
+// has a first outcome before this upgrade's start, during either upgrade
+// phase. The singleton is read in the caller's statement and snapshot. NULL
+// first outcomes and the steady phase never qualify; no value row is written
+// to enter or leave the backlog.
+const topicValueBacklogSQL = `(coalesce(` + topicValueBacklogOutcomeSQL + `, 0)
+	AND coalesce(` + topicValueLiveSQL + `, 0))`
+
+// topicValueBacklogOutcomeSQL is membership's phase/outcome part, before
+// liveness. Status counts this wide set from the covering model/outcome
+// index, then corrects its sparse non-live and failed sets with the complete
+// membership predicate above.
+const topicValueBacklogOutcomeSQL = `v.first_outcome_phase <
+	(SELECT upgrade_start_number FROM topic_embedding_state WHERE id = 1
+	 AND phase IN ('` + TopicPhaseMessageUpgrade + `', '` + TopicPhaseReembed + `'))`
+
 // TopicEmbeddingTransition names a conditional state-record transition.
 // Reconciliation chooses one from the record read under the write lock.
 type TopicEmbeddingTransition int

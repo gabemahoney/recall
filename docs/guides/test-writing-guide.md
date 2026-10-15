@@ -1134,6 +1134,19 @@ repeat them.
   listed models. Use these counts rather than hard-coded boundaries. Poll the
   state and transaction records under a deadline for deferred-purge tests;
   never repair a production operation's counter to make an assertion pass.
+- **Listed-model boundaries come from `testkit/topics_fixture.go`.**
+  `TopicListedModelBoundaries()` returns the one- and two-listed-model cases
+  as `TopicListedModelBoundary`: `Models` gives the production switch order
+  (last current, earlier models listed), and `InlineValues`, `DeferredValues`
+  and `PurgeValues` give the conservative limits. `Values(deferred bool)`
+  builds either the inline population or its first deferred neighbor for
+  remove, delete and merge-collapse tests. The underlying counts are
+  `TopicStoreOneListedInlineValues`, `TopicStoreOneListedDeferredValues`,
+  `TopicStoreOneListedPurgeValues`, `TopicStoreTwoListedInlineValues`,
+  `TopicStoreTwoListedDeferredValues` and `TopicStoreTwoListedPurgeValues`.
+  They charge each value's possible current and listed vectors, including
+  absent vectors, against the row budget and vector limits. Actual deletion
+  records count only vectors that existed and were deleted.
 - **Store KNN tests assert the selected form.**
   [`internal/store/topic_knn.go`](../../internal/store/topic_knn.go) exposes
   `TopicKNNPage.Form`, `TopicKNNPartitionOnly` and `TopicKNNInSet` for store
@@ -1171,6 +1184,28 @@ repeat them.
   `UpgradeFakeSeedBeta` and `UpgradeFakeSeedGamma`, for upgrade, superseding
   and return-to-earlier-model cases. The Gamma pair supplies a third model
   without a local model ID or seed literal.
+- **Drive Topic upgrade tests through a real message upgrade.** Follow
+  `TestTopicsEmbedding_UpgradeResumeFlipAndCancel` in
+  [`topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go):
+  start `StartStatusDeployment` with `MatrixOptions.NoStart`, seed the small
+  message corpus with `SeedUpgradeCorpus`, and use the two-model fake's named
+  models and basis seeds. `WithConfigModel` and the deployment's fake-model
+  environment must agree on each start. Seed earlier-model Topic vectors
+  through `SeedTopicVectorsStateDir`; the compact mixed-model ranking fixture
+  `SeedTopicUpgradeRanking(tb, stateDir, owner)` in
+  `testkit/topic_model_fixture.go` supplies one incoming candidate, an
+  old-model lexical candidate and a nearer unrecorded old-model vector.
+  `TopicUpgradeNotYetSearchable` is its expected missing-current-vector count,
+  and `TopicUpgradeMessageCount(tb, stateDir)` reads the message-only upgrade
+  total independently of Topic values. Hold the engine before its flip with
+  `upgrade.PauseBeforeFlipEnvVar`, then read `TopicEmbeddingSnapshot` and poll
+  with `WaitTopicEmbeddingState` or `WaitTopicCondition` for durable progress.
+  Resume with the incoming model, release the hold to observe the flip, or
+  restart with the old model to exercise cancellation. Compare CLI and MCP
+  operations with `RunTopic` and `CheckTopicEquivalence`, including semantic
+  and hybrid ranks, missing-vector counts and message-only status/reasons.
+  Poll observable state rather than sleeping; the phase record alone does
+  not imply an automatic Topic value embedding worker.
 - **Embedder-down rows extend one operation table.**
   [`test/acceptance/topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go)
   covers all eleven operations on both surfaces, semantic/hybrid refusals

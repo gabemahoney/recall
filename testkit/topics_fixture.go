@@ -497,6 +497,15 @@ const (
 	// TopicStoreDeleteVectorDeferredValues is one value beyond that limit.
 	TopicStoreDeleteVectorDeferredValues = TopicStoreDeleteVectorInlineValues + 1
 
+	// Listed-model boundaries conservatively charge every possible vector,
+	// including absent rows, as well as each value and lexical-index row.
+	TopicStoreOneListedInlineValues   = min(store.TopicInlineVectorLimit/2, store.TopicRowBudget/(topicStoreRowsPerValue+2))
+	TopicStoreOneListedDeferredValues = TopicStoreOneListedInlineValues + 1
+	TopicStoreTwoListedInlineValues   = min(store.TopicInlineVectorLimit/3, store.TopicRowBudget/(topicStoreRowsPerValue+3))
+	TopicStoreTwoListedDeferredValues = TopicStoreTwoListedInlineValues + 1
+	TopicStoreOneListedPurgeValues    = min(store.TopicVectorCap/2, store.TopicRowBudget/(topicStoreRowsPerValue+2))
+	TopicStoreTwoListedPurgeValues    = min(store.TopicVectorCap/3, store.TopicRowBudget/(topicStoreRowsPerValue+3))
+
 	// TopicStoreRemoveUnderLimit is one under the remove staging threshold
 	// (store.TopicInlineRemoveValues distinct values): a single-transaction
 	// remove.
@@ -508,6 +517,31 @@ const (
 	// remove needs staging.
 	TopicStoreRemoveOverLimit = store.TopicInlineRemoveValues + 1
 )
+
+// TopicListedModelBoundary supplies the same conservative counts to remove,
+// delete, merge-collapse and clean-up tests. Models are switched in this order;
+// the last is current and the others are listed through production writes.
+type TopicListedModelBoundary struct {
+	Name                                      string
+	Models                                    []string
+	InlineValues, DeferredValues, PurgeValues int
+}
+
+func TopicListedModelBoundaries() []TopicListedModelBoundary {
+	return []TopicListedModelBoundary{
+		{"one listed", []string{UpgradeFakeModelIDAlpha, UpgradeFakeModelIDBeta}, TopicStoreOneListedInlineValues, TopicStoreOneListedDeferredValues, TopicStoreOneListedPurgeValues},
+		{"two listed", []string{UpgradeFakeModelIDAlpha, UpgradeFakeModelIDBeta, UpgradeFakeModelIDGamma}, TopicStoreTwoListedInlineValues, TopicStoreTwoListedDeferredValues, TopicStoreTwoListedPurgeValues},
+	}
+}
+
+// Values builds an inline boundary population or its first deferred neighbor.
+func (b TopicListedModelBoundary) Values(deferred bool) [][]byte {
+	n := b.InlineValues
+	if deferred {
+		n = b.DeferredValues
+	}
+	return TopicStoreBulkValues(n)
+}
 
 // TopicStoreCollision is a value set that reaches the read bound through hash
 // collisions: Target is looked up by bytes, and Values (Target first, then

@@ -1759,16 +1759,19 @@ The owner block:
 | Key | Meaning |
 |-----|---------|
 | `topics_used`, `values_used`, `bytes_used` | The caller's Topic usage, as [`recall topic usage`](#recall-topic-usage) reports it, without the limits. |
-| `not_yet_searchable` | The caller's live values with no recorded vector from the current Topic model, whether or not they failed. |
+| `not_yet_searchable` | The caller's live values with no recorded vector from the current Topic model (the incoming model during a message upgrade), whether or not they failed. |
 | `awaiting_reembed` | The caller's values that have a current-model embedding made before a Topic key change and await a new one. |
 
 Admin's block:
 
 | Key | Meaning |
 |-----|---------|
-| `pending` | Live values, across every owner, with no recorded vector from the current Topic model that have not failed. |
+| `pending` | Live values, across every owner, with no recorded vector from the current Topic model that have not failed and are outside the upgrade backlog. |
 | `failed` | Values, across every owner, in the failed state. |
 | `awaiting_reembed` | Values, across every owner, awaiting re-embedding after a Topic key change: the sum of every owner's `awaiting_reembed`. |
+
+See [Topics during a model upgrade](../operator/upgrade-and-availability.md#topics-during-a-model-upgrade)
+for availability and search behavior on both surfaces.
 
 - **The states exclude each other.** A value is in at most one of
   `pending`, `failed` and `awaiting_reembed`, and an owner's
@@ -5762,6 +5765,10 @@ removal or deletion returns.
 reciprocal-rank fusion, as message hybrid does, with constant 60. A value
 without a current-model vector can appear through its lexical match. An
 unavailable embedder refuses hybrid; there is no lexical fallback.
+
+During a model upgrade, semantic and hybrid search on CLI and MCP use the
+new model and report values without a recorded vector of it in
+`not_yet_searchable`; see [Topics during a model upgrade](../operator/upgrade-and-availability.md#topics-during-a-model-upgrade).
 
 Semantic and hybrid query text is at most 8,000 bytes (the [query limit](#recall-topic-search)).
 Each page embeds the query once with truncation forbidden, outside the

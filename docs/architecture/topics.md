@@ -1232,6 +1232,31 @@ Topic model without an embedder. Upgrade and resume still require one. The
 [startup routing contract](model-upgrade.md#2-startup-routing) preserves
 configuration validation and resolver-error priority.
 
+### The derived backlog
+
+During `message_upgrade` and `topic_reembed`, a backlog member is a live
+value whose non-NULL first-outcome phase number is below the recorded upgrade
+start number: a value that had a vector of any model, or was failed, when the
+upgrade began. A NULL first outcome, an outcome equal to or above the start
+number, and the `steady` phase never qualify. Membership is derived by the
+shared predicate in `topic_embedstate.go`; the upgrade-start write touches no
+value row.
+
+Backlog members are never pending. During the message upgrade, a member with
+no incoming-model vector counts in its owner's `not_yet_searchable`, failed
+or not. Having an incoming-model vector makes it searchable even while it
+remains a backlog member. Status derives these facts from value rows and the
+state record, never the vector table (§18).
+
+Topic values are outside `EnterUpgradeMode`'s total, the message re-embed
+loop's done count, the `upgrade` status block and its reason text. Message
+upgrade completion never waits for Topic work. Every Topic call keeps
+answering under its own availability checks, on CLI and MCP, and receives no
+upgrade reason. From the upgrade's start, semantic and hybrid searches use
+the incoming model; old-model vectors never supply a semantic rank (§25).
+There is no automatic Topic value embedding worker; recording a phase does
+not re-embed values.
+
 ### The awaiting-purge count
 
 `topic_owners.awaiting_purge` is exactly the number of the owner's once-live
@@ -1255,8 +1280,9 @@ Lowering comes from the existing set value-row DELETE's `RETURNING` facts,
 with Topic and stage bookkeeping lookups, not another value-row scan or a
 vector read. The count includes awaiting rows with no vector, so it may
 over-state the number of non-live values with vectors but can never
-under-state it. A zero count is therefore the safety fact for partition-only
-KNN below. The independent verification reads in `topic_awaiting.go` compare
+under-state it. A zero count supplies the non-live-vector safety fact for
+partition-only KNN below; the stale-vector note must also be clear. The
+independent verification reads in `topic_awaiting.go` compare
 the stored count and a recomputation in one read-only snapshot; they are never
 request-path reads and the state-directory form creates or migrates nothing.
 `TestOnlyReconcileTopicAwaitingPurge` is solely for manually seeded test setup,
@@ -1270,15 +1296,22 @@ partition keys. No top-k spans owners. Candidates are the owner's live
 in-scope values whose rows record a current-model vector; the shared liveness
 and merge placement determine their Topic and visible position.
 
-Cross-Topic KNN starts partition-only when the awaiting-purge count is zero
-and the requested depth is at most 4,096. Otherwise, and for every within-Topic
-search, it passes the candidate vector keys as one JSON array through
+Cross-Topic KNN starts partition-only when the awaiting-purge count is zero,
+the stale-vector note is clear and the requested depth is at most 4,096.
+Otherwise, and for every within-Topic search, it passes the candidate vector
+keys as one JSON array through
 `json_each`. The same statement restricts those keys to entries present in
 `topic_vectors_rowids`: sqlite-vec v0.1.6 can silently return no KNN hits if an
 IN-set includes absent keys. An empty set never widens to an unrestricted read.
 
-The current model, count, candidates, KNN statements, not-yet-searchable count
-and hybrid's lexical leg share one read snapshot. Reads deeper than vec0's
+While the note is set, every search in the current model uses the IN-set,
+within one Topic and across Topics, even with a zero awaiting-purge count.
+Stale vectors of a model that became current from the list can remain for
+value rows that no longer record that model; partition-only KNN could rank
+them. Both forms return exact results.
+
+The current model, note, count, candidates, KNN statements, not-yet-searchable
+count and hybrid's lexical leg share one read snapshot. Reads deeper than vec0's
 4,096-per-statement limit use successive IN-set statements over candidates not
 returned earlier, giving exact top-k without repeats. Equal-distance cuts
 expand before applying score descending, folded display key ascending and
@@ -1586,7 +1619,11 @@ and outstanding merged sources. Recorded vectors for live merged-in values
 carry the survivor's key version, matching their embedding text.
 `internal/store/topics_test.go` covers both KNN
 forms, exact deep and tied cuts, snapshot consistency and awaiting-purge upkeep
-after every transaction. Core's search, error, identity, staging, isolation and
+after every transaction, the stale-vector note's IN-set choice and exclusion
+of unrecorded vectors, and listed-model deletes at inline and purge boundaries.
+`internal/core/status_scoping_test.go` checks derived backlog membership,
+incoming-model vectors, failed and non-live corrections in each phase.
+Core's search, error, identity, staging, isolation and
 query-log tables cover ranking, fusion, optional counts, cursors and refusals
 with explicitly supplied embedding inputs. Surface coverage includes:
 
@@ -1602,7 +1639,10 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   persisted counts checked against independent recomputation.
 - `test/acceptance/topics_embedding_test.go`: the eleven-operation
   embedder-down table, no lexical fallback, recovery, and a running binary
-  with no resolved embedder and no Topic model reconciliation.
+  with no resolved embedder and no Topic model reconciliation; a real message
+  upgrade, resume, flip and cancel with all eleven Topic operations on both
+  surfaces, message-only progress and reasons, incoming-model ranking and
+  lexical-only hybrid contributions for values without an incoming vector.
 - The shared identity, admin, parity, liveness, isolation, query-log and
   never-exposed tables cover semantic and hybrid, counts and scores included.
   Query text remains allowed only in the query log's designated field;
@@ -2154,7 +2194,8 @@ Status answers within the 500 ms probe deadline at 175,000 values, so no
 statement reads value rows one by one. Each figure is the wide set counted from
 covering indexes (a Topic's or the table's value rows, and those with a
 current-model vector), less the sparse sets: failed values, counted through the
-partial failed indexes, and the non-live values among the rest. The non-live
+partial failed indexes, and the non-live values among the rest. Pending also
+subtracts the derived backlog below. The non-live
 candidates come from the places a value stops being live (a removed or
 collapsed mark, a stage still staging or abandoned, a deleted or merged-away
 Topic) and each candidate goes through the one liveness rule (§11), negated,
@@ -2180,8 +2221,13 @@ probe deadline, which then omits the block.
   live-only without a count.
 - **Staged and removed values** are never counted: liveness is the rule of
   §11, not a second spelling of it.
-- **Backlog membership** is not subtracted from pending yet; the epic that
-  adds the backlog removes it in the same statements.
+- **Backlog members are never pending.** The [derived backlog](#the-derived-backlog)
+  is counted from the covering model/first-outcome index during
+  `message_upgrade` and `topic_reembed`. Sparse non-live and failed corrections
+  prevent double subtraction; the wide count never reads value rows one by
+  one. Only pending subtracts the backlog; failed, awaiting-re-embedding and
+  owner figures use their own predicates. A member without an incoming-model vector is
+  not yet searchable during the message upgrade, whether failed or not.
 
 ### Owner scoping and the cross-owner read
 
@@ -2299,6 +2345,10 @@ embedding-state record alone. With no current or listed model the count is the
 two rows per value. With a current model and none listed, every value counts as
 one possible vector even when no vector exists: 64 values can be deleted inline,
 and 65 leave every value, index and vector row to clean-up.
+Each listed model adds one possible vector per value to that count, so the
+inline limit permits proportionally fewer values with one or two models
+listed. The [database review rule](engineering-best-practices.md#vec0-deletes)
+defines the vector-table constraints.
 
 **Three conditions, all of which must hold.**
 
@@ -3083,7 +3133,8 @@ current-model vector in the page's snapshot, using the same
 `topicNoCurrentVectorSQL` predicate as status (§18). Values awaiting purge never
 count. Values awaiting re-embedding, and failed values that still have a
 current-model vector, do not count. A physically present vector not recorded
-on its value row leaves the value pending. With no recorded model the store
+on its value row does not make it searchable or change its derived state
+(§18). With no recorded model the store
 counts every live in-scope value, while core refuses the search. An unknown
 owner or Topic gives no hits and a zero count; a within-Topic chain whose Topic
 disappears returns the not-found page with count 0.

@@ -4645,6 +4645,69 @@ func TestTopicStatus_CurrentModelMakesRecordedVectorsSearchable(t *testing.T) {
 	}
 }
 
+// Non-live and failed backlog rows occur in overlapping sparse correction
+// sets. Each must be subtracted once, including staged and collapsed rows.
+func TestTopicStatus_BacklogSparseCorrections(t *testing.T) {
+	s, _, clock := tpOpenTimed(t)
+	ctx := context.Background()
+	a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	if err := s.RecordTopicModelAtNormalStart(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	w := tstBuildWorld(t, s, clock)
+	for _, owner := range []string{tpOwnerA, tpOwnerB} {
+		rows, err := s.DB().Query(`SELECT value_number FROM topic_values WHERE owner_id = ? ORDER BY value_number`, tpOwnerID(t, s, owner))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nums []int64
+		for rows.Next() {
+			var n int64
+			if err := rows.Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			nums = append(nums, n)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(owner, a, nums, tpVectorOf)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, owner := range []string{tpOwnerA, tpOwnerB} {
+		if _, err := s.TestOnlyReconcileTopicAwaitingPurge(ctx, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	// The fixture's first value is removed, while its last first-Topic
+	// value is live. Both were first embedded before the upgrade.
+	for _, num := range []int64{w.numbers[0], w.numbers[7]} {
+		if _, err := s.DB().Exec(`UPDATE topic_values SET failed = 1, retry_due_ms = ? WHERE value_number = ?`, testkit.TopicStoreClockBase.UnixMilli(), num); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, phase := range []string{store.TopicPhaseMessageUpgrade, store.TopicPhaseReembed} {
+		if phase == store.TopicPhaseReembed {
+			if _, err := s.StartTopicReembedPhase(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		oracle := tstNotCurrent(t, s.DB(), b)
+		for _, owner := range []string{tpOwnerA, tpOwnerB} {
+			if got := tstRead(t, s, owner).NotYetSearchable; got != oracle[tpOwnerID(t, s, owner)] {
+				t.Fatalf("%s owner count=%d want %d", phase, got, oracle[tpOwnerID(t, s, owner)])
+			}
+		}
+		if got := tstAdmin(t, s); got.Pending != 0 || got.Failed != 1 {
+			t.Fatalf("%s overlapping corrections=%+v want no pending and one live failed", phase, got)
+		}
+	}
+}
+
 // TestTopicStatus_StagedCreatedTopicCountsOnlyAtPublish: the values of a
 // staged add that creates a Topic (state staged, every value carrying the
 // stage) are not counted while the stage is held, nor after its lease expires
@@ -6162,59 +6225,101 @@ func TestTopicStagedMerge_NoOpsAndLostLeaseDoNotPublish(t *testing.T) {
 // At the inline vector limit it uses point deletes; one vector over it
 // defers all physical work, even though its row budget still fits.
 func TestTopicMerge_InlineAndPublishHonorVectorLimit(t *testing.T) {
-	for _, staged := range []bool{false, true} {
-		for _, count := range []int{testkit.TopicStoreRemoveVectorInlineValues, testkit.TopicStoreRemoveVectorDeferredValues} {
-			t.Run(fmt.Sprintf("staged-%v/count-%d", staged, count), func(t *testing.T) {
-				s, rec, _ := tpOpenTimed(t)
-				into, from, want := testkit.TopicMergeCollapseSet(1, count)
-				seeds := testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
-				model := testkit.UpgradeFakeModelIDAlpha
-				if err := s.RecordTopicModelAtNormalStart(tmContext(t), model); err != nil {
-					t.Fatal(err)
+	boundaries := append([]testkit.TopicListedModelBoundary{{Name: "none listed", Models: []string{testkit.UpgradeFakeModelIDAlpha}, InlineValues: testkit.TopicStoreRemoveVectorInlineValues, DeferredValues: testkit.TopicStoreRemoveVectorDeferredValues}}, testkit.TopicListedModelBoundaries()...)
+	for _, boundary := range boundaries {
+		for _, staged := range []bool{false, true} {
+			for _, populated := range []string{"none", "some", "all"} {
+				for _, count := range []int{boundary.InlineValues, boundary.DeferredValues} {
+					t.Run(fmt.Sprintf("%s/staged-%v/%s/count-%d", boundary.Name, staged, populated, count), func(t *testing.T) {
+						s, rec, _ := tpOpenTimed(t)
+						into, from, want := testkit.TopicMergeCollapseSet(1, count)
+						seeds := testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+						expectedRemoved := int64(0)
+						for i, model := range boundary.Models {
+							if err := s.RecordTopicModelAtNormalStart(tmContext(t), model); err != nil {
+								t.Fatal(err)
+							}
+							for j, seed := range seeds {
+								nums := seed.ValueNumbers
+								if j == 1 {
+									present := len(nums)
+									if populated == "none" {
+										present = 0
+									}
+									if populated == "some" {
+										present = len(nums) / (i + 2)
+									}
+									nums = nums[:present]
+									expectedRemoved += int64(max(0, present-1))
+								}
+								if len(nums) == 0 {
+									continue
+								}
+								if _, err := s.TestOnlySeedTopicVectors(tmContext(t), tpVectorSeed(tpOwnerA, model, nums, tpVectorOf)); err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+						before := tpVectorCount(t, s.DB())
+						var out store.TopicMergeResult
+						var err error
+						if staged {
+							m := tsmReady(t, s, tmReq())
+							out, err = m.Publish(tmContext(t))
+						} else {
+							out, err = s.MergeTopics(tmContext(t), tmReq(), nil)
+						}
+						inline := count == boundary.InlineValues
+						if err != nil || out.Inline != inline {
+							t.Fatalf("publish %+v %v", out, err)
+						}
+						deleted := int64(0)
+						if inline {
+							deleted = expectedRemoved
+						}
+						if out.Tx.VectorsRemoved != deleted || tpVectorCount(t, s.DB()) != before-deleted {
+							t.Fatalf("vectors removed %d want %d", out.Tx.VectorsRemoved, deleted)
+						}
+						if out.Tx.MergeWork != inline {
+							t.Fatal("physical merge marker differs from inline work")
+						}
+						for _, model := range boundary.Models {
+							for _, n := range seeds[0].ValueNumbers {
+								if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(n, model)); !ok {
+									t.Fatal("target vector removed")
+								}
+							}
+							present := len(seeds[1].ValueNumbers)
+							if populated == "none" {
+								present = 0
+							}
+							if populated == "some" {
+								present /= slices.Index(boundary.Models, model) + 2
+							}
+							if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(seeds[1].ValueNumbers[0], model)); ok != (present > 0) {
+								t.Fatal("moved vector removed")
+							}
+						}
+						tmWalk(t, s, want)
+						tcuRunKind(t, s, store.TopicCleanupMoves)
+						tcuRunKind(t, s, store.TopicCleanupPurge)
+						for _, model := range boundary.Models {
+							for _, n := range seeds[1].ValueNumbers[1:] {
+								if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(n, model)); exists {
+									t.Fatal("collapsed vector survived cleanup")
+								}
+							}
+						}
+						tpAwaiting(t, s, tpOwnerA, 0)
+						tmCounters(t, s)
+						if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
+							t.Fatal(err)
+						}
+					})
 				}
-				for _, seed := range seeds {
-					if _, err := s.TestOnlySeedTopicVectors(tmContext(t), tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				before := tpVectorCount(t, s.DB())
-				var out store.TopicMergeResult
-				var err error
-				if staged {
-					m := tsmReady(t, s, tmReq())
-					out, err = m.Publish(tmContext(t))
-				} else {
-					out, err = s.MergeTopics(tmContext(t), tmReq(), nil)
-				}
-				inline := count == store.TopicInlineVectorLimit
-				if err != nil || out.Inline != inline {
-					t.Fatalf("publish %+v %v", out, err)
-				}
-				deleted := int64(0)
-				if inline {
-					deleted = int64(count)
-				}
-				if out.Tx.VectorsRemoved != deleted || tpVectorCount(t, s.DB()) != before-deleted {
-					t.Fatalf("vectors removed %d want %d", out.Tx.VectorsRemoved, deleted)
-				}
-				if out.Tx.MergeWork != inline {
-					t.Fatal("physical merge marker differs from inline work")
-				}
-				for _, n := range seeds[0].ValueNumbers {
-					if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(n, model)); !ok {
-						t.Fatal("target vector removed")
-					}
-				}
-				if _, ok := tpVector(t, s.DB(), store.TopicVectorKey(seeds[1].ValueNumbers[0], model)); !ok {
-					t.Fatal("moved vector removed")
-				}
-				tmWalk(t, s, want)
-				tmCounters(t, s)
-				if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
-					t.Fatal(err)
-				}
-			})
+			}
 		}
+
 	}
 }
 
@@ -7004,129 +7109,158 @@ func TestTopicEmbeddingState_ReadOnlyMissingDatabaseCreatesNothing(t *testing.T)
 // VectorsRemoved counts only existing rows, and derived point deletes leave
 // another owner's vector untouched.
 func TestTopicCurrentModel_InlineVectorBoundaryAndPurge(t *testing.T) {
-	for _, op := range []string{"remove", "last-value remove", "delete"} {
-		for _, over := range []bool{false, true} {
-			for _, populated := range []string{"none", "some", "all"} {
-				t.Run(fmt.Sprintf("%s/over-%v/%s", op, over, populated), func(t *testing.T) {
-					s, rec, _ := tpOpenTimed(t)
-					ctx, model := context.Background(), testkit.UpgradeFakeModelIDAlpha
-					if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
-						t.Fatal(err)
-					}
-					n := testkit.TopicStoreRemoveVectorInlineValues
-					if op == "delete" {
-						n = testkit.TopicStoreDeleteVectorInlineValues
-					}
-					if over {
-						n++
-					}
-					vals := testkit.TopicStoreBulkValues(n + 1)
-					if op != "remove" {
-						vals = vals[:n]
-					}
-					seeded := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(vals))
-					count := 0
-					switch populated {
-					case "some":
-						count = n / 2
-					case "all":
-						count = n
-					}
-					if count != 0 {
-						if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seeded.ValueNumbers[:count], tpVectorOf)); err != nil {
-							t.Fatal(err)
-						}
-					}
-					other := tpDistinct(t, s, tpOwnerB, tpKeyOne, 1)
-					if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerB, model, other.ValueNumbers, tpVectorOf)); err != nil {
-						t.Fatal(err)
-					}
-					var tx store.TopicTxStats
-					if op != "delete" {
-						tx = trmRemove(t, s, tpOwnerA, tpKeyOne, vals[:n]).Tx
-					} else {
-						tx = trmDelete(t, s, tpOwnerA, tpKeyOne).Tx
-					}
-					wantAwaiting := int64(0)
-					if over {
-						wantAwaiting = int64(n)
-					}
-					tpAwaiting(t, s, tpOwnerA, wantAwaiting)
-					tpAwaiting(t, s, tpOwnerB, 0)
-					wantDeleted, wantVectors := int64(n), int64(count)
-					if over {
-						wantDeleted, wantVectors = 0, 0
-					}
-					if trmDeletedRows(tx, store.TopicTableValues) != wantDeleted || trmDeletedRows(tx, store.TopicTableValueIndex) != wantDeleted || tx.VectorsRemoved != wantVectors {
-						t.Fatalf("visible placement=%+v, want %d value rows and %d vectors deleted", tx, wantDeleted, wantVectors)
-					}
-					live, found := trmGet(t, s, tpOwnerA, tpKeyOne)
-					if op != "remove" {
-						if found || len(live) != 0 {
-							t.Fatal("deleted Topic still visible")
-						}
-					} else if !found || !reflect.DeepEqual(live, vals[n:]) {
-						t.Fatal("removed values remain visible")
-					}
-					if over {
-						for _, num := range seeded.ValueNumbers[:count] {
-							if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(num, model)); !exists {
-								t.Fatal("deferred commit deleted a vector")
+	boundaries := append([]testkit.TopicListedModelBoundary{{Name: "none listed", Models: []string{testkit.UpgradeFakeModelIDAlpha}, InlineValues: testkit.TopicStoreRemoveVectorInlineValues, DeferredValues: testkit.TopicStoreRemoveVectorDeferredValues}}, testkit.TopicListedModelBoundaries()...)
+	for _, boundary := range boundaries {
+		for _, op := range []string{"remove", "last-value remove", "delete"} {
+			for _, over := range []bool{false, true} {
+				for _, populated := range []string{"none", "some", "all"} {
+					t.Run(fmt.Sprintf("%s/%s/over-%v/%s", boundary.Name, op, over, populated), func(t *testing.T) {
+						s, rec, _ := tpOpenTimed(t)
+						ctx := context.Background()
+						for _, model := range boundary.Models {
+							if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+								t.Fatal(err)
 							}
 						}
-						beforeCleanup := len(rec.Records())
-						tcuRunKind(t, s, store.TopicCleanupPurge)
-						var purged int64
-						for _, batch := range rec.Records()[beforeCleanup:] {
-							if batch.Committed {
-								purged += batch.VectorsRemoved
+						n := len(boundary.Values(over))
+						vals := testkit.TopicStoreBulkValues(n + 1)
+						if op != "remove" {
+							vals = vals[:n]
+						}
+						seeded := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(vals))
+						count := 0
+						other := tpDistinct(t, s, tpOwnerB, tpKeyOne, 1)
+						for i, model := range boundary.Models {
+							present := 0
+							switch populated {
+							case "some":
+								present = n / (i + 2)
+							case "all":
+								present = n
+							}
+							count += present
+							if present > 0 {
+								if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seeded.ValueNumbers[:present], tpVectorOf)); err != nil {
+									t.Fatal(err)
+								}
+							}
+							if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerB, model, other.ValueNumbers, tpVectorOf)); err != nil {
+								t.Fatal(err)
 							}
 						}
-						tpAwaiting(t, s, tpOwnerA, 0)
+						var tx store.TopicTxStats
+						if op != "delete" {
+							tx = trmRemove(t, s, tpOwnerA, tpKeyOne, vals[:n]).Tx
+						} else {
+							tx = trmDelete(t, s, tpOwnerA, tpKeyOne).Tx
+						}
+						wantAwaiting := int64(0)
+						if over {
+							wantAwaiting = int64(n)
+						}
+						tpAwaiting(t, s, tpOwnerA, wantAwaiting)
 						tpAwaiting(t, s, tpOwnerB, 0)
-						if purged != int64(count) {
-							t.Fatalf("cleanup reported %d removed vectors, want %d existing vectors", purged, count)
+						wantDeleted, wantVectors := int64(n), int64(count)
+						if over {
+							wantDeleted, wantVectors = 0, 0
 						}
-					}
-					for _, num := range seeded.ValueNumbers[:n] {
-						if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(num, model)); exists {
-							t.Fatal("removed value vector survived purge")
+						if trmDeletedRows(tx, store.TopicTableValues) != wantDeleted || trmDeletedRows(tx, store.TopicTableValueIndex) != wantDeleted || tx.VectorsRemoved != wantVectors {
+							t.Fatalf("visible placement=%+v, want %d value rows and %d vectors deleted", tx, wantDeleted, wantVectors)
 						}
-					}
-					if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(other.ValueNumbers[0], model)); !exists {
-						t.Fatal("purge deleted another owner's vector")
-					}
-				})
+						live, found := trmGet(t, s, tpOwnerA, tpKeyOne)
+						if op != "remove" {
+							if found || len(live) != 0 {
+								t.Fatal("deleted Topic still visible")
+							}
+						} else if !found || !reflect.DeepEqual(live, vals[n:]) {
+							t.Fatal("removed values remain visible")
+						}
+						if over {
+							for _, model := range boundary.Models {
+								for _, num := range seeded.ValueNumbers[:n] {
+									present := n
+									if populated == "none" {
+										present = 0
+									}
+									if populated == "some" {
+										present = n / (slices.Index(boundary.Models, model) + 2)
+									}
+									_, exists := tpVector(t, s.DB(), store.TopicVectorKey(num, model))
+									if exists != slices.Contains(seeded.ValueNumbers[:present], num) {
+										t.Fatal("deferred commit changed physical vector presence")
+									}
+								}
+							}
+							beforeCleanup := len(rec.Records())
+							tcuRunKind(t, s, store.TopicCleanupPurge)
+							var purged int64
+							for _, batch := range rec.Records()[beforeCleanup:] {
+								if batch.Committed {
+									purged += batch.VectorsRemoved
+								}
+							}
+							tpAwaiting(t, s, tpOwnerA, 0)
+							tpAwaiting(t, s, tpOwnerB, 0)
+							if purged != int64(count) {
+								t.Fatalf("cleanup reported %d removed vectors, want %d existing vectors", purged, count)
+							}
+						}
+						for _, model := range boundary.Models {
+							for _, num := range seeded.ValueNumbers[:n] {
+								if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(num, model)); exists {
+									t.Fatal("removed value vector survived purge")
+								}
+							}
+							if _, exists := tpVector(t, s.DB(), store.TopicVectorKey(other.ValueNumbers[0], model)); !exists {
+								t.Fatal("purge deleted another owner's vector")
+							}
+						}
+					})
+				}
 			}
 		}
 	}
 }
 
 func TestTopicCurrentModel_PurgeBacklogNeedsSeveralVectorBoundedBatches(t *testing.T) {
-	s, _, _ := tpOpenTimed(t)
-	ctx, model := context.Background(), testkit.UpgradeFakeModelIDAlpha
-	if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
-		t.Fatal(err)
-	}
-	seeded := tpDistinct(t, s, tpOwnerA, tpKeyOne, store.TopicVectorCap+1)
-	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seeded.ValueNumbers, tpVectorOf)); err != nil {
-		t.Fatal(err)
-	}
-	if tx := trmDelete(t, s, tpOwnerA, tpKeyOne).Tx; tx.VectorsRemoved != 0 {
-		t.Fatal("deferred delete removed vectors")
-	}
-	var removed int64
-	batches := 0
-	for _, want := range []int64{store.TopicVectorCap, 1} {
-		_, batch, found := tcuStep(t, s)
-		if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != want || batch.Tx.VectorsRemoved != want {
-			t.Fatalf("purge=%+v, found=%v, want %d vectors", batch, found, want)
-		}
-		removed += batch.Tx.VectorsRemoved
-		batches++
-	}
-	if batches < 2 || removed != int64(len(seeded.ValueNumbers)) || tpVectorCount(t, s.DB()) != 0 {
-		t.Fatal("vector backlog did not drain across batches")
+	boundaries := append([]testkit.TopicListedModelBoundary{{Name: "none listed", Models: []string{testkit.UpgradeFakeModelIDAlpha}, PurgeValues: store.TopicVectorCap}}, testkit.TopicListedModelBoundaries()...)
+	for _, boundary := range boundaries {
+		t.Run(boundary.Name, func(t *testing.T) {
+			s, rec, _ := tpOpenTimed(t)
+			ctx := context.Background()
+			for _, model := range boundary.Models {
+				if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seeded := tpDistinct(t, s, tpOwnerA, tpKeyOne, boundary.PurgeValues+1)
+			for _, model := range boundary.Models {
+				if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seeded.ValueNumbers, tpVectorOf)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tx := trmDelete(t, s, tpOwnerA, tpKeyOne).Tx; tx.VectorsRemoved != 0 {
+				t.Fatal("deferred delete removed vectors")
+			}
+			for _, want := range []int{boundary.PurgeValues, 1} {
+				_, batch, found := tcuStep(t, s)
+				if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != int64(want) || batch.Tx.VectorsRemoved != int64(want*len(boundary.Models)) {
+					t.Fatalf("purge=%+v found=%v, want %d values", batch, found, want)
+				}
+				for _, st := range batch.Tx.Statements {
+					if st.Table == store.TopicTableVectors && st.Kind == store.TopicStmtDelete && st.Form != store.TopicVectorPointDelete {
+						t.Fatalf("nonpoint vector delete: %+v", st)
+					}
+				}
+			}
+			tpAwaiting(t, s, tpOwnerA, 0)
+			if tpVectorCount(t, s.DB()) != 0 {
+				t.Fatal("vector backlog did not drain across batches")
+			}
+			if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -7273,6 +7407,63 @@ func TestTopicKNN_FormsPartitionsAndPending(t *testing.T) {
 	empty := tpKNN(t, s, tpOwnerB, tpKeyTwo, tpVectorOf(0), 1)
 	if len(empty.Hits) != 0 || empty.Statements != 0 {
 		t.Fatalf("empty candidate fallback: %+v", empty)
+	}
+}
+
+// A returning model may still have vectors for live values whose rows no
+// longer record it. Those nearer vectors must never consume the KNN depth.
+func TestTopicKNN_NotedModelExcludesUnrecordedVectors(t *testing.T) {
+	s, rec := tpOpenRecorded(t)
+	ctx := context.Background()
+	a, b, c := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeModelIDGamma
+	if err := s.RecordTopicModelAtNormalStart(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	vals := testkit.TopicStoreBulkValues(len([]string{a, b, c}))
+	seed := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(vals))
+	vectors := func(n int64) []float32 { return tpVectorOf(int64(slices.Index(seed.ValueNumbers, n) + 1)) }
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, a, seed.ValueNumbers[:2], vectors)); err != nil {
+		t.Fatal(err)
+	}
+	near := func(int64) []float32 { return tpVectorOf(0) }
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, a, seed.ValueNumbers[2:], near)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordTopicModelAtNormalStart(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if old := tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, near(0), int64(len(vals))); len(old.Hits) != 0 {
+		t.Fatal("listed old-model vectors ranked")
+	}
+	if err := s.RecordTopicModelAtNormalStart(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	tpAwaiting(t, s, tpOwnerA, 0)
+	before := len(rec.Records())
+	for _, key := range []store.TopicSeedKey{{}, tpKeyOne} {
+		p := tpKNN(t, s, tpOwnerA, key, near(0), int64(len(vals)))
+		if p.Form != store.TopicKNNInSet || len(p.Hits) != 2 || p.NotYetSearchable != 1 {
+			t.Fatalf("noted KNN=%+v", p)
+		}
+		for i, h := range p.Hits {
+			wantScore := -float64(i+1) * math.Sqrt(store.EmbeddingDim)
+			if h.DisplayKey != tpKeyOne.Written || !bytes.Equal(h.Bytes, vals[i]) || h.Position != int64(i) || h.Score != wantScore {
+				t.Fatalf("hit %d=%+v want value position %d score %v", i, h, i, wantScore)
+			}
+		}
+	}
+	if len(rec.Records()) != before {
+		t.Fatal("noted reads wrote state")
+	}
+	if err := s.RecordTopicModelAtNormalStart(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, c, seed.ValueNumbers[:1], vectors)); err != nil {
+		t.Fatal(err)
+	}
+	p := tpKNN(t, s, tpOwnerA, store.TopicSeedKey{}, near(0), 1)
+	if p.Form != store.TopicKNNPartitionOnly || len(p.Hits) != 1 || !bytes.Equal(p.Hits[0].Bytes, vals[0]) || p.Hits[0].Score != -math.Sqrt(store.EmbeddingDim) {
+		t.Fatalf("cleared-note KNN=%+v", p)
 	}
 }
 

@@ -3,10 +3,17 @@ package acceptance
 // Scope: durable model recording at startup, one-shot non-reconciliation,
 // and every Topic operation under a full embedder outage and recovery,
 // or a resident serve that resolved no embedder on first run and restart.
+// Upgrade/resume/flip/cancel keep Topic calls available and rank only the
+// current model, outside message upgrade accounting.
 // The shared process launchers record and validate every Topic transaction.
 
 import (
 	"fmt"
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/upgrade"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -227,6 +234,159 @@ func TestTopicsEmbedding_ServeWithoutResolvedEmbedder(t *testing.T) {
 			tsRequireHits(t, "lexical match without embedder", tsSearch(t, ctx, tg, tsLexical(testkit.TopicSemanticQuery), kvBot(d)), false,
 				[]testkit.TopicSearchHit{{DisplayKey: key, Value: testkit.TopicSemanticQuery}})
 			checkModels()
+		})
+	}
+}
+
+// The two routes share a three-value ranking fixture and one short operation
+// script per surface; no caller or search-mode Cartesian product is needed.
+func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
+	t.Parallel()
+	for _, cancelUpgrade := range []bool{false, true} {
+		name := "resume and flip"
+		if cancelUpgrade {
+			name = "cancel"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+			a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+			ct, err := testkit.NewFakeConceptTable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			testkit.SeedUpgradeCorpus(t, d.StateDir, ct, a, testkit.DefaultUpgradeCorpusItems())
+			setModel := func(model string, seed uint64) {
+				testkit.WithConfigModel(t, d.StateDir, model)
+				d.SetEnv(t, fake.EnvFakeModelID+"="+model, fake.EnvFakeBasisSeed+"="+fmt.Sprintf("0x%016x", seed))
+			}
+			setModel(a, testkit.UpgradeFakeSeedAlpha)
+			d.Start(t)
+			steady := testkit.TopicEmbeddingSnapshot(t, d.StateDir)
+			if steady.Phase != store.TopicPhaseSteady || steady.CurrentModel != a {
+				t.Fatalf("normal A start=%+v", steady)
+			}
+			d.Stop(t)
+			total := testkit.TopicUpgradeMessageCount(t, d.StateDir)
+			testkit.SeedTopicUpgradeRanking(t, d.StateDir, testkit.RosterBotFresh.Poster)
+			gate := filepath.Join(t.TempDir(), "flip.gate")
+			d.SetEnv(t, upgrade.PauseBeforeFlipEnvVar+"="+gate)
+			setModel(b, testkit.UpgradeFakeSeedBeta)
+			d.Start(t)
+			held := testkit.WaitTopicEmbeddingState(t, d.StateDir, "incoming Topic model", func(v store.TopicEmbeddingState) bool {
+				return v.Phase == store.TopicPhaseMessageUpgrade && v.CurrentModel == b
+			})
+			if !slices.Equal(held.ModelList, []string{a}) || held.UpgradeStartNumber == nil || held.PhaseNumber != *held.UpgradeStartNumber {
+				t.Fatalf("upgrade start=%+v", held)
+			}
+			insp := testkit.OpenStateForInspection(t, d.StateDir)
+			testkit.WaitTopicCondition(t, "message corpus parked before flip", func() (bool, string) {
+				row := testkit.ReadUpgradeStateRow(t, insp.DB())
+				return row.InProgress && row.Total == total && row.Done == total, fmt.Sprintf("upgrade=%+v want total=%d", row, total)
+			})
+			wantProgress := availability.UpgradeProgress{InProgress: true, Done: total, Total: total}
+			// A real serve's upgrade probe can time out and omit the block
+			// even after the durable row is ready. Await the probe's answer
+			// before judging the exact message-only progress and reasons.
+			statuses, err := statusUntilProbesAnswer(t, topicStepCtx(t), d.Serve, d.Admin(), func(st availability.Status) string {
+				if st.Upgrade == nil {
+					return "no upgrade block"
+				}
+				return ""
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for surface, st := range statuses {
+				if st.Upgrade == nil || *st.Upgrade != wantProgress || st.Query.Reason != availability.FormatUpgradeReason(wantProgress) || st.Ingest.Reason != availability.FormatUpgradeReason(wantProgress) {
+					t.Fatalf("%s message-only progress=%+v query=%q ingest=%q", surface, st.Upgrade, st.Query.Reason, st.Ingest.Reason)
+				}
+			}
+			// Every operation runs against the same restored logical state on
+			// each surface, so mutable results can be compared exactly.
+			operations := func() {
+				t.Helper()
+				script := testkit.TopicLoggingSuccessScript(testkit.TopicSearchWordA, true)
+				pairs := make([]map[string]testkit.TopicResult, len(script))
+				for _, surface := range pgSurfaces {
+					for i, req := range script {
+						result := d.TopicOn(t, topicStepCtx(t), surface, req, d.Admin())
+						if result.Rejected() {
+							t.Fatalf("%s %s rejected: %s", surface, req.Op, result.ErrorText)
+						}
+						if pairs[i] == nil {
+							pairs[i] = map[string]testkit.TopicResult{}
+						}
+						pairs[i][surface] = result
+					}
+				}
+				for i, pair := range pairs {
+					if err := testkit.CheckTopicEquivalence(pair); err != nil {
+						t.Fatalf("%s: %v", script[i].Op, err)
+					}
+				}
+			}
+			search := func(mode string, want []testkit.TopicSearchHit, notYet int64) testkit.TopicResult {
+				t.Helper()
+				pair, err := testkit.RunTopic(topicStepCtx(t), d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), d.Caller(testkit.RosterBotFresh))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := testkit.CheckTopicEquivalence(pair); err != nil {
+					t.Fatal(err)
+				}
+				result := pair[testkit.StatusSurfaceCLI]
+				tsRequireHits(t, mode, result, false, want)
+				if result.Search == nil || result.Search.NotYetSearchable == nil || *result.Search.NotYetSearchable != notYet {
+					t.Fatalf("%s not yet searchable: %+v want %d", mode, result.Search, notYet)
+				}
+				return result
+			}
+			incoming := []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticMeaning}}
+			oldLexical := testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth}
+			search(core.TopicSearchModeSemantic, incoming, testkit.TopicUpgradeNotYetSearchable)
+			hybrid := search(core.TopicSearchModeHybrid, append(slices.Clone(incoming), oldLexical), testkit.TopicUpgradeNotYetSearchable)
+			// The A-only row has just the lexical leg's first RRF rank.
+			for _, hit := range hybrid.Search.Results {
+				if hit.Value == oldLexical.Value && hit.Score != 1/float64(testkit.TopicSemanticRRF+1) {
+					t.Fatalf("old-model value acquired a semantic rank: %+v", hit)
+				}
+			}
+			operations()
+			testkit.Kill(t, d.Serve)
+			d.Serve = nil
+			if cancelUpgrade {
+				setModel(a, testkit.UpgradeFakeSeedAlpha)
+			}
+			d.Start(t)
+			if cancelUpgrade {
+				got := testkit.TopicEmbeddingSnapshot(t, d.StateDir)
+				if got.Phase != store.TopicPhaseSteady || got.CurrentModel != a || got.StaleVectorModel != a || !slices.Equal(got.ModelList, []string{b}) || !reflect.DeepEqual(got.UpgradeStartNumber, held.UpgradeStartNumber) || got.PhaseNumber != held.PhaseNumber {
+					t.Fatalf("cancel=%+v", got)
+				}
+				search(core.TopicSearchModeSemantic, []testkit.TopicSearchHit{oldLexical}, testkit.TopicUpgradeNotYetSearchable)
+				operations()
+				if after := testkit.TopicEmbeddingSnapshot(t, d.StateDir); after.Phase != store.TopicPhaseSteady || after.PhaseNumber != got.PhaseNumber {
+					t.Fatalf("cancel created a Topic phase: %+v", after)
+				}
+			} else {
+				if got := testkit.TopicEmbeddingSnapshot(t, d.StateDir); !reflect.DeepEqual(got, held) {
+					t.Fatalf("resume changed Topic state: got %+v want %+v", got, held)
+				}
+				if err := os.WriteFile(gate, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				flipped := testkit.WaitTopicEmbeddingState(t, d.StateDir, "Topic phase after message flip", func(v store.TopicEmbeddingState) bool { return v.Phase == store.TopicPhaseReembed })
+				if flipped.CurrentModel != b || flipped.PhaseNumber != *held.UpgradeStartNumber+1 {
+					t.Fatalf("flip=%+v", flipped)
+				}
+				if active, ok := testkit.ReadActiveModelIDFromDB(t, insp); !ok || active != b {
+					t.Fatalf("active after flip=(%q,%v)", active, ok)
+				}
+			}
+			if err := insp.Close(); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }

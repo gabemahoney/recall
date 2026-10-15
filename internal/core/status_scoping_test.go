@@ -1251,3 +1251,124 @@ func TestStatusScoping_TopicsBlockReadFailure(t *testing.T) {
 		})
 	}
 }
+
+// Backlog membership comes from the first outcome strictly before the
+// upgrade start. Vector-table presence cannot change either status surface.
+func TestStatusScoping_TopicsDerivedBacklog(t *testing.T) {
+	for _, phase := range []string{store.TopicPhaseSteady, store.TopicPhaseMessageUpgrade, store.TopicPhaseReembed} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := context.Background()
+			secrets := topicSecretsTI(t)
+			fx := loadTopicFixtureTI(t, secrets, false)
+			s := fx.h.Store
+			testkit.RecordTopicTx(t, s)
+			a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+			if err := s.RecordTopicModelAtNormalStart(ctx, a); err != nil {
+				t.Fatal(err)
+			}
+			if phase == store.TopicPhaseSteady {
+				if err := s.RecordTopicModelAtNormalStart(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state, err := s.ReadTopicEmbeddingState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := state.PhaseNumber
+			if state.UpgradeStartNumber != nil {
+				start = *state.UpgradeStartNumber
+			}
+			before, at, after := max(0, start-1), start, start+1
+			rows := []struct {
+				name       string
+				outcome    *int64
+				model      string
+				unrecorded bool
+				owner      testkit.CallerRosterEntry
+			}{
+				{"old outcome before", &before, a, false, testkit.RosterBotFresh},
+				{"old outcome at boundary", &at, a, false, testkit.RosterBotFresh},
+				{"old outcome after", &after, a, false, testkit.RosterBotFresh},
+				{"no outcome", nil, "", false, testkit.RosterBotFresh},
+				{"new work without outcome", nil, "", false, testkit.RosterBotFresh},
+				{"incoming recorded", &before, b, false, testkit.RosterBotFresh},
+				{"incoming unrecorded", &before, a, true, testkit.RosterGrantStale},
+			}
+			vals := testkit.TopicStoreBulkValues(len(rows))
+			type expected struct{ notYet, pending int64 }
+			wants := map[string]expected{}
+			var backlogNumber int64
+			for i, row := range rows {
+				owner := row.owner.TopicExpectation(testkit.TopicStateEnforced).Owner
+				seed, err := s.TestOnlySeedTopicValues(ctx, store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[0]}, Values: []store.TopicSeedValue{{Bytes: vals[i]}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				in := store.TopicVectorSeed{Owner: owner, Model: row.model, ValueNumbers: seed.ValueNumbers, FirstOutcomePhase: row.outcome, Vector: func(n int64) []float32 { return testkit.TopicStoreVector(int(n)) }}
+				if row.model != "" {
+					if _, err := s.TestOnlySeedTopicVectors(ctx, in); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if row.unrecorded {
+					in.Model = b
+					if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, in); err != nil {
+						t.Fatal(err)
+					}
+				}
+				w := wants[owner]
+				if row.model != b {
+					w.notYet++
+					if phase == store.TopicPhaseSteady || row.outcome == nil || *row.outcome >= start {
+						w.pending++
+					}
+				}
+				wants[owner] = w
+				if i == 0 {
+					backlogNumber = seed.ValueNumbers[0]
+				}
+			}
+			if phase == store.TopicPhaseReembed {
+				if ok, err := s.StartTopicReembedPhase(ctx, b); err != nil || !ok {
+					t.Fatalf("start phase %v %v", ok, err)
+				}
+			}
+			check := func() {
+				t.Helper()
+				var pending int64
+				for _, entry := range []testkit.CallerRosterEntry{testkit.RosterBotFresh, testkit.RosterGrantStale} {
+					owner := entry.TopicExpectation(testkit.TopicStateEnforced).Owner
+					w := wants[owner]
+					pending += w.pending
+					_, d := fx.stateTI(t, testkit.TopicStateEnforced, entry, nil)
+					got := core.Status(ctx, topicsProviderSS(), d.StatusAudience(ctx, s, secrets.declareCV(entry)))
+					if got.Topics == nil || got.Topics.Owner == nil || got.Topics.Owner.NotYetSearchable != w.notYet || got.Topics.Owner.AwaitingReembed != 0 {
+						t.Fatalf("%s status=%+v want not yet %d", entry.Name, got.Topics, w.notYet)
+					}
+				}
+				_, d := fx.stateTI(t, testkit.TopicStateEnforced, testkit.RosterAdmin, nil)
+				got := core.Status(ctx, topicsProviderSS(), d.StatusAudience(ctx, s, secrets.declareCV(testkit.RosterAdmin)))
+				if got.Topics == nil || got.Topics.Admin == nil || got.Topics.Admin.Pending != pending || got.Topics.Admin.Failed != 0 {
+					t.Fatalf("admin=%+v want sum pending %d", got.Topics, pending)
+				}
+			}
+			check()
+			owner := testkit.RosterBotFresh.TopicExpectation(testkit.TopicStateEnforced).Owner
+			if _, err := s.TestOnlySeedTopicVectors(ctx, store.TopicVectorSeed{Owner: owner, Model: b, ValueNumbers: []int64{backlogNumber}, Vector: func(n int64) []float32 { return testkit.TopicStoreVector(int(n)) }}); err != nil {
+				t.Fatal(err)
+			}
+			w := wants[owner]
+			w.notYet--
+			if phase == store.TopicPhaseSteady {
+				w.pending--
+			}
+			wants[owner] = w
+			check()
+		})
+	}
+}

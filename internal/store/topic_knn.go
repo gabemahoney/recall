@@ -3,11 +3,14 @@ package store
 // Topic KNN construction lives only here. Each KNN names the resolved
 // owner's and current model's partitions, and reads every chunk of that
 // partition. Cross-Topic reads start partition-only while awaiting_purge is
-// zero and requested depth is at most 4,096; all other reads use a candidate
-// IN-set. Boundary lookahead and tie expansion can make the effective read
+// zero, the stale-vector note is clear and requested depth is at most 4,096;
+// all other reads, including every within-Topic read, use a candidate IN-set.
+// Boundary lookahead and tie expansion can make the effective read
 // deeper than 4,096, switching continuation to IN-set. This includes an untied
 // cut at requested depth 4,096 when more candidates remain. The count makes
-// partition-only safe from vectors of removed values.
+// partition-only safe from vectors of removed values; the note protects
+// against stale vectors of a model that became current again. Both are read
+// in the candidates' and KNN statements' snapshot.
 // sqlite-vec v0.1.6 requires IN keys to exist in topic_vectors_rowids, so
 // that restriction is in the same statement. Deep reads page the remaining
 // candidate keys in one snapshot. Boundary ties are expanded before applying
@@ -125,7 +128,7 @@ func readTopicKNNOn(ctx context.Context, tx rowQueryer, q TopicKNNQuery, words [
 		page.Found = true
 	}
 	page.Form = TopicKNNInSet
-	if q.AllTopics && rec.AwaitingPurge == 0 && q.Depth <= vec0MaxK {
+	if q.AllTopics && rec.AwaitingPurge == 0 && state.StaleVectorModel == "" && q.Depth <= vec0MaxK {
 		page.Form = TopicKNNPartitionOnly
 	}
 	rows, err := tx.QueryContext(ctx, topicKNNCandidatesSQL, rec.OwnerID, q.AllTopics, topicID)

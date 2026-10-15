@@ -21,8 +21,8 @@ database under the new model. `recall` handles this automatically on startup:
 it compares the `model_config.yaml` against the recorded active model in the
 database and enters upgrade mode when they differ.
 
-During the upgrade window, both the query path and the ingest path are
-`not_operational`. All queries and ingest calls are refused with the reason
+During the upgrade window, both the message query path and the ingest path are
+`not_operational`. Message queries and ingest calls are refused with the reason
 `upgrade in progress: re-embedded X of Y`, or the bare
 `upgrade in progress` for callers the counts are withheld from (see
 [Upgrade counts are admin-only](#upgrade-counts-are-admin-only)), and
@@ -103,8 +103,10 @@ the embedder must report the new hub ID.
 While the upgrade is running:
 
 - Both paths report `not_operational`.
-- **Queries** on both surfaces (CLI, MCP) are refused with the
+- **Message queries** on both surfaces (CLI, MCP) are refused with the
   reason: `upgrade in progress: re-embedded X of Y`
+- **Topic calls** keep answering on both surfaces, including a standalone CLI
+  process, as described in [Topics during a model upgrade](#topics-during-a-model-upgrade).
 - **Ingest calls** (annotate) on both surfaces are refused with the same
   reason string.
 - **Status** always answers regardless of path state. Monitor via the CLI:
@@ -189,8 +191,8 @@ When the upgrade completes:
   re-delivery is idempotent, so that is harmless.
 - Chunking and embedding that waited through the window resume under the
   new model. No restart is needed.
-- Old-model vectors are deleted from the database. If that deletion fails,
-  the upgrade still completes and serve keeps running on the new model. It
+- Old-model message vectors are deleted from the database. If that deletion
+  fails, the upgrade still completes and serve keeps running on the new model. It
   logs this line before the `upgrade complete` line:
   ```
   recall serve: upgrade engine: delete superseded-model vectors (model="<old>"): <error>; the upgrade is complete and the leftover vectors are never queried; the next start on model "<new>" deletes them
@@ -200,6 +202,27 @@ When the upgrade completes:
   [rollback to the old model](#after-the-upgrade-completed) re-embeds over
   them instead, and an upgrade to a third model deletes them when it starts.
 - After this point, no query can be satisfied by an old-model vector.
+
+### Topics during a model upgrade
+
+All Topic calls keep answering throughout the message upgrade, on CLI and
+MCP, including standalone `recall topic` commands while serve runs the
+upgrade. They carry no upgrade reason and follow their own
+[availability checks](#topic-availability).
+
+From the upgrade's start, semantic and hybrid Topic search use the new model
+on both surfaces. A value without a recorded vector of that model is counted
+in `not_yet_searchable` and has no semantic rank; hybrid can still return its
+lexical match. Lexical search and every other Topic call remain available.
+The [Topic status block](../reference/surfaces.md#topic-block) reports Topic
+figures separately: the `upgrade` line and JSON block, its done and total
+counts, and the upgrade reason count messages and their chunks only. Message
+upgrade completion does not wait for Topic work.
+
+An existing value needs a vector recorded under the new model before it is
+semantically searchable again. There is no automatic Topic value embedding
+worker, including after the message upgrade completes; completion alone does
+not make those values searchable.
 
 ### Step 4 — Run release validation
 
@@ -233,7 +256,8 @@ If `recall serve` is stopped mid-upgrade and started again with
   line counts only the re-embedded items and chunks that still exist, so `D`
   can be lower than `N` when messages were deleted in the meantime.
   `recall status` shows the engine's count from then on.
-- The service stays offline (`not_operational`) until the upgrade completes.
+- The message paths stay `not_operational` until the upgrade completes;
+  [Topic calls keep answering](#topics-during-a-model-upgrade).
 
 This holds across any number of restarts. The operator does not need to take
 any additional action; just restart `recall serve`. To abandon the upgrade
@@ -309,6 +333,9 @@ The cancellation:
 Then run the [post-provisioning check](setup.md#post-provisioning-check): the
 embedder must report the old hub ID.
 
+Topic search uses the old model again from that restart; values without a
+recorded vector of it count as not yet searchable.
+
 ### During the upgrade: switch to a different model
 
 To move to a third model, neither the active model nor the upgrade's target,
@@ -335,15 +362,21 @@ wrote are still deleted, with the same `deleted vectors` line. Everything under
 [Completion](#completion) applies, then
 [Step 4](#step-4--run-release-validation).
 
+Topic search uses the newly chosen model from that restart, with the
+[same not-yet-searchable rule](#topics-during-a-model-upgrade).
+
 ### After the upgrade completed
 
 Once the upgrade has completed, the new model is the active model and the old
-model's vectors are deleted (or, if that deletion failed, left in place and
-never queried; see [Completion](#completion)). Rolling back is then another
+model's message vectors are deleted (or, if that deletion failed, left in place
+and never queried; see [Completion](#completion)). Rolling back is then another
 upgrade, from the new model back to the old one: follow this runbook from
 [Preconditions](#preconditions) with the old model's hub ID. Serve logs
 `upgrade required (old="<new>", new="<old>")` and re-embeds the whole corpus
 under the old model, with the same downtime as the first upgrade.
+
+[Topics during a model upgrade](#topics-during-a-model-upgrade) applies to
+every upgrade, including one back to an earlier model.
 
 ---
 
