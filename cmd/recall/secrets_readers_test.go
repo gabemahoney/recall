@@ -228,6 +228,8 @@ func topicAliasRowsSR() []invocationSR {
 		{"topic alias-add json", append(slices.Clone(add), testkit.TopicJSONFlag)},
 		{"topic alias-remove", remove},
 		{"topic alias-remove json", append(slices.Clone(remove), testkit.TopicJSONFlag)},
+		{"topic merge", append(testkit.TopicCommand(testkit.TopicOpMerge), key, alias)},
+		{"topic merge json", append(testkit.TopicCommand(testkit.TopicOpMerge), key, alias, testkit.TopicJSONFlag)},
 	}
 }
 

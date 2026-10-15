@@ -123,6 +123,9 @@ type enforcementDeps struct {
 	topicAliasAdd           TopicAliasAddFunc
 	topicAliasRemoveReqs    []core.TopicAliasRemoveRequest
 	topicAliasRemove        TopicAliasRemoveFunc
+	topicMerge              TopicMergeFunc
+	topicMergeCalls         int
+	topicMergeReqs          []core.TopicMergeRequest
 	topicGetReqs            []core.TopicGetRequest
 	topicGet                TopicGetFunc
 	topicListReqs           []core.TopicListRequest
@@ -160,7 +163,7 @@ func (d *enforcementDeps) coreCalls() int {
 	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
 		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls + d.topicAddCalls +
 		d.topicRemoveCalls + d.topicDeleteCalls + d.topicGetCalls + d.topicListCalls + d.topicOwnersCalls +
-		d.topicSearchCalls + d.topicAliasAddCalls + d.topicAliasRemoveCalls
+		d.topicSearchCalls + d.topicAliasAddCalls + d.topicAliasRemoveCalls + d.topicMergeCalls
 }
 
 // describeCoreCalls names every closure counter, for failure messages.
@@ -313,6 +316,14 @@ func (d *enforcementDeps) baseDeps() Deps {
 				return d.topicAliasRemove(ctx, req)
 			}
 			return core.TopicAliasRemoveResult{}, nil
+		},
+		TopicMerge: func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error) {
+			d.topicMergeCalls++
+			d.topicMergeReqs = append(d.topicMergeReqs, req)
+			if d.topicMerge != nil {
+				return d.topicMerge(ctx, req)
+			}
+			return core.TopicMergeResult{}, nil
 		},
 	}
 }

@@ -1195,3 +1195,46 @@ var AllTopicFixtureLiterals = []string{
 	TopicAliasWordCapybara,
 	TopicAliasValue,
 }
+
+// TopicMergeBound is CE-18's pair of independently legal Topics.
+type TopicMergeBound struct {
+	IntoKeys, FromKeys []string
+	Value              []byte
+	Size               int64
+}
+
+// TopicMergeBoundScenario computes the accepted boundary or refused variant
+// from the key bytes, separators, largest value and the shared overhead.
+func TopicMergeBoundScenario(accepted bool) TopicMergeBound {
+	const keyCount = 8
+	intoTotal, fromTotal := 2000, 1900
+	if accepted {
+		fromTotal = 1825
+	}
+	keys := func(prefix string, total int) []string {
+		out := make([]string, keyCount)
+		for i := range out {
+			n := total / keyCount
+			if i < total%keyCount {
+				n++
+			}
+			head := prefix + strconv.Itoa(i)
+			out[i] = head + strings.Repeat("x", n-len(head))
+		}
+		return out
+	}
+	sc := TopicMergeBound{IntoKeys: keys("Merge Destination ", intoTotal), FromKeys: keys("Merge Source ", fromTotal), Value: TopicAddValueOfSize(0, int(TopicsConfigDefaults().MaxValueBytes))}
+	for _, k := range append(append([]string{}, sc.IntoKeys...), sc.FromKeys...) {
+		sc.Size += int64(len(k))
+	}
+	sc.Size += int64(len(sc.IntoKeys)+len(sc.FromKeys)-1) + int64(len(sc.Value)) + core.TopicEmbeddingOverhead
+	return sc
+}
+
+func init() {
+	for _, accepted := range []bool{false, true} {
+		sc := TopicMergeBoundScenario(accepted)
+		AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, sc.IntoKeys...)
+		AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, sc.FromKeys...)
+	}
+}

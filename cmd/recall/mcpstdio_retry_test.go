@@ -47,7 +47,7 @@ func retryTopicWriteTools() []string {
 	var names []string
 	for _, op := range testkit.TopicOperations {
 		switch op.Op {
-		case testkit.TopicOpAdd, testkit.TopicOpRemove, testkit.TopicOpDelete, testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove:
+		case testkit.TopicOpAdd, testkit.TopicOpRemove, testkit.TopicOpDelete, testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove, testkit.TopicOpMerge:
 			names = append(names, op.Tool)
 		}
 	}
@@ -190,8 +190,8 @@ func attachedUpstream(t *testing.T, d *dyingUpstream) (*upstream, context.Contex
 // reaches it exactly once and the caller gets the unavailable tool error; the
 // dropped session is replaced for the next call.
 func TestMCPStdio_TopicWriteNotRetriedAfterUpstreamDies(t *testing.T) {
-	if got := len(retryTopicWriteTools()); got != 5 {
-		t.Fatalf("test-setup: %d Topic write tools in testkit's table, want 5", got)
+	if got := len(retryTopicWriteTools()); got != 6 {
+		t.Fatalf("test-setup: %d Topic write tools in testkit's table, want 6", got)
 	}
 	for _, tool := range retryTopicWriteTools() {
 		t.Run(tool, func(t *testing.T) {

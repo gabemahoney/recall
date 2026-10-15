@@ -546,3 +546,29 @@ func TestServeTopicClosure_RemoveDelete(t *testing.T) {
 		}
 	})
 }
+
+func TestServeTopicClosure_Merge(t *testing.T) {
+	rig := newTopicClosureRigSeed(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+	defer cancel()
+	req := testkit.CoreTopicMergeRequest(core.CallerDeclaration{}, testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+	rig.fault.SetDown(true)
+	if _, err := rig.deps.TopicMerge(ctx, req); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+		t.Fatalf("database before identity: %v", err)
+	}
+	rig.fault.SetDown(false)
+	if _, err := rig.deps.TopicMerge(ctx, req); !errors.Is(err, core.ErrTopicCallerIdentityRequired) {
+		t.Fatalf("identity with readable database: %v", err)
+	}
+	req.Caller = core.DeclareCaller(rig.admin.Reveal())
+	req.Owner = testkit.TopicUsageBotOne.Owner
+	req.OwnerSupplied = true
+	testkit.SeedUpgradeState(t, rig.store.DB(), 1, 3)
+	if got, err := rig.deps.TopicMerge(ctx, req); err != nil || got.Outcome != core.TopicOutcomeNotFound {
+		t.Fatalf("merge while upgrading: %+v, %v", got, err)
+	}
+	rig.fault.SetDown(true)
+	if _, err := rig.deps.TopicMerge(ctx, req); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
+		t.Fatalf("probe must be read on each merge: %v", err)
+	}
+}

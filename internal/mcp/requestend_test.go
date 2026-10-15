@@ -164,6 +164,10 @@ func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 		gs.gates[req.Key].run(ctx)
 		return core.TopicAliasRemoveResult{}, nil
 	}
+	deps.TopicMerge = func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error) {
+		gs.gates[req.IntoKey].run(ctx)
+		return core.TopicMergeResult{}, nil
+	}
 	deps.TopicUsage = func(ctx context.Context, _ core.TopicRequest) (core.TopicUsageResult, error) {
 		gs.gates["usage"].run(ctx)
 		return core.TopicUsageResult{}, nil
@@ -290,6 +294,7 @@ func TestRequestEnd_DroppedTopicWriteCancelsItsContext(t *testing.T) {
 		{topicDeleteToolName, `{"key":"k"}`},
 		{topicAliasAddToolName, `{"key":"k","aliases":["a"]}`},
 		{topicAliasRemoveToolName, `{"key":"k","aliases":["a"]}`},
+		{topicMergeToolName, `{"into_key":"k","from_key":"f"}`},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			gs := startGatedHTTP(t, "k")
@@ -437,6 +442,7 @@ func TestRequestEnd_IsTopicWriteTool(t *testing.T) {
 		topicDeleteToolName:      true,
 		topicAliasAddToolName:    true,
 		topicAliasRemoveToolName: true,
+		topicMergeToolName:       true,
 		topicUsageToolName:       false,
 		topicGetToolName:         false,
 		topicListToolName:        false,

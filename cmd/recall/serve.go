@@ -1016,6 +1016,16 @@ func buildTopicAliasRemoveClosure(rt *serve.Runtime) mcp.TopicAliasRemoveFunc {
 	}
 }
 
+// buildTopicMergeClosure passes the request context through to core so a
+// cancelled call, ended session or dropped HTTP request abandons its stage.
+// Like the other Topic closures, it attaches only Topic configuration,
+// deployment and the database probe, with no message or embedding gate.
+func buildTopicMergeClosure(rt *serve.Runtime) mcp.TopicMergeFunc {
+	return func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error) {
+		return core.TopicMerge(ctx, rt.Store, req, topicReadOptions(rt)...)
+	}
+}
+
 func buildTopicDeleteClosure(rt *serve.Runtime) mcp.TopicDeleteFunc {
 	return func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
 		return core.TopicDelete(ctx, rt.Store, req, topicReadOptions(rt)...)
@@ -1095,6 +1105,7 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		TopicSearch:         buildTopicSearchClosure(rt),
 		TopicAliasAdd:       buildTopicAliasAddClosure(rt),
 		TopicAliasRemove:    buildTopicAliasRemoveClosure(rt),
+		TopicMerge:          buildTopicMergeClosure(rt),
 		RecordRejection:     recordRejection,
 		Diagnostics:         diag,
 	}

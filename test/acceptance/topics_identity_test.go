@@ -914,6 +914,7 @@ func checkTopicAddRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRost
 	}
 	checkTopicRemoveDeleteRosterEntry(t, tg, e, state)
 	checkTopicAliasRosterEntry(t, tg, e, state)
+	checkTopicMergeRosterEntry(t, tg, e, state)
 }
 
 // runTopicAddRoster runs every entry against tg in state, one at a time.
@@ -1034,6 +1035,7 @@ func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 							{"alias-remove", func(s string) testkit.TopicRequest {
 								return testkit.TopicAliasReq(testkit.TopicOpAliasRemove, keys[s], aliases[s])
 							}},
+							{"merge", func(s string) testkit.TopicRequest { return testkit.TopicMergeReq(keys[s], keys[s]) }},
 							{"remove", func(s string) testkit.TopicRequest { return topicRemoveReq(keys[s], values[0]) }},
 							{"delete", func(s string) testkit.TopicRequest { return topicDeleteReq(keys[s]) }},
 						}
@@ -1694,4 +1696,57 @@ func TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing(t *testing.T) {
 			t.Errorf("%s: bot A's get of bot B's alias: rejected %v (%q), get %+v; want found false", surface, r.Rejected(), r.ErrorText, r.Get)
 		}
 	}
+}
+
+// checkTopicMergeRosterEntry keeps merge in every caller/deployment roster.
+func checkTopicMergeRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
+	t.Helper()
+	ctx := topicStepCtx(t)
+	c := tg.caller(e)
+	want := e.TopicExpectation(state)
+	keys := testkit.TopicAddKeys(2)
+	req := testkit.TopicMergeReq(keys[0], keys[1])
+	switch want.Outcome {
+	case testkit.TopicRefused:
+		for _, r := range []testkit.TopicRequest{req, {Op: testkit.TopicOpMerge}, topicNaming(req, testkit.TopicOwnerArg(testkit.TopicUsageBotTwo.Owner))} {
+			tg.refusal(t, ctx, r, c, want.Refusal)
+		}
+	case testkit.TopicOwner:
+		for _, o := range []string{want.Owner, testkit.TopicUsageBotTwo.Owner, ""} {
+			tg.refusal(t, ctx, topicNaming(req, testkit.TopicOwnerArg(o)), c, core.RefusalAdminCallerRequired)
+		}
+		for _, r := range tg.run(t, ctx, req, c) {
+			requireCanonical(t, "unknown merge", r, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth})
+		}
+	case testkit.TopicAdmin:
+		tg.refusal(t, ctx, req, c, core.TopicTextOwnerRequired)
+		tg.refusal(t, ctx, topicNaming(req, testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)), c, core.TopicTextOwnerMalformed)
+	}
+}
+
+func TestTopicIdentity_MergeCannotReachAnotherOwner(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	ctx := topicStepCtx(t)
+	keys := testkit.TopicAddKeys(2)
+	a, b := kvBot(d), testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+	for _, k := range keys {
+		r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(k, testkit.TopicAddValueFirst), b)
+		if r.Rejected() {
+			t.Fatal("seed bot B")
+		}
+	}
+	own := topicAddKey(t)
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(own, testkit.TopicAddValueSecond))
+	before := bulkSnapshot(t, ctx, d, b, keys...)
+	for _, tc := range []struct{ into, from, missing string }{{own, keys[0], core.TopicMissingFromKey}, {keys[0], own, core.TopicMissingIntoKey}, {keys[0], keys[1], core.TopicMissingBoth}} {
+		results := d.Topic(t, ctx, testkit.TopicMergeReq(tc.into, tc.from), a)
+		if err := testkit.CheckTopicEquivalence(results); err != nil {
+			t.Error(err)
+		}
+		for _, r := range results {
+			requireCanonical(t, "owner isolated merge", r, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: tc.missing})
+		}
+	}
+	requireSnapshot(t, "bot B unchanged", bulkSnapshot(t, ctx, d, b, keys...), before)
 }

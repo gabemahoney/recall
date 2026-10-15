@@ -362,7 +362,7 @@ constant, never retyped. Examples use placeholders only.
 ## 7. The CLI binding
 
 `recall topic` is a command group with the subcommands `add`, `remove`,
-`delete`, `get`, `search`, `list`, `usage`, `alias-add`, `alias-remove` and
+`delete`, `get`, `search`, `list`, `usage`, `alias-add`, `alias-remove`, `merge` and
 `owners`, in that order (the unknown-subcommand text's). The binding
 (`cmd/recall/topic.go`)
 parses, calls core's state-directory forms and renders. It checks no
@@ -547,7 +547,9 @@ involved, and the problem class: an unknown flag (with the hint that a
 value beginning with `-` goes after `--`), a flag that needs a value, an
 invalid flag value, and unparsable flags. A command's positional maximum
 (zero for `usage`, `list` and `owners`; one for `get`, `delete` and `search`;
-`add` and `remove` take any number) gives `<command>: too many arguments`. A stray name
+two for `merge`; `add`, `remove` and both alias commands take any number)
+gives `<command>: too many arguments`. Missing merge arguments reach core with
+their presence flags unset. A stray name
 under the group gives `topic: unknown subcommand (want one of: <names>)`,
 which lists the subcommands the group has, in the documented operation
 order, and never the name given, whether the parse otherwise succeeded or
@@ -562,6 +564,9 @@ delete the lines `found: yes|no` and `values removed: <n>`, or a read's
 table (above), or with
 `--json` `core.EncodeTopicResult`'s bytes plus one newline, the text the
 matching MCP tool returns.
+Merge uses `renderTopicMergeTable` for the outcome, optional missing parameter
+and three counts, or the same JSON renderer; its caller contract is in
+[surfaces.md](../reference/surfaces.md#recall-topic-merge).
 
 ### Rejection records
 
@@ -578,7 +583,7 @@ the one for an add, `recall_topic_remove` and `recall_topic_delete` the ones
 for the two removing writes, and `recall_topic_get`, `recall_topic_search`,
 `recall_topic_list` and `recall_topic_owners` the ones for the four paged
 reads. `recall_topic_alias_add` and `recall_topic_alias_remove` bind the two
-key-changing writes. The binding
+key-changing writes; `recall_topic_merge` binds merge. The binding
 (`internal/mcp/topics.go`) decodes arguments, checks their shape, takes
 the caller from the request header, calls the closure and renders. Like
 the CLI binding it checks no identity, emptiness or well-formedness:
@@ -589,8 +594,8 @@ every rule from tier 2 down is core's.
 The tool is registered through the canonical tool list (`toolNames`), the
 one source of `tools/list` for serve and the `recall mcp-stdio` bridge, and
 is appended after the message and poster tools, in operation order (usage,
-add, remove, delete, get, list, owners, search, alias add, alias remove), which
-makes eighteen tools in all. Its description is
+add, remove, delete, get, list, owners, search, alias add, alias remove, merge), which
+makes nineteen tools in all. Its description is
 core's usage description (§6), byte for byte, and its input schema is
 hand-written: an object with `additionalProperties: false` and the string
 properties `owner` and `intent`, types only (no required, enum, length or
@@ -612,8 +617,15 @@ every string argument. Each description is core's, byte for byte (the `Topic*Des
 helpers), the one the CLI's long help shows. The closures
 (`Deps.TopicUsage`, `Deps.TopicAdd`, `Deps.TopicRemove`, `Deps.TopicDelete`,
 `Deps.TopicGet`, `Deps.TopicSearch`, `Deps.TopicList`, `Deps.TopicOwners`,
-`Deps.TopicAliasAdd`, `Deps.TopicAliasRemove`) are required like every other closure,
+`Deps.TopicAliasAdd`, `Deps.TopicAliasRemove`, `Deps.TopicMerge`) are required like every other closure,
 so an assembler that omits one fails at construction. The handler runs behind the same panic guard as every tool.
+
+`recall_topic_merge` uses `topicMergeInputSchema`: `into_key`, `from_key`,
+`owner` and `intent`, all strings, in documented order and types only. Its
+description is `core.TopicMergeDescription()`, shared unchanged with the CLI.
+Serve's `buildTopicMergeClosure` calls the store form with `topicReadOptions`,
+including the deployment, config and database probe; it passes the request
+context through and adds no message availability, ingest or embedder gate.
 
 A call runs in this order: the schema check, the raw decode, the caller
 from the request header (never an argument, as for every tool), the
@@ -701,10 +713,10 @@ dropped POST would not cancel it, and serve has no event store to resume a
 result written to a request that has ended. For the Topic write tools
 (`topicWriteToolNames` in `internal/mcp/requestend.go`, today
 `recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`,
-`recall_topic_alias_add` and `recall_topic_alias_remove`) serve therefore ties
+`recall_topic_alias_add`, `recall_topic_alias_remove` and `recall_topic_merge`) serve therefore ties
 the call's context to the POST's own: the moment the request ends before the
 result is written, the call is
-cancelled and a staged write (an add, remove or alias add) abandons its stage
+cancelled and a staged write (an add, remove, alias add or merge) abandons its stage
 and releases its lease (§9). Delete and alias remove are one transaction and
 hold no lease; they are in the same set, so their contexts are tied the same
 way, but there is no stage to abandon.
@@ -1386,6 +1398,38 @@ or disconnected calls and lease release. Alias rows also join the CLI and MCP
 rejection tests, tool-list and dependency checks, panic recovery and Topic
 write request-end and bridge-retry tables.
 
+Merge joins the same shared tables, including lowered caps, owner isolation,
+admin targeting, cursor chains, raw-byte parity and message-search invariance.
+Its surface-specific coverage is:
+
+- **[`cmd/recall/topic_merge_test.go`](../../cmd/recall/topic_merge_test.go)**:
+  positional presence and the two-argument maximum, flag binding, fixed parse
+  texts, table and exact JSON rendering, and shared help.
+- **[`internal/mcp/topics_merge_test.go`](../../internal/mcp/topics_merge_test.go)**:
+  the types-only schema, shared description, unrepaired string bytes, presence
+  flags, bare errors, exact result encoding and required dependency. Merge also
+  joins the registration, rejection, panic, request-end and bridge no-retry
+  tables, with serve's closure checked against the database probe alone.
+- **[`test/acceptance/topics_aliases_merge_test.go`](../../test/acceptance/topics_aliases_merge_test.go)**:
+  the merge demo, former-source keys, both arguments addressing aliases,
+  unchanged snapshots for no-op outcomes, and concurrent merge versus each
+  mutation family. The concurrency oracle compares results and state with both
+  serial orders, then checks usage against storage and absence of orphan rows
+  through `testkit.CheckTopicConsistency`.
+- **[`test/acceptance/topics_caps_test.go`](../../test/acceptance/topics_caps_test.go)**:
+  the shared `TopicMergeBoundScenario`'s refused and accepted boundaries, each
+  lowered cap, and immediate capacity release.
+- **[`test/acceptance/topics_bulk_test.go`](../../test/acceptance/topics_bulk_test.go)**:
+  source-count threshold and read-bound routes, held and killed stages, waiting
+  writes, and a later CLI-only merge completing an earlier move. Held-clean-up
+  reads (whole get chains, list, usage, status and lexical match sets) are
+  compared with the same reads after clean-up; results are final on return.
+- **[`testkit/topicrunner.go`](../../testkit/topicrunner.go)**:
+  `TopicOpMerge`, `IntoKey` and `FromKey`, and the decoded `Merge` result;
+  [`testkit/topics_fixture.go`](../../testkit/topics_fixture.go) and
+  [`testkit/topic_merge_fixture.go`](../../testkit/topic_merge_fixture.go)
+  hold the shared bound scenario, seeds, lowered caps, demo keys and raw cases.
+
 - **`cmd/recall/topic_alias_test.go`**: both bindings' input forms and
   splitting, streaming past the per-call limit, unreadable-file order, parse
   texts, table and JSON rendering, shared help and the command inventory.
@@ -1545,8 +1589,8 @@ write request-end and bridge-retry tables.
   accumulator in order, bare rendering with the structured content built from
   core's bytes, a Deps without either closure refused at construction, the
   caller taken from the header and never an argument, and raw bytes surviving
-  the HTTP path. The Topic write set (add, remove, delete, alias add and alias
-  remove: cancelled when the request ends, never retried by the bridge) is
+  the HTTP path. The Topic write set (add, remove, delete, alias add, alias
+  remove and merge: cancelled when the request ends, never retried by the bridge) is
   held by `requestend_test.go`
   and `cmd/recall/mcpstdio_retry_test.go`.
 - **`internal/mcp/topics_read_test.go`**: `recall_topic_get`, `_list` and
@@ -1566,7 +1610,7 @@ write request-end and bridge-retry tables.
   and `cmd/recall/mcpstdio_retry_test.go` hold that search is not a Topic write
   tool (not cancelled at request end, retried by the bridge).
 - **`cmd/recall/serve_topic_closure_test.go`**: serve's closures, the remove,
-  delete and four read closures included, over a real store with only the database probe
+  delete, merge and four read closures included, over a real store with only the database probe
   bound, and the stdio bridge's tool list in
   `cmd/recall/mcpstdio_protocol_test.go`.
 - **`test/acceptance/topics_identity_test.go`**: the caller roster on the
@@ -1589,7 +1633,7 @@ write request-end and bridge-retry tables.
   flag-before-positionals order); the remove and delete rows (refusals at
   tiers 3 to 5 with one text on both surfaces, nothing changed, and the raw key
   and value bytes of MCP matching the CLI over Streamable HTTP and the bridge);
-  the eighteen-tool list; and the read rows (get found, missing and a
+  the nineteen-tool list; and the read rows (get found, missing and a
   middle page, search, list, owners, each with an `intent`, and an unreadable
   database).
 - **`test/acceptance/topics_search_test.go`**: search over the real binaries
@@ -2540,8 +2584,8 @@ an owner with none, as any staged write's does (§9).
 Merge joins two different live Topics of one owner in one visible commit.
 The core forms are `TopicMerge` and `TopicMergeStateDir`
 (`internal/core/topics_merge.go`); store resolution, the commit and physical
-completion are in `internal/store/topic_merge.go`. These forms have no CLI or
-MCP binding. A merge outside the single-transaction limits runs through the
+completion are in `internal/store/topic_merge.go`. The CLI and MCP bindings
+(§7, §8) call these core forms. A merge outside the single-transaction limits runs through the
 shared staged-write flow (§9, The staged merge), with identical visible results.
 
 ### Positions, collapse and keys

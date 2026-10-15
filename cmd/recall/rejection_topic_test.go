@@ -41,7 +41,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -235,6 +237,7 @@ func TestRejectionTopic_Tier1RowsAreKeepRuled(t *testing.T) {
 			}},
 	}
 	cases = append(cases, aliasTier1CasesTT(a, b, c)...)
+	cases = append(cases, mergeTier1CasesTT(a, b, c)...)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
@@ -622,5 +625,100 @@ func TestRejectionTopic_AliasLaterErrorsWriteNoRow(t *testing.T) {
 				t.Errorf("%d rows, want none: %+v", len(rows), rows)
 			}
 		})
+	}
+}
+
+// mergeTier1CasesTT exercises the two positional keys and the defined flags.
+func mergeTier1CasesTT(a, b, c string) []tier1CaseTT {
+	op := testkit.TopicCommand(testkit.TopicOpMerge)
+	ph := core.CallerPlaceholder
+	owner, intent := testkit.TopicFlag(testkit.TopicParamOwner), testkit.TopicFlag(testkit.TopicParamIntent)
+	cmd := strings.Join(op, " ")
+	return []tier1CaseTT{
+		{name: "merge too many keys", args: join(op, a, b, c), raw: join("--state-dir", ph, op, ph, ph, ph), text: cmd + ": too many arguments"},
+		{name: "merge unknown flag", args: join(op, a, b, "--"+c), raw: join("--state-dir", ph, op, ph, ph, ph), text: cmd + `: unknown flag; a value that begins with "-" goes after "--"`},
+		{name: "merge targets are redacted", args: join(op, a, b, owner, c, intent, a, testkit.TopicJSONFlag+"="+b), raw: join("--state-dir", ph, op, ph, ph, owner, ph, intent, ph, testkit.TopicJSONFlag+"="+ph), text: cmd + ": invalid value for flag " + testkit.TopicJSONFlag},
+		{name: "merge tokens after separator", args: join(op, "--", owner, intent, op[1]), raw: join("--state-dir", ph, op, "--", ph, ph, ph), text: cmd + ": too many arguments"},
+	}
+}
+
+func TestRejectionTopic_MergeLaterErrorsWriteNoRow(t *testing.T) {
+	topicSecretsTT(t)
+	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+	keys := testkit.TopicAddKeys(2)
+	owner := testkit.TopicFlag(testkit.TopicParamOwner)
+	invalid := testkit.TopicsConfigInvalidNotPositive()
+	cases := []aliasLaterRowTT{
+		{name: "config before database", topics: &invalid, decl: declBotTT, args: keys, code: 1},
+		{name: "query log config", qlog: true, decl: declBotTT, args: keys, code: 1},
+		{name: "database", dbDown: true, decl: declBotTT, args: keys, code: 1},
+		{name: "identity", args: keys, want: core.ErrTopicCallerIdentityRequired.Text(), code: 1},
+		{name: "targeting", decl: declBotTT, args: append(slices.Clone(keys), owner, testkit.TopicUsageBotTwo.Owner), want: core.ErrTopicAdminCallerRequired.Text(), code: 1},
+		{name: "admin owner", decl: declAdminTT, args: keys, want: core.ErrTopicOwnerRequired.Text(), code: 1},
+		{name: "into absent", decl: declBotTT, want: core.ErrTopicIntoKeyRequired.Text(), code: 1},
+		{name: "from absent", decl: declBotTT, args: keys[:1], want: core.ErrTopicFromKeyRequired.Text(), code: 1},
+		{name: "not found", decl: declBotTT, args: keys, code: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := copyStateTT(t, tpl)
+			if tc.topics != nil {
+				tc.topics.Write(t, dir)
+			}
+			if tc.dbDown {
+				dbDownTT(t, dir)
+			}
+			t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+			if tc.qlog {
+				t.Setenv(config.QueryLogEnvVar, runToken(t))
+			}
+			before := snapTT(t, dir)
+			code, _, stderr := runBounded(t, opArgvTT(testkit.TopicOpMerge, dir, tc.decl, tc.args...)...)
+			if code != tc.code {
+				t.Fatalf("exit %d want %d", code, tc.code)
+			}
+			if tc.want != "" && stderr != "recall: "+tc.want+"\n" {
+				t.Fatalf("stderr %q want %q", stderr, tc.want)
+			}
+			if tc.dbDown {
+				if len(before.Diff(snapTT(t, dir))) != 0 {
+					t.Error("database refusal changed state")
+				}
+				return
+			}
+			if len(rowsIn(t, dir)) != 0 {
+				t.Error("later merge result wrote an invocation row")
+			}
+		})
+	}
+}
+
+func TestRejectionTopic_MergeBoundAndSuccessWriteNoRow(t *testing.T) {
+	topicSecretsTT(t)
+	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
+	for _, accepted := range []bool{false, true} {
+		for _, asJSON := range []bool{false, true} {
+			t.Run(fmt.Sprint("accepted-", accepted, "/json-", asJSON), func(t *testing.T) {
+				dir := copyStateTT(t, tpl)
+				sc := testkit.TopicMergeBoundScenario(accepted)
+				testkit.SeedTopicMergeBoundState(t, dir, testkit.RosterBotFresh.Poster, sc)
+				t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+				args := []string{sc.IntoKeys[0], sc.FromKeys[0]}
+				if asJSON {
+					args = append(args, testkit.TopicJSONFlag)
+				}
+				code, _, stderr := runBounded(t, opArgvTT(testkit.TopicOpMerge, dir, declBotTT, args...)...)
+				if accepted {
+					if code != 0 || stderr != "" {
+						t.Fatal("merge success refused")
+					}
+				} else if code != 1 || stderr != "recall: "+core.TopicMergeBoundError(sc.Size).Text()+"\n" {
+					t.Fatal("merge did not return its bound refusal")
+				}
+				if len(rowsIn(t, dir)) != 0 {
+					t.Error("merge result/refusal wrote an invocation row")
+				}
+			})
+		}
 	}
 }

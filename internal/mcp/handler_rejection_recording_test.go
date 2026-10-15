@@ -595,6 +595,8 @@ type boundaryDeps struct {
 	topicSearch         TopicSearchFunc
 	topicAliasAdd       TopicAliasAddFunc
 	topicAliasRemove    TopicAliasRemoveFunc
+	topicMerge          TopicMergeFunc
+	topicMergeCalls     int
 
 	topicAliasAddCalls    int
 	topicAliasRemoveCalls int
@@ -717,6 +719,13 @@ func (d *boundaryDeps) deps() Deps {
 				return d.topicAliasRemove(ctx, req)
 			}
 			return core.TopicAliasRemoveResult{}, nil
+		},
+		TopicMerge: func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error) {
+			d.topicMergeCalls++
+			if d.topicMerge != nil {
+				return d.topicMerge(ctx, req)
+			}
+			return core.TopicMergeResult{}, nil
 		},
 		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{

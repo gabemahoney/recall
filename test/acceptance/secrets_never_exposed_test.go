@@ -2532,6 +2532,8 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		defer func() { sw.locations.Add(asw.locations.Load()) }()
 		rsw := driveTopicRemoveDelete(t, msw, v, d)
 		defer func() { sw.locations.Add(rsw.locations.Load()) }()
+		mergeSW := driveTopicMerge(t, msw, d)
+		defer func() { sw.locations.Add(mergeSW.locations.Load()) }()
 		lsw := driveTopicAlias(t, msw, v, d)
 		defer func() { sw.locations.Add(lsw.locations.Load()) }()
 		driveTopicRead(t, msw, asw, v, d)
@@ -2663,4 +2665,80 @@ func TestSecretsNeverExposed_Supervisor(t *testing.T) {
 			t.Logf("swept %d supervisor locations; no value found in any", sw.locations.Load())
 		})
 	}
+}
+
+// driveTopicMerge sweeps results and both CLI formats: merge returns counts,
+// never the submitted keys. The stored key is an intentional positive control.
+func driveTopicMerge(t *testing.T, sw *neverExposedSweep, d *testkit.MatrixDeployment) *neverExposedSweep {
+	t.Helper()
+	key := testkit.NewWrongSecret(t, d.Secrets.AdminSecret)
+	msw := &neverExposedSweep{values: append(slices.Clone(sw.values), key)}
+	ctx := membershipStepCtx(t)
+	bot := kvBot(d)
+	for _, surface := range amSurfaces {
+		source := topicAddKey(t)
+		for _, k := range []string{key.Reveal(), source} {
+			r := d.TopicOn(t, ctx, surface, topicAddReq(k, testkit.TopicAddValueFirst), bot)
+			if r.Rejected() {
+				t.Fatal("private merge seed refused")
+			}
+		}
+		req := testkit.TopicMergeReq(key.Reveal(), source)
+		r := d.TopicOn(t, ctx, surface, req, bot)
+		msw.bytes(t, "merge result", r.Output)
+		msw.text(t, "merge error", r.ErrorText)
+		if r.Rejected() {
+			t.Fatal("merge refused")
+		}
+		table, err := testkit.RunCLITopicTable(ctx, d.CLI, testkit.TopicMergeReq(key.Reveal(), key.Reveal()), bot)
+		if err != nil {
+			msw.text(t, "merge table runner", err.Error())
+			t.Fatal("merge table failed")
+		}
+		msw.text(t, "merge table", table.Stdout)
+		msw.text(t, "merge table error", table.Stderr)
+	}
+	// Bound refusal is swept with a runtime secret in the addressed key.
+	sc := testkit.TopicMergeBoundScenario(false)
+	for i, keys := range [][]string{sc.IntoKeys, sc.FromKeys} {
+		display := topicAddKey(t)
+		if i == 0 {
+			display = key.Reveal()
+		}
+		// Retire the earlier key, then rebuild the independently legal Topic.
+		d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, topicDeleteReq(display), bot)
+		if r := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, topicAddReq(display, string(sc.Value)), bot); r.Rejected() {
+			t.Fatal("bound seed refused")
+		}
+		r := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, display, keys...), bot)
+		if r.Rejected() {
+			t.Fatal("bound aliases refused")
+		}
+	}
+	for _, r := range d.Topic(t, ctx, testkit.TopicMergeReq(key.Reveal(), sc.FromKeys[0]), bot) {
+		msw.bytes(t, "merge bound result", r.Output)
+		msw.text(t, "merge bound error", r.ErrorText)
+		if !r.Rejected() {
+			t.Fatal("merge bound unexpectedly accepted")
+		}
+	}
+	flag := topicRuntimeValue(t, "f")
+	out := runRecallCLI(t, d.StateDir, append(testkit.TopicCommand(testkit.TopicOpMerge), key.Reveal(), key.Reveal(), "--"+flag))
+	msw.text(t, "merge parse stdout", out.stdout)
+	msw.text(t, "merge parse stderr", out.stderr)
+	raw, err := json.Marshal(map[string]any{string(testkit.TopicParamIntoKey): key.Reveal(), flag: key.Reveal()})
+	if err != nil {
+		t.Fatal("marshal merge arguments")
+	}
+	r, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpMerge, raw, bot)
+	if err != nil {
+		t.Fatal("merge raw call failed")
+	}
+	msw.bytes(t, "merge schema output", r.Output)
+	msw.text(t, "merge schema error", r.ErrorText)
+	if out.exitCode == 0 || !r.Rejected() {
+		t.Fatal("merge tier-one rejection accepted")
+	}
+	msw.logTables(t, ctx, d.StateDir)
+	return msw
 }

@@ -47,6 +47,7 @@ const TopicGroupHelp = "A Topic is a named list of text values that one bot keep
 	"A caller that is neither an accepted owner nor admin is refused with \"" +
 	RefusalAcceptedCallerIdentityRequired + "\"; so is every call in open mode, where recall " +
 	"does not tell callers apart.\n\n" +
+	"Subcommands: add, remove, delete, get, search, list, usage, alias-add, alias-remove, merge, owners.\n\n" +
 	topicValueInputRules + "\n\n" +
 	"Topics are unrelated to the topic_summary field of message search results."
 
@@ -312,6 +313,54 @@ var topicAliasRemoveDescription = "Remove keys from one of the caller's Topics, 
 	"No refusal repeats what was submitted.\n\n" +
 	"An alias remove is all or nothing and one transaction; it never makes the bot's other writes wait. " +
 	"Admin can remove keys from any bot's Topic, naming it with owner.\n\n" +
+	"Topics are private to their owner and readable by admin. " +
+	"Topics are unrelated to the topic_summary field of message search results."
+
+// TopicMergeShort is `recall topic merge`'s one-line summary.
+const TopicMergeShort = "Merge two Topics, keeping the into-Topic's display key"
+
+// TopicMergeDescription returns the shared CLI and MCP merge description.
+// It is built once from the bound and staging constants; callers cannot
+// reassign it.
+func TopicMergeDescription() string { return topicMergeDescription }
+
+var topicMergeDescription = "Merge the from-Topic into the into-Topic atomically. The into-Topic's values keep their positions; " +
+	"the from-Topic's other values follow in their order, and byte-identical values collapse into the into-Topic's copy. " +
+	"The from-Topic's keys become aliases after the into-Topic's keys, in their order. " +
+	"The into-Topic's display key stays, and the Topic count drops by one. A merge cannot be undone.\n\n" +
+	"Parameters, in order:\n" +
+	"- into_key (the first argument): required. Any key of the Topic that survives, in any case. No default.\n" +
+	"- from_key (the second argument): required. Any key of the Topic merged away, in any case. No default.\n" +
+	"- owner (--owner): admin only, and then required: the bot whose Topics to merge, a poster ID such as " +
+	"work:U0EXAMPLE01. No default.\n" +
+	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
+	topicValueInputRules + "\n\n" +
+	"Result: {\"outcome\", \"missing\", \"values_moved\", \"values_collapsed\", \"keys_moved\"}. outcome is \"" +
+	TopicOutcomeMerged + "\" when two Topics merged, \"" + TopicOutcomeSameTopic + "\" when both keys name one Topic, or \"" +
+	TopicOutcomeNotFound + "\" when either key names no Topic. missing appears only for not_found and is \"" +
+	TopicMissingIntoKey + "\", \"" + TopicMissingFromKey + "\" or \"" + TopicMissingBoth + "\", never a submitted key. " +
+	"values_moved counts the from-Topic's values appended, values_collapsed its duplicates of the into-Topic's values, " +
+	"and keys_moved its keys appended. same_topic and not_found change nothing, check no bound, and return all counts as zero. " +
+	"On the CLI, --json prints exactly this object; otherwise the lines outcome: <outcome>, missing: <parameter> " +
+	"(only for not_found), values moved: <n>, values collapsed: <n> and keys moved: <n>.\n\n" +
+	"Refusals, earliest first: " +
+	"\"" + TopicTextDatabaseUnavailable + "\"; " +
+	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +
+	"\"" + TopicTextAdminCallerRequired + "\" (a non-admin supplied owner, even empty or as its own identity); " +
+	"\"" + TopicTextOwnerRequired + "\" (admin gave no owner); " +
+	"then, in parameter order, \"" + TopicTextIntoKeyRequired + "\", \"into_key: " + topickey.RuleTextEmpty +
+	"\", \"into_key: " + topickey.RuleTextInvalidUTF8 + "\", \"into_key: " + topickey.RuleTextControlOrFormat +
+	"\" (the into key), \"" + TopicTextFromKeyRequired + "\", \"from_key: " + topickey.RuleTextEmpty +
+	"\", \"from_key: " + topickey.RuleTextInvalidUTF8 + "\", \"from_key: " + topickey.RuleTextControlOrFormat +
+	"\" (the from key), \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
+	"then the only limit, \"from_key: <size> bytes with the merged keys exceeds the " + strconv.Itoa(TopicEmbeddingBound) +
+	"-byte embedding bound\": the merged Topic's largest live value plus its key size plus " +
+	strconv.Itoa(TopicEmbeddingOverhead) + " must fit the bound. No cap or size cap is checked, so merge works over lowered caps. " +
+	"No refusal repeats what was submitted.\n\n" +
+	"A merge of a from-Topic with more than " + strconv.Itoa(store.TopicInlineMergeValues) +
+	" live values is staged: it makes the bot's other Topic writes wait for it, with no time limit, while reads never wait. " +
+	"Merges at or below that size can also be staged when their checks would exceed a transaction's read bounds; results are the same either way. " +
+	"Admin can merge any bot's Topics, naming it with owner.\n\n" +
 	"Topics are private to their owner and readable by admin. " +
 	"Topics are unrelated to the topic_summary field of message search results."
 

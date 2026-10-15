@@ -441,7 +441,7 @@ func TestTopicCLIArgs_Alias(t *testing.T) {
 			t.Errorf("%s: aliases without a key must be refused", op)
 		}
 	}
-	if !strings.Contains(TopicUnknownSubcommandText(), "usage, alias-add, alias-remove, owners") {
+	if !strings.Contains(TopicUnknownSubcommandText(), "usage, alias-add, alias-remove, merge, owners") {
 		t.Errorf("the unknown-subcommand text %q lacks the alias subcommands between usage and owners", TopicUnknownSubcommandText())
 	}
 }

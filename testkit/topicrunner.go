@@ -96,6 +96,8 @@ const (
 	// TopicOpAliasRemove is `recall topic alias-remove` /
 	// recall_topic_alias_remove.
 	TopicOpAliasRemove TopicOp = "alias-remove"
+	// TopicOpMerge atomically combines two Topics.
+	TopicOpMerge TopicOp = "merge"
 )
 
 // TopicParam is an MCP property name of a Topic operation.
@@ -105,6 +107,9 @@ type TopicParam string
 const (
 	// TopicParamKey is `key`: the CLI's first positional.
 	TopicParamKey TopicParam = "key"
+	// TopicParamIntoKey and TopicParamFromKey are merge positionals.
+	TopicParamIntoKey TopicParam = "into_key"
+	TopicParamFromKey TopicParam = "from_key"
 	// TopicParamValues is `values`: the CLI's positionals after the key and
 	// the items of --values-file; an array of strings on MCP.
 	TopicParamValues TopicParam = "values"
@@ -166,7 +171,10 @@ type TopicInput struct {
 // TopicRequest is the surface-neutral Topic request. Every field the
 // caller sets is sent as set, so tests drive the real validation.
 type TopicRequest struct {
-	Op TopicOp
+	// IntoKey and FromKey preserve absent versus explicitly empty merge keys.
+	IntoKey *string
+	FromKey *string
+	Op      TopicOp
 
 	// Key is `key` (the CLI's first positional); a nil pointer is an
 	// absent key, a pointer to "" a supplied empty one.
@@ -281,6 +289,7 @@ var TopicOperations = []TopicOperation{
 		Tool:    "recall_topic_alias_remove",
 		Params:  []TopicParam{TopicParamKey, TopicParamAliases, TopicParamOwner, TopicParamIntent},
 	},
+	{Op: TopicOpMerge, Command: []string{topicGroupName, "merge"}, Tool: "recall_topic_merge", Params: []TopicParam{TopicParamIntoKey, TopicParamFromKey, TopicParamOwner, TopicParamIntent}},
 }
 
 // TopicParamSpelling is one parameter's names: MCP is the property name;
@@ -301,6 +310,8 @@ type TopicParamSpelling struct {
 // TopicParamSpellings is the parameter half of the name table, and the
 // only place a Topic parameter is spelled for either surface.
 var TopicParamSpellings = []TopicParamSpelling{
+	{MCP: TopicParamIntoKey, CLI: "", value: func(r TopicRequest) (any, bool) { return derefAny(r.IntoKey) }},
+	{MCP: TopicParamFromKey, CLI: "", value: func(r TopicRequest) (any, bool) { return derefAny(r.FromKey) }},
 	{MCP: TopicParamText, CLI: "", value: func(r TopicRequest) (any, bool) { return derefAny(r.Text) }},
 	{MCP: TopicParamKey, CLI: "", CLIFor: map[TopicOp]string{TopicOpSearch: "--key"}, value: func(r TopicRequest) (any, bool) { return derefAny(r.Key) }},
 	{MCP: TopicParamMode, CLI: "--mode", value: func(r TopicRequest) (any, bool) { return derefAny(r.Mode) }},
@@ -480,7 +491,7 @@ func TopicCLIArgsFile(stateDir string, req TopicRequest, asJSON bool, valuesFile
 			continue
 		}
 		switch p.MCP {
-		case TopicParamKey, TopicParamText:
+		case TopicParamKey, TopicParamText, TopicParamIntoKey, TopicParamFromKey:
 			if flag := p.cliFor(req.Op); flag != "" {
 				flags = append(flags, flag, v.(string))
 			} else {
@@ -543,6 +554,8 @@ func TopicInputContent(req TopicRequest) []byte {
 
 // TopicResult is what one surface returned for one Topic request.
 type TopicResult struct {
+	// Merge is the decoded merge result.
+	Merge *core.TopicMergeResult
 	// Surface is StatusSurfaceCLI or StatusSurfaceMCP.
 	Surface string
 	// Op is the request's operation.
@@ -600,6 +613,12 @@ func (r TopicResult) Rejected() bool {
 // its operation fills.
 func decodeTopicOutput(res *TopicResult) error {
 	switch res.Op {
+	case TopicOpMerge:
+		var m core.TopicMergeResult
+		if err := decodeTopicStrict(res, &m); err != nil {
+			return err
+		}
+		res.Merge = &m
 	case TopicOpUsage:
 		var u core.TopicUsageResult
 		dec := json.NewDecoder(strings.NewReader(string(res.Output)))
@@ -1173,4 +1192,9 @@ func TopicToolSchema(ctx context.Context, h *ServeHarness, op TopicOp) (TopicToo
 		return zero, err
 	}
 	return mcpToolSchema(ctx, h, o.Tool)
+}
+
+// TopicMergeReq supplies both merge keys, including explicitly empty ones.
+func TopicMergeReq(into, from string) TopicRequest {
+	return TopicRequest{Op: TopicOpMerge, IntoKey: &into, FromKey: &from}
 }

@@ -47,10 +47,12 @@ import (
 	"context"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -1126,6 +1128,139 @@ func TestTopicPagination_ListChainWhoseTopicChangesDisplayKey(t *testing.T) {
 			// The Topics read back by their new display keys.
 			for i, k := range changing {
 				amWantGet(t, ctx, e.d, "after the display key change", promoted[k], promoted[k], nil, []string{pgSeedValue(changingAt[i])})
+			}
+		})
+	}
+}
+
+func TestTopicPagination_ChainsAcrossMerges(t *testing.T) {
+	t.Parallel()
+	for _, order := range pgOrders {
+		for _, receives := range []bool{false, true} {
+			t.Run(order[0]+"/receives-"+strconv.FormatBool(receives), func(t *testing.T) {
+				t.Parallel()
+				ctx := topicStepCtx(t)
+				n := testkit.TopicReadChainSize()
+				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+				large := testkit.TopicKeyPlaceholder
+				small := testkit.TopicAddKeys(n)[0]
+				req := pgFirst(testkit.TopicOpGet)
+				original := e.want(testkit.TopicOpGet)
+				pages := pgChainAcross(t, ctx, e.d, order, req, e.bot, func(page int) {
+					if page == 1 {
+						into, from := small, large
+						if receives {
+							into, from = large, small
+						}
+						r := amMergeOn(t, e.d, order[1], into, from)
+						if r.Rejected() || r.Merge == nil || r.Merge.Outcome != core.TopicOutcomeMerged {
+							t.Fatal("mid-chain merge failed")
+						}
+					}
+				})
+				if receives {
+					pgRequireStable(t, "survivor chain", testkit.TopicChainItems(pages), original, []string{pgSeedValue(0)})
+				} else {
+					if len(pages) != 2 || pages[1].Get == nil || pages[1].Get.Found {
+						t.Fatal("merged-away get chain must end not found on next page")
+					}
+				}
+			})
+		}
+		t.Run(order[0]+"/survivor across physical cleanup", func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			hold := testkit.TopicCleanupHoldFile(t)
+			t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+			// The source exceeds the physical row budget. The destination's
+			// original values span cleanup, including values not yet delivered
+			// when the second page releases the hold.
+			moved, collapsed := testkit.TopicMergeDeferredCount, testkit.TopicReadChainSize()
+			d, into, from, _ := bulkMergeSeeded(t, moved, collapsed, testkit.TopicCleanupHoldEnv(hold))
+			keys := testkit.TopicStoreKeys
+			req := testkit.TopicRequest{Op: testkit.TopicOpGet, Key: testkit.TopicKeyArg(keys[0].Written)}
+			cleanupCompleted := false
+			pages := pgChainAcross(t, ctx, d, order, req, kvBot(d), func(page int) {
+				switch page {
+				case 1:
+					r := amMergeOn(t, d, order[1], keys[0].Written, keys[1].Written)
+					requireCanonical(t, "mid-chain deferred merge", r, core.TopicMergeResult{
+						Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(moved), ValuesCollapsed: int64(collapsed), KeysMoved: 1,
+					})
+				case 2:
+					// This chain has now read before publish and while the
+					// committed move is outstanding. Its next cursor must also
+					// survive the physical relocation of the source's rows.
+					if kind, outstanding := testkit.TopicCleanupOutstandingForOwner(t, d.StateDir, testkit.RosterBotFresh.Poster); !outstanding || kind != store.TopicCleanupMoves {
+						t.Fatalf("before releasing cleanup: kind %q, outstanding %v; want an outstanding physical move", kind, outstanding)
+					}
+					testkit.ReleaseTopicCleanupHold(t, hold)
+					testkit.WaitTopicCleanupDoneForOwner(t, d.StateDir, testkit.RosterBotFresh.Poster)
+					cleanupCompleted = true
+				}
+			})
+			if !cleanupCompleted {
+				t.Fatal("survivor chain ended before cleanup could run between its pages")
+			}
+			pgRequireStable(t, "survivor chain across physical cleanup", testkit.TopicChainItems(pages), testkit.TopicItemStrings(into), testkit.TopicItemStrings(from))
+		})
+	}
+	for _, order := range pgOrders {
+		t.Run(order[0]+"/list", func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			n := testkit.TopicReadChainSize()
+			e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
+			keys := testkit.TopicAddKeys(n)
+			into, from := keys[0], keys[len(keys)-1]
+			pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
+				if page == 1 {
+					r := amMergeOn(t, e.d, order[1], into, from)
+					if r.Rejected() {
+						t.Fatal("merge failed")
+					}
+				}
+			})
+			counts := map[string]int{}
+			for _, k := range pgDisplayKeys(pages) {
+				counts[k]++
+			}
+			for _, k := range append([]string{testkit.TopicKeyPlaceholder}, keys...) {
+				if k != into && k != from && counts[k] != 1 {
+					t.Errorf("unaffected Topic delivered %d times", counts[k])
+				}
+				delete(counts, k)
+			}
+			if len(counts) != 0 {
+				t.Error("chain returned an unknown Topic")
+			}
+		})
+	}
+}
+
+func TestTopicPagination_MergedAwaySearchChainEndsNotFound(t *testing.T) {
+	t.Parallel()
+	for _, order := range pgOrders {
+		t.Run(order[0], func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			e := psStart(t)
+			key := testkit.TopicSearchKeyHarbor
+			into := topicAddKey(t)
+			kvAddOn(t, ctx, e.d, testkit.StatusSurfaceCLI, topicAddReq(into, testkit.TopicAddValueFirst))
+			req := psFirst(key)
+			req.K = testkit.TopicKArg(core.DefaultK)
+			first := e.d.TopicOn(t, ctx, order[0], req, e.bot)
+			if first.Rejected() || first.NextCursor() == "" {
+				t.Fatal("search fixture needs a second page")
+			}
+			r := amMergeOn(t, e.d, order[1], into, key)
+			if r.Rejected() {
+				t.Fatal("merge failed")
+			}
+			next := e.d.TopicOn(t, ctx, order[1], testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(first.NextCursor())}, e.bot)
+			if next.Rejected() || next.Search == nil || next.Search.Found == nil || *next.Search.Found || next.NextCursor() != "" {
+				t.Fatal("merged-away search chain did not end not found")
 			}
 		})
 	}

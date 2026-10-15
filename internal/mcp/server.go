@@ -53,6 +53,7 @@ package mcp
 //   - recall_topic_alias_add and recall_topic_alias_remove — thin wrappers
 //                       around core.TopicAliasAdd and core.TopicAliasRemove
 //                       (same file); aliases decode as add's values do.
+//   - recall_topic_merge — thin wrapper around core.TopicMerge (same file).
 //
 //   - recall_topic_search — thin wrapper around core.TopicSearch (same
 //                       file), a read: text, key and mode decode raw and
@@ -261,6 +262,9 @@ type Deps struct {
 	// availability, ingest or embedder gate. Must not be nil.
 	TopicAliasAdd    TopicAliasAddFunc
 	TopicAliasRemove TopicAliasRemoveFunc
+	// TopicMerge invokes core.TopicMerge with the start-time deployment,
+	// Topics config and only the database probe. Must not be nil.
+	TopicMerge TopicMergeFunc
 	// RecordRejection captures a pre-core rejection for the invocation
 	// log (SR-5.1). Unlike the closures above, nil is PERMITTED and
 	// means NOT INSTALLED: newSDKServer does NOT panic on a nil
@@ -342,6 +346,7 @@ var toolNames = []string{
 	topicSearchToolName,
 	topicAliasAddToolName,
 	topicAliasRemoveToolName,
+	topicMergeToolName,
 }
 
 // isRegisteredTool reports whether name is a member of the canonical
@@ -453,6 +458,11 @@ func toolDescriptors() map[string]*sdk.Tool {
 			Description: core.TopicAliasRemoveDescription(),
 			InputSchema: json.RawMessage(topicAliasInputSchema),
 		},
+		topicMergeToolName: {
+			Name:        topicMergeToolName,
+			Description: core.TopicMergeDescription(),
+			InputSchema: json.RawMessage(topicMergeInputSchema),
+		},
 		topicDeleteToolName: {
 			Name:        topicDeleteToolName,
 			Description: core.TopicDeleteDescription(),
@@ -532,6 +542,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.TopicAliasRemove == nil {
 		panic("mcp.newSDKServer: Deps.TopicAliasRemove is nil")
 	}
+	if deps.TopicMerge == nil {
+		panic("mcp.newSDKServer: Deps.TopicMerge is nil")
+	}
 	if deps.TopicDelete == nil {
 		panic("mcp.newSDKServer: Deps.TopicDelete is nil")
 	}
@@ -573,6 +586,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	topicOwnersValidator := mustResolveTopicSchema(topicOwnersToolName, topicOwnersInputSchema, topicPagingProperties)
 	topicAliasAddValidator := mustResolveTopicSchema(topicAliasAddToolName, topicAliasInputSchema, topicAliasProperties)
 	topicAliasRemoveValidator := mustResolveTopicSchema(topicAliasRemoveToolName, topicAliasInputSchema, topicAliasProperties)
+	topicMergeValidator := mustResolveTopicSchema(topicMergeToolName, topicMergeInputSchema, topicMergeProperties)
 	topicSearchValidator := mustResolveTopicSchema(topicSearchToolName, topicSearchInputSchema, topicSearchProperties)
 
 	// recall_query gets a per-tool reshape hook so a mode-enum violation
@@ -611,6 +625,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	topicSearchValidator.record = record
 	topicAliasAddValidator.record = record
 	topicAliasRemoveValidator.record = record
+	topicMergeValidator.record = record
 
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
@@ -703,6 +718,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 				return res, nil
 			}
 			return handleTopicAliasRemove(ctx, req, deps.TopicAliasRemove)
+		},
+		topicMergeToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := topicMergeValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleTopicMerge(ctx, req, deps.TopicMerge)
 		},
 		topicDeleteToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 			if res := topicDeleteValidator.validate(req.Params.Arguments); res != nil {

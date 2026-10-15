@@ -3,12 +3,15 @@ package testkit
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/topickey"
 )
 
 const (
@@ -167,4 +170,100 @@ func SeedTopicCleanupMergeStage(tb testing.TB, s *store.Store, owner string) *st
 		tb.Fatal(err)
 	}
 	return m
+}
+
+// SeedTopicMergeState gives real surface tests a legitimate large source
+// without running staged add or consuming its pause seam.
+func SeedTopicMergeState(tb testing.TB, stateDir, owner string, moved, collapsed int) (into, from, want [][]byte) {
+	tb.Helper()
+	s, err := store.Open(stateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	RecordTopicTx(tb, s)
+	into, from, want = TopicMergeCollapseSet(moved, collapsed)
+	SeedTopicMergeValues(tb, s, owner, into, from)
+	return
+}
+
+// SeedTopicMergeBoundState seeds the named CE-18 scenario before caps are
+// lowered; each original Topic is valid under the ordinary defaults.
+func SeedTopicMergeBoundState(tb testing.TB, stateDir, owner string, sc TopicMergeBound) {
+	tb.Helper()
+	s, err := store.Open(stateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	RecordTopicTx(tb, s)
+	for _, keys := range [][]string{sc.IntoKeys, sc.FromKeys} {
+		seed := store.TopicSeed{Owner: owner, Values: []store.TopicSeedValue{{Bytes: sc.Value}}}
+		for _, key := range keys {
+			parsed, err := topickey.Parse(topickey.ParamKey, key)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			seed.Keys = append(seed.Keys, store.TopicSeedKey{Written: parsed.Written, Folded: parsed.Folded})
+		}
+		if _, err := s.TestOnlySeedTopicValues(context.Background(), seed); err != nil {
+			tb.Fatal(err)
+		}
+	}
+}
+
+// TopicMergeLoweredCaps holds each lowered cap and then all together. Every
+// seeded key/value is already over its corresponding reduced size cap.
+func TopicMergeLoweredCaps() []TopicsConfigFixture {
+	defaults := TopicsConfigDefaults()
+	fields := []string{TopicsConfigKeyMaxTopics, TopicsConfigKeyMaxValues, TopicsConfigKeyMaxStorageBytes, TopicsConfigKeyMaxKeyBytes, TopicsConfigKeyMaxValueBytes}
+	var out []TopicsConfigFixture
+	all := defaults
+	for _, key := range fields {
+		c := defaults.With(key, 1)
+		out = append(out, TopicsConfigOfCaps(c))
+		all = all.With(key, 1)
+	}
+	return append(out, TopicsConfigOfCaps(all))
+}
+
+// TopicMergeCapacity is the small Topic-cap scenario.
+const TopicMergeCapacity = 2
+const TopicMergeLoweredCapacity = TopicMergeCapacity - 1
+
+// TopicMergeRawCase pairs exact wire bytes with an equivalent CLI request.
+type TopicMergeRawCase struct {
+	Name    string
+	Args    json.RawMessage
+	Request TopicRequest
+	Want    *core.TopicError
+}
+
+func TopicMergeRawCases() []TopicMergeRawCase {
+	var out []TopicMergeRawCase
+	for _, tc := range TopicRawOwnerCases {
+		if !utf8.ValidString(tc.Want) {
+			for _, param := range []TopicParam{TopicParamIntoKey, TopicParamFromKey} {
+				req := TopicMergeReq(TopicStoreKeys[0].Written, TopicStoreKeys[1].Written)
+				body := strings.Replace(string(tc.Args), `"owner"`, `"`+string(param)+`"`, 1)
+				if param == TopicParamIntoKey {
+					req.IntoKey = TopicKeyArg(tc.Want)
+					body = body[:len(body)-1] + `,"from_key":"` + TopicStoreKeys[1].Written + `"}`
+				} else {
+					req.FromKey = TopicKeyArg(tc.Want)
+					body = body[:len(body)-1] + `,"into_key":"` + TopicStoreKeys[0].Written + `"}`
+				}
+				out = append(out, TopicMergeRawCase{Name: string(param) + "/" + tc.Name, Args: json.RawMessage(body), Request: req, Want: core.TopicMergeKeyError(string(param), topickey.RuleInvalidUTF8)})
+			}
+		}
+	}
+	return out
+}
+
+// The merge demo uses these host-neutral keys verbatim.
+const TopicMergeDemoAlias = "Example Alias"
+const TopicMergeDemoFrom = "Example Nickname"
+
+func init() {
+	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, TopicMergeDemoAlias, TopicMergeDemoFrom)
 }

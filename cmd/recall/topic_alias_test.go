@@ -651,11 +651,8 @@ func TestTopicAlias_HelpAndUnknownSubcommand(t *testing.T) {
 		}
 	})
 	t.Run("the unknown-subcommand list", func(t *testing.T) {
-		const want = "topic: unknown subcommand (want one of: add, remove, delete, get, search, list, usage, alias-add, alias-remove, owners)"
+		want := testkit.TopicUnknownSubcommandText()
 		code, stdout, stderr := runBounded(t, "--state-dir", dir, "topic", "nosuchsub")
 		assertRefusedTT(t, "unknown subcommand", code, stdout, stderr, want, w)
-		if got := testkit.TopicUnknownSubcommandText(); got != want {
-			t.Errorf("testkit's unknown-subcommand text = %q; want %q", got, want)
-		}
 	})
 }

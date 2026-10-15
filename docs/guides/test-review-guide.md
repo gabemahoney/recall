@@ -205,6 +205,10 @@ meaningful. Coverage comes from cases, not test count.
       bulk, admin, keys-and-values, pagination and isolation tables; their
       runner rows (`TopicOpAliasAdd`, `TopicOpAliasRemove`) use `Aliases` and
       `AliasInput`, and decode into `AliasAdd` and `AliasRemove`. Coverage
+      for `TopicOpMerge` uses `IntoKey` and `FromKey`, decodes into `Merge`,
+      and joins the same shared tables. Its CE-18 bound inputs come from
+      `TopicMergeBoundScenario` and `SeedTopicMergeBoundState`, including each
+      lowered cap. The helper and coverage
       locations are in [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
       A paged-read test builds paging parameters with
       `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`, follows a chain
@@ -227,6 +231,14 @@ meaningful. Coverage comes from cases, not test count.
       Foreground completion moves live marked rows intact; clean-up leaves
       staging-stage values in place and protects anomalously finished leased
       stages. Both modes and their interleaving need coverage.
+      Acceptance compares whole get/list/usage/status reads and lexical match
+      sets while clean-up is held with the same reads after clean-up, using
+      `TopicCleanupHoldFile`, `ReleaseTopicCleanupHold` and
+      `WaitTopicCleanupDone`. Concurrent merge results and final state must
+      match one serial order against each mutation family; after clean-up,
+      `CheckTopicConsistency` proves usage equals stored data and no orphan
+      rows remain. Follow the named cases and helpers in the
+      [writing guide](test-writing-guide.md#topics).
       Purge regressions use the linked SQLite runtime and production SQL to
       prove live-source growth does not increase scan work, charge protected
       and duplicate candidates within the read bound, and show rechecked seeds

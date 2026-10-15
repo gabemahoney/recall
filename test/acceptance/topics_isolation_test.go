@@ -136,6 +136,13 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 		r.setCaps(t, step)
 		var res testkit.TopicResult
 		switch step.Op {
+		case testkit.TopicIsolationMerge:
+			res = r.run(t, ctx, testkit.TopicMergeReq(step.Key, step.FromKey), c, false)
+			if step.WantMerge == nil {
+				t.Fatal("merge script lacks expected result")
+			}
+			requireCanonical(t, step.Name, res, *step.WantMerge)
+			r.settle(t, step)
 		case testkit.TopicIsolationAdd:
 			strs := testkit.TopicItemStrings(step.Items)
 			req := topicAddReq(step.Key, strs...)
@@ -395,7 +402,7 @@ func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.Surfa
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.
 func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	t.Parallel()
-	scriptA, scriptB := testkit.TopicIsolationBotACoreAliasScript(), testkit.TopicIsolationBotBAliasScript()
+	scriptA, scriptB := testkit.TopicIsolationBotAMergeScript(), testkit.TopicIsolationBotBAliasScript()
 	surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
 
 	var mu sync.Mutex

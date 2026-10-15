@@ -704,7 +704,11 @@ func kvLogRow(e testkit.QueryLogEntry) testkit.QueryLogEntry {
 func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	t.Parallel()
 	ctx := topicStepCtx(t)
-	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true})
+	hold := testkit.TopicCleanupHoldFile(t)
+	t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true, NoStart: true})
+	d.SetEnv(t, testkit.TopicCleanupHoldEnv(hold))
+	d.Start(t)
 	bot := kvBot(d)
 	d.AppendScript(t, ctx, testkit.TopicSeparationScriptNew)
 
@@ -793,6 +797,26 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 			t.Errorf("query-result rows of run %d differ after the Topic adds: %+v then %+v", i, a, b)
 		}
 	}
+
+	// SP-2: inline merge, an outstanding deferred move and its completion
+	// preserve every message result, ranking, score and cursor byte.
+	requireCanonical(t, "message separation inline merge", amMergeOn(t, d, testkit.StatusSurfaceCLI, keys3[0], keys3[1]), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 2, KeysMoved: 2})
+	requireSnapshot(t, "message pages after inline merge", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
+	deferred := topicAddKey(t)
+	add := topicAddReq(deferred)
+	add.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: testkit.TopicItemStrings(testkit.TopicStoreBulkValues(testkit.TopicMergeDeferredCount))}
+	kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, add)
+	merged := amMergeOn(t, d, testkit.StatusSurfaceMCP, keys3[0], deferred)
+	if merged.Rejected() || merged.Merge == nil || merged.Merge.Outcome != core.TopicOutcomeMerged {
+		t.Fatal("deferred separation merge failed")
+	}
+	if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
+		t.Fatal("merge did not leave deferred work while cleanup held")
+	}
+	requireSnapshot(t, "message pages with outstanding move", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
+	testkit.ReleaseTopicCleanupHold(t, hold)
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	requireSnapshot(t, "message pages after completion", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
 
 	// SP-1: the distinctive word, searched in every mode and with the
 	// filter, appears in no result.

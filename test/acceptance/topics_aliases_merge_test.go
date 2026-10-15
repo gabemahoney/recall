@@ -7,9 +7,8 @@ package acceptance
 // a real `recall serve`, every read compared across the surfaces with
 // testkit.CheckTopicEquivalence.
 //
-// The file holds the alias part of this suite; the merge part (Epic 11's
-// merge operation, and AM-1's merge row) is later work for the same file and
-// extends it.
+// The merge cases below cover the demo, former-source-key addressing,
+// no-op outcomes and serializable concurrent mutations across both surfaces.
 //
 // Groups, by top-level test:
 //
@@ -586,4 +585,144 @@ func TestTopicAliasesConcurrent_AddRacingAliasAdd(t *testing.T) {
 	}
 	t.Logf("add first %d times, alias add first %d times", addFirst, aliasFirst)
 	testkit.CheckTopicConsistency(t, d.StateDir)
+}
+
+// amMergeOn uses the shared runner; callers compare independent mutation
+// results, since replaying a merge on the same pair changes its outcome.
+func amMergeOn(t *testing.T, d *testkit.MatrixDeployment, surface, into, from string) testkit.TopicResult {
+	t.Helper()
+	return d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicMergeReq(into, from), kvBot(d))
+}
+
+func TestTopicMerge_DemoAndFormerKeys(t *testing.T) {
+	t.Parallel()
+	results := map[string]testkit.TopicResult{}
+	for _, surface := range amSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			d := kvStart(t, nil)
+			ctx := topicStepCtx(t)
+			into, from := testkit.TopicKeyPlaceholder, testkit.TopicMergeDemoFrom
+			alias, fromAlias := testkit.TopicMergeDemoAlias, testkit.TopicAliasPlatypus
+			a, b := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
+			kvAddOn(t, ctx, d, surface, topicAddReq(into, a))
+			kvAddOn(t, ctx, d, surface, topicAddReq(from, b, a))
+			amWant(t, "target alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, into, alias), true, core.TopicOutcomeAdded)
+			before := kvUsage(t, ctx, d)
+			got := amMergeOn(t, d, surface, alias, from)
+			results[surface] = got
+			requireCanonical(t, "demo merge through the survivor alias", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 1, ValuesCollapsed: 1, KeysMoved: 1})
+			amWantGet(t, ctx, d, "merged values and key order", from, into, []string{alias, from}, []string{a, b})
+			amWantList(t, ctx, d, "one survivor", testkit.TopicListItem(into, []string{alias, from}, 2))
+			after := kvUsage(t, ctx, d)
+			if after.TopicsUsed != before.TopicsUsed-1 || after.ValuesUsed != before.ValuesUsed-1 || after.BytesUsed != before.BytesUsed-int64(len(a)) {
+				t.Errorf("usage before %+v after %+v", before, after)
+			}
+			amWant(t, "alias through former source", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, from, fromAlias), true, core.TopicOutcomeAdded)
+			for _, key := range []string{from, fromAlias} {
+				// Every former source key reaches the survivor through every binding.
+				kvWantAdd(t, "add via former source", kvAddOn(t, ctx, d, surface, topicAddReq(key, a)), false, []string{core.TopicOutcomeAlreadyPresent})
+				kvWantRemove(t, "remove via former source", kvRemoveOn(t, ctx, d, surface, testkit.TopicRequest{Op: testkit.TopicOpRemove, Key: testkit.TopicKeyArg(key), Values: []string{b}}), true, false, []string{core.TopicOutcomeRemoved})
+				kvAddOn(t, ctx, d, surface, topicAddReq(key, b))
+				amWantGet(t, ctx, d, "former key get", key, into, []string{alias, from, fromAlias}, []string{a, b})
+				kvRequireSearch(t, ctx, d, "former key lexical search", testkit.TopicAddValueSharedWord(), key, kvHits("", a, b)...)
+				extra := topicAddKey(t)
+				amWant(t, "former key alias add", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, extra), true, core.TopicOutcomeAdded)
+				amWant(t, "former key alias remove", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasRemove, key, extra), true, core.TopicOutcomeRemoved)
+				requireCanonical(t, "former key merge", amMergeOn(t, d, surface, key, into), core.TopicMergeResult{Outcome: core.TopicOutcomeSameTopic})
+			}
+			other, otherAlias := topicAddKey(t), topicAddKey(t)
+			kvAddOn(t, ctx, d, surface, topicAddReq(other, a))
+			amWant(t, "new source alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, other, otherAlias), true, core.TopicOutcomeAdded)
+			requireCanonical(t, "both parameters addressed by aliases", amMergeOn(t, d, surface, fromAlias, otherAlias), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: 1, KeysMoved: 2})
+
+			kvDeleteOn(t, ctx, d, surface, topicDeleteReq(fromAlias))
+			kvWantGone(t, ctx, d, into, alias, from, fromAlias)
+			testkit.WaitTopicCleanupDone(t, d.StateDir)
+			testkit.CheckTopicConsistency(t, d.StateDir)
+		})
+	}
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestTopicMerge_NoopOutcomesPreserveState(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	ctx := topicStepCtx(t)
+	keys := testkit.TopicAddKeys(3)
+	for _, k := range keys[:2] {
+		kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
+	}
+	amWant(t, "alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys[0], testkit.TopicAliasWombat), true, core.TopicOutcomeAdded)
+	before := bulkSnapshot(t, ctx, d, kvBot(d), keys...)
+	for _, tc := range []struct{ into, from, missing string }{
+		{keys[0], testkit.TopicAliasWombat, ""}, {keys[2], keys[1], core.TopicMissingIntoKey}, {keys[0], keys[2], core.TopicMissingFromKey}, {keys[2], topicAddKey(t), core.TopicMissingBoth},
+	} {
+		results := d.Topic(t, topicStepCtx(t), testkit.TopicMergeReq(tc.into, tc.from), kvBot(d))
+		if err := testkit.CheckTopicEquivalence(results); err != nil {
+			t.Error(err)
+		}
+		outcome := core.TopicOutcomeNotFound
+		if tc.missing == "" {
+			outcome = core.TopicOutcomeSameTopic
+		}
+		for _, r := range results {
+			requireCanonical(t, "no-op", r, core.TopicMergeResult{Outcome: outcome, Missing: tc.missing})
+		}
+	}
+	requireSnapshot(t, "no-op merges", bulkSnapshot(t, topicStepCtx(t), d, kvBot(d), keys...), before)
+}
+
+func TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder(t *testing.T) {
+	t.Parallel()
+	keys := testkit.TopicAddKeys(3)
+	mutations := []testkit.TopicRequest{
+		topicAddReq(keys[0], testkit.TopicAddValueThird), topicAddReq(keys[1], testkit.TopicAddValueThird),
+		topicRemoveReq(keys[0], testkit.TopicAddValueFirst), topicRemoveReq(keys[1], testkit.TopicAddValueSecond),
+		topicDeleteReq(keys[0]), topicDeleteReq(keys[1]),
+		testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[0], testkit.TopicAliasWombat),
+		testkit.TopicAliasReq(testkit.TopicOpAliasRemove, keys[1], testkit.TopicAliasPlatypus),
+		testkit.TopicMergeReq(keys[1], keys[0]),
+	}
+	for i, mutation := range mutations {
+		t.Run(fmt.Sprint(i, "/", mutation.Op), func(t *testing.T) {
+			t.Parallel()
+			run := func(order int, flip bool) string {
+				ctx := topicStepCtx(t)
+				d := kvStart(t, nil)
+				kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[0], testkit.TopicAddValueFirst))
+				kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[1], testkit.TopicAddValueSecond, testkit.TopicAddValueFirst))
+				amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys[1], testkit.TopicAliasPlatypus)
+				reqs := []testkit.TopicRequest{testkit.TopicMergeReq(keys[0], keys[1]), mutation}
+				var results []testkit.TopicResult
+				if order < 0 {
+					results = amConcurrent(t, ctx, d, flip, reqs...)
+				} else {
+					results = make([]testkit.TopicResult, len(reqs))
+					for _, j := range []int{order, 1 - order} {
+						results[j] = d.TopicOn(t, ctx, amSurfaces[j], reqs[j], kvBot(d))
+					}
+				}
+				testkit.WaitTopicCleanupDone(t, d.StateDir)
+				testkit.CheckTopicConsistency(t, d.StateDir)
+				transcript := bulkSnapshot(t, ctx, d, kvBot(d), keys...)
+				for _, r := range results {
+					text, rejected, _, err := testkit.TopicCanonical(r)
+					if err != nil {
+						t.Fatal(err)
+					}
+					transcript = append(transcript, fmt.Sprint(rejected, "/", text))
+				}
+				return strings.Join(transcript, "\n")
+			}
+			first, second := run(0, false), run(1, false)
+			for _, flip := range []bool{false, true} {
+				got := run(-1, flip)
+				if got != first && got != second {
+					t.Fatal("concurrent results/state match neither serial order")
+				}
+			}
+		})
+	}
 }

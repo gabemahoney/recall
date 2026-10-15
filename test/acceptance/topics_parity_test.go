@@ -20,7 +20,7 @@ package acceptance
 //   - TestTopicParity_HelpAndSchema: SD-4, each Topic CLI long help is
 //     the MCP tool description, which says Topics are unrelated to
 //     topic_summary and the group help is reachable; tools/list
-//     of serve and of the bridge both equal mcp.Tools(), eighteen tools with
+//     of serve and of the bridge both equal mcp.Tools(), nineteen tools with
 //     the Topic tools last, in testkit.TopicOperations order; SD-2, each Topic tool's
 //     advertised schema's properties are exactly its operation's
 //     parameters (testkit.TopicOperations over TopicParamSpellings), an
@@ -100,14 +100,15 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/mcp"
+	"github.com/gabemahoney/recall/internal/topickey"
 	"github.com/gabemahoney/recall/testkit"
 )
 
 // topicToolCount is how many tools serve and the bridge list: the eight
 // earlier tools and the Topic tools, in testkit.TopicOperations order
 // (usage, add, remove, delete, get, list, owners, search, alias add, alias
-// remove), last.
-const topicToolCount = 18
+// remove and merge), last.
+const topicToolCount = 19
 
 // startTopicDeployment starts a static connector deployment, with caps
 // written first when given, and seeds the owners after serve started. env
@@ -125,7 +126,8 @@ func startTopicDeployment(t *testing.T, caps *testkit.TopicsConfigFixture, env .
 // environment is applied.
 func startUnseededTopicDeployment(t *testing.T, caps *testkit.TopicsConfigFixture, env ...string) *testkit.MatrixDeployment {
 	t.Helper()
-	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{TopicsConfig: caps, NoStart: len(env) > 0})
+	vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{TopicsConfig: caps, Visibility: &vis, NoStart: len(env) > 0})
 	if len(env) > 0 {
 		d.SetEnv(t, env...)
 		d.Start(t)
@@ -351,7 +353,7 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 			raw["non-object "+name] = args
 		}
 		// The alias operations' schemas refuse the same shapes (SD-2).
-		for _, op := range []testkit.TopicOp{testkit.TopicOpUsage, testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
+		for _, op := range []testkit.TopicOp{testkit.TopicOpUsage, testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove, testkit.TopicOpMerge} {
 			for name, args := range raw {
 				t.Run(string(op)+" "+name, func(t *testing.T) {
 					res, err := testkit.RunMCPTopicRaw(ctx, d.Serve, op, args, admin)
@@ -1597,4 +1599,130 @@ func TestTopicParity_AliasRefusalsOnTheStagedRoute(t *testing.T) {
 		amWant(t, "an alias add once the refusals are over", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, add, key, testkit.TopicAliasCapybara), true, core.TopicOutcomeAdded)
 		testkit.CheckTopicConsistency(t, d.StateDir)
 	})
+}
+
+func TestTopicParity_MergeValidationRawTextAndIntent(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	tg := matrixTopicTarget(d)
+	bot := kvBot(d)
+	good := testkit.TopicMergeReq(testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+	cases := []struct {
+		name string
+		req  testkit.TopicRequest
+		c    testkit.SurfaceCaller
+		want *core.TopicError
+	}{
+		{"identity before missing keys", testkit.TopicRequest{Op: testkit.TopicOpMerge}, d.Caller(testkit.RosterNothingDeclared), core.ErrTopicCallerIdentityRequired},
+		{"target before missing keys", testkit.TopicRequest{Op: testkit.TopicOpMerge, Owner: testkit.TopicOwnerArg("")}, bot, core.ErrTopicAdminCallerRequired},
+		{"into before from", testkit.TopicRequest{Op: testkit.TopicOpMerge}, bot, core.ErrTopicIntoKeyRequired},
+		{"from required", testkit.TopicRequest{Op: testkit.TopicOpMerge, IntoKey: good.IntoKey}, bot, core.ErrTopicFromKeyRequired},
+		{"admin missing target before validation", testkit.TopicRequest{Op: testkit.TopicOpMerge}, d.Admin(), core.ErrTopicOwnerRequired},
+		{"admin malformed owner", topicNaming(good, testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)), d.Admin(), core.ErrTopicOwnerMalformed},
+	}
+	for _, set := range []struct {
+		items []testkit.TopicKeyRefusal
+		rule  topickey.Rule
+	}{
+		{testkit.TopicKeyRefusedEmpty, topickey.RuleEmpty}, {testkit.TopicKeyRefusedInvalidUTF8, topickey.RuleInvalidUTF8}, {testkit.TopicKeyRefusedControlOrFormat, topickey.RuleControlOrFormat},
+	} {
+		for _, it := range set.items {
+			// exec cannot carry U+0000 in an argv element. Other key rules
+			// and raw invalid UTF-8 are compared on both surfaces below.
+			if strings.ContainsRune(it.Input, 0) {
+				continue
+			}
+			for _, param := range []testkit.TopicParam{testkit.TopicParamIntoKey, testkit.TopicParamFromKey} {
+				req := good
+				if param == testkit.TopicParamIntoKey {
+					req.IntoKey = testkit.TopicKeyArg(it.Input)
+					req.FromKey = nil
+				} else {
+					req.FromKey = testkit.TopicKeyArg(it.Input)
+				}
+				// The invalid first parameter wins over the absent second, and both
+				// key parameters precede malformed admin targeting within tier five.
+				for _, admin := range []bool{false, true} {
+					c := bot
+					r := req
+					if admin {
+						c = d.Admin()
+						r.Owner = testkit.TopicOwnerArg(testkit.CallerMalformedPosterID)
+					}
+					cases = append(cases, struct {
+						name string
+						req  testkit.TopicRequest
+						c    testkit.SurfaceCaller
+						want *core.TopicError
+					}{fmt.Sprint(param, "/", it.Name, "/admin-", admin), r, c, core.TopicMergeKeyError(string(param), set.rule)})
+				}
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { tg.refusal(t, topicStepCtx(t), tc.req, tc.c, tc.want.Text()) })
+	}
+	for _, tc := range testkit.TopicMergeRawCases() {
+		t.Run(tc.Name, func(t *testing.T) {
+			ctx := topicStepCtx(t)
+			cli, err := testkit.RunCLITopic(ctx, d.CLI, tc.Request, bot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mcp, err := testkit.RunMCPTopicRaw(ctx, d.Serve, testkit.TopicOpMerge, tc.Args, bot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: mcp}); err != nil {
+				t.Error(err)
+			}
+			amRefusedOn(t, "raw malformed key", cli, tc.Want)
+		})
+	}
+	baseline := d.Topic(t, topicStepCtx(t), good, bot)
+	good.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
+	withIntent := d.Topic(t, topicStepCtx(t), good, bot)
+	for _, surface := range amSurfaces {
+		a, _, _, _ := testkit.TopicCanonical(baseline[surface])
+		b, _, _, _ := testkit.TopicCanonical(withIntent[surface])
+		if a != b {
+			t.Error("intent changed merge")
+		}
+	}
+}
+
+func TestTopicParity_MergeWhileMessageQueriesUnavailable(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	req := testkit.TopicMergeReq(testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+	for _, upgrading := range []bool{false, true} {
+		if upgrading {
+			d.SeedUpgrade(t, 1, 2)
+		}
+		results := d.Topic(t, topicStepCtx(t), req, kvBot(d))
+		if err := testkit.CheckTopicEquivalence(results); err != nil {
+			t.Error(err)
+		}
+		for _, r := range results {
+			requireCanonical(t, "merge with chunker down or upgrade", r, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth})
+		}
+	}
+}
+
+func TestTopicParity_MergeDatabaseUnavailable(t *testing.T) {
+	t.Parallel()
+	d := kvStart(t, nil)
+	keys := testkit.TopicAddKeys(2)
+	for _, k := range keys {
+		kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
+	}
+	testkit.HoldStoreWriteLock(t, d.StateDir)
+	results := d.Topic(t, bulkCtx(t), testkit.TopicMergeReq(keys[0], keys[1]), kvBot(d))
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Error(err)
+	}
+	for _, r := range results {
+		amRefusedOn(t, "merge cannot acquire write transaction", r, core.ErrTopicDatabaseUnavailable)
+	}
 }

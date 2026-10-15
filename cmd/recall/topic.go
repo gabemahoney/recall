@@ -205,6 +205,7 @@ func topicSubcommands(flags *rootFlags, stdout, stderr io.Writer) []*cobra.Comma
 		newTopicUsageCmd(flags, stdout, stderr),
 		newTopicAliasAddCmd(flags, stdout, stderr),
 		newTopicAliasRemoveCmd(flags, stdout, stderr),
+		newTopicMergeCmd(flags, stdout, stderr),
 		newTopicOwnersCmd(flags, stdout, stderr),
 	}
 }
@@ -816,6 +817,81 @@ func renderTopicRemoveTable(w io.Writer, res core.TopicRemoveResult) error {
 // and `values removed: <n>`.
 func renderTopicDeleteTable(w io.Writer, res core.TopicDeleteResult) error {
 	_, err := fmt.Fprintf(w, "found: %s\nvalues removed: %d\n", topicYesNo(res.Found), res.ValuesRemoved)
+	return err
+}
+
+// newTopicMergeCmd registers `recall topic merge <into-key> <from-key>`.
+// Missing positionals and supplied empty strings reach core with distinct
+// presence flags; the binding enforces only the two-argument maximum.
+func newTopicMergeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		owner  string
+		intent string
+		asJSON bool
+	)
+	cmd := &cobra.Command{
+		Use:           "merge <into-key> <from-key>",
+		Short:         core.TopicMergeShort,
+		Long:          core.TopicMergeDescription(),
+		Args:          topicMaxArgs(2),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			stateDir, cfg, dep, err := topicPrepare(ctx, flags, stderr)
+			if err != nil {
+				return err
+			}
+			f := cmd.Flags()
+			req := core.TopicMergeRequest{
+				TopicRequest: core.TopicRequest{
+					Caller:         flags.callerDeclaration(),
+					Owner:          owner,
+					OwnerSupplied:  f.Changed(topicOwnerFlagName),
+					Intent:         intent,
+					IntentSupplied: f.Changed(topicIntentFlagName),
+				},
+			}
+			if len(args) > 0 {
+				req.IntoKey, req.IntoKeySupplied = args[0], true
+			}
+			if len(args) > 1 {
+				req.FromKey, req.FromKeySupplied = args[1], true
+			}
+			res, err := core.TopicMergeStateDir(ctx, stateDir, req,
+				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep))
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return renderTopicJSON(stdout, res)
+			}
+			return renderTopicMergeTable(stdout, res)
+		},
+	}
+	cmd.SetContext(context.Background())
+	f := cmd.Flags()
+	f.StringVar(&owner, topicOwnerFlagName, "",
+		"admin only, and then required: the bot whose Topics to merge (a poster ID)")
+	f.StringVar(&intent, topicIntentFlagName, "",
+		"why the call is made (no effect on the result)")
+	f.BoolVar(&asJSON, topicJSONFlagName, false, "emit the result as JSON instead of a table")
+	return cmd
+}
+
+// renderTopicMergeTable writes the outcome, the missing parameter only for
+// not_found, and all three counts. No submitted key is rendered.
+func renderTopicMergeTable(w io.Writer, res core.TopicMergeResult) error {
+	if _, err := fmt.Fprintf(w, "outcome: %s\n", res.Outcome); err != nil {
+		return err
+	}
+	if res.Outcome == core.TopicOutcomeNotFound {
+		if _, err := fmt.Fprintf(w, "missing: %s\n", res.Missing); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, "values moved: %d\nvalues collapsed: %d\nkeys moved: %d\n",
+		res.ValuesMoved, res.ValuesCollapsed, res.KeysMoved)
 	return err
 }
 

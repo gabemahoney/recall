@@ -155,12 +155,16 @@ const (
 	// TopicIsolationAliasRemove removes the keys Aliases from the Topic
 	// addressed by Key.
 	TopicIsolationAliasRemove
+	// TopicIsolationMerge combines Key and FromKey.
+	TopicIsolationMerge
 )
 
 // TopicIsolationStep is one request and the response it must get.
 type TopicIsolationStep struct {
-	Name string
-	Op   TopicIsolationOp
+	FromKey   string
+	WantMerge *core.TopicMergeResult
+	Name      string
+	Op        TopicIsolationOp
 
 	// Add: the key (as written) and the value items.
 	Key   string
@@ -581,4 +585,25 @@ func TopicIsolationBotBAliasScript() []TopicIsolationStep {
 			Aliases: []string{TopicAliasCapybara}, WantFound: true, WantOutcomes: isoAdded(1)},
 	)
 	return append(out, b[last])
+}
+
+// TopicIsolationBotAMergeScript extends the existing alias script with a
+// collapse, same-Topic/missing outcomes and the deferred move's reads.
+func TopicIsolationBotAMergeScript() []TopicIsolationStep {
+	vals := isoACoreValues()
+	keys := []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara, TopicKeyAccented}
+	count := int64(len(vals) - 1)
+	status := *isoAliasStatus(int64(len(TopicAliasWombat) + len(TopicAliasPlatypus) + len(isoKeyAfter) + len(TopicAliasCapybara) - len(TopicAddCapKeys()[1])))
+	status.TopicsUsed--
+	status.ValuesUsed--
+	status.NotYetSearchable--
+	status.BytesUsed -= int64(len(isoValue1))
+	return append(TopicIsolationBotACoreAliasScript(), []TopicIsolationStep{
+		{Name: "merge missing other-owner key", Op: TopicIsolationMerge, Key: keys[0], FromKey: isoKeyBefore, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingFromKey}},
+		{Name: "merge aliases of same Topic", Op: TopicIsolationMerge, Key: keys[0], FromKey: keys[1], WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeSameTopic}},
+		{Name: "merge with collapse and deferred placement", Op: TopicIsolationMerge, Key: keys[0], FromKey: TopicKeyAccented, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: count, ValuesCollapsed: 1, KeysMoved: 1}},
+		{Name: "merged usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: int64(len(vals))},
+		{Name: "merged list", Op: TopicIsolationListChain, K: 1, WantPages: 1, WantItems: []string{TopicListItem(keys[0], keys[1:], int64(len(vals)))}},
+		{Name: "merged owner status", Op: TopicIsolationStatusOwner, WantTopicsStatus: &status},
+	}...)
 }

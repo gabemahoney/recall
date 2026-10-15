@@ -194,6 +194,26 @@ const topicAliasInputSchema = `{
   }
 }`
 
+// TopicMergeFunc binds core.TopicMerge over serve's store, deployment,
+// Topics config and database probe. It receives the request context unchanged
+// so cancellation abandons a staged merge; no message gate participates.
+type TopicMergeFunc func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error)
+
+const topicMergeToolName = "recall_topic_merge"
+
+// topicMergeInputSchema declares types only, in documented parameter order.
+// Presence, key validity and owner targeting are core's checks.
+const topicMergeInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "into_key": {"type": "string"},
+    "from_key": {"type": "string"},
+    "owner":    {"type": "string"},
+    "intent":   {"type": "string"}
+  }
+}`
+
 // TopicGetFunc is the Topic get closure the assembler binds
 // (cmd/recall/serve.go): core.TopicGet over the open store with serve's
 // start-time deployment, admin secret and Topics config, and only the
@@ -334,6 +354,14 @@ var topicAddProperties = []topicProperty{
 var topicAliasProperties = []topicProperty{
 	{name: "key", kind: topicKindString},
 	{name: "aliases", kind: topicKindArray, elem: topicKindString},
+	{name: "owner", kind: topicKindString},
+	{name: "intent", kind: topicKindString},
+}
+
+// topicMergeProperties are merge's properties in documented order.
+var topicMergeProperties = []topicProperty{
+	{name: "into_key", kind: topicKindString},
+	{name: "from_key", kind: topicKindString},
 	{name: "owner", kind: topicKindString},
 	{name: "intent", kind: topicKindString},
 }
@@ -948,6 +976,25 @@ func handleTopicAliasRemove(ctx context.Context, req *sdk.CallToolRequest, fn To
 		return renderTopicError(err), nil
 	}
 	return renderTopicResult(topicAliasRemoveToolName, res)
+}
+
+// handleTopicMerge decodes every string unrepaired with its presence flag,
+// passes through the request context and uses the shared Topic renderer.
+func handleTopicMerge(ctx context.Context, req *sdk.CallToolRequest, fn TopicMergeFunc) (*sdk.CallToolResult, error) {
+	args, err := decodeTopicArgs(req.Params.Arguments)
+	if err != nil {
+		return toolError(topicMergeToolName + ": " + internalErrorText), nil
+	}
+	mreq := core.TopicMergeRequest{TopicRequest: core.TopicRequest{Caller: callerFrom(req)}}
+	mreq.IntoKey, mreq.IntoKeySupplied = args.str("into_key")
+	mreq.FromKey, mreq.FromKeySupplied = args.str("from_key")
+	mreq.Owner, mreq.OwnerSupplied = args.str("owner")
+	mreq.Intent, mreq.IntentSupplied = args.str("intent")
+	res, err := fn(ctx, mreq)
+	if err != nil {
+		return renderTopicError(err), nil
+	}
+	return renderTopicResult(topicMergeToolName, res)
 }
 
 // handleTopicDelete serves one recall_topic_delete call (see handleTopicAdd).

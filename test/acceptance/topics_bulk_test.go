@@ -111,10 +111,12 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1792,4 +1794,175 @@ func TestTopicsBulk_AliasRemoveOverThresholdIsOneCommitAndWaitsForNoLease(t *tes
 
 	testkit.ReleaseTopicPause(t, pause)
 	requireCanonical(t, "A's alias add after the release", proc.Result(t, req), bulkAliasAddedOf(testkit.TopicAliasOverThreshold))
+}
+
+// bulkMergeSeeded uses legitimate store seeding while serve is stopped, so
+// a large source does not spend the test's hold on an unrelated staged add.
+func bulkMergeSeeded(t *testing.T, moved, collapsed int, env ...string) (*testkit.MatrixDeployment, [][]byte, [][]byte, [][]byte) {
+	t.Helper()
+	vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &vis})
+	into, from, want := testkit.SeedTopicMergeState(t, d.StateDir, testkit.RosterBotFresh.Poster, moved, collapsed)
+	d.SetEnv(t, env...)
+	d.Start(t)
+	return d, into, from, want
+}
+
+func TestTopicsBulk_MergeRoutesAndDeferredReads(t *testing.T) {
+	t.Parallel()
+	for _, count := range []int{testkit.TopicMergeUnderLimit, testkit.TopicMergeAtLimit, testkit.TopicMergeOverLimit} {
+		for _, collapse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("source-%d/collapse-%v", count, collapse), func(t *testing.T) {
+				t.Parallel()
+				results := map[string]testkit.TopicResult{}
+				for _, surface := range amSurfaces {
+					t.Run(surface, func(t *testing.T) {
+						ctx := bulkCtx(t)
+						moved, collapsed := count, 0
+						if collapse {
+							moved, collapsed = 0, count
+						}
+						hold := testkit.TopicCleanupHoldFile(t)
+						t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+						d, _, _, want := bulkMergeSeeded(t, moved, collapsed, testkit.TopicCleanupHoldEnv(hold))
+						keys := testkit.TopicStoreKeys
+						got := amMergeOn(t, d, surface, keys[0].Written, keys[1].Written)
+						results[surface] = got
+						requireCanonical(t, "merge route", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(moved), ValuesCollapsed: int64(collapsed), KeysMoved: 1})
+						kvRequireItems(t, "whole merged get chain", kvChain(t, ctx, d, bulkMergeGet(keys[1].Written), kvBot(d)), testkit.TopicItemStrings(want))
+						heldStatus := bulkMergeStatus(t, d)
+						held := bulkSnapshot(t, ctx, d, kvBot(d), keys[0].Written, keys[1].Written)
+						usage := kvUsage(t, ctx, d)
+						bulkOwnerStatus(t, ctx, d, kvBot(d), "while deferred", usage)
+						kvRequireSearch(t, ctx, d, "lexical while deferred", testkit.TopicStoreValueWord(), keys[1].Written, kvHits("", testkit.TopicItemStrings(want)...)...)
+						testkit.ReleaseTopicCleanupHold(t, hold)
+						testkit.WaitTopicCleanupDone(t, d.StateDir)
+						requireSnapshot(t, "whole status Topic block after completion", bulkMergeStatus(t, d), heldStatus)
+						requireSnapshot(t, "after merge completion", bulkSnapshot(t, ctx, d, kvBot(d), keys[0].Written, keys[1].Written), held)
+						bulkOwnerStatus(t, ctx, d, kvBot(d), "after completion", usage)
+						kvRequireSearch(t, ctx, d, "lexical after completion", testkit.TopicStoreValueWord(), keys[1].Written, kvHits("", testkit.TopicItemStrings(want)...)...)
+						testkit.CheckTopicConsistency(t, d.StateDir)
+					})
+				}
+				if err := testkit.CheckTopicEquivalence(results); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+}
+
+func TestTopicsBulk_HeldMergeVisibilityWaitingAndKilledCLI(t *testing.T) {
+	t.Parallel()
+	for _, kill := range []bool{false, true} {
+		surfaces := amSurfaces
+		if kill {
+			surfaces = amSurfaces[:1]
+		}
+		for _, surface := range surfaces {
+			t.Run(fmt.Sprintf("kill-%v/%s", kill, surface), func(t *testing.T) {
+				t.Parallel()
+				ctx := bulkCtx(t)
+				pause := testkit.TopicPauseFile(t)
+				hold := testkit.TopicCleanupHoldFile(t)
+				period := testkit.TopicBulkLongLeasePeriod
+				if kill {
+					period = testkit.TopicBulkKilledLeasePeriod
+				}
+				env := append(testkit.TopicPauseEnv(pause, period), testkit.TopicCleanupHoldEnv(hold))
+				t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause); testkit.ReleaseTopicCleanupHold(t, hold) })
+				d, _, _, want := bulkMergeSeeded(t, 1, testkit.TopicMergeOverLimit, env...)
+				keys := testkit.TopicStoreKeys
+				bot := kvBot(d)
+				before := bulkSnapshot(t, ctx, d, bot, keys[0].Written, keys[1].Written)
+				req := testkit.TopicMergeReq(keys[0].Written, keys[1].Written)
+				var proc *testkit.TopicCLIProc
+				var call <-chan testkit.TopicCallOutcome
+				if surface == testkit.StatusSurfaceCLI {
+					proc = testkit.StartTopicCLI(ctx, t, d.CLI, req, bot, nil)
+				} else {
+					call = testkit.StartTopicMCPCall(ctx, bulkDial(t, ctx, d, bot), req)
+				}
+				log := testkit.TopicTxLogPath(d.Env)
+				testkit.WaitTopicStageHeld(t, d.StateDir, 1, func() []store.TopicTxStats { return bulkRecords(log) })
+				requireSnapshot(t, "held merge invisible", bulkSnapshot(t, ctx, d, bot, keys[0].Written, keys[1].Written), before)
+				followReq := topicAddReq(keys[0].Written, testkit.TopicAddValueSecond)
+				follow := testkit.StartTopicCLI(ctx, t, d.CLI, followReq, bot, nil)
+				// The owner's lease is still live; a subsequent write may not publish.
+				if follow.Exited() {
+					t.Fatal("same-owner write returned during held merge")
+				}
+				other := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(keys[0].Written, testkit.TopicAddValueSecond), testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner))
+				if other.Rejected() {
+					t.Fatal("another owner's write blocked or refused")
+				}
+				if kill {
+					proc.Kill(t)
+					requireSnapshot(t, "killed unpublished merge", bulkSnapshot(t, ctx, d, bot, keys[0].Written, keys[1].Written), before)
+					if !testkit.TopicLeaseUnexpired(t, d.StateDir, time.Now(), period) {
+						t.Fatal("killed process released its lease")
+					}
+					testkit.WaitTopicStageAbandoned(t, d.StateDir, period)
+				} else {
+					testkit.ReleaseTopicPause(t, pause)
+					var r testkit.TopicResult
+					if proc != nil {
+						r = proc.Result(t, req)
+					} else {
+						r = testkit.WaitTopicCall(t, call).Result
+					}
+					requireCanonical(t, "held merge published", r, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 1, ValuesCollapsed: testkit.TopicMergeOverLimit, KeysMoved: 1})
+				}
+				requireCanonical(t, "waiting writer", follow.Result(t, followReq), core.TopicAddResult{Outcomes: []string{core.TopicOutcomeAdded}})
+				testkit.ReleaseTopicCleanupHold(t, hold)
+				testkit.WaitTopicCleanupDone(t, d.StateDir)
+				if !kill {
+					kvRequireItems(t, "published merge plus waiting add", kvChain(t, ctx, d, bulkMergeGet(keys[0].Written), bot), append(testkit.TopicItemStrings(want), testkit.TopicAddValueSecond))
+				}
+				testkit.CheckTopicConsistency(t, d.StateDir)
+			})
+		}
+	}
+}
+
+func TestTopicsBulk_CLIOnlyMergeCompletesPreviousMove(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	d, _, _, want := bulkMergeSeeded(t, testkit.TopicMergeDeferredCount, 0)
+	d.Stop(t)
+	keys := testkit.TopicStoreKeys
+	first := amMergeOn(t, d, testkit.StatusSurfaceCLI, keys[0].Written, keys[1].Written)
+	requireCanonical(t, "CLI merge without serve", first, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: testkit.TopicMergeDeferredCount, KeysMoved: 1})
+	if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
+		t.Fatal("one-shot CLI unexpectedly drained its deferred move")
+	}
+	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[2].Written, testkit.TopicAddValueSecond))
+	second := amMergeOn(t, d, testkit.StatusSurfaceCLI, keys[2].Written, keys[1].Written)
+	requireCanonical(t, "later merge via former source", second, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(len(want)), KeysMoved: 2})
+	d.Start(t)
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	testkit.CheckTopicConsistency(t, d.StateDir)
+	kvRequireItems(t, "later merge placement", kvChain(t, ctx, d, bulkMergeGet(keys[2].Written), kvBot(d)), append([]string{testkit.TopicAddValueSecond}, testkit.TopicItemStrings(want)...))
+}
+
+func bulkMergeGet(key string) testkit.TopicRequest {
+	req := kvGetReq(key)
+	req.MaxTotal = testkit.TopicMaxTotalArg(math.MaxInt64)
+	req.K = testkit.TopicKArg(core.MaxK)
+	return req
+}
+
+func bulkMergeStatus(t *testing.T, d *testkit.MatrixDeployment) []string {
+	t.Helper()
+	var out []string
+	status := d.Status(t, topicStepCtx(t), kvBot(d))
+	for _, surface := range amSurfaces {
+		st := status[surface]
+		b, err := json.Marshal(st.Topics)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, string(b))
+	}
+	return out
 }

@@ -516,7 +516,7 @@ func bytesEqual(a, b json.RawMessage) bool {
 // real in-process server a Topic call that succeeds or is refused by the
 // closure records no row of any class.
 func TestDispatchTopicToolRecordsNothing(t *testing.T) {
-	for _, tool := range []string{topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName} {
+	for _, tool := range []string{topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName, topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName} {
 		t.Run(tool+"/stub/go-error-under-the-topic-name", func(t *testing.T) {
 			wrappedErr := errors.New("SDK-internal machinery error")
 			req := rawArgsRequest(tool, json.RawMessage(distinctiveArgs))
@@ -530,7 +530,7 @@ func TestDispatchTopicToolRecordsNothing(t *testing.T) {
 		})
 	}
 
-	for _, tool := range []string{topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName} {
+	for _, tool := range []string{topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName, topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName} {
 		t.Run(tool+"/real-server/success-and-refusal", func(t *testing.T) {
 			session, rec := newEnforcementSessionRecording(t)
 			ctx := context.Background()
@@ -561,6 +561,9 @@ func TestDispatchTopicToolRecordsNothing(t *testing.T) {
 			}
 			rec.topicAliasRemove = func(context.Context, core.TopicAliasRemoveRequest) (core.TopicAliasRemoveResult, error) {
 				return core.TopicAliasRemoveResult{}, core.ErrTopicCallerIdentityRequired
+			}
+			rec.topicMerge = func(context.Context, core.TopicMergeRequest) (core.TopicMergeResult, error) {
+				return core.TopicMergeResult{}, core.ErrTopicCallerIdentityRequired
 			}
 			rec.topicGet = func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
 				return core.TopicGetResult{}, core.ErrTopicCallerIdentityRequired

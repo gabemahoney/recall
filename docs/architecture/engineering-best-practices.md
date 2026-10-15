@@ -194,6 +194,7 @@ Invariants an engineer must preserve:
   - **The MCP Topic rule.** A rejection of a Topic tool
     (`recall_topic_usage`, `recall_topic_add`, `recall_topic_remove`,
     `recall_topic_delete`, `recall_topic_alias_add`, `recall_topic_alias_remove`,
+    `recall_topic_merge`,
     and the four paged reads, search included) at the schema check writes an
     `mcp_schema` row that keeps the argument
     object's property names, in object order, and replaces every value

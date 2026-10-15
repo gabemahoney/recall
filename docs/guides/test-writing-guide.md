@@ -1046,7 +1046,10 @@ repeat them.
   `TopicOpAliasRemove`: `TopicRequest.Aliases` holds the arguments and
   `AliasInput` the file or standard-input items (`--aliases-file`), using the
   same `TopicInput` modes as values. Success decodes into `TopicResult.AliasAdd`
-  or `AliasRemove`. `RunCLITopic` runs
+  or `AliasRemove`. Merge's row is `TopicOpMerge`: `IntoKey` and `FromKey`
+  keep each positional's presence, `TopicParamSpellings` spells `into_key`
+  and `from_key`, `TopicMergeReq` supplies both keys, and success decodes into
+  `TopicResult.Merge`. `RunCLITopic` runs
   the real binary with `--json`, `RunMCPTopic` calls the tool over serve's
   Streamable HTTP, and `RunTopic` runs one request on both. A refusal is a
   `TopicResult`, not a Go error. `CheckTopicEquivalence` compares the
@@ -1450,6 +1453,30 @@ repeat them.
   also protects anomalously finished leased stages. Test both modes and their
   interleaving through the shared batch. Apply
   `RecordTopicTx` to completion transactions and use the fake clock for spacing.
+- **Surface merge bounds share the CE-18 scenario.**
+  [`TopicMergeBoundScenario`](../../testkit/topics_fixture.go) computes the
+  8,075-byte refusal and exactly 8,000-byte acceptance from the shared bound,
+  keys and value. Seed it with `SeedTopicMergeBoundState` and take lowered caps
+  from `TopicMergeLoweredCaps` in
+  [`testkit/topic_merge_fixture.go`](../../testkit/topic_merge_fixture.go).
+  Compare both surfaces at default caps and each lowered cap; derive counts
+  and sizes from the scenario, never duplicate its arithmetic in a test.
+- **Acceptance reads across an outstanding move compare whole snapshots.**
+  [`TestTopicsBulk_MergeRoutesAndDeferredReads`](../../test/acceptance/topics_bulk_test.go)
+  seeds through `SeedTopicMergeState`, holds serve's clean-up with
+  `TopicCleanupHoldFile` / `TopicCleanupHoldEnv`, and reads whole get chains,
+  list, usage, status and lexical match sets. Release with
+  `ReleaseTopicCleanupHold`, wait through `WaitTopicCleanupDone`, then compare
+  the same reads and call `CheckTopicConsistency`. Lexical score comparisons
+  retain the statistics exception above; compare match sets across clean-up.
+- **Concurrent merge tests need a serial-order oracle.**
+  [`TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder`](../../test/acceptance/topics_aliases_merge_test.go)
+  runs merge against add, remove, delete, alias add, alias remove and merge.
+  Compare the concurrent results and final snapshot with both sequential
+  orders, including result outcomes, rather than replaying one completed merge.
+  Wait for clean-up and use `CheckTopicConsistency` to prove usage equals
+  stored data and no orphan rows remain. Keep each process's transaction
+  recording and limit checks enabled.
 - **Purge bounds cover examined candidates, not just deleted rows.** In
   `internal/store/topic_purge_test.go`, run the production SQL through the
   store's linked SQLite runtime and compare VM/full-scan steps for the named
@@ -1489,6 +1516,10 @@ repeat them.
   keys-and-values, pagination and isolation tables; their operation-specific
   cases live in `topics_aliases_merge_test.go`. The same architecture inventory
   records their binding tests and the cross-cutting coverage.
+  Merge joins the same tables; its demo, no-op and concurrent cases live in
+  [`topics_aliases_merge_test.go`](../../test/acceptance/topics_aliases_merge_test.go),
+  and its threshold, held-stage and outstanding-move cases in
+  [`topics_bulk_test.go`](../../test/acceptance/topics_bulk_test.go).
 
 ## Running
 

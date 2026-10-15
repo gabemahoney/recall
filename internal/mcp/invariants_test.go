@@ -105,6 +105,8 @@ type invariantDeps struct {
 	topicSearch         TopicSearchFunc
 	topicAliasAdd       TopicAliasAddFunc
 	topicAliasRemove    TopicAliasRemoveFunc
+	topicMerge          TopicMergeFunc
+	topicMergeCalls     int
 
 	topicUsageCalls          int
 	topicAddCalls            int
@@ -239,6 +241,13 @@ func (d *invariantDeps) deps() Deps {
 			}
 			return core.TopicAliasRemoveResult{}, nil
 		},
+		TopicMerge: func(ctx context.Context, req core.TopicMergeRequest) (core.TopicMergeResult, error) {
+			d.topicMergeCalls++
+			if d.topicMerge != nil {
+				return d.topicMerge(ctx, req)
+			}
+			return core.TopicMergeResult{}, nil
+		},
 		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
 			d.rejections = append(d.rejections, rejectionRecord{
 				class:     class,
@@ -270,6 +279,8 @@ func (d *invariantDeps) countedCalls(tool string) (n int, counted bool) {
 		return d.topicDeleteCalls, true
 	case topicAliasAddToolName:
 		return d.topicAliasAddCalls, true
+	case topicMergeToolName:
+		return d.topicMergeCalls, true
 	case topicAliasRemoveToolName:
 		return d.topicAliasRemoveCalls, true
 	case topicSearchToolName:
@@ -509,7 +520,7 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 					tc.tool, got, rec.rejections)
 			}
 			// The rejection is the handler's: no counted closure ran.
-			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicSearchToolName} {
+			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName, topicSearchToolName} {
 				if n, _ := rec.countedCalls(counted); n != 0 {
 					t.Fatalf("%s validation rejection invoked the %s closure %d time(s); want 0", tc.tool, counted, n)
 				}

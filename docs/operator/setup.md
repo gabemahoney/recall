@@ -1532,7 +1532,7 @@ covers the mark and the refusal order). In a connector deployment:
 - the Topic commands (`recall topic usage`, `recall topic add`,
   `recall topic remove`, `recall topic delete`, `recall topic get`,
   `recall topic search`, `recall topic list`, `recall topic alias-add`,
-  `recall topic alias-remove`, `recall topic owners` and their
+  `recall topic alias-remove`, `recall topic merge`, `recall topic owners` and their
   `recall_topic_*` tools) identify
   the caller as an owner or admin in enforced and disabled mode and without
   `visibility.yaml` alike, and any other caller gets
@@ -2926,6 +2926,10 @@ refusal changes nothing, and removing keys never fails the bound. The text and
 the tier order are in
 [The alias-add bound](../reference/surfaces.md#the-alias-add-bound).
 
+A merge can also be refused within every cap: the largest value of either
+Topic, both Topics' keys (including separators), and the overhead must fit
+within B. See [The merge bound](../reference/surfaces.md#the-merge-bound).
+
 ### Example file
 
 ```yaml
@@ -3014,14 +3018,17 @@ Topic writes never hold up message search, and the bounds need no setting:
 - Topic batch transactions leave at least 150 ms between them, across every
   process that writes Topics.
 - An add of more than 500 distinct values, and a remove of more than 1,000
-  distinct values, and an alias add naming more than 1,000 distinct keys, is
+  distinct values, an alias add naming more than 1,000 distinct keys, or a
+  merge whose from-Topic holds more than 1,000 live values, is
   staged under the bot's write lease: it runs in batches,
   then becomes visible in one small commit. That
   bot's other Topic writes wait for it, with no time limit. A 25,000-value
   add holds the lease for about 8 seconds or more. A delete is one
   transaction and never makes another write wait. Reads never wait, other
   bots' writes never wait, and message search keeps answering throughout.
-- A staged add, remove or alias add that is interrupted leaves nothing visible. One that is
+  Adds, alias adds and merges can also stage at or below their thresholds
+  when their checks would exceed a transaction's read bounds.
+- A staged add, remove, alias add or merge that is interrupted leaves nothing visible. One that is
   killed holds that bot's other writes for about 30 seconds after its last
   renewal of the lease, then they proceed.
 
@@ -3030,13 +3037,15 @@ in [Large adds](../reference/surfaces.md#large-adds); a staged remove behaves th
 same way, as
 [Removing values and deleting Topics](../reference/surfaces.md#removing-values-and-deleting-topics)
 says, and so does a staged alias add, as
-[Staged alias adds](../reference/surfaces.md#staged-alias-adds) says.
+[Staged alias adds](../reference/surfaces.md#staged-alias-adds) says. Merges follow
+[Staged merges](../reference/surfaces.md#staged-merges).
 
-**Space is reclaimed after the call returns.** A remove, a delete or an
-abandoned staged write takes the values out of every result at once. A remove
-within the inline limits deletes its rows at once; the rows of larger removes,
-of deletes and of abandoned stages are reclaimed afterwards by background
-clean-up in `recall serve`, in small spaced batches. Clean-up pauses while a
+**Space is reclaimed after the call returns.** A remove or delete takes values
+out of every result at once, and a merge collapses duplicate values and removes
+the from-Topic at once. Abandoned staged values are never visible. A remove
+within the inline limits deletes its rows at once; rows left by larger removes,
+deletes, merges and abandoned stages are reclaimed by background clean-up in
+`recall serve`, in small spaced batches. Clean-up pauses while a
 message upgrade runs and continues when it completes. It never changes a result
 or a usage figure. Freed pages go to SQLite's free list and later writes reuse
 them; the database file does not shrink unless it is vacuumed. A deployment that
@@ -4626,9 +4635,9 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_FAKE_INJECTION_RELEASE_FILE` | `RECALL_EMBEDDER=fake` | File path | Once a file exists at this path, both markers stop for good and marked inputs embed normally. |
 | `RECALL_EMBED_GATE_LOG` | `recall serve`, any embedder tier | File path | Serve appends one line to this file for each embed batch its embedder gate admitted, written when the batch's embed call returns, and one for each embedding stretch's start or end. A path that cannot be written gets no lines, and serve runs as normal. It changes nothing else. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
-| `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add` run | File path; empty counts as unset | A staged Topic add that has staged all its values holds before it publishes, with its lease still renewed, until a file exists at this path, so a test can observe a written, unpublished stage. The add polls for the file every 50 ms and reads the variable at each call, in the process that runs the add. Unset, an add publishes at once. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add`, `recall topic remove`, `recall topic alias-add` and `recall topic merge` run | File path; empty counts as unset | A staged Topic write that has finished its staging (an alias add has none) holds before it publishes, with its lease still renewed, until a file exists at this path, the call ends or the lease is lost, so a test can observe a written, unpublished stage. The write polls for the file every 50 ms and reads the variable at each call, in the process that runs the write. Unset, a staged write publishes at once. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
-| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics and abandoned stages runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics, merges and abandoned stages runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
 
 The fake tier is described in
 [Embedder tier selection](#embedder-tier-selection); the full rules for the

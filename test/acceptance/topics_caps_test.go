@@ -1315,3 +1315,87 @@ func TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound(t *testing.T) {
 		})
 	}
 }
+
+func TestTopicsCaps_MergeBoundAndLoweredCaps(t *testing.T) {
+	t.Parallel()
+	configs := []*testkit.TopicsConfigFixture{nil}
+	for _, c := range testkit.TopicMergeLoweredCaps() {
+		cfg := c
+		configs = append(configs, &cfg)
+	}
+	for i, cfg := range configs {
+		for _, accepted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("caps-%d/accepted-%v", i, accepted), func(t *testing.T) {
+				t.Parallel()
+				results := map[string]testkit.TopicResult{}
+				for _, surface := range amSurfaces {
+					t.Run(surface, func(t *testing.T) {
+						ctx := topicStepCtx(t)
+						vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
+						d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &vis, TopicsConfig: cfg})
+						sc := testkit.TopicMergeBoundScenario(accepted)
+						testkit.SeedTopicMergeBoundState(t, d.StateDir, testkit.RosterBotFresh.Poster, sc)
+						d.Start(t)
+						before := bulkSnapshot(t, ctx, d, kvBot(d), sc.IntoKeys[0], sc.FromKeys[0])
+						got := amMergeOn(t, d, surface, sc.IntoKeys[0], sc.FromKeys[0])
+						results[surface] = got
+						if accepted {
+							requireCanonical(t, "exact merge bound", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: 1, KeysMoved: int64(len(sc.FromKeys))})
+							amWantGet(t, ctx, d, "merged bound", sc.FromKeys[0], sc.IntoKeys[0], append(slices.Clone(sc.IntoKeys[1:]), sc.FromKeys...), []string{string(sc.Value)})
+						} else {
+							amRefusedOn(t, "over merge bound", got, core.TopicMergeBoundError(sc.Size))
+							requireSnapshot(t, "refused merge", bulkSnapshot(t, ctx, d, kvBot(d), sc.IntoKeys[0], sc.FromKeys[0]), before)
+						}
+						testkit.WaitTopicCleanupDone(t, d.StateDir)
+						testkit.CheckTopicConsistency(t, d.StateDir)
+					})
+				}
+				if err := testkit.CheckTopicEquivalence(results); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+}
+
+func TestTopicsCaps_MergeFreesTopicCapacity(t *testing.T) {
+	t.Parallel()
+	for _, lowered := range []bool{false, true} {
+		t.Run(fmt.Sprint(lowered), func(t *testing.T) {
+			t.Parallel()
+			ctx := topicStepCtx(t)
+			caps := testkit.TopicsConfigDefaults()
+			caps.MaxTopics = testkit.TopicMergeCapacity
+			d := kvStart(t, &caps)
+			keys := testkit.TopicAddKeys(3)
+			for _, k := range keys[:2] {
+				kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
+			}
+			if lowered {
+				caps.MaxTopics = testkit.TopicMergeLoweredCapacity
+				d.Stop(t)
+				testkit.TopicsConfigOfCaps(caps).Write(t, d.StateDir)
+				d.Start(t)
+			}
+			refused := d.Topic(t, ctx, topicAddReq(keys[2], testkit.TopicAddValueSecond), kvBot(d))
+			if err := testkit.CheckTopicEquivalence(refused); err != nil {
+				t.Error(err)
+			}
+			for _, r := range refused {
+				if !r.Rejected() {
+					t.Fatal("new Topic accepted at or above cap")
+				}
+			}
+			requireCanonical(t, "merge over Topic cap", amMergeOn(t, d, testkit.StatusSurfaceMCP, keys[0], keys[1]), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: 1, KeysMoved: 1})
+			if lowered {
+				for _, r := range d.Topic(t, ctx, topicAddReq(keys[2], testkit.TopicAddValueSecond), kvBot(d)) {
+					if !r.Rejected() {
+						t.Fatal("new Topic accepted while still at lowered cap")
+					}
+				}
+				kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(keys[0]))
+			}
+			kvWantAdd(t, "capacity released", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[2], testkit.TopicAddValueSecond)), true, []string{core.TopicOutcomeAdded})
+		})
+	}
+}

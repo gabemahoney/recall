@@ -994,6 +994,8 @@ func TestTopicAdmin_AliasCallsNeverEchoTheirTarget(t *testing.T) {
 				named(testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, key)),
 				named(testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key)),
 				named(testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, "")),
+				named(testkit.TopicMergeReq(key, key)),
+				named(testkit.TopicRequest{Op: testkit.TopicOpMerge}),
 			}
 			for _, req := range reqs {
 				// Another caller naming the target is refused, and says nothing of it.
@@ -1025,5 +1027,69 @@ func TestTopicAdmin_AliasCallsNeverEchoTheirTarget(t *testing.T) {
 				t.Errorf("a query_log row holds the target %q: %+v", target, row)
 			}
 		}
+	}
+}
+
+func TestTopicAdmin_MergeTargetsOnlyNamedOwner(t *testing.T) {
+	t.Parallel()
+	for _, bound := range []bool{false, true} {
+		t.Run(fmt.Sprint("bound-", bound), func(t *testing.T) {
+			t.Parallel()
+			results := map[string]testkit.TopicResult{}
+			for _, surface := range amSurfaces {
+				for _, admin := range []bool{false, true} {
+					t.Run(fmt.Sprint(surface, "/admin-", admin), func(t *testing.T) {
+						ctx := topicStepCtx(t)
+						vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
+						d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &vis, QueryLog: true})
+						sc := testkit.TopicMergeBoundScenario(!bound)
+						testkit.SeedTopicMergeBoundState(t, d.StateDir, testkit.RosterBotFresh.Poster, sc)
+						d.Start(t)
+						other := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
+						r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(sc.IntoKeys[0], testkit.TopicAddValueFirst), other)
+						if r.Rejected() {
+							t.Fatal("seed other owner")
+						}
+						before := bulkSnapshot(t, ctx, d, other, sc.IntoKeys[0])
+						req := testkit.TopicMergeReq(sc.IntoKeys[0], sc.FromKeys[0])
+						caller := kvBot(d)
+						if admin {
+							req.Owner = testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
+							caller = d.Admin()
+						}
+						got := d.TopicOn(t, ctx, surface, req, caller)
+						if admin {
+							results[surface] = got
+						} else {
+							results[surface+"-own"] = got
+						}
+						if bound {
+							amRefusedOn(t, "admin merge bound", got, core.TopicMergeBoundError(sc.Size))
+						} else {
+							requireCanonical(t, "admin merged", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: 1, KeysMoved: int64(len(sc.FromKeys))})
+						}
+						requireSnapshot(t, "other owner", bulkSnapshot(t, ctx, d, other, sc.IntoKeys[0]), before)
+						// A well-formed unknown target creates no owner; owners stays byte-identical.
+						owners := testkit.TopicRequest{Op: testkit.TopicOpOwners}
+						was := d.Topic(t, ctx, owners, d.Admin())
+						req.Owner = testkit.TopicOwnerArg(testkit.TopicMistypedBotOneOwner)
+						for _, r := range d.Topic(t, ctx, req, d.Admin()) {
+							requireCanonical(t, "unknown target", r, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth})
+						}
+						now := d.Topic(t, ctx, owners, d.Admin())
+						for _, s := range amSurfaces {
+							a, _, _, _ := testkit.TopicCanonical(was[s])
+							b, _, _, _ := testkit.TopicCanonical(now[s])
+							if a != b {
+								t.Error("unknown-target merge created an owner")
+							}
+						}
+					})
+				}
+			}
+			if err := testkit.CheckTopicEquivalence(results); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
