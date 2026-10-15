@@ -1136,6 +1136,12 @@ func TopicSearchOwnerSeeds(i int) []TopicCoreSeed {
 // lone character, an invisible character, an escape-only string, a
 // rule text, a parameter label or a short common word.
 var AllTopicFixtureLiterals = []string{
+	TopicCleanupMergeKeys[0].Written,
+	TopicCleanupMergeKeys[1].Written,
+	TopicCleanupMergeKeys[2].Written,
+	TopicCleanupMergeKeys[3].Written,
+	TopicCleanupMergeKeys[4].Written,
+	TopicCleanupMergeKeys[5].Written,
 	TopicKeyPlaceholder,
 	TopicKeyPlaceholderUpper,
 	TopicKeyPlaceholderLower,

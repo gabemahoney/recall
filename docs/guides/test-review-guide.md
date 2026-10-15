@@ -224,11 +224,18 @@ meaningful. Coverage comes from cases, not test count.
       guide; cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and
       after completion while preserving active marks and stage/lease state.
+      Foreground completion moves live marked rows intact; clean-up leaves
+      staging-stage values in place and protects anomalously finished leased
+      stages. Both modes and their interleaving need coverage.
       Purge regressions use the linked SQLite runtime and production SQL to
       prove live-source growth does not increase scan work, charge protected
       and duplicate candidates within the read bound, and show rechecked seeds
       make progress through a protected prefix. Plan checks require a bounded
-      coroutine stream and still reject table scans when aliases collide
+      coroutine stream for purge; mark and stage-reference clearing may use a
+      flattened `UNION ALL` stream, still bounded before filtering and without
+      materialization or sorting. Their production-SQL tests charge all raw
+      candidates and check stale seeds and protected-prefix progress. Checks
+      still reject table scans when aliases collide
       (see the writing guide's purge and plan rules).
       A batch-spacing test steps a fake `Clock` and the store's sleep
       seam instead of sleeping. A lease-expiry test steps the fake `Clock`

@@ -922,6 +922,14 @@ figure.
   lease, then rechecks and completes moves before its bound checks. Publish
   verifies that none remains. The design and retirement invariants
   are in [topics.md §23](topics.md#23-merge-placement).
+- **Clean-up completes moves through that same batch with `cleanup_batch`.**
+  Its protection is stricter than foreground completion: it leaves values
+  carrying any staging-stage reference or mark in place, even when live, and
+  protects a leased stage even if anomalously finished. All value-changing
+  clean-up kinds recheck that protection inside the write transaction. Seeded
+  candidate streams limit raw reads before filtering, charge protected rows
+  and duplicates, and deduplicate only mutation IDs. See
+  [topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep).
 - **Time and waiting go through the store's seams.** The spacing reads
   `Store.now` and waits through the store's sleep seam, and lease expiry
   reads `Store.now` too, so a test steps the fake `Clock` and never sleeps

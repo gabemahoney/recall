@@ -1222,9 +1222,14 @@ repeat them.
 - **Clean-up tests read, wait and hold through `testkit/topic_state.go`; they
   never sleep.** `TopicCleanupOutstanding` reports whether any owner has
   clean-up outstanding, and the first kind, over a state directory (the
-  loop's own discovery, across owners). `WaitTopicCleanupDone` polls it under
-  `TopicPauseWaitDeadline` and names the kind still outstanding on the
-  deadline. `CheckTopicConsistency` is the consistency read: it fails unless
+  loop's own discovery, across owners), including deferred merge moves,
+  abandoned merge stages' collapse marks and empty merged-away records.
+  `TopicCleanupOutstandingForOwner(tb, stateDir, owner)` scopes the same
+  read-only discovery to one owner without creating a missing owner.
+  `WaitTopicCleanupDone` and `WaitTopicCleanupDoneForOwner(tb, stateDir, owner)`
+  poll their respective reads under `TopicPauseWaitDeadline`; both name the
+  kind still outstanding on the deadline. `CheckTopicConsistency` is the
+  consistency read: it fails unless
   each owner's usage equals the totals recomputed from its live values and
   keys, no row lacks its Topic record and no clean-up is outstanding; call it
   after the wait, with no writer running. A test that must see the rows before
@@ -1439,8 +1444,11 @@ repeat them.
   marks. Compare values and visible positions, key order/documents, usage,
   get/list pages, lexical matches and status across bounded
   `RunTopicMergeBatch` calls and a reopen/resume. Lexical scores retain the
-  non-live-index statistics exception above. An in-flight removal/collapse
-  mark must move intact, with unchanged stage and lease state. Apply
+  non-live-index statistics exception above. Foreground completion moves an
+  in-flight removal/collapse mark intact, with unchanged stage and lease state;
+  clean-up leaves values with staging-stage references or marks in place and
+  also protects anomalously finished leased stages. Test both modes and their
+  interleaving through the shared batch. Apply
   `RecordTopicTx` to completion transactions and use the fake clock for spacing.
 - **Purge bounds cover examined candidates, not just deleted rows.** In
   `internal/store/topic_purge_test.go`, run the production SQL through the
@@ -1453,6 +1461,9 @@ repeat them.
   leases. Recheck seeds that became protected or disappeared; cover sparse
   finished-stage branches and deleted or missing owner-scoped targets. Compare
   reads and counters before and after; duplicate candidates delete once.
+  Move, abandoned-mark and published-stage-reference batches also charge every
+  raw candidate before filtering; verify protected-prefix progress, stale seeds
+  and fixed VM work for their bounded production streams.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy of the text (see the plan rule above). Purge's bounded
@@ -1460,6 +1471,10 @@ repeat them.
   without materialization or a temporary B-tree. A derived coroutine consumer
   is allowed only in its matching parent scope; negative cases must still
   reject real table scans when a table and coroutine reuse an alias.
+  Mark-clearing and stage-reference-clearing streams may appear as a flattened
+  `COMPOUND QUERY` with `UNION ALL` instead of a coroutine; require bounded,
+  indexed streaming without materialization or a temporary B-tree, and primary-key
+  access for their set UPDATEs.
 - **Every new Topic operation joins the shared tables:** the identity
   matrix and the parity test (`test/acceptance/topics_identity_test.go`,
   `topics_parity_test.go`), the error-tier table, rejection redaction

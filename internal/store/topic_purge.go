@@ -172,13 +172,19 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 // expired-lease sweep". Every batch
 // below is one spaced transaction of kind TopicTxCleanup (one at a time
 // across owners, 150 ms after the previous batch ended, in any process), and
-// none ever changes what a read, count, usage figure or check returns: each
-// acts only on rows the liveness rule (topic_live.go) already treats as not
-// there, or on marks and records that have no effect.
+// none changes visible values, placement or usage: a move writes the placement
+// reads already expose; other changes act only on rows the liveness rule
+// (topic_live.go) already treats as not there, or on marks and records that have
+// no effect. Purging retained index rows can change lexical statistics, as
+// described in topics.md, section 11.
 //
 // The kinds, in the order discovery reports them (so each makes the next
 // possible):
 //
+//   - TopicCleanupMoves completes a merged source's physical move through
+//     RunTopicMergeBatch with the clean-up kind. Active stages' values stay
+//     in place; each eligible live value moves with its stored marks and
+//     embedding facts, and each eligible final non-live value is purged;
 //   - TopicCleanupPurge deletes the rows (value, value-index and every
 //     vector, through deleteTopicValueRows, the one deletion function) of
 //     values that are no longer live: removed by a visible commit
@@ -192,50 +198,74 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 //   - TopicCleanupRemoveMarks clears the marks of abandoned remove stages
 //     (removed = 0, removed_by NULL): the values stay live, as they have been
 //     since the stage was abandoned;
+//   - TopicCleanupMergeMarks clears abandoned merge stages' collapse marks,
+//     which likewise have no effect on liveness;
 //   - TopicCleanupStageRefs clears the staged_by of values whose staging
 //     stage is published, which liveness reads the same as no stage;
 //   - TopicCleanupStages deletes finished stages (published or abandoned) that
 //     no value mark and no lease references;
 //   - TopicCleanupTopics deletes Topics recorded deleted that no value, stage,
 //     merge or key references.
+//   - TopicCleanupMergedTopics deletes empty merged-away Topic records with
+//     the same reference checks, through the merged-into index.
 //
-// Never touched: a stage still staging (its lease may be unexpired; an
-// expired one is abandoned first, by the sweep, before any of its rows
-// qualifies), live merged-in rows, merged Topic records, owner records and
-// their lexical indexes, and vector space (Epic 19).
+// Never touched: a staging stage or any value carrying its reference or mark,
+// even when live. A lease reference also protects a stage and its values even
+// if its state is anomalously finished, until the holder or sweep clears the
+// lease. Owner records and their lexical indexes and vector space (Epic 19)
+// are also untouched. Live merged-in rows are moved, never purged. Foreground
+// merge_completion differs: it can move live rows with active marks intact;
+// both modes use RunTopicMergeBatch and never change stage or lease rows.
 //
 // # Discovery and the batch
 //
 // FindTopicCleanup reads, in one read snapshot outside any write transaction
 // and across owners, the first kind with work and one owner it is outstanding
-// for. RunTopicCleanupBatch then re-selects its rows inside its own
-// transaction, from the same statement parts and under the owner, so a
-// candidate that stopped qualifying since the snapshot is not touched and a
+// for. FindTopicCleanupForOwner shares the indexed discovery for a single
+// owner without creating one. RunTopicCleanupBatch then re-selects its rows
+// inside its own transaction, from the same statement parts and under the owner,
+// so a candidate that stopped qualifying since the snapshot is not touched and a
 // batch with nothing left changes nothing. Every batch is idempotent: run
 // twice, or after a crash at any point, it leaves the same state. The
 // statements are built from shared parts (the "any owner" form for discovery,
 // the owner form for the batch) so the two cannot disagree on what is work.
+// Value-changing kinds use a qualifying seed and a bounded raw UNION ALL
+// candidate stream before safety filtering; every examined row, including a
+// protected row or duplicate, charges the read bound. Only mutation IDs are
+// deduplicated. This permits progress beyond a protected prefix without
+// scanning it inside the write transaction.
 //
-// Epic 15a's awaiting-purge lowering lands in purgeTopicValuesBatch, beside
-// the one deletion call; Epic 11's merge kinds and Epic 19's vector-space
-// batches add kinds to this list and to RunTopicCleanupBatch.
+// Epic 15a's awaiting-purge lowering lands beside the shared deletion calls;
+// Epic 19's vector-space batches add kinds to this list and dispatcher.
 
 // TopicCleanupKind names a kind of clean-up batch.
 type TopicCleanupKind string
 
 // The clean-up kinds, in discovery order.
 const (
-	TopicCleanupPurge       TopicCleanupKind = "purge"
-	TopicCleanupRemoveMarks TopicCleanupKind = "clear_remove_marks"
-	TopicCleanupStageRefs   TopicCleanupKind = "clear_stage_refs"
-	TopicCleanupStages      TopicCleanupKind = "delete_stages"
-	TopicCleanupTopics      TopicCleanupKind = "delete_topics"
+	TopicCleanupMoves        TopicCleanupKind = "complete_moves"
+	TopicCleanupPurge        TopicCleanupKind = "purge"
+	TopicCleanupRemoveMarks  TopicCleanupKind = "clear_remove_marks"
+	TopicCleanupMergeMarks   TopicCleanupKind = "clear_merge_marks"
+	TopicCleanupStageRefs    TopicCleanupKind = "clear_stage_refs"
+	TopicCleanupStages       TopicCleanupKind = "delete_stages"
+	TopicCleanupTopics       TopicCleanupKind = "delete_topics"
+	TopicCleanupMergedTopics TopicCleanupKind = "delete_merged_topics"
 )
 
 // The statement parts of the clean-up select candidate rows' liveness facts
 // (or just owner_id and value_number for mark clearing). The owner scope
 // appended to a part is the owner term of its alias.
 const (
+	// Cleanup leaves every in-flight stage's rows and marks in place, even
+	// when they are live. A lease reference also protects anomalous finished
+	// stages until the sweep or holder clears it; cleanup never takes a lease.
+	topicCleanupValueSafeSQL = `NOT EXISTS (SELECT 1 FROM topic_stages active
+		WHERE active.owner_id = v.owner_id AND active.state = 'staging'
+		AND active.stage_id IN (v.staged_by, v.removed_by, v.collapsed_by))
+		AND NOT EXISTS (SELECT 1 FROM topic_owners o WHERE o.owner_id = v.owner_id
+		AND o.lease_stage_id IN (v.staged_by, v.removed_by, v.collapsed_by))`
+
 	topicPurgeValueColumnsSQL = `v.owner_id, v.value_number, v.topic_id,
 		v.staged_by, v.removed, v.removed_by, v.collapsed, v.collapsed_by`
 
@@ -284,12 +314,19 @@ const (
 	// stage, through topic_values_by_removing_stage.
 	topicRemoveMarksSQL = `SELECT v.owner_id AS owner_id, v.value_number AS value_number
 		FROM topic_stages s CROSS JOIN topic_values v ON v.removed_by = s.stage_id
-		WHERE s.state <> 'staging' AND s.state = 'abandoned'`
+		WHERE s.state <> 'staging' AND s.state = 'abandoned' AND ` + topicCleanupValueSafeSQL
+
+	// An abandoned merge's collapse marks have no visible effect. Select by
+	// the stage's indexed references, retaining other stages' active marks.
+	topicMergeMarksSQL = `SELECT v.owner_id AS owner_id, v.value_number AS value_number
+		FROM topic_stages s CROSS JOIN topic_values v ON v.collapsed_by = s.stage_id
+		WHERE s.state <> 'staging' AND s.state = 'abandoned' AND s.kind = 'merge'
+		AND ` + topicCleanupValueSafeSQL
 
 	// topicStageRefsSQL: values still naming a published staging stage.
 	topicStageRefsSQL = `SELECT v.owner_id AS owner_id, v.value_number AS value_number
 		FROM topic_stages s CROSS JOIN topic_values v ON v.staged_by = s.stage_id
-		WHERE s.state <> 'staging' AND s.state = 'published'`
+		WHERE s.state <> 'staging' AND s.state = 'published' AND ` + topicCleanupValueSafeSQL
 
 	// topicStageFinishedSQL is true for a stage row aliased s that is finished
 	// and referenced by no value mark and no lease.
@@ -301,8 +338,9 @@ const (
 
 	// topicDeletedEmptySQL is true for a Topic row aliased tp that is recorded
 	// deleted and referenced by no value, stage, merge or key.
-	topicDeletedEmptySQL = `tp.state = 'deleted'
-		AND NOT EXISTS (SELECT 1 FROM topic_values v WHERE v.topic_id = tp.topic_id)
+	topicDeletedEmptySQL = `tp.state = 'deleted' AND ` + topicEmptySQL
+	topicMergedEmptySQL  = `tp.merged_into IS NOT NULL AND ` + topicEmptySQL
+	topicEmptySQL        = `NOT EXISTS (SELECT 1 FROM topic_values v WHERE v.topic_id = tp.topic_id)
 		AND NOT EXISTS (SELECT 1 FROM topic_stages s WHERE s.topic_id = tp.topic_id)
 		AND NOT EXISTS (SELECT 1 FROM topic_stages s WHERE s.from_topic_id = tp.topic_id)
 		AND NOT EXISTS (SELECT 1 FROM topics m WHERE m.merged_into = tp.topic_id)
@@ -310,23 +348,41 @@ const (
 )
 
 // The discovery statements (no args): one owner number with work of the
-// kind, or no row. Purge also returns a qualifying row as a progress hint.
+// kind, or no row. Value work also returns a qualifying progress hint; moves
+// additionally return the stored source Topic.
 // The four parts over a stage alias s carry `s.state <>
 // 'staging'` beside the exact-state test: the inequality is what lets SQLite
 // choose the partial index topic_stages_finished (finished stages only),
 // which it will not infer from the equality alone.
 const (
-	findTopicPurgeSQL = `SELECT v.owner_id, v.value_number FROM (` +
+	findTopicMovesBaseSQL = `SELECT tp.owner_id, tp.topic_id, v.value_number
+		FROM topics tp INDEXED BY topics_by_merged_into
+		CROSS JOIN topic_values v INDEXED BY topic_values_by_hash
+		ON v.topic_id = tp.topic_id AND v.owner_id = tp.owner_id
+		WHERE tp.merged_into IS NOT NULL AND ` + topicCleanupValueSafeSQL + `
+		AND (` + topicValueLiveSQL + ` OR ` + topicValuePurgeSQL + `)`
+	findTopicPurgeBaseSQL = `SELECT v.owner_id, v.value_number FROM (` +
 		topicPurgeDeletedSQL + ` UNION ALL ` +
 		topicPurgeRemovedSQL + ` UNION ALL ` +
 		topicPurgeRemovedPublishedSQL + ` UNION ALL ` +
 		topicPurgeAbandonedSQL + ` UNION ALL ` + topicPurgeCollapsedSQL + ` UNION ALL ` + topicPurgeMergedSQL + `) v
 		JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
-		WHERE ` + topicValuePurgeSQL + ` LIMIT 1`
-	findTopicRemoveMarksSQL = `SELECT owner_id FROM (` + topicRemoveMarksSQL + `) LIMIT 1`
-	findTopicStageRefsSQL   = `SELECT owner_id FROM (` + topicStageRefsSQL + `) LIMIT 1`
-	findTopicStagesSQL      = `SELECT s.owner_id FROM topic_stages s WHERE ` + topicStageFinishedSQL + ` LIMIT 1`
-	findTopicTopicsSQL      = `SELECT tp.owner_id FROM topics tp WHERE ` + topicDeletedEmptySQL + ` LIMIT 1`
+		WHERE ` + topicValuePurgeSQL + ` AND ` + topicCleanupValueSafeSQL
+	findTopicRemoveMarksBaseSQL  = `SELECT owner_id, value_number FROM (` + topicRemoveMarksSQL + `)`
+	findTopicMergeMarksBaseSQL   = `SELECT owner_id, value_number FROM (` + topicMergeMarksSQL + `)`
+	findTopicStageRefsBaseSQL    = `SELECT owner_id, value_number FROM (` + topicStageRefsSQL + `)`
+	findTopicStagesBaseSQL       = `SELECT s.owner_id FROM topic_stages s WHERE ` + topicStageFinishedSQL
+	findTopicTopicsBaseSQL       = `SELECT tp.owner_id FROM topics tp WHERE ` + topicDeletedEmptySQL
+	findTopicMergedTopicsBaseSQL = `SELECT tp.owner_id FROM topics tp INDEXED BY topics_by_merged_into WHERE ` + topicMergedEmptySQL
+
+	findTopicMovesSQL        = findTopicMovesBaseSQL + ` LIMIT 1`
+	findTopicPurgeSQL        = findTopicPurgeBaseSQL + ` LIMIT 1`
+	findTopicRemoveMarksSQL  = findTopicRemoveMarksBaseSQL + ` LIMIT 1`
+	findTopicMergeMarksSQL   = findTopicMergeMarksBaseSQL + ` LIMIT 1`
+	findTopicStageRefsSQL    = findTopicStageRefsBaseSQL + ` LIMIT 1`
+	findTopicStagesSQL       = findTopicStagesBaseSQL + ` LIMIT 1`
+	findTopicTopicsSQL       = findTopicTopicsBaseSQL + ` LIMIT 1`
+	findTopicMergedTopicsSQL = findTopicMergedTopicsBaseSQL + ` LIMIT 1`
 )
 
 // The batch statements. The candidate selects take the owner once per part
@@ -340,7 +396,7 @@ const (
 	// CROSS JOIN keeps the limited candidate stream as the outer loop, so it
 	// runs as a coroutine rather than materializing candidates ahead of Go's
 	// per-row accounting and early stop at the deletion limit.
-	selectTopicPurgeValuesSQL = `SELECT v.value_number, coalesce(` + topicValuePurgeSQL + `, 0) FROM (
+	selectTopicPurgeValuesSQL = `SELECT v.value_number, coalesce(` + topicValuePurgeSQL + ` AND ` + topicCleanupValueSafeSQL + `, 0) FROM (
 		SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_values v
 		WHERE v.owner_id = ? AND v.value_number = ? UNION ALL ` +
 		topicPurgeDeletedSQL + topicPurgeDeletedScope + ` UNION ALL ` +
@@ -350,19 +406,43 @@ const (
 		topicPurgeCollapsedSQL + topicPurgeRemovedScope + ` UNION ALL ` +
 		topicPurgeMergedSQL + topicPurgeDeletedScope + ` LIMIT ?) v
 		CROSS JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id`
-	// clearTopicRemoveMarksSQL clears the marks of abandoned remove stages
-	// of up to limit values of the owner (args: owner, owner, limit).
-	clearTopicRemoveMarksSQL = `
-		UPDATE topic_values SET removed = 0, removed_by = NULL
-		WHERE owner_id = ? AND value_number IN
-		      (SELECT value_number FROM (` + topicRemoveMarksSQL + topicStageScope + `) LIMIT ?)`
-	// clearTopicStageRefsSQL clears the staging-stage reference of up to
-	// limit values of the owner whose stage is published (args: owner, owner,
-	// limit).
-	clearTopicStageRefsSQL = `
-		UPDATE topic_values SET staged_by = NULL
-		WHERE owner_id = ? AND value_number IN
-		      (SELECT value_number FROM (` + topicStageRefsSQL + topicStageScope + `) LIMIT ?)`
+	// Each mark/reference stream bounds raw candidates before protection and
+	// rechecks the discovery seed. Every candidate, including duplicates and
+	// protected rows, is charged before the final update set is deduplicated
+	// (args: owner, seed number, limit).
+	selectTopicRemoveMarksSQL = `SELECT v.value_number,
+		EXISTS (SELECT 1 FROM topic_stages s WHERE s.stage_id = v.removed_by
+		AND s.owner_id = v.owner_id AND s.state = 'abandoned')
+		AND ` + topicCleanupValueSafeSQL + ` FROM (
+		SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_values v WHERE v.owner_id = ?1 AND v.value_number = ?2
+		UNION ALL SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_stages s CROSS JOIN topic_values v ON v.removed_by = s.stage_id
+		WHERE s.owner_id = ?1 AND s.state <> 'staging' AND s.state = 'abandoned'
+		LIMIT ?3) v`
+	// Set updates take the owner and one JSON array of rechecked value numbers.
+	clearTopicRemoveMarksSQL = `UPDATE topic_values SET removed = 0, removed_by = NULL
+		WHERE owner_id = ? AND value_number IN (SELECT value FROM json_each(?))`
+	// Limit the stream before protection, including the rechecked discovery
+	// seed so an active mark prefix cannot hide an eligible abandoned mark.
+	selectTopicMergeMarksSQL = `SELECT v.value_number,
+		EXISTS (SELECT 1 FROM topic_stages s WHERE s.stage_id = v.collapsed_by
+		AND s.owner_id = v.owner_id AND s.kind = 'merge' AND s.state = 'abandoned')
+		AND ` + topicCleanupValueSafeSQL + ` FROM (
+		SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_values v WHERE v.owner_id = ?1 AND v.value_number = ?2
+		UNION ALL SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_stages s CROSS JOIN topic_values v ON v.collapsed_by = s.stage_id
+		WHERE s.owner_id = ?1 AND s.state <> 'staging' AND s.state = 'abandoned' AND s.kind = 'merge'
+		LIMIT ?3) v`
+	clearTopicMergeMarksSQL = `UPDATE topic_values SET collapsed = 0, collapsed_by = NULL
+		WHERE owner_id = ? AND value_number IN (SELECT value FROM json_each(?))`
+	selectTopicStageRefsSQL = `SELECT v.value_number,
+		EXISTS (SELECT 1 FROM topic_stages s WHERE s.stage_id = v.staged_by
+		AND s.owner_id = v.owner_id AND s.state = 'published')
+		AND ` + topicCleanupValueSafeSQL + ` FROM (
+		SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_values v WHERE v.owner_id = ?1 AND v.value_number = ?2
+		UNION ALL SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_stages s CROSS JOIN topic_values v ON v.staged_by = s.stage_id
+		WHERE s.owner_id = ?1 AND s.state <> 'staging' AND s.state = 'published'
+		LIMIT ?3) v`
+	clearTopicStageRefsSQL = `UPDATE topic_values SET staged_by = NULL
+		WHERE owner_id = ? AND value_number IN (SELECT value FROM json_each(?))`
 	// deleteTopicStagesSQL deletes up to limit finished, unreferenced stages
 	// of the owner (args: owner, owner, limit).
 	deleteTopicStagesSQL = `
@@ -375,6 +455,9 @@ const (
 		DELETE FROM topics
 		WHERE owner_id = ? AND topic_id IN
 		      (SELECT tp.topic_id FROM topics tp WHERE tp.owner_id = ? AND ` + topicDeletedEmptySQL + ` LIMIT ?)`
+	deleteTopicMergedTopicsSQL = `DELETE FROM topics WHERE owner_id = ? AND topic_id IN
+		(SELECT tp.topic_id FROM topics tp INDEXED BY topics_by_merged_into
+		WHERE tp.owner_id = ? AND ` + topicMergedEmptySQL + ` LIMIT ?)`
 )
 
 // topicCleanupRecordBatch is the most stage records one stage-deleting batch
@@ -405,16 +488,19 @@ func topicPurgeBatchValues(models topicModels) int64 {
 type TopicCleanupWork struct {
 	Kind    TopicCleanupKind
 	ownerID int64
-	// A discovered purgeable row seeds the bounded candidate walk. It is a
-	// hint only: the write transaction rechecks its liveness and stage marks.
+	// A discovered value seeds its bounded candidate walk. These are hints
+	// only: the write transaction rechecks liveness and stage protection.
 	purgeSeed int64
+	markSeed  int64
+	move      TopicMergeMove
 }
 
 // TopicCleanupBatch reports one committed batch.
 type TopicCleanupBatch struct {
 	Kind TopicCleanupKind
 	// Rows is the rows the batch changed in its kind's table: the value rows
-	// (a purge's, a mark clear's), the stages or the Topics deleted. Zero
+	// (a purge's, a mark clear's), the stages or the Topics deleted. A move
+	// counts its moved/purged values and any retired source record. Zero
 	// means the work no longer qualified and nothing changed.
 	Rows int64
 	// Tx is the transaction's record.
@@ -425,37 +511,78 @@ type TopicCleanupBatch struct {
 // of the kinds, across owners, read in one snapshot outside any write
 // transaction. found is false when nothing is outstanding.
 func (s *Store) FindTopicCleanup(ctx context.Context) (work TopicCleanupWork, found bool, err error) {
+	work, found, err = s.findTopicCleanup(ctx, nil)
+	if err != nil {
+		err = fmt.Errorf("store.FindTopicCleanup: %w", err)
+	}
+	return
+}
+
+// FindTopicCleanupForOwner is FindTopicCleanup restricted to owner. It resolves
+// the owner and discovers work in the same read-only snapshot, creates nothing,
+// and reports found=false when the owner has no record. Work retains the same
+// opaque owner and progress hints as global discovery.
+func (s *Store) FindTopicCleanupForOwner(ctx context.Context, owner string) (work TopicCleanupWork, found bool, err error) {
+	work, found, err = s.findTopicCleanup(ctx, &owner)
+	if err != nil {
+		err = fmt.Errorf("store.FindTopicCleanupForOwner: %w", err)
+	}
+	return
+}
+
+func (s *Store) findTopicCleanup(ctx context.Context, owner *string) (TopicCleanupWork, bool, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return TopicCleanupWork{}, false, fmt.Errorf("store.FindTopicCleanup: begin read tx: %w", err)
+		return TopicCleanupWork{}, false, fmt.Errorf("begin read tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	var args []any
+	if owner != nil {
+		rec, found, err := lookupTopicOwner(ctx, tx, *owner)
+		if err != nil || !found {
+			return TopicCleanupWork{}, false, err
+		}
+		args = []any{rec.OwnerID}
+	}
 	for _, k := range []struct {
-		kind  TopicCleanupKind
-		query string
+		kind       TopicCleanupKind
+		query      string
+		ownerQuery string
 	}{
-		{TopicCleanupPurge, findTopicPurgeSQL},
-		{TopicCleanupRemoveMarks, findTopicRemoveMarksSQL},
-		{TopicCleanupStageRefs, findTopicStageRefsSQL},
-		{TopicCleanupStages, findTopicStagesSQL},
-		{TopicCleanupTopics, findTopicTopicsSQL},
+		{TopicCleanupMoves, findTopicMovesSQL, findTopicMovesBaseSQL + ` AND tp.owner_id = ? LIMIT 1`},
+		{TopicCleanupPurge, findTopicPurgeSQL, findTopicPurgeBaseSQL + ` AND v.owner_id = ? LIMIT 1`},
+		{TopicCleanupRemoveMarks, findTopicRemoveMarksSQL, topicRemoveMarksSQL + topicStageScope + ` AND v.owner_id = s.owner_id LIMIT 1`},
+		{TopicCleanupMergeMarks, findTopicMergeMarksSQL, topicMergeMarksSQL + topicStageScope + ` AND v.owner_id = s.owner_id LIMIT 1`},
+		{TopicCleanupStageRefs, findTopicStageRefsSQL, topicStageRefsSQL + topicStageScope + ` AND v.owner_id = s.owner_id LIMIT 1`},
+		{TopicCleanupStages, findTopicStagesSQL, findTopicStagesBaseSQL + ` AND s.owner_id = ? LIMIT 1`},
+		{TopicCleanupTopics, findTopicTopicsSQL, findTopicTopicsBaseSQL + ` AND tp.owner_id = ? LIMIT 1`},
+		{TopicCleanupMergedTopics, findTopicMergedTopicsSQL, findTopicMergedTopicsBaseSQL + ` AND tp.owner_id = ? LIMIT 1`},
 	} {
-		var owner int64
+		var ownerID int64
 		var seed int64
-		row := tx.QueryRowContext(ctx, k.query)
+		var source int64
+		query := k.query
+		if owner != nil {
+			query = k.ownerQuery
+		}
+		row := tx.QueryRowContext(ctx, query, args...)
 		var err error
-		if k.kind == TopicCleanupPurge {
-			err = row.Scan(&owner, &seed)
+		if k.kind == TopicCleanupMoves {
+			err = row.Scan(&ownerID, &source, &seed)
+		} else if k.kind == TopicCleanupPurge || k.kind == TopicCleanupRemoveMarks ||
+			k.kind == TopicCleanupMergeMarks || k.kind == TopicCleanupStageRefs {
+			err = row.Scan(&ownerID, &seed)
 		} else {
-			err = row.Scan(&owner)
+			err = row.Scan(&ownerID)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
-			return TopicCleanupWork{}, false, fmt.Errorf("store.FindTopicCleanup: %w", err)
+			return TopicCleanupWork{}, false, err
 		}
-		return TopicCleanupWork{Kind: k.kind, ownerID: owner, purgeSeed: seed}, true, nil
+		return TopicCleanupWork{Kind: k.kind, ownerID: ownerID, purgeSeed: seed, markSeed: seed,
+			move: TopicMergeMove{ownerID: ownerID, fromID: source, cleanupSeed: seed}}, true, nil
 	}
 	return TopicCleanupWork{}, false, nil
 }
@@ -464,16 +591,30 @@ func (s *Store) FindTopicCleanup(ctx context.Context) (work TopicCleanupWork, fo
 // clean-up comment). A failed batch changed nothing.
 func (s *Store) RunTopicCleanupBatch(ctx context.Context, work TopicCleanupWork) (TopicCleanupBatch, error) {
 	switch work.Kind {
+	case TopicCleanupMoves:
+		batch, err := s.RunTopicMergeBatch(ctx, work.move, TopicTxCleanup)
+		return TopicCleanupBatch{Kind: work.Kind,
+			Rows: batch.Moved + batch.Purged + batch.Tx.BookkeepingRows(TopicBookTopic), Tx: batch.Tx}, err
 	case TopicCleanupPurge:
 		return s.purgeTopicValuesBatch(ctx, work.ownerID, work.purgeSeed)
 	case TopicCleanupRemoveMarks:
-		return s.clearTopicRemoveMarksBatch(ctx, work.ownerID)
+		return s.clearTopicRemoveMarksBatch(ctx, work.ownerID, work.markSeed)
+	case TopicCleanupMergeMarks:
+		return s.clearTopicMergeMarksBatch(ctx, work.ownerID, work.markSeed)
 	case TopicCleanupStageRefs:
-		return s.clearTopicStageRefsBatch(ctx, work.ownerID)
+		return s.clearTopicStageRefsBatch(ctx, work.ownerID, work.markSeed)
 	case TopicCleanupStages:
 		return s.deleteTopicStagesBatch(ctx, work.ownerID)
 	case TopicCleanupTopics:
 		return s.deleteTopicTopicsBatch(ctx, work.ownerID)
+	case TopicCleanupMergedTopics:
+		return s.runTopicCleanup(ctx, work.Kind,
+			func(st TopicTxStats) int64 { return st.BookkeepingRows(TopicBookTopic) },
+			func(t *topicTx) error {
+				_, err := t.execBookkeeping(ctx, TopicBookTopic, TopicStmtDelete, deleteTopicMergedTopicsSQL,
+					work.ownerID, work.ownerID, topicCleanupTopicBatch)
+				return err
+			})
 	}
 	return TopicCleanupBatch{}, errors.New("store.RunTopicCleanupBatch: unknown clean-up kind")
 }
@@ -545,24 +686,70 @@ func (s *Store) purgeTopicValuesBatch(ctx context.Context, ownerID, seed int64) 
 // clearTopicRemoveMarksBatch is the abandoned-remove-marks kind: one set
 // statement on the value table, at most TopicRowBudget rows. The values stay
 // live.
-func (s *Store) clearTopicRemoveMarksBatch(ctx context.Context, ownerID int64) (TopicCleanupBatch, error) {
-	return s.runTopicCleanup(ctx, TopicCleanupRemoveMarks,
+func (s *Store) clearTopicRemoveMarksBatch(ctx context.Context, ownerID, seed int64) (TopicCleanupBatch, error) {
+	return s.clearTopicValueMarksBatch(ctx, TopicCleanupRemoveMarks, ownerID, seed,
+		selectTopicRemoveMarksSQL, clearTopicRemoveMarksSQL)
+}
+
+// clearTopicMergeMarksBatch uses one set update, rechecking abandonment and
+// stage protection in the write transaction. Repeating it is a no-op.
+func (s *Store) clearTopicMergeMarksBatch(ctx context.Context, ownerID, seed int64) (TopicCleanupBatch, error) {
+	return s.clearTopicValueMarksBatch(ctx, TopicCleanupMergeMarks, ownerID, seed,
+		selectTopicMergeMarksSQL, clearTopicMergeMarksSQL)
+}
+
+// clearTopicValueMarksBatch charges every raw candidate before selecting the
+// safe values for one set update. No stage or lease changes during this write
+// transaction, so its bounded read supplies the update's rechecked numbers.
+func (s *Store) clearTopicValueMarksBatch(ctx context.Context, kind TopicCleanupKind,
+	ownerID, seed int64, selectSQL, updateSQL string) (TopicCleanupBatch, error) {
+	return s.runTopicCleanup(ctx, kind,
 		func(st TopicTxStats) int64 { return st.Rows(TopicTableValues) },
 		func(t *topicTx) error {
-			_, err := t.execValues(ctx, TopicStmtUpdate, clearTopicRemoveMarksSQL, ownerID, ownerID, TopicRowBudget)
+			rows, err := t.QueryContext(ctx, selectSQL, ownerID, seed, min(TopicRowBudget, TopicValueReadBound-t.reads.n))
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rows.Close() }()
+			var numbers []int64
+			seen := make(map[int64]bool)
+			for rows.Next() {
+				if err := t.reads.charge(); err != nil {
+					return err
+				}
+				var n int64
+				var safe bool
+				if err := rows.Scan(&n, &safe); err != nil {
+					return err
+				}
+				if safe && !seen[n] {
+					seen[n] = true
+					numbers = append(numbers, n)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			if len(numbers) == 0 {
+				return nil
+			}
+			arg, err := topicNumbersJSON(numbers)
+			if err != nil {
+				return err
+			}
+			_, err = t.execValues(ctx, TopicStmtUpdate, updateSQL, ownerID, arg)
 			return err
 		})
 }
 
 // clearTopicStageRefsBatch is the published-add-references kind: one set
 // statement on the value table, at most TopicRowBudget rows.
-func (s *Store) clearTopicStageRefsBatch(ctx context.Context, ownerID int64) (TopicCleanupBatch, error) {
-	return s.runTopicCleanup(ctx, TopicCleanupStageRefs,
-		func(st TopicTxStats) int64 { return st.Rows(TopicTableValues) },
-		func(t *topicTx) error {
-			_, err := t.execValues(ctx, TopicStmtUpdate, clearTopicStageRefsSQL, ownerID, ownerID, TopicRowBudget)
-			return err
-		})
+func (s *Store) clearTopicStageRefsBatch(ctx context.Context, ownerID, seed int64) (TopicCleanupBatch, error) {
+	return s.clearTopicValueMarksBatch(ctx, TopicCleanupStageRefs, ownerID, seed,
+		selectTopicStageRefsSQL, clearTopicStageRefsSQL)
 }
 
 // deleteTopicStagesBatch is the finished-stages kind: one delete of stage

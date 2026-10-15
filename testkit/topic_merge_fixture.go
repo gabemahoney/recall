@@ -34,9 +34,16 @@ func CoreTopicMergeRequest(caller core.CallerDeclaration, into, from string) cor
 // under their merged-away Topic. Tests exercise production reads and completion.
 func SeedTopicOutstandingMerge(tb testing.TB, s *store.Store, owner string, into, from [][]byte) (intoID, fromID int64) {
 	tb.Helper()
+	return SeedTopicOutstandingMergeKeys(tb, s, owner, [2]store.TopicSeedKey{TopicStoreKeys[0], TopicStoreKeys[1]}, into, from)
+}
+
+// SeedTopicOutstandingMergeKeys uses named keys so worker fixtures can retain
+// independent merge backlogs beside the existing cleanup kinds.
+func SeedTopicOutstandingMergeKeys(tb testing.TB, s *store.Store, owner string, keys [2]store.TopicSeedKey, into, from [][]byte) (intoID, fromID int64) {
+	tb.Helper()
 	ctx := context.Background()
 	for i, values := range [][][]byte{into, from} {
-		seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{TopicStoreKeys[i]}}
+		seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{keys[i]}}
 		for _, v := range values {
 			seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: v})
 		}
@@ -54,7 +61,7 @@ func SeedTopicOutstandingMerge(tb testing.TB, s *store.Store, owner string, into
 		tb.Fatal(err)
 	}
 	for i, id := range []*int64{&intoID, &fromID} {
-		if err := tx.QueryRowContext(ctx, `SELECT topic_id FROM topic_keys WHERE owner_id = ? AND folded = ?`, ownerID, TopicStoreKeys[i].Folded).Scan(id); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT topic_id FROM topic_keys WHERE owner_id = ? AND folded = ?`, ownerID, keys[i].Folded).Scan(id); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -80,7 +87,7 @@ func SeedTopicOutstandingMerge(tb testing.TB, s *store.Store, owner string, into
 		{`UPDATE topics SET state = 'merged', merged_into = ?, merge_offset = ?, live_values = 0, live_bytes = 0 WHERE topic_id = ?`, []any{intoID, len(into), fromID}},
 		{`UPDATE topic_keys SET topic_id = ?, place = place + 1 WHERE topic_id = ?`, []any{intoID, fromID}},
 		{`UPDATE topic_owners SET topics_used = topics_used - 1 WHERE owner_id = ?`, []any{ownerID}},
-		{fmt.Sprintf(`UPDATE topic_key_fts_%d SET text = ? WHERE rowid = ?`, ownerID), []any{strings.Join([]string{TopicStoreKeys[0].Written, TopicStoreKeys[1].Written}, "\n"), intoID}},
+		{fmt.Sprintf(`UPDATE topic_key_fts_%d SET text = ? WHERE rowid = ?`, ownerID), []any{strings.Join([]string{keys[0].Written, keys[1].Written}, "\n"), intoID}},
 		{fmt.Sprintf(`DELETE FROM topic_key_fts_%d WHERE rowid = ?`, ownerID), []any{fromID}},
 	}
 	for _, q := range queries {
@@ -120,4 +127,44 @@ func TopicMergeBoundSet(count int) (into, from [][]byte) {
 	into = [][]byte{TopicAddValueOfSize(0, int(size))}
 	from = TopicStoreBulkValues(count)
 	return
+}
+
+// TopicCleanupMergeKeys name independent merge work beside the original
+// cleanup fixtures, without embedding Topic literals in test packages.
+var TopicCleanupMergeKeys = [...]store.TopicSeedKey{
+	{Written: "Cleanup Destination", Folded: "cleanup destination"},
+	{Written: "Cleanup Source", Folded: "cleanup source"},
+	{Written: "Abandoned Destination", Folded: "abandoned destination"},
+	{Written: "Abandoned Source", Folded: "abandoned source"},
+	{Written: "Empty Destination", Folded: "empty destination"},
+	{Written: "Empty Source", Folded: "empty source"},
+}
+
+// SeedTopicCleanupMergeStage leaves a real staged merge with collapse marks.
+// It retains its lease for the caller to expire, publish or release.
+func SeedTopicCleanupMergeStage(tb testing.TB, s *store.Store, owner string) *store.StagedTopicMerge {
+	tb.Helper()
+	ctx := context.Background()
+	into, from, _ := TopicMergeCollapseSet(1, TopicMergeOverLimit)
+	keys := TopicCleanupMergeKeys[2:4]
+	for i, vals := range [][][]byte{into, from} {
+		seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{keys[i]}}
+		for _, value := range vals {
+			seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: value})
+		}
+		if _, err := s.TestOnlySeedTopicValues(ctx, seed); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	m, err := s.BeginStagedTopicMerge(ctx, store.TopicMergeRequest{Owner: owner, FoldedIntoKey: keys[0].Folded, FoldedFromKey: keys[1].Folded})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if err := m.Check(ctx, nil); err != nil {
+		tb.Fatal(err)
+	}
+	if err := m.Stage(ctx); err != nil {
+		tb.Fatal(err)
+	}
+	return m
 }

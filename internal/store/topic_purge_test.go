@@ -88,6 +88,131 @@ func tcuCandidates(t *testing.T, s *store.Store, owner, seed int64) ([]int64, []
 		owner, seed, owner, owner, owner, owner, owner, owner, store.TopicValueReadBound)
 }
 
+// Generic mark cleanup charges the raw stream before filtering protection.
+// A qualifying discovery seed makes progress past a protected prefix; a seed
+// which acquires protection is rechecked without changing any persisted row.
+func TestTopicCleanup_GenericMarksBoundProtectedPrefixesAndRecheckSeeds(t *testing.T) {
+	for _, tc := range []struct {
+		kind               store.TopicCleanupKind
+		column, state, sql string
+	}{
+		{store.TopicCleanupRemoveMarks, "removed_by", "abandoned", store.TopicRemoveMarksSQL},
+		{store.TopicCleanupStageRefs, "staged_by", "published", store.TopicStageRefsSQL},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			var firstSteps int
+			for _, prefix := range []int{testkit.TopicPurgeProtectedPrefix, testkit.TopicPurgeLargeMergedValues} {
+				dir, s, rec, _ := tlOpen(t)
+				nums := tpDistinct(t, s, tpOwnerA, tpKeyOne, prefix+tcuWork).ValueNumbers
+				finished := tlTake(t, s, tpOwnerA, store.TopicStageAdd)
+				if err := s.ReleaseTopicLease(tmContext(t), finished); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.DB().Exec(`UPDATE topic_stages SET state=? WHERE stage_id=?`, tc.state, finished.StageID()); err != nil {
+					t.Fatal(err)
+				}
+				flag := ""
+				if tc.kind == store.TopicCleanupRemoveMarks {
+					flag = ",removed=1"
+				}
+				if _, err := s.DB().Exec(`UPDATE topic_values SET `+tc.column+`=?`+flag+` WHERE topic_id=?`, finished.StageID(), tpTopicID(t, s, tpOwnerA, tpKeyOne)); err != nil {
+					t.Fatal(err)
+				}
+				held := tlTake(t, s, tpOwnerA, store.TopicStageMerge)
+				defer s.ReleaseTopicLease(tmContext(t), held)
+				if _, err := s.DB().Exec(`UPDATE topic_values SET collapsed=1,collapsed_by=? WHERE value_number IN (SELECT value_number FROM topic_values WHERE owner_id=? ORDER BY value_number LIMIT ?)`, held.StageID(), tpOwnerID(t, s, tpOwnerA), prefix); err != nil {
+					t.Fatal(err)
+				}
+				before := tcuReads(t, s, tpOwnerA)
+				stages := testkit.TopicStageStates(t, dir)
+				lease, err := s.ReadTopicLease(tmContext(t), tpOwnerA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				work, found, err := s.FindTopicCleanup(tmContext(t))
+				if err != nil || !found || work.Kind != tc.kind {
+					t.Fatalf("discovery: %+v %v %v", work, found, err)
+				}
+				seed := nums[prefix]
+				numbers, safe, steps, scans := tcuPurgeRead(t, s, tc.sql, tpOwnerID(t, s, tpOwnerA), seed, store.TopicValueReadBound)
+				if len(numbers) != store.TopicValueReadBound || numbers[0] != seed || !safe[0] || slices.Contains(safe[1:], true) || scans != 0 || steps == 0 {
+					t.Fatalf("raw stream rows=%d vm=%d scans=%d", len(numbers), steps, scans)
+				}
+				if firstSteps == 0 {
+					firstSteps = steps
+				} else if steps > firstSteps {
+					t.Fatalf("prefix growth expanded VM work: %d -> %d", firstSteps, steps)
+				}
+				// Protection arrives after discovery, including an anomalously
+				// finished stage whose lease still protects its references.
+				if _, err := s.DB().Exec(`UPDATE topic_stages SET state='abandoned' WHERE stage_id=?`, held.StageID()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.DB().Exec(`UPDATE topic_values SET collapsed=1,collapsed_by=? WHERE value_number=?`, held.StageID(), seed); err != nil {
+					t.Fatal(err)
+				}
+				digest := tcuDigest(t, s)
+				batch, err := s.RunTopicCleanupBatch(tmContext(t), work)
+				if err != nil || batch.Rows != 0 || batch.Tx.ValueRowsRead != store.TopicValueReadBound || tcuDigest(t, s) != digest {
+					t.Fatalf("stale protected seed: %+v %v", batch, err)
+				}
+				for range tcuWork - 1 {
+					work, found, err = s.FindTopicCleanup(tmContext(t))
+					if err != nil || !found || work.Kind != tc.kind {
+						t.Fatalf("prefix hid eligible mark: %+v %v", work, err)
+					}
+					batch, err = s.RunTopicCleanupBatch(tmContext(t), work)
+					if err != nil || batch.Rows != 1 || batch.Tx.ValueRowsRead != store.TopicValueReadBound {
+						t.Fatalf("seeded batch: %+v %v", batch, err)
+					}
+				}
+				if _, found, err := s.FindTopicCleanup(tmContext(t)); err != nil || found {
+					t.Fatalf("protected rows rediscovered: %v %v", found, err)
+				}
+				if !reflect.DeepEqual(tcuReads(t, s, tpOwnerA), before) {
+					t.Fatal("mark cleanup changed live reads")
+				}
+				stages[len(stages)-1].State = store.TopicStageAbandoned
+				if !reflect.DeepEqual(testkit.TopicStageStates(t, dir), stages) {
+					t.Fatal("cleanup changed stages")
+				}
+				if got, err := s.ReadTopicLease(tmContext(t), tpOwnerA); err != nil || !reflect.DeepEqual(got, lease) {
+					t.Fatal("cleanup changed lease")
+				}
+				tmCounters(t, s)
+				testkit.CheckTopicTxUntagged(t, rec.Records())
+			}
+		})
+	}
+}
+
+// Seed duplication is charged twice while each eligible value is updated once.
+func TestTopicCleanup_GenericMarksChargeDuplicateCandidates(t *testing.T) {
+	for _, kind := range []store.TopicCleanupKind{store.TopicCleanupRemoveMarks, store.TopicCleanupStageRefs} {
+		t.Run(string(kind), func(t *testing.T) {
+			_, s, rec, _ := tlOpen(t)
+			if kind == store.TopicCleanupRemoveMarks {
+				r := tcuStagedRemove(t, s)
+				if err := r.Release(tmContext(t)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				tcuBase(t, s)
+				tcuPublishedAdd(t, s, tpKeyOne, false)
+			}
+			work, found, err := s.FindTopicCleanup(tmContext(t))
+			if err != nil || !found || work.Kind != kind {
+				t.Fatalf("discovery: %+v %v", work, err)
+			}
+			batch, err := s.RunTopicCleanupBatch(tmContext(t), work)
+			if err != nil || batch.Rows == 0 || batch.Tx.ValueRowsRead != batch.Rows+1 {
+				t.Fatalf("duplicate candidates: %+v %v", batch, err)
+			}
+			testkit.CheckTopicTxUntagged(t, rec.Records())
+		})
+	}
+}
+
 // TestTopicCleanup_LiveMergedSourceDoesNotExpandCandidateWork compares actual
 // VM work at two source sizes. Only a sparse removed row (also the discovery
 // seed) is examined; duplicate candidates cost reads but are deleted once.
@@ -127,7 +252,14 @@ func TestTopicCleanup_LiveMergedSourceDoesNotExpandCandidateWork(t *testing.T) {
 			if values, _ := tqGetAll(t, s, get, store.TopicValueReadBound); !reflect.DeepEqual(values, want) {
 				t.Fatal("merged fixture did not expose the exact live ordered values")
 			}
-			_, batch, found := tcuStep(t, s)
+			work, found, err := s.FindTopicPurgeWork(tmContext(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch, err := s.RunTopicCleanupBatch(tmContext(t), work)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != 1 || batch.Tx.ValueRowsRead != int64(len(numbers)) || trmDeletedRows(batch.Tx, store.TopicTableValueIndex) != 1 {
 				t.Fatalf("duplicate candidate batch = %+v, found %v", batch, found)
 			}
@@ -140,7 +272,7 @@ func TestTopicCleanup_LiveMergedSourceDoesNotExpandCandidateWork(t *testing.T) {
 			if values, _ := tqGetAll(t, s, get, store.TopicValueReadBound); !reflect.DeepEqual(values, want) {
 				t.Fatal("purge changed the full merged keyset")
 			}
-			if work, found, err := s.FindTopicCleanup(tmContext(t)); err != nil || found {
+			if work, found, err := s.FindTopicPurgeWork(tmContext(t)); err != nil || found {
 				t.Fatalf("cleanup after sparse purge = %+v, %v, %v", work, found, err)
 			}
 			if got := trmUsage(t, s, tpOwnerA).ValuesUsed; got != int64(len(want)) {
@@ -177,7 +309,14 @@ func TestTopicCleanup_ProtectedPrefixIsBoundedAndDiscoverySeedMakesProgress(t *t
 		if numbers[0] != seed || !verdicts[0] || slices.Contains(verdicts[1:], true) {
 			t.Fatalf("candidate window: %d rows, first=%d, first verdict=%v; want seed then only protected rows within the read bound", len(numbers), numbers[0], verdicts[0])
 		}
-		_, batch, found := tcuStep(t, s)
+		work, found, err := s.FindTopicPurgeWork(tmContext(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch, err := s.RunTopicCleanupBatch(tmContext(t), work)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != 1 || batch.Tx.ValueRowsRead != store.TopicValueReadBound {
 			t.Fatalf("protected-prefix batch = %+v, found %v", batch, found)
 		}
@@ -195,7 +334,7 @@ func TestTopicCleanup_ProtectedPrefixIsBoundedAndDiscoverySeedMakesProgress(t *t
 	if got, err := s.ReadTopicLease(tmContext(t), tpOwnerA); err != nil || !reflect.DeepEqual(got, lease) {
 		t.Fatalf("cleanup changed lease: %+v, %v; was %+v", got, err, lease)
 	}
-	if work, found, err := s.FindTopicCleanup(tmContext(t)); err != nil || found {
+	if work, found, err := s.FindTopicPurgeWork(tmContext(t)); err != nil || found {
 		t.Fatalf("cleanup did not finish final rows: %+v, %v, %v", work, found, err)
 	}
 	testkit.CheckTopicTxUntagged(t, rec.Records())
@@ -222,7 +361,7 @@ func TestTopicCleanup_RechecksSeedAndKeepsSparseStageCandidates(t *testing.T) {
 			_, source := testkit.SeedTopicOutstandingMerge(t, s, tpOwnerA, into, from)
 			owner := tpOwnerID(t, s, tpOwnerA)
 			seed := tpInt(t, s.DB(), `SELECT value_number FROM topic_values WHERE topic_id = ? AND collapsed = 1`, source)
-			work, found, err := s.FindTopicCleanup(tmContext(t))
+			work, found, err := s.FindTopicPurgeWork(tmContext(t))
 			if err != nil || !found || work.Kind != store.TopicCleanupPurge {
 				t.Fatalf("discover seed: %+v, %v, %v", work, found, err)
 			}
@@ -258,7 +397,7 @@ func TestTopicCleanup_RechecksSeedAndKeepsSparseStageCandidates(t *testing.T) {
 				if tc.wantRows != 0 {
 					// Discover again after removing the collapse flag: the
 					// old hint must not hide a missing sparse candidate path.
-					work, found, err = s.FindTopicCleanup(tmContext(t))
+					work, found, err = s.FindTopicPurgeWork(tmContext(t))
 					if err != nil || !found || work.Kind != store.TopicCleanupPurge {
 						t.Fatalf("discover final stage row under live merged target: %+v, %v, %v", work, found, err)
 					}
@@ -326,7 +465,18 @@ func TestTopicCleanup_MergedSourceWithNoLiveOwnedTarget(t *testing.T) {
 				t.Fatalf("non-live target candidates: rows=%d, verdicts=%v", len(numbers), verdicts)
 			}
 			otherBefore := trmSnap(t, s, tpOwnerB)
-			tcuRunKind(t, s, store.TopicCleanupPurge)
+			for range tcuMaxBatches {
+				work, found, err := s.FindTopicPurgeWork(tmContext(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !found {
+					break
+				}
+				if _, err := s.RunTopicCleanupBatch(tmContext(t), work); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if got := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id = ?`, source); got != 0 {
 				t.Fatalf("%d rows remain under the merged source", got)
 			}
@@ -458,7 +608,7 @@ func tcuDigest(t *testing.T, s *store.Store) string {
 	db := s.DB()
 	var out []int64
 	for _, q := range []string{
-		`SELECT COUNT(*), COALESCE(SUM(removed), 0), COALESCE(SUM(removed_by), 0), COALESCE(SUM(staged_by), 0), COALESCE(SUM(value_number), 0) FROM topic_values`,
+		`SELECT COUNT(*), COALESCE(SUM(removed), 0), COALESCE(SUM(removed_by), 0), COALESCE(SUM(staged_by), 0), COALESCE(SUM(value_number), 0), COALESCE(SUM(collapsed), 0), COALESCE(SUM(collapsed_by), 0) FROM topic_values`,
 		`SELECT COUNT(*), COALESCE(SUM(stage_id), 0), COALESCE(SUM(state = 'staging'), 0), COALESCE(SUM(state = 'published'), 0) FROM topic_stages`,
 		`SELECT COUNT(*), COALESCE(SUM(topic_id), 0), COALESCE(SUM(state = 'deleted'), 0), COALESCE(SUM(live_values), 0) FROM topics`,
 		`SELECT COUNT(*) FROM topic_keys`,

@@ -1466,14 +1466,24 @@ write request-end and bridge-retry tables.
   probe and merged-into discovery access paths. `testkit/topic_txlog_test.go` accepts
   only the qualified physical-merge UPDATE/DELETE pair, rejects other repeated
   forms and checks the merge-work marker's log round trip.
+- **Merge clean-up cases in `internal/store/topics_test.go` and
+  `internal/worker/topic_cleanup_test.go`**: every kind drains and replays
+  idempotently across owners; multibatch moves and foreground/background
+  interleaving preserve reads, value numbers and embedding facts. Cases cover
+  stale handles, staging and leased-stage protection, reference-safe record
+  retirement, pause and upgrade holds, and restart from partial progress with
+  no embedder. Global and owner-scoped read-only testkit waits prove drain.
 - **`internal/store/topic_purge_test.go`**: linked-runtime production-SQL checks
   that live merged-source growth leaves discovery and candidate VM work fixed,
   protected candidates and duplicates count against the read bound, and
   rechecked discovery seeds drain work behind a protected prefix. Stale seeds,
   sparse finished-stage candidates, deleted or missing owner-scoped targets,
   active marks, read invariance and single deletion of duplicate candidates
-  are covered. `schema_plan_test.go` requires indexed branches and the bounded
-  coroutine stream, and rejects true table scans despite reused aliases.
+  are covered. Remove-mark and stage-reference clearing also have bounded raw
+  candidate, protected-prefix, stale-seed and VM-work regressions.
+  `schema_plan_test.go` requires indexed branches and bounded streaming
+  (a coroutine for purge; mark clearing can flatten as `UNION ALL`),
+  primary-key set updates, and rejects true table scans despite reused aliases.
 - **`internal/store/topic_remove_test.go`**: the remove and delete visible
   commits against the transaction record: inline deletion exactly at the row
   budget and none one value over, marks otherwise, the last value deleting the
@@ -2114,7 +2124,12 @@ code level.
 Discovery reports the first kind with work, in this order, so each kind makes
 the next possible:
 
-1. **Purge** deletes the rows of values that are not live (§11): removed by a
+1. **Complete moves** (`complete_moves`) re-stores eligible live values at their
+   reserved positions and purges final non-live rows through the shared
+   `RunTopicMergeBatch`, with the clean-up transaction kind. The placement and
+   mark-preservation invariant is in [§23](#one-level-deep). Moves precede purge,
+   so a move normally purges its own collapsed rows.
+2. **Purge** deletes the rows of values that are not live (§11): removed by a
    visible commit or a published remove stage, stored under a deleted Topic, or
    staged by an abandoned stage, or finally collapsed by a merge. The general
    merged-source branch checks the owner-scoped target before reading source
@@ -2125,23 +2140,33 @@ the next possible:
    It uses the one row-deletion function (§19, The
    purge primitive), so a purge batch deletes the value, index and vector rows
    exactly as an inline commit does.
-2. **Abandoned removes' marks** are cleared (`removed` and `removed_by`): the
+3. **Abandoned removes' marks** are cleared (`removed` and `removed_by`): the
    values were live all along and stay live.
-3. **A published add's stage references** (`staged_by`) are cleared, which
+4. **Abandoned merges' collapse marks** (`clear_merge_marks`) are cleared
+   (`collapsed` and `collapsed_by`): they already have no effect on liveness.
+5. **A published add's stage references** (`staged_by`) are cleared, which
    liveness already reads as no stage.
-4. **Finished stages** (published or abandoned) that no value mark and no lease
-   references are deleted.
-5. **Deleted Topics** that no value, stage, merge or key references are deleted.
+6. **Finished stages** (published or abandoned), including merge stages, are
+   deleted when no value reference, mark or lease refers to them (`delete_stages`).
+7. **Deleted Topics** that no value, stage, merge or key references are deleted.
+8. **Empty merged-away Topics** (`delete_merged_topics`) are deleted once no
+   value is stored under them and no stage, merge or key references them. A
+   move batch also retires its emptied source when these reference checks pass.
 
-Never touched: a stage still staging (its lease may be unexpired; an expired one
-is abandoned by the sweep or a write before any of its rows qualifies), owner
-records and their indexes, merged Topics and vector space.
+Never touched: a staging stage or any value carrying its stage reference or
+mark, including a live value. A lease reference protects its stage and the
+values referring to that stage even if the stage is anomalously finished;
+clean-up leaves them for the holder or expired-lease sweep to resolve. Owner
+records and their indexes and vector space are also untouched.
 
 ### Batches
 
 Discovery is one read snapshot across owners, outside any write transaction. It
-finds the first kind with work and one owner it is outstanding for. For purge it
-also returns the first qualifying value as a progress seed. The batch runs as
+finds the first kind with work and one owner it is outstanding for.
+`FindTopicCleanupForOwner` shares this discovery restricted to one owner,
+resolved by the owner index in the same read-only snapshot; a missing owner is
+never created. For moves, purge, mark clearing and stage-reference clearing,
+discovery also returns a qualifying value as a progress seed. The batch runs as
 one transaction of the clean-up kind under that owner and re-selects its rows
 from the same statement parts. It rechecks the seed's current liveness and stage
 protection like every candidate, so a candidate that stopped qualifying meanwhile
@@ -2149,13 +2174,15 @@ is not touched and a batch with nothing left changes nothing. Putting the seed
 first lets successive discoveries make progress even when protected marks fill
 more than a batch's read allowance.
 
-The purge transaction streams raw candidates with `UNION ALL`, with the read
-limit inside the candidate subquery, before the shared purge verdict. Every
+Move, purge, mark-clearing and stage-reference-clearing transactions stream raw
+candidates with `UNION ALL`, with the read limit before the safety verdict. Every
 examined candidate charges the shared `TopicValueReadBound` (§14), including
 protected rows and repeated appearances of the same value. Only the final set
-of deletion numbers is deduplicated. The stream runs as a coroutine and stops
-when either the read allowance or the deletion limits are reached; neither a
-whole-source scan nor distinct accumulation precedes that limit.
+of mutation numbers is deduplicated. The bounded stream stops when the read
+allowance or mutation limits are reached; neither a whole-source scan nor
+distinct accumulation precedes that limit. Mark and reference clearing use one
+set UPDATE with one JSON-array argument; physical merge work follows the
+qualified statement exception in [§19](#the-purge-primitive).
 
 - **Within the limits.** A batch changes at most 1,000 budgeted rows (§13) and
   deletes at most 250 existing vectors (`TopicVectorCap`), by point deletes
@@ -2168,23 +2195,26 @@ whole-source scan nor distinct accumulation precedes that limit.
 - **Idempotent.** Run twice, or stopped by a crash at any point, a batch leaves
   the same state: a transaction that did not commit changed nothing, and the next
   discovery finds the rest. The worker keeps nothing between passes.
-- **Never changing a read.** Every batch acts only on rows that liveness already
-  treats as not there, or on marks and references that have no effect, so no
+- **Never changing a read.** A move writes the placement already exposed to
+  readers; other changes act only on rows that liveness already treats as not
+  there, or on marks and references that have no effect, so no
   read, count, usage figure or check returns anything different before and
   after, with the one exception in §11: the value-index statistics count rows
   awaiting purge, so lexical search scores can shift as purge deletes them. Only
   the cost of a read otherwise changes: the by-bytes read bound (§9, When an
   add is staged) and the status read (§18) get cheaper as rows go.
-- **Never touching an unexpired stage.** A stage that is staging is never
-  finished, and a value it staged is never a purge candidate while it stages.
+- **Stage and lease protection is rechecked.** All value-changing kinds apply
+  the protection above inside the write transaction, including when the
+  discovery handle is stale. Move batches never change a stage or lease.
 
 Freed pages go to SQLite's freelist and later writes reuse them; the file does
 not shrink without VACUUM.
 
 ### The loop
 
-The worker loops until nothing is outstanding, running the next batch at once
-after each, and then polls every 2 seconds. It checks the sweep's due time
+The worker rechecks the pause and upgrade holds after discovery, before starting
+any kind of batch. It loops until nothing is outstanding, running the next
+batch at once after each, and then polls every 2 seconds. It checks the sweep's due time
 between batches, so a long drain cannot starve the sweep. A failed batch or
 discovery is logged once per streak, with fixed text and the clean-up kind
 (`topic clean-up: <kind> batch failed, retrying`), and retried on a later pass;
@@ -2240,9 +2270,10 @@ cancels that context, which ends an in-flight transaction (rolled back), waits
 for the upgrade engine, and closes the runtime, which stops its workers
 before the store closes (ingester.md, Serve posture).
 
-The one-shot CLI runs neither the sweep nor clean-up. A CLI-only deployment
-never reclaims deferred rows; until a serve runs, they stay without effect on
-any result, only costing reads (§18).
+The one-shot CLI runs neither the sweep nor clean-up. It completes physical
+merge moves only within a merge call (§23). Other deferred work waits for a
+serve, without affecting visible values or usage; its retained rows can cost
+reads (§18) and affect lexical statistics (§11).
 
 ## 21. Lexical matching and scoring
 
@@ -2578,15 +2609,20 @@ that no move remains. `same_topic` and `not_found` complete no earlier move and
 change no visible state. A bound refusal can follow earlier physical completion,
 which changes no visible values, keys or usage.
 
-Each completion batch moves live rows and purges final non-live rows within
-the 1,000-row budget and 250-vector cap, with the 150 ms spacing of §15. A live
+Foreground completion and serve's clean-up use the same `RunTopicMergeBatch`,
+so either can finish eligible work the other started. Each batch moves live
+rows and purges final non-live rows within the 1,000-row budget and 250-vector
+cap, with the 150 ms spacing of §15. A live
 row carrying an in-flight stage's removal or collapse mark moves with that
-mark intact; a non-live row with any in-flight stage reference or mark is
-retained. The batch reads stage state only for the shared rule, never writes
-a stage or lease and never waits for a write lease. Thus moving a row changes
-neither a staged write's outcome nor its marks. The single-transaction merge
-and the staged merge's lease take use the normal owner-lease retry (§9).
-Serve's clean-up does not yet complete outstanding moves or retire merged records.
+mark intact during foreground `merge_completion`; a non-live row with any
+in-flight stage reference or mark is retained. Background `cleanup_batch`
+additionally leaves every value with a staging-stage reference or mark in
+place, live or not, and protects stages referenced by a lease even if their
+state is anomalously finished ([§20](#the-kinds)). Both modes preserve the
+marks and embedding facts of moved values, never write a stage or lease and
+never wait for a write lease. Thus moving a row changes neither a staged
+write's outcome nor its marks. The single-transaction merge and the staged
+merge's lease take use the normal owner-lease retry (§9).
 
 ### The merge bound
 

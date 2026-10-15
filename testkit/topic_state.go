@@ -25,11 +25,11 @@ package testkit
 //
 //   - TopicCleanupOutstanding: whether any owner has clean-up outstanding
 //     (the rows of values no longer live, abandoned stages' included; the
-//     marks of abandoned removes and of published adds; the records that
+//     marks of abandoned removes and merges and of published adds; deferred
+//     merge moves and empty merged-away records; the records that
 //     describe nothing) and the first kind of it, as the clean-up loop's own
-//     discovery (store.FindTopicCleanup) reports it. The read spans owners:
-//     the store gives no owner-scoped form, so a test that needs one owner
-//     seeds only that owner.
+//     discovery reports it. TopicCleanupOutstandingForOwner scopes that
+//     same read to one owner, without creating a missing owner.
 //   - TopicCleanupHoldFile, TopicCleanupHoldEnv and ReleaseTopicCleanupHold are
 //     the clean-up pause seam (worker.TopicCleanupPauseEnvVar) as a launcher
 //     uses it: a test-owned path that does not exist, the environment entry
@@ -118,6 +118,18 @@ func TopicStageStates(tb testing.TB, stateDir string) []store.TopicStageRecord {
 // nothing outstanding. It fails tb on a read error.
 func TopicCleanupOutstanding(tb testing.TB, stateDir string) (store.TopicCleanupKind, bool) {
 	tb.Helper()
+	return topicCleanupOutstanding(tb, stateDir, nil)
+}
+
+// TopicCleanupOutstandingForOwner reports only owner's outstanding work.
+// It opens the same read-only snapshot as the global read.
+func TopicCleanupOutstandingForOwner(tb testing.TB, stateDir, owner string) (store.TopicCleanupKind, bool) {
+	tb.Helper()
+	return topicCleanupOutstanding(tb, stateDir, &owner)
+}
+
+func topicCleanupOutstanding(tb testing.TB, stateDir string, owner *string) (store.TopicCleanupKind, bool) {
+	tb.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), topicStateReadTimeout)
 	defer cancel()
 	s, err := store.OpenReadOnly(stateDir)
@@ -128,7 +140,13 @@ func TopicCleanupOutstanding(tb testing.TB, stateDir string) (store.TopicCleanup
 		tb.Fatalf("testkit.TopicCleanupOutstanding: %v", err)
 	}
 	defer func() { _ = s.Close() }()
-	work, found, err := s.FindTopicCleanup(ctx)
+	var work store.TopicCleanupWork
+	var found bool
+	if owner != nil {
+		work, found, err = s.FindTopicCleanupForOwner(ctx, *owner)
+	} else {
+		work, found, err = s.FindTopicCleanup(ctx)
+	}
 	if err != nil {
 		tb.Fatalf("testkit.TopicCleanupOutstanding: %v", err)
 	}
@@ -146,6 +164,16 @@ func WaitTopicCleanupDone(tb testing.TB, stateDir string) {
 			return false, fmt.Sprintf("clean-up outstanding, first kind %q", kind)
 		}
 		return true, ""
+	})
+}
+
+// WaitTopicCleanupDoneForOwner waits for owner's work to drain, naming the
+// outstanding kind on failure even when another owner still has work.
+func WaitTopicCleanupDoneForOwner(tb testing.TB, stateDir, owner string) {
+	tb.Helper()
+	WaitTopicCondition(tb, "owner's Topic clean-up finished", func() (bool, string) {
+		kind, outstanding := TopicCleanupOutstandingForOwner(tb, stateDir, owner)
+		return !outstanding, fmt.Sprintf("clean-up outstanding, first kind %q", kind)
 	})
 }
 

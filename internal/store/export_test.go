@@ -7,6 +7,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -185,6 +187,12 @@ const TopicValueLiveSQL = topicValueLiveSQL
 const (
 	TopicPurgeCandidatesSQL = selectTopicPurgeValuesSQL
 	FindTopicPurgeSQL       = findTopicPurgeSQL
+	FindTopicMovesSQL       = findTopicMovesSQL
+	TopicCleanupMoveSQL     = readTopicCleanupMoveSQL
+	FindTopicMergeMarksSQL  = findTopicMergeMarksSQL
+	TopicMergeMarksSQL      = selectTopicMergeMarksSQL
+	TopicRemoveMarksSQL     = selectTopicRemoveMarksSQL
+	TopicStageRefsSQL       = selectTopicStageRefsSQL
 )
 
 // TopicLargestSnapshot is one read snapshot of the largest-live-value walk
@@ -223,4 +231,15 @@ func (s *Store) WalkLargestLive(ctx context.Context, ownerID, topicID int64) ([]
 		}
 		cursor = step.last
 	}
+}
+
+// FindTopicPurgeWork isolates purge's candidate-bound regressions from the
+// dispatcher's priority order, using the production discovery statement.
+func (s *Store) FindTopicPurgeWork(ctx context.Context) (work TopicCleanupWork, found bool, err error) {
+	work.Kind = TopicCleanupPurge
+	err = s.db.QueryRowContext(ctx, findTopicPurgeSQL).Scan(&work.ownerID, &work.purgeSeed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return work, false, nil
+	}
+	return work, err == nil, err
 }

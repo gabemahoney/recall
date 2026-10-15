@@ -19,6 +19,11 @@ package store
 // longer live; no row belonging to a staging stage is deleted. Batches read
 // stages only for shared liveness, never write a stage/lease, and never wait
 // for an owner's lease. They use the common purge primitive and spacing.
+// Cleanup additionally leaves every value carrying an in-flight stage's
+// reference or mark in place. Foreground completion preserves those marks
+// while moving live values, so a later merge can complete earlier placement
+// under its own lease. Cleanup needs no such exception: it can wait for the
+// holder to publish or abandon, and still move unrelated eligible values.
 //
 // A merge commit detaches finished stages' obsolete source-Topic references
 // before retiring the source. The stage itself and every value's reference to
@@ -78,7 +83,12 @@ type TopicMergeResult struct {
 
 // TopicMergeMove identifies one owner's outstanding physical move. Its
 // internal identifiers are opaque to core and never enter surface results.
-type TopicMergeMove struct{ ownerID, fromID int64 }
+type TopicMergeMove struct {
+	ownerID, fromID int64
+	// Cleanup discovery's eligible row leads the bounded walk. It is only a
+	// hint: the transaction rechecks placement, liveness and every mark.
+	cleanupSeed int64
+}
 
 // TopicMergeRead is one snapshot's resolution and outstanding work.
 type TopicMergeRead struct {
@@ -107,7 +117,26 @@ const (
 	markTopicValuesCollapsedSQL = `UPDATE topic_values SET collapsed = 1, collapsed_by = NULL
 		WHERE owner_id = ? AND value_number IN (SELECT value FROM json_each(?))`
 	deleteTopicMergeSourceSQL = `DELETE FROM topics WHERE owner_id = ? AND topic_id = ?
-		AND NOT EXISTS (SELECT 1 FROM topic_values v WHERE v.topic_id = topics.topic_id AND v.owner_id = topics.owner_id)`
+		AND NOT EXISTS (SELECT 1 FROM topic_values v WHERE v.topic_id = topics.topic_id AND v.owner_id = topics.owner_id)
+		AND NOT EXISTS (SELECT 1 FROM topic_stages s WHERE s.topic_id = topics.topic_id)
+		AND NOT EXISTS (SELECT 1 FROM topic_stages s WHERE s.from_topic_id = topics.topic_id)
+		AND NOT EXISTS (SELECT 1 FROM topics m WHERE m.merged_into = topics.topic_id)
+		AND NOT EXISTS (SELECT 1 FROM topic_keys k WHERE k.topic_id = topics.topic_id)`
+	// Bound the candidate stream before checking liveness or active marks.
+	// UNION ALL avoids materializing the whole source. CROSS JOIN keeps it a
+	// coroutine so Go can stop at the row/vector allowance. The eligible seed
+	// makes progress even beyond a long prefix of protected stage marks.
+	readTopicCleanupMoveSQL = `SELECT v.value_number,
+		coalesce(` + topicValueLiveSQL + `, 0), coalesce(` + topicValuePurgeSQL + `, 0),
+		` + topicCleanupValueSafeSQL + ` FROM (
+		SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_values v WHERE v.owner_id = ?1 AND v.topic_id = ?2 AND v.value_number = ?3
+		UNION ALL SELECT ` + topicPurgeValueColumnsSQL + ` FROM topic_values v INDEXED BY topic_values_by_hash
+		WHERE v.owner_id = ?1 AND v.topic_id = ?2 LIMIT ?4) v
+		CROSS JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id`
+	findTopicCleanupMoveSeedSQL = `SELECT v.value_number FROM topic_values v INDEXED BY topic_values_by_hash
+		JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+		WHERE v.owner_id = ? AND v.topic_id = ? AND tp.state = 'merged'
+		AND ` + topicCleanupValueSafeSQL + ` AND (` + topicValueLiveSQL + ` OR ` + topicValuePurgeSQL + `) LIMIT 1`
 )
 
 type topicMergeResolved struct {
@@ -251,10 +280,26 @@ type TopicMergeBatch struct {
 
 // RunTopicMergeBatch completes one bounded batch of a move. kind must be
 // merge_completion or cleanup_batch. Both use cross-process spacing, neither
-// waits for a write lease. A stale work handle is an idempotent no-op.
+// waits for a write lease. Cleanup skips active-stage rows; foreground batches
+// move live rows with their marks intact. Stale handles are rechecked, and
+// already-completed work is an idempotent no-op.
 func (s *Store) RunTopicMergeBatch(ctx context.Context, move TopicMergeMove, kind TopicTxKind) (TopicMergeBatch, error) {
 	if kind != TopicTxMergeEnd && kind != TopicTxCleanup {
 		return TopicMergeBatch{}, errors.New("invalid topic merge batch kind")
+	}
+	if kind == TopicTxCleanup && move.cleanupSeed == 0 {
+		// Direct callers may pass a move read for foreground completion. Find
+		// cleanup's seed outside the write transaction, just as discovery does.
+		err := s.inReadSnapshot(ctx, func(q rowQueryer) error {
+			err := q.QueryRowContext(ctx, findTopicCleanupMoveSeedSQL, move.ownerID, move.fromID).Scan(&move.cleanupSeed)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		})
+		if err != nil {
+			return TopicMergeBatch{}, err
+		}
 	}
 	var out TopicMergeBatch
 	stats, err := s.runTopicTx(ctx, kind, func(t *topicTx) error {
@@ -276,25 +321,46 @@ func (s *Store) RunTopicMergeBatch(ctx context.Context, move TopicMergeMove, kin
 		// One entry can cost 1 moved row or 2+models purged rows. Limit
 		// the read by the worst case, so every selected eligible row fits.
 		limit := topicPurgeBatchValues(models)
-		rows, err := t.QueryContext(ctx, readTopicMergeSourceSQL, move.ownerID, move.fromID, limit)
+		query := readTopicMergeSourceSQL
+		args := []any{move.ownerID, move.fromID, limit}
+		if kind == TopicTxCleanup {
+			query = readTopicCleanupMoveSQL
+			args = []any{move.ownerID, move.fromID, move.cleanupSeed, TopicValueReadBound - t.reads.n}
+		}
+		rows, err := t.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
 		var moved, purged []int64
+		seen := make(map[int64]bool)
 		for rows.Next() {
 			if err := t.reads.charge(); err != nil {
 				_ = rows.Close()
 				return err
 			}
 			var v topicMergeValue
-			if err := rows.Scan(&v.number, &v.bytes, &v.length, &v.live, &v.final); err != nil {
+			safe := true
+			var err error
+			if kind == TopicTxCleanup {
+				err = rows.Scan(&v.number, &v.live, &v.final, &safe)
+			} else {
+				err = rows.Scan(&v.number, &v.bytes, &v.length, &v.live, &v.final)
+			}
+			if err != nil {
 				_ = rows.Close()
 				return err
 			}
+			if !safe || seen[v.number] {
+				continue
+			}
+			seen[v.number] = true
 			if v.live {
 				moved = append(moved, v.number)
 			} else if v.final {
 				purged = append(purged, v.number)
+			}
+			if int64(len(moved)+len(purged)) == limit {
+				break
 			}
 		}
 		if err := rows.Err(); err != nil {

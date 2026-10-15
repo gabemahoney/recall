@@ -119,7 +119,22 @@ type topicPlanNode struct {
 
 func topicPlanNodes(t *testing.T, db *sql.DB, stmt string) []topicPlanNode {
 	t.Helper()
-	args := make([]any, strings.Count(stmt, "?"))
+	// SQLite numbered parameters can recur; only their highest index is bound.
+	count := 0
+	for _, match := range regexp.MustCompile(`\?([0-9]*)`).FindAllStringSubmatch(stmt, -1) {
+		if match[1] == "" {
+			count++
+			continue
+		}
+		index := 0
+		for _, digit := range match[1] {
+			index = index*10 + int(digit-'0')
+		}
+		if index > count {
+			count = index
+		}
+	}
+	args := make([]any, count)
 	for i := range args {
 		args[i] = 1
 	}
@@ -853,6 +868,22 @@ var topicStorePlanCases = []topicPlanCase{
 	{"sweep: owners with an expired lease", "Epic 8", findExpiredTopicLeasesSQL,
 		topicPlanWant{uses: []string{
 			"topic_owners_by_lease_expiry (lease_expires_ms<?)", "topic_owners_by_lease_expiry (lease_expires_ms>?)"}}},
+	{"clean-up discovery: merge moves", "Epic 11", findTopicMovesSQL,
+		topicPlanWant{uses: []string{"topics_by_merged_into", "topic_values_by_hash (topic_id=?)"}}},
+	{"clean-up batch: bounded merge move candidates", "Epic 11", readTopicCleanupMoveSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up batch: rediscover a stale move seed", "Epic 11", findTopicCleanupMoveSeedSQL,
+		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up discovery: abandoned merge marks", "Epic 11", findTopicMergeMarksSQL,
+		topicPlanWant{uses: []string{"topic_stages_finished", "topic_values_by_collapsing_stage (collapsed_by=?)"}}},
+	{"clean-up batch: bounded merge mark candidates", "Epic 11", selectTopicMergeMarksSQL,
+		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_collapsing_stage (collapsed_by=?)"}}},
+	{"clean-up batch: clear abandoned merge marks", "Epic 11", clearTopicMergeMarksSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up discovery: empty merged Topics", "Epic 11", findTopicMergedTopicsSQL,
+		topicPlanWant{uses: []string{"topics_by_merged_into", "topic_stages_by_from_topic (from_topic_id=?)", "topic_stages_by_topic (topic_id=?)"}}},
+	{"clean-up batch: delete empty merged Topics", "Epic 11", deleteTopicMergedTopicsSQL,
+		topicPlanWant{uses: []string{"topics_by_merged_into", "sqlite_autoindex_topics_1 (owner_id=?)"}}},
 	{"clean-up discovery: values to purge", "Epic 8", findTopicPurgeSQL,
 		topicPlanWant{uses: []string{"topics_deleted", "topic_values_removed",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
@@ -870,9 +901,13 @@ var topicStorePlanCases = []topicPlanCase{
 			"topic_stages_by_owner_state (owner_id=? AND state=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
 	{"clean-up batch: clear an owner's abandoned remove marks", "Epic 8", clearTopicRemoveMarksSQL,
-		topicPlanWant{uses: []string{"topic_values_by_removing_stage (removed_by=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up batch: bounded remove mark candidates", "Epic 8", selectTopicRemoveMarksSQL,
+		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_removing_stage (removed_by=?)"}}},
 	{"clean-up batch: clear an owner's published stage references", "Epic 8", clearTopicStageRefsSQL,
-		topicPlanWant{uses: []string{"topic_values_by_staging_stage (staged_by=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	{"clean-up batch: bounded stage reference candidates", "Epic 8", selectTopicStageRefsSQL,
+		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
 	{"clean-up batch: delete an owner's finished stages", "Epic 8", deleteTopicStagesSQL,
 		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=?)", "topic_values_by_staging_stage (staged_by=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_owners_by_lease_stage (lease_stage_id=?)"}}},
@@ -1094,5 +1129,26 @@ func TestTopicPlan_LexicalRead(t *testing.T) {
 		if n != 1 {
 			t.Errorf("score CTE %s is materialized %d times in the plan, want once:\n  %s", cte, n, strings.Join(plan, "\n  "))
 		}
+	}
+}
+
+// Cleanup candidates must stream the bounded raw read, just like purge.
+func TestTopicPlan_MergeCleanupCandidateStreams(t *testing.T) {
+	db := cs015SeededStore(t)
+	for name, stmt := range map[string]string{"moves": readTopicCleanupMoveSQL, "marks": selectTopicMergeMarksSQL, "remove marks": selectTopicRemoveMarksSQL, "stage refs": selectTopicStageRefsSQL} {
+		t.Run(name, func(t *testing.T) {
+			assertTopicPlan(t, db, name, stmt, topicPlanWant{})
+			plan := topicPlan(t, db, stmt)
+			// SQLite may flatten the bounded read into a streamed compound
+			// query instead of representing it as a coroutine.
+			if !slices.Contains(plan, "CO-ROUTINE v") && !slices.Contains(plan, "COMPOUND QUERY") {
+				t.Fatalf("candidates not streamed: %v", plan)
+			}
+			for _, line := range plan {
+				if strings.HasPrefix(line, "MATERIALIZE ") || strings.Contains(line, "TEMP B-TREE") || (strings.HasPrefix(line, "UNION") && line != "UNION ALL") {
+					t.Errorf("eager candidates: %s", line)
+				}
+			}
+		})
 	}
 }
