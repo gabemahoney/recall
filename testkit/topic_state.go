@@ -598,6 +598,20 @@ func TopicVectorPartitions(tb testing.TB, stateDir, owner string) []store.TopicV
 	return topicVectorSpace(tb, stateDir, owner).Partitions
 }
 
+// TopicVectorSlots reads one live Topic's physical vector slots in a single
+// read-only snapshot. The Topic number is owner-local; no state is created or
+// migrated, and only chunk and offset numbers are returned.
+func TopicVectorSlots(tb testing.TB, stateDir, owner string, topicNumber int64, model string) []store.TopicVectorSlot {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	slots, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, stateDir, owner, topicNumber, model)
+	if err != nil {
+		tb.Fatalf("testkit.TopicVectorSlots: %v", err)
+	}
+	return slots
+}
+
 func topicVectorSpace(tb testing.TB, stateDir, owner string) store.TopicVectorSpaceState {
 	tb.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), topicStateReadTimeout)

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -377,6 +378,44 @@ var TopicStoreKeys = [...]store.TopicSeedKey{
 	{Written: TopicKeyPlaceholder, Folded: TopicKeyPlaceholderFolded},
 	{Written: "Example Companion", Folded: "example companion"},
 	{Written: "Example Sidekick", Folded: "example sidekick"},
+}
+
+// SR-16.2's full worst-case workloads. Limits are derived from the store/core;
+// these named populations are never reduced by the acceptance test.
+const (
+	TopicLockValues            = int(TopicsConfigDefaultMaxValues)
+	TopicLockMergeMany         = TopicLockValues - 1
+	TopicLockMergeOne          = 1
+	TopicLockSmallValueBytes   = 40
+	TopicLockInlineAddValues   = core.TopicPerCallLimit / TopicLockInlineValueBytes
+	TopicLockInlineValueBytes  = int(TopicsConfigDefaultMaxValueBytes)
+	TopicLockEndValues         = store.TopicInlineVectorLimit
+	TopicLockRounds            = TopicVectorSpaceReembedRounds
+	TopicLockAliasBytes        = 3
+	TopicLockAliasCount        = topicAliasFullOneByte * topicAliasFullOneByte * topicAliasFullOneByte
+	TopicLockAliasPayloadBytes = TopicLockAliasCount * TopicLockAliasBytes
+)
+
+// TopicLockBulkAliases uses the existing full-key-set alphabet. Its Cartesian
+// cube contains every one of the 314,432 folded-distinct three-byte keys.
+func TopicLockBulkAliases() []string {
+	chars := TopicAliasFullSetOf().Keys[:topicAliasFullOneByte]
+	out := make([]string, 0, TopicLockAliasCount)
+	for _, a := range chars {
+		for _, b := range chars {
+			for _, c := range chars {
+				out = append(out, a+b+c)
+			}
+		}
+	}
+	return out
+}
+
+// TopicLockRemoveAliases names exactly the bulk count, including all aliases
+// of the maximum-key Topic, but preserving its display key.
+func TopicLockRemoveAliases() []string {
+	out := slices.Clone(TopicAliasFullSetOf().Aliases)
+	return append(out, TopicLockBulkAliases()[:TopicLockAliasCount-len(out)]...)
 }
 
 // TopicStoreValueMinSize is the least size TopicStoreValues builds: the
@@ -1284,6 +1323,7 @@ func TopicMergeBoundScenario(accepted bool) TopicMergeBound {
 }
 
 func init() {
+	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, strconv.Itoa(TopicLockAliasCount), strconv.Itoa(TopicLockAliasPayloadBytes))
 	for _, accepted := range []bool{false, true} {
 		sc := TopicMergeBoundScenario(accepted)
 		AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, sc.IntoKeys...)

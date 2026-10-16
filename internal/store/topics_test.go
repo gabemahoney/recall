@@ -9819,6 +9819,174 @@ func TestTopicStatus_ReembedPhasePartition(t *testing.T) {
 // are in vec_test.go; background scheduling belongs to the worker tests.
 // ---------------------------------------------------------------------
 
+// TestTopicVectorSlots_InsertAndChunkEnd pins the release dataset's placement
+// premise. Each Topic fits the reader's bound even when a whole chunk does not.
+func TestTopicVectorSlots_InsertAndChunkEnd(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	var chunk int64
+	inserted := 0
+	seedBlock := func(index, count int) []store.TopicVectorSlot {
+		t.Helper()
+		written := testkit.TopicAliasKeys(store.TopicInlineVectorLimit)[index]
+		key := store.TopicSeedKey{Written: written, Folded: written}
+		seed := tpDistinct(t, s, tpOwnerA, key, count)
+		tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, false)
+		number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, key))
+		got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model)
+		if err != nil || len(got) != count {
+			t.Fatalf("slot block %d: count=%d want=%d err=%v", index, len(got), count, err)
+		}
+		for i, slot := range got {
+			offset := int64((inserted + i) % store.TopicChunkSlots)
+			if chunk == 0 {
+				chunk = slot.ChunkID
+			}
+			if inserted+i == store.TopicChunkSlots {
+				if slot.ChunkID <= chunk {
+					t.Fatalf("full chunk was reused: old=%d new=%d", chunk, slot.ChunkID)
+				}
+				chunk = slot.ChunkID
+			}
+			if slot.ChunkID != chunk || slot.Offset != offset {
+				t.Errorf("insert %d: slot=%+v want chunk=%d offset=%d", inserted+i, slot, chunk, offset)
+			}
+		}
+		inserted += count
+		return got
+	}
+	// Two filler Topics keep each read under its bound. The target block
+	// occupies exactly the final inline-delete-limit slots of the chunk.
+	filler := store.TopicChunkSlots - store.TopicInlineVectorLimit
+	first := min(filler, store.TopicValueReadBound/2)
+	seedBlock(0, first)
+	seedBlock(1, filler-first)
+	end := seedBlock(2, store.TopicInlineVectorLimit)
+	if end[0].Offset != store.TopicChunkSlots-store.TopicInlineVectorLimit || end[len(end)-1].Offset != store.TopicChunkSlots-1 {
+		t.Fatalf("inline target is not at chunk end: %+v", end)
+	}
+	seedBlock(3, testkit.TopicEmbedSingle)
+}
+
+func TestTopicVectorSlots_ReadOnlyIsolationAndMissing(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSmallPopulation)
+	// The physical model deliberately is not recorded on the value rows.
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, tpKeyOne))
+	read := func(owner, model string, number int64, want int) {
+		t.Helper()
+		c, cancel := context.WithTimeout(ctx, testkit.ProbeBackstopTimeout)
+		defer cancel()
+		got, err := store.TestOnlyTopicVectorSlotsFromDir(c, dir, owner, number, model)
+		if err != nil || len(got) != want {
+			t.Fatalf("slot read count=%d want=%d err=%v", len(got), want, err)
+		}
+	}
+	read(tpOwnerA, model, number, len(seed.ValueNumbers))
+	for _, tc := range []struct {
+		owner, model string
+		number       int64
+	}{
+		{tpOwnerB, model, number}, {tpOwnerA, testkit.UpgradeFakeModelIDBeta, number}, {tpOwnerA, model, number + 1},
+	} {
+		read(tc.owner, tc.model, tc.number, 0)
+	}
+	release := testkit.HoldStoreWriteLock(t, dir)
+	read(tpOwnerA, model, number, len(seed.ValueNumbers))
+	release()
+	// Commit a writer while the original Store remains open, then observe its
+	// new layout through a separate read-only connection.
+	tpvDeleteVectors(t, s, seed.ValueNumbers[:testkit.TopicEmbedSingle], model)
+	read(tpOwnerA, model, number, len(seed.ValueNumbers)-testkit.TopicEmbedSingle)
+	missing := filepath.Join(t.TempDir(), "absent-state")
+	got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, missing, tpOwnerA, number, model)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("missing directory read: slots=%v err=%v", got, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("missing directory was created: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, err := store.TestOnlyTopicVectorSlotsFromDir(cancelled, dir, tpOwnerA, number, model); err == nil || len(got) != 0 {
+		t.Fatalf("cancelled read returned partial slots: count=%d err=%v", len(got), err)
+	}
+}
+
+func TestTopicVectorSlots_ReadBoundAndLiveness(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	ctx := context.Background()
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, store.TopicValueReadBound+1)
+	model := testkit.UpgradeFakeModelIDAlpha
+	tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers[:testkit.TopicEmbedSmallPopulation], false)
+	number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, tpKeyOne))
+	if got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model); !errors.Is(err, store.ErrTopicReadBound) || len(got) != 0 {
+		t.Fatalf("over-bound read count=%d err=%v", len(got), err)
+	}
+	// Removed rows neither consume the live read bound nor return slots.
+	teExec(t, s, `UPDATE topic_values SET removed=1 WHERE value_number=?`, seed.ValueNumbers[0])
+	got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model)
+	if err != nil || len(got) != testkit.TopicEmbedSmallPopulation-1 {
+		t.Fatalf("removed vector read count=%d err=%v", len(got), err)
+	}
+	teExec(t, s, `UPDATE topics SET state='deleted' WHERE topic_number=?`, number)
+	if got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model); err != nil || len(got) != 0 {
+		t.Fatalf("deleted Topic read count=%d err=%v", len(got), err)
+	}
+}
+
+func TestTopicVectorSlots_DeferredMergeAndUnpublishedValues(t *testing.T) {
+	dir := t.TempDir()
+	s, _, _ := tpTimedIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	into := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues([][]byte{[]byte(testkit.TopicAddValueFirst)}))
+	from := tpDistinct(t, s, tpOwnerA, tpKeyTwo, store.TopicRowBudget+1)
+	fromID := tpTopicID(t, s, tpOwnerA, tpKeyTwo)
+	number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, tpKeyOne))
+	tpvSeed(t, s, tpOwnerA, model, append(slices.Clone(into.ValueNumbers), from.ValueNumbers...), false)
+	m := tsmReady(t, s, tmReq())
+	if _, err := m.Publish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The deferred source still physically owns its values. The target read
+	// must include them through shared liveness/placement, not just topic_id.
+	if tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id=?`, fromID) == 0 {
+		t.Fatal("merge premise has no deferred source rows")
+	}
+	removed := len(into.ValueNumbers) + len(from.ValueNumbers) - store.TopicValueReadBound
+	for _, n := range from.ValueNumbers[:removed] {
+		teExec(t, s, `UPDATE topic_values SET removed=1 WHERE value_number=?`, n)
+	}
+	want := len(into.ValueNumbers) + len(from.ValueNumbers) - removed
+	got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model)
+	if err != nil || len(got) != want {
+		t.Fatalf("deferred merge slots=%d want=%d err=%v", len(got), want, err)
+	}
+	staged := tsBegin(t, s, tpKeys3, [][]byte{[]byte(testkit.TopicAddValueThird)})
+	tsReady(t, staged)
+	stagedNumber := tpInt(t, s.DB(), `SELECT value_number FROM topic_values WHERE staged_by=?`, staged.Lease().StageID())
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, []int64{stagedNumber}, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	stagedTopic := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, tpKeys3))
+	if got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, stagedTopic, model); err != nil || len(got) != 0 {
+		t.Fatalf("unpublished physical slots became live: count=%d err=%v", len(got), err)
+	}
+	if err := staged.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func tpvSnapshot(t *testing.T, s *store.Store, query string, args ...any) []byte {
 	t.Helper()
 	rows, err := s.DB().Query(query, args...)

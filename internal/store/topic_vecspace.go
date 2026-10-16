@@ -10,17 +10,21 @@ package store
 // most TopicCompactionBatchLimit (64) vectors from the sparsest older chunk,
 // only above the shared threshold, by vec0 point delete and insert with exact
 // bytes, keys and typed partition values. Stale candidates roll back, including
-// spacing bookkeeping. No value or message table is accessed. Store.Open's
-// defensive-mode setting and vec_test.go's pins on the shipped SQLite WASM
-// runtime are part of this contract; rework both before changing sqlite-vec.
+// spacing bookkeeping. Vector-space discovery and mutation access no value or
+// message table. The testkit-only slot reader reads numeric value identifiers
+// to locate a Topic's vector slots. Store.Open's defensive-mode setting and
+// vec_test.go's pins on the shipped SQLite WASM runtime are part of this
+// contract; rework both before changing sqlite-vec.
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
 	"strconv"
 )
 
@@ -511,4 +515,126 @@ func TestOnlyTopicVectorSpaceFromDir(ctx context.Context, stateDir, owner string
 		return TopicVectorSpaceState{}, &topicVectorSpaceError{op: "TestOnlyTopicVectorSpaceFromDir", cause: err}
 	}
 	return state, nil
+}
+
+// TopicVectorSlot is test-support metadata for one physical vector. It holds
+// only its chunk id and zero-based slot offset, never identifiers or text.
+type TopicVectorSlot struct {
+	ChunkID int64
+	Offset  int64
+}
+
+// TestOnlyTopicVectorSlotsFromDir is test support used only by testkit. It
+// reads one owner's live Topic by owner-local topicNumber, including live
+// values still stored under merged sources. For each value's physical vector
+// under model it returns a slot, whether or not the value records that model.
+// Absent vectors are omitted; results are sorted by chunk id, then offset.
+//
+// The existing database is opened read-only: no creation, migration, write
+// lock or owner lease. Owner, Topic, value numbers and derived-key shadow
+// lookups share one read snapshot. Missing/pre-Topics databases and unknown
+// owners or Topics return no slots. More than TopicValueReadBound live values
+// returns ErrTopicReadBound, with no partial result. No vector blob, key text,
+// value bytes or message table is read, and only numbers leave this reader.
+func TestOnlyTopicVectorSlotsFromDir(ctx context.Context, stateDir, owner string, topicNumber int64, model string) ([]TopicVectorSlot, error) {
+	var slots []TopicVectorSlot
+	_, err := withReadOnlyDB(ctx, stateDir, func(ctx context.Context, db *sql.DB, version int) error {
+		if version < topicSchemaVersion {
+			return nil
+		}
+		tx, err := beginTopicRead(ctx, db)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		rec, found, err := lookupTopicOwner(ctx, tx, owner)
+		if err != nil || !found {
+			return err
+		}
+		var topicID, number int64
+		err = tx.QueryRowContext(ctx, findLiveTopicByNumberSQL, rec.OwnerID, topicNumber).Scan(&topicID, &number)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		numbers, err := readTopicVectorSlotValues(ctx, tx, rec.OwnerID, topicID)
+		if err != nil {
+			return err
+		}
+		_, _, rowids, _ := topicVectorShadowTables()
+		point, err := tx.PrepareContext(ctx, `SELECT chunk_id, chunk_offset FROM `+rowids+` WHERE id = ?`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = point.Close() }()
+		for _, valueNumber := range numbers {
+			var slot TopicVectorSlot
+			err := point.QueryRowContext(ctx, topicVectorKey(valueNumber, model)).Scan(&slot.ChunkID, &slot.Offset)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if slot.ChunkID <= 0 || slot.Offset < 0 || slot.Offset >= TopicChunkSlots {
+				return ErrTopicVectorSpaceInvariant
+			}
+			slots = append(slots, slot)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, &topicVectorSpaceError{op: "TestOnlyTopicVectorSlotsFromDir", cause: err}
+	}
+	slices.SortFunc(slots, func(a, b TopicVectorSlot) int {
+		if a.ChunkID != b.ChunkID {
+			return cmp.Compare(a.ChunkID, b.ChunkID)
+		}
+		return cmp.Compare(a.Offset, b.Offset)
+	})
+	return slots, nil
+}
+
+const topicVectorSlotValuesSQL = `
+	SELECT v.value_number FROM topic_values v
+	JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+	WHERE v.owner_id = ? AND v.topic_id = ? AND ` + topicValueLiveSQL + ` LIMIT ?`
+
+// Read only numeric value identifiers through each stored Topic's index.
+// Close its stream before the caller issues any derived-key shadow points.
+func readTopicVectorSlotValues(ctx context.Context, tx *sql.Tx, ownerID, topicID int64) ([]int64, error) {
+	sources, err := topicStoredTopics(ctx, tx, ownerID, topicID)
+	if err != nil {
+		return nil, err
+	}
+	var numbers []int64
+	var reads topicReadCounter
+	for _, source := range sources {
+		rows, err := tx.QueryContext(ctx, topicVectorSlotValuesSQL, ownerID, source, TopicValueReadBound-reads.n+1)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			if err := reads.charge(); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			var number int64
+			if err := rows.Scan(&number); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			numbers = append(numbers, number)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return numbers, nil
 }

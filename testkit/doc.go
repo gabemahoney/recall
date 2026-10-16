@@ -509,6 +509,59 @@
 // results belong only in the ticket. See docs/architecture/topics.md for the
 // performance targets and existing physical-work limits.
 //
+// NewTopicLockDataset extends the same base plan for SR-16.2, using
+// CheckTopicLockDisk and TopicLockProjectionBytes to require the floor plus
+// several GB of projected headroom and the watchdog before creating anything.
+// TopicLockDataset owns the exact directory, pause files and transaction/gate
+// logs. Deployment retains model/config/secrets, enables query logging and
+// leaves room under fixture caps. StartServe and StartCLI register children;
+// OwnStopWork registers auxiliary joins before failure/interrupt removal.
+// WithStoppedStore, Build, RestoreBase and SeedPass prepare once or restore
+// only with serve stopped, preserving the first real start's recorded model.
+// Initial live vectors record current keys/model, with AssertNoBacklog checking
+// the premise. Handles and Snapshot expose scenario shape; HoldCleanup and
+// PauseFile use only owned pause files. Records and FinalState are final joined
+// checks. GateRecords reads each joined serve's gate log separately because
+// sequences restart; TopicLockEmbeddingInputs includes straddlers when proving
+// no actual Topic embeds in no-worker pass windows.
+//
+// The full workload and layout premises are in the Topics test-writing guide:
+// foreground bulk/inline/staged writes and killed-lease sweep, four full-owner
+// key-change rounds, global three-in-four removal, independent full-scale
+// phase-end/steady-start passes and non-live stale-current vectors. Stable
+// anchors force compaction without reducing the base population; a duplicate
+// follow-up merge forces foreground move completion. TopicVectorSlots in
+// topic_state.go wraps store.TestOnlyTopicVectorSlotsFromDir with the owner-local
+// Topic number and model, returning only chunk IDs and zero-based offsets from
+// one read-only, no-create/no-migrate snapshot. Filler then final-block insertion
+// and the slot read prove the inline delete's end-of-chunk layout before any
+// later compaction. TestTopicsWriteLock_SR162 asserts non-seed measured holds
+// and recorded-end spacing, with deterministic checks over setup too. Untagged
+// tests record holds without asserting the release ceiling. A prepared test is
+// no measured performance proof; authorized real results belong only in
+// logs/the ticket.
+//
+// # The Topic write-lock probe
+//
+// topic_lockprobe.go is release only. StartTopicLockProbe takes the owned
+// TopicPerfDataset (also embedded by TopicLockDataset), refuses other paths,
+// and opens an independent store handle. It writes distinctive placeholder
+// message query-log rows through InsertQueryLog every TopicLockProbePeriod
+// (20 ms). The whole call's duration is an upper bound on lock wait, with no
+// wait ceiling; overruns start the next call immediately without tick replay.
+// TopicLockProbe.Stop joins the last write and closes the handle.
+// TopicLockProbeResult and Summary report attempted/succeeded/failed writes,
+// error classes and actual-sample p50/p95/p99/max; MergeTopicLockProbeResults
+// combines samples across windows. The release test fails every write error
+// and checks exact successful row counts. TopicLockMessageQuery uses a
+// separate initialized MCP session for successful logged message requests.
+// NewTopicLockRecordCursor returns a TopicLockRecordCursor whose Poll consumes
+// only new complete transaction lines into bounded staging/renewal/sweep
+// counters without retaining the log; Close releases its read handle. Full
+// record checks wait until joined shutdown. The release test is serial to
+// isolate timing work on the shared real embedder; see topics.md and the
+// test-writing guide for the contracts and full workloads.
+//
 // # The poster-filter fixture
 //
 // poster_filter_fixture.go is the shared fixture of the query poster

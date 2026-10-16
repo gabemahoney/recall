@@ -2,9 +2,10 @@
 
 package testkit
 
-// SR-16.1's release-only Topic workload, preparation and observations. Timing
+// SR-16.1 and SR-16.2's release-only Topic workloads and observations. Timing
 // work is serial because it shares the real query embedder. This file builds
-// only the latency workload; SR-16.2 can reuse its plan and stopped-store API.
+// the unchanged latency plan and the write-lock scenarios using its shared
+// stopped-store API, plus the existing full-record vector-pass seed form.
 // The dataset owns one exact temporary directory, removed on cleanup and
 // interrupt. See docs/architecture/topics.md and the testkit package comment.
 
@@ -31,6 +32,7 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/topickey"
 	"github.com/gabemahoney/recall/test/perf/drainrun"
@@ -158,6 +160,9 @@ type TopicPerfDataset struct {
 	mu                         sync.Mutex
 	serve                      *ReleaseHarness
 	records                    []store.TopicTxStats
+	owned                      bool
+	ownedDir                   string
+	stopWork                   []func()
 	// Ceiling includes obsolete rows that restoration can leave until cleanup.
 	// The record intentionally carries no owner identity; all owners' indexed
 	// background reads are bounded by the largest possible stored population.
@@ -206,7 +211,7 @@ func NewTopicPerfDataset(tb testing.TB) *TopicPerfDataset {
 			ctx, cancel = context.WithDeadline(context.Background(), at.Add(-visibilityPerfDeadlineMargin))
 		}
 	}
-	d := &TopicPerfDataset{Context: ctx, cancel: cancel, Plan: PlanTopicPerf(TopicPerfSeed), BackgroundReadCeiling: TopicPerfValuesPerOwner}
+	d := &TopicPerfDataset{Context: ctx, cancel: cancel, Plan: PlanTopicPerf(TopicPerfSeed), BackgroundReadCeiling: TopicPerfValuesPerOwner, owned: true}
 	var err error
 	d.Dir, err = os.MkdirTemp("", "recall-topic-perf-")
 	if err != nil {
@@ -216,6 +221,7 @@ func NewTopicPerfDataset(tb testing.TB) *TopicPerfDataset {
 	_, stop := ownVisibilityPerfDir(tb, d.Dir, func() { cancel(); _ = d.Stop() })
 	tb.Cleanup(func() { cancel(); _ = d.Stop(); stop() })
 	d.StateDir = filepath.Join(d.Dir, "state")
+	d.ownedDir = d.Dir
 	d.CleanupGate = filepath.Join(d.Dir, "cleanup-released")
 	if err := os.Mkdir(d.StateDir, 0o700); err != nil {
 		tb.Fatal(err)
@@ -276,11 +282,23 @@ func (d *TopicPerfDataset) Track(h *ReleaseHarness) { d.mu.Lock(); d.serve = h; 
 func (d *TopicPerfDataset) Stop() error {
 	d.mu.Lock()
 	h := d.serve
+	stops := slices.Clone(d.stopWork)
 	d.mu.Unlock()
+	for i := len(stops) - 1; i >= 0; i-- {
+		stops[i]()
+	}
 	if h == nil {
 		return nil
 	}
 	return h.Close()
+}
+
+// OwnStopWork joins auxiliary test workers before the owned directory's
+// interrupt/failure removal. The stop must be safe to invoke more than once.
+func (d *TopicPerfDataset) OwnStopWork(stop func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopWork = append(d.stopWork, stop)
 }
 
 // WithStoppedStore closes and reaps h before opening its test-owned store.
@@ -334,12 +352,16 @@ func (d *TopicPerfDataset) WithStoppedStore(tb testing.TB, h *ReleaseHarness, wo
 func (d *TopicPerfDataset) Build(tb testing.TB, h *ReleaseHarness) {
 	tb.Helper()
 	d.WithStoppedStore(tb, h, func(ctx context.Context, s *store.Store, dep core.Deployment) {
-		for _, owner := range d.Plan.Owners {
-			for _, topic := range owner.Topics {
-				d.buildTopic(tb, ctx, s, dep, h, owner.Owner, topic)
-			}
-		}
+		d.buildPlan(tb, ctx, s, dep, h)
 	})
+}
+
+func (d *TopicPerfDataset) buildPlan(tb testing.TB, ctx context.Context, s *store.Store, dep core.Deployment, h *ReleaseHarness) {
+	for _, owner := range d.Plan.Owners {
+		for _, topic := range owner.Topics {
+			d.buildTopic(tb, ctx, s, dep, h, owner.Owner, topic)
+		}
+	}
 }
 
 func (d *TopicPerfDataset) buildTopic(tb testing.TB, ctx context.Context, s *store.Store, dep core.Deployment, h *ReleaseHarness, owner string, topic TopicPerfTopic) {
@@ -828,3 +850,661 @@ func TopicPerfStatus(ctx context.Context, session *MCPCallerSession, admin bool)
 	}
 	return status, elapsed, nil
 }
+
+// TopicLockScenario identifies a foreground fixture; identities and text remain
+// in testkit, while acceptance names only these handles and shared constants.
+type TopicLockScenario int
+
+const (
+	TopicLockDelete TopicLockScenario = iota
+	TopicLockMergeIntoSmall
+	TopicLockMergeIntoLarge
+	TopicLockAlias
+	TopicLockMaxKeys
+	TopicLockInlineAdd
+	TopicLockStagedAdd
+	TopicLockKilledAdd
+	TopicLockEndDelete
+	topicLockFiller
+	TopicLockMergeCompletion
+	TopicLockChurnAnchor
+	topicLockScenarioCount
+	TopicLockChangeOwner            = 0
+	TopicLockRemovalOwner           = 1
+	TopicLockAnchorChunks           = (TopicLockValues + store.TopicChunkSlots - 1) / store.TopicChunkSlots
+	TopicLockAnchorValues           = (TopicLockValues+store.TopicChunkSlots-2)/(store.TopicChunkSlots-1) + 1
+	TopicLockProjectionBytes uint64 = TopicPerfProjectionBytes + 3*TopicPerfDatasetBytes + 1024*1024*1024
+)
+
+// TopicLockHandle records the actual owner-local Topic number after seeding.
+// A merge's OtherKey names its source; Values includes both sides.
+type TopicLockHandle struct {
+	Owner, Key, OtherKey string
+	Number               int64
+	Values               int
+}
+
+// TopicLockDataset extends the unchanged seven-owner SR-16.1 plan. Every live
+// initial value has a recorded vector at its final keys/current real model.
+// The same stopped-store seeder also restores the complete pass population.
+type TopicLockDataset struct {
+	*TopicPerfDataset
+	Handles          map[TopicLockScenario]TopicLockHandle
+	TxPath           string
+	InitialVectors   int64
+	PassStartVectors int64
+	StaleValues      int64
+	gatePaths        []string
+}
+
+// CheckTopicLockDisk checks floor PLUS the full projection before any fixture
+// or directory creation; it makes no live-state read and creates nothing.
+func CheckTopicLockDisk(tb testing.TB, parent string) error {
+	tb.Helper()
+	u, err := drainrun.StatfsUsage(parent)
+	if err != nil {
+		return err
+	}
+	required := drainrun.FloorBytes + TopicLockProjectionBytes
+	line := fmt.Sprintf("free=%s floor=%s projection=%s required=%s", gib(u.Free), gib(drainrun.FloorBytes), gib(TopicLockProjectionBytes), gib(required))
+	if u.Free < required {
+		return fmt.Errorf("Topic write-lock disk shortfall: %s", line)
+	}
+	if u.Total > 0 && u.Total >= u.Free && 100*float64(u.Total-u.Free+TopicLockProjectionBytes)/float64(u.Total) > drainrun.WatchdogPercent {
+		return fmt.Errorf("Topic write-lock projection exceeds disk watchdog: %s", line)
+	}
+	tb.Logf("Topic write-lock disk: %s", line)
+	return nil
+}
+
+// NewTopicLockDataset owns exactly the base dataset's directory and inherits
+// its joined process, failure and interrupt cleanup. No global scratch is used.
+func NewTopicLockDataset(tb testing.TB) *TopicLockDataset {
+	tb.Helper()
+	if err := CheckTopicLockDisk(tb, os.TempDir()); err != nil {
+		tb.Fatal(err)
+	}
+	d := NewTopicPerfDataset(tb)
+	// In-process seed records are collected by the existing observer. Strip a
+	// shell's file override so it cannot write outside this owned directory;
+	// every child receives the one explicit owned file through Deployment.
+	tb.Setenv(store.TopicTxLogEnvVar, "")
+	ReleaseTopicCleanupHold(tb, d.CleanupGate)
+	return &TopicLockDataset{TopicPerfDataset: d, Handles: map[TopicLockScenario]TopicLockHandle{}, TxPath: filepath.Join(d.Dir, "topic-lock-transactions.log")}
+}
+
+// Deployment retains all existing model/config/secret files across restarts.
+// Its raised owner/storage caps leave space for the independent worst cases;
+// byte caps and embedding bound retain the production defaults.
+func (d *TopicLockDataset) Deployment(tb testing.TB) (ReleaseHarnessOptions, SurfaceCaller) {
+	opts, admin := d.TopicPerfDataset.Deployment(tb)
+	caps := TopicsConfigDefaults()
+	caps.MaxTopics *= int64(topicLockScenarioCount)
+	caps.MaxValues *= int64(topicLockScenarioCount)
+	caps.MaxStorageBytes *= int64(topicLockScenarioCount)
+	fixture := TopicsConfigOfCaps(caps)
+	opts.TopicsConfig = &fixture
+	opts.ExtraEnv = []string{
+		store.TopicTxLogEnvVar + "=" + d.TxPath,
+		TopicCleanupHoldEnv(d.CleanupGate),
+		store.TopicLeaseTTLEnvVar + "=" + TopicStoreLeaseTTLValue(store.TopicLeasePeriod),
+		core.TopicPauseBeforePublishEnvVar + "=",
+		config.QueryLogEnvVar + "=" + config.QueryLogOn,
+	}
+	return opts, admin
+}
+
+// StartServe registers a new/restarted child atomically with directory
+// ownership. Interrupt removal waits for an in-progress start to register and
+// then joins that child, so it cannot recreate files after exact-path removal.
+func (d *TopicLockDataset) StartServe(tb testing.TB, initial *ReleaseHarness, opts ReleaseHarnessOptions) (*ReleaseHarness, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.Context.Err(); err != nil {
+		return nil, err
+	}
+	gatePath := filepath.Join(d.ownedDir, fmt.Sprintf("topic-lock-gate-%d.log", len(d.gatePaths)))
+	d.gatePaths = append(d.gatePaths, gatePath)
+	opts.ExtraEnv = append(slices.Clone(opts.ExtraEnv), embedgate.EnvLog+"="+gatePath)
+	var h *ReleaseHarness
+	var err error
+	if initial == nil {
+		h, err = StartReleaseServe(tb, opts)
+	} else {
+		h, err = RestartTopicReleaseServe(tb, initial, opts)
+	}
+	if h != nil {
+		d.serve = h
+	}
+	return h, err
+}
+
+// WithStoppedStore serializes stopped seeding against interrupt removal. The
+// shared base helper closes its handle before the ownership guard is released.
+func (d *TopicLockDataset) WithStoppedStore(tb testing.TB, h *ReleaseHarness, work func(context.Context, *store.Store, core.Deployment)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.TopicPerfDataset.WithStoppedStore(tb, h, work)
+}
+
+// TopicLockValuesOf returns exact, distinct byte-sized values. The large
+// Topics use the same English builder as SR-16.1; short/inline payloads derive
+// their lengths from the named SR-16.2 sizes and carry disjoint number prefixes.
+func TopicLockValuesOf(scenario TopicLockScenario) []string {
+	count, size := TopicLockValues, TopicReleaseValueBytes
+	switch scenario {
+	case TopicLockInlineAdd:
+		count, size = TopicLockInlineAddValues, TopicLockInlineValueBytes
+	case TopicLockStagedAdd, TopicLockKilledAdd:
+		size = TopicLockSmallValueBytes
+	case TopicLockMaxKeys:
+		return []string{string(TopicAliasFullSetOf().Value)}
+	case TopicLockEndDelete:
+		count = TopicLockEndValues
+	case topicLockFiller:
+		count = store.TopicChunkSlots
+	case TopicLockChurnAnchor:
+		count = TopicLockAnchorValues
+	case TopicLockMergeCompletion:
+		count = TopicLockMergeOne
+	}
+	out := make([]string, count)
+	for i := range out {
+		n := (int(scenario)+1)*TopicLockValues + i
+		if size == TopicReleaseValueBytes {
+			text := TopicReleaseValue(n)
+			out[i] = text + strings.Repeat(" ", size-len(text))
+			continue
+		}
+		prefix := fmt.Sprintf("Example note number %08d. ", n)
+		text := prefix + strings.Repeat("The team reviewed the evidence. ", size)
+		out[i] = text[:size]
+	}
+	return out
+}
+
+// Build first reuses SR-16.1's exact 7x100x250 seeding. Extra foreground
+// Topics use the authorized seed forms, then record every current-key vector.
+func (d *TopicLockDataset) Build(tb testing.TB, h *ReleaseHarness) {
+	tb.Helper()
+	d.WithStoppedStore(tb, h, func(ctx context.Context, s *store.Store, dep core.Deployment) {
+		d.buildPlan(tb, ctx, s, dep, h)
+		owners := TopicReleaseOwners()
+		for scenario := TopicLockDelete; scenario < topicLockScenarioCount; scenario++ {
+			owner := owners[(int(scenario)+2)%len(owners)]
+			if scenario == TopicLockMergeCompletion {
+				owner = d.Handles[TopicLockMergeIntoSmall].Owner
+			}
+			if scenario == TopicLockChurnAnchor {
+				owner = owners[TopicLockChangeOwner]
+			}
+			key := TopicReleaseKey(TopicPerfTopicsPerOwner + int(scenario))
+			if scenario == TopicLockMaxKeys {
+				key = TopicAliasFullSetOf().Display
+			}
+			handle := TopicLockHandle{Owner: owner, Key: key}
+			d.Handles[scenario] = handle
+			if scenario == TopicLockInlineAdd || scenario == TopicLockStagedAdd || scenario == TopicLockKilledAdd || scenario == TopicLockEndDelete || scenario == topicLockFiller || scenario == TopicLockChurnAnchor {
+				continue
+			}
+			values := TopicLockValuesOf(scenario)
+			if scenario == TopicLockMergeCompletion {
+				values = TopicLockValuesOf(TopicLockMergeIntoSmall)[:TopicLockMergeOne]
+			}
+			if scenario == TopicLockMergeIntoSmall || scenario == TopicLockMergeIntoLarge {
+				other := TopicReleaseKey(TopicPerfTopicsPerOwner + int(topicLockScenarioCount) + int(scenario))
+				small, many := values[:TopicLockMergeOne], values[TopicLockMergeOne:]
+				into, from := small, many
+				if scenario == TopicLockMergeIntoLarge {
+					into, from = many, small
+				}
+				d.seedLockTopic(tb, ctx, s, owner, key, into, true)
+				d.seedLockTopic(tb, ctx, s, owner, other, from, true)
+				handle.OtherKey = other
+			} else {
+				d.seedLockTopic(tb, ctx, s, owner, key, values, true)
+			}
+			handle.Values = len(values)
+			handle.Number = d.lockPage(tb, ctx, s, handle).TopicNumber
+			d.Handles[scenario] = handle
+		}
+		// No preceding deletions/reseeds: vec0 appends in the newest chunk.
+		// Fill exactly to its final inline block, using the exported chunk size.
+		target := d.Handles[TopicLockEndDelete]
+		partitions := TopicVectorPartitions(tb, d.StateDir, target.Owner)
+		var valid int64
+		for _, p := range partitions {
+			if p.Model == h.TEIModelID {
+				valid += p.ValidVectors
+			}
+		}
+		filler := (store.TopicChunkSlots - int(valid%store.TopicChunkSlots) - TopicLockEndValues + store.TopicChunkSlots) % store.TopicChunkSlots
+		fill := d.Handles[topicLockFiller]
+		fill.Owner = target.Owner
+		fill.Values = filler
+		if filler > 0 {
+			d.seedLockTopic(tb, ctx, s, fill.Owner, fill.Key, TopicLockValuesOf(topicLockFiller)[:filler], true)
+		}
+		d.Handles[topicLockFiller] = fill
+		d.seedLockTopic(tb, ctx, s, target.Owner, target.Key, TopicLockValuesOf(TopicLockEndDelete), true)
+		target.Values = TopicLockEndValues
+		target.Number = d.lockPage(tb, ctx, s, target).TopicNumber
+		d.Handles[TopicLockEndDelete] = target
+		d.seedChurnAnchors(tb, ctx, s, h.TEIModelID)
+	})
+	d.InitialVectors = TopicVectorCount(tb, d.StateDir, h.TEIModelID)
+	want := int64(TopicPerfTotalValues)
+	stored := map[string]int64{}
+	for _, h := range d.Handles {
+		want += int64(h.Values)
+		stored[h.Owner] += int64(h.Values)
+	}
+	d.BackgroundReadCeiling = 2 * TopicPerfValuesPerOwner
+	for _, n := range stored {
+		d.BackgroundReadCeiling = max(d.BackgroundReadCeiling, TopicPerfValuesPerOwner+n)
+	}
+	if d.InitialVectors != want {
+		tb.Fatalf("Topic lock initial vectors=%d want=%d", d.InitialVectors, want)
+	}
+	d.AssertNoBacklog(tb)
+}
+
+// Stable live anchors share the key-change owner's partition but are not key
+// changed. One per initial current-vector chunk prevents whole-empty-chunk
+// deletion from hiding the required compaction work during the four rounds.
+// The 100x250 base workload and every replaced-vector count stay unchanged.
+// All setup replacements use the existing capped point-delete/insert seed form.
+func (d *TopicLockDataset) seedChurnAnchors(tb testing.TB, ctx context.Context, s *store.Store, model string) {
+	tb.Helper()
+	h := d.Handles[TopicLockChurnAnchor]
+	h.Values = TopicLockAnchorValues
+	anchors := d.seedLockTopic(tb, ctx, s, h.Owner, h.Key, TopicLockValuesOf(TopicLockChurnAnchor)[:h.Values], false)
+	numbers := d.baseNumbers(tb, ctx, s, d.Plan.Owners[TopicLockChangeOwner])
+	offset := TopicLockValues % store.TopicChunkSlots
+	used := 0
+	for len(numbers) > 0 {
+		if used >= len(anchors) {
+			tb.Fatal("Topic lock anchor projection too small")
+		}
+		if _, err := s.TestOnlySeedTopicVectors(ctx, store.TopicVectorSeed{Owner: h.Owner, Model: model, ValueNumbers: anchors[used : used+1], Vector: func(n int64) []float32 { return TopicStoreVector(int(n)) }}); err != nil {
+			tb.Fatal(err)
+		}
+		used++
+		n := min(store.TopicChunkSlots-offset-1, len(numbers))
+		if n > 0 {
+			if _, err := s.TestOnlyReseedTopicVectors(ctx, store.TopicVectorSeed{Owner: h.Owner, Model: model, ValueNumbers: numbers[:n], Vector: func(n int64) []float32 { return TopicStoreVector(int(n)) }}); err != nil {
+				tb.Fatal(err)
+			}
+		}
+		numbers = numbers[n:]
+		offset = 0
+	}
+	if used < len(anchors) {
+		if _, err := s.TestOnlySeedTopicVectors(ctx, store.TopicVectorSeed{Owner: h.Owner, Model: model, ValueNumbers: anchors[used:], Vector: func(n int64) []float32 { return TopicStoreVector(int(n)) }}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	h.Number = d.lockPage(tb, ctx, s, h).TopicNumber
+	d.Handles[TopicLockChurnAnchor] = h
+	chunks := map[int64]bool{}
+	for _, slot := range TopicVectorSlots(tb, d.StateDir, h.Owner, h.Number, model) {
+		chunks[slot.ChunkID] = true
+	}
+	if len(chunks) < TopicLockAnchorChunks {
+		tb.Fatalf("Topic lock churn anchors span=%d chunks want at least=%d", len(chunks), TopicLockAnchorChunks)
+	}
+}
+
+// HoldCleanup arms the existing pause seam by removing only this dataset's
+// exact gate file. ReleaseTopicCleanupHold releases the same gate again.
+func (d *TopicLockDataset) HoldCleanup(tb testing.TB) {
+	tb.Helper()
+	if err := os.Remove(d.CleanupGate); err != nil {
+		tb.Fatalf("Topic lock cleanup hold: %v", err)
+	}
+}
+
+// PauseFile names the killed CLI's absent publish gate inside the dataset's
+// exact owned directory, so interrupt cleanup covers this fixture as well.
+func (d *TopicLockDataset) PauseFile() string {
+	return filepath.Join(d.ownedDir, "cli-publish-released")
+}
+
+func (d *TopicLockDataset) seedLockTopic(tb testing.TB, ctx context.Context, s *store.Store, owner, key string, values []string, record bool) []int64 {
+	tb.Helper()
+	k, err := topickey.Parse("key", key)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{{Written: k.Written, Folded: k.Folded}}}
+	for _, v := range values {
+		seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: []byte(v)})
+	}
+	r, err := s.TestOnlySeedTopicValues(ctx, seed)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if record {
+		state, err := s.ReadTopicEmbeddingState(ctx)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		if _, err := s.TestOnlySeedTopicVectors(ctx, store.TopicVectorSeed{Owner: owner, Model: state.CurrentModel, ValueNumbers: r.ValueNumbers, Vector: func(n int64) []float32 { return TopicStoreVector(int(n)) }}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return r.ValueNumbers
+}
+
+func (d *TopicLockDataset) lockPage(tb testing.TB, ctx context.Context, s *store.Store, h TopicLockHandle) store.TopicGetPage {
+	tb.Helper()
+	k, err := topickey.Parse("key", h.Key)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	p, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: h.Owner, FoldedKey: k.Folded, AfterPosition: -1, Limit: TopicPerfValuesPerTopic})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return p
+}
+
+// Snapshot reads complete Topic counts with bounded pages; each value lookup
+// and every alias remains within the production store's readonly API.
+func (d *TopicLockDataset) Snapshot(tb testing.TB, h TopicLockHandle) (int, int, int64) {
+	tb.Helper()
+	s, err := store.OpenReadOnly(d.StateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	k, err := topickey.Parse("key", h.Key)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	q := store.TopicGetQuery{Owner: h.Owner, FoldedKey: k.Folded, AfterPosition: -1, Limit: TopicPerfValuesPerTopic}
+	count, keys := 0, 0
+	var number int64
+	for {
+		p, err := s.ReadTopicGet(d.Context, q)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		if !p.Found {
+			return 0, 0, 0
+		}
+		count += len(p.Values)
+		keys = len(p.Aliases) + 1
+		number = p.TopicNumber
+		if !p.More {
+			break
+		}
+		q.AfterPosition = p.Values[len(p.Values)-1].Position
+	}
+	return count, keys, number
+}
+
+// AssertNoBacklog is the initial and stopped-seed premise: no live value is
+// pending, failed or awaiting current-key embedding; no recorded vector is absent.
+func (d *TopicLockDataset) AssertNoBacklog(tb testing.TB) {
+	tb.Helper()
+	counts := TopicEmbeddingCounts(tb, d.StateDir)
+	if counts.Pending != 0 || counts.Failed != 0 || counts.AwaitingReembed != 0 || TopicMissingVectorCount(tb, d.StateDir) != 0 {
+		tb.Fatalf("Topic lock seeded backlog: %+v", counts)
+	}
+}
+
+// RestoreBase removes all foreground fixtures and restores the destructively
+// sampled base owner through core, while stopped. The pass starts with exactly
+// the original 175,000 live current vectors, with no worker embedding backlog.
+func (d *TopicLockDataset) RestoreBase(tb testing.TB, h *ReleaseHarness) {
+	tb.Helper()
+	d.WithStoppedStore(tb, h, func(ctx context.Context, s *store.Store, dep core.Deployment) {
+		for _, handle := range d.Handles {
+			for _, key := range []string{handle.Key, handle.OtherKey} {
+				if key != "" {
+					d.deleteLockTopic(tb, ctx, s, dep, handle.Owner, key)
+				}
+			}
+		}
+		owner := d.Plan.Owners[TopicLockRemovalOwner]
+		for _, topic := range owner.Topics {
+			d.deleteLockTopic(tb, ctx, s, dep, owner.Owner, topic.Key)
+			d.buildTopic(tb, ctx, s, dep, h, owner.Owner, topic)
+		}
+	})
+}
+
+func (d *TopicLockDataset) deleteLockTopic(tb testing.TB, ctx context.Context, s *store.Store, dep core.Deployment, owner, key string) {
+	tb.Helper()
+	_, err := core.TopicDelete(ctx, s, CoreTopicDeleteRequest(core.DeclareCaller(owner), key), core.WithTopicDeployment(dep), core.WithTopicQueryLogging(false))
+	if err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func (d *TopicLockDataset) baseNumbers(tb testing.TB, ctx context.Context, s *store.Store, owner TopicPerfOwner) []int64 {
+	tb.Helper()
+	var nums []int64
+	for _, topic := range owner.Topics {
+		p := d.lockPage(tb, ctx, s, TopicLockHandle{Owner: owner.Owner, Key: topic.Key})
+		if !p.Found || p.More || len(p.Values) != TopicPerfValuesPerTopic {
+			tb.Fatalf("Topic lock pass population values=%d more=%t", len(p.Values), p.More)
+		}
+		for _, v := range p.Values {
+			n, err := s.TestOnlyResolveTopicValueNumber(ctx, owner.Owner, p.TopicNumber, v.Position, v.Bytes)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			nums = append(nums, n)
+		}
+	}
+	return nums
+}
+
+// SeedPass prepares a phase-end, steady-start, or stale pass only after serve
+// and message load stopped. It preserves model config and the first normal
+// start's real model; only the existing full-record seed form changes state.
+// Stale vectors are unrecorded and made non-live through core delete, while
+// cleanup remains held until the pass's complete progress has been observed.
+func (d *TopicLockDataset) SeedPass(tb testing.TB, h *ReleaseHarness, phaseEnd, stale bool) {
+	tb.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := h.Close(); err != nil {
+		tb.Fatal(err)
+	}
+	before, err := os.ReadFile(config.ModelConfigPath(d.StateDir))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	rec := RecordTopicTx(tb, s)
+	defer func() { d.records = append(d.records, rec.Records()...) }()
+	state, err := s.ReadTopicEmbeddingState(d.Context)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if state.CurrentModel != h.TEIModelID {
+		tb.Fatal("Topic lock pass lost real model provenance")
+	}
+	dep, err := core.ResolveTopicDeploymentStateDir(d.Context, d.StateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	dep.AdminSecret = config.ClassifyAdminSecret(h.Secrets.AdminSecret.Reveal())
+	state.Phase = store.TopicPhaseSteady
+	state.ModelList = nil
+	state.DeletionPassProgress = nil
+	state.StalePassProgress = nil
+	state.StaleVectorModel = ""
+	if phaseEnd {
+		state.Phase = store.TopicPhaseReembed
+		state.PhaseNumber++
+		start := state.PhaseNumber
+		state.UpgradeStartNumber = &start
+	}
+	if stale {
+		state.StaleVectorModel = state.CurrentModel
+	} else {
+		state.ModelList = []string{UpgradeFakeModelIDAlpha}
+	}
+	if _, err := s.TestOnlySeedTopicEmbeddingState(d.Context, state); err != nil {
+		tb.Fatal(err)
+	}
+	var current int
+	for oi, owner := range d.Plan.Owners {
+		nums := d.baseNumbers(tb, d.Context, s, owner)
+		current += len(nums)
+		model := UpgradeFakeModelIDAlpha
+		if stale {
+			model = state.CurrentModel
+			nums = nil
+			for ti, topic := range owner.Topics {
+				key := TopicReleaseKey(2*TopicPerfTopicsPerOwner + ti)
+				n := d.seedLockTopic(tb, d.Context, s, owner.Owner, key, topic.Values(), false)
+				nums = append(nums, n...)
+				d.deleteLockTopic(tb, d.Context, s, dep, owner.Owner, key)
+			}
+			d.StaleValues += int64(len(nums))
+		}
+		if _, err := s.TestOnlySeedUnrecordedTopicVectors(d.Context, store.TopicVectorSeed{Owner: owner.Owner, Model: model, ValueNumbers: nums, Vector: func(n int64) []float32 { return TopicStoreVector(int(n) + oi) }}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if current != TopicPerfTotalValues {
+		tb.Fatalf("Topic lock pass current population=%d want=%d", current, TopicPerfTotalValues)
+	}
+	after, err := os.ReadFile(config.ModelConfigPath(d.StateDir))
+	if err != nil || !bytes.Equal(before, after) {
+		tb.Fatalf("Topic lock pass changed model configuration: %v", err)
+	}
+	d.PassStartVectors = TopicVectorCount(tb, d.StateDir, "")
+	if d.PassStartVectors < 2*TopicPerfTotalValues {
+		tb.Fatalf("Topic lock pass vectors=%d below full current+extra workload", d.PassStartVectors)
+	}
+	currentVectors := TopicVectorCount(tb, d.StateDir, state.CurrentModel)
+	if stale {
+		if currentVectors != 2*TopicPerfTotalValues {
+			tb.Fatalf("Topic lock stale current-model vectors=%d", currentVectors)
+		}
+	} else if currentVectors != TopicPerfTotalValues || TopicVectorCount(tb, d.StateDir, UpgradeFakeModelIDAlpha) != TopicPerfTotalValues {
+		tb.Fatalf("Topic lock deletion pass current/replaced partition populations differ from full workload: current=%d", currentVectors)
+	}
+	d.AssertNoBacklog(tb)
+	if phaseEnd {
+		counts := TopicEmbeddingCounts(tb, d.StateDir)
+		if counts.ReembedPhase == nil || counts.ReembedPhase.ReEmbedded != TopicPerfTotalValues || counts.ReembedPhase.Awaiting != 0 {
+			tb.Fatalf("Topic lock phase-end backlog premise: %+v", counts.ReembedPhase)
+		}
+	}
+}
+
+// Records returns every complete stopped-seeding/restore record plus the joined
+// serve/CLI file. Call it only after all measured work and processes have ended.
+func (d *TopicLockDataset) Records() ([]store.TopicTxStats, error) {
+	recs, err := ReadTopicTxLog(d.TxPath)
+	return SortTopicTxByBegin(append(recs, d.records...)), err
+}
+
+// GateRecords reads each complete joined serve's gate file independently, since
+// admission sequences reset at restart. No live file is read by this method.
+func (d *TopicLockDataset) GateRecords() ([]GateRecord, error) {
+	var out []GateRecord
+	var errs []error
+	for _, path := range d.gatePaths {
+		rec, err := ReadGateLogFile(path)
+		errs = append(errs, err)
+		out = append(out, rec)
+	}
+	return out, errors.Join(errs...)
+}
+
+// TopicLockEmbeddingInputs counts actual Topic-side embed admissions overlapping
+// a measured window, including straddlers. Zero worker commits alone cannot
+// prove that an embed call was never sent and then discarded by its write guard.
+func TopicLockEmbeddingInputs(records []GateRecord, start, end time.Time) int {
+	n := 0
+	for _, rec := range records {
+		for _, batch := range rec.Batches {
+			if batch.Side == embedgate.SideTopic && batch.Reached.Before(end) && !batch.Completed.Before(start) {
+				n += batch.Inputs
+			}
+		}
+	}
+	return n
+}
+
+// TopicLockRoundAlias gives every Topic one distinct alias per key-change round.
+func TopicLockRoundAlias(topic, round int) string {
+	return fmt.Sprintf("Example lock round %d reference %03d", round, topic)
+}
+
+// TopicLockAliasRefusal is the exact catalogue error after adding all three-byte
+// aliases to the maximum-key fixture; submitted keys are distinct from its keys.
+func TopicLockAliasRefusal() string {
+	f := TopicAliasFullSetOf()
+	size := int64(len(f.Value)) + f.KeySize + int64(TopicLockAliasPayloadBytes+TopicLockAliasCount) + core.TopicEmbeddingOverhead
+	return core.TopicAliasesBoundError(size).Error()
+}
+
+// TopicLockFinalState is the joined run's complete numeric/model bookkeeping
+// and chunk premise. All component reads run even when an earlier one fails.
+type TopicLockFinalState struct {
+	Embedding                  store.TopicEmbeddingState
+	Counts                     store.TopicAdminStatus
+	Stages                     int
+	Lease, RowWork, VectorWork bool
+	Partitions                 []store.TopicVectorPartitionState
+	MissingVectors             int64
+}
+
+// FinalState returns every quiescence assertion as one joined error without
+// Fatal, allowing the acceptance test to evaluate/log all other final checks.
+func (d *TopicLockDataset) FinalState(ctx context.Context) (TopicLockFinalState, error) {
+	var out TopicLockFinalState
+	var errs []error
+	var err error
+	out.Embedding, err = store.ReadTopicEmbeddingStateFromDir(ctx, d.StateDir)
+	errs = append(errs, err)
+	if out.Embedding.Phase != store.TopicPhaseSteady || len(out.Embedding.ModelList) != 0 || out.Embedding.StaleVectorModel != "" || out.Embedding.DeletionPassProgress != nil || out.Embedding.StalePassProgress != nil {
+		errs = append(errs, errors.New("Topic lock final phase/pass state not quiescent"))
+	}
+	stages, err := store.ReadTopicStages(ctx, d.StateDir)
+	errs = append(errs, err)
+	out.Stages = len(stages)
+	out.Lease, err = store.AnyTopicLeaseUnexpired(ctx, d.StateDir, time.Now(), store.TopicLeasePeriod)
+	errs = append(errs, err)
+	space, err := store.TestOnlyTopicVectorSpaceFromDir(ctx, d.StateDir, "")
+	errs = append(errs, err)
+	out.VectorWork = space.Outstanding
+	out.Partitions = space.Partitions
+	out.MissingVectors, err = store.TestOnlyTopicMissingVectorCountFromDir(ctx, d.StateDir)
+	errs = append(errs, err)
+	s, err := store.OpenReadOnly(d.StateDir)
+	errs = append(errs, err)
+	if err == nil {
+		out.Counts, err = s.ReadTopicAdminStatus(ctx)
+		errs = append(errs, err)
+		_, out.RowWork, err = s.FindTopicCleanup(ctx)
+		errs = append(errs, err)
+		for _, kind := range []coretype.PendingKind{coretype.PendingEmbed, coretype.PendingChunk} {
+			n, err := s.CountPending(ctx, kind)
+			errs = append(errs, err)
+			if n.Pending != 0 || n.InProgress != 0 || n.Failed != 0 {
+				errs = append(errs, fmt.Errorf("Topic lock final message work %s not drained", kind))
+			}
+		}
+		errs = append(errs, s.Close())
+	}
+	if out.Stages != 0 || out.Lease || out.RowWork || out.VectorWork || out.MissingVectors != 0 || out.Counts.Pending != 0 || out.Counts.Failed != 0 || out.Counts.AwaitingReembed != 0 {
+		errs = append(errs, errors.New("Topic lock final work/lease/stage/vector state not quiescent"))
+	}
+	return out, errors.Join(errs...)
+}
+
+func init() { AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, "Example lock round") }

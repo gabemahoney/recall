@@ -101,7 +101,7 @@ meaningful. Coverage comes from cases, not test count.
       [Topics conventions](test-writing-guide.md#topics) has its separate
       generous CI allowance, measured only around production selection with
       real time and reported on the Task;
-      transaction hold times remain observational. A harness or test that
+      untagged transaction hold times remain observational. A harness or test that
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
       deadline, including the default a zero `Probes.Timeout` selects)
@@ -327,6 +327,13 @@ meaningful. Coverage comes from cases, not test count.
       after joined shutdown; assert per-operation p95 holds, give reads no
       hold samples, and log the absolute transaction ceiling only. Follow the
       [performance dataset conventions](test-writing-guide.md#topics).
+      SR-16.2 uses the shared full-scale write-lock fixtures and independent
+      probe, asserts layout and work premises, and joins all work before full
+      record checks. Check the release hold ceiling separately from the
+      probe's whole-call wait upper bound, which has no ceiling. Require
+      successful message/probe calls and exact query-log counts, incremental
+      live progress reads, separate restarted gate logs for zero-input proofs,
+      and final partition bounds against the same linked conventions.
       Merge tests use the named counts and collapse builder in the writing
       guide; cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and

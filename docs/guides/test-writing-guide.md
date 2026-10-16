@@ -1624,7 +1624,8 @@ repeat them.
   Compilation and vetting do not establish real-backend freshness or ranking.
   Put measured results and release wall time in the ticket only, never in
   tracked files; an unperformed measurement stays explicitly unperformed.
-- **Topic timing tests use the shared performance dataset.** The release-only
+- **Topic timing and write-lock tests use the shared performance dataset.**
+  The release-only
   `testkit/topic_perf_dataset.go` supplies SR-16.1's seven-owner workload at
   default caps: each owner has 100 Topics of 250 English values, at most 1 KiB
   each, with two aliases per Topic. `NewTopicPerfDataset` checks endpoints and
@@ -1654,6 +1655,91 @@ repeat them.
   hold target is asserted; the absolute per-transaction ceiling is log-only
   in this test. See [performance targets](../architecture/topics.md#26-performance-targets)
   for operation classes and the status probe contract.
+
+  SR-16.2's `NewTopicLockDataset` extends that same base plan with independent
+  worst-case fixtures. `CheckTopicLockDisk` checks the disk floor plus
+  `TopicLockProjectionBytes` and the disk watchdog before creating anything;
+  reserve several GB for the full projection. The dataset owns one exact
+  temporary directory, including state, pause files and logs. Starts, stopped
+  writes and auxiliary work are registered against that ownership; cleanup
+  and interruption join serve, CLI, probes and message loops before removing
+  that exact directory. Never use shared scratch or a deployment default.
+  Build once after the normal first real serve start records the current
+  model, seed with serve stopped through the shared core/recorded-vector
+  helpers, and assert every initial live value has a current-key,
+  current-model vector with no pending, failed or re-embedding backlog.
+  Restorations and pass seeds are stopped setup; restart the same state with
+  its recorded real model, configuration and secrets. Raised fixture caps
+  leave room for the extra scenarios without changing SR-16.1's workload.
+
+  `TestTopicsWriteLock_SR162` retains every full SR-16.2 workload:
+
+  - A 25,000-value delete and disjoint 24,999-plus-1 merges in both directions,
+    with physical purge/moves; one alias add/remove on a 25,000-value Topic.
+    The one-alias calls and reverse one-value merge are single-transaction.
+    A held-cleanup follow-up merge of one duplicate forces foreground
+    completion of the outstanding large move while retaining 25,000 values.
+  - The one-byte key/value Topic gains 2,667 aliases. An add of all 314,432
+    distinct three-byte aliases (943,296 input bytes) is staged and refused at
+    tier 7 through the core catalogue. A remove naming 314,432 keys, including
+    all existing aliases, is single-transaction. Staged alias add stages no
+    rows; its lease and checks still run.
+  - A single-transaction add of 256 values of 4,096 bytes, a staged add/remove
+    of 25,000 values of 40 bytes, and a separate fully staged 25,000-value CLI
+    add killed before publish. Observe renewal, expiry, the resident sweep
+    and exact stage reclamation before another foreground write. Only that
+    killed CLI receives the short lease TTL.
+  - A 64-value delete of exact 1 KiB values runs first, before compaction can
+    move its vectors. Filler insertion places them in a chunk's final slots;
+    `TopicVectorSlots` verifies the actual layout before the visible commit
+    deletes exactly `TopicInlineVectorLimit` vectors. This untagged numeric
+    wrapper calls `store.TestOnlyTopicVectorSlotsFromDir` with the owner-local
+    Topic number and model: one read-only snapshot, no create/migrate, no
+    write lock or lease, and only chunk IDs and zero-based offsets returned.
+  - Four key-change rounds across the original owner's 100 Topics of 250
+    values require exactly 25,000 worker replacements each. Stable recorded
+    current-key anchors span the initial chunks so whole-empty-chunk deletion
+    cannot bypass compaction. Churn requires both compaction and chunk
+    deletion. Global three-in-four removal across another owner's Topic
+    boundaries leaves exactly 6,250 values and also requires compaction.
+  - Remove extras/anchors and restore exactly 175,000 recorded current vectors
+    before independently seeding each phase-end and steady-start deletion pass
+    with 175,000 unrecorded replaced-model vectors. Phase-end starts with all
+    backlog members already re-embedded. The stale pass adds 175,000
+    unrecorded current-model vectors under core-deleted non-live rows; hold
+    cleanup through note clearance, require all 350,000 stored rows covered
+    and exactly those stale vectors deleted, then release cleanup. Recorded
+    current vectors and the no-missing-vector premise remain intact.
+
+  Reuse release-only `StartTopicLockProbe` for message-availability lock
+  observations. It opens its own `store.Open` handle on the immutable owned
+  dataset and writes only distinctive placeholder message query-log rows
+  through `InsertQueryLog` every `TopicLockProbePeriod` (20 ms). Its wait is
+  the whole write call's duration, an upper bound on lock wait, with no wait
+  ceiling. An overrun starts the next call immediately; missed ticks are not
+  replayed. `TopicLockProbe.Stop` joins the last write and closes the handle;
+  `TopicLockProbeResult.Summary` reports attempted/succeeded/failed writes,
+  error classes and p50/p95/p99/maximum duration. `MergeTopicLockProbeResults`
+  computes whole-run quantiles from actual samples. Fail every write error and
+  check successful writes against exact query-log row counts.
+
+  Each measured window also runs `TopicLockMessageQuery` on a separate reused
+  MCP session, requiring successful logged responses with request IDs; message
+  load pauses only across deliberate serve stops/restarts. Use
+  `NewTopicLockRecordCursor` for killed-CLI progress: `Poll` consumes only new
+  complete lines into bounded staging/renewal/sweep counters, retaining no
+  full record list; `Close` releases it. Read complete transaction logs only
+  after joined shutdown. Check deterministic limits over setup too; assert
+  the absolute non-seed hold ceiling and cross-process recorded-end spacing
+  only over measured windows. Untagged tests record holds and fail on
+  deterministic limits, without asserting the release hold ceiling.
+  `TopicLockDataset.GateRecords` reads each joined serve's gate log separately
+  because sequences restart; `TopicLockEmbeddingInputs` includes straddlers
+  when proving zero actual Topic admissions/inputs in no-worker pass windows.
+  Zero worker commits alone cannot prove no embed was sent. Require every
+  named changed transaction kind, exact scenario work and query-log counts,
+  final no-work/lease/stage/pass state and every partition's chunk bound,
+  including one chunk per empty partition.
 
   Topic release-tier timing tests run only through the `Makefile`'s release
   gate after its pre-flight, never overlap any other release timing work on

@@ -1892,10 +1892,11 @@ only rows of the owner's key index. The constants are in
 
 **Why.** SQLite has one write lock, and a message query writes its query-log row
 synchronously, so a Topic transaction that held the lock for long would delay
-message search. Bounding the rows keeps every hold short: no Topic transaction
-holds the lock longer than 250 ms (`TopicHoldLimit`), measured at the
-25,000-value scale. An add of up to 500 distinct values fits one transaction
-because a value costs two budgeted rows; more is staged (§9).
+message search. Bounding the rows is designed to keep every hold within
+250 ms (`TopicHoldLimit`), checked at the 25,000-value scale by the
+[release check](#26-performance-targets). This remains a design target until
+an authorized real run records its result. An add of up to 500 distinct values
+fits one transaction because a value costs two budgeted rows; more is staged (§9).
 
 **Vectors.** Vector rows are deleted only by primary key, so a transaction
 removes at most 250 vectors that exist, and a visible commit at most 64 (the
@@ -1927,8 +1928,9 @@ committed, whether it performs physical merge work (`MergeWork`), whether it was
 an early spacing attempt (§15) and, for a batch, the
 end it wrote into the batch-spacing record. Every field is a number, a time, a
 boolean or a member of a closed enumeration, so no key, value, owner or cursor text can leak
-through it. Tests prove the row budget, the vector cap, the lock hold and the
-spacing from the record, never from counts they compute themselves.
+through it. Tests prove the row budget, the vector cap and the spacing from
+the record, never from counts they compute themselves. Untagged tests record
+the hold; the absolute hold ceiling is asserted by the release check (§26).
 
 The `chunk_deletion` record carries each deleted chunk's id, valid-slot count
 and the partition's newest chunk id. Tests require exactly one chunk for a
@@ -4006,6 +4008,66 @@ The [test conventions](../guides/test-writing-guide.md#topics) and testkit
 package comment describe setup and ownership. Measured results belong only
 in the ticket; these design targets remain unproven until an authorized real
 release run records them.
+
+SR-16.2's release-tagged `TestTopicsWriteLock_SR162` in
+`test/acceptance/topics_writelock_test.go` checks the absolute 250 ms
+`TopicHoldLimit` and minimum 150 ms `TopicBatchSpacing` under the full
+25,000-value worst cases against running serve with the real backend.
+Seeding/restoration are stopped setup: their deterministic records remain
+checked, while hold and cross-process recorded-end spacing assertions cover
+the measured non-seed windows. Untagged tests record holds without asserting
+this release ceiling. The prepared checks establish no measured performance
+result until the authorized release run is performed.
+
+The foreground classes cover full-Topic delete and asymmetric merges in both
+directions, small alias writes on a full Topic, the maximum-key Topic, bulk
+aliases, maximum-byte inline/staged add and staged remove, an abandoned fully
+staged CLI add reclaimed by the resident expired-lease sweep, and the
+costliest inline vector delete. The 314,432-alias add takes the staged path
+and is refused at tier 7; the 314,432-key alias remove is single-transaction
+and includes all existing aliases. Staged alias add takes a lease and performs
+checks without staging rows. The 64-value, 1 KiB inline delete runs first and
+proves its vectors occupy a chunk's final slots through the numeric read-only
+slot reader before deleting exactly the inline limit. Ordinary one-alias
+writes and the reverse one-value merge remain single-transaction. A
+held-cleanup follow-up merge of one duplicate forces outstanding foreground
+move completion without reducing the 25,000 live values. See
+[staged writes and lease](#9-staged-writes-and-the-owner-lease),
+[inline limits and deferred work](#19-remove-delete-and-deferred-physical-work),
+[aliases](#22-keys-aliases-and-key-versions) and
+[merge placement](#23-merge-placement).
+
+Background classes cover four complete key-change rounds across an owner's
+100 Topics of 250 values, global three-in-four removal across another owner's
+25,000 values, compaction and chunk deletion, independent phase-end and
+steady-start replaced-model deletion passes, and a non-live stale-current
+vector pass. Stable current-key anchors prevent empty-chunk deletion from
+bypassing compaction while retaining all four 25,000-vector replacement
+rounds. Extras/anchors are removed and the full seven-owner base restored
+before each pass premise. Both deletion passes begin with 175,000 recorded
+current vectors beside 175,000 unrecorded replaced-model vectors; phase-end
+starts already re-embedded. The stale pass retains those current live vectors,
+covers every stored row and deletes the 175,000 unrecorded stale vectors under
+core-deleted non-live rows before cleanup is released. Joined per-serve gate
+logs, including straddling batches, prove zero actual Topic embedding inputs
+in no-worker pass windows as well as zero worker writes. See
+[embedding and passes](#the-topic-embed-worker),
+[cleanup](#20-clean-up-and-the-expired-lease-sweep) and
+[vector space](#vector-space).
+
+Each measured window includes an independent store handle writing message
+query-log rows every 20 ms, alongside successful logged MCP message queries
+on a separate session while serve is up. The probe reports whole-write-call
+duration, an upper bound on lock wait with no wait ceiling; every write or
+message-query failure fails the test. Joined final checks retain all required
+changed transaction kinds, exact work/query-log counts, deterministic record
+limits and every partition's chunk bound, including one chunk for empty
+partitions. The shared dataset/probe APIs, full workload premises and exact
+directory cleanup ownership are described once in the
+[test conventions](../guides/test-writing-guide.md#topics) and testkit package
+comment. This timing test runs serially through the same authorized release
+gate and pre-flight; measured waits, holds, gaps and verdicts belong only in
+test logs and the ticket.
 
 ## The embedder gate
 

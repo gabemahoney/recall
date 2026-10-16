@@ -1242,6 +1242,7 @@ func TestTopicPlan_VectorSpaceProductionStatements(t *testing.T) {
 		{name: "real blob row id", sql: statements.sourceBlob, want: point},
 		{name: "source key mapping", sql: statements.sourceMapping, want: point},
 		{name: "optional owner lookup", sql: lookupTopicOwnerSQL, want: topicPlanWant{uses: []string{"sqlite_autoindex_topic_owners_1 (owner=?)"}}},
+		{name: "live Topic slot value numbers", sql: topicVectorSlotValuesSQL, want: topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}}},
 		{name: "spacing singleton read", sql: readBatchSpacingSQL, want: point},
 		{name: "spacing singleton update", sql: writeBatchSpacingSQL, want: point},
 		{name: "chunk row deletion", sql: statements.deleteChunk, want: point},
