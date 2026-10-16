@@ -853,9 +853,9 @@ figure.
   that staging is required (a delete, which never stages, leaves its rows to
   clean-up instead). A merge uses the shared staged flow on either its source
   count threshold or a read-bound fallback.
-  Status figures are the one whole-owner (and, for admin, whole-table) read:
-  they count from covering indexes and subtract the sparse non-live sets,
-  reading no value rows one by one, and are bounded by the probe deadline
+  Status figures count owner-wide sets and selected cross-owner model/state
+  ranges for admin from covering indexes, then subtract sparse non-live sets.
+  They are bounded by the probe deadline
   instead ([topics.md §18](topics.md#18-status-figures)). Topic search is the
   other exception: lexical matching and semantic candidate reads cover the
   owner's live scope rather than charging the read bound; each leg returns
@@ -865,6 +865,13 @@ figure.
   Indexed owner-scoped background read-only checks have the narrow exception
   [below](#the-row-budget), with its exact scope in
   [topics.md §14](topics.md#owner-scoped-background-read-only-checks).
+- **Every pinned `topic_values` access must be a `SEARCH`.** Reject every real
+  value-table `SCAN`, including partial or covering index scans, and any added
+  `ORDER BY` temporary B-tree relative to the canonical plans. A sought range
+  may still cover an owner's stored rows or an admin count's selected ranges;
+  the plan rule does not lower those read bounds. The guarded selection and
+  sparse-state indexes and the authorized forward-migration deviation are in
+  [topics.md §10](topics.md#10-storage-and-isolation).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -935,9 +942,10 @@ figure.
   every write-record checker remains strict. Ordinary selection uses disjoint
   noncurrent-model, failed and narrow nonfailed awaiting ranges; verify that
   exclusions count once and effective key version and merge placement determine
-  heap order. Migration 018 supplies the partial indexes; backlog and phase
-  checks retain migration 017's stream. Flag an overlapping whole-owner pass
-  or an unbounded awaiting sort; the rationale is in the linked design.
+  heap order. Migrations 018–019 supply the guarded partial indexes; backlog
+  and phase checks retain migration 017's stream. Flag an overlapping
+  whole-owner pass or an unbounded awaiting sort; the rationale is in the
+  linked design.
 - **Every Topic test proves the budget from the transaction record.** The
   record (`TopicTxStats`) lists each statement with its table class and rows,
   and the per-test hook in `testkit/topic_txlog.go` fails the test on a

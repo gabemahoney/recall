@@ -59,14 +59,14 @@ package store
 // topic_live.go), never a second spelling of it. The counts must answer
 // inside the 500 ms probe deadline at 175,000 values, so the statements do
 // not apply the rule to every value row. They count the wide sets from
-// indexes alone (all of a Topic's or the table's value rows, and those with
-// a current-model vector, both covered by index entries), count the sparse
-// sets (failed values, through the partial index topic_values_failed_by_owner)
+// indexes alone (a Topic's rows/current-model rows for owners; disjoint
+// missing-model ranges for admin), count the sparse
+// sets (failed values, through the partial index topic_values_failed_by_state)
 // and subtract the values of the wide sets that are not live. Those are
 // found from the sparse places a value stops being live:
 //
-//   - removed = 1 (topic_values_removed) and collapsed = 1
-//     (topic_values_collapsed), until clean-up purges the row;
+//   - removed = 1 (topic_values_removed_by_state) and collapsed = 1
+//     (topic_values_collapsed_by_state), until clean-up purges the row;
 //   - values staged by a stage still staging or abandoned (a published
 //     stage's values are live), found through the stage table's
 //     (owner, state) index and topic_values_by_staging_stage. A staged
@@ -97,11 +97,10 @@ package store
 // through topic_owners' UNIQUE (owner) index, to every ? in it (one ? per
 // part, so the plan helper's one-value-per-? binding applies unchanged): the
 // owner's Topics through topics' UNIQUE (owner_id, topic_number) index, and
-// each candidate set by an owner-prefixed index (topic_values_removed,
-// topic_values_collapsed, topic_stages_by_owner_state, topics_deleted or
+// each candidate set by an owner-qualified index (topic_values_removed_by_state,
+// topic_values_collapsed_by_state, topic_stages_by_owner_state, topics_deleted or
 // the owner's Topics). It reads no other owner's rows. The admin statement
-// has no owner term and starts each part at the partial or whole index
-// instead.
+// has no owner term and seeks each value-state or model range instead.
 //
 // Errors are unprefixed for the caller to wrap and never hold the owner,
 // a key or a value; a cancelled or expired context ends a read with the
@@ -193,11 +192,11 @@ const (
 // owner forms append the owner term to the same statement.
 const (
 	// topicNonLiveRemovedSQL: removed-marked values, through the partial
-	// index topic_values_removed (its owner_id prefix serves the owner form).
+	// index topic_values_removed_by_state (state and owner serve the owner form).
 	topicNonLiveRemovedSQL = `SELECT value_number FROM topic_values WHERE removed = 1`
 
 	// topicNonLiveCollapsedSQL: collapsed-marked values, through
-	// topic_values_collapsed.
+	// topic_values_collapsed_by_state.
 	topicNonLiveCollapsedSQL = `SELECT value_number FROM topic_values WHERE collapsed = 1`
 
 	// topicNonLiveStagedSQL: values staged by a stage that is still staging
@@ -308,14 +307,15 @@ var topicOwnerStatusSQL = `
 	FROM nl`
 
 // topicAdminStatusSQL reads admin's pending, failed and awaiting totals
-// (columns in that order). Pending is every value row, less those with a
-// current-model vector, less the failed values among the rest (the sparse
+// (columns in that order). Pending starts with disjoint indexed ranges of
+// values without a current-model vector, less the failed values (the sparse
 // failed index), less the non-live not-failed values among what remains;
 // failed is the failed rows less the non-live ones. The wide backlog/outcome
 // set is also subtracted from pending through the covering model/outcome
 // index. Its non-live rows are added back (nl.backlog), and failed rows are
 // subtracted only outside the live backlog, so neither set is deducted twice.
-// The explicit model ranges keep the wide backlog count covering-index-only.
+// The explicit model ranges keep both wide counts covering-index-only. When
+// no current model is recorded, all non-NULL models join the NULL-model range.
 // A non-steady phase always has a current model (migration 015's CHECK), so
 // the ranges cover every missing-current-vector case with backlog members.
 var topicAdminStatusSQL = `
@@ -328,8 +328,11 @@ var topicAdminStatusSQL = `
 		CROSS JOIN topics tp ON tp.topic_id = v.topic_id
 		WHERE NOT coalesce(` + topicValueLiveSQL + `, 0))
 	SELECT
-		(SELECT count(*) FROM topic_values)
-		- (SELECT count(*) FROM topic_values WHERE vector_model = ` + topicCurrentModelSQL + `)
+		(SELECT count(*) FROM topic_values WHERE vector_model IS NULL)
+		+ (SELECT count(*) FROM topic_values WHERE vector_model < ` + topicCurrentModelSQL + `)
+		+ (SELECT count(*) FROM topic_values WHERE vector_model > ` + topicCurrentModelSQL + `)
+		+ (SELECT count(*) FROM topic_values
+		   WHERE ` + topicCurrentModelSQL + ` IS NULL AND vector_model IS NOT NULL)
 		- (SELECT count(*) FROM topic_values v
 		   CROSS JOIN topics tp ON tp.topic_id = v.topic_id
 		   WHERE ` + topicValueFailedSQL + ` AND ` + topicNoCurrentVectorSQL + ` AND NOT ` + topicValueBacklogSQL + `)

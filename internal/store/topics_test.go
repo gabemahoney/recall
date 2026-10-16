@@ -4620,12 +4620,19 @@ func TestTopicStatus_CurrentModelMakesRecordedVectorsSearchable(t *testing.T) {
 		name, model string
 		searchable  int64 // live values of A recorded under the current model
 	}{
+		{"no current model with recorded vectors", "", 0},
 		{"alpha", alpha, 5}, // the live ones among the eight: positions 2 and 4 (marks not in force) and 5 to 7
 		{"beta", beta, 1},   // the one recorded; the two in vec0 only are not
 		{"no recorded vectors of this model", "model-without-vectors", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tstSetModel(t, db, tc.model)
+			if tc.model == "" {
+				if _, err := db.Exec(`UPDATE topic_embedding_state SET current_model = NULL WHERE id = 1`); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				tstSetModel(t, db, tc.model)
+			}
 			oracle := tstNotCurrent(t, db, tc.model)
 			wantA, wantB := oracle[idA], oracle[idB]
 			if got := tstRead(t, s, tpOwnerA).NotYetSearchable; got != wantA {

@@ -319,7 +319,7 @@ const (
 		WHERE tp.state = 'deleted'`
 	topicPurgeDeletedScope = ` AND tp.owner_id = ?`
 
-	// topicPurgeRemovedSQL: removal marks, through topic_values_removed.
+	// topicPurgeRemovedSQL: removal marks, through topic_values_removed_by_state.
 	// Read the mark's stage only after bounding the candidate read.
 	topicPurgeRemovedSQL = `SELECT ` + topicPurgeValueColumnsSQL + `
 		FROM topic_values v WHERE v.removed = 1`

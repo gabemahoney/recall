@@ -1106,11 +1106,34 @@ other Topic reads retain their point, length and count plans. This forward
 migration supports the approved background read-only checks exception in §14;
 backlog selection and phase checking reuse it without another migration.
 [`018_topic_keychange_selection.sql`](../../internal/store/migrations/018_topic_keychange_selection.sql)
-provides two nonfailed partial indexes for ordinary selection:
-`topic_values_nonfailed_by_owner_model` on owner, model and value number, and
-`topic_values_nonfailed_by_topic_model` on stored Topic, model, key version and
-position. Together with the owner-prefixed failed index, they partition ordinary
-selection into disjoint ranges (§14). Migrations 015, 016 and 017 remain immutable.
+and [`019_topic_seek_paths.sql`](../../internal/store/migrations/019_topic_seek_paths.sql)
+provide the selection and sparse-state indexes below. Together with the
+owner-prefixed failed index, the nonfailed indexes partition ordinary selection
+into disjoint ranges (§14).
+
+| Index | Columns, in order | Partial predicate |
+|---|---|---|
+| `topic_values_nonfailed_by_owner_model` | `owner_id, vector_model, value_number` | `failed = 0 AND owner_id IS NOT NULL` |
+| `topic_values_nonfailed_by_topic_model` | `topic_id, vector_model, vector_key_version, position` | `failed = 0 AND vector_key_version IS NOT NULL` |
+| `topic_values_failed_by_state` | `failed, retry_due_ms, owner_id` | `failed = 1` |
+| `topic_values_failed_by_phase` | `failed, latest_attempt_phase, owner_id` | `failed = 1 AND latest_attempt_phase IS NOT NULL` |
+| `topic_values_removed_by_state` | `removed, owner_id` | `removed = 1` |
+| `topic_values_collapsed_by_state` | `collapsed, owner_id` | `collapsed = 1` |
+
+Migration 019 rebuilds the two indexes from 018 with applicability guards.
+Owner equality proves the owner guard; the awaiting key-version range proves
+the key-version guard. Unqualified model/backlog queries prove neither, so they
+retain model-range seeks through 015's indexes. The separate failed-phase
+index requires a non-NULL latest-attempt range, keeping failed retries on their
+due-time order without an added sort. Sparse state predicates seek directly
+to failed, removed or collapsed entries; 015's owner indexes remain available.
+
+**Recorded SRD deviation.** The authorized index repair permits 019 to rebuild
+these two existing E7 indexes despite the SRD's no-existing-object-change
+restriction. A forward migration must repair databases that already applied
+018, and the guards prevent full partial-index scans on global paths.
+Migrations 015–018 remain immutable. This changes no logical rows, table
+constraints, read bounds or write/vector/spacing limits.
 
 **Owner scoping is structural.** Topic value and index statements take the owner's
 internal number and apply it in the same statement as any match, count or
@@ -2041,10 +2064,10 @@ caps and 150 ms batch spacing remain unchanged; search keeps its separate
 rule above.
 
 **Ordinary selection's indexed ranges.** Nonfailed values without a current-model
-vector use migration 018's owner/model index, in disjoint NULL, lower-model and
-higher-model ranges. Failed rows use the owner-prefixed partial failed index,
-whether or not their retry is due. Awaiting rows use 018's nonfailed stored-Topic,
-model and key-version range, below the effective Topic's current version;
+vector use the guarded owner/model index (§10), in disjoint NULL, lower-model
+and higher-model ranges. Failed rows use the owner-prefixed partial failed
+index, whether or not their retry is due. Awaiting rows use the guarded
+nonfailed stored-Topic, model and key-version range, below the effective Topic's current version;
 owner-qualified Topic lookups include outstanding merge sources. These ranges
 cannot overlap. Every inspected entry counts, including liveness exclusions;
 fully embedded current-key rows need not be visited. Selection and status use
@@ -2059,6 +2082,14 @@ already read by the failed range. Excluding failures in the awaiting index and
 partitioning the remaining owner/model ranges preserves the existing one-entry
 bound without a new read-budget exception. Backlog and phase-check paths keep
 migration 017's index.
+
+**Query-plan contract.** Every pinned access to the real `topic_values` table
+must be a `SEARCH`; a `SCAN` through any index, including a partial or covering
+index, violates the contract. Index repairs must add no `ORDER BY` temporary
+B-tree relative to the canonical plans. This constrains access paths, not the
+number of entries in a sought range: an owner traversal can still inspect all
+of that owner's capped live values plus unpurged rows, and admin counts can
+read their selected cross-owner ranges (§18).
 
 **Why this exception exists.** An accepted-row `LIMIT 1` can require 1,002
 entry/liveness checks behind 1,001 removed values. A raw `LIMIT 1000` instead
@@ -2191,8 +2222,13 @@ cancellation, lease changes before cleanup and guard rechecks after cleanup.
 `testkit/topic_txlog_test.go` rejects invalid read-only records while retaining
 all write checks; `internal/store/schema_plan_test.go` pins the production
 selection/outcome, phase-check and phase-end SQL, migration 017's index and
-migration 018's disjoint ranges without temporary sorts or materialization. The
-[Topics test conventions](../guides/test-writing-guide.md#topics) describe
+migrations 018–019's guarded disjoint ranges without temporary sorts or
+materialization. The plan helper rejects every real value-table `SCAN`, even
+through a partial or covering index. Regression checks preserve the canonical
+pre-E7 `ORDER BY` sort profiles, exercise sparse state/model paths with VM
+full-scan and sort counters, and cover the 018-to-019 upgrade's row preservation
+and idempotence. Status cases cover counts with no current model as well as
+current and other models. The [Topics test conventions](../guides/test-writing-guide.md#topics) describe
 fixtures, placement and the explicitly requested performance regression.
 
 `internal/worker/topic_embed_test.go` covers classification, bounded batches,
@@ -2860,12 +2896,14 @@ not by withholding.
 
 ### The count-and-subtract method
 
-Status answers within the 500 ms probe deadline at 175,000 values, so no
-statement reads value rows one by one. Each figure is the wide set counted from
-covering indexes (a Topic's or the table's value rows, and those with a
-current-model vector), less the sparse sets: failed values, counted through the
-partial failed indexes, and the non-live values among the rest. Pending also
-subtracts the derived backlog below. The non-live
+Status must answer within the 500 ms probe deadline at 175,000 values. Wide
+sets are counted from covering indexes: owner figures count a Topic's rows and
+its current-model rows; admin pending sums disjoint NULL-model, lower-model
+and higher-model ranges. With no current model, admin instead includes the
+NULL-model range and every non-NULL model. These are range seeks, and their
+entry counts can span owners. Failed values use the sparse state index (§10),
+and the non-live values among the remaining candidates are subtracted.
+Pending also subtracts the derived backlog below. The non-live
 candidates come from the places a value stops being live (a removed or
 collapsed mark, a stage still staging or abandoned, a deleted or merged-away
 Topic) and each candidate goes through the one liveness rule (§11), negated,
