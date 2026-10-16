@@ -473,6 +473,42 @@
 // PosterPerfSeed with PosterPerfFullSizes is the SR-20 size, 10,000
 // posters with 50,000 names; nothing of that size is committed.
 //
+// # The Topic performance dataset
+//
+// topic_perf_dataset.go is release only: PlanTopicPerf returns the fixed-seed
+// TopicPerfPlan for SR-16.1's seven-owner, default-cap workload, each owner
+// holding 100 Topics of 250 English values and two aliases per Topic.
+// NewTopicPerfDataset checks endpoints and projected disk headroom through
+// CheckTopicPerfDisk before owning one exact temporary directory, removed on
+// test cleanup or interrupt. Deployment supplies the release fixtures and
+// retained ReleaseHarnessOptions.StateDir; the dataset owns its removal.
+//
+// After the first real serve start records its current Topic model, Build
+// stops serve, writes values and final aliases through core, then seeds unit
+// vectors through the recorded-vector test entry point at current keys and
+// model. It never builds the dataset through the live embedder, raw SQL or
+// manual model-state writes. WithStoppedStore preserves that provenance for
+// Reseed, RestoreDeleted and RestoreMerged. Churn replaces every live vector
+// through point delete/insert; restoration and seeding never race workers.
+// RestartTopicReleaseServe retains configuration, model and secrets without
+// repeating BeforeStart. AssertNormalStart, AssertShape, AssertTopics and
+// WaitSettled check startup, full live state, current vectors and cleanup.
+// Held cleanup retains obsolete rows while restoring the full live workload.
+//
+// ReadRequest, WriteRequest and CheckReadResult supply requests and expected
+// results. TopicPerf* constants hold sizes, queries, sample minima and design
+// targets. TestTopicsPerf_SR161 reuses initialized owner MCPCallerSessions;
+// CallTopicTimed returns the exact TopicCallTiming tool interval, excluding
+// dialing, initialization, argument construction and validation.
+// TopicPerfCallHolds attributes complete foreground spans inside that interval;
+// reads contribute no hold samples. CheckRecords consumes complete logs after
+// joined shutdown, checking deterministic limits and spacing and logging
+// per-kind maxima. TopicPerfStatus checks every audience's topics block and
+// logs whole-call time without a latency assertion. Timing runs use only the
+// release gate after pre-flight, serially on the shared embedder; measured
+// results belong only in the ticket. See docs/architecture/topics.md for the
+// performance targets and existing physical-work limits.
+//
 // # The poster-filter fixture
 //
 // poster_filter_fixture.go is the shared fixture of the query poster

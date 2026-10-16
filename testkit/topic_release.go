@@ -214,6 +214,12 @@ func RestartTopicReleaseServe(tb testing.TB, initial *ReleaseHarness, opts Relea
 		return nil, err
 	}
 	opts.BeforeStart = nil
+	opts.StateDir = initial.StateDir
+	if opts.Secrets != nil && initial.Secrets != nil {
+		secret := *opts.Secrets
+		secret.ConfigHome = initial.Secrets.ConfigHome
+		opts.Secrets = &secret
+	}
 	h, err := startReleaseServe(tb, opts, initial.StateDir)
 	if err == nil && h.TEIModelID != initial.TEIModelID {
 		tb.Fatalf("release backend changed model between starts: %s -> %s", initial.TEIModelID, h.TEIModelID)

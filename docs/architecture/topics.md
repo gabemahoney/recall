@@ -3964,6 +3964,49 @@ counts every live in-scope value, while core refuses the search. An unknown
 owner or Topic gives no hits and a zero count; a within-Topic chain whose Topic
 disappears returns the not-found page with count 0.
 
+## 26. Performance targets
+
+SR-16.1 defines these design targets at seven distinct owner callers, each
+holding 25,000 English values of at most 1 KiB across 100 Topics of 250 values
+with two aliases per Topic, under default caps:
+
+| Operation class | Target |
+|-----------------|--------|
+| Get, list, lexical search, add, remove, delete, alias add and alias remove | p95 at most 200 ms |
+| Merge, semantic search and hybrid search | p95 at most 1 second |
+| Each write operation's attributed Topic transaction holds | p95 at most 200 ms |
+| Status, for each owner and admin | `topics` block present within its 500 ms probe deadline |
+
+The status target concerns the block's probe, not whole-call latency. Read
+calls contribute no Topic transaction holds. The absolute transaction ceiling
+in [§13](#13-the-row-budget) is logged separately, with deterministic budgets
+and [spacing](#15-batch-spacing) checked over complete records after shutdown.
+
+Semantic and hybrid searches run within and across Topics in three conditions:
+no cleanup outstanding exercises the across-Topic partition-only form; held
+cleanup with obsolete vectors exercises the IN-set form; full-vector churn
+followed by cleanup and compaction exercises reclaimed vector space.
+Within-Topic searches use the IN-set form throughout. See
+[KNN forms](#vector-partitions-and-knn-forms),
+[cleanup](#20-clean-up-and-the-expired-lease-sweep) and
+[vector space](#vector-space). Every condition retains the full live workload;
+held cleanup restores deleted live Topics before timing while obsolete rows
+remain. Timed merges join disjoint 250-value Topics, so duplicate collapse
+does not add physical deletion work; the [merge rules](#23-merge-placement) and
+[inline vector limit](#19-remove-delete-and-deferred-physical-work) still
+govern physical work rather than a blanket assumption about non-delete writes.
+
+`testkit/topic_perf_dataset.go` owns the workload, sample minima and
+`TopicPerfOperationP95`, `TopicPerfMergeP95`, `TopicPerfSearchP95` and
+`TopicPerfHoldP95` constants. The release-tagged `TestTopicsPerf_SR161` in
+`test/acceptance/topics_perf_test.go` asserts these targets through reused MCP
+owner sessions. It runs only through the `Makefile` release gate after
+pre-flight, serially with all other timing work on the shared embedder.
+The [test conventions](../guides/test-writing-guide.md#topics) and testkit
+package comment describe setup and ownership. Measured results belong only
+in the ticket; these design targets remain unproven until an authorized real
+release run records them.
+
 ## The embedder gate
 
 ### One gate per serve

@@ -63,6 +63,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -999,6 +1000,50 @@ func RunMCPTopic(ctx context.Context, h *ServeHarness, req TopicRequest, caller 
 		return TopicResult{}, err
 	}
 	return runMCPTopicArgs(ctx, h, req.Op, args, caller)
+}
+
+// TopicCallTiming is the exact CallTool interval. Argument construction,
+// session dialing/initialization and result validation lie outside it.
+type TopicCallTiming struct {
+	Began, Ended time.Time
+	Duration     time.Duration
+}
+
+// TopicSessionCallTimeout is a call backstop, independent of latency targets.
+const TopicSessionCallTimeout = 120 * time.Second
+
+// CallTopicTimed calls a Topic tool on this already initialized caller
+// session. Parameters use the shared name tables and byte-preserving encoder.
+// Refusals remain decoded results; a measurement must reject them as samples.
+func (s *MCPCallerSession) CallTopicTimed(ctx context.Context, req TopicRequest) (TopicResult, TopicCallTiming, error) {
+	var timing TopicCallTiming
+	o, err := TopicOperationFor(req.Op)
+	if err != nil {
+		return TopicResult{}, timing, err
+	}
+	args, err := topicMCPWireArgs(req)
+	if err != nil {
+		return TopicResult{}, timing, err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, TopicSessionCallTimeout)
+	defer cancel()
+	timing.Began = time.Now()
+	call, err := s.CallTool(callCtx, &sdk.CallToolParams{Name: o.Tool, Arguments: args})
+	timing.Ended = time.Now()
+	timing.Duration = timing.Ended.Sub(timing.Began)
+	if err != nil {
+		return TopicResult{}, timing, s.Caller().redactErr(err)
+	}
+	res := TopicResult{Surface: StatusSurfaceMCP, Op: req.Op, IsError: call.IsError}
+	if call.IsError {
+		res.ErrorText = mcpTextOf(call)
+		return res, timing, nil
+	}
+	res.Output = []byte(mcpTextOf(call))
+	if err := decodeTopicOutput(&res); err != nil {
+		return res, timing, s.Caller().redactErr(err)
+	}
+	return res, timing, s.Caller().redactErr(checkTopicStructured(res, call.StructuredContent))
 }
 
 // RunMCPTopicRaw is RunMCPTopic with the exact argument bytes raw (see

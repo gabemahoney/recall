@@ -1493,8 +1493,13 @@ repeat them.
   `ReleaseHarnessOptions.Connectors`, `Visibility`, `Secrets` and
   `TopicsConfig` feed the same fixture writers as `ServeOptions`; never
   hand-write YAML or JSON. `BeforeStart` runs after the model configuration
-  is written and before resident workers start, for seeding only the harness's
-  fresh, test-owned state directory. Nil fields preserve the harness defaults.
+  is written and before resident workers start, for seeding test-owned state.
+  `ReleaseHarnessOptions.StateDir` accepts an existing directory owned by the
+  calling test: configuration and fixtures are written only if absent, and
+  the caller retains cleanup ownership. Empty uses a fresh directory removed
+  by the harness. `RestartTopicReleaseServe` retains the same directory,
+  model configuration and secrets without repeating `BeforeStart`.
+  Nil fields preserve the harness defaults.
   The release-only `testkit/topic_release.go` supplies:
 
   - `TopicReleaseDeployment`: the connector, visibility, generated-secret
@@ -1609,7 +1614,8 @@ repeat them.
   outcome write. Keep each restarted serve's gate sequence separate.
 
   Keep gate fairness and the separate input-cap check, transaction limits and
-  spacing; record write-lock hold, never assert it as a per-transaction bound.
+  spacing; these freshness tests record write-lock hold without asserting a
+  per-transaction bound.
 
   Before every authorized release-tier run, complete the Task's pre-flight and
   the [long-suite disk pre-flight](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite),
@@ -1618,6 +1624,40 @@ repeat them.
   Compilation and vetting do not establish real-backend freshness or ranking.
   Put measured results and release wall time in the ticket only, never in
   tracked files; an unperformed measurement stays explicitly unperformed.
+- **Topic timing tests use the shared performance dataset.** The release-only
+  `testkit/topic_perf_dataset.go` supplies SR-16.1's seven-owner workload at
+  default caps: each owner has 100 Topics of 250 English values, at most 1 KiB
+  each, with two aliases per Topic. `NewTopicPerfDataset` checks endpoints and
+  projected disk headroom before creating its one test-owned temporary
+  directory; it removes that exact directory on test cleanup or interrupt.
+  After serve's first real start records the current Topic model, `Build`
+  stops serve, adds values and final aliases through core, then seeds
+  deterministic unit vectors through the recorded-vector test entry point
+  at the current model and key versions. No raw SQL, manual model-state
+  writes or live-embedder dataset construction is permitted. Initial build
+  happens once per test; churn uses the point-delete/insert reseeding entry
+  point with serve stopped, as do destructive-sample restorations.
+  Use this dataset rather than a private workload, and take sizes, sample
+  minima, queries and targets from testkit constants. The
+  [testkit package comment](../../testkit/doc.go) describes its API.
+
+  `TestTopicsPerf_SR161` completes search timings before write timings, with
+  the full live workload and current vectors in all three conditions. For held cleanup,
+  restore each deleted Topic while serve is stopped, restart with the same
+  hold, and require positive awaiting-purge alongside the full live workload.
+  Timed merges use disjoint value sets; restore every delete/merge sample
+  outside its RPC window. Reuse one initialized `MCPCallerSession` per owner:
+  `CallTopicTimed` returns `TopicCallTiming` for the exact tool call, excluding
+  dialing, initialization, argument construction and result validation.
+  Attribute actual foreground transaction spans within that window after
+  joined shutdown; reads have no Topic hold samples. The per-operation p95
+  hold target is asserted; the absolute per-transaction ceiling is log-only
+  in this test. See [performance targets](../architecture/topics.md#26-performance-targets)
+  for operation classes and the status probe contract.
+
+  Topic release-tier timing tests run only through the `Makefile`'s release
+  gate after its pre-flight, never overlap any other release timing work on
+  the shared embedder, and record measured results only in the ticket.
 - **Prove the background read-only checks exception from raw work and read-only facts.**
   Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-read-only-checks):
   assert exact per-owner `ValueRowsRead`, including exclusions, and retain
