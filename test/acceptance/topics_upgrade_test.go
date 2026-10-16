@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -39,7 +40,7 @@ func tuModel(t *testing.T, d *testkit.MatrixDeployment, model string, seed uint6
 // The message flip is held until all message embeddings are durable. The
 // phase can then be held by the existing fake after its first backlog batch,
 // independent of how many message batches the fixture required.
-func tuPrepare(t *testing.T) *topicUpgradeRun {
+func tuPrepare(t *testing.T, beforeUpgrade ...func(*testkit.MatrixDeployment)) *topicUpgradeRun {
 	t.Helper()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	ct, err := testkit.NewFakeConceptTable()
@@ -56,6 +57,9 @@ func tuPrepare(t *testing.T) *topicUpgradeRun {
 		t.Fatal(r.ErrorText)
 	}
 	testkit.WaitTopicEmbedded(t, d.StateDir)
+	for _, prepare := range beforeUpgrade {
+		prepare(d)
+	}
 	d.Stop(t)
 	tuModel(t, d, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeSeedBeta)
 	d.SetEnv(t, upgrade.PauseBeforeFlipEnvVar+"="+u.gate, embedgate.EnvLog+"="+u.log, fake.EnvFakeCallLogFile+"="+u.calls)
@@ -462,4 +466,97 @@ func TestTopicsUpgrade_FailedRetrySuccess(t *testing.T) {
 	}
 	testkit.WaitTopicEmbeddingState(t, d.StateDir, "phase ends after failed retry succeeds", func(s store.TopicEmbeddingState) bool { return s.Phase == store.TopicPhaseSteady })
 	tuStatus(t, u, false)
+}
+
+// Key changes remain available on both surfaces through the real message
+// upgrade hold and observable Topic phase; incoming old-key vectors wait
+// until flip, and the phase uses the backlog's current keys.
+func TestTopicsUpgrade_KeyChangesBeforeAndAfterFlip(t *testing.T) {
+	t.Parallel()
+	for _, surface := range pgSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			u := tuPrepare(t, func(d *testkit.MatrixDeployment) {
+				r := d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, testkit.TopicSemanticKeyA, testkit.TopicKeyChangeAliases[0]), kvBot(d))
+				if r.Rejected() {
+					t.Fatal(r.ErrorText)
+				}
+				testkit.WaitTopicAwaitingDrained(t, d.Serve, kvBot(d))
+				r = d.TopicOn(t, topicStepCtx(t), surface, topicAddReq(testkit.TopicSemanticKeyB, testkit.TopicSemanticNeither), kvBot(d))
+				if r.Rejected() {
+					t.Fatal(r.ErrorText)
+				}
+				testkit.WaitTopicEmbedded(t, d.StateDir)
+			})
+			d := u.d
+			bot := kvBot(d)
+			incoming, room := testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written
+			call := func(req testkit.TopicRequest) {
+				t.Helper()
+				r := d.TopicOn(t, topicStepCtx(t), surface, req, bot)
+				if r.Rejected() {
+					t.Fatal(r.ErrorText)
+				}
+			}
+			for _, req := range []testkit.TopicRequest{
+				testkit.TopicAliasReq(testkit.TopicOpAliasAdd, testkit.TopicSemanticKeyA, testkit.TopicKeyChangeAliases[1]),
+				testkit.TopicAliasReq(testkit.TopicOpAliasRemove, testkit.TopicSemanticKeyA, testkit.TopicKeyChangeAliases[0]),
+				testkit.TopicMergeReq(testkit.TopicSemanticKeyA, testkit.TopicSemanticKeyB),
+				topicAddReq(incoming, testkit.TopicSemanticMeaning),
+			} {
+				call(req)
+			}
+			testkit.WaitTopicEmbedded(t, d.StateDir)
+			req := testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(incoming), Text: testkit.TopicTextArg(testkit.TopicSemanticMeaning), Mode: testkit.TopicModeArg(core.TopicSearchModeSemantic)}
+			old := teSearch(t, d.Serve, req, bot)
+			call(testkit.TopicAliasReq(testkit.TopicOpAliasAdd, incoming, testkit.TopicKeyChangeAliases[2]))
+			before := testkit.TopicEmbeddingCounts(t, d.StateDir)
+			if before.AwaitingReembed != 1 {
+				t.Fatalf("incoming key change not awaiting %+v", before)
+			}
+			// This one-input batch leaves room for key-change work, proving suspension
+			// from observable searchability rather than merely an idle worker.
+			call(topicAddReq(room, testkit.TopicAddValueThird))
+			testkit.WaitTopicEmbedded(t, d.StateDir)
+			after := testkit.TopicEmbeddingCounts(t, d.StateDir)
+			if after.AwaitingReembed != before.AwaitingReembed {
+				t.Fatalf("key-change work ran before flip %+v -> %+v", before, after)
+			}
+			latest := teSearch(t, d.Serve, req, bot)
+			if !reflect.DeepEqual(old.Search, latest.Search) {
+				t.Fatal("incoming awaiting vector changed before flip")
+			}
+			call(testkit.TopicAliasReq(testkit.TopicOpAliasAdd, testkit.TopicSemanticKeyA, testkit.TopicAliasWombat))
+			// Hold a real backend batch after flip to keep the phase observable. The
+			// first successful call drains incoming key changes; the next is backlog.
+			d.Stop(t)
+			u.pause = testkit.NewTopicEmbedPause(t)
+			d.SetEnv(t, u.pause.Env...)
+			tuNewGateLog(t, u)
+			d.Start(t)
+			tuWaitFlip(t, u)
+			if err := os.WriteFile(u.gate, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			testkit.WaitTopicEmbeddingState(t, d.StateDir, "key-change test reaches Topic phase", func(s store.TopicEmbeddingState) bool { return s.Phase == store.TopicPhaseReembed })
+			u.pause.Wait(t)
+			call(testkit.TopicAliasReq(testkit.TopicOpAliasAdd, testkit.TopicSemanticKeyA, testkit.TopicAliasPlatypus))
+			call(testkit.TopicMergeReq(testkit.TopicSemanticKeyA, room))
+			u.pause.Release(t)
+			testkit.WaitTopicEmbeddingState(t, d.StateDir, "key-change phase ends", func(s store.TopicEmbeddingState) bool { return s.Phase == store.TopicPhaseSteady })
+			testkit.WaitTopicEmbedded(t, d.StateDir)
+			testkit.WaitTopicAwaitingDrained(t, d.Serve, bot)
+			for _, tc := range []struct {
+				keys, values []string
+				query        string
+			}{
+				{[]string{testkit.TopicSemanticKeyA, testkit.TopicKeyChangeAliases[1], testkit.TopicSemanticKeyB, testkit.TopicAliasWombat, testkit.TopicAliasPlatypus, room}, append(append(slices.Clone(u.values), testkit.TopicSemanticNeither), testkit.TopicAddValueThird), testkit.TopicAliasPlatypus},
+				{[]string{incoming, testkit.TopicKeyChangeAliases[2]}, []string{testkit.TopicSemanticMeaning}, testkit.TopicKeyChangeAliases[2]},
+			} {
+				a, b := testkit.TopicScoreTwin(t, d.Serve, d.Admin(), testkit.RosterBotFresh.Poster, tc.keys, tc.values, tc.query)
+				if !reflect.DeepEqual(a, b) {
+					t.Fatalf("post-flip current-key scores differ %v / %v", a, b)
+				}
+			}
+		})
+	}
 }

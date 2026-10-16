@@ -71,9 +71,11 @@ package core_test
 // resolveCLID from deployment_test.go.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"slices"
@@ -1426,11 +1428,8 @@ func TestStatusScoping_TopicsFailedStatesAndOwnerIsolation(t *testing.T) {
 				write(store.TopicEmbedRefused)
 			}
 			if tc.bump {
-				page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: owner, FoldedKey: testkit.TopicStoreKeys[0].Folded, Limit: int64(testkit.TopicEmbedSingle)})
-				if err != nil || !page.Found {
-					t.Fatalf("list %+v %v", page, err)
-				}
-				if _, _, err := s.TestOnlySeedTopicKeyVersion(ctx, owner, page.TopicNumber); err != nil {
+				_, d := fx.stateTI(t, testkit.TopicStateEnforced, testkit.RosterBotFresh, nil)
+				if _, err := core.TopicAliasAdd(ctx, s, testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written), core.WithTopicDeployment(d)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1611,5 +1610,244 @@ func TestStatusScoping_TopicsReembedPhaseAudienceAndPresence(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// Resolution 65 is observable through core: current-vector backlog members
+// can also await newer keys, while no-vector backlog and failures stay exclusive.
+func TestStatusScoping_TopicsKeyChangePhaseMembership(t *testing.T) {
+	for _, phase := range []string{store.TopicPhaseMessageUpgrade, store.TopicPhaseReembed} {
+		for _, refused := range []bool{false, true} {
+			t.Run(phase+fmt.Sprint(refused), func(t *testing.T) {
+				ctx := context.Background()
+				sec := topicSecretsTI(t)
+				fx := loadTopicFixtureTI(t, sec, false)
+				s := fx.h.Store
+				testkit.RecordTopicTx(t, s)
+				clock := &testkit.TopicOffsetClock{}
+				s.SetClock(clock.Clock())
+				s.SetTopicSleep(func(ctx context.Context, d time.Duration) error { clock.Step(d); return ctx.Err() })
+				a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+				if err := s.RecordTopicModelAtNormalStart(ctx, a); err != nil {
+					t.Fatal(err)
+				}
+				entries := []testkit.CallerRosterEntry{testkit.RosterBotFresh, testkit.RosterGrantStale}
+				values := testkit.TopicStoreBulkValues(testkit.TopicEmbedSmallPopulation / 2)
+				seeds := map[string]store.TopicSeedResult{}
+				for _, entry := range entries {
+					owner := entry.TopicExpectation(testkit.TopicStateEnforced).Owner
+					in := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[0]}}
+					for _, v := range values {
+						in.Values = append(in.Values, store.TopicSeedValue{Bytes: v})
+					}
+					seed, err := s.TestOnlySeedTopicValues(ctx, in)
+					if err != nil {
+						t.Fatal(err)
+					}
+					seeds[owner] = seed
+				}
+				work, err := s.SelectTopicEmbedWork(ctx, store.TopicValueReadBound)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, c := range work.Candidates {
+					nums := seeds[c.Owner].ValueNumbers
+					kind := store.TopicEmbedSuccess
+					if c.ValueNumber == nums[3] {
+						continue
+					}
+					if c.ValueNumber == nums[2] {
+						kind = store.TopicEmbedRefused
+					}
+					clock.Step(time.Second)
+					if _, err := s.WriteTopicEmbedOutcomes(ctx, []store.TopicEmbedOutcome{{Owner: c.Owner, ValueNumber: c.ValueNumber, Model: a, KeyVersion: c.KeyVersion, Kind: kind, Vector: testkit.TopicStoreVector(0)}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					owner := entry.TopicExpectation(testkit.TopicStateEnforced).Owner
+					seed := seeds[owner]
+					if _, err := s.TestOnlySeedTopicVectors(ctx, store.TopicVectorSeed{Owner: owner, Model: b, ValueNumbers: seed.ValueNumbers[:1], Vector: func(int64) []float32 { return testkit.TopicStoreVector(0) }}); err != nil {
+						t.Fatal(err)
+					}
+					_, d := fx.stateTI(t, testkit.TopicStateEnforced, entry, nil)
+					if _, err := core.TopicAliasAdd(ctx, s, testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written), core.WithTopicDeployment(d)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if phase == store.TopicPhaseReembed {
+					if _, err := s.StartTopicReembedPhase(ctx, b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if refused {
+					for _, entry := range entries {
+						owner := entry.TopicExpectation(testkit.TopicStateEnforced).Owner
+						page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: owner, FoldedKey: testkit.TopicStoreKeys[0].Folded, AfterPosition: -1, Limit: 1})
+						if err != nil {
+							t.Fatal(err)
+						}
+						key := testkit.ReadTopicKeyState(t, s, owner, testkit.TopicStoreKeys[0].Folded)
+						clock.Step(time.Second)
+						if _, err := s.WriteTopicEmbedOutcomes(ctx, []store.TopicEmbedOutcome{{Owner: owner, ValueNumber: seeds[owner].ValueNumbers[0], KeyVersion: key.Version, Model: b, Kind: store.TopicEmbedRefused}}); err != nil {
+							t.Fatal(err)
+						}
+						_ = page
+					}
+				}
+				read := func(entry testkit.CallerRosterEntry) availability.Status {
+					_, d := fx.stateTI(t, testkit.TopicStateEnforced, entry, nil)
+					return core.Status(ctx, topicsProviderSS(), d.StatusAudience(ctx, s, sec.declareCV(entry)))
+				}
+				admin := read(testkit.RosterAdmin)
+				if admin.Topics == nil || admin.Topics.Admin == nil {
+					t.Fatal("admin block absent")
+				}
+				ad := admin.Topics.Admin
+				await, failed := int64(2), int64(2)
+				if refused {
+					await = 0
+					failed = 4
+				}
+				if ad.AwaitingReembed != await || ad.Failed != failed || ad.Pending != 2 {
+					t.Fatalf("exclusive state totals %+v", ad)
+				}
+				var sum int64
+				for _, entry := range entries {
+					st := read(entry)
+					if st.Topics == nil || st.Topics.Owner == nil || st.Topics.Admin != nil {
+						t.Fatal("owner received another audience")
+					}
+					own := st.Topics.Owner
+					if own.ValuesUsed != 4 || own.NotYetSearchable != 3 || own.AwaitingReembed != await/2 {
+						t.Fatalf("owner membership %+v", own)
+					}
+					sum += own.AwaitingReembed
+					raw, _ := json.Marshal(own)
+					var fields map[string]json.RawMessage
+					_ = json.Unmarshal(raw, &fields)
+					keys := []string{}
+					for k := range fields {
+						keys = append(keys, k)
+					}
+					want := slices.Clone(testkit.TopicsStatusKeysOwner)
+					slices.Sort(keys)
+					slices.Sort(want)
+					if !slices.Equal(keys, want) {
+						t.Fatalf("private fields leaked %v", keys)
+					}
+				}
+				if sum != ad.AwaitingReembed {
+					t.Fatal("admin awaiting differs from owners sum")
+				}
+				if phase == store.TopicPhaseMessageUpgrade {
+					if ad.ReembedPhase != nil {
+						t.Fatal("message upgrade exposes Topic phase")
+					}
+				} else {
+					p := ad.ReembedPhase
+					embedded := int64(2)
+					if refused {
+						embedded = 0
+					}
+					if p == nil || p.ReEmbedded != embedded || p.Awaiting != 2 || p.ReEmbedded+p.Awaiting+ad.Failed != 6 {
+						t.Fatalf("phase membership %+v admin %+v", p, ad)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A merge retains pending and failed states, removes collapsed membership,
+// and turns only embedded values into awaiting, even before physical moves.
+func TestStatusScoping_TopicsMergeStateMembership(t *testing.T) {
+	for _, outstanding := range []bool{false, true} {
+		t.Run(fmt.Sprint(outstanding), func(t *testing.T) {
+			e := newAddEnvTO(t)
+			s := e.fx.h.Store
+			ctx := context.Background()
+			model := testkit.UpgradeFakeModelIDAlpha
+			clock := &testkit.TopicOffsetClock{}
+			s.SetClock(clock.Clock())
+			s.SetTopicSleep(func(ctx context.Context, d time.Duration) error { clock.Step(d); return ctx.Err() })
+			if err := s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+				t.Fatal(err)
+			}
+			count := testkit.TopicEmbedSmallPopulation / 2
+			if outstanding {
+				count = store.TopicInlineVectorLimit + testkit.TopicEmbedSmallPopulation
+			}
+			into, from, want := testkit.TopicMergeCollapseSet(count, 1)
+			owners := []string{testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner}
+			for _, owner := range owners {
+				if outstanding {
+					testkit.SeedTopicOutstandingMerge(t, s, owner, into, from)
+				} else {
+					testkit.SeedTopicMergeValues(t, s, owner, into, from)
+				}
+			}
+			work, err := s.SelectTopicEmbedWork(ctx, store.TopicValueReadBound)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending, failed := map[string]int64{}, map[string]int64{}
+			for _, c := range work.Candidates {
+				kind := store.TopicEmbedSuccess
+				if bytes.Equal(c.Bytes, from[0]) {
+					pending[c.Owner]++
+					continue
+				}
+				if bytes.Equal(c.Bytes, from[1]) {
+					kind = store.TopicEmbedRefused
+					failed[c.Owner]++
+				}
+				clock.Step(time.Second)
+				if _, err := s.WriteTopicEmbedOutcomes(ctx, []store.TopicEmbedOutcome{{Owner: c.Owner, ValueNumber: c.ValueNumber, KeyVersion: c.KeyVersion, Model: model, Kind: kind, Vector: testkit.TopicStoreVector(0)}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, owner := range owners {
+				req := testkit.CoreTopicMergeRequest(e.talAdmin(), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
+				req.Owner, req.OwnerSupplied = owner, true
+				if outstanding {
+					aliasReq := testkit.CoreTopicAliasAddRequest(e.talAdmin(), testkit.TopicStoreKeys[0].Written, testkit.TopicAliasWombat)
+					aliasReq.Owner, aliasReq.OwnerSupplied = owner, true
+					if _, err := core.TopicAliasAdd(ctx, s, aliasReq, core.WithTopicDeployment(e.d)); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if _, err := core.TopicMerge(ctx, s, req, core.WithTopicDeployment(e.d)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var sum int64
+			for _, owner := range owners {
+				st := core.Status(ctx, topicsProviderSS(), e.d.StatusAudience(ctx, s, core.DeclareCaller(owner)))
+				if st.Topics == nil || st.Topics.Owner == nil || st.Topics.Admin != nil {
+					t.Fatal("owner status audience changed")
+				}
+				own := st.Topics.Owner
+				await := int64(len(want)) - pending[owner] - failed[owner]
+				if own.ValuesUsed != int64(len(want)) || own.AwaitingReembed != await || own.NotYetSearchable != pending[owner]+failed[owner] {
+					t.Fatalf("merge status %+v want awaiting %d", own, await)
+				}
+				sum += await
+				if outstanding {
+					if _, yes := testkit.TopicRowCleanupOutstandingForOwner(t, e.fx.h.StateDir, owner); !yes {
+						t.Fatal("missing outstanding merge premise")
+					}
+				}
+			}
+			st := core.Status(ctx, topicsProviderSS(), e.d.StatusAudience(ctx, s, e.talAdmin()))
+			ad := st.Topics.Admin
+			if ad == nil || ad.AwaitingReembed != sum || ad.Pending != 2 || ad.Failed != 2 {
+				t.Fatalf("admin merge partition %+v", ad)
+			}
+		})
 	}
 }

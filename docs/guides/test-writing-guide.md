@@ -1387,6 +1387,19 @@ repeat them.
   and the performance allowance come from `testkit/topic_embed_fixture.go`.
   Step the store clock for retry due times, including exclusion immediately
   before due and eligibility at due; reopen to prove durability.
+- **Key-change fixtures and score twins share one catalogue.**
+  `TopicKeyChangeAliases` in `testkit/topics_fixture.go` gives the successive
+  alias sequence; `TopicKeyChangeRefusedAlias` adds the fake's refusal marker
+  through a key without altering the previously accepted value text.
+  `TopicKeyChangePopulation` derives a population one above the worker input
+  cap, leaving awaiting values after the first batch. Distinctive keys and the
+  refusal alias are registered in `AllTopicFixtureLiterals`.
+  `TopicScoreTwin` in `testkit/topic_score_twin.go` creates the same ordered,
+  written keys and values under a fresh second owner using admin writes, then
+  runs semantic admin searches through both CLI and MCP and checks surface
+  equivalence. With the deterministic fake, compare its exact per-value score
+  maps for the changed owner and the fresh owner to prove final-key coalescing;
+  both owners must contain only the supplied values at that key.
 - **Drive the Topic embed worker with shared fixtures and observable waits.**
   `TopicWorkerBounds` in `testkit/topics_fixture.go` supplies populations at
   and across the input and text-byte bounds, including maximum legal texts.
@@ -1414,7 +1427,12 @@ repeat them.
   pending and zero failed, which does not prove stale-key or upgrade backlog
   drain. `WaitTopicReembedded` requires a present phase with zero awaiting,
   pending, failed and awaiting-re-embedding counts; an absent phase never
-  means an empty backlog. Wait through these helpers, status or the gate
+  means an empty backlog. `WaitTopicAwaitingDrained(tb, h, caller)` polls
+  `awaiting_reembed` through the caller's public status block; an owner waits
+  only for its own drain, while admin observes the total. Use it for key-change
+  completion, including served isolation, rather than a pending-only wait.
+  Hold stale-key assertions with the existing fake pause, then release and
+  drain the intended caller. Wait through these helpers, status or the gate
   record under a deadline, never a fixed sleep.
   Use drained expected memberships and figures in served tests, including
   isolation, logging and privacy tests; do not seed duplicate vectors over
@@ -1424,7 +1442,10 @@ repeat them.
   retry due times and the worker `Clock` for the 100 ms-to-5-second outage
   re-probe backoff. `TopicEmbed.Round` runs one synchronous round and does
   not sleep for that probe backoff. The served phase retry exception is
-  described below; demonstrate failed values with the fake's refusal marker.
+  described below; demonstrate failed values with the fake's refusal marker,
+  including `TopicKeyChangeRefusedAlias` for failed re-embedding. Prove that
+  re-embedding later succeeds in process by clearing the injected refusal and
+  stepping the store retry clock, never by waiting through real backoff.
   When pending is the subject, use the one-shot CLI with no serve running, a fake TEI outage,
   or `NewTopicEmbedPause` from `testkit/topic_embed_fixture.go`. Its `Env`,
   `Wait` and `Release` wrap the fake's existing pause controls and test-owned

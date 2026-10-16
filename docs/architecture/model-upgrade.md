@@ -155,9 +155,9 @@ share clean-up's message-upgrade hold and recheck their durable phase guards;
 their eligibility and restart rules are in
 [topics.md, Vector-pass store APIs](topics.md#vector-pass-store-apis).
 The embed worker embeds new and pending values with
-the recorded incoming model during the message upgrade; existing backlog
-members wait for its [Topic re-embed phase](topics.md#the-topic-re-embed-phase)
-after the flip. A reconciliation failure is
+the recorded incoming model during the message upgrade; key-change work is
+suspended, and backlog-state and failed backlog members wait for its
+[Topic re-embed phase](topics.md#the-topic-re-embed-phase) after the flip. A reconciliation failure is
 fatal before the host starts; without a resolved embedder it performs no
 reconciliation. On upgrade and resume it records the incoming model before
 `upgrade.Run` is launched; the engine never waits for that write. Other routes

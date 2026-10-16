@@ -1,16 +1,22 @@
 package store
 
 // Background Topic embedding selection and outcomes (SR-10.2, SR-10.3,
-// SR-10.6, SR-10.7). Pending values precede due failed retries. Backlog
-// selection runs only in the Topic phase, taking backlog-state members in
+// SR-10.6, SR-10.7). Pending values precede key-change re-embedding, then
+// due failed retries. Key-change work waits during the message upgrade;
+// otherwise it includes current-model backlog members awaiting newer keys.
+// Selection snapshots their effective Topic's latest key version and keys;
+// conditional outcomes coalesce changes without storing obsolete results.
+// Backlog selection runs only in the Topic phase, taking backlog-state members in
 // model/first-outcome/value-number order before due failed members.
 //
 // Selection and phase-end checks compose owner-qualified indexed passes in
 // one read snapshot. The approved background read-only checks exception lets
-// each pass inspect that owner's stored rows once, including rows awaiting
-// purge, without a write lock or owner lease. Each pass records actual entries
+// each pass inspect that owner's stored rows at most once, including rows
+// awaiting purge, without a write lock or owner lease. Each pass records actual entries
 // read; selection's bounded heap retains only the requested best candidates.
 // No vector table is read. Foreground and write-transaction bounds are intact.
+// Ordinary work partitions disjoint indexed noncurrent-model, failed and
+// awaiting ranges; backlog and phase checks retain the owner-number stream.
 // Design: docs/architecture/topics.md, the read bounds and background embedding.
 //
 // A spaced worker transaction conditionally applies mixed successes,
@@ -56,19 +62,43 @@ const selectTopicEmbedOwnerSQL = `SELECT owner_id, owner FROM topic_owners
 
 const topicEmbedDueSQL = `(` + topicValueFailedSQL + ` AND NOT ` + topicValueBacklogSQL + ` AND v.retry_due_ms <= ?)`
 
-// Every raw owner entry is returned, including excluded rows: the row cursor
-// counts actual entries rather than accepted LIMIT results. LEFT joins must
-// not hide a stored value. Bytes are fetched only for eligible values.
-const selectTopicEmbedValuesSQL = `SELECT v.value_number, target.topic_id, target.key_version,
+// Each noncurrent-model nonfailed entry and each failed entry is returned,
+// including exclusions. Migration 018 partitions these owner-qualified ranges
+// from the awaiting range without rereads. No SQL sort materializes the owner;
+// the bounded heap supplies global ordering. Bytes are fetched only if eligible.
+const selectTopicEmbedValuesSQL = `WITH owner_values AS (
+	SELECT * FROM topic_values INDEXED BY topic_values_nonfailed_by_owner_model
+	WHERE owner_id = ? AND failed = 0 AND vector_model IS NULL
+	UNION ALL SELECT * FROM topic_values INDEXED BY topic_values_nonfailed_by_owner_model
+	WHERE owner_id = ? AND failed = 0 AND vector_model < ` + topicCurrentModelSQL + `
+	UNION ALL SELECT * FROM topic_values INDEXED BY topic_values_nonfailed_by_owner_model
+	WHERE owner_id = ? AND failed = 0 AND vector_model > ` + topicCurrentModelSQL + `
+	UNION ALL SELECT * FROM topic_values INDEXED BY topic_values_failed_by_owner
+	WHERE owner_id = ? AND failed = 1)
+	SELECT v.value_number, target.topic_id, target.key_version,
 	CASE WHEN ` + topicValueLiveSQL + ` AND (` + topicValuePendingSQL + ` OR ` + topicEmbedDueSQL + `)
 	     THEN v.bytes END,
 	coalesce(` + topicValueLiveSQL + ` AND ` + topicValuePendingSQL + `, 0),
 	coalesce(` + topicValueLiveSQL + ` AND ` + topicEmbedDueSQL + `, 0), v.retry_due_ms,
 	NULL, NULL
-	FROM topic_values v INDEXED BY topic_values_by_owner_number
+	FROM owner_values v
 	LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
-	LEFT JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
-	WHERE v.owner_id = ? AND v.failed IN (0, 1) ORDER BY v.value_number`
+	LEFT JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id`
+
+// The explicit partial index retains 015's narrow Topic/model/key-version
+// access while excluding failures already visited in the owner ranges. Every
+// raw range entry reaches the cursor, even when liveness excludes it. Ordering
+// uses effective placement in the heap, so no position ORDER BY can make the
+// planner prefer the Topic/position autoindex or sort an unbounded SQL result.
+var selectTopicEmbedAwaitingSQL = `SELECT v.value_number, target.topic_id, target.key_version,
+	CASE WHEN ` + topicValueAwaitingSQL(`target.key_version`) + ` THEN v.bytes END,
+	coalesce(` + topicValueAwaitingSQL(`target.key_version`) + `, 0), ` + topicValuePositionSQL + `
+	FROM topics tp
+	CROSS JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = tp.owner_id
+	CROSS JOIN topic_values v INDEXED BY topic_values_nonfailed_by_topic_model
+	ON v.topic_id = tp.topic_id AND v.owner_id = tp.owner_id AND v.failed = 0
+	AND ` + topicValueAwaitingRangeSQL(`target.key_version`) + `
+	WHERE tp.owner_id = ?`
 
 const topicEmbedBacklogDueSQL = `(` + topicValueBacklogSQL + ` AND ` + topicValueFailedSQL + ` AND v.retry_due_ms <= ?)`
 
@@ -88,6 +118,8 @@ const selectTopicEmbedBacklogSQL = `SELECT v.value_number, target.topic_id, targ
 type topicEmbedRanked struct {
 	candidate TopicEmbedCandidate
 	failed    bool
+	awaiting  bool
+	position  int64
 	due       int64
 	model     sql.NullString
 	first     int64
@@ -99,6 +131,17 @@ func topicEmbedBefore(a, b topicEmbedRanked) bool {
 	}
 	if a.failed && a.due != b.due {
 		return a.due < b.due
+	}
+	if a.awaiting != b.awaiting {
+		return !a.awaiting
+	}
+	if a.awaiting {
+		if a.candidate.KeyVersion != b.candidate.KeyVersion {
+			return a.candidate.KeyVersion < b.candidate.KeyVersion
+		}
+		if a.position != b.position {
+			return a.position < b.position
+		}
 	}
 	if !a.failed {
 		if a.model.Valid != b.model.Valid {
@@ -130,7 +173,9 @@ func (h *topicEmbedHeap) Pop() any {
 }
 
 // SelectTopicEmbedWork selects up to limit candidates globally, pending oldest
-// first and then due failures earliest first (due at Store.now is eligible).
+// first, then awaiting values by effective Topic key version and placement,
+// then due failures earliest first (due at Store.now is eligible). Awaiting
+// work includes backlog members except during the message upgrade.
 // All owners and keys share one read snapshot; limit bounds retained memory,
 // not the number of raw entries inspected. Each owner's read-only record is
 // published after its cursor closes, while the shared snapshot remains open.
@@ -179,7 +224,7 @@ func (s *Store) selectTopicEmbed(ctx context.Context, limit int, backlog bool) (
 			return TopicEmbedWork{}, fmt.Errorf("select topic work owner: %w", err)
 		}
 		lastOwner = ownerID
-		if err := s.selectTopicEmbedOwner(ctx, tx, ownerID, owner, now, limit, &best, backlog); err != nil {
+		if err := s.selectTopicEmbedOwner(ctx, tx, ownerID, owner, now, limit, &best, backlog, state.Phase); err != nil {
 			return TopicEmbedWork{}, err
 		}
 	}
@@ -202,17 +247,19 @@ func (s *Store) selectTopicEmbed(ctx context.Context, limit int, backlog bool) (
 	return out, nil
 }
 
-func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID int64, owner string, now int64, limit int, best *topicEmbedHeap, backlog bool) error {
+func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID int64, owner string, now int64, limit int, best *topicEmbedHeap, backlog bool, phase string) error {
 	stats := TopicTxStats{Kind: TopicTxWorkerSelection, ReadOnly: true, Began: s.now()}
 	defer func() {
 		stats.Ended = s.now()
 		s.publishTopicTx(stats)
 	}()
 	query := selectTopicEmbedValuesSQL
+	args := []any{ownerID, ownerID, ownerID, ownerID, now, now}
 	if backlog {
 		query = selectTopicEmbedBacklogSQL
+		args = []any{now, now, ownerID}
 	}
-	rows, err := tx.QueryContext(ctx, query, now, now, ownerID)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("select topic work values: %w", err)
 	}
@@ -232,11 +279,45 @@ func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID i
 		}
 		candidate.TopicID, candidate.KeyVersion = topicID.Int64, version.Int64
 		ranked := topicEmbedRanked{candidate: candidate, failed: failed, due: due.Int64, model: model, first: first.Int64}
-		if best.Len() < limit {
-			heap.Push(best, ranked)
-		} else if topicEmbedBefore(ranked, (*best)[0]) {
-			(*best)[0] = ranked
-			heap.Fix(best, 0)
+		best.retain(ranked, limit)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if backlog || phase == TopicPhaseMessageUpgrade {
+		return nil
+	}
+	return selectTopicEmbedAwaiting(ctx, tx, ownerID, owner, limit, best, &stats)
+}
+
+func (h *topicEmbedHeap) retain(candidate topicEmbedRanked, limit int) {
+	if h.Len() < limit {
+		heap.Push(h, candidate)
+	} else if topicEmbedBefore(candidate, (*h)[0]) {
+		(*h)[0] = candidate
+		heap.Fix(h, 0)
+	}
+}
+
+func selectTopicEmbedAwaiting(ctx context.Context, tx *sql.Tx, ownerID int64, owner string, limit int, best *topicEmbedHeap, stats *TopicTxStats) error {
+	rows, err := tx.QueryContext(ctx, selectTopicEmbedAwaitingSQL, ownerID)
+	if err != nil {
+		return fmt.Errorf("select topic key-change values: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		stats.ValueRowsRead++
+		ranked := topicEmbedRanked{candidate: TopicEmbedCandidate{Owner: owner, ownerID: ownerID}, awaiting: true}
+		var eligible bool
+		if err := rows.Scan(&ranked.candidate.ValueNumber, &ranked.candidate.TopicID, &ranked.candidate.KeyVersion,
+			&ranked.candidate.Bytes, &eligible, &ranked.position); err != nil {
+			return fmt.Errorf("read topic key-change candidate: %w", err)
+		}
+		if eligible {
+			best.retain(ranked, limit)
 		}
 	}
 	return rows.Err()

@@ -3,13 +3,15 @@ package worker_test
 // Scope: the Topic model reconciliation's routing decisions and error
 // propagation and complete model-switch state (SR-11.1, SR-10.1).
 // Also covers the Topic producer: bounds, split outcomes, availability,
-// retries, races, lifecycle and the shared gate (SR-10.1/4/5/6/7/8).
+// retries, key-change coalescing and races, lifecycle and the shared gate
+// (SR-10.1/4/5/6/7/8).
 
 import (
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/embedgate"
 	"math"
@@ -365,6 +367,8 @@ func (e *tweEmbedder) hooks(emb func(context.Context, []string) ([][]float32, er
 }
 
 type tweWorld struct {
+	dep   core.Deployment
+	admin core.CallerDeclaration
 	s     *store.Store
 	dir   string
 	clock *tcwClock
@@ -386,6 +390,9 @@ func tweNew(t *testing.T) *tweWorld {
 	s.SetClock(clock.Now)
 	s.SetTopicSleep(clock.StoreSleep)
 	w := &tweWorld{s: s, dir: dir, clock: clock, rec: testkit.RecordTopicTx(t, s), e: &tweEmbedder{Embedder: topicModelFake(t)}, gate: embedgate.New(embedgate.Options{})}
+	secret := testkit.NewAdminSecret(t)
+	w.dep = core.Deployment{Kind: core.DeploymentConnector, AdminSecret: config.ClassifyAdminSecret(secret.Reveal())}
+	w.admin = core.DeclareCaller(secret.Reveal())
 	if err := s.RecordTopicModelAtNormalStart(context.Background(), testkit.UpgradeFakeModelIDAlpha); err != nil {
 		t.Fatal(err)
 	}
@@ -2084,4 +2091,527 @@ func TestTopicEmbedBacklog_AdmittedStaleBatchCompletesWithoutEmbedding(t *testin
 	}
 	tweGateKinds(t, w, start, embedgate.KindBacklog)
 	testkit.CheckTopicTxUntagged(t, gotRecords)
+}
+
+// Key-change mutations are real commits; staged variants publish under the
+// owner lease. The fixture deliberately leaves worker rounds under test control.
+func tweKeyChange(t *testing.T, w *tweWorld, kind string) {
+	t.Helper()
+	ctx := context.Background()
+	key := testkit.TopicStoreKeys[0]
+	alias := testkit.TopicKeyChangeAliases[1]
+	req := store.TopicAliasAddRequest{Owner: tweOwner(), FoldedKey: key.Folded, Aliases: []store.TopicAddKey{{Written: alias, Folded: strings.ToLower(alias)}}}
+	switch kind {
+	case "alias add":
+		coreReq := testkit.CoreTopicAliasAddRequest(w.admin, key.Written, alias)
+		coreReq.Owner, coreReq.OwnerSupplied = tweOwner(), true
+		_, err := core.TopicAliasAdd(ctx, w.s, coreReq, core.WithTopicDeployment(w.dep))
+		if err != nil {
+			t.Fatal(err)
+		}
+	case "alias remove":
+		coreReq := testkit.CoreTopicAliasRemoveRequest(w.admin, key.Written, testkit.TopicKeyChangeAliases[0])
+		coreReq.Owner, coreReq.OwnerSupplied = tweOwner(), true
+		_, err := core.TopicAliasRemove(ctx, w.s, coreReq, core.WithTopicDeployment(w.dep))
+		if err != nil {
+			t.Fatal(err)
+		}
+	case "staged alias publish":
+		st, err := w.s.BeginStagedTopicAliasAdd(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Release(ctx)
+		if err = st.Check(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.Publish(ctx); err != nil {
+			t.Fatal(err)
+		}
+	case "merge", "staged merge publish":
+		req := store.TopicMergeRequest{Owner: tweOwner(), FoldedIntoKey: key.Folded, FoldedFromKey: testkit.TopicStoreKeys[1].Folded}
+		if kind == "merge" {
+			coreReq := testkit.CoreTopicMergeRequest(w.admin, key.Written, testkit.TopicStoreKeys[1].Written)
+			coreReq.Owner, coreReq.OwnerSupplied = tweOwner(), true
+			if _, err := core.TopicMerge(ctx, w.s, coreReq, core.WithTopicDeployment(w.dep)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			st, err := w.s.BeginStagedTopicMerge(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Release(ctx)
+			if err = st.Check(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err = st.Stage(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = st.Publish(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	case "remove":
+		_, err := w.s.RemoveTopicValues(ctx, store.TopicRemoveRequest{Owner: tweOwner(), FoldedKey: key.Folded, Values: [][]byte{[]byte(testkit.TopicAddValueFirst)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	case "delete":
+		_, err := w.s.DeleteTopic(ctx, store.TopicDeleteRequest{Owner: tweOwner(), FoldedKey: key.Folded})
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("unknown key change %s", kind)
+	}
+}
+func tweInitialAlias(t *testing.T, w *tweWorld) {
+	t.Helper()
+	alias := testkit.TopicKeyChangeAliases[0]
+	if _, err := w.s.AddTopicAliases(context.Background(), store.TopicAliasAddRequest{Owner: tweOwner(), FoldedKey: testkit.TopicStoreKeys[0].Folded, Aliases: []store.TopicAddKey{{Written: alias, Folded: strings.ToLower(alias)}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+func tweSecondTopic(t *testing.T, w *tweWorld) {
+	t.Helper()
+	if _, err := w.s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{Owner: tweOwner(), Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[1]}, Values: []store.TopicSeedValue{{Bytes: []byte(testkit.TopicAddValueSecond)}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+func tweAssertFinalVectors(t *testing.T, w *tweWorld) {
+	t.Helper()
+	ctx := context.Background()
+	list, err := w.s.ReadTopicList(ctx, store.TopicListQuery{Owner: tweOwner(), Limit: store.TopicValueReadBound})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, topic := range list.Topics {
+		p, err := w.s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: tweOwner(), FoldedKey: topic.FoldedKey, AfterPosition: -1, Limit: store.TopicValueReadBound})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range p.Values {
+			vec, err := w.e.Embedder.EmbedOne(core.WithNoTruncation(ctx), core.TopicEmbeddingText(append([]string{p.DisplayKey}, p.Aliases...), string(v.Bytes)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hits, err := w.s.ReadTopicKNN(ctx, store.TopicKNNQuery{TopicLexicalQuery: store.TopicLexicalQuery{Owner: tweOwner(), AllTopics: true, Depth: store.TopicValueReadBound, Take: store.TopicValueReadBound}, Vector: vec})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, h := range hits.Hits {
+				if bytes.Equal(h.Bytes, v.Bytes) && math.Abs(h.Score) < 1e-6 {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("current keys vector missing")
+			}
+		}
+	}
+}
+
+func TestTopicEmbedKeyChanges_CoalesceAndMixedBatches(t *testing.T) {
+	w := tweNew(t)
+	values := tweStrings(testkit.TopicStoreBulkValues(testkit.TopicKeyChangePopulation))
+	w.seed(t, tweOwner(), values)
+	tweSecondTopic(t, w)
+	wk := w.worker(t, w.gate, nil)
+	for tweRound(t, wk).Inputs > 0 {
+	}
+	before, _ := w.e.snapshot()
+	for _, alias := range testkit.TopicKeyChangeAliases {
+		if _, err := w.s.AddTopicAliases(context.Background(), store.TopicAliasAddRequest{Owner: tweOwner(), FoldedKey: testkit.TopicStoreKeys[0].Folded, Aliases: []store.TopicAddKey{{Written: alias, Folded: strings.ToLower(alias)}}}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tweKeyChange(t, w, "alias remove")
+	tweKeyChange(t, w, "merge")
+	// A pending member fills the first slot; awaiting members fill the remainder.
+	w.seed(t, tweOwner(), []string{testkit.TopicAddValueThird})
+	first := tweRound(t, wk)
+	if first.Inputs != worker.TopicEmbedMaxInputs {
+		t.Fatalf("mixed batch %+v", first)
+	}
+	counts := testkit.TopicEmbeddingCounts(t, w.dir)
+	if counts.Pending != 0 || counts.AwaitingReembed == 0 {
+		t.Fatalf("between rounds %+v", counts)
+	}
+	vec, _ := w.e.Embedder.EmbedOne(context.Background(), testkit.TopicAddValueFirst)
+	hits, err := w.s.ReadTopicKNN(context.Background(), store.TopicKNNQuery{TopicLexicalQuery: store.TopicLexicalQuery{Owner: tweOwner(), AllTopics: true, Depth: store.TopicValueReadBound, Take: store.TopicValueReadBound}, Vector: vec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchReq := core.TopicSearchRequest{TopicRequest: core.TopicRequest{Caller: w.admin, Owner: tweOwner(), OwnerSupplied: true}, Text: testkit.TopicSemanticQuery, TextSupplied: true, Mode: core.TopicSearchModeSemantic, ModeSupplied: true, TopicPageParams: core.TopicPageParams{K: core.MaxK, KSupplied: true}}
+	pageSearch, searchErr := core.TopicSearch(context.Background(), w.s, searchReq, core.WithTopicDeployment(w.dep), core.WithTopicSearchEmbedder(w.e.Embedder, nil))
+	if searchErr != nil || pageSearch.NotYetSearchable == nil || *pageSearch.NotYetSearchable != 0 || len(pageSearch.Results) != len(values)+2 {
+		t.Fatalf("core semantic gap %+v / %v", pageSearch, searchErr)
+	}
+	if hits.NotYetSearchable != 0 || len(hits.Hits) != len(values)+2 {
+		t.Fatalf("re-embedding gap %+v", hits)
+	}
+	for tweRound(t, wk).Inputs > 0 {
+	}
+	after, _ := w.e.snapshot()
+	var texts []string
+	for _, call := range after[len(before):] {
+		texts = append(texts, call...)
+	}
+	if len(texts) != len(values)+2 {
+		t.Fatalf("coalesced inputs=%d want %d", len(texts), len(values)+2)
+	}
+	page, err := w.s.ReadTopicGet(context.Background(), store.TopicGetQuery{Owner: tweOwner(), FoldedKey: testkit.TopicStoreKeys[0].Folded, AfterPosition: -1, Limit: store.TopicValueReadBound})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{}
+	for _, v := range page.Values {
+		want = append(want, core.TopicEmbeddingText(append([]string{page.DisplayKey}, page.Aliases...), string(v.Bytes)))
+	}
+	slices.Sort(texts)
+	slices.Sort(want)
+	if !slices.Equal(texts, want) {
+		t.Fatal("coalescing embedded obsolete keys or duplicate value")
+	}
+	tweAssertFinalVectors(t, w)
+	w.checkCalls(t)
+}
+
+func TestTopicEmbedKeyChanges_HeldRacesAndNoResurrection(t *testing.T) {
+	for _, kind := range []string{"alias add", "alias remove", "merge", "staged alias publish", "staged merge publish", "remove", "delete"} {
+		t.Run(kind, func(t *testing.T) {
+			w := tweNew(t)
+			w.seed(t, tweOwner(), []string{testkit.TopicAddValueFirst})
+			tweSecondTopic(t, w)
+			wk := w.worker(t, w.gate, nil)
+			tweRound(t, wk)
+			tweInitialAlias(t, w)
+			blocked := testkit.NewBlockingEmbedder(w.e.Embedder)
+			w.e.Embedder = blocked
+			defer blocked.Release()
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.GatePollDeadline)
+			defer cancel()
+			result := make(chan worker.TopicEmbedStats, 1)
+			errs := make(chan error, 1)
+			go func() { got, err := wk.Round(ctx); result <- got; errs <- err }()
+			testkit.WaitTopicCondition(t, "held key-change batch", func() (bool, string) { return blocked.EmbedCalls() == 1, "not embedding" })
+			tweKeyChange(t, w, kind) // Must commit and return before the held backend returns.
+			blocked.Release()
+			var got worker.TopicEmbedStats
+			select {
+			case got = <-result:
+			case <-ctx.Done():
+				t.Fatal("held round failed to return")
+			}
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+			if got.Applied != 0 || got.Discarded != 1 {
+				t.Fatalf("stale key result %+v", got)
+			}
+			next := tweRound(t, wk)
+			if kind == "remove" || kind == "delete" {
+				if next.Inputs != 0 {
+					t.Fatalf("resurrected %+v", next)
+				}
+			} else {
+				if next.Applied == 0 {
+					t.Fatalf("latest keys not picked up %+v", next)
+				}
+			}
+			tweAssertFinalVectors(t, w)
+			if got := testkit.TopicEmbeddingCounts(t, w.dir); got.AwaitingReembed != 0 || got.Failed != 0 {
+				t.Fatalf("stale state %+v", got)
+			}
+			w.checkCalls(t)
+		})
+	}
+}
+
+func TestTopicEmbedKeyChanges_RefusalRetainsVectorAndClockRecovery(t *testing.T) {
+	w := tweNew(t)
+	w.seed(t, tweOwner(), []string{testkit.TopicAddValueFirst})
+	wk := w.worker(t, w.gate, nil)
+	tweRound(t, wk)
+	f := w.e.Embedder.(*fake.Embedder)
+	f.ArmRefusal(fake.EnvFakeRefuseMarker)
+	a := testkit.TopicKeyChangeRefusedAlias
+	if _, err := w.s.AddTopicAliases(context.Background(), store.TopicAliasAddRequest{Owner: tweOwner(), FoldedKey: testkit.TopicStoreKeys[0].Folded, Aliases: []store.TopicAddKey{{Written: a, Folded: strings.ToLower(a)}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tweRound(t, wk)
+	c := testkit.TopicEmbeddingCounts(t, w.dir)
+	if c.Failed != 1 || c.AwaitingReembed != 0 || testkit.TopicVectorCount(t, w.dir, testkit.UpgradeFakeModelIDAlpha) != 1 {
+		t.Fatalf("refusal lost old vector/state %+v", c)
+	}
+	f.ReleaseInjection()
+	if got := tweRound(t, wk); got.Inputs != 0 {
+		t.Fatal("retried before clock due")
+	}
+	w.clock.Advance(time.Minute)
+	if got := tweRound(t, wk); got.Applied != 1 {
+		t.Fatalf("due retry %+v", got)
+	}
+	tweAssertFinalVectors(t, w)
+	c = testkit.TopicEmbeddingCounts(t, w.dir)
+	if c.Failed != 0 || c.AwaitingReembed != 0 {
+		t.Fatalf("retry state %+v", c)
+	}
+	w.checkCalls(t)
+}
+
+func TestTopicEmbedKeyChanges_WakeWithoutPollAdvance(t *testing.T) {
+	for _, kind := range []string{"alias add", "alias remove", "merge", "staged alias publish", "staged merge publish"} {
+		t.Run(kind, func(t *testing.T) {
+			w := tweNew(t)
+			w.seed(t, tweOwner(), []string{testkit.TopicAddValueFirst})
+			tweSecondTopic(t, w)
+			tweInitialAlias(t, w)
+			wk := w.worker(t, w.gate, nil)
+			tweRound(t, wk)
+			wake, unsub := w.s.SubscribeTopicWrites()
+			defer unsub()
+			wk = w.worker(t, w.gate, wake)
+			if err := wk.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			defer wk.Stop(context.Background())
+			testkit.WaitTopicCondition(t, "idle worker poll", func() (bool, string) { return w.clock.Sleeping() == 2, fmt.Sprint(w.clock.Sleeping()) })
+			tweKeyChange(t, w, kind)
+			testkit.WaitTopicEmbeddingCounts(t, w.dir, "commit wakes key-change worker without advancing poll clock", func(s store.TopicAdminStatus) bool { return s.AwaitingReembed == 0 })
+			if err := wk.Stop(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			tweAssertFinalVectors(t, w)
+			w.checkCalls(t)
+		})
+	}
+}
+
+func TestTopicEmbedKeyChanges_UpgradeSuspendsThenFlipPrioritizes(t *testing.T) {
+	w := tweNew(t)
+	w.seed(t, tweOtherOwner(), []string{testkit.TopicAddValueSecond})
+	wk := w.worker(t, w.gate, nil)
+	tweRound(t, wk)
+	tweUpgrade(t, w, testkit.UpgradeFakeModelIDBeta, false)
+	w.seed(t, tweOwner(), []string{testkit.TopicAddValueFirst})
+	tweRound(t, wk)
+	tweInitialAlias(t, w)
+	calls, _ := w.e.snapshot()
+	if got := tweRound(t, wk); got.Inputs != 0 {
+		t.Fatalf("message upgrade ran key-change work %+v", got)
+	}
+	if got := testkit.TopicEmbeddingCounts(t, w.dir); got.AwaitingReembed != 1 {
+		t.Fatalf("incoming old keys not awaiting %+v", got)
+	}
+	// A partial pending batch has spare capacity, but cannot carry awaiting work.
+	w.seed(t, tweOwner(), []string{testkit.TopicAddValueThird})
+	if got := tweRound(t, wk); got.Inputs != 1 {
+		t.Fatalf("partial incoming batch %+v", got)
+	}
+	after, _ := w.e.snapshot()
+	if len(after) != len(calls)+1 {
+		t.Fatal("suspended value embedded")
+	}
+	start := len(testkit.ReadGateRecord(t, w.gate).Batches)
+	twePhase(t, w, testkit.UpgradeFakeModelIDBeta)
+	if got := tweRound(t, wk); got.Inputs != 1 {
+		t.Fatalf("flip did not resume key-change work %+v", got)
+	}
+	if got := tweRound(t, wk); got.Inputs != 1 {
+		t.Fatalf("backlog did not follow %+v", got)
+	}
+	tweGateKinds(t, w, start, embedgate.KindTopicWork, embedgate.KindBacklog)
+	tweAssertFinalVectors(t, w)
+}
+
+func TestTopicEmbedKeyChanges_WithdrawWaitingBacklog(t *testing.T) {
+	w := tweNew(t)
+	w.seed(t, tweOwner(), tweStrings(testkit.TopicStoreBulkValues(testkit.TopicKeyChangePopulation)))
+	wk := w.worker(t, w.gate, nil)
+	for tweRound(t, wk).Inputs > 0 {
+	}
+	tweUpgrade(t, w, testkit.UpgradeFakeModelIDBeta, true)
+	tweRound(t, wk)
+	wake, unsub := w.s.SubscribeTopicWrites()
+	defer unsub()
+	wk = w.worker(t, w.gate, wake)
+	stretch := w.gate.StartStretch(testkit.GateProducerA)
+	defer stretch.End()
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.GatePollDeadline)
+	defer cancel()
+	done := make(chan error, 1)
+	start := len(testkit.ReadGateRecord(t, w.gate).Batches)
+	go func() { _, err := wk.Round(ctx); done <- err }()
+	testkit.WaitTopicCondition(t, "backlog waiting before key change", func() (bool, string) {
+		return w.gate.Waiting().Backlog == 1 && w.clock.Sleeping() > 0, fmt.Sprint(w.gate.Waiting())
+	})
+	tweInitialAlias(t, w)
+	testkit.WaitTopicCondition(t, "key change withdraws backlog", func() (bool, string) { x := w.gate.Waiting(); return x.Backlog == 0 && x.TopicWork == 1, fmt.Sprint(x) })
+	stretch.End()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	tweGateKinds(t, w, start, embedgate.KindTopicWork)
+	if got := tweRound(t, wk); got.Inputs != 1 {
+		t.Fatalf("remaining backlog %+v", got)
+	}
+	tweAssertFinalVectors(t, w)
+}
+
+func TestTopicEmbedKeyChanges_BacklogRefusalAndPhaseEndRetry(t *testing.T) {
+	for _, endFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint(endFirst), func(t *testing.T) {
+			w := tweNew(t)
+			w.seed(t, tweOwner(), tweStrings(testkit.TopicStoreBulkValues(testkit.TopicKeyChangePopulation)))
+			w.seed(t, tweOtherOwner(), []string{testkit.TopicAddValueSecond})
+			wk := w.worker(t, w.gate, nil)
+			for tweRound(t, wk).Inputs > 0 {
+			}
+			tweUpgrade(t, w, testkit.UpgradeFakeModelIDBeta, true)
+			tweRound(t, wk)
+			// Use the deterministic backend's real refusal, retaining incoming vectors.
+			backend := tweBackend(t, w, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeInputFailure(fake.EnvFakeRefuseMarker, false))
+			alias := testkit.TopicKeyChangeRefusedAlias
+			if _, err := w.s.AddTopicAliases(context.Background(), store.TopicAliasAddRequest{Owner: tweOwner(), FoldedKey: testkit.TopicStoreKeys[0].Folded, Aliases: []store.TopicAddKey{{Written: alias, Folded: strings.ToLower(alias)}}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			start := len(testkit.ReadGateRecord(t, w.gate).Batches)
+			tweRound(t, wk)
+			c := testkit.TopicEmbeddingCounts(t, w.dir)
+			if c.Failed != worker.TopicEmbedMaxInputs || c.AwaitingReembed != 0 || c.ReembedPhase == nil || c.ReembedPhase.Awaiting != 2 {
+				t.Fatalf("failed awaiting backlog %+v phase %+v", c, c.ReembedPhase)
+			}
+			// Remaining no-vector member is backlog, not ordinary key-change work.
+			tweRound(t, wk)
+			if endFirst {
+				twePhaseCheck(t, wk, true)
+				// Pending and awaiting ordinary work must precede the due failed former backlog.
+				backend.ReleaseInjection()
+				tweSecondTopic(t, w)
+				alias := testkit.TopicKeyChangeAliases[0]
+				if _, err := w.s.AddTopicAliases(context.Background(), store.TopicAliasAddRequest{Owner: tweOtherOwner(), FoldedKey: testkit.TopicStoreKeys[0].Folded, Aliases: []store.TopicAddKey{{Written: alias, Folded: strings.ToLower(alias)}}}, nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				backend.ReleaseInjection()
+			}
+			w.clock.Advance(time.Minute)
+			retryStart := len(testkit.ReadGateRecord(t, w.gate).Batches)
+			for tweRound(t, wk).Inputs > 0 {
+			}
+			record := testkit.ReadGateRecord(t, w.gate)
+			wantKind := embedgate.KindBacklog
+			if endFirst {
+				wantKind = embedgate.KindTopicWork
+			}
+			for _, batch := range record.Batches[retryStart:] {
+				if batch.Kind != wantKind {
+					t.Fatalf("retry batch kind %+v", batch)
+				}
+			}
+			if !endFirst {
+				twePhaseCheck(t, wk, true)
+			}
+			rec := testkit.ReadGateRecord(t, w.gate)
+			if len(rec.Batches) <= start || rec.Batches[start].Kind != embedgate.KindTopicWork {
+				t.Fatal("awaiting member was not Topic work")
+			}
+			c = testkit.TopicEmbeddingCounts(t, w.dir)
+			if c.Failed != 0 || c.AwaitingReembed != 0 {
+				t.Fatalf("recovery %+v", c)
+			}
+			tweAssertFinalVectors(t, w)
+		})
+	}
+}
+
+// A physical clean-up move preserves the selected logical Topic and version,
+// so an outcome selected before the move is still valid afterwards.
+func TestTopicEmbedKeyChanges_CleanupMoveKeepsOutcome(t *testing.T) {
+	w := tweNew(t)
+	ctx := context.Background()
+	into, from, _ := testkit.TopicMergeCollapseSet(testkit.TopicEmbedSmallPopulation, 0)
+	testkit.SeedTopicOutstandingMerge(t, w.s, tweOwner(), into, from)
+	testkit.SeedTopicVectors(t, w.s, tweOwner(), w.e.Embedder, nil)
+	tweInitialAlias(t, w)
+	blocked := testkit.NewBlockingEmbedder(w.e.Embedder)
+	w.e.Embedder = blocked
+	defer blocked.Release()
+	wk := w.worker(t, w.gate, nil)
+	ctx, cancel := context.WithTimeout(ctx, testkit.GatePollDeadline)
+	defer cancel()
+	done := make(chan error, 1)
+	result := make(chan worker.TopicEmbedStats, 1)
+	go func() { got, err := wk.Round(ctx); result <- got; done <- err }()
+	testkit.WaitTopicCondition(t, "key-change embed held before physical move", func() (bool, string) { return blocked.EmbedCalls() == 1, "embed not reached" })
+	work, found, err := w.s.FindTopicCleanup(ctx)
+	if err != nil || !found {
+		t.Fatalf("move work %v %v", found, err)
+	}
+	if _, err := w.s.RunTopicCleanupBatch(ctx, work); err != nil {
+		t.Fatal(err)
+	}
+	blocked.Release()
+	var got worker.TopicEmbedStats
+	select {
+	case got = <-result:
+	case <-ctx.Done():
+		t.Fatal("moved outcome blocked")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got.Discarded != 0 || got.Applied != len(into)+len(from) {
+		t.Fatalf("logical outcome invalidated by move %+v", got)
+	}
+	tweAssertFinalVectors(t, w)
+	w.checkCalls(t)
+}
+
+// Pending and awaiting texts share both independent batch ceilings, including
+// exact byte boundaries shifted by the additional alias bytes.
+func TestTopicEmbedKeyChanges_ByteAndInputBounds(t *testing.T) {
+	for _, tc := range testkit.TopicWorkerBounds() {
+		t.Run(tc.Name, func(t *testing.T) {
+			w := tweNew(t)
+			values := slices.Clone(tc.Values)
+			if tc.Name == "maximum legal texts" {
+				for i, value := range values {
+					values[i] = value[:len(value)-len(testkit.TopicKeyChangeAliases[0])-1]
+				}
+			}
+			w.seed(t, tweOwner(), values)
+			wk := w.worker(t, w.gate, nil)
+			for tweRound(t, wk).Inputs > 0 {
+			}
+			tweInitialAlias(t, w)
+			w.seed(t, tweOwner(), []string{testkit.TopicAddValueThird})
+			keys := []string{testkit.TopicStoreKeys[0].Written, testkit.TopicKeyChangeAliases[0]}
+			expected := []string{core.TopicEmbeddingText(keys, testkit.TopicAddValueThird)}
+			total := len(expected[0])
+			for _, value := range values {
+				text := core.TopicEmbeddingText(keys, value)
+				if len(expected) == worker.TopicEmbedMaxInputs || total+len(text) > worker.TopicEmbedMaxBytes {
+					break
+				}
+				expected = append(expected, text)
+				total += len(text)
+			}
+			before, _ := w.e.snapshot()
+			got := tweRound(t, wk)
+			if got.Inputs != len(expected) {
+				t.Fatalf("mixed bounds %+v want %d", got, len(expected))
+			}
+			calls, _ := w.e.snapshot()
+			if !slices.Equal(calls[len(before)], expected) {
+				t.Fatal("mixed batch exceeded a bound or lost priority")
+			}
+			for tweRound(t, wk).Inputs > 0 {
+			}
+			w.checkCalls(t)
+		})
+	}
 }

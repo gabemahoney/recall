@@ -210,7 +210,8 @@ When the upgrade completes:
 All Topic calls keep answering throughout the message upgrade, on CLI and
 MCP, including standalone `recall topic` commands while serve runs the
 upgrade. They carry no upgrade reason and follow their own
-[availability checks](#topic-availability).
+[availability checks](#topic-availability). Alias changes and merges keep
+working through both the message upgrade and the Topic re-embed phase.
 
 From the upgrade's start, semantic and hybrid Topic search use the new model
 on both surfaces. A value without a recorded vector of that model is counted
@@ -228,6 +229,12 @@ with message re-embedding through the
 values wait for the [Topic re-embed phase](#during-the-topic-re-embed-phase),
 which begins when the message upgrade completes.
 
+Re-embedding after key changes waits until the message upgrade completes, so
+it never lengthens the message-search outage. A value without an incoming-model
+vector is embedded once in the phase, using its keys then. A value that already
+has an incoming-model vector keeps it meanwhile and is re-embedded after the
+message upgrade completes.
+
 Failed Topic values appear in admin status's `failed`, never `pending`, and
 retry with growing backoff from 1 minute up to 30 minutes. A failed value
 with a current-model vector stays searchable on it; without one it counts in
@@ -243,7 +250,10 @@ and hybrid searches use only the new model; values without its recorded
 vector remain in `not_yet_searchable`. Hybrid can still return their lexical
 matches. Values added during the upgrade or the phase are embedded as usual;
 the [freshness targets](setup.md#how-topics-share-the-embedder) apply to new
-values.
+values. Key-change re-embedding runs at ordinary Topic-work rank during the
+phase, including for backlog values that already have a new-model vector.
+Their place in `awaiting re-embedding` and phase progress follows the
+[phase counting rule](../reference/surfaces.md#topic-block).
 
 Watch the phase with `recall status` as admin
 ([Admin through the CLI](setup.md#admin-through-the-cli)). The line
@@ -636,7 +646,10 @@ lexical substitution, even when hybrid's lexical leg would match.
 
 New values added during an outage wait as pending and are embedded when the
 embedder returns, without caller action. Serve must have resolved an embedder
-at startup for its background embedding worker to run.
+at startup for its background embedding worker to run. Alias changes and merges
+also succeed during an outage. Values awaiting re-embedding retain their
+existing vectors and catch up automatically when the embedder returns,
+without caller action.
 
 This tier-6 refusal applies when the embedder probe is down, an embed call
 ends as unavailable, no current Topic model has been recorded, serve resolved

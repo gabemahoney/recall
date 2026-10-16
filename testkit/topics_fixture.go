@@ -1421,6 +1421,22 @@ func stringsFromTopicBytes(values [][]byte) []string {
 	return out
 }
 
+// TopicKeyChangeAliases drives successive changes before a worker round,
+// proving that re-embedding coalesces to the final ordered key set.
+var TopicKeyChangeAliases = []string{"Example Alias First", "Example Alias Second", "Example Alias Third"}
+
+// TopicKeyChangeRefusedAlias refuses re-embedding while leaving the old
+// value and its previously accepted embedding text untouched.
+const TopicKeyChangeRefusedAlias = "Example Alias " + fake.EnvFakeRefuseMarker
+
+// TopicKeyChangePopulation leaves awaiting values after the first batch.
+const TopicKeyChangePopulation = worker.TopicEmbedMaxInputs + 1
+
+func init() {
+	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, TopicKeyChangeAliases...)
+	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, TopicKeyChangeRefusedAlias)
+}
+
 // TopicSearchAllHits is the exact live membership once the search world's
 // pending values have drained. Ordering and scores remain search assertions.
 func TopicSearchAllHits() []TopicSearchHit {

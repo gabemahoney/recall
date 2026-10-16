@@ -1760,7 +1760,7 @@ The owner block:
 |-----|---------|
 | `topics_used`, `values_used`, `bytes_used` | The caller's Topic usage, as [`recall topic usage`](#recall-topic-usage) reports it, without the limits. |
 | `not_yet_searchable` | The caller's live values with no recorded vector from the current Topic model (the incoming model during a message upgrade), whether or not they failed. |
-| `awaiting_reembed` | The caller's values that have a current-model embedding made before a Topic key change and await a new one. |
+| `awaiting_reembed` | The caller's live, nonfailed values that have a current-model embedding made before a Topic key change and await a new one. |
 
 Admin's block:
 
@@ -1779,7 +1779,8 @@ for availability and search behavior on both surfaces.
 - **The states exclude each other.** A value is in at most one of
   `pending`, `failed` and `awaiting_reembed`, and an owner's
   `not_yet_searchable` and `awaiting_reembed` never share a value. Each
-  figure is counted from value rows.
+  figure is counted from value rows. A re-embedding that keeps failing
+  counts only in `failed`, retaining its previous vector.
 - **Phase progress partitions the backlog.** Every live backlog value counts
   exactly once in `reembed_phase.re_embedded`, `reembed_phase.awaiting` or
   `failed`; failure takes precedence even with a current-model vector.
@@ -1788,8 +1789,8 @@ for availability and search behavior on both surfaces.
   `reembed_phase.re_embedded` and `awaiting_reembed`, never in the other
   phase figure or in `pending` or `failed`.
 - **Background progress.** With a resolved embedder, serve drains new and
-  pending values; failed values retry after their durable backoff. A failed
-  value with a recorded current-model vector remains searchable and does not
+  pending values and key-change re-embedding; failed values retry after their
+  durable backoff. A failed value with a recorded current-model vector remains searchable and does not
   count in `not_yet_searchable`. See
   [How Topics share the embedder](../operator/setup.md#how-topics-share-the-embedder).
 - **Only live values count.** A value staged by a write that has not
@@ -5528,6 +5529,8 @@ takes them away. The rules:
   [the alias-add bound](#the-alias-add-bound); alias remove is subject to
   neither cap nor the bound.
 
+Key changes also trigger [background semantic catch-up](#search-modes).
+
 ### Values
 
 A value is exact text: kept byte for byte, never trimmed, normalized or
@@ -5690,6 +5693,7 @@ The command and tool sections define the result shape and counts:
 so it works over lowered caps; only [the merge bound](#the-merge-bound) can
 refuse two different existing Topics (operator context:
 [setup.md](../operator/setup.md#the-embedding-bound)). A merge cannot be undone.
+The merged keys also take part in [background semantic catch-up](#search-modes).
 The result is the same whatever the Topics' sizes, and every read reflects it
 when the call returns. Lexical search matches the merged keys at once, and
 message search is unaffected. [Admin](#admin-writes) merges a named owner's
@@ -5792,14 +5796,24 @@ until the merge finishes.
 `browse`, and any other mode, is refused.
 
 **Semantic.** Matches by meaning over each value together with all its Topic's
-keys, aliases included. Every live in-scope value with a recorded vector from
-the current Topic model ranks, with no similarity cutoff. Values without one
+keys, aliases and merged-in keys included: a query naming only an alias can
+find the Topic's values by meaning. Every live in-scope value with a recorded
+vector from the current Topic model ranks, with no similarity cutoff. Values without one
 are absent from semantic results and counted in `not_yet_searchable`. That
 field appears on every semantic and hybrid page, including 0, and is absent
 on lexical pages. It uses the page's own snapshot and the same current-model
 definition as the owner's [status field](#topic-block), restricted to the
 search's scope. Removed values and deleted Topics never appear after the
 removal or deletion returns.
+
+After an alias add, alias remove or merge, lexical matching reflects the
+current keys as soon as the call returns. Semantic matching catches up in the
+background under the [key-change freshness target](../operator/setup.md#key-change-freshness-target).
+Meanwhile each value keeps its existing vector and stays searchable on its
+previous keys, without a gap or duplicate result from vector replacement. It
+never counts as `not_yet_searchable` while awaiting that replacement. Several
+changes in quick succession settle on the final keys. A value removed, or a
+Topic deleted, while awaiting re-embedding never reappears.
 
 **Hybrid.** Combines an any-word lexical match with semantic search using
 reciprocal-rank fusion, as message hybrid does, with constant 60. A value
@@ -6170,8 +6184,8 @@ Every semantic or hybrid Topic search continuation embeds its frozen query
 once, just as a fresh call does. It is refused at tier 6 during an embedder
 outage, with the bare [Topic catalogue text](#errors), and can resume after
 recovery. Lexical Topic search chains are unaffected. Each semantic or hybrid
-page's `not_yet_searchable` counts that page's snapshot; gaining or losing
-vectors mid-chain can skip or repeat results (see [Topic pagination](#topic-pagination)).
+page's `not_yet_searchable` counts that page's snapshot; gaining, losing or
+replacing vectors after a key change mid-chain can skip or repeat results (see [Topic pagination](#topic-pagination)).
 
 ### has-more and final-page cursor
 

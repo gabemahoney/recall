@@ -921,3 +921,220 @@ func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 	}
 	t.Logf("max worker hold=%v max compaction hold=%v", maxWorkerHold, maxCompactionHold)
 }
+
+// AM-10/11/13 and RS-4: each mutation surface reaches the same final keys,
+// with no semantic gap and exact deterministic score twins after catch-up.
+func TestTopicsEmbedding_KeyChangesCatchUpAndScoreTwins(t *testing.T) {
+	t.Parallel()
+	results := map[string]testkit.TopicResult{}
+	mutations := make([]map[string]testkit.TopicResult, len(testkit.TopicKeyChangeAliases)+1)
+	for i := range mutations {
+		mutations[i] = map[string]testkit.TopicResult{}
+	}
+	for _, surface := range pgSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
+			bot := kvBot(d)
+			key, from := testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written
+			values := []string{testkit.TopicSemanticMeaning, testkit.TopicSemanticBoth}
+			for _, req := range []testkit.TopicRequest{topicAddReq(key, values...), topicAddReq(from, testkit.TopicSemanticNeither)} {
+				r := d.TopicOn(t, topicStepCtx(t), surface, req, bot)
+				if r.Rejected() {
+					t.Fatal(r.ErrorText)
+				}
+			}
+			testkit.WaitTopicEmbedded(t, d.StateDir)
+			for i, alias := range testkit.TopicKeyChangeAliases {
+				r := d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, alias), bot)
+				mutations[i][surface] = r
+				if r.Rejected() {
+					t.Fatal(r.ErrorText)
+				}
+				testkit.WaitTopicAwaitingDrained(t, d.Serve, bot)
+				a, b := testkit.TopicScoreTwin(t, d.Serve, d.Admin(), testkit.RosterBotFresh.Poster, append([]string{key}, testkit.TopicKeyChangeAliases[:slices.Index(testkit.TopicKeyChangeAliases, alias)+1]...), values, alias)
+				if !reflect.DeepEqual(a, b) {
+					t.Fatalf("alias scores differ: %v / %v", a, b)
+				}
+			}
+			r := d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, testkit.TopicKeyChangeAliases[0]), bot)
+			mutations[len(mutations)-1][surface] = r
+			if r.Rejected() {
+				t.Fatal(r.ErrorText)
+			}
+			results[surface] = d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicMergeReq(key, from), bot)
+			if results[surface].Rejected() {
+				t.Fatal(results[surface].ErrorText)
+			}
+			// Immediate reads retain every original vector, regardless of which
+			// replacement batch has already committed between the two surface reads.
+			req := testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(from), Text: testkit.TopicTextArg(from), Mode: testkit.TopicModeArg(core.TopicSearchModeSemantic)}
+			pair, err := testkit.RunTopic(topicStepCtx(t), d.Serve, req, bot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range pair {
+				tsRequireHits(t, "merge has no semantic gap", r, true, kvHits(key, append(slices.Clone(values), testkit.TopicSemanticNeither)...))
+				if r.Search.NotYetSearchable == nil || *r.Search.NotYetSearchable != 0 {
+					t.Fatalf("merge visibility %+v", r.Search)
+				}
+			}
+			testkit.WaitTopicAwaitingDrained(t, d.Serve, bot)
+			keys := append(append([]string{key}, testkit.TopicKeyChangeAliases[1:]...), from)
+			values = append(values, testkit.TopicSemanticNeither)
+			for _, query := range []string{key, from, testkit.TopicKeyChangeAliases[2]} {
+				a, b := testkit.TopicScoreTwin(t, d.Serve, d.Admin(), testkit.RosterBotFresh.Poster, keys, values, query)
+				if !reflect.DeepEqual(a, b) {
+					t.Fatalf("merged score twins differ %v / %v", a, b)
+				}
+			}
+		})
+	}
+	for _, pair := range mutations {
+		if err := testkit.CheckTopicEquivalence(pair); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A refused alias changes only failure status: the current vector stays
+// searchable, with zero not-yet-searchable and no real retry wait.
+func TestTopicsEmbedding_RefusedKeyChangeKeepsOldSearch(t *testing.T) {
+	t.Parallel()
+	for _, surface := range pgSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+			d.SetEnv(t, fake.EnvFakeRefuseMarker+"="+fake.EnvFakeRefuseMarker)
+			d.Start(t)
+			bot := kvBot(d)
+			key := testkit.TopicStoreKeys[0].Written
+			value := testkit.TopicSemanticMeaning
+			r := d.TopicOn(t, topicStepCtx(t), surface, topicAddReq(key, value), bot)
+			if r.Rejected() {
+				t.Fatal(r.ErrorText)
+			}
+			testkit.WaitTopicEmbedded(t, d.StateDir)
+			req := testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(key), Text: testkit.TopicTextArg(value), Mode: testkit.TopicModeArg(core.TopicSearchModeSemantic)}
+			before := teSearch(t, d.Serve, req, bot)
+			r = d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, testkit.TopicKeyChangeRefusedAlias), bot)
+			if r.Rejected() {
+				t.Fatal(r.ErrorText)
+			}
+			testkit.WaitTopicEmbeddingCounts(t, d.StateDir, "refused key change failed with old vector", func(s store.TopicAdminStatus) bool { return s.Failed == 1 && s.Pending == 0 && s.AwaitingReembed == 0 })
+			after := teSearch(t, d.Serve, req, bot)
+			if !reflect.DeepEqual(before.Search, after.Search) {
+				t.Fatalf("refusal changed old search %+v / %+v", before.Search, after.Search)
+			}
+			teStatusCounts(t, d, d.Admin(), true, 0, 1, 0)
+			teStatusCounts(t, d, bot, false, 0, 0, 0)
+		})
+	}
+}
+
+// EA-10/SP-7: writes succeed during a full fake TEI outage; caller status
+// scopes awaiting counts, then the same resident serve catches up automatically.
+func TestTopicsEmbedding_KeyChangesDuringOutageRecover(t *testing.T) {
+	t.Parallel()
+	for _, surface := range pgSurfaces {
+		t.Run(surface, func(t *testing.T) {
+			tei := testkit.StartFakeTEIServer(t)
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+			testkit.WithConfigModel(t, d.StateDir, tei.ModelID())
+			testkit.WithActiveModelInDB(t, d.StateDir, tei.ModelID())
+			d.SetEnv(t, config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL)
+			d.Start(t)
+			bot := kvBot(d)
+			keys := testkit.TopicAddKeys(testkit.TopicEmbedSmallPopulation)
+			values := []string{testkit.TopicSemanticMeaning, testkit.TopicSemanticBoth, testkit.TopicSemanticNeither, testkit.TopicAddValueFirst}
+			for i, value := range values {
+				r := d.TopicOn(t, topicStepCtx(t), surface, topicAddReq(keys[i], value), bot)
+				if r.Rejected() {
+					t.Fatal(r.ErrorText)
+				}
+			}
+			testkit.WaitTopicEmbedded(t, d.StateDir)
+			tei.SetHealthy(false)
+			tei.SetEmbedOutage(true)
+			for _, req := range []testkit.TopicRequest{testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[0], testkit.TopicKeyChangeAliases[0]), testkit.TopicMergeReq(keys[0], keys[1]), testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[2], testkit.TopicKeyChangeAliases[1]), testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[3], testkit.TopicKeyChangeAliases[2])} {
+				r := d.TopicOn(t, topicStepCtx(t), surface, req, bot)
+				if r.Rejected() {
+					t.Fatal(r.ErrorText)
+				}
+			}
+			for _, entry := range []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh, testkit.RosterGrantStale} {
+				caller := d.Caller(entry)
+				pair, err := statusUntilProbesAnswer(t, topicStepCtx(t), d.Serve, caller, func(s availability.Status) string {
+					if s.Topics == nil {
+						return "missing Topic block"
+					}
+					return ""
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := testkit.CheckStatusEquivalence(pair); err != nil {
+					t.Fatal(err)
+				}
+				if own := pair[testkit.StatusSurfaceCLI].Topics.Owner; own != nil {
+					table, err := testkit.RunCLIStatusOutputCaller(topicStepCtx(t), d.Serve, false, caller)
+					if err != nil {
+						t.Fatal(err)
+					}
+					line := fmt.Sprintf(testkit.StatusTableTopicsOwnerFormat, own.TopicsUsed, own.ValuesUsed, own.BytesUsed, own.NotYetSearchable, own.AwaitingReembed)
+					if countLines(string(table), line) != 1 {
+						t.Fatal("owner awaiting table disagrees with JSON")
+					}
+				}
+				for _, st := range pair {
+					if entry.Name == testkit.RosterAdmin.Name {
+						if st.Topics.Admin == nil || st.Topics.Admin.AwaitingReembed != int64(len(values)) {
+							t.Fatalf("admin awaiting %+v", st.Topics)
+						}
+					} else {
+						want := int64(0)
+						if entry.Name == testkit.RosterBotFresh.Name {
+							want = int64(len(values))
+						}
+						if st.Topics.Owner == nil || st.Topics.Owner.AwaitingReembed != want || st.Topics.Owner.NotYetSearchable != 0 {
+							t.Fatalf("owner awaiting %+v", st.Topics)
+						}
+					}
+				}
+			}
+			// Removed and deleted values cannot be resurrected by catch-up.
+			for _, req := range []testkit.TopicRequest{topicRemoveReq(keys[2], values[2]), topicDeleteReq(keys[3])} {
+				r := d.TopicOn(t, topicStepCtx(t), surface, req, bot)
+				if r.Rejected() {
+					t.Fatal(r.ErrorText)
+				}
+			}
+			tei.SetHealthy(true)
+			tei.SetEmbedOutage(false)
+			testkit.WaitTopicAwaitingDrained(t, d.Serve, bot)
+			for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid, core.TopicSearchModeLexical} {
+				r := teSearch(t, d.Serve, testkit.TopicRequest{Op: testkit.TopicOpSearch, Text: testkit.TopicTextArg(testkit.TopicSemanticQuery), Mode: testkit.TopicModeArg(mode)}, bot)
+				for _, h := range r.Search.Results {
+					if h.Value == values[2] || h.Value == values[3] {
+						t.Fatal("removed/deleted value resurrected")
+					}
+				}
+			}
+			for _, key := range keys[2:4] {
+				r := d.TopicOn(t, topicStepCtx(t), surface, kvGetReq(key), bot)
+				if r.Get == nil || r.Get.Found {
+					t.Fatal("removed/deleted Topic reappeared in get")
+				}
+			}
+			list := d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicRequest{Op: testkit.TopicOpList}, bot)
+			if list.List == nil || len(list.List.Results) != 1 {
+				t.Fatalf("deleted Topics in list %+v", list.List)
+			}
+			a, b := testkit.TopicScoreTwin(t, d.Serve, d.Admin(), testkit.RosterBotFresh.Poster, []string{keys[0], testkit.TopicKeyChangeAliases[0], keys[1]}, values[:2], testkit.TopicKeyChangeAliases[0])
+			if !reflect.DeepEqual(a, b) {
+				t.Fatalf("outage recovery score twin %v / %v", a, b)
+			}
+		})
+	}
+}

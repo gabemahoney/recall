@@ -1097,7 +1097,7 @@ connection. In prose:
   counter. An add never writes a vector.
 
 [`017_topic_worker_selection.sql`](../../internal/store/migrations/017_topic_worker_selection.sql)
-provides `topic_values_by_owner_number`, the index used by background selection
+provides `topic_values_by_owner_number`, the index used by backlog selection
 and phase checks on `(owner_id, value_number)`, partial on `failed IN (0, 1)`.
 That predicate covers
 the entire CHECK-constrained failed-state domain. Each traversal states it
@@ -1105,7 +1105,12 @@ explicitly so this access path serves its owner-qualified ordered pass while
 other Topic reads retain their point, length and count plans. This forward
 migration supports the approved background read-only checks exception in §14;
 backlog selection and phase checking reuse it without another migration.
-Migrations 015 and 016 remain immutable.
+[`018_topic_keychange_selection.sql`](../../internal/store/migrations/018_topic_keychange_selection.sql)
+provides two nonfailed partial indexes for ordinary selection:
+`topic_values_nonfailed_by_owner_model` on owner, model and value number, and
+`topic_values_nonfailed_by_topic_model` on stored Topic, model, key version and
+position. Together with the owner-prefixed failed index, they partition ordinary
+selection into disjoint ranges (§14). Migrations 015, 016 and 017 remain immutable.
 
 **Owner scoping is structural.** Topic value and index statements take the owner's
 internal number and apply it in the same statement as any match, count or
@@ -1290,9 +1295,13 @@ answering under its own availability checks, on CLI and MCP, and receives no
 upgrade reason. From the upgrade's start, semantic and hybrid searches use
 the incoming model; old-model vectors never supply a semantic rank (§25).
 The Topic embed worker processes new values and values still pending at
-upgrade start with the incoming model. Existing backlog members wait;
-the [Topic re-embed phase](#the-topic-re-embed-phase) processes them after the
-message upgrade completes.
+upgrade start with the incoming model. Key-change re-embedding is suspended
+during the message upgrade. A member without an incoming-model vector is
+embedded once in the [Topic re-embed phase](#the-topic-re-embed-phase), from its
+keys then. A value that already has an incoming-model vector keeps it and is
+re-embedded as ordinary Topic work after the message upgrade completes. Once
+that vector uses the current keys, no further incoming-model backlog embedding
+is needed.
 
 ### The Topic re-embed phase
 
@@ -1319,6 +1328,14 @@ the stale acquired handle is completed without embedding. Earlier completed
 split outcomes may still commit conditionally; shutdown drops them. After a
 running backlog batch completes, waiting message batches receive the next
 admission.
+
+A nonfailed member with a current-model vector at older keys is ordinary
+Topic work in the [key-change tier](#background-embedding-store-apis), ahead of
+backlog batches. A failed re-embedding makes it a failed backlog member; its
+latest attempt records the current phase number, so that failure does not hold
+the phase open. Awaiting key changes already have a current-model vector and
+do not block phase completion. The [status counting rule](#the-count-and-subtract-method)
+explains their place in phase progress.
 
 **Failures around an upgrade.** A member failed when the upgrade starts
 waits through the message upgrade, then retries with the new model at backlog
@@ -1495,8 +1512,8 @@ The store accepts already-classified outcomes; selection and durable writes
 remain separate from network calls, classification and gate admission.
 
 **States and selection.** States come from the value row, its effective Topic
-and the current Topic model. Status and selection share the pending, failed
-and [derived-backlog](#the-derived-backlog) predicates and the liveness rule
+and the current Topic model. Status and selection share the pending, failed,
+awaiting-re-embedding and [derived-backlog](#the-derived-backlog) predicates and the liveness rule
 (§11). vec0 is never read to determine a state, a count or work selection;
 nearest-neighbour search uses it separately (§25).
 
@@ -1508,16 +1525,24 @@ nearest-neighbour search uses it separately (§25).
 | Failed | The failed flag, with or without a current-model vector |
 | Backlog | A backlog member without a current-model vector, not failed |
 
-The selector returns pending values first, by increasing value number globally,
-then failed Topic-work values whose retry is due, by increasing due time with
-value number breaking ties. A retry is due at or before the store clock's
-current time; before that it is not waiting work. Backlog members, failed
-members included, are excluded in both upgrade phases and processed by the
-[phase's separate selector](#the-topic-re-embed-phase). Values pending at
-upgrade start and newly added values remain eligible. Awaiting re-embedding
-values are excluded; the key-change tier between pending and failed work
-belongs to Epic 18 and is not implemented here. No recorded current model
-means no candidates.
+The ordinary selector takes these tiers in order:
+
+1. Pending values, by increasing value number globally.
+2. Awaiting re-embedding, by the effective Topic's latest key version, oldest
+   first, then by effective position (§23). Changing a Topic again gives it a
+   newer version and moves its awaiting work to the back of this tier.
+3. Failed Topic-work values whose retry is due, by increasing due time with
+   value number breaking ties.
+
+Key-change work ranks below pending values to protect new-value freshness,
+and above failed retries so a failing value never delays a working one. It is
+suspended only during `message_upgrade`; outside that phase it includes
+nonfailed current-model backlog members awaiting newer keys. Backlog-state
+members and failed backlog members never take ordinary Topic-work slots:
+the [phase's separate selector](#the-topic-re-embed-phase) processes them.
+Values pending at upgrade start and newly added values remain eligible. A retry
+is due at or before the store clock's current time; before that it is not
+waiting work. No recorded current model means no candidates.
 
 Each candidate carries its value number, owner, effective Topic, that Topic's
 key version and keys in written key order, and the exact value bytes. An
@@ -1576,7 +1601,10 @@ immediately without incrementing `charged_failures`. A charged failure
 increments that consecutive count; three enter failed. Below three, a
 nonfailed value retains its derived state and selection rank. Success clears
 the failed flag, both failure counters and the retry due time. Unavailability
-is not an attempt and has no store outcome.
+is not an attempt and has no store outcome. For a key-change re-embedding, the
+first two charged failures leave the value awaiting at its existing tier;
+only entry into failed moves it to the backoff ladder. Once failed, it counts
+only as failed, never awaiting, and its previous vector remains searchable.
 
 Every applied attempt records the write snapshot's phase number in
 `latest_attempt_phase`, which never decreases. The first success or entry
@@ -1989,10 +2017,12 @@ would find.
 **Background read-only checks** are one approved SR-8.1 exception covering
 only indexed ordinary-work selection, backlog selection and the phase-end
 check. Each traversal is scoped to **one owner**, outside any write
-transaction, with no write lock or owner lease. Each owner-qualified pass
-reads that owner's stored values at most once in value-number order; a phase
-check may stop at its first blocker. Its worst-case raw-entry count is that
-owner's stored rows: capped live values plus all rows not yet purged. The live
+transaction, with no write lock or owner lease. Each owner-qualified traversal
+inspects at most one entry per stored value; a phase check may stop at its first
+blocker. Backlog selection and phase checking use migration 017's value-number
+stream. Ordinary selection uses the disjoint ranges below; its bounded heap
+supplies order, so its traversal need not follow value-number order. Each
+traversal's worst-case raw-entry count is that owner's stored rows: capped live values plus all rows not yet purged. The live
 cap is not a fixed 25,000-row physical limit; deferred rows can add to it.
 Excluded rows count too, and no ranges or model/phase groups are reread.
 
@@ -2008,6 +2038,26 @@ cancellation stops the traversal. All user-facing
 caps and 150 ms batch spacing remain unchanged; search keeps its separate
 rule above.
 
+**Ordinary selection's indexed ranges.** Nonfailed values without a current-model
+vector use migration 018's owner/model index, in disjoint NULL, lower-model and
+higher-model ranges. Failed rows use the owner-prefixed partial failed index,
+whether or not their retry is due. Awaiting rows use 018's nonfailed stored-Topic,
+model and key-version range, below the effective Topic's current version;
+owner-qualified Topic lookups include outstanding merge sources. These ranges
+cannot overlap. Every inspected entry counts, including liveness exclusions;
+fully embedded current-key rows need not be visited. Selection and status use
+one awaiting predicate, and ordering compares effective merge placement in the
+heap. The awaiting SQL has no `ORDER BY`, avoiding both a competing position
+access path and an unbounded temporary sort.
+
+The two partial indexes are a narrow schema deviation from the original access
+path: adding an awaiting pass to a whole-owner stream would reread values, and
+migration 015's full Topic/model/key-version index includes failed old-key rows
+already read by the failed range. Excluding failures in the awaiting index and
+partitioning the remaining owner/model ranges preserves the existing one-entry
+bound without a new read-budget exception. Backlog and phase-check paths keep
+migration 017's index.
+
 **Why this exception exists.** An accepted-row `LIMIT 1` can require 1,002
 entry/liveness checks behind 1,001 removed values. A raw `LIMIT 1000` instead
 returns only the excluded prefix forever in a stateless selector. Due-failed
@@ -2017,7 +2067,7 @@ snapshot must distinguish 1,001 retained removed rows from 1,000 removed rows
 followed by a live blocker at entry 1,001: the identical 1,000-entry prefix
 cannot distinguish an end condition that holds from one that does not.
 A background snapshot does not block writers; multi-snapshot continuation adds complexity
-without a user-visible gain. The single owner-qualified pass preserves exact
+without a user-visible gain. The owner-qualified traversals preserve exact
 selection order and progress and a sound phase check, with bounded memory.
 
 **Read-only evidence.** Each owner's pass emits a
@@ -2138,14 +2188,18 @@ one atomic mixed commit, unaffected unrelated owners, held-owner waiting and
 cancellation, lease changes before cleanup and guard rechecks after cleanup.
 `testkit/topic_txlog_test.go` rejects invalid read-only records while retaining
 all write checks; `internal/store/schema_plan_test.go` pins the production
-selection/outcome, phase-check and phase-end SQL and migration 017's index. The
+selection/outcome, phase-check and phase-end SQL, migration 017's index and
+migration 018's disjoint ranges without temporary sorts or materialization. The
 [Topics test conventions](../guides/test-writing-guide.md#topics) describe
 fixtures, placement and the explicitly requested performance regression.
 
 `internal/worker/topic_embed_test.go` covers classification, bounded batches,
 ordered splitting, no truncation, outage probes and both clocks, conditional
 write races, gate completion and progress, wakeups, polling and lifecycle.
-Backlog cases cover current keys/model, input and byte limits, split-kind
+Key-change cases cover final-key coalescing, alias and merge races, retained
+old vectors, refusal and clock-driven retry, removal and deletion, upgrade
+suspension, phase priority and mixed-tier bounds. Backlog cases cover current
+keys/model, input and byte limits, split-kind
 preservation, priority withdrawal, actual failed outcomes and durable retries,
 restart and superseding starts. Worker-clock checks cover the independent
 10-second checker while processing is blocked or unavailable, guarded spaced
@@ -3547,8 +3601,26 @@ of at least one new key, an alias remove of at least one key, or a merge). A uni
 over live Topics' versions means each change takes a fresh value. A call that
 changes no key (every alias already a key, no named key a key of the Topic)
 changes neither the version nor the document, and checks no cap. The version is
-stored and changes with the keys; nothing in this design reads it yet beyond
-that.
+stored with the keys and used by awaiting selection, status and the
+[conditional outcome guards](#background-embedding-store-apis).
+
+### Key changes and re-embedding
+
+An alias add with a new key, an alias remove that removes a key, or a merge
+changes the effective Topic's key version. Every live value of that Topic
+(the into-Topic for a merge) is re-embedded in the background, never during the
+call. Values with current-model vectors at older versions are awaiting; they
+retain their previous semantic ranks until [atomic replacement](#background-embedding-store-apis),
+with no searchability gap.
+
+Successive changes before processing coalesce into one embedding per value
+from the final ordered keys. If keys change while an embedding is in flight,
+its stale outcome is discarded and selection takes the latest version again.
+The [three conditional outcome guards](#background-embedding-store-apis) prevent
+an older-keys vector landing after a newer one, and prevent a removed value or
+deleted Topic from reappearing. Calls that change no key create no such work.
+Upgrade suspension and the two incoming-vector cases are in
+[The derived backlog](#the-derived-backlog).
 
 ### The alias-add bound
 

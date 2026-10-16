@@ -926,13 +926,18 @@ figure.
   so it never fires.
 - **Background read-only checks share one narrow exception.** It covers
   indexed ordinary-work and backlog selection and the phase-end check only.
-  Review the owner-qualified single-pass traversal and its numeric read-only record
+  Review the owner-qualified traversals and their numeric read-only records
   against [topics.md §14](topics.md#owner-scoped-background-read-only-checks).
   It relaxes no write limit or user-facing read bound and permits no
   unqualified cross-owner value scan. Each owner reads at most its stored
   rows, including exclusions, with bounded retained memory and no write lock
   or owner lease. `runTopicTx` rejects both read-only kinds;
-  every write-record checker remains strict.
+  every write-record checker remains strict. Ordinary selection uses disjoint
+  noncurrent-model, failed and narrow nonfailed awaiting ranges; verify that
+  exclusions count once and effective key version and merge placement determine
+  heap order. Migration 018 supplies the partial indexes; backlog and phase
+  checks retain migration 017's stream. Flag an overlapping whole-owner pass
+  or an unbounded awaiting sort; the rationale is in the linked design.
 - **Every Topic test proves the budget from the transaction record.** The
   record (`TopicTxStats`) lists each statement with its table class and rows,
   and the per-test hook in `testkit/topic_txlog.go` fails the test on a

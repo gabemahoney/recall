@@ -3222,6 +3222,8 @@ func TestSchema015_FreshMigrate(t *testing.T) {
 		got := cs015ActualIndexes(t, db)
 		wantIndexes := maps.Clone(cs015Indexes)
 		wantIndexes["topic_values_by_owner_number"] = cs015Index{cs015Values, false, []string{"owner_id", "value_number"}, "failed IN (0, 1)"}
+		wantIndexes["topic_values_nonfailed_by_owner_model"] = cs015Index{cs015Values, false, []string{"owner_id", "vector_model", "value_number"}, "failed = 0"}
+		wantIndexes["topic_values_nonfailed_by_topic_model"] = cs015Index{cs015Values, false, []string{"topic_id", "vector_model", "vector_key_version", "position"}, "failed = 0"}
 		for name, want := range wantIndexes {
 			if g, ok := got[name]; !ok {
 				t.Errorf("index %s missing", name)
@@ -3231,7 +3233,7 @@ func TestSchema015_FreshMigrate(t *testing.T) {
 		}
 		for name, g := range got {
 			if _, ok := wantIndexes[name]; !ok {
-				t.Errorf("index %s (%+v) is not one 015's header lists", name, g)
+				t.Errorf("index %s (%+v) is not in the current migration inventory", name, g)
 			}
 		}
 		// Clean-up deletes Topic and stage records, so each reference
@@ -3957,7 +3959,7 @@ func TestSchema016_FreshMigrate(t *testing.T) {
 		}
 	}
 	sort.Strings(added)
-	if want := []string{"index sqlite_autoindex_topic_query_log_1", "index topic_values_by_owner_number", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
+	if want := []string{"index sqlite_autoindex_topic_query_log_1", "index topic_values_by_owner_number", "index topic_values_nonfailed_by_owner_model", "index topic_values_nonfailed_by_topic_model", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
 		t.Errorf("schema objects 016 added %v, want exactly %v", added, want)
 	}
 
@@ -4077,6 +4079,8 @@ func TestSchema017_OwnerSelectionForwardAndIdempotent(t *testing.T) {
 	s := openStoreBAt(t, dir)
 	after := csTakeSnapshot(t, s.DB(), cs015Tables)
 	delete(after.master, "index topic_values_by_owner_number")
+	delete(after.master, "index topic_values_nonfailed_by_owner_model")
+	delete(after.master, "index topic_values_nonfailed_by_topic_model")
 	csAssertPreserved(t, before, after)
 	got := cs015ActualIndexes(t, s.DB())["topic_values_by_owner_number"]
 	want := cs015Index{cs015Values, false, []string{"owner_id", "value_number"}, "failed IN (0, 1)"}
@@ -4090,5 +4094,41 @@ func TestSchema017_OwnerSelectionForwardAndIdempotent(t *testing.T) {
 	if _, err = s.DB().Exec(string(blob)); err != nil {
 		t.Fatal(err)
 	}
+	csIntegrityOK(t, s.DB())
+}
+
+// 018 adds disjoint nonfailed ranges without changing data or older indexes.
+func TestSchema018_KeyChangeSelectionForwardAndIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	db := rawOpenMigratedTo(t, dir, 17)
+	cs015Seed(t, db)
+	before := csTakeSnapshot(t, db, cs015Tables)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := openStoreBAt(t, dir)
+	after := csTakeSnapshot(t, s.DB(), cs015Tables)
+	for _, name := range []string{"topic_values_nonfailed_by_owner_model", "topic_values_nonfailed_by_topic_model"} {
+		delete(after.master, "index "+name)
+	}
+	csAssertPreserved(t, before, after)
+	indexes := cs015ActualIndexes(t, s.DB())
+	for name, want := range map[string]cs015Index{
+		"topic_values_nonfailed_by_owner_model": {cs015Values, false, []string{"owner_id", "vector_model", "value_number"}, "failed = 0"},
+		"topic_values_nonfailed_by_topic_model": {cs015Values, false, []string{"topic_id", "vector_model", "vector_key_version", "position"}, "failed = 0"},
+	} {
+		if !reflect.DeepEqual(indexes[name], want) {
+			t.Fatalf("018 %s=%+v want %+v", name, indexes[name], want)
+		}
+	}
+	baseline := csTakeSnapshot(t, s.DB(), cs015Tables)
+	blob, err := fs.ReadFile(migrationsFS, "migrations/018_topic_keychange_selection.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(string(blob)); err != nil {
+		t.Fatal(err)
+	}
+	csAssertPreserved(t, baseline, csTakeSnapshot(t, s.DB(), cs015Tables))
 	csIntegrityOK(t, s.DB())
 }

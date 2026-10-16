@@ -120,8 +120,6 @@ package testkit
 // text (REQ-0).
 
 import (
-	"strings"
-
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 )
@@ -657,12 +655,6 @@ func TopicIsolationBotADrainedScript() []TopicIsolationStep {
 			v := *steps[i].WantTopicsStatus
 			v.NotYetSearchable = 0
 			v.AwaitingReembed = 0
-			if strings.Contains(steps[i].Name, "alias") {
-				v.AwaitingReembed = 1
-			}
-			if steps[i].Op == TopicIsolationStatusOwner && strings.Contains(steps[i].Name, "merged") {
-				v.AwaitingReembed = v.ValuesUsed
-			}
 			steps[i].WantTopicsStatus = &v
 		}
 		if steps[i].Op == TopicIsolationSearchChain && steps[i].Mode == "" {

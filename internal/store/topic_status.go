@@ -84,6 +84,8 @@ package store
 // sparse non-live and failed sets. The awaiting count is small by nature (the
 // values of Topics whose keys changed since their vectors were made) and
 // applies the rule row by row.
+// Worker key-change selection uses the same awaiting predicate and indexed
+// range below, including current-model backlog members and excluding failures.
 // Phase progress uses the same covering model/first-outcome index, correcting
 // the union of sparse non-live candidates and failed rows exactly once.
 // Its awaiting correction uses topicValueBacklogStateSQL, the same predicate
@@ -255,23 +257,32 @@ const (
 // owner form adds an owner term on the Topic (arg ?) and starts at the
 // owner's Topics; the admin form has none and starts at
 // topics_live_by_key_version (direct) or topics_by_merged_into (merged).
-const (
+var (
 	topicAwaitingDirectFromSQL = `SELECT count(*) FROM topics tp
 		CROSS JOIN topic_values v ON v.topic_id = tp.topic_id WHERE ` + topicLiveSQL
-	topicAwaitingDirectTailSQL = ` AND v.vector_model = ` + topicCurrentModelSQL + `
-		AND v.vector_key_version < tp.key_version AND v.failed = 0 AND ` + topicValueLiveSQL
+	topicAwaitingDirectTailSQL = ` AND ` + topicValueAwaitingSQL(`tp.key_version`)
 
 	topicAwaitingMergedFromSQL = `SELECT count(*) FROM topics t
 		CROSS JOIN topics tp ON tp.merged_into = t.topic_id
 		CROSS JOIN topic_values v ON v.topic_id = tp.topic_id WHERE t.` + topicLiveCond
-	topicAwaitingMergedTailSQL = ` AND tp.state = 'merged' AND v.vector_model = ` + topicCurrentModelSQL + `
-		AND v.vector_key_version < t.key_version AND v.failed = 0 AND ` + topicValueLiveSQL
+	topicAwaitingMergedTailSQL = ` AND tp.state = 'merged' AND ` + topicValueAwaitingSQL(`t.key_version`)
 
 	topicAwaitingOwnerSQL = `(` + topicAwaitingDirectFromSQL + ` AND tp.owner_id = ?` + topicAwaitingDirectTailSQL + `)
 		+ (` + topicAwaitingMergedFromSQL + ` AND t.owner_id = ?` + topicAwaitingMergedTailSQL + `)`
 	topicAwaitingAdminSQL = `(` + topicAwaitingDirectFromSQL + topicAwaitingDirectTailSQL + `)
 		+ (` + topicAwaitingMergedFromSQL + topicAwaitingMergedTailSQL + `)`
 )
+
+// The version expression is the effective Topic's column under the caller's
+// fixed SQL alias. The range is separate so selection can count every indexed
+// entry inspected before applying the shared liveness predicate.
+func topicValueAwaitingRangeSQL(version string) string {
+	return `v.vector_model = ` + topicCurrentModelSQL + ` AND v.vector_key_version < ` + version
+}
+
+func topicValueAwaitingSQL(version string) string {
+	return `(` + topicValueAwaitingRangeSQL(version) + ` AND v.failed = 0 AND ` + topicValueLiveSQL + `)`
+}
 
 // topicOwnerRowsSQL counts one owner's value rows through its Topics, in
 // every Topic state (arg ?), by the Topics' owner index and the value
@@ -283,7 +294,7 @@ const topicOwnerRowsSQL = `SELECT count(*) FROM topics t
 // figures (arg ?: the owner number; columns in that order). Not yet
 // searchable is the owner's value rows, less those with a current-model
 // vector, less the non-live values among the rest.
-const topicOwnerStatusSQL = `
+var topicOwnerStatusSQL = `
 	WITH nl(nocur) AS (
 		SELECT count(*) FROM (` + topicNonLiveCandidatesOwnerSQL + `) c
 		CROSS JOIN topic_values v ON v.value_number = c.value_number
@@ -307,7 +318,7 @@ const topicOwnerStatusSQL = `
 // The explicit model ranges keep the wide backlog count covering-index-only.
 // A non-steady phase always has a current model (migration 015's CHECK), so
 // the ranges cover every missing-current-vector case with backlog members.
-const topicAdminStatusSQL = `
+var topicAdminStatusSQL = `
 	WITH nl(pending, failed, backlog) AS (
 		SELECT count(CASE WHEN ` + topicValuePendingVectorSQL + ` THEN 1 END),
 		       count(CASE WHEN ` + topicValueFailedSQL + ` THEN 1 END),

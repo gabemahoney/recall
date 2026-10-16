@@ -2977,19 +2977,17 @@ during the add. They become searchable by meaning without caller action.
 Values added while no serve runs, or while its embedder is down, wait as
 pending and catch up once serve and the embedder are available.
 
-New and pending values come first. Retries of failed values come last and
-only after their backoff has elapsed. Each Topic-side batch holds at most
-32 inputs. While message work waits, at most one Topic-side batch runs
-between message batches; either side runs alone when the other has no work.
+Ordinary Topic work runs in this order:
+
+1. New and pending values.
+2. Re-embedding after key changes.
+3. Retries of failed values whose backoff has elapsed.
+
+The [Topic re-embed backlog](upgrade-and-availability.md#during-the-topic-re-embed-phase)
+ranks below all of this work. Each Topic-side batch holds at most 32 inputs.
+While message work waits, at most one Topic-side batch runs between message batches; either side runs alone when the other has no work.
 The gate record verifies that a message batch never waits behind more than
 one Topic-side batch. Embedding a Topic search's query is outside this rule.
-
-With a healthy embedder, the declared freshness targets for a new value are
-60 seconds while no message work waits throughout that window and 120 seconds
-otherwise. They apply to values of at most 1 KiB of English text, key size at
-most 768 bytes and at most 1,000 values in the freshness backlog. These are
-SRD targets, not measured results. Watch `pending` drain and check `failed` through the
-existing [admin status check](#admin-status-check).
 
 After a model upgrade completes, values that had a vector or were failed
 when the upgrade began are re-embedded with the new model in the Topic
@@ -3016,6 +3014,35 @@ Serve logs numeric worker events as
 `selection_failed`, `write_failed`, `phase_ended`, `phase_superseded` and
 `phase_check_failed`. These lines never contain key, alias
 or value text, or backend error text.
+
+With a healthy embedder, the declared freshness targets for a new value are
+60 seconds while no message work waits throughout that window and 120 seconds
+otherwise. They apply to values of at most 1 KiB of English text, key size at
+most 768 bytes and at most 1,000 values in the freshness backlog. The target
+also applies during a message backfill of at least 50,000 pending items, a model
+upgrade or a Topic re-embed phase, and with 20,000 values awaiting re-embedding
+after key changes. These are
+declared targets; release measurements against the real embedder remain
+pending. Watch `pending` drain and check `failed` through the existing
+[admin status check](#admin-status-check).
+
+Adding or removing an alias re-embeds every value of that Topic; a merge
+re-embeds every value of the merged Topic. Successive changes before processing
+coalesce into one embedding per value, and a call that changes no key causes
+none. Key-change re-embedding waits until the message upgrade completes.
+
+#### Key-change freshness target
+
+The target is for every nonfailed value to match semantically on the changed
+keys, or later keys, within 60 seconds of the call returning if no message work
+waits throughout that window, and within 120 seconds otherwise. It applies with
+a healthy embedder, no model upgrade or Topic re-embed phase running, at most
+250 new or pending values, and at most 500 values awaiting re-embedding including
+this change. Values must be at most 1 KiB of English text, in Topics with key
+size at most 768 bytes. This is a declared target awaiting release measurement.
+Meanwhile values stay searchable on their previous keys. Watch admin status's
+`awaiting re-embedding` drain to 0 using the existing
+[admin status check](#admin-status-check).
 
 ### Topic vector storage
 

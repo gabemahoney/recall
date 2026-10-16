@@ -269,7 +269,9 @@ meaningful. Coverage comes from cases, not test count.
       wait on status, the gate record or
       `WaitTopicEmbeddingCounts`/`WaitTopicEmbedded` and
       assert drained outcomes. The drain wait covers pending and failed,
-      while `WaitTopicReembedded` uses exact public phase counts as described
+      while key-change completion uses `WaitTopicAwaitingDrained` for the intended
+      caller's public `awaiting_reembed`, and `WaitTopicReembedded` uses exact
+      public phase counts as described
       in the [Topics guide](test-writing-guide.md#topics). Check whole served
       phase coverage and its single top-level failed-retry backoff exception
       there; phase status partitions belong in store tests, audience and
@@ -277,7 +279,13 @@ meaningful. Coverage comes from cases, not test count.
       delays use the worker clock in process. No worker-pause
       seam; hold pending with CLI before serve, fake TEI outage or the fake's
       existing pause seam (`NewTopicEmbedPause` owns its files and release),
-      and show failure through the refusal marker. Message-separation checks
+      and show failure through the refusal marker. Check the
+      [key-change fixture and score-twin catalogue](test-writing-guide.md#topics):
+      successive aliases, the refusal-marked alias and derived multi-batch
+      population are shared, final-key scores match a fresh admin-created
+      owner through both search surfaces with the deterministic fake, and
+      failed re-embedding retry success is proved on in-process clocks. No
+      fixed sleep replaces an awaiting drain. Message-separation checks
       wait for worker vectors; isolation waits before each semantic/hybrid read.
       Phase unit tests use `TopicEmbed.Round`/`Check` and fake clocks, never a
       real 10-second wait. Distinguish checker, poll and backoff sleepers and

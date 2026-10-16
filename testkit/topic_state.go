@@ -556,6 +556,30 @@ func WaitTopicEmbedded(tb testing.TB, stateDir string) {
 	WaitTopicEmbeddingCounts(tb, stateDir, "Topic values embedded", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == 0 })
 }
 
+// WaitTopicAwaitingDrained observes only the caller's public status block.
+// Owners need no admin secret and never wait for another owner's backlog.
+func WaitTopicAwaitingDrained(tb testing.TB, h *ServeHarness, caller SurfaceCaller) {
+	tb.Helper()
+	WaitTopicCondition(tb, "caller's Topic key changes re-embedded", func() (bool, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+		defer cancel()
+		s, err := RunMCPStatusCaller(ctx, h, caller)
+		if err != nil {
+			return false, err.Error()
+		}
+		if s.Topics == nil {
+			return false, "Topic status block absent"
+		}
+		if s.Topics.Owner != nil {
+			return s.Topics.Owner.AwaitingReembed == 0, fmt.Sprintf("owner awaiting=%d", s.Topics.Owner.AwaitingReembed)
+		}
+		if s.Topics.Admin != nil {
+			return s.Topics.Admin.AwaitingReembed == 0, fmt.Sprintf("admin awaiting=%d", s.Topics.Admin.AwaitingReembed)
+		}
+		return false, "Topic status audience absent"
+	})
+}
+
 // WaitTopicReembedded waits for exact current-phase progress from the public
 // admin status read. It includes key-change work and failures; it never derives
 // backlog membership from SQL or treats a missing phase as an empty backlog.

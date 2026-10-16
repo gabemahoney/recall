@@ -1178,14 +1178,24 @@ func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
 		want      topicPlanWant
 	}{
 		{"owner enumeration", selectTopicEmbedOwnerSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
-		{"one indexed owner stream", selectTopicEmbedValuesSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"disjoint noncurrent and failed owner ranges", selectTopicEmbedValuesSQL, topicPlanWant{uses: []string{"topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model=?)", "topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model<?)", "topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model>?)", "topic_values_failed_by_owner (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"narrow nonfailed awaiting range", selectTopicEmbedAwaitingSQL, topicPlanWant{uses: []string{"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)", "sqlite_autoindex_topics_1 (owner_id=?)"}, ordered: true}},
 		{"backlog owner stream", selectTopicEmbedBacklogSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
 		{"phase check owner stream", checkTopicReembedOwnerSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
 		{"guarded phase end", endTopicReembedPhaseSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 		{"guarded outcome", readTopicEmbedOutcomeSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 		{"mixed set update", writeTopicEmbedOutcomesSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	} {
-		t.Run(tc.name, func(t *testing.T) { assertTopicPlan(t, db, tc.name, tc.sql, tc.want) })
+		t.Run(tc.name, func(t *testing.T) {
+			assertTopicPlan(t, db, tc.name, tc.sql, tc.want)
+			if tc.sql == selectTopicEmbedValuesSQL || tc.sql == selectTopicEmbedAwaitingSQL {
+				for _, line := range topicPlan(t, db, tc.sql) {
+					if strings.HasPrefix(line, "MATERIALIZE ") {
+						t.Fatalf("unbounded selection materialization: %s", line)
+					}
+				}
+			}
+		})
 	}
 }
 
