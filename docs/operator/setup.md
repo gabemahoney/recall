@@ -1228,6 +1228,9 @@ operation while the process is stopped.
 Topics cannot be rebuilt from any source, so a backup of the state directory
 is their only protection.
 Back up only by copying the stopped state directory, SQLite's backup API or `VACUUM INTO`; never by an SQL dump and restore.
+An SQL dump and restore can renumber the internal rows by which the vector
+index locates its data. Once clean-up has deleted chunks and left gaps,
+that breaks the restored Topic vectors.
 A message re-ingest, a connector cycle and a model upgrade preserve stored
 Topic keys and values.
 
@@ -3016,8 +3019,8 @@ or value text, or backend error text.
 
 ### Topic vector storage
 
-Topic vector storage roughly doubles for a time during a model upgrade,
-until the background deletion pass after the Topic re-embed phase has run.
+See [Topic disk footprint](#topic-disk-footprint) for steady use, churn and
+the temporary increase during a model upgrade.
 
 ### Example file
 
@@ -3098,6 +3101,24 @@ The new caps (or, after a deletion, the defaults) take effect at that start.
 A `recall topic` command reads the file afresh on each call, so it shows an
 edit, or a deletion, on its next invocation without a restart.
 
+### Topic disk footprint
+
+At the default caps, each owner uses about 98 MiB of vectors (25,000 values
+with 1,024 four-byte numbers each), up to 25 MiB of text plus the full-text
+index, and roughly 150 to 250 MiB overall; 7 owners use about 1 to 1.7 GiB.
+These figures assume at most 768 bytes of keys per Topic. Larger key sets
+add index space roughly in proportion to key size times value count, up to
+roughly 200 MB per owner at the extreme 7,935-byte key size, which requires
+very short values. After churn and once clean-up has run, vectors take at
+most about 1.5 times their size plus 4 MiB: about 150 MiB of vectors and
+about 215 MiB overall per owner at the caps, or about 1.5 GiB for 7 owners,
+plus 4 MiB per owner for each earlier model. Vector storage roughly doubles
+for a time during a model upgrade, until the background deletion pass after
+the Topic re-embed phase has run. Removing values or deleting Topics does
+not shrink the database file: freed pages go to SQLite's freelist and later
+writes reuse them, so the file stays at its high-water mark; returning that
+space to the filesystem requires VACUUM.
+
 ### How Topic writes are bounded
 
 Topic writes never hold up message search, and the bounds need no setting:
@@ -3133,11 +3154,12 @@ says, and so does a staged alias add, as
 out of every result at once, and a merge collapses duplicate values and removes
 the from-Topic at once. Abandoned staged values are never visible. A remove
 within the inline limits deletes its rows at once; rows left by larger removes,
-deletes, merges and abandoned stages are reclaimed by background clean-up in
-`recall serve`, in small spaced batches. Clean-up pauses while a
+deletes, merges and abandoned stages, and the space of replaced vectors
+(including re-embedding after key changes and upgrades), are reclaimed by
+background clean-up in `recall serve`, in small spaced batches. Clean-up pauses while a
 message upgrade runs and continues when it completes. It never changes a result
-or a usage figure. Freed pages go to SQLite's free list and later writes reuse
-them; the database file does not shrink unless it is vacuumed. A deployment that
+or a usage figure. See [Topic disk footprint](#topic-disk-footprint) for
+freelist reuse and VACUUM. A deployment that
 only runs the one-shot `recall` commands, with no `recall serve`, never reclaims
 these rows.
 
@@ -3690,6 +3712,7 @@ file.
 | CUDA runtime | about 1 GB, only if step 3 fetched it |
 | CUDA chunker | about 0.2 GB, only if step 5 installed it |
 | Database | about 0.5 GB at 50,000 messages |
+| Topics | additional space per owner; see [Topic disk footprint](#topic-disk-footprint) |
 | Logs | at most 0.1 GB |
 
 The CUDA runtime's archives (about 1 GB) exist only during step 3, beside the
@@ -4736,7 +4759,7 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add`, `recall topic remove`, `recall topic alias-add` and `recall topic merge` run | File path; empty counts as unset | A staged Topic write that has finished its staging (an alias add has none) holds before it publishes, with its lease still renewed, until a file exists at this path, the call ends or the lease is lost, so a test can observe a written, unpublished stage. The write polls for the file every 50 ms and reads the variable at each call, in the process that runs the write. Unset, a staged write publishes at once. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
-| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics, merges and abandoned stages runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics, merges and abandoned stages, including vector chunk deletions and compaction batches, runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
 
 The fake tier is described in
 [Embedder tier selection](#embedder-tier-selection); the full rules for the

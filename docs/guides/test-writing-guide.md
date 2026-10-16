@@ -1630,14 +1630,23 @@ repeat them.
   in the doc comment of `internal/core/topics_staged.go`.
 - **Clean-up tests read, wait and hold through `testkit/topic_state.go`; they
   never sleep.** `TopicCleanupOutstanding` reports whether any owner has
-  clean-up outstanding, and the first kind, over a state directory (the
-  loop's own discovery, across owners), including deferred merge moves,
-  abandoned merge stages' collapse marks and empty merged-away records.
+  row work or vector-space clean-up outstanding, and the first kind, over a
+  state directory. Row discovery comes first, including deferred merge moves,
+  abandoned merge stages' collapse marks and empty merged-away records;
+  vector work includes empty older chunks and over-threshold partitions,
+  with chunk deletion before compaction.
   `TopicCleanupOutstandingForOwner(tb, stateDir, owner)` scopes the same
   read-only discovery to one owner without creating a missing owner.
   `WaitTopicCleanupDone` and `WaitTopicCleanupDoneForOwner(tb, stateDir, owner)`
-  poll their respective reads under `TopicPauseWaitDeadline`; both name the
-  kind still outstanding on the deadline. `CheckTopicConsistency` is the
+  poll the combined reads under `TopicPauseWaitDeadline`; timeout diagnostics
+  distinguish row work from vector space and name the fixed kind. Vector
+  diagnostics give only numeric partition position, chunks, slots, valid
+  vectors and empty-older counts, never owner, model, key or value text.
+  `TopicRowCleanupOutstanding` and `TopicRowCleanupOutstandingForOwner`
+  retain row-only discovery when that is the assertion's scope. Neither the
+  combined verdict nor the row-only read is the KNN awaiting-purge condition,
+  which concerns no-longer-live values that still have vectors.
+  `CheckTopicConsistency` is the
   consistency read: it fails unless
   each owner's usage equals the totals recomputed from its live values and
   keys, no row lacks its Topic record and no clean-up is outstanding; call it
@@ -1660,9 +1669,11 @@ repeat them.
   each named empty model must retain exactly one chunk and no valid vectors.
   Poll observable state under a deadline with `WaitTopicCondition`, never
   sleep for a fixed time. Store tests drive the discovery and batch APIs
-  directly with the fake clock and sleep seam; vector-space work has its own
-  outstanding read, separate from `TopicCleanupOutstanding` and
-  `WaitTopicCleanupDone`.
+  directly with the fake clock and sleep seam. The combined
+  `TopicCleanupOutstanding` reads and `WaitTopicCleanupDone` waits include
+  this vector-space verdict; loop tests must let the real worker drain both
+  classes. Use the worker clock and `TopicCleanupVectorPollInterval` for idle
+  discovery, accounting for the default 2-second poll and the 10-second maximum.
 - **Vector-space populations come from `testkit/topics_fixture.go`.** Use
   `TopicVectorSpaceJustOverChunk` and `TopicVectorSpaceSeveralChunks` for the
   partition sizes, `TopicVectorSpaceRemovalStride` and

@@ -1062,8 +1062,8 @@ derived key (`DELETE FROM topic_vectors WHERE vector_key = ?`). Flag any
 vector delete by a key set (`IN (...)`) or a partition filter, because vec0
 v0.1.6 answers those with a scan of the whole table whatever the set's size.
 The point delete carries no owner predicate; its keys come from owner-scoped
-value reads or the vector passes' sanctioned bounded cross-owner primary-key
-ranges, so do not flag its absence.
+value reads, the vector passes' sanctioned bounded cross-owner primary-key
+ranges or compaction's checked slot mappings, so do not flag its absence.
 
 Embedding replacement uses the same prepared point delete, even for a vector
 not recorded on its value row, followed by an insert under that derived key.
@@ -1105,6 +1105,21 @@ its key's deletion. Review its exact scope and rationale in
 relaxes no numeric limit or statement rule.
 A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
 catches a form that loses its index or point plan.
+
+### vec0 vector space
+
+vec0 v0.1.6 frees no chunk and reuses invalid slots only in a partition's
+newest chunk. Topic clean-up deletes all-invalid older chunks and compacts
+sparse partitions. The only direct shadow-table writes outside vec0's own
+statements are a chunk deletion's two row deletes by chunk id; those two rows
+count toward the row budget. Every moved vector uses vec0's point delete
+and insert with exact bytes, and each compaction batch moves at most 64
+vectors under its independent ceiling, retaining the ordinary vector cap.
+Never delete a partition's newest chunk or write the message `embeddings`
+table's shadow tables. Before changing sqlite-vec, rework the vector-space
+code and pass the v0.1.6 layout pins in `internal/store/vec_test.go` on the
+shipped WASM runtime; failures name the dependency and required rework.
+The design and backup invariants are in [topics.md, Vector space](topics.md#vector-space).
 
 ---
 

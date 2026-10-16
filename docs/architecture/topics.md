@@ -32,8 +32,9 @@ The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
 `topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_knn.go`, `topic_awaiting.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
-`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`, `topic_embedwork.go`), `internal/worker`
-(`topic_cleanup.go`, `topic_model.go`, `topic_embed.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
+`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`, `topic_embedwork.go`,
+`topic_passes.go`, `topic_vecspace.go`), `internal/worker`
+(`topic_cleanup.go`, `topic_model.go`, `topic_embed.go`, `topic_passes.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
 `internal/topickey`,
 `internal/config` (`topicsconfig.go`), the CLI
 binding `cmd/recall/topic.go`, the MCP binding `internal/mcp/topics.go`
@@ -1121,8 +1122,9 @@ owner-qualified value passes in one snapshot (§14), never an unqualified cross-
 index. The embedding-state record, batch-spacing record and key-version counter
 are service-wide bookkeeping shared across owners. KNN binds the resolved
 owner identity as its vector partition. Vector point deletes derive their
-keys from owner-scoped value reads (§19), or the vector passes' sanctioned
-cross-owner ranges below.
+keys from owner-scoped value reads (§19), the vector passes' sanctioned
+cross-owner ranges below, or compaction's transaction-local slot mappings
+([Vector space](#vector-space)).
 
 **Two lexical indexes per owner.** bm25 statistics are table-wide, so each
 owner has its own value index and its own key index, both FTS5 tables with the
@@ -1152,8 +1154,8 @@ its provenance, maintenance constraints and rebuild procedure live in
 
 **Who touches the tables.** Only the Topic operations, status's Topic
 figures (§18), serve's Topic model reconciliation and its clean-up and
-expired-lease sweep (§20), and the Topic embed worker's selection, outcomes
-and phase-end store APIs below do. Edit and delete
+expired-lease sweep (§20), the Topic vector passes, and the Topic embed
+worker's selection, outcomes and phase-end store APIs below do. Edit and delete
 propagation, connector cycles and orphan clean-up never read or write a Topic
 table, and the chunk and summary workers never read one. The model upgrade
 engine's sole exception is the flip's conditional embedding-state write below.
@@ -1730,7 +1732,10 @@ silently dropped result. Internal value numbers, owner numbers and row IDs do
 not leave the store.
 
 Every KNN statement reads every chunk of its partition, so depth paging repeats
-that scan. Design measurements on recall's linked runtime give about 44 ms p95
+that scan. [Vector-space clean-up](#vector-space) bounds the retained chunks;
+its outstanding-work verdict is separate from the awaiting-purge count and
+never selects the KNN form. Design measurements on recall's linked runtime
+give about 44 ms p95
 for partition-only k = 100, about 212 ms for a 25,000-key IN-set, and about
 327 ms at k = 4,096, within the 1 s target. These are design measurements,
 not a latency guarantee for an arbitrary number of deep-read statements.
@@ -1867,7 +1872,9 @@ because a value costs two budgeted rows; more is staged (§9).
 **Vectors.** Vector rows are deleted only by primary key, so a transaction
 removes at most 250 vectors that exist, and a visible commit at most 64 (the
 inline vector limit, §19) because it does the rest of its write in the same
-transaction. A single add never writes a vector.
+transaction. Compaction has an independent ceiling of 64 moved vectors per
+batch. A chunk deletion's two shadow rows count as vector-table rows toward
+the row budget. A single add never writes a vector.
 
 **The wrapper.** Topic writes use the transaction wrapper, except the flip's
 singleton write described below. Each wrapped statement declares its table
@@ -1894,6 +1901,15 @@ end it wrote into the batch-spacing record. Every field is a number, a time, a
 boolean or a member of a closed enumeration, so no key, value, owner or cursor text can leak
 through it. Tests prove the row budget, the vector cap, the lock hold and the
 spacing from the record, never from counts they compute themselves.
+
+The `chunk_deletion` record carries each deleted chunk's id, valid-slot count
+and the partition's newest chunk id. Tests require exactly one chunk for a
+deletion that changes data, zero valid slots and a source other than the
+newest. The `compaction_batch` record carries the actual source chunk id and
+the partition's pre-batch slots and valid-vector count; tests require the
+strict compaction threshold and at most 64 point-deleted vectors, retaining
+the ordinary row-budget, vector-cap and spacing checks. The shared checks and
+helper names are in the [Topics test conventions](../guides/test-writing-guide.md#topics).
 
 The kinds are a closed set. A batch kind is spaced (§15); a visible commit makes
 a write's effect visible to callers; a publish is both. The two background
@@ -2055,12 +2071,15 @@ only. If another batch wrote a newer end meanwhile, the rules apply afresh.
 **The batch kinds.** The closed set of transaction kinds, and which of them are
 batches, is in `internal/store/topic_txrecord.go` (`TopicTxKind.IsBatch`). The
 staged writes' lease, renewal, staging and publish transactions are batches,
-as are the two serve's background work uses
-(§20): the clean-up batch and the expired-lease sweep's one transaction per owner.
+as are serve's row clean-up (`cleanup_batch`), chunk deletion
+(`chunk_deletion`), compaction (`compaction_batch`) and the expired-lease
+sweep's one transaction per owner (§20).
 A merge completes earlier physical moves with the `merge_completion` batch kind
 (§23), under the same spacing rule. `WriteTopicEmbedOutcomes` uses the
 `worker_write` batch kind (§10), with the same spacing. The guarded state-only
 phase end uses the `phase_end` batch kind, also spaced (§10).
+The vector passes' `vector_deletion_pass_batch` and `stale_pass_batch` kinds
+use the same spacing ([Vector-pass store APIs](#vector-pass-store-apis)).
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
 lease releases, embedding-state reconciliations, seeding and background
@@ -2071,6 +2090,19 @@ run unspaced. Every time comes from the store's clock and every wait goes throug
 its sleep seam, which a test replaces beside the clock.
 
 ## 16. How it is verified
+
+`internal/store/topics_test.go` covers vector-space batches through churn,
+removals, emptied owners and models, stale discovery, concurrent replacements,
+rollback, message-shadow isolation and free-page reuse. Exact vector bytes,
+KNN results and consistency are checked after each batch; the independent
+raw layout and copy pins are in `internal/store/vec_test.go`
+([Vector space](#vector-space)). `internal/worker/topic_cleanup_test.go`
+covers mixed row/vector completion and fairness, both holds while the sweep
+progresses, idle discovery on the worker clock, a new worker resuming
+compaction and one write-lock timeout with fixed logging and retry. Runtime
+and served hold observations include both vector-space batch kinds. The
+combined read-only clean-up waits and shared transaction checks are described
+in the [Topics test conventions](../guides/test-writing-guide.md#topics).
 
 `internal/store/topic_passes_test.go` covers both store passes, phase guards,
 end writes, bounded records, rollback, current-vector protection and read-only
@@ -3028,9 +3060,11 @@ deleted.
 
 Clean-up is the physical work that never changes what a caller sees: it
 reclaims the rows and records the visible commits and the abandoned stages leave
-behind (§19, Inline or deferred; §9). It runs in `recall serve` only, in the one
+behind (§19, Inline or deferred; §9), and the space of replaced vectors. It
+runs in `recall serve` only, in the one
 Topic worker (`internal/worker/topic_cleanup.go`) whose other job is the
-expired-lease sweep. The batches are in `internal/store/topic_purge.go` and the
+expired-lease sweep. Row batches are in `internal/store/topic_purge.go`,
+vector-space batches in `internal/store/topic_vecspace.go` and the
 sweep in `internal/store/topic_lease.go`; each file's header states its part at
 code level.
 
@@ -3039,8 +3073,8 @@ Physical deletions use the shared
 
 ### The kinds
 
-Discovery reports the first kind with work, in this order, so each kind makes
-the next possible:
+Row discovery reports the first kind with work, in this order, so each kind
+makes the next possible:
 
 1. **Complete moves** (`complete_moves`) re-stores eligible live values at their
    reserved positions and purges final non-live rows through the shared
@@ -3075,12 +3109,15 @@ Never touched: a staging stage or any value carrying its stage reference or
 mark, including a live value. A lease reference protects its stage and the
 values referring to that stage even if the stage is anomalously finished;
 clean-up leaves them for the holder or expired-lease sweep to resolve. Owner
-records and their indexes and vector space are also untouched.
+records and their indexes are also untouched. Vector-space discovery separately
+finds **chunk deletions** (`chunk_deletion`) before **compaction batches**
+(`compaction_batch`), as [Vector space](#vector-space) describes. The loop
+alternates row and vector-space attempts when both have work.
 
 ### Batches
 
-Discovery is one read snapshot across owners, outside any write transaction. It
-finds the first kind with work and one owner it is outstanding for.
+Row discovery is one read snapshot across owners, outside any write
+transaction. It finds the first kind with work and one owner it is outstanding for.
 `FindTopicCleanupForOwner` shares this discovery restricted to one owner,
 resolved by the owner index in the same read-only snapshot; a missing owner is
 never created. For moves, purge, mark clearing and stage-reference clearing,
@@ -3125,8 +3162,107 @@ qualified statement exception in [§19](#the-purge-primitive).
   the protection above inside the write transaction, including when the
   discovery handle is stale. Move batches never change a stage or lease.
 
-Freed pages go to SQLite's freelist and later writes reuse them; the file does
-not shrink without VACUUM.
+### Vector space
+
+The Topic vector table is vec0 with a TEXT primary key (`vector_key`), owner
+and model partition keys, and 1,024 four-byte numbers per vector. A chunk is
+1,024 vector slots in one partition, with a 4 MiB vectors blob. sqlite-vec
+v0.1.6 frees no chunk, reuses a deleted slot only in the partition's newest
+chunk and reads the whole vectors blob of every chunk on every KNN, before
+applying validity or an IN-set. Without clean-up, churn therefore grows both
+disk use and KNN cost even when the number of live vectors stays fixed.
+
+The layout has exactly four shadow tables; no metadata or auxiliary columns
+are declared. `topic_vectors_info` holds version keys. `topic_vectors_chunks`
+has an AUTOINCREMENT primary key `chunk_id`, `size`, an unused `sequence_id`,
+`partition00` and `partition01` for owner and model, a 128-byte `validity`
+bitmap and the slots' internal `rowids`. `topic_vectors_rowids` maps each
+vector's AUTOINCREMENT internal `rowid` to its key in `id`, its `chunk_id`
+and its `chunk_offset`. `topic_vectors_vector_chunks00` holds a declared
+`rowid` column containing the chunk id and the `vectors` blob. That column is
+not an INTEGER PRIMARY KEY: SQL `rowid` names the declared column, while
+`_rowid_` names the real row id that vec0's blob API opens.
+
+A vec0 point delete clears the slot's validity bit and deletes its row-id
+mapping; its old slot row id and vector bytes remain. An insert takes the
+first free slot of the partition's highest-id chunk, or creates a chunk row
+followed by a vector-blob row. The blob row's real row id equals the chunk id
+because the two are allocated in step. Chunk ids use AUTOINCREMENT while
+real blob row ids use the highest present id plus one. Deleting the table's
+highest chunk would break that pairing on the next new chunk. Clean-up
+therefore never deletes any partition's newest chunk, even if empty, which
+keeps the table's highest id by construction; the transaction also guards
+that highest id. An emptied owner or model partition retains exactly one
+reusable 4 MiB chunk.
+
+**Chunk deletion** removes one all-invalid older chunk per transaction,
+deleting exactly its `topic_vectors_chunks` row by `chunk_id` and its
+`topic_vectors_vector_chunks00` row by real `_rowid_`. Such a chunk has no
+row-id mapping, so no dangling vector remains. The info table, row-id table,
+`sqlite_sequence` entries and other chunks are untouched. These two deletes
+are the only direct shadow-table writes outside vec0's own statements.
+The chunks table is a declared shadow table, so ordinary SQL needs defensive
+mode off; `store.Open` leaves it off on its connections.
+
+**Compaction** runs only when partition slots exceed 1.5 × valid vectors +
+1,024. It selects the nonempty older chunk with the fewest valid slots,
+breaking ties by lowest chunk id, and rewrites at most
+`TopicCompactionBatchLimit` (64) valid vectors per batch. Every move uses a
+vec0 prepared point delete and insert under the same derived key, original
+SQL-typed owner/model partition and exact vector bytes. The source blob is
+read once, its valid slots' key mappings are read by indexed points and all
+mappings are checked before writing; bytes are never decoded to floats.
+No value rows, lexical indexes or value-row vector records change, so KNN
+results and distances remain identical. The message `embeddings` table and all its shadow tables
+are never accessed.
+
+Empty older chunks are deleted before compaction. After each compaction
+batch, discovery selects the partly emptied sparsest source again, or finds
+it empty for a separate deletion before further compaction. A partition
+over the threshold has a sparsest older chunk with at most 682 valid slots.
+Older chunks were full when they stopped being newest and receive no
+inserts, so emptying and deleting that source removes at least 342 invalid
+older slots without adding any. Once older chunks have no invalid slots the
+threshold cannot hold: compaction terminates. After clean-up, every partition
+has at most 1.5 × valid vectors / 1,024 + 1 chunks.
+
+`DiscoverTopicVectorSpace` reads chunk records across partitions in one
+read-only snapshot, outside a write lock or owner lease, with no value or
+vector-blob reads. It returns deletions first and a compaction candidate only
+for a partition with no empty older chunk. Each batch re-reads its partition
+in its own write transaction, rechecking eligibility and selecting the actual
+sparsest source there. The per-partition chunk scan is the approved read of
+vec0's unindexed layout; blob and row-id lookups are indexed points. A stale
+candidate returns `TopicVectorSpaceNoLongerQualifies`, successfully rolling
+back even spacing bookkeeping, so concurrent removals and replacements
+cannot be resurrected or reverted.
+
+Both kinds commit independently under the shared 150 ms spacing, 1,000-row
+budget, 250-vector cap and 250 ms hold limit. A deletion charges its two
+shadow rows to the row budget; compaction's 64-vector ceiling is independent
+of the visible-commit inline limit. Reading the source blob once avoids
+repeated point blob reads, and the smaller compaction ceiling leaves hold
+margin for late-slot moves. Both the upgrade hold and pause seam apply.
+The [loop](#the-loop) rediscovers idle work at least every 10 seconds and
+rechecks stop and both holds before each batch, including a later candidate
+after a stale one. A restart needs no saved source, key or cursor.
+
+Freed pages go to SQLite's freelist (`auto_vacuum` is off), where later writes
+anywhere in the database reuse them; the file does not shrink without VACUUM.
+This reuse is what Topic space reclamation provides.
+
+`TestTopicVectorSpaceLayout_*` in `internal/store/vec_test.go` pins the
+layout, point-delete and insertion roles, isolated empty-chunk deletion and
+the failure caused by deleting the highest chunk. The copy pin leaves chunk
+id gaps and checks real-row-id pairing, KNN results and allocation of a new
+chunk after `VACUUM INTO`, the driver's backup API and in-place VACUUM.
+An SQL dump and restore can renumber real blob row ids after those gaps;
+the [operator backup rule](../operator/setup.md#backup-rule-sr-11) preserves
+the pairing. The pins run through `store.Open` on the shipped SQLite 3.47.0
+WASM bundle (`internal/sqlitewasm`, including its schema-hash allocation
+patch), ncruces/go-sqlite3 v0.20.0 and sqlite-vec v0.1.6. A native substitute
+does not verify that runtime. Pin failures name sqlite-vec and require
+reworking these primitives and backup advice before a dependency change.
 
 ### The loop
 
@@ -3134,14 +3270,29 @@ The loop and its first expired-lease sweep start only after startup's Topic mode
 reconciliation succeeds, or is skipped because no embedder resolved
 ([The current Topic model](#the-current-topic-model)).
 
-The worker rechecks the pause and upgrade holds after discovery, before starting
-any kind of batch. It loops until nothing is outstanding, running the next
-batch at once after each, and then polls every 2 seconds. It checks the sweep's due time
-between batches, so a long drain cannot starve the sweep. A failed batch or
-discovery is logged once per streak, with fixed text and the clean-up kind
-(`topic clean-up: <kind> batch failed, retrying`), and retried on a later pass;
-a success ends the streak. The worker has no `recover`: a bug crashes the
-process, as every background worker does (engineering-best-practices.md, Error
+The worker rechecks stop, pause and upgrade holds after discovery, before
+starting any kind of batch. `Step` makes at most one batch's progress. Row
+and vector-space attempts alternate when both have work, starting with rows;
+failed or unchanged batch attempts also yield their next turn. If the first
+class has no work or makes no progress, the step tries the other class.
+Continuous row work cannot starve vectors, or vice versa. Candidates are
+always rediscovered from committed state; only the next class to try is kept.
+
+The loop runs the next step after a progressing batch and otherwise polls
+every 2 seconds by default. Idle waits are capped by the named
+`TopicCleanupVectorPollInterval` (10 seconds), even with a longer configured
+poll, so idle partition discovery runs at least that often. Sweep deadlines
+and the pause seam's shorter poll can wake it sooner. It checks the sweep's
+due time between batches, so a long drain cannot starve the sweep.
+A failed batch is logged with fixed kind text
+(`topic clean-up: <kind> batch failed, retrying`), and retried on a later pass.
+Vector invariant failures use the distinct `batch invariant guard failed,
+retrying` category; discovery failures have fixed `vector-space discovery`
+text and also distinguish the invariant guard. Repeated failures of the same
+operation/category are suppressed until success; a changed kind or category
+is observable. Logs contain no owner, model, key, value, cursor or raw error
+text, and cancellation logs no failure. The worker has no `recover`: a bug
+crashes the process, as every background worker does (engineering-best-practices.md, Error
 handling).
 
 ### The upgrade hold

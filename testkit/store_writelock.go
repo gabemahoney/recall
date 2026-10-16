@@ -21,13 +21,13 @@ const writeLockProbeTimeout = 200 * time.Millisecond
 // HoldStoreWriteLock opens the database in stateDir through store.Open
 // (creating and migrating it if needed) and begins an IMMEDIATE
 // transaction on it, so another connection holds SQLite's write lock
-// until the test ends: reads through any other connection still
+// until released or the test ends: reads through any other connection still
 // proceed (WAL), and any write waits up to store.BusyTimeout and then
 // fails. It first proves the lock is held: a second handle's BEGIN
 // IMMEDIATE, bounded by a short deadline, must fail. The transaction is
 // rolled back and the handles are closed on cleanup. It fails tb on any
-// error.
-func HoldStoreWriteLock(tb testing.TB, stateDir string) {
+// error. The returned release rolls back the lock early; cleanup remains safe.
+func HoldStoreWriteLock(tb testing.TB, stateDir string) func() {
 	tb.Helper()
 	holder := openStoreForLock(tb, stateDir)
 	tx, err := holder.DB().BeginTx(context.Background(), nil)
@@ -42,6 +42,11 @@ func HoldStoreWriteLock(tb testing.TB, stateDir string) {
 	if ptx, err := probe.DB().BeginTx(ctx, nil); err == nil {
 		_ = ptx.Rollback()
 		tb.Fatal("testkit.HoldStoreWriteLock: a second writer began a transaction; the write lock is not held")
+	}
+	return func() {
+		if err := tx.Rollback(); err != nil {
+			tb.Fatalf("testkit.HoldStoreWriteLock: release: %v", err)
+		}
 	}
 }
 

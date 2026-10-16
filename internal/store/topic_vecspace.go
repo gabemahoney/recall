@@ -1,52 +1,18 @@
 package store
 
-// Topic vector-space primitives (SR-8.4, SR-8.1, SR-8.5; Resolution 66).
+// Topic vector-space primitives (SR-8.4, SR-8.1, SR-8.5). Design and pinned
+// sqlite-vec v0.1.6 layout: docs/architecture/topics.md, "Vector space".
 //
-// sqlite-vec v0.1.6 frees no chunk, reuses an invalid slot only in a partition's
-// newest chunk, and reads every chunk's vectors on KNN. Its four shadow tables
-// are <table>_info (version keys), <table>_chunks (AUTOINCREMENT chunk_id, size,
-// sequence_id, partition00/01 for owner/model, validity, rowids), <table>_rowids
-// (AUTOINCREMENT rowid, id, chunk_id, chunk_offset), and <table>_vector_chunks00
-// (declared rowid PRIMARY KEY, vectors). The declared rowid is not an INTEGER
-// PRIMARY KEY: SQL rowid names that column, whereas _rowid_ names the real row
-// id used by vec0's blob API. The layout is pinned in vec_test.go; a dependency
-// change must rework these primitives and pins before shipping.
-//
-// A point delete clears one validity bit and deletes one row-id record, leaving
-// the slot row id and vector bytes behind. Insertion fills the first free slot
-// of the partition's highest chunk id, or creates a chunk followed by a vector
-// blob row. That blob's real row id equals the chunk id because the two are
-// allocated in step. Deleting the table's highest chunk breaks the next new
-// chunk's pairing: chunk ids use AUTOINCREMENT, blob row ids use max + 1. We
-// therefore never delete a partition's newest chunk, even when empty, and also
-// guard the table's highest chunk. An empty partition keeps one reusable chunk.
-// Only the two row deletes of an empty older chunk write shadow tables. The
-// chunks table is a declared shadow table, so this requires defensive mode off,
-// which Store.Open leaves off. The message vector table is never accessed.
-//
-// Above slots > 1.5 * valid + 1024, compaction moves at most 64 valid vectors
-// from the sparsest nonempty older chunk (lowest id breaks ties), each through
-// a derived-key point delete and insert, under the same key, typed partition
-// values and exact bytes. We read the source blob once: the SRD's measurements
-// gave 82 ms versus 113 ms at p95 for point reads, and 235 ms for 128 moves.
-// Emptying and deleting the source removes at least 342 invalid older slots;
-// older chunks start full and receive no inserts, so this terminates. The final
-// bound is chunks <= 1.5 * valid / TopicChunkSlots + 1. Freed pages enter SQLite's
-// freelist for reuse; the file shrinks only with VACUUM.
-//
-// Discovery uses one read-only snapshot outside any write lock or owner lease.
-// Every spaced batch rechecks its own partition under the write lock. A stale
-// candidate rolls back before even spacing bookkeeping; concurrent deletes or
-// replacements can never be resurrected or reverted. The per-partition chunks
-// scan is the explicitly approved SR-8.1 read: vec0 owns its unindexed layout.
-// All row-id and blob reads are indexed points, and no value rows are read.
-//
-// Source: https://github.com/asg017/sqlite-vec/blob/v0.1.6/sqlite-vec.c,
-// vec0Update_Delete, vec0Update_InsertNextAvailableStep, vec0_new_chunk,
-// vec0Filter_knn_chunks_iter and vec0ShadowName. These assumptions apply to the
-// pinned ncruces/go-sqlite3 v0.20.0 runtime with recall's SQLite 3.47.0 WASM
-// bundle (internal/sqlitewasm), including its schema-hash allocation patch;
-// substituting a native build would not verify the runtime we ship.
+// Discovery uses a read-only snapshot; each spaced batch rechecks its own
+// partition in its write transaction. A chunk deletion writes exactly two
+// shadow rows by chunk id, only for an all-invalid older chunk, never the
+// partition's newest or the table's highest chunk. A compaction batch moves at
+// most TopicCompactionBatchLimit (64) vectors from the sparsest older chunk,
+// only above the shared threshold, by vec0 point delete and insert with exact
+// bytes, keys and typed partition values. Stale candidates roll back, including
+// spacing bookkeeping. No value or message table is accessed. Store.Open's
+// defensive-mode setting and vec_test.go's pins on the shipped SQLite WASM
+// runtime are part of this contract; rework both before changing sqlite-vec.
 
 import (
 	"context"

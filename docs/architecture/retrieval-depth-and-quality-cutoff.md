@@ -181,8 +181,8 @@ sqlite-vec v0.1.6 with a TEXT primary key, one IN-set key with no vec0 row
 makes the whole KNN return zero rows and no error. The drop reads vec0's
 internal `embeddings_rowids` shadow table (`id` column), where vec0 maps TEXT
 keys to rowids. The pin test `TestVec0RowidsShadowTableMirrorsRowKeys`
-(internal/store/vec_test.go) and the Topic vector-space layout pins in that
-file fail if a sqlite-vec bump breaks their shadow-table assumptions; the
+(internal/store/vec_test.go) and the [Topic vector-space layout pins](topics.md#vector-space)
+in that file fail if a sqlite-vec bump breaks their shadow-table assumptions; the
 row-key pin covers table or column renames and mappings that stop matching
 the live row keys. At query time, a renamed table or column makes every
 candidate-constrained KNN fail

@@ -116,7 +116,7 @@ func rtcWaitNoStaging(t *testing.T, dir string) {
 func rtcBatches(rec *testkit.TopicTxRecorder) int {
 	n := 0
 	for _, r := range rec.Records() {
-		if r.Kind == store.TopicTxCleanup && r.Committed && !r.EarlyAttempt {
+		if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt {
 			n++
 		}
 	}
@@ -246,7 +246,7 @@ func TestRuntimeTopicBackground_CloseLetsTheInFlightWorkEndBeforeTheStoreCloses(
 		mu.Lock()
 		recs = append(recs, r)
 		mu.Unlock()
-		if r.Kind == store.TopicTxCleanup && r.Committed && !r.EarlyAttempt {
+		if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt {
 			once.Do(func() {
 				close(entered)
 				<-release

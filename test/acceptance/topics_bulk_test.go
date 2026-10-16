@@ -656,8 +656,11 @@ func bulkNoBatchFor(t *testing.T, path string, window time.Duration) {
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for time.Now().Before(deadline) {
-		if n := bulkCommitted(bulkRecords(path), store.TopicTxCleanup); n != 0 {
-			t.Fatalf("%d clean-up batch(es) committed while clean-up was held", n)
+		recs := bulkRecords(path)
+		for _, kind := range []store.TopicTxKind{store.TopicTxCleanup, store.TopicTxChunkDeletion, store.TopicTxCompaction} {
+			if n := bulkCommitted(recs, kind); n != 0 {
+				t.Fatalf("%d %s batch(es) committed while clean-up was held", n, kind)
+			}
 		}
 		<-tick.C
 	}
