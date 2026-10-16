@@ -1832,7 +1832,13 @@ func TestTopicsBulk_MergeRoutesAndDeferredReads(t *testing.T) {
 						}
 						hold := testkit.TopicCleanupHoldFile(t)
 						t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
-						d, _, _, want := bulkMergeSeeded(t, moved, collapsed, testkit.TopicCleanupHoldEnv(hold))
+						pause := testkit.NewTopicEmbedPause(t)
+						env := append(pause.Env, testkit.TopicCleanupHoldEnv(hold))
+						d, _, _, want := bulkMergeSeeded(t, moved, collapsed, env...)
+						// Observe the second call held after the first batch's
+						// outcomes committed; keep it held through cleanup.
+						pause.Wait(t)
+						wantStatus := testkit.TopicMergePausedOwnerStatus(want)
 						// Start the action's bound after fixture startup. Each read
 						// phase below has its own unchanged three-minute backstop.
 						ctx := bulkCtx(t)
@@ -1841,14 +1847,14 @@ func TestTopicsBulk_MergeRoutesAndDeferredReads(t *testing.T) {
 						results[surface] = got
 						requireCanonical(t, "merge route", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(moved), ValuesCollapsed: int64(collapsed), KeysMoved: 1})
 						kvRequireItems(t, "whole merged get chain", kvChain(t, ctx, d, bulkMergeGet(keys[1].Written), kvBot(d)), testkit.TopicItemStrings(want))
-						heldStatus := bulkMergeStatus(t, d)
+						heldStatus := bulkMergeStatus(t, d, wantStatus)
 						held := bulkSnapshot(t, bulkCtx(t), d, kvBot(d), keys[0].Written, keys[1].Written)
 						usage := kvUsage(t, ctx, d)
 						bulkOwnerStatus(t, ctx, d, kvBot(d), "while deferred", usage)
 						kvRequireSearch(t, ctx, d, "lexical while deferred", testkit.TopicStoreValueWord(), keys[1].Written, kvHits("", testkit.TopicItemStrings(want)...)...)
 						testkit.ReleaseTopicCleanupHold(t, hold)
 						testkit.WaitTopicCleanupDone(t, d.StateDir)
-						requireSnapshot(t, "whole status Topic block after completion", bulkMergeStatus(t, d), heldStatus)
+						requireSnapshot(t, "whole status Topic block after completion", bulkMergeStatus(t, d, wantStatus), heldStatus)
 						requireSnapshot(t, "after merge completion", bulkSnapshot(t, bulkCtx(t), d, kvBot(d), keys[0].Written, keys[1].Written), held)
 						bulkOwnerStatus(t, ctx, d, kvBot(d), "after completion", usage)
 						kvRequireSearch(t, ctx, d, "lexical after completion", testkit.TopicStoreValueWord(), keys[1].Written, kvHits("", testkit.TopicItemStrings(want)...)...)
@@ -1972,12 +1978,18 @@ func bulkMergeGet(key string) testkit.TopicRequest {
 	return req
 }
 
-func bulkMergeStatus(t *testing.T, d *testkit.MatrixDeployment) []string {
+func bulkMergeStatus(t *testing.T, d *testkit.MatrixDeployment, want availability.TopicsOwnerStatus) []string {
 	t.Helper()
 	var out []string
 	status := d.Status(t, topicStepCtx(t), kvBot(d))
 	for _, surface := range amSurfaces {
 		st := status[surface]
+		if st.Topics == nil || st.Topics.Owner == nil {
+			t.Fatalf("merge status on %s has no owner Topics block: %+v", surface, st.Topics)
+		}
+		if got := *st.Topics.Owner; got != want {
+			t.Errorf("whole merge owner status on %s: got %+v; want %+v", surface, got, want)
+		}
 		b, err := json.Marshal(st.Topics)
 		if err != nil {
 			t.Fatal(err)

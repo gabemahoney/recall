@@ -1,7 +1,7 @@
 package testkit
 
-// Exact logical Topic-data snapshots for model lifecycle tests, shared from
-// the existing store model-state test. Only model bookkeeping is excluded.
+// Topic-data snapshots for model lifecycle and startup tests. Lifecycle
+// snapshots are exact; startup snapshots isolate business data from outcomes.
 
 import (
 	"encoding/json"
@@ -15,6 +15,20 @@ import (
 // ReadTopicDataSnapshot reads every logical Topic table and per-owner index,
 // preserving value metadata and exact vector bytes. Call with writers stopped.
 func ReadTopicDataSnapshot(t testing.TB, s *store.Store) map[string]string {
+	t.Helper()
+	return readTopicDataSnapshot(t, s, false)
+}
+
+// ReadTopicStartupDataSnapshot preserves every business column and per-owner
+// FTS row across startup. Unlike ReadTopicDataSnapshot, it excludes only the
+// eight value embedding-outcome columns, vectors and batch spacing: background
+// embedding may change those before HTTP readiness. Call with writers stopped.
+func ReadTopicStartupDataSnapshot(t testing.TB, s *store.Store) map[string]string {
+	t.Helper()
+	return readTopicDataSnapshot(t, s, true)
+}
+
+func readTopicDataSnapshot(t testing.TB, s *store.Store, startup bool) map[string]string {
 	t.Helper()
 	rows, err := s.DB().Query("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'topic_%fts%' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name")
 	if err != nil {
@@ -36,7 +50,13 @@ func ReadTopicDataSnapshot(t testing.TB, s *store.Store) map[string]string {
 	}
 	out := map[string]string{}
 	for _, table := range tables {
+		if startup && (table == "topic_vectors" || table == "topic_batch_spacing") {
+			continue
+		}
 		columnsSQL := "*"
+		if startup && table == "topic_values" {
+			columnsSQL = "value_number, owner_id, topic_id, position, bytes, byte_length, hash, staged_by, removed, removed_by, collapsed, collapsed_by"
+		}
 		if strings.Contains(table, "_fts_") {
 			columnsSQL = "rowid, *"
 		}

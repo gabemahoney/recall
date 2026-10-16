@@ -1241,6 +1241,15 @@ repeat them.
   exact logical Topic data, per-owner indexes, value metadata and vector
   bytes, excluding embedding state. Compare before and after bookkeeping
   with writers stopped; it is not a single concurrent read snapshot.
+  For startup business-data comparisons, use
+  `ReadTopicStartupDataSnapshot(tb, s)` instead: it preserves all value
+  identity, content, hash, placement, liveness and staging columns, the other
+  logical tables, and every per-owner FTS row's rowid and content. It excludes
+  only the eight value embedding-outcome/vector metadata columns,
+  `topic_vectors` and `topic_batch_spacing`, which background embedding may
+  change before HTTP readiness. Read it with writers stopped too; use the
+  exact helper whenever embedding outcomes or vectors are part of the
+  invariant.
 - **Three named upgrade models come from `testkit/upgrade_embedder.go`.**
   Use `UpgradeFakeModelIDAlpha`, `UpgradeFakeModelIDBeta` and
   `UpgradeFakeModelIDGamma`, with their corresponding `UpgradeFakeSeedAlpha`,
@@ -1919,6 +1928,16 @@ repeat them.
   `ReleaseTopicCleanupHold`, wait through `WaitTopicCleanupDone`, then compare
   the same reads and call `CheckTopicConsistency`. Lexical score comparisons
   retain the statistics exception above; compare match sets across clean-up.
+  Clean-up holds do not hold embedding. For status equality across completion,
+  hold embedding at an observed committed state: install `NewTopicEmbedPause`'s
+  `Env` before serve starts, call `Wait` before merging to observe the second
+  embed call held after one full batch committed, and keep it held through
+  both read phases. These merge fixtures retain that batch in the survivor.
+  `TopicMergePausedOwnerStatus(want)` derives the complete owner block from
+  fixture contents and `GateTopicWorkInputs`: not-yet-searchable is
+  `len(want)-GateTopicWorkInputs`, and awaiting-re-embed is
+  `GateTopicWorkInputs`. Assert that independent block on both CLI and MCP
+  before and after clean-up, as well as equality across completion.
   Full bulk snapshots use `K=core.MaxK` and `MaxTotal=math.MaxInt64` to
   retain every item with fewer CLI launches; compare both surfaces on every
   page. Keep the threshold and collapse cases, clean-up holds and transaction
@@ -1999,7 +2018,10 @@ under 1,001 owners. Fixture creation and shutdown are outside the startup
 timer. The ordinary test makes four starts: a pristine small control, pristine
 list and owners cases, and a steady restart of the successful owners database.
 It checks the durable current-model record, complete logical Topic data and
-per-owner indexes, and every launched process's Topic transaction limits.
+per-owner indexes through `ReadTopicStartupDataSnapshot`, and every launched
+process's Topic transaction limits. The business-data comparison permits the
+background worker's embedding outcomes, vectors and batch spacing to advance;
+it does not require startup to leave those derived fields unchanged.
 
 Run the focused regression with:
 
