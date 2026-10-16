@@ -24,20 +24,17 @@ package acceptance
 // (the CLI reads it on every call; serve reads it at start, so an MCP run
 // restarts serve when the caps change) and the following steps run against
 // the defaults again. A write waits for the state directory to hold no
-// staged write before the next step reads (TopicStagedWrite), and over MCP,
-// where serve's loop does the physical clean-up of a remove or delete, for no
-// clean-up to be outstanding (the one-shot CLI does none beyond a call's own
-// inline work, which these small steps never exceed). The
+// staged write before the next step reads (TopicStagedWrite), and for no
+// clean-up to be outstanding. Both surfaces have a running serve for
+// background embedding and clean-up; a one-shot CLI itself does neither. The
 // in-process form of the same script is internal/core/topics_isolation_test.go.
 //
 // The script's reads are get and list chains that follow every cursor, and
 // search chains that do (a search's score and cursor are the whole page's, so
 // a score or a position that counted bot B's rows differs); each page's whole
 // response, cursor included, is in the transcript. A search step waits first
-// for no staged write and, over MCP, where serve's loop runs it, for no
-// clean-up outstanding, so its scores are taken from the settled index; the
-// one-shot CLI leaves a staged add's reference clean-up to the next serve, and
-// its pages must equal MCP's all the same.
+// for no staged write and no clean-up outstanding, so its scores are taken
+// from the settled index on both surfaces.
 //
 // The script's last step reads bot A's status: its owner block (SR-12) on
 // the run's surface (the CLI's --json, or MCP's recall_status, equal to the
@@ -102,8 +99,12 @@ func (r *isolationRun) setCaps(t *testing.T, step testkit.TopicIsolationStep) {
 
 // run runs req for c on the run's surface, sending the exact bytes of the
 // key and values over MCP when raw is set (an invalid UTF-8 key).
-func (r *isolationRun) run(t *testing.T, ctx context.Context, req testkit.TopicRequest, c testkit.SurfaceCaller, raw bool) testkit.TopicResult {
+func (r *isolationRun) run(t *testing.T, req testkit.TopicRequest, c testkit.SurfaceCaller, raw bool) testkit.TopicResult {
 	t.Helper()
+	// Each call owns the existing operation budget; fixture setup, embedding
+	// waits and earlier transcript calls cannot consume it.
+	ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
+	defer cancel()
 	if raw && r.surface == testkit.StatusSurfaceMCP {
 		res, err := testkit.RunMCPTopicRaw(ctx, r.d.Serve, req.Op, testkit.TopicRawArgsAddBytes(*req.Key, req.Values), c)
 		if err != nil {
@@ -115,7 +116,7 @@ func (r *isolationRun) run(t *testing.T, ctx context.Context, req testkit.TopicR
 }
 
 // settle waits, after a write step, for the state directory to hold no staged
-// write and, over MCP, no clean-up outstanding, so the next step reads a
+// write and no clean-up outstanding, so the next step reads a
 // settled database.
 func (r *isolationRun) settle(t *testing.T, step testkit.TopicIsolationStep) {
 	t.Helper()
@@ -123,14 +124,12 @@ func (r *isolationRun) settle(t *testing.T, step testkit.TopicIsolationStep) {
 		staged := testkit.TopicStagedWrite(t, r.d.StateDir)
 		return !staged, fmt.Sprintf("a stage in staging: %v", staged)
 	})
-	if r.surface == testkit.StatusSurfaceMCP {
-		testkit.WaitTopicCleanupDone(t, r.d.StateDir)
-	}
+	testkit.WaitTopicCleanupDone(t, r.d.StateDir)
 }
 
 // script runs steps as c and returns the transcript, a line per step,
 // checking each response against the step's stated one.
-func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, steps []testkit.TopicIsolationStep) []string {
+func (r *isolationRun) script(t *testing.T, c testkit.SurfaceCaller, steps []testkit.TopicIsolationStep) []string {
 	t.Helper()
 	var transcript []string
 	for _, step := range steps {
@@ -139,7 +138,7 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 		var res testkit.TopicResult
 		switch step.Op {
 		case testkit.TopicIsolationMerge:
-			res = r.run(t, ctx, testkit.TopicMergeReq(step.Key, step.FromKey), c, false)
+			res = r.run(t, testkit.TopicMergeReq(step.Key, step.FromKey), c, false)
 			if step.WantMerge == nil {
 				t.Fatal("merge script lacks expected result")
 			}
@@ -152,7 +151,7 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 				req = topicAddReq(step.Key)
 				req.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: strs}
 			}
-			res = r.run(t, ctx, req, c, !utf8.ValidString(step.Key))
+			res = r.run(t, req, c, !utf8.ValidString(step.Key))
 			r.settle(t, step)
 			switch {
 			case step.WantRefusal != nil:
@@ -177,7 +176,7 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 					return res.AliasRemove.Found, res.AliasRemove.Outcomes, true
 				}
 			}
-			res = r.run(t, ctx, testkit.TopicAliasReq(op, step.Key, step.Aliases...), c, false)
+			res = r.run(t, testkit.TopicAliasReq(op, step.Key, step.Aliases...), c, false)
 			r.settle(t, step)
 			if step.WantRefusal != nil {
 				if !res.Rejected() || res.ErrorText == "" || !strings.HasSuffix(res.ErrorText, step.WantRefusal.Error()) {
@@ -190,30 +189,30 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 				t.Errorf("%s: %s: rejected %v (%q), found %v, outcomes %v; want found %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, found, outcomes, step.WantFound, step.WantOutcomes)
 			}
 		case testkit.TopicIsolationRemove:
-			res = r.run(t, ctx, topicRemoveReq(step.Key, testkit.TopicItemStrings(step.Items)...), c, false)
+			res = r.run(t, topicRemoveReq(step.Key, testkit.TopicItemStrings(step.Items)...), c, false)
 			r.settle(t, step)
 			if res.Rejected() || res.Remove == nil || res.Remove.Found != step.WantFound || res.Remove.Deleted != step.WantDeleted || !slices.Equal(res.Remove.Outcomes, step.WantOutcomes) {
 				t.Errorf("%s: %s: rejected %v (%q), remove %+v; want found %v, deleted %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Remove, step.WantFound, step.WantDeleted, step.WantOutcomes)
 			}
 		case testkit.TopicIsolationDelete:
-			res = r.run(t, ctx, topicDeleteReq(step.Key), c, false)
+			res = r.run(t, topicDeleteReq(step.Key), c, false)
 			r.settle(t, step)
 			if res.Rejected() || res.Delete == nil || res.Delete.Found != step.WantFound || res.Delete.ValuesRemoved != step.WantValuesRemoved {
 				t.Errorf("%s: %s: rejected %v (%q), delete %+v; want found %v, %d values removed", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Delete, step.WantFound, step.WantValuesRemoved)
 			}
 		case testkit.TopicIsolationUsage:
-			res = r.run(t, ctx, topicUsageReq(), c, false)
+			res = r.run(t, topicUsageReq(), c, false)
 			if res.Rejected() || res.Usage == nil || res.Usage.TopicsUsed != step.WantTopics || res.Usage.ValuesUsed != step.WantValues {
 				t.Errorf("%s: %s: rejected %v (%q), usage %+v; want %d Topics and %d values", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Usage, step.WantTopics, step.WantValues)
 			}
 		case testkit.TopicIsolationGetChain, testkit.TopicIsolationListChain:
-			transcript = append(transcript, r.chain(t, ctx, c, step))
+			transcript = append(transcript, r.chain(t, c, step))
 			continue
 		case testkit.TopicIsolationStatusOwner:
-			transcript = append(transcript, r.status(t, ctx, c, step))
+			transcript = append(transcript, r.status(t, c, step))
 			continue
 		case testkit.TopicIsolationSearchChain:
-			transcript = append(transcript, r.searchChain(t, ctx, c, step))
+			transcript = append(transcript, r.searchChain(t, c, step))
 			continue
 		default:
 			t.Fatalf("%s: unknown operation %d", step.Name, step.Op)
@@ -231,7 +230,7 @@ func (r *isolationRun) script(t *testing.T, ctx context.Context, c testkit.Surfa
 // size, then every cursor until a page holds none. The transcript line holds
 // every page's whole canonical response, cursor included; the pages must be
 // the step's (count, found, items together in order).
-func (r *isolationRun) chain(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
+func (r *isolationRun) chain(t *testing.T, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
 	t.Helper()
 	req := testkit.TopicRequest{Op: testkit.TopicOpGet, K: testkit.TopicKArg(step.K), Key: &step.Key}
 	if step.Op == testkit.TopicIsolationListChain {
@@ -240,7 +239,7 @@ func (r *isolationRun) chain(t *testing.T, ctx context.Context, c testkit.Surfac
 	var lines, items []string
 	found := false
 	for page := 1; ; page++ {
-		res := r.run(t, ctx, req, c, false)
+		res := r.run(t, req, c, false)
 		if res.Rejected() {
 			t.Fatalf("%s: %s: page %d rejected: %q", r.surface, step.Name, page, res.ErrorText)
 		}
@@ -281,19 +280,14 @@ func (r *isolationRun) chain(t *testing.T, ctx context.Context, c testkit.Surfac
 // must be refused with it. The transcript line holds every page's whole
 // canonical response (scores and cursors included, nothing masked); the pages
 // must be the step's (count and rows together, in order).
-func (r *isolationRun) searchChain(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
+func (r *isolationRun) searchChain(t *testing.T, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
 	t.Helper()
 	testkit.WaitTopicEmbedded(t, r.d.StateDir)
 	testkit.WaitTopicCondition(t, "no stage in staging before "+step.Name, func() (bool, string) {
 		staged := testkit.TopicStagedWrite(t, r.d.StateDir)
 		return !staged, fmt.Sprintf("a stage in staging: %v", staged)
 	})
-	if r.surface == testkit.StatusSurfaceMCP {
-		// Only serve's loop runs clean-up; a one-shot CLI leaves a staged
-		// add's reference clean-up for the next serve, and a search over it
-		// must read as one over the cleaned index (the transcripts agree).
-		testkit.WaitTopicCleanupDone(t, r.d.StateDir)
-	}
+	testkit.WaitTopicCleanupDone(t, r.d.StateDir)
 	req := testkit.TopicRequest{Op: testkit.TopicOpSearch, Text: testkit.TopicTextArg(step.Text)}
 	if step.Mode != "" {
 		req.Mode = testkit.TopicModeArg(step.Mode)
@@ -305,7 +299,7 @@ func (r *isolationRun) searchChain(t *testing.T, ctx context.Context, c testkit.
 		req.K = testkit.TopicKArg(step.K)
 	}
 	if step.WantRefusal != nil {
-		res := r.run(t, ctx, req, c, false)
+		res := r.run(t, req, c, false)
 		if !res.Rejected() || !strings.HasSuffix(res.ErrorText, step.WantRefusal.Error()) {
 			t.Errorf("%s: %s: rejected %v, text %q; want the refusal %q", r.surface, step.Name, res.Rejected(), res.ErrorText, step.WantRefusal.Error())
 		}
@@ -318,7 +312,7 @@ func (r *isolationRun) searchChain(t *testing.T, ctx context.Context, c testkit.
 	var lines []string
 	var hits []testkit.TopicSearchHit
 	for page := 1; ; page++ {
-		res := r.run(t, ctx, req, c, false)
+		res := r.run(t, req, c, false)
 		if res.Rejected() || res.Search == nil {
 			t.Fatalf("%s: %s: page %d rejected %v (%q), result %+v; want a search page", r.surface, step.Name, page, res.Rejected(), res.ErrorText, res.Search)
 		}
@@ -352,11 +346,13 @@ func (r *isolationRun) searchChain(t *testing.T, ctx context.Context, c testkit.
 // serve running, MCP's block must equal the CLI's. The transcript line is
 // the surface's block as JSON and the table line, so it is the same on both
 // surfaces.
-func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
+func (r *isolationRun) status(t *testing.T, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
 	t.Helper()
 	testkit.WaitTopicEmbedded(t, r.d.StateDir)
 	read := func(surface string) (string, availability.Status) {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
+		defer cancel()
 		var raw []byte
 		if surface == testkit.StatusSurfaceMCP {
 			text, err := testkit.RunMCPStatusTextCaller(ctx, r.d.Serve, c)
@@ -387,7 +383,11 @@ func (r *isolationRun) status(t *testing.T, ctx context.Context, c testkit.Surfa
 			t.Errorf("%s: %s: MCP block %+v differs from the CLI's %+v", r.surface, step.Name, mcp.Topics, cli.Topics)
 		}
 	}
-	table, err := testkit.RunCLIStatusOutputCaller(ctx, r.d.CLI, false, c)
+	table, err := func() ([]byte, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
+		defer cancel()
+		return testkit.RunCLIStatusOutputCaller(ctx, r.d.CLI, false, c)
+	}()
 	if err != nil {
 		t.Fatalf("%s: %s: recall status: %v", r.surface, step.Name, err)
 	}
@@ -425,7 +425,6 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 			for _, withB := range []bool{false, true} {
 				t.Run(key(surface, withB), func(t *testing.T) {
 					t.Parallel()
-					ctx := topicStepCtx(t)
 					var d *testkit.MatrixDeployment
 					if surface == testkit.StatusSurfaceMCP {
 						d = startUnseededTopicDeployment(t, nil)
@@ -438,18 +437,18 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 					botA := d.Caller(testkit.RosterBotFresh)
 					botB := d.Caller(testkit.CallerRosterEntry{Name: "bot B", Poster: testkit.TopicUsageBotTwo.Owner})
 					if withB {
-						r.script(t, ctx, botB, scriptB)
+						r.script(t, botB, scriptB)
 					}
-					got := r.script(t, ctx, botA, scriptA)
+					got := r.script(t, botA, scriptA)
 					if withB {
 						// Bot A's run left bot B's data as it was.
-						r.script(t, ctx, botB, scriptB[len(scriptB)-1:])
+						r.script(t, botB, scriptB[len(scriptB)-1:])
 					}
 					// Append the worker-embedded semantic transcript after the
 					// original staged writes, cleanup and status checks.
 					addWorld := func(c testkit.SurfaceCaller) {
 						for _, seed := range testkit.TopicSemanticSeeds() {
-							out := r.run(t, ctx, topicAddReq(seed.Key, testkit.TopicItemStrings(seed.Values)...), c, false)
+							out := r.run(t, topicAddReq(seed.Key, testkit.TopicItemStrings(seed.Values)...), c, false)
 							requireAddResult(t, "semantic isolation seed", out, bulkAddWant(true, core.TopicOutcomeAdded, len(seed.Values)))
 						}
 						// The running worker supplies all current-model vectors below.
@@ -475,7 +474,13 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 						var lines []string
 						var rows []core.TopicSearchRow
 						pending := int64(0)
-						for _, page := range d.TopicPages(t, ctx, req, botA, 0, surface) {
+						// Bound this complete pagination step independently of prior steps.
+						pages := func() []testkit.TopicResult {
+							ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
+							defer cancel()
+							return d.TopicPages(t, ctx, req, botA, 0, surface)
+						}()
+						for _, page := range pages {
 							if page.Rejected() || page.Search == nil || page.Search.NotYetSearchable == nil {
 								t.Fatal("semantic isolation read did not answer")
 							}

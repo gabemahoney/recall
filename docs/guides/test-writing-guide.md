@@ -1582,6 +1582,12 @@ repeat them.
   step's `WantTopicsStatus`; the key sets, table lines and walker rule for
   that block are in the status-shapes rule under
   [Repo-specific contracts](#repo-specific-contracts).
+  In acceptance isolation, each Topic call and status read owns a promptly
+  cancelled `topicStepTimeout` (120 seconds); each final semantic pagination
+  chain owns that same bounded step budget. Fixture setup, embedding waits
+  and earlier operations do not consume a later operation's budget. Both CLI
+  and MCP leaves run serve: wait for clean-up after writes and before search
+  comparisons so lexical scores come from a settled index.
 - **Every Topic store test installs the record hook.** Call
   `testkit.RecordTopicTx(t, s)` right after opening the store (the
   `topics_test.go` setup helper does). It records the store's Topic
@@ -1689,6 +1695,19 @@ repeat them.
   `TopicVectorSpaceReembedRounds` for churn, and `TopicVectorSpaceRemoveIndex`
   for the predicate that removes three values in every four. Derive test
   populations from these names, never duplicate their sizes or arithmetic.
+- **CLI responsiveness during vector reclaim has one explicit timing exception.**
+  The user-requested serial `TestTopicsEmbedding_CLIReadsDuringVectorReclaim`
+  uses `TopicVectorSpaceCLIReadPopulation` and `TopicVectorSpaceCLIReadBound`.
+  Finish seeding and physical row purge before serve starts and before timing;
+  hold the fake embedder after one committed call, then release real serve
+  vector compaction. Each concurrent real CLI list and lexical search must
+  overlap a committed compaction transaction and meet the generous 10-second
+  CI allowance. This is no operator latency contract or permission for other
+  timing assertions; the 120-second cancellation and 15-second readiness
+  bounds stay unchanged. Compare complete responses before and after
+  vector-only reclaim, then release embedding and check final chunk/vector
+  totals, missing vectors and usage/index consistency. Keep transaction limits
+  and 150 ms spacing strict; lock-hold durations remain observational.
 - **Staged-add inputs are named counts.** `TopicStoreAtThreshold`,
   `TopicStoreOverThreshold`, `TopicStoreBulkValues` and
   `TopicStoreRepeatedItems` (`testkit/topics_fixture.go`) give the add sizes

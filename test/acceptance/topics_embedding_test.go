@@ -9,6 +9,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/upgrade"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
@@ -730,4 +732,192 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Serial: the real CLI latency bound and committed-compaction overlap need
+// freedom from unrelated acceptance-test load. The embed call stays held
+// throughout both reads; row purge finishes first so FTS statistics are stable.
+func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	hold := testkit.TopicCleanupHoldFile(t)
+	pause := testkit.NewTopicEmbedPause(t)
+	d.SetEnv(t, append(pause.Env, testkit.TopicCleanupHoldEnv(hold))...)
+	tsRecordModel(t, d)
+	owner := testkit.RosterBotFresh.Poster
+	key := testkit.TopicStoreKeys[0].Written
+	values := testkit.TopicSemanticBulkValues(testkit.TopicVectorSpaceCLIReadPopulation)
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: owner, Seeds: []testkit.TopicCoreSeed{{Key: key, Values: values}}})
+	testkit.SeedTopicVectorsStateDir(t, d.StateDir, owner, testkit.TopicSemanticEmbedder(t), nil)
+	bot := kvBot(d)
+	run := func(surface string, req testkit.TopicRequest) testkit.TopicResult {
+		ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
+		defer cancel()
+		return d.TopicOn(t, ctx, surface, req, bot)
+	}
+	var removed []string
+	for i, value := range values {
+		if testkit.TopicVectorSpaceRemoveIndex(i) {
+			removed = append(removed, string(value))
+		}
+	}
+	// Use the real CLI removal before serve starts, then drain only row work.
+	result := run(testkit.StatusSurfaceCLI, topicRemoveReq(key, removed...))
+	if result.Rejected() || result.Remove == nil || len(result.Remove.Outcomes) != len(removed) {
+		t.Fatalf("remove: %+v", result)
+	}
+	for _, outcome := range result.Remove.Outcomes {
+		if outcome != core.TopicOutcomeRemoved {
+			t.Fatalf("remove outcome=%q", outcome)
+		}
+	}
+	func() {
+		s, err := store.Open(d.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		testkit.RecordTopicTx(t, s)
+		ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
+		defer cancel()
+		for {
+			work, found, err := s.FindTopicCleanup(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !found {
+				break
+			}
+			if _, err := s.RunTopicCleanupBatch(ctx, work); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}()
+	d.Start(t)
+	added := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
+	for i, value := range added {
+		result := run(testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyB, value))
+		requireAddResult(t, "prime then hold embedding", result, bulkAddWant(i == 0, core.TopicOutcomeAdded, testkit.TopicEmbedSingle))
+		if i == 0 {
+			testkit.WaitTopicEmbedded(t, d.StateDir)
+		}
+	}
+	pause.Wait(t)
+	log := testkit.TopicTxLogPath(d.Env)
+	if log == "" {
+		t.Fatal("missing transaction log")
+	}
+	testkit.ReleaseTopicCleanupHold(t, hold)
+	testkit.WaitTopicCondition(t, "first vector compaction commits", func() (bool, string) {
+		records, err := testkit.ReadTopicTxLog(log)
+		if err != nil {
+			return false, err.Error()
+		}
+		for _, record := range records {
+			if record.Kind == store.TopicTxCompaction && record.Committed {
+				return true, ""
+			}
+		}
+		return false, fmt.Sprintf("%d transaction records", len(records))
+	})
+	type answer struct {
+		req          testkit.TopicRequest
+		result       testkit.TopicResult
+		began, ended time.Time
+		err          error
+	}
+	requests := []testkit.TopicRequest{
+		{Op: testkit.TopicOpList},
+		{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(key), Text: testkit.TopicTextArg(strings.Fields(testkit.TopicSemanticMeaning)[0]), Mode: testkit.TopicModeArg(core.TopicSearchModeLexical)},
+	}
+	answers := make(chan answer, len(requests))
+	ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
+	defer cancel()
+	for _, req := range requests {
+		go func() {
+			began := time.Now()
+			result, err := testkit.RunCLITopic(ctx, d.CLI, req, bot)
+			answers <- answer{req: req, result: result, began: began, ended: time.Now(), err: err}
+		}()
+	}
+	// Collect both processes before judging either result, including failures.
+	var replies []answer
+	for range requests {
+		replies = append(replies, <-answers)
+	}
+	cancel()
+	records, err := testkit.ReadTopicTxLog(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reply := range replies {
+		elapsed := reply.ended.Sub(reply.began)
+		if reply.err != nil || reply.result.Rejected() {
+			t.Fatalf("CLI %s: err=%v refusal=%q", reply.req.Op, reply.err, reply.result.ErrorText)
+		}
+		if elapsed > testkit.TopicVectorSpaceCLIReadBound {
+			t.Errorf("CLI %s took %v, bound %v", reply.req.Op, elapsed, testkit.TopicVectorSpaceCLIReadBound)
+		}
+		overlap := 0
+		var maxHold time.Duration
+		for _, record := range records {
+			if record.Committed && record.Kind == store.TopicTxCompaction && record.Ended.After(reply.began) && record.Began.Before(reply.ended) {
+				overlap++
+				maxHold = max(maxHold, record.LockHold)
+			}
+		}
+		if overlap == 0 {
+			t.Errorf("CLI %s had no committed compaction overlap", reply.req.Op)
+		}
+		t.Logf("CLI %s elapsed=%v overlapping_compactions=%d max_lock_hold=%v", reply.req.Op, elapsed, overlap, maxHold)
+		if len(testkit.TopicPageItems(reply.result)) == 0 && len(testkit.TopicSearchHits(reply.result)) == 0 {
+			t.Errorf("CLI %s returned no rows", reply.req.Op)
+		}
+	}
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	for _, reply := range replies {
+		after := run(testkit.StatusSurfaceCLI, reply.req)
+		beforeText, _, _, err := testkit.TopicCanonical(reply.result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterText, _, _, err := testkit.TopicCanonical(after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if beforeText != afterText {
+			t.Errorf("CLI %s full response changed after vector reclaim:\nbefore %s\nafter %s", reply.req.Op, beforeText, afterText)
+		}
+	}
+	if err := testkit.CheckTopicChunkBound(testkit.TopicVectorPartitions(t, d.StateDir, owner)); err != nil {
+		t.Fatal(err)
+	}
+	if counts := testkit.TopicEmbeddingCounts(t, d.StateDir); counts.Pending != testkit.TopicEmbedSingle || counts.Failed != 0 {
+		t.Fatalf("embedding did not remain held: %+v", counts)
+	}
+	pause.Release(t)
+	testkit.WaitTopicEmbedded(t, d.StateDir)
+	testkit.WaitTopicCleanupDone(t, d.StateDir)
+	testkit.CheckTopicConsistency(t, d.StateDir)
+	if missing := testkit.TopicMissingVectorCount(t, d.StateDir); missing != 0 {
+		t.Errorf("%d recorded vectors missing after reclaim", missing)
+	}
+	wantVectors := int64(len(values) - len(removed) + len(added))
+	if vectors := testkit.TopicVectorCount(t, d.StateDir, testkit.TopicCurrentModel(t, d.StateDir)); vectors != wantVectors {
+		t.Errorf("final vectors=%d, want %d", vectors, wantVectors)
+	}
+	records, err = testkit.ReadTopicTxLog(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.CheckTopicTxUntagged(t, records)
+	var maxWorkerHold, maxCompactionHold time.Duration
+	for _, record := range records {
+		if record.Kind == store.TopicTxWorker {
+			maxWorkerHold = max(maxWorkerHold, record.LockHold)
+		}
+		if record.Kind == store.TopicTxCompaction {
+			maxCompactionHold = max(maxCompactionHold, record.LockHold)
+		}
+	}
+	t.Logf("max worker hold=%v max compaction hold=%v", maxWorkerHold, maxCompactionHold)
 }
