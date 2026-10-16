@@ -55,21 +55,18 @@ package core
 // So no text is formatted from caller-supplied text, and the catalogue's
 // texts here are constants. A refusal of the owner `work:U0EXAMPLE01`
 // reads the same as a refusal of any other value. The only formatted
-// parts later Epics add are numbers recall writes itself: positions and
-// figures such as a `k` value (SR-7.3).
+// parts are numbers recall writes itself: positions and figures such as a
+// `k` value (SR-7.3).
 //
-// # Where later Epics add texts
+// # Operation texts
 //
-// Each operation Epic appends its own texts to this catalogue, in tier
-// order. Add's are in place: the key and value rule texts (the key texts
-// reference internal/topickey's constants) and the per-call limit, size,
-// bound and cap texts, and so are get, list and owners' (the `k`,
-// `max_total`, cursor and `owners` texts), and so are search's (the `text`
-// and `mode` texts and the tier-6 refusal), and so are alias add's and alias
-// remove's (the alias texts, the tier-8 key conflict and the last-key
-// refusal). Merge's texts are not here yet; the operation that raises them
-// adds them. Each text is defined once, here, and every description quoting it
-// (topics_describe.go) uses the constant.
+// This catalogue holds the shared caller and owner refusals; add's key,
+// value, per-call limit, size, bound and cap texts; get, list and owners'
+// paging and cursor texts; search's text, mode and tier-6 texts; alias add
+// and alias remove's alias, key-conflict and last-key texts; and merge's
+// into_key, from_key and bound texts. Key-rule texts reference
+// internal/topickey's constants. Each text is defined once, here, and every
+// description quoting it (topics_describe.go) uses the constant.
 
 import (
 	"errors"
@@ -118,7 +115,7 @@ const (
 	TopicTierCap TopicTier = 9
 )
 
-// The Topic error texts of tiers 2 to 5 this Epic's operation needs.
+// Shared Topic error texts of tiers 2 to 5.
 // Later operation Epics append theirs (see the file comment).
 const (
 	// TopicTextDatabaseUnavailable (tier 2): the database cannot be

@@ -92,12 +92,12 @@ package main
 // by the Topic keep-rule (topicRejectionArgs, principal.go), which keeps
 // only recall's own names.
 //
-// # Where later operations join
+// # Registered operations
 //
-// Each operation Epic adds its constructor to topicSubcommands at its
-// place in SR-7.4's order (add, remove, delete, get, search, list, usage,
-// alias-add, alias-remove, merge, owners), so the unknown-subcommand text
-// names it there; its description and refusal texts come from core.
+// topicSubcommands holds each constructor in SR-7.4's order (add, remove,
+// delete, get, search, list, usage, alias-add, alias-remove, merge, owners),
+// which is also the unknown-subcommand text's order. Descriptions and
+// refusal texts come from core.
 // Examples use placeholders only (owner work:U0EXAMPLE01).
 
 import (

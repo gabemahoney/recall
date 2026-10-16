@@ -321,10 +321,13 @@ is written. Each of these refuses and changes nothing:
 
 ### Reinstall
 
-Check out the new version and run `make install` again: update `main` and
-check it out, or fetch the tags and check out the new release tag
-(`git fetch --tags`, then `git checkout vX.Y.Z`; local `main` need not be
-updated), as in [release step 4](../release.md#4-install-from-the-tag).
+Follow the [release procedure](../release.md) to validate and tag the commit,
+stop the supervisor, back up the stopped state directory, install from the
+tag, start and check the installed version. Local `main` need not be updated
+to install an annotated release tag. Keep the supervisor and other writers
+stopped between the backup and install; the
+[backup step](../release.md#4-stop-and-back-up) protects Topics through
+forward-only migrations.
 The new binary is written in full to a temporary file in the install
 directory and renamed over `recall`, so a running process never sees a
 partially written binary. Install
@@ -333,15 +336,9 @@ starts, stops and restarts nothing: a running supervisor, respawn loop and
 bot's running `recall mcp-stdio` bridge: a bot runs the new bridge once its
 MCP client launches it again, in a new session or after a bot restart.
 
-To run the new version under the supervisor, stop it, then start it again
-with the start command:
-
-```
-recall supervise stop
-~/.local/bin/recall-supervise-start
-```
-
-Install ends with the same step for the directory it installed to:
+After the stopped-state backup and install, use the start command as in
+[release step 5](../release.md#5-install-from-the-tag). Install prints this
+restart reminder for the directory it installed to:
 
 ```
 install: restarted nothing; to run the new version: <dir>/recall supervise stop && <dir>/recall-supervise-start
@@ -2985,9 +2982,13 @@ Ordinary Topic work runs in this order:
 
 The [Topic re-embed backlog](upgrade-and-availability.md#during-the-topic-re-embed-phase)
 ranks below all of this work. Each Topic-side batch holds at most 32 inputs.
-While message work waits, at most one Topic-side batch runs between message batches; either side runs alone when the other has no work.
-The gate record verifies that a message batch never waits behind more than
-one Topic-side batch. Embedding a Topic search's query is outside this rule.
+While both wait, one Topic work batch alternates with a message batch;
+message work gets at least every other batch. Either side runs alone when the
+other has no work. The gate record verifies that a message batch never waits
+behind more than one Topic-side batch, so its delay behind Topic work is at
+most the time to embed one batch of at most 32 bounded inputs. Topic work
+never stalls new-message searchability. Embedding a Topic search's query is
+outside this rule.
 
 After a model upgrade completes, values that had a vector or were failed
 when the upgrade began are re-embedded with the new model in the Topic
@@ -3159,8 +3160,8 @@ Topic writes never hold up message search, and the bounds need no setting:
   merge whose from-Topic holds more than 1,000 live values, is
   staged under the bot's write lease: it runs in batches,
   then becomes visible in one small commit. That
-  bot's other Topic writes wait for it, with no time limit. A 25,000-value
-  add holds the lease for about 8 seconds or more. A delete is one
+  bot's other Topic writes wait for it, with no time limit; a write queued
+  behind several staged calls waits for all of them. A delete is one
   transaction and never makes another write wait. Reads never wait, other
   bots' writes never wait, and message search keeps answering throughout.
   Adds, alias adds and merges can also stage at or below their thresholds
@@ -4778,6 +4779,17 @@ changes nothing. Each takes effect only with the setting its row names.
 
 | Variable | Applies with | Value | Purpose |
 |----------|--------------|-------|---------|
+| `RECALL_FAKE_MODEL_ID` | `RECALL_EMBEDDER=fake` | Non-empty string | Overrides the model ID reported by the fake's probe. |
+| `RECALL_FAKE_PROBE_DIM` | `RECALL_EMBEDDER=fake` | Positive integer; malformed or non-positive counts as unset | Overrides the probe's dimension to exercise dimension checks. |
+| `RECALL_FAKE_REFUSE_PROBE` | `RECALL_EMBEDDER=fake` | `1` | Makes the probe report the backend unavailable. |
+| `RECALL_FAKE_FAIL_AFTER_PROBE` | `RECALL_EMBEDDER=fake` | `1` | Makes every embedding call fail as unavailable; no earlier probe is required. |
+| `RECALL_FAKE_SLOW_MS` | `RECALL_EMBEDDER=fake` | Positive integer milliseconds; other values leave calls unthrottled | Delays each embed call. |
+| `RECALL_FAKE_PAUSE_AFTER_N` | `RECALL_EMBEDDER=fake` | Positive integer call count | Pauses subsequent embed calls until the unblock file exists or the context ends. Requires `RECALL_FAKE_UNBLOCK_FILE`. |
+| `RECALL_FAKE_UNBLOCK_FILE` | `RECALL_EMBEDDER=fake` with the pause armed | File path | Releases paused embed calls when the file exists. |
+| `RECALL_FAKE_PAUSE_IGNORES_CANCEL` | `RECALL_EMBEDDER=fake` with the pause armed | `1` | Keeps an already paused call held through cancellation until the unblock file exists. |
+| `RECALL_FAKE_PAUSED_FILE` | `RECALL_EMBEDDER=fake` with the pause armed | File path | Creates an empty observable marker when a call enters the pause. |
+| `RECALL_FAKE_CALL_LOG_FILE` | `RECALL_EMBEDDER=fake` | File path | Appends successful embed inputs, with the no-truncation marker when applicable. Contains input text; use only test-owned placeholder data. |
+| `RECALL_FAKE_BASIS_SEED` | `RECALL_EMBEDDER=fake` | Unsigned 64-bit integer, decimal or `0x` hexadecimal; malformed counts as unset | Overrides the concept-vector basis seed for distinct test vector spaces. |
 | `RECALL_FAKE_INPUT_BYTE_LIMIT` | `RECALL_EMBEDDER=fake` | Positive integer, in bytes; a malformed or non-positive value counts as unset | Refuses whole any embed call that forbids truncation and holds an input longer than this, as TEI refuses an over-limit input. Calls that allow truncation are never refused. |
 | `RECALL_FAKE_REFUSE_MARKER` | `RECALL_EMBEDDER=fake` | Non-empty substring | Refuses whole any embed call holding an input that contains it. |
 | `RECALL_FAKE_CHARGED_FAILURE_MARKER` | `RECALL_EMBEDDER=fake` | Non-empty substring | Fails any embed call holding an input that contains it, as a malformed embedder answer. |
@@ -4836,6 +4848,9 @@ at process scope. See the Makefile header for authoritative wording.
 
 `make release-validate` exiting 0 is the authoritative gate: every
 release-tagged test passed and the deployment is valid to ship.
+For exact-commit validation, current timeout and scratch-filesystem guidance,
+and the required stopped-state backup before installing a release, follow the
+[release procedure](../release.md#2-validate-that-exact-commit).
 
 ---
 

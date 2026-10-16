@@ -26,9 +26,18 @@ With the supervisor and its sidecars running (see the
 make release-validate
 ```
 
-It takes about 35 minutes and ends with `release-validate: OK`. Exit code
-zero is the release gate. A run on any other commit does not count. If
-`main` moves before you tag, start again at step 1.
+The gate runs under `RELEASE_TEST_TIMEOUT`, currently `90m` in the Makefile,
+and ends with `release-validate: OK`. The complete Topic workload has no
+measured run-time or free-disk guidance yet; the timeout is a ceiling, not a
+duration estimate. Scratch is written below `TMPDIR`, or the system temporary
+directory when it is unset. Reserve space on that filesystem. Measurements
+must cover the complete workload on the GPU embedder and sidecar setup in
+[Provisioning](operator/setup.md#provisioning), including its
+[shared-GPU limit](operator/setup.md#topic-query-deployment-rule), before
+rounded duration, free-disk and timeout sizing can be stated.
+
+Exit code zero is the release gate. A run on any other commit does not count.
+If `main` moves before you tag, start again at step 1.
 
 ## 3. Tag and push
 
@@ -39,17 +48,46 @@ git tag -a v1.0.0 -m "recall v1.0.0" <sha>
 git push origin v1.0.0
 ```
 
-## 4. Install from the tag
+## 4. Stop and back up
 
-On the release host and on every other host that runs recall, fetch the
-tags, check out the tag (a detached HEAD) and install, then restart the
-supervisor so it runs the new binary:
+On every host that runs recall, stop the supervisor before installing.
+Migrations are forward-only, and Topics cannot be rebuilt from any source;
+take a backup before the new binary first opens the database.
+
+Use the actual [supervised state directory](operator/setup.md#supervised-state-directory)
+and follow the [backup rule](operator/setup.md#backup-rule-sr-11). For the
+stopped-directory copy below, choose a new backup path outside the state
+directory whose parent exists; the backup path itself must not exist.
+
+```
+recall supervise stop
+state_dir=/absolute/path/to/recall-state
+backup_dir=/absolute/path/to/backups/recall-before-v1.0.0
+cp -a -- "$state_dir" "$backup_dir"
+```
+
+Keep the supervisor stopped and prevent one-shot calls or other writers from
+opening this state directory until the backup and install finish. Confirm the
+copy succeeded before continuing. Retain the backup and the previous release
+tag through the upgrade.
+
+## 5. Install from the tag
+
+On each stopped, backed-up host, fetch the tags, check out the validated tag
+(a detached HEAD) and verify its commit matches the SHA recorded in step 1:
 
 ```
 git fetch --tags
 git checkout v1.0.0
+git rev-parse HEAD
+git rev-parse v1.0.0^{commit}
+```
+
+Both SHAs must equal the validated commit. Then install and start the
+supervisor so it runs the new binary:
+
+```
 make install
-recall supervise stop
 ~/.local/bin/recall-supervise-start
 git checkout main
 ```
@@ -62,7 +100,7 @@ The supervisor restart does not reach the bots: a bot gets the new
 `recall mcp-stdio` bridge only when its MCP client relaunches it, in a new
 session or after a bot restart. See [Reinstall](operator/setup.md#reinstall).
 
-## 5. Check the installed version
+## 6. Check the installed version
 
 ```
 go version -m ~/.local/bin/recall
@@ -70,5 +108,14 @@ git rev-parse v1.0.0^{commit}
 ```
 
 The `build vcs.revision=` line must equal the tag's commit SHA, and
-`build vcs.modified=` must be `false`. Then run `recall status` and confirm
-the supervisor and all three children are `running`.
+`build vcs.modified=` must be `false`. Then run
+`recall status --state-dir "$state_dir"` and confirm the supervisor and all
+three children are `running`.
+
+## Restoring the previous release
+
+To return to the previous release, stop the supervisor and every writer,
+restore the complete pre-install backup to the same state-directory path,
+install the previous annotated release tag, then start and check that version
+as above. This loses every write made since the backup. Installing an older
+binary against the migrated database does not reverse its migrations.

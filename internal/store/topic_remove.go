@@ -579,9 +579,9 @@ const topicStageRemoveBatchValues = TopicRowBudget
 //     matched values' rows are deleted inline when countTopicPurge allows it
 //     (at most 500 values with no model recorded, so a remove that staged for
 //     the read bound, or one that matched few of its more than 1,000 values,
-//     can be inline) and stay marked, for clean-up, when it does not. It clears the lease. Epic 15a's raise of the owner's
-//     awaiting-purge count, by the once-live rows left to clean-up, lands in
-//     Publish.
+//     can be inline) and stay marked, for clean-up, when it does not. Publish
+//     clears the lease and raises the owner's awaiting-purge count by the
+//     once-live rows left to clean-up.
 //
 // A marked value is removed only once its stage is published: before that, and
 // for good once the stage is abandoned, the marks have no effect (SR-2.5), so a

@@ -3,7 +3,7 @@ package core
 // Stateless cursor codec (SR-5.4). The cursor is the ONLY piece of
 // pagination state — no server session, no shared file, no in-process
 // cache. A cursor produced by one process decodes byte-identically in
-// another. Three design pins:
+// another. Four design pins:
 //
 //   - Version byte first. The wire layout is exactly:
 //         [ 1 byte version | JSON-encoded payload object ]
@@ -38,9 +38,9 @@ package core
 //     guidance as every other decode failure and no per-operation
 //     wording. A new cursor-bearing operation adds a CursorOp constant,
 //     its payload type and one decode entry point over decodeCursorAs;
-//     no existing caller changes. No payload of an existing operation
-//     carries visibility, caller identity or any other per-caller data
-//     (SR-12.5).
+//     no existing caller changes. Non-Topic payloads carry no visibility,
+//     caller identity or other per-caller data (SR-12.5); Topic payloads
+//     follow the exception below.
 //   - The Topic-cursor exception (SR-9.2, SR-9.3). Topic cursors
 //     (topic_get, topic_list, topic_owners and topic_search)
 //     are the one place a payload carries caller identity: it carries the

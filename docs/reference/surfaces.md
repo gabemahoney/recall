@@ -5735,10 +5735,10 @@ with `--owner`) and deletes them one at a time; there is no bulk delete.
 ### Large adds
 
 An add of more than 500 distinct values is staged: it makes the bot's other
-Topic writes wait until it finishes, with no time limit. A 25,000-value add
-takes about 8 seconds or more, and a write behind several such calls waits for
-all of them. Reads never wait, other bots' writes never wait, and message
-search keeps answering. A waiting write is not refused: it runs when the add
+Topic writes wait until it finishes, with no time limit. A write behind
+several such calls waits for all of them. Reads never wait, other bots' writes
+never wait, and message search keeps answering. A waiting write is not refused:
+it runs when the add
 finishes and answers as it would have without the wait. An add of 500 distinct
 values or fewer is staged only when its checks would read more than one
 transaction may (rare), and otherwise makes no write wait.

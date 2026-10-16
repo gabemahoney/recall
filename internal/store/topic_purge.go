@@ -251,9 +251,10 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 // Never touched: a staging stage or any value carrying its reference or mark,
 // even when live. A lease reference also protects a stage and its values even
 // if its state is anomalously finished, until the holder or sweep clears the
-// lease. Owner records and their lexical indexes and vector space (Epic 19)
-// are also untouched. Live merged-in rows are moved, never purged. Foreground
-// merge_completion differs: it can move live rows with active marks intact;
+// lease. Owner records, their lexical index tables and their vector space
+// are retained by these row batches; vector chunk reclamation uses the
+// separate topic_vecspace.go APIs. Live merged-in rows are moved, never purged.
+// Foreground merge_completion differs: it can move live rows with active marks intact;
 // both modes use RunTopicMergeBatch and never change stage or lease rows.
 //
 // # Discovery and the batch
@@ -274,8 +275,10 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 // deduplicated. This permits progress beyond a protected prefix without
 // scanning it inside the write transaction.
 //
-// Epic 15a's awaiting-purge lowering lands beside the shared deletion calls;
-// Epic 19's vector-space batches add kinds to this list and dispatcher.
+// Shared value-row deletion lowers the owner's awaiting-purge count for
+// once-live rows. The worker alternates these row batches with vector-space
+// batches (DiscoverTopicVectorSpace, RunTopicChunkDeletion and
+// RunTopicCompactionBatch), which have separate discovery and dispatch.
 
 // TopicCleanupKind names a kind of clean-up batch.
 type TopicCleanupKind string
