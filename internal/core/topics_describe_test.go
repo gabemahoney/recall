@@ -414,6 +414,22 @@ func TestTopicsDescribe_AddDescription(t *testing.T) {
 		{"a staged add makes other writes wait, reads never", func(s string) error {
 			return describeContainsFold(s, "staged", "wait", "reads never wait")
 		}},
+		{"above 500 distinct values stages; at or below stages on read bounds, otherwise one transaction", func(s string) error {
+			return describeInOrder(s,
+				"more than 500 distinct values is staged",
+				"Adds at or below that size can also be staged",
+				"when their checks would exceed a transaction's read bounds",
+				"otherwise they use one transaction")
+		}},
+		{"staged and single-transaction adds return equivalent results", func(s string) error {
+			return describeContainsFold(s, "Results are the same either way")
+		}},
+		{"an add of any size waits behind earlier staged writes without a time limit", func(s string) error {
+			return describeContainsFold(s, "An add of any size waits behind the bot's earlier staged writes, with no time limit")
+		}},
+		{"a write behind several staged calls waits for all of them", func(s string) error {
+			return describeContainsFold(s, "a write behind several such calls waits for all of them")
+		}},
 		{"Topics are private to their owner", func(s string) error {
 			return describeContainsFold(s, "private to their owner")
 		}},

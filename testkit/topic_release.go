@@ -142,6 +142,165 @@ type TopicReleaseRankingFixture struct {
 	Values, Controls       []string
 }
 
+// TopicReleaseKeyRanking deliberately keeps every key/query word out of the
+// values. The control has ordinary report text too; it is not made easier by
+// injecting the query into targets or using anomalous control embeddings.
+type TopicReleaseKeyRanking struct {
+	Into, From, Alias, FromAlias, Control string
+	IntoValues, FromValues, Controls      []string
+}
+
+const TopicReleaseAwaitingCount = 20000
+
+// TopicReleaseRankingOwner leaves the upgrade's original seven-owner workload
+// and all of its capacity intact when EA-13 adds a separate ranking population.
+func TopicReleaseRankingOwner() string { return TopicOwnerIdentityOf(TopicReleaseAwaitingCount) }
+
+// CheckTopicReleaseRanking requires every target, exactly once, before the
+// first control. Diagnostics preserve the offending rank and scores without
+// printing a page of long value text.
+func CheckTopicReleaseRanking(result *core.TopicSearchResult, key string, targets []string) error {
+	if result == nil || result.NotYetSearchable == nil || *result.NotYetSearchable != 0 {
+		return fmt.Errorf("ranking not settled: %+v", result)
+	}
+	want := make(map[string]bool, len(targets))
+	for _, value := range targets {
+		want[value] = true
+	}
+	if len(result.Results) < len(targets) {
+		return fmt.Errorf("ranking has %d hits for %d targets", len(result.Results), len(targets))
+	}
+	for rank, row := range result.Results[:len(targets)] {
+		if row.DisplayKey != key || !want[row.Value] {
+			var scores []string
+			for i, hit := range result.Results {
+				scores = append(scores, fmt.Sprintf("rank=%d key=%q score=%.17g", i, hit.DisplayKey, hit.Score))
+			}
+			return fmt.Errorf("first incorrect rank=%d key=%q score=%.17g; remaining targets=%d; scores: %s", rank, row.DisplayKey, row.Score, len(want), strings.Join(scores, "; "))
+		}
+		delete(want, row.Value)
+	}
+	if len(want) != 0 {
+		return fmt.Errorf("ranking omitted %d targets", len(want))
+	}
+	return nil
+}
+
+func TopicReleaseAliasRanking() TopicReleaseKeyRanking {
+	f := TopicReleaseKeyRanking{
+		Into:      "Observatory telescope research",
+		From:      "Planetary orbit measurements",
+		Alias:     "Celestial astronomy instruments",
+		Control:   "Bakery recipes bread preparation",
+		FromAlias: "Stellar navigation charts",
+	}
+	for i := 0; i < TopicReleaseRankingCount; i++ {
+		f.IntoValues = append(f.IntoValues, TopicReleaseValue(i))
+		f.FromValues = append(f.FromValues, TopicReleaseValue(i+TopicReleaseRankingCount))
+		f.Controls = append(f.Controls, TopicReleaseValue(i+2*TopicReleaseRankingCount))
+	}
+	return f
+}
+
+func TopicReleaseAwaitingAlias(n int) string {
+	return fmt.Sprintf("Example collected evidence %02d", n)
+}
+
+// RestartTopicReleaseServe retains the initial real harness's owned state and
+// resolved model; initial seeding never runs again on a measurement restart.
+func RestartTopicReleaseServe(tb testing.TB, initial *ReleaseHarness, opts ReleaseHarnessOptions) (*ReleaseHarness, error) {
+	tb.Helper()
+	if err := initial.Close(); err != nil {
+		return nil, err
+	}
+	opts.BeforeStart = nil
+	opts.StateDir = initial.StateDir
+	if opts.Secrets != nil && initial.Secrets != nil {
+		secret := *opts.Secrets
+		secret.ConfigHome = initial.Secrets.ConfigHome
+		opts.Secrets = &secret
+	}
+	h, err := startReleaseServe(tb, opts, initial.StateDir)
+	if err == nil && h.TEIModelID != initial.TEIModelID {
+		tb.Fatalf("release backend changed model between starts: %s -> %s", initial.TEIModelID, h.TEIModelID)
+	}
+	return h, err
+}
+
+func init() {
+	f := TopicReleaseAliasRanking()
+	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, f.Into, f.From, f.Alias, f.FromAlias, f.Control, TopicReleaseDisplayKey, TopicReleaseControlKey)
+	for i := 0; i < TopicReleaseOwnerCount; i++ {
+		AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, TopicReleaseKey(i), TopicReleaseAwaitingAlias(i))
+	}
+}
+
+// SeedTopicReleaseAwaiting runs only after a real first start has recorded
+// the harness-resolved model and has stopped. Core adds create the population;
+// only the vectors use the store's existing test seeding entry point. A real
+// alias add then makes every seeded vector stale at its original key version.
+func SeedTopicReleaseAwaiting(tb testing.TB, h *ReleaseHarness, admin SurfaceCaller) {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), topicReleaseSeedTimeout)
+	defer cancel()
+	var seeds []TopicAwaitingSeed
+	next := 0
+	for i, owner := range TopicReleaseOwners() {
+		n := TopicReleaseAwaitingCount / TopicReleaseOwnerCount
+		if i < TopicReleaseAwaitingCount%TopicReleaseOwnerCount {
+			n++
+		}
+		seed := TopicAwaitingSeed{Owner: owner, Key: TopicReleaseKey(i), Alias: TopicReleaseAwaitingAlias(i)}
+		for j := 0; j < n; j++ {
+			seed.Values = append(seed.Values, TopicReleaseValue(next))
+			next++
+		}
+		seeds = append(seeds, seed)
+	}
+	if err := SeedTopicAwaiting(tb, ctx, h.ServeHarness, admin, h.TEIModelID, seeds); err != nil {
+		tb.Fatal(err)
+	}
+	counts := TopicEmbeddingCounts(tb, h.StateDir)
+	if counts.AwaitingReembed != TopicReleaseAwaitingCount || counts.Pending != 0 || counts.Failed != 0 {
+		tb.Fatalf("awaiting seed must be complete before restart: %+v", counts)
+	}
+}
+
+// TopicKeyChangeFreshness includes the status and ranking round trips in the
+// target. A ranking failure after awaiting reaches zero is final: callers must
+// preserve scores/positions and escalate instead of tuning the fixture.
+func TopicKeyChangeFreshness(tb testing.TB, h *ServeHarness, admin SurfaceCaller, returned time.Time, bound time.Duration, ranking func(context.Context) error) time.Duration {
+	tb.Helper()
+	ctx, cancel := context.WithDeadline(context.Background(), returned.Add(bound))
+	defer cancel()
+	var last any
+	for {
+		st, err := RunMCPStatusCaller(ctx, h, admin)
+		if err != nil {
+			tb.Fatalf("key-change status: %v (last %+v)", err, last)
+		}
+		if st.Topics == nil || st.Topics.Admin == nil {
+			tb.Fatal("key-change status missing admin Topic counts")
+		}
+		last = st.Topics.Admin
+		if st.Topics.Admin.AwaitingReembed == 0 {
+			if err := ranking(ctx); err != nil {
+				tb.Fatalf("key-change ranking failed; preserve fixture and escalate: %v", err)
+			}
+			elapsed := time.Since(returned)
+			if elapsed > bound {
+				tb.Fatalf("key-change freshness %s exceeds %s", elapsed, bound)
+			}
+			return elapsed
+		}
+		select {
+		case <-ctx.Done():
+			tb.Fatalf("key change not fresh within %s: %+v", bound, last)
+		case <-time.After(topicReleasePoll):
+		}
+	}
+}
+
 func TopicReleaseDisplayRanking() TopicReleaseRankingFixture {
 	f := TopicReleaseRankingFixture{Key: TopicReleaseDisplayKey, ControlKey: TopicReleaseControlKey, Query: TopicReleaseDisplayKey}
 	for i := 0; i < TopicReleaseRankingCount; i++ {

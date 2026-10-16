@@ -54,6 +54,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
@@ -649,5 +650,42 @@ func TestTopicsIsolation_EmbeddingResponsesIgnoreOtherOwners(t *testing.T) {
 				t.Fatalf("embedding transcripts differ with another owner's identical vectors:\nwithout %v\nwith %v", without, with)
 			}
 		})
+	}
+}
+
+// II-7: actual alias and merge commits leave an awaiting owner block that
+// stays byte-identical with an identically keyed second owner's data.
+func TestTopicsIsolation_AwaitingKeyChangesIgnoreOtherOwners(t *testing.T) {
+	run := func(withOther bool) string {
+		e, embed := semanticEnvTQ(t)
+		change := func(owner string) {
+			t.Helper()
+			if _, err := core.TopicAliasAdd(context.Background(), e.fx.h.Store, testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), testkit.TopicSemanticKeyA, testkit.TopicAliasWombat), core.WithTopicDeployment(e.d)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := core.TopicMerge(context.Background(), e.fx.h.Store, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), testkit.TopicSemanticKeyA, testkit.TopicSemanticKeyB), core.WithTopicDeployment(e.d)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if withOther {
+			e.seedTQ(t, e.other, testkit.TopicSemanticSeeds())
+			testkit.SeedTopicVectors(t, e.fx.h.Store, e.other, embed.Embedder, nil)
+			change(e.other)
+		}
+		change(e.owner)
+		got := isoOwnerBlockJSONTIS(t, e.fx, e.d, core.DeclareCaller(e.owner), "awaiting after alias and merge")
+		var own availability.TopicsOwnerStatus
+		if err := json.Unmarshal([]byte(got), &own); err != nil {
+			t.Fatal(err)
+		}
+		if own.AwaitingReembed != int64(len(testkit.TopicSemanticRecordedValues())) {
+			t.Fatalf("awaiting isolation premise %+v", own)
+		}
+		// The helper returns the owner block itself, whose exact bytes are compared.
+		return got
+	}
+	without, with := run(false), run(true)
+	if without != with {
+		t.Fatalf("awaiting owner blocks differ: %s / %s", without, with)
 	}
 }

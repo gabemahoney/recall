@@ -101,7 +101,7 @@ meaningful. Coverage comes from cases, not test count.
       [Topics conventions](test-writing-guide.md#topics) has its separate
       generous CI allowance, measured only around production selection with
       real time and reported on the Task;
-      transaction hold times remain observational. A harness or test that
+      untagged transaction hold times remain observational. A harness or test that
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
       deadline, including the default a zero `Probes.Timeout` selects)
@@ -269,7 +269,9 @@ meaningful. Coverage comes from cases, not test count.
       wait on status, the gate record or
       `WaitTopicEmbeddingCounts`/`WaitTopicEmbedded` and
       assert drained outcomes. The drain wait covers pending and failed,
-      while `WaitTopicReembedded` uses exact public phase counts as described
+      while key-change completion uses `WaitTopicAwaitingDrained` for the intended
+      caller's public `awaiting_reembed`, and `WaitTopicReembedded` uses exact
+      public phase counts as described
       in the [Topics guide](test-writing-guide.md#topics). Check whole served
       phase coverage and its single top-level failed-retry backoff exception
       there; phase status partitions belong in store tests, audience and
@@ -277,7 +279,13 @@ meaningful. Coverage comes from cases, not test count.
       delays use the worker clock in process. No worker-pause
       seam; hold pending with CLI before serve, fake TEI outage or the fake's
       existing pause seam (`NewTopicEmbedPause` owns its files and release),
-      and show failure through the refusal marker. Message-separation checks
+      and show failure through the refusal marker. Check the
+      [key-change fixture and score-twin catalogue](test-writing-guide.md#topics):
+      successive aliases, the refusal-marked alias and derived multi-batch
+      population are shared, final-key scores match a fresh admin-created
+      owner through both search surfaces with the deterministic fake, and
+      failed re-embedding retry success is proved on in-process clocks. No
+      fixed sleep replaces an awaiting drain. Message-separation checks
       wait for worker vectors; isolation waits before each semantic/hybrid read.
       Phase unit tests use `TopicEmbed.Round`/`Check` and fake clocks, never a
       real 10-second wait. Distinguish checker, poll and backoff sleepers and
@@ -290,14 +298,42 @@ meaningful. Coverage comes from cases, not test count.
       reverted-resume paths never expect a Topic phase.
       Release Topic tests use `ReleaseHarnessOptions` configuration fixtures
       and the [shared release helpers](test-writing-guide.md#topics), with
-      `BeforeStart` seeding only fresh test-owned state. Freshness measures the
+      `BeforeStart` seeding only test-owned state. A retained `StateDir` keeps
+      its caller's cleanup owner and existing configuration; restart never
+      repeats the hook. Freshness measures the
       owner's own Topic from add return through the target hit and zero
       `not_yet_searchable`, then compares settled CLI/MCP pages. Check idle and
       backfill gate windows, the seven-owner population ceiling and display-key
-      target-before-control ranking. Transaction limits and spacing remain
-      strict; write-lock hold is recorded, not asserted. Real-backend evidence
+      target-before-control ranking. Review the alias/merge fixture and strict
+      ordering, byte-bounded stopped-serve awaiting seed, same-state restart
+      and key-change timing against the [release Topic conventions](test-writing-guide.md#topics).
+      Check each measured interval for actual message activity, qualified
+      semantic/hybrid completions in the freshness and shared windows, and
+      unqualified terminal straddlers. Require a separate fresh Topic for
+      parity, error-returning background probes with cancellation/join, and
+      complete gate/transaction correlation through the final worker batch and
+      joined quiescence. Keep drain-boundary requests whole and the input,
+      fairness and duration checks together. Preserve the upgrade workload and
+      after-phase alias ranking; escalate ranking failures with scores and
+      positions, never weaken fixtures. Transaction limits and spacing remain
+      strict; freshness tests record write-lock hold without asserting a
+      per-transaction bound. Real-backend evidence
       requires an authorized release run: compilation/vetting alone proves no
       freshness or ranking result. Measurements belong only in the ticket.
+      SR-16.1 timing uses the shared full-workload performance dataset and
+      constants, restores full live state while cleanup is held, and restores
+      every destructive sample outside timing. Attribute only complete
+      foreground transaction spans inside the reused-session RPC interval
+      after joined shutdown; assert per-operation p95 holds, give reads no
+      hold samples, and log the absolute transaction ceiling only. Follow the
+      [performance dataset conventions](test-writing-guide.md#topics).
+      SR-16.2 uses the shared full-scale write-lock fixtures and independent
+      probe, asserts layout and work premises, and joins all work before full
+      record checks. Check the release hold ceiling separately from the
+      probe's whole-call wait upper bound, which has no ceiling. Require
+      successful message/probe calls and exact query-log counts, incremental
+      live progress reads, separate restarted gate logs for zero-input proofs,
+      and final partition bounds against the same linked conventions.
       Merge tests use the named counts and collapse builder in the writing
       guide; cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and

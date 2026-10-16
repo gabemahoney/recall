@@ -127,6 +127,24 @@ func (r *isolationRun) settle(t *testing.T, step testkit.TopicIsolationStep) {
 	testkit.WaitTopicCleanupDone(t, r.d.StateDir)
 }
 
+// waitEmbedded observes this caller only; another owner's work cannot delay
+// a semantic read or perturb a status transcript.
+func (r *isolationRun) waitEmbedded(t *testing.T, c testkit.SurfaceCaller) {
+	t.Helper()
+	testkit.WaitTopicCondition(t, "isolation caller has current vectors", func() (bool, string) {
+		ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
+		defer cancel()
+		st, err := testkit.RunMCPStatusCaller(ctx, r.d.Serve, c)
+		if err != nil {
+			return false, err.Error()
+		}
+		if st.Topics == nil || st.Topics.Owner == nil {
+			return false, "owner block absent"
+		}
+		return st.Topics.Owner.NotYetSearchable == 0, fmt.Sprintf("own not yet searchable=%d", st.Topics.Owner.NotYetSearchable)
+	})
+}
+
 // script runs steps as c and returns the transcript, a line per step,
 // checking each response against the step's stated one.
 func (r *isolationRun) script(t *testing.T, c testkit.SurfaceCaller, steps []testkit.TopicIsolationStep) []string {
@@ -134,7 +152,7 @@ func (r *isolationRun) script(t *testing.T, c testkit.SurfaceCaller, steps []tes
 	var transcript []string
 	for _, step := range steps {
 		r.setCaps(t, step)
-		testkit.WaitTopicEmbedded(t, r.d.StateDir)
+		r.waitEmbedded(t, c)
 		var res testkit.TopicResult
 		switch step.Op {
 		case testkit.TopicIsolationMerge:
@@ -209,9 +227,11 @@ func (r *isolationRun) script(t *testing.T, c testkit.SurfaceCaller, steps []tes
 			transcript = append(transcript, r.chain(t, c, step))
 			continue
 		case testkit.TopicIsolationStatusOwner:
+			testkit.WaitTopicAwaitingDrained(t, r.d.Serve, c)
 			transcript = append(transcript, r.status(t, c, step))
 			continue
 		case testkit.TopicIsolationSearchChain:
+			testkit.WaitTopicAwaitingDrained(t, r.d.Serve, c)
 			transcript = append(transcript, r.searchChain(t, c, step))
 			continue
 		default:
@@ -282,7 +302,7 @@ func (r *isolationRun) chain(t *testing.T, c testkit.SurfaceCaller, step testkit
 // must be the step's (count and rows together, in order).
 func (r *isolationRun) searchChain(t *testing.T, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
 	t.Helper()
-	testkit.WaitTopicEmbedded(t, r.d.StateDir)
+	r.waitEmbedded(t, c)
 	testkit.WaitTopicCondition(t, "no stage in staging before "+step.Name, func() (bool, string) {
 		staged := testkit.TopicStagedWrite(t, r.d.StateDir)
 		return !staged, fmt.Sprintf("a stage in staging: %v", staged)
@@ -348,7 +368,7 @@ func (r *isolationRun) searchChain(t *testing.T, c testkit.SurfaceCaller, step t
 // surfaces.
 func (r *isolationRun) status(t *testing.T, c testkit.SurfaceCaller, step testkit.TopicIsolationStep) string {
 	t.Helper()
-	testkit.WaitTopicEmbedded(t, r.d.StateDir)
+	r.waitEmbedded(t, c)
 	read := func(surface string) (string, availability.Status) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
@@ -457,9 +477,10 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 						addWorld(botB)
 					}
 					addWorld(botA)
-					testkit.WaitTopicEmbedded(t, d.StateDir)
+					r.waitEmbedded(t, botA)
 					for _, step := range testkit.TopicIsolationEmbeddingSearchSteps() {
-						testkit.WaitTopicEmbedded(t, d.StateDir)
+						r.waitEmbedded(t, botA)
+						testkit.WaitTopicAwaitingDrained(t, d.Serve, botA)
 						req := tsInMode(step.Text, nil)
 						if step.Mode != "" {
 							req.Mode = testkit.TopicModeArg(step.Mode)

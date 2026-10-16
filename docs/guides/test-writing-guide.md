@@ -1387,6 +1387,19 @@ repeat them.
   and the performance allowance come from `testkit/topic_embed_fixture.go`.
   Step the store clock for retry due times, including exclusion immediately
   before due and eligibility at due; reopen to prove durability.
+- **Key-change fixtures and score twins share one catalogue.**
+  `TopicKeyChangeAliases` in `testkit/topics_fixture.go` gives the successive
+  alias sequence; `TopicKeyChangeRefusedAlias` adds the fake's refusal marker
+  through a key without altering the previously accepted value text.
+  `TopicKeyChangePopulation` derives a population one above the worker input
+  cap, leaving awaiting values after the first batch. Distinctive keys and the
+  refusal alias are registered in `AllTopicFixtureLiterals`.
+  `TopicScoreTwin` in `testkit/topic_score_twin.go` creates the same ordered,
+  written keys and values under a fresh second owner using admin writes, then
+  runs semantic admin searches through both CLI and MCP and checks surface
+  equivalence. With the deterministic fake, compare its exact per-value score
+  maps for the changed owner and the fresh owner to prove final-key coalescing;
+  both owners must contain only the supplied values at that key.
 - **Drive the Topic embed worker with shared fixtures and observable waits.**
   `TopicWorkerBounds` in `testkit/topics_fixture.go` supplies populations at
   and across the input and text-byte bounds, including maximum legal texts.
@@ -1414,7 +1427,12 @@ repeat them.
   pending and zero failed, which does not prove stale-key or upgrade backlog
   drain. `WaitTopicReembedded` requires a present phase with zero awaiting,
   pending, failed and awaiting-re-embedding counts; an absent phase never
-  means an empty backlog. Wait through these helpers, status or the gate
+  means an empty backlog. `WaitTopicAwaitingDrained(tb, h, caller)` polls
+  `awaiting_reembed` through the caller's public status block; an owner waits
+  only for its own drain, while admin observes the total. Use it for key-change
+  completion, including served isolation, rather than a pending-only wait.
+  Hold stale-key assertions with the existing fake pause, then release and
+  drain the intended caller. Wait through these helpers, status or the gate
   record under a deadline, never a fixed sleep.
   Use drained expected memberships and figures in served tests, including
   isolation, logging and privacy tests; do not seed duplicate vectors over
@@ -1424,7 +1442,10 @@ repeat them.
   retry due times and the worker `Clock` for the 100 ms-to-5-second outage
   re-probe backoff. `TopicEmbed.Round` runs one synchronous round and does
   not sleep for that probe backoff. The served phase retry exception is
-  described below; demonstrate failed values with the fake's refusal marker.
+  described below; demonstrate failed values with the fake's refusal marker,
+  including `TopicKeyChangeRefusedAlias` for failed re-embedding. Prove that
+  re-embedding later succeeds in process by clearing the injected refusal and
+  stepping the store retry clock, never by waiting through real backoff.
   When pending is the subject, use the one-shot CLI with no serve running, a fake TEI outage,
   or `NewTopicEmbedPause` from `testkit/topic_embed_fixture.go`. Its `Env`,
   `Wait` and `Release` wrap the fake's existing pause controls and test-owned
@@ -1472,8 +1493,13 @@ repeat them.
   `ReleaseHarnessOptions.Connectors`, `Visibility`, `Secrets` and
   `TopicsConfig` feed the same fixture writers as `ServeOptions`; never
   hand-write YAML or JSON. `BeforeStart` runs after the model configuration
-  is written and before resident workers start, for seeding only the harness's
-  fresh, test-owned state directory. Nil fields preserve the harness defaults.
+  is written and before resident workers start, for seeding test-owned state.
+  `ReleaseHarnessOptions.StateDir` accepts an existing directory owned by the
+  calling test: configuration and fixtures are written only if absent, and
+  the caller retains cleanup ownership. Empty uses a fresh directory removed
+  by the harness. `RestartTopicReleaseServe` retains the same directory,
+  model configuration and secrets without repeating `BeforeStart`.
+  Nil fields preserve the harness defaults.
   The release-only `testkit/topic_release.go` supplies:
 
   - `TopicReleaseDeployment`: the connector, visibility, generated-secret
@@ -1490,6 +1516,30 @@ repeat them.
   - `TopicReleaseDisplayRanking` and `TopicReleaseRankingFixture`: 250 target
     values and 250 unrelated-control values, with a query naming only the
     target's display key.
+  - `TopicReleaseAliasRanking` and `TopicReleaseKeyRanking`: two 250-value
+    Topics, their keys and aliases, 250 unrelated controls and alias-only,
+    into-key-only and from-key-only query texts. Values omit those key words;
+    the merged key document stays within 768 bytes. Take all inputs from this
+    fixture. `CheckTopicReleaseRanking` requires every target exactly once
+    before any control, with a search budget covering the population. Preserve
+    failing ranks and scores and escalate a real ranking failure; never move
+    query words into values or make controls artificially distant to pass.
+  - `SeedTopicReleaseAwaiting`: exactly 20,000 awaiting values across the seven
+    owners, all within the value and key-size conditions above. First start
+    serve to record its resolved model, then stop it. The untagged
+    `SeedTopicAwaiting` helper in `testkit/topic_awaiting_seed.go` adds values
+    through the real CLI/core path in stdin batches bounded by the sum of
+    actual UTF-8 value bytes against `core.TopicPerCallLimit`. Finish all adds,
+    seed all current-model vectors at the live keys' versions through
+    `TestOnlySeedTopicVectors`, then make real alias adds. This avoids one call
+    per value without exceeding the per-call limit. Check exact awaiting,
+    pending and failed counts before restarting; never hand-write model state.
+    `RestartTopicReleaseServe` reuses the owned state and resolved model without
+    repeating `BeforeStart`.
+  - `TopicKeyChangeFreshness`: from key-change return through admin
+    `awaiting_reembed` zero and successful ranking on both surfaces, including
+    status and search round trips. Ranking failure after drain is final and
+    keeps its diagnostic evidence.
   - `TopicTimeToSearchable`: the measured owner's own within-Topic semantic
     search, timed from add return until the target appears and
     `not_yet_searchable` is zero. It polls MCP during drain, then compares
@@ -1513,15 +1563,187 @@ repeat them.
   It keeps message work waiting through the complete 120-second upgrade
   window. The phase measurement requires no message work and retains the
   60-second target, with the phase still running when the new value is found.
-  Keep gate fairness and the separate input-cap check, transaction limits and
-  spacing; record write-lock hold, never assert it as a per-transaction bound.
+  After phase end it checks alias-only ranking from a pre-upgrade alias on a
+  separate ranking owner. Keep the original seven-owner upgrade population
+  and message workload intact when adding that ranking population.
 
-  Follow the [release validation procedure](../release.md#2-validate-that-exact-commit)
-  and the [long-suite disk pre-flight](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite),
-  subject to the Task's execution authorization and pre-flight requirements.
+  `TestTopicsRelease_KeyChangeFreshnessAndRanking` measures alias changes on
+  250 values and merges of 500 values, querying each original key after merge.
+  It checks all targets before controls through both surfaces within 60 seconds
+  idle or 120 seconds during the full message backfill. Count the change within
+  the at-most-500 awaiting condition and retain at most 250 new/pending values.
+  `TestTopicsRelease_AwaitingBacklogFreshnessAndGate` retains the same new-value
+  targets with the seeded awaiting population, idle and during the backfill.
+  Measure the added value in a separate fresh Topic under an existing owner;
+  zero `not_yet_searchable` does not make a stale-key Topic's ranking stable
+  enough for sequential CLI/MCP parity reads.
+
+  Gate observations come from `RECALL_EMBED_GATE_LOG`, decoded by
+  `ReadGateLogFile`. In `testkit/embed_gate.go`, `GateTopicMeasurementWindow`
+  starts at the first Topic admission while message work waits and ends at the
+  first observed drain of either workload. Retain complete overlapping batches
+  and stretches, including requests that reached before drain and complete or
+  admit afterwards; clipping their times can hide a violation.
+  `GateTopicWaitDurationViolations` compares each message's wait behind Topic
+  work with one encountered Topic flight, alongside `GateTopicChecks` and
+  `GateTopicInputViolations`. After either side drains, observe consecutive
+  batches from the remaining side. For each alias, merge and new-value interval
+  under backfill, `CheckGateMessageWindow` separately requires admissions on
+  both sides of that interval plus intersecting message activity and a producer
+  stretch. A nonempty pending queue alone proves no concurrent message work.
+
+  `ObserveTopicQueries` in `testkit/topic_query_observation.go` records semantic
+  and hybrid query start/return times and public-awaiting/message-queue samples
+  before and after each query. Stop submitting when either workload is observed
+  drained, including between modes. A terminal request straddling drain stays
+  recorded but cannot count as overlap; that race alone is no product failure.
+  `CheckTopicQueryOverlap` requires both modes to complete with both samples
+  positive and actual message stretch/gate-wait evidence at return, inside both
+  the freshness interval and the overall shared interval. All queries waiting
+  until drain must fail this check. Background probes return observations and
+  errors, never call `Fatal` or `FailNow`, and are cancelled and joined on every
+  exit; `TopicTimeToSearchable` stays on the test goroutine.
+
+  Query exclusion also requires `CheckTopicReleaseWorkerGate` from
+  `testkit/topic_worker_gate.go`: correlate every resident Topic gate batch's
+  inputs with its subsequent worker value outcomes and vector INSERT counts in
+  `RECALL_TOPIC_TX_LOG`. Observe durable pending/awaiting drain, join serve and
+  probes, then read complete logs. Close the final batch's write interval at
+  that observed quiescence; never omit terminal batches or use a last-few-batch
+  heuristic. A query accidentally admitted to the gate has no matching worker
+  outcome write. Keep each restarted serve's gate sequence separate.
+
+  Keep gate fairness and the separate input-cap check, transaction limits and
+  spacing; these freshness tests record write-lock hold without asserting a
+  per-transaction bound.
+
+  Before every authorized release-tier run, complete the Task's pre-flight and
+  the [long-suite disk pre-flight](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite),
+  then follow the [release validation procedure](../release.md#2-validate-that-exact-commit)
+  within that authorization.
   Compilation and vetting do not establish real-backend freshness or ranking.
   Put measured results and release wall time in the ticket only, never in
   tracked files; an unperformed measurement stays explicitly unperformed.
+- **Topic timing and write-lock tests use the shared performance dataset.**
+  The release-only
+  `testkit/topic_perf_dataset.go` supplies SR-16.1's seven-owner workload at
+  default caps: each owner has 100 Topics of 250 English values, at most 1 KiB
+  each, with two aliases per Topic. `NewTopicPerfDataset` checks endpoints and
+  projected disk headroom before creating its one test-owned temporary
+  directory; it removes that exact directory on test cleanup or interrupt.
+  After serve's first real start records the current Topic model, `Build`
+  stops serve, adds values and final aliases through core, then seeds
+  deterministic unit vectors through the recorded-vector test entry point
+  at the current model and key versions. No raw SQL, manual model-state
+  writes or live-embedder dataset construction is permitted. Initial build
+  happens once per test; churn uses the point-delete/insert reseeding entry
+  point with serve stopped, as do destructive-sample restorations.
+  Use this dataset rather than a private workload, and take sizes, sample
+  minima, queries and targets from testkit constants. The
+  [testkit package comment](../../testkit/doc.go) describes its API.
+
+  `TestTopicsPerf_SR161` completes search timings before write timings, with
+  the full live workload and current vectors in all three conditions. For held cleanup,
+  restore each deleted Topic while serve is stopped, restart with the same
+  hold, and require positive awaiting-purge alongside the full live workload.
+  Timed merges use disjoint value sets; restore every delete/merge sample
+  outside its RPC window. Reuse one initialized `MCPCallerSession` per owner:
+  `CallTopicTimed` returns `TopicCallTiming` for the exact tool call, excluding
+  dialing, initialization, argument construction and result validation.
+  Attribute actual foreground transaction spans within that window after
+  joined shutdown; reads have no Topic hold samples. The per-operation p95
+  hold target is asserted; the absolute per-transaction ceiling is log-only
+  in this test. See [performance targets](../architecture/topics.md#26-performance-targets)
+  for operation classes and the status probe contract.
+
+  SR-16.2's `NewTopicLockDataset` extends that same base plan with independent
+  worst-case fixtures. `CheckTopicLockDisk` checks the disk floor plus
+  `TopicLockProjectionBytes` and the disk watchdog before creating anything;
+  reserve several GB for the full projection. The dataset owns one exact
+  temporary directory, including state, pause files and logs. Starts, stopped
+  writes and auxiliary work are registered against that ownership; cleanup
+  and interruption join serve, CLI, probes and message loops before removing
+  that exact directory. Never use shared scratch or a deployment default.
+  Build once after the normal first real serve start records the current
+  model, seed with serve stopped through the shared core/recorded-vector
+  helpers, and assert every initial live value has a current-key,
+  current-model vector with no pending, failed or re-embedding backlog.
+  Restorations and pass seeds are stopped setup; restart the same state with
+  its recorded real model, configuration and secrets. Raised fixture caps
+  leave room for the extra scenarios without changing SR-16.1's workload.
+
+  `TestTopicsWriteLock_SR162` retains every full SR-16.2 workload:
+
+  - A 25,000-value delete and disjoint 24,999-plus-1 merges in both directions,
+    with physical purge/moves; one alias add/remove on a 25,000-value Topic.
+    The one-alias calls and reverse one-value merge are single-transaction.
+    A held-cleanup follow-up merge of one duplicate forces foreground
+    completion of the outstanding large move while retaining 25,000 values.
+  - The one-byte key/value Topic gains 2,667 aliases. An add of all 314,432
+    distinct three-byte aliases (943,296 input bytes) is staged and refused at
+    tier 7 through the core catalogue. A remove naming 314,432 keys, including
+    all existing aliases, is single-transaction. Staged alias add stages no
+    rows; its lease and checks still run.
+  - A single-transaction add of 256 values of 4,096 bytes, a staged add/remove
+    of 25,000 values of 40 bytes, and a separate fully staged 25,000-value CLI
+    add killed before publish. Observe renewal, expiry, the resident sweep
+    and exact stage reclamation before another foreground write. Only that
+    killed CLI receives the short lease TTL.
+  - A 64-value delete of exact 1 KiB values runs first, before compaction can
+    move its vectors. Filler insertion places them in a chunk's final slots;
+    `TopicVectorSlots` verifies the actual layout before the visible commit
+    deletes exactly `TopicInlineVectorLimit` vectors. This untagged numeric
+    wrapper calls `store.TestOnlyTopicVectorSlotsFromDir` with the owner-local
+    Topic number and model: one read-only snapshot, no create/migrate, no
+    write lock or lease, and only chunk IDs and zero-based offsets returned.
+  - Four key-change rounds across the original owner's 100 Topics of 250
+    values require exactly 25,000 worker replacements each. Stable recorded
+    current-key anchors span the initial chunks so whole-empty-chunk deletion
+    cannot bypass compaction. Churn requires both compaction and chunk
+    deletion. Global three-in-four removal across another owner's Topic
+    boundaries leaves exactly 6,250 values and also requires compaction.
+  - Remove extras/anchors and restore exactly 175,000 recorded current vectors
+    before independently seeding each phase-end and steady-start deletion pass
+    with 175,000 unrecorded replaced-model vectors. Phase-end starts with all
+    backlog members already re-embedded. The stale pass adds 175,000
+    unrecorded current-model vectors under core-deleted non-live rows; hold
+    cleanup through note clearance, require all 350,000 stored rows covered
+    and exactly those stale vectors deleted, then release cleanup. Recorded
+    current vectors and the no-missing-vector premise remain intact.
+
+  Reuse release-only `StartTopicLockProbe` for message-availability lock
+  observations. It opens its own `store.Open` handle on the immutable owned
+  dataset and writes only distinctive placeholder message query-log rows
+  through `InsertQueryLog` every `TopicLockProbePeriod` (20 ms). Its wait is
+  the whole write call's duration, an upper bound on lock wait, with no wait
+  ceiling. An overrun starts the next call immediately; missed ticks are not
+  replayed. `TopicLockProbe.Stop` joins the last write and closes the handle;
+  `TopicLockProbeResult.Summary` reports attempted/succeeded/failed writes,
+  error classes and p50/p95/p99/maximum duration. `MergeTopicLockProbeResults`
+  computes whole-run quantiles from actual samples. Fail every write error and
+  check successful writes against exact query-log row counts.
+
+  Each measured window also runs `TopicLockMessageQuery` on a separate reused
+  MCP session, requiring successful logged responses with request IDs; message
+  load pauses only across deliberate serve stops/restarts. Use
+  `NewTopicLockRecordCursor` for killed-CLI progress: `Poll` consumes only new
+  complete lines into bounded staging/renewal/sweep counters, retaining no
+  full record list; `Close` releases it. Read complete transaction logs only
+  after joined shutdown. Check deterministic limits over setup too; assert
+  the absolute non-seed hold ceiling and cross-process recorded-end spacing
+  only over measured windows. Untagged tests record holds and fail on
+  deterministic limits, without asserting the release hold ceiling.
+  `TopicLockDataset.GateRecords` reads each joined serve's gate log separately
+  because sequences restart; `TopicLockEmbeddingInputs` includes straddlers
+  when proving zero actual Topic admissions/inputs in no-worker pass windows.
+  Zero worker commits alone cannot prove no embed was sent. Require every
+  named changed transaction kind, exact scenario work and query-log counts,
+  final no-work/lease/stage/pass state and every partition's chunk bound,
+  including one chunk per empty partition.
+
+  Topic release-tier timing tests run only through the `Makefile`'s release
+  gate after its pre-flight, never overlap any other release timing work on
+  the shared embedder, and record measured results only in the ticket.
 - **Prove the background read-only checks exception from raw work and read-only facts.**
   Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-read-only-checks):
   assert exact per-owner `ValueRowsRead`, including exclusions, and retain

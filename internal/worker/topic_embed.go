@@ -5,7 +5,13 @@ package worker
 // their longest in-order prefix within 32 inputs and 65,536 bytes. Every
 // embed, including a split retry, passes the optional gate at its selected
 // rank: Topic work first, then backlog only in the Topic re-embed phase. A
-// waiting backlog is withdrawn on a Topic-write wake or at least each poll.
+// Topic work batch takes pending values, then key-change re-embedding, then
+// due failed retries. Key-change work includes awaiting backlog members but
+// is suspended during the message upgrade. Snapshot keys and key-version-
+// guarded conditional writes coalesce repeated changes and retain old vectors
+// until a valid replacement commits. Readiness and backlog withdrawal share
+// that same three-tier selection on every round.
+// A waiting backlog is withdrawn on a Topic-write wake or at least each poll.
 // Every call carries no-truncation and uses serve's resolved local embedder. Gate
 // completion precedes outcome writes; no transaction spans a gate wait,
 // embed or probe. A joined clock-driven phase checker runs independently of

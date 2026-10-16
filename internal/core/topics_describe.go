@@ -17,11 +17,10 @@ package core
 // field of message results. Every refusal text quoted is the catalogue's
 // constant (topics_errors.go), never retyped.
 //
-// Each later operation Epic adds its description here. The value-input
-// guidance (exact text, --values-file and --aliases-file, U+0000
-// separation, echo's trailing newline, `--`, and --json for reading
-// values back) joins the group help and every description with the first
-// operation that takes values.
+// The shared value-input guidance covers exact text, --values-file and
+// --aliases-file, U+0000 separation, echo's trailing newline, `--`, and
+// --json for reading values back. The group help and operation descriptions
+// reuse it wherever the input format and exact retrieval matter.
 //
 // Examples use placeholders only (owner work:U0EXAMPLE01).
 
@@ -134,7 +133,10 @@ var topicAddDescription = "Add values to one of the caller's Topics, named by ke
 	"\"value cap reached: <n> of <limit> values\", \"storage cap reached: <n> of <limit> bytes\". " +
 	"No refusal repeats what was submitted.\n\n" +
 	"An add of more than " + strconv.Itoa(store.TopicInlineAddValues) + " distinct values is staged: it makes the bot's other Topic writes wait for it, " +
-	"with no time limit, while reads never wait. Smaller adds do not.\n\n" +
+	"with no time limit, while reads never wait. Adds at or below that size can also be staged when their checks would exceed " +
+	"a transaction's read bounds; otherwise they use one transaction. Results are the same either way. " +
+	"An add of any size waits behind the bot's earlier staged writes, with no time limit; " +
+	"a write behind several such calls waits for all of them.\n\n" +
 	"Topics are private to their owner and readable by admin. " +
 	"Topics are unrelated to the topic_summary field of message search results."
 

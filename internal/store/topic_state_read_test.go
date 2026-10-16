@@ -47,5 +47,8 @@ func TestTopicStateReaders_PreTopicDatabaseReadsNothingUntouched(t *testing.T) {
 	if got, err := TestOnlyTopicMissingVectorCountFromDir(ctx, dir); err != nil || got != 0 {
 		t.Errorf("pre-Topics missing count=%d %v", got, err)
 	}
+	if got, err := TestOnlyTopicVectorSlotsFromDir(ctx, dir, "", 0, ""); err != nil || len(got) != 0 {
+		t.Errorf("pre-Topics vector slots count=%d err=%v", len(got), err)
+	}
 	roAssertFileUnchanged(t, dir, before, version)
 }

@@ -4620,12 +4620,19 @@ func TestTopicStatus_CurrentModelMakesRecordedVectorsSearchable(t *testing.T) {
 		name, model string
 		searchable  int64 // live values of A recorded under the current model
 	}{
+		{"no current model with recorded vectors", "", 0},
 		{"alpha", alpha, 5}, // the live ones among the eight: positions 2 and 4 (marks not in force) and 5 to 7
 		{"beta", beta, 1},   // the one recorded; the two in vec0 only are not
 		{"no recorded vectors of this model", "model-without-vectors", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tstSetModel(t, db, tc.model)
+			if tc.model == "" {
+				if _, err := db.Exec(`UPDATE topic_embedding_state SET current_model = NULL WHERE id = 1`); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				tstSetModel(t, db, tc.model)
+			}
 			oracle := tstNotCurrent(t, db, tc.model)
 			wantA, wantB := oracle[idA], oracle[idB]
 			if got := tstRead(t, s, tpOwnerA).NotYetSearchable; got != wantA {
@@ -8108,6 +8115,9 @@ func TestTopicEmbedWork_EligibilityAcrossPhases(t *testing.T) {
 			if phase == store.TopicPhaseSteady {
 				want = append([]int64{seed.ValueNumbers[0]}, want...)
 			}
+			if phase != store.TopicPhaseMessageUpgrade {
+				want = append(want, seed.ValueNumbers[2])
+			}
 			// Retry due order follows writes' durable due times.
 			if phase == store.TopicPhaseSteady {
 				want = append(want, seed.ValueNumbers[1])
@@ -8716,8 +8726,19 @@ func TestTopicEmbedWork_OrderedWrittenKeysAndNoVectorReads(t *testing.T) {
 	model := testkit.UpgradeFakeModelIDAlpha
 	teModel(t, s, model)
 	keys := []store.TopicSeedKey{tpKeys3, tpKeyTwo, tpKeyOne}
-	values := tpSeedValues(testkit.TopicStoreBulkValues(testkit.TopicEmbedSingle))
-	if _, err := s.TestOnlySeedTopicValues(ctx, store.TopicSeed{Owner: tpOwnerA, Keys: keys, Values: values}); err != nil {
+	values := tpSeedValues(testkit.TopicStoreBulkValues(testkit.TopicEmbedSingle * 2))
+	seed, err := s.TestOnlySeedTopicValues(ctx, store.TopicSeed{Owner: tpOwnerA, Keys: keys, Values: values})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seed.ValueNumbers[1:], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: tpOwnerA, FoldedKey: keys[0].Folded, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.TestOnlySeedTopicKeyVersion(ctx, tpOwnerA, page.TopicNumber); err != nil {
 		t.Fatal(err)
 	}
 	tpAuthorizer(t, s, func(action sqlite3.AuthorizerActionCode, a, b, c, d string) sqlite3.AuthorizerReturnCode {
@@ -8729,9 +8750,9 @@ func TestTopicEmbedWork_OrderedWrittenKeysAndNoVectorReads(t *testing.T) {
 		}
 		return sqlite3.AUTH_OK
 	})
-	w := teWork(t, s, testkit.TopicEmbedSingle)
+	w := teWork(t, s, testkit.TopicEmbedSingle*2)
 	want := []string{keys[0].Written, keys[1].Written, keys[2].Written}
-	if len(w.Candidates) != 1 || !slices.Equal(w.Candidates[0].Keys, want) {
+	if len(w.Candidates) != 2 || !slices.Equal(w.Candidates[0].Keys, want) || !slices.Equal(w.Candidates[1].Keys, want) {
 		t.Fatalf("written key order %+v", w)
 	}
 	blob, err := json.Marshal(tsOfKind(rec, store.TopicTxWorkerSelection))
@@ -9805,6 +9826,174 @@ func TestTopicStatus_ReembedPhasePartition(t *testing.T) {
 // are in vec_test.go; background scheduling belongs to the worker tests.
 // ---------------------------------------------------------------------
 
+// TestTopicVectorSlots_InsertAndChunkEnd pins the release dataset's placement
+// premise. Each Topic fits the reader's bound even when a whole chunk does not.
+func TestTopicVectorSlots_InsertAndChunkEnd(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	var chunk int64
+	inserted := 0
+	seedBlock := func(index, count int) []store.TopicVectorSlot {
+		t.Helper()
+		written := testkit.TopicAliasKeys(store.TopicInlineVectorLimit)[index]
+		key := store.TopicSeedKey{Written: written, Folded: written}
+		seed := tpDistinct(t, s, tpOwnerA, key, count)
+		tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers, false)
+		number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, key))
+		got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model)
+		if err != nil || len(got) != count {
+			t.Fatalf("slot block %d: count=%d want=%d err=%v", index, len(got), count, err)
+		}
+		for i, slot := range got {
+			offset := int64((inserted + i) % store.TopicChunkSlots)
+			if chunk == 0 {
+				chunk = slot.ChunkID
+			}
+			if inserted+i == store.TopicChunkSlots {
+				if slot.ChunkID <= chunk {
+					t.Fatalf("full chunk was reused: old=%d new=%d", chunk, slot.ChunkID)
+				}
+				chunk = slot.ChunkID
+			}
+			if slot.ChunkID != chunk || slot.Offset != offset {
+				t.Errorf("insert %d: slot=%+v want chunk=%d offset=%d", inserted+i, slot, chunk, offset)
+			}
+		}
+		inserted += count
+		return got
+	}
+	// Two filler Topics keep each read under its bound. The target block
+	// occupies exactly the final inline-delete-limit slots of the chunk.
+	filler := store.TopicChunkSlots - store.TopicInlineVectorLimit
+	first := min(filler, store.TopicValueReadBound/2)
+	seedBlock(0, first)
+	seedBlock(1, filler-first)
+	end := seedBlock(2, store.TopicInlineVectorLimit)
+	if end[0].Offset != store.TopicChunkSlots-store.TopicInlineVectorLimit || end[len(end)-1].Offset != store.TopicChunkSlots-1 {
+		t.Fatalf("inline target is not at chunk end: %+v", end)
+	}
+	seedBlock(3, testkit.TopicEmbedSingle)
+}
+
+func TestTopicVectorSlots_ReadOnlyIsolationAndMissing(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSmallPopulation)
+	// The physical model deliberately is not recorded on the value rows.
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, tpKeyOne))
+	read := func(owner, model string, number int64, want int) {
+		t.Helper()
+		c, cancel := context.WithTimeout(ctx, testkit.ProbeBackstopTimeout)
+		defer cancel()
+		got, err := store.TestOnlyTopicVectorSlotsFromDir(c, dir, owner, number, model)
+		if err != nil || len(got) != want {
+			t.Fatalf("slot read count=%d want=%d err=%v", len(got), want, err)
+		}
+	}
+	read(tpOwnerA, model, number, len(seed.ValueNumbers))
+	for _, tc := range []struct {
+		owner, model string
+		number       int64
+	}{
+		{tpOwnerB, model, number}, {tpOwnerA, testkit.UpgradeFakeModelIDBeta, number}, {tpOwnerA, model, number + 1},
+	} {
+		read(tc.owner, tc.model, tc.number, 0)
+	}
+	release := testkit.HoldStoreWriteLock(t, dir)
+	read(tpOwnerA, model, number, len(seed.ValueNumbers))
+	release()
+	// Commit a writer while the original Store remains open, then observe its
+	// new layout through a separate read-only connection.
+	tpvDeleteVectors(t, s, seed.ValueNumbers[:testkit.TopicEmbedSingle], model)
+	read(tpOwnerA, model, number, len(seed.ValueNumbers)-testkit.TopicEmbedSingle)
+	missing := filepath.Join(t.TempDir(), "absent-state")
+	got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, missing, tpOwnerA, number, model)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("missing directory read: slots=%v err=%v", got, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("missing directory was created: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, err := store.TestOnlyTopicVectorSlotsFromDir(cancelled, dir, tpOwnerA, number, model); err == nil || len(got) != 0 {
+		t.Fatalf("cancelled read returned partial slots: count=%d err=%v", len(got), err)
+	}
+}
+
+func TestTopicVectorSlots_ReadBoundAndLiveness(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	ctx := context.Background()
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, store.TopicValueReadBound+1)
+	model := testkit.UpgradeFakeModelIDAlpha
+	tpvSeed(t, s, tpOwnerA, model, seed.ValueNumbers[:testkit.TopicEmbedSmallPopulation], false)
+	number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, tpKeyOne))
+	if got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model); !errors.Is(err, store.ErrTopicReadBound) || len(got) != 0 {
+		t.Fatalf("over-bound read count=%d err=%v", len(got), err)
+	}
+	// Removed rows neither consume the live read bound nor return slots.
+	teExec(t, s, `UPDATE topic_values SET removed=1 WHERE value_number=?`, seed.ValueNumbers[0])
+	got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model)
+	if err != nil || len(got) != testkit.TopicEmbedSmallPopulation-1 {
+		t.Fatalf("removed vector read count=%d err=%v", len(got), err)
+	}
+	teExec(t, s, `UPDATE topics SET state='deleted' WHERE topic_number=?`, number)
+	if got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model); err != nil || len(got) != 0 {
+		t.Fatalf("deleted Topic read count=%d err=%v", len(got), err)
+	}
+}
+
+func TestTopicVectorSlots_DeferredMergeAndUnpublishedValues(t *testing.T) {
+	dir := t.TempDir()
+	s, _, _ := tpTimedIn(t, dir)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	into := tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues([][]byte{[]byte(testkit.TopicAddValueFirst)}))
+	from := tpDistinct(t, s, tpOwnerA, tpKeyTwo, store.TopicRowBudget+1)
+	fromID := tpTopicID(t, s, tpOwnerA, tpKeyTwo)
+	number := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, tpKeyOne))
+	tpvSeed(t, s, tpOwnerA, model, append(slices.Clone(into.ValueNumbers), from.ValueNumbers...), false)
+	m := tsmReady(t, s, tmReq())
+	if _, err := m.Publish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The deferred source still physically owns its values. The target read
+	// must include them through shared liveness/placement, not just topic_id.
+	if tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id=?`, fromID) == 0 {
+		t.Fatal("merge premise has no deferred source rows")
+	}
+	removed := len(into.ValueNumbers) + len(from.ValueNumbers) - store.TopicValueReadBound
+	for _, n := range from.ValueNumbers[:removed] {
+		teExec(t, s, `UPDATE topic_values SET removed=1 WHERE value_number=?`, n)
+	}
+	want := len(into.ValueNumbers) + len(from.ValueNumbers) - removed
+	got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, number, model)
+	if err != nil || len(got) != want {
+		t.Fatalf("deferred merge slots=%d want=%d err=%v", len(got), want, err)
+	}
+	staged := tsBegin(t, s, tpKeys3, [][]byte{[]byte(testkit.TopicAddValueThird)})
+	tsReady(t, staged)
+	stagedNumber := tpInt(t, s.DB(), `SELECT value_number FROM topic_values WHERE staged_by=?`, staged.Lease().StageID())
+	if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, []int64{stagedNumber}, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	stagedTopic := tpInt(t, s.DB(), `SELECT topic_number FROM topics WHERE topic_id=?`, tpTopicID(t, s, tpOwnerA, tpKeys3))
+	if got, err := store.TestOnlyTopicVectorSlotsFromDir(ctx, dir, tpOwnerA, stagedTopic, model); err != nil || len(got) != 0 {
+		t.Fatalf("unpublished physical slots became live: count=%d err=%v", len(got), err)
+	}
+	if err := staged.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func tpvSnapshot(t *testing.T, s *store.Store, query string, args ...any) []byte {
 	t.Helper()
 	rows, err := s.DB().Query(query, args...)
@@ -10475,5 +10664,199 @@ func TestTopicVectorSpace_OverflowSafePredicates(t *testing.T) {
 				t.Errorf("bound chunks=%d valid=%d got %t want %t", n, valid, got, wantBound)
 			}
 		}
+	}
+}
+
+// Key changes share status membership, globally ordered versions and effective
+// merge positions; selection stays read-only and charges every raw range entry.
+func TestTopicEmbedWork_KeyChangesOrderMembershipAndCharges(t *testing.T) {
+	s, rec, clock := tpOpenTimed(t)
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	teModel(t, s, model)
+	a := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSmallPopulation/2)
+	b := tpDistinct(t, s, tpOwnerB, tpKeyOne, testkit.TopicEmbedSingle)
+	all := teWork(t, s, store.TopicValueReadBound)
+	for _, c := range all.Candidates {
+		teWrite(t, s, teOutcome(c, model, store.TopicEmbedSuccess))
+	}
+	alias := func(owner string, k store.TopicSeedKey) {
+		t.Helper()
+		if _, err := s.AddTopicAliases(ctx, store.TopicAliasAddRequest{Owner: owner, FoldedKey: tpKeyOne.Folded, Aliases: []store.TopicAddKey{{Written: k.Written, Folded: k.Folded}}}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias(tpOwnerA, tpKeyTwo)
+	alias(tpOwnerB, tpKeyTwo)
+	check := func(want []int64) store.TopicEmbedWork {
+		t.Helper()
+		start := len(rec.Records())
+		before := tpState(t, s.DB())
+		work := teWork(t, s, store.TopicValueReadBound)
+		if !slices.Equal(teNumbers(work), want) {
+			t.Fatalf("key order %v want %v", teNumbers(work), want)
+		}
+		counts := tstAdmin(t, s)
+		if counts.AwaitingReembed != int64(len(want)) || counts.Pending != 0 || counts.Failed != 0 {
+			t.Fatalf("shared awaiting membership %+v", counts)
+		}
+		if tpState(t, s.DB()) != before {
+			t.Fatal("selection mutated state")
+		}
+		var read int64
+		for _, r := range rec.Records()[start:] {
+			if r.Kind == store.TopicTxWorkerSelection {
+				read += r.ValueRowsRead
+			}
+		}
+		if read != int64(len(a.ValueNumbers)+len(b.ValueNumbers)) {
+			t.Fatalf("disjoint raw entries=%d want %d", read, len(a.ValueNumbers)+len(b.ValueNumbers))
+		}
+		return work
+	}
+	check(append(slices.Clone(a.ValueNumbers), b.ValueNumbers...))
+	alias(tpOwnerA, tpKeys3)
+	work := check(append(slices.Clone(b.ValueNumbers), a.ValueNumbers...))
+	// Subthreshold charges keep the old vector and immediate awaiting eligibility.
+	c := work.Candidates[0]
+	old := teRead(t, s, c.ValueNumber)
+	for charge := int64(1); charge <= 3; charge++ {
+		teWrite(t, s, teOutcome(c, model, store.TopicEmbedChargedFailure))
+		got := teRead(t, s, c.ValueNumber)
+		if got.Version != old.Version || got.Model != old.Model || got.Charges != charge {
+			t.Fatalf("charge %d row %+v old %+v", charge, got, old)
+		}
+		selected := teNumbers(teWork(t, s, store.TopicValueReadBound))
+		if charge < 3 {
+			if got.Failed || !slices.Contains(selected, c.ValueNumber) {
+				t.Fatalf("charge %d lost awaiting %+v", charge, got)
+			}
+		} else {
+			if !got.Failed || got.Due.Int64 != clock.Now().Add(time.Minute).UnixMilli() || slices.Contains(selected, c.ValueNumber) {
+				t.Fatalf("third charge %+v work %v", got, selected)
+			}
+		}
+	}
+	pending := tpDistinct(t, s, tpOwnerB, tpKeys3, testkit.TopicEmbedSingle)
+	clock.Advance(time.Minute)
+	got := teNumbers(teWork(t, s, store.TopicValueReadBound))
+	if got[0] != pending.ValueNumbers[0] {
+		t.Fatalf("pending does not precede awaiting: %v", got)
+	}
+	if got[len(got)-1] != c.ValueNumber {
+		t.Fatalf("due failed precedes awaiting %v", got)
+	}
+}
+
+func TestTopicEmbedWork_AwaitingMergePublishedAndOutstanding(t *testing.T) {
+	for _, kind := range []string{"inline collapse", "staged publish", "outstanding move"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			ctx := context.Background()
+			model := testkit.UpgradeFakeModelIDAlpha
+			teModel(t, s, model)
+			count := testkit.TopicEmbedSingle
+			if kind == "outstanding move" {
+				count = store.TopicInlineVectorLimit + 1
+			}
+			into, from, want := testkit.TopicMergeCollapseSet(count, testkit.TopicEmbedSingle)
+			testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+			for _, c := range teWork(t, s, store.TopicValueReadBound).Candidates {
+				teWrite(t, s, teOutcome(c, model, store.TopicEmbedSuccess))
+			}
+			if kind == "staged publish" {
+				st, err := s.BeginStagedTopicMerge(ctx, tmReq())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Release(ctx)
+				if err := st.Check(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.Stage(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.Publish(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := s.MergeTopics(ctx, tmReq(), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			work := teWork(t, s, store.TopicValueReadBound)
+			if len(work.Candidates) != len(want) {
+				t.Fatalf("live merge candidates %d want %d", len(work.Candidates), len(want))
+			}
+			var last int64 = -1
+			for i, c := range work.Candidates {
+				if !bytes.Equal(c.Bytes, want[i]) || c.TopicID != work.Candidates[0].TopicID || c.KeyVersion != work.Candidates[0].KeyVersion || !slices.Equal(c.Keys, []string{tpKeyOne.Written, tpKeyTwo.Written}) {
+					t.Fatalf("merge effective candidate %d: %+v", i, c)
+				}
+				pos := tpInt(t, s.DB(), `SELECT v.position+CASE WHEN tp.state='merged' THEN tp.merge_offset ELSE 0 END FROM topic_values v JOIN topics tp ON tp.topic_id=v.topic_id WHERE v.value_number=?`, c.ValueNumber)
+				if pos <= last {
+					t.Fatal("effective positions reversed")
+				}
+				last = pos
+			}
+			counts := tstAdmin(t, s)
+			if counts.AwaitingReembed != int64(len(want)) {
+				t.Fatalf("collapsed/state mismatch %+v", counts)
+			}
+		})
+	}
+}
+
+// A current-vector backlog member is ordinary awaiting work until it fails;
+// the refusal keeps its vector, records this phase and moves retry to backlog.
+func TestTopicEmbedWork_KeyChangeBacklogFailureAndNextPhase(t *testing.T) {
+	s, _, clock := tpOpenTimed(t)
+	ctx := context.Background()
+	a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	teModel(t, s, a)
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle)
+	c := teWork(t, s, 1).Candidates[0]
+	teWrite(t, s, teOutcome(c, a, store.TopicEmbedSuccess))
+	if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, b, seed.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddTopicAliases(ctx, store.TopicAliasAddRequest{Owner: tpOwnerA, FoldedKey: tpKeyOne.Folded, Aliases: []store.TopicAddKey{{Written: tpKeyTwo.Written, Folded: tpKeyTwo.Folded}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(teWork(t, s, 1).Candidates) != 0 {
+		t.Fatal("message upgrade selected awaiting backlog member")
+	}
+	if _, err := s.StartTopicReembedPhase(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	work := teWork(t, s, 1)
+	if len(work.Candidates) != 1 || len(teBacklog(t, s, 1).Candidates) != 0 {
+		t.Fatal("awaiting backlog at wrong rank")
+	}
+	c = work.Candidates[0]
+	version := teRead(t, s, c.ValueNumber).Version
+	teWrite(t, s, teOutcome(c, b, store.TopicEmbedRefused))
+	row := teRead(t, s, c.ValueNumber)
+	if !row.Failed || row.Version != version || row.Latest.Int64 != work.PhaseNumber {
+		t.Fatalf("failed backlog row %+v", row)
+	}
+	if len(teWork(t, s, 1).Candidates) != 0 || len(teBacklog(t, s, 1).Candidates) != 0 {
+		t.Fatal("failed backlog retried early or as Topic work")
+	}
+	clock.Advance(time.Minute)
+	if len(teWork(t, s, 1).Candidates) != 0 || len(teBacklog(t, s, 1).Candidates) != 1 {
+		t.Fatal("due failed backlog at wrong rank")
+	}
+	if err := s.RecordTopicModelAtUpgradeStart(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartTopicReembedPhase(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if len(teWork(t, s, 1).Candidates) != 0 || len(teBacklog(t, s, 1).Candidates) != 1 {
+		t.Fatal("new phase failed membership lost")
 	}
 }

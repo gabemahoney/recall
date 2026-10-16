@@ -1097,7 +1097,7 @@ connection. In prose:
   counter. An add never writes a vector.
 
 [`017_topic_worker_selection.sql`](../../internal/store/migrations/017_topic_worker_selection.sql)
-provides `topic_values_by_owner_number`, the index used by background selection
+provides `topic_values_by_owner_number`, the index used by backlog selection
 and phase checks on `(owner_id, value_number)`, partial on `failed IN (0, 1)`.
 That predicate covers
 the entire CHECK-constrained failed-state domain. Each traversal states it
@@ -1105,7 +1105,35 @@ explicitly so this access path serves its owner-qualified ordered pass while
 other Topic reads retain their point, length and count plans. This forward
 migration supports the approved background read-only checks exception in §14;
 backlog selection and phase checking reuse it without another migration.
-Migrations 015 and 016 remain immutable.
+[`018_topic_keychange_selection.sql`](../../internal/store/migrations/018_topic_keychange_selection.sql)
+and [`019_topic_seek_paths.sql`](../../internal/store/migrations/019_topic_seek_paths.sql)
+provide the selection and sparse-state indexes below. Together with the
+owner-prefixed failed index, the nonfailed indexes partition ordinary selection
+into disjoint ranges (§14).
+
+| Index | Columns, in order | Partial predicate |
+|---|---|---|
+| `topic_values_nonfailed_by_owner_model` | `owner_id, vector_model, value_number` | `failed = 0 AND owner_id IS NOT NULL` |
+| `topic_values_nonfailed_by_topic_model` | `topic_id, vector_model, vector_key_version, position` | `failed = 0 AND vector_key_version IS NOT NULL` |
+| `topic_values_failed_by_state` | `failed, retry_due_ms, owner_id` | `failed = 1` |
+| `topic_values_failed_by_phase` | `failed, latest_attempt_phase, owner_id` | `failed = 1 AND latest_attempt_phase IS NOT NULL` |
+| `topic_values_removed_by_state` | `removed, owner_id` | `removed = 1` |
+| `topic_values_collapsed_by_state` | `collapsed, owner_id` | `collapsed = 1` |
+
+Migration 019 rebuilds the two indexes from 018 with applicability guards.
+Owner equality proves the owner guard; the awaiting key-version range proves
+the key-version guard. Unqualified model/backlog queries prove neither, so they
+retain model-range seeks through 015's indexes. The separate failed-phase
+index requires a non-NULL latest-attempt range, keeping failed retries on their
+due-time order without an added sort. Sparse state predicates seek directly
+to failed, removed or collapsed entries; 015's owner indexes remain available.
+
+**Recorded SRD deviation.** The authorized index repair permits 019 to rebuild
+these two existing E7 indexes despite the SRD's no-existing-object-change
+restriction. A forward migration must repair databases that already applied
+018, and the guards prevent full partial-index scans on global paths.
+Migrations 015–018 remain immutable. This changes no logical rows, table
+constraints, read bounds or write/vector/spacing limits.
 
 **Owner scoping is structural.** Topic value and index statements take the owner's
 internal number and apply it in the same statement as any match, count or
@@ -1290,9 +1318,13 @@ answering under its own availability checks, on CLI and MCP, and receives no
 upgrade reason. From the upgrade's start, semantic and hybrid searches use
 the incoming model; old-model vectors never supply a semantic rank (§25).
 The Topic embed worker processes new values and values still pending at
-upgrade start with the incoming model. Existing backlog members wait;
-the [Topic re-embed phase](#the-topic-re-embed-phase) processes them after the
-message upgrade completes.
+upgrade start with the incoming model. Key-change re-embedding is suspended
+during the message upgrade. A member without an incoming-model vector is
+embedded once in the [Topic re-embed phase](#the-topic-re-embed-phase), from its
+keys then. A value that already has an incoming-model vector keeps it and is
+re-embedded as ordinary Topic work after the message upgrade completes. Once
+that vector uses the current keys, no further incoming-model backlog embedding
+is needed.
 
 ### The Topic re-embed phase
 
@@ -1319,6 +1351,14 @@ the stale acquired handle is completed without embedding. Earlier completed
 split outcomes may still commit conditionally; shutdown drops them. After a
 running backlog batch completes, waiting message batches receive the next
 admission.
+
+A nonfailed member with a current-model vector at older keys is ordinary
+Topic work in the [key-change tier](#background-embedding-store-apis), ahead of
+backlog batches. A failed re-embedding makes it a failed backlog member; its
+latest attempt records the current phase number, so that failure does not hold
+the phase open. Awaiting key changes already have a current-model vector and
+do not block phase completion. The [status counting rule](#the-count-and-subtract-method)
+explains their place in phase progress.
 
 **Failures around an upgrade.** A member failed when the upgrade starts
 waits through the message upgrade, then retries with the new model at backlog
@@ -1495,8 +1535,8 @@ The store accepts already-classified outcomes; selection and durable writes
 remain separate from network calls, classification and gate admission.
 
 **States and selection.** States come from the value row, its effective Topic
-and the current Topic model. Status and selection share the pending, failed
-and [derived-backlog](#the-derived-backlog) predicates and the liveness rule
+and the current Topic model. Status and selection share the pending, failed,
+awaiting-re-embedding and [derived-backlog](#the-derived-backlog) predicates and the liveness rule
 (§11). vec0 is never read to determine a state, a count or work selection;
 nearest-neighbour search uses it separately (§25).
 
@@ -1508,16 +1548,24 @@ nearest-neighbour search uses it separately (§25).
 | Failed | The failed flag, with or without a current-model vector |
 | Backlog | A backlog member without a current-model vector, not failed |
 
-The selector returns pending values first, by increasing value number globally,
-then failed Topic-work values whose retry is due, by increasing due time with
-value number breaking ties. A retry is due at or before the store clock's
-current time; before that it is not waiting work. Backlog members, failed
-members included, are excluded in both upgrade phases and processed by the
-[phase's separate selector](#the-topic-re-embed-phase). Values pending at
-upgrade start and newly added values remain eligible. Awaiting re-embedding
-values are excluded; the key-change tier between pending and failed work
-belongs to Epic 18 and is not implemented here. No recorded current model
-means no candidates.
+The ordinary selector takes these tiers in order:
+
+1. Pending values, by increasing value number globally.
+2. Awaiting re-embedding, by the effective Topic's latest key version, oldest
+   first, then by effective position (§23). Changing a Topic again gives it a
+   newer version and moves its awaiting work to the back of this tier.
+3. Failed Topic-work values whose retry is due, by increasing due time with
+   value number breaking ties.
+
+Key-change work ranks below pending values to protect new-value freshness,
+and above failed retries so a failing value never delays a working one. It is
+suspended only during `message_upgrade`; outside that phase it includes
+nonfailed current-model backlog members awaiting newer keys. Backlog-state
+members and failed backlog members never take ordinary Topic-work slots:
+the [phase's separate selector](#the-topic-re-embed-phase) processes them.
+Values pending at upgrade start and newly added values remain eligible. A retry
+is due at or before the store clock's current time; before that it is not
+waiting work. No recorded current model means no candidates.
 
 Each candidate carries its value number, owner, effective Topic, that Topic's
 key version and keys in written key order, and the exact value bytes. An
@@ -1576,7 +1624,10 @@ immediately without incrementing `charged_failures`. A charged failure
 increments that consecutive count; three enter failed. Below three, a
 nonfailed value retains its derived state and selection rank. Success clears
 the failed flag, both failure counters and the retry due time. Unavailability
-is not an attempt and has no store outcome.
+is not an attempt and has no store outcome. For a key-change re-embedding, the
+first two charged failures leave the value awaiting at its existing tier;
+only entry into failed moves it to the backoff ladder. Once failed, it counts
+only as failed, never awaiting, and its previous vector remains searchable.
 
 Every applied attempt records the write snapshot's phase number in
 `latest_attempt_phase`, which never decreases. The first success or entry
@@ -1864,10 +1915,11 @@ only rows of the owner's key index. The constants are in
 
 **Why.** SQLite has one write lock, and a message query writes its query-log row
 synchronously, so a Topic transaction that held the lock for long would delay
-message search. Bounding the rows keeps every hold short: no Topic transaction
-holds the lock longer than 250 ms (`TopicHoldLimit`), measured at the
-25,000-value scale. An add of up to 500 distinct values fits one transaction
-because a value costs two budgeted rows; more is staged (§9).
+message search. Bounding the rows is designed to keep every hold within
+250 ms (`TopicHoldLimit`), checked at the 25,000-value scale by the
+[release check](#26-performance-targets). This remains a design target until
+an authorized real run records its result. An add of up to 500 distinct values
+fits one transaction because a value costs two budgeted rows; more is staged (§9).
 
 **Vectors.** Vector rows are deleted only by primary key, so a transaction
 removes at most 250 vectors that exist, and a visible commit at most 64 (the
@@ -1899,8 +1951,9 @@ committed, whether it performs physical merge work (`MergeWork`), whether it was
 an early spacing attempt (§15) and, for a batch, the
 end it wrote into the batch-spacing record. Every field is a number, a time, a
 boolean or a member of a closed enumeration, so no key, value, owner or cursor text can leak
-through it. Tests prove the row budget, the vector cap, the lock hold and the
-spacing from the record, never from counts they compute themselves.
+through it. Tests prove the row budget, the vector cap and the spacing from
+the record, never from counts they compute themselves. Untagged tests record
+the hold; the absolute hold ceiling is asserted by the release check (§26).
 
 The `chunk_deletion` record carries each deleted chunk's id, valid-slot count
 and the partition's newest chunk id. Tests require exactly one chunk for a
@@ -1989,10 +2042,12 @@ would find.
 **Background read-only checks** are one approved SR-8.1 exception covering
 only indexed ordinary-work selection, backlog selection and the phase-end
 check. Each traversal is scoped to **one owner**, outside any write
-transaction, with no write lock or owner lease. Each owner-qualified pass
-reads that owner's stored values at most once in value-number order; a phase
-check may stop at its first blocker. Its worst-case raw-entry count is that
-owner's stored rows: capped live values plus all rows not yet purged. The live
+transaction, with no write lock or owner lease. Each owner-qualified traversal
+inspects at most one entry per stored value; a phase check may stop at its first
+blocker. Backlog selection and phase checking use migration 017's value-number
+stream. Ordinary selection uses the disjoint ranges below; its bounded heap
+supplies order, so its traversal need not follow value-number order. Each
+traversal's worst-case raw-entry count is that owner's stored rows: capped live values plus all rows not yet purged. The live
 cap is not a fixed 25,000-row physical limit; deferred rows can add to it.
 Excluded rows count too, and no ranges or model/phase groups are reread.
 
@@ -2008,6 +2063,34 @@ cancellation stops the traversal. All user-facing
 caps and 150 ms batch spacing remain unchanged; search keeps its separate
 rule above.
 
+**Ordinary selection's indexed ranges.** Nonfailed values without a current-model
+vector use the guarded owner/model index (§10), in disjoint NULL, lower-model
+and higher-model ranges. Failed rows use the owner-prefixed partial failed
+index, whether or not their retry is due. Awaiting rows use the guarded
+nonfailed stored-Topic, model and key-version range, below the effective Topic's current version;
+owner-qualified Topic lookups include outstanding merge sources. These ranges
+cannot overlap. Every inspected entry counts, including liveness exclusions;
+fully embedded current-key rows need not be visited. Selection and status use
+one awaiting predicate, and ordering compares effective merge placement in the
+heap. The awaiting SQL has no `ORDER BY`, avoiding both a competing position
+access path and an unbounded temporary sort.
+
+The two partial indexes are a narrow schema deviation from the original access
+path: adding an awaiting pass to a whole-owner stream would reread values, and
+migration 015's full Topic/model/key-version index includes failed old-key rows
+already read by the failed range. Excluding failures in the awaiting index and
+partitioning the remaining owner/model ranges preserves the existing one-entry
+bound without a new read-budget exception. Backlog and phase-check paths keep
+migration 017's index.
+
+**Query-plan contract.** Every pinned access to the real `topic_values` table
+must be a `SEARCH`; a `SCAN` through any index, including a partial or covering
+index, violates the contract. Index repairs must add no `ORDER BY` temporary
+B-tree relative to the canonical plans. This constrains access paths, not the
+number of entries in a sought range: an owner traversal can still inspect all
+of that owner's capped live values plus unpurged rows, and admin counts can
+read their selected cross-owner ranges (§18).
+
 **Why this exception exists.** An accepted-row `LIMIT 1` can require 1,002
 entry/liveness checks behind 1,001 removed values. A raw `LIMIT 1000` instead
 returns only the excluded prefix forever in a stateless selector. Due-failed
@@ -2017,7 +2100,7 @@ snapshot must distinguish 1,001 retained removed rows from 1,000 removed rows
 followed by a live blocker at entry 1,001: the identical 1,000-entry prefix
 cannot distinguish an end condition that holds from one that does not.
 A background snapshot does not block writers; multi-snapshot continuation adds complexity
-without a user-visible gain. The single owner-qualified pass preserves exact
+without a user-visible gain. The owner-qualified traversals preserve exact
 selection order and progress and a sound phase check, with bounded memory.
 
 **Read-only evidence.** Each owner's pass emits a
@@ -2138,14 +2221,23 @@ one atomic mixed commit, unaffected unrelated owners, held-owner waiting and
 cancellation, lease changes before cleanup and guard rechecks after cleanup.
 `testkit/topic_txlog_test.go` rejects invalid read-only records while retaining
 all write checks; `internal/store/schema_plan_test.go` pins the production
-selection/outcome, phase-check and phase-end SQL and migration 017's index. The
-[Topics test conventions](../guides/test-writing-guide.md#topics) describe
+selection/outcome, phase-check and phase-end SQL, migration 017's index and
+migrations 018–019's guarded disjoint ranges without temporary sorts or
+materialization. The plan helper rejects every real value-table `SCAN`, even
+through a partial or covering index. Regression checks preserve the canonical
+pre-E7 `ORDER BY` sort profiles, exercise sparse state/model paths with VM
+full-scan and sort counters, and cover the 018-to-019 upgrade's row preservation
+and idempotence. Status cases cover counts with no current model as well as
+current and other models. The [Topics test conventions](../guides/test-writing-guide.md#topics) describe
 fixtures, placement and the explicitly requested performance regression.
 
 `internal/worker/topic_embed_test.go` covers classification, bounded batches,
 ordered splitting, no truncation, outage probes and both clocks, conditional
 write races, gate completion and progress, wakeups, polling and lifecycle.
-Backlog cases cover current keys/model, input and byte limits, split-kind
+Key-change cases cover final-key coalescing, alias and merge races, retained
+old vectors, refusal and clock-driven retry, removal and deletion, upgrade
+suspension, phase priority and mixed-tier bounds. Backlog cases cover current
+keys/model, input and byte limits, split-kind
 preservation, priority withdrawal, actual failed outcomes and durable retries,
 restart and superseding starts. Worker-clock checks cover the independent
 10-second checker while processing is blocked or unavailable, guarded spaced
@@ -2234,7 +2326,18 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   message backfill, and display-key semantic ranking with every target value
   ahead of any unrelated control, plus a fake-to-real upgrade on one test-owned
   state directory with additions during message upgrade and the Topic phase.
-  The shared release fixtures and measured
+  Key-change cases assert alias-only ranking on 250 values and both original
+  keys after a 500-value merge, idle and during the same message backfill.
+  A separate run starts with 20,000 values awaiting across seven owners and
+  asserts new-value freshness, gate alternation, the 32-input cap and the
+  one-Topic-batch message wait bound. Semantic and hybrid completions qualify
+  only during observed awaiting and actual message work; terminal drain
+  straddlers remain recorded without counting as overlap. Complete gate and
+  transaction logs correlate every Topic batch, including the final batch
+  through joined quiescence, with worker outcomes and vector inserts to check
+  query exclusion. The fake-to-real upgrade retains its original population
+  and also checks a separate owner's pre-upgrade alias ranking after phase end.
+  The shared release fixtures, helper catalogue and measured
   window rules are in the [test writing guide](../guides/test-writing-guide.md#topics).
   These assertions retain the declared 60/120-second freshness targets;
   compilation and vetting provide no real-backend measurement. Freshness,
@@ -2793,12 +2896,14 @@ not by withholding.
 
 ### The count-and-subtract method
 
-Status answers within the 500 ms probe deadline at 175,000 values, so no
-statement reads value rows one by one. Each figure is the wide set counted from
-covering indexes (a Topic's or the table's value rows, and those with a
-current-model vector), less the sparse sets: failed values, counted through the
-partial failed indexes, and the non-live values among the rest. Pending also
-subtracts the derived backlog below. The non-live
+Status must answer within the 500 ms probe deadline at 175,000 values. Wide
+sets are counted from covering indexes: owner figures count a Topic's rows and
+its current-model rows; admin pending sums disjoint NULL-model, lower-model
+and higher-model ranges. With no current model, admin instead includes the
+NULL-model range and every non-NULL model. These are range seeks, and their
+entry counts can span owners. Failed values use the sparse state index (§10),
+and the non-live values among the remaining candidates are subtracted.
+Pending also subtracts the derived backlog below. The non-live
 candidates come from the places a value stops being live (a removed or
 collapsed mark, a stage still staging or abandoned, a deleted or merged-away
 Topic) and each candidate goes through the one liveness rule (§11), negated,
@@ -3547,8 +3652,26 @@ of at least one new key, an alias remove of at least one key, or a merge). A uni
 over live Topics' versions means each change takes a fresh value. A call that
 changes no key (every alias already a key, no named key a key of the Topic)
 changes neither the version nor the document, and checks no cap. The version is
-stored and changes with the keys; nothing in this design reads it yet beyond
-that.
+stored with the keys and used by awaiting selection, status and the
+[conditional outcome guards](#background-embedding-store-apis).
+
+### Key changes and re-embedding
+
+An alias add with a new key, an alias remove that removes a key, or a merge
+changes the effective Topic's key version. Every live value of that Topic
+(the into-Topic for a merge) is re-embedded in the background, never during the
+call. Values with current-model vectors at older versions are awaiting; they
+retain their previous semantic ranks until [atomic replacement](#background-embedding-store-apis),
+with no searchability gap.
+
+Successive changes before processing coalesce into one embedding per value
+from the final ordered keys. If keys change while an embedding is in flight,
+its stale outcome is discarded and selection takes the latest version again.
+The [three conditional outcome guards](#background-embedding-store-apis) prevent
+an older-keys vector landing after a newer one, and prevent a removed value or
+deleted Topic from reappearing. Calls that change no key create no such work.
+Upgrade suspension and the two incoming-vector cases are in
+[The derived backlog](#the-derived-backlog).
 
 ### The alias-add bound
 
@@ -3880,6 +4003,109 @@ on its value row does not make it searchable or change its derived state
 counts every live in-scope value, while core refuses the search. An unknown
 owner or Topic gives no hits and a zero count; a within-Topic chain whose Topic
 disappears returns the not-found page with count 0.
+
+## 26. Performance targets
+
+SR-16.1 defines these design targets at seven distinct owner callers, each
+holding 25,000 English values of at most 1 KiB across 100 Topics of 250 values
+with two aliases per Topic, under default caps:
+
+| Operation class | Target |
+|-----------------|--------|
+| Get, list, lexical search, add, remove, delete, alias add and alias remove | p95 at most 200 ms |
+| Merge, semantic search and hybrid search | p95 at most 1 second |
+| Each write operation's attributed Topic transaction holds | p95 at most 200 ms |
+| Status, for each owner and admin | `topics` block present within its 500 ms probe deadline |
+
+The status target concerns the block's probe, not whole-call latency. Read
+calls contribute no Topic transaction holds. The absolute transaction ceiling
+in [§13](#13-the-row-budget) is logged separately, with deterministic budgets
+and [spacing](#15-batch-spacing) checked over complete records after shutdown.
+
+Semantic and hybrid searches run within and across Topics in three conditions:
+no cleanup outstanding exercises the across-Topic partition-only form; held
+cleanup with obsolete vectors exercises the IN-set form; full-vector churn
+followed by cleanup and compaction exercises reclaimed vector space.
+Within-Topic searches use the IN-set form throughout. See
+[KNN forms](#vector-partitions-and-knn-forms),
+[cleanup](#20-clean-up-and-the-expired-lease-sweep) and
+[vector space](#vector-space). Every condition retains the full live workload;
+held cleanup restores deleted live Topics before timing while obsolete rows
+remain. Timed merges join disjoint 250-value Topics, so duplicate collapse
+does not add physical deletion work; the [merge rules](#23-merge-placement) and
+[inline vector limit](#19-remove-delete-and-deferred-physical-work) still
+govern physical work rather than a blanket assumption about non-delete writes.
+
+`testkit/topic_perf_dataset.go` owns the workload, sample minima and
+`TopicPerfOperationP95`, `TopicPerfMergeP95`, `TopicPerfSearchP95` and
+`TopicPerfHoldP95` constants. The release-tagged `TestTopicsPerf_SR161` in
+`test/acceptance/topics_perf_test.go` asserts these targets through reused MCP
+owner sessions. It runs only through the `Makefile` release gate after
+pre-flight, serially with all other timing work on the shared embedder.
+The [test conventions](../guides/test-writing-guide.md#topics) and testkit
+package comment describe setup and ownership. Measured results belong only
+in the ticket; these design targets remain unproven until an authorized real
+release run records them.
+
+SR-16.2's release-tagged `TestTopicsWriteLock_SR162` in
+`test/acceptance/topics_writelock_test.go` checks the absolute 250 ms
+`TopicHoldLimit` and minimum 150 ms `TopicBatchSpacing` under the full
+25,000-value worst cases against running serve with the real backend.
+Seeding/restoration are stopped setup: their deterministic records remain
+checked, while hold and cross-process recorded-end spacing assertions cover
+the measured non-seed windows. Untagged tests record holds without asserting
+this release ceiling. The prepared checks establish no measured performance
+result until the authorized release run is performed.
+
+The foreground classes cover full-Topic delete and asymmetric merges in both
+directions, small alias writes on a full Topic, the maximum-key Topic, bulk
+aliases, maximum-byte inline/staged add and staged remove, an abandoned fully
+staged CLI add reclaimed by the resident expired-lease sweep, and the
+costliest inline vector delete. The 314,432-alias add takes the staged path
+and is refused at tier 7; the 314,432-key alias remove is single-transaction
+and includes all existing aliases. Staged alias add takes a lease and performs
+checks without staging rows. The 64-value, 1 KiB inline delete runs first and
+proves its vectors occupy a chunk's final slots through the numeric read-only
+slot reader before deleting exactly the inline limit. Ordinary one-alias
+writes and the reverse one-value merge remain single-transaction. A
+held-cleanup follow-up merge of one duplicate forces outstanding foreground
+move completion without reducing the 25,000 live values. See
+[staged writes and lease](#9-staged-writes-and-the-owner-lease),
+[inline limits and deferred work](#19-remove-delete-and-deferred-physical-work),
+[aliases](#22-keys-aliases-and-key-versions) and
+[merge placement](#23-merge-placement).
+
+Background classes cover four complete key-change rounds across an owner's
+100 Topics of 250 values, global three-in-four removal across another owner's
+25,000 values, compaction and chunk deletion, independent phase-end and
+steady-start replaced-model deletion passes, and a non-live stale-current
+vector pass. Stable current-key anchors prevent empty-chunk deletion from
+bypassing compaction while retaining all four 25,000-vector replacement
+rounds. Extras/anchors are removed and the full seven-owner base restored
+before each pass premise. Both deletion passes begin with 175,000 recorded
+current vectors beside 175,000 unrecorded replaced-model vectors; phase-end
+starts already re-embedded. The stale pass retains those current live vectors,
+covers every stored row and deletes the 175,000 unrecorded stale vectors under
+core-deleted non-live rows before cleanup is released. Joined per-serve gate
+logs, including straddling batches, prove zero actual Topic embedding inputs
+in no-worker pass windows as well as zero worker writes. See
+[embedding and passes](#the-topic-embed-worker),
+[cleanup](#20-clean-up-and-the-expired-lease-sweep) and
+[vector space](#vector-space).
+
+Each measured window includes an independent store handle writing message
+query-log rows every 20 ms, alongside successful logged MCP message queries
+on a separate session while serve is up. The probe reports whole-write-call
+duration, an upper bound on lock wait with no wait ceiling; every write or
+message-query failure fails the test. Joined final checks retain all required
+changed transaction kinds, exact work/query-log counts, deterministic record
+limits and every partition's chunk bound, including one chunk for empty
+partitions. The shared dataset/probe APIs, full workload premises and exact
+directory cleanup ownership are described once in the
+[test conventions](../guides/test-writing-guide.md#topics) and testkit package
+comment. This timing test runs serially through the same authorized release
+gate and pre-flight; measured waits, holds, gaps and verdicts belong only in
+test logs and the ticket.
 
 ## The embedder gate
 

@@ -49,6 +49,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/ncruces/go-sqlite3"
+	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
 
 // The temporary B-tree lines the awaiting-re-embedding tier may show.
@@ -185,7 +189,8 @@ func topicPlanPartial(t *testing.T, db *sql.DB, index string) bool {
 // topicPlanProblems returns stmt's plan and every way it breaks the
 // access-path rules for want: a Topic table read without an index (a
 // bare SCAN, or an automatic index, which SQLite builds by reading the
-// table); a read of a whole non-partial index, except the outermost
+// table); every real topic_values SCAN, including partial/covering indexes;
+// a read of a whole non-partial metadata index, except the outermost
 // loop of an ORDER BY ... LIMIT statement read in index order (no
 // temporary B-tree); a temporary B-tree other than want.sort on an
 // ordered path; and an index of want.uses the plan does not use.
@@ -200,6 +205,12 @@ func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant
 		}
 	}
 	objects := topicPlanObjects(stmt)
+	valueObjects := []string{cs015Values}
+	for _, m := range regexp.MustCompile(`(?i)\btopic_values\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*)`).FindAllStringSubmatch(stmt, -1) {
+		if !slices.Contains(topicPlanNotAlias, strings.ToUpper(m[1])) {
+			valueObjects = append(valueObjects, m[1])
+		}
+	}
 	upper := strings.ToUpper(strings.Join(strings.Fields(stmt), " "))
 	sorts := slices.ContainsFunc(plan, func(l string) bool { return strings.HasPrefix(l, "USE TEMP B-TREE") })
 	limitBound := strings.Contains(upper, " ORDER BY ") && strings.Contains(upper, " LIMIT ") && !sorts
@@ -235,6 +246,8 @@ func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant
 			problems = append(problems, "reads Topic table "+f[1]+" without an index: "+line)
 		case strings.HasPrefix(use, "AUTOMATIC "):
 			problems = append(problems, "reads Topic table "+f[1]+" whole to build an automatic index: "+line)
+		case f[0] == "SCAN" && slices.Contains(valueObjects, f[1]):
+			problems = append(problems, "scans Topic value table "+f[1]+": "+line)
 		case f[0] == "SCAN":
 			index, _, _ := strings.Cut(use, " ")
 			if !topicPlanPartial(t, db, index) && !(outermost && limitBound) {
@@ -255,7 +268,8 @@ func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant
 
 // assertTopicPlan fails t, naming path and printing the statement and
 // its whole plan, unless stmt's plan on db uses every index want names,
-// reads no Topic table without an index, reads no whole non-partial
+// reads no Topic table without an index, requires SEARCH for every value
+// table access, reads no whole non-partial metadata
 // index (but an in-order read bounded by the statement's LIMIT) and, on
 // an ordered path, shows no temporary B-tree but want.sort.
 //
@@ -390,7 +404,7 @@ var topicPlanCases = []topicPlanCase{
 		   AND v.failed = 0 AND v.removed = 0 AND v.collapsed = 0 AND v.staged_by IS NULL
 		 ORDER BY t.key_version, +v.position LIMIT ?`,
 		topicPlanWant{uses: []string{"topics_live_by_key_version",
-			"topic_values_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
+			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
 			ordered: true, sort: planSortLastTerm}},
 	{"worker selection: awaiting re-embedding, the next live Topic in key-version order, through an outstanding merge", "Epic 18",
 		`SELECT t.topic_id, t.key_version FROM topics t
@@ -402,7 +416,7 @@ var topicPlanCases = []topicPlanCase{
 		 ORDER BY t.key_version LIMIT 1`,
 		topicPlanWant{uses: []string{"topics_live_by_key_version (key_version>?)",
 			"INTEGER PRIMARY KEY (rowid=?)", "topics_by_merged_into (merged_into=?)",
-			"topic_values_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
+			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
 			ordered: true}},
 	{"worker selection: awaiting re-embedding within one live Topic, through an outstanding merge", "Epic 18",
 		`SELECT v.value_number, v.position + coalesce(s.merge_offset, 0) AS p
@@ -412,11 +426,11 @@ var topicPlanCases = []topicPlanCase{
 		   AND v.failed = 0 AND v.removed = 0 AND v.collapsed = 0
 		 ORDER BY p LIMIT ?`,
 		topicPlanWant{uses: []string{"topics_by_merged_into (merged_into=?)",
-			"topic_values_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
+			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
 			ordered: true, sort: planSortOneTopic}},
 	{"worker selection: failed values by retry due time", "Epic 15b",
 		`SELECT value_number FROM topic_values WHERE failed = 1 AND retry_due_ms <= ? ORDER BY retry_due_ms LIMIT ?`,
-		topicPlanWant{uses: []string{"topic_values_failed_by_due (retry_due_ms<?)"}, ordered: true}},
+		topicPlanWant{uses: []string{"topic_values_failed_by_state (failed=? AND retry_due_ms<?)"}, ordered: true}},
 
 	// The Topic re-embed phase (cross-owner).
 	{"phase-end check: backlog members without a new-model vector", "Epic 16",
@@ -426,7 +440,7 @@ var topicPlanCases = []topicPlanCase{
 			"topic_values_by_model (vector_model<?)", "topic_values_by_model (vector_model>?)"}}},
 	{"phase-end check: failed values whose latest attempt is below the phase", "Epic 16",
 		`SELECT 1 FROM topic_values WHERE failed = 1 AND latest_attempt_phase < ? LIMIT 1`,
-		topicPlanWant{uses: []string{"topic_values_failed_by_owner"}}},
+		topicPlanWant{uses: []string{"topic_values_failed_by_phase (failed=? AND latest_attempt_phase<?)"}}},
 	{"backlog batch: backlog members in the backlog state", "Epic 16",
 		`SELECT value_number, topic_id FROM topic_values
 		 WHERE (vector_model IS NULL OR vector_model < ? OR vector_model > ?) AND first_outcome_phase < ? AND failed = 0 LIMIT ?`,
@@ -435,7 +449,7 @@ var topicPlanCases = []topicPlanCase{
 	{"backlog batch: failed backlog members by retry due time", "Epic 16",
 		`SELECT value_number, topic_id FROM topic_values
 		 WHERE failed = 1 AND retry_due_ms <= ? AND first_outcome_phase < ? ORDER BY retry_due_ms LIMIT ?`,
-		topicPlanWant{uses: []string{"topic_values_failed_by_due (retry_due_ms<?)"}, ordered: true}},
+		topicPlanWant{uses: []string{"topic_values_failed_by_state (failed=? AND retry_due_ms<?)"}, ordered: true}},
 	{"admin phase figure: re-embedded", "Epic 16",
 		`SELECT count(*) FROM topic_values WHERE vector_model = ? AND first_outcome_phase < ? AND failed = 0`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)"}}},
@@ -454,7 +468,7 @@ var topicPlanCases = []topicPlanCase{
 		`SELECT count(*) FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.owner_id = ? AND t.state = 'live' AND v.vector_model = ? AND v.vector_key_version < t.key_version AND v.failed = 0`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=?)",
-			"topic_values_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"}}},
+			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"}}},
 	{"admin total: pending, values with no vector", "Epic 12",
 		`SELECT count(*) FROM topic_values WHERE vector_model IS NULL AND first_outcome_phase IS NULL AND failed = 0`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase=?)"}}},
@@ -463,12 +477,12 @@ var topicPlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=?)"}}},
 	{"admin total: failed", "Epic 12",
 		`SELECT count(*) FROM topic_values WHERE failed = 1`,
-		topicPlanWant{uses: []string{"topic_values_failed_by_owner"}}},
+		topicPlanWant{uses: []string{"topic_values_failed_by_state (failed=?)"}}},
 	{"admin total: awaiting re-embedding", "Epic 12",
 		`SELECT count(*) FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.state = 'live' AND v.vector_model = ? AND v.vector_key_version < t.key_version AND v.failed = 0`,
 		topicPlanWant{uses: []string{"topics_live_by_key_version",
-			"topic_values_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"}}},
+			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"}}},
 
 	// Semantic candidates.
 	{"semantic candidates across an owner's Topics", "Epic 15a",
@@ -488,10 +502,10 @@ var topicPlanCases = []topicPlanCase{
 	// Clean-up candidates (cross-owner).
 	{"clean-up: removed-marked values", "Epic 8",
 		`SELECT value_number, owner_id, topic_id FROM topic_values WHERE removed = 1 LIMIT ?`,
-		topicPlanWant{uses: []string{"topic_values_removed"}}},
+		topicPlanWant{uses: []string{"topic_values_removed_by_state (removed=?)"}}},
 	{"clean-up: collapsed-marked values", "Epic 11",
 		`SELECT value_number, owner_id, topic_id FROM topic_values WHERE collapsed = 1 LIMIT ?`,
-		topicPlanWant{uses: []string{"topic_values_collapsed"}}},
+		topicPlanWant{uses: []string{"topic_values_collapsed_by_state (collapsed=?)"}}},
 	{"clean-up: values and marks by staging stage", "Epic 8",
 		`SELECT value_number FROM topic_values WHERE staged_by = ? LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_by_staging_stage (staged_by=?)"}}},
@@ -663,13 +677,22 @@ func TestTopicPlan_HelperRejectsBadPlans(t *testing.T) {
 		{"indexed coroutine reusing its table alias", db, selectTopicPurgeValuesSQL,
 			topicPlanWant{}, ""},
 		{"whole non-partial index read", db,
-			`SELECT count(*) FROM topic_values`, topicPlanWant{}, "reads the whole non-partial index"},
+			`SELECT count(*) FROM topic_values`, topicPlanWant{}, "scans Topic value table topic_values"},
+		{"sparse partial value index scan", db,
+			`SELECT value_number FROM topic_values INDEXED BY topic_values_failed_by_owner WHERE failed = 1`,
+			topicPlanWant{}, "scans Topic value table topic_values"},
+		{"aliased sparse partial value index scan", db,
+			`SELECT v.value_number FROM topic_values v INDEXED BY topic_values_failed_by_owner WHERE failed = 1`,
+			topicPlanWant{}, "scans Topic value table v"},
+		{"ordered limited value index scan", db,
+			`SELECT value_number FROM topic_values ORDER BY value_number LIMIT ?`,
+			topicPlanWant{ordered: true}, "without an index"},
 		{"whole non-partial index read in order without a LIMIT", db,
 			`SELECT owner FROM topic_owners ORDER BY owner`, topicPlanWant{ordered: true}, "reads the whole non-partial index"},
 		{"whole non-partial index read in order, bounded by LIMIT", db,
 			`SELECT owner FROM topic_owners ORDER BY owner LIMIT ?`, topicPlanWant{ordered: true}, ""},
 		{"temporary B-tree on an ordered path", db,
-			`SELECT value_number FROM topic_values WHERE topic_id = ? ORDER BY retry_due_ms LIMIT ?`,
+			`SELECT value_number FROM topic_values INDEXED BY topic_values_by_topic_model WHERE topic_id = ? ORDER BY retry_due_ms LIMIT ?`,
 			topicPlanWant{ordered: true}, "temporary B-tree on an ordered path: " + planSortOneTopic},
 		{"temporary B-tree other than the one allowed", db, oneTopicAwaiting.stmt,
 			topicPlanWant{uses: oneTopicAwaiting.want.uses, ordered: true, sort: planSortLastTerm},
@@ -694,8 +717,8 @@ func TestTopicPlan_HelperRejectsBadPlans(t *testing.T) {
 func TestTopicPlan_PurgeCandidateStream(t *testing.T) {
 	db := cs015SeededStore(t)
 	assertTopicPlan(t, db, "purge candidate stream", selectTopicPurgeValuesSQL, topicPlanWant{
-		uses: []string{"topics_deleted (owner_id=?)", "topic_values_removed (owner_id=?)",
-			"topic_values_collapsed (owner_id=?)", "topic_values_by_length (topic_id=?)",
+		uses: []string{"topics_deleted (owner_id=?)", "topic_values_removed_by_state (removed=? AND owner_id=?)",
+			"topic_values_collapsed_by_state (collapsed=? AND owner_id=?)", "topic_values_by_length (topic_id=?)",
 			"topic_stages_by_owner_state (owner_id=? AND state=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}})
 	plan := topicPlan(t, db, selectTopicPurgeValuesSQL)
@@ -803,7 +826,7 @@ var topicStorePlanCases = []topicPlanCase{
 	// one. Admin's totals are TestTopicPlan_AdminStatusCountsFromIndexes.
 	{"status: an owner's not-yet-searchable and awaiting figures", "Epic 12", topicOwnerStatusSQL,
 		topicPlanWant{uses: []string{
-			"sqlite_autoindex_topics_1", "topic_values_removed (owner_id=?)", "topic_values_collapsed (owner_id=?)",
+			"sqlite_autoindex_topics_1", "topic_values_removed_by_state (removed=? AND owner_id=?)", "topic_values_collapsed_by_state (collapsed=? AND owner_id=?)",
 			"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)",
 			"topics_deleted (owner_id=?)"}}},
 	// The remove and delete (Epic 8: topic_remove.go, topic_purge.go,
@@ -882,7 +905,7 @@ var topicStorePlanCases = []topicPlanCase{
 	{"clean-up batch: delete empty merged Topics", "Epic 11", deleteTopicMergedTopicsSQL,
 		topicPlanWant{uses: []string{"topics_by_merged_into", "sqlite_autoindex_topics_1 (owner_id=?)"}}},
 	{"clean-up discovery: values to purge", "Epic 8", findTopicPurgeSQL,
-		topicPlanWant{uses: []string{"topics_deleted", "topic_values_removed",
+		topicPlanWant{uses: []string{"topics_deleted", "topic_values_removed_by_state (removed=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
 	{"clean-up discovery: abandoned remove stages' marks", "Epic 8", findTopicRemoveMarksSQL,
 		topicPlanWant{uses: []string{"topic_values_by_removing_stage (removed_by=?)"}}},
@@ -894,7 +917,7 @@ var topicStorePlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"topics_deleted", "sqlite_autoindex_topic_keys_2 (topic_id=?)",
 			"topic_stages_by_topic (topic_id=?)", "topic_stages_by_from_topic (from_topic_id=?)"}}},
 	{"clean-up batch: select an owner's values to purge", "Epic 8", selectTopicPurgeValuesSQL,
-		topicPlanWant{uses: []string{"topics_deleted (owner_id=?)", "topic_values_removed (owner_id=?)",
+		topicPlanWant{uses: []string{"topics_deleted (owner_id=?)", "topic_values_removed_by_state (removed=? AND owner_id=?)",
 			"topic_stages_by_owner_state (owner_id=? AND state=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
 	{"clean-up batch: clear an owner's abandoned remove marks", "Epic 8", clearTopicRemoveMarksSQL,
@@ -1003,24 +1026,18 @@ func TestTopicPlan_PassVectorPointProbe(t *testing.T) {
 
 // TestTopicPlan_AdminStatusCountsFromIndexes asserts the plan of admin's
 // status totals (topicAdminStatusSQL), the one cross-owner count (SR-2.3).
-// It counts every value row, so its plan holds two whole-index reads
-// assertTopicPlan refuses on a non-partial index: a covering scan of the
-// value table's narrowest index (the count of all value rows) and of the
-// owners' identity index (the start of the staged-value candidates, one
-// entry per owner). Both are accepted here, honestly, and only as covering
-// scans; every other loop must use its index, and the sparse sets must come
-// from their partial indexes, so a plan that reads value rows one by one
-// (the 500 ms probe deadline at 175,000 values) fails.
+// Missing-model totals use disjoint covering model seeks. Only the owners'
+// identity set may scan its covering index; every real value access must seek.
 func TestTopicPlan_AdminStatusCountsFromIndexes(t *testing.T) {
 	db := cs015SeededStore(t)
 	want := topicPlanWant{uses: []string{
-		"topic_values_failed_by_owner", "topic_values_removed", "topic_values_collapsed",
+		"topic_values_failed_by_state (failed=?)", "topic_values_removed_by_state (removed=?)", "topic_values_collapsed_by_state (collapsed=?)",
 		"topic_stages_by_owner_state", "topic_values_by_staging_stage (staged_by=?)",
-		"topics_deleted", "topics_by_merged_into", "topic_values_by_model (vector_model=?)"}}
+		"topics_deleted", "topics_by_merged_into", "topic_values_by_model (vector_model=?)",
+		"topic_values_by_model (vector_model<?)", "topic_values_by_model (vector_model>?)"}}
 	plan, problems := topicPlanProblems(t, db, topicAdminStatusSQL, want)
 	accepted := []string{
 		"reads the whole non-partial index sqlite_autoindex_topic_owners_1 without an in-order LIMIT: SCAN o USING COVERING INDEX sqlite_autoindex_topic_owners_1",
-		"reads the whole non-partial index topic_values_by_length without an in-order LIMIT: SCAN topic_values USING COVERING INDEX topic_values_by_length",
 	}
 	var rest []string
 	for _, p := range problems {
@@ -1178,14 +1195,24 @@ func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
 		want      topicPlanWant
 	}{
 		{"owner enumeration", selectTopicEmbedOwnerSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
-		{"one indexed owner stream", selectTopicEmbedValuesSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"disjoint noncurrent and failed owner ranges", selectTopicEmbedValuesSQL, topicPlanWant{uses: []string{"topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model=?)", "topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model<?)", "topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model>?)", "topic_values_failed_by_owner (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"narrow nonfailed awaiting range", selectTopicEmbedAwaitingSQL, topicPlanWant{uses: []string{"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)", "sqlite_autoindex_topics_1 (owner_id=?)"}, ordered: true}},
 		{"backlog owner stream", selectTopicEmbedBacklogSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
 		{"phase check owner stream", checkTopicReembedOwnerSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
 		{"guarded phase end", endTopicReembedPhaseSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 		{"guarded outcome", readTopicEmbedOutcomeSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 		{"mixed set update", writeTopicEmbedOutcomesSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	} {
-		t.Run(tc.name, func(t *testing.T) { assertTopicPlan(t, db, tc.name, tc.sql, tc.want) })
+		t.Run(tc.name, func(t *testing.T) {
+			assertTopicPlan(t, db, tc.name, tc.sql, tc.want)
+			if tc.sql == selectTopicEmbedValuesSQL || tc.sql == selectTopicEmbedAwaitingSQL {
+				for _, line := range topicPlan(t, db, tc.sql) {
+					if strings.HasPrefix(line, "MATERIALIZE ") {
+						t.Fatalf("unbounded selection materialization: %s", line)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -1193,7 +1220,7 @@ func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
 // never a table walk or vec0. The only broad scan is the owners identity set.
 func TestTopicPlan_AdminReembedPhaseCountsFromIndexes(t *testing.T) {
 	db := cs015SeededStore(t)
-	want := topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)", "topic_values_failed_by_owner", "topic_values_removed", "topic_values_collapsed", "topic_stages_by_owner_state", "topic_values_by_staging_stage (staged_by=?)", "topics_deleted", "topics_by_merged_into"}}
+	want := topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)", "topic_values_failed_by_state (failed=?)", "topic_values_removed_by_state (removed=?)", "topic_values_collapsed_by_state (collapsed=?)", "topic_stages_by_owner_state", "topic_values_by_staging_stage (staged_by=?)", "topics_deleted", "topics_by_merged_into"}}
 	plan, problems := topicPlanProblems(t, db, topicAdminReembedPhaseSQL, want)
 	accepted := "reads the whole non-partial index sqlite_autoindex_topic_owners_1 without an in-order LIMIT: SCAN o USING COVERING INDEX sqlite_autoindex_topic_owners_1"
 	for _, p := range problems {
@@ -1232,6 +1259,7 @@ func TestTopicPlan_VectorSpaceProductionStatements(t *testing.T) {
 		{name: "real blob row id", sql: statements.sourceBlob, want: point},
 		{name: "source key mapping", sql: statements.sourceMapping, want: point},
 		{name: "optional owner lookup", sql: lookupTopicOwnerSQL, want: topicPlanWant{uses: []string{"sqlite_autoindex_topic_owners_1 (owner=?)"}}},
+		{name: "live Topic slot value numbers", sql: topicVectorSlotValuesSQL, want: topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}}},
 		{name: "spacing singleton read", sql: readBatchSpacingSQL, want: point},
 		{name: "spacing singleton update", sql: writeBatchSpacingSQL, want: point},
 		{name: "chunk row deletion", sql: statements.deleteChunk, want: point},
@@ -1257,6 +1285,111 @@ func TestTopicPlan_VectorSpaceProductionStatements(t *testing.T) {
 			}
 			if tc.vecDelete && (len(plan) != 1 || !strings.HasPrefix(plan[0], "SCAN topic_vectors VIRTUAL TABLE INDEX 1:")) {
 				t.Fatalf("compaction delete lost vec0 point form: %v", plan)
+			}
+		})
+	}
+}
+
+// Compare every canonical ordering with the schema before key-change indexes.
+// A matching name alone is insufficient: an added scan or ORDER BY sort is a
+// regression even if a different branch still uses the expected index.
+func TestTopicPlan_SeekRepairPreservesOrderByPlans(t *testing.T) {
+	dir := t.TempDir()
+	baseline := rawOpenMigratedTo(t, dir, 17)
+	t.Cleanup(func() { _ = baseline.Close() })
+	cs015Seed(t, baseline)
+	repaired := cs015SeededStore(t)
+	orderSorts := func(plan []string) []string {
+		return slices.DeleteFunc(slices.Clone(plan), func(line string) bool {
+			return !strings.HasPrefix(line, "USE TEMP B-TREE") || !strings.Contains(line, "ORDER BY")
+		})
+	}
+	for _, tc := range topicPlanCases {
+		t.Run(tc.path, func(t *testing.T) {
+			before, after := topicPlan(t, baseline, tc.stmt), topicPlan(t, repaired, tc.stmt)
+			if !slices.Equal(orderSorts(before), orderSorts(after)) {
+				t.Fatalf("ORDER BY plan changed: before=%v after=%v", before, after)
+			}
+			t.Logf("before017: %s\nafter019: %s", strings.Join(before, " | "), strings.Join(after, " | "))
+		})
+	}
+	for name, stmt := range map[string]string{
+		"ordinary": selectTopicEmbedValuesSQL, "awaiting": selectTopicEmbedAwaitingSQL,
+		"backlog": selectTopicEmbedBacklogSQL, "phase check": checkTopicReembedOwnerSQL,
+		"owner status": topicOwnerStatusSQL, "admin status": topicAdminStatusSQL,
+		"admin phase": topicAdminReembedPhaseSQL,
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := topicPlan(t, repaired, stmt)
+			if got := orderSorts(plan); len(got) != 0 {
+				t.Fatalf("new production ORDER BY sort: %v", plan)
+			}
+			_, problems := topicPlanProblems(t, repaired, stmt, topicPlanWant{})
+			for _, problem := range problems {
+				if strings.Contains(problem, "Topic value table") || strings.Contains(problem, "Topic table v ") || strings.Contains(problem, "Topic table topic_values ") {
+					t.Errorf("value access: %s", problem)
+				}
+			}
+			t.Logf("production019: %s", strings.Join(plan, " | "))
+		})
+	}
+}
+
+// A sparse match set must remain a seek when most stored metadata is current.
+// Seed metadata only: vectors, embedding backends and release timings are outside
+// this plan/VM regression. Reuse the schema fixture's two owners and live Topics.
+func TestTopicPlan_SparseSeekVMWorkAtOwnerCap(t *testing.T) {
+	db := cs015SeededStore(t)
+	for _, pair := range [][2]int{{cs015OwnerA, cs015TopicLive}, {cs015OwnerB, cs015TopicOther}} {
+		csExec(t, db, `WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?)
+   INSERT INTO topic_values(owner_id,topic_id,position,bytes,byte_length,hash,vector_model,vector_key_version,first_outcome_phase)
+   SELECT ?,?,x+100,x'78',1,x,?,1,0 FROM n`, config.DefaultTopicsMaxValues, pair[0], pair[1], cs015Model)
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, tc := range topicPlanCases {
+		if !strings.HasPrefix(tc.path, "phase-end check:") &&
+			!strings.HasPrefix(tc.path, "backlog batch:") &&
+			tc.path != "admin phase figure: awaiting the phase" &&
+			tc.path != "admin total: failed" &&
+			!strings.HasPrefix(tc.path, "clean-up: removed-marked") &&
+			!strings.HasPrefix(tc.path, "clean-up: collapsed-marked") &&
+			tc.path != "worker selection: failed values by retry due time" {
+			continue
+		}
+		t.Run(tc.path, func(t *testing.T) {
+			assertTopicPlan(t, db, tc.path, tc.stmt, tc.want)
+			err := conn.Raw(func(raw any) error {
+				stmt, _, err := raw.(sqlite3driver.Conn).Raw().Prepare(tc.stmt)
+				if err != nil {
+					return err
+				}
+				defer stmt.Close()
+				for i := 1; i <= strings.Count(tc.stmt, "?"); i++ {
+					if strings.Contains(tc.stmt, "vector_model <") && i <= 2 {
+						err = stmt.BindText(i, cs015Model)
+					} else {
+						err = stmt.BindInt64(i, cs015Due)
+					}
+					if err != nil {
+						return err
+					}
+				}
+				for stmt.Step() {
+				}
+				scans := stmt.Status(sqlite3.STMTSTATUS_FULLSCAN_STEP, false)
+				sorts := stmt.Status(sqlite3.STMTSTATUS_SORT, false)
+				if scans != 0 || sorts != 0 {
+					t.Errorf("fullscan_steps=%d sorts=%d; want zero", scans, sorts)
+				}
+				t.Logf("metadata rows=%d plus schema fixture; fullscan_steps=%d sorts=%d", 2*config.DefaultTopicsMaxValues, scans, sorts)
+				return stmt.Err()
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
