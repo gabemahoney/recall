@@ -14,7 +14,9 @@ package core
 //     non-admin there while Topics resolve the owner anyway);
 //   - admin, under a config error too: the totals across every owner
 //     (store.ReadTopicAdminStatus), whose awaiting_reembed is the sum of
-//     the owners';
+//     the owners', plus reembed_phase progress only during the Topic re-embed
+//     phase, never during the message upgrade. The owner shape cannot carry
+//     that progress or any cross-owner figure;
 //   - open mode, a refused or undeclared caller, and a classification that
 //     cannot complete: no block, so open-mode status stays byte-identical
 //     (SR-14.1) and a refused caller learns nothing it was not told.
@@ -102,8 +104,13 @@ func (d Deployment) readTopicsStatus(ctx context.Context, s *store.Store, caller
 				return nil
 			}
 		}
-		return &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{
-			Pending: a.Pending, Failed: a.Failed, AwaitingReembed: a.AwaitingReembed}}
+		admin := &availability.TopicsAdminStatus{
+			Pending: a.Pending, Failed: a.Failed, AwaitingReembed: a.AwaitingReembed}
+		if p := a.ReembedPhase; p != nil {
+			admin.ReembedPhase = &availability.TopicsReembedPhase{
+				ReEmbedded: p.ReEmbedded, Awaiting: p.Awaiting}
+		}
+		return &availability.TopicsStatus{Admin: admin}
 	case tc.IsOwner() && s != nil:
 		o, err := s.ReadTopicOwnerStatus(ctx, tc.Owner())
 		if err != nil {

@@ -1,8 +1,5 @@
-// Package worker owns the background drainers for pending_work rows
-// (SR-1.7, SR-9). The embed worker in this file is the only member
-// of the package today; chunk (E7) and edit/delete-propagate (E11)
-// workers will land next to it under the same library-lifecycle
-// contract.
+// Package worker owns background message and Topic embedding, chunking,
+// summarization and Topic clean-up under a shared library-lifecycle contract.
 //
 // # Contract with the ingest side
 //
@@ -59,11 +56,14 @@
 //
 // In recall serve the worker is a message producer of the embedder
 // gate (Options.Gate, internal/embedgate, SR-10.5). Each attempt opens
-// one stretch (embedgate.ProducerItemEmbed) once its row is claimed and
+// one stretch (embedgate.ProducerItemEmbed) once a nonempty item text is resolved and
 // closes it, deferred, after the row's outcome is recorded: complete
 // (a vector the store's re-check skipped because the item changed,
-// b.ug1, included), retry, dead-letter, the deleted-item / empty-text
-// no-op, or the row returned for a model upgrade (heldWrite). So a
+// b.ug1, included), retry, or the row returned for a model upgrade
+// (heldWrite). Deleted-item, empty-text and malformed-payload attempts
+// open no stretch: they have no embedding work. This prevents overlapping
+// no-op attempts in a pool from indefinitely holding Topic work behind
+// an empty message turn. So a
 // stretch never spans a retry backoff, an idle poll or an upgrade hold,
 // all of which happen between attempts. The embed call is admitted as
 // one message batch of one input immediately before it and completed as
@@ -175,7 +175,7 @@ type Options struct {
 	Clock Clock
 
 	// Gate is the embedder gate the worker's embed calls pass (see
-	// "The embedder gate" in the package doc). Nil is ungated: the
+	// docs/architecture/topics.md#the-embedder-gate). Nil is ungated: the
 	// worker behaves exactly as it does without one.
 	Gate *embedgate.Gate
 }
@@ -495,15 +495,14 @@ func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
 	}
 	w.markInFlight(row.ID, true)
 	defer w.markInFlight(row.ID, false)
-	// The row's embedding stretch: from the claim until its outcome is
-	// recorded below, on every path (complete, retry, dead-letter,
-	// no-op, held for an upgrade). Ended here, before the caller's
-	// backoff, idle poll or next writeModel check. A nil gate's stretch
-	// is nil and End does nothing.
-	stretch := w.gate.StartStretch(embedgate.ProducerItemEmbed)
-	defer stretch.End()
-
-	attemptErr := w.processRow(ctx, row, model)
+	// Open only for a nonempty resolved text, then keep the stretch
+	// through outcome recording below. Non-embedding attempts must not
+	// create overlapping empty stretches that can starve Topic work.
+	var stretch *embedgate.Stretch
+	defer func() { stretch.End() }()
+	attemptErr := w.processRow(ctx, row, model, func() {
+		stretch = w.gate.StartStretch(embedgate.ProducerItemEmbed)
+	})
 	if heldWrite(attemptErr) {
 		// Not a failure of the row: the model the attempt read is no
 		// longer the one to write under. It goes back in place, with no
@@ -568,7 +567,9 @@ var errMalformedPayload = errors.New("worker: malformed embed payload")
 // (typed-unreachable) are returned so processOne can drive the retry
 // transition; errMalformedPayload signals the terminal-failure
 // transition.
-func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model string) error {
+// startStretch opens the caller-owned stretch only once this attempt has
+// resolved a nonempty input; the caller ends it after queue bookkeeping.
+func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model string, startStretch func()) error {
 	var payload struct {
 		Source     string `json:"source"`
 		ExternalID string `json:"external_id"`
@@ -595,6 +596,7 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 		// queue drains.
 		return nil
 	}
+	startStretch()
 
 	// Batching: the embed pending row is one item, so a single
 	// call is one text. BatchSize matters for E7 chunk batching

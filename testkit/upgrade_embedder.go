@@ -115,6 +115,8 @@ func upgradeFakeSeedFor(modelID string) (uint64, bool) {
 type UpgradeFakeOption func(*upgradeFakeConfig)
 
 type upgradeFakeConfig struct {
+	failureMarker     string
+	chargedFailure    bool
 	dim               int
 	refuseProbeIf     map[string]struct{} // config model IDs to refuse probe on
 	refuseProbeAlways bool
@@ -203,6 +205,14 @@ func UpgradeFakeFailAfterProbe() UpgradeFakeOption {
 	return func(c *upgradeFakeConfig) { c.failAfterProbe = true }
 }
 
+// UpgradeFakeInputFailure injects a marker refusal or charged failure in this model.
+func UpgradeFakeInputFailure(marker string, charged bool) UpgradeFakeOption {
+	return func(c *upgradeFakeConfig) { c.failureMarker, c.chargedFailure = marker, charged }
+}
+
+// ReleaseInjection clears marker failures while preserving model identity.
+func (e *UpgradeFakeEmbedder) ReleaseInjection() { e.inner.ReleaseInjection() }
+
 // UpgradeFakeEmbedder is a testkit-side core.Embedder that impersonates
 // one of the named model modes and can be armed with the fault modes
 // E15 acceptance tests need. Constructed via NewUpgradeFakeEmbedder.
@@ -277,6 +287,13 @@ func NewUpgradeFakeEmbedder(modelID string, concepts *fake.ConceptTable, opts ..
 		o(&cfg)
 	}
 
+	if cfg.failureMarker != "" {
+		if cfg.chargedFailure {
+			inner.ArmChargedFailure(cfg.failureMarker)
+		} else {
+			inner.ArmRefusal(cfg.failureMarker)
+		}
+	}
 	return &UpgradeFakeEmbedder{
 		servedModelID:     modelID,
 		probeDim:          cfg.dim,

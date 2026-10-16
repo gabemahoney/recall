@@ -96,7 +96,11 @@ meaningful. Coverage comes from cases, not test count.
       counted from the observed event that opens it, and "B follows A" is
       checked by log order, not a latency bound. The explicit
       [startup schema scaling regression](test-writing-guide.md#startup-schema-scaling)
-      alone uses its documented broad comparative performance budget;
+      uses its documented broad comparative performance budget. The explicitly
+      user-requested removed-prefix selection regression in
+      [Topics conventions](test-writing-guide.md#topics) has its separate
+      generous CI allowance, measured only around production selection with
+      real time and reported on the Task;
       transaction hold times remain observational. A harness or test that
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
@@ -239,6 +243,61 @@ meaningful. Coverage comes from cases, not test count.
       `testkit/topic_txlog.go`). Check that the UPDATE/DELETE pair exception is
       limited to qualified `MergeWork` batches
       ([topics.md, The purge primitive](../architecture/topics.md#the-purge-primitive)).
+      Selection/order, conditional outcomes, replacement and durable retry
+      tests belong in the store tests; worker-loop tests belong in
+      `internal/worker`. Key-version guards use `TestOnlySeedTopicKeyVersion`
+      without a real key change. Check the
+      [background read-only checks exception](../architecture/topics.md#owner-scoped-background-read-only-checks)
+      through exact raw-entry counts, owner qualification, snapshot retention
+      while a writer commits, held-lease progress and strict read-only records.
+      Ordinary/backlog selection and phase-end checking share one exception:
+      each owner visits at most its stored rows with bounded memory. Only
+      `worker_selection_read` and `phase_check_read` with every read-only fact
+      intact escape the ordinary raw-entry ceiling; run negative record cases
+      against both kinds and keep every write check strict. Preserve the
+      cap-prefix selection and blocker-at-1,001 phase-check regressions under
+      the [explicit timing allowance](test-writing-guide.md#topics), with
+      exact counts, both phase blockers and the all-removed case. Measured
+      elapsed times belong only in the Task.
+      Worker cases use `TopicWorkerBounds`, `TopicWorkerFailureValues` and
+      the named over-limit fixtures; gate records run the five fairness checks
+      in `GateTopicChecks` plus an explicit `CheckGate` call with
+      `GateTopicInputViolations` to check the input cap. Retain Topic progress
+      and message wait-bound assertions together, including actual concurrent
+      no-op item producers opening no stretches and gate completion before
+      probes/writes on normal, cancelled and panicking exits. Served tests
+      wait on status, the gate record or
+      `WaitTopicEmbeddingCounts`/`WaitTopicEmbedded` and
+      assert drained outcomes. The drain wait covers pending and failed,
+      while `WaitTopicReembedded` uses exact public phase counts as described
+      in the [Topics guide](test-writing-guide.md#topics). Check whole served
+      phase coverage and its single top-level failed-retry backoff exception
+      there; phase status partitions belong in store tests, audience and
+      mapping in core. Retry due times use the store clock; outage re-probe
+      delays use the worker clock in process. No worker-pause
+      seam; hold pending with CLI before serve, fake TEI outage or the fake's
+      existing pause seam (`NewTopicEmbedPause` owns its files and release),
+      and show failure through the refusal marker. Message-separation checks
+      wait for worker vectors; isolation waits before each semantic/hybrid read.
+      Phase unit tests use `TopicEmbed.Round`/`Check` and fake clocks, never a
+      real 10-second wait. Distinguish checker, poll and backoff sleepers and
+      verify checks continue during blocked admission/embed/probe and outages,
+      then stop before store close. Guard tests separate the store check and
+      end write with a superseding transition between them. The state-only
+      end preserves all other fields, takes no lease and has its own spaced
+      `phase_end` write record. Failed-value cases use
+      `UpgradeFakeInputFailure` and real worker outcomes; cancellation and
+      reverted-resume paths never expect a Topic phase.
+      Release Topic tests use `ReleaseHarnessOptions` configuration fixtures
+      and the [shared release helpers](test-writing-guide.md#topics), with
+      `BeforeStart` seeding only fresh test-owned state. Freshness measures the
+      owner's own Topic from add return through the target hit and zero
+      `not_yet_searchable`, then compares settled CLI/MCP pages. Check idle and
+      backfill gate windows, the seven-owner population ceiling and display-key
+      target-before-control ranking. Transaction limits and spacing remain
+      strict; write-lock hold is recorded, not asserted. Real-backend evidence
+      requires an authorized release run: compilation/vetting alone proves no
+      freshness or ranking result. Measurements belong only in the ticket.
       Merge tests use the named counts and collapse builder in the writing
       guide; cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and
@@ -288,6 +347,9 @@ meaningful. Coverage comes from cases, not test count.
       use `TestOnlySeedTopicEmbeddingState` only for starting records those
       paths cannot produce (pass progress or an earlier model off the list);
       snapshots and bounded waits use the shared state helpers.
+      Pass completion uses `WaitTopicPassesDone` (both list empty and note
+      clear); a served kill confirms an unfinished committed prefix and never
+      retries with a larger fixture.
       Model/vector boundary/count helpers and store KNN form assertions follow
       the [writing guide](test-writing-guide.md#topics). Deferred-purge checks
       compare persisted and recomputed counts without repair; outage rows

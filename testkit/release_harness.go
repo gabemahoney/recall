@@ -47,6 +47,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/embed/fake"
 )
 
 // ReleaseEndpointEnvVars enumerates the two env vars the release-tier
@@ -74,6 +75,17 @@ const releaseProbeTimeout = 10 * time.Second
 // fields are optional; the zero value produces a ready-to-run harness
 // against the env-configured backends.
 type ReleaseHarnessOptions struct {
+	// Configuration fixtures are written by StartServe in the fresh state
+	// directory, exactly as for the untagged harness.
+	Connectors   *ConnectorsFixture
+	Visibility   *VisibilityFixture
+	Secrets      *SecretsFixture
+	TopicsConfig *TopicsConfigFixture
+
+	// BeforeStart seeds test-owned state before any resident worker starts.
+	// It runs after the real model configuration has been written.
+	BeforeStart func(testing.TB, string)
+
 	// ReadinessTimeout overrides DefaultReleaseReadinessTimeout when
 	// non-zero. Applied to the resident process's readiness poll.
 	ReadinessTimeout time.Duration
@@ -117,7 +129,11 @@ type ReleaseHarness struct {
 // mistake. An unset var returns a typed error naming the missing key.
 func StartReleaseServe(tb testing.TB, opts ReleaseHarnessOptions) (*ReleaseHarness, error) {
 	tb.Helper()
+	return startReleaseServe(tb, opts, "")
+}
 
+func startReleaseServe(tb testing.TB, opts ReleaseHarnessOptions, stateDir string) (*ReleaseHarness, error) {
+	tb.Helper()
 	tei, err := requiredEnv(config.TEIEndpointEnvVar)
 	if err != nil {
 		return nil, err
@@ -146,17 +162,11 @@ func StartReleaseServe(tb testing.TB, opts ReleaseHarnessOptions) (*ReleaseHarne
 		return nil, fmt.Errorf("release harness: probe %s /info: %w", tei, err)
 	}
 
-	// Fresh temp state dir per run — the release ticket pins "fresh
-	// temp state dir every run (idempotent re-runs)". os.MkdirTemp
-	// under the OS's TMPDIR keeps the dir off testing.TB.TempDir so a
-	// caller that wants to inspect residual state after a failure can
-	// find it (we remove it on Cleanup, so a passing run leaves nothing
-	// behind either way).
-	stateDir, err := os.MkdirTemp("", "recall-release-")
-	if err != nil {
-		return nil, fmt.Errorf("release harness: mkdir temp state: %w", err)
+	// A fresh harness owns its directory; an upgrade keeps the fake harness's
+	// test-owned directory and its existing cleanup owner.
+	if stateDir == "" {
+		stateDir = tb.TempDir()
 	}
-	tb.Cleanup(func() { _ = os.RemoveAll(stateDir) })
 
 	// Seed the model_config.yaml BEFORE StartServe. The auto-write in
 	// ensureFakeModelConfigForStartServe is a no-op when the file
@@ -164,6 +174,9 @@ func StartReleaseServe(tb testing.TB, opts ReleaseHarnessOptions) (*ReleaseHarne
 	body := fmt.Sprintf("embedding_model: %s\n", modelID)
 	if err := os.WriteFile(config.ModelConfigPath(stateDir), []byte(body), 0o600); err != nil {
 		return nil, fmt.Errorf("release harness: write model_config.yaml: %w", err)
+	}
+	if opts.BeforeStart != nil {
+		opts.BeforeStart(tb, stateDir)
 	}
 
 	// Release-tier env. Order matters: opts.ExtraEnv is appended AFTER
@@ -186,6 +199,10 @@ func StartReleaseServe(tb testing.TB, opts ReleaseHarnessOptions) (*ReleaseHarne
 		StateDir:         stateDir,
 		Env:              env,
 		ReadinessTimeout: readiness,
+		Connectors:       opts.Connectors,
+		Visibility:       opts.Visibility,
+		Secrets:          opts.Secrets,
+		TopicsConfig:     opts.TopicsConfig,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("release harness: StartServe: %w", err)
@@ -231,4 +248,38 @@ func probeTEIModelID(ctx context.Context, baseURL string) (string, error) {
 		return "", errors.New("/info response missing model_id")
 	}
 	return info.ModelID, nil
+}
+
+// StartReleaseFakeServe prepares the first leg of a fake-to-real upgrade.
+// Both release endpoints are required before any expensive fixture setup.
+// Its state lives under tb.TempDir and is removed exactly once by tb cleanup.
+func StartReleaseFakeServe(tb testing.TB, opts ReleaseHarnessOptions) (*ServeHarness, error) {
+	tb.Helper()
+	for _, key := range ReleaseEndpointEnvVars {
+		if _, err := requiredEnv(key); err != nil {
+			return nil, err
+		}
+	}
+	dir := tb.TempDir()
+	WithConfigModel(tb, dir, UpgradeFakeModelIDAlpha)
+	if opts.BeforeStart != nil {
+		opts.BeforeStart(tb, dir)
+	}
+	env := append([]string{config.EmbedderEnvVar + "=" + config.EmbedderTierFake, fake.EnvFakeModelID + "=" + UpgradeFakeModelIDAlpha, fake.EnvFakeBasisSeed + "=" + fmt.Sprintf("0x%016x", UpgradeFakeSeedAlpha)}, opts.ExtraEnv...)
+	return StartServe(tb, ServeOptions{StateDir: dir, Env: env, Connectors: opts.Connectors, Visibility: opts.Visibility, Secrets: opts.Secrets, TopicsConfig: opts.TopicsConfig})
+}
+
+// StartReleaseUpgrade starts the real-model leg on the fake harness's same
+// test-owned state. The caller stops fakeServe before adding pending values.
+// BeforeStart belongs to the initial seed and is not repeated on restart.
+func StartReleaseUpgrade(tb testing.TB, fakeServe *ServeHarness, opts ReleaseHarnessOptions) (*ReleaseHarness, error) {
+	tb.Helper()
+	if fakeServe == nil {
+		return nil, errors.New("release upgrade: missing fake harness")
+	}
+	if err := fakeServe.Close(); err != nil {
+		return nil, err
+	}
+	opts.BeforeStart = nil
+	return startReleaseServe(tb, opts, fakeServe.StateDir)
 }

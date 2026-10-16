@@ -1267,6 +1267,7 @@ func startTopicSearchRoster(t *testing.T, start func(testing.TB, testkit.MatrixO
 	d := start(t, opts)
 	d.SeedTopics(t, testkit.TopicsConfigDefaults(), topicSearchRosterOwners(entries, state)...)
 	d.Start(t)
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 	return d
 }
 
@@ -1290,15 +1291,22 @@ func checkTopicSearchRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerR
 		default:
 			t.Fatal("search roster contains a refused caller")
 		}
+		r.K = testkit.TopicKArg(core.MaxK)
 		p := tsSearch(t, ctx, tg, r, c)
 		var wantHits []testkit.TopicSearchHit
 		if mode == core.TopicSearchModeHybrid {
 			wantHits = all.Want
 		}
+		if tg.surfaces > 1 {
+			wantHits = testkit.TopicSearchAllHits()
+		}
 		tsRequireHits(t, mode+"/"+e.Name, p, false, wantHits)
 		pending := int64(0)
 		for _, seed := range testkit.TopicSearchSeeds() {
 			pending += int64(len(seed.Values))
+		}
+		if tg.surfaces > 1 {
+			pending = 0
 		}
 		if p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != pending {
 			t.Fatalf("%s lost own pending count", mode)

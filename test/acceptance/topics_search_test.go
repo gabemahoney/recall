@@ -561,6 +561,9 @@ func TestTopicSearch_EmbeddingByteLimit(t *testing.T) {
 				env = []string{config.EmbedderEnvVar + "=", config.TEIEndpointEnvVar + "=" + tei.URL}
 			}
 			d, bot := tsStartModel(t, model, env...)
+			if model != "" {
+				testkit.WaitTopicEmbedded(t, d.StateDir)
+			}
 			tg := matrixTopicTarget(d)
 			modes := map[string]*string{
 				"the default mode": nil,
@@ -579,9 +582,10 @@ func TestTopicSearch_EmbeddingByteLimit(t *testing.T) {
 					for name, mode := range modes {
 						if !over && embedder == "embedder up" {
 							r := tsSearch(t, ctx, tg, tsInMode(size.Text, mode), bot)
-							if r.Search.NotYetSearchable == nil || len(r.Search.Results) != 0 {
+							if r.Search.NotYetSearchable == nil || *r.Search.NotYetSearchable != 0 {
 								t.Errorf("%s at bound: %+v", name, r.Search)
 							}
+							tsRequireHits(t, name+" at bound", r, false, testkit.TopicSearchAllHits())
 							continue
 						}
 						tg.refusal(t, ctx, tsInMode(size.Text, mode), bot, want)
@@ -731,46 +735,40 @@ func TestTopicSearch_MessageCorpusSeparation(t *testing.T) {
 	}
 }
 
-// tsSemanticStart reuses the shared five-value world. Only two values have
-// vectors initially, so lexical-only members distinguish the hybrid leg.
-func tsSemanticStart(t *testing.T, recorded bool) (*testkit.MatrixDeployment, testkit.SurfaceCaller) {
+// tsSemanticStart reuses the shared five-value world and waits for the
+// running producer before comparing full pages across surfaces.
+func tsSemanticStart(t *testing.T) (*testkit.MatrixDeployment, testkit.SurfaceCaller) {
 	t.Helper()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicSemanticSeeds()})
 	d.Start(t)
-	if recorded {
-		testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), func(_, value string) bool { return slices.Contains(testkit.TopicSemanticRecordedValues(), value) })
-	}
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 	return d, kvBot(d)
 }
 
 func TestTopicSearch_SemanticHybridMatchesCountsAndChains(t *testing.T) {
 	t.Parallel()
-	d, bot := tsSemanticStart(t, true)
+	d, bot := tsSemanticStart(t)
 	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		for _, key := range []string{"", testkit.TopicSemanticKeyA} {
 			t.Run(mode+"/"+key, func(t *testing.T) {
 				req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
-				pending := int64(3)
-				want := []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticMeaning}, {DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticNeither}}
-				if mode == core.TopicSearchModeHybrid {
-					want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth})
-					if key == "" {
-						want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond})
-					}
+				pending := int64(0)
+				want := kvHits(testkit.TopicSemanticKeyA, testkit.TopicSemanticMeaning, testkit.TopicSemanticNeither, testkit.TopicSemanticBoth)
+				if key == "" {
+					want = append(want, kvHits(testkit.TopicSemanticKeyB, testkit.TopicSemanticFirst, testkit.TopicSemanticSecond)...)
 				}
 				if key != "" {
 					req.Key = testkit.TopicKeyArg(key)
-					pending = 1
 				}
 				full := tsSearch(t, ctx, tg, req, bot)
 				tsRequireHits(t, mode, full, key != "", want)
 				if full.Search.NotYetSearchable == nil || *full.Search.NotYetSearchable != pending {
 					t.Fatalf("pending count: %+v; want %d", full.Search, pending)
 				}
-				if mode == core.TopicSearchModeSemantic && full.Search.Results[0].Value != testkit.TopicSemanticMeaning {
-					t.Fatal("semantic-only match must rank nearest")
+				if mode == core.TopicSearchModeSemantic && full.Search.Results[0].Value != testkit.TopicSemanticBoth {
+					t.Fatal("the exact query match must rank nearest after draining")
 				}
 				for i := 1; i < len(full.Search.Results); i++ {
 					if full.Search.Results[i].Score > full.Search.Results[i-1].Score {
@@ -809,7 +807,7 @@ func TestTopicSearch_SemanticHybridMatchesCountsAndChains(t *testing.T) {
 		}
 	}
 	// A complete recording reports explicit zero, rather than omitting the field.
-	testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), func(_, value string) bool { return !slices.Contains(testkit.TopicSemanticRecordedValues(), value) })
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		page := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), bot)
 		if page.Search.NotYetSearchable == nil || *page.Search.NotYetSearchable != 0 {
@@ -820,16 +818,30 @@ func TestTopicSearch_SemanticHybridMatchesCountsAndChains(t *testing.T) {
 
 func TestTopicSearch_InterimWithoutVectorsAndNoCurrentModel(t *testing.T) {
 	t.Parallel()
-	d, bot := tsSemanticStart(t, false)
-	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
-	semantic := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, nil), bot)
-	if len(semantic.Search.Results) != 0 || semantic.Search.NotYetSearchable == nil || *semantic.Search.NotYetSearchable != 5 {
-		t.Fatalf("default interim page: %+v", semantic.Search)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicSemanticSeeds()})
+	tsRecordModel(t, d)
+	bot, ctx := kvBot(d), topicStepCtx(t)
+	// Interim states are stable through one-shot CLI before serve owns work.
+	semantic, err := testkit.RunCLITopic(ctx, d.CLI, tsInMode(testkit.TopicSemanticQuery, nil), bot)
+	if err != nil || semantic.Search == nil || len(semantic.Search.Results) != 0 || semantic.Search.NotYetSearchable == nil || *semantic.Search.NotYetSearchable != 5 {
+		t.Fatalf("interim semantic=%+v %v", semantic.Search, err)
 	}
-	hybrid := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeHybrid)), bot)
+	hybrid, err := testkit.RunCLITopic(ctx, d.CLI, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeHybrid)), bot)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tsRequireHits(t, "hybrid any-word interim", hybrid, false, []testkit.TopicSearchHit{{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth}, {DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, {DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond}})
 	if hybrid.Search.NotYetSearchable == nil || *hybrid.Search.NotYetSearchable != 5 {
 		t.Fatal("interim hybrid count")
+	}
+	d.Start(t)
+	testkit.WaitTopicEmbedded(t, d.StateDir)
+	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		out := tsSearch(t, ctx, matrixTopicTarget(d), tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), bot)
+		if out.Search.NotYetSearchable == nil || *out.Search.NotYetSearchable != 0 || len(out.Search.Results) != 5 {
+			t.Fatalf("served values did not drain: %+v", out.Search)
+		}
 	}
 	fresh := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	for _, mode := range []*string{nil, testkit.TopicModeArg(core.TopicSearchModeHybrid)} {

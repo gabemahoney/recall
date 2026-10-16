@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/embedgate"
+	"github.com/gabemahoney/recall/internal/worker"
 )
 
 // gateSelfT0 is the origin of the hand-built records' times.
@@ -379,4 +380,28 @@ func TestReadGateLog_RefusesMalformed(t *testing.T) {
 			t.Fatalf("ReadGateLogFile accepted a missing file")
 		}
 	})
+}
+
+func TestGateTopicInputBound(t *testing.T) {
+	for _, kind := range []embedgate.Kind{embedgate.KindTopicWork, embedgate.KindBacklog} {
+		t.Run(string(kind), func(t *testing.T) {
+			for _, over := range []bool{false, true} {
+				t.Run(fmt.Sprint(over), func(t *testing.T) {
+					b := gateSelfWork(7, 0, 1, 2)
+					b.Kind = kind
+					b.Inputs = worker.TopicEmbedMaxInputs
+					if over {
+						b.Inputs++
+					}
+					got := GateTopicInputViolations(gateSelfRecord(nil, b))
+					if !over && len(got) != 0 {
+						t.Fatal(got)
+					}
+					if over && (len(got) != 1 || !strings.Contains(got[0], "batch 7")) {
+						t.Fatalf("violations=%v", got)
+					}
+				})
+			}
+		})
+	}
 }

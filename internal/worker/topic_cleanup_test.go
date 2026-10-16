@@ -3,7 +3,7 @@ package worker_test
 // Scope: the Topic clean-up worker (Epic 8 Task 3; SR-8.3, SR-8.4 part) in
 // topic_cleanup.go: the loop that finds and runs clean-up batches one at a
 // time, its two holds, the expired-lease sweep's schedule, the handling of
-// failures and Stop.
+// failures and Stop, including vector-space deletion, compaction and idle discovery.
 //
 // Covered: from states covering every clean-up kind across two owners, the
 // loop drains everything outstanding, one spaced batch at a time, with every
@@ -19,14 +19,14 @@ package worker_test
 // released and logged once, with fixed text; a failing store logged once per
 // streak, fixed text, for batches and for the sweep; Stop returning once the
 // in-flight batch ends, with no batch beginning after it. Every transaction
-// recorded passes the testkit checks (limits, holds, spacing).
+// recorded passes the limit and spacing checks; write-lock holds are observed.
 //
 // Not here: what one batch does to the rows, the budget, the vector cap and
 // the spacing rule (internal/store topic_purge_test.go), the sweep function
 // (internal/store topic_lease_test.go), the Runtime method that starts the
 // worker and the upgrade hold's source (internal/serve), the serve.go wiring
-// (test/acceptance). The vector cap passes trivially here: no Topic vector
-// exists before Epic 15a.
+// (test/acceptance). Batch effects and the churn matrices belong in the store
+// tests; these cases cover scheduling and lifecycle over small partitions.
 //
 // Time is a fake shared by the worker and the store (tcwClock): the worker's
 // waits block until the test steps the clock, the store's 150 ms spacing
@@ -38,6 +38,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -516,13 +517,30 @@ func TestTopicCleanup_HeldFollowsTheHoldsEachTimeItIsRead(t *testing.T) {
 // and the loop asleep on its poll interval at the end.
 func TestTopicCleanup_TheLoopDrainsEveryKindAcrossOwnersOneSpacedBatchAtATime(t *testing.T) {
 	w := tcwNew(t)
+	w.seedVectorMix()
 	w.seed()
 	before := w.reads()
 	if !w.outstanding() {
 		t.Fatal("premise: the seeded state has clean-up outstanding")
 	}
 
-	w.start(w.worker(worker.TopicCleanupOptions{}))
+	wk := w.worker(worker.TopicCleanupOptions{})
+	// Both classes have work: each progress-making Step must yield to the
+	// other. The row-only and owner-scoped reads keep their distinct meanings.
+	for i, want := range []store.TopicTxKind{store.TopicTxCleanup, store.TopicTxChunkDeletion, store.TopicTxCleanup, store.TopicTxCompaction} {
+		if _, pending := testkit.TopicRowCleanupOutstanding(t, w.dir); !pending || !testkit.TopicVectorSpaceOutstanding(t, w.dir, "") {
+			t.Fatalf("fairness step %d lost its two-class premise", i)
+		}
+		at := len(w.rec.Records())
+		if ran, err := wk.Step(context.Background()); !ran || err != nil {
+			t.Fatalf("fairness step %d: ran=%t err=%v", i, ran, err)
+		}
+		got := tcwBatches(w.rec.Records()[at:])
+		if len(got) != 1 || got[0].Kind != want {
+			t.Fatalf("fairness step %d: kinds=%v, want one %s", i, tcwBatchKinds(got), want)
+		}
+	}
+	w.start(wk)
 	w.waitDone()
 
 	if got := w.count(store.TopicTxCleanup); got < tcwKinds {
@@ -540,6 +558,10 @@ func TestTopicCleanup_TheLoopDrainsEveryKindAcrossOwnersOneSpacedBatchAtATime(t 
 		}
 	}
 	w.wantReads(before, "after the drain")
+	w.checkVectorBound()
+	if w.count(store.TopicTxChunkDeletion) == 0 || w.count(store.TopicTxCompaction) == 0 {
+		t.Fatal("mixed drain omitted a vector batch kind")
+	}
 	if lines := w.log.Lines(); len(lines) != 0 {
 		t.Errorf("the worker logged %q with nothing failing", lines)
 	}
@@ -573,6 +595,7 @@ func TestTopicCleanup_AHoldKeepsBatchesBackButNotTheSweep(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := tcwNew(t)
+			w.seedVectorMix()
 			w.seed()
 			w.expiredStage(tcwOwnerA)
 			before := w.reads()
@@ -581,13 +604,13 @@ func TestTopicCleanup_AHoldKeepsBatchesBackButNotTheSweep(t *testing.T) {
 			if !wk.Held() {
 				t.Fatal("premise: the worker is held")
 			}
-			batches := w.count(store.TopicTxCleanup)
+			batches := len(tcwBatches(w.rec.Records()))
 
 			w.start(wk)
 			w.waitNoStaging() // the sweep ran at start, though held
 			w.waitIdle()
-			if got := w.count(store.TopicTxCleanup); got != batches {
-				t.Errorf("%d clean-up batches ran while held", got-batches)
+			if got := len(tcwBatches(w.rec.Records())); got != batches {
+				t.Errorf("%d row/vector batches ran while held", got-batches)
 			}
 			if got := w.count(store.TopicTxLeaseSweep); got != 1 {
 				t.Errorf("%d sweep transactions while held, want the one abandoning the expired lease", got)
@@ -607,6 +630,7 @@ func TestTopicCleanup_AHoldKeepsBatchesBackButNotTheSweep(t *testing.T) {
 				t.Error("no batch ran once released")
 			}
 			w.wantReads(before, "after release")
+			w.checkVectorBound()
 			w.finish()
 		})
 	}
@@ -885,4 +909,266 @@ func TestTopicCleanup_StopReturnsOnceTheInFlightBatchEndsAndNoBatchBeginsAfter(t
 		t.Errorf("a batch ran after Stop: %d, want %d", got, committed+1)
 	}
 	testkit.CheckTopicTxUntagged(t, w.rec.Records())
+}
+
+// tcwVectorSeed uses the smallest named population spanning two chunks.
+// Skip the small row fixture's values so both can share the same Topic.
+func (w *tcwWorld) vectorSeed(owner, model string) store.TopicVectorSeed {
+	w.t.Helper()
+	values := tcwVals(testkit.TopicVectorSpaceJustOverChunk + tcwWork + tcwKept)[tcwWork+tcwKept:]
+	seed := make([]store.TopicSeedValue, len(values))
+	for i, v := range values {
+		seed[i] = store.TopicSeedValue{Bytes: v}
+	}
+	rows, err := w.s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[0]}, Values: seed})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	in := store.TopicVectorSeed{Owner: owner, Model: model, ValueNumbers: rows.ValueNumbers, Vector: func(n int64) []float32 { return testkit.TopicStoreVector(int(n)) }}
+	if _, err := w.s.TestOnlySeedTopicVectors(context.Background(), in); err != nil {
+		w.t.Fatal(err)
+	}
+	return in
+}
+
+func (w *tcwWorld) reembed(in store.TopicVectorSeed) {
+	w.t.Helper()
+	if _, err := w.s.TestOnlyReseedTopicVectors(context.Background(), in); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// sparseVectors reaches a qualifying partition through a real remove and
+// row purge, leaving only vector-space work for the lifecycle cases.
+func (w *tcwWorld) sparseVectors(owner string) {
+	w.t.Helper()
+	ctx := context.Background()
+	model := testkit.UpgradeFakeModelIDAlpha
+	if err := w.s.RecordTopicModelAtNormalStart(ctx, model); err != nil {
+		w.t.Fatal(err)
+	}
+	w.vectorSeed(owner, model)
+	var remove [][]byte
+	for i, v := range tcwVals(testkit.TopicVectorSpaceJustOverChunk + tcwWork + tcwKept)[tcwWork+tcwKept:] {
+		if testkit.TopicVectorSpaceRemoveIndex(i) {
+			remove = append(remove, v)
+		}
+	}
+	r, err := w.s.BeginStagedTopicRemove(ctx, store.TopicRemoveRequest{Owner: owner, FoldedKey: testkit.TopicStoreKeys[0].Folded, Values: remove})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if err := r.Check(ctx); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := r.Stage(ctx); err != nil {
+		w.t.Fatal(err)
+	}
+	if _, err := r.Publish(ctx); err != nil {
+		w.t.Fatal(err)
+	}
+	deadline := time.Now().Add(testkit.TopicPauseWaitDeadline)
+	for {
+		work, found, err := w.s.FindTopicCleanup(ctx)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		if !found {
+			break
+		}
+		if time.Now().After(deadline) {
+			w.t.Fatal("row setup did not drain before vector test")
+		}
+		if _, err := w.s.RunTopicCleanupBatch(ctx, work); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	parts := testkit.TopicVectorPartitions(w.t, w.dir, owner)
+	if len(parts) != 1 || !parts[0].OverThreshold || parts[0].EmptyOlderChunks != 0 {
+		w.t.Fatalf("sparse partition premise: %+v", parts)
+	}
+	if kind, found := testkit.TopicCleanupOutstandingForOwner(w.t, w.dir, owner); !found || kind != store.TopicCleanupKind(store.TopicTxCompaction) {
+		w.t.Fatalf("combined read missed compaction: kind=%s outstanding=%t", kind, found)
+	}
+}
+
+func (w *tcwWorld) seedVectorMix() {
+	w.t.Helper()
+	w.sparseVectors(tcwOwnerB)
+	w.reembed(w.vectorSeed(tcwOwnerA, testkit.UpgradeFakeModelIDBeta))
+	for _, owner := range []string{tcwOwnerA, tcwOwnerB} {
+		if _, outstanding := testkit.TopicCleanupOutstandingForOwner(w.t, w.dir, owner); !outstanding {
+			w.t.Fatal("combined owner read missed vector-space work")
+		}
+	}
+	for _, absent := range []string{testkit.CallerUnknownPosterID, ""} {
+		if _, outstanding := testkit.TopicCleanupOutstandingForOwner(w.t, w.dir, absent); outstanding {
+			w.t.Fatal("combined owner read included another owner's partitions")
+		}
+	}
+}
+
+func (w *tcwWorld) checkVectorBound() {
+	w.t.Helper()
+	if err := testkit.CheckTopicChunkBound(testkit.TopicVectorPartitions(w.t, w.dir, "")); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func tcwBatches(recs []store.TopicTxStats) []store.TopicTxStats {
+	var batches []store.TopicTxStats
+	for _, r := range recs {
+		if r.Committed && !r.EarlyAttempt && (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) {
+			batches = append(batches, r)
+		}
+	}
+	return batches
+}
+
+func tcwBatchKinds(recs []store.TopicTxStats) []store.TopicTxKind {
+	var kinds []store.TopicTxKind
+	for _, r := range recs {
+		kinds = append(kinds, r.Kind)
+	}
+	return kinds
+}
+
+// Idle discovery needs neither row work nor a wake notification from a writer.
+// The custom poll and sweep intervals exceed the named vector-poll ceiling.
+func TestTopicCleanup_IdleVectorChurnIsDiscoveredByTheClockInterval(t *testing.T) {
+	w := tcwNew(t)
+	in := w.vectorSeed(tcwOwnerA, testkit.UpgradeFakeModelIDAlpha)
+	w.start(w.worker(worker.TopicCleanupOptions{PollInterval: tcwLongPoll, SweepInterval: tcwLongPoll}))
+	w.waitDone()
+	if sleeps := w.clock.Sleeps(); len(sleeps) == 0 || sleeps[len(sleeps)-1] > worker.TopicCleanupVectorPollInterval {
+		t.Fatalf("idle waits=%v exceed vector poll interval", sleeps)
+	}
+	w.reembed(in)
+	if _, rows := testkit.TopicRowCleanupOutstanding(t, w.dir); rows {
+		t.Fatal("idle churn unexpectedly created a row-work trigger")
+	}
+	if kind, outstanding := testkit.TopicCleanupOutstanding(t, w.dir); !outstanding || kind != store.TopicCleanupKind(store.TopicTxChunkDeletion) {
+		t.Fatalf("combined read missed idle deletion: %s %t", kind, outstanding)
+	}
+	w.clock.Advance(worker.TopicCleanupVectorPollInterval)
+	w.waitDone()
+	if w.count(store.TopicTxChunkDeletion) == 0 {
+		t.Fatal("idle loop did not reclaim new churn")
+	}
+	w.checkVectorBound()
+	w.finish()
+}
+
+// Stop after one committed compaction leaves a partly emptied source. A new
+// worker discovers it afresh, preserving exact vectors and complete KNN pages.
+func TestTopicCleanup_CompactionStopAndNewWorkerPreserveVectorsAndKNN(t *testing.T) {
+	w := tcwNew(t)
+	w.sparseVectors(tcwOwnerA)
+	vectors := testkit.ReadTopicDataSnapshot(t, w.s)["topic_vectors"]
+	knn := func() store.TopicKNNPage {
+		page, err := w.s.ReadTopicKNN(context.Background(), store.TopicKNNQuery{TopicLexicalQuery: store.TopicLexicalQuery{Owner: tcwOwnerA, AllTopics: true, Depth: testkit.TopicVectorSpaceJustOverChunk, Take: testkit.TopicVectorSpaceJustOverChunk}, Vector: testkit.TopicStoreVector(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	before := knn()
+	if len(before.Hits) == 0 {
+		t.Fatal("KNN preservation premise is empty")
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	w.clock.setHook(func(ctx context.Context) {
+		if w.count(store.TopicTxCompaction) > 0 {
+			once.Do(func() {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			})
+		}
+	})
+	first := w.worker(worker.TopicCleanupOptions{})
+	w.start(first)
+	testkit.WaitTopicCondition(t, "the next compaction waiting before its transaction", func() (bool, string) {
+		select {
+		case <-entered:
+			return true, ""
+		default:
+			return false, fmt.Sprintf("compactions=%d", w.count(store.TopicTxCompaction))
+		}
+	})
+	// Stop closes admission immediately, then waits for the spacing waiter.
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := first.Stop(ended); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stop with a batch in flight: %v", err)
+	}
+	close(release)
+	if err := first.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	w.clock.setHook(nil)
+	committed := w.count(store.TopicTxCompaction)
+	if committed == 0 || !testkit.TopicVectorSpaceOutstanding(t, w.dir, tcwOwnerA) {
+		t.Fatalf("stop must leave compaction to resume: committed=%d", committed)
+	}
+	check := func(when string) {
+		if got := testkit.ReadTopicDataSnapshot(t, w.s)["topic_vectors"]; got != vectors {
+			t.Fatalf("vector bytes/keys changed %s", when)
+		}
+		if !reflect.DeepEqual(before, knn()) {
+			t.Fatalf("KNN page/distances changed %s", when)
+		}
+	}
+	check("after Stop")
+	w.clock.Advance(worker.TopicCleanupVectorPollInterval)
+	if w.count(store.TopicTxCompaction) != committed {
+		t.Fatal("compaction began after Stop")
+	}
+	w.start(w.worker(worker.TopicCleanupOptions{}))
+	w.waitDone()
+	if w.count(store.TopicTxCompaction) <= committed {
+		t.Fatal("replacement loop did not resume compaction")
+	}
+	check("after replacement")
+	w.checkVectorBound()
+	w.finish()
+}
+
+// A real SQLite busy timeout must produce only the fixed vector-kind log,
+// then succeed after the other handle releases its lock and polling resumes.
+func TestTopicCleanup_VectorBatchLockTimeoutIsLoggedAndRetried(t *testing.T) {
+	w := tcwNew(t)
+	w.reembed(w.vectorSeed(tcwOwnerA, testkit.UpgradeFakeModelIDAlpha))
+	release := testkit.HoldStoreWriteLock(t, w.dir)
+	if kind, outstanding := testkit.TopicCleanupOutstanding(t, w.dir); !outstanding || kind != store.TopicCleanupKind(store.TopicTxChunkDeletion) {
+		t.Fatalf("combined read under the write lock missed deletion: %s %t", kind, outstanding)
+	}
+	// The other owner's wait finishes even while this owner's vector work
+	// and another handle's write lock remain outstanding.
+	testkit.WaitTopicCleanupDoneForOwner(t, w.dir, tcwOwnerB)
+	wk := w.worker(worker.TopicCleanupOptions{})
+	if ran, err := wk.Step(context.Background()); ran || err == nil {
+		t.Fatalf("locked vector Step: ran=%t err=%v", ran, err)
+	}
+	if got := tcwBatches(w.rec.Records()); len(got) != 0 {
+		t.Fatalf("locked vector batch committed: kinds=%v", tcwBatchKinds(got))
+	}
+	want := "topic clean-up: chunk_deletion batch failed, retrying"
+	if lines := w.log.Lines(); len(lines) != 1 || lines[0] != want {
+		t.Fatalf("vector failure log=%q; want only %q", lines, want)
+	}
+	release()
+	w.start(wk)
+	w.waitDone()
+	if w.count(store.TopicTxChunkDeletion) == 0 {
+		t.Fatal("chunk batch was not retried after the lock was released")
+	}
+	if lines := w.log.Lines(); len(lines) != 1 || lines[0] != want {
+		t.Fatalf("successful retry changed fixed log=%q", lines)
+	}
+	w.checkVectorBound()
+	w.finish()
 }

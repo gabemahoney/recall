@@ -12,10 +12,13 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/jsonl"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/worker"
 )
 
 // The Topic key fixture (SR-17.4, part; SR-17.6): the one source of
@@ -1351,4 +1354,105 @@ func TopicLoggingBaseRequest(op TopicOp) TopicRequest {
 		r.Mode = TopicModeArg(core.TopicSearchModeLexical)
 	}
 	return r
+}
+
+// TopicWorkerBoundCase gives a legal population and the first call's size.
+type TopicWorkerBoundCase struct {
+	Name        string
+	Values      []string
+	FirstInputs int
+}
+
+// TopicWorkerBounds straddles the input bound, the exact byte bound and
+// its next byte, and the maximum legal embedding-text size (B minus 62).
+// All populations keep distinct values and preserve the supplied order.
+func TopicWorkerBounds() []TopicWorkerBoundCase {
+	maxText := core.TopicEmbeddingBound - core.TopicEmbeddingOverhead + 2
+	overhead := len(TopicStoreKeys[0].Written) + 2
+	sized := func(n, size int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = string(TopicAddValueOfSize(i, size-overhead))
+		}
+		return out
+	}
+	exactN := worker.TopicEmbedMaxBytes/maxText + 1
+	exact := sized(exactN, worker.TopicEmbedMaxBytes/exactN)
+	exact[len(exact)-1] = string(TopicAddValueOfSize(exactN-1, worker.TopicEmbedMaxBytes-(exactN-1)*(worker.TopicEmbedMaxBytes/exactN)-overhead))
+	over := append([]string(nil), exact...)
+	over[len(over)-1] += "x"
+	return []TopicWorkerBoundCase{
+		{"at input bound", stringsFromTopicBytes(TopicStoreBulkValues(worker.TopicEmbedMaxInputs)), worker.TopicEmbedMaxInputs},
+		{"over input bound", stringsFromTopicBytes(TopicStoreBulkValues(worker.TopicEmbedMaxInputs + 1)), worker.TopicEmbedMaxInputs},
+		{"at byte bound", exact, exactN},
+		{"over byte bound", over, exactN - 1},
+		{"maximum legal texts", sized(worker.TopicEmbedMaxBytes/maxText+1, maxText), worker.TopicEmbedMaxBytes / maxText},
+	}
+}
+
+// TopicWorkerFailureValues holds ordinary batch mates around one injected
+// value. The fake's exported injection names double as distinctive markers.
+func TopicWorkerFailureValues(charged bool) []string {
+	marker := fake.EnvFakeRefuseMarker
+	if charged {
+		marker = fake.EnvFakeChargedFailureMarker
+	}
+	return []string{TopicAddValueFirst, marker, TopicAddValueSecond}
+}
+
+// TopicWorkerInputLimit lies strictly between an ordinary input and the
+// over-limit input; both TEI and the in-process fake accept it.
+var TopicWorkerInputLimit = len(TopicStoreKeys[0].Written) + 2 + len(TopicAddValueFirst) + 1
+var TopicWorkerOverLimitValue = string(TopicAddValueOfSize(0, TopicWorkerInputLimit*2))
+
+// The failed HTTP input still has a real lexical match, proving hybrid
+// keeps its lexical-only member beside worker-produced semantic matches.
+var TopicWorkerOverLimitLexicalValue = TopicWorkerOverLimitValue + " " + TopicSemanticQuery
+
+func init() {
+	AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, fake.EnvFakeRefuseMarker, fake.EnvFakeChargedFailureMarker, TopicWorkerOverLimitValue, TopicWorkerOverLimitLexicalValue)
+}
+
+func stringsFromTopicBytes(values [][]byte) []string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = string(v)
+	}
+	return out
+}
+
+// TopicSearchAllHits is the exact live membership once the search world's
+// pending values have drained. Ordering and scores remain search assertions.
+func TopicSearchAllHits() []TopicSearchHit {
+	var out []TopicSearchHit
+	for _, seed := range TopicSearchSeeds() {
+		for _, value := range seed.Values {
+			out = append(out, TopicSearchHit{DisplayKey: seed.Key, Value: string(value)})
+		}
+	}
+	return out
+}
+
+// Smallest populations that exercise vector-space reclamation. The removal
+// stride keeps one value in four, leaving every older chunk nonempty.
+const (
+	TopicVectorSpaceJustOverChunk = store.TopicChunkSlots + 1
+	TopicVectorSpaceRemovalStride = 4
+	TopicVectorSpaceSeveralChunks = (TopicVectorSpaceRemovalStride-1)*store.TopicChunkSlots + 1
+	TopicVectorSpaceReembedRounds = TopicVectorSpaceRemovalStride
+	// Leave enough real compaction batches to overlap fresh CLI process startup.
+	TopicVectorSpaceCLIReadPopulation = 2*TopicVectorSpaceRemovalStride*store.TopicChunkSlots + 1
+	// Generous CPU-load allowance for normally subsecond CLI reads during reclaim.
+	TopicVectorSpaceCLIReadBound = 10 * time.Second
+)
+
+// TopicVectorSpaceRemoveIndex removes three in every four values.
+func TopicVectorSpaceRemoveIndex(index int) bool { return index%TopicVectorSpaceRemovalStride != 0 }
+
+// TopicVectorSpaceMessage is a canonical message placeholder for proving
+// Topic reclamation leaves independently churned message vectors untouched.
+func TopicVectorSpaceMessage(index int) coretype.Item {
+	return coretype.Item{Source: JSONLInstance, Scope: JSONLChannelOne,
+		ExternalID: JSONLScratchMessageID(index + 1), Timestamp: TopicStoreClockBase,
+		Author: JSONLBotOne, Text: "Example vector-space message " + strconv.Itoa(index)}
 }

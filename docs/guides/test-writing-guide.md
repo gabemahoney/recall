@@ -343,18 +343,24 @@ binds or dials port 8080 or 8081.
   mode, refused callers and undeclared callers never carry the block, so
   their sets are unchanged, and `StatusScopedKeys` includes it. The block's
   own keys are `TopicsStatusKeysOwner` and `TopicsStatusKeysAdmin` (the
-  `TopicsField*` constants), and its table lines are the formats
+  `TopicsField*` constants). Only admin during the Topic re-embed phase uses
+  `TopicsStatusKeysAdminPhase`, composed with `StatusKeysWith` from the admin
+  keys and `TopicsFieldReembedPhase`; its nested keys are
+  `TopicsReembedPhaseKeys`. The table lines are the formats
   `StatusTableTopicsOwnerFormat` and `StatusTableTopicsAdminFormat`
-  (`StatusTableTopicsPrefix` starts either). `CheckStatusEquivalence`
+  (`StatusTableTopicsPrefix` starts either); admin's optional phase line is
+  `StatusTableTopicsReembedPhaseFormat`, directly after its Topics line and
+  before supervisor. `CheckStatusEquivalence`
   compares the block exactly, with no age tolerance, and names a
-  divergence by its path (`topics.not_yet_searchable`). A test that needs
+  divergence by its path (`topics.not_yet_searchable` or
+  `topics.reembed_phase.awaiting`). A test that needs
   the Topic status read to fail, overrun the probe deadline or panic uses
   core's seam `core.SetTopicsStatusHook` (`internal/core/export_test.go`)
   and adds no hook of its own. Caller-scoped status is asserted per tier through the status
   runners' caller siblings (below), usually over the connector-deployment
   status fixture (`testkit.StartStatusDeployment`). Admin-only fields
-  (row `lag`, upgrade done and total) are asserted present for admin and
-  absent for every other tier, and the caller-scoped keys
+  (row `lag`, upgrade done and total, Topic phase progress) are asserted
+  present for admin and absent for every other tier, and the caller-scoped keys
   (`StatusScopedKeys`) absent in open mode. A row's `lag` and snapshot
   age are compared across surfaces within `StatusAgeTolerance`, which
   `CheckStatusEquivalence` applies; every other value compares exactly.
@@ -1147,6 +1153,21 @@ repeat them.
   They charge each value's possible current and listed vectors, including
   absent vectors, against the row budget and vector limits. Actual deletion
   records count only vectors that existed and were deleted.
+- **Vector-pass tests prove partial-row durability at each commit.**
+  `internal/store/topic_passes_test.go` owns store batch behavior. Use
+  [`testkit/topic_pass_fixture.go`](../../testkit/topic_pass_fixture.go)'s
+  `TopicPassRetainedModels`, `TopicPassRecordCases` and `TopicPassGuardRows`
+  to reach the over-cap row through production model transitions. Close and
+  reopen the real store after a partial commit; assert last-completed-row
+  progress, no later-row processing before completion, exact actual deletes,
+  atomic early/late obsolete-record clears and current-vector/live-read
+  preservation at every boundary. The approved exception is in
+  [topics.md](../architecture/topics.md#vector-pass-store-apis).
+  `store.TestOnlyTopicVectorCountFromDir` counts one model's existing vectors;
+  `store.TestOnlyTopicMissingVectorCountFromDir` counts rows recording absent
+  derived keys in one snapshot. Both return counts only, open read-only,
+  create or migrate nothing, and return zero for missing or pre-Topics
+  databases. They are test support only, with no production callers.
 - **Store KNN tests assert the selected form.**
   [`internal/store/topic_knn.go`](../../internal/store/topic_knn.go) exposes
   `TopicKNNPage.Form`, `TopicKNNPartitionOnly` and `TopicKNNInSet` for store
@@ -1161,6 +1182,48 @@ repeat them.
   the accepted state; the named condition and last complete snapshot identify
   a timeout. `TopicCurrentModel` is the narrower read when only the model
   matters. Store tests can use `Store.ReadTopicEmbeddingState` directly.
+- **Pass observations use the shared read-only helpers.** The same snapshot
+  carries `DeletionPassProgress` and `StalePassProgress`: NULL means no row
+  completed, otherwise the value number is the last fully completed row,
+  including after a partial-row commit. `TopicVectorCount(tb, stateDir,
+  model)` counts existing vectors of one model across owners;
+  `TopicMissingVectorCount(tb, stateDir)` counts value rows recording an
+  absent derived vector. They call the store's read-only readers, create or
+  migrate nothing and retain no transaction between observations.
+  `WaitTopicPassesDone(tb, stateDir)` polls the existing snapshot under its
+  wall-clock deadline until **both** the model list is empty and the stale
+  note is clear; its timeout names the condition and last full snapshot.
+- **Pass tests reach state through real writes and wait on evidence.** Seed
+  earlier-model and stale vectors only through the `TestOnly` vector-seeding
+  entry points described below. Reach model state through
+  `Store.RecordTopicModelAtNormalStart`, `RecordTopicModelAtUpgradeStart`,
+  `StartTopicReembedPhase`, then `EndTopicReembedPhase` with the recorded
+  phase number; these real transitions make passes eligible or discard
+  progress. Step the worker and store clocks, block on observable signals or
+  poll state under a deadline, never
+  sleep for an assumed completion. Use the per-test transaction-record hook
+  for the strict read, row, vector and shared spacing bounds. A productive
+  partial batch can have `RowsCovered == 0`; the loop must continue on
+  `DidWork`, without an idle wait or progress advance past that row.
+  Test homes separate the proofs: `internal/store/topic_passes_test.go`
+  owns per-batch effects, partial-row durability and KNN form;
+  `internal/worker/topic_passes_test.go` owns scheduling, holds, restart and
+  reset, embed/cleanup races, logs and stop;
+  `internal/serve/runtime_topic_passes_test.go` owns runtime wiring;
+  `test/acceptance/topics_passes_test.go` owns the served upgrade and
+  confirmed mid-pass kill/restart. The dedicated worker home instead of
+  `topic_embed_test.go` and the served home instead of `topics_upgrade_test.go`
+  are approved SR-17.5 placement deviations. For the served case,
+  `SeedTopicPassUpgrade` in `testkit/topic_pass_fixture.go` seeds two owners'
+  recorded model-A vectors before the first serve using production embedding
+  text. `TopicPassServedValuesPerOwner` derives the multibatch population
+  from `store.TopicVectorCap`; `TopicPassServedUpgradeWait` is a wall-clock
+  backstop for spaced processing, never a latency assertion. Confirm an
+  unfinished committed prefix before killing, keep `RECALL_TOPIC_TX_LOG`
+  in every child, compare searches through `RunTopic` and
+  `CheckTopicEquivalence`, then require obsolete-vector and missing-record
+  counts of zero. Vector-row counts prove deletion; they do not prove
+  chunk reclamation or file-size reduction.
 - **Reach model state through production transitions.** Use normal-start,
   upgrade-start, phase-start and abandonment paths for records they can
   produce. `Store.TestOnlySeedTopicEmbeddingState(ctx, state)` is only for
@@ -1178,12 +1241,26 @@ repeat them.
   exact logical Topic data, per-owner indexes, value metadata and vector
   bytes, excluding embedding state. Compare before and after bookkeeping
   with writers stopped; it is not a single concurrent read snapshot.
+  For startup business-data comparisons, use
+  `ReadTopicStartupDataSnapshot(tb, s)` instead: it preserves all value
+  identity, content, hash, placement, liveness and staging columns, the other
+  logical tables, and every per-owner FTS row's rowid and content. It excludes
+  only the eight value embedding-outcome/vector metadata columns,
+  `topic_vectors` and `topic_batch_spacing`, which background embedding may
+  change before HTTP readiness. Read it with writers stopped too; use the
+  exact helper whenever embedding outcomes or vectors are part of the
+  invariant.
 - **Three named upgrade models come from `testkit/upgrade_embedder.go`.**
   Use `UpgradeFakeModelIDAlpha`, `UpgradeFakeModelIDBeta` and
   `UpgradeFakeModelIDGamma`, with their corresponding `UpgradeFakeSeedAlpha`,
   `UpgradeFakeSeedBeta` and `UpgradeFakeSeedGamma`, for upgrade, superseding
   and return-to-earlier-model cases. The Gamma pair supplies a third model
   without a local model ID or seed literal.
+  `UpgradeFakeInputFailure(marker, charged)` injects a whole-input refusal
+  when `charged` is false or charged failures when true.
+  `(*UpgradeFakeEmbedder).ReleaseInjection()` clears that injection without
+  changing model identity. Reach failed-value upgrade cases through actual
+  worker outcomes with these controls, never hand-written failed rows.
 - **Drive Topic upgrade tests through a real message upgrade.** Follow
   `TestTopicsEmbedding_UpgradeResumeFlipAndCancel` in
   [`topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go):
@@ -1204,8 +1281,10 @@ repeat them.
   restart with the old model to exercise cancellation. Compare CLI and MCP
   operations with `RunTopic` and `CheckTopicEquivalence`, including semantic
   and hybrid ranks, missing-vector counts and message-only status/reasons.
-  Poll observable state rather than sleeping; the phase record alone does
-  not imply an automatic Topic value embedding worker.
+  Poll observable state rather than sleeping. New and pending values drain
+  through the worker during the upgrade; existing backlog members wait for
+  the Topic phase. No test expects a Topic phase after a cancelled upgrade
+  or a reverted resume; routing back to the active model cancels.
 - **Embedder-down rows extend one operation table.**
   [`test/acceptance/topics_embedding_test.go`](../../test/acceptance/topics_embedding_test.go)
   covers all eleven operations on both surfaces, semantic/hybrid refusals
@@ -1292,8 +1371,190 @@ repeat them.
   rows, `TestOnlySeedUnrecordedTopicVectors` writes them and leaves the
   value rows unchanged (replaced-model and stale vectors), and
   `TestOnlyReseedTopicVectors` replaces a value's vector (churn). They are
-  test-only: no production code calls them. Forms and limits are in the
+  test-only: no production code calls them.
+  `TestOnlySeedTopicKeyVersion` draws a new version from the shared monotonic
+  counter for an existing Topic without changing keys, key documents, values
+  or usage. It is test-only, with no production caller, and proves
+  key-version conditions without a real key change. Forms and limits are in the
   doc comment of `internal/store/topic_seed.go`.
+- **Embedding work selection and outcome writes belong to the store tests.**
+  `internal/store/topics_test.go` covers order and eligibility, conditional
+  writes, replacement, outcome records and durable retry times. Worker-loop
+  tests belong in `internal/worker`; the store tests use no loop or embedder
+  and do not repeat the worker's input/text-byte batch limits. Seed
+  key-version guard cases with `TestOnlySeedTopicKeyVersion`; races with real
+  key changes belong with those operations' tests. Named counts, retry goldens
+  and the performance allowance come from `testkit/topic_embed_fixture.go`.
+  Step the store clock for retry due times, including exclusion immediately
+  before due and eligibility at due; reopen to prove durability.
+- **Drive the Topic embed worker with shared fixtures and observable waits.**
+  `TopicWorkerBounds` in `testkit/topics_fixture.go` supplies populations at
+  and across the input and text-byte bounds, including maximum legal texts.
+  `TopicWorkerFailureValues` supplies ordinary batch mates around refusal or
+  charged-failure markers; `TopicWorkerInputLimit` and
+  `TopicWorkerOverLimitValue` supply whole-input limit cases;
+  `TopicWorkerOverLimitLexicalValue` keeps a failed HTTP input in hybrid's
+  lexical leg while its ordinary batch mates gain semantic vectors. In
+  `testkit/embed_gate.go`, `GateTopicInputViolations` checks the input cap on
+  both Topic work and backlog in-process or decoded records. Run it explicitly
+  through `CheckGate` in
+  addition to the five fairness checks in `GateTopicChecks`; worker tests
+  prove the text-byte cap separately. Keep Topic progress assertions
+  beside message wait-bound checks: rule 3's hold must prevent starvation,
+  and concurrent actual no-op item producers must open no stretches.
+  Assert that each gate handle completes when the embed returns, before a
+  probe or outcome write, including cancellation and panic paths.
+
+  `TopicEmbeddingCounts` in `testkit/topic_state.go` reads the existing exact
+  admin `Pending`, `Failed`, `AwaitingReembed` and optional `ReembedPhase`
+  figures through the public store API read-only, without copied SQL or
+  membership predicates.
+  `WaitTopicEmbeddingCounts` polls a named predicate with last-count timeout
+  diagnostics, including phase figures; `WaitTopicEmbedded` waits for zero
+  pending and zero failed, which does not prove stale-key or upgrade backlog
+  drain. `WaitTopicReembedded` requires a present phase with zero awaiting,
+  pending, failed and awaiting-re-embedding counts; an absent phase never
+  means an empty backlog. Wait through these helpers, status or the gate
+  record under a deadline, never a fixed sleep.
+  Use drained expected memberships and figures in served tests, including
+  isolation, logging and privacy tests; do not seed duplicate vectors over
+  worker-produced state.
+
+  Retry and backoff tests run in process: step the store `Clock` for durable
+  retry due times and the worker `Clock` for the 100 ms-to-5-second outage
+  re-probe backoff. `TopicEmbed.Round` runs one synchronous round and does
+  not sleep for that probe backoff. The served phase retry exception is
+  described below; demonstrate failed values with the fake's refusal marker.
+  When pending is the subject, use the one-shot CLI with no serve running, a fake TEI outage,
+  or `NewTopicEmbedPause` from `testkit/topic_embed_fixture.go`. Its `Env`,
+  `Wait` and `Release` wrap the fake's existing pause controls and test-owned
+  files, with cleanup releasing a held call. It adds no worker-pause seam.
+  A clean-up hold does not hold embedding. Compare served semantic/hybrid
+  pages only after the relevant drain; the message-separation check waits
+  for actual worker vectors, and the isolation transcript waits before every
+  semantic/hybrid step.
+- **Phase processing uses the worker and store clocks in process.**
+  `internal/worker/topic_embed_test.go` covers backlog batches, split calls
+  retaining backlog rank, withdrawal on write wakes and polling, retries,
+  restart and superseding starts. Selection eligibility, model/outcome/value
+  order and due-time boundaries belong in `internal/store/topics_test.go`.
+  Use `TopicEmbed.Round` for one processing round and `TopicEmbed.Check` for
+  one synchronous phase check; `Check` never probes or embeds and is safe
+  alongside a round. Step the worker clock for
+  `worker.TopicReembedCheckInterval` (10 seconds), never wait that interval
+  in a unit test. Lifecycle tests distinguish the independent checker timer
+  from polling and outage-backoff timers, prove no early check, and prove it
+  runs while gate admission, embedding, probes or availability block processing.
+  Stop must join all loops before store close, with no later record or sleeper.
+
+  Test the guard by calling `Store.CheckTopicReembedPhase` and
+  `Store.EndTopicReembedPhase` separately, putting a superseding start between
+  them, never by timing a race. Prove both blocking predicates and removed
+  or deleted exclusions. A successful end changes only phase plus normal
+  spacing bookkeeping, preserves all other singleton fields and value data,
+  and is one committed spaced `TopicTxPhaseEnd`, not a visible commit.
+  Keep its record separate from read-only `TopicTxPhaseCheck` observations.
+- **Whole served phases belong in `test/acceptance/topics_upgrade_test.go`.**
+  Use `TopicUpgradeServedValues` for the small backlog, the existing fake
+  controls for observable holds, and status or `WaitTopicEmbeddingState` to
+  poll phase start and end under deadlines allowing the 10-second checker.
+  Cover calls and search through the upgrade and phase, admin-only progress,
+  gate sharing, restart without repeating completed values and a superseding
+  upgrade. Check each serve launch's gate log separately because sequence
+  numbers restart with the process. Compare surfaces while the observed
+  state is held still. Counting partitions belong in
+  `internal/store/topics_test.go`; core status tests cover audience, presence
+  and store-to-wire mapping. A reverted resume or cancel never implies a
+  Topic phase. `TestTopicsUpgrade_FailedRetrySuccess` is its own top-level
+  parallel test and the sole served case that waits one real first-step
+  backoff; all other retry cases use clocks in process.
+- **Release Topic tests use the shared release fixtures.**
+  `ReleaseHarnessOptions.Connectors`, `Visibility`, `Secrets` and
+  `TopicsConfig` feed the same fixture writers as `ServeOptions`; never
+  hand-write YAML or JSON. `BeforeStart` runs after the model configuration
+  is written and before resident workers start, for seeding only the harness's
+  fresh, test-owned state directory. Nil fields preserve the harness defaults.
+  The release-only `testkit/topic_release.go` supplies:
+
+  - `TopicReleaseDeployment`: the connector, visibility, generated-secret
+    and Topics-config fixtures, the admin caller and the owner-seeding hook.
+    Its disabled JSONL connector creates no message work in the idle case.
+  - `SeedTopicReleaseOwners` and `TopicReleaseOwners`: seven accepted
+    placeholder bot records and their identities.
+  - `TopicReleaseValue`, `TopicReleaseKey` and `TopicReleaseBacklog`: distinct
+    English values of at most 1 KiB, small keys within the 768-byte key-size
+    condition, and owner-grouped add requests for up to 1,000 values.
+    Include the measured value in that population ceiling.
+  - `SeedTopicReleaseMessageBackfill`: 50,000 real queued message embed items,
+    seeded and checked before serve starts; it composes with the owner hook.
+  - `TopicReleaseDisplayRanking` and `TopicReleaseRankingFixture`: 250 target
+    values and 250 unrelated-control values, with a query naming only the
+    target's display key.
+  - `TopicTimeToSearchable`: the measured owner's own within-Topic semantic
+    search, timed from add return until the target appears and
+    `not_yet_searchable` is zero. It polls MCP during drain, then compares
+    the settled page on CLI and MCP through `RunTopic` and
+    `CheckTopicEquivalence`; comparing two changing pages would race the worker.
+
+  `TestTopicsRelease_NewValueFreshness` retains the 60-second idle and
+  120-second backfill targets. Its gate record checks the measured window:
+  no message batch or intersecting/open stretch for idle, and message
+  admissions before, within and after the backfill window, with message work
+  still pending when the value becomes searchable.
+  `TestTopicsRelease_DisplayKeySemanticRanking` waits for drain and admin
+  pending zero, then checks both surfaces for every target ahead of any control.
+  `StartReleaseFakeServe` and `StartReleaseUpgrade` run the fake-to-real
+  upgrade on the same test-owned state directory; the initial `BeforeStart`
+  hook is not repeated. `SeedTopicReleaseUpgradeCorpus` seeds actual messages
+  with fake-model vectors, and `SeedTopicReleaseUpgradeBacklog` supplies the
+  seven-owner Topic backlog using `TopicReleaseUpgradeBacklog`, with room for
+  measured additions. `TestTopicsRelease_ModelUpgradeFreshness` covers
+  values pending at upgrade start and added during message upgrade or phase.
+  It keeps message work waiting through the complete 120-second upgrade
+  window. The phase measurement requires no message work and retains the
+  60-second target, with the phase still running when the new value is found.
+  Keep gate fairness and the separate input-cap check, transaction limits and
+  spacing; record write-lock hold, never assert it as a per-transaction bound.
+
+  Follow the [release validation procedure](../release.md#2-validate-that-exact-commit)
+  and the [long-suite disk pre-flight](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite),
+  subject to the Task's execution authorization and pre-flight requirements.
+  Compilation and vetting do not establish real-backend freshness or ranking.
+  Put measured results and release wall time in the ticket only, never in
+  tracked files; an unperformed measurement stays explicitly unperformed.
+- **Prove the background read-only checks exception from raw work and read-only facts.**
+  Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-read-only-checks):
+  assert exact per-owner `ValueRowsRead`, including exclusions, and retain
+  coverage of global order across owners, excluded prefixes and model/phase
+  groups. Ordinary and backlog selection and the phase-end check share this
+  single exception. Each owner visits at most its stored rows, with bounded
+  memory; both phase blockers share one owner pass. A writer must commit
+  while the shared snapshot stays open, selection must keep its original
+  model and keys, and a check must keep its original phase snapshot. A held
+  owner lease must block neither. The record checker accepts only the narrowly
+  identified `worker_selection_read` and `phase_check_read` kinds with every
+  read-only fact intact;
+  fabricated negative records belong to the existing checker tests, and all
+  write checks remain strict.
+  `TestTopicEmbedWork_RemovedCapProgressAndReadFacts` is an explicitly
+  user-requested exception to the ordinary latency-assertion rule: seed the
+  default live cap's worth of finally removed rows followed by one eligible
+  value, assert progress and the exact raw count, and time only the production
+  selection with `time.Now`/`time.Since`, excluding fixture construction.
+  `TopicEmbedPerformanceBound` gives a generous 10-second CI backstop, not a
+  performance target. Report the measured elapsed time on the Task, not as a
+  tracked benchmark claim. Preserve this cap-prefix regression.
+  `TestTopicReembedCheck_RemovedPrefixFindsBothBlockersAndNoBlocker` extends
+  that same user-requested timing exception to phase checks: retain 1,000
+  removed rows, put a live blocker at entry 1,001, and prove the phase cannot
+  end for either a nonfailed backlog member or a failed nonmember with an
+  older latest attempt. Also prove the all-removed check holds. Assert exact
+  1,001-entry accounting and strict read-only facts for each call, time only
+  the production check, and use the same generous performance backstop.
+  Report measured times only on the Task. These populations include unpurged
+  rows and are not a fixed physical-row cap or permission for other latency
+  assertions. Snapshot/second-writer and held-lease tests prove independence
+  separately; timing alone does not.
 - **Store tests take placeholders from the `TopicStore*` fixtures** in
   `testkit/topics_fixture.go` (`TopicStoreKeys`, `TopicStoreValues`,
   `TopicStoreVector`, and the hash and derived-key golden tables), not from
@@ -1321,6 +1582,12 @@ repeat them.
   step's `WantTopicsStatus`; the key sets, table lines and walker rule for
   that block are in the status-shapes rule under
   [Repo-specific contracts](#repo-specific-contracts).
+  In acceptance isolation, each Topic call and status read owns a promptly
+  cancelled `topicStepTimeout` (120 seconds); each final semantic pagination
+  chain owns that same bounded step budget. Fixture setup, embedding waits
+  and earlier operations do not consume a later operation's budget. Both CLI
+  and MCP leaves run serve: wait for clean-up after writes and before search
+  comparisons so lexical scores come from a settled index.
 - **Every Topic store test installs the record hook.** Call
   `testkit.RecordTopicTx(t, s)` right after opening the store (the
   `topics_test.go` setup helper does). It records the store's Topic
@@ -1330,11 +1597,28 @@ repeat them.
   assert nothing of the kind by hand. `testkit/topic_txlog.go` holds the checks
   (`CheckTopicTx*`, `CheckTopicTxAll`), the readers for a
   `RECALL_TOPIC_TX_LOG` file (`ReadTopicTxLog`, `ReadTopicTxLogs`) and a
-  test of each check over fabricated records. The hook does not check lock
+  test of each check over fabricated records. Read-only selection uses the
+  same hook and the strict facts linked above. The hook does not check lock
   holds or spacing; a test that wants them applies `CheckTopicTxHolds` or
   `CheckTopicTxSpacing` to the records itself. The record's contents and the
   file seam are in the doc comments of `internal/store/topic_txrecord.go`
   and in [setup.md](../operator/setup.md#test-seams).
+- **Chunk deletion and compaction use the shared transaction checks.**
+  `CheckTopicTxChunkRules` requires recorded chunk facts, at most one deleted
+  chunk per transaction, no valid slots and a source other than the partition's
+  newest chunk. `CheckTopicTxCompaction` requires partition facts for a batch
+  that changes data and tests the strict threshold through
+  `store.TopicPartitionOverCompactionThreshold`, using the shared factor and
+  allowance. `CheckTopicTxInlineLimit` checks compaction against the independent
+  `store.TopicCompactionBatchLimit` (64), rather than the visible-commit limit.
+  These checks already belong to `RecordTopicTx`'s limit checks; retain the
+  normal row-budget, vector-cap and point-delete checks too.
+- **Dependency pins name the dependency and the required rework on failure.**
+  Follow `TestVec0RowidsShadowTableMirrorsRowKeys` in
+  `internal/store/vec_test.go`. The `TestTopicVectorSpaceLayout_*` pins there name
+  sqlite-vec v0.1.6 and require reworking Topic vector-space reclamation and
+  backup advice when the layout changes. Run them through `store.Open` with
+  the shipped SQLite WASM bundle so they verify the runtime the service uses.
 - **Batch-spacing tests never sleep for real.** Install a fake `Clock` with
   `SetClock` and replace the store's sleep seam beside it (`SetSleep`, in the shim
   `internal/store/export_test.go`), so the test steps time and reads the
@@ -1361,14 +1645,23 @@ repeat them.
   in the doc comment of `internal/core/topics_staged.go`.
 - **Clean-up tests read, wait and hold through `testkit/topic_state.go`; they
   never sleep.** `TopicCleanupOutstanding` reports whether any owner has
-  clean-up outstanding, and the first kind, over a state directory (the
-  loop's own discovery, across owners), including deferred merge moves,
-  abandoned merge stages' collapse marks and empty merged-away records.
+  row work or vector-space clean-up outstanding, and the first kind, over a
+  state directory. Row discovery comes first, including deferred merge moves,
+  abandoned merge stages' collapse marks and empty merged-away records;
+  vector work includes empty older chunks and over-threshold partitions,
+  with chunk deletion before compaction.
   `TopicCleanupOutstandingForOwner(tb, stateDir, owner)` scopes the same
   read-only discovery to one owner without creating a missing owner.
   `WaitTopicCleanupDone` and `WaitTopicCleanupDoneForOwner(tb, stateDir, owner)`
-  poll their respective reads under `TopicPauseWaitDeadline`; both name the
-  kind still outstanding on the deadline. `CheckTopicConsistency` is the
+  poll the combined reads under `TopicPauseWaitDeadline`; timeout diagnostics
+  distinguish row work from vector space and name the fixed kind. Vector
+  diagnostics give only numeric partition position, chunks, slots, valid
+  vectors and empty-older counts, never owner, model, key or value text.
+  `TopicRowCleanupOutstanding` and `TopicRowCleanupOutstandingForOwner`
+  retain row-only discovery when that is the assertion's scope. Neither the
+  combined verdict nor the row-only read is the KNN awaiting-purge condition,
+  which concerns no-longer-live values that still have vectors.
+  `CheckTopicConsistency` is the
   consistency read: it fails unless
   each owner's usage equals the totals recomputed from its live values and
   keys, no row lacks its Topic record and no clean-up is outstanding; call it
@@ -1379,6 +1672,42 @@ repeat them.
   `ReleaseTopicCleanupHold` lets the batches run. The sweep is never held. The
   seam is in the [setup.md seam list](../operator/setup.md#test-seams); the
   design is [topics.md §20](../architecture/topics.md#20-clean-up-and-the-expired-lease-sweep).
+- **Vector-space tests read chunk metadata through `testkit/topic_state.go`.**
+  `TopicVectorPartitions(tb, stateDir, owner)` returns partition counts and
+  chunk facts; `TopicVectorSpaceOutstanding(tb, stateDir, owner)` reports an
+  empty older chunk or an over-threshold partition. An empty owner selects all
+  partitions. Both use the store's existing-database read-only snapshot,
+  create or migrate nothing, return zero state for a missing or pre-Topics
+  database, and read no vector blobs or value rows. They return no owner,
+  key, value or cursor text. `CheckTopicChunkBound(partitions, emptyModels...)`
+  uses `store.TopicPartitionWithinChunkBound` for the shared exact chunk bound;
+  each named empty model must retain exactly one chunk and no valid vectors.
+  Poll observable state under a deadline with `WaitTopicCondition`, never
+  sleep for a fixed time. Store tests drive the discovery and batch APIs
+  directly with the fake clock and sleep seam. The combined
+  `TopicCleanupOutstanding` reads and `WaitTopicCleanupDone` waits include
+  this vector-space verdict; loop tests must let the real worker drain both
+  classes. Use the worker clock and `TopicCleanupVectorPollInterval` for idle
+  discovery, accounting for the default 2-second poll and the 10-second maximum.
+- **Vector-space populations come from `testkit/topics_fixture.go`.** Use
+  `TopicVectorSpaceJustOverChunk` and `TopicVectorSpaceSeveralChunks` for the
+  partition sizes, `TopicVectorSpaceRemovalStride` and
+  `TopicVectorSpaceReembedRounds` for churn, and `TopicVectorSpaceRemoveIndex`
+  for the predicate that removes three values in every four. Derive test
+  populations from these names, never duplicate their sizes or arithmetic.
+- **CLI responsiveness during vector reclaim has one explicit timing exception.**
+  The user-requested serial `TestTopicsEmbedding_CLIReadsDuringVectorReclaim`
+  uses `TopicVectorSpaceCLIReadPopulation` and `TopicVectorSpaceCLIReadBound`.
+  Finish seeding and physical row purge before serve starts and before timing;
+  hold the fake embedder after one committed call, then release real serve
+  vector compaction. Each concurrent real CLI list and lexical search must
+  overlap a committed compaction transaction and meet the generous 10-second
+  CI allowance. This is no operator latency contract or permission for other
+  timing assertions; the 120-second cancellation and 15-second readiness
+  bounds stay unchanged. Compare complete responses before and after
+  vector-only reclaim, then release embedding and check final chunk/vector
+  totals, missing vectors and usage/index consistency. Keep transaction limits
+  and 150 ms spacing strict; lock-hold durations remain observational.
 - **Staged-add inputs are named counts.** `TopicStoreAtThreshold`,
   `TopicStoreOverThreshold`, `TopicStoreBulkValues` and
   `TopicStoreRepeatedItems` (`testkit/topics_fixture.go`) give the add sizes
@@ -1618,6 +1947,16 @@ repeat them.
   `ReleaseTopicCleanupHold`, wait through `WaitTopicCleanupDone`, then compare
   the same reads and call `CheckTopicConsistency`. Lexical score comparisons
   retain the statistics exception above; compare match sets across clean-up.
+  Clean-up holds do not hold embedding. For status equality across completion,
+  hold embedding at an observed committed state: install `NewTopicEmbedPause`'s
+  `Env` before serve starts, call `Wait` before merging to observe the second
+  embed call held after one full batch committed, and keep it held through
+  both read phases. These merge fixtures retain that batch in the survivor.
+  `TopicMergePausedOwnerStatus(want)` derives the complete owner block from
+  fixture contents and `GateTopicWorkInputs`: not-yet-searchable is
+  `len(want)-GateTopicWorkInputs`, and awaiting-re-embed is
+  `GateTopicWorkInputs`. Assert that independent block on both CLI and MCP
+  before and after clean-up, as well as equality across completion.
   Full bulk snapshots use `K=core.MaxK` and `MaxTotal=math.MaxInt64` to
   retain every item with fewer CLI launches; compare both surfaces on every
   page. Keep the threshold and collapse cases, clean-up holds and transaction
@@ -1698,7 +2037,10 @@ under 1,001 owners. Fixture creation and shutdown are outside the startup
 timer. The ordinary test makes four starts: a pristine small control, pristine
 list and owners cases, and a steady restart of the successful owners database.
 It checks the durable current-model record, complete logical Topic data and
-per-owner indexes, and every launched process's Topic transaction limits.
+per-owner indexes through `ReadTopicStartupDataSnapshot`, and every launched
+process's Topic transaction limits. The business-data comparison permits the
+background worker's embedding outcomes, vectors and batch spacing to advance;
+it does not require startup to leave those derived fields unchanged.
 
 Run the focused regression with:
 

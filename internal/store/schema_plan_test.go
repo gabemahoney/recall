@@ -536,16 +536,13 @@ var topicPlanCases = []topicPlanCase{
 
 	// The passes (cross-owner), in value-number order from their progress.
 	{"vector-deletion pass", "Epic 17",
-		`SELECT value_number, owner_id, vector_model FROM topic_values WHERE value_number > ? ORDER BY value_number LIMIT ?`,
+		selectTopicPassValuesSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
 	{"vector-deletion pass: a batch's clearing of listed models' vector records", "Epic 17",
-		`UPDATE topic_values SET vector_model = NULL, vector_key_version = NULL,
-		   first_outcome_phase = CASE WHEN failed = 0 THEN NULL ELSE first_outcome_phase END
-		 WHERE value_number > ? AND value_number <= ? AND +vector_model IN (?, ?)`,
-		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>? AND rowid<?)"}}},
+		clearTopicPassRecordsSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	{"stale-vector pass", "Epic 17",
-		`SELECT value_number, owner_id, vector_model, vector_key_version FROM topic_values
-		 WHERE value_number > ? ORDER BY value_number LIMIT ?`,
+		selectTopicPassValuesSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
 }
 
@@ -987,6 +984,23 @@ func TestTopicPlan_VectorPointDelete(t *testing.T) {
 	}
 }
 
+// Epic 17's near-cap admission probe must use vec0's derived-key lookup.
+// The generic Topic plan helper handles ordinary SQLite tables; vec0
+// announces its access strategy through its virtual-table index number.
+func TestTopicPlan_PassVectorPointProbe(t *testing.T) {
+	db := cs015SeededStore(t)
+	plan := topicPlan(t, db, topicVectorExistsSQL)
+	var probes []string
+	for _, line := range plan {
+		if strings.HasPrefix(line, "SCAN topic_vectors ") {
+			probes = append(probes, line)
+		}
+	}
+	if len(probes) != 1 || !strings.HasPrefix(probes[0], "SCAN topic_vectors VIRTUAL TABLE INDEX 1:") {
+		t.Fatalf("Epic 17 vector admission probe lacks primary-key access: %v", plan)
+	}
+}
+
 // TestTopicPlan_AdminStatusCountsFromIndexes asserts the plan of admin's
 // status totals (topicAdminStatusSQL), the one cross-owner count (SR-2.3).
 // It counts every value row, so its plan holds two whole-index reads
@@ -1150,6 +1164,99 @@ func TestTopicPlan_MergeCleanupCandidateStreams(t *testing.T) {
 				if strings.HasPrefix(line, "MATERIALIZE ") || strings.Contains(line, "TEMP B-TREE") || (strings.HasPrefix(line, "UNION") && line != "UNION ALL") {
 					t.Errorf("eager candidates: %s", line)
 				}
+			}
+		})
+	}
+}
+
+func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
+	s := openStoreB(t)
+	db := s.DB()
+	cs015Seed(t, db)
+	for _, tc := range []struct {
+		name, sql string
+		want      topicPlanWant
+	}{
+		{"owner enumeration", selectTopicEmbedOwnerSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
+		{"one indexed owner stream", selectTopicEmbedValuesSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"backlog owner stream", selectTopicEmbedBacklogSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"phase check owner stream", checkTopicReembedOwnerSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"guarded phase end", endTopicReembedPhaseSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+		{"guarded outcome", readTopicEmbedOutcomeSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+		{"mixed set update", writeTopicEmbedOutcomesSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assertTopicPlan(t, db, tc.name, tc.sql, tc.want) })
+	}
+}
+
+// Phase progress uses indexed model/outcome aggregates and sparse corrections,
+// never a table walk or vec0. The only broad scan is the owners identity set.
+func TestTopicPlan_AdminReembedPhaseCountsFromIndexes(t *testing.T) {
+	db := cs015SeededStore(t)
+	want := topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)", "topic_values_failed_by_owner", "topic_values_removed", "topic_values_collapsed", "topic_stages_by_owner_state", "topic_values_by_staging_stage (staged_by=?)", "topics_deleted", "topics_by_merged_into"}}
+	plan, problems := topicPlanProblems(t, db, topicAdminReembedPhaseSQL, want)
+	accepted := "reads the whole non-partial index sqlite_autoindex_topic_owners_1 without an in-order LIMIT: SCAN o USING COVERING INDEX sqlite_autoindex_topic_owners_1"
+	for _, p := range problems {
+		if p != accepted {
+			t.Errorf("phase access: %s\nplan:\n%s", p, strings.Join(plan, "\n"))
+		}
+	}
+	if !slices.Contains(problems, accepted) {
+		t.Fatalf("owners covering scan changed; revisit allowance: %v", plan)
+	}
+}
+
+// Vector-space plans use the same statements as production, including the
+// batch-only guard/deletes and shared owner/spacing/vector constants. Only the
+// three chunk-record scans are accepted exceptions; blob and mapping accesses
+// must remain indexed points, with blobs using their real row id.
+func TestTopicPlan_VectorSpaceProductionStatements(t *testing.T) {
+	t.Parallel()
+	db := cs015SeededStore(t)
+	statements := topicVectorSpaceStatements()
+	_, chunks, rowids, blobs := topicVectorShadowTables()
+	point := topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}
+	chunkScan := []string{"SCAN " + chunks}
+	for _, tc := range []struct {
+		name, sql string
+		want      topicPlanWant
+		exact     []string
+		vecDelete bool
+	}{
+		{name: "partition anchor", sql: statements.anchor, want: point},
+		{name: "accepted per-partition chunk-record scan", sql: statements.partitionChunks, exact: chunkScan},
+		{name: "accepted owner-restricted chunk-record scan", sql: statements.ownerChunks, exact: chunkScan},
+		{name: "accepted discovery chunk-record scan", sql: statements.allChunks, exact: chunkScan},
+		{name: "table-highest guard", sql: statements.highestChunk, exact: []string{"SEARCH " + chunks}},
+		{name: "source slot row ids", sql: statements.sourceRowids, want: point},
+		{name: "real blob row id", sql: statements.sourceBlob, want: point},
+		{name: "source key mapping", sql: statements.sourceMapping, want: point},
+		{name: "optional owner lookup", sql: lookupTopicOwnerSQL, want: topicPlanWant{uses: []string{"sqlite_autoindex_topic_owners_1 (owner=?)"}}},
+		{name: "spacing singleton read", sql: readBatchSpacingSQL, want: point},
+		{name: "spacing singleton update", sql: writeBatchSpacingSQL, want: point},
+		{name: "chunk row deletion", sql: statements.deleteChunk, want: point},
+		{name: "real blob row deletion", sql: statements.deleteBlob, want: point},
+		{name: "reused vector point delete", sql: deleteTopicVectorSQL, vecDelete: true},
+		{name: "reused vector insert", sql: insertTopicVectorSQL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertTopicPlan(t, db, tc.name, tc.sql, tc.want)
+			plan := topicPlan(t, db, tc.sql)
+			if tc.exact != nil {
+				if !slices.Equal(plan, tc.exact) {
+					t.Fatalf("chunk metadata exception or rowid min/max optimization changed: got %v, want %v", plan, tc.exact)
+				}
+				return
+			}
+			for _, line := range plan {
+				for _, table := range []string{rowids, blobs, chunks} {
+					if strings.HasPrefix(line, "SCAN "+table) {
+						t.Fatalf("%s must not scan shadow table: %v", tc.name, plan)
+					}
+				}
+			}
+			if tc.vecDelete && (len(plan) != 1 || !strings.HasPrefix(plan[0], "SCAN topic_vectors VIRTUAL TABLE INDEX 1:")) {
+				t.Fatalf("compaction delete lost vec0 point form: %v", plan)
 			}
 		})
 	}

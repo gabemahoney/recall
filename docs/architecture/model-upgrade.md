@@ -149,7 +149,15 @@ nothing until the flip or a cancel removes it
 
 Topic background work starts separately, after routing, through
 `Runtime.StartTopicBackground`: it reconciles the durable Topic model before
-starting clean-up and the expired-lease sweep. A reconciliation failure is
+starting clean-up and the expired-lease sweep, then vector passes in every
+serve, then the Topic embed worker when an embedder resolved. The passes
+share clean-up's message-upgrade hold and recheck their durable phase guards;
+their eligibility and restart rules are in
+[topics.md, Vector-pass store APIs](topics.md#vector-pass-store-apis).
+The embed worker embeds new and pending values with
+the recorded incoming model during the message upgrade; existing backlog
+members wait for its [Topic re-embed phase](topics.md#the-topic-re-embed-phase)
+after the flip. A reconciliation failure is
 fatal before the host starts; without a resolved embedder it performs no
 reconciliation. On upgrade and resume it records the incoming model before
 `upgrade.Run` is launched; the engine never waits for that write. Other routes
@@ -416,7 +424,7 @@ returns the context's error, never a `*HaltError`. Entry, the flip, the
 superseded and foreign deletions and orphan cleanup make no embed call and
 never touch the gate
 ([ingester §1j, What serve runs](ingester.md#what-serve-runs),
-[`internal/embedgate`](../../internal/embedgate/doc.go)).
+[topics.md, The embedder gate](topics.md#the-embedder-gate)).
 
 Stage 2 is skipped when `done >= total` (an empty corpus, or a resume of a
 completed pass); the run goes on to the coverage check. When

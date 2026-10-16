@@ -3220,7 +3220,9 @@ func TestSchema015_FreshMigrate(t *testing.T) {
 
 	t.Run("indexes", func(t *testing.T) {
 		got := cs015ActualIndexes(t, db)
-		for name, want := range cs015Indexes {
+		wantIndexes := maps.Clone(cs015Indexes)
+		wantIndexes["topic_values_by_owner_number"] = cs015Index{cs015Values, false, []string{"owner_id", "value_number"}, "failed IN (0, 1)"}
+		for name, want := range wantIndexes {
 			if g, ok := got[name]; !ok {
 				t.Errorf("index %s missing", name)
 			} else if !reflect.DeepEqual(g, want) {
@@ -3228,7 +3230,7 @@ func TestSchema015_FreshMigrate(t *testing.T) {
 			}
 		}
 		for name, g := range got {
-			if _, ok := cs015Indexes[name]; !ok {
+			if _, ok := wantIndexes[name]; !ok {
 				t.Errorf("index %s (%+v) is not one 015's header lists", name, g)
 			}
 		}
@@ -3955,7 +3957,7 @@ func TestSchema016_FreshMigrate(t *testing.T) {
 		}
 	}
 	sort.Strings(added)
-	if want := []string{"index sqlite_autoindex_topic_query_log_1", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
+	if want := []string{"index sqlite_autoindex_topic_query_log_1", "index topic_values_by_owner_number", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
 		t.Errorf("schema objects 016 added %v, want exactly %v", added, want)
 	}
 
@@ -4060,4 +4062,33 @@ func TestSchema016_RerunIsIdempotent(t *testing.T) {
 			t.Errorf("schema object %q added by the re-run", key)
 		}
 	}
+}
+
+// The only 017 schema change is the owner-qualified worker index. Pin its
+// complete CHECK-domain predicate and verify forward migration preserves data.
+func TestSchema017_OwnerSelectionForwardAndIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	db := rawOpenMigratedTo(t, dir, 16)
+	cs015Seed(t, db)
+	before := csTakeSnapshot(t, db, cs015Tables)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := openStoreBAt(t, dir)
+	after := csTakeSnapshot(t, s.DB(), cs015Tables)
+	delete(after.master, "index topic_values_by_owner_number")
+	csAssertPreserved(t, before, after)
+	got := cs015ActualIndexes(t, s.DB())["topic_values_by_owner_number"]
+	want := cs015Index{cs015Values, false, []string{"owner_id", "value_number"}, "failed IN (0, 1)"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("017 index=%+v want %+v", got, want)
+	}
+	blob, err := fs.ReadFile(migrationsFS, "migrations/017_topic_worker_selection.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.DB().Exec(string(blob)); err != nil {
+		t.Fatal(err)
+	}
+	csIntegrityOK(t, s.DB())
 }

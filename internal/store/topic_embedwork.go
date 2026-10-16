@@ -1,0 +1,588 @@
+package store
+
+// Background Topic embedding selection and outcomes (SR-10.2, SR-10.3,
+// SR-10.6, SR-10.7). Pending values precede due failed retries. Backlog
+// selection runs only in the Topic phase, taking backlog-state members in
+// model/first-outcome/value-number order before due failed members.
+//
+// Selection and phase-end checks compose owner-qualified indexed passes in
+// one read snapshot. The approved background read-only checks exception lets
+// each pass inspect that owner's stored rows once, including rows awaiting
+// purge, without a write lock or owner lease. Each pass records actual entries
+// read; selection's bounded heap retains only the requested best candidates.
+// No vector table is read. Foreground and write-transaction bounds are intact.
+// Design: docs/architecture/topics.md, the read bounds and background embedding.
+//
+// A spaced worker transaction conditionally applies mixed successes,
+// refusals and charged failures with one set UPDATE. Success replaces its
+// model's vector atomically by point delete/insert. Failure keeps vectors.
+// Migration 015's charged_failures counts consecutive malformed attempts;
+// failed_retries is zero on entry to failed and advances on each failed
+// retry. It encodes durable delays of 1, 2, 4, 8, 16, then 30 minutes.
+
+import (
+	"container/heap"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"time"
+)
+
+// TopicEmbedCandidate contains the snapshot facts needed to build one input.
+// TopicID is the effective Topic, including an outstanding physical merge.
+type TopicEmbedCandidate struct {
+	ValueNumber int64
+	Owner       string
+	TopicID     int64
+	KeyVersion  int64
+	Keys        []string
+	Bytes       []byte
+	ownerID     int64
+}
+
+// TopicEmbedWork is one consistent selection and its current Topic model.
+type TopicEmbedWork struct {
+	Model       string
+	PhaseNumber int64
+	Candidates  []TopicEmbedCandidate
+}
+
+const selectTopicEmbedOwnerSQL = `SELECT owner_id, owner FROM topic_owners
+	WHERE owner_id > ? ORDER BY owner_id LIMIT 1`
+
+const topicEmbedDueSQL = `(` + topicValueFailedSQL + ` AND NOT ` + topicValueBacklogSQL + ` AND v.retry_due_ms <= ?)`
+
+// Every raw owner entry is returned, including excluded rows: the row cursor
+// counts actual entries rather than accepted LIMIT results. LEFT joins must
+// not hide a stored value. Bytes are fetched only for eligible values.
+const selectTopicEmbedValuesSQL = `SELECT v.value_number, target.topic_id, target.key_version,
+	CASE WHEN ` + topicValueLiveSQL + ` AND (` + topicValuePendingSQL + ` OR ` + topicEmbedDueSQL + `)
+	     THEN v.bytes END,
+	coalesce(` + topicValueLiveSQL + ` AND ` + topicValuePendingSQL + `, 0),
+	coalesce(` + topicValueLiveSQL + ` AND ` + topicEmbedDueSQL + `, 0), v.retry_due_ms,
+	NULL, NULL
+	FROM topic_values v INDEXED BY topic_values_by_owner_number
+	LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+	LEFT JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
+	WHERE v.owner_id = ? AND v.failed IN (0, 1) ORDER BY v.value_number`
+
+const topicEmbedBacklogDueSQL = `(` + topicValueBacklogSQL + ` AND ` + topicValueFailedSQL + ` AND v.retry_due_ms <= ?)`
+
+// Use 017's owner stream once rather than rereading global 015 model ranges
+// for every owner. The bounded heap compares the same model/outcome/value
+// tuple as 015's model index; no scan or sort retains an owner's whole rows.
+const selectTopicEmbedBacklogSQL = `SELECT v.value_number, target.topic_id, target.key_version,
+	CASE WHEN ` + topicValueBacklogStateSQL + ` OR ` + topicEmbedBacklogDueSQL + ` THEN v.bytes END,
+	coalesce(` + topicValueBacklogStateSQL + `, 0),
+	coalesce(` + topicEmbedBacklogDueSQL + `, 0), v.retry_due_ms,
+	v.vector_model, v.first_outcome_phase
+	FROM topic_values v INDEXED BY topic_values_by_owner_number
+	LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+	LEFT JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
+	WHERE v.owner_id = ? AND v.failed IN (0, 1) ORDER BY v.value_number`
+
+type topicEmbedRanked struct {
+	candidate TopicEmbedCandidate
+	failed    bool
+	due       int64
+	model     sql.NullString
+	first     int64
+}
+
+func topicEmbedBefore(a, b topicEmbedRanked) bool {
+	if a.failed != b.failed {
+		return !a.failed
+	}
+	if a.failed && a.due != b.due {
+		return a.due < b.due
+	}
+	if !a.failed {
+		if a.model.Valid != b.model.Valid {
+			return !a.model.Valid
+		}
+		if a.model.String != b.model.String {
+			return a.model.String < b.model.String
+		}
+		if a.first != b.first {
+			return a.first < b.first
+		}
+	}
+	return a.candidate.ValueNumber < b.candidate.ValueNumber
+}
+
+// The worst retained candidate is at the root.
+type topicEmbedHeap []topicEmbedRanked
+
+func (h topicEmbedHeap) Len() int           { return len(h) }
+func (h topicEmbedHeap) Less(i, j int) bool { return topicEmbedBefore(h[j], h[i]) }
+func (h topicEmbedHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *topicEmbedHeap) Push(v any)        { *h = append(*h, v.(topicEmbedRanked)) }
+func (h *topicEmbedHeap) Pop() any {
+	last := len(*h) - 1
+	v := (*h)[last]
+	(*h)[last] = topicEmbedRanked{}
+	*h = (*h)[:last]
+	return v
+}
+
+// SelectTopicEmbedWork selects up to limit candidates globally, pending oldest
+// first and then due failures earliest first (due at Store.now is eligible).
+// All owners and keys share one read snapshot; limit bounds retained memory,
+// not the number of raw entries inspected. Each owner's read-only record is
+// published after its cursor closes, while the shared snapshot remains open.
+func (s *Store) SelectTopicEmbedWork(ctx context.Context, limit int) (TopicEmbedWork, error) {
+	return s.selectTopicEmbed(ctx, limit, false)
+}
+
+// SelectTopicEmbedBacklog shares selection's candidate shape and read-only
+// bounds. It selects nothing outside the Topic phase. Retry eligibility uses
+// Store.now, never the worker's polling clock. Already embedded and current-
+// model key-change work never qualifies as a nonfailed backlog candidate.
+func (s *Store) SelectTopicEmbedBacklog(ctx context.Context, limit int) (TopicEmbedWork, error) {
+	return s.selectTopicEmbed(ctx, limit, true)
+}
+
+func (s *Store) selectTopicEmbed(ctx context.Context, limit int, backlog bool) (TopicEmbedWork, error) {
+	out := TopicEmbedWork{Candidates: []TopicEmbedCandidate{}}
+	if limit < 1 || limit > TopicValueReadBound {
+		return out, errors.New("store.SelectTopicEmbedWork: candidate limit is outside the read bound")
+	}
+	tx, err := beginTopicRead(ctx, s.db)
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	state, err := ReadTopicEmbeddingState(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	out.Model = state.CurrentModel
+	out.PhaseNumber = state.PhaseNumber
+	if out.Model == "" || (backlog && state.Phase != TopicPhaseReembed) {
+		return out, nil
+	}
+	now := s.now().UnixMilli()
+	best := topicEmbedHeap{}
+	var lastOwner int64
+	for {
+		var ownerID int64
+		var owner string
+		err := tx.QueryRowContext(ctx, selectTopicEmbedOwnerSQL, lastOwner).Scan(&ownerID, &owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return TopicEmbedWork{}, fmt.Errorf("select topic work owner: %w", err)
+		}
+		lastOwner = ownerID
+		if err := s.selectTopicEmbedOwner(ctx, tx, ownerID, owner, now, limit, &best, backlog); err != nil {
+			return TopicEmbedWork{}, err
+		}
+	}
+	sort.Slice(best, func(i, j int) bool { return topicEmbedBefore(best[i], best[j]) })
+	keys := make(map[int64][]string)
+	for _, ranked := range best {
+		candidate := ranked.candidate
+		written, found := keys[candidate.TopicID]
+		if !found {
+			rows, err := readTopicKeyRows(ctx, tx, candidate.TopicID, candidate.ownerID)
+			if err != nil {
+				return TopicEmbedWork{}, err
+			}
+			written = topicKeyRowsWritten(rows)
+			keys[candidate.TopicID] = written
+		}
+		candidate.Keys = written
+		out.Candidates = append(out.Candidates, candidate)
+	}
+	return out, nil
+}
+
+func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID int64, owner string, now int64, limit int, best *topicEmbedHeap, backlog bool) error {
+	stats := TopicTxStats{Kind: TopicTxWorkerSelection, ReadOnly: true, Began: s.now()}
+	defer func() {
+		stats.Ended = s.now()
+		s.publishTopicTx(stats)
+	}()
+	query := selectTopicEmbedValuesSQL
+	if backlog {
+		query = selectTopicEmbedBacklogSQL
+	}
+	rows, err := tx.QueryContext(ctx, query, now, now, ownerID)
+	if err != nil {
+		return fmt.Errorf("select topic work values: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		stats.ValueRowsRead++
+		candidate := TopicEmbedCandidate{Owner: owner, ownerID: ownerID}
+		var topicID, version, due sql.NullInt64
+		var pending, failed bool
+		var model sql.NullString
+		var first sql.NullInt64
+		if err := rows.Scan(&candidate.ValueNumber, &topicID, &version, &candidate.Bytes, &pending, &failed, &due, &model, &first); err != nil {
+			return fmt.Errorf("read topic work candidate: %w", err)
+		}
+		if !pending && !failed {
+			continue
+		}
+		candidate.TopicID, candidate.KeyVersion = topicID.Int64, version.Int64
+		ranked := topicEmbedRanked{candidate: candidate, failed: failed, due: due.Int64, model: model, first: first.Int64}
+		if best.Len() < limit {
+			heap.Push(best, ranked)
+		} else if topicEmbedBefore(ranked, (*best)[0]) {
+			(*best)[0] = ranked
+			heap.Fix(best, 0)
+		}
+	}
+	return rows.Err()
+}
+
+// TopicReembedCheck reports the phase and number read in one snapshot. Holds
+// is true only in the Topic phase when neither end condition has a blocker.
+type TopicReembedCheck struct {
+	InPhase     bool
+	PhaseNumber int64
+	Holds       bool
+}
+
+// Return every owner entry, including exclusions, so the record reports
+// actual reads. Both conditions share this one traversal: no reread ranges,
+// hidden EXISTS/LIMIT exclusions, value bytes or vector-table access.
+const checkTopicReembedOwnerSQL = `SELECT coalesce(` + topicValueBacklogStateSQL + `, 0),
+	coalesce(` + topicValuePhaseAttemptSQL + `, 0)
+	FROM topic_values v INDEXED BY topic_values_by_owner_number
+	LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
+	WHERE v.owner_id = ? AND v.failed IN (0, 1) ORDER BY v.value_number`
+
+// CheckTopicReembedPhase checks both end conditions in one read-only snapshot
+// outside any write transaction. Each owner stream uses the background
+// read-only checks exception and records all inspected entries, even skipped
+// retained rows. It takes no write lock or lease and keeps constant memory.
+func (s *Store) CheckTopicReembedPhase(ctx context.Context) (TopicReembedCheck, error) {
+	var out TopicReembedCheck
+	tx, err := beginTopicRead(ctx, s.db)
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	state, err := ReadTopicEmbeddingState(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	out.InPhase, out.PhaseNumber = state.Phase == TopicPhaseReembed, state.PhaseNumber
+	if !out.InPhase {
+		return out, nil
+	}
+	var lastOwner int64
+	for {
+		var ownerID int64
+		var owner string
+		err := tx.QueryRowContext(ctx, selectTopicEmbedOwnerSQL, lastOwner).Scan(&ownerID, &owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			out.Holds = true
+			return out, nil
+		}
+		if err != nil {
+			return out, fmt.Errorf("read Topic phase check owner: %w", err)
+		}
+		lastOwner = ownerID
+		blocked, err := s.checkTopicReembedOwner(ctx, tx, ownerID)
+		if err != nil || blocked {
+			return out, err
+		}
+	}
+}
+
+func (s *Store) checkTopicReembedOwner(ctx context.Context, tx *sql.Tx, ownerID int64) (bool, error) {
+	stats := TopicTxStats{Kind: TopicTxPhaseCheck, ReadOnly: true, Began: s.now()}
+	defer func() {
+		stats.Ended = s.now()
+		s.publishTopicTx(stats)
+	}()
+	rows, err := tx.QueryContext(ctx, checkTopicReembedOwnerSQL, ownerID)
+	if err != nil {
+		return false, fmt.Errorf("read Topic phase check values: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		stats.ValueRowsRead++
+		var awaiting, needsAttempt bool
+		if err := rows.Scan(&awaiting, &needsAttempt); err != nil {
+			return false, fmt.Errorf("read Topic phase check state: %w", err)
+		}
+		if awaiting || needsAttempt {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// TopicEmbedOutcomeKind is an already-classified single-input outcome.
+// Unavailability is not an attempt and has no store outcome.
+type TopicEmbedOutcomeKind string
+
+const (
+	TopicEmbedSuccess        TopicEmbedOutcomeKind = "success"
+	TopicEmbedRefused        TopicEmbedOutcomeKind = "refused_whole"
+	TopicEmbedChargedFailure TopicEmbedOutcomeKind = "charged_failure"
+)
+
+// TopicEmbedOutcome carries selection guards and the outcome to record.
+// Owner scopes the lookup; the vector partition identity is read durably.
+type TopicEmbedOutcome struct {
+	Owner       string
+	ValueNumber int64
+	KeyVersion  int64
+	Model       string
+	Kind        TopicEmbedOutcomeKind
+	Vector      []float32
+}
+
+// TopicEmbedWriteResult reports applied/discarded counts and the final batch
+// record. Earlier rolled-back lease/spacing attempts are observer-visible.
+type TopicEmbedWriteResult struct {
+	Applied     int
+	Discarded   int
+	Transaction TopicTxStats
+}
+
+const (
+	topicChargedFailureThreshold = 3
+	topicRetryInitialDelay       = time.Minute
+	topicRetryMaximumDelay       = 30 * time.Minute
+)
+
+const readTopicEmbedOutcomeSQL = `SELECT o.owner_id, o.owner, target.key_version,
+	v.failed, v.charged_failures, v.failed_retries
+	FROM topic_owners o
+	JOIN topic_values v ON v.owner_id = o.owner_id AND v.value_number = ?
+	JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = o.owner_id
+	JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = o.owner_id
+	WHERE o.owner = ? AND ` + topicValueLiveSQL
+
+// One set UPDATE for every outcome class. Existing vector facts remain intact
+// for failures; subthreshold charges never set a first outcome.
+const writeTopicEmbedOutcomesSQL = `WITH outcomes AS (
+	SELECT json_extract(value, '$.number') AS number,
+	       json_extract(value, '$.owner') AS owner_id,
+	       json_extract(value, '$.model') AS model,
+	       json_extract(value, '$.version') AS version,
+	       json_extract(value, '$.success') AS success,
+	       json_extract(value, '$.failed') AS failed,
+	       json_extract(value, '$.charges') AS charges,
+	       json_extract(value, '$.retries') AS retries,
+	       json_extract(value, '$.due') AS due
+	FROM json_each(?))
+	UPDATE topic_values AS v SET
+	vector_model = CASE WHEN o.success THEN o.model ELSE v.vector_model END,
+	vector_key_version = CASE WHEN o.success THEN o.version ELSE v.vector_key_version END,
+	failed = o.failed, charged_failures = o.charges, failed_retries = o.retries,
+	retry_due_ms = o.due,
+	first_outcome_phase = CASE WHEN o.success OR o.failed THEN coalesce(v.first_outcome_phase, ?) ELSE v.first_outcome_phase END,
+	latest_attempt_phase = max(coalesce(v.latest_attempt_phase, 0), ?)
+	FROM outcomes o WHERE v.value_number = o.number AND v.owner_id = o.owner_id`
+
+type topicEmbedRowOutcome struct {
+	Number  int64  `json:"number"`
+	OwnerID int64  `json:"owner"`
+	Model   string `json:"model"`
+	Version int64  `json:"version"`
+	Success bool   `json:"success"`
+	Failed  bool   `json:"failed"`
+	Charges int64  `json:"charges"`
+	Retries int64  `json:"retries"`
+	Due     *int64 `json:"due"`
+}
+
+// topicEmbedLeaseRetry redirects RetryTopicWrite to a different blocked owner.
+// It deliberately does not wrap ErrTopicLeaseHeld, so the current owner's
+// retry exits before the next owner's shared retry mechanism takes over.
+type topicEmbedLeaseRetry struct{ owner string }
+
+func (*topicEmbedLeaseRetry) Error() string { return "topic embed outcome owner lease is held" }
+
+// topicEmbedLeaseCleanup rolls back the mixed outcome transaction before an
+// expired lease is abandoned. An abandonment can change a staged Topic and its
+// keys, so each owner needs a separate bounded transaction.
+type topicEmbedLeaseCleanup struct{ ownerID int64 }
+
+func (*topicEmbedLeaseCleanup) Error() string { return "topic embed outcome owner lease is expired" }
+
+// WriteTopicEmbedOutcomes atomically records a mixed batch, dropping outcomes
+// whose live/key-version/model guards are stale, for all classes. It waits for
+// each affected owner's lease through RetryTopicWrite, with no transaction held
+// while waiting. Expired leases are resolved in separate one-owner spaced
+// transactions before retrying all outcome guards and leases atomically.
+func (s *Store) WriteTopicEmbedOutcomes(ctx context.Context, outcomes []TopicEmbedOutcome) (TopicEmbedWriteResult, error) {
+	var out TopicEmbedWriteResult
+	if len(outcomes) == 0 {
+		return out, nil
+	}
+	if len(outcomes) > TopicValueReadBound {
+		return out, ErrTopicReadBound
+	}
+	seen := make(map[int64]bool, len(outcomes))
+	for _, outcome := range outcomes {
+		if outcome.Owner == "" || outcome.Model == "" || outcome.ValueNumber < 1 || outcome.KeyVersion < 1 || seen[outcome.ValueNumber] {
+			return out, errors.New("store.WriteTopicEmbedOutcomes: invalid or duplicate outcome")
+		}
+		seen[outcome.ValueNumber] = true
+		switch outcome.Kind {
+		case TopicEmbedSuccess:
+			if len(outcome.Vector) != EmbeddingDim {
+				return out, errors.New("store.WriteTopicEmbedOutcomes: wrong vector dimension")
+			}
+			for _, component := range outcome.Vector {
+				if math.IsNaN(float64(component)) || math.IsInf(float64(component), 0) {
+					return out, errors.New("store.WriteTopicEmbedOutcomes: non-finite vector")
+				}
+			}
+		case TopicEmbedRefused, TopicEmbedChargedFailure:
+		default:
+			return out, errors.New("store.WriteTopicEmbedOutcomes: unknown outcome kind")
+		}
+	}
+	waitOwner := outcomes[0].Owner
+	for {
+		err := s.RetryTopicWrite(ctx, waitOwner, func() error {
+			out.Applied, out.Discarded = 0, 0
+			stats, err := s.runTopicTx(ctx, TopicTxWorker, func(t *topicTx) error {
+				return s.writeTopicEmbedOutcomes(ctx, t, outcomes, waitOwner, &out)
+			})
+			out.Transaction = stats
+			return err
+		})
+		var cleanup *topicEmbedLeaseCleanup
+		if errors.As(err, &cleanup) {
+			// Re-read this owner's lease under the lock: it may have been
+			// renewed, published or replaced since the mixed attempt. A held
+			// lease is left alone and the next attempt uses the shared wait.
+			_, err = s.runTopicTx(ctx, TopicTxLeaseSweep, func(t *topicTx) error {
+				_, err := s.checkTopicLease(ctx, t, cleanup.ownerID)
+				return err
+			})
+			if err == nil {
+				continue
+			}
+		}
+		var retry *topicEmbedLeaseRetry
+		if errors.As(err, &retry) {
+			waitOwner = retry.owner
+			continue
+		}
+		if err != nil {
+			out.Applied, out.Discarded = 0, 0
+			return out, fmt.Errorf("store.WriteTopicEmbedOutcomes: %w", err)
+		}
+		return out, nil
+	}
+}
+
+func (s *Store) writeTopicEmbedOutcomes(ctx context.Context, t *topicTx, outcomes []TopicEmbedOutcome, waitOwner string, out *TopicEmbedWriteResult) error {
+	state, err := ReadTopicEmbeddingState(ctx, t)
+	if err != nil {
+		return err
+	}
+	now := s.now()
+	rows := make([]topicEmbedRowOutcome, 0, len(outcomes))
+	successes := make([]TopicEmbedOutcome, 0, len(outcomes))
+	vectorKeys := []string{}
+	checkedOwners := map[int64]bool{}
+	for _, outcome := range outcomes {
+		if outcome.Model != state.CurrentModel {
+			out.Discarded++
+			continue
+		}
+		if err := t.reads.charge(); err != nil {
+			return err
+		}
+		row := topicEmbedRowOutcome{Number: outcome.ValueNumber, Model: outcome.Model, Version: outcome.KeyVersion}
+		var owner string
+		var version int64
+		err := t.QueryRowContext(ctx, readTopicEmbedOutcomeSQL, outcome.ValueNumber, outcome.Owner).Scan(
+			&row.OwnerID, &owner, &version, &row.Failed, &row.Charges, &row.Retries)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && version != outcome.KeyVersion) {
+			out.Discarded++
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read topic outcome guards: %w", err)
+		}
+		if !checkedOwners[row.OwnerID] {
+			// Never abandon a lease in this mixed transaction: multiple
+			// owners' staged adds could exceed its two-Topic/key-set bound.
+			var stageID, expires sql.NullInt64
+			if err := t.QueryRowContext(ctx, readOwnerLeaseSQL, row.OwnerID).Scan(&stageID, &expires); err != nil {
+				return fmt.Errorf("read topic outcome owner lease: %w", err)
+			}
+			if stageID.Valid {
+				if leaseExpired(expires.Int64, s.now(), s.TopicLeasePeriod()) {
+					return &topicEmbedLeaseCleanup{ownerID: row.OwnerID}
+				}
+				if owner == waitOwner {
+					return ErrTopicLeaseHeld
+				}
+				return &topicEmbedLeaseRetry{owner: owner}
+			}
+			checkedOwners[row.OwnerID] = true
+		}
+		if outcome.Kind == TopicEmbedSuccess {
+			row.Success, row.Failed, row.Charges, row.Retries = true, false, 0, 0
+			outcome.Owner = owner
+			successes = append(successes, outcome)
+			vectorKeys = append(vectorKeys, topicVectorKey(outcome.ValueNumber, outcome.Model))
+		} else {
+			wasFailed := row.Failed
+			if outcome.Kind == TopicEmbedChargedFailure {
+				row.Charges++
+			}
+			row.Failed = wasFailed || outcome.Kind == TopicEmbedRefused || row.Charges >= topicChargedFailureThreshold
+			if row.Failed {
+				if wasFailed {
+					row.Retries++
+				} else {
+					row.Retries = 0
+				}
+				delay := topicRetryInitialDelay
+				for retry := int64(0); retry < row.Retries && delay < topicRetryMaximumDelay; retry++ {
+					delay = min(delay*2, topicRetryMaximumDelay)
+				}
+				due := now.Add(delay).UnixMilli()
+				row.Due = &due
+			}
+		}
+		rows = append(rows, row)
+	}
+	if len(rows)+2*len(successes) > TopicRowBudget {
+		return ErrTopicRowBudget
+	}
+	if len(successes) > TopicVectorCap {
+		return ErrTopicVectorCap
+	}
+	if len(vectorKeys) != 0 {
+		if _, err := t.deleteTopicVectors(ctx, vectorKeys); err != nil {
+			return err
+		}
+	}
+	for _, success := range successes {
+		if err := t.insertTopicVector(ctx, success.Owner, success.Model, success.ValueNumber, success.Vector); err != nil {
+			return err
+		}
+	}
+	if len(rows) != 0 {
+		batch, err := json.Marshal(rows)
+		if err != nil {
+			return fmt.Errorf("encode topic outcomes: %w", err)
+		}
+		if _, err := t.execValues(ctx, TopicStmtUpdate, writeTopicEmbedOutcomesSQL, string(batch), state.PhaseNumber, state.PhaseNumber); err != nil {
+			return err
+		}
+	}
+	out.Applied = len(rows)
+	return nil
+}

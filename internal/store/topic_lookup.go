@@ -46,11 +46,12 @@ package store
 // uses.
 //
 // A point delete cannot carry an owner predicate without losing its point
-// plan. Owner scoping is met instead by deriving keys only from
-// owner-scoped value reads: a caller deletes the vectors of values it
-// read under its own owner. The insert names the owner and model as the
-// vector's partition, so a vector lives in its owner's partition for its
-// model.
+// plan. For caller operations, owner scoping is met by deriving keys from
+// value numbers read under the caller's own owner. The vector passes instead
+// derive keys from value numbers read through their sanctioned, bounded
+// cross-owner primary-key ranges under the write lock. The insert names the
+// owner and model as the vector's partition, so a vector lives in its owner's
+// partition for its model.
 
 import (
 	"bytes"
@@ -425,6 +426,14 @@ func (t *topicTx) deleteTopicVectors(ctx context.Context, keys []string) (remove
 		return 0, fmt.Errorf("prepare vector delete: %w", err)
 	}
 	defer func() { _ = stmt.Close() }()
+	return t.deleteTopicVectorsPrepared(ctx, stmt, keys)
+}
+
+// deleteTopicVectorsPrepared shares the point-delete and cap accounting with
+// passes that reuse one prepared statement. A deletion pass may delete one
+// value's obsolete keys across batches while keeping progress at the last
+// fully completed value.
+func (t *topicTx) deleteTopicVectorsPrepared(ctx context.Context, stmt *sql.Stmt, keys []string) (removed int64, err error) {
 	for _, key := range keys {
 		n, err := t.execVectorPrepared(ctx, stmt, TopicStmtDelete, TopicVectorPointDelete, key)
 		if err != nil {

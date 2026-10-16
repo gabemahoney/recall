@@ -116,7 +116,7 @@ func rtcWaitNoStaging(t *testing.T, dir string) {
 func rtcBatches(rec *testkit.TopicTxRecorder) int {
 	n := 0
 	for _, r := range rec.Records() {
-		if r.Kind == store.TopicTxCleanup && r.Committed && !r.EarlyAttempt {
+		if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt {
 			n++
 		}
 	}
@@ -184,6 +184,7 @@ func TestRuntimeTopicBackground_OpenRuntimeAloneStartsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	rteSeed(t, s)
 	if err := s.SetActiveModelID(context.Background(), fake.ModelID); err != nil {
 		t.Fatalf("SetActiveModelID: %v", err)
 	}
@@ -203,6 +204,9 @@ func TestRuntimeTopicBackground_OpenRuntimeAloneStartsNothing(t *testing.T) {
 	})
 
 	rtcNoBatchFor(t, rec, "from OpenRuntime alone")
+	if counts := testkit.TopicEmbeddingCounts(t, dir); counts.Pending != 1 {
+		t.Fatalf("OpenRuntime alone drained live values: %+v", counts)
+	}
 	if recs := rec.Records(); len(recs) != 0 {
 		t.Errorf("%d Topic transactions recorded from OpenRuntime alone, want none", len(recs))
 	}
@@ -242,7 +246,7 @@ func TestRuntimeTopicBackground_CloseLetsTheInFlightWorkEndBeforeTheStoreCloses(
 		mu.Lock()
 		recs = append(recs, r)
 		mu.Unlock()
-		if r.Kind == store.TopicTxCleanup && r.Committed && !r.EarlyAttempt {
+		if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt {
 			once.Do(func() {
 				close(entered)
 				<-release

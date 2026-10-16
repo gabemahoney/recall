@@ -513,11 +513,12 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		if found := tsSearch(t, ctx, tg, lexical, admin); len(found.Search.Results) == 0 {
 			t.Errorf("lexical search found nothing of the values just added")
 		}
+		testkit.WaitTopicEmbedded(t, d.StateDir)
 		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 			r := lexical
 			r.Mode = testkit.TopicModeArg(mode)
 			page := tsSearch(t, ctx, tg, r, admin)
-			if page.Search.NotYetSearchable == nil || *page.Search.NotYetSearchable == 0 || (mode == core.TopicSearchModeHybrid && len(page.Search.Results) == 0) {
+			if page.Search.NotYetSearchable == nil || *page.Search.NotYetSearchable != 0 || len(page.Search.Results) == 0 {
 				t.Fatalf("%s while message query unavailable: %+v", mode, page.Search)
 			}
 		}
@@ -1769,7 +1770,7 @@ func TestTopicParity_MergeDatabaseUnavailable(t *testing.T) {
 
 func TestTopicParity_SemanticHybridIntentAndValidation(t *testing.T) {
 	t.Parallel()
-	d, bot := tsSemanticStart(t, true)
+	d, bot := tsSemanticStart(t)
 	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))

@@ -26,7 +26,7 @@
 //     through one; the tests that build a worker with no harness run
 //     ungated, as every construction outside serve does. The
 //     TestEmbedWorker_Gate_* tests assert the worker as a gate
-//     producer: one stretch per claimed row, ended on every outcome;
+//     producer: one stretch per actual nonempty input, ended on every outcome;
 //     one message batch of one input per embed call, inside the row's
 //     stretch, so Embed calls equal admitted batches and Start makes
 //     none; no wait behind Topic work when there is none; held at the
@@ -1159,11 +1159,11 @@ func TestEmbedWorker_CrashSurvivesReopen(t *testing.T) {
 
 // TestEmbedWorker_Gate_OneBatchPerRow_EveryStretchEnded drains rows of
 // each outcome through the harness's real gate, with no Topic-side
-// work. Every claimed row is one stretch of the item embed producer,
+// work. Every row with nonempty embed input is one stretch of the item embed producer,
 // ended once its outcome is recorded; a row that reaches the embedder
 // is one message batch of one input inside its stretch, completed, and
 // a row that never does (deleted item, empty text, malformed payload)
-// is a stretch with no batch. Embed calls equal admitted batches, and
+// opens no stretch. Embed calls equal admitted batches, and
 // no batch waits at the gate. The rows end as they do ungated.
 func TestEmbedWorker_Gate_OneBatchPerRow_EveryStretchEnded(t *testing.T) {
 	cases := []struct {
@@ -1226,7 +1226,11 @@ func TestEmbedWorker_Gate_OneBatchPerRow_EveryStretchEnded(t *testing.T) {
 				t.Fatalf("embed counts = %+v, want %+v", got, c.want)
 			}
 			rec := testkit.ReadGateRecord(t, h.gate)
-			batches := assertGatedOneByOne(t, rec, embedgate.ProducerItemEmbed, c.rows, c.batched)
+			stretches := 0
+			if c.batched {
+				stretches = c.rows
+			}
+			batches := assertGatedOneByOne(t, rec, embedgate.ProducerItemEmbed, stretches, c.batched)
 			if got := h.emb.calls(); got != len(batches) {
 				t.Fatalf("Embed calls = %d, admitted batches = %d; want equal", got, len(batches))
 			}
@@ -1527,4 +1531,66 @@ func equalInt64s(a, b []int64) bool {
 		}
 	}
 	return true
+}
+
+// Two real item producers process only rows with no embed input. Their
+// overlapping work must not create a perpetual message turn: a real Topic
+// worker drains alongside them. Zero stretches makes the starvation regression
+// deterministic even when the scheduler happens to run the no-ops serially.
+func TestEmbedWorker_Gate_TopicProgressDuringConcurrentNoops(t *testing.T) {
+	h := newHarness(t)
+	for i := 0; i < testkit.TopicEmbedSmallPopulation; i++ {
+		h.seedItem(fmt.Sprintf("noop-%d", i), "")
+	}
+	testkit.RecordTopicTx(t, h.store)
+	if err := h.store.RecordTopicModelAtNormalStart(h.ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+		t.Fatal(err)
+	}
+	_, err := h.store.TestOnlySeedTopicValues(h.ctx, store.TopicSeed{Owner: testkit.JSONLPosterID(testkit.JSONLBotOne), Keys: []store.TopicSeedKey{testkit.TopicStoreKeys[0]}, Values: []store.TopicSeedValue{{Bytes: []byte(testkit.TopicAddValueFirst)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := worker.New(worker.Options{Store: h.store, Embedder: h.emb, Clock: h.clock, Gate: h.gate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic, err := worker.NewTopicEmbed(worker.TopicEmbedOptions{Store: h.store, Embedder: h.emb, Gate: h.gate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 3)
+	for _, item := range []*worker.Worker{h.wrk, other} {
+		go func(w *worker.Worker) { <-start; _, err := w.Drain(h.ctx); results <- err }(item)
+	}
+	go func() {
+		<-start
+		got, err := topic.Round(h.ctx)
+		if err == nil && got.Applied != 1 {
+			err = fmt.Errorf("Topic progress=%+v", got)
+		}
+		results <- err
+	}()
+	close(start)
+	for i := 0; i < 3; i++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(testkit.GatePollDeadline):
+			t.Fatal("Topic or no-op producer starved")
+		}
+	}
+	if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Done: testkit.TopicEmbedSmallPopulation}) {
+		t.Fatalf("no-op outcomes=%+v", got)
+	}
+	rec := testkit.ReadGateRecord(t, h.gate)
+	if len(rec.Stretches) != 0 {
+		t.Fatalf("no-op producers opened %d message stretches", len(rec.Stretches))
+	}
+	if len(rec.Batches) != 1 || rec.Batches[0].Kind != embedgate.KindTopicWork {
+		t.Fatalf("batches=%+v", rec.Batches)
+	}
+	testkit.CheckGate(t, rec, testkit.GateTopicChecks...)
 }

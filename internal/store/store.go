@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -83,6 +84,11 @@ type Store struct {
 	// RECALL_TOPIC_TX_LOG file sink, nil when the seam is off.
 	txObserver atomic.Pointer[TopicTxObserver]
 	txLog      *topicTxLog
+
+	// Subscription changes serialize with one another; committed writers
+	// only load an immutable snapshot and make non-blocking channel sends.
+	topicWriteMu sync.Mutex
+	topicWrites  atomic.Pointer[topicWriteSubscribers]
 
 	// leaseTTL is the owner lease period RECALL_TOPIC_LEASE_TTL_MS set at
 	// Open; zero means the default (topic_lease.go).

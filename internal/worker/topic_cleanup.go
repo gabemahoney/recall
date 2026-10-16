@@ -13,20 +13,29 @@ package worker
 //   - clean-up of what merges, removes, deletes and abandoned stages leave behind,
 //     one batch at a time across owners, each committed before the next
 //     (store.FindTopicCleanup and store.RunTopicCleanupBatch, which own the
-//     kinds, the row budget, the vector cap and the 150 ms spacing). Moves
-//     precede purge, so a move normally deletes its own collapsed rows.
+//     row kinds, the row budget, the vector cap and the 150 ms spacing). Moves
+//     precede purge, so a move normally deletes its own collapsed rows. Vector
+//     space uses store.DiscoverTopicVectorSpace, RunTopicChunkDeletion and
+//     RunTopicCompactionBatch, under that same spacing (SR-8.1, SR-8.4).
 //
 // # The loop
 //
 // Each pass runs the sweep when it is due, then, unless clean-up is held,
-// asks the store for the first outstanding work and runs one batch of it. A
+// alternates row and vector-space batch attempts when both have work, so neither
+// can starve the other. Within row work, the store's kind order is unchanged.
+// Vector discovery selects all empty older chunks of a partition before its
+// compaction; compaction reselects the sparsest older source for each batch of
+// at most 64 exact-byte moves, until empty, then deletion precedes more compaction.
+// Every vector attempt rediscovers work, including when no row work is found. A
 // pass that ran a batch goes straight to the next, so the sweep's due time is
 // checked between batches (a batch is spaced, so a long drain cannot starve
 // it). A pass with nothing to do, a held clean-up or a failure waits
 // TopicCleanupOptions.PollInterval (2 s by default; a held pass on the pause
-// seam waits 50 ms; less when the sweep is due sooner) and tries again.
-// Nothing here remembers anything between passes: every pass re-discovers the
-// work from what is committed, so a stop, a crash or a restart at any point
+// seam waits 50 ms; less when the sweep is due sooner) and tries again. Idle
+// waits are capped by TopicCleanupVectorPollInterval (10 s), including when a
+// longer PollInterval was supplied, so idle vector discovery meets SR-8.4.
+// Only the next class to try is remembered: work is rediscovered from what is
+// committed, so a stop, a crash or a restart at any point
 // leaves a state the next run finishes. Moves write the placement reads already
 // expose, and removed rows are already non-live, so visible values and usage
 // stay unchanged; purging retained index rows can change lexical statistics
@@ -61,8 +70,9 @@ package worker
 // pass; a success ends the streak. A failure stops nothing and changes
 // nothing a caller sees. The worker has no recover: a bug crashes the
 // process, as every background worker does (engineering best practices). Log
-// lines hold fixed text and a clean-up kind, never a key, alias, value, owner
-// or cursor.
+// lines hold fixed text and a clean-up kind, never a key, alias, value, owner,
+// model, cursor or raw error. Vector invariant guards are logged distinctly;
+// a typed no-longer-qualifies result moves on without error or a committed batch.
 //
 // # Stop
 //
@@ -91,6 +101,10 @@ const TopicCleanupPauseEnvVar = "RECALL_TOPIC_CLEANUP_PAUSE"
 // waits before the next one.
 const DefaultTopicCleanupPollInterval = 2 * time.Second
 
+// TopicCleanupVectorPollInterval caps idle waits so vector partitions are
+// rediscovered at least every 10 seconds on the worker's clock (SR-8.4).
+const TopicCleanupVectorPollInterval = 10 * time.Second
+
 // TopicCleanupPausePollInterval is how often a paused loop re-checks the
 // seam's file. Not a knob: tests tolerate the latency.
 const TopicCleanupPausePollInterval = 50 * time.Millisecond
@@ -100,7 +114,8 @@ type TopicCleanupOptions struct {
 	Store *store.Store
 
 	// PollInterval is the wait of a pass with nothing to do; zero is
-	// DefaultTopicCleanupPollInterval.
+	// DefaultTopicCleanupPollInterval. Waits are capped by
+	// TopicCleanupVectorPollInterval for idle vector-space discovery.
 	PollInterval time.Duration
 
 	// SweepInterval is the expired-lease sweep's period; zero is the
@@ -133,8 +148,10 @@ type TopicCleanup struct {
 
 	// Failure-streak flags, so a failure is logged once per streak. Touched
 	// by the loop goroutine, or by a test driving Sweep and Step, not both.
-	sweepFailing bool
-	batchFailing bool
+	sweepFailing  bool
+	batchFailing  bool
+	vectorFailure string
+	vectorTurn    bool // a row batch gives vector-space work the next attempt
 
 	lifeMu   sync.Mutex
 	started  bool
@@ -204,15 +221,32 @@ func (w *TopicCleanup) Sweep(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// Step runs one clean-up pass: nothing while Held, else it finds the first
-// outstanding work and runs one batch of it. ran is true when a batch ran,
-// committed and changed at least one row, the caller's cue to step again at
-// once; false means nothing was outstanding, clean-up is held, the batch
-// changed nothing or it failed (logged once per streak, err returned).
+// Step runs one clean-up pass: nothing while Held, else it alternates row and
+// vector-space attempts, falling through when one has no work or makes no
+// progress. At most one batch makes progress. ran is true when a batch committed
+// and made progress, the cue to step again at once; false means nothing was
+// outstanding, clean-up is held, the batch changed nothing or it failed (logged
+// once per streak, err returned).
 func (w *TopicCleanup) Step(ctx context.Context) (ran bool, err error) {
 	if w.Held() {
 		return false, nil
 	}
+	if w.vectorTurn {
+		w.vectorTurn = false
+		if ran, err = w.stepVectorSpace(ctx); ran || err != nil || w.Held() {
+			return ran, err
+		}
+		return w.stepRows(ctx)
+	}
+	if ran, err = w.stepRows(ctx); ran || err != nil || w.Held() {
+		return ran, err
+	}
+	return w.stepVectorSpace(ctx)
+}
+
+// stepRows preserves the store's row-kind order. Even a failed or unchanged
+// row batch yields the next attempt to vector space.
+func (w *TopicCleanup) stepRows(ctx context.Context) (bool, error) {
 	work, found, err := w.store.FindTopicCleanup(ctx)
 	if err == nil && found {
 		// Discovery is a read snapshot. Recheck holds before starting any
@@ -220,6 +254,7 @@ func (w *TopicCleanup) Step(ctx context.Context) (ran bool, err error) {
 		if w.Held() {
 			return false, nil
 		}
+		w.vectorTurn = true
 		var batch store.TopicCleanupBatch
 		batch, err = w.store.RunTopicCleanupBatch(ctx, work)
 		if err == nil {
@@ -244,6 +279,69 @@ func (w *TopicCleanup) Step(ctx context.Context) (ran bool, err error) {
 	}
 	w.batchFailing = false
 	return false, nil
+}
+
+// stepVectorSpace takes no durable cursor. Discovery orders empty older chunks
+// before compaction, and each store batch rechecks in its own spaced transaction.
+// Stale candidates are skipped within this snapshot; a successful batch returns
+// to the loop for the sweep/holds/row turn and fresh vector discovery.
+func (w *TopicCleanup) stepVectorSpace(ctx context.Context) (bool, error) {
+	if w.Held() {
+		return false, nil
+	}
+	candidates, err := w.store.DiscoverTopicVectorSpace(ctx)
+	if err != nil {
+		w.logVectorFailure(ctx, "vector-space discovery", err)
+		return false, err
+	}
+	for _, candidate := range candidates {
+		select {
+		case <-w.stopping:
+			return false, nil
+		default:
+		}
+		if w.Held() {
+			return false, nil
+		}
+		w.vectorTurn = false
+		var result store.TopicVectorSpaceResult
+		switch candidate.Kind {
+		case store.TopicTxChunkDeletion:
+			result, err = w.store.RunTopicChunkDeletion(ctx, candidate)
+		case store.TopicTxCompaction:
+			result, err = w.store.RunTopicCompactionBatch(ctx, candidate)
+		default:
+			// Discovery's closed kind set is a programming contract.
+			panic("worker.TopicCleanup: unsupported vector-space kind")
+		}
+		if err != nil {
+			w.logVectorFailure(ctx, string(candidate.Kind)+" batch", err)
+			return false, err
+		}
+		w.vectorFailure = ""
+		if result.Outcome == store.TopicVectorSpaceApplied {
+			return true, nil
+		}
+	}
+	w.vectorFailure = ""
+	return false, nil
+}
+
+// logVectorFailure accepts only fixed operation/kind text. Invariant failures
+// get a distinct streak even if an ordinary failure preceded them.
+func (w *TopicCleanup) logVectorFailure(ctx context.Context, operation string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	suffix := "failed, retrying"
+	if errors.Is(err, store.ErrTopicVectorSpaceInvariant) {
+		suffix = "invariant guard failed, retrying"
+	}
+	line := "topic clean-up: " + operation + " " + suffix
+	if w.vectorFailure != line {
+		w.vectorFailure = line
+		w.logf("%s", line)
+	}
 }
 
 // Start launches the loop goroutine and returns at once. The loop ends on
@@ -316,7 +414,7 @@ func (w *TopicCleanup) run(ctx, sleepCtx context.Context) {
 		if ran {
 			continue
 		}
-		wait := w.pollInterval
+		wait := min(w.pollInterval, TopicCleanupVectorPollInterval)
 		if err == nil && w.Held() && os.Getenv(TopicCleanupPauseEnvVar) != "" {
 			wait = min(wait, TopicCleanupPausePollInterval)
 		}

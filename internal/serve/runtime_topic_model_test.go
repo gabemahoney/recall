@@ -50,7 +50,7 @@ func TestRuntimeTopicModel_ReconcilesBeforeCleanup(t *testing.T) {
 				if r.Kind == store.TopicTxEmbeddingState && r.Committed {
 					modelAt = i
 				}
-				if r.Kind == store.TopicTxCleanup && r.Committed && !r.EarlyAttempt && cleanupAt < 0 {
+				if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt && cleanupAt < 0 {
 					cleanupAt = i
 				}
 			}

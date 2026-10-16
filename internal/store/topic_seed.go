@@ -90,6 +90,36 @@ func (s *Store) TestOnlySeedTopicEmbeddingState(ctx context.Context, state Topic
 	return stats, nil
 }
 
+// TestOnlySeedTopicKeyVersion gives an existing live Topic a fresh version
+// from the global counter. TEST ONLY: it proves key-version conditions without
+// changing keys, key documents, values or usage, and has no production caller.
+func (s *Store) TestOnlySeedTopicKeyVersion(ctx context.Context, owner string, topicNumber int64) (int64, TopicTxStats, error) {
+	var version int64
+	stats, err := s.runTopicTx(ctx, TopicTxSeeding, func(t *topicTx) error {
+		rec, found, err := lookupTopicOwner(ctx, t, owner)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		var topicID, number int64
+		if err := t.QueryRowContext(ctx, findLiveTopicByNumberSQL, rec.OwnerID, topicNumber).Scan(&topicID, &number); err != nil {
+			return err
+		}
+		version, err = t.takeTopicKeyVersion(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = t.execBookkeeping(ctx, TopicBookTopic, TopicStmtUpdate, setTopicKeyVersionSQL, version, topicID, rec.OwnerID)
+		return err
+	})
+	if err != nil {
+		return 0, stats, fmt.Errorf("store.TestOnlySeedTopicKeyVersion: %w", err)
+	}
+	return version, stats, nil
+}
+
 // Seeding batch sizes, each within the row budget and the vector cap.
 const (
 	// A value costs two budgeted rows (its value row and its index row);

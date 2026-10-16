@@ -3,10 +3,10 @@ package store
 // The Topic transaction wrapper and the Topic limits (SR-8.1, SR-8.5;
 // Resolution 42).
 //
-// Every Topic table is touched only through topicTx, the wrapper runTopicTx
-// opens: each statement helper declares the statement's table class, its
+// Topic writes go through topicTx, the wrapper runTopicTx opens: each
+// statement helper declares the statement's table class, its
 // kind and the rows it changed (vector statements their form, bookkeeping
-// statements what they change), and reads pass through unrecorded. The
+// statements what they change); lookup reads charge its read counter. The
 // wrapper keeps the transaction record (TopicTxStats, SR-8.5): the kind, the
 // statements in order, the vectors removed, the value rows read, the chunk
 // and compaction facts, the begin and end on the store's Clock, the lock
@@ -19,13 +19,20 @@ package store
 // the RECALL_TOPIC_TX_LOG file when either is set. A successful embedding-state
 // reconciliation that changed nothing emits no record.
 //
+// Background read-only checks (work/backlog selection and phase-end checking)
+// use one shared snapshot per operation, publishing one TopicTxWorkerSelection
+// or TopicTxPhaseCheck record per owner with ReadOnly true. ValueRowsRead
+// counts every inspected entry, including exclusions, up to that owner's
+// stored rows (capped live values plus unpurged rows). These checks write
+// nothing, take no write lock or owner lease and consume no spacing.
+//
 // The transaction kinds are a closed set, extended only when the SRD adds
 // one: batch kinds are spaced (topic_spacing.go), visible commits make a
 // write's effect visible, a publish is both, a lease release, embedding-state
-// reconciliation and seeding are neither. The row budget, the vector cap and
-// the inline vector limit are enforced here and by the point delete
-// (topic_lookup.go); the read bound is a per-transaction counter that lookups
-// charge.
+// reconciliation, background read-only checks and seeding are neither. The row
+// budget, vector cap and inline vector limit are enforced here and by the
+// point delete (topic_lookup.go); the read bound is a per-transaction counter
+// that lookups charge.
 //
 // The design, the record's contents and the log's file form are in
 // docs/architecture/topics.md, sections "The row budget" and "The read
@@ -56,7 +63,10 @@ const (
 	// deletes.
 	TopicInlineVectorLimit = 64
 	// TopicValueReadBound is the most value rows (index entries) a Topic
-	// transaction or read snapshot reads beyond single-record reads.
+	// write transaction or ordinary read snapshot reads beyond single-record
+	// reads. The approved owner-scoped background read-only checks exception
+	// permits one pass over that owner's stored rows: capped live values plus
+	// unpurged rows. It relaxes no ordinary or write-transaction read bound.
 	TopicValueReadBound = 1000
 	// TopicHoldLimit is the longest a Topic transaction may hold the write
 	// lock, from its begin to its commit or roll-back (SR-8.5), at the
@@ -201,6 +211,15 @@ const (
 	TopicTxStalePass     TopicTxKind = "stale_pass_batch"
 	// TopicTxWorker is the embed worker's write.
 	TopicTxWorker TopicTxKind = "worker_write"
+	// TopicTxWorkerSelection records one owner's indexed background selection
+	// within a shared read-only snapshot. It never takes a write lock or lease.
+	TopicTxWorkerSelection TopicTxKind = "worker_selection_read"
+	// TopicTxPhaseCheck records one owner's phase-end check in a shared
+	// read-only snapshot, with no write lock, lease or spacing facts.
+	TopicTxPhaseCheck TopicTxKind = "phase_check_read"
+	// TopicTxPhaseEnd is the guarded state-only phase-end write. It is a
+	// background Topic transaction, so SR-8.1's batch spacing applies.
+	TopicTxPhaseEnd TopicTxKind = "phase_end"
 	// TopicTxEmbeddingState is an unspaced embedding-state reconciliation,
 	// neither a batch nor a visible commit.
 	TopicTxEmbeddingState TopicTxKind = "embedding_state"
@@ -210,13 +229,13 @@ const (
 
 // IsBatch reports whether the kind is a batch transaction, kept 150 ms
 // apart from the previous one (SR-8.1). A publish is a batch and a
-// visible commit; a release, embedding-state reconciliation and seeding are
-// neither.
+// visible commit; a release, embedding-state reconciliation, read-only
+// background checks and seeding are neither.
 func (k TopicTxKind) IsBatch() bool {
 	switch k {
 	case TopicTxLease, TopicTxRenewal, TopicTxStaging, TopicTxPublish,
 		TopicTxMergeEnd, TopicTxCleanup, TopicTxChunkDeletion, TopicTxCompaction,
-		TopicTxLeaseSweep, TopicTxVectorPass, TopicTxStalePass, TopicTxWorker:
+		TopicTxLeaseSweep, TopicTxVectorPass, TopicTxStalePass, TopicTxWorker, TopicTxPhaseEnd:
 		return true
 	}
 	return false
@@ -234,6 +253,10 @@ func (k TopicTxKind) IsVisibleCommit() bool {
 // this type.
 type TopicTxStats struct {
 	Kind TopicTxKind `json:"kind"`
+	// ReadOnly is true only for worker_selection_read and phase_check_read.
+	// ValueRowsRead counts every inspected entry, including exclusions, up to that
+	// owner's stored row count. LockHold and every write fact remain zero.
+	ReadOnly bool `json:"read_only,omitempty"`
 	// MergeWork identifies physical merge work, including a merge's inline
 	// publish. Only a batch with this flag may use one set UPDATE and one set
 	// DELETE on a table. Ordinary cleanup and publish leave it false. It does
@@ -243,8 +266,9 @@ type TopicTxStats struct {
 	Batch         bool `json:"batch"`
 	VisibleCommit bool `json:"visible_commit"`
 	// Began and Ended are on the store's clock, in UTC at nanosecond
-	// resolution: Began when the transaction took the write lock and Ended
-	// when it committed or rolled back (released it).
+	// resolution: Began when a write transaction took the write lock and Ended
+	// when it committed or rolled back (released it). For background checks,
+	// they measure the owner's pass without a write lock.
 	Began time.Time `json:"began"`
 	Ended time.Time `json:"ended"`
 	// SpacingEnd is the end this batch wrote into the batch-spacing record
@@ -256,7 +280,8 @@ type TopicTxStats struct {
 	// LockHold is how long the transaction held the write lock, from the
 	// begin (which takes it) to the commit or roll-back.
 	LockHold time.Duration `json:"lock_hold_ns"`
-	// Committed is false for a rolled-back transaction.
+	// Committed is false for a rolled-back transaction. Read-only owner
+	// checks also leave it false: the shared snapshot terminates by rollback.
 	Committed bool `json:"committed"`
 	// EarlyAttempt marks a batch attempt that read the batch-spacing
 	// record, found it too recent (or in the future), released the lock
@@ -266,7 +291,8 @@ type TopicTxStats struct {
 	Statements []TopicStmt `json:"statements"`
 	// VectorsRemoved is the vectors point deletes actually removed.
 	VectorsRemoved int64 `json:"vectors_removed"`
-	// ValueRowsRead is the index entries lookups charged.
+	// ValueRowsRead is the index entries lookups charged, or every raw entry
+	// inspected by a read-only owner selection/check, including exclusions.
 	ValueRowsRead int64 `json:"value_rows_read"`
 	// ChunkDeletes is the chunks a chunk-deletion transaction deleted.
 	ChunkDeletes []TopicChunkDelete `json:"chunk_deletes,omitempty"`
@@ -553,6 +579,9 @@ func (t *topicTx) execBookkeeping(ctx context.Context, what TopicBookkeeping, ki
 // but not returned). Every other kind, seeding included, runs once and
 // never waits.
 func (s *Store) runTopicTx(ctx context.Context, kind TopicTxKind, fn func(*topicTx) error) (TopicTxStats, error) {
+	if kind == TopicTxWorkerSelection || kind == TopicTxPhaseCheck {
+		return TopicTxStats{Kind: kind}, errors.New("background check requires a read-only snapshot")
+	}
 	if kind.IsBatch() {
 		return s.runSpacedBatch(ctx, kind, fn)
 	}
@@ -606,6 +635,9 @@ func (s *Store) runTopicAttempt(ctx context.Context, kind TopicTxKind, gate func
 	}
 	if err := tx.Commit(); err != nil {
 		return finish(false), false, fmt.Errorf("commit topic tx: %w", err)
+	}
+	if kind.IsVisibleCommit() {
+		s.notifyTopicWrite()
 	}
 	return finish(true), false, nil
 }

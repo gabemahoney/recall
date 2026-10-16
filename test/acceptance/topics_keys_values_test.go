@@ -744,6 +744,9 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[0], word))
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(testkit.TopicAddKeys(3)[1], word+" "+word, testkit.TopicAddValueFirst))
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[2], testkit.TopicSeparationTextFirst, testkit.TopicSeparationTextSecond))
+	// Compare message pages only after every newly added Topic value has
+	// a worker-produced current-model vector (SP-1/SP-2).
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 	// SP-2: alias adds and an alias remove change no message result either,
 	// whether the alias is a word or a message's own text.
 	keys3 := testkit.TopicAddKeys(3)
@@ -1848,7 +1851,7 @@ func TestTopicSearch_SemanticHybridLivenessAfterEachWrite(t *testing.T) {
 	for _, surface := range pgSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
-			d, bot := tsSemanticStart(t, true)
+			d, bot := tsSemanticStart(t)
 			ctx, tg := topicStepCtx(t), matrixTopicTarget(d)
 			for _, step := range []struct {
 				name      string
@@ -1865,7 +1868,7 @@ func TestTopicSearch_SemanticHybridLivenessAfterEachWrite(t *testing.T) {
 				for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 					p := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), bot)
 					want := kvHits(testkit.TopicSemanticKeyA, step.remaining...)
-					if mode == core.TopicSearchModeHybrid {
+					{
 						want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticFirst}, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyB, Value: testkit.TopicSemanticSecond})
 						if step.request.Op != testkit.TopicOpDelete {
 							want = append(want, testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth})

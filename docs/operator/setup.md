@@ -479,7 +479,7 @@ The `embedder.args` above are the ones to use for TEI's flashless GPU build
 on a 24 GB device with the chunker in `cpu` or `dedicated` mode; `shared`
 mode on a 24 GB device takes `"--max-batch-tokens", "4096"` instead (see
 [§5](#5-chunking-sidecar-chunker)); that limit is below the
-[Topic query deployment rule](#topic-query-deployment-rule). With no `embedder.args`, TEI runs
+[Topic query deployment rule](#topic-query-deployment-rule) for values and queries. With no `embedder.args`, TEI runs
 float16 at its default `--max-batch-tokens` of 16384, and the embedder died
 at model warm-up with `CUDA_ERROR_INVALID_VALUE`. With `--dtype float32` at
 16384 it ran out of memory (`CUDA_ERROR_OUT_OF_MEMORY`). `--dtype float32`
@@ -796,6 +796,13 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
    `method`, its requests in the last 60 minutes (`last_60_minutes`) and
    its busiest single minute (`busiest_minute`). Compare them with the
    [request budget](#the-request-budget).
+5. **Topic values become searchable.** With a resolved embedder, `topics.pending`
+   drains as new values are embedded. `topics.failed` counts failed values
+   separately; they retry after backoff and never count as pending. A failed
+   value with a current-model vector remains searchable. During a model
+   upgrade, watch [Topic phase progress](upgrade-and-availability.md#during-the-topic-re-embed-phase)
+   separately from pending. The sharing and
+   freshness targets are in [How Topics share the embedder](#how-topics-share-the-embedder).
 
 Without `--json` the same values are in the conversation table's `BACKFILL`,
 `FETCHED`, `STORED` and `LAG` columns, and the request counts in the
@@ -1221,6 +1228,9 @@ operation while the process is stopped.
 Topics cannot be rebuilt from any source, so a backup of the state directory
 is their only protection.
 Back up only by copying the stopped state directory, SQLite's backup API or `VACUUM INTO`; never by an SQL dump and restore.
+An SQL dump and restore can renumber the internal rows by which the vector
+index locates its data. Once clean-up has deleted chunks and left gaps,
+that breaks the restored Topic vectors.
 A message re-ingest, a connector cycle and a model upgrade preserve stored
 Topic keys and values.
 
@@ -2954,8 +2964,63 @@ fits whole.
 Semantic and hybrid Topic queries forbid truncation. A deployment that cannot
 accept the query whole refuses it with
 `text: too long for the embedding backend; shorten the query`; it never
-truncates it. Shared mode's `--max-batch-tokens 4096` does not meet this rule:
-longer queries that exceed that deployment's limit receive this refusal.
+truncates it. Value embedding also forbids truncation: a value whose embedding
+text exceeds the deployment's per-input limit enters the failed state.
+Shared mode's `--max-batch-tokens 4096` does not meet this rule: queries over
+that limit receive the refusal, and values whose embedding text exceeds 4,096
+tokens fail whole. Typical English values are unaffected.
+
+### How Topics share the embedder
+
+`recall serve` embeds new and pending Topic values in the background, never
+during the add. They become searchable by meaning without caller action.
+Values added while no serve runs, or while its embedder is down, wait as
+pending and catch up once serve and the embedder are available.
+
+New and pending values come first. Retries of failed values come last and
+only after their backoff has elapsed. Each Topic-side batch holds at most
+32 inputs. While message work waits, at most one Topic-side batch runs
+between message batches; either side runs alone when the other has no work.
+The gate record verifies that a message batch never waits behind more than
+one Topic-side batch. Embedding a Topic search's query is outside this rule.
+
+With a healthy embedder, the declared freshness targets for a new value are
+60 seconds while no message work waits throughout that window and 120 seconds
+otherwise. They apply to values of at most 1 KiB of English text, key size at
+most 768 bytes and at most 1,000 values in the freshness backlog. These are
+SRD targets, not measured results. Watch `pending` drain and check `failed` through the
+existing [admin status check](#admin-status-check).
+
+After a model upgrade completes, values that had a vector or were failed
+when the upgrade began are re-embedded with the new model in the Topic
+re-embed backlog. That backlog ranks below message work
+and ordinary Topic work, and its batches start only when neither waits.
+Backlog batches follow the Topic-side batch limit and interleaving rule
+above. A running message backfill, or steady message work, therefore lengthens
+the phase while keeping the same recorded bound on message delay.
+
+Values already failed when the upgrade starts wait for this phase and retry
+with the new model at backlog rank. Backlog values that fail during the phase
+also retry there after backoff. The phase ends automatically once every live
+backlog value has a new-model vector or is failed, and every value failed
+when the phase began has had an attempt with the new model during it. Removed
+values and deleted Topics need no attempt. Any value still failed at the end
+returns to ordinary Topic work, last, once its backoff has elapsed. New and
+pending values keep their ordinary retry handling. The
+[upgrade runbook](upgrade-and-availability.md#during-the-topic-re-embed-phase)
+describes search availability and restarts during the phase.
+
+Serve logs numeric worker events as
+`recall serve: topic embed: class=<class> count=<n>`. Classes are `success`,
+`refused_whole`, `malformed`, `unavailable`, `applied`, `discarded`,
+`selection_failed`, `write_failed`, `phase_ended`, `phase_superseded` and
+`phase_check_failed`. These lines never contain key, alias
+or value text, or backend error text.
+
+### Topic vector storage
+
+See [Topic disk footprint](#topic-disk-footprint) for steady use, churn and
+the temporary increase during a model upgrade.
 
 ### Example file
 
@@ -3036,6 +3101,24 @@ The new caps (or, after a deletion, the defaults) take effect at that start.
 A `recall topic` command reads the file afresh on each call, so it shows an
 edit, or a deletion, on its next invocation without a restart.
 
+### Topic disk footprint
+
+At the default caps, each owner uses about 98 MiB of vectors (25,000 values
+with 1,024 four-byte numbers each), up to 25 MiB of text plus the full-text
+index, and roughly 150 to 250 MiB overall; 7 owners use about 1 to 1.7 GiB.
+These figures assume at most 768 bytes of keys per Topic. Larger key sets
+add index space roughly in proportion to key size times value count, up to
+roughly 200 MB per owner at the extreme 7,935-byte key size, which requires
+very short values. After churn and once clean-up has run, vectors take at
+most about 1.5 times their size plus 4 MiB: about 150 MiB of vectors and
+about 215 MiB overall per owner at the caps, or about 1.5 GiB for 7 owners,
+plus 4 MiB per owner for each earlier model. Vector storage roughly doubles
+for a time during a model upgrade, until the background deletion pass after
+the Topic re-embed phase has run. Removing values or deleting Topics does
+not shrink the database file: freed pages go to SQLite's freelist and later
+writes reuse them, so the file stays at its high-water mark; returning that
+space to the filesystem requires VACUUM.
+
 ### How Topic writes are bounded
 
 Topic writes never hold up message search, and the bounds need no setting:
@@ -3071,11 +3154,12 @@ says, and so does a staged alias add, as
 out of every result at once, and a merge collapses duplicate values and removes
 the from-Topic at once. Abandoned staged values are never visible. A remove
 within the inline limits deletes its rows at once; rows left by larger removes,
-deletes, merges and abandoned stages are reclaimed by background clean-up in
-`recall serve`, in small spaced batches. Clean-up pauses while a
+deletes, merges and abandoned stages, and the space of replaced vectors
+(including re-embedding after key changes and upgrades), are reclaimed by
+background clean-up in `recall serve`, in small spaced batches. Clean-up pauses while a
 message upgrade runs and continues when it completes. It never changes a result
-or a usage figure. Freed pages go to SQLite's free list and later writes reuse
-them; the database file does not shrink unless it is vacuumed. A deployment that
+or a usage figure. See [Topic disk footprint](#topic-disk-footprint) for
+freelist reuse and VACUUM. A deployment that
 only runs the one-shot `recall` commands, with no `recall serve`, never reclaims
 these rows.
 
@@ -3233,7 +3317,7 @@ chunker with the caps below holds about 6 GB, and the embedder's peak
 depends on its `--max-batch-tokens` (see [Config file](#config-file)). On a
 24 GB device, `shared` mode takes `"--max-batch-tokens", "4096"` in
 `embedder.args`, with its other two arguments unchanged; this is below the
-[Topic query deployment rule](#topic-query-deployment-rule):
+[Topic query deployment rule](#topic-query-deployment-rule) for values and queries:
 
 ```yaml
 embedder:
@@ -3628,6 +3712,7 @@ file.
 | CUDA runtime | about 1 GB, only if step 3 fetched it |
 | CUDA chunker | about 0.2 GB, only if step 5 installed it |
 | Database | about 0.5 GB at 50,000 messages |
+| Topics | additional space per owner; see [Topic disk footprint](#topic-disk-footprint) |
 | Logs | at most 0.1 GB |
 
 The CUDA runtime's archives (about 1 GB) exist only during step 3, beside the
@@ -4674,7 +4759,7 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add`, `recall topic remove`, `recall topic alias-add` and `recall topic merge` run | File path; empty counts as unset | A staged Topic write that has finished its staging (an alias add has none) holds before it publishes, with its lease still renewed, until a file exists at this path, the call ends or the lease is lost, so a test can observe a written, unpublished stage. The write polls for the file every 50 ms and reads the variable at each call, in the process that runs the write. Unset, a staged write publishes at once. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
-| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics, merges and abandoned stages runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics, merges and abandoned stages, including vector chunk deletions and compaction batches, runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
 
 The fake tier is described in
 [Embedder tier selection](#embedder-tier-selection); the full rules for the

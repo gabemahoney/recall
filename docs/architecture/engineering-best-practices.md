@@ -361,9 +361,21 @@ actionable.
   sweep recover nothing. A batch or sweep that returns an error is not a
   panic: it is logged once per streak with fixed text and retried, and stops
   nothing ([topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)).
+  The Topic embed worker (`internal/worker/topic_embed.go`) also recovers
+  nothing, including in its independent phase-check goroutine and joined
+  backlog admission monitor: a panic is a process fault. Its deferred gate
+  completion still releases admission on unwinding. Returned selection or write errors are
+  logged as fixed classes and retried, as are returned phase-check errors;
+  backend errors are classified without
+  logging their text ([Topic embed worker](topics.md#the-topic-embed-worker)).
+  The Topic vector-pass worker (`internal/worker/topic_passes.go`), the Topic
+  counterpart of orphan cleanup, also recovers nothing. Returned read or
+  batch errors are retried with fixed count-only classes, once per failure
+  streak; cancellation logs no failure
+  ([Vector passes](topics.md#vector-pass-store-apis)).
   Topic model reconciliation is a synchronous startup check, before Topic
-  clean-up, its sweep or the upgrade engine starts: a returned error fails
-  startup, and a panic is not recovered. Without a resolved embedder it reads
+  clean-up, its sweep, vector passes, embedding or the upgrade engine starts:
+  a returned error fails startup, and a panic is not recovered. Without a resolved embedder it reads
   and writes nothing
   ([topics.md, The current Topic model](topics.md#the-current-topic-model)).
   The one overlap is the ingest availability gate: every ingest
@@ -834,9 +846,9 @@ figure.
 
 ### The read bounds
 
-- **No Topic transaction scans a whole Topic or a whole owner.** Beyond
-  single-record reads, a Topic transaction or read snapshot reads at most
-  `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
+- **No Topic write transaction scans a whole Topic or a whole owner.** Beyond
+  single-record reads, a Topic write transaction or ordinary read snapshot
+  reads at most `TopicValueReadBound` (1,000) value rows. A read that would pass the bound
   stops and returns `ErrTopicReadBound`; the operation rolls back and signals
   that staging is required (a delete, which never stages, leaves its rows to
   clean-up instead). A merge uses the shared staged flow on either its source
@@ -850,6 +862,9 @@ figure.
   only its top `max_total` + 1
   ([topics.md §21](topics.md#21-lexical-matching-and-scoring),
   [§25](topics.md#25-internal-semantic-and-hybrid-search)).
+  Indexed owner-scoped background read-only checks have the narrow exception
+  [below](#the-row-budget), with its exact scope in
+  [topics.md §14](topics.md#owner-scoped-background-read-only-checks).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -874,9 +889,13 @@ figure.
   row, key document and key version has one writer, the staged add's, the staged
   alias add's (its publish calls the helpers), merge's and lease abandonment's included.
 - **Owner scoping is part of each statement,** never a filter applied after
-  the read. The exceptions are admin's cross-owner reads: the owners read,
-  and the status totals, which name no owner
-  ([topics.md §18](topics.md#18-status-figures)).
+  the read. Admin's owners read and status totals name no owner
+  ([topics.md §18](topics.md#18-status-figures)). Background selection and
+  phase checking compose owner-qualified streams in one snapshot; they do
+  not scan unqualified cross-owner value rows. Vector-pass batches instead
+  use their sanctioned, bounded cross-owner primary-key ranges under the
+  write lock; they keep the ordinary read bound
+  ([topics.md](topics.md#vector-pass-store-apis)).
 - **Topic reads page by keyset, never offset,** over an index the schema
   already holds, and a Topic cursor is bound to the caller it was issued to
   and holds only that caller's own data. Flag a Topic page read that uses
@@ -905,6 +924,15 @@ figure.
 - **The wrapper's refusal is a backstop.** A statement that passes the budget
   fails with `ErrTopicRowBudget` and rolls back; code should size its batches
   so it never fires.
+- **Background read-only checks share one narrow exception.** It covers
+  indexed ordinary-work and backlog selection and the phase-end check only.
+  Review the owner-qualified single-pass traversal and its numeric read-only record
+  against [topics.md §14](topics.md#owner-scoped-background-read-only-checks).
+  It relaxes no write limit or user-facing read bound and permits no
+  unqualified cross-owner value scan. Each owner reads at most its stored
+  rows, including exclusions, with bounded retained memory and no write lock
+  or owner lease. `runTopicTx` rejects both read-only kinds;
+  every write-record checker remains strict.
 - **Every Topic test proves the budget from the transaction record.** The
   record (`TopicTxStats`) lists each statement with its table class and rows,
   and the per-test hook in `testkit/topic_txlog.go` fails the test on a
@@ -935,6 +963,21 @@ figure.
   nor a visible commit. A model switch records one UPDATE of the singleton;
   a successful reconciliation that changes nothing emits no record. The
   record rules are in [topics.md §13](topics.md#13-the-row-budget).
+- **Embedding outcomes use the spaced `worker_write` batch kind.** One mixed
+  batch applies successes, refusals and charged failures with one set UPDATE
+  of value rows. Its vector replacements keep the row budget and vector cap;
+  read-only selection consumes no spacing. The conditional-write and retry
+  rules are in [topics.md](topics.md#background-embedding-store-apis).
+- **Phase end uses the spaced `phase_end` batch kind.** After the independent
+  read-only check, it changes only the embedding singleton's phase under a
+  phase-number guard, plus normal spacing bookkeeping. It is not a visible
+  commit, takes no owner lease and writes no value or vector row. Its write
+  gains no read-bound exemption
+  ([topics.md](topics.md#the-topic-re-embed-phase)).
+- **Vector-pass batches use the normal spacing and write limits.** Active
+  partial and final empty batches commit spacing; inactive guards roll back
+  without changing its durable end. Their phase, record-clear and completion
+  rules are in [topics.md](topics.md#vector-pass-store-apis).
 - **A merge completes earlier moves with the spaced `merge_completion`
   kind.** It finishes moves on both Topics before the visible commit so reads
   follow at most one redirect. Move batches preserve in-flight marks and
@@ -964,8 +1007,16 @@ contents [§13](topics.md#13-the-row-budget).
 - **Every Topic write of an owner waits for that owner's lease through
   `Store.RetryTopicWrite`,** never a loop of its own, and never while holding
   a transaction. Physical merge completion has the exception described above.
-  Reads never wait and no write waits for another owner's
-  lease. Flag a write that does not check the lease in its own transaction.
+  Reads never wait. A mixed embedding-outcome batch checks every affected
+  owner's lease and waits only for those owners, with no transaction held.
+  It only reads leases inside the mixed transaction: expiry rolls back the
+  whole attempt, then a separate spaced one-owner cleanup re-reads the lease
+  before abandoning it. Retry the whole batch with every outcome guard and
+  affected lease rechecked. Flag cleanup inside the mixed transaction: several
+  expired staged adds could exceed the two-Topic/key-set bound. The canonical
+  flow is in [topics.md](topics.md#background-embedding-store-apis).
+  A write affecting only other owners never waits for this lease. Flag a
+  write that does not check each affected owner's lease in its own transaction.
 - **A staged add reserves no cap usage.** The lease serialises the owner's
   writes, and publish applies recorded deltas without reading a value. Flag a
   staged step that decides a refusal after the checks, or one that reads a
@@ -1010,9 +1061,17 @@ Vector rows are deleted by primary key only: one prepared point delete per
 derived key (`DELETE FROM topic_vectors WHERE vector_key = ?`). Flag any
 vector delete by a key set (`IN (...)`) or a partition filter, because vec0
 v0.1.6 answers those with a scan of the whole table whatever the set's size.
-The point delete carries no owner predicate; owner scoping comes from
-deriving the keys only from owner-scoped value reads, so do not flag its
-absence.
+The point delete carries no owner predicate; its keys come from owner-scoped
+value reads, the vector passes' sanctioned bounded cross-owner primary-key
+ranges or compaction's checked slot mappings, so do not flag its absence.
+
+Embedding replacement uses the same prepared point delete, even for a vector
+not recorded on its value row, followed by an insert under that derived key.
+Both vector operations and the value row's model/key-version update commit
+atomically in one spaced worker batch, within the row budget and vector cap.
+Failure outcomes never change vectors. Review the three stale-outcome guards
+against [topics.md](topics.md#background-embedding-store-apis).
+
 Row deletion has one function (`deleteTopicValueRows`,
 `internal/store/topic_purge.go`): one set statement per table per batch for the
 value rows and the value-index rows, and the point deletes for the vectors.
@@ -1033,11 +1092,34 @@ in the deleting transaction's snapshot, before it deletes, and deletes none of
 the rows when the count passes
 either inline limit. A clean-up purge batch counts the same way and sizes its
 values so the row budget and `TopicVectorCap` both hold. Both limits are
-ceilings: a batch may take fewer rows or vectors, never more. Flag a deletion
-that counts only the vectors it finds, and one that deletes part of the rows. The design is
+ceilings: a batch may take fewer rows or vectors, never more. For value-row
+purges, flag a deletion that counts only the vectors it finds, or deletes
+part of the admitted rows. The design is
 [topics.md §19](topics.md#19-remove-delete-and-deferred-physical-work).
+Vector-only passes preserve value rows and count actual existing vectors
+against the same cap. The approved partial-row obsolete-vector exception
+allows a deletion batch to stop within one value's derived keys, with progress
+at the last completed row and any obsolete record cleared atomically with
+its key's deletion. Review its exact scope and rationale in
+[topics.md](topics.md#vector-pass-store-apis); it adds no model-list bound and
+relaxes no numeric limit or statement rule.
 A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
 catches a form that loses its index or point plan.
+
+### vec0 vector space
+
+vec0 v0.1.6 frees no chunk and reuses invalid slots only in a partition's
+newest chunk. Topic clean-up deletes all-invalid older chunks and compacts
+sparse partitions. The only direct shadow-table writes outside vec0's own
+statements are a chunk deletion's two row deletes by chunk id; those two rows
+count toward the row budget. Every moved vector uses vec0's point delete
+and insert with exact bytes, and each compaction batch moves at most 64
+vectors under its independent ceiling, retaining the ordinary vector cap.
+Never delete a partition's newest chunk or write the message `embeddings`
+table's shadow tables. Before changing sqlite-vec, rework the vector-space
+code and pass the v0.1.6 layout pins in `internal/store/vec_test.go` on the
+shipped WASM runtime; failures name the dependency and required rework.
+The design and backup invariants are in [topics.md, Vector space](topics.md#vector-space).
 
 ---
 

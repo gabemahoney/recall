@@ -22,14 +22,20 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
+	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 
 	"github.com/gabemahoney/recall/internal/coretype"
 )
@@ -1043,4 +1049,424 @@ func TestWriteUpgradeEmbeddings_WritesOnlyEntriesStillHoldingTheirText(t *testin
 			t.Errorf("vec0 rows = %d after the refusal; want %d (nothing written)", after, before)
 		}
 	})
+}
+
+// Topic vector-space layout pins. These use raw SQL, independently of the
+// reclamation primitives, on the same pinned WASM runtime Store.Open uses.
+const topicSpaceDependencyVec = "sqlite-vec v0.1.6 / SR-8.4: rework Topic vector-space reclamation and backup advice before changing this layout"
+const topicSpaceOwnerVec = "vec-layout-owner"
+
+func execTopicSpaceVec(t *testing.T, db *sql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), query, args...); err != nil {
+		t.Fatalf("%s: %s: %v", topicSpaceDependencyVec, query, err)
+	}
+}
+
+func insertTopicSpaceVec(t *testing.T, db *sql.DB, first, count int) {
+	t.Helper()
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO topic_vectors(vector_key, owner, model_id, embedding) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatalf("%s: %v", topicSpaceDependencyVec, err)
+	}
+	defer stmt.Close()
+	for n := first; n < first+count; n++ {
+		blob, err := sqlitevec.SerializeFloat32(mkVec(0, float32(n)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stmt.Exec(topicVectorKey(int64(n), testModelVec), topicSpaceOwnerVec, testModelVec, blob); err != nil {
+			t.Fatalf("%s: insert %d: %v", topicSpaceDependencyVec, n, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("%s: %v", topicSpaceDependencyVec, err)
+	}
+}
+
+func pairingTopicSpaceVec(t *testing.T, db *sql.DB) {
+	t.Helper()
+	rows, err := db.Query(`SELECT c.chunk_id, v._rowid_, v.rowid FROM topic_vectors_chunks c
+ LEFT JOIN topic_vectors_vector_chunks00 v ON v.rowid = c.chunk_id ORDER BY c.chunk_id`)
+	if err != nil {
+		t.Fatalf("%s: %v", topicSpaceDependencyVec, err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var chunk int64
+		var real, declared sql.NullInt64
+		if err := rows.Scan(&chunk, &real, &declared); err != nil {
+			t.Fatal(err)
+		}
+		if !real.Valid || !declared.Valid || chunk != real.Int64 || chunk != declared.Int64 {
+			t.Fatalf("%s: chunk_id=%d real _rowid_=%v declared rowid=%v; blob API pairing broken after chunk-id gaps", topicSpaceDependencyVec, chunk, real, declared)
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if count == 0 {
+		t.Fatalf("%s: vacuous pairing check", topicSpaceDependencyVec)
+	}
+}
+
+func knnTopicSpaceVec(t *testing.T, db *sql.DB, inSet bool) []string {
+	t.Helper()
+	blob, err := sqlitevec.SerializeFloat32(mkVec(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := `SELECT vector_key, distance FROM topic_vectors WHERE embedding MATCH ? AND k = ? AND owner = ? AND model_id = ?`
+	args := []any{blob, TopicCompactionBatchLimit, topicSpaceOwnerVec, testModelVec}
+	if inSet {
+		query += ` AND vector_key IN (?, ?)`
+		args = append(args, topicVectorKey(TopicChunkSlots+1, testModelVec), topicVectorKey(TopicChunkSlots+2, testModelVec))
+	}
+	query += ` ORDER BY distance`
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		t.Fatalf("%s: KNN: %v", topicSpaceDependencyVec, err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var key string
+		var distance float64
+		if err := rows.Scan(&key, &distance); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%s:%g", key, distance))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("%s: KNN: %v", topicSpaceDependencyVec, err)
+	}
+	if len(got) == 0 {
+		t.Fatalf("%s: vacuous KNN check", topicSpaceDependencyVec)
+	}
+	return got
+}
+
+// First leave a gap by deleting an empty older chunk. A backup must preserve
+// the real blob row ids, not merely its declared rowid column. Each copy must
+// also answer both KNN forms unchanged and allocate a later chunk correctly.
+func TestTopicVectorSpaceLayout_CopiesKeepPairingAfterGaps(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{"vacuum_into", "backup_api", "vacuum_in_place"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			s, _ := openVecStore(t)
+			insertTopicSpaceVec(t, s.DB(), 1, 2*TopicChunkSlots)
+			for n := 1; n <= TopicChunkSlots; n++ {
+				execTopicSpaceVec(t, s.DB(), `DELETE FROM topic_vectors WHERE vector_key = ?`, topicVectorKey(int64(n), testModelVec))
+			}
+			// No production reclamation helper participates in this layout pin.
+			var older int64
+			if err := s.DB().QueryRow(`SELECT min(chunk_id) FROM topic_vectors_chunks`).Scan(&older); err != nil {
+				t.Fatal(err)
+			}
+			execTopicSpaceVec(t, s.DB(), `DELETE FROM topic_vectors_chunks WHERE chunk_id = ?`, older)
+			execTopicSpaceVec(t, s.DB(), `DELETE FROM topic_vectors_vector_chunks00 WHERE _rowid_ = ?`, older)
+			pairingTopicSpaceVec(t, s.DB())
+			before := [][]string{knnTopicSpaceVec(t, s.DB(), false), knnTopicSpaceVec(t, s.DB(), true)}
+			target := s.DB()
+			if method == "vacuum_in_place" {
+				execTopicSpaceVec(t, target, `VACUUM`)
+			} else {
+				path := filepath.Join(t.TempDir(), "copy.db")
+				if method == "vacuum_into" {
+					execTopicSpaceVec(t, target, `VACUUM INTO ?`, path)
+				} else {
+					conn, err := target.Conn(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = conn.Raw(func(c any) error { return c.(sqlite3driver.Conn).Raw().Backup("main", path) })
+					conn.Close()
+					if err != nil {
+						t.Fatalf("%s: driver backup: %v", topicSpaceDependencyVec, err)
+					}
+				}
+				db, err := sql.Open(DriverName, "file:"+path+"?_pragma=busy_timeout(5000)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				target = db
+			}
+			pairingTopicSpaceVec(t, target)
+			after := [][]string{knnTopicSpaceVec(t, target, false), knnTopicSpaceVec(t, target, true)}
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("%s: copy changed KNN results/distances", topicSpaceDependencyVec)
+			}
+			var highest int64
+			if err := target.QueryRow(`SELECT max(chunk_id) FROM topic_vectors_chunks`).Scan(&highest); err != nil {
+				t.Fatal(err)
+			}
+			insertTopicSpaceVec(t, target, 2*TopicChunkSlots+1, 1)
+			pairingTopicSpaceVec(t, target)
+			var next int64
+			if err := target.QueryRow(`SELECT max(chunk_id) FROM topic_vectors_chunks`).Scan(&next); err != nil {
+				t.Fatal(err)
+			}
+			if next <= highest {
+				t.Fatalf("%s: full newest chunk did not allocate a growing chunk id", topicSpaceDependencyVec)
+			}
+			var got []byte
+			if err := target.QueryRow(`SELECT embedding FROM topic_vectors WHERE vector_key = ?`, topicVectorKey(2*TopicChunkSlots+1, testModelVec)).Scan(&got); err != nil {
+				t.Fatalf("%s: new chunk point read: %v", topicSpaceDependencyVec, err)
+			}
+			want, _ := sqlitevec.SerializeFloat32(mkVec(0, 2*TopicChunkSlots+1))
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: new chunk vector changed", topicSpaceDependencyVec)
+			}
+		})
+	}
+}
+
+// snapshotTopicSpaceVec retains every SQL storage class and every blob byte.
+func snapshotTopicSpaceVec(t *testing.T, db *sql.DB, query string, args ...any) [][]any {
+	t.Helper()
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		t.Fatalf("%s: snapshot %s: %v", topicSpaceDependencyVec, query, err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [][]any
+	for rows.Next() {
+		values := make([]any, len(columns))
+		ptrs := make([]any, len(columns))
+		for i := range values {
+			ptrs[i] = &values[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range values {
+			if blob, ok := v.([]byte); ok {
+				values[i] = slices.Clone(blob)
+			}
+		}
+		out = append(out, values)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestTopicVectorSpaceLayout_DeleteAndInsertRoles(t *testing.T) {
+	t.Parallel()
+	s, _ := openVecStore(t)
+	db := s.DB()
+	expectedColumns := map[string][]string{
+		"topic_vectors_info":            {"key", "value"},
+		"topic_vectors_chunks":          {"chunk_id", "size", "sequence_id", "partition00", "partition01", "validity", "rowids"},
+		"topic_vectors_rowids":          {"rowid", "id", "chunk_id", "chunk_offset"},
+		"topic_vectors_vector_chunks00": {"rowid", "vectors"},
+	}
+	tables := snapshotTopicSpaceVec(t, db, `SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'topic_vectors_*' ORDER BY name`)
+	if len(tables) != len(expectedColumns) {
+		t.Fatalf("%s: shadow tables=%v", topicSpaceDependencyVec, tables)
+	}
+	for name, want := range expectedColumns {
+		columns := snapshotTopicSpaceVec(t, db, `SELECT name FROM pragma_table_info(?) ORDER BY cid`, name)
+		var got []string
+		for _, col := range columns {
+			got = append(got, col[0].(string))
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: %s columns=%v want=%v", topicSpaceDependencyVec, name, got, want)
+		}
+	}
+
+	// The blob primary key deliberately does not alias the real row id;
+	// chunk and row-id allocators are INTEGER AUTOINCREMENT keys.
+	for _, tc := range []struct {
+		table, column, kind string
+		pk                  int64
+	}{
+		{"topic_vectors_chunks", "chunk_id", "INTEGER", 1},
+		{"topic_vectors_rowids", "rowid", "INTEGER", 1},
+		{"topic_vectors_rowids", "id", "TEXT", 0},
+		{"topic_vectors_vector_chunks00", "rowid", "", 1},
+		{"topic_vectors_vector_chunks00", "vectors", "BLOB", 0},
+	} {
+		var kind string
+		var pk int64
+		if err := db.QueryRow(`SELECT type,pk FROM pragma_table_info(?) WHERE name=?`, tc.table, tc.column).Scan(&kind, &pk); err != nil {
+			t.Fatalf("%s: %v", topicSpaceDependencyVec, err)
+		}
+		if kind != tc.kind || pk != tc.pk {
+			t.Fatalf("%s: %s.%s type/primary role=(%s,%d), want (%s,%d)", topicSpaceDependencyVec, tc.table, tc.column, kind, pk, tc.kind, tc.pk)
+		}
+	}
+	for _, table := range []string{"topic_vectors_chunks", "topic_vectors_rowids"} {
+		var ddl string
+		if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE name=?`, table).Scan(&ddl); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.ToUpper(ddl), "AUTOINCREMENT") {
+			t.Fatalf("%s: %s lost monotonic allocation", topicSpaceDependencyVec, table)
+		}
+	}
+	insertTopicSpaceVec(t, db, 1, 2*TopicChunkSlots+1)
+	// Another owner/model each get their own chunk, never this owner's newest.
+	blob, _ := sqlitevec.SerializeFloat32(mkVec(0, -1))
+	for _, partition := range [][2]string{{topicSpaceOwnerVec + "-other", testModelVec}, {topicSpaceOwnerVec, testModelVecAlt}} {
+		execTopicSpaceVec(t, db, `INSERT INTO topic_vectors(vector_key, owner, model_id, embedding) VALUES (?, ?, ?, ?)`, partition[0]+partition[1], partition[0], partition[1], blob)
+	}
+	pairingTopicSpaceVec(t, db)
+	chunksBefore := snapshotTopicSpaceVec(t, db, `SELECT * FROM topic_vectors_chunks ORDER BY chunk_id`)
+	blobsBefore := snapshotTopicSpaceVec(t, db, `SELECT _rowid_, rowid, vectors FROM topic_vectors_vector_chunks00 ORDER BY _rowid_`)
+	infoBefore := snapshotTopicSpaceVec(t, db, `SELECT * FROM topic_vectors_info ORDER BY key`)
+	seqBefore := snapshotTopicSpaceVec(t, db, `SELECT * FROM sqlite_sequence ORDER BY name`)
+	var row, chunk, offset int64
+	key := topicVectorKey(1, testModelVec)
+	if err := db.QueryRow(`SELECT rowid, chunk_id, chunk_offset FROM topic_vectors_rowids WHERE id=?`, key).Scan(&row, &chunk, &offset); err != nil {
+		t.Fatal(err)
+	}
+	mappingsBefore := snapshotTopicSpaceVec(t, db, `SELECT * FROM topic_vectors_rowids WHERE rowid<>? ORDER BY rowid`, row)
+	execTopicSpaceVec(t, db, `DELETE FROM topic_vectors WHERE vector_key=?`, key)
+	chunksAfter := snapshotTopicSpaceVec(t, db, `SELECT * FROM topic_vectors_chunks ORDER BY chunk_id`)
+	expected := chunksBefore
+	valid := slices.Clone(expected[0][5].([]byte))
+	valid[offset/8] &^= 1 << uint(offset%8)
+	expected[0][5] = valid
+	if !reflect.DeepEqual(chunksAfter, expected) {
+		t.Fatalf("%s: point deletion changed more than its single validity bit", topicSpaceDependencyVec)
+	}
+	if !reflect.DeepEqual(blobsBefore, snapshotTopicSpaceVec(t, db, `SELECT _rowid_, rowid, vectors FROM topic_vectors_vector_chunks00 ORDER BY _rowid_`)) ||
+		!reflect.DeepEqual(infoBefore, snapshotTopicSpaceVec(t, db, `SELECT * FROM topic_vectors_info ORDER BY key`)) ||
+		!reflect.DeepEqual(seqBefore, snapshotTopicSpaceVec(t, db, `SELECT * FROM sqlite_sequence ORDER BY name`)) {
+		t.Fatalf("%s: point deletion changed vector bytes, info or sequence", topicSpaceDependencyVec)
+	}
+	if got := snapshotTopicSpaceVec(t, db, `SELECT rowid FROM topic_vectors_rowids WHERE rowid=?`, row); len(got) != 0 {
+		t.Fatalf("%s: deleted row-id mapping remains", topicSpaceDependencyVec)
+	}
+	if !reflect.DeepEqual(mappingsBefore, snapshotTopicSpaceVec(t, db, `SELECT * FROM topic_vectors_rowids ORDER BY rowid`)) {
+		t.Fatalf("%s: point delete changed unrelated row-id mappings", topicSpaceDependencyVec)
+	}
+	// The old invalid slot stays unused while the newest's first free slot wins.
+	insertTopicSpaceVec(t, db, 2*TopicChunkSlots+2, 1)
+	var placed, slot int64
+	if err := db.QueryRow(`SELECT chunk_id, chunk_offset FROM topic_vectors_rowids WHERE id=?`, topicVectorKey(2*TopicChunkSlots+2, testModelVec)).Scan(&placed, &slot); err != nil {
+		t.Fatal(err)
+	}
+	if placed == chunk || slot != 1 {
+		t.Fatalf("%s: insert reused older chunk or skipped newest first free slot: chunk=%d slot=%d", topicSpaceDependencyVec, placed, slot)
+	}
+	execTopicSpaceVec(t, db, `DELETE FROM topic_vectors WHERE vector_key=?`, topicVectorKey(2*TopicChunkSlots+1, testModelVec))
+	insertTopicSpaceVec(t, db, 2*TopicChunkSlots+3, 1)
+	if err := db.QueryRow(`SELECT chunk_id, chunk_offset FROM topic_vectors_rowids WHERE id=?`, topicVectorKey(2*TopicChunkSlots+3, testModelVec)).Scan(&placed, &slot); err != nil {
+		t.Fatal(err)
+	}
+	if placed != chunksBefore[2][0].(int64) || slot != 0 {
+		t.Fatalf("%s: newest deleted first slot not reused", topicSpaceDependencyVec)
+	}
+	// Each chunk's slot encoding independently mirrors its live row-id mappings.
+	mappings := snapshotTopicSpaceVec(t, db, `SELECT rowid, chunk_id, chunk_offset FROM topic_vectors_rowids ORDER BY rowid`)
+	validSlots := 0
+	for _, c := range snapshotTopicSpaceVec(t, db, `SELECT chunk_id, size, partition00, partition01, validity, rowids FROM topic_vectors_chunks ORDER BY chunk_id`) {
+		if c[1] != int64(TopicChunkSlots) || len(c[4].([]byte)) != TopicChunkSlots/8 || len(c[5].([]byte)) != TopicChunkSlots*8 {
+			t.Fatalf("%s: chunk sizes changed", topicSpaceDependencyVec)
+		}
+		for slot := 0; slot < TopicChunkSlots; slot++ {
+			if c[4].([]byte)[slot/8]&(1<<uint(slot%8)) == 0 {
+				continue
+			}
+			validSlots++
+			id := int64(binary.LittleEndian.Uint64(c[5].([]byte)[slot*8 : (slot+1)*8]))
+			if !slices.ContainsFunc(mappings, func(m []any) bool { return m[0] == id && m[1] == c[0] && m[2] == int64(slot) }) {
+				t.Fatalf("%s: valid slot missing matching row-id record", topicSpaceDependencyVec)
+			}
+		}
+	}
+	if validSlots != len(mappings) {
+		t.Fatalf("%s: valid slots=%d row-id rows=%d", topicSpaceDependencyVec, validSlots, len(mappings))
+	}
+	for _, row := range snapshotTopicSpaceVec(t, db, `SELECT length(vectors) FROM topic_vectors_vector_chunks00`) {
+		if row[0] != int64(TopicChunkSlots*EmbeddingDim*4) {
+			t.Fatalf("%s: vector chunk byte length=%v", topicSpaceDependencyVec, row[0])
+		}
+	}
+}
+
+func TestTopicVectorSpaceLayout_EmptyOlderDeletionIsIsolated(t *testing.T) {
+	t.Parallel()
+	s, _ := openVecStore(t)
+	db := s.DB()
+	insertTopicSpaceVec(t, db, 1, 2*TopicChunkSlots)
+	for n := 1; n <= TopicChunkSlots; n++ {
+		execTopicSpaceVec(t, db, `DELETE FROM topic_vectors WHERE vector_key=?`, topicVectorKey(int64(n), testModelVec))
+	}
+	before := [][]string{knnTopicSpaceVec(t, db, false), knnTopicSpaceVec(t, db, true)}
+	var older int64
+	if err := db.QueryRow(`SELECT min(chunk_id) FROM topic_vectors_chunks`).Scan(&older); err != nil {
+		t.Fatal(err)
+	}
+	pointKey := topicVectorKey(TopicChunkSlots+1, testModelVec)
+	pointBefore := snapshotTopicSpaceVec(t, db, `SELECT embedding FROM topic_vectors WHERE vector_key=?`, pointKey)
+	queries := []string{`SELECT * FROM topic_vectors_info ORDER BY key`, `SELECT * FROM topic_vectors_rowids ORDER BY rowid`, `SELECT * FROM sqlite_sequence ORDER BY name`, `SELECT * FROM topic_vectors_chunks WHERE chunk_id>? ORDER BY chunk_id`, `SELECT _rowid_,rowid,vectors FROM topic_vectors_vector_chunks00 WHERE _rowid_>? ORDER BY _rowid_`, `SELECT vector_key, owner, model_id, embedding FROM topic_vectors ORDER BY vector_key`}
+	var snapshots [][][]any
+	for _, query := range queries {
+		var args []any
+		if strings.Contains(query, "?") {
+			args = []any{older}
+		}
+		snapshots = append(snapshots, snapshotTopicSpaceVec(t, db, query, args...))
+	}
+	execTopicSpaceVec(t, db, `DELETE FROM topic_vectors_chunks WHERE chunk_id=?`, older)
+	execTopicSpaceVec(t, db, `DELETE FROM topic_vectors_vector_chunks00 WHERE _rowid_=?`, older)
+	for i, query := range queries {
+		var args []any
+		if strings.Contains(query, "?") {
+			args = []any{older}
+		}
+		if !reflect.DeepEqual(snapshots[i], snapshotTopicSpaceVec(t, db, query, args...)) {
+			t.Fatalf("%s: older-chunk delete changed %s", topicSpaceDependencyVec, query)
+		}
+	}
+	if !reflect.DeepEqual(before, [][]string{knnTopicSpaceVec(t, db, false), knnTopicSpaceVec(t, db, true)}) {
+		t.Fatalf("%s: older-chunk deletion changed KNN", topicSpaceDependencyVec)
+	}
+	if !reflect.DeepEqual(pointBefore, snapshotTopicSpaceVec(t, db, `SELECT embedding FROM topic_vectors WHERE vector_key=?`, pointKey)) {
+		t.Fatalf("%s: older deletion changed key point read", topicSpaceDependencyVec)
+	}
+	pairingTopicSpaceVec(t, db)
+	insertTopicSpaceVec(t, db, 2*TopicChunkSlots+1, TopicChunkSlots+1)
+	pairingTopicSpaceVec(t, db)
+	blob, _ := sqlitevec.SerializeFloat32(mkVec(0, -1))
+	execTopicSpaceVec(t, db, `INSERT INTO topic_vectors(vector_key,owner,model_id,embedding) VALUES(?,?,?,?)`, topicSpaceOwnerVec+"-later", topicSpaceOwnerVec+"-other", testModelVec, blob)
+	pairingTopicSpaceVec(t, db)
+}
+
+// Deleting the table-highest pair makes AUTOINCREMENT and max+1 diverge.
+// Reclamation must therefore always retain each partition's newest chunk.
+func TestTopicVectorSpaceLayout_DeletingHighestBreaksNextBlobOpen(t *testing.T) {
+	t.Parallel()
+	s, _ := openVecStore(t)
+	db := s.DB()
+	insertTopicSpaceVec(t, db, 1, TopicChunkSlots+1)
+	var highest int64
+	if err := db.QueryRow(`SELECT max(chunk_id) FROM topic_vectors_chunks`).Scan(&highest); err != nil {
+		t.Fatal(err)
+	}
+	execTopicSpaceVec(t, db, `DELETE FROM topic_vectors_chunks WHERE chunk_id=?`, highest)
+	execTopicSpaceVec(t, db, `DELETE FROM topic_vectors_vector_chunks00 WHERE _rowid_=?`, highest)
+	blob, _ := sqlitevec.SerializeFloat32(mkVec(0, -1))
+	_, err := db.Exec(`INSERT INTO topic_vectors(vector_key,owner,model_id,embedding) VALUES(?,?,?,?)`, topicSpaceOwnerVec+"-failure", topicSpaceOwnerVec+"-new", testModelVec, blob)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "blob") {
+		t.Fatalf("%s: deleting highest must fail next vector blob open, got %v", topicSpaceDependencyVec, err)
+	}
 }

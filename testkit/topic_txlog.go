@@ -53,6 +53,8 @@ const (
 	TopicRuleLockHold        = "write-lock hold"
 	TopicRuleBatchSpacing    = "batch spacing"
 	TopicRuleTopicRecords    = "topic records per transaction"
+	TopicRuleReadBound       = "value read bound"
+	TopicRuleReadOnly        = "read-only worker selection"
 )
 
 // TopicRecordDeleteLimit is the most Topic records one transaction may
@@ -252,15 +254,20 @@ func CheckTopicTxVectorCap(rec store.TopicTxStats) error {
 	return nil
 }
 
-// CheckTopicTxInlineLimit fails a committed visible commit or compaction
-// batch whose deletes removed more than store.TopicInlineVectorLimit vectors.
+// CheckTopicTxInlineLimit checks visible commits against
+// store.TopicInlineVectorLimit and compaction batches against their independent
+// store.TopicCompactionBatchLimit.
 func CheckTopicTxInlineLimit(rec store.TopicTxStats) error {
 	if !rec.Committed || !(rec.VisibleCommit || rec.Kind == store.TopicTxCompaction) {
 		return nil
 	}
-	if rec.VectorsRemoved > store.TopicInlineVectorLimit {
+	limit := int64(store.TopicInlineVectorLimit)
+	if rec.Kind == store.TopicTxCompaction {
+		limit = store.TopicCompactionBatchLimit
+	}
+	if rec.VectorsRemoved > limit {
 		return violate(TopicRuleInlineLimit, "%d vectors removed in a %s, limit %d",
-			rec.VectorsRemoved, rec.Kind, store.TopicInlineVectorLimit)
+			rec.VectorsRemoved, rec.Kind, limit)
 	}
 	return nil
 }
@@ -311,10 +318,9 @@ func CheckTopicTxCompaction(rec store.TopicTxStats) error {
 		}
 		return nil
 	}
-	threshold := store.TopicCompactionFactor*float64(c.PartitionValidVectors) + store.TopicCompactionAllowance
-	if float64(c.PartitionSlots) <= threshold {
-		return violate(TopicRuleCompaction, "partition of %d slots and %d valid vectors is not over the threshold %.1f",
-			c.PartitionSlots, c.PartitionValidVectors, threshold)
+	if !store.TopicPartitionOverCompactionThreshold(c.PartitionSlots, c.PartitionValidVectors) {
+		return violate(TopicRuleCompaction, "partition of %d slots and %d valid vectors is not over the compaction threshold",
+			c.PartitionSlots, c.PartitionValidVectors)
 	}
 	return nil
 }
@@ -366,6 +372,7 @@ func CheckTopicTxHold(rec store.TopicTxStats) error {
 
 // topicTxLimitChecks is the set the per-test hook applies.
 var topicTxLimitChecks = []func(store.TopicTxStats) error{
+	CheckTopicTxReadBound,
 	CheckTopicTxRowBudget,
 	CheckTopicTxOneSetStatement,
 	CheckTopicTxPointDelete,
@@ -374,6 +381,27 @@ var topicTxLimitChecks = []func(store.TopicTxStats) error{
 	CheckTopicTxChunkRules,
 	CheckTopicTxCompaction,
 	CheckTopicTxTopicRecords,
+}
+
+// CheckTopicTxReadBound permits the approved owner-scoped background read
+// exception only for its dedicated kind with every write fact absent. The
+// caller must separately compare its count with that owner's stored rows.
+func CheckTopicTxReadBound(rec store.TopicTxStats) error {
+	selection := rec.Kind == store.TopicTxWorkerSelection || rec.Kind == store.TopicTxPhaseCheck
+	if selection || rec.ReadOnly {
+		if !selection || !rec.ReadOnly || rec.LockHold != 0 || rec.Batch || rec.VisibleCommit ||
+			rec.Committed || rec.EarlyAttempt || rec.MergeWork || !rec.SpacingEnd.IsZero() ||
+			len(rec.Statements) != 0 || rec.VectorsRemoved != 0 || len(rec.ChunkDeletes) != 0 || rec.Compaction != nil {
+			return violate(TopicRuleReadOnly, "selection=%t read_only=%t statements=%d lock_ns=%d batch=%t committed=%t",
+				selection, rec.ReadOnly, len(rec.Statements), rec.LockHold, rec.Batch, rec.Committed)
+		}
+	} else if rec.ValueRowsRead > store.TopicValueReadBound {
+		return violate(TopicRuleReadBound, "%d entries, limit %d", rec.ValueRowsRead, store.TopicValueReadBound)
+	}
+	if rec.ValueRowsRead < 0 {
+		return violate(TopicRuleReadBound, "%d entries", rec.ValueRowsRead)
+	}
+	return nil
 }
 
 func checkEach(recs []store.TopicTxStats, checks []func(store.TopicTxStats) error) error {

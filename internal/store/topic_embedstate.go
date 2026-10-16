@@ -8,6 +8,19 @@ package store
 // and writes no value row: the re-embed backlog is derived from phase numbers.
 // Switching models discards pass progress and sets the note exactly when the
 // incoming model was listed. Starting the re-embed phase preserves those facts.
+// Ending it uses a spaced background batch guarded by the checked phase number,
+// changing only phase. The end condition only moves toward true within a phase:
+// new values are not members, failed attempts cannot go backwards, and removing
+// values removes blockers. Thus its read check precedes the write transaction.
+// Pass progress is the last completed value number, or NULL to start at the
+// first row. Deletion can commit part of the next row without advancing it;
+// retries revisit that unfinished row before later rows, with obsolete-vector
+// record clears atomic with their deletes. Only pass batches advance progress
+// (test seeding aside). Numbers are never reused; a later row cannot carry an
+// old listed/noted vector, so increasing number order covers every required
+// row, live or not. Setting or
+// clearing the note, or adding a listed model, discards both positions through
+// discardPassProgress. Removing covered models resets only deletion progress.
 // Design: docs/architecture/topics.md.
 
 import (
@@ -39,6 +52,37 @@ const (
 	TopicPhaseMessageUpgrade = "message_upgrade"
 	TopicPhaseReembed        = "topic_reembed"
 )
+
+const endTopicReembedPhaseSQL = `UPDATE topic_embedding_state SET phase = ?
+	WHERE id = 1 AND phase = ? AND phase_number = ?`
+
+var errTopicReembedSuperseded = errors.New("topic re-embed phase superseded")
+
+// EndTopicReembedPhase acts on a successful snapshot check only while the
+// phase and its number still match. This background state-only write is spaced
+// like other Topic batches; it needs no owner lease and changes no value row,
+// phase number, model/list/note or pass progress. A nonmatching state rolls back
+// without recording a spacing end. See docs/architecture/topics.md.
+func (s *Store) EndTopicReembedPhase(ctx context.Context, phaseNumber int64) (bool, error) {
+	_, err := s.runTopicTx(ctx, TopicTxPhaseEnd, func(t *topicTx) error {
+		n, err := t.execBookkeeping(ctx, TopicBookEmbeddingState, TopicStmtUpdate,
+			endTopicReembedPhaseSQL, TopicPhaseSteady, TopicPhaseReembed, phaseNumber)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errTopicReembedSuperseded
+		}
+		return nil
+	})
+	if errors.Is(err, errTopicReembedSuperseded) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store.EndTopicReembedPhase: %w", err)
+	}
+	return true, nil
+}
 
 // topicValueBacklogSQL is the shared derived backlog membership predicate
 // for a value aliased v and its stored Topic aliased tp. A member is live and
@@ -234,8 +278,14 @@ func (state TopicEmbeddingState) withCurrentModel(model string) TopicEmbeddingSt
 	if listed {
 		state.StaleVectorModel = model
 	}
-	state.DeletionPassProgress, state.StalePassProgress = nil, nil
+	state.discardPassProgress()
 	return state
+}
+
+// discardPassProgress is the shared rule for every model switch and every
+// note set/clear. Removing only covered listed models does not call it.
+func (state *TopicEmbeddingState) discardPassProgress() {
+	state.DeletionPassProgress, state.StalePassProgress = nil, nil
 }
 
 // RecordTopicModelAtNormalStart makes the active model current in a steady

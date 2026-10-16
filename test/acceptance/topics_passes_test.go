@@ -1,0 +1,160 @@
+package acceptance
+
+// Scope: one served A-to-B upgrade, searches on both surfaces while obsolete
+// vectors remain, a confirmed kill mid-deletion and normal restart to completion
+// (EA-12, SR-11.5/11.6). SR-17.5 placement follows Plan Decision 18. Stale and
+// cancelled-upgrade passes, individual batch effects and KNN forms are covered
+// in process. All children retain the shared Topic transaction recorder.
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/upgrade"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
+	t.Parallel()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.SeedUpgradeCorpus(t, d.StateDir, ct, a, testkit.DefaultUpgradeCorpusItems())
+	total := testkit.SeedTopicPassUpgrade(t, d.StateDir)
+	if got := testkit.TopicVectorCount(t, d.StateDir, a); got != total {
+		t.Fatalf("seeded A vectors=%d want %d", got, total)
+	}
+	if n := testkit.TopicMissingVectorCount(t, d.StateDir); n != 0 {
+		t.Fatalf("seed missing records=%d", n)
+	}
+	tuModel(t, d, b, testkit.UpgradeFakeSeedBeta)
+	gate := filepath.Join(t.TempDir(), upgrade.PauseBeforeFlipEnvVar)
+	d.SetEnv(t, upgrade.PauseBeforeFlipEnvVar+"="+gate)
+	d.Start(t)
+	request := testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(testkit.TopicStoreKeys[0].Written), Text: testkit.TopicTextArg(testkit.TopicSemanticQuery), Mode: testkit.TopicModeArg(core.TopicSearchModeSemantic)}
+	// The message upgrade is held before its flip. Old-model-only values
+	// must contribute no semantic candidates under B, on either surface.
+	testkit.WaitTopicEmbeddingState(t, d.StateDir, "message upgrade before flip", func(s store.TopicEmbeddingState) bool {
+		return s.Phase == store.TopicPhaseMessageUpgrade && s.CurrentModel == b
+	})
+	old := teSearch(t, d.Serve, request, kvBot(d))
+	if len(old.Search.Results) != 0 {
+		t.Fatal("old-model vectors ranked during B upgrade")
+	}
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var during testkit.TopicResult
+	var killed store.TopicEmbeddingState
+	t.Run("kill with an unfinished committed prefix", func(t *testing.T) {
+		deadline := time.Now().Add(testkit.TopicPassServedUpgradeWait)
+		for {
+			s := testkit.TopicEmbeddingSnapshot(t, d.StateDir)
+			if s.Phase == store.TopicPhaseSteady && s.DeletionPassProgress != nil && *s.DeletionPassProgress > int64(store.TopicVectorCap) && slices.Contains(s.ModelList, a) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("deletion did not reach a partial committed prefix; last snapshot: %+v", s)
+			}
+			<-time.After(testkit.TopicUpgradePollInterval)
+		}
+		// Freeze further commits with the existing contention harness while
+		// both search surfaces read the durable B snapshot. The lock also
+		// makes the kill point independent of CLI startup speed on CI.
+		testkit.HoldStoreWriteLock(t, d.StateDir)
+		locked := testkit.TopicEmbeddingSnapshot(t, d.StateDir)
+		if locked.DeletionPassProgress == nil || !slices.Contains(locked.ModelList, a) {
+			t.Fatalf("fixture completed before its lock: %+v", locked)
+		}
+		during = teSearch(t, d.Serve, request, kvBot(d))
+		if len(during.Search.Results) == 0 {
+			t.Fatal("B search had no results during deletion")
+		}
+		if n := testkit.TopicVectorCount(t, d.StateDir, a); n == 0 || n >= total {
+			t.Fatalf("kill premise: A vectors=%d of %d", n, total)
+		}
+		testkit.Kill(t, d.Serve)
+		d.Serve = nil
+		killed = testkit.TopicEmbeddingSnapshot(t, d.StateDir)
+		if !reflect.DeepEqual(killed, locked) {
+			t.Fatalf("held kill changed progress: %+v -> %+v", locked, killed)
+		}
+	})
+	if t.Failed() {
+		return
+	}
+	if killed.DeletionPassProgress == nil || !slices.Contains(killed.ModelList, a) {
+		t.Fatalf("kill not confirmed mid-pass: %+v", killed)
+	}
+	path := testkit.TopicTxLogPath(d.CLI.Env)
+	if path == "" {
+		t.Fatal("missing Topic transaction log")
+	}
+	before, err := testkit.ReadTopicTxLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed int
+	for _, r := range before {
+		if r.Kind == store.TopicTxVectorPass && r.Committed {
+			committed++
+		}
+	}
+	if committed < 2 {
+		t.Fatalf("kill record has only %d committed deletion batches", committed)
+	}
+	testkit.CheckTopicTxUntagged(t, before)
+	d.Start(t)
+	resumed := testkit.TopicEmbeddingSnapshot(t, d.StateDir)
+	if resumed.PhaseNumber != killed.PhaseNumber || resumed.CurrentModel != b {
+		t.Fatalf("normal restart changed model phase: %+v -> %+v", killed, resumed)
+	}
+	if len(resumed.ModelList) != 0 && (resumed.DeletionPassProgress == nil || *resumed.DeletionPassProgress < *killed.DeletionPassProgress) {
+		t.Fatalf("restart reset durable coverage: %+v -> %+v", killed, resumed)
+	}
+	final := testkit.WaitTopicPassesDone(t, d.StateDir)
+	if final.DeletionPassProgress != nil || final.StalePassProgress != nil {
+		t.Fatalf("completed progress retained: %+v", final)
+	}
+	after := teSearch(t, d.Serve, request, kvBot(d))
+	if !reflect.DeepEqual(during.Search, after.Search) {
+		t.Fatalf("B semantic page changed across deletion: during=%+v after=%+v", during.Search, after.Search)
+	}
+	if n := testkit.TopicVectorCount(t, d.StateDir, a); n != 0 {
+		t.Fatalf("obsolete A vectors=%d", n)
+	}
+	if n := testkit.TopicVectorCount(t, d.StateDir, b); n != total {
+		t.Fatalf("current B vectors=%d want %d", n, total)
+	}
+	if n := testkit.TopicMissingVectorCount(t, d.StateDir); n != 0 {
+		t.Fatalf("missing vector records=%d", n)
+	}
+	d.Stop(t)
+	records, err := testkit.ReadTopicTxLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range records[len(before):] {
+		if r.Kind == store.TopicTxEmbeddingState && r.Committed {
+			t.Fatal("normal reconciliation rewrote pass state")
+		}
+	}
+	testkit.CheckTopicTxUntagged(t, records)
+	t.Logf("served deletion covered %d values, minimum %d capped data batches", total, total/int64(store.TopicVectorCap))
+	// An ordinary read after shutdown observes the same final singleton.
+	read, err := store.ReadTopicEmbeddingStateFromDir(context.Background(), d.StateDir)
+	if err != nil || !reflect.DeepEqual(read, final) {
+		t.Fatal(fmt.Sprintf("final shutdown state=%+v error=%v", read, err))
+	}
+}

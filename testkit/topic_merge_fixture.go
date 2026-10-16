@@ -9,10 +9,31 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/topickey"
 )
+
+// TopicMergePausedOwnerStatus is independent of observed status. The fake
+// pauses on its second call, after one full batch committed. All merge route
+// populations retain that first batch in the survivor; its key-version change
+// makes those current-model vectors await re-embedding, while the rest remain
+// not yet searchable. Both original keys remain stored after the merge.
+func TopicMergePausedOwnerStatus(values [][]byte) availability.TopicsOwnerStatus {
+	want := availability.TopicsOwnerStatus{
+		TopicsUsed: 1, ValuesUsed: int64(len(values)),
+		NotYetSearchable: int64(len(values) - GateTopicWorkInputs),
+		AwaitingReembed:  GateTopicWorkInputs,
+	}
+	for _, key := range TopicStoreKeys[:2] {
+		want.BytesUsed += int64(len(key.Written))
+	}
+	for _, value := range values {
+		want.BytesUsed += int64(len(value))
+	}
+	return want
+}
 
 const (
 	// TopicPurgeSmallMergedValues is a live source below the candidate bound.

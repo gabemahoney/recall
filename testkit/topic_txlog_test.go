@@ -160,8 +160,8 @@ func TestTopicTxLogChecks_Limits(t *testing.T) {
 			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicInlineVectorLimit+1), TopicRuleInlineLimit},
 		{"inline limit plus one in a publish (batch and visible commit)", withRemoved(txOf(store.TopicTxPublish,
 			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicInlineVectorLimit+1), TopicRuleInlineLimit},
-		{"inline limit plus one in a compaction batch", withRemoved(withCompaction(txOf(store.TopicTxCompaction,
-			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), atThreshold+1, valid), store.TopicInlineVectorLimit+1), TopicRuleInlineLimit},
+		{"compaction limit plus one in a compaction batch", withRemoved(withCompaction(txOf(store.TopicTxCompaction,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), atThreshold+1, valid), store.TopicCompactionBatchLimit+1), TopicRuleInlineLimit},
 		{"a chunk deletion of a chunk with a valid slot", withChunks(txOf(store.TopicTxChunkDeletion, chunkDelStmts()...),
 			store.TopicChunkDelete{ChunkID: 1, ValidSlots: 1, NewestChunkID: 2}), TopicRuleChunkDeletion},
 		{"a chunk deletion of a newest chunk", withChunks(txOf(store.TopicTxChunkDeletion, chunkDelStmts()...),
@@ -207,8 +207,8 @@ func TestTopicTxLogChecks_Limits(t *testing.T) {
 			vecStmt(store.TopicStmtInsert, store.TopicVectorInsert, 1)), pass},
 		{"exactly the inline limit in a visible commit", withRemoved(txOf(store.TopicTxVisibleCommit,
 			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicInlineVectorLimit), pass},
-		{"exactly the inline limit in a compaction batch", withRemoved(withCompaction(txOf(store.TopicTxCompaction,
-			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), atThreshold+1, valid), store.TopicInlineVectorLimit), pass},
+		{"exactly the compaction limit in a compaction batch", withRemoved(withCompaction(txOf(store.TopicTxCompaction,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), atThreshold+1, valid), store.TopicCompactionBatchLimit), pass},
 		{"more than the inline limit outside a visible commit", withRemoved(txOf(store.TopicTxCleanup,
 			vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 1)), store.TopicInlineVectorLimit+1), pass},
 		{"a chunk deletion of an empty older chunk", withChunks(txOf(store.TopicTxChunkDeletion, chunkDelStmts()...), oneChunk), pass},
@@ -505,4 +505,58 @@ func seedValuesOf(vals [][]byte) []store.TopicSeedValue {
 		out[i] = store.TopicSeedValue{Bytes: v}
 	}
 	return out
+}
+
+func TestTopicTxLogChecks_ReadOnlySelectionException(t *testing.T) {
+	valid := store.TopicTxStats{Kind: store.TopicTxWorkerSelection, ReadOnly: true, ValueRowsRead: TopicsConfigDefaultMaxValues + 1}
+	cases := []struct {
+		name   string
+		change func(*store.TopicTxStats)
+	}{
+		{"ordinary oversized read", func(r *store.TopicTxStats) { r.Kind = store.TopicTxSeeding; r.ReadOnly = false }},
+		{"false read-only ordinary kind", func(r *store.TopicTxStats) { r.Kind = store.TopicTxWorker }},
+		{"selection without read-only", func(r *store.TopicTxStats) { r.ReadOnly = false }},
+		{"write statement", func(r *store.TopicTxStats) {
+			r.Statements = []store.TopicStmt{{Table: store.TopicTableValues, Kind: store.TopicStmtUpdate, Rows: 1}}
+		}},
+		{"write lock", func(r *store.TopicTxStats) { r.LockHold = time.Nanosecond }},
+		{"batch", func(r *store.TopicTxStats) { r.Batch = true }},
+		{"visible commit", func(r *store.TopicTxStats) { r.VisibleCommit = true }},
+		{"committed", func(r *store.TopicTxStats) { r.Committed = true }},
+		{"spacing", func(r *store.TopicTxStats) { r.SpacingEnd = TopicStoreClockBase }},
+		{"lease statement", func(r *store.TopicTxStats) {
+			r.Statements = []store.TopicStmt{{Table: store.TopicTableBookkeeping, Bookkeeping: store.TopicBookLease, Kind: store.TopicStmtUpdate}}
+		}},
+		{"vectors removed", func(r *store.TopicTxStats) { r.VectorsRemoved = 1 }},
+		{"chunk deletion", func(r *store.TopicTxStats) { r.ChunkDeletes = []store.TopicChunkDelete{{ChunkID: 1}} }},
+		{"compaction", func(r *store.TopicTxStats) { r.Compaction = &store.TopicCompaction{} }},
+		{"merge", func(r *store.TopicTxStats) { r.MergeWork = true }},
+		{"early attempt", func(r *store.TopicTxStats) { r.EarlyAttempt = true }},
+		{"negative count", func(r *store.TopicTxStats) { r.ValueRowsRead = -1 }},
+	}
+	for _, kind := range []store.TopicTxKind{store.TopicTxWorkerSelection, store.TopicTxPhaseCheck} {
+		t.Run(string(kind), func(t *testing.T) {
+			valid.Kind = kind
+			if err := CheckTopicTxAll([]store.TopicTxStats{valid}); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					r := valid
+					tc.change(&r)
+					if CheckTopicTxLimits([]store.TopicTxStats{r}) == nil {
+						t.Fatal("invalid exception accepted")
+					}
+				})
+			}
+		})
+	}
+	ordinary := store.TopicTxStats{Kind: store.TopicTxSeeding, ValueRowsRead: store.TopicValueReadBound}
+	if err := CheckTopicTxLimits([]store.TopicTxStats{ordinary}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseTopicTxLog("selection", strings.NewReader(marshalLines(t, valid)))
+	if err != nil || len(got) != 1 || !got[0].ReadOnly || got[0].ValueRowsRead != valid.ValueRowsRead {
+		t.Fatalf("selection roundtrip: %+v %v", got, err)
+	}
 }

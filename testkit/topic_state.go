@@ -6,7 +6,10 @@ package testkit
 // store.AnyTopicLeaseUnexpired), never raw SQL, so the schema's table and
 // column names stay inside internal/store.
 //
-// Scope of this file: the owner write lease, its stages and model bookkeeping.
+// Scope of this file: the owner write lease, its stages, model bookkeeping
+// and vector-space chunk metadata. TopicVectorPartitions and
+// TopicVectorSpaceOutstanding use the store's read-only chunk reader;
+// CheckTopicChunkBound applies the shared exact bound and empty-partition rule.
 //
 //   - TopicStagedWrite: whether any owner has a staged write.
 //   - TopicLeaseUnexpired: whether any owner holds an unexpired lease as of
@@ -27,9 +30,9 @@ package testkit
 //     (the rows of values no longer live, abandoned stages' included; the
 //     marks of abandoned removes and merges and of published adds; deferred
 //     merge moves and empty merged-away records; the records that
-//     describe nothing) and the first kind of it, as the clean-up loop's own
-//     discovery reports it. TopicCleanupOutstandingForOwner scopes that
-//     same read to one owner, without creating a missing owner.
+//     describe nothing), empty older chunks or over-threshold vector
+//     partitions, and the first kind of it. TopicCleanupOutstandingForOwner
+//     scopes that same read to one owner, without creating a missing owner.
 //   - TopicCleanupHoldFile, TopicCleanupHoldEnv and ReleaseTopicCleanupHold are
 //     the clean-up pause seam (worker.TopicCleanupPauseEnvVar) as a launcher
 //     uses it: a test-owned path that does not exist, the environment entry
@@ -40,7 +43,7 @@ package testkit
 //     stage (clean-up of every kind it leaves outstanding) and another's
 //     staging add whose lease expired a period ago (for the sweep).
 //   - WaitTopicCleanupDone polls that read under a wall-clock deadline and
-//     fails the test naming the kind still outstanding.
+//     fails naming row work or vector space with numeric partition counts.
 //   - CheckTopicConsistency reads usage and counts and the Topics through the
 //     store's reads and fails the test unless every owner's usage counters
 //     equal the totals recomputed from its live values and keys, no value or
@@ -92,6 +95,42 @@ func WaitTopicEmbeddingState(tb testing.TB, stateDir, condition string, accepts 
 		return accepts(last), fmt.Sprintf("last embedding state: %+v", last)
 	})
 	return last
+}
+
+// TopicVectorCount reads existing vectors for model across all owners without
+// creating a database or retaining a transaction between observations.
+func TopicVectorCount(tb testing.TB, stateDir, model string) int64 {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	n, err := store.TestOnlyTopicVectorCountFromDir(ctx, stateDir, model)
+	if err != nil {
+		tb.Fatalf("testkit.TopicVectorCount: %v", err)
+	}
+	return n
+}
+
+// TopicMissingVectorCount reads value records whose recorded vector is absent,
+// across all owners, from an existing database through the read-only reader.
+func TopicMissingVectorCount(tb testing.TB, stateDir string) int64 {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	n, err := store.TestOnlyTopicMissingVectorCountFromDir(ctx, stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.TopicMissingVectorCount: %v", err)
+	}
+	return n
+}
+
+// WaitTopicPassesDone waits for both the obsolete-model list and stale note to
+// clear. The existing snapshot includes both last-completed-row positions;
+// timeout diagnostics name the condition and print that last full snapshot.
+func WaitTopicPassesDone(tb testing.TB, stateDir string) store.TopicEmbeddingState {
+	tb.Helper()
+	return WaitTopicEmbeddingState(tb, stateDir, "Topic vector passes finished", func(s store.TopicEmbeddingState) bool {
+		return len(s.ModelList) == 0 && s.StaleVectorModel == ""
+	})
 }
 
 // TopicCurrentModel reads only an existing database through the store's
@@ -150,23 +189,60 @@ func TopicStageStates(tb testing.TB, stateDir string) []store.TopicStageRecord {
 	return stages
 }
 
-// TopicCleanupOutstanding reports whether any owner has Topic clean-up
-// outstanding in stateDir's database and, if so, the first kind of it (the
-// order the loop works them in). A directory with no database reads as
-// nothing outstanding. It fails tb on a read error.
+// TopicCleanupOutstanding reports row or vector-space clean-up in an existing
+// database. Row work keeps its existing order; empty older chunks precede
+// over-threshold partitions. Missing databases have no outstanding work.
 func TopicCleanupOutstanding(tb testing.TB, stateDir string) (store.TopicCleanupKind, bool) {
 	tb.Helper()
-	return topicCleanupOutstanding(tb, stateDir, nil)
+	kind, outstanding, _ := topicCleanupOutstanding(tb, stateDir, nil)
+	return kind, outstanding
 }
 
-// TopicCleanupOutstandingForOwner reports only owner's outstanding work.
-// It opens the same read-only snapshot as the global read.
+// TopicCleanupOutstandingForOwner scopes the combined read to one owner,
+// without creating a missing owner or including another owner's partitions.
 func TopicCleanupOutstandingForOwner(tb testing.TB, stateDir, owner string) (store.TopicCleanupKind, bool) {
 	tb.Helper()
-	return topicCleanupOutstanding(tb, stateDir, &owner)
+	kind, outstanding, _ := topicCleanupOutstanding(tb, stateDir, &owner)
+	return kind, outstanding
 }
 
-func topicCleanupOutstanding(tb testing.TB, stateDir string, owner *string) (store.TopicCleanupKind, bool) {
+// TopicRowCleanupOutstanding is the row-only discovery, independent of chunk
+// reclamation and of the KNN condition for vectors of no-longer-live values.
+func TopicRowCleanupOutstanding(tb testing.TB, stateDir string) (store.TopicCleanupKind, bool) {
+	tb.Helper()
+	return topicRowCleanupOutstanding(tb, stateDir, nil)
+}
+
+// TopicRowCleanupOutstandingForOwner scopes row-only discovery to one owner.
+func TopicRowCleanupOutstandingForOwner(tb testing.TB, stateDir, owner string) (store.TopicCleanupKind, bool) {
+	tb.Helper()
+	return topicRowCleanupOutstanding(tb, stateDir, &owner)
+}
+
+func topicCleanupOutstanding(tb testing.TB, stateDir string, owner *string) (store.TopicCleanupKind, bool, string) {
+	tb.Helper()
+	if kind, outstanding := topicRowCleanupOutstanding(tb, stateDir, owner); outstanding {
+		return kind, true, fmt.Sprintf("row work outstanding, first kind %q", kind)
+	}
+	ownerFilter := ""
+	if owner != nil {
+		if *owner == "" {
+			return "", false, ""
+		}
+		ownerFilter = *owner
+	}
+	state := topicVectorSpace(tb, stateDir, ownerFilter)
+	for _, kind := range []store.TopicTxKind{store.TopicTxChunkDeletion, store.TopicTxCompaction} {
+		for i, p := range state.Partitions {
+			if (kind == store.TopicTxChunkDeletion && p.EmptyOlderChunks > 0) || (kind == store.TopicTxCompaction && p.OverThreshold) {
+				return store.TopicCleanupKind(kind), true, fmt.Sprintf("vector space outstanding, kind %q, partition %d: chunks=%d slots=%d valid=%d empty_older=%d", kind, i, p.Chunks, p.Slots, p.ValidVectors, p.EmptyOlderChunks)
+			}
+		}
+	}
+	return "", false, ""
+}
+
+func topicRowCleanupOutstanding(tb testing.TB, stateDir string, owner *string) (store.TopicCleanupKind, bool) {
 	tb.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), topicStateReadTimeout)
 	defer cancel()
@@ -175,7 +251,7 @@ func topicCleanupOutstanding(tb testing.TB, stateDir string, owner *string) (sto
 		return "", false
 	}
 	if err != nil {
-		tb.Fatalf("testkit.TopicCleanupOutstanding: %v", err)
+		tb.Fatalf("testkit.TopicRowCleanupOutstanding: %v", err)
 	}
 	defer func() { _ = s.Close() }()
 	var work store.TopicCleanupWork
@@ -186,32 +262,30 @@ func topicCleanupOutstanding(tb testing.TB, stateDir string, owner *string) (sto
 		work, found, err = s.FindTopicCleanup(ctx)
 	}
 	if err != nil {
-		tb.Fatalf("testkit.TopicCleanupOutstanding: %v", err)
+		tb.Fatalf("testkit.TopicRowCleanupOutstanding: %v", err)
 	}
 	return work.Kind, found
 }
 
-// WaitTopicCleanupDone polls TopicCleanupOutstanding until nothing is
-// outstanding, up to TopicPauseWaitDeadline of wall-clock time. It fails tb,
-// naming the kind still outstanding, on the deadline.
+// WaitTopicCleanupDone polls the combined read under TopicPauseWaitDeadline.
+// Diagnostics distinguish row work from vector space and give only numeric
+// partition positions/counts, never owner, model, key or value text.
 func WaitTopicCleanupDone(tb testing.TB, stateDir string) {
 	tb.Helper()
-	WaitTopicCondition(tb, "Topic clean-up finished", func() (bool, string) {
-		kind, outstanding := TopicCleanupOutstanding(tb, stateDir)
-		if outstanding {
-			return false, fmt.Sprintf("clean-up outstanding, first kind %q", kind)
-		}
-		return true, ""
-	})
+	waitTopicCleanupDone(tb, stateDir, nil)
 }
 
-// WaitTopicCleanupDoneForOwner waits for owner's work to drain, naming the
-// outstanding kind on failure even when another owner still has work.
+// WaitTopicCleanupDoneForOwner waits for only owner's row and vector work.
 func WaitTopicCleanupDoneForOwner(tb testing.TB, stateDir, owner string) {
 	tb.Helper()
-	WaitTopicCondition(tb, "owner's Topic clean-up finished", func() (bool, string) {
-		kind, outstanding := TopicCleanupOutstandingForOwner(tb, stateDir, owner)
-		return !outstanding, fmt.Sprintf("clean-up outstanding, first kind %q", kind)
+	waitTopicCleanupDone(tb, stateDir, &owner)
+}
+
+func waitTopicCleanupDone(tb testing.TB, stateDir string, owner *string) {
+	tb.Helper()
+	WaitTopicCondition(tb, "Topic clean-up finished", func() (bool, string) {
+		_, outstanding, diagnostic := topicCleanupOutstanding(tb, stateDir, owner)
+		return !outstanding, diagnostic
 	})
 }
 
@@ -439,4 +513,107 @@ func TopicAwaitingPurge(tb testing.TB, stateDir, owner string) store.TopicAwaiti
 		tb.Fatal(fmt.Sprintf("awaiting purge: persisted %d, recomputed %d", v.Count, v.Recomputed))
 	}
 	return v
+}
+
+// TopicEmbeddingCounts uses the existing status predicates through a read-only
+// open. It includes exact optional phase progress from the public API;
+// backlog membership stays in the store's model lifecycle/status logic.
+func TopicEmbeddingCounts(tb testing.TB, stateDir string) store.TopicAdminStatus {
+	tb.Helper()
+	s, err := store.OpenReadOnly(stateDir)
+	if errors.Is(err, store.ErrNoDatabase) {
+		return store.TopicAdminStatus{}
+	}
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	counts, err := s.ReadTopicAdminStatus(ctx)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return counts
+}
+
+// WaitTopicEmbeddingCounts reports the target and last figures on timeout.
+func WaitTopicEmbeddingCounts(tb testing.TB, stateDir, target string, accepts func(store.TopicAdminStatus) bool) store.TopicAdminStatus {
+	tb.Helper()
+	var last store.TopicAdminStatus
+	WaitTopicCondition(tb, target, func() (bool, string) {
+		last = TopicEmbeddingCounts(tb, stateDir)
+		return accepts(last), fmt.Sprintf("last counts: %+v; phase: %+v", last, last.ReembedPhase)
+	})
+	return last
+}
+
+// WaitTopicEmbedded waits until live pending values have a current vector.
+// Key-change re-embedding and upgrade backlog are separate producers; callers
+// asserting failed or stale outcomes use WaitTopicEmbeddingCounts.
+func WaitTopicEmbedded(tb testing.TB, stateDir string) {
+	tb.Helper()
+	WaitTopicEmbeddingCounts(tb, stateDir, "Topic values embedded", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == 0 })
+}
+
+// WaitTopicReembedded waits for exact current-phase progress from the public
+// admin status read. It includes key-change work and failures; it never derives
+// backlog membership from SQL or treats a missing phase as an empty backlog.
+func WaitTopicReembedded(tb testing.TB, stateDir string) store.TopicAdminStatus {
+	tb.Helper()
+	return WaitTopicEmbeddingCounts(tb, stateDir, "Topic phase backlog and foreground work embedded", func(s store.TopicAdminStatus) bool {
+		return s.ReembedPhase != nil && s.ReembedPhase.Awaiting == 0 && s.Pending == 0 && s.Failed == 0 && s.AwaitingReembed == 0
+	})
+}
+
+// TopicVectorPartitions reads only chunk metadata in an existing database's
+// read-only snapshot. An empty owner selects every partition; it returns no
+// owner, key, value, cursor or vector bytes and creates nothing.
+func TopicVectorPartitions(tb testing.TB, stateDir, owner string) []store.TopicVectorPartitionState {
+	tb.Helper()
+	return topicVectorSpace(tb, stateDir, owner).Partitions
+}
+
+func topicVectorSpace(tb testing.TB, stateDir, owner string) store.TopicVectorSpaceState {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), topicStateReadTimeout)
+	defer cancel()
+	state, err := store.TestOnlyTopicVectorSpaceFromDir(ctx, stateDir, owner)
+	if err != nil {
+		tb.Fatalf("testkit.TopicVectorPartitions: %v", err)
+	}
+	return state
+}
+
+// TopicVectorSpaceOutstanding reports empty older chunks or an over-threshold
+// partition, independently of row work or the KNN purge condition.
+func TopicVectorSpaceOutstanding(tb testing.TB, stateDir, owner string) bool {
+	tb.Helper()
+	return topicVectorSpace(tb, stateDir, owner).Outstanding
+}
+
+// CheckTopicChunkBound checks SR-8.4's shared exact integer bound. Models named
+// empty must have exactly one chunk and no valid vectors. Diagnostics identify
+// partitions by position and model, never by owner text.
+func CheckTopicChunkBound(partitions []store.TopicVectorPartitionState, emptyModels ...string) error {
+	seen := make(map[string]bool)
+	for i, p := range partitions {
+		if !store.TopicPartitionWithinChunkBound(p.Chunks, p.ValidVectors) {
+			return fmt.Errorf("partition %d model %q: chunks=%d slots=%d valid=%d exceed chunk bound", i, p.Model, p.Chunks, p.Slots, p.ValidVectors)
+		}
+		for _, model := range emptyModels {
+			if p.Model == model {
+				seen[model] = true
+				if p.Chunks != 1 || p.ValidVectors != 0 {
+					return fmt.Errorf("partition %d model %q: chunks=%d slots=%d valid=%d, emptied partition must keep one chunk", i, p.Model, p.Chunks, p.Slots, p.ValidVectors)
+				}
+			}
+		}
+	}
+	for _, model := range emptyModels {
+		if !seen[model] {
+			return fmt.Errorf("empty model %q has no retained partition", model)
+		}
+	}
+	return nil
 }

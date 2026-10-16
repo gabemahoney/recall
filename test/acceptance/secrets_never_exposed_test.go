@@ -1760,7 +1760,7 @@ func driveTopicSearch(t *testing.T, sw *neverExposedSweep, v neverExposedValues,
 		}
 	}
 
-	testkit.SeedTopicVectorsStateDir(t, d.StateDir, testkit.RosterBotFresh.Poster, testkit.TopicSemanticEmbedder(t), func(k, _ string) bool { return k == key })
+	testkit.WaitTopicEmbedded(t, d.StateDir)
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		for surface := range runners {
 			req := search(query.Reveal(), testkit.TopicModeArg(mode), nil)

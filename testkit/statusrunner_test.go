@@ -395,6 +395,12 @@ func topicsAdminWalkerFixture() availability.Status {
 	return s
 }
 
+func topicsPhaseWalkerFixture() availability.Status {
+	s := topicsAdminWalkerFixture()
+	s.Topics.Admin.ReembedPhase = &availability.TopicsReembedPhase{ReEmbedded: 4, Awaiting: 5}
+	return s
+}
+
 // TestCheckStatusEquivalence_NamesTopicsFieldPath: the Topic block
 // present on one surface only, an owner shape against an admin shape and
 // each owner and admin figure differing alone are reported by their JSON
@@ -408,6 +414,18 @@ func TestCheckStatusEquivalence_NamesTopicsFieldPath(t *testing.T) {
 		return func(s *availability.Status) { f(s.Topics.Admin) }
 	}
 	assertWalkerCases(t, []walkerCase{
+		{name: "phase re-embedded", base: topicsPhaseWalkerFixture,
+			mutate:   admin(func(a *availability.TopicsAdminStatus) { a.ReembedPhase.ReEmbedded++ }),
+			wantPath: p + TopicsFieldReembedPhase + "." + TopicsReembedFieldReEmbedded, wantVals: [2]string{"4", "5"}},
+		{name: "phase awaiting", base: topicsPhaseWalkerFixture,
+			mutate:   admin(func(a *availability.TopicsAdminStatus) { a.ReembedPhase.Awaiting++ }),
+			wantPath: p + TopicsFieldReembedPhase + "." + TopicsReembedFieldAwaiting, wantVals: [2]string{"5", "6"}},
+		{name: "phase absent", base: topicsPhaseWalkerFixture,
+			mutate:   admin(func(a *availability.TopicsAdminStatus) { a.ReembedPhase = nil }),
+			wantPath: p + TopicsFieldReembedPhase, wantVals: [2]string{"present", "nil"}},
+		{name: "phase added", base: topicsAdminWalkerFixture,
+			mutate:   admin(func(a *availability.TopicsAdminStatus) { a.ReembedPhase = &availability.TopicsReembedPhase{} }),
+			wantPath: p + TopicsFieldReembedPhase, wantVals: [2]string{"nil", "present"}},
 		{
 			name: "owner block absent on one surface", base: topicsOwnerWalkerFixture,
 			mutate:   func(s *availability.Status) { s.Topics = nil },
@@ -484,7 +502,8 @@ func TestCheckStatusEquivalence_IdenticalTopicsBlocksPass(t *testing.T) {
 	zeroAdmin.Topics = &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{}}
 	for name, s := range map[string]availability.Status{
 		"owner": topicsOwnerWalkerFixture(), "admin": topicsAdminWalkerFixture(),
-		"zero owner": zeroOwner, "zero admin": zeroAdmin,
+		"zero owner": zeroOwner, "zero admin": zeroAdmin, "phase": topicsPhaseWalkerFixture(),
+		"zero phase": {Topics: &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{ReembedPhase: &availability.TopicsReembedPhase{}}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {
