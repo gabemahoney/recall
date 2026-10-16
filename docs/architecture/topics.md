@@ -2288,7 +2288,18 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   message backfill, and display-key semantic ranking with every target value
   ahead of any unrelated control, plus a fake-to-real upgrade on one test-owned
   state directory with additions during message upgrade and the Topic phase.
-  The shared release fixtures and measured
+  Key-change cases assert alias-only ranking on 250 values and both original
+  keys after a 500-value merge, idle and during the same message backfill.
+  A separate run starts with 20,000 values awaiting across seven owners and
+  asserts new-value freshness, gate alternation, the 32-input cap and the
+  one-Topic-batch message wait bound. Semantic and hybrid completions qualify
+  only during observed awaiting and actual message work; terminal drain
+  straddlers remain recorded without counting as overlap. Complete gate and
+  transaction logs correlate every Topic batch, including the final batch
+  through joined quiescence, with worker outcomes and vector inserts to check
+  query exclusion. The fake-to-real upgrade retains its original population
+  and also checks a separate owner's pre-upgrade alias ranking after phase end.
+  The shared release fixtures, helper catalogue and measured
   window rules are in the [test writing guide](../guides/test-writing-guide.md#topics).
   These assertions retain the declared 60/120-second freshness targets;
   compilation and vetting provide no real-backend measurement. Freshness,

@@ -79,6 +79,79 @@ func gateSelfRecord(stretches []GateStretch, batches ...embedgate.BatchRecord) G
 	return GateRecord{Batches: batches, Stretches: stretches}
 }
 
+func TestGateTopicMeasurementWindow(t *testing.T) {
+	for _, violate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("violate=%t", violate), func(t *testing.T) {
+			rec := gateSelfRecord([]GateStretch{gateSelfStretch(1, GateProducerA, 0, 10)},
+				gateSelfWork(1, 1, 1, 3), gateSelfMsg(2, 2, 3, 4))
+			if violate {
+				rec.Batches = []embedgate.BatchRecord{gateSelfWork(1, 1, 1, 3), gateSelfWork(2, 2, 3, 5), gateSelfMsg(3, 2, 5, 6)}
+			}
+			window, start, err := GateTopicMeasurementWindow(rec, gateSelfAt(10))
+			if err != nil || !start.Equal(gateSelfAt(1)) || len(window.Batches) != len(rec.Batches) {
+				t.Fatalf("window=%+v start=%v err=%v", window, start, err)
+			}
+			got := GateTopicWaitDurationViolations(window)
+			if !violate && len(got) != 0 {
+				t.Fatal(got)
+			}
+			if violate && (len(got) != 1 || !strings.Contains(got[0], "message batch 3")) {
+				t.Fatalf("violation must name batch: %v", got)
+			}
+		})
+	}
+	if _, _, err := GateTopicMeasurementWindow(GateRecord{}, gateSelfAt(10)); err == nil {
+		t.Fatal("empty window accepted")
+	}
+}
+
+func TestGateMessageMeasurementActivity(t *testing.T) {
+	for _, name := range []string{"active producers", "queue only", "no before admission", "no after admission", "no stretch", "activity outside interval"} {
+		t.Run(name, func(t *testing.T) {
+			rec := gateSelfRecord([]GateStretch{gateSelfStretch(1, GateProducerA, 0, 10)}, gateSelfMsg(1, 0, 1, 2), gateSelfMsg(2, 3, 4, 5), gateSelfMsg(3, 8, 9, 10))
+			switch name {
+			case "queue only":
+				rec = GateRecord{}
+			case "no before admission":
+				rec.Batches = rec.Batches[1:]
+			case "no after admission":
+				rec.Batches = rec.Batches[:2]
+			case "no stretch":
+				rec.Stretches = nil
+			case "activity outside interval":
+				rec.Stretches[0] = gateSelfStretch(1, GateProducerA, 8, 10)
+				rec.Batches = []embedgate.BatchRecord{rec.Batches[0], rec.Batches[2]}
+			}
+			err := CheckGateMessageWindow(rec, gateSelfAt(3), gateSelfAt(7))
+			if (err == nil) != (name == "active producers") {
+				t.Fatalf("activity err=%v", err)
+			}
+		})
+	}
+}
+
+func TestGateTopicMeasurementWindowKeepsDrainBoundaryRequests(t *testing.T) {
+	for _, violating := range []bool{false, true} {
+		t.Run(fmt.Sprintf("violating=%t", violating), func(t *testing.T) {
+			rec := gateSelfRecord([]GateStretch{gateSelfStretch(1, GateProducerA, 0, 12)}, gateSelfWork(1, 1, 1, 7), gateSelfMsg(2, 4, 7, 8))
+			if violating {
+				rec.Batches = []embedgate.BatchRecord{gateSelfWork(1, 1, 1, 7), gateSelfWork(2, 4, 7, 9), gateSelfMsg(3, 4, 9, 10)}
+			}
+			window, _, err := GateTopicMeasurementWindow(rec, gateSelfAt(5))
+			if err != nil || len(window.Batches) != len(rec.Batches) {
+				t.Fatalf("drain straddlers lost: %+v err=%v", window, err)
+			}
+			if window.Batches[len(window.Batches)-1].Completed != rec.Batches[len(rec.Batches)-1].Completed {
+				t.Fatal("boundary completion clipped")
+			}
+			violations := GateWaitBehindViolations(window)
+			if (len(violations) > 0) != violating {
+				t.Fatalf("boundary wait violations=%v", violations)
+			}
+		})
+	}
+}
+
 // TestGateChecks_ConformingAndViolating pins every check: a conforming
 // record yields nothing, and a violating one yields exactly the listed
 // violations, in order, each containing its listed text.

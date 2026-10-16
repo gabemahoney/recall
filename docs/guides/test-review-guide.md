@@ -302,7 +302,18 @@ meaningful. Coverage comes from cases, not test count.
       owner's own Topic from add return through the target hit and zero
       `not_yet_searchable`, then compares settled CLI/MCP pages. Check idle and
       backfill gate windows, the seven-owner population ceiling and display-key
-      target-before-control ranking. Transaction limits and spacing remain
+      target-before-control ranking. Review the alias/merge fixture and strict
+      ordering, byte-bounded stopped-serve awaiting seed, same-state restart
+      and key-change timing against the [release Topic conventions](test-writing-guide.md#topics).
+      Check each measured interval for actual message activity, qualified
+      semantic/hybrid completions in the freshness and shared windows, and
+      unqualified terminal straddlers. Require a separate fresh Topic for
+      parity, error-returning background probes with cancellation/join, and
+      complete gate/transaction correlation through the final worker batch and
+      joined quiescence. Keep drain-boundary requests whole and the input,
+      fairness and duration checks together. Preserve the upgrade workload and
+      after-phase alias ranking; escalate ranking failures with scores and
+      positions, never weaken fixtures. Transaction limits and spacing remain
       strict; write-lock hold is recorded, not asserted. Real-backend evidence
       requires an authorized release run: compilation/vetting alone proves no
       freshness or ranking result. Measurements belong only in the ticket.

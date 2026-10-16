@@ -666,3 +666,75 @@ func GateTopicInputViolations(rec GateRecord) []string {
 	}
 	return out
 }
+
+// GateTopicMeasurementWindow starts at the first Topic admission with message
+// work waiting, and ends when the caller observes either queue drained. Keep
+// complete overlapping batches (including a wait begun before the window), so
+// clipping cannot hide a second Topic flight or shorten a message's wait.
+func GateTopicMeasurementWindow(rec GateRecord, drained time.Time) (GateRecord, time.Time, error) {
+	var start time.Time
+	for _, b := range rec.Batches {
+		if b.Side == embedgate.SideTopic && len(gateMessageWorkAt(rec, b.Admitted)) > 0 {
+			start = b.Admitted
+			break
+		}
+	}
+	if start.IsZero() || !drained.After(start) {
+		return GateRecord{}, start, fmt.Errorf("no Topic/message measurement window before %s", gateTime(drained))
+	}
+	window := GateRecord{}
+	for _, b := range rec.Batches {
+		if !b.Reached.After(drained) && (b.Completed.IsZero() || !b.Completed.Before(start)) {
+			window.Batches = append(window.Batches, b)
+		}
+	}
+	for _, s := range rec.Stretches {
+		if !s.Start.After(drained) && (s.Open() || !s.End.Before(start)) {
+			window.Stretches = append(window.Stretches, s)
+		}
+	}
+	return window, start, nil
+}
+
+// GateTopicWaitDurationViolations independently compares the message's total
+// wait behind Topic flights with the single longest flight it encountered.
+func GateTopicWaitDurationViolations(rec GateRecord) []string {
+	var out []string
+	for _, m := range rec.Batches {
+		if m.Kind != embedgate.KindMessage {
+			continue
+		}
+		var longest time.Duration
+		for _, b := range rec.Batches {
+			if b.Side == embedgate.SideTopic && gateFlightOverlap(b, m) > 0 && !b.Completed.IsZero() {
+				longest = max(longest, b.Completed.Sub(b.Admitted))
+			}
+		}
+		if waited := GateWaitBehindTopic(rec, m); waited > longest {
+			out = append(out, fmt.Sprintf("message batch %d waited %s behind Topic work, longer than one Topic batch (%s)", m.Seq, waited, longest))
+		}
+	}
+	return out
+}
+
+// CheckGateMessageWindow requires real message admission on both sides of the
+// measurement, activity intersecting it, and a producer stretch intersecting
+// it. A nonempty queue without any ready producer cannot satisfy this proof.
+func CheckGateMessageWindow(rec GateRecord, start, end time.Time) error {
+	before, during, after, stretch := false, false, false, false
+	for _, b := range rec.Batches {
+		if b.Kind != embedgate.KindMessage {
+			continue
+		}
+		before = before || !b.Admitted.After(start)
+		after = after || !b.Admitted.Before(end)
+		during = during || (!b.Reached.After(end) && (b.Completed.IsZero() || !b.Completed.Before(start)))
+	}
+	for _, s := range rec.Stretches {
+		stretch = stretch || (!s.Start.After(end) && (s.Open() || !s.End.Before(start)))
+	}
+	if !before || !during || !after || !stretch {
+		return fmt.Errorf("message work did not span %s..%s: admission before=%t overlapping=%t after=%t producer stretch=%t", gateTime(start), gateTime(end), before, during, after, stretch)
+	}
+	return nil
+}

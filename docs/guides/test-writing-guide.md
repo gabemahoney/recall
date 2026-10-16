@@ -1511,6 +1511,30 @@ repeat them.
   - `TopicReleaseDisplayRanking` and `TopicReleaseRankingFixture`: 250 target
     values and 250 unrelated-control values, with a query naming only the
     target's display key.
+  - `TopicReleaseAliasRanking` and `TopicReleaseKeyRanking`: two 250-value
+    Topics, their keys and aliases, 250 unrelated controls and alias-only,
+    into-key-only and from-key-only query texts. Values omit those key words;
+    the merged key document stays within 768 bytes. Take all inputs from this
+    fixture. `CheckTopicReleaseRanking` requires every target exactly once
+    before any control, with a search budget covering the population. Preserve
+    failing ranks and scores and escalate a real ranking failure; never move
+    query words into values or make controls artificially distant to pass.
+  - `SeedTopicReleaseAwaiting`: exactly 20,000 awaiting values across the seven
+    owners, all within the value and key-size conditions above. First start
+    serve to record its resolved model, then stop it. The untagged
+    `SeedTopicAwaiting` helper in `testkit/topic_awaiting_seed.go` adds values
+    through the real CLI/core path in stdin batches bounded by the sum of
+    actual UTF-8 value bytes against `core.TopicPerCallLimit`. Finish all adds,
+    seed all current-model vectors at the live keys' versions through
+    `TestOnlySeedTopicVectors`, then make real alias adds. This avoids one call
+    per value without exceeding the per-call limit. Check exact awaiting,
+    pending and failed counts before restarting; never hand-write model state.
+    `RestartTopicReleaseServe` reuses the owned state and resolved model without
+    repeating `BeforeStart`.
+  - `TopicKeyChangeFreshness`: from key-change return through admin
+    `awaiting_reembed` zero and successful ranking on both surfaces, including
+    status and search round trips. Ranking failure after drain is final and
+    keeps its diagnostic evidence.
   - `TopicTimeToSearchable`: the measured owner's own within-Topic semantic
     search, timed from add return until the target appears and
     `not_yet_searchable` is zero. It polls MCP during drain, then compares
@@ -1534,12 +1558,63 @@ repeat them.
   It keeps message work waiting through the complete 120-second upgrade
   window. The phase measurement requires no message work and retains the
   60-second target, with the phase still running when the new value is found.
+  After phase end it checks alias-only ranking from a pre-upgrade alias on a
+  separate ranking owner. Keep the original seven-owner upgrade population
+  and message workload intact when adding that ranking population.
+
+  `TestTopicsRelease_KeyChangeFreshnessAndRanking` measures alias changes on
+  250 values and merges of 500 values, querying each original key after merge.
+  It checks all targets before controls through both surfaces within 60 seconds
+  idle or 120 seconds during the full message backfill. Count the change within
+  the at-most-500 awaiting condition and retain at most 250 new/pending values.
+  `TestTopicsRelease_AwaitingBacklogFreshnessAndGate` retains the same new-value
+  targets with the seeded awaiting population, idle and during the backfill.
+  Measure the added value in a separate fresh Topic under an existing owner;
+  zero `not_yet_searchable` does not make a stale-key Topic's ranking stable
+  enough for sequential CLI/MCP parity reads.
+
+  Gate observations come from `RECALL_EMBED_GATE_LOG`, decoded by
+  `ReadGateLogFile`. In `testkit/embed_gate.go`, `GateTopicMeasurementWindow`
+  starts at the first Topic admission while message work waits and ends at the
+  first observed drain of either workload. Retain complete overlapping batches
+  and stretches, including requests that reached before drain and complete or
+  admit afterwards; clipping their times can hide a violation.
+  `GateTopicWaitDurationViolations` compares each message's wait behind Topic
+  work with one encountered Topic flight, alongside `GateTopicChecks` and
+  `GateTopicInputViolations`. After either side drains, observe consecutive
+  batches from the remaining side. For each alias, merge and new-value interval
+  under backfill, `CheckGateMessageWindow` separately requires admissions on
+  both sides of that interval plus intersecting message activity and a producer
+  stretch. A nonempty pending queue alone proves no concurrent message work.
+
+  `ObserveTopicQueries` in `testkit/topic_query_observation.go` records semantic
+  and hybrid query start/return times and public-awaiting/message-queue samples
+  before and after each query. Stop submitting when either workload is observed
+  drained, including between modes. A terminal request straddling drain stays
+  recorded but cannot count as overlap; that race alone is no product failure.
+  `CheckTopicQueryOverlap` requires both modes to complete with both samples
+  positive and actual message stretch/gate-wait evidence at return, inside both
+  the freshness interval and the overall shared interval. All queries waiting
+  until drain must fail this check. Background probes return observations and
+  errors, never call `Fatal` or `FailNow`, and are cancelled and joined on every
+  exit; `TopicTimeToSearchable` stays on the test goroutine.
+
+  Query exclusion also requires `CheckTopicReleaseWorkerGate` from
+  `testkit/topic_worker_gate.go`: correlate every resident Topic gate batch's
+  inputs with its subsequent worker value outcomes and vector INSERT counts in
+  `RECALL_TOPIC_TX_LOG`. Observe durable pending/awaiting drain, join serve and
+  probes, then read complete logs. Close the final batch's write interval at
+  that observed quiescence; never omit terminal batches or use a last-few-batch
+  heuristic. A query accidentally admitted to the gate has no matching worker
+  outcome write. Keep each restarted serve's gate sequence separate.
+
   Keep gate fairness and the separate input-cap check, transaction limits and
   spacing; record write-lock hold, never assert it as a per-transaction bound.
 
-  Follow the [release validation procedure](../release.md#2-validate-that-exact-commit)
-  and the [long-suite disk pre-flight](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite),
-  subject to the Task's execution authorization and pre-flight requirements.
+  Before every authorized release-tier run, complete the Task's pre-flight and
+  the [long-suite disk pre-flight](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite),
+  then follow the [release validation procedure](../release.md#2-validate-that-exact-commit)
+  within that authorization.
   Compilation and vetting do not establish real-backend freshness or ranking.
   Put measured results and release wall time in the ticket only, never in
   tracked files; an unperformed measurement stays explicitly unperformed.
