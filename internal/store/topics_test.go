@@ -5809,7 +5809,7 @@ func TestTopicMerge_NoOpRowsAndRefusalAreAtomic(t *testing.T) {
 		into, from, outcome, missing string
 		refuse                       bool
 	}{
-		{tpKeyOne.Folded, tpKeyOne.Folded, "same_topic", "", false},
+		{tpKeyOne.Folded, tpKeyOne.Folded, "merged", "", false},
 		{tpKeyOne.Folded, tpKeys3.Folded, "not_found", "from_key", false},
 		{tpKeys3.Folded, tpKeyOne.Folded, "not_found", "into_key", false},
 		{tpKeys3.Folded, testkit.TopicAliasPlatypus, "not_found", "both", false},
@@ -6181,7 +6181,7 @@ func TestTopicStagedMerge_NoOpsAndLostLeaseDoNotPublish(t *testing.T) {
 		outcome string
 	}{
 		{"missing", store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeyOne.Folded, FoldedFromKey: tpKeys3.Folded}, "not_found"},
-		{"same", store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeyOne.Folded, FoldedFromKey: tpKeyOne.Folded}, "same_topic"},
+		{"same", store.TopicMergeRequest{Owner: tpOwnerA, FoldedIntoKey: tpKeyOne.Folded, FoldedFromKey: tpKeyOne.Folded}, "merged"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := tpOpen(t)

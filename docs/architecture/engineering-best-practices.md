@@ -1061,14 +1061,28 @@ contents [§13](topics.md#13-the-row-budget).
   a read-bound fallback may still move and purge inline. Abandoned marks have
   no effect. The lease and lifecycle are in
   [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease).
-- **A Topic write tool is tied to its request and never retried by the
-  bridge.** Every Topic write tool is in `topicWriteToolNames`
-  (`internal/mcp/requestend.go`, which `mcp.IsTopicWriteTool` reads), so serve
-  cancels it when its HTTP request ends and the stdio bridge never retries it
-  after serve dies mid-call. Flag a new write tool missing from the set, and a
-  read (usage, get, list, owners) added to it: reads are not tied, and the
-  bridge retries them once. The
-  design is [topics.md §8](topics.md#8-the-mcp-binding), The request-end tie.
+- **Topic writes report atomic current-key state.** Review the exact
+  [six-result contract](../reference/surfaces.md#topic-write-results-and-retries):
+  no historical flags, mutation counts or duplicate-history outcomes leak onto
+  either surface. Each attempt rechecks authorization and current owner-scoped
+  keys. Unchanged repeats have no extra data, usage or embedding effects;
+  intervening writes reassert state under ordinary checks. Merge success must
+  identify one current live survivor through retained relationships, inline
+  retirement and deferred cleanup; missing or reassigned keys cannot gain
+  stale success. Source rows are physical work, never receipts. The invariants
+  are in [topics.md](topics.md#atomic-write-completion).
+- **All six Topic write tools retain request-end cancellation and one
+  reconnection retry.** Each belongs in `topicWriteToolNames`
+  (`internal/mcp/requestend.go`, read by `mcp.IsTopicWriteTool`), so serve
+  cancels unfinished work when its HTTP request ends. After a connection-level
+  failure, the stdio bridge reconnects and retries once with unchanged arguments
+  and caller declaration. Flag changed payloads or declarations, a third attempt,
+  or a retry after caller cancellation or an ordinary tool refusal. Exhaustion
+  does not prove noncommit. Flag a new write missing from the cancellation set,
+  or any read (usage, get, search, list, owners) added to it: reads remain outside
+  this set and keep their own one retry. Abandoned stages publish nothing;
+  lease release, expiry and recovery remain required. The design is
+  [topics.md §8](topics.md#the-request-end-tie).
 - **Waits and holds go through seams.** The lease period is
   `RECALL_TOPIC_LEASE_TTL_MS` and the hold before publish is
   `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`, both test seams (see

@@ -58,25 +58,24 @@ func amAliasOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, s
 	return d.TopicOn(t, ctx, surface, testkit.TopicAliasReq(op, key, items...), kvBot(d))
 }
 
-// amWant requires r to be a successful alias result with found and outcomes.
-func amWant(t *testing.T, label string, r testkit.TopicResult, found bool, outcomes ...string) {
+// amWant requires r to be a successful alias result with state outcomes.
+func amWant(t *testing.T, label string, r testkit.TopicResult, outcomes ...string) {
 	t.Helper()
-	var gotFound bool
 	var got []string
 	switch {
 	case r.Rejected():
-		t.Errorf("%s: rejected %q; want found %v, outcomes %v", label, r.ErrorText, found, outcomes)
+		t.Errorf("%s: rejected %q", label, r.ErrorText)
 		return
 	case r.AliasAdd != nil:
-		gotFound, got = r.AliasAdd.Found, r.AliasAdd.Outcomes
+		got = r.AliasAdd.Outcomes
 	case r.AliasRemove != nil:
-		gotFound, got = r.AliasRemove.Found, r.AliasRemove.Outcomes
+		got = r.AliasRemove.Outcomes
 	default:
 		t.Errorf("%s: no alias result in %+v", label, r)
 		return
 	}
-	if gotFound != found || !slices.Equal(got, outcomes) {
-		t.Errorf("%s: found %v, outcomes %v; want found %v, outcomes %v", label, gotFound, got, found, outcomes)
+	if !slices.Equal(got, outcomes) {
+		t.Errorf("%s: outcomes %v, want %v", label, got, outcomes)
 	}
 }
 
@@ -155,14 +154,14 @@ func amWalk(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surf
 	t.Helper()
 	key, alias, extra := topicAddKey(t), amWord(t), amWord(t)
 	first, second := topicRuntimeValue(t, "v"), topicRuntimeValue(t, "v")
-	kvWantAdd(t, "create", kvAddOn(t, ctx, d, surface, topicAddReq(key, first)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
-	amWant(t, "alias add", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, alias), true, core.TopicOutcomeAdded)
+	kvWantAdd(t, "create", kvAddOn(t, ctx, d, surface, topicAddReq(key, first)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
+	amWant(t, "alias add", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, alias), core.TopicOutcomeSet)
 	addr := spell(alias)
 	topicsBefore := kvUsage(t, ctx, d).TopicsUsed
 
 	// add through the alias: the value joins the Topic and the Topic count is
 	// unchanged.
-	kvWantAdd(t, "add through the alias", kvAddOn(t, ctx, d, surface, topicAddReq(addr, second)), false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "add through the alias", kvAddOn(t, ctx, d, surface, topicAddReq(addr, second)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 	if got := kvUsage(t, ctx, d).TopicsUsed; got != topicsBefore {
 		t.Errorf("the Topic count is %d after an add through the alias; want %d", got, topicsBefore)
 	}
@@ -173,18 +172,17 @@ func amWalk(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surf
 	kvRequireSearch(t, ctx, d, "search within through the alias", alias, addr, kvHits("", first, second)...)
 
 	// remove through the alias, then alias add and alias remove through it.
-	kvWantRemove(t, "remove through the alias", kvRemoveOn(t, ctx, d, surface, testkit.TopicRequest{Op: testkit.TopicOpRemove, Key: testkit.TopicKeyArg(addr), Values: []string{second}}),
-		true, false, []string{core.TopicOutcomeRemoved})
-	amWant(t, "alias add through the alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, addr, extra), true, core.TopicOutcomeAdded)
+	kvWantRemove(t, "remove through the alias", kvRemoveOn(t, ctx, d, surface, testkit.TopicRequest{Op: testkit.TopicOpRemove, Key: testkit.TopicKeyArg(addr), Values: []string{second}}), []string{core.TopicOutcomeNotStored})
+	amWant(t, "alias add through the alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, addr, extra), core.TopicOutcomeSet)
 	amWantGet(t, ctx, d, "after the alias add", addr, key, []string{alias, extra}, []string{first})
-	amWant(t, "alias remove through the alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasRemove, addr, extra), true, core.TopicOutcomeRemoved)
+	amWant(t, "alias remove through the alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasRemove, addr, extra), core.TopicOutcomeNotSet)
 	amWantGet(t, ctx, d, "after the alias remove", addr, key, []string{alias}, []string{first})
 
 	// delete through the alias removes the Topic with every key and value and
 	// frees its usage at once (KV-10).
 	del := kvDeleteOn(t, ctx, d, surface, testkit.TopicRequest{Op: testkit.TopicOpDelete, Key: testkit.TopicKeyArg(addr)})
-	if !del.Found || del.ValuesRemoved != 1 {
-		t.Errorf("delete through the alias = %+v; want found with 1 value removed", del)
+	if del.State != core.TopicStateAbsent {
+		t.Errorf("delete through the alias = %+v; want state absent", del)
 	}
 	kvWantGone(t, ctx, d, key, alias, extra, addr)
 	kvWantUsage(t, ctx, d, 0, 0, 0)
@@ -212,12 +210,12 @@ func TestTopicAliases_AnyKeyAddressesTheTopic(t *testing.T) {
 }
 
 // amNoSuchTopic requires the alias operation op over a key that names no Topic
-// to give found false and empty outcomes on both surfaces.
+// to give not_set at every supplied position on both surfaces.
 func amNoSuchTopic(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, op testkit.TopicOp, key string, items ...string) {
 	t.Helper()
 	for _, surface := range amSurfaces {
 		r := amAliasOn(t, ctx, d, surface, op, key, items...)
-		amWant(t, surface+" "+string(op)+" of no Topic", r, false)
+		amWant(t, surface+" "+string(op)+" of no Topic", r, testkit.TopicNotSetOutcomes(len(items))...)
 	}
 }
 
@@ -228,12 +226,12 @@ func TestTopicAliases_DisplayKeyAndListShapes(t *testing.T) {
 	key, a, b := topicAddKey(t), amWord(t), amWord(t)
 	other, otherValue := topicAddKey(t), topicRuntimeValue(t, "v")
 	values := []string{topicRuntimeValue(t, "v"), topicRuntimeValue(t, "v"), topicRuntimeValue(t, "v")}
-	kvWantAdd(t, "create", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, values...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 3))
-	kvWantAdd(t, "create the other", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(other, otherValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "create", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, values...)), testkit.TopicOutcomes(core.TopicOutcomeStored, 3))
+	kvWantAdd(t, "create the other", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(other, otherValue)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 
 	// The aliases follow the display key in the order the calls added them,
 	// each in the written form of its call (AM-15).
-	amWant(t, "alias add a, b", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, key, strings.ToUpper(a), b), true, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
+	amWant(t, "alias add a, b", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, key, strings.ToUpper(a), b), core.TopicOutcomeSet, core.TopicOutcomeSet)
 	amWantList(t, ctx, d, "two Topics, each once",
 		testkit.TopicListItem(key, []string{strings.ToUpper(a), b}, 3), testkit.TopicListItem(other, []string{}, 1))
 	// get shows the display key and all aliases on every page.
@@ -253,7 +251,7 @@ func TestTopicAliases_DisplayKeyAndListShapes(t *testing.T) {
 	// Removing the display key promotes the oldest remaining key (AM-6); the
 	// values are unchanged, and a cross-Topic lexical search shows the new
 	// display key.
-	amWant(t, "remove the display key", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, strings.ToUpper(key), key), true, core.TopicOutcomeRemoved)
+	amWant(t, "remove the display key", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, strings.ToUpper(key), key), core.TopicOutcomeNotSet)
 	amWantList(t, ctx, d, "after the promotion",
 		testkit.TopicListItem(strings.ToUpper(a), []string{b}, 3), testkit.TopicListItem(other, []string{}, 1))
 	amWantGet(t, ctx, d, "get after the promotion", b, strings.ToUpper(a), []string{b}, values)
@@ -316,17 +314,17 @@ func TestTopicAliases_DemoItemOne(t *testing.T) {
 	person, alias := testkit.TopicKeyPlaceholder, testkit.TopicAliasWombat
 	other := testkit.TopicAliasPlatypus
 	own, cat, otherValue := testkit.TopicAliasValue, testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
-	kvWantAdd(t, "the Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(person, own)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
-	kvWantAdd(t, "the other Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(other, otherValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "the Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(person, own)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
+	kvWantAdd(t, "the other Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(other, otherValue)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 
 	amWantTable(t, ctx, d, "alias-add", testkit.TopicAliasReq(testkit.TopicOpAliasAdd, person, alias),
-		"found: yes", "POSITION OUTCOME", "0 "+core.TopicOutcomeAdded)
+		"POSITION OUTCOME", "0 "+core.TopicOutcomeSet)
 	amWantTable(t, ctx, d, "get through the lower-case alias", kvGetReq(strings.ToLower(alias)),
 		fmt.Sprintf("display key: %q", person), fmt.Sprintf("aliases: %q", alias), "VALUE", fmt.Sprintf("%q", own))
 
 	// Adding through the alias joins the same Topic: the Topic count is the same.
 	amWantTable(t, ctx, d, "add through the alias", topicAddReq(alias, cat),
-		"created: no", "POSITION OUTCOME", "0 "+core.TopicOutcomeAdded)
+		"POSITION OUTCOME", "0 "+core.TopicOutcomeStored)
 	if got := kvUsage(t, ctx, d).TopicsUsed; got != 2 {
 		t.Errorf("%d Topics after the add through the alias; want 2", got)
 	}
@@ -351,7 +349,7 @@ func TestTopicAliases_DemoItemOne(t *testing.T) {
 
 	// Removing the display key promotes the alias in list and get.
 	amWantTable(t, ctx, d, "alias-remove", testkit.TopicAliasReq(testkit.TopicOpAliasRemove, alias, person),
-		"found: yes", "POSITION OUTCOME", "0 "+core.TopicOutcomeRemoved)
+		"POSITION OUTCOME", "0 "+core.TopicOutcomeNotSet)
 	listLines := amWantTable(t, ctx, d, "list", testkit.TopicRequest{Op: testkit.TopicOpList}, "DISPLAY KEY ALIASES VALUES")
 	for _, row := range []string{fmt.Sprintf("%q - 2", alias), fmt.Sprintf("%q - 1", other)} {
 		if !slices.Contains(listLines, row) {
@@ -399,17 +397,17 @@ func TestTopicAliases_LexicalMatchingAtOnce(t *testing.T) {
 	key, other := topicAddKey(t), topicAddKey(t)
 	values := []string{topicRuntimeValue(t, "v"), topicRuntimeValue(t, "v")}
 	otherValue := topicRuntimeValue(t, "v")
-	kvWantAdd(t, "create", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, values...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 2))
-	kvWantAdd(t, "create the other", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(other, otherValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "create", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, values...)), testkit.TopicOutcomes(core.TopicOutcomeStored, 2))
+	kvWantAdd(t, "create the other", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(other, otherValue)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 
 	for _, surface := range amSurfaces {
 		word := amWord(t)
 		amWantHits(t, ctx, d, bot, surface+": before the alias add", word)
-		amWant(t, surface+" alias add", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, word), true, core.TopicOutcomeAdded)
+		amWant(t, surface+" alias add", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, word), core.TopicOutcomeSet)
 		for _, spell := range amCasings(word) {
 			amWantHits(t, ctx, d, bot, surface+": after the alias add", spell, kvHits(key, values...)...)
 		}
-		amWant(t, surface+" alias remove", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasRemove, key, word), true, core.TopicOutcomeRemoved)
+		amWant(t, surface+" alias remove", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasRemove, key, word), core.TopicOutcomeNotSet)
 		for _, spell := range amCasings(word) {
 			amWantHits(t, ctx, d, bot, surface+": after the alias remove", spell)
 		}
@@ -440,14 +438,14 @@ func TestTopicAliases_SameAliasForTwoOwners(t *testing.T) {
 		worlds[i] = w
 		surface := amSurfaces[i%2]
 		for _, req := range []testkit.TopicRequest{topicAddReq(shared, w.sharedValue), topicAddReq(w.unrelated, w.ownValue)} {
-			if r := d.TopicOn(t, ctx, surface, req, bot); r.Rejected() || r.Add == nil || !r.Add.Created {
+			if r := d.TopicOn(t, ctx, surface, req, bot); r.Rejected() || r.Add == nil {
 				t.Fatalf("bot %d create %q: %+v (%q)", i, *req.Key, r.Add, r.ErrorText)
 			}
 		}
 	}
 	for i, bot := range bots {
 		r := d.TopicOn(t, ctx, amSurfaces[i%2], testkit.TopicAliasReq(testkit.TopicOpAliasAdd, worlds[i].unrelated, alias), bot)
-		amWant(t, fmt.Sprintf("bot %d alias add of the same alias", i), r, true, core.TopicOutcomeAdded)
+		amWant(t, fmt.Sprintf("bot %d alias add of the same alias", i), r, core.TopicOutcomeSet)
 	}
 	for i, bot := range bots {
 		w := worlds[i]
@@ -462,7 +460,7 @@ func TestTopicAliases_SameAliasForTwoOwners(t *testing.T) {
 		amWantHits(t, ctx, d, bot, fmt.Sprintf("bot %d search", i), alias, kvHits(w.unrelated, w.ownValue)...)
 	}
 	// Removing one bot's alias leaves the other's.
-	amWant(t, "bot 0 alias remove", d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(testkit.TopicOpAliasRemove, worlds[0].unrelated, alias), bots[0]), true, core.TopicOutcomeRemoved)
+	amWant(t, "bot 0 alias remove", d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(testkit.TopicOpAliasRemove, worlds[0].unrelated, alias), bots[0]), core.TopicOutcomeNotSet)
 	amWantHits(t, ctx, d, bots[0], "bot 0 after its alias remove", alias)
 	amWantHits(t, ctx, d, bots[1], "bot 1 after bot 0's alias remove", alias, kvHits(worlds[1].unrelated, worlds[1].ownValue)...)
 	testkit.CheckTopicConsistency(t, d.StateDir)
@@ -514,7 +512,7 @@ func TestTopicAliasesConcurrent_SameAliasOnThreeTopics(t *testing.T) {
 		reqs := make([]testkit.TopicRequest, topics)
 		for i := range keys {
 			keys[i], values[i] = topicAddKey(t), topicRuntimeValue(t, "v")
-			kvWantAdd(t, "create", kvAddOn(t, ctx, d, amSurfaces[i%2], topicAddReq(keys[i], values[i])), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+			kvWantAdd(t, "create", kvAddOn(t, ctx, d, amSurfaces[i%2], topicAddReq(keys[i], values[i])), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 			reqs[i] = testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[i], alias)
 		}
 		results := amConcurrent(t, ctx, d, round%2 == 1, reqs...)
@@ -525,7 +523,7 @@ func TestTopicAliasesConcurrent_SameAliasOnThreeTopics(t *testing.T) {
 				amRefusedOn(t, fmt.Sprintf("round %d call %d", round, i), r, core.TopicAliasConflictError(0))
 				continue
 			}
-			amWant(t, fmt.Sprintf("round %d call %d", round, i), r, true, core.TopicOutcomeAdded)
+			amWant(t, fmt.Sprintf("round %d call %d", round, i), r, core.TopicOutcomeSet)
 			if winner >= 0 {
 				t.Errorf("round %d: calls %d and %d both succeeded; want exactly one", round, winner, i)
 			}
@@ -560,7 +558,7 @@ func TestTopicAliasesConcurrent_AddRacingAliasAdd(t *testing.T) {
 	for round := range rounds {
 		existing, existingValue := topicAddKey(t), topicRuntimeValue(t, "v")
 		x, xValue := topicAddKey(t), topicRuntimeValue(t, "v")
-		kvWantAdd(t, "create the existing", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(existing, existingValue)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		kvWantAdd(t, "create the existing", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(existing, existingValue)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 		results := amConcurrent(t, ctx, d, round%2 == 1, topicAddReq(x, xValue), testkit.TopicAliasReq(testkit.TopicOpAliasAdd, existing, x))
 		add, alias := results[0], results[1]
 		label := fmt.Sprintf("round %d", round)
@@ -571,15 +569,15 @@ func TestTopicAliasesConcurrent_AddRacingAliasAdd(t *testing.T) {
 			// The add came first: X is its own Topic, E has no alias.
 			addFirst++
 			amRefusedOn(t, label+": the alias add", alias, core.TopicAliasConflictError(0))
-			kvWantAdd(t, label+": the add", *add.Add, true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+			kvWantAdd(t, label+": the add", *add.Add, testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 			amWantGet(t, ctx, d, label+": X", x, x, nil, []string{xValue})
 			amWantGet(t, ctx, d, label+": E", existing, existing, nil, []string{existingValue})
 			continue
 		}
 		// The alias add came first: the add joined E through the alias.
 		aliasFirst++
-		amWant(t, label+": the alias add", alias, true, core.TopicOutcomeAdded)
-		kvWantAdd(t, label+": the add", *add.Add, false, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		amWant(t, label+": the alias add", alias, core.TopicOutcomeSet)
+		kvWantAdd(t, label+": the add", *add.Add, testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 		amWantGet(t, ctx, d, label+": X", x, existing, []string{x}, []string{existingValue, xValue})
 		amWantGet(t, ctx, d, label+": E", existing, existing, []string{x}, []string{existingValue, xValue})
 	}
@@ -587,8 +585,8 @@ func TestTopicAliasesConcurrent_AddRacingAliasAdd(t *testing.T) {
 	testkit.CheckTopicConsistency(t, d.StateDir)
 }
 
-// amMergeOn uses the shared runner; callers compare independent mutation
-// results, since replaying a merge on the same pair changes its outcome.
+// amMergeOn uses the shared runner on the selected surface. Callers compare
+// independent deployments and verify survivor state separately from the result.
 func amMergeOn(t *testing.T, d *testkit.MatrixDeployment, surface, into, from string) testkit.TopicResult {
 	t.Helper()
 	return d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicMergeReq(into, from), kvBot(d))
@@ -606,34 +604,34 @@ func TestTopicMerge_DemoAndFormerKeys(t *testing.T) {
 			a, b := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
 			kvAddOn(t, ctx, d, surface, topicAddReq(into, a))
 			kvAddOn(t, ctx, d, surface, topicAddReq(from, b, a))
-			amWant(t, "target alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, into, alias), true, core.TopicOutcomeAdded)
+			amWant(t, "target alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, into, alias), core.TopicOutcomeSet)
 			before := kvUsage(t, ctx, d)
 			got := amMergeOn(t, d, surface, alias, from)
 			results[surface] = got
-			requireCanonical(t, "demo merge through the survivor alias", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 1, ValuesCollapsed: 1, KeysMoved: 1})
+			requireCanonical(t, "demo merge through the survivor alias", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 			amWantGet(t, ctx, d, "merged values and key order", from, into, []string{alias, from}, []string{a, b})
 			amWantList(t, ctx, d, "one survivor", testkit.TopicListItem(into, []string{alias, from}, 2))
 			after := kvUsage(t, ctx, d)
 			if after.TopicsUsed != before.TopicsUsed-1 || after.ValuesUsed != before.ValuesUsed-1 || after.BytesUsed != before.BytesUsed-int64(len(a)) {
 				t.Errorf("usage before %+v after %+v", before, after)
 			}
-			amWant(t, "alias through former source", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, from, fromAlias), true, core.TopicOutcomeAdded)
+			amWant(t, "alias through former source", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, from, fromAlias), core.TopicOutcomeSet)
 			for _, key := range []string{from, fromAlias} {
 				// Every former source key reaches the survivor through every binding.
-				kvWantAdd(t, "add via former source", kvAddOn(t, ctx, d, surface, topicAddReq(key, a)), false, []string{core.TopicOutcomeAlreadyPresent})
-				kvWantRemove(t, "remove via former source", kvRemoveOn(t, ctx, d, surface, testkit.TopicRequest{Op: testkit.TopicOpRemove, Key: testkit.TopicKeyArg(key), Values: []string{b}}), true, false, []string{core.TopicOutcomeRemoved})
+				kvWantAdd(t, "add via former source", kvAddOn(t, ctx, d, surface, topicAddReq(key, a)), []string{core.TopicOutcomeStored})
+				kvWantRemove(t, "remove via former source", kvRemoveOn(t, ctx, d, surface, testkit.TopicRequest{Op: testkit.TopicOpRemove, Key: testkit.TopicKeyArg(key), Values: []string{b}}), []string{core.TopicOutcomeNotStored})
 				kvAddOn(t, ctx, d, surface, topicAddReq(key, b))
 				amWantGet(t, ctx, d, "former key get", key, into, []string{alias, from, fromAlias}, []string{a, b})
 				kvRequireSearch(t, ctx, d, "former key lexical search", testkit.TopicAddValueSharedWord(), key, kvHits("", a, b)...)
 				extra := topicAddKey(t)
-				amWant(t, "former key alias add", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, extra), true, core.TopicOutcomeAdded)
-				amWant(t, "former key alias remove", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasRemove, key, extra), true, core.TopicOutcomeRemoved)
-				requireCanonical(t, "former key merge", amMergeOn(t, d, surface, key, into), core.TopicMergeResult{Outcome: core.TopicOutcomeSameTopic})
+				amWant(t, "former key alias add", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, extra), core.TopicOutcomeSet)
+				amWant(t, "former key alias remove", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasRemove, key, extra), core.TopicOutcomeNotSet)
+				requireCanonical(t, "former key merge", amMergeOn(t, d, surface, key, into), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 			}
 			other, otherAlias := topicAddKey(t), topicAddKey(t)
 			kvAddOn(t, ctx, d, surface, topicAddReq(other, a))
-			amWant(t, "new source alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, other, otherAlias), true, core.TopicOutcomeAdded)
-			requireCanonical(t, "both parameters addressed by aliases", amMergeOn(t, d, surface, fromAlias, otherAlias), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: 1, KeysMoved: 2})
+			amWant(t, "new source alias", amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, other, otherAlias), core.TopicOutcomeSet)
+			requireCanonical(t, "both parameters addressed by aliases", amMergeOn(t, d, surface, fromAlias, otherAlias), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 
 			kvDeleteOn(t, ctx, d, surface, topicDeleteReq(fromAlias))
 			kvWantGone(t, ctx, d, into, alias, from, fromAlias)
@@ -654,7 +652,7 @@ func TestTopicMerge_NoopOutcomesPreserveState(t *testing.T) {
 	for _, k := range keys[:2] {
 		kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
 	}
-	amWant(t, "alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys[0], testkit.TopicAliasWombat), true, core.TopicOutcomeAdded)
+	amWant(t, "alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys[0], testkit.TopicAliasWombat), core.TopicOutcomeSet)
 	before := bulkSnapshot(t, ctx, d, kvBot(d), keys...)
 	for _, tc := range []struct{ into, from, missing string }{
 		{keys[0], testkit.TopicAliasWombat, ""}, {keys[2], keys[1], core.TopicMissingIntoKey}, {keys[0], keys[2], core.TopicMissingFromKey}, {keys[2], topicAddKey(t), core.TopicMissingBoth},
@@ -665,7 +663,7 @@ func TestTopicMerge_NoopOutcomesPreserveState(t *testing.T) {
 		}
 		outcome := core.TopicOutcomeNotFound
 		if tc.missing == "" {
-			outcome = core.TopicOutcomeSameTopic
+			outcome = core.TopicOutcomeMerged
 		}
 		for _, r := range results {
 			requireCanonical(t, "no-op", r, core.TopicMergeResult{Outcome: outcome, Missing: tc.missing})

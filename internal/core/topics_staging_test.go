@@ -150,25 +150,8 @@ func (e *addEnvTO) waitHeldTS(t *testing.T, owner string, rows int64) {
 	})
 }
 
-// outcomesTS is the outcomes a call's items must get when live are the
-// Topic's live values: already_present for a live value, else added at a
-// value's first position and duplicate_in_call at its repeats.
-func outcomesTS(items, live [][]byte) []string {
-	seen := map[string]bool{}
-	out := make([]string, len(items))
-	for i, it := range items {
-		switch {
-		case slices.ContainsFunc(live, func(l []byte) bool { return string(l) == string(it) }):
-			out[i] = core.TopicOutcomeAlreadyPresent
-		case seen[string(it)]:
-			out[i] = core.TopicOutcomeDuplicateInCall
-		default:
-			out[i] = core.TopicOutcomeAdded
-			seen[string(it)] = true
-		}
-	}
-	return out
-}
+// outcomesTS is stored for every supplied position, including repeats.
+func outcomesTS(items [][]byte) []string { return testkit.TopicStoredOutcomes(len(items)) }
 
 // stRouteTS is one way an add of distinct values reaches the store.
 type stRouteTS struct {
@@ -235,8 +218,8 @@ func TestTopicsStaging_ThresholdIsInvisible(t *testing.T) {
 				}
 
 				res := e.okTO(t, "the add", f, owner, key.Written, items)
-				if res.Created || !slices.Equal(res.Outcomes, outcomesTS(items, have)) {
-					t.Errorf("created %v outcomes %v, want an existing Topic and %v", res.Created, res.Outcomes, outcomesTS(items, have))
+				if !slices.Equal(res.Outcomes, outcomesTS(items)) {
+					t.Errorf("outcomes %v, want %v", res.Outcomes, outcomesTS(items))
 				}
 				stored := e.storedTS(t, owner)
 				if tail := stored[len(stored)-len(fresh):]; !slices.EqualFunc(tail, fresh, func(a, b []byte) bool { return string(a) == string(b) }) {
@@ -262,9 +245,13 @@ func TestTopicsStaging_ThresholdIsInvisible(t *testing.T) {
 				if testkit.TopicStagedWrite(t, e.fx.h.StateDir) {
 					t.Errorf("a stage is still staging after the add returned")
 				}
+				repeatedBefore := e.viewTS(t, owner, key.Written)
 				again := e.okTO(t, "the same add again", f, owner, key.Written, items)
-				if again.Created || !slices.Equal(again.Outcomes, outcomesTS(items, slices.Concat(have, fresh))) {
-					t.Errorf("repeat: created %v outcomes %v, want every value already present", again.Created, again.Outcomes)
+				if !slices.Equal(again.Outcomes, outcomesTS(items)) {
+					t.Errorf("repeat: outcomes %v, want every value stored", again.Outcomes)
+				}
+				if !reflect.DeepEqual(e.viewTS(t, owner, key.Written), repeatedBefore) || e.usageTO(t, owner) != want {
+					t.Error("repeated add changed persisted values or usage")
 				}
 			})
 		}
@@ -613,19 +600,18 @@ func (e *addEnvTO) startRmTS(ctx context.Context, op, owner, key string, item []
 	return c
 }
 
-// stWantRmTS checks a remove's or delete's result: a remove of item that
-// found the Topic and removed it (and did not delete the Topic), or a delete
-// that found it with values live values.
+// stWantRmTS checks not_stored for the supplied remove item or state absent
+// for delete.
 func stWantRmTS(t *testing.T, what, op string, res any, err error, values int64) {
 	t.Helper()
 	switch r := res.(type) {
 	case core.TopicRemoveResult:
-		if op != "remove" || err != nil || !r.Found || r.Deleted || !slices.Equal(r.Outcomes, []string{core.TopicOutcomeRemoved}) {
-			t.Errorf("%s: (%+v, %v), want the value removed from a found Topic that stays", what, r, err)
+		if op != "remove" || err != nil || !slices.Equal(r.Outcomes, []string{core.TopicOutcomeNotStored}) {
+			t.Errorf("%s: (%+v, %v), want not_stored", what, r, err)
 		}
 	case core.TopicDeleteResult:
-		if op != "delete" || err != nil || r != (core.TopicDeleteResult{Found: true, ValuesRemoved: values}) {
-			t.Errorf("%s: (%+v, %v), want found with %d values removed", what, r, err, values)
+		if op != "delete" || err != nil || r != (core.TopicDeleteResult{State: core.TopicStateAbsent}) {
+			t.Errorf("%s: (%+v, %v), want state absent (fixture values %d)", what, r, err, values)
 		}
 	default:
 		t.Errorf("%s: result %T, error %v", what, res, err)
@@ -670,7 +656,7 @@ func TestTopicsStaging_RemoveAndDeleteWaitOnTheOwnersHeldLease(t *testing.T) {
 			release()
 			holder.wait(t, "the staged add")
 			waiter.wait(t, "the waiting "+op)
-			if holder.err != nil || holder.res.Created || !slices.Equal(holder.res.Outcomes, testkit.TopicAddedOutcomes(len(vals))) {
+			if holder.err != nil || !slices.Equal(holder.res.Outcomes, testkit.TopicStoredOutcomes(len(vals))) {
 				t.Fatalf("staged add = (%+v, %v)", holder.res, holder.err)
 			}
 			stWantRmTS(t, "the waiting "+op, op, waiter.res, waiter.err, int64(len(before.values)+len(vals)))
@@ -767,7 +753,7 @@ func TestTopicsStaging_MergeAbandonsExpiredLeaseInOwnCommit(t *testing.T) {
 	// Keep the source small so the successor and its abandonment fit one
 	// visible transaction, even though the held target has read-bound padding.
 	res, err := mergeCallTO(t, e, 0, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), into, from))
-	if err != nil || res.Outcome != core.TopicOutcomeMerged || res.ValuesMoved != 1 || res.ValuesCollapsed != 0 || res.KeysMoved != 1 {
+	if err != nil || res.Outcome != core.TopicOutcomeMerged {
 		t.Fatalf("expired lease merge = (%+v, %v)", res, err)
 	}
 	if stagesTS(t, e, store.TopicStageAbandoned) != 1 {
@@ -820,21 +806,8 @@ func (e *addEnvTO) startRmItemsTS(ctx context.Context, owner, key string, items 
 	return c
 }
 
-// rmOutcomesTS is the outcomes a remove of items must get when held are the
-// values the Topic holds live: removed at a held value's first position,
-// not_present at every other.
-func rmOutcomesTS(items, held [][]byte) []string {
-	seen := map[string]bool{}
-	out := make([]string, len(items))
-	for i, it := range items {
-		out[i] = core.TopicOutcomeNotPresent
-		if !seen[string(it)] && slices.ContainsFunc(held, func(h []byte) bool { return string(h) == string(it) }) {
-			out[i] = core.TopicOutcomeRemoved
-		}
-		seen[string(it)] = true
-	}
-	return out
-}
+// rmOutcomesTS is not_stored for every supplied position, including repeats.
+func rmOutcomesTS(items [][]byte) []string { return testkit.TopicNotStoredOutcomes(len(items)) }
 
 // assertRmErrorTS checks a refused or failed remove: exactly want, with the
 // zero result.
@@ -843,7 +816,7 @@ func assertRmErrorTS(t *testing.T, what string, res core.TopicRemoveResult, err 
 	if err == nil || !errors.Is(err, want) || err.Error() != want.Error() {
 		t.Errorf("%s: error %v, want exactly %q", what, err, want.Error())
 	}
-	if res.Found || res.Deleted || res.Outcomes != nil {
+	if res.Outcomes != nil {
 		t.Errorf("%s: result %+v, want the zero result", what, res)
 	}
 }
@@ -927,10 +900,9 @@ var stRmRoutesTS = []stRmRouteTS{
 
 // TestTopicsStagedRemove_ThresholdIsInvisible: a permitted remove, inline
 // or falling back to staging for its reads, gets the same outcomes from the one
-// oracle (removed at a held value's first position, not_present at its repeats
-// and at the value the Topic lacks), the same result, the same usage and the
-// same reads, repeated, a second time, the same not_present everywhere. A
-// staged call records one staging batch and one publish, and a call
+// oracle (not_stored at every supplied position), the same result, usage and
+// reads. A repeat confirms the same not_stored outcomes without further
+// changes. A staged call records one staging batch and one publish, and a call
 // that does not stage records neither, every transaction within the row
 // budget and the spacing. Both forms.
 func TestTopicsStagedRemove_ThresholdIsInvisible(t *testing.T) {
@@ -963,8 +935,8 @@ func TestTopicsStagedRemove_ThresholdIsInvisible(t *testing.T) {
 					t.Fatalf("remove: %v", err)
 				}
 				deleted := r.every
-				if res.Found != true || res.Deleted != deleted || !slices.Equal(res.Outcomes, rmOutcomesTS(items, matched)) {
-					t.Errorf("result %+v, want found, deleted %v and outcomes %v", res, deleted, rmOutcomesTS(items, matched))
+				if !slices.Equal(res.Outcomes, rmOutcomesTS(items)) {
+					t.Errorf("result %+v, last-value case %v, want outcomes %v", res, deleted, rmOutcomesTS(items))
 				}
 				var matchedBytes int64
 				for _, v := range matched {
@@ -1008,9 +980,13 @@ func TestTopicsStagedRemove_ThresholdIsInvisible(t *testing.T) {
 				if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
 					t.Errorf("a stage or a lease remains after the remove returned")
 				}
+				repeatedBefore := e.viewTS(t, owner, key.Written)
 				again, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key.Written, items...))
-				if err != nil || again.Deleted || again.Found == deleted || slices.Contains(again.Outcomes, core.TopicOutcomeRemoved) {
-					t.Errorf("the same remove again = (%+v, %v), want nothing removed and found %v", again, err, !deleted)
+				if err != nil || !slices.Equal(again.Outcomes, testkit.TopicNotStoredOutcomes(len(items))) {
+					t.Errorf("the same remove again = (%+v, %v), want not_stored at every position (Topic remains %v)", again, err, !deleted)
+				}
+				if !reflect.DeepEqual(e.viewTS(t, owner, key.Written), repeatedBefore) {
+					t.Error("repeated remove changed persisted values or usage")
 				}
 			})
 		}
@@ -1166,8 +1142,8 @@ func TestTopicsStagedRemove_HeldStageIsInvisibleUntilPublishAllAtOnce(t *testing
 func stWantRmManyTS(t *testing.T, call *stRmCallTS, removing [][]byte) {
 	t.Helper()
 	res, _ := call.res.(core.TopicRemoveResult)
-	if call.err != nil || !res.Found || res.Deleted || !slices.Equal(res.Outcomes, rmOutcomesTS(removing, removing)) {
-		t.Fatalf("staged remove = (%+v, %v), want every value removed from a Topic that stays", call.res, call.err)
+	if call.err != nil || !slices.Equal(res.Outcomes, rmOutcomesTS(removing)) {
+		t.Fatalf("staged remove = (%+v, %v), want not_stored at every position", call.res, call.err)
 	}
 }
 
@@ -1208,11 +1184,20 @@ func TestTopicsStagedRemove_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
 	call.wait(t, "the staged remove")
 	waiter.wait(t, "the waiting add")
 	stWantRmManyTS(t, call, removing)
-	if want := []string{core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent}; waiter.err != nil || waiter.res.Created || !slices.Equal(waiter.res.Outcomes, want) {
+	if want := []string{core.TopicOutcomeStored, core.TopicOutcomeStored}; waiter.err != nil || !slices.Equal(waiter.res.Outcomes, want) {
 		t.Errorf("waiting add = (%+v, %v), want an existing Topic and %v: it ran against the published state", waiter.res, waiter.err, want)
 	}
 	if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(seed)-len(removing)+1) {
 		t.Errorf("values = %d, want the kept values and the one added again", got)
+	}
+	wantValues := slices.Concat(seed[len(removing):], removing[:1])
+	checkViewTS(t, "remove then waiting add", e.viewTS(t, owner, key), key, stringsTS(wantValues))
+	if got, want := e.usageTO(t, owner), rmUsageWantTO(key, wantValues...); got != want {
+		t.Errorf("remove then waiting add usage %+v, want %+v", got, want)
+	}
+	checkViewTS(t, "other owner's remove persisted", e.viewTS(t, other, key), key, stringsTS(otherSeed[1:]))
+	if got, want := e.usageTO(t, other), rmUsageWantTO(key, otherSeed[1:]...); got != want {
+		t.Errorf("other owner usage %+v, want %+v", got, want)
 	}
 }
 
@@ -1237,7 +1222,7 @@ func TestTopicsStagedRemove_HolderThatLosesItsStageFailsDatabaseUnavailable(t *t
 				nextCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
 				between, err := core.TopicAdd(nextCtx, e.fx.h.Store, e.adminReqTO(owner, key, extra), core.WithTopicDeployment(e.d))
 				cancel()
-				if err != nil || between.Created || !slices.Equal(between.Outcomes, []string{core.TopicOutcomeAdded}) {
+				if err != nil || !slices.Equal(between.Outcomes, []string{core.TopicOutcomeStored}) {
 					t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and add the value", between, err)
 				}
 				wantValues = append(wantValues, string(extra))
@@ -1251,8 +1236,16 @@ func TestTopicsStagedRemove_HolderThatLosesItsStageFailsDatabaseUnavailable(t *t
 				t.Errorf("a stage is still staging")
 			}
 			checkViewTS(t, "after the loss", e.viewTS(t, owner, key), key, wantValues)
+			wantUsage := e.usageTO(t, owner)
 			next, err := core.TopicRemove(ctx, e.fx.h.Store, e.rmRemoveReqTO(owner, key, removing[0]), core.WithTopicDeployment(e.d))
-			rmWantRemoveTO(t, "the next remove", next, err, true, false, core.TopicOutcomeRemoved)
+			rmWantRemoveTO(t, "the next remove", next, err, core.TopicOutcomeNotStored)
+			wantValues = slices.DeleteFunc(wantValues, func(v string) bool { return v == string(removing[0]) })
+			checkViewTS(t, "remove after lease loss", e.viewTS(t, owner, key), key, wantValues)
+			wantUsage.ValuesUsed--
+			wantUsage.BytesUsed -= int64(len(removing[0]))
+			if got := e.usageTO(t, owner); got != wantUsage {
+				t.Errorf("remove after lease loss usage %+v, want %+v", got, wantUsage)
+			}
 		})
 	}
 }
@@ -1293,10 +1286,18 @@ func TestTopicsStagedRemove_CancelledCallAbandonsItsStageAtOnce(t *testing.T) {
 				t.Errorf("abandoned stages = %d, want %d", got, abandoned+1)
 			}
 			checkViewTS(t, "after the cancelled call", e.viewTS(t, owner, key), key, stringsTS(seed))
+			wantUsage := e.usageTO(t, owner)
 			nextCtx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
 			defer cancel()
 			next, err := core.TopicRemove(nextCtx, e.fx.h.Store, e.rmRemoveReqTO(owner, key, removing[0]), core.WithTopicDeployment(e.d))
-			rmWantRemoveTO(t, "the next remove", next, err, true, false, core.TopicOutcomeRemoved)
+			rmWantRemoveTO(t, "the next remove", next, err, core.TopicOutcomeNotStored)
+			wantValues := slices.DeleteFunc(stringsTS(seed), func(v string) bool { return v == string(removing[0]) })
+			checkViewTS(t, "remove after cancellation", e.viewTS(t, owner, key), key, wantValues)
+			wantUsage.ValuesUsed--
+			wantUsage.BytesUsed -= int64(len(removing[0]))
+			if got := e.usageTO(t, owner); got != wantUsage {
+				t.Errorf("remove after cancellation usage %+v, want %+v", got, wantUsage)
+			}
 		})
 	}
 }
@@ -1451,15 +1452,14 @@ func assertAliasErrorTS(t *testing.T, what string, res core.TopicAliasAddResult,
 	if err == nil || !errors.Is(err, want) || err.Error() != want.Error() {
 		t.Errorf("%s: error %v, want exactly %q", what, err, want.Error())
 	}
-	if res.Found || res.Outcomes != nil {
+	if res.Outcomes != nil {
 		t.Errorf("%s: result %+v, want the zero result", what, res)
 	}
 }
 
 // TestTopicsStagedAliasAdd_ThresholdIsInvisible: a permitted alias add, inline
 // or falling back to staging for its reads, gets the same
-// outcomes (already_key for the Topic's own key, added at a key's first
-// position, duplicate_in_call at its repeats), stores the new keys in call order
+// outcomes (set at every supplied position), stores the new keys in call order
 // with one fresh key version and one rewritten key document, moves usage by the
 // new keys' bytes only and leaves the values alone. A staged call records one
 // lease transaction and one publish and no staging batch, a call that does not
@@ -1478,8 +1478,8 @@ func TestTopicsStagedAliasAdd_ThresholdIsInvisible(t *testing.T) {
 				publishedBefore, base := stagesTS(t, e, store.TopicStagePublished), e.txBaseTS(form)
 
 				res, err := e.talAddCall(f, owner, key, items)
-				if err != nil || !res.Found || !slices.Equal(res.Outcomes, outcomes) {
-					t.Fatalf("alias add = (found %v, %d outcomes, %v), want found with the %d outcomes of the oracle", res.Found, len(res.Outcomes), err, len(outcomes))
+				if err != nil || !slices.Equal(res.Outcomes, outcomes) {
+					t.Fatalf("alias add = (%d outcomes, %v), want %d outcomes", len(res.Outcomes), err, len(outcomes))
 				}
 				after := e.talSnap(t, owner, key)
 				wantKeys := slices.Concat(before.state.Written, added)
@@ -1559,7 +1559,7 @@ func TestTopicsStagedAliasAdd_RefusalsAreTheSameOnEveryRoute(t *testing.T) {
 
 // TestTopicsAlias_MissingTargetTakesNoLease: a permitted alias add to a
 // key that is no live Topic's (of an owner with Topics, and of an owner with
-// none) gives found false and empty (not null) outcomes, as the single
+// none) gives not_set at every supplied position, as the single
 // transaction does, changes nothing and takes no stage or lease, so the
 // owner's next write runs at once. Both forms.
 func TestTopicsAlias_MissingTargetTakesNoLease(t *testing.T) {
@@ -1582,8 +1582,8 @@ func TestTopicsAlias_MissingTargetTakesNoLease(t *testing.T) {
 				abandoned, published := stagesTS(t, e, store.TopicStageAbandoned), stagesTS(t, e, store.TopicStagePublished)
 
 				res, err := e.talAddCall(f, owner, missing, items)
-				if err != nil || res.Found || res.Outcomes == nil || len(res.Outcomes) != 0 {
-					t.Fatalf("alias add to a missing Topic = (%+v, %v), want found false and empty outcomes", res, err)
+				if err != nil || !slices.Equal(res.Outcomes, testkit.TopicOutcomes(core.TopicOutcomeNotSet, len(items))) {
+					t.Fatalf("alias add to a missing Topic = (%+v, %v), want not_set at every supplied position", res, err)
 				}
 				if got := stagesTS(t, e, store.TopicStageAbandoned); got != abandoned {
 					t.Errorf("abandoned stages = %d, want %d: missing targets take no lease", got, abandoned)
@@ -1615,7 +1615,7 @@ func TestTopicsAlias_MissingTargetTakesNoLease(t *testing.T) {
 					req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasPlatypus)
 					req.Owner, req.OwnerSupplied = owner, true
 					next, err := f.add(nextCtx, e, req)
-					if err != nil || !next.Found || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeAdded}) {
+					if err != nil || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeSet}) {
 						t.Errorf("the owner's next alias add = (%+v, %v), want it to run at once and add", next, err)
 					}
 				}
@@ -1740,8 +1740,8 @@ func TestTopicsStagedAliasAdd_HeldStageIsInvisibleUntilPublishAllAtOnce(t *testi
 	close(stop)
 	wg.Wait()
 
-	if call.err != nil || !call.res.Found || !slices.Equal(call.res.Outcomes, slices.Repeat([]string{core.TopicOutcomeAdded}, len(aliases))) {
-		t.Fatalf("staged alias add = (%+v, %v), want every alias added", call.res, call.err)
+	if call.err != nil || !slices.Equal(call.res.Outcomes, slices.Repeat([]string{core.TopicOutcomeSet}, len(aliases))) {
+		t.Fatalf("staged alias add = (%+v, %v), want set at every position", call.res, call.err)
 	}
 	if len(bad) > 0 {
 		t.Fatalf("a read beside the publish saw %d bad views, the first: %s", len(bad), bad[0])
@@ -1775,8 +1775,8 @@ func TestTopicsStagedAliasAdd_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
 	freeReq.Owner, freeReq.OwnerSupplied = other, true
 	free, err := core.TopicAliasAdd(freeCtx, e.fx.h.Store, freeReq, core.WithTopicDeployment(e.d))
 	cancel()
-	if err != nil || !free.Found || !slices.Equal(free.Outcomes, []string{core.TopicOutcomeAdded}) {
-		t.Fatalf("another owner's alias add while held = (%+v, %v), want it added without waiting", free, err)
+	if err != nil || !slices.Equal(free.Outcomes, []string{core.TopicOutcomeSet}) {
+		t.Fatalf("another owner's alias add while held = (%+v, %v), want set without waiting", free, err)
 	}
 	if got := e.stAliasViewTS(t, owner, key); got.foundByAlias || got.getAliases != 0 {
 		t.Errorf("the owner's reads while held = %+v, want none of the held aliases, and no wait", got)
@@ -1815,11 +1815,11 @@ func TestTopicsStagedAliasAdd_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
 	call.wait(t, "the staged alias add")
 	waiter.wait(t, "the waiting alias add")
 	valueWaiter.wait(t, "the waiting value add")
-	if call.err != nil || !call.res.Found || len(call.res.Outcomes) != len(aliases) {
-		t.Fatalf("staged alias add = (%+v, %v), want it found with %d outcomes", call.res, call.err, len(aliases))
+	if call.err != nil || len(call.res.Outcomes) != len(aliases) {
+		t.Fatalf("staged alias add = (%+v, %v), want %d set outcomes", call.res, call.err, len(aliases))
 	}
-	if want := []string{core.TopicOutcomeAdded}; valueWaiter.err != nil || valueWaiter.res.Created || !slices.Equal(valueWaiter.res.Outcomes, want) {
-		t.Errorf("waiting value add = (%+v, %v), want an existing Topic and %v: it ran against the published state, the alias being its key", valueWaiter.res, valueWaiter.err, want)
+	if want := []string{core.TopicOutcomeStored}; valueWaiter.err != nil || !slices.Equal(valueWaiter.res.Outcomes, want) {
+		t.Errorf("waiting value add = (%+v, %v), want outcomes %v for the value addressed through the published alias", valueWaiter.res, valueWaiter.err, want)
 	}
 	if got := e.usageTO(t, owner).ValuesUsed; got != 3 {
 		t.Errorf("values = %d, want the Topic's two and the Wombat Topic's one: no Topic created for the alias", got)
@@ -1831,7 +1831,7 @@ func TestTopicsStagedAliasAdd_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
 	if err != nil || len(byKey.Results) != 2 || byKey.Results[1].Value != string(newValue[0]) {
 		t.Errorf("get by the display key = (%+v, %v), want the seeded value then the one added under the alias", byKey, err)
 	}
-	if want := []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAdded}; waiter.err != nil || !waiter.res.Found || !slices.Equal(waiter.res.Outcomes, want) {
+	if want := []string{core.TopicOutcomeSet, core.TopicOutcomeSet}; waiter.err != nil || !slices.Equal(waiter.res.Outcomes, want) {
 		t.Errorf("waiting alias add = (%+v, %v), want %v: it ran against the published state", waiter.res, waiter.err, want)
 	}
 	if got, want := len(e.talSnap(t, owner, key).state.Written), 1+len(aliases)+1; got != want {
@@ -1867,7 +1867,7 @@ func TestTopicsStagedAliasAdd_HolderThatLosesItsStageFailsDatabaseUnavailable(t 
 				req.Owner, req.OwnerSupplied = owner, true
 				between, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
 				cancel()
-				if err != nil || !between.Found || !slices.Equal(between.Outcomes, []string{core.TopicOutcomeAdded}) {
+				if err != nil || !slices.Equal(between.Outcomes, []string{core.TopicOutcomeSet}) {
 					t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and add the alias", between, err)
 				}
 				wantKeys = append(slices.Clone(wantKeys), testkit.TopicAliasCapybara)
@@ -1894,7 +1894,7 @@ func TestTopicsStagedAliasAdd_HolderThatLosesItsStageFailsDatabaseUnavailable(t 
 			req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasPlatypus)
 			req.Owner, req.OwnerSupplied = owner, true
 			next, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
-			if err != nil || !next.Found || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeAdded}) {
+			if err != nil || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeSet}) {
 				t.Errorf("the owner's next alias add = (%+v, %v), want it to run at once and add", next, err)
 			}
 			e.stAliasConsistentTS(t)
@@ -1943,7 +1943,7 @@ func TestTopicsStagedAliasAdd_CancelledCallAbandonsItsStageAtOnce(t *testing.T) 
 			req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasPlatypus)
 			req.Owner, req.OwnerSupplied = owner, true
 			next, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
-			if err != nil || !next.Found || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeAdded}) {
+			if err != nil || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeSet}) {
 				t.Errorf("the owner's next alias add = (%+v, %v), want it to run at once and add", next, err)
 			}
 		})
@@ -1997,8 +1997,8 @@ func TestTopicsStagedAliasAdd_HolderRenewsThroughALongHold(t *testing.T) {
 
 			release()
 			call.wait(t, "the alias add")
-			if call.err != nil || !call.res.Found || len(call.res.Outcomes) != len(aliases) || slices.Contains(call.res.Outcomes, core.TopicOutcomeAlreadyKey) {
-				t.Fatalf("alias add after a long hold = (%+v, %v), want every alias added", call.res, call.err)
+			if call.err != nil || len(call.res.Outcomes) != len(aliases) || !slices.Equal(call.res.Outcomes, testkit.TopicSetOutcomes(len(aliases))) {
+				t.Fatalf("alias add after a long hold = (%+v, %v), want set at every position", call.res, call.err)
 			}
 			if got := e.talSnap(t, owner, key).state.Written; !slices.Equal(got, slices.Concat(before.state.Written, aliases)) {
 				t.Errorf("%d keys after the publish, want the Topic's and the %d aliases in order", len(got), len(aliases))
@@ -2114,7 +2114,7 @@ func TestTopicsStagedMerge_ThresholdAndReadBoundRoutes(t *testing.T) {
 					stages, base := stagesTS(t, e, store.TopicStagePublished), e.txBaseTS(form)
 					req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written)
 					res, err := mergeCallTO(t, e, form, req)
-					expected := core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(tc.count - tc.collapsed), ValuesCollapsed: int64(tc.collapsed), KeysMoved: 1}
+					expected := core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}
 					if err != nil || res != expected {
 						t.Fatalf("merge %+v %v want %+v", res, err, expected)
 					}
@@ -2222,7 +2222,7 @@ func TestTopicsStagedMerge_HeldPublishIsInvisibleToReaders(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if call.err != nil || call.res.ValuesCollapsed != 1 {
+	if call.err != nil {
 		t.Fatalf("publish %+v %v", call.res, call.err)
 	}
 	after := e.viewTS(t, owner, key)
@@ -2242,12 +2242,12 @@ func TestTopicsStagedMerge_WaitingWritesAndDeferredMoveCompletion(t *testing.T) 
 			ctx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
 			defer cancel()
 			owner, other := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
-			into, from, _ := testkit.TopicMergeCollapseSet(testkit.TopicMergeAtLimit, 1)
+			into, from, merged := testkit.TopicMergeCollapseSet(testkit.TopicMergeAtLimit, 1)
 			testkit.SeedTopicMergeValues(t, e.fx.h.Store, owner, into, from)
 			e.rmSeedTO(t, owner, testkit.TopicStoreKeys[2].Written, []byte(testkit.TopicAddValueThird))
 			first, release := stHeldMergeTS(t, e, ctx, owner)
 			free, err := e.addCallTO(addFormsTO[0], other, testkit.TopicStoreKeys[1].Written, [][]byte{[]byte(testkit.TopicAddValueThird)})
-			if err != nil || !free.Created {
+			if err != nil {
 				t.Fatalf("other owner blocked %+v %v", free, err)
 			}
 			base := len(e.rec.Records())
@@ -2299,22 +2299,85 @@ func TestTopicsStagedMerge_WaitingWritesAndDeferredMoveCompletion(t *testing.T) 
 			}
 			switch got := result.(type) {
 			case core.TopicAddResult:
-				if got.Created || !slices.Equal(got.Outcomes, []string{core.TopicOutcomeAdded}) {
+				if !slices.Equal(got.Outcomes, []string{core.TopicOutcomeStored}) {
 					t.Fatalf("add %+v", got)
 				}
 			case core.TopicRemoveResult:
-				if !got.Found || !slices.Equal(got.Outcomes, []string{core.TopicOutcomeRemoved}) {
+				if !slices.Equal(got.Outcomes, []string{core.TopicOutcomeNotStored}) {
 					t.Fatalf("remove %+v", got)
 				}
 			case core.TopicAliasAddResult:
-				if !got.Found || !slices.Equal(got.Outcomes, []string{core.TopicOutcomeAdded}) {
+				if !slices.Equal(got.Outcomes, []string{core.TopicOutcomeSet}) {
 					t.Fatalf("alias %+v", got)
 				}
 			case core.TopicMergeResult:
 				if got.Outcome != core.TopicOutcomeMerged || committedOfTS(e.rec.Records()[base:], store.TopicTxMergeEnd) == 0 {
 					t.Fatalf("second merge did not complete deferred move %+v", got)
 				}
+			default:
+				t.Fatalf("unexpected waiting result %T", result)
 			}
+			// State outcomes do not prove the waiting write took effect. Check
+			// every surviving value and addressing key independently after it ran.
+			keys := []string{testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written}
+			thirdKey := testkit.TopicStoreKeys[2].Written
+			third := []byte(testkit.TopicAddValueThird)
+			wantValues := slices.Clone(merged)
+			wantUsage := rmUsageWantTO(keys[0], merged...)
+			wantUsage.BytesUsed += int64(len(keys[1]) + len(thirdKey) + len(third))
+			wantUsage.TopicsUsed++
+			wantUsage.ValuesUsed++
+			switch op {
+			case "add":
+				wantValues = append(wantValues, third)
+				wantUsage.ValuesUsed++
+				wantUsage.BytesUsed += int64(len(third))
+			case "remove":
+				wantValues = slices.DeleteFunc(wantValues, func(v []byte) bool { return string(v) == string(from[0]) })
+				wantUsage.ValuesUsed--
+				wantUsage.BytesUsed -= int64(len(from[0]))
+			case "alias":
+				keys = append(keys, testkit.TopicAliasPlatypus)
+				wantUsage.BytesUsed += int64(len(testkit.TopicAliasPlatypus))
+			case "merge into", "merge from":
+				wantUsage.TopicsUsed--
+				if op == "merge into" {
+					keys = append(keys, thirdKey)
+					wantValues = append(wantValues, third)
+				} else {
+					keys = append([]string{thirdKey}, keys...)
+					wantValues = slices.Concat([][]byte{third}, wantValues)
+				}
+			}
+			for _, key := range keys {
+				if view := e.viewTS(t, owner, key); !view.found || !slices.Equal(view.values, stringsTS(wantValues)) {
+					t.Errorf("waiting %s: get by %q has %d values, want all %d in order", op, key, len(view.values), len(wantValues))
+				}
+				if got := testkit.ReadTopicKeyState(t, e.fx.h.Store, owner, key).Written; !slices.Equal(got, keys) {
+					t.Errorf("waiting %s: keys %q, want %q", op, got, keys)
+				}
+			}
+			if op != "merge into" && op != "merge from" {
+				view := e.viewTS(t, owner, thirdKey)
+				if !view.found || !slices.Equal(view.values, []string{string(third)}) {
+					t.Errorf("waiting %s changed the independent Topic: %+v", op, view)
+				}
+				if got := testkit.ReadTopicKeyState(t, e.fx.h.Store, owner, thirdKey).Written; !slices.Equal(got, []string{thirdKey}) {
+					t.Errorf("independent Topic keys %q, want %q", got, thirdKey)
+				}
+			}
+			if got := e.usageTO(t, owner); got != wantUsage {
+				t.Errorf("waiting %s: usage %+v, want %+v", op, got, wantUsage)
+			}
+			otherKey := testkit.TopicStoreKeys[1].Written
+			checkViewTS(t, "other owner after waiting "+op, e.viewTS(t, other, otherKey), otherKey, []string{string(third)})
+			if got, want := e.usageTO(t, other), rmUsageWantTO(otherKey, third); got != want {
+				t.Errorf("other owner usage %+v, want %+v", got, want)
+			}
+			if got := testkit.ReadTopicKeyState(t, e.fx.h.Store, other, otherKey).Written; !slices.Equal(got, []string{otherKey}) {
+				t.Errorf("other owner keys %q, want %q", got, otherKey)
+			}
+			e.stAliasNoStageLeftTS(t, "after waiting "+op)
 		})
 	}
 }
@@ -2339,15 +2402,19 @@ func TestTopicsStagedMerge_LostLeaseAndCancellationRelease(t *testing.T) {
 			} else {
 				call, release = stHeldMergeTS(t, e, ctx, owner)
 			}
+			wantKeys := []string{key}
+			wantUsage := e.usageTO(t, owner)
 			if where == "expired abandoned by next write" {
 				clock.Step(e.fx.h.Store.TopicLeasePeriod())
 				req := testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), key, testkit.TopicAliasPlatypus)
 				nextCtx, nextCancel := readCtxTS()
 				res, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d))
 				nextCancel()
-				if err != nil || !res.Found {
+				if err != nil {
 					t.Fatalf("next write %+v %v", res, err)
 				}
+				wantKeys = append(wantKeys, testkit.TopicAliasPlatypus)
+				wantUsage.BytesUsed += int64(len(testkit.TopicAliasPlatypus))
 			} else {
 				cancel()
 			}
@@ -2364,11 +2431,19 @@ func TestTopicsStagedMerge_LostLeaseAndCancellationRelease(t *testing.T) {
 			if where != "expired abandoned by next write" && !reflect.DeepEqual(before, after) {
 				t.Fatal("cancelled merge changed visible state")
 			}
+			if got := testkit.ReadTopicKeyState(t, e.fx.h.Store, owner, key).Written; !slices.Equal(got, wantKeys) || e.usageTO(t, owner) != wantUsage {
+				t.Fatalf("write abandoning merge: keys %q, want %q; usage %+v, want %+v", got, wantKeys, e.usageTO(t, owner), wantUsage)
+			}
 			req := testkit.CoreTopicAliasAddRequest(core.DeclareCaller(owner), key, testkit.TopicAliasCapybara)
 			nextCtx, nextCancel := readCtxTS()
 			defer nextCancel()
-			if next, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d)); err != nil || !next.Found {
+			if next, err := core.TopicAliasAdd(nextCtx, e.fx.h.Store, req, core.WithTopicDeployment(e.d)); err != nil {
 				t.Fatalf("write after abandonment %+v %v", next, err)
+			}
+			wantKeys = append(wantKeys, testkit.TopicAliasCapybara)
+			wantUsage.BytesUsed += int64(len(testkit.TopicAliasCapybara))
+			if got := testkit.ReadTopicKeyState(t, e.fx.h.Store, owner, key).Written; !slices.Equal(got, wantKeys) || e.usageTO(t, owner) != wantUsage {
+				t.Errorf("write after merge abandonment: keys %q, want %q; usage %+v, want %+v", got, wantKeys, e.usageTO(t, owner), wantUsage)
 			}
 		})
 	}
@@ -2554,7 +2629,7 @@ func TestTopicsStaging_ReadBoundAddLifecycle(t *testing.T) {
 			}
 			release()
 			call.wait(t, "published add")
-			if call.err != nil || call.res.Created || !slices.Equal(call.res.Outcomes, testkit.TopicAddedOutcomes(len(vals))) {
+			if call.err != nil || !slices.Equal(call.res.Outcomes, testkit.TopicStoredOutcomes(len(vals))) {
 				t.Fatalf("add %+v %v", call.res, call.err)
 			}
 			checkViewTS(t, "published", e.viewTS(t, owner, key.Written), key.Written, stringsTS(slices.Concat(seed, vals)))
@@ -2575,13 +2650,17 @@ func TestTopicsStaging_ReadBoundAddLeaseLoss(t *testing.T) {
 			owner, key, vals, call, release := stPausedTS(t, e, context.Background())
 			defer release()
 			before := e.viewTS(t, owner, key)
+			wantUsage := e.usageTO(t, owner)
 			loss.cause(t, e, clock, owner)
 			if loss.nextWrite {
 				extra := stSeedTS(100, 1)
 				res, err := core.TopicAdd(context.Background(), e.fx.h.Store, e.adminReqTO(owner, key, extra...), core.WithTopicDeployment(e.d))
-				if err != nil || res.Created || !slices.Equal(res.Outcomes, testkit.TopicAddedOutcomes(1)) {
+				if err != nil || !slices.Equal(res.Outcomes, testkit.TopicStoredOutcomes(1)) {
 					t.Fatalf("waiting add %+v %v", res, err)
 				}
+				checkViewTS(t, "write abandoning held add", e.viewTS(t, owner, key), key, slices.Concat(before.values, stringsTS(extra)))
+				wantUsage.ValuesUsed++
+				wantUsage.BytesUsed += int64(len(extra[0]))
 				before = e.viewTS(t, owner, key)
 			}
 			release()
@@ -2591,8 +2670,16 @@ func TestTopicsStaging_ReadBoundAddLeaseLoss(t *testing.T) {
 				t.Fatal("lost stage published values")
 			}
 			next, err := core.TopicAdd(context.Background(), e.fx.h.Store, e.adminReqTO(owner, key, vals...), core.WithTopicDeployment(e.d))
-			if err != nil || next.Created || !slices.Equal(next.Outcomes, testkit.TopicAddedOutcomes(len(vals))) {
+			if err != nil || !slices.Equal(next.Outcomes, testkit.TopicStoredOutcomes(len(vals))) {
 				t.Fatalf("retry %+v %v", next, err)
+			}
+			checkViewTS(t, "retry after add lease loss", e.viewTS(t, owner, key), key, slices.Concat(before.values, stringsTS(vals)))
+			wantUsage.ValuesUsed += int64(len(vals))
+			for _, v := range vals {
+				wantUsage.BytesUsed += int64(len(v))
+			}
+			if got := e.usageTO(t, owner); got != wantUsage {
+				t.Errorf("retry usage %+v, want %+v", got, wantUsage)
 			}
 		})
 	}
@@ -2605,9 +2692,10 @@ func TestTopicsStaging_ReadBoundAddSerializesOwner(t *testing.T) {
 	defer release()
 	before := e.viewTS(t, owner, key)
 	other := distinctPosterTE(t)
-	free := e.startTS(ctx, other, key, stSeedTS(100, 1))
+	otherValues := stSeedTS(100, 1)
+	free := e.startTS(ctx, other, key, otherValues)
 	free.wait(t, "other owner")
-	if free.err != nil || !free.res.Created {
+	if free.err != nil {
 		t.Fatalf("other owner %+v %v", free.res, free.err)
 	}
 	base := e.rolledBackTS()
@@ -2620,9 +2708,29 @@ func TestTopicsStaging_ReadBoundAddSerializesOwner(t *testing.T) {
 	release()
 	call.wait(t, "held add")
 	waiter.wait(t, "waiting add")
-	if call.err != nil || waiter.err != nil || !slices.Equal(waiter.res.Outcomes, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded}) {
+	if call.err != nil || waiter.err != nil || !slices.Equal(waiter.res.Outcomes, []string{core.TopicOutcomeStored, core.TopicOutcomeStored}) {
 		t.Fatalf("held %v waiting %+v %v", call.err, waiter.res, waiter.err)
 	}
+	want := slices.Concat(before.values, stringsTS(vals), stringsTS(extra))
+	checkViewTS(t, "holder and waiter published", e.viewTS(t, owner, key), key, want)
+	wantUsage := rmUsageWantTO(key)
+	wantUsage.ValuesUsed = int64(len(want))
+	for _, v := range want {
+		wantUsage.BytesUsed += int64(len(v))
+	}
+	if got := e.usageTO(t, owner); got != wantUsage {
+		t.Errorf("holder and waiter usage %+v, want %+v", got, wantUsage)
+	}
+	checkViewTS(t, "other owner persisted", e.viewTS(t, other, key), key, stringsTS(otherValues))
+	if got, want := e.usageTO(t, other), rmUsageWantTO(key, otherValues...); got != want {
+		t.Errorf("other owner usage %+v, want %+v", got, want)
+	}
+	for _, heldOwner := range []string{owner, other} {
+		if got := testkit.ReadTopicKeyState(t, e.fx.h.Store, heldOwner, key).Written; !slices.Equal(got, []string{key}) {
+			t.Errorf("published keys %q, want %q", got, key)
+		}
+	}
+	e.stAliasNoStageLeftTS(t, "after waiting add")
 }
 
 // A cursor opened on the existing Topic before publish still walks every

@@ -1,90 +1,9 @@
 package core_test
 
-// Scope: Topic operation semantics and results (Topics SRD SR-17.5).
-// The file starts with usage (Epic 1); Epic 6b adds add (below); Epic 7 adds
-// get, list and owners (the last section, TestTopicsOps_Read...).
-//
-// Covers SR-5.9 (the usage shape), SR-5.1 (`intent`), SR-4.2 (limits
-// come from the topics.yaml passed in), SR-1.4 (a well-formed unknown
-// target reads as an owner with no Topics) and Resolutions 12 and 35;
-// PRD CE-26 (usage) and RS-9 at unit level. Every row runs on both core
-// forms (topicFormsTI) of an enforced connector deployment over the
-// JSONL main fixture.
-//
-//   - TestTopicsOps_UsageOwnerWithNoRecord: zeros and the default limits.
-//   - TestTopicsOps_UsageSeededOwnerReadsOnlyItsOwn: exactly its own
-//     seeded figures, never another owner's.
-//   - TestTopicsOps_UsageLimitsFromTopicsConfig: each limit from the
-//     caps spec passed in, unset keys at their defaults, and nothing read
-//     from the state directory's topics.yaml by core.
-//   - TestTopicsOps_UsageResultShape: exactly SR-5.9's six keys, in
-//     order.
-//   - TestTopicsOps_UsageIntentHasNoEffect: `intent` supplied, empty or
-//     absent gives byte-identical results.
-//   - TestTopicsOps_UsageIgnoresMessageAvailability: an upgrade in
-//     progress and a failing connector refuse no usage call (SR-7.5).
-//   - TestTopicsOps_StateDirFormReadsOnly: the CLI form over a missing
-//     database reads it as empty and creates nothing; over an existing
-//     one with the latch unset, admin, owner and refused calls leave its
-//     bytes, user_version and latch unchanged.
-//   - TestTopicsOps_AdminUnknownOwnerReadsAsOwnerWithNoTopics.
-//
-// Add (SR-1.3, SR-3.1, SR-3.3, SR-4.3 to SR-4.5, SR-5.1, SR-5.2, SR-7.1,
-// SR-7.2, SR-8.2; PRD CE-1, CE-16 at unit level), every case on both core
-// forms (addFormsTO), acting as admin for a fresh owner per case over an
-// unseeded enforced deployment (usage-seeded owners have no value
-// indexes), the changes read back as the owner's usage:
-//
-//   - TestTopicsOps_AddCreatesAndReportsOutcomes: created, the three
-//     outcomes by call position, usage grows by the new values (and the
-//     created key) only.
-//   - TestTopicsOps_AddValuesAreDistinctByExactBytes.
-//   - TestTopicsOps_AddKeyResolvesByFoldedForm: every fold-equal set, each
-//     member as creator; the display key is never rewritten.
-//   - TestTopicsOps_AddOwnerScoping, ..._AddResultShape (exactly
-//     `created` and `outcomes`), ..._AddIntentHasNoEffect.
-//   - TestTopicsOps_AddPerCallLimit: at the limit stored, one byte over
-//     refused with duplicates counted.
-//   - The checks inside the commit, each boundary and each only against
-//     what the call newly writes: ..._AddValueSizeCap,
-//     ..._AddKeySizeCapOnlyWhenCreating, ..._AddEmbeddingBound (an
-//     existing long-keyed Topic and a created one), ..._AddTopicCap,
-//     ..._AddValueCap, ..._AddStorageCap and
-//     ..._AddOnlyPresentValuesChecksNoCap. Every refusal leaves the usage
-//     as it was (a refused creation leaves no Topic).
-//   - TestTopicsOps_AddStateDirFormCreatesNothingBeforeTargeting.
-//   - TestTopicsOps_AddWhitespaceAndControlValuesAreKeptDistinct, and
-//     ..._AddTopicCapAtDefault (an owner filled to the default Topic cap
-//     through core add).
-//   - Two store handles at once, as two processes would run (a start channel,
-//     no sleeps): ..._AddTwoHandlesSameNewValue (one added, one
-//     already_present, stored once) and ..._AddTwoHandlesCreateTheSameTopic
-//     (fold-equal keys: one created, both values present); usage is the
-//     recomputed totals.
-//
-// Every add test's transactions are checked against SR-17.6: the open-store
-// form's through the store's observer, the state-directory form's (its own
-// handles) through the transaction log file (testkit.LogTopicTxToFile).
-//
-// The call has no embedder parameter (core.TopicAdd, core.TopicAddStateDir),
-// so "no embedder call" holds by construction; the values' pending embedding
-// state is the store tests'. The must-stage routing (more than the inline
-// limit of distinct values, a read-bound bucket) and the staged flow over it
-// are topics_staging_test.go's.
-// Which tier orders which refusal (tier 5 key, values, owner; tier 7
-// before tier 9; the order inside the commit) is topics_errors_test.go's.
-//
-// Every figure is compared with a testkit or config constant: the named
-// figure sets (testkit.TopicUsageSeeds) and the documented caps
-// (testkit.TopicsConfigDefaults, the topics.yaml fixtures' Want).
-//
-// Not here: who may read whose usage (topics_identity_test.go); the
-// errors (topics_errors_test.go); the store read and its snapshot
-// (internal/store/topic_read_test.go); both surfaces end to end (the
-// acceptance tests).
-//
-// Helpers use the TO suffix; the fixture, forms and assertions are
-// topics_identity_test.go's, and cliUsageTE topics_errors_test.go's.
+// Topic operation contracts through open-store and state-directory forms.
+// Covers state-only results, exact bytes, folded keys, caps, usage, owner
+// isolation, repeated/current-key writes, read shapes and merge lifecycle.
+// RecordTopicTx and launched logs retain every budget/spacing check.
 
 import (
 	"bytes"
@@ -674,7 +593,7 @@ func assertAddErrorTO(t *testing.T, what string, res core.TopicAddResult, err er
 	if tier, ok := core.TopicErrorTier(err); !ok || tier != want.Tier() {
 		t.Errorf("%s: tier (%d, %v), want %d", what, tier, ok, want.Tier())
 	}
-	if res.Created || res.Outcomes != nil {
+	if res.Outcomes != nil {
 		t.Errorf("%s: a refused call returned %+v", what, res)
 	}
 	for _, s := range submitted {
@@ -689,13 +608,13 @@ func assertAddErrorTO(t *testing.T, what string, res core.TopicAddResult, err er
 // the usage change from the Topic it creates (stored: the written form of
 // the key kept) and the new distinct values it stores.
 type addStepTO struct {
-	name     string
-	key      string
-	items    [][]byte
-	created  bool
-	outcomes []string
-	stored   string
-	stores   [][]byte
+	name         string
+	key          string
+	items        [][]byte
+	createsTopic bool
+	outcomes     []string
+	stored       string
+	stores       [][]byte
 }
 
 // runStepsTO runs steps for owner on form f, checking each result and the
@@ -705,10 +624,10 @@ func (e *addEnvTO) runStepsTO(t *testing.T, f addFormTO, owner string, steps []a
 	want := e.usageTO(t, owner)
 	for _, s := range steps {
 		res, err := e.addCallTO(f, owner, s.key, s.items, opts...)
-		if err != nil || res.Created != s.created || !slices.Equal(res.Outcomes, s.outcomes) {
-			t.Fatalf("%s: (%+v, %v), want created %v with outcomes %v", s.name, res, err, s.created, s.outcomes)
+		if err != nil || !slices.Equal(res.Outcomes, s.outcomes) {
+			t.Fatalf("%s: (%+v, %v), want outcomes %v", s.name, res, err, s.outcomes)
 		}
-		if s.created {
+		if s.createsTopic {
 			want.TopicsUsed++
 			want.BytesUsed += int64(len(s.stored))
 		}
@@ -727,18 +646,12 @@ func addValueTO(i int) []byte {
 	return testkit.TopicAddValueOfSize(i, 2*testkit.TopicStoreValueMinSize)
 }
 
-// TestTopicsOps_AddCreatesAndReportsOutcomes: on both forms, an add creates
-// the Topic (`created`), reports one outcome per call position (added at a
-// new value's first position, duplicate_in_call at its repeats,
-// already_present for a value the Topic holds, at every position it
-// appears), stores each distinct value once, and changes usage by exactly
-// the new values' bytes (plus the key's bytes when it created the Topic).
-// An add of only present values changes nothing.
+// TestTopicsOps_AddCreatesAndReportsOutcomes checks stored at every supplied position and independent usage changes.
 func TestTopicsOps_AddCreatesAndReportsOutcomes(t *testing.T) {
 	e := newAddEnvTO(t)
 	key := testkit.TopicKeyPlaceholder
 	a, b, c, d := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond), []byte(testkit.TopicAddValueThird), addValueTO(0)
-	added, present, dup := core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent, core.TopicOutcomeDuplicateInCall
+	added, present, dup := core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored
 	steps := []addStepTO{
 		{"the first add creates", key, [][]byte{a, b, a}, true, []string{added, added, dup}, key, [][]byte{a, b}},
 		{"a later add to it", key, [][]byte{a, c}, false, []string{present, added}, "", [][]byte{c}},
@@ -759,7 +672,7 @@ func TestTopicsOps_AddCreatesAndReportsOutcomes(t *testing.T) {
 
 // TestTopicsOps_AddValuesAreDistinctByExactBytes: values that differ only
 // in case, in surrounding space or in Unicode normalization form are
-// distinct, each stored; the same list again is all already_present.
+// distinct, each stored; the same list again is all stored.
 func TestTopicsOps_AddValuesAreDistinctByExactBytes(t *testing.T) {
 	e := newAddEnvTO(t)
 	base := testkit.TopicAddValueFirst
@@ -767,7 +680,7 @@ func TestTopicsOps_AddValuesAreDistinctByExactBytes(t *testing.T) {
 	allAdded := make([]string, len(items))
 	allPresent := make([]string, len(items))
 	for i := range items {
-		allAdded[i], allPresent[i] = core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent
+		allAdded[i], allPresent[i] = core.TopicOutcomeStored, core.TopicOutcomeStored
 	}
 	for _, f := range addFormsTO {
 		t.Run(f.name, func(t *testing.T) {
@@ -779,11 +692,7 @@ func TestTopicsOps_AddValuesAreDistinctByExactBytes(t *testing.T) {
 	}
 }
 
-// TestTopicsOps_AddKeyResolvesByFoldedForm: an add through any key that
-// folds to a live Topic's key adds to it (`created` false, no new Topic,
-// the Topic's key bytes unchanged: usage grows by the values only, so the
-// display key is never rewritten or added to), whichever member of the
-// set created it; keys of different sets are different Topics.
+// TestTopicsOps_AddKeyResolvesByFoldedForm checks one current Topic and retained display spelling per folded key.
 func TestTopicsOps_AddKeyResolvesByFoldedForm(t *testing.T) {
 	e := newAddEnvTO(t)
 	rotations := 0
@@ -802,14 +711,14 @@ func TestTopicsOps_AddKeyResolvesByFoldedForm(t *testing.T) {
 					}
 					creator := set.Members[r]
 					steps = append(steps, addStepTO{set.Name + ": " + creator.Name + " creates", creator.Input, [][]byte{addValueTO(next)},
-						true, []string{core.TopicOutcomeAdded}, creator.Written, [][]byte{addValueTO(next)}})
+						true, []string{core.TopicOutcomeStored}, creator.Written, [][]byte{addValueTO(next)}})
 					next++
 					for i, m := range set.Members {
 						if i == r {
 							continue
 						}
 						steps = append(steps, addStepTO{set.Name + ": " + m.Name + " adds", m.Input, [][]byte{addValueTO(next)},
-							false, []string{core.TopicOutcomeAdded}, "", [][]byte{addValueTO(next)}})
+							false, []string{core.TopicOutcomeStored}, "", [][]byte{addValueTO(next)}})
 						next++
 					}
 				}
@@ -825,7 +734,7 @@ func TestTopicsOps_AddKeyResolvesByFoldedForm(t *testing.T) {
 // ones admin reaches with that bot's `owner`.
 func TestTopicsOps_AddOwnerScoping(t *testing.T) {
 	key, value := testkit.TopicKeyPlaceholder, [][]byte{[]byte(testkit.TopicAddValueFirst)}
-	added := []string{core.TopicOutcomeAdded}
+	added := []string{core.TopicOutcomeStored}
 	for _, f := range addFormsTO {
 		t.Run(f.name, func(t *testing.T) {
 			e := newAddEnvTO(t) // its own fixture: the bot's owner is the same on every form
@@ -837,11 +746,11 @@ func TestTopicsOps_AddOwnerScoping(t *testing.T) {
 
 			asBot := testkit.CoreTopicAddRequest(core.DeclareCaller(bot), key, value...)
 			res, err := f.add(context.Background(), e.fx, e.d, asBot)
-			if err != nil || !res.Created || !slices.Equal(res.Outcomes, added) {
+			if err != nil || !slices.Equal(res.Outcomes, added) {
 				t.Fatalf("bot add = (%+v, %v), want it to create its own owner's Topic", res, err)
 			}
 			res, err = e.addCallTO(f, bot, key, value)
-			if err != nil || res.Created || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAlreadyPresent}) {
+			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeStored}) {
 				t.Errorf("admin add for the bot = (%+v, %v), want the bot's Topic, its value present", res, err)
 			}
 			if got, want := e.usageTO(t, bot), (store.TopicUsage{TopicsUsed: 1, ValuesUsed: 1, BytesUsed: int64(len(key) + len(value[0]))}); got != want {
@@ -856,10 +765,7 @@ func TestTopicsOps_AddOwnerScoping(t *testing.T) {
 	}
 }
 
-// TestTopicsOps_AddResultShape: the encoded result is exactly the keys
-// `created` and `outcomes`, in that order, with the outcome texts from
-// core's constants and nothing else: no position, request id, timestamp
-// or internal ID.
+// TestTopicsOps_AddResultShape checks only outcomes and exact state vocabulary.
 func TestTopicsOps_AddResultShape(t *testing.T) {
 	e := newAddEnvTO(t)
 	v := []byte(testkit.TopicAddValueFirst)
@@ -875,7 +781,6 @@ func TestTopicsOps_AddResultShape(t *testing.T) {
 				t.Fatalf("first token = (%v, %v), want an object", tok, err)
 			}
 			var keys []string
-			var created bool
 			var outcomes []string
 			for dec.More() {
 				k, err := dec.Token()
@@ -884,8 +789,6 @@ func TestTopicsOps_AddResultShape(t *testing.T) {
 				}
 				keys = append(keys, k.(string))
 				switch k {
-				case "created":
-					err = dec.Decode(&created)
 				case "outcomes":
 					err = dec.Decode(&outcomes)
 				default:
@@ -905,8 +808,8 @@ func TestTopicsOps_AddResultShape(t *testing.T) {
 			if !slices.Equal(keys, testkit.TopicAddResultKeys) {
 				t.Errorf("keys = %v, want exactly %v", keys, testkit.TopicAddResultKeys)
 			}
-			if !created || !slices.Equal(outcomes, []string{core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}) {
-				t.Errorf("created %v, outcomes %v, want true and [added duplicate_in_call]", created, outcomes)
+			if !slices.Equal(outcomes, []string{core.TopicOutcomeStored, core.TopicOutcomeStored}) {
+				t.Errorf("outcomes %v, want stored at every position", outcomes)
 			}
 		})
 	}
@@ -967,7 +870,7 @@ func TestTopicsOps_AddPerCallLimit(t *testing.T) {
 	allAdded := func(items [][]byte) []string {
 		out := make([]string, len(items))
 		for i := range out {
-			out[i] = core.TopicOutcomeAdded
+			out[i] = core.TopicOutcomeStored
 		}
 		return out
 	}
@@ -1011,14 +914,14 @@ func TestTopicsOps_AddValueSizeCap(t *testing.T) {
 			owner := distinctPosterTE(t)
 			e.refuseTO(t, "a value over the cap", f, owner, key, [][]byte{fits, over, fits2}, core.TopicValueTooLargeError(1, int64(size+1), int64(size)), capOptTO(caps))
 			e.runStepsTO(t, f, owner, []addStepTO{
-				{"a retry creates", key, [][]byte{fits, fits2}, true, []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded}, key, [][]byte{fits, fits2}},
+				{"a retry creates", key, [][]byte{fits, fits2}, true, []string{core.TopicOutcomeStored, core.TopicOutcomeStored}, key, [][]byte{fits, fits2}},
 			}, capOptTO(caps))
 
 			// A present value over the cap: stored under the defaults first.
 			other := distinctPosterTE(t)
 			e.okTO(t, "an over-cap value under the defaults", f, other, key, [][]byte{over})
 			res, err := e.addCallTO(f, other, key, [][]byte{over, fits}, capOptTO(caps))
-			if err != nil || res.Created || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded}) {
+			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeStored, core.TopicOutcomeStored}) {
 				t.Errorf("present over-cap value with a new fitting one = (%+v, %v), want it no error", res, err)
 			}
 		})
@@ -1041,8 +944,8 @@ func TestTopicsOps_AddKeySizeCapOnlyWhenCreating(t *testing.T) {
 			owner := distinctPosterTE(t)
 			e.refuseTO(t, "a created key over the cap", f, owner, long, vals, core.TopicKeyTooLargeError(int64(len(long)), int64(len(short))), capOptTO(caps))
 			e.runStepsTO(t, f, owner, []addStepTO{
-				{"a key at the cap creates", short, vals, true, []string{core.TopicOutcomeAdded}, short, vals},
-				{"the longer fold-equal key adds", long, [][]byte{addValueTO(1)}, false, []string{core.TopicOutcomeAdded}, "", [][]byte{addValueTO(1)}},
+				{"a key at the cap creates", short, vals, true, []string{core.TopicOutcomeStored}, short, vals},
+				{"the longer fold-equal key adds", long, [][]byte{addValueTO(1)}, false, []string{core.TopicOutcomeStored}, "", [][]byte{addValueTO(1)}},
 			}, capOptTO(caps))
 		})
 	}
@@ -1060,7 +963,7 @@ func TestTopicsOps_AddEmbeddingBound(t *testing.T) {
 	sc := testkit.TopicAddBypassScenario()
 	first := testkit.TopicAddValueOfSize(0, sc.FirstSize)
 	sized := func(i, size int) []byte { return testkit.TopicAddValueOfSize(i, size) }
-	added := []string{core.TopicOutcomeAdded}
+	added := []string{core.TopicOutcomeStored}
 	for _, f := range addFormsTO {
 		t.Run(f.name+"/existing Topic", func(t *testing.T) {
 			owner := distinctPosterTE(t)
@@ -1096,7 +999,7 @@ func TestTopicsOps_AddTopicCap(t *testing.T) {
 	e := newAddEnvTO(t)
 	low := testkit.TopicAddLoweredTopicCap()
 	keys, caps := low.Keys, low.Caps
-	added := []string{core.TopicOutcomeAdded}
+	added := []string{core.TopicOutcomeStored}
 	for _, f := range addFormsTO {
 		t.Run(f.name, func(t *testing.T) {
 			owner := distinctPosterTE(t)
@@ -1113,8 +1016,8 @@ func TestTopicsOps_AddTopicCap(t *testing.T) {
 				t.Errorf("topics used = %d, want 2", got)
 			}
 			res := e.okTO(t, "the third Topic with the cap raised", f, owner, keys[2], [][]byte{addValueTO(2)})
-			if !res.Created {
-				t.Errorf("the retried creation reported created = false, want true: the refused call left a Topic")
+			if len(res.Outcomes) == 0 {
+				t.Errorf("retried creation returned no stored positions")
 			}
 		})
 	}
@@ -1132,8 +1035,8 @@ func TestTopicsOps_AddValueCap(t *testing.T) {
 	var added, present []string
 	for i := range limit {
 		vals = append(vals, addValueTO(int(i)))
-		added = append(added, core.TopicOutcomeAdded)
-		present = append(present, core.TopicOutcomeAlreadyPresent)
+		added = append(added, core.TopicOutcomeStored)
+		present = append(present, core.TopicOutcomeStored)
 	}
 	extra := addValueTO(int(limit))
 	for _, f := range addFormsTO {
@@ -1165,7 +1068,7 @@ func TestTopicsOps_AddStorageCap(t *testing.T) {
 	capOf := func(n int64) core.TopicOption {
 		return capOptTO(testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxStorageBytes, n))
 	}
-	added := []string{core.TopicOutcomeAdded}
+	added := []string{core.TopicOutcomeStored}
 	for _, f := range addFormsTO {
 		t.Run(f.name, func(t *testing.T) {
 			e.refuseTO(t, "one byte under key plus value", f, distinctPosterTE(t), key, [][]byte{first}, core.TopicCapStorageError(0, exact-1), capOf(exact-1))
@@ -1192,8 +1095,8 @@ func TestTopicsOps_AddOnlyPresentValuesChecksNoCap(t *testing.T) {
 			owner := distinctPosterTE(t)
 			e.okTO(t, "setup", f, owner, testkit.TopicKeyPlaceholder, vals)
 			res := e.okTO(t, "all present under zero caps", f, owner, testkit.TopicKeyPlaceholder, [][]byte{vals[1], vals[0]}, capOptTO(none))
-			if res.Created || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAlreadyPresent}) {
-				t.Errorf("result %+v, want both values already present", res)
+			if !slices.Equal(res.Outcomes, []string{core.TopicOutcomeStored, core.TopicOutcomeStored}) {
+				t.Errorf("result %+v, want stored at both positions", res)
 			}
 		})
 	}
@@ -1245,7 +1148,7 @@ func TestTopicsOps_AddStateDirFormCreatesNothingBeforeTargeting(t *testing.T) {
 // whitespace only, one with surrounding whitespace and one with an embedded
 // control character other than U+0000 are accepted and stored byte for byte,
 // each distinct from its trimmed form (usage counts every byte); the same
-// list again is all already_present.
+// list again is all stored.
 func TestTopicsOps_AddWhitespaceAndControlValuesAreKeptDistinct(t *testing.T) {
 	e := newAddEnvTO(t)
 	var items [][]byte
@@ -1258,7 +1161,7 @@ func TestTopicsOps_AddWhitespaceAndControlValuesAreKeptDistinct(t *testing.T) {
 	allAdded := make([]string, len(items))
 	allPresent := make([]string, len(items))
 	for i := range items {
-		allAdded[i], allPresent[i] = core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent
+		allAdded[i], allPresent[i] = core.TopicOutcomeStored, core.TopicOutcomeStored
 	}
 	key := testkit.TopicKeyPlaceholder
 	for _, f := range addFormsTO {
@@ -1295,7 +1198,7 @@ func TestTopicsOps_AddTopicCapAtDefault(t *testing.T) {
 			}
 			e.refuseTO(t, "a Topic past the default cap", f, owner, over, [][]byte{addValueTO(0)}, core.TopicCapTopicsError(limit, limit))
 			e.runStepsTO(t, f, owner, []addStepTO{
-				{"an existing Topic at the cap", fill[0], [][]byte{addValueTO(1)}, false, []string{core.TopicOutcomeAdded}, "", [][]byte{addValueTO(1)}},
+				{"an existing Topic at the cap", fill[0], [][]byte{addValueTO(1)}, false, []string{core.TopicOutcomeStored}, "", [][]byte{addValueTO(1)}},
 			})
 		})
 	}
@@ -1351,11 +1254,7 @@ func (e *addEnvTO) raceTO(t *testing.T, second *store.Store, reqs [2]core.TopicA
 	return out
 }
 
-// TestTopicsOps_AddTwoHandlesSameNewValue: two store handles add the same new
-// value to one Topic at once: exactly one reports added and the other
-// already_present, neither creates the Topic, the value is stored once, and
-// usage is the recomputed totals (the Topic's key, its first value and the
-// shared value, each once).
+// TestTopicsOps_AddTwoHandlesSameNewValue checks two stored results, one value and exact recomputed usage.
 func TestTopicsOps_AddTwoHandlesSameNewValue(t *testing.T) {
 	e := newAddEnvTO(t)
 	second := e.secondHandleTO(t)
@@ -1364,21 +1263,10 @@ func TestTopicsOps_AddTwoHandlesSameNewValue(t *testing.T) {
 		owner := distinctPosterTE(t)
 		e.okTO(t, "create the Topic", addFormsTO[0], owner, key, [][]byte{first})
 		out := e.raceTO(t, second, [2]core.TopicAddRequest{e.adminReqTO(owner, key, shared), e.adminReqTO(owner, key, shared)})
-		var added, present int
 		for i, o := range out {
-			switch {
-			case o.res.Created:
-				t.Errorf("call %d created the Topic, which existed", i)
-			case slices.Equal(o.res.Outcomes, []string{core.TopicOutcomeAdded}):
-				added++
-			case slices.Equal(o.res.Outcomes, []string{core.TopicOutcomeAlreadyPresent}):
-				present++
-			default:
-				t.Errorf("call %d outcomes %v, want one added or one already_present", i, o.res.Outcomes)
+			if !slices.Equal(o.res.Outcomes, []string{core.TopicOutcomeStored}) {
+				t.Errorf("call %d outcomes %v; want stored", i, o.res.Outcomes)
 			}
-		}
-		if added != 1 || present != 1 {
-			t.Errorf("%d calls added and %d reported already_present, want one each", added, present)
 		}
 		want := store.TopicUsage{TopicsUsed: 1, ValuesUsed: 2, BytesUsed: int64(len(key) + len(first) + len(shared))}
 		if got := e.usageTO(t, owner); got != want {
@@ -1387,11 +1275,7 @@ func TestTopicsOps_AddTwoHandlesSameNewValue(t *testing.T) {
 	}
 }
 
-// TestTopicsOps_AddTwoHandlesCreateTheSameTopic: two store handles create the
-// same new key at once, spelled two fold-equal ways, each with its own value:
-// exactly one reports created, both values are present, the Topic is one,
-// and usage is the recomputed totals (the creating call's display key once,
-// both values).
+// TestTopicsOps_AddTwoHandlesCreateTheSameTopic checks one Topic, either winning display spelling, both values and recomputed usage.
 func TestTopicsOps_AddTwoHandlesCreateTheSameTopic(t *testing.T) {
 	e := newAddEnvTO(t)
 	second := e.secondHandleTO(t)
@@ -1403,25 +1287,25 @@ func TestTopicsOps_AddTwoHandlesCreateTheSameTopic(t *testing.T) {
 		out := e.raceTO(t, second, [2]core.TopicAddRequest{
 			e.adminReqTO(owner, members[0].Input, values[0]), e.adminReqTO(owner, members[1].Input, values[1]),
 		})
-		created, stored := 0, 0
-		for i, o := range out {
-			if o.res.Created {
-				created++
-				stored += len(members[i].Written)
-			}
-			if !slices.Equal(o.res.Outcomes, []string{core.TopicOutcomeAdded}) {
-				t.Errorf("call %d outcomes %v, want one added: its value is its own", i, o.res.Outcomes)
-			}
+		page := e.talGet(t, owner, members[0].Input)
+		if !page.Found {
+			t.Fatalf("concurrent creation read: %+v", page)
 		}
-		if created != 1 {
-			t.Errorf("%d calls created the Topic, want exactly 1", created)
+		stored := len(page.DisplayKey)
+		if page.DisplayKey != members[0].Written && page.DisplayKey != members[1].Written {
+			t.Fatalf("unexpected display key %q", page.DisplayKey)
+		}
+		for i, o := range out {
+			if !slices.Equal(o.res.Outcomes, []string{core.TopicOutcomeStored}) {
+				t.Errorf("call %d outcomes %v", i, o.res.Outcomes)
+			}
 		}
 		want := store.TopicUsage{TopicsUsed: 1, ValuesUsed: 2, BytesUsed: int64(stored + len(values[0]) + len(values[1]))}
 		if got := e.usageTO(t, owner); got != want {
 			t.Errorf("usage %+v, want %+v", got, want)
 		}
 		res := e.okTO(t, "both values again", addFormsTO[0], owner, members[0].Input, values[:])
-		if res.Created || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAlreadyPresent}) {
+		if !slices.Equal(res.Outcomes, []string{core.TopicOutcomeStored, core.TopicOutcomeStored}) {
 			t.Errorf("re-adding both values = %+v, want both already present in the one Topic", res)
 		}
 	}
@@ -2275,7 +2159,7 @@ func (e *addEnvTO) rmDeleteReqTO(owner, key string) core.TopicDeleteRequest {
 func (e *addEnvTO) rmSeedTO(t *testing.T, owner, key string, items ...[]byte) {
 	t.Helper()
 	res := e.okTO(t, "seed", addFormsTO[0], owner, key, items)
-	if !res.Created {
+	if len(res.Outcomes) == 0 {
 		t.Fatalf("premise: the seed add did not create the Topic: %+v", res)
 	}
 }
@@ -2291,20 +2175,14 @@ func rmUsageWantTO(keyWritten string, values ...[]byte) store.TopicUsage {
 }
 
 // rmWantRemoveTO checks a remove's result and that it holds no other error.
-func rmWantRemoveTO(t *testing.T, what string, res core.TopicRemoveResult, err error, found, deleted bool, outcomes ...string) {
+func rmWantRemoveTO(t *testing.T, what string, res core.TopicRemoveResult, err error, outcomes ...string) {
 	t.Helper()
-	if err != nil || res.Found != found || res.Deleted != deleted || !slices.Equal(res.Outcomes, outcomes) {
-		t.Fatalf("%s: (%+v, %v), want found %v deleted %v outcomes %v", what, res, err, found, deleted, outcomes)
+	if err != nil || !slices.Equal(res.Outcomes, outcomes) {
+		t.Fatalf("%s: (%+v, %v), want outcomes %v", what, res, err, outcomes)
 	}
 }
 
-// TestTopicsOps_RemoveMatchesExactBytesAndReportsEachPosition: on both forms,
-// remove finds its Topic through any key that folds equal, takes out only the
-// values whose bytes match exactly (a differing case or a trailing space
-// matches nothing), reports `removed` at a value's first position and
-// `not_present` at its repeats and at values the Topic does not hold, and
-// drops usage by exactly the removed value's bytes. The value then adds again
-// as `added` while the one it was not confused with stays `already_present`.
+// TestTopicsOps_RemoveMatchesExactBytesAndReportsEachPosition checks not_stored at every position and independent exact-byte effects.
 func TestTopicsOps_RemoveMatchesExactBytesAndReportsEachPosition(t *testing.T) {
 	e := newAddEnvTO(t)
 	first, second, third := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond), []byte(testkit.TopicAddValueThird)
@@ -2323,21 +2201,19 @@ func TestTopicsOps_RemoveMatchesExactBytesAndReportsEachPosition(t *testing.T) {
 				t.Fatalf("premise: usage %+v, want %+v", got, want)
 			}
 			res, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, other, second, missing, second, upper))
-			rmWantRemoveTO(t, "remove through a fold-equal key", res, err, true, false,
-				core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent)
+			rmWantRemoveTO(t, "remove through a fold-equal key", res, err, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored)
 			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, first, third, spaced); got != want {
 				t.Errorf("usage %+v after the remove, want %+v", got, want)
 			}
 			// Nothing matches: nothing changes.
 			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, second, upper, missing))
-			rmWantRemoveTO(t, "remove of values the Topic does not hold", res, err, true, false,
-				core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent)
+			rmWantRemoveTO(t, "remove of values the Topic does not hold", res, err, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored)
 			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, first, third, spaced); got != want {
 				t.Errorf("usage %+v after a remove matching nothing, want %+v", got, want)
 			}
 			add := e.okTO(t, "re-add", addFormsTO[i], owner, key, [][]byte{second, spaced, first})
-			if add.Created || !slices.Equal(add.Outcomes, []string{core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAlreadyPresent}) {
-				t.Errorf("re-add: %+v, want added, already_present, already_present in the same Topic", add)
+			if !slices.Equal(add.Outcomes, []string{core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored}) {
+				t.Errorf("re-add: %+v, want stored at all three positions", add)
 			}
 			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, first, second, third, spaced); got != want {
 				t.Errorf("usage %+v after the re-add, want %+v", got, want)
@@ -2347,10 +2223,10 @@ func TestTopicsOps_RemoveMatchesExactBytesAndReportsEachPosition(t *testing.T) {
 }
 
 // TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic: removing every live
-// value (in one call or over several) deletes the Topic in the same commit
-// (`deleted: true`), usage drops to nothing, and the key is free: the next add
-// creates a new Topic and keeps the new written form of the key (SR-3.3). A
-// remove for the Topic afterwards finds nothing.
+// value (in one call or over several) deletes the Topic in the same commit.
+// Each outcome is not_stored, usage drops to nothing, and the key is free.
+// The next add creates a new Topic and keeps the new written form of the key
+// (SR-3.3). A later remove still reports not_stored.
 func TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic(t *testing.T) {
 	e := newAddEnvTO(t)
 	first, second := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond)
@@ -2363,15 +2239,14 @@ func TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic(t *testing.T) {
 			e.rmSeedTO(t, other, key, first, second)
 
 			res, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, first))
-			rmWantRemoveTO(t, "remove one of two", res, err, true, false, core.TopicOutcomeRemoved)
+			rmWantRemoveTO(t, "remove one of two", res, err, core.TopicOutcomeNotStored)
 			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, second, second, first))
-			rmWantRemoveTO(t, "remove the last value, with a repeat and an absent value", res, err, true, true,
-				core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent)
+			rmWantRemoveTO(t, "remove the last value, with a repeat and an absent value", res, err, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored)
 			if got := e.usageTO(t, owner); got != (store.TopicUsage{}) {
 				t.Errorf("usage %+v after the Topic's last value went, want none", got)
 			}
 			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, second))
-			rmWantRemoveTO(t, "remove from the deleted Topic", res, err, false, false, core.TopicOutcomeNotPresent)
+			rmWantRemoveTO(t, "remove from the deleted Topic", res, err, core.TopicOutcomeNotStored)
 
 			// Another owner's Topic under the same key is untouched.
 			if got, want := e.usageTO(t, other), rmUsageWantTO(key, first, second); got != want {
@@ -2379,8 +2254,8 @@ func TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic(t *testing.T) {
 			}
 
 			add := e.okTO(t, "create under the freed key", addFormsTO[i], owner, rewritten, [][]byte{first})
-			if !add.Created {
-				t.Errorf("add under the freed key: %+v, want a created Topic", add)
+			if len(add.Outcomes) == 0 {
+				t.Errorf("add under the freed key: %+v, want stored outcomes", add)
 			}
 			if got, want := e.usageTO(t, owner), rmUsageWantTO(rewritten, first); got != want {
 				t.Errorf("usage %+v after re-creating, want %+v (the new written form's bytes)", got, want)
@@ -2389,11 +2264,7 @@ func TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic(t *testing.T) {
 	}
 }
 
-// TestTopicsOps_DeleteFoundMissingAndTwice: delete through any folding key
-// reports `found` and the live values the Topic held (`values_removed`),
-// frees the owner's whole usage for it, touches no other owner's Topic under
-// the same key, and a second delete (or a delete of a key with no Topic, or
-// of an owner with no record) finds nothing and writes nothing.
+// TestTopicsOps_DeleteFoundMissingAndTwice checks state absent for existing and missing keys, repeated deletes, zero usage and key reuse.
 func TestTopicsOps_DeleteFoundMissingAndTwice(t *testing.T) {
 	e := newAddEnvTO(t)
 	vals := [][]byte{[]byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond), []byte(testkit.TopicAddValueThird)}
@@ -2403,32 +2274,32 @@ func TestTopicsOps_DeleteFoundMissingAndTwice(t *testing.T) {
 			owner, other := distinctPosterTE(t), distinctPosterTE(t)
 			e.rmSeedTO(t, owner, key, vals...)
 			e.rmSeedTO(t, other, key, vals...)
-			// One value removed first: the count is of live values.
+			// Remove one value first; delete must leave no remaining usage.
 			if _, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, vals[0])); err != nil {
 				t.Fatalf("premise: remove: %v", err)
 			}
 			res, err := f.del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, folded))
-			if err != nil || res != (core.TopicDeleteResult{Found: true, ValuesRemoved: 2}) {
-				t.Fatalf("delete: (%+v, %v), want found with 2 values removed", res, err)
+			if err != nil || res != (core.TopicDeleteResult{State: core.TopicStateAbsent}) {
+				t.Fatalf("delete: (%+v, %v), want state absent", res, err)
 			}
 			if got := e.usageTO(t, owner); got != (store.TopicUsage{}) {
 				t.Errorf("usage %+v after delete, want none", got)
 			}
 			for _, k := range []string{key, folded, testkit.TopicKeyPlaceholder} {
 				res, err = f.del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, k))
-				if err != nil || res != (core.TopicDeleteResult{}) {
-					t.Errorf("delete of %q again: (%+v, %v), want found false and no values", k, res, err)
+				if err != nil || res != (core.TopicDeleteResult{State: core.TopicStateAbsent}) {
+					t.Errorf("delete of %q again: (%+v, %v), want state absent", k, res, err)
 				}
 			}
 			res, err = f.del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(distinctPosterTE(t), key))
-			if err != nil || res != (core.TopicDeleteResult{}) {
-				t.Errorf("delete for an owner with no record: (%+v, %v), want found false", res, err)
+			if err != nil || res != (core.TopicDeleteResult{State: core.TopicStateAbsent}) {
+				t.Errorf("delete for an owner with no record: (%+v, %v), want state absent", res, err)
 			}
 			if got, want := e.usageTO(t, other), rmUsageWantTO(key, vals...); got != want {
 				t.Errorf("the other owner's usage %+v, want %+v", got, want)
 			}
-			if add := e.okTO(t, "create under the deleted key", addFormsTO[i], owner, folded, [][]byte{vals[0]}); !add.Created {
-				t.Errorf("add under the deleted key: %+v, want a created Topic", add)
+			if add := e.okTO(t, "create under the deleted key", addFormsTO[i], owner, folded, [][]byte{vals[0]}); len(add.Outcomes) == 0 {
+				t.Errorf("add under the deleted key: %+v, want stored outcomes", add)
 			}
 			if got, want := e.usageTO(t, owner), rmUsageWantTO(folded, vals[0]); got != want {
 				t.Errorf("usage %+v after re-creating, want %+v", got, want)
@@ -2437,10 +2308,7 @@ func TestTopicsOps_DeleteFoundMissingAndTwice(t *testing.T) {
 	}
 }
 
-// TestTopicsOps_RemoveAndDeleteResultShapes: the results are exactly the
-// documented members in order (SR-5.2): `found`, `deleted`, `outcomes` for
-// remove and `found`, `values_removed` for delete; also for a key that is not
-// found.
+// TestTopicsOps_RemoveAndDeleteResultShapes checks only outcomes for remove and state for delete, including missing targets.
 func TestTopicsOps_RemoveAndDeleteResultShapes(t *testing.T) {
 	e := newAddEnvTO(t)
 	first, second := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond)
@@ -2465,21 +2333,21 @@ func TestTopicsOps_RemoveAndDeleteResultShapes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("remove: %v", err)
 			}
-			if got, want := enc(t, rm), `{"found":true,"deleted":false,"outcomes":["removed","not_present"]}`; got != want {
+			if got, want := enc(t, rm), `{"outcomes":["not_stored","not_stored"]}`; got != want {
 				t.Errorf("remove result %s, want %s", got, want)
 			}
 			rm, err = f.remove(ctx, e.fx, e.d, e.rmRemoveReqTO(owner, key, second))
 			if err != nil {
 				t.Fatalf("remove: %v", err)
 			}
-			if got, want := enc(t, rm), `{"found":true,"deleted":true,"outcomes":["removed"]}`; got != want {
+			if got, want := enc(t, rm), `{"outcomes":["not_stored"]}`; got != want {
 				t.Errorf("last-value remove result %s, want %s", got, want)
 			}
 			rm, err = f.remove(ctx, e.fx, e.d, e.rmRemoveReqTO(owner, key, first, second))
 			if err != nil {
 				t.Fatalf("remove: %v", err)
 			}
-			if got, want := enc(t, rm), `{"found":false,"deleted":false,"outcomes":["not_present","not_present"]}`; got != want {
+			if got, want := enc(t, rm), `{"outcomes":["not_stored","not_stored"]}`; got != want {
 				t.Errorf("remove result for a missing key %s, want %s", got, want)
 			}
 			e.rmSeedTO(t, owner, key, first, second)
@@ -2487,14 +2355,14 @@ func TestTopicsOps_RemoveAndDeleteResultShapes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("delete: %v", err)
 			}
-			if got, want := enc(t, del), `{"found":true,"values_removed":2}`; got != want {
+			if got, want := enc(t, del), `{"state":"absent"}`; got != want {
 				t.Errorf("delete result %s, want %s", got, want)
 			}
 			del, err = f.del(ctx, e.fx, e.d, e.rmDeleteReqTO(owner, key))
 			if err != nil {
 				t.Fatalf("delete: %v", err)
 			}
-			if got, want := enc(t, del), `{"found":false,"values_removed":0}`; got != want {
+			if got, want := enc(t, del), `{"state":"absent"}`; got != want {
 				t.Errorf("delete result for a missing key %s, want %s", got, want)
 			}
 		})
@@ -2580,19 +2448,18 @@ func TestTopicsOps_RemovePerCallLimitIsTheOnlyLimit(t *testing.T) {
 			caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxTopics, 1).
 				With(testkit.TopicsConfigKeyMaxValues, 1)
 			res, err = f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, lim.Distinct...), capOptTO(caps))
-			if err != nil || !res.Found || !res.Deleted || len(res.Outcomes) != len(lim.Distinct) {
-				t.Fatalf("exactly the limit under lowered caps: (found %v deleted %v, %d outcomes, %v), want every value removed and the Topic deleted",
-					res.Found, res.Deleted, len(res.Outcomes), err)
+			if err != nil || len(res.Outcomes) != len(lim.Distinct) {
+				t.Fatalf("exactly the limit under lowered caps: (%d outcomes, %v), want every value not stored", len(res.Outcomes), err)
 			}
 			for _, o := range res.Outcomes {
-				if o != core.TopicOutcomeRemoved {
-					t.Fatalf("outcome %q, want %q at every position", o, core.TopicOutcomeRemoved)
+				if o != core.TopicOutcomeNotStored {
+					t.Fatalf("outcome %q, want %q at every position", o, core.TopicOutcomeNotStored)
 				}
 			}
 			e.rmSeedTO(t, owner, key, lim.Distinct[0])
 			dres, err := rmFormsTO[i].del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, key), capOptTO(caps))
-			if err != nil || dres != (core.TopicDeleteResult{Found: true, ValuesRemoved: 1}) {
-				t.Errorf("delete under lowered caps: (%+v, %v), want found with 1 value", dres, err)
+			if err != nil || dres != (core.TopicDeleteResult{State: core.TopicStateAbsent}) {
+				t.Errorf("delete under lowered caps: (%+v, %v), want state absent", dres, err)
 			}
 		})
 	}
@@ -2645,7 +2512,7 @@ func TestTopicsOps_MergeResultsKeysAndOrder(t *testing.T) {
 			before := e.usageTO(t, owner)
 			req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara)
 			r, err := mergeCallTO(t, e, form, req)
-			if err != nil || r != (core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 2, ValuesCollapsed: 2, KeysMoved: 2}) {
+			if err != nil || r != (core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}) {
 				t.Fatalf("merge %+v %v", r, err)
 			}
 			for _, key := range []string{testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, strings.ToUpper(testkit.TopicAliasCapybara), testkit.TopicAliasPlatypus} {
@@ -2663,7 +2530,7 @@ func TestTopicsOps_MergeResultsKeysAndOrder(t *testing.T) {
 				}
 			}
 			after := e.usageTO(t, owner)
-			if after.TopicsUsed != before.TopicsUsed-1 || after.ValuesUsed != before.ValuesUsed-r.ValuesCollapsed || after.BytesUsed != before.BytesUsed-int64(2*testkit.TopicStoreBulkValueSize) {
+			if after.TopicsUsed != before.TopicsUsed-1 || after.ValuesUsed != before.ValuesUsed-2 || after.BytesUsed != before.BytesUsed-int64(2*testkit.TopicStoreBulkValueSize) {
 				t.Fatalf("usage %+v -> %+v", before, after)
 			}
 			list, err := core.TopicList(context.Background(), e.fx.h.Store, core.TopicListRequest{TopicRequest: core.TopicRequest{Caller: core.DeclareCaller(owner)}}, core.WithTopicDeployment(e.d))
@@ -2685,7 +2552,7 @@ func TestTopicsOps_MergeResultsKeysAndOrder(t *testing.T) {
 			if err = json.Unmarshal(b, &fields); err != nil {
 				t.Fatal(err)
 			}
-			if len(fields) != 4 || fields["missing"] != nil {
+			if len(fields) != 1 || fields["missing"] != nil {
 				t.Fatalf("result shape %s", b)
 			}
 		})
@@ -2695,8 +2562,8 @@ func TestTopicsOps_MergeResultsKeysAndOrder(t *testing.T) {
 func TestTopicsOps_MergeNoOpNeverCompletesOutstandingWork(t *testing.T) {
 	for form, f := range addFormsTO {
 		for _, tc := range []struct{ name, into, from, outcome, missing string }{
-			{"same former source key", testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, core.TopicOutcomeSameTopic, ""},
-			{"same casing", testkit.TopicKeyPlaceholder, testkit.TopicKeyPlaceholderUpper, core.TopicOutcomeSameTopic, ""},
+			{"same former source key", testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, core.TopicOutcomeMerged, ""},
+			{"same casing", testkit.TopicKeyPlaceholder, testkit.TopicKeyPlaceholderUpper, core.TopicOutcomeMerged, ""},
 			{"missing from", testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[2].Written, core.TopicOutcomeNotFound, core.TopicMissingFromKey},
 			{"missing into", testkit.TopicStoreKeys[2].Written, testkit.TopicStoreKeys[0].Written, core.TopicOutcomeNotFound, core.TopicMissingIntoKey},
 			{"both missing", testkit.TopicStoreKeys[2].Written, testkit.TopicAliasPlatypus, core.TopicOutcomeNotFound, core.TopicMissingBoth},
@@ -2713,16 +2580,23 @@ func TestTopicsOps_MergeNoOpNeverCompletesOutstandingWork(t *testing.T) {
 				if err != nil || r != (core.TopicMergeResult{Outcome: tc.outcome, Missing: tc.missing}) {
 					t.Fatalf("no-op %+v %v", r, err)
 				}
-				if len(e.rec.Records()) != base || e.usageTO(t, owner) != before || !slices.Equal(rows, testkit.TopicValueRowsOf(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0].Written)) {
+				if e.usageTO(t, owner) != before || !slices.Equal(rows, testkit.TopicValueRowsOf(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0].Written)) {
 					t.Fatal("no-op performed physical work")
+				}
+				for _, rec := range e.rec.Records()[base:] {
+					if len(rec.Statements) != 0 || rec.MergeWork || rec.Batch || rec.VectorsRemoved != 0 {
+						t.Fatal("state confirmation changed storage")
+					}
 				}
 				if form == 1 {
 					logged, logErr := testkit.ReadTopicTxLog(e.txLog)
 					if logErr != nil && !errors.Is(logErr, os.ErrNotExist) {
 						t.Fatal(logErr)
 					}
-					if len(logged) != 0 {
-						t.Fatal("state-directory no-op recorded a transaction")
+					for _, rec := range logged {
+						if len(rec.Statements) != 0 || rec.MergeWork || rec.Batch || rec.VectorsRemoved != 0 {
+							t.Fatal("state confirmation changed storage")
+						}
 					}
 				}
 				var n int
@@ -2735,7 +2609,7 @@ func TestTopicsOps_MergeNoOpNeverCompletesOutstandingWork(t *testing.T) {
 				if (fields["missing"] != nil) != (tc.missing != "") {
 					t.Fatalf("missing JSON field %s", b)
 				}
-				wantFields := 4
+				wantFields := 1
 				if tc.missing != "" {
 					wantFields++
 				}
@@ -2803,6 +2677,205 @@ func TestTopicsOps_SuppliedItemLimit(t *testing.T) {
 			e.refuseTO(t, "bytes before count", f, owner, key, c.FarOver, core.TopicValuesOverCallLimitError(c.FarOverTotal))
 			caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxValueBytes, 1).With(testkit.TopicsConfigKeyMaxValues, 1)
 			e.refuseTO(t, "count before item and owner caps", f, owner, key, items, core.TopicValuesOverItemLimitError(int64(len(items))), capOptTO(caps))
+		}
+	}
+}
+
+// Repeats resolve the currently assigned keys through both core forms. A
+// retired merge record never substitutes for a missing or reassigned key.
+func TestTopicsOps_MergeRepeatsAcrossRetirementAndReassignment(t *testing.T) {
+	for form, f := range addFormsTO {
+		for _, mode := range []string{"inline", "retained", "cleaned"} {
+			t.Run(f.name+"/"+mode, func(t *testing.T) {
+				e := newAddEnvTO(t)
+				owner := testkit.TopicUsageBotOne.Owner
+				into, from, want := testkit.TopicMergeCollapseSet(2, 1)
+				keys := testkit.TopicStoreKeys
+				if mode == "inline" {
+					mergeSeedTO(t, e, owner, into, from)
+				} else {
+					testkit.SeedTopicOutstandingMerge(t, e.fx.h.Store, owner, into, from)
+				}
+				req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), keys[0].Written, keys[1].Written)
+				merged := func() {
+					t.Helper()
+					r, err := mergeCallTO(t, e, form, req)
+					if err != nil || r != (core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}) {
+						t.Fatalf("merge %+v %v", r, err)
+					}
+				}
+				merged()
+				if mode == "cleaned" {
+					testkit.WaitTopicCondition(t, "deferred merge source retired", func() (bool, string) {
+						work, found, err := e.fx.h.Store.FindTopicCleanup(context.Background())
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !found {
+							return true, ""
+						}
+						if _, err = e.fx.h.Store.RunTopicCleanupBatch(context.Background(), work); err != nil {
+							t.Fatal(err)
+						}
+						return false, string(work.Kind)
+					})
+				}
+				before := e.talSnap(t, owner, keys[0].Written)
+				merged()
+				e.talWantUnchanged(t, "unchanged repeated merge", before, owner, keys[0].Written)
+				page := mergeGetTO(t, e, owner, keys[1].Written)
+				var values []string
+				for _, v := range page.Results {
+					values = append(values, v.Value)
+				}
+				if !slices.Equal(values, testkit.TopicItemStrings(want)) {
+					t.Fatalf("merged values %q", values)
+				}
+				// Remove the former source key from the survivor. The old merge is now
+				// missing, even while its deferred source record remains.
+				rm, err := e.talRemoveCall(talFormsTO[form], owner, keys[0].Written, []string{keys[1].Written})
+				if err != nil || !slices.Equal(rm.Outcomes, testkit.TopicNotSetOutcomes(1)) {
+					t.Fatalf("remove former key %+v %v", rm, err)
+				}
+				r, err := mergeCallTO(t, e, form, req)
+				if err != nil || r != (core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingFromKey}) {
+					t.Fatalf("missing current source %+v %v", r, err)
+				}
+				// Reuse the same source spelling for a new Topic; the repeated request
+				// performs an ordinary merge of the newly addressed value.
+				e.okTO(t, "recreate source", f, owner, keys[1].Written, [][]byte{[]byte(testkit.TopicAddValueThird)})
+				merged()
+				page = mergeGetTO(t, e, owner, keys[1].Written)
+				values = nil
+				for _, v := range page.Results {
+					values = append(values, v.Value)
+				}
+				expected := append(testkit.TopicItemStrings(want), testkit.TopicAddValueThird)
+				if page.DisplayKey != keys[0].Written || !slices.Equal(values, expected) {
+					t.Fatalf("reassigned merge page %+v", page)
+				}
+			})
+		}
+	}
+}
+
+func TestTopicsOps_RepeatsDoNotFollowRemovedAddressingAliases(t *testing.T) {
+	for form, f := range addFormsTO {
+		t.Run(f.name, func(t *testing.T) {
+			e := newAddEnvTO(t)
+			owner := testkit.TopicUsageBotOne.Owner
+			key, other, alias := testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, testkit.TopicAliasWombat
+			e.rmSeedTO(t, owner, key, []byte(testkit.TopicAddValueFirst))
+			e.rmSeedTO(t, owner, other, []byte(testkit.TopicAddValueSecond))
+			e.talAdded(t, talFormsTO[form], owner, key, alias)
+			rm, err := e.talRemoveCall(talFormsTO[form], owner, alias, []string{alias, alias})
+			if err != nil || !slices.Equal(rm.Outcomes, testkit.TopicNotSetOutcomes(2)) {
+				t.Fatalf("remove addressing alias %+v %v", rm, err)
+			}
+			original := e.talSnap(t, owner, key)
+			rm, err = e.talRemoveCall(talFormsTO[form], owner, alias, []string{alias, alias})
+			if err != nil || !slices.Equal(rm.Outcomes, testkit.TopicNotSetOutcomes(2)) {
+				t.Fatalf("repeat absent alias %+v %v", rm, err)
+			}
+			ad, err := e.talAddCall(talFormsTO[form], owner, alias, []string{key})
+			if err != nil || !slices.Equal(ad.Outcomes, testkit.TopicNotSetOutcomes(1)) {
+				t.Fatalf("missing addressing key %+v %v", ad, err)
+			}
+			removed, err := rmFormsTO[form].remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, alias, []byte(testkit.TopicAddValueFirst)))
+			rmWantRemoveTO(t, "remove missing alias", removed, err, core.TopicOutcomeNotStored)
+			if mergeGetTO(t, e, owner, alias).Found {
+				t.Fatal("non-add recreated missing key")
+			}
+			e.talWantUnchanged(t, "missing alias repeats", original, owner, key)
+			e.talAdded(t, talFormsTO[form], owner, other, alias)
+			// The repeated remove now names the other Topic and deletes its last
+			// value; it must leave the former target intact.
+			removed, err = rmFormsTO[form].remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, alias, []byte(testkit.TopicAddValueSecond)))
+			rmWantRemoveTO(t, "remove current alias", removed, err, core.TopicOutcomeNotStored)
+			if mergeGetTO(t, e, owner, other).Found || mergeGetTO(t, e, owner, alias).Found {
+				t.Fatal("current alias target survived last-value removal")
+			}
+			if after := e.talSnap(t, owner, key); !reflect.DeepEqual(after.state, original.state) || !slices.Equal(after.values, original.values) {
+				t.Fatal("current-key remove changed former target")
+			}
+			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, []byte(testkit.TopicAddValueFirst)); got != want {
+				t.Fatalf("current target usage %+v; want %+v", got, want)
+			}
+			e.okTO(t, "add recreates missing alias", f, owner, alias, [][]byte{[]byte(testkit.TopicAddValueThird)})
+			if page := mergeGetTO(t, e, owner, alias); page.DisplayKey != alias || len(page.Results) != 1 || page.Results[0].Value != testkit.TopicAddValueThird {
+				t.Fatalf("recreated Topic %+v", page)
+			}
+			for range 2 {
+				del, err := rmFormsTO[form].del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, alias))
+				if err != nil || del.State != core.TopicStateAbsent {
+					t.Fatalf("delete current key %+v %v", del, err)
+				}
+			}
+			if after := e.talSnap(t, owner, key); !reflect.DeepEqual(after.state, original.state) || !slices.Equal(after.values, original.values) {
+				t.Fatal("recreated key delete changed former target")
+			}
+			if got, want := e.usageTO(t, owner), rmUsageWantTO(key, []byte(testkit.TopicAddValueFirst)); got != want {
+				t.Fatalf("recreated key delete usage %+v; want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestTopicsOps_StateOnlyRepeatsPreserveCompleteData(t *testing.T) {
+	for form, f := range addFormsTO {
+		for _, tc := range testkit.TopicRetryCases() {
+			t.Run(f.name+"/"+string(tc.Op), func(t *testing.T) {
+				e := newAddEnvTO(t)
+				owner := testkit.TopicUsageBotOne.Owner
+				run := func(req testkit.TopicRequest) core.TopicResult {
+					t.Helper()
+					var res core.TopicResult
+					var err error
+					switch req.Op {
+					case testkit.TopicOpAdd:
+						res, err = e.addCallTO(f, owner, *req.Key, testkit.TopicAddBytes(req.Values...))
+					case testkit.TopicOpRemove:
+						res, err = rmFormsTO[form].remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, *req.Key, testkit.TopicAddBytes(req.Values...)...))
+					case testkit.TopicOpDelete:
+						res, err = rmFormsTO[form].del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, *req.Key))
+					case testkit.TopicOpAliasAdd:
+						res, err = e.talAddCall(talFormsTO[form], owner, *req.Key, req.Aliases)
+					case testkit.TopicOpAliasRemove:
+						res, err = e.talRemoveCall(talFormsTO[form], owner, *req.Key, req.Aliases)
+					case testkit.TopicOpMerge:
+						res, err = mergeCallTO(t, e, form, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), *req.IntoKey, *req.FromKey))
+					default:
+						t.Fatal("unexpected write operation")
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					return res
+				}
+				for _, req := range tc.Setup {
+					run(req)
+				}
+				first, err := core.EncodeTopicResult(run(tc.Request))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := core.EncodeTopicResult(tc.Want)
+				if err != nil || !bytes.Equal(first, want) {
+					t.Fatalf("result %s; want %s: %v", first, want, err)
+				}
+				tc.CheckFinal(t, testkit.ReadTopicRetrySnapshot(t, e.fx.h.StateDir, owner))
+				before := testkit.ReadTopicDataSnapshot(t, e.fx.h.Store)
+				for range 2 {
+					again, err := core.EncodeTopicResult(run(tc.Request))
+					if err != nil || !bytes.Equal(again, first) {
+						t.Fatalf("repeat %s; want %s: %v", again, first, err)
+					}
+				}
+				after := testkit.ReadTopicDataSnapshot(t, e.fx.h.Store)
+				if !reflect.DeepEqual(before, after) {
+					t.Fatal("unchanged repeats changed values, keys, usage, embedding metadata or vectors")
+				}
+			})
 		}
 	}
 }

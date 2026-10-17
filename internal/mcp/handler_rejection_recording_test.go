@@ -676,7 +676,7 @@ func (d *boundaryDeps) deps() Deps {
 			if d.topicDelete != nil {
 				return d.topicDelete(ctx, req)
 			}
-			return core.TopicDeleteResult{}, nil
+			return core.TopicDeleteResult{State: core.TopicStateAbsent}, nil
 		},
 		TopicGet: func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
 			d.topicGetCalls++
@@ -1225,7 +1225,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			deps: func() *boundaryDeps {
 				return &boundaryDeps{
 					topicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
-						return core.TopicDeleteResult{}, core.ErrTopicKeyRequired
+						return core.TopicDeleteResult{State: core.TopicStateAbsent}, core.ErrTopicKeyRequired
 					},
 				}
 			},
@@ -1239,7 +1239,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			deps: func() *boundaryDeps {
 				return &boundaryDeps{
 					topicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
-						return core.TopicDeleteResult{}, errString("store closed")
+						return core.TopicDeleteResult{State: core.TopicStateAbsent}, errString("store closed")
 					},
 				}
 			},

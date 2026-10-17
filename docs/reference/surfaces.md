@@ -337,16 +337,14 @@ restarts, and its stdio client never has to reconnect.
   sooner is redialled only after the retry wait, which keeps doubling, so a
   serve that drops every session soon after accepting it is not redialled in
   a tight loop; a tool call cuts the wait short. A read, the Topic reads
-  included, and the idempotent annotate that fails at the connection level is
-  retried once on a fresh session; a `recall_query` that serve was running
-  when it died may run twice and appear twice in `query_log`. A Topic write
-  (`recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`,
-  `recall_topic_alias_add`, `recall_topic_alias_remove`, `recall_topic_merge`) is not retried: if serve
-  dies while it is running, its
-  caller gets the unavailable tool error above instead, whose text says to
-  call the tool again shortly. The earlier attempt may or may not have taken
-  effect, so read back first (for example with `recall_topic_usage` or
-  `recall_topic_get`) before calling the write again.
+  included, the idempotent annotate, and all six Topic writes retry once on a
+  fresh session after a connection-level failure, with unchanged arguments and
+  caller declaration. Ordinary tool refusals and caller cancellation are not
+  retried; a second connection failure returns the unavailable tool error with
+  no third attempt. A retried `recall_query` can appear twice in `query_log`.
+  Topic writes follow [state and current-key semantics](#topic-write-results-and-retries):
+  they confirm or reassert their requested state, and exhaustion does not prove
+  that neither attempt committed.
 - **Exit.** The bridge exits 0 when its stdio client disconnects (stdin
   closes). It does not wait for an attempt still under way, so a process
   that accepts TCP on the port but never answers does not hold the exit up.
@@ -2386,38 +2384,30 @@ the display key. Values are distinct by exact bytes within a Topic.
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
 
 A flag given with an empty value counts as supplied. Positions are 0-based
-over the arguments, then the file's items. Every position gets one outcome:
-
-| Outcome | Meaning |
-|---------|---------|
-| `added` | The value is new to the Topic and is stored. |
-| `already_present` | The value is already in the Topic. |
-| `duplicate_in_call` | The value is new to the Topic, and an earlier position of this call repeats it (that position reads `added`). |
+over the arguments, then the file's items. Every position, including duplicates,
+reports `stored`: the exact value is live in the addressed Topic at atomic
+completion. See [Topic write results and retries](#topic-write-results-and-retries).
 
 An add is all or nothing: one refusal rejects the whole call and stores
 nothing. The values are in the lexical index when the call returns, and the
 add never embeds. [Read-bound adds](#large-adds) can be staged. The command is
 unrelated to the `topic_summary` field of message results.
 
-The table is a line `created: yes` or `created: no` (`yes` exactly when this
-call created the Topic), then the columns `POSITION` and `OUTCOME`, one row per
-position. `--json` prints the object
-[`recall_topic_add`](#recall_topic_add) returns, `{"created", "outcomes"}`,
-plus one final newline.
+The table has only the columns `POSITION` and `OUTCOME`, one row per supplied
+position. `--json` prints only `{"outcomes":["stored",...]}`, plus one final
+newline, matching [`recall_topic_add`](#recall_topic_add).
 
-Worked example, a first add and its repeat:
+Worked example, an add and its unchanged repeat:
 
 ```
 $ recall --principal work:U0EXAMPLE01 topic add "Example Person" "likes tea" "likes cats"
-created: yes
 POSITION  OUTCOME
-0         added
-1         added
+0         stored
+1         stored
 $ recall --principal work:U0EXAMPLE01 topic add "example person" "likes tea" "likes cats"
-created: no
 POSITION  OUTCOME
-0         already_present
-1         already_present
+0         stored
+1         stored
 ```
 
 Values from a file or standard input, with U+0000 between items (see
@@ -2475,7 +2465,7 @@ The numbers in a text are figures recall writes itself: the call's own counts
 and sizes, the configured limits and the current use; `<i>` is 0-based. No text
 repeats what was submitted. Apart from the two call limits, the tier 7 and 9
 checks apply only to what the call newly writes, so an add made only of
-`already_present` values passes the applicable size, embedding and owner-cap
+values already stored passes the applicable size, embedding and owner-cap
 checks (see [Caps](#caps)). The refusals are not rejections and write no
 `invocation_log` row; only the parse errors do, with names and `[redacted]`
 only. The secrets-file lines and
@@ -2498,7 +2488,7 @@ Remove values from one of the caller's [Topics](#topics), named by `key`. Each
 value is matched by its exact bytes against the Topic's values: there is no
 removal by position, and no trimming or case folding. Removing the Topic's last
 value deletes the Topic, with its keys. A key that names no Topic is not an
-error: the call reports `found: no`, changes no Topic data, and never creates
+error: every supplied position reports `not_stored`, and the call never creates
 anything.
 
 | Argument or flag | MCP parameter | Default | Notes |
@@ -2513,52 +2503,35 @@ anything.
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
 
 A flag given with an empty value counts as supplied. Positions are 0-based
-over the arguments, then the file's items. Every position gets one outcome:
+over the arguments, then the file's items. Every position reports `not_stored`,
+including duplicates, values already absent and a missing addressing Topic.
+A remove is all or nothing. The requested values are gone from every read and
+from [usage](#recall-topic-usage) the moment the call returns. The result does
+not say whether the Topic existed or whether removing its last value deleted it.
+See [Topic write results and retries](#topic-write-results-and-retries).
 
-| Outcome | Meaning |
-|---------|---------|
-| `removed` | The Topic held the value, and this is its first position in the call: it is removed. |
-| `not_present` | The Topic did not hold the value; or an earlier position of this call already named it; or the key named no Topic. |
-
-A value repeated in the call is removed at its first position and reads
-`not_present` after. A remove is all or nothing, and the removed values are
-gone from every read and from [usage](#recall-topic-usage) the moment the call
-returns. Remove checks no Topic, value, storage or key cap and no embedding
-bound, so a bot over every limit can remove; only the two per-call limits apply
-(see [Topic input](#topic-input)). A permitted remove whose checks exceed a
+Remove checks no Topic, value, storage or key cap and no embedding bound, so a
+bot over every limit can remove; only the two per-call limits apply (see
+[Topic input](#topic-input)). A permitted remove whose checks exceed a
 transaction's read bounds is [staged](#removing-values-and-deleting-topics):
-it makes the bot's other
-Topic writes wait for it, and reads never wait. The command is unrelated to the
-`topic_summary` field of message results.
+it makes the bot's other Topic writes wait for it, and reads never wait. The
+command is unrelated to the `topic_summary` field of message results.
 
-The table is the lines `found: yes` or `found: no` (`yes` when the key named
-one of the owner's Topics) and `deleted: yes` or `deleted: no` (`yes` exactly
-when this call removed the last value and so deleted the Topic), then the
-columns `POSITION` and `OUTCOME`, one row per position. `--json` prints the
-object [`recall_topic_remove`](#recall_topic_remove) returns, `{"found",
-"deleted", "outcomes"}`, plus one final newline.
+The table has only `POSITION` and `OUTCOME`, one row per supplied position.
+`--json` prints only `{"outcomes":["not_stored",...]}`, plus one final newline,
+matching [`recall_topic_remove`](#recall_topic_remove).
 
-Worked example, a remove, its repeat, and a remove of the last value (the Topic
-held `likes tea`, `likes cats` and `likes dogs`):
+Worked example, a remove and its unchanged repeat:
 
 ```
 $ recall --principal work:U0EXAMPLE01 topic remove "Example Person" "likes tea" "likes cats"
-found: yes
-deleted: no
 POSITION  OUTCOME
-0         removed
-1         removed
+0         not_stored
+1         not_stored
 $ recall --principal work:U0EXAMPLE01 topic remove "example person" "likes tea" "likes cats"
-found: yes
-deleted: no
 POSITION  OUTCOME
-0         not_present
-1         not_present
-$ recall --principal work:U0EXAMPLE01 topic remove "Example Person" "likes dogs"
-found: yes
-deleted: yes
-POSITION  OUTCOME
-0         removed
+0         not_stored
+1         not_stored
 ```
 
 Exit codes: `0` on success; `1` on any error, which prints `recall: <text>` on
@@ -2617,9 +2590,8 @@ every key and value it holds. It is one transaction however large the Topic,
 and it never makes the bot's other writes wait. The values are gone from every
 read and from [usage](#recall-topic-usage) the moment the call returns: usage
 drops by the Topic's values, its value bytes and its key bytes. A key that names
-no Topic gives `found: no` and changes no Topic data, so deleting twice ends in the
-same state. The deleted Topic's keys are free: a later `add` creates a new
-Topic and its first written form becomes the display key. Delete checks no cap
+no Topic also gives `state: absent`, so an unchanged repeat returns the same
+result. The deleted Topic's keys are free: a later `add` creates a new Topic and its first written form becomes the display key. Delete checks no cap
 or bound.
 
 | Argument or flag | MCP parameter | Default | Notes |
@@ -2631,19 +2603,15 @@ or bound.
 | `--state-dir <path>` | — | See operator setup guide | Global flag. |
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
 
-A flag given with an empty value counts as supplied. The table is the lines
-`found: yes` or `found: no` and `values removed: <n>` (the number of values the
-Topic held; `0` when not found). `--json` prints the object
-[`recall_topic_delete`](#recall_topic_delete) returns, `{"found",
-"values_removed"}`, plus one final newline.
+A flag given with an empty value counts as supplied. Text output is only
+`state: absent`. `--json` prints only `{"state":"absent"}`, plus one final
+newline, matching [`recall_topic_delete`](#recall_topic_delete).
 
 ```
 $ recall --principal work:U0EXAMPLE01 topic delete "example person"
-found: yes
-values removed: 3
+state: absent
 $ recall --principal work:U0EXAMPLE01 topic delete "example person"
-found: no
-values removed: 0
+state: absent
 ```
 
 Exit codes and parse errors (with `topic delete:` as the command, and no
@@ -3080,9 +3048,9 @@ recall topic alias-add <key> [<alias>...] [--aliases-file <path>]
 Give one of the caller's [Topics](#topics), named by any of its keys, more keys.
 Each alias becomes a key equal to the Topic's others, after them in call order,
 in the form written (see [Keys and aliases](#keys-and-aliases)). Alias add never
-creates a Topic: a key that names no Topic is not an error, the call reports
-`found: no`, and no Topic data changes. A new alias is matched by lexical search
-the moment the call returns.
+creates a Topic: a missing addressing key returns `not_set` for every supplied
+alias, meaning the requested addition was not achieved; no Topic data changes.
+A new alias is matched by lexical search the moment the call returns.
 
 | Argument or flag | MCP parameter | Default | Notes |
 |------------------|---------------|---------|-------|
@@ -3096,13 +3064,11 @@ the moment the call returns.
 | `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration). |
 
 A flag given with an empty value counts as supplied. Positions are 0-based
-over the arguments, then the file's items. Every position gets one outcome:
-
-| Outcome | Meaning |
-|---------|---------|
-| `added` | The alias is new to the Topic and is now a key. |
-| `already_key` | The alias is already a key of this Topic, in any casing. |
-| `duplicate_in_call` | The alias is new to the Topic, and an earlier position of this call repeats it (that position reads `added`). |
+over the arguments, then the file's items. Each position reports `set` when
+its folded key belongs to the addressed Topic, including repeated and existing
+aliases. If the addressing Topic is missing, every position reports `not_set`.
+This means the addition was not achieved; it does not assert that the alias is
+unused elsewhere. See [Topic write results and retries](#topic-write-results-and-retries).
 
 An alias add is all or nothing: one refusal rejects the whole call and stores
 nothing. An alias that is already a key of another of the bot's Topics is
@@ -3114,28 +3080,24 @@ An alias add whose checks exceed a transaction's read bounds is
 and reads never wait. The results are the same either way. The command is
 unrelated to the `topic_summary` field of message results.
 
-The table is a line `found: yes` or `found: no` (`yes` when the key named one
-of the owner's Topics), then the columns `POSITION` and `OUTCOME`, one row per
-position, and no rows when the Topic was not found. `--json` prints the object
-[`recall_topic_alias_add`](#recall_topic_alias_add) returns, `{"found",
-"outcomes"}`, plus one final newline.
+The table has only `POSITION` and `OUTCOME`, one row per supplied position,
+including a missing addressing Topic. `--json` prints only `{"outcomes":[...]}`,
+plus one final newline, matching [`recall_topic_alias_add`](#recall_topic_alias_add).
 
-Worked example, an alias add and its repeat in other casing:
+Worked example, an alias add, its unchanged repeat, and a missing Topic:
 
 ```
-$ recall --principal work:U0EXAMPLE01 topic alias-add "Example Person" "Example Alias"
-found: yes
+$ recall --principal work:U0EXAMPLE01 topic alias-add "Example Person" "Example Alias" "EXAMPLE ALIAS"
 POSITION  OUTCOME
-0         added
-$ recall --principal work:U0EXAMPLE01 topic alias-add "example alias" "EXAMPLE ALIAS" "Another Alias"
-found: yes
+0         set
+1         set
+$ recall --principal work:U0EXAMPLE01 topic alias-add "example alias" "Example Alias" "EXAMPLE ALIAS"
 POSITION  OUTCOME
-0         already_key
-1         already_key
-2         added
+0         set
+1         set
 $ recall --principal work:U0EXAMPLE01 topic alias-add "Nobody Here" "Example Alias"
-found: no
 POSITION  OUTCOME
+0         not_set
 ```
 
 Aliases from a file or standard input, with U+0000 between items (see
@@ -3210,39 +3172,38 @@ keys; the key that names the Topic may be among those removed. Keys match
 case-insensitively, and a key of another Topic is never touched. Removing the
 display key makes the Topic's next key, in order, its display key; the last key
 of a Topic cannot be removed (see [Keys and aliases](#keys-and-aliases)). A key
-that names no Topic is not an error: the call reports `found: no` and writes
-nothing. The removed keys stop matching in every operation and in lexical search
-the moment the call returns, and are free for any Topic of the bot.
+that names no Topic is not an error: every supplied position reports `not_set`
+and no Topic data changes. The removed keys stop matching in every operation
+and in lexical search the moment the call returns, and are free for any Topic
+of the bot.
 
 The arguments, flags and MCP parameters are
 [`alias-add`'s](#recall-topic-alias-add), with the keys to remove as the
 aliases: `<alias>...` and `--aliases-file <path>` are the `aliases` parameter,
-and `--owner` names the bot whose Topic to remove keys from. Every position gets
-one outcome:
+and `--owner` names the bot whose Topic to remove keys from.
 
-| Outcome | Meaning |
-|---------|---------|
-| `removed` | The key is a key of the Topic, and this is its first position in the call: it is removed. |
-| `not_a_key` | The key is not a key of the Topic (it names no key, or a key of another Topic); or an earlier position of this call already named it. |
+Every position reports `not_set`: its folded key is not a key of the addressed
+Topic at completion. This includes duplicates, missing keys, a missing
+addressing Topic and a repeated removal of the addressing alias itself. A key
+belonging to another Topic is untouched. Removing the addressing alias does
+not say that the surviving Topic was deleted. See
+[Topic write results and retries](#topic-write-results-and-retries).
 
 A remove is all or nothing and one transaction, and it never makes the bot's
 other writes wait. It checks no Topic, value, storage or key cap and no
 embedding bound, so a bot over every limit can remove keys; only the two per-call
 limits apply (see [Topic input](#topic-input)), and a call that would leave
-the Topic with no keys is refused. The table and `--json` are `alias-add`'s: the
-line `found: yes` or `found: no`, then `POSITION` and `OUTCOME` with no rows when
-the Topic was not found. `--json` prints the object
-[`recall_topic_alias_remove`](#recall_topic_alias_remove) returns, `{"found",
-"outcomes"}`, plus one final newline.
+the Topic with no keys is refused. The table has only `POSITION` and `OUTCOME`,
+one row per supplied position. `--json` prints only `{"outcomes":["not_set",...]}`,
+plus one final newline, matching [`recall_topic_alias_remove`](#recall_topic_alias_remove).
 
 Worked example (the Topic held the keys `Example Person` and `Example Alias`):
 
 ```
 $ recall --principal work:U0EXAMPLE01 topic alias-remove "Example Person" "example alias" "Unknown Key"
-found: yes
 POSITION  OUTCOME
-0         removed
-1         not_a_key
+0         not_set
+1         not_set
 $ recall --principal work:U0EXAMPLE01 topic alias-remove "Example Person" "EXAMPLE PERSON"
 recall: aliases: removing every key of the Topic is not allowed; delete the Topic instead
 ```
@@ -3291,23 +3252,16 @@ positional argument parses: the missing parameter is a tier-5 refusal, in
 [`add`'s](#recall-topic-add), with `topic merge:` as the command and only
 `--owner`, `--intent` and `--json` as its own flags.
 
-The result has `outcome`, `values_moved`, `values_collapsed` and `keys_moved`:
-
-| Outcome | Meaning |
-|---------|---------|
-| `merged` | The from-Topic's other values and all its keys moved into the into-Topic. |
-| `same_topic` | Both keys name one Topic; nothing changes. |
-| `not_found` | Either key names no Topic; nothing changes. `missing` is `into_key`, `from_key` or `both`, never a submitted key. |
-
-`missing` is present only for `not_found`. The counts are respectively the
-from-Topic's values appended, its byte-identical values collapsed into the
-into-Topic's copies, and its keys appended. All counts are zero unless merged.
-All three outcomes exit 0; a refusal exits 1 with no stdout. The
+The result is only `{"outcome":"merged"}` when both supplied keys currently
+identify the same live Topic, whether joined by this attempt or already
+together. Otherwise it is `{"outcome":"not_found","missing":...}`, with
+`missing` equal to `into_key`, `from_key` or `both`; `missing` is omitted for
+`merged`. See [Topic write results and retries](#topic-write-results-and-retries).
+Both outcomes exit 0; a refusal exits 1 with no stdout. The
 [secrets reader's fixed admin-secret line](#caller-declaration) may precede
 other stderr output as for the other Topic calls.
-Without `--json`, the lines appear in this order: `outcome: <outcome>`,
-`missing: <parameter>` (only for `not_found`), `values moved: <n>`,
-`values collapsed: <n>`, `keys moved: <n>`.
+Without `--json`, output is only `outcome: <outcome>` and, for `not_found`,
+`missing: <parameter>` on the following line.
 
 For example, create the two Topics and the survivor's alias:
 
@@ -3322,20 +3276,11 @@ Then:
 ```
 $ recall --principal work:U0EXAMPLE01 topic merge "Example Alias" "Example Nickname"
 outcome: merged
-values moved: 1
-values collapsed: 1
-keys moved: 1
 $ recall --principal work:U0EXAMPLE01 topic merge "Example Person" "Example Nickname"
-outcome: same_topic
-values moved: 0
-values collapsed: 0
-keys moved: 0
+outcome: merged
 $ recall --principal work:U0EXAMPLE01 topic merge "Example Person" "Example Missing"
 outcome: not_found
 missing: from_key
-values moved: 0
-values collapsed: 0
-keys moved: 0
 ```
 
 `topic list` now shows one Topic, display key `Example Person`, with aliases
@@ -3346,12 +3291,12 @@ keys moved: 0
 tier 4 admin targeting, then tier 5 `into_key`, `from_key` and admin's `owner`,
 then only the tier-7 [merge bound](#the-merge-bound), for two different existing
 Topics. The exact key and bound texts are in the [catalogue](#errors).
-`same_topic` and `not_found` check no bound. No Topic, value, storage or size
+Two keys already identifying the same live Topic and `not_found` check no bound. No Topic, value, storage or size
 cap is checked, so merge works over lowered caps; there is no tier 6, 8 or 9
 refusal. No refusal repeats what was submitted, and tiers 2 onward write no
 `invocation_log` row. [Staged merges](#staged-merges) have the same results and
-refusals. Serve cancels a merge when its HTTP request ends, and the stdio bridge
-never retries it.
+refusals. The [write retry rules](#topic-write-results-and-retries) apply,
+including request-end cancellation.
 
 ---
 
@@ -3926,16 +3871,15 @@ schema. The CLI's input conveniences (a file, standard input, U+0000
 separation) do not exist here: `values` is the whole list, and the
 [input limits](#topic-input) count its elements and their raw text bytes.
 
-Response: `{"created", "outcomes"}` as JSON, in `structuredContent` and as the
+Response: `{"outcomes"}` as JSON, in `structuredContent` and as the
 text of one `TextContent`, byte-identical to `recall topic add --json` without
 its final newline:
 
 ```json
 {
-  "created": true,
   "outcomes": [
-    "added",
-    "added"
+    "stored",
+    "stored"
   ]
 }
 ```
@@ -3959,7 +3903,7 @@ by admin, and that Topics are unrelated to the `topic_summary` field.
 
 Remove values from one of the caller's Topics. The semantics are those of
 [`recall topic remove`](#recall-topic-remove): exact-bytes matching, a value
-repeated in the call removed at its first position and `not_present` after, the
+repeated in the call reporting `not_stored` at every position, the
 last value deleting the Topic, the outcomes and their 0-based positions,
 all-or-nothing, and the refusals in tier order. There is no identity parameter:
 the caller is declared through the `X-Recall-Principal` header (see
@@ -3976,27 +3920,23 @@ The schema is hand-written and declares types only, as for
 [`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
 conveniences and both per-call limits apply here.
 
-Response: `{"found", "deleted", "outcomes"}` as JSON, in `structuredContent` and
+Response: `{"outcomes"}` as JSON, in `structuredContent` and
 as the text of one `TextContent`, byte-identical to `recall topic remove --json`
 without its final newline:
 
 ```json
 {
-  "found": true,
-  "deleted": false,
   "outcomes": [
-    "removed",
-    "not_present"
+    "not_stored",
+    "not_stored"
   ]
 }
 ```
 
-A key that names no Topic gives `"found": false`, `"deleted": false` and
-`not_present` at every position. Refusals are tool errors with the bare
+A key that names no Topic gives `not_stored` at every supplied position. Refusals are tool errors with the bare
 catalogue text, as for `recall_topic_add`, with no cap or bound text among them.
-Remove is a Topic write: serve cancels it when the call's HTTP request ends, and
-the stdio bridge does not retry it (see
-[Removing values and deleting Topics](#removing-values-and-deleting-topics)).
+Remove follows the [write retry rules](#topic-write-results-and-retries),
+including request-end cancellation.
 
 The tool description is the command's long help: it states the parameters, the
 outcomes, the result, the value-input rules, the refusals in tier order, the
@@ -4008,8 +3948,7 @@ admin, and that Topics are unrelated to the `topic_summary` field.
 Delete one of the caller's Topics, named by any of its keys, with its keys and
 values. The semantics are those of
 [`recall topic delete`](#recall-topic-delete): the immediate effect on reads and
-usage, `found: false` for a key that names no Topic, so a repeat ends in the
-same state, and the refusals in tier order. There is no identity parameter.
+usage, `state: absent` including a key that names no Topic, and the refusals in tier order. There is no identity parameter.
 
 | Parameter | Type | Default | CLI form | Notes |
 |-----------|------|---------|----------|-------|
@@ -4017,20 +3956,11 @@ same state, and the refusals in tier order. There is no identity parameter.
 | `owner` | string | — | `--owner` | Admin only, and then required. |
 | `intent` | string | — | `--intent` | Recorded only in the query log; no effect on results. |
 
-Response: `{"found", "values_removed"}` as JSON, in `structuredContent` and as
+Response: only `{"state":"absent"}` as JSON, in `structuredContent` and as
 the text of one `TextContent`, byte-identical to `recall topic delete --json`
-without its final newline:
-
-```json
-{
-  "found": true,
-  "values_removed": 3
-}
-```
-
-`values_removed` is the number of values the Topic held, `0` when not found.
-Refusals, the schema rules, the write cancelling and the bridge's no-retry rule
-are as for `recall_topic_remove`. The tool description states the parameters,
+without its final newline. Refusals and schema rules are as for
+`recall_topic_remove`; the [write retry rules](#topic-write-results-and-retries)
+include request-end cancellation. The tool description states the parameters,
 the result, the refusals in tier order, that a delete is one transaction and
 never makes the bot's other writes wait, that Topics are private to their owner
 and readable by admin, and that Topics are unrelated to the `topic_summary`
@@ -4316,16 +4246,15 @@ The schema is hand-written and declares types only, as for
 [`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
 conveniences and both per-call limits apply here, with `aliases` for `values`.
 
-Response: `{"found", "outcomes"}` as JSON, in `structuredContent` and as the text
+Response: `{"outcomes"}` as JSON, in `structuredContent` and as the text
 of one `TextContent`, byte-identical to `recall topic alias-add --json` without
 its final newline:
 
 ```json
 {
-  "found": true,
   "outcomes": [
-    "added",
-    "already_key"
+    "set",
+    "set"
   ]
 }
 ```
@@ -4336,12 +4265,11 @@ Example arguments:
 {"key": "Example Person", "aliases": ["Example Alias", "example person"]}
 ```
 
-A key that names no Topic gives `"found": false` and `"outcomes": []`. Refusals
-are tool errors with the bare catalogue text, as for `recall_topic_add`, for
-example `aliases[0]: already a key of another Topic; merge the two Topics
-instead`. Alias add is a Topic write: serve cancels it when the call's HTTP
-request ends, and the stdio bridge does not retry it (see
-[Staged alias adds](#staged-alias-adds)).
+A missing addressing Topic gives `not_set` at every supplied position: the
+addition was not achieved. Refusals are tool errors with the bare catalogue
+text, as for `recall_topic_add`, for example `aliases[0]: already a key of another Topic; merge the two Topics
+instead`. Alias add follows the [write retry rules](#topic-write-results-and-retries),
+including request-end cancellation.
 
 The tool description is the command's long help: it states the parameters, the
 outcomes, the result, the input rules, the refusals in tier order, the
@@ -4352,9 +4280,8 @@ admin, and that Topics are unrelated to the `topic_summary` field.
 
 Remove keys from one of the caller's Topics. The semantics are those of
 [`recall topic alias-remove`](#recall-topic-alias-remove): the key that names the
-Topic may be among those removed, a key repeated in the call is removed at its
-first position and `not_a_key` after, the display key's promotion, the last key
-kept, the outcomes and their 0-based positions, all-or-nothing, and the refusals
+Topic may be among those removed, every supplied position reports `not_set`,
+the display key's promotion, the last key kept, the outcomes and their 0-based positions, all-or-nothing, and the refusals
 in tier order. There is no identity parameter.
 
 | Parameter | Type | Default | CLI form | Notes |
@@ -4366,16 +4293,15 @@ in tier order. There is no identity parameter.
 
 The schema and the input notes are those of `recall_topic_alias_add`.
 
-Response: `{"found", "outcomes"}` as JSON, in `structuredContent` and as the text
+Response: `{"outcomes"}` as JSON, in `structuredContent` and as the text
 of one `TextContent`, byte-identical to `recall topic alias-remove --json`
 without its final newline:
 
 ```json
 {
-  "found": true,
   "outcomes": [
-    "removed",
-    "not_a_key"
+    "not_set",
+    "not_set"
   ]
 }
 ```
@@ -4386,11 +4312,10 @@ Example arguments:
 {"key": "Example Person", "aliases": ["Example Alias", "Unknown Key"]}
 ```
 
-A key that names no Topic gives `"found": false` and `"outcomes": []`. Refusals
+A missing addressing Topic gives `not_set` at every supplied position. Refusals
 are tool errors with the bare catalogue text, with no cap or bound text among
-them. Alias remove is a Topic write: serve cancels it when the call's HTTP
-request ends, and the stdio bridge does not retry it. The tool description
-states the parameters, the outcomes, the result, the input rules, the refusals
+them. Alias remove follows the [write retry rules](#topic-write-results-and-retries),
+including request-end cancellation. The tool description states the parameters, the outcomes, the result, the input rules, the refusals
 in tier order, that an alias remove is all or nothing and one transaction and
 never makes the bot's other writes wait, that Topics are private to their owner
 and readable by admin, and that Topics are unrelated to the `topic_summary`
@@ -4404,7 +4329,7 @@ Topic reads is a `cursor` parameter on the tool itself, not a separate tool.
 
 [Merge two Topics](#merging-topics) of the caller atomically, keeping the
 into-Topic's display key. The parameters and semantics are
-[`recall topic merge`](#recall-topic-merge)'s: the outcomes, counts, irreversible
+[`recall topic merge`](#recall-topic-merge)'s: the state result, irreversible
 effect, [admin targeting](#admin-writes), key rules and refusals in tier order.
 Topics are unrelated to `topic_summary`. The caller is declared through the
 `X-Recall-Principal` header, never a tool argument.
@@ -4438,17 +4363,17 @@ Response, as JSON in `structuredContent` and as the text of one `TextContent`,
 byte-identical to `recall topic merge --json` without its final newline:
 
 ```json
-{"outcome":"merged","values_moved":1,"values_collapsed":1,"keys_moved":1}
+{"outcome":"merged"}
 ```
 
-`same_topic` and `not_found` are non-error tool results, with zero counts;
-`missing` appears only for `not_found`. The CLI section gives the outcome and
+`merged` and `not_found` are non-error tool results; `missing` appears only for
+`not_found`. The CLI section gives the outcome and
 missing words and the corresponding output lines. A refusal is a tool error
 with the bare [catalogue](#errors) text, without `recall: ` or a request id;
 tier-1 schema errors use [Argument validation](#argument-validation). No cap
 or size cap is checked; the bound is checked only for two different existing
-Topics. Merge is a Topic write: serve cancels it when the call's HTTP request
-ends, abandoning an unfinished stage, and the stdio bridge never retries it.
+Topics. Merge follows the [write retry rules](#topic-write-results-and-retries),
+including request-end cancellation and abandonment of an unfinished stage.
 
 The tool description is the command's long help, byte for byte, including the
 parameters, results, refusals, staging and privacy rules.
@@ -5326,6 +5251,60 @@ message results, which is a chunk's summary. The commands are
 Topics, for admin. What `recall status` and `recall_status` show of Topics is
 in [Topic block](#topic-block).
 
+### Topic write results and retries
+
+All six writes report state at that attempt's atomic completion. CLI JSON and
+both MCP transports expose exactly these successful fields:
+
+| Write | Result |
+|-------|--------|
+| Add | Only `outcomes`; each entry is `stored`, meaning the exact value is live in the addressed Topic. |
+| Remove | Only `outcomes`; each entry is `not_stored`, including an already-absent value or missing Topic. |
+| Delete | Only `state`, equal to `absent`, including an already-missing Topic. |
+| Alias add | Only `outcomes`; each entry is `set` when its folded key belongs to the addressed Topic. A missing addressing Topic gives `not_set` for every input: the addition was not achieved. |
+| Alias remove | Only `outcomes`; each entry is `not_set`, including a missing addressing Topic. Keys of another Topic are untouched. |
+| Merge | Only `outcome`, equal to `merged` when both keys currently identify the same live Topic; otherwise `not_found` with `missing` equal to `into_key`, `from_key` or `both`. Omit `missing` for `merged`. |
+
+List results contain one entry per supplied item in input order, including
+duplicates with the same state as their first occurrence. CLI text prints only
+`POSITION`/`OUTCOME` rows for list writes, `state: absent` for delete, and
+`outcome` plus the applicable `missing` line for merge. MCP text is byte-identical
+to CLI JSON without its final newline; structured content decodes to the same
+object. Successful missing results exit 0 and are not tool errors.
+
+Results contain no historical fields (`created`, `found`, `deleted`,
+`values_removed`, `values_moved`, `values_collapsed`, `keys_moved`), historical
+added/removed or duplicate distinctions, or `same_topic` outcome. No request
+ID, receipt, retention period or replay cap is needed or exposed. Internal
+query-log IDs do not identify a replayable write or recover a lost outcome.
+
+Each attempt rechecks authorization and resolves supplied keys within the
+owner's current state. Concurrent complete writes have a valid serial order;
+later writes can immediately change a reported state. With unchanged relevant
+state, an unchanged repeat returns identical results without extra values,
+key changes, usage charges or embedding work. An intervening writer can require
+the retry to reassert its requested state under ordinary conflicts, caps and
+last-key checks. A reused key addresses its current Topic. Add can recreate a
+missing Topic with the supplied values; remove, delete and aliases never create
+one. Last-value removal still deletes the Topic. Removing an addressing alias
+still leaves the surviving Topic, and repeating through that now-missing key
+reports `not_set` without touching a key assigned elsewhere.
+
+After a connection-level failure, the stdio bridge reconnects and retries each
+of the six writes once with unchanged arguments and caller declaration. It
+never retries an ordinary tool refusal or caller cancellation; a second
+connection failure returns the existing unavailable tool error, with no third
+attempt. Direct CLI and HTTP MCP callers can repeat unchanged arguments under
+the same contract. Death before commit leaves no visible write; death after
+commit permits confirmation or reassertion. Exhausting retries does not prove
+that neither attempt committed and cannot recover what either attempt changed.
+
+Serve ties all six writes to their HTTP request: request end cancels unfinished
+work, and abandoned staged add/remove/alias-add/merge work publishes nothing.
+Lease release, expiry and recovery still govern waiting writes; a retry uses
+the same lease checks. See [Large adds](#large-adds) and
+[Staged merges](#staged-merges) for lifecycle rules.
+
 ### Owners
 
 Every Topic belongs to exactly one owner: the caller's poster ID, as
@@ -5631,7 +5610,7 @@ cap against the key of a Topic it creates, the value cap against each new
 value, the Topic cap against a Topic it creates, the value and storage caps
 against the new values (and a created key's bytes). So an add made only of
 values already in the Topic succeeds even over a cap that was lowered, and a
-value stored under an earlier, larger cap reports `already_present` rather than
+value stored under an earlier, larger cap reports `stored` rather than
 being refused. Lowering a cap deletes nothing. At a cap no Topic data is added or
 evicted: the add is refused, and works again once there is room. The Topic
 cap's refusal suggests deleting or merging Topics.
@@ -5693,7 +5672,8 @@ No cap or size cap is checked. For example, a 4,096-byte largest value and
 3,900 bytes of keys across sixteen keys give 4,096 + 3,900 + 15 + 64 = 8,075,
 so merge is refused; reducing the key bytes to 3,825 gives exactly 8,000 and
 is accepted, including over lowered caps. The [catalogue](#errors) gives the
-one bound text. `same_topic` and `not_found` never check the bound. Operator
+one bound text. Two keys identifying the same live Topic and `not_found` never
+check the bound. Operator
 context is in [setup.md](../operator/setup.md#the-embedding-bound).
 
 ### Admin writes
@@ -5720,8 +5700,12 @@ into-Topic's keys in order as aliases; the display key stays. The from-Topic
 no longer exists, so the Topic count drops by one and a new Topic can be
 created at once. All its keys now address the survivor.
 
-The command and tool sections define the result shape and counts:
-`same_topic` and `not_found` change nothing. Merge checks no cap or size cap,
+The [write result contract](#topic-write-results-and-retries) defines the state
+result. Two keys already identifying the same live survivor confirm `merged`;
+`not_found` changes nothing. A repeat works while deferred source placement
+remains, after an inline source retirement, and after deferred cleanup. No
+source record is retained as a receipt; missing or reassigned keys are resolved
+in the current state and cannot receive historical success. Merge checks no cap or size cap,
 so it works over lowered caps; only [the merge bound](#the-merge-bound) can
 refuse two different existing Topics (operator context:
 [setup.md](../operator/setup.md#the-embedding-bound)). A merge cannot be undone.
@@ -5734,7 +5718,8 @@ Topics with identical checks and results.
 ### Removing values and deleting Topics
 
 A remove takes values out of a Topic, matched by exact bytes. Removing the last
-value deletes the Topic, with its keys, and the result says so (`deleted`). A
+value deletes the Topic, with its keys; the result still contains only per-input
+`not_stored` states. A
 delete takes a whole Topic out through any one of its keys. Both are
 all-or-nothing, and neither is checked against a cap or the embedding bound;
 only the two per-call limits of a remove apply.

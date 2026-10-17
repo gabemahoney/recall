@@ -47,6 +47,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 )
 
 // The Topic limits (SR-8.1). Each is defined here and nowhere else.
@@ -632,6 +634,12 @@ func (s *Store) runTopicAttempt(ctx context.Context, kind TopicTxKind, gate func
 	if err := fn(t); err != nil {
 		_ = tx.Rollback()
 		return finish(false), false, err
+	}
+	if kind.IsVisibleCommit() {
+		if err := topicwritecontrol.BeforeVisibleCommit(ctx); err != nil {
+			_ = tx.Rollback()
+			return finish(false), false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return finish(false), false, fmt.Errorf("commit topic tx: %w", err)

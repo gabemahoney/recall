@@ -500,6 +500,11 @@
 // targets. TestTopicsPerf_SR161 reuses initialized owner MCPCallerSessions;
 // CallTopicTimed returns the exact TopicCallTiming tool interval, excluding
 // dialing, initialization, argument construction and validation.
+// ReadTopicPerfWriteSnapshot returns independent exact live pages and usage
+// in TopicPerfWriteSnapshot before/after each of the six mutation sample types,
+// outside the timed RPC. CheckTopicPerfMutation verifies the operation's exact
+// premise/effect and usage delta, rejecting no-op samples despite successful
+// state-only results. topic_perf_dataset_test.go covers all six no-op refusals.
 // TopicPerfCallHolds attributes complete foreground spans inside that interval;
 // reads contribute no hold samples. CheckRecords consumes complete logs after
 // joined shutdown, checking deterministic limits and spacing and logging
@@ -616,7 +621,7 @@
 // spells a Topic command or flag; TopicCLIArgs, TopicCommand,
 // TopicGroupCommand and TopicFlag build every argv from it. RunCLITopic
 // runs `recall topic <op> --json` with a SurfaceCaller declaration and
-// returns a TopicResult (output bytes, the decoded usage result on
+// returns a TopicResult (output bytes, the operation-specific decoded result on
 // success, stderr text and exit code on a refusal); RunCLITopicHelp
 // reads --help; RunCLITopicTable returns the table a person reads and
 // ParseTopicUsageTable parses it. All refuse an environment that could
@@ -632,6 +637,17 @@
 // TopicToolSchema reads the advertised schema. A MatrixDeployment runs
 // Topic requests with Topic and TopicOn, usable with roster callers and
 // Admin.
+//
+// Write successes decode into TopicResult.Add, Remove, Delete, AliasAdd,
+// AliasRemove and Merge. TopicAddResultKeys and TopicRemoveResultKeys in
+// topic_add_fixture.go and TopicAliasResultKeys in topic_alias_fixture.go
+// contain only outcomes; TopicDeleteResultKeys contains only state. Use exact
+// key-set assertions to exclude historical fields. TopicStoredOutcomes,
+// TopicNotStoredOutcomes, TopicSetOutcomes and TopicNotSetOutcomes produce one
+// state per supplied position, including duplicates. Merge has only outcome,
+// with missing only for not_found. CLI tables have no historical flag/count
+// preamble; RunCLITopicTable and the MCP structured-content check preserve the
+// exact surface contract.
 //
 // The read operations (get, list, owners; Epic 7) add rows to the same
 // tables, paging fields to TopicRequest (K, MaxTotal and Cursor, each a
@@ -662,6 +678,37 @@
 // raw alias bytes of topic_raw_args.go (TopicRawArgsAlias, TopicRawAliasCases).
 // The bound-bypass scenario (TopicAddBypass) carries its alias part. The
 // alias fixtures are topic_alias_fixture.go's.
+//
+// # Topic write retry fixtures
+//
+// topic_retry_fixture.go owns TopicRetryCases: six TopicRetryCase values with
+// Op, Setup, Request, Want and exact FinalKeys/FinalValues. Each first attempt
+// mutates live data and repeated inputs retain supplied positions. Shared
+// registered literals supply the data. TopicRetryInterveningCases pairs Initial
+// and Final expectations with Changes for add reassertion and merge-key
+// reassignment. Callers vary the failure phase and failed-attempt count; these
+// are not fields of TopicRetryCase.
+//
+// NewTopicWriteControl owns one temporary directory; Env scopes
+// RECALL_TOPIC_WRITE_CONTROL_DIR to the selected child. Arm selects an operation,
+// fresh attempt label and before_commit or after_commit phase; Wait uses a
+// bounded observable wait and requires the exact visible_commit acknowledgement;
+// Release writes its matching release file. Operation arms become claimed once,
+// reached files identify the selected attempt/phase/boundary, and releases must
+// not be reused across attempts. The protocol and no-op state_confirmation
+// distinction are specified in internal/topicwritecontrol/control.go. Before
+// commit holds extend a write lock; never enable controls for timing or lock
+// measurements. ReadTopicRetrySnapshot independently reads live logical state
+// and usage; TopicRetryCase.CheckFinal checks exact keys, order, values and
+// usage before another request could repair state.
+//
+// cmd/recall/mcpstdio_retry_test.go reuses these cases with dyingUpstream and
+// callOnce to observe unchanged arguments/caller, one retry, two-failure
+// exhaustion and no retry on refusal/cancellation. Acceptance reuses its
+// spawnBridgeDeclaring/startRecordingProxy and StartServe process owners for
+// actual pre/post-commit SIGKILL, restart and intervening-state proof. Preserve
+// closed sidecar environments, registered kill/stop/join, request-end cancellation,
+// permitted-count stage recovery, transaction records and CheckTopicConsistency.
 //
 // # The fake Slack Web API and run-time tokens
 //

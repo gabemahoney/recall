@@ -554,7 +554,7 @@ func TestDispatchTopicToolRecordsNothing(t *testing.T) {
 				return core.TopicRemoveResult{}, core.ErrTopicCallerIdentityRequired
 			}
 			rec.topicDelete = func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
-				return core.TopicDeleteResult{}, core.ErrTopicCallerIdentityRequired
+				return core.TopicDeleteResult{State: core.TopicStateAbsent}, core.ErrTopicCallerIdentityRequired
 			}
 			rec.topicAliasAdd = func(context.Context, core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
 				return core.TopicAliasAddResult{}, core.ErrTopicCallerIdentityRequired

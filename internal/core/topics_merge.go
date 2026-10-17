@@ -26,16 +26,16 @@ import (
 
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/topickey"
+	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 )
 
 // Merge outcomes and missing-parameter words (SR-5.2).
 const (
-	TopicOutcomeMerged    = "merged"
-	TopicOutcomeSameTopic = "same_topic"
-	TopicOutcomeNotFound  = "not_found"
-	TopicMissingIntoKey   = "into_key"
-	TopicMissingFromKey   = "from_key"
-	TopicMissingBoth      = "both"
+	TopicOutcomeMerged   = "merged"
+	TopicOutcomeNotFound = "not_found"
+	TopicMissingIntoKey  = "into_key"
+	TopicMissingFromKey  = "from_key"
+	TopicMissingBoth     = "both"
 )
 
 // TopicMergeRequest tracks presence separately: an empty key is supplied.
@@ -48,19 +48,17 @@ type TopicMergeRequest struct {
 }
 
 // TopicMergeResult is shared by both surfaces, with no internal identifier
-// or position. Missing appears only for not_found; counts are zero otherwise.
+// or position. Missing appears only for not_found.
 type TopicMergeResult struct {
-	Outcome         string `json:"outcome"`
-	Missing         string `json:"missing,omitempty"`
-	ValuesMoved     int64  `json:"values_moved"`
-	ValuesCollapsed int64  `json:"values_collapsed"`
-	KeysMoved       int64  `json:"keys_moved"`
+	Outcome string `json:"outcome"`
+	Missing string `json:"missing,omitempty"`
 }
 
 func (TopicMergeResult) isTopicResult() {}
 
 // TopicMerge runs merge over an open store, for serve.
 func TopicMerge(ctx context.Context, s *store.Store, req TopicMergeRequest, opts ...TopicOption) (TopicMergeResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "merge")
 	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicMergeResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -73,6 +71,7 @@ func TopicMerge(ctx context.Context, s *store.Store, req TopicMergeRequest, opts
 // TopicMergeStateDir classifies the caller read-only and opens for writing
 // only after admin targeting has passed, like every Topic write operation.
 func TopicMergeStateDir(ctx context.Context, stateDir string, req TopicMergeRequest, opts ...TopicOption) (TopicMergeResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "merge")
 	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicMergeResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -127,9 +126,6 @@ func topicMerge(ctx context.Context, s *store.Store, pending PendingTopicTarget,
 		if err != nil {
 			return TopicMergeResult{}, ErrTopicDatabaseUnavailable
 		}
-		if read.Outcome != "" {
-			return TopicMergeResult{Outcome: read.Outcome, Missing: read.Missing}, nil
-		}
 		if len(read.Moves) > 0 {
 			for _, move := range read.Moves {
 				if _, err := s.RunTopicMergeBatch(ctx, move, store.TopicTxMergeEnd); err != nil {
@@ -138,7 +134,7 @@ func topicMerge(ctx context.Context, s *store.Store, pending PendingTopicTarget,
 			}
 			continue
 		}
-		if read.FromValues > store.TopicInlineMergeValues {
+		if read.Outcome == "" && read.FromValues > store.TopicInlineMergeValues {
 			return topicMergeStaged(ctx, s, write)
 		}
 		var refusal error
@@ -156,8 +152,7 @@ func topicMerge(ctx context.Context, s *store.Store, pending PendingTopicTarget,
 		case err != nil:
 			return TopicMergeResult{}, ErrTopicDatabaseUnavailable
 		}
-		return TopicMergeResult{Outcome: res.Outcome, Missing: res.Missing, ValuesMoved: res.ValuesMoved,
-			ValuesCollapsed: res.ValuesCollapsed, KeysMoved: res.KeysMoved}, nil
+		return TopicMergeResult{Outcome: res.Outcome, Missing: res.Missing}, nil
 	}
 }
 
@@ -203,6 +198,5 @@ func topicMergeStaged(ctx context.Context, s *store.Store, req store.TopicMergeR
 	if !published {
 		res = sm.Result()
 	}
-	return TopicMergeResult{Outcome: res.Outcome, Missing: res.Missing, ValuesMoved: res.ValuesMoved,
-		ValuesCollapsed: res.ValuesCollapsed, KeysMoved: res.KeysMoved}, nil
+	return TopicMergeResult{Outcome: res.Outcome, Missing: res.Missing}, nil
 }

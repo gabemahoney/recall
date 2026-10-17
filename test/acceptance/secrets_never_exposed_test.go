@@ -1278,8 +1278,8 @@ func driveTopicAdd(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d 
 // run-time secret appears only in the Topic tables themselves.
 //
 // Rows, each on both surfaces: the accepted bot removes values from a Topic
-// of its own and deletes it, admin does both naming an owner (each outcome
-// read back: found, deleted, the values removed); refusals at tier 4 (a bot's
+// of its own and deletes it, admin does both naming an owner (not_stored
+// outcomes and state absent read back); refusals at tier 4 (a bot's
 // owner, admin without one) and tier 5 (an empty value, a malformed owner);
 // no declaration, d's wrong secret and every declaration of v, each without
 // and with the owner; a table for each operation; then one tier-1 rejection
@@ -1330,12 +1330,12 @@ func driveTopicRemoveDelete(t *testing.T, sw *neverExposedSweep, v neverExposedV
 				t.Fatalf("%s: seeding the Topic failed (error text swept, not shown)", where)
 			}
 			r := swept(where+" topic remove", surface, topicNaming(topicRemoveReq(key, first.Reveal()), w.owner), w.caller)
-			if r.Rejected() || r.Remove == nil || !r.Remove.Found || r.Remove.Deleted || !slices.Equal(r.Remove.Outcomes, testkit.TopicRemovedOutcomes(1)) {
-				t.Errorf("%s: remove: rejected %v, result %+v; want found, not deleted, removed (error text swept, not shown)", where, r.Rejected(), r.Remove)
+			if r.Rejected() || r.Remove == nil || !slices.Equal(r.Remove.Outcomes, testkit.TopicNotStoredOutcomes(1)) {
+				t.Errorf("%s: remove: rejected %v, result %+v; want not_stored (error text swept, not shown)", where, r.Rejected(), r.Remove)
 			}
 			r = swept(where+" topic delete", surface, topicNaming(topicDeleteReq(key), w.owner), w.caller)
-			if r.Rejected() || r.Delete == nil || !r.Delete.Found || r.Delete.ValuesRemoved != 1 {
-				t.Errorf("%s: delete: rejected %v, result %+v; want found with one value removed (error text swept, not shown)", where, r.Rejected(), r.Delete)
+			if r.Rejected() || r.Delete == nil || r.Delete.State != core.TopicStateAbsent {
+				t.Errorf("%s: delete: rejected %v, result %+v; want state absent (error text swept, not shown)", where, r.Rejected(), r.Delete)
 			}
 		}
 	}
@@ -1451,8 +1451,7 @@ func driveTopicRemoveDelete(t *testing.T, sw *neverExposedSweep, v neverExposedV
 // refusal a position at most, and the alias log rows hold none.
 //
 // Rows, each on both surfaces: the accepted bot adds aliases to a Topic of its
-// own (added, then already_key and duplicate_in_call) and removes them (removed
-// and not_a_key), and admin does both naming an owner, each outcome read back;
+// own (set at every supplied position) and removes them (not_set), and admin does both naming an owner, each outcome read back;
 // refusals at tier 4 (a bot's owner, admin without one), tier 5 (an empty
 // alias, none given, a malformed owner), tier 8 (an alias that is another
 // Topic's key, removing every key); no declaration, d's wrong secret and every
@@ -1499,15 +1498,15 @@ func driveTopicAlias(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 	aliasReq := func(op testkit.TopicOp, key string, owner *string, aliases ...string) testkit.TopicRequest {
 		return topicNaming(testkit.TopicAliasReq(op, key, aliases...), owner)
 	}
-	// outcomes reads back an alias result's found flag and outcomes.
-	outcomes := func(r testkit.TopicResult) (bool, []string, bool) {
+	// outcomes reads back the per-position alias states.
+	outcomes := func(r testkit.TopicResult) ([]string, bool) {
 		switch {
 		case r.AliasAdd != nil:
-			return r.AliasAdd.Found, r.AliasAdd.Outcomes, true
+			return r.AliasAdd.Outcomes, true
 		case r.AliasRemove != nil:
-			return r.AliasRemove.Found, r.AliasRemove.Outcomes, true
+			return r.AliasRemove.Outcomes, true
 		}
-		return false, nil, false
+		return nil, false
 	}
 
 	// The accepted calls.
@@ -1531,14 +1530,14 @@ func driveTopicAlias(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 				aliases []string
 				want    []string
 			}{
-				{add, []string{a[0], a[1], a[1]}, []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}},
-				{add, []string{a[0], a[2]}, []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAdded}},
-				{remove, []string{a[0], key, a[2], topicAddKey(t)}, []string{core.TopicOutcomeRemoved, core.TopicOutcomeRemoved, core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey}},
+				{add, []string{a[0], a[1], a[1]}, []string{core.TopicOutcomeSet, core.TopicOutcomeSet, core.TopicOutcomeSet}},
+				{add, []string{a[0], a[2]}, []string{core.TopicOutcomeSet, core.TopicOutcomeSet}},
+				{remove, []string{a[0], key, a[2], topicAddKey(t)}, []string{core.TopicOutcomeNotSet, core.TopicOutcomeNotSet, core.TopicOutcomeNotSet, core.TopicOutcomeNotSet}},
 			} {
 				r := swept(where+" topic "+string(step.op), surface, aliasReq(step.op, key, w.owner, step.aliases...), w.caller)
-				found, got, ok := outcomes(r)
-				if r.Rejected() || !ok || !found || !slices.Equal(got, step.want) {
-					t.Errorf("%s: %s: rejected %v, found %v, outcomes %v; want found with %v (error text swept, not shown)", where, step.op, r.Rejected(), found, got, step.want)
+				got, ok := outcomes(r)
+				if r.Rejected() || !ok || !slices.Equal(got, step.want) {
+					t.Errorf("%s: %s: rejected %v, outcomes %v; want %v (error text swept, not shown)", where, step.op, r.Rejected(), got, step.want)
 				}
 			}
 		}

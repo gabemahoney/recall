@@ -46,6 +46,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 )
 
 // Topic operation names are their MCP tool names without recall_.
@@ -118,6 +119,12 @@ func runTopicCall[R TopicResult](ctx context.Context, s *store.Store, stateDir *
 		call.capture(req)
 	}
 	result, err = work(cfg, caller, call)
+	if err == nil {
+		if controlErr := topicwritecontrol.Complete(ctx); controlErr != nil {
+			var zero R
+			result, err = zero, ErrTopicDatabaseUnavailable
+		}
+	}
 	call.finish(ctx, caller, result, err)
 	return result, err
 }

@@ -1,23 +1,18 @@
 package main
 
-// Scope: what the `recall mcp-stdio` bridge does when its upstream dies in
-// the middle of a tools/call (upstream.callTool). A Topic write
-// (mcp.IsTopicWriteTool: recall_topic_add, recall_topic_remove,
-// recall_topic_delete, recall_topic_alias_add and recall_topic_alias_remove)
-// is forwarded exactly once and
-// returns the upstream-unavailable tool error, and the dropped session is
-// redialled for the next call; a read, recall_topic_usage and the Topic search included, is
-// retried once on a fresh session and is served. The no-attached-session
-// and closed-session cases are mcpstdio_test.go's.
+// Bridge retries all Topic writes once with the original arguments and caller.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/gabemahoney/recall/internal/mcp"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"sync"
 	"testing"
@@ -61,25 +56,38 @@ type dyingUpstream struct {
 	srv  *httptest.Server
 	port int
 
-	mu    sync.Mutex
-	kill  map[string]int // tools/calls left to cut, per tool
-	calls map[string]int // tools/call POSTs seen, per tool
-	inits int
+	mu           sync.Mutex
+	kill         map[string]int // tools/calls left to cut, per tool
+	calls        map[string]int // tools/call POSTs seen, per tool
+	inits        int
+	args         map[string][]json.RawMessage
+	principals   []string
+	refuse       map[string]bool
+	cancelOnCall context.CancelFunc
 }
 
 func startDyingUpstream(t *testing.T) *dyingUpstream {
 	t.Helper()
-	d := &dyingUpstream{kill: map[string]int{}, calls: map[string]int{}}
+	d := &dyingUpstream{kill: map[string]int{}, calls: map[string]int{}, args: map[string][]json.RawMessage{}, refuse: map[string]bool{}}
 	server := sdk.NewServer(&sdk.Implementation{Name: "dying-upstream", Version: "1"}, nil)
 	anyArgs := &jsonschema.Schema{Type: "object"}
 	for _, name := range append([]string{fakeResidentTool, retryTopicUsageTool, retryTopicSearchTool()}, retryTopicWriteTools()...) {
-		server.AddTool(&sdk.Tool{Name: name, InputSchema: anyArgs}, func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		server.AddTool(&sdk.Tool{Name: name, InputSchema: anyArgs}, func(_ context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			d.mu.Lock()
+			refused := d.refuse[req.Params.Name]
+			d.mu.Unlock()
+			if refused {
+				return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: generationText(1)}}}, nil
+			}
 			return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: generationText(1)}}}, nil
 		})
 	}
 	sdkHandler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server },
 		&sdk.StreamableHTTPOptions{MaxRequestBodyBytes: -1})
 	d.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		d.principals = append(d.principals, r.Header.Get(mcp.PrincipalHeader))
+		d.mu.Unlock()
 		if r.Method == http.MethodPost && r.Body != nil {
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
@@ -119,12 +127,18 @@ func (d *dyingUpstream) observe(req *jsonrpc.Request) bool {
 		d.inits++
 	case "tools/call":
 		var p struct {
-			Name string `json:"name"`
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return false
 		}
 		d.calls[p.Name]++
+		d.args[p.Name] = append(d.args[p.Name], append(json.RawMessage(nil), p.Arguments...))
+		if d.cancelOnCall != nil {
+			d.cancelOnCall()
+			d.cancelOnCall = nil
+		}
 		if d.kill[p.Name] > 0 {
 			d.kill[p.Name]--
 			return true
@@ -168,7 +182,7 @@ func callOnce(t *testing.T, up *upstream, ctx context.Context, tool string) *sdk
 func attachedUpstream(t *testing.T, d *dyingUpstream) (*upstream, context.Context) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	up := newUpstream(ctx, loopbackMCPEndpoint(d.port), "", io.Discard)
+	up := newUpstream(ctx, loopbackMCPEndpoint(d.port), testkit.RosterBotFresh.Poster, io.Discard)
 	t.Cleanup(func() {
 		cancel()
 		up.stop()
@@ -185,46 +199,92 @@ func attachedUpstream(t *testing.T, d *dyingUpstream) (*upstream, context.Contex
 	}
 }
 
-// TestMCPStdio_TopicWriteNotRetriedAfterUpstreamDies: the upstream cuts the
-// connection in the middle of a Topic write (add, remove, delete, alias add or alias remove). The write
-// reaches it exactly once and the caller gets the unavailable tool error; the
-// dropped session is replaced for the next call.
-func TestMCPStdio_TopicWriteNotRetriedAfterUpstreamDies(t *testing.T) {
-	if got := len(retryTopicWriteTools()); got != 6 {
-		t.Fatalf("test-setup: %d Topic write tools in testkit's table, want 6", got)
-	}
-	for _, tool := range retryTopicWriteTools() {
-		t.Run(tool, func(t *testing.T) {
-			d := startDyingUpstream(t)
-			up, ctx := attachedUpstream(t, d)
-			initsBefore := d.initializes()
-			d.armKill(tool)
-
-			res := callOnce(t, up, ctx, tool)
-			assertUnavailable(t, res, d.port)
-			if got := d.callsOf(tool); got != 1 {
-				t.Fatalf("the upstream received %d %s calls; want exactly 1 (a Topic write is never retried)", got, tool)
-			}
-
-			// The next call redials and is served; it is a second write by the
-			// caller's own choice, not a retry.
-			deadline := time.Now().Add(bridgeWaitDeadline)
-			for {
-				res = callOnce(t, up, ctx, tool)
-				if !res.IsError {
+// One bridge invocation observes one initial failure and one retry, or two
+// failures and the existing unavailable result. No outer call helper retries.
+func TestMCPStdio_TopicWritesRetryExactlyOnce(t *testing.T) {
+	for _, tc := range testkit.TopicRetryCases() {
+		for _, failures := range []int{1, 2} {
+			t.Run(string(tc.Op)+"/"+strconv.Itoa(failures), func(t *testing.T) {
+				d := startDyingUpstream(t)
+				up, ctx := attachedUpstream(t, d)
+				operation, err := testkit.TopicOperationFor(tc.Op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw := testkit.TopicRawArgsOf(tc.Request)
+				before := d.initializes()
+				d.mu.Lock()
+				d.kill[operation.Tool] = failures
+				d.mu.Unlock()
+				res, err := up.callTool(ctx, operation.Tool, raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if failures == 1 {
 					assertServedBy(t, res, 1)
-					break
+				} else {
+					assertUnavailable(t, res, d.port)
 				}
-				assertUnavailable(t, res, d.port)
-				if time.Now().After(deadline) {
-					t.Fatalf("no %s was served within %s of the upstream dying", tool, bridgeWaitDeadline)
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				if d.calls[operation.Tool] != 2 {
+					t.Fatalf("received %d attempts; want 2", d.calls[operation.Tool])
 				}
-				time.Sleep(bridgeWaitPoll)
-			}
-			if got := d.initializes(); got <= initsBefore {
-				t.Errorf("the upstream saw %d initializes, %d before the failure; want a new session after it", got, initsBefore)
-			}
-		})
+				for _, got := range d.args[operation.Tool] {
+					var a, b any
+					if json.Unmarshal(got, &a) != nil || json.Unmarshal(raw, &b) != nil || !reflect.DeepEqual(a, b) {
+						t.Fatalf("retry arguments changed: %s -> %s", raw, got)
+					}
+				}
+				for _, principal := range d.principals {
+					if principal != testkit.RosterBotFresh.Poster {
+						t.Fatalf("caller changed: %q", principal)
+					}
+				}
+				if d.inits <= before {
+					t.Fatal("retry did not reconnect")
+				}
+			})
+		}
+	}
+}
+
+func TestMCPStdio_TopicWritesRefusalAndCancellationNeverRetry(t *testing.T) {
+	for _, tc := range testkit.TopicRetryCases() {
+		for _, cancelled := range []bool{false, true} {
+			t.Run(string(tc.Op)+"/cancel="+strconv.FormatBool(cancelled), func(t *testing.T) {
+				d := startDyingUpstream(t)
+				up, base := attachedUpstream(t, d)
+				ctx, cancel := context.WithCancel(base)
+				defer cancel()
+				op, err := testkit.TopicOperationFor(tc.Op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.mu.Lock()
+				if cancelled {
+					d.cancelOnCall = cancel
+					d.kill[op.Tool] = 1
+				} else {
+					d.refuse[op.Tool] = true
+				}
+				d.mu.Unlock()
+				res, err := up.callTool(ctx, op.Tool, testkit.TopicRawArgsOf(tc.Request))
+				if cancelled {
+					if ctx.Err() == nil || err == nil {
+						t.Fatalf("cancelled call: %+v %v", res, err)
+					}
+					if !errors.Is(ctx.Err(), context.Canceled) {
+						t.Fatal(ctx.Err())
+					}
+				} else if err != nil || res == nil || !res.IsError {
+					t.Fatalf("refused call: %+v %v", res, err)
+				}
+				if got := d.callsOf(op.Tool); got != 1 {
+					t.Fatalf("received %d attempts; want 1", got)
+				}
+			})
+		}
 	}
 }
 

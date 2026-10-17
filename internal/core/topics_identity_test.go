@@ -960,8 +960,8 @@ func (m *addIdentityTI) checkAddExpectationTI(t *testing.T, fx *topicFixtureTI, 
 			t.Errorf("add as %s: %v, want it accepted", e.Name, err)
 			return
 		}
-		if !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
-			t.Errorf("add as %s: outcomes %v, want one %s", e.Name, res.Outcomes, core.TopicOutcomeAdded)
+		if !slices.Equal(res.Outcomes, []string{core.TopicOutcomeStored}) {
+			t.Errorf("add as %s: outcomes %v, want one %s", e.Name, res.Outcomes, core.TopicOutcomeStored)
 		}
 		target := owner
 		if !supplied {
@@ -1513,8 +1513,8 @@ func (m *addIdentityTI) checkRemoveDeleteExpectationTI(t *testing.T, fx *topicFi
 		base := before[target]
 		areq := testkit.CoreTopicAddRequest(decl, key, v1, v2)
 		areq.Owner, areq.OwnerSupplied = owner, supplied
-		if res, err := af.add(ctx, fx, d, areq); err != nil || !res.Created {
-			t.Errorf("seed add as %s: (%+v, %v), want a created Topic", e.Name, res, err)
+		if res, err := af.add(ctx, fx, d, areq); err != nil {
+			t.Errorf("seed add as %s: (%+v, %v), want stored outcomes", e.Name, res, err)
 			return
 		}
 		full := store.TopicUsage{TopicsUsed: base.TopicsUsed + 1, ValuesUsed: base.ValuesUsed + 2,
@@ -1524,13 +1524,13 @@ func (m *addIdentityTI) checkRemoveDeleteExpectationTI(t *testing.T, fx *topicFi
 		rreq := testkit.CoreTopicRemoveRequest(decl, key, v1)
 		rreq.Owner, rreq.OwnerSupplied = owner, supplied
 		res, err := f.remove(ctx, fx, d, rreq)
-		rmWantRemoveTO(t, "remove as "+e.Name, res, err, true, false, core.TopicOutcomeRemoved)
+		rmWantRemoveTO(t, "remove as "+e.Name, res, err, core.TopicOutcomeNotStored)
 		assertTarget("after the remove", target, store.TopicUsage{TopicsUsed: full.TopicsUsed, ValuesUsed: full.ValuesUsed - 1, BytesUsed: full.BytesUsed - int64(len(v1))})
 
 		dreq := testkit.CoreTopicDeleteRequest(decl, key)
 		dreq.Owner, dreq.OwnerSupplied = owner, supplied
-		if dres, err := f.del(ctx, fx, d, dreq); err != nil || dres != (core.TopicDeleteResult{Found: true, ValuesRemoved: 1}) {
-			t.Errorf("delete as %s: (%+v, %v), want found with 1 value", e.Name, dres, err)
+		if dres, err := f.del(ctx, fx, d, dreq); err != nil || dres != (core.TopicDeleteResult{State: core.TopicStateAbsent}) {
+			t.Errorf("delete as %s: (%+v, %v), want state absent", e.Name, dres, err)
 		}
 		assertTarget("after the delete", target, base)
 	}
@@ -1651,16 +1651,15 @@ func (m *addIdentityTI) checkAliasExpectationTI(t *testing.T, fx *topicFixtureTI
 	}
 	wantOutcomes := func(what string, res any, err error, want ...string) {
 		t.Helper()
-		var found bool
 		var got []string
 		switch r := res.(type) {
 		case core.TopicAliasAddResult:
-			found, got = r.Found, r.Outcomes
+			got = r.Outcomes
 		case core.TopicAliasRemoveResult:
-			found, got = r.Found, r.Outcomes
+			got = r.Outcomes
 		}
-		if err != nil || !found || !slices.Equal(got, want) {
-			t.Errorf("%s: (%+v, %v), want found with outcomes %v", what, res, err, want)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: (%+v, %v), want outcomes %v", what, res, err, want)
 		}
 	}
 	cycle := func(owner string, supplied bool) {
@@ -1673,8 +1672,8 @@ func (m *addIdentityTI) checkAliasExpectationTI(t *testing.T, fx *topicFixtureTI
 		base := before[target]
 		areq := testkit.CoreTopicAddRequest(decl, key, v)
 		areq.Owner, areq.OwnerSupplied = owner, supplied
-		if res, err := af.add(ctx, fx, d, areq); err != nil || !res.Created {
-			t.Errorf("seed add as %s: (%+v, %v), want a created Topic", e.Name, res, err)
+		if res, err := af.add(ctx, fx, d, areq); err != nil {
+			t.Errorf("seed add as %s: (%+v, %v), want stored outcomes", e.Name, res, err)
 			return
 		}
 		full := store.TopicUsage{TopicsUsed: base.TopicsUsed + 1, ValuesUsed: base.ValuesUsed + 1,
@@ -1682,21 +1681,21 @@ func (m *addIdentityTI) checkAliasExpectationTI(t *testing.T, fx *topicFixtureTI
 		assertTarget("after the seed add", target, full)
 
 		res, err := aliasCallTI(form, fx, d, "add", decl, owner, supplied, key, a1, a2)
-		wantOutcomes("alias add as "+e.Name, res, err, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
+		wantOutcomes("alias add as "+e.Name, res, err, core.TopicOutcomeSet, core.TopicOutcomeSet)
 		grown := full
 		grown.BytesUsed += int64(len(a1) + len(a2))
 		assertTarget("after the alias add", target, grown)
 
 		res, err = aliasCallTI(form, fx, d, "remove", decl, owner, supplied, a1, key)
-		wantOutcomes("alias remove as "+e.Name, res, err, core.TopicOutcomeRemoved)
+		wantOutcomes("alias remove as "+e.Name, res, err, core.TopicOutcomeNotSet)
 		shrunk := grown
 		shrunk.BytesUsed -= int64(len(key))
 		assertTarget("after the alias remove", target, shrunk)
 
 		dreq := testkit.CoreTopicDeleteRequest(decl, a2)
 		dreq.Owner, dreq.OwnerSupplied = owner, supplied
-		if dres, err := f.del(ctx, fx, d, dreq); err != nil || dres != (core.TopicDeleteResult{Found: true, ValuesRemoved: 1}) {
-			t.Errorf("delete by an alias as %s: (%+v, %v), want found with 1 value", e.Name, dres, err)
+		if dres, err := f.del(ctx, fx, d, dreq); err != nil || dres != (core.TopicDeleteResult{State: core.TopicStateAbsent}) {
+			t.Errorf("delete by an alias as %s: (%+v, %v), want state absent", e.Name, dres, err)
 		}
 		assertTarget("after the delete", target, base)
 	}
@@ -1794,9 +1793,9 @@ func TestTopicsIdentity_AliasSettingsChangeNoOutcome(t *testing.T) {
 				if err != nil || !ok {
 					t.Fatalf("%s/%s alias %s: (%+v, %v)", what, f.name, op, res, err)
 				}
-				want := core.TopicOutcomeAdded
+				want := core.TopicOutcomeSet
 				if op == "remove" {
-					want = core.TopicOutcomeRemoved
+					want = core.TopicOutcomeNotSet
 				}
 				if out := aliasOutcomesTI(res); !slices.Equal(out, []string{want, want}) {
 					t.Errorf("%s/%s alias %s: outcomes %v, want two %s", what, f.name, op, out, want)

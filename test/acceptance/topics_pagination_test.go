@@ -511,8 +511,8 @@ func TestTopicPagination_DeletedAndRemovedWhileChaining(t *testing.T) {
 							t.Fatalf("premise: page 1 %+v; want a found Topic with a cursor", r.Get)
 						}
 						del := e.tg.on(t, ctx, other, topicDeleteReq(testkit.TopicKeyPlaceholder), e.bot)
-						if del.Rejected() || del.Delete == nil || !del.Delete.Found || del.Delete.ValuesRemoved != int64(n) {
-							t.Fatalf("delete: rejected %v (%q), result %+v; want found with %d values removed", del.Rejected(), del.ErrorText, del.Delete, n)
+						if del.Rejected() || del.Delete == nil || del.Delete.State != core.TopicStateAbsent {
+							t.Fatalf("delete: rejected %v (%q), result %+v; want state absent (fixture values %d)", del.Rejected(), del.ErrorText, del.Delete, n)
 						}
 						deleted = true
 						req = testkit.TopicRequest{Op: testkit.TopicOpGet, Cursor: testkit.TopicCursorArg(r.NextCursor())}
@@ -839,8 +839,8 @@ func TestTopicPagination_SearchChainFollowsItsTopic(t *testing.T) {
 				t.Fatalf("premise: page 1 rejected %v (%q), %+v; want a found Topic with a cursor", p1.Rejected(), p1.ErrorText, p1.Search)
 			}
 			del := e.tg.on(t, ctx, order[1], topicDeleteReq(key), e.bot)
-			if del.Rejected() || del.Delete == nil || !del.Delete.Found {
-				t.Fatalf("delete: rejected %v (%q), %+v; want found", del.Rejected(), del.ErrorText, del.Delete)
+			if del.Rejected() || del.Delete == nil || del.Delete.State != core.TopicStateAbsent {
+				t.Fatalf("delete: rejected %v (%q), %+v; want state absent", del.Rejected(), del.ErrorText, del.Delete)
 			}
 			next := testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(p1.NextCursor())}
 			res := e.tg.results(t, ctx, next, e.bot)
@@ -948,10 +948,10 @@ func pgSeedValue(i int) string {
 }
 
 // pgAlias runs an alias add or remove of items on key on surface and requires
-// the Topic found and every outcome the same word.
+// every supplied position to report the expected state word.
 func pgAlias(t *testing.T, ctx context.Context, e *pgEnv, surface string, op testkit.TopicOp, key string, word string, items ...string) {
 	t.Helper()
-	amWant(t, string(op)+" of "+key+" on "+surface, e.tg.on(t, ctx, surface, testkit.TopicAliasReq(op, key, items...), e.bot), true, testkit.TopicOutcomes(word, len(items))...)
+	amWant(t, string(op)+" of "+key+" on "+surface, e.tg.on(t, ctx, surface, testkit.TopicAliasReq(op, key, items...), e.bot), testkit.TopicOutcomes(word, len(items))...)
 }
 
 // pgDisplayKeys returns the display keys of every row of the list pages, in
@@ -972,7 +972,7 @@ func TestTopicPagination_AliasChangesWhileChaining(t *testing.T) {
 	t.Parallel()
 	n := testkit.TopicReadChainSize()
 	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
-	added, removed := core.TopicOutcomeAdded, core.TopicOutcomeRemoved
+	added, removed := core.TopicOutcomeSet, core.TopicOutcomeNotSet
 	for _, order := range pgOrders {
 		t.Run(order[0]+" first", func(t *testing.T) {
 			t.Parallel()
@@ -1086,14 +1086,14 @@ func TestTopicPagination_ListChainWhoseTopicChangesDisplayKey(t *testing.T) {
 			for _, k := range changing {
 				a := topicAddKey(t)
 				promoted[k] = a
-				pgAlias(t, ctx, e, order[0], add, k, core.TopicOutcomeAdded, a)
+				pgAlias(t, ctx, e, order[0], add, k, core.TopicOutcomeSet, a)
 			}
 			pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpList), e.bot, func(page int) {
 				if page != 1 {
 					return
 				}
 				for _, k := range changing {
-					pgAlias(t, ctx, e, other, remove, k, core.TopicOutcomeRemoved, k)
+					pgAlias(t, ctx, e, other, remove, k, core.TopicOutcomeNotSet, k)
 				}
 			})
 			got := pgDisplayKeys(pages)
@@ -1195,8 +1195,7 @@ func TestTopicPagination_ChainsAcrossMerges(t *testing.T) {
 				case 1:
 					r := amMergeOn(t, d, order[1], keys[0].Written, keys[1].Written)
 					requireCanonical(t, "mid-chain deferred merge", r, core.TopicMergeResult{
-						Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(moved), ValuesCollapsed: int64(collapsed), KeysMoved: 1,
-					})
+						Outcome: core.TopicOutcomeMerged})
 				case 2:
 					// This chain has now read before publish and while the
 					// committed move is outstanding. Its next cursor must also

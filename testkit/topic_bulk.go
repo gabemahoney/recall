@@ -212,7 +212,8 @@ func (p *TopicCLIProc) Exited() bool {
 
 // TopicCallOutcome is what a started MCP call returned.
 type TopicCallOutcome struct {
-	Result TopicResult
+	Result            TopicResult
+	StructuredContent any
 	// Err is the call's transport error: the call did not return a result.
 	Err error
 }
@@ -244,7 +245,7 @@ func StartTopicMCPCall(ctx context.Context, session *sdk.ClientSession, req Topi
 			return
 		}
 		res.Output = []byte(text)
-		out <- TopicCallOutcome{Result: res, Err: decodeTopicOutput(&res)}
+		out <- TopicCallOutcome{Result: res, Err: decodeTopicOutput(&res), StructuredContent: callRes.StructuredContent}
 	}()
 	return out
 }

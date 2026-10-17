@@ -35,6 +35,7 @@ import (
 	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/topickey"
+	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 	"github.com/gabemahoney/recall/test/perf/drainrun"
 )
 
@@ -196,6 +197,7 @@ func CheckTopicPerfDisk(tb testing.TB, parent string) error {
 // fixture, then owns exactly one directory with failure/interrupt cleanup.
 func NewTopicPerfDataset(tb testing.TB) *TopicPerfDataset {
 	tb.Helper()
+	tb.Setenv(topicwritecontrol.EnvVar, "")
 	for _, key := range ReleaseEndpointEnvVars {
 		if _, err := requiredEnv(key); err != nil {
 			tb.Fatal(err)
@@ -367,19 +369,24 @@ func (d *TopicPerfDataset) buildPlan(tb testing.TB, ctx context.Context, s *stor
 func (d *TopicPerfDataset) buildTopic(tb testing.TB, ctx context.Context, s *store.Store, dep core.Deployment, h *ReleaseHarness, owner string, topic TopicPerfTopic) {
 	tb.Helper()
 	opts := []core.TopicOption{core.WithTopicDeployment(dep), core.WithTopicQueryLogging(false)}
+	key, parseErr := topickey.Parse("key", topic.Key)
+	if parseErr != nil {
+		tb.Fatal(parseErr)
+	}
+	prior, readErr := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: owner, FoldedKey: key.Folded, AfterPosition: -1, Limit: 1})
+	if readErr != nil || prior.Found {
+		tb.Fatalf("restoration requires an absent key: %+v %v", prior, readErr)
+	}
 	seed := TopicCoreSeed{Key: topic.Key, Values: TopicAddBytes(topic.Values()...)}
 	res, err := core.TopicAdd(ctx, s, topicCoreSeedRequest(h.Secrets.AdminSecret.Reveal(), owner, seed), opts...)
 	checkTopicCoreSeed(tb, seed, res, err)
-	if !res.Created {
-		tb.Fatal("Topic perf restoration must create a fresh Topic")
-	}
 	input := core.NewTopicAliasInput()
 	for _, alias := range topic.Aliases {
 		input.AddItem([]byte(alias))
 	}
 	req := core.TopicAliasAddRequest{TopicRequest: core.TopicRequest{Caller: core.DeclareCaller(h.Secrets.AdminSecret.Reveal()), Owner: owner, OwnerSupplied: true}, Key: topic.Key, KeySupplied: true, Aliases: input}
 	aliases, err := core.TopicAliasAdd(ctx, s, req, opts...)
-	if err != nil || !aliases.Found || !slices.Equal(aliases.Outcomes, TopicAddedOutcomes(TopicPerfAliasesPerTopic)) {
+	if err != nil || !slices.Equal(aliases.Outcomes, TopicSetOutcomes(TopicPerfAliasesPerTopic)) {
 		tb.Fatalf("Topic perf final aliases: %+v %v", aliases, err)
 	}
 	d.seedTopic(tb, ctx, s, owner, topic, false)
@@ -458,10 +465,28 @@ func (d *TopicPerfDataset) RestoreMerged(tb testing.TB, h *ReleaseHarness, owner
 	tb.Helper()
 	o := d.Plan.Owners[ownerIndex]
 	d.WithStoppedStore(tb, h, func(ctx context.Context, s *store.Store, dep core.Deployment) {
+		key, parseErr := topickey.Parse("key", o.Topics[TopicPerfFirstTopic].Key)
+		if parseErr != nil {
+			tb.Fatal(parseErr)
+		}
+		before, readErr := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: o.Owner, FoldedKey: key.Folded, AfterPosition: -1, Limit: 2*TopicPerfValuesPerTopic + 1})
+		if readErr != nil || !before.Found || before.More || len(before.Values) != 2*TopicPerfValuesPerTopic {
+			tb.Fatalf("merged restoration premise: %+v %v", before, readErr)
+		}
+		expected := slices.Concat(o.Topics[TopicPerfFirstTopic].Values(), o.Topics[TopicPerfSecondTopic].Values())
+		for i, v := range before.Values {
+			if string(v.Bytes) != expected[i] {
+				tb.Fatal("merged restoration exact values differ")
+			}
+		}
 		req := CoreTopicDeleteRequest(core.DeclareCaller(o.Owner), o.Topics[TopicPerfFirstTopic].Key)
 		res, err := core.TopicDelete(ctx, s, req, core.WithTopicDeployment(dep), core.WithTopicQueryLogging(false))
-		if err != nil || !res.Found || res.ValuesRemoved != 2*TopicPerfValuesPerTopic {
+		if err != nil || res.State != core.TopicStateAbsent {
 			tb.Fatalf("Topic perf remove merged pair: %+v %v", res, err)
+		}
+		after, readErr := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: o.Owner, FoldedKey: key.Folded, AfterPosition: -1, Limit: 1})
+		if readErr != nil || after.Found {
+			tb.Fatalf("merged restoration delete effect: %+v %v", after, readErr)
 		}
 		for _, topic := range o.Topics[:TopicPerfSecondTopic+1] {
 			d.buildTopic(tb, ctx, s, dep, h, o.Owner, topic)
@@ -709,7 +734,8 @@ func (d *TopicPerfDataset) WriteRequest(ownerIndex int, op TopicOp) TopicRequest
 	return r
 }
 
-// CheckTopicPerfResult prevents fast empty/no-op calls becoming valid samples.
+// CheckTopicPerfResult checks the public result. Mutation samples additionally
+// require CheckTopicPerfMutation over independent reads outside their interval.
 func CheckTopicPerfResult(req TopicRequest, res TopicResult) error {
 	if res.Rejected() {
 		return fmt.Errorf("%s rejected: %s", req.Op, res.ErrorText)
@@ -726,17 +752,17 @@ func CheckTopicPerfResult(req TopicRequest, res TopicResult) error {
 			ok = res.Search.NotYetSearchable != nil && *res.Search.NotYetSearchable == 0
 		}
 	case TopicOpAdd:
-		ok = res.Add != nil && !res.Add.Created && slices.Equal(res.Add.Outcomes, TopicAddedOutcomes(TopicPerfOneValue))
+		ok = res.Add != nil && slices.Equal(res.Add.Outcomes, TopicStoredOutcomes(len(req.Values)+len(req.Input.Items)))
 	case TopicOpRemove:
-		ok = res.Remove != nil && res.Remove.Found && !res.Remove.Deleted && slices.Equal(res.Remove.Outcomes, TopicRemovedOutcomes(TopicPerfOneValue))
+		ok = res.Remove != nil && slices.Equal(res.Remove.Outcomes, TopicNotStoredOutcomes(len(req.Values)+len(req.Input.Items)))
 	case TopicOpAliasAdd:
-		ok = res.AliasAdd != nil && res.AliasAdd.Found && slices.Equal(res.AliasAdd.Outcomes, TopicAddedOutcomes(TopicPerfOneValue))
+		ok = res.AliasAdd != nil && slices.Equal(res.AliasAdd.Outcomes, TopicSetOutcomes(len(req.Aliases)+len(req.AliasInput.Items)))
 	case TopicOpAliasRemove:
-		ok = res.AliasRemove != nil && res.AliasRemove.Found && slices.Equal(res.AliasRemove.Outcomes, TopicRemovedOutcomes(TopicPerfOneValue))
+		ok = res.AliasRemove != nil && slices.Equal(res.AliasRemove.Outcomes, TopicNotSetOutcomes(len(req.Aliases)+len(req.AliasInput.Items)))
 	case TopicOpDelete:
-		ok = res.Delete != nil && res.Delete.Found && res.Delete.ValuesRemoved == TopicPerfValuesPerTopic
+		ok = res.Delete != nil && res.Delete.State == core.TopicStateAbsent
 	case TopicOpMerge:
-		ok = res.Merge != nil && res.Merge.Outcome == core.TopicOutcomeMerged && res.Merge.ValuesMoved == TopicPerfValuesPerTopic && res.Merge.ValuesCollapsed == 0 && res.Merge.KeysMoved == TopicPerfAliasesPerTopic+1
+		ok = res.Merge != nil && res.Merge.Outcome == core.TopicOutcomeMerged
 	}
 	if !ok {
 		return fmt.Errorf("Topic perf %s returned an incorrect workload/page/outcome", req.Op)
@@ -921,6 +947,7 @@ func CheckTopicLockDisk(tb testing.TB, parent string) error {
 // its joined process, failure and interrupt cleanup. No global scratch is used.
 func NewTopicLockDataset(tb testing.TB) *TopicLockDataset {
 	tb.Helper()
+	tb.Setenv(topicwritecontrol.EnvVar, "")
 	if err := CheckTopicLockDisk(tb, os.TempDir()); err != nil {
 		tb.Fatal(err)
 	}
@@ -1540,3 +1567,155 @@ func (d *TopicLockDataset) FinalState(ctx context.Context) (TopicLockFinalState,
 }
 
 func init() { AllTopicFixtureLiterals = append(AllTopicFixtureLiterals, "Example lock round") }
+
+// TopicPerfWriteSnapshot is independent evidence for mutation samples. It is
+// collected before/after the timed RPC; state-only results prove no work.
+type TopicPerfWriteSnapshot struct {
+	Usage store.TopicUsage
+	Pages []store.TopicGetPage
+}
+
+func ReadTopicPerfWriteSnapshot(ctx context.Context, stateDir, owner string, req TopicRequest) (TopicPerfWriteSnapshot, error) {
+	var snap TopicPerfWriteSnapshot
+	var err error
+	snap.Usage, err = store.ReadTopicUsage(ctx, stateDir, owner)
+	if err != nil {
+		return snap, err
+	}
+	keys := []*string{req.Key}
+	if req.Op == TopicOpMerge {
+		keys = []*string{req.IntoKey, req.FromKey}
+	}
+	for _, name := range keys {
+		if name == nil {
+			return snap, fmt.Errorf("mutation lacks key")
+		}
+		key, e := topickey.Parse("key", *name)
+		if e != nil {
+			return snap, e
+		}
+		p, e := store.ReadTopicGetStateDir(ctx, stateDir, store.TopicGetQuery{Owner: owner, FoldedKey: key.Folded, AfterPosition: -1, Limit: 2*TopicPerfValuesPerTopic + 1})
+		if e != nil {
+			return snap, e
+		}
+		if p.More {
+			return snap, fmt.Errorf("mutation snapshot incomplete")
+		}
+		snap.Pages = append(snap.Pages, p)
+	}
+	return snap, nil
+}
+func CheckTopicPerfMutation(req TopicRequest, before, after TopicPerfWriteSnapshot) error {
+	fail := func() error {
+		return fmt.Errorf("Topic perf %s premise/effect mismatch (no-op samples are invalid)", req.Op)
+	}
+	if len(before.Pages) == 0 || len(before.Pages) != len(after.Pages) || reflect.DeepEqual(before, after) {
+		return fail()
+	}
+	b, a := before.Pages[0], after.Pages[0]
+	wantUsage := before.Usage
+	keys := func(p store.TopicGetPage) []string {
+		if !p.Found {
+			return nil
+		}
+		return append([]string{p.DisplayKey}, p.Aliases...)
+	}
+	vals := func(p store.TopicGetPage) []string {
+		var out []string
+		for _, v := range p.Values {
+			out = append(out, string(v.Bytes))
+		}
+		return out
+	}
+	bv, av := vals(b), vals(a)
+	if !b.Found {
+		return fail()
+	}
+	switch req.Op {
+	case TopicOpAdd, TopicOpRemove:
+		if len(req.Values) != 1 || !a.Found || !slices.Equal(keys(b), keys(a)) {
+			return fail()
+		}
+		value := req.Values[0]
+		present := slices.Contains(bv, value)
+		if req.Op == TopicOpAdd {
+			if present {
+				return fail()
+			}
+			wantUsage.ValuesUsed++
+			wantUsage.BytesUsed += int64(len(value))
+			if !slices.Equal(av, append(bv, value)) {
+				return fail()
+			}
+		} else {
+			if !present {
+				return fail()
+			}
+			wantUsage.ValuesUsed--
+			wantUsage.BytesUsed -= int64(len(value))
+			wanted := slices.DeleteFunc(slices.Clone(bv), func(v string) bool { return v == value })
+			if !slices.Equal(av, wanted) {
+				return fail()
+			}
+		}
+	case TopicOpAliasAdd, TopicOpAliasRemove:
+		if len(req.Aliases) != 1 || !a.Found || !slices.Equal(bv, av) {
+			return fail()
+		}
+		alias := req.Aliases[0]
+		if req.Op == TopicOpAliasAdd {
+			if slices.Contains(keys(b), alias) {
+				return fail()
+			}
+			wantUsage.BytesUsed += int64(len(alias))
+			if !slices.Equal(keys(a), append(keys(b), alias)) {
+				return fail()
+			}
+		} else {
+			if !slices.Contains(keys(b), alias) {
+				return fail()
+			}
+			wantUsage.BytesUsed -= int64(len(alias))
+			wanted := slices.DeleteFunc(keys(b), func(k string) bool { return k == alias })
+			if !slices.Equal(keys(a), wanted) {
+				return fail()
+			}
+		}
+	case TopicOpDelete:
+		if len(bv) != TopicPerfValuesPerTopic || a.Found {
+			return fail()
+		}
+		wantUsage.TopicsUsed--
+		wantUsage.ValuesUsed -= int64(len(bv))
+		for _, k := range keys(b) {
+			wantUsage.BytesUsed -= int64(len(k))
+		}
+		for _, v := range bv {
+			wantUsage.BytesUsed -= int64(len(v))
+		}
+	case TopicOpMerge:
+		if len(before.Pages) != 2 {
+			return fail()
+		}
+		source := before.Pages[1]
+		sv := vals(source)
+		if !source.Found || source.DisplayKey == b.DisplayKey || len(bv) != TopicPerfValuesPerTopic || len(sv) != TopicPerfValuesPerTopic {
+			return fail()
+		}
+		for _, v := range sv {
+			if slices.Contains(bv, v) {
+				return fail()
+			}
+		}
+		if !slices.Equal(av, append(bv, sv...)) || !slices.Equal(keys(a), append(keys(b), keys(source)...)) || !reflect.DeepEqual(after.Pages[0], after.Pages[1]) {
+			return fail()
+		}
+		wantUsage.TopicsUsed--
+	default:
+		return fail()
+	}
+	if after.Usage != wantUsage {
+		return fail()
+	}
+	return nil
+}

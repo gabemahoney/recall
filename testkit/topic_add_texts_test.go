@@ -65,15 +65,17 @@ func TestTopicAddTexts_FiguresAreTheSRDs(t *testing.T) {
 // the add result's two keys, in the SRD's order.
 func TestTopicAddTexts_OutcomesAndResultKeys(t *testing.T) {
 	for _, c := range []struct{ name, got, want string }{
-		{"added", core.TopicOutcomeAdded, "added"},
-		{"already present", core.TopicOutcomeAlreadyPresent, "already_present"},
-		{"duplicate in call", core.TopicOutcomeDuplicateInCall, "duplicate_in_call"},
+		{"stored", core.TopicOutcomeStored, "stored"},
+		{"not stored", core.TopicOutcomeNotStored, "not_stored"},
+		{"set", core.TopicOutcomeSet, "set"},
+		{"not set", core.TopicOutcomeNotSet, "not_set"},
+		{"absent", core.TopicStateAbsent, "absent"},
 	} {
 		if c.got != c.want {
 			t.Errorf("outcome %s = %q, want %q", c.name, c.got, c.want)
 		}
 	}
-	if got, want := fmt.Sprint(TopicAddResultKeys), "[created outcomes]"; got != want {
+	if got, want := fmt.Sprint(TopicAddResultKeys), "[outcomes]"; got != want {
 		t.Errorf("add result keys = %s, want %s", got, want)
 	}
 }

@@ -165,9 +165,7 @@ func TopicSizeScenarioOf() TopicSizeScenario {
 // The add table's fixed text (`recall topic add` without --json): the created
 // line, then a header over one row per call position.
 const (
-	TopicAddTableCreatedYes = "created: yes"
-	TopicAddTableCreatedNo  = "created: no"
-	TopicAddTableHeader     = "POSITION OUTCOME"
+	TopicAddTableHeader = "POSITION OUTCOME"
 )
 
 // The figures of the concurrent-add scenarios (PRD CE-4, CE-12): a cap the

@@ -267,7 +267,7 @@ func (d *enforcementDeps) baseDeps() Deps {
 			if d.topicDelete != nil {
 				return d.topicDelete(ctx, req)
 			}
-			return core.TopicDeleteResult{}, nil
+			return core.TopicDeleteResult{State: core.TopicStateAbsent}, nil
 		},
 		TopicGet: func(ctx context.Context, req core.TopicGetRequest) (core.TopicGetResult, error) {
 			d.topicGetCalls++

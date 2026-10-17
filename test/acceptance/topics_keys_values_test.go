@@ -11,7 +11,7 @@ package acceptance
 //
 //   - TestTopicAddKeys_FoldEqualSetsAddressOneTopic (KV-1, CE-9): every
 //     fold-equal set, its members delivered alternately through CLI argv
-//     and MCP JSON, addresses one Topic (`created` true once, then false),
+//     and MCP JSON, addresses one Topic (every position reports stored),
 //     and usage counts the first written form's bytes.
 //   - TestTopicAddKeys_AccentPairIsTwoTopics (KV-2).
 //   - TestTopicAddKeys_RefusedWithTheRulesText (KV-1, KV-2, KV-4): every
@@ -48,7 +48,7 @@ package acceptance
 //     is held before its publish, get, list and usage show none of it.
 //
 // Not covered here: the cap and size cases (topics_caps_test.go), the
-// outcome words and `created` on both surfaces for every kind of call, and
+// state outcomes on both surfaces for every kind of call, and
 // the parse-level CLI cases.
 //
 // Every test starts its own deployment and calls t.Parallel().
@@ -99,11 +99,11 @@ func kvAddOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, sur
 	return *r.Add
 }
 
-// kvWantAdd requires res to be the add result created with outcomes.
-func kvWantAdd(t *testing.T, label string, res core.TopicAddResult, created bool, outcomes []string) {
+// kvWantAdd requires res to hold the expected add state outcomes.
+func kvWantAdd(t *testing.T, label string, res core.TopicAddResult, outcomes []string) {
 	t.Helper()
-	if res.Created != created || strings.Join(res.Outcomes, ",") != strings.Join(outcomes, ",") {
-		t.Errorf("%s: created %v, outcomes %v; want created %v, outcomes %v", label, res.Created, res.Outcomes, created, outcomes)
+	if !slices.Equal(res.Outcomes, outcomes) {
+		t.Errorf("%s: outcomes %v; want %v", label, res.Outcomes, outcomes)
 	}
 }
 
@@ -213,16 +213,16 @@ func TestTopicAddKeys_FoldEqualSetsAddressOneTopic(t *testing.T) {
 				surface := surfaces[i%len(surfaces)]
 				res := kvAddOn(t, ctx, d, surface, topicAddReq(m.Input, value))
 				if i == 0 {
-					kvWantAdd(t, m.Name+" ("+surface+")", res, true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+					kvWantAdd(t, m.Name+" ("+surface+")", res, testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 					continue
 				}
-				kvWantAdd(t, m.Name+" ("+surface+")", res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+				kvWantAdd(t, m.Name+" ("+surface+")", res, testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 			}
 			// Every member also addresses the Topic from the other surface.
 			for i, m := range set.Members {
 				surface := surfaces[(i+1)%len(surfaces)]
 				res := kvAddOn(t, ctx, d, surface, topicAddReq(m.Input, value))
-				kvWantAdd(t, m.Name+" again ("+surface+")", res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+				kvWantAdd(t, m.Name+" again ("+surface+")", res, testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 			}
 			topics++
 			bytes += int64(len(kvFirstWritten(set)) + len(value))
@@ -240,8 +240,8 @@ func TestTopicAddKeys_AccentPairIsTwoTopics(t *testing.T) {
 	for i, key := range []string{testkit.TopicKeyAccentPairAccented, testkit.TopicKeyAccentPairUnaccented} {
 		// The key's first add creates its Topic; the second, from the
 		// other surface, finds it.
-		kvWantAdd(t, "cli", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
-		kvWantAdd(t, "mcp", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, value)), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, 1))
+		kvWantAdd(t, "cli", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, value)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
+		kvWantAdd(t, "mcp", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, value)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 		bytes += int64(len(key) + len(value))
 		n := int64(i + 1)
 		kvWantUsage(t, ctx, d, n, n, bytes)
@@ -306,15 +306,15 @@ func TestTopicAddValues_ValidValuesKeptByteForByte(t *testing.T) {
 		}
 	}
 	res := kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, vals...))
-	kvWantAdd(t, "every valid value over MCP", res, true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(vals)))
+	kvWantAdd(t, "every valid value over MCP", res, testkit.TopicOutcomes(core.TopicOutcomeStored, len(vals)))
 	// The same bytes over the CLI are all present: stored untrimmed and
 	// untouched.
 	res = kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, vals...))
-	kvWantAdd(t, "the same values over the CLI", res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(vals)))
+	kvWantAdd(t, "the same values over the CLI", res, testkit.TopicOutcomes(core.TopicOutcomeStored, len(vals)))
 	kvWantUsage(t, ctx, d, 1, int64(len(vals)), int64(len(key))+valueBytes)
 	// Their trimmed forms are other values.
 	res = kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, trimmed...))
-	kvWantAdd(t, "the trimmed forms", res, false, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(trimmed)))
+	kvWantAdd(t, "the trimmed forms", res, testkit.TopicOutcomes(core.TopicOutcomeStored, len(trimmed)))
 }
 
 // kvBridgeAdd calls recall_topic_add on a bridge session with the exact
@@ -395,13 +395,13 @@ func TestTopicAddRaw_InvalidUTF8MatchesTheCLI(t *testing.T) {
 			if err != nil || httpRes.Rejected() || httpRes.Add == nil {
 				t.Fatalf("http: %+v, err %v; want an add result", httpRes, err)
 			}
-			kvWantAdd(t, "http", *httpRes.Add, true, c.WantOutcomes)
+			kvWantAdd(t, "http", *httpRes.Add, c.WantOutcomes)
 			bridgeRes := kvBridgeAdd(t, ctx, bridge.Session, c.Args)
 			if bridgeRes.Add == nil {
 				t.Fatalf("bridge: %+v; want an add result", bridgeRes)
 			}
-			kvWantAdd(t, "bridge", *bridgeRes.Add, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(c.WantOutcomes)))
-			kvWantAdd(t, "cli", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, req), false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(req.Values)))
+			kvWantAdd(t, "bridge", *bridgeRes.Add, testkit.TopicOutcomes(core.TopicOutcomeStored, len(c.WantOutcomes)))
+			kvWantAdd(t, "cli", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, req), testkit.TopicOutcomes(core.TopicOutcomeStored, len(req.Values)))
 			var bytes int64
 			for _, v := range req.Values {
 				bytes += int64(len(v))
@@ -457,9 +457,9 @@ func TestTopicAddInputForms_IdenticalResults(t *testing.T) {
 	if err := testkit.CheckTopicEquivalence(results); err != nil {
 		t.Error(err)
 	}
-	want := core.TopicAddResult{Created: true, Outcomes: testkit.TopicOutcomes(core.TopicOutcomeAdded, 3)}
+	want := core.TopicAddResult{Outcomes: testkit.TopicOutcomes(core.TopicOutcomeStored, 3)}
 	for label, r := range results {
-		if r.Rejected() || r.Add == nil || r.Add.Created != want.Created || strings.Join(r.Add.Outcomes, ",") != strings.Join(want.Outcomes, ",") {
+		if r.Rejected() || r.Add == nil || strings.Join(r.Add.Outcomes, ",") != strings.Join(want.Outcomes, ",") {
 			t.Errorf("%s: rejected %v (%q), result %+v; want %+v", label, r.Rejected(), r.ErrorText, r.Add, want)
 		}
 	}
@@ -474,32 +474,31 @@ func TestTopicAddInputForms_TableAndJSON(t *testing.T) {
 	d := kvStart(t, nil)
 	keys := testkit.TopicAddKeys(3)
 	vals := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueFirst}
-	wantRows := []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}
+	wantRows := []string{core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored}
 
-	// The table: created, then one row per call position.
+	// The table: a header and one row per supplied position.
 	out, err := testkit.RunCLITopicTable(ctx, d.CLI, topicAddReq(keys[0], vals...), kvBot(d))
 	if err != nil || out.ExitCode != 0 {
 		t.Fatalf("table add: exit %d, err %v, stderr %q", out.ExitCode, err, out.Stderr)
 	}
 	lines := strings.Split(strings.TrimSuffix(out.Stdout, "\n"), "\n")
-	if len(lines) != 2+len(wantRows) || strings.Join(strings.Fields(lines[0]), " ") != testkit.TopicAddTableCreatedYes ||
-		strings.Join(strings.Fields(lines[1]), " ") != testkit.TopicAddTableHeader {
-		t.Fatalf("table:\n%s\nwant the created line, the header and %d rows", out.Stdout, len(wantRows))
+	if len(lines) != 1+len(wantRows) || strings.Join(strings.Fields(lines[0]), " ") != testkit.TopicAddTableHeader {
+		t.Fatalf("table:\n%s\nwant the header and %d rows", out.Stdout, len(wantRows))
 	}
 	for i, want := range wantRows {
-		if got := strings.Join(strings.Fields(lines[2+i]), " "); got != fmt.Sprintf("%d %s", i, want) {
+		if got := strings.Join(strings.Fields(lines[1+i]), " "); got != fmt.Sprintf("%d %s", i, want) {
 			t.Errorf("table row %d: %q; want %q", i, got, fmt.Sprintf("%d %s", i, want))
 		}
 	}
-	// A repeat reads `created: no` and already_present at every position.
+	// A repeat reads stored at every position.
 	out, err = testkit.RunCLITopicTable(ctx, d.CLI, topicAddReq(keys[0], vals[:2]...), kvBot(d))
 	if err != nil || out.ExitCode != 0 {
 		t.Fatalf("table repeat: exit %d, err %v, stderr %q", out.ExitCode, err, out.Stderr)
 	}
 	lines = strings.Split(strings.TrimSuffix(out.Stdout, "\n"), "\n")
-	if len(lines) != 4 || strings.Join(strings.Fields(lines[0]), " ") != testkit.TopicAddTableCreatedNo ||
-		strings.Join(strings.Fields(lines[2]), " ") != "0 "+core.TopicOutcomeAlreadyPresent ||
-		strings.Join(strings.Fields(lines[3]), " ") != "1 "+core.TopicOutcomeAlreadyPresent {
+	if len(lines) != 3 || strings.Join(strings.Fields(lines[0]), " ") != testkit.TopicAddTableHeader ||
+		strings.Join(strings.Fields(lines[1]), " ") != "0 "+core.TopicOutcomeStored ||
+		strings.Join(strings.Fields(lines[2]), " ") != "1 "+core.TopicOutcomeStored {
 		t.Errorf("repeat table:\n%s", out.Stdout)
 	}
 
@@ -536,9 +535,9 @@ func kvSurvivalSurface(d *testkit.MatrixDeployment, i int) string {
 }
 
 // TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths (EA-16,
-// SR-2.4): values added through returned calls survive, observed without a
-// read (re-adding reports already_present at every position and usage is
-// unchanged), a connector cycle that ingests messages, message edit and
+// SR-2.4): exact values, keys and usage are read before any repeated write,
+// then re-adding reports stored at every position without changing state.
+// This checks a connector cycle that ingests messages, message edit and
 // delete propagation, a stopped serve (only one-shot CLI children answer), a
 // serve restart, a serve killed with SIGKILL after an add returned and a
 // completed message model upgrade.
@@ -561,7 +560,7 @@ func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testin
 	var added int64
 	add := func(surface, key string) {
 		t.Helper()
-		kvWantAdd(t, surface+" add of "+key, kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(vals)))
+		kvWantAdd(t, surface+" add of "+key, kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...)), testkit.TopicOutcomes(core.TopicOutcomeStored, len(vals)))
 		added++
 	}
 	// The alias operations are durable too (EA-16): each Topic gets an alias of
@@ -572,7 +571,7 @@ func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testin
 	addAlias := func(surface, key string) {
 		t.Helper()
 		alias := topicAddKey(t)
-		amWant(t, surface+" alias add to "+key, amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, alias), true, core.TopicOutcomeAdded)
+		amWant(t, surface+" alias add to "+key, amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, alias), core.TopicOutcomeSet)
 		aliases[key] = alias
 		aliasBytes += int64(len(alias))
 	}
@@ -581,29 +580,44 @@ func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testin
 	addAlias(testkit.StatusSurfaceCLI, keys[0])
 	addAlias(testkit.StatusSurfaceMCP, keys[1])
 
-	// survives re-adds every added Topic's values and aliases and requires
-	// usage to be exactly what the adds made.
+	// Read all persisted state before repeating any mutation: stored/set
+	// outcomes alone cannot distinguish surviving data from repaired data.
 	survives := func(step string) {
 		t.Helper()
-		for i, key := range keys[:added] {
-			surface := kvSurvivalSurface(d, i)
-			res := kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...))
-			kvWantAdd(t, step+": "+surface, res, false, testkit.TopicOutcomes(core.TopicOutcomeAlreadyPresent, len(vals)))
-			if alias, ok := aliases[key]; ok {
-				amWant(t, step+": alias add on "+surface, amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, alias), true, core.TopicOutcomeAlreadyKey)
-				amWantGet(t, ctx, d, step+": get by the alias", alias, key, []string{alias}, vals)
-			} else {
-				amWantGet(t, ctx, d, step+": get of a Topic with no alias", key, key, nil, vals)
-			}
-		}
 		want := core.TopicUsageResult{
 			TopicsUsed: added, ValuesUsed: added * int64(len(vals)), BytesUsed: added*valueBytes + kvKeyBytes(keys[:added]) + aliasBytes,
 		}
 		caps := testkit.TopicsConfigDefaults()
 		want.TopicsLimit, want.ValuesLimit, want.BytesLimit = caps.MaxTopics, caps.MaxValues, caps.MaxStorageBytes
-		if got := kvUsage(t, ctx, d); got != want {
-			t.Errorf("%s: usage %+v; want %+v", step, got, want)
+		checkState := func(label string) {
+			t.Helper()
+			for _, key := range keys[:added] {
+				var wantAliases []string
+				if alias, ok := aliases[key]; ok {
+					wantAliases = []string{alias}
+				}
+				amWantGet(t, ctx, d, label+": get by the display key", key, key, wantAliases, vals)
+				if len(wantAliases) != 0 {
+					amWantGet(t, ctx, d, label+": get by the alias", wantAliases[0], key, wantAliases, vals)
+				}
+			}
+			if got := kvUsage(t, ctx, d); got != want {
+				t.Errorf("%s: usage %+v; want %+v", label, got, want)
+			}
 		}
+		checkState(step + " before repeated writes")
+		if t.Failed() {
+			t.Fatal("durability state differs before repeated writes")
+		}
+		for i, key := range keys[:added] {
+			surface := kvSurvivalSurface(d, i)
+			res := kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...))
+			kvWantAdd(t, step+": "+surface, res, testkit.TopicOutcomes(core.TopicOutcomeStored, len(vals)))
+			if alias, ok := aliases[key]; ok {
+				amWant(t, step+": alias add on "+surface, amAliasOn(t, ctx, d, surface, testkit.TopicOpAliasAdd, key, alias), core.TopicOutcomeSet)
+			}
+		}
+		checkState(step + " after repeated writes")
 	}
 	survives("after the adds")
 
@@ -618,7 +632,7 @@ func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testin
 	survives("after a serve restart")
 
 	// An alias removed over MCP stays removed through the kill below.
-	amWant(t, "alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasRemove, keys[1], aliases[keys[1]]), true, core.TopicOutcomeRemoved)
+	amWant(t, "alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasRemove, keys[1], aliases[keys[1]]), core.TopicOutcomeNotSet)
 	aliasBytes -= int64(len(aliases[keys[1]]))
 	delete(aliases, keys[1])
 	survives("after an alias remove")
@@ -751,9 +765,9 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	// whether the alias is a word or a message's own text.
 	keys3 := testkit.TopicAddKeys(3)
 	aliasWord, removedWord := topicRuntimeValue(t, ""), topicRuntimeValue(t, "")
-	amWant(t, "alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys3[0], aliasWord, removedWord), true, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
-	amWant(t, "alias add of message text", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, keys3[1], testkit.TopicSeparationTextSecond), true, core.TopicOutcomeAdded)
-	amWant(t, "alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, keys3[0], removedWord), true, core.TopicOutcomeRemoved)
+	amWant(t, "alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys3[0], aliasWord, removedWord), core.TopicOutcomeSet, core.TopicOutcomeSet)
+	amWant(t, "alias add of message text", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, keys3[1], testkit.TopicSeparationTextSecond), core.TopicOutcomeSet)
+	amWant(t, "alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, keys3[0], removedWord), core.TopicOutcomeNotSet)
 	if got := kvUsage(t, ctx, d); got.TopicsUsed != 3 || got.ValuesUsed != 5 {
 		t.Fatalf("usage after the adds: %+v; want 3 Topics and 5 values", got)
 	}
@@ -808,7 +822,7 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 
 	// SP-2: inline merge, an outstanding deferred move and its completion
 	// preserve every message result, ranking, score and cursor byte.
-	requireCanonical(t, "message separation inline merge", amMergeOn(t, d, testkit.StatusSurfaceCLI, keys3[0], keys3[1]), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 2, KeysMoved: 2})
+	requireCanonical(t, "message separation inline merge", amMergeOn(t, d, testkit.StatusSurfaceCLI, keys3[0], keys3[1]), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 	requireSnapshot(t, "message pages after inline merge", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
 	deferred := topicAddKey(t)
 	for _, batch := range testkit.TopicValueBatches(testkit.TopicStoreBulkValues(testkit.TopicMergeDeferredCount)) {
@@ -949,7 +963,7 @@ func TestTopicSearch_AddedValuesAreFoundAtOnce(t *testing.T) {
 	var added []stored
 	for i, s := range steps {
 		v := topicRuntimeValue(t, s.prefix)
-		kvWantAdd(t, fmt.Sprintf("add %d", i+1), kvAddOn(t, ctx, d, s.surface, topicAddReq(s.key, v)), i%2 == 0, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		kvWantAdd(t, fmt.Sprintf("add %d", i+1), kvAddOn(t, ctx, d, s.surface, topicAddReq(s.key, v)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 		added = append(added, stored{s.key, v})
 		// The value just added, and every one added before it, is found now.
 		for _, a := range added {
@@ -980,11 +994,9 @@ func TestTopicReadBack_ValuesByteForByteInCallOrder(t *testing.T) {
 
 	// The first call has a duplicate in it; the second repeats a value the
 	// first stored and adds the rest.
-	kvWantAdd(t, "first call", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, a, b, b, c)), true,
-		[]string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall, core.TopicOutcomeAdded})
+	kvWantAdd(t, "first call", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, a, b, b, c)), []string{core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored})
 	second := append([]string{b}, rest...)
-	kvWantAdd(t, "second call", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, second...)), false,
-		append([]string{core.TopicOutcomeAlreadyPresent}, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(rest))...))
+	kvWantAdd(t, "second call", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, second...)), append([]string{core.TopicOutcomeStored}, testkit.TopicOutcomes(core.TopicOutcomeStored, len(rest))...))
 
 	want := append([]string{a, b, c}, rest...)
 	pages := kvChain(t, ctx, d, kvGetReq(key), bot)
@@ -1084,7 +1096,7 @@ func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
 	requireSnapshot(t, "held reads stable", bulkSnapshot(t, ctx, d, bot, key), held)
 	testkit.ReleaseTopicPause(t, pause)
 	out := testkit.WaitTopicCall(t, call)
-	requireAddResult(t, "permitted staged mutation", out.Result, bulkAddWant(false, core.TopicOutcomeAdded, len(staged)))
+	requireAddResult(t, "permitted staged mutation", out.Result, bulkAddWant(len(staged)))
 	if out.Err != nil {
 		t.Fatal(out.Err)
 	}
@@ -1101,7 +1113,7 @@ func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
 //   - TestTopicRemove_ExactTextFromEveryInputForm (KV-8): a remove matches a
 //     value by its exact text, whether it came from arguments, a
 //     NUL-separated file, standard input or MCP; outcomes are by position; a
-//     repeat is `not_present`; the values a --json get reads back remove
+//     repeat is `not_stored`; the values a --json get reads back remove
 //     exactly.
 //   - TestTopicRemove_TablesReadAsDocumented: the documented tables.
 //   - TestTopicRemove_LastValueDeletesTheTopic (KV-9, KV-3, RS-10).
@@ -1117,11 +1129,11 @@ func kvRemoveOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, 
 	return *r.Remove
 }
 
-// kvWantRemove requires res to be the remove result found, deleted, outcomes.
-func kvWantRemove(t *testing.T, label string, res core.TopicRemoveResult, found, deleted bool, outcomes []string) {
+// kvWantRemove requires res to be the remove result with not_stored outcomes.
+func kvWantRemove(t *testing.T, label string, res core.TopicRemoveResult, outcomes []string) {
 	t.Helper()
-	if res.Found != found || res.Deleted != deleted || !slices.Equal(res.Outcomes, outcomes) {
-		t.Errorf("%s: %+v; want found %v, deleted %v, outcomes %v", label, res, found, deleted, outcomes)
+	if !slices.Equal(res.Outcomes, outcomes) {
+		t.Errorf("%s: outcomes %v; want %v", label, res.Outcomes, outcomes)
 	}
 }
 
@@ -1129,7 +1141,7 @@ func kvWantRemove(t *testing.T, label string, res core.TopicRemoveResult, found,
 func kvDeleteOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surface string, req testkit.TopicRequest) core.TopicDeleteResult {
 	t.Helper()
 	r := d.TopicOn(t, ctx, surface, req, kvBot(d))
-	if r.Rejected() || r.Delete == nil {
+	if r.Rejected() || r.Delete == nil || r.Delete.State != core.TopicStateAbsent {
 		t.Fatalf("%s delete: rejected %v (%q), result %+v; want a delete result", surface, r.Rejected(), r.ErrorText, r.Delete)
 	}
 	return *r.Delete
@@ -1192,9 +1204,9 @@ func TestTopicRemove_ExactTextFromEveryInputForm(t *testing.T) {
 	// Positions: every stored value exactly, then each trimmed form (a
 	// different text), a value never added, and the first value again.
 	call := slices.Concat(stored, nearMisses, []string{absent, stored[0]})
-	wantOutcomes := slices.Concat(testkit.TopicRemovedOutcomes(len(stored)),
-		testkit.TopicNotPresentOutcomes(len(nearMisses)+2))
-	wantAfter := testkit.TopicNotPresentOutcomes(len(call))
+	wantOutcomes := slices.Concat(testkit.TopicNotStoredOutcomes(len(stored)),
+		testkit.TopicNotStoredOutcomes(len(nearMisses)+2))
+	wantAfter := testkit.TopicNotStoredOutcomes(len(call))
 
 	forms := []struct {
 		name string
@@ -1257,7 +1269,7 @@ func TestTopicRemove_ExactTextFromEveryInputForm(t *testing.T) {
 				t.Errorf("%s %s: rejected %v (%q), result %+v", set.label, name, r.Rejected(), r.ErrorText, r.Remove)
 				continue
 			}
-			kvWantRemove(t, set.label+" "+name, *r.Remove, true, false, set.want)
+			kvWantRemove(t, set.label+" "+name, *r.Remove, set.want)
 		}
 	}
 	// Every Topic keeps exactly its keeper: the near-miss texts removed
@@ -1280,7 +1292,7 @@ func TestTopicRemove_ExactTextFromEveryInputForm(t *testing.T) {
 		t.Fatalf("read-back: %d values %q; want %d", len(items), items, 1+len(stored))
 	}
 	res := kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, topicRemoveReq(key, items...))
-	kvWantRemove(t, "read-back remove", res, true, true, testkit.TopicRemovedOutcomes(len(items)))
+	kvWantRemove(t, "read-back remove", res, testkit.TopicNotStoredOutcomes(len(items)))
 	kvWantGone(t, ctx, d, key)
 }
 
@@ -1310,22 +1322,22 @@ func TestTopicRemove_TablesReadAsDocumented(t *testing.T) {
 			t.Errorf("%s:\n%q\nwant\n%q", label, got, want)
 		}
 	}
-	// One of three removed, one absent: found yes, deleted no.
+	// One of three removed, one absent: both positions report not_stored.
 	wantTable("remove", table(topicRemoveReq(key, vals[0], topicRuntimeValue(t, testkit.TopicValuePrefixAbsent))),
-		"found: yes", "deleted: no", "POSITION OUTCOME", "0 "+core.TopicOutcomeRemoved, "1 "+core.TopicOutcomeNotPresent)
-	// The same call again: nothing left to remove, the Topic still found.
+		"POSITION OUTCOME", "0 "+core.TopicOutcomeNotStored, "1 "+core.TopicOutcomeNotStored)
+	// The same call again: not_stored at every supplied position.
 	wantTable("repeat", table(topicRemoveReq(key, vals[0])),
-		"found: yes", "deleted: no", "POSITION OUTCOME", "0 "+core.TopicOutcomeNotPresent)
+		"POSITION OUTCOME", "0 "+core.TopicOutcomeNotStored)
 	// The last two: the Topic is deleted.
 	wantTable("last values", table(topicRemoveReq(key, vals[1], vals[2])),
-		"found: yes", "deleted: yes", "POSITION OUTCOME", "0 "+core.TopicOutcomeRemoved, "1 "+core.TopicOutcomeRemoved)
-	// A Topic that is gone: found no, every position not present.
+		"POSITION OUTCOME", "0 "+core.TopicOutcomeNotStored, "1 "+core.TopicOutcomeNotStored)
+	// A Topic that is gone: not_stored at every supplied position.
 	wantTable("gone", table(topicRemoveReq(key, vals[1])),
-		"found: no", "deleted: no", "POSITION OUTCOME", "0 "+core.TopicOutcomeNotPresent)
+		"POSITION OUTCOME", "0 "+core.TopicOutcomeNotStored)
 
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, vals...))
-	wantTable("delete", table(topicDeleteReq(key)), "found: yes", "values removed: 3")
-	wantTable("delete again", table(topicDeleteReq(key)), "found: no", "values removed: 0")
+	wantTable("delete", table(topicDeleteReq(key)), "state: "+core.TopicStateAbsent)
+	wantTable("delete again", table(topicDeleteReq(key)), "state: "+core.TopicStateAbsent)
 }
 
 func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
@@ -1342,7 +1354,7 @@ func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 
 	// One of two values: the Topic stays, and usage drops by that value.
 	res := kvRemoveOn(t, ctx, d, testkit.StatusSurfaceMCP, topicRemoveReq(set.Members[1].Input, v1))
-	kvWantRemove(t, "first value", res, true, false, testkit.TopicRemovedOutcomes(1))
+	kvWantRemove(t, "first value", res, testkit.TopicNotStoredOutcomes(1))
 	kvRequireItems(t, "get", kvChain(t, ctx, d, kvGetReq(set.Members[2].Input), kvBot(d)), []string{v2})
 	kvWantUsage(t, ctx, d, 2, 2, keyBytes+kvValueBytes(v2, otherValue))
 	kvRequireSearch(t, ctx, d, "the removed value", v1, "")
@@ -1351,7 +1363,7 @@ func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 	// The last value, through yet another member of the set: the Topic is
 	// deleted with it, and at once absent from get and list, under every key.
 	res = kvRemoveOn(t, ctx, d, testkit.StatusSurfaceCLI, topicRemoveReq(set.Members[2].Input, v2))
-	kvWantRemove(t, "last value", res, true, true, testkit.TopicRemovedOutcomes(1))
+	kvWantRemove(t, "last value", res, testkit.TopicNotStoredOutcomes(1))
 	var inputs []string
 	for _, m := range set.Members {
 		inputs = append(inputs, m.Input)
@@ -1365,17 +1377,16 @@ func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 
 	// Its former keys address nothing: a remove and a delete find no Topic.
 	for i, surface := range []string{testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI} {
-		kvWantRemove(t, "remove on a gone key", kvRemoveOn(t, ctx, d, surface, topicRemoveReq(set.Members[i].Input, v1)),
-			false, false, testkit.TopicNotPresentOutcomes(1))
-		if got := kvDeleteOn(t, ctx, d, surface, topicDeleteReq(set.Members[i].Input)); got.Found || got.ValuesRemoved != 0 {
-			t.Errorf("%s delete on a gone key: %+v; want not found, 0 values", surface, got)
+		kvWantRemove(t, "remove on a gone key", kvRemoveOn(t, ctx, d, surface, topicRemoveReq(set.Members[i].Input, v1)), testkit.TopicNotStoredOutcomes(1))
+		if got := kvDeleteOn(t, ctx, d, surface, topicDeleteReq(set.Members[i].Input)); got.State != core.TopicStateAbsent {
+			t.Errorf("%s delete on a gone key: %+v; want state absent", surface, got)
 		}
 	}
 
 	// KV-3: created again under another casing, the Topic is new and that
 	// casing is its display key.
 	re := set.Members[2]
-	kvWantAdd(t, "re-create", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(re.Input, v1)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "re-create", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(re.Input, v1)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 	pages := kvChain(t, ctx, d, kvGetReq(set.Members[0].Input), kvBot(d))
 	if g := pages[0].Get; g == nil || !g.Found || g.DisplayKey != re.Written {
 		t.Errorf("get after re-create: %+v; want the display key %q", g, re.Written)
@@ -1403,18 +1414,18 @@ func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
 	}
 	kvWantUsage(t, ctx, d, 2, 5, int64(len(set.Members[0].Written))+kvValueBytes(vals...)+keepBytes)
 
-	// Missing key: not found, nothing changes.
+	// Missing key: state absent, nothing changes.
 	for _, surface := range []string{testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI} {
-		if got := kvDeleteOn(t, ctx, d, surface, topicDeleteReq(topicAddKey(t))); got.Found || got.ValuesRemoved != 0 {
-			t.Errorf("%s delete of a missing key: %+v; want not found", surface, got)
+		if got := kvDeleteOn(t, ctx, d, surface, topicDeleteReq(topicAddKey(t))); got.State != core.TopicStateAbsent {
+			t.Errorf("%s delete of a missing key: %+v; want state absent", surface, got)
 		}
 	}
 	kvWantUsage(t, ctx, d, 2, 5, int64(len(set.Members[0].Written))+kvValueBytes(vals...)+keepBytes)
 
-	// Delete through another casing: every value reported, usage drops by
-	// the Topic's values and key bytes at once, and the Topic is gone.
-	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceMCP, topicDeleteReq(set.Members[3].Input)); !got.Found || got.ValuesRemoved != int64(len(vals)) {
-		t.Errorf("delete: %+v; want found, %d values removed", got, len(vals))
+	// Delete through another casing: state absent, and usage drops by the
+	// Topic's values and key bytes at once.
+	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceMCP, topicDeleteReq(set.Members[3].Input)); got.State != core.TopicStateAbsent {
+		t.Errorf("delete: %+v; want state absent (fixture values %d)", got, len(vals))
 	}
 	kvWantUsage(t, ctx, d, 1, 1, keepBytes)
 	var inputs []string
@@ -1428,13 +1439,13 @@ func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
 	}
 	kvRequireSearch(t, ctx, d, "the kept Topic after the delete", keepValue, "", kvHits(keep, keepValue)...)
 
-	// A second delete, from the other surface, finds nothing.
-	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(set.Members[0].Input)); got.Found || got.ValuesRemoved != 0 {
-		t.Errorf("second delete: %+v; want not found", got)
+	// A second delete, from the other surface, confirms state absent.
+	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(set.Members[0].Input)); got.State != core.TopicStateAbsent {
+		t.Errorf("second delete: %+v; want state absent", got)
 	}
 	// The other Topic is untouched and, deleted, leaves the owner at zero.
 	kvRequireItems(t, "kept Topic", kvChain(t, ctx, d, kvGetReq(keep), kvBot(d)), []string{keepValue})
-	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(keep)); !got.Found || got.ValuesRemoved != 1 {
+	if got := kvDeleteOn(t, ctx, d, testkit.StatusSurfaceCLI, topicDeleteReq(keep)); got.State != core.TopicStateAbsent {
 		t.Errorf("delete of the kept Topic: %+v", got)
 	}
 	kvWantUsage(t, ctx, d, 0, 0, 0)
@@ -1449,8 +1460,8 @@ func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
 //     MCP array's result for both operations, and the keys the Topic then
 //     holds are exactly those of the call, in call order.
 //   - TestTopicAliasInputForms_TableAndJSON (SD-3): the tables read as
-//     documented, found false has a header and no rows, and --json equals the
-//     MCP text.
+//     documented, a missing Topic reports not_set at each supplied position,
+//     and --json equals the MCP text.
 //   - TestTopicAliasKeys_TrimmedWrittenForm (KV-2, KV-4): an alias with
 //     non-ASCII White_Space around it is stored and shown trimmed, and found by
 //     the trimmed and the untrimmed text.
@@ -1515,12 +1526,12 @@ func TestTopicAliasInputForms_IdenticalResults(t *testing.T) {
 	var topics []topic
 	for range forms {
 		k := topicAddKey(t)
-		kvWantAdd(t, "create "+k, kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, first)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+		kvWantAdd(t, "create "+k, kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, first)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 		topics = append(topics, topic{k, kvAliasItems(t, count)})
 	}
 	// The MCP array's Topic is the one to compare the forms with.
 	mcpTopic := topic{topicAddKey(t), kvAliasItems(t, count)}
-	kvWantAdd(t, "create "+mcpTopic.key, kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(mcpTopic.key, first)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "create "+mcpTopic.key, kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(mcpTopic.key, first)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 
 	var keyBytes, aliasBytes int64
 	for _, tp := range append(slices.Clone(topics), mcpTopic) {
@@ -1542,7 +1553,7 @@ func TestTopicAliasInputForms_IdenticalResults(t *testing.T) {
 	for _, step := range []struct {
 		op   testkit.TopicOp
 		word string
-	}{{add, core.TopicOutcomeAdded}, {remove, core.TopicOutcomeRemoved}} {
+	}{{add, core.TopicOutcomeSet}, {remove, core.TopicOutcomeNotSet}} {
 		results := map[string]testkit.TopicResult{}
 		for i, f := range forms {
 			r, err := testkit.RunCLITopic(ctx, d.CLI, kvAliasFormReq(step.op, topics[i].key, topics[i].items, f.mode, f.alone), kvBot(d))
@@ -1560,7 +1571,7 @@ func TestTopicAliasInputForms_IdenticalResults(t *testing.T) {
 			t.Errorf("%s: %v", step.op, err)
 		}
 		for label, r := range results {
-			amWant(t, string(step.op)+" "+label, r, true, testkit.TopicOutcomes(step.word, count)...)
+			amWant(t, string(step.op)+" "+label, r, testkit.TopicOutcomes(step.word, count)...)
 		}
 		if step.op == add {
 			// Every Topic holds its key and the aliases, in call order, found by
@@ -1589,25 +1600,25 @@ func TestTopicAliasInputForms_TableAndJSON(t *testing.T) {
 	row := func(i int, word string) string { return fmt.Sprintf("%d %s", i, word) }
 
 	amWantTable(t, ctx, d, "alias add", testkit.TopicAliasReq(add, keys[0], a, strings.ToUpper(a), b, b),
-		testkit.TopicAliasTableFoundYes, header,
-		row(0, core.TopicOutcomeAdded), row(1, core.TopicOutcomeDuplicateInCall), row(2, core.TopicOutcomeAdded), row(3, core.TopicOutcomeDuplicateInCall))
+		header,
+		row(0, core.TopicOutcomeSet), row(1, core.TopicOutcomeSet), row(2, core.TopicOutcomeSet), row(3, core.TopicOutcomeSet))
 	amWantTable(t, ctx, d, "the repeat in other casing", testkit.TopicAliasReq(add, strings.ToUpper(keys[0]), strings.ToUpper(a)),
-		testkit.TopicAliasTableFoundYes, header, row(0, core.TopicOutcomeAlreadyKey))
+		header, row(0, core.TopicOutcomeSet))
 	amWantTable(t, ctx, d, "alias remove", testkit.TopicAliasReq(remove, keys[0], a, absent),
-		testkit.TopicAliasTableFoundYes, header, row(0, core.TopicOutcomeRemoved), row(1, core.TopicOutcomeNotAKey))
-	// found no: the header and no row, and nothing is written.
+		header, row(0, core.TopicOutcomeNotSet), row(1, core.TopicOutcomeNotSet))
+	// Missing Topic: the header and one not_set row for the supplied alias.
 	for _, op := range []testkit.TopicOp{add, remove} {
 		lines := amWantTable(t, ctx, d, string(op)+" of a key that names no Topic", testkit.TopicAliasReq(op, missing, a),
-			testkit.TopicAliasTableFoundNo, header)
+			header, row(0, core.TopicOutcomeNotSet))
 		if len(lines) != 2 {
-			t.Errorf("%s found no: %d table lines %q; want the found line and the header only", op, len(lines), lines)
+			t.Errorf("%s missing Topic: %d table lines %q; want the header and one not_set row", op, len(lines), lines)
 		}
 	}
 	// Standard input and the file give the same table.
 	amWantTable(t, ctx, d, "alias add from standard input", capAliasInputReq(add, keys[1], testkit.TopicInputStdin, []string{topicAddKey(t), topicAddKey(t)}),
-		testkit.TopicAliasTableFoundYes, header, row(0, core.TopicOutcomeAdded), row(1, core.TopicOutcomeAdded))
+		header, row(0, core.TopicOutcomeSet), row(1, core.TopicOutcomeSet))
 	amWantTable(t, ctx, d, "alias add from a file", capAliasInputReq(add, keys[2], testkit.TopicInputFile, []string{topicAddKey(t), topicAddKey(t)}),
-		testkit.TopicAliasTableFoundYes, header, row(0, core.TopicOutcomeAdded), row(1, core.TopicOutcomeAdded))
+		header, row(0, core.TopicOutcomeSet), row(1, core.TopicOutcomeSet))
 
 	// --json: stdout minus its newline is the MCP text, for each operation, on
 	// two Topics with aliases of their own (an alias is one Topic's alone).
@@ -1615,8 +1626,8 @@ func TestTopicAliasInputForms_TableAndJSON(t *testing.T) {
 		cliTopic, mcpTopic := keys[1], keys[2]
 		cliItems, mcpItems := kvAliasItems(t, 2), kvAliasItems(t, 2)
 		if op == remove {
-			amWant(t, "set up the alias remove", d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, cliTopic, cliItems...), kvBot(d)), true, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
-			amWant(t, "set up the alias remove", d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, mcpTopic, mcpItems...), kvBot(d)), true, core.TopicOutcomeAdded, core.TopicOutcomeAdded)
+			amWant(t, "set up the alias remove", d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, cliTopic, cliItems...), kvBot(d)), core.TopicOutcomeSet, core.TopicOutcomeSet)
+			amWant(t, "set up the alias remove", d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, mcpTopic, mcpItems...), kvBot(d)), core.TopicOutcomeSet, core.TopicOutcomeSet)
 		}
 		cli, err := testkit.RunCLITopic(ctx, d.CLI, testkit.TopicAliasReq(op, cliTopic, cliItems...), kvBot(d))
 		if err != nil {
@@ -1653,23 +1664,23 @@ func TestTopicAliasKeys_TrimmedWrittenForm(t *testing.T) {
 	d := kvStart(t, nil)
 	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
 	key, value := topicAddKey(t), testkit.TopicAddValueFirst
-	kvWantAdd(t, "create", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, value)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, 1))
+	kvWantAdd(t, "create", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, value)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 	trimmed := testkit.TopicAliasWombat
 
 	// Added with the White_Space around it on one surface, it is stored without.
-	amWant(t, "padded alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, add, key, testkit.TopicAliasPadded), true, core.TopicOutcomeAdded)
+	amWant(t, "padded alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, add, key, testkit.TopicAliasPadded), core.TopicOutcomeSet)
 	amWantGet(t, ctx, d, "the written form is the trimmed text", trimmed, key, []string{trimmed}, []string{value})
 	amWantGet(t, ctx, d, "found by the padded text", testkit.TopicAliasPadded, key, []string{trimmed}, []string{value})
 	kvWantUsage(t, ctx, d, 1, 1, int64(len(key)+len(trimmed)+len(value)))
-	// The trimmed text is the same key: adding it is already_key.
-	amWant(t, "trimmed alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, key, trimmed), true, core.TopicOutcomeAlreadyKey)
+	// The trimmed text is the same key: adding it is set.
+	amWant(t, "trimmed alias add", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, key, trimmed), core.TopicOutcomeSet)
 	// Removed by the padded text on the other surface.
-	amWant(t, "padded alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, remove, key, testkit.TopicAliasPadded), true, core.TopicOutcomeRemoved)
+	amWant(t, "padded alias remove", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, remove, key, testkit.TopicAliasPadded), core.TopicOutcomeNotSet)
 	amWantGet(t, ctx, d, "after the remove", key, key, nil, []string{value})
 	// And the other way round: added on the CLI, removed by the trimmed text
 	// over MCP.
-	amWant(t, "padded alias add on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, key, testkit.TopicAliasPadded), true, core.TopicOutcomeAdded)
-	amWant(t, "trimmed alias remove over MCP", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, remove, key, trimmed), true, core.TopicOutcomeRemoved)
+	amWant(t, "padded alias add on the CLI", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, key, testkit.TopicAliasPadded), core.TopicOutcomeSet)
+	amWant(t, "trimmed alias remove over MCP", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, remove, key, trimmed), core.TopicOutcomeNotSet)
 	kvWantUsage(t, ctx, d, 1, 1, int64(len(key)+len(value)))
 }
 

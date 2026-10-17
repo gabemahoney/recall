@@ -162,3 +162,54 @@ Delete and merge are exempt, and alias changes can re-embed more than 500
 existing values. For sizes and validation details, run `recall topic add --help`,
 `recall topic remove --help`, `recall topic alias-add --help`, or
 `recall topic alias-remove --help` for the operation you need.
+
+## Authorized Topic writes and retries
+
+When a task separately authorizes Topic writes, declare your caller on each
+CLI call or use your configured MCP identity. Successful results describe the
+state at that attempt's atomic completion:
+
+| CLI / MCP write | Successful result |
+|---|---|
+| `topic add` / `recall_topic_add` | Only `outcomes`, one `stored` per supplied value. |
+| `topic remove` / `recall_topic_remove` | Only `outcomes`, one `not_stored` per supplied value, including missing Topics. |
+| `topic delete` / `recall_topic_delete` | Only `state: absent`, including an already-missing Topic. |
+| `topic alias-add` / `recall_topic_alias_add` | Only `outcomes`, one `set` per supplied alias; a missing addressing Topic gives one `not_set` per input, meaning the addition was not achieved. |
+| `topic alias-remove` / `recall_topic_alias_remove` | Only `outcomes`, one `not_set` per supplied alias, including a missing addressing Topic. |
+| `topic merge` / `recall_topic_merge` | Only `outcome: merged` if both keys currently identify the same live Topic; otherwise `outcome: not_found` and `missing: into_key`, `from_key` or `both`. |
+
+List entries preserve supplied order and duplicates. CLI text has only
+`POSITION`/`OUTCOME` rows for list writes, `state: absent` for delete, and
+`outcome` plus applicable `missing` for merge. Use `--json` for the exact
+objects; MCP text and structured content carry the same objects. There is no
+creation/deletion flag, change count, duplicate-history outcome, request ID or
+receipt to recover a lost result.
+
+With unchanged relevant state, repeat the same request to obtain the same
+result without extra values, key changes, usage charges or embedding work.
+Every attempt checks authorization and resolves keys in the current owner's
+state. An intervening write can require reassertion under normal caps and
+conflicts; a deleted or reassigned key addresses its current Topic. Add can
+recreate a missing Topic; the other writes never create one. Last-value removal
+still deletes its Topic. Removing the addressing alias leaves any surviving
+Topic and keys belonging to another Topic untouched; last-key refusal remains.
+A merge repeat confirms the current live survivor through inline retirement or
+deferred cleanup; it cannot report success for missing or reassigned keys from
+old merge information.
+
+The stdio bridge reconnects and retries all six writes once after a connection
+failure, with unchanged arguments and caller declaration. It does not retry
+ordinary tool refusals or caller cancellation. If both attempts fail at the
+connection level, neither a rollback nor a noncommit is established; inspect
+current state with authorized `topic get`, `list` or `usage` calls as needed,
+then repeat the intended request under the current-key rules. Direct CLI and
+HTTP MCP callers can repeat unchanged arguments too. Request end still cancels
+unfinished MCP writes; abandoned staged work publishes nothing and follows the
+owner lease's release or recovery rules.
+
+For full installed help, run `~/.local/bin/recall topic <operation> --help`
+with `add`, `remove`, `delete`, `alias-add`, `alias-remove` or `merge`.
+Keep both input bounds from the section above: 500 values of 1 KiB fit the
+text bound, while only 256 default-maximum 4 KiB values fit. Filling a
+25,000-value allowance needs at least 50 calls, or 98 at 4 KiB, subject to
+storage and other caps. Each explicit chunk is independently atomic.

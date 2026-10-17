@@ -209,7 +209,7 @@ func (d *invariantDeps) deps() Deps {
 			if d.topicDelete != nil {
 				return d.topicDelete(ctx, req)
 			}
-			return core.TopicDeleteResult{}, nil
+			return core.TopicDeleteResult{State: core.TopicStateAbsent}, nil
 		},
 		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
 			return core.TopicGetResult{}, nil
@@ -756,7 +756,7 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 		rec: func() *invariantDeps {
 			return &invariantDeps{
 				topicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
-					return core.TopicDeleteResult{}, execErr
+					return core.TopicDeleteResult{State: core.TopicStateAbsent}, execErr
 				},
 			}
 		},

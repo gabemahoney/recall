@@ -1039,34 +1039,46 @@ follow the rules below. The `topics.yaml` fixture family and the Topic
 store query plans are covered by the bullets above; this section does not
 repeat them.
 
-- **Both surfaces go through `RunTopic` and `CheckTopicEquivalence`.**
-  `testkit/topicrunner.go` holds the runners. `TopicOperations` and
-  `TopicParamSpellings` are the one place a Topic command, tool or
-  parameter is spelled per surface; build every argv from them
-  (`TopicCommand`, `TopicGroupCommand`, `TopicFlag`, `TopicCLIArgs`).
-  `TopicRequest` is the surface-neutral request (a pointer field keeps an
-  absent parameter apart from an explicit empty one). `TopicOperations` has a
-  row for each of `remove` and `delete` (`TopicOpRemove` and `TopicOpDelete`,
-  with remove's `values` and delete's key alone), and `TopicResult` decodes a
-  success into `Remove` or `Delete`. The alias rows are `TopicOpAliasAdd` and
-  `TopicOpAliasRemove`: `TopicRequest.Aliases` holds the arguments and
-  `AliasInput` the file or standard-input items (`--aliases-file`), using the
-  same `TopicInput` modes as values. Success decodes into `TopicResult.AliasAdd`
-  or `AliasRemove`. Merge's row is `TopicOpMerge`: `IntoKey` and `FromKey`
-  keep each positional's presence, `TopicParamSpellings` spells `into_key`
-  and `from_key`, `TopicMergeReq` supplies both keys, and success decodes into
-  `TopicResult.Merge`. `RunCLITopic` runs
-  the real binary with `--json`, `RunMCPTopic` calls the tool over serve's
-  Streamable HTTP, and `RunTopic` runs one request on both. A refusal is a
-  `TopicResult`, not a Go error. `CheckTopicEquivalence` compares the
-  results: the CLI's stdout minus its newline equals the MCP text, the
-  CLI's stderr after `recall: ` equals the MCP error text, and the one
-  extra thing allowed is a secrets reader's fixed admin-secret line, first
-  on stderr. A tier-1 MCP schema error compares by outcome only, because
-  its text is surface-specific by design. The launchers refuse a child
-  environment that could reach a live sidecar (`CheckSidecarEnv`) and
-  declare callers only as a `SurfaceCaller`, so a secret never reaches
-  argv.
+- **Both surfaces go through the shared Topic runners.** Use `RunTopic` and
+  `CheckTopicEquivalence` with `TopicRequest` and `SurfaceCaller`; build every
+  argv/tool spelling from the shared operation/parameter tables. Reuse
+  `RunCLITopicTable` for exact text and `RunMCPTopicRaw` for explicit wire
+  spellings. The [testkit package documentation](../../testkit/doc.go)
+  owns the runner, request-field, decoded-result and fixture API inventory.
+  Assert exact write key sets, one ordered state outcome per supplied item
+  (duplicates included), CLI text/JSON and MCP text/structured equality on
+  HTTP and stdio. Use the shared key sets and state-only outcome builders;
+  never infer a historical effect from a successful state result. The
+  [public contract](../reference/surfaces.md#topic-write-results-and-retries)
+  is the result oracle.
+- **Retries use the shared six-write cases and observed commit phases.**
+  Reuse the cases and owned controls documented in
+  [testkit](../../testkit/doc.go), parameterizing the operation, failure phase,
+  failed-attempt count and intervening change. Every initial case must change
+  live state. Extend the bridge's `dyingUpstream`/`callOnce` coverage in
+  `cmd/recall/mcpstdio_retry_test.go`; real process cases reuse
+  `spawnBridgeDeclaring`, `startRecordingProxy` and `StartServe` in acceptance.
+  Observe a selected `visible_commit` boundary before killing serve: before
+  commit must leave the original state; after commit must show the expected
+  durable state before the reply. Transport loss alone proves neither phase,
+  and `state_confirmation` cannot prove a mutation commit. Require two
+  upstream attempts with unchanged actual arguments and caller declaration;
+  two failures return unavailable with no third attempt. Ordinary tool
+  refusals and caller cancellation get one attempt. Keep request-end
+  cancellation tests for all six writes, with reads outside the cancellation
+  set. These controls are disabled in timing/lock measurements.
+- **Current-state results need independent state checks.** Cover unchanged
+  repeats without extra values, key changes, usage charges or embedding work;
+  current-key deletion/recreation/reassignment and intervening reassertion;
+  owner/admin isolation, alias conflicts and last-key refusals; per-input
+  missing-target `not_set`, last-value deletion and repeated removal of the
+  addressing alias. Verify exact durable data, key order and usage before a
+  repeat can repair a broken first commit. Preserve independent usage/effect
+  checks for queued waiters and compare concurrent results plus final state
+  with valid complete serial orders. Merge confirmation covers a retained
+  deferred relationship, immediate inline source retirement and deferred
+  cleanup, with missing/reassigned keys resolved in current state. Reuse
+  held cleanup, bounded waits and `CheckTopicConsistency`.
 - **Preserve MCP argument bytes before transport.** `RunMCPTopic` and
   `StartTopicMCPCall` use the shared encoder in `testkit/topic_raw_args.go`
   to preserve string and array bytes, parameter types and absent versus
@@ -1649,7 +1661,13 @@ repeat them.
   restore each deleted Topic while serve is stopped, restart with the same
   hold, and require positive awaiting-purge alongside the full live workload.
   Timed merges use disjoint value sets; restore every delete/merge sample
-  outside its RPC window. Reuse one initialized `MCPCallerSession` per owner:
+  outside its RPC window. Every one of the six mutation sample types must have
+  independently checked exact before/after key, value and usage snapshots,
+  collected outside the timed RPC. Reject already-satisfied/no-op samples;
+  state-only success cannot establish that the measured mutation happened.
+  Use the snapshot and mutation helpers documented in
+  [testkit](../../testkit/doc.go), whose unit coverage includes no-op rejection
+  for all six writes. Reuse one initialized `MCPCallerSession` per owner:
   `CallTopicTimed` returns `TopicCallTiming` for the exact tool call, excluding
   dialing, initialization, argument construction and result validation.
   Attribute actual foreground transaction spans within that window after

@@ -61,8 +61,8 @@ var topicWriteToolNames = map[string]bool{
 }
 
 // IsTopicWriteTool reports whether name is a Topic write tool: one whose
-// call is cancelled when its POST ends, and which the `recall mcp-stdio`
-// bridge never retries after serve dies mid-call.
+// call is cancelled when its POST ends. The stdio bridge can reconnect and
+// retry a connection failure once; caller cancellation is never retried.
 func IsTopicWriteTool(name string) bool { return topicWriteToolNames[name] }
 
 // requestEnds maps a live POST's token to its request context. An entry

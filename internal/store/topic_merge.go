@@ -78,7 +78,7 @@ type TopicMergeFacts struct{ LargestValue, KeySize int64 }
 // refuses a staged merge before it writes any collapse mark.
 type TopicMergeCheck func(TopicMergeFacts) bool
 
-// TopicMergeResult is a merge's result. Outcome is merged, same_topic or
+// TopicMergeResult is a merge's result. Outcome is merged or
 // not_found; Missing is into_key, from_key or both only for not_found.
 type TopicMergeResult struct {
 	Outcome, Missing                        string
@@ -185,7 +185,7 @@ func resolveTopicMerge(ctx context.Context, q rowQueryer, req TopicMergeRequest)
 	case r.fromID == 0:
 		r.outcome, r.missing = "not_found", "from_key"
 	case r.intoID == r.fromID:
-		r.outcome = "same_topic"
+		r.outcome = "merged"
 	}
 	return r, nil
 }

@@ -86,6 +86,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -681,6 +682,8 @@ type upstreamRequest struct {
 	Method    string
 	Session   string
 	Principal []string
+	Tool      string
+	Arguments json.RawMessage
 }
 
 // mcpSessionHeader carries a Streamable HTTP session's ID on every request
@@ -693,9 +696,10 @@ const mcpSessionHeader = "Mcp-Session-Id"
 // at once, so the standalone event stream flows); with no target it
 // answers every request with 502.
 type recordingProxy struct {
-	srv  *httptest.Server
-	mu   sync.Mutex
-	seen []upstreamRequest
+	srv            *httptest.Server
+	mu             sync.Mutex
+	seen           []upstreamRequest
+	failureRelease <-chan struct{}
 }
 
 // startRecordingProxy starts a recording proxy on 127.0.0.1 forwarding
@@ -715,12 +719,44 @@ func startRecordingProxy(t *testing.T, target string) *recordingProxy {
 		}
 		rp := httputil.NewSingleHostReverseProxy(u)
 		rp.FlushInterval = -1
+		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
+			p.mu.Lock()
+			release := p.failureRelease
+			p.mu.Unlock()
+			if release != nil {
+				<-release
+			}
+			if h, ok := w.(http.Hijacker); ok {
+				conn, _, err := h.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		}
 		forward = rp
 	}
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		values := r.Header.Values(mcp.PrincipalHeader)
+		var call struct {
+			Method string `json:"method"`
+			Params struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"params"`
+		}
+		if r.Method == http.MethodPost && r.Body != nil {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "read request", http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			_ = json.Unmarshal(body, &call)
+		}
 		p.mu.Lock()
-		p.seen = append(p.seen, upstreamRequest{Method: r.Method, Session: r.Header.Get(mcpSessionHeader), Principal: slices.Clone(values)})
+		p.seen = append(p.seen, upstreamRequest{Method: r.Method, Session: r.Header.Get(mcpSessionHeader), Principal: slices.Clone(values), Tool: call.Params.Name, Arguments: call.Params.Arguments})
 		p.mu.Unlock()
 		forward.ServeHTTP(w, r)
 	}))
@@ -961,6 +997,7 @@ func startRedirectingUpstream(t *testing.T, target string) *redirectingUpstream 
 		}
 		rp := httputil.NewSingleHostReverseProxy(tu)
 		rp.FlushInterval = -1
+
 		forward = rp
 	}
 	front := &recordingProxy{}

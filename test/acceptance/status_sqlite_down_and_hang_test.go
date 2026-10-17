@@ -305,7 +305,7 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 		},
 		TopicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
 			t.Errorf("Deps.TopicDelete invoked from a status-only test")
-			return core.TopicDeleteResult{}, errStatusOnlyStubInvoked
+			return core.TopicDeleteResult{State: core.TopicStateAbsent}, errStatusOnlyStubInvoked
 		},
 		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
 			t.Errorf("Deps.TopicGet invoked from a status-only test")

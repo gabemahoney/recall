@@ -481,7 +481,10 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   per call; alias add/remove accept up to 500 supplied aliases, counting
   duplicates. Keep raw text within 1 MiB too, and split larger lists into
   explicit, independently atomic calls. Delete and merge can affect larger
-  Topics. A bot sees
+  Topics. Every Topic write reports its completion state; an unchanged repeat
+  gives the same result when relevant state is unchanged. The stdio bridge
+  retries each write once after connection loss with the same arguments and
+  caller declaration. A bot sees
   only its own Topics. Except for `owners`, admin must
   name one bot with `--owner` (MCP `owner`). Every caller that is neither an
   accepted bot nor admin, and every call in open mode, gets

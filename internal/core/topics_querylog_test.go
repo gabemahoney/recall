@@ -238,7 +238,7 @@ func TestTopicsQueryLog_SwallowedFailures(t *testing.T) {
 							}
 						}
 						healthy, herr := logRunTQ(context.Background(), e, sd, r, caller)
-						// Successful fresh add changes created/outcomes; use its idempotent result as the twin.
+						// A repeated fresh add confirms the same state; use that result as the twin.
 						if op.Op == testkit.TopicOpAdd && herr == nil {
 							healthy, herr = logRunTQ(context.Background(), e, sd, r, caller)
 						}

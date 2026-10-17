@@ -141,7 +141,7 @@ func TestTopicMerge_RenderingAndNoHandlerRows(t *testing.T) {
 	for _, failure := range []error{nil, core.ErrTopicDatabaseUnavailable, core.ErrTopicCallerIdentityRequired, core.ErrTopicOwnerRequired, core.ErrTopicIntoKeyRequired, core.ErrTopicFromKeyRequired, core.TopicMergeBoundError(9000), errors.New("private store failure"), errors.Join(errors.New("private"), core.ErrTopicFromKeyRequired)} {
 		t.Run("result", func(t *testing.T) {
 			session, rec := newEnforcementSessionRecording(t)
-			want := core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 2, ValuesCollapsed: 1, KeysMoved: 1}
+			want := core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}
 			rec.topicMerge = func(context.Context, core.TopicMergeRequest) (core.TopicMergeResult, error) { return want, failure }
 			got := callToolRawArgs(t, session, topicMergeToolName, json.RawMessage(`{}`))
 			if len(rec.rejections) != 0 {

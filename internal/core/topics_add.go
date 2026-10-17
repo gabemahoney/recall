@@ -16,13 +16,9 @@ package core
 //
 // # Outcomes
 //
-// Values are distinct by exact bytes. Every call position gets one outcome
-// (TopicOutcomeAdded, TopicOutcomeAlreadyPresent,
-// TopicOutcomeDuplicateInCall): a value already live in the Topic reports
-// already_present at every position it appears; a value new to the Topic
-// is stored once and reports added at its first position and
-// duplicate_in_call at every later one. `created` is true exactly when this
-// call created the Topic.
+// Values are distinct by exact bytes. Every supplied position reports stored,
+// including duplicates and values already live in the Topic. Results describe
+// the atomic completion state, without identifying which attempt stored it.
 //
 // # All or nothing
 //
@@ -94,19 +90,11 @@ import (
 
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/topickey"
+	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 )
 
-// The add outcomes, one per call position (SR-5.2).
-const (
-	// TopicOutcomeAdded: the value was new to the Topic and this position
-	// is its first in the call; it is stored.
-	TopicOutcomeAdded = "added"
-	// TopicOutcomeAlreadyPresent: the value was already live in the Topic.
-	TopicOutcomeAlreadyPresent = "already_present"
-	// TopicOutcomeDuplicateInCall: the value was new to the Topic and
-	// repeated an earlier position of the call.
-	TopicOutcomeDuplicateInCall = "duplicate_in_call"
-)
+// TopicOutcomeStored confirms that an exact value is live in the Topic.
+const TopicOutcomeStored = "stored"
 
 // TopicAddRequest is the add operation's request (SR-5.1). A parameter is
 // supplied whenever it is present, the empty string included. Its common
@@ -126,14 +114,8 @@ type TopicAddRequest struct {
 	Values *TopicValueInput
 }
 
-// TopicAddResult is the add result (SR-5.2): exactly the two keys
-// `created` and `outcomes`, in that order, with no position, request id,
-// timestamp or internal ID.
+// TopicAddResult confirms the state at each supplied position, in order.
 type TopicAddResult struct {
-	// Created is true exactly when this call created the Topic.
-	Created bool `json:"created"`
-
-	// Outcomes holds one outcome per call position, in call order.
 	Outcomes []string `json:"outcomes"`
 }
 
@@ -144,6 +126,7 @@ func (TopicAddResult) isTopicResult() {}
 // under its key in the acting owner's Topics, or returns the one TopicError
 // of the earliest tier that applies, changing no Topic data. It never embeds.
 func TopicAdd(ctx context.Context, s *store.Store, req TopicAddRequest, opts ...TopicOption) (TopicAddResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "add")
 	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAddResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -157,6 +140,7 @@ func TopicAdd(ctx context.Context, s *store.Store, req TopicAddRequest, opts ...
 // form the one-shot CLI calls. The store is opened for writing only after
 // tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicAddStateDir(ctx context.Context, stateDir string, req TopicAddRequest, opts ...TopicOption) (TopicAddResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "add")
 	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAddResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -212,7 +196,7 @@ func topicAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending Pend
 	add := newTopicAddValues(items)
 
 	var refusal error
-	res, err := s.AddTopicValues(ctx, store.TopicAddRequest{
+	_, err = s.AddTopicValues(ctx, store.TopicAddRequest{
 		Owner:  target.Owner(),
 		Key:    store.TopicAddKey{Written: key.Written, Folded: key.Folded},
 		Values: add.distinct,
@@ -232,7 +216,7 @@ func topicAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending Pend
 		// store's error is dropped (SR-13.2).
 		return TopicAddResult{}, ErrTopicDatabaseUnavailable
 	}
-	return TopicAddResult{Created: res.Created, Outcomes: add.outcomes(res.Present)}, nil
+	return TopicAddResult{Outcomes: topicStateOutcomes(add.count, TopicOutcomeStored)}, nil
 }
 
 // topicAddValues is a call's items reduced to its distinct values, by exact
@@ -242,39 +226,29 @@ type topicAddValues struct {
 	// distinct[d]'s first occurrence.
 	distinct [][]byte
 	firstPos []int64
-	// of maps a call position to its distinct index.
-	of []int
+	// count retains supplied positions, including duplicates.
+	count int
 }
 
 func newTopicAddValues(items [][]byte) topicAddValues {
-	a := topicAddValues{of: make([]int, len(items))}
-	seen := make(map[string]int, len(items))
+	a := topicAddValues{count: len(items)}
+	seen := make(map[string]struct{}, len(items))
 	for pos, it := range items {
-		d, ok := seen[string(it)]
+		_, ok := seen[string(it)]
 		if !ok {
-			d = len(a.distinct)
-			seen[string(it)] = d
+			seen[string(it)] = struct{}{}
 			a.distinct = append(a.distinct, it)
 			a.firstPos = append(a.firstPos, int64(pos))
 		}
-		a.of[pos] = d
 	}
 	return a
 }
 
-// outcomes builds the per-position outcomes from which distinct values were
-// already live in the Topic.
-func (a topicAddValues) outcomes(present []bool) []string {
-	out := make([]string, len(a.of))
-	for pos, d := range a.of {
-		switch {
-		case present[d]:
-			out[pos] = TopicOutcomeAlreadyPresent
-		case a.firstPos[d] == int64(pos):
-			out[pos] = TopicOutcomeAdded
-		default:
-			out[pos] = TopicOutcomeDuplicateInCall
-		}
+// topicStateOutcomes preserves every supplied position, including duplicates.
+func topicStateOutcomes(count int, state string) []string {
+	out := make([]string, count)
+	for i := range out {
+		out[i] = state
 	}
 	return out
 }

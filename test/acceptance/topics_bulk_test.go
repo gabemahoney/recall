@@ -65,10 +65,9 @@ func startHeldDeployment(t *testing.T, period time.Duration) (*testkit.MatrixDep
 	return d, pause
 }
 
-// bulkAddWant is the add result of a call that created the Topic (or not)
-// with n values, each with outcome.
-func bulkAddWant(created bool, outcome string, n int) core.TopicAddResult {
-	return core.TopicAddResult{Created: created, Outcomes: testkit.TopicOutcomes(outcome, n)}
+// bulkAddWant reports stored at all n supplied positions.
+func bulkAddWant(n int) core.TopicAddResult {
+	return core.TopicAddResult{Outcomes: testkit.TopicStoredOutcomes(n)}
 }
 
 // requireAddResult fails t unless r is a success whose canonical form is
@@ -179,7 +178,7 @@ func TestTopicsBulk_ReadBoundStagedAddOnBothSurfaces(t *testing.T) {
 				req := topicAddReq(key, testkit.TopicItemStrings(vals)...)
 
 				first := d.TopicOn(t, ctx, surface, req, bot)
-				requireAddResult(t, "the staged add", first, bulkAddWant(false, core.TopicOutcomeAdded, len(vals)))
+				requireAddResult(t, "the staged add", first, bulkAddWant(len(vals)))
 				mu.Lock()
 				results[surface] = first
 				mu.Unlock()
@@ -191,7 +190,7 @@ func TestTopicsBulk_ReadBoundStagedAddOnBothSurfaces(t *testing.T) {
 				requireUsage(t, ctx, d, bot, "usage after the add", want)
 
 				repeat := d.TopicOn(t, ctx, surface, req, bot)
-				requireAddResult(t, "the repeat", repeat, bulkAddWant(false, core.TopicOutcomeAlreadyPresent, len(vals)))
+				requireAddResult(t, "the repeat", repeat, bulkAddWant(len(vals)))
 				requireUsage(t, ctx, d, bot, "usage after the repeat", want)
 			})
 		}
@@ -262,7 +261,7 @@ func TestTopicsBulk_KilledCLIStageLeavesItsLeaseToExpire(t *testing.T) {
 		if out.err != nil {
 			t.Fatalf("the next add on %s: %v", name, out.err)
 		}
-		requireAddResult(t, "the next add", out.res, bulkAddWant(true, core.TopicOutcomeAdded, len(viaMCP.Values)))
+		requireAddResult(t, "the next add", out.res, bulkAddWant(len(viaMCP.Values)))
 		// The lease was last renewed no earlier than a renewal interval
 		// before the kill, so it cannot expire sooner than this after it.
 		if floor := period / 2; out.elapsed < floor {
@@ -271,19 +270,19 @@ func TestTopicsBulk_KilledCLIStageLeavesItsLeaseToExpire(t *testing.T) {
 	}
 	requireUsage(t, ctx, d, bot, "usage after the next adds", testkit.TopicBulkUsage(caps, baseline, viaMCP, viaCLI))
 
-	// The held values were never stored: adding them reports added, then
-	// already_present.
-	readd := topicAddReq(keys[0], testkit.TopicItemStrings(held)...)
+	// The held values were never stored. Adding them and repeating the call
+	// both report stored at every position.
+	readd := req
 	mcp, err := testkit.RunMCPTopic(ctx, d.Serve, readd, bot)
 	if err != nil {
 		t.Fatalf("re-adding the held values: %v", err)
 	}
-	requireAddResult(t, "re-adding the held values", mcp, bulkAddWant(false, core.TopicOutcomeAdded, len(held)))
+	requireAddResult(t, "re-adding the held values", mcp, bulkAddWant(len(held)))
 	cli, err := testkit.RunCLITopic(ctx, d.CLI, readd, bot)
 	if err != nil {
 		t.Fatalf("repeating the held values: %v", err)
 	}
-	requireAddResult(t, "repeating the held values", cli, bulkAddWant(false, core.TopicOutcomeAlreadyPresent, len(held)))
+	requireAddResult(t, "repeating the held values", cli, bulkAddWant(len(held)))
 	requireUsage(t, ctx, d, bot, "usage after the re-add", testkit.TopicBulkUsage(caps,
 		testkit.TopicBulkAdd{Key: keys[0], Values: slices.Concat(seed, held)}, viaMCP, viaCLI))
 	requireBulkRecord(t, d, 2*testkit.TopicBulkBatches(len(held)))
@@ -420,12 +419,12 @@ func TestTopicsBulk_McpDisconnectAbandonsStageAtOnce(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the owner's next add over MCP: %v", err)
 			}
-			requireAddResult(t, "the next add", mcp, bulkAddWant(true, core.TopicOutcomeAdded, len(next.Values)))
+			requireAddResult(t, "the next add", mcp, bulkAddWant(len(next.Values)))
 			cli, err := testkit.RunCLITopic(nextCtx, d.CLI, topicAddReq(nextCLI.Key, testkit.TopicItemStrings(nextCLI.Values)...), bot)
 			if err != nil {
 				t.Fatalf("the owner's next add from the CLI: %v", err)
 			}
-			requireAddResult(t, "the next add", cli, bulkAddWant(true, core.TopicOutcomeAdded, len(nextCLI.Values)))
+			requireAddResult(t, "the next add", cli, bulkAddWant(len(nextCLI.Values)))
 			requireUsage(t, ctx, d, bot, "usage after the next adds", testkit.TopicBulkUsage(caps, baseline, next, nextCLI))
 		})
 	}
@@ -482,7 +481,7 @@ func TestTopicsBulk_MessageSearchAnswersDuringHeldStage(t *testing.T) {
 	if out.Err != nil || out.Result.Rejected() {
 		t.Fatalf("the held add after release: err %v, rejected %v (%q)", out.Err, out.Result.Rejected(), out.Result.ErrorText)
 	}
-	requireAddResult(t, "the held add", out.Result, bulkAddWant(false, core.TopicOutcomeAdded, len(vals)))
+	requireAddResult(t, "the held add", out.Result, bulkAddWant(len(vals)))
 }
 
 func TestTopicsBulk_CrashAfterPublishKeepsEveryValue(t *testing.T) {
@@ -500,7 +499,7 @@ func TestTopicsBulk_CrashAfterPublishKeepsEveryValue(t *testing.T) {
 	if out.Err != nil {
 		t.Fatalf("the held add after release: %v", out.Err)
 	}
-	requireAddResult(t, "the held add", out.Result, bulkAddWant(false, core.TopicOutcomeAdded, len(vals)))
+	requireAddResult(t, "the held add", out.Result, bulkAddWant(len(vals)))
 
 	// Kill serve (SIGKILL) after the add returned, and start it again.
 	if err := d.Serve.Cmd.Process.Kill(); err != nil {
@@ -516,7 +515,7 @@ func TestTopicsBulk_CrashAfterPublishKeepsEveryValue(t *testing.T) {
 		t.Error(err)
 	}
 	for _, r := range res {
-		requireAddResult(t, "re-adding after the crash", r, bulkAddWant(false, core.TopicOutcomeAlreadyPresent, len(vals)))
+		requireAddResult(t, "re-adding after the crash", r, bulkAddWant(len(vals)))
 	}
 	requireBulkRecord(t, d, testkit.TopicBulkBatches(len(vals)))
 }
@@ -640,7 +639,7 @@ func requireKeyFree(t *testing.T, ctx context.Context, d *testkit.MatrixDeployme
 	t.Helper()
 	add := testkit.TopicBulkAdd{Key: key, Values: testkit.TopicBulkValues(testkit.TopicStoreAtThreshold/100, 1)}
 	res := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(add.Key, testkit.TopicItemStrings(add.Values)...), bot)
-	requireAddResult(t, "the add of the freed key", res, bulkAddWant(true, core.TopicOutcomeAdded, len(add.Values)))
+	requireAddResult(t, "the add of the freed key", res, bulkAddWant(len(add.Values)))
 	requireUsage(t, ctx, d, bot, "usage after the add of the freed key", testkit.TopicBulkUsage(testkit.TopicsConfigDefaults(), add))
 }
 
@@ -744,7 +743,7 @@ func TestTopicsBulk_KilledServeMidCleanupIsFinishedByTheNextServe(t *testing.T) 
 	bot := d.Caller(testkit.RosterBotFresh)
 	txLog := testkit.TopicTxLogPath(d.Env)
 	res := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicDeleteReq(key), bot)
-	requireCanonical(t, "large delete", res, core.TopicDeleteResult{Found: true, ValuesRemoved: int64(len(vals))})
+	requireCanonical(t, "large delete", res, core.TopicDeleteResult{State: core.TopicStateAbsent})
 	want := testkit.TopicBulkUsage(testkit.TopicsConfigDefaults())
 	requireUsage(t, ctx, d, bot, "usage before cleanup", want)
 
@@ -933,10 +932,9 @@ func requireCanonical(t *testing.T, what string, r testkit.TopicResult, want cor
 	}
 }
 
-// bulkRemovedOf is the result of a remove that found its Topic and left it
-// live: n values removed.
+// bulkRemovedOf reports not_stored at all n supplied positions.
 func bulkRemovedOf(n int) core.TopicRemoveResult {
-	return core.TopicRemoveResult{Found: true, Outcomes: testkit.TopicOutcomes(core.TopicOutcomeRemoved, n)}
+	return core.TopicRemoveResult{Outcomes: testkit.TopicOutcomes(core.TopicOutcomeNotStored, n)}
 }
 
 // bulkSnapshot compares all items, with the largest pages and no chain budget:
@@ -1061,7 +1059,7 @@ func TestTopicsBulk_RemoveMatchesSingleTransactionOnBothSurfaces(t *testing.T) {
 			bot := d.Caller(testkit.RosterBotFresh)
 
 			want := bulkRemovedOf(m)
-			want.Outcomes = append(want.Outcomes, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent)
+			want.Outcomes = append(want.Outcomes, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored)
 			viaCLI := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, bulkRemoveReq(keys[0], items), bot)
 			viaMCP := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, bulkRemoveReq(keys[1], items), bot)
 			if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: viaCLI, testkit.StatusSurfaceMCP: viaMCP}); err != nil {
@@ -1208,7 +1206,7 @@ func TestTopicsBulk_KilledCLIStagedRemoveLeavesEveryValueLive(t *testing.T) {
 	})
 	testkit.CheckTopicConsistency(t, d.StateDir)
 	requireSnapshot(t, "reads after the sweep", bulkSnapshot(t, ctx, d, bot, key), before)
-	res := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, topicRemoveReq(key, allItems[0], allItems[1]), bot)
+	res := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, req, bot)
 	requireCanonical(t, "the next remove", res, bulkRemovedOf(2))
 	bulkRead(t, ctx, d, bot, "after the next remove", testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: vals[2:]}), testkit.TopicListItem(key, nil, int64(len(vals)-2)))
 	bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
@@ -1253,7 +1251,7 @@ func (k bulkDeferredKind) request(key string, vals [][]byte) testkit.TopicReques
 // want is the result of the kind's write.
 func (k bulkDeferredKind) want() core.TopicResult {
 	if k.del {
-		return core.TopicDeleteResult{Found: true, ValuesRemoved: int64(k.stored)}
+		return core.TopicDeleteResult{State: core.TopicStateAbsent}
 	}
 	return bulkRemovedOf(k.removed)
 }
@@ -1428,10 +1426,9 @@ func bulkAliasUsage(key string, values []string, aliases []string) core.TopicUsa
 	return u
 }
 
-// bulkAliasAddedOf is the result of an alias add that found its Topic and added
-// n aliases.
+// bulkAliasAddedOf reports set at all n supplied positions.
 func bulkAliasAddedOf(n int) core.TopicAliasAddResult {
-	return core.TopicAliasAddResult{Found: true, Outcomes: testkit.TopicOutcomes(core.TopicOutcomeAdded, n)}
+	return core.TopicAliasAddResult{Outcomes: testkit.TopicOutcomes(core.TopicOutcomeSet, n)}
 }
 
 // bulkWantAliases requires a get of key on both surfaces, as the default bot,
@@ -1548,7 +1545,7 @@ func TestTopicsBulk_ReadBoundStagedAliasAddOnBothSurfaces(t *testing.T) {
 				amWantHits(t, ctx, d, bot, "the word after the alias add", items[len(items)-1], kvHits(key, value)...)
 
 				repeat := d.TopicOn(t, ctx, surface, req, bot)
-				requireCanonical(t, "the repeat", repeat, core.TopicAliasAddResult{Found: true, Outcomes: testkit.TopicOutcomes(core.TopicOutcomeAlreadyKey, len(items))})
+				requireCanonical(t, "the repeat", repeat, core.TopicAliasAddResult{Outcomes: testkit.TopicOutcomes(core.TopicOutcomeSet, len(items))})
 				requireUsage(t, ctx, d, bot, "usage after the repeat", want)
 			})
 		}
@@ -1611,8 +1608,8 @@ func TestTopicsBulk_HeldStagedAliasAddIsInvisibleAndHoldsTheOwnersWrites(t *test
 	if out.Err != nil {
 		t.Fatalf("the waiting add over MCP: %v", out.Err)
 	}
-	requireAddResult(t, "the waiting add over MCP", out.Result, bulkAddWant(false, core.TopicOutcomeAdded, 1))
-	requireAddResult(t, "the waiting add from the CLI", cliProc.Result(t, cliReq), bulkAddWant(false, core.TopicOutcomeAdded, 1))
+	requireAddResult(t, "the waiting add over MCP", out.Result, bulkAddWant(1))
+	requireAddResult(t, "the waiting add from the CLI", cliProc.Result(t, cliReq), bulkAddWant(1))
 
 	values := []string{value, viaAlias, viaWord}
 	bulkWantAliases(t, ctx, d, "after the release", key, items, values)
@@ -1659,14 +1656,14 @@ func TestTopicsBulk_KilledCLIStagedAliasAddLeavesNoAliasAndItsLeaseToExpire(t *t
 	if out.Err != nil {
 		t.Fatalf("the next add over MCP: %v", out.Err)
 	}
-	requireAddResult(t, "the next add over MCP", out.Result, bulkAddWant(true, core.TopicOutcomeAdded, 1))
-	requireAddResult(t, "the next add from the CLI", cliProc.Result(t, cliReq), bulkAddWant(true, core.TopicOutcomeAdded, 1))
+	requireAddResult(t, "the next add over MCP", out.Result, bulkAddWant(1))
+	requireAddResult(t, "the next add from the CLI", cliProc.Result(t, cliReq), bulkAddWant(1))
 	if testkit.TopicStagedWrite(t, d.StateDir) {
 		t.Error("the waiting writes returned while the killed alias stage was still staging")
 	}
 
 	// The held aliases were never stored: the word adds afresh.
-	amWant(t, "the word after the expiry", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, keys[0], word), true, core.TopicOutcomeAdded)
+	amWant(t, "the word after the expiry", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasAdd, keys[0], word), core.TopicOutcomeSet)
 	bulkWantAliases(t, ctx, d, "after the word", keys[0], []string{word}, []string{value})
 	amWantHits(t, ctx, d, bot, "the word after its add", word, kvHits(keys[0], value)...)
 	bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
@@ -1692,7 +1689,7 @@ func TestTopicsBulk_BoundedAliasRemovesWaitForNoOtherOwnersLease(t *testing.T) {
 		bot testkit.SurfaceCaller
 		key string
 	}{{botA, keys[0]}, {botB, keys[1]}} {
-		if r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(c.key, value), c.bot); r.Rejected() || r.Add == nil || !r.Add.Created {
+		if r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(c.key, value), c.bot); r.Rejected() || r.Add == nil {
 			t.Fatalf("create %q: %+v (%q)", c.key, r.Add, r.ErrorText)
 		}
 	}
@@ -1719,13 +1716,13 @@ func TestTopicsBulk_BoundedAliasRemovesWaitForNoOtherOwnersLease(t *testing.T) {
 	batches := testkit.TopicValueBatches(testkit.TopicAddBytes(owned...))
 	for i, batch := range batches {
 		items := testkit.TopicItemStrings(batch)
-		want := testkit.TopicRemovedOutcomes(len(items))
+		want := testkit.TopicNotSetOutcomes(len(items))
 		if i == len(batches)-1 {
 			items = append(slices.Clone(items), absent)
-			want = append(want, core.TopicOutcomeNotAKey)
+			want = append(want, core.TopicOutcomeNotSet)
 		}
 		got := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, capAliasInputReq(testkit.TopicOpAliasRemove, keys[1], testkit.TopicInputFile, items), botB)
-		requireCanonical(t, "bounded B remove", got, core.TopicAliasRemoveResult{Found: true, Outcomes: want})
+		requireCanonical(t, "bounded B remove", got, core.TopicAliasRemoveResult{Outcomes: want})
 	}
 
 	after := bulkTxCounts(t, path)
@@ -1785,7 +1782,7 @@ func TestTopicsBulk_MergeRoutesAndDeferredReads(t *testing.T) {
 						keys := testkit.TopicStoreKeys
 						got := amMergeOn(t, d, surface, keys[0].Written, keys[1].Written)
 						results[surface] = got
-						requireCanonical(t, "merge route", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(moved), ValuesCollapsed: int64(collapsed), KeysMoved: 1})
+						requireCanonical(t, "merge route", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 						kvRequireItems(t, "whole merged get chain", kvChain(t, ctx, d, bulkMergeGet(keys[1].Written), kvBot(d)), testkit.TopicItemStrings(want))
 						heldStatus := bulkMergeStatus(t, d, wantStatus)
 						held := bulkSnapshot(t, bulkCtx(t), d, kvBot(d), keys[0].Written, keys[1].Written)
@@ -1869,9 +1866,9 @@ func TestTopicsBulk_HeldMergeVisibilityWaitingAndKilledCLI(t *testing.T) {
 					} else {
 						r = testkit.WaitTopicCall(t, call).Result
 					}
-					requireCanonical(t, "held merge published", r, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 1, ValuesCollapsed: testkit.TopicMergeOverLimit, KeysMoved: 1})
+					requireCanonical(t, "held merge published", r, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 				}
-				requireCanonical(t, "waiting writer", follow.Result(t, followReq), core.TopicAddResult{Outcomes: []string{core.TopicOutcomeAdded}})
+				requireCanonical(t, "waiting writer", follow.Result(t, followReq), core.TopicAddResult{Outcomes: []string{core.TopicOutcomeStored}})
 				testkit.ReleaseTopicCleanupHold(t, hold)
 				testkit.WaitTopicCleanupDone(t, d.StateDir)
 				if !kill {
@@ -1884,6 +1881,13 @@ func TestTopicsBulk_HeldMergeVisibilityWaitingAndKilledCLI(t *testing.T) {
 					// neither its key move nor any of its value/collapse marks.
 					kvRequireItems(t, "killed merge target plus waiting add", kvChain(t, bulkCtx(t), d, bulkMergeGet(keys[0].Written), bot), append(testkit.TopicItemStrings(into), testkit.TopicAddValueSecond))
 					kvRequireItems(t, "killed merge source unchanged", kvChain(t, bulkCtx(t), d, bulkMergeGet(keys[1].Written), bot), testkit.TopicItemStrings(from))
+					testkit.ReleaseTopicPause(t, pause)
+					repeated := d.TopicOn(t, bulkCtx(t), testkit.StatusSurfaceMCP, req, bot)
+					requireCanonical(t, "retry the abandoned merge", repeated, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
+					expected := slices.Concat(testkit.TopicItemStrings(into), []string{testkit.TopicAddValueSecond}, testkit.TopicItemStrings(want[len(into):]))
+					kvRequireItems(t, "recovered merge exact values", kvChain(t, bulkCtx(t), d, bulkMergeGet(keys[0].Written), bot), expected)
+					testkit.WaitTopicCleanupDone(t, d.StateDir)
+
 				}
 				testkit.CheckTopicConsistency(t, d.StateDir)
 			})
@@ -1898,13 +1902,13 @@ func TestTopicsBulk_CLIOnlyMergeCompletesPreviousMove(t *testing.T) {
 	d.Stop(t)
 	keys := testkit.TopicStoreKeys
 	first := amMergeOn(t, d, testkit.StatusSurfaceCLI, keys[0].Written, keys[1].Written)
-	requireCanonical(t, "CLI merge without serve", first, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: testkit.TopicMergeDeferredCount, KeysMoved: 1})
+	requireCanonical(t, "CLI merge without serve", first, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 	if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
 		t.Fatal("one-shot CLI unexpectedly drained its deferred move")
 	}
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[2].Written, testkit.TopicAddValueSecond))
 	second := amMergeOn(t, d, testkit.StatusSurfaceCLI, keys[2].Written, keys[1].Written)
-	requireCanonical(t, "later merge via former source", second, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: int64(len(want)), KeysMoved: 2})
+	requireCanonical(t, "later merge via former source", second, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 	d.Start(t)
 	testkit.WaitTopicCleanupDone(t, d.StateDir)
 	testkit.CheckTopicConsistency(t, d.StateDir)
@@ -1975,7 +1979,7 @@ func TestTopicsBulk_SemanticResultsAndPurgeCountsWhileHeld(t *testing.T) {
 				if remove {
 					requireCanonical(t, "remove deferred values", r, bulkRemovedOf(n))
 				} else {
-					requireCanonical(t, "delete deferred Topic", r, core.TopicDeleteResult{Found: true, ValuesRemoved: int64(n)})
+					requireCanonical(t, "delete deferred Topic", r, core.TopicDeleteResult{State: core.TopicStateAbsent})
 				}
 				if count := testkit.TopicAwaitingPurge(t, d.StateDir, testkit.RosterBotFresh.Poster).Count; count != int64((i+1)*n) {
 					t.Fatalf("awaiting count=%d, want %d including every removed value", count, (i+1)*n)
@@ -2047,7 +2051,7 @@ func TestTopicsBulk_MergeCollapsePurgeCountWithVectors(t *testing.T) {
 			testkit.WaitTopicEmbedded(t, d.StateDir)
 			keys := testkit.TopicStoreKeys
 			r := amMergeOn(t, d, surface, keys[0].Written, keys[1].Written)
-			requireCanonical(t, "collapse", r, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: int64(n), KeysMoved: 1})
+			requireCanonical(t, "collapse", r, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 			if count := testkit.TopicAwaitingPurge(t, d.StateDir, testkit.RosterBotFresh.Poster).Count; count != int64(n) {
 				t.Fatalf("collapse count=%d, want %d", count, n)
 			}

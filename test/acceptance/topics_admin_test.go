@@ -111,13 +111,13 @@ func TestTopicAdmin_AddActsOnTheTargetOnly(t *testing.T) {
 			}
 
 			// Bot B holds the same key as bot A is about to get.
-			requireAddOutcome(t, ctx, tg, surface, topicAddReq(keys[0], first), botB, true, testkit.TopicAddedOutcomes(1))
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(keys[0], first), botB, testkit.TopicStoredOutcomes(1))
 			bFigures := topicUsageAfter(low.Caps, []string{keys[0], first})
 			tg.usage(t, ctx, topicUsageReq(), botB, bFigures)
 
 			// Admin creates the Topic in bot A's set, and it counts as bot A's.
 			created := tg.on(t, ctx, surface, asA(keys[0], first, second), admin)
-			requireCreated(t, map[string]testkit.TopicResult{surface: created}, []string{first, second})
+			requireStoredValues(t, map[string]testkit.TopicResult{surface: created}, []string{first, second})
 			aFigures := topicUsageAfter(low.Caps, []string{keys[0], first, second})
 			tg.usage(t, ctx, topicUsageReq(), botA, aFigures)
 			tg.usage(t, ctx, topicOwnerReq(testkit.TopicUsageBotOne.Owner), admin, aFigures)
@@ -126,7 +126,7 @@ func TestTopicAdmin_AddActsOnTheTargetOnly(t *testing.T) {
 			// Admin fills bot A to its Topic cap, then is refused at it with
 			// bot A's own usage in the text: the target's caps, not admin's.
 			filled := tg.on(t, ctx, surface, asA(keys[1], first), admin)
-			requireCreated(t, map[string]testkit.TopicResult{surface: filled}, []string{first})
+			requireStoredValues(t, map[string]testkit.TopicResult{surface: filled}, []string{first})
 			aFull := topicUsageAfter(low.Caps, []string{keys[0], first, second}, []string{keys[1], first})
 			tg.usage(t, ctx, topicUsageReq(), botA, aFull)
 			capText := core.TopicCapTopicsError(low.Limit, low.Limit).Error()
@@ -134,7 +134,7 @@ func TestTopicAdmin_AddActsOnTheTargetOnly(t *testing.T) {
 			tg.usage(t, ctx, topicUsageReq(), botA, aFull)
 
 			// Bot B is below its own cap: bot A's filled set took none of it.
-			requireAddOutcome(t, ctx, tg, surface, topicAddReq(keys[1], first), botB, true, testkit.TopicAddedOutcomes(1))
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(keys[1], first), botB, testkit.TopicStoredOutcomes(1))
 			tg.usage(t, ctx, topicUsageReq(), botB, topicUsageAfter(low.Caps, []string{keys[0], first}, []string{keys[1], first}))
 
 			// A twin deployment, with bot A's own identical calls.
@@ -177,15 +177,15 @@ func TestTopicAdmin_AddToUnknownTarget(t *testing.T) {
 
 			// Bot A has figures of its own to leave unchanged.
 			ownKey := topicAddKey(t)
-			requireAddOutcome(t, ctx, tg, surface, topicAddReq(ownKey, first), botA, true, testkit.TopicAddedOutcomes(1))
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(ownKey, first), botA, testkit.TopicStoredOutcomes(1))
 			aFigures := topicUsageAfter(tg.caps, []string{ownKey, first})
 			tg.usage(t, ctx, topicUsageReq(), botA, aFigures)
 			tg.usage(t, ctx, topicOwnerReq(target), admin, topicUsageAfter(tg.caps))
 
-			requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, target, first, second), admin, true, testkit.TopicAddedOutcomes(2))
+			requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, target, first, second), admin, testkit.TopicStoredOutcomes(2))
 			tg.usage(t, ctx, topicOwnerReq(target), admin, topicUsageAfter(tg.caps, []string{key, first, second}))
 			// The Topic is the target's: a second add finds it.
-			requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, target, first), admin, false, []string{core.TopicOutcomeAlreadyPresent})
+			requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, target, first), admin, []string{core.TopicOutcomeStored})
 			tg.usage(t, ctx, topicUsageReq(), botA, aFigures)
 		})
 	}
@@ -413,7 +413,7 @@ func TestTopicAdmin_RemoveDeleteActOnTheTargetOnly(t *testing.T) {
 			ttg := matrixTopicTarget(twin)
 
 			// Bot B holds the same key and must be left alone by every step.
-			requireAddOutcome(t, ctx, tg, surface, topicAddReq(key, first, second, third), botB, true, testkit.TopicAddedOutcomes(3))
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(key, first, second, third), botB, testkit.TopicStoredOutcomes(3))
 			bFigures := topicUsageAfter(tg.caps, []string{key, first, second, third})
 			tg.usage(t, ctx, topicUsageReq(), botB, bFigures)
 
@@ -470,7 +470,7 @@ func TestTopicAdmin_DeleteReclaimsAMistypedTarget(t *testing.T) {
 			admin := d.Admin()
 			key, ownKey := topicAddKey(t), topicAddKey(t)
 
-			requireAddOutcome(t, ctx, tg, surface, topicAddReq(ownKey, first), botA, true, testkit.TopicAddedOutcomes(1))
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(ownKey, first), botA, testkit.TopicStoredOutcomes(1))
 			aFigures := topicUsageAfter(tg.caps, []string{ownKey, first})
 			listsTarget := func() bool {
 				r := tg.on(t, ctx, surface, testkit.TopicRequest{Op: testkit.TopicOpOwners}, admin)
@@ -483,15 +483,15 @@ func TestTopicAdmin_DeleteReclaimsAMistypedTarget(t *testing.T) {
 				t.Fatalf("premise: owners lists %q before anything is written under it", target)
 			}
 
-			requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, target, first, second), admin, true, testkit.TopicAddedOutcomes(2))
+			requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, target, first, second), admin, testkit.TopicStoredOutcomes(2))
 			if !listsTarget() {
 				t.Errorf("owners does not list the target holding a Topic")
 			}
 			tg.usage(t, ctx, topicOwnerReq(target), admin, topicUsageAfter(tg.caps, []string{key, first, second}))
 
 			del := tg.on(t, ctx, surface, topicNaming(topicDeleteReq(key), testkit.TopicOwnerArg(target)), admin)
-			if del.Rejected() || del.Delete == nil || !del.Delete.Found || del.Delete.ValuesRemoved != 2 {
-				t.Errorf("admin delete: rejected %v (%q), result %+v; want found with 2 values removed", del.Rejected(), del.ErrorText, del.Delete)
+			if del.Rejected() || del.Delete == nil || del.Delete.State != core.TopicStateAbsent {
+				t.Errorf("admin delete: rejected %v (%q), result %+v; want state absent", del.Rejected(), del.ErrorText, del.Delete)
 			}
 			if listsTarget() {
 				t.Errorf("owners still lists the target after its last Topic was deleted")
@@ -518,7 +518,7 @@ func TestTopicAdmin_RetiredBotKeepsItsTopics(t *testing.T) {
 	}
 	var topics [][]string
 	for i, k := range keys {
-		requireAddOutcome(t, ctx, tg, capSurface(i), topicAddReq(k, values[i]...), bot, true, testkit.TopicAddedOutcomes(len(values[i])))
+		requireAddOutcome(t, ctx, tg, capSurface(i), topicAddReq(k, values[i]...), bot, testkit.TopicStoredOutcomes(len(values[i])))
 		topics = append(topics, append([]string{k}, values[i]...))
 	}
 	tg.usage(t, ctx, topicUsageReq(), bot, topicUsageAfter(tg.caps, topics...))
@@ -561,8 +561,8 @@ func TestTopicAdmin_RetiredBotKeepsItsTopics(t *testing.T) {
 			t.Errorf("owners drops the retired bot before its last Topic is deleted (%d left)", len(keys)-i)
 		}
 		del := tg.on(t, ctx, capSurface(i), topicNaming(topicDeleteReq(k), testkit.TopicOwnerArg(retiring)), admin)
-		if del.Rejected() || del.Delete == nil || !del.Delete.Found || del.Delete.ValuesRemoved != int64(len(values[i])) {
-			t.Errorf("admin delete of %s: rejected %v (%q), result %+v; want %d values removed", k, del.Rejected(), del.ErrorText, del.Delete, len(values[i]))
+		if del.Rejected() || del.Delete == nil || del.Delete.State != core.TopicStateAbsent {
+			t.Errorf("admin delete of %s: rejected %v (%q), result %+v; want state absent (fixture values %d)", k, del.Rejected(), del.ErrorText, del.Delete, len(values[i]))
 		}
 		tg.usage(t, ctx, topicOwnerReq(retiring), admin, topicUsageAfter(tg.caps, topics[i+1:]...))
 	}
@@ -876,7 +876,7 @@ func TestTopicAdmin_AliasesActOnTheTargetOnly(t *testing.T) {
 			ttg.caps = caps
 
 			// Bot B holds the same key and must be left alone by every step.
-			requireAddOutcome(t, ctx, tg, surface, topicAddReq(sc.Key, sc.Value), botB, true, testkit.TopicAddedOutcomes(1))
+			requireAddOutcome(t, ctx, tg, surface, topicAddReq(sc.Key, sc.Value), botB, testkit.TopicStoredOutcomes(1))
 			bFigures := topicUsageAfter(caps, []string{sc.Key, sc.Value})
 			tg.usage(t, ctx, topicUsageReq(), botB, bFigures)
 			aliased := func(op testkit.TopicOp, key string, items ...string) testkit.TopicRequest {
@@ -892,24 +892,22 @@ func TestTopicAdmin_AliasesActOnTheTargetOnly(t *testing.T) {
 			steps := []struct {
 				name string
 				req  testkit.TopicRequest
-				// err is the refusal; else the result is found, outcomes.
+				// err is the refusal; otherwise the result contains state outcomes.
 				err      *core.TopicError
-				found    bool
 				outcomes []string
 				// a, when set, is bot A's usage after the step.
 				a *core.TopicUsageResult
 			}{
-				{name: "create", req: topicAddReq(sc.Key, sc.Value), found: true, a: usageWith(0)},
-				{name: "alias add", req: aliased(add, sc.Key, sc.Held), found: true, outcomes: []string{core.TopicOutcomeAdded}, a: usageWith(held)},
+				{name: "create", req: topicAddReq(sc.Key, sc.Value), a: usageWith(0)},
+				{name: "alias add", req: aliased(add, sc.Key, sc.Held), outcomes: []string{core.TopicOutcomeSet}, a: usageWith(held)},
 				{name: "alias add at the storage cap", req: aliased(add, sc.Key, sc.Refused), err: core.TopicCapStorageError(base+held, caps.MaxStorageBytes), a: usageWith(held)},
 				{name: "alias add over the key cap", req: aliased(add, sc.Key, kc.Over), err: core.TopicAliasTooLargeError(0, kc.OverSize, kc.Cap), a: usageWith(held)},
-				{name: "alias add to a missing Topic", req: aliased(add, missing, sc.Smaller), found: false},
-				{name: "alias remove of a missing Topic", req: aliased(remove, missing, sc.Held), found: false},
-				{name: "alias remove of a key and an absent one", req: aliased(remove, sc.Key, sc.Held, sc.Refused), found: true,
-					outcomes: []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey}, a: usageWith(0)},
+				{name: "alias add to a missing Topic", req: aliased(add, missing, sc.Smaller), outcomes: testkit.TopicNotSetOutcomes(1)},
+				{name: "alias remove of a missing Topic", req: aliased(remove, missing, sc.Held), outcomes: testkit.TopicNotSetOutcomes(1)},
+				{name: "alias remove of a key and an absent one", req: aliased(remove, sc.Key, sc.Held, sc.Refused), outcomes: []string{core.TopicOutcomeNotSet, core.TopicOutcomeNotSet}, a: usageWith(0)},
 				{name: "alias remove of the last key", req: aliased(remove, sc.Key, sc.Key), err: core.ErrTopicAliasesLastKey, a: usageWith(0)},
-				{name: "alias add that fits", req: aliased(add, sc.Key, sc.Smaller), found: true, outcomes: []string{core.TopicOutcomeAdded}, a: usageWith(smaller)},
-				{name: "alias remove", req: aliased(remove, sc.Key, sc.Smaller), found: true, outcomes: []string{core.TopicOutcomeRemoved}, a: usageWith(0)},
+				{name: "alias add that fits", req: aliased(add, sc.Key, sc.Smaller), outcomes: []string{core.TopicOutcomeSet}, a: usageWith(smaller)},
+				{name: "alias remove", req: aliased(remove, sc.Key, sc.Smaller), outcomes: []string{core.TopicOutcomeNotSet}, a: usageWith(0)},
 			}
 			for _, st := range steps {
 				asAdmin := tg.on(t, ctx, surface, topicNaming(st.req, testkit.TopicOwnerArg(testkit.TopicUsageBotOne.Owner)), admin)
@@ -919,9 +917,9 @@ func TestTopicAdmin_AliasesActOnTheTargetOnly(t *testing.T) {
 				case st.err != nil:
 					amRefusedOn(t, st.name, asAdmin, st.err)
 				case st.req.Op == testkit.TopicOpAdd:
-					requireCreated(t, map[string]testkit.TopicResult{surface: asAdmin}, []string{sc.Value})
+					requireStoredValues(t, map[string]testkit.TopicResult{surface: asAdmin}, []string{sc.Value})
 				default:
-					amWant(t, st.name, asAdmin, st.found, st.outcomes...)
+					amWant(t, st.name, asAdmin, st.outcomes...)
 				}
 				if st.a != nil {
 					tg.usage(t, ctx, topicUsageReq(), botA, *st.a)
@@ -946,7 +944,7 @@ func TestTopicAdmin_AliasesNeedAnOwner(t *testing.T) {
 	admin := d.Admin()
 	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
 	key := topicAddKey(t)
-	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, testkit.TopicAddValueFirst), botA, true, testkit.TopicAddedOutcomes(1))
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, testkit.TopicAddValueFirst), botA, testkit.TopicStoredOutcomes(1))
 	before := tg.snapshot(t, ctx, testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner)
 	aliases := []string{testkit.TopicAliasWombat}
 	for _, op := range []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
@@ -962,7 +960,7 @@ func TestTopicAdmin_AliasesNeedAnOwner(t *testing.T) {
 			// The same call naming a well-formed owner runs, on the owner's own
 			// (absent) Topic.
 			for surface, r := range tg.results(t, ctx, topicNaming(testkit.TopicAliasReq(op, key, aliases...), testkit.TopicOwnerArg(topicFreshOwner(t))), admin) {
-				amWant(t, surface+" naming a fresh owner", r, false)
+				amWant(t, surface+" naming a fresh owner", r, testkit.TopicNotSetOutcomes(len(aliases))...)
 			}
 		})
 	}
@@ -1068,7 +1066,7 @@ func TestTopicAdmin_MergeTargetsOnlyNamedOwner(t *testing.T) {
 						if bound {
 							amRefusedOn(t, "admin merge bound", got, core.TopicMergeBoundError(sc.Size))
 						} else {
-							requireCanonical(t, "admin merged", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesCollapsed: 1, KeysMoved: int64(len(sc.FromKeys))})
+							requireCanonical(t, "admin merged", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
 						}
 						requireSnapshot(t, "other owner", bulkSnapshot(t, ctx, d, other, sc.IntoKeys[0]), before)
 						// A well-formed unknown target creates no owner; owners stays byte-identical.

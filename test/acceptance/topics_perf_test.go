@@ -222,7 +222,24 @@ func (r *topicPerfRun) call(t *testing.T, owner int, req testkit.TopicRequest, c
 	t.Helper()
 	ctx, cancel := context.WithTimeout(r.d.Context, testkit.TopicPerfCallTimeout)
 	defer cancel()
+	write := req.Op == testkit.TopicOpAdd || req.Op == testkit.TopicOpRemove || req.Op == testkit.TopicOpDelete || req.Op == testkit.TopicOpAliasAdd || req.Op == testkit.TopicOpAliasRemove || req.Op == testkit.TopicOpMerge
+	var before testkit.TopicPerfWriteSnapshot
+	if write {
+		var err error
+		before, err = testkit.ReadTopicPerfWriteSnapshot(ctx, r.d.StateDir, r.d.Plan.Owners[owner].Owner, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	result, timing, err := r.owners[owner].CallTopicTimed(ctx, req)
+	if err == nil && write {
+		after, e := testkit.ReadTopicPerfWriteSnapshot(ctx, r.d.StateDir, r.d.Plan.Owners[owner].Owner, req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		err = testkit.CheckTopicPerfMutation(req, before, after)
+	}
+
 	if err == nil {
 		if req.Op == testkit.TopicOpGet || req.Op == testkit.TopicOpList || req.Op == testkit.TopicOpSearch {
 			err = r.d.CheckReadResult(owner, req, result)

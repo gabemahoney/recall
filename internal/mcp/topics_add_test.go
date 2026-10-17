@@ -297,8 +297,8 @@ func TestTopicAdd_Rendering(t *testing.T) {
 
 	t.Run("a success carries one text equal to the structured content", func(t *testing.T) {
 		session, rec := newEnforcementSession(t)
-		want := core.TopicAddResult{Created: true, Outcomes: []string{
-			core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent, core.TopicOutcomeDuplicateInCall,
+		want := core.TopicAddResult{Outcomes: []string{
+			core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored,
 		}}
 		rec.topicAdd = func(context.Context, core.TopicAddRequest) (core.TopicAddResult, error) { return want, nil }
 		res := callToolRawArgs(t, session, topicAddToolName, json.RawMessage(`{"key":"k","values":["a","b","a"]}`))
