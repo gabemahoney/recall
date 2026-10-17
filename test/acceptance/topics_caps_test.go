@@ -464,6 +464,7 @@ func capRace(t *testing.T, s testkit.TopicRaceScenario) {
 	wg.Wait()
 
 	var topics, values, bytes int64
+	storedKeys := make(map[string]struct{})
 	for i, o := range out {
 		if o.err != nil {
 			t.Errorf("call %d: %v", i, o.err)
@@ -484,7 +485,10 @@ func capRace(t *testing.T, s testkit.TopicRaceScenario) {
 		for _, v := range o.req.Values {
 			bytes += int64(len(v))
 		}
-		{
+		// State-only results report stored for every successful add. Calls
+		// sharing a key still store only one Topic and one copy of its key.
+		if _, seen := storedKeys[*o.req.Key]; !seen {
+			storedKeys[*o.req.Key] = struct{}{}
 			topics++
 			bytes += int64(len(*o.req.Key))
 		}
