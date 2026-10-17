@@ -2771,3 +2771,38 @@ func TestTopicsOps_MergeCompletesMovesBeforeBoundRefusal(t *testing.T) {
 		t.Fatal("bound refusal changed visible usage")
 	}
 }
+
+// All supplied entries count, even duplicates, existing values, and requests
+// addressing a missing Topic. Refusals leave the whole visible snapshot intact.
+func TestTopicsOps_SuppliedItemLimit(t *testing.T) {
+	e := newAddEnvTO(t)
+	c := testkit.TopicAddCallLimitCases()
+	key := testkit.TopicKeyPlaceholder
+	for form, f := range addFormsTO {
+		for _, items := range [][][]byte{c.ItemOver, c.ItemRepeatedOver} {
+			owner := distinctPosterTE(t)
+			e.refuseTO(t, "new Topic over count", f, owner, key, items, core.TopicValuesOverItemLimitError(int64(len(items))))
+			e.okTO(t, "count boundary", f, owner, key, c.KiBAt)
+			e.okTO(t, "existing repeated item", f, owner, key, items[:1])
+			before := e.viewTS(t, owner, key)
+			e.refuseTO(t, "existing Topic over count", f, owner, key, items, core.TopicValuesOverItemLimitError(int64(len(items))))
+			after := e.viewTS(t, owner, key)
+			if !reflect.DeepEqual(after, before) {
+				t.Fatal("count refusal changed visible state")
+			}
+			for _, target := range []string{key, testkit.TopicStoreKeys[1].Written} {
+				res, err := rmFormsTO[form].remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, target, items...))
+				assertRmErrorTS(t, "remove over count", res, err, core.TopicValuesOverItemLimitError(int64(len(items))))
+				if !reflect.DeepEqual(e.viewTS(t, owner, key), before) {
+					t.Fatal("remove count refusal changed visible state")
+				}
+			}
+			// Invalid input wins even past the count bound; bytes win over count.
+			invalid := append(slices.Clone(items), []byte{})
+			e.refuseTO(t, "invalid after count", f, owner, key, invalid, core.TopicValueError(int64(len(items)), core.TopicValueEmpty))
+			e.refuseTO(t, "bytes before count", f, owner, key, c.FarOver, core.TopicValuesOverCallLimitError(c.FarOverTotal))
+			caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxValueBytes, 1).With(testkit.TopicsConfigKeyMaxValues, 1)
+			e.refuseTO(t, "count before item and owner caps", f, owner, key, items, core.TopicValuesOverItemLimitError(int64(len(items))), capOptTO(caps))
+		}
+	}
+}

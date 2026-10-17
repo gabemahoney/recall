@@ -1025,6 +1025,10 @@ func TopicLockValuesOf(scenario TopicLockScenario) []string {
 
 // Build first reuses SR-16.1's exact 7x100x250 seeding. Extra foreground
 // Topics use the authorized seed forms, then record every current-key vector.
+// The killed-add Topic starts with collision padding from SeedTopicReadBoundSplit
+// and absent requested values: a permitted later call stages real mutations.
+// Full 25,000-value populations and maximum-key scenarios use bounded public
+// calls during measured windows; their original unsplit lists test refusal.
 func (d *TopicLockDataset) Build(tb testing.TB, h *ReleaseHarness) {
 	tb.Helper()
 	d.WithStoppedStore(tb, h, func(ctx context.Context, s *store.Store, dep core.Deployment) {
@@ -1044,6 +1048,36 @@ func (d *TopicLockDataset) Build(tb testing.TB, h *ReleaseHarness) {
 			}
 			handle := TopicLockHandle{Owner: owner, Key: key}
 			d.Handles[scenario] = handle
+			if scenario == TopicLockKilledAdd {
+				values := TopicAddBytes(TopicLockValuesOf(scenario)[:TopicReadBoundMutationValues]...)
+				k, err := topickey.Parse(topickey.ParamKey, key)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				seed := SeedTopicReadBoundSplit(tb, s, owner, store.TopicSeedKey{Written: k.Written, Folded: k.Folded}, nil, values...)
+				handle.Values = len(seed)
+				page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: owner, FoldedKey: k.Folded, AfterPosition: -1, Limit: int64(len(seed) + 1)})
+				if err != nil || page.More {
+					tb.Fatalf("read-bound release seed: %+v %v", page, err)
+				}
+				handle.Number = page.TopicNumber
+				numbers := make([]int64, len(page.Values))
+				for i, v := range page.Values {
+					numbers[i], err = s.TestOnlyResolveTopicValueNumber(ctx, owner, page.TopicNumber, v.Position, v.Bytes)
+					if err != nil {
+						tb.Fatal(err)
+					}
+				}
+				state, err := s.ReadTopicEmbeddingState(ctx)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				if _, err = s.TestOnlySeedTopicVectors(ctx, store.TopicVectorSeed{Owner: owner, Model: state.CurrentModel, ValueNumbers: numbers, Vector: func(n int64) []float32 { return TopicStoreVector(int(n)) }}); err != nil {
+					tb.Fatal(err)
+				}
+				d.Handles[scenario] = handle
+				continue
+			}
 			if scenario == TopicLockInlineAdd || scenario == TopicLockStagedAdd || scenario == TopicLockKilledAdd || scenario == TopicLockEndDelete || scenario == topicLockFiller || scenario == TopicLockChurnAnchor {
 				continue
 			}
@@ -1444,12 +1478,10 @@ func TopicLockRoundAlias(topic, round int) string {
 	return fmt.Sprintf("Example lock round %d reference %03d", round, topic)
 }
 
-// TopicLockAliasRefusal is the exact catalogue error after adding all three-byte
-// aliases to the maximum-key fixture; submitted keys are distinct from its keys.
+// TopicLockAliasRefusal is the exact count-limit refusal for the original bulk
+// alias list to the maximum-key fixture; submitted keys are distinct from its keys.
 func TopicLockAliasRefusal() string {
-	f := TopicAliasFullSetOf()
-	size := int64(len(f.Value)) + f.KeySize + int64(TopicLockAliasPayloadBytes+TopicLockAliasCount) + core.TopicEmbeddingOverhead
-	return core.TopicAliasesBoundError(size).Error()
+	return core.TopicAliasesOverItemLimitError(TopicLockAliasCount).Error()
 }
 
 // TopicLockFinalState is the joined run's complete numeric/model bookkeeping

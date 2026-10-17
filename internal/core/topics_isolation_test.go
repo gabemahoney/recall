@@ -67,7 +67,7 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 	ctx := context.Background()
 	caller := core.DeclareCaller(owner)
 	var transcript []string
-	for _, step := range script {
+	for _, step := range testkit.TopicIsolationBoundedSteps(script) {
 		var opts []core.TopicOption
 		if step.Caps != nil {
 			opts = append(opts, capOptTO(*step.Caps))
@@ -411,7 +411,7 @@ func errorsIsTopicTIS(err error, want *core.TopicError) bool {
 func TestTopicsIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	secrets := topicSecretsTI(t)
 	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
-	scriptA, scriptB := testkit.TopicIsolationBotACoreAliasScript(), testkit.TopicIsolationBotBAliasScript()
+	scriptA, scriptB := testkit.TopicIsolationBoundedSteps(testkit.TopicIsolationBotACoreAliasScript()), testkit.TopicIsolationBoundedSteps(testkit.TopicIsolationBotBAliasScript())
 	if botA == botB {
 		t.Fatalf("premise: the two bots are one owner")
 	}
@@ -596,13 +596,14 @@ func TestTopicsIsolation_EmbeddingResponsesIgnoreOtherOwners(t *testing.T) {
 				// before comparing ranked pages, as the shared isolation runner.
 				for _, owner := range []string{e.owner} {
 					pause := testkit.SetTopicPause(t)
-					values := testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
+					values := testkit.TopicStoreBulkValues(testkit.TopicReadBoundMutationValues)
+					seeded := testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0], nil, values...)
 					call := e.startTS(context.Background(), owner, testkit.TopicStoreKeys[0].Written, values)
 					existing := 0
 					for _, seed := range testkit.TopicSemanticSeeds() {
 						existing += len(seed.Values)
 					}
-					e.waitHeldTS(t, owner, int64(len(values)+existing))
+					e.waitHeldTS(t, owner, int64(len(values)+existing+len(seeded)))
 					testkit.ReleaseTopicPause(t, pause)
 					call.wait(t, "isolation staged publish")
 					if call.err != nil {

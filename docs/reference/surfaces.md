@@ -2396,7 +2396,7 @@ over the arguments, then the file's items. Every position gets one outcome:
 
 An add is all or nothing: one refusal rejects the whole call and stores
 nothing. The values are in the lexical index when the call returns, and the
-add never embeds. [Large adds](#large-adds) are staged. The command is
+add never embeds. [Read-bound adds](#large-adds) can be staged. The command is
 unrelated to the `topic_summary` field of message results.
 
 The table is a line `created: yes` or `created: no` (`yes` exactly when this
@@ -2463,6 +2463,7 @@ surfaces apart from the rows marked CLI only:
 | 5 | The lowest position with a bad value, in check order | `values[<i>]: empty`; `values[<i>]: not valid UTF-8`; `values[<i>]: contains U+0000` |
 | 5 | Admin's `--owner` is not a poster ID | `owner: not a well-formed caller identity` |
 | 7 | The values total more than the per-call limit | `values: <n> bytes in this call exceeds the 1048576-byte per-call limit` |
+| 7 | More than 500 supplied values, duplicates and no-ops included | `values: <n> items in this call exceeds the 500-item per-call limit; split into separate calls` |
 | 7 | The call creates the Topic and its key is over `max_key_bytes` | `key: <n> bytes exceeds the <limit>-byte key limit` |
 | 7 | A new value is over `max_value_bytes` (first position of the value; checked before the bound for the same value) | `values[<i>]: <n> bytes exceeds the <limit>-byte value limit` |
 | 7 | A new value is over [the embedding bound](#the-embedding-bound) | `values[<i>]: <size> bytes with the Topic's keys exceeds the 8000-byte embedding bound` |
@@ -2472,9 +2473,10 @@ surfaces apart from the rows marked CLI only:
 
 The numbers in a text are figures recall writes itself: the call's own counts
 and sizes, the configured limits and the current use; `<i>` is 0-based. No text
-repeats what was submitted. The tier 7 and 9 checks apply only to what the call
-newly writes, so an add made only of `already_present` values passes them all
-(see [Caps](#caps)). The refusals are not rejections and write no
+repeats what was submitted. Apart from the two call limits, the tier 7 and 9
+checks apply only to what the call newly writes, so an add made only of
+`already_present` values passes the applicable size, embedding and owner-cap
+checks (see [Caps](#caps)). The refusals are not rejections and write no
 `invocation_log` row; only the parse errors do, with names and `[redacted]`
 only. The secrets-file lines and
 the availability rules are those of [`recall topic usage`](#recall-topic-usage):
@@ -2522,9 +2524,10 @@ A value repeated in the call is removed at its first position and reads
 `not_present` after. A remove is all or nothing, and the removed values are
 gone from every read and from [usage](#recall-topic-usage) the moment the call
 returns. Remove checks no Topic, value, storage or key cap and no embedding
-bound, so a bot over every limit can remove; only the per-call limit applies
-(see [Topic input](#topic-input)). A remove of more than 1,000 distinct values
-is [staged](#removing-values-and-deleting-topics): it makes the bot's other
+bound, so a bot over every limit can remove; only the two per-call limits apply
+(see [Topic input](#topic-input)). A permitted remove whose checks exceed a
+transaction's read bounds is [staged](#removing-values-and-deleting-topics):
+it makes the bot's other
 Topic writes wait for it, and reads never wait. The command is unrelated to the
 `topic_summary` field of message results.
 
@@ -2573,7 +2576,7 @@ recall: topic remove: cannot parse the flags
 The command takes any number of arguments. **Refusals, earliest first** are
 [`add`'s](#recall-topic-add) through tier 7, with these differences: the
 unreadable `--values-file` text is `topic remove: --values-file: cannot read
-the input`, and tiers 7 (apart from the per-call limit) and 9 do not apply, so
+the input`, and tiers 7 (apart from the two per-call limits) and 9 do not apply, so
 no cap or bound text is ever returned. In order:
 
 | Order | Condition | Text (after `recall: `) |
@@ -2590,6 +2593,7 @@ no cap or bound text is ever returned. In order:
 | 5 | The lowest position with a bad value, in check order | `values[<i>]: empty`; `values[<i>]: not valid UTF-8`; `values[<i>]: contains U+0000` |
 | 5 | Admin's `--owner` is not a poster ID | `owner: not a well-formed caller identity` |
 | 7 | The values total more than the per-call limit | `values: <n> bytes in this call exceeds the 1048576-byte per-call limit` |
+| 7 | More than 500 supplied values, duplicates and no-ops included | `values: <n> items in this call exceeds the 500-item per-call limit; split into separate calls` |
 
 `<i>` is 0-based. A value that is not valid is refused even though it could not
 be in any Topic. No text repeats what was submitted. The refusals are not
@@ -3105,7 +3109,7 @@ nothing. An alias that is already a key of another of the bot's Topics is
 refused, not skipped: merge the two Topics instead. Alias bytes count toward
 storage, each new alias is checked against `max_key_bytes`, and the
 [alias-add bound](#the-alias-add-bound) can refuse a call within every cap.
-An alias add naming more than 1,000 distinct keys is
+An alias add whose checks exceed a transaction's read bounds is
 [staged](#staged-alias-adds): it makes the bot's other Topic writes wait for it,
 and reads never wait. The results are the same either way. The command is
 unrelated to the `topic_summary` field of message results.
@@ -3158,7 +3162,7 @@ The command takes any number of arguments. **Refusals, earliest first** are
 [`add`'s](#recall-topic-add), with `aliases` where `add` has `values`, and these
 tier 7 to 9 texts. The unreadable `--aliases-file` text is `topic alias-add:
 --aliases-file: cannot read the input`. A key that names no Topic is refused at
-tiers 1 to 5 and by the per-call limit only; every other check needs the Topic.
+tiers 1 to 5 and by the two per-call limits only; every other check needs the Topic.
 
 | Order | Condition | Text (after `recall: `) |
 |-------|-----------|-------------------------|
@@ -3174,6 +3178,7 @@ tiers 1 to 5 and by the per-call limit only; every other check needs the Topic.
 | 5 | The lowest position with a bad alias, in check order | `aliases[<i>]: empty after trimming whitespace`; `aliases[<i>]: not valid UTF-8`; `aliases[<i>]: contains a control or format character` |
 | 5 | Admin's `--owner` is not a poster ID | `owner: not a well-formed caller identity` |
 | 7 | The aliases total more than the per-call limit | `aliases: <n> bytes in this call exceeds the 1048576-byte per-call limit` |
+| 7 | More than 500 supplied aliases, duplicates and no-ops included | `aliases: <n> items in this call exceeds the 500-item per-call limit; split into separate calls` |
 | 7 | A new alias is over `max_key_bytes` (the lowest position) | `aliases[<i>]: <n> bytes exceeds the <limit>-byte key limit` |
 | 7 | The call adds a key and the Topic is over [the alias-add bound](#the-alias-add-bound) | `aliases: <size> bytes with the Topic's keys exceeds the 8000-byte embedding bound` |
 | 8 | An alias is already a key of another of the bot's Topics, in any casing (the lowest position) | `aliases[<i>]: already a key of another Topic; merge the two Topics instead` |
@@ -3222,8 +3227,8 @@ one outcome:
 
 A remove is all or nothing and one transaction, and it never makes the bot's
 other writes wait. It checks no Topic, value, storage or key cap and no
-embedding bound, so a bot over every limit can remove keys; only the per-call
-limit applies (see [Topic input](#topic-input)), and a call that would leave
+embedding bound, so a bot over every limit can remove keys; only the two per-call
+limits apply (see [Topic input](#topic-input)), and a call that would leave
 the Topic with no keys is refused. The table and `--json` are `alias-add`'s: the
 line `found: yes` or `found: no`, then `POSITION` and `OUTCOME` with no rows when
 the Topic was not found. `--json` prints the object
@@ -3244,7 +3249,7 @@ recall: aliases: removing every key of the Topic is not allowed; delete the Topi
 
 Exit codes and parse errors (with `topic alias-remove:` as the command) are
 `alias-add`'s. **Refusals, earliest first** are `alias-add`'s through the
-per-call limit, with the unreadable-file text `topic alias-remove:
+per-call limits, with the unreadable-file text `topic alias-remove:
 --aliases-file: cannot read the input`, and no other tier 7 text, no tier 9 text
 and no bound text, then:
 
@@ -3252,7 +3257,7 @@ and no bound text, then:
 |-------|-----------|-------------------------|
 | 8 | The call would leave the Topic with no keys | `aliases: removing every key of the Topic is not allowed; delete the Topic instead` |
 
-A key that names no Topic is refused at tiers 1 to 5 and by the per-call limit
+A key that names no Topic is refused at tiers 1 to 5 and by the two per-call limits
 only. No text repeats what was submitted, and the refusals write no
 `invocation_log` row.
 
@@ -3919,7 +3924,7 @@ declares types only: no `required`, enum, length or format, and unknown
 properties are refused. The rules above are enforced by the call, not the
 schema. The CLI's input conveniences (a file, standard input, U+0000
 separation) do not exist here: `values` is the whole list, and the
-[per-call limit](#topic-input) counts its elements' bytes.
+[input limits](#topic-input) count its elements and their raw text bytes.
 
 Response: `{"created", "outcomes"}` as JSON, in `structuredContent` and as the
 text of one `TextContent`, byte-identical to `recall topic add --json` without
@@ -3969,7 +3974,7 @@ the caller is declared through the `X-Recall-Principal` header (see
 
 The schema is hand-written and declares types only, as for
 [`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
-conveniences and the per-call limit apply here.
+conveniences and both per-call limits apply here.
 
 Response: `{"found", "deleted", "outcomes"}` as JSON, in `structuredContent` and
 as the text of one `TextContent`, byte-identical to `recall topic remove --json`
@@ -4309,7 +4314,7 @@ caller is declared through the `X-Recall-Principal` header (see
 
 The schema is hand-written and declares types only, as for
 [`recall_topic_add`](#recall_topic_add), whose notes on the CLI's input
-conveniences and the per-call limit apply here, with `aliases` for `values`.
+conveniences and both per-call limits apply here, with `aliases` for `values`.
 
 Response: `{"found", "outcomes"}` as JSON, in `structuredContent` and as the text
 of one `TextContent`, byte-identical to `recall topic alias-add --json` without
@@ -5394,11 +5399,12 @@ same call created. Tier-1 rejections instead follow the names-only
 [`invocation_log` evidence contract](../operator/setup.md#the-invocation-log--evidence-contract).
 A failed log write never changes the response.
 
-A per-call-limit refusal records `{}` for its key and alias parameters.
+A refusal for either per-call limit records `{}` for its key and alias parameters.
 There is an approved deviation from the submitted-alias logging rule: if
-alias input exceeds 1,048,576 bytes, **any otherwise-loggable refusal**
-records `{}`, including an earlier tier-4 or tier-5 refusal. Input counting
-and validation continue while excess bytes are discarded. Bounded memory
+alias input exceeds either the byte or supplied-item bound,
+**any otherwise-loggable refusal** records `{}`, including an earlier tier-4 or tier-5 refusal. Input counting
+and validation continue while retained input is discarded beyond either
+bound. Bounded memory
 takes precedence over retaining pathological input for logging; the real
 error text, tier and every limit stay intact. Within-bound aliases retain
 the usual logging rules, and this exception creates no additional rows.
@@ -5577,12 +5583,38 @@ trailing newline. A value that begins with `-` goes after `--`:
 recall --principal work:U0EXAMPLE01 topic add "Example Person" -- "-5 degrees"
 ```
 
-The per-call limit is 1,048,576 bytes of value text (alias text for the alias
-commands), every item counted as
-received, duplicates included. A call over it is refused with its true total in
-`values: <n> bytes in this call exceeds the 1048576-byte per-call limit`, and an
-item that is empty or invalid is still reported at its position first, because
-validity outranks the limit.
+Each add or remove accepts at most 500 supplied values; each alias add or
+alias remove accepts at most 500 supplied aliases. The combined positional
+and file/standard-input list is counted before deduplication: duplicates,
+already-present values or keys, missing values or keys and inputs addressing
+a missing Topic all count. Independently, the raw value or alias text totals
+at most 1,048,576 bytes (1 MiB), counting every item as received, duplicates
+included. Separators and the transport envelope are separate from that text
+bound; MCP applies the same limits over both transports.
+
+Every item's argument validation runs, even beyond either bound, and the
+lowest-position invalid item wins before limit checks. Tier 7 checks total
+text bytes, then supplied-item count, then applicable per-item size and
+embedding checks. A byte overflow reports its true total as
+`values: <n> bytes in this call exceeds the 1048576-byte per-call limit`.
+A count overflow reports
+`values: <n> items in this call exceeds the 500-item per-call limit; split into separate calls`.
+Alias errors use `aliases` in place of `values`. These two call limits also
+apply to calls that write nothing; the existing conflict and owner-cap order
+follows the limits.
+
+Either overflow refuses the whole call without visible mutation. Split a
+larger list into explicit calls satisfying both limits: each chunk is
+independently atomic, with no automatic splitting or atomicity across calls.
+500 values of 1 KiB fit both input limits; only 256 values of the default
+maximum 4 KiB fit the text bound. Filling the default 25,000-value allowance
+needs at least 50 calls, or 98 at that maximum value size, subject to storage,
+key, embedding and other applicable caps.
+
+Delete and merge are exempt from the supplied-item limit: they address Topics
+rather than supplied lists. An alias change can still require re-embedding
+more than 500 existing values in the background. Aliases are keys and count
+toward key storage, never the value quota.
 
 An unreadable `--values-file` (a missing path, a directory or a read error) is
 reported with one fixed text naming only the flag, `topic add:
@@ -5705,7 +5737,7 @@ A remove takes values out of a Topic, matched by exact bytes. Removing the last
 value deletes the Topic, with its keys, and the result says so (`deleted`). A
 delete takes a whole Topic out through any one of its keys. Both are
 all-or-nothing, and neither is checked against a cap or the embedding bound;
-only the per-call limit of a remove applies.
+only the two per-call limits of a remove apply.
 
 The effect is immediate: removed values and deleted Topics vanish from every
 `get`, `list` and `owners` result and from [usage](#recall-topic-usage) the
@@ -5717,15 +5749,14 @@ a delete can name a new Topic: its first add takes the written form it used as
 the display key, whatever the deleted Topic's was.
 
 A delete is one transaction, however large the Topic, and never makes a write
-wait. A remove of more than 1,000 distinct values is staged like a
-[large add](#large-adds): it makes the bot's other Topic writes wait until it
-finishes, with no time limit, while reads never wait and other bots' writes
+wait. A permitted remove whose checks exceed a transaction's read bounds is
+staged like a [large add](#large-adds): it makes the bot's other Topic writes
+wait until it finishes, with no time limit, while reads never wait and other bots' writes
 never wait. A waiting write is not refused: it runs when the remove finishes
 and answers as it would have without the wait. A staged remove changes nothing
 visible until it finishes, and one that is interrupted leaves every value in
 place, with the cancelling and holding rules of [large adds](#large-adds). A
-remove of 1,000 distinct values or fewer is staged only when its checks would
-read more than one transaction may (rare), and otherwise makes no write wait.
+remove whose checks fit the read bounds uses one transaction.
 The results are the same either way.
 
 Admin removes and deletes for one owner at a time, naming it with `owner`. To
@@ -5734,14 +5765,13 @@ with `--owner`) and deletes them one at a time; there is no bulk delete.
 
 ### Large adds
 
-An add of more than 500 distinct values is staged: it makes the bot's other
-Topic writes wait until it finishes, with no time limit. A write behind
+Each add obeys both [input limits](#topic-input). A permitted add is staged
+when its checks would exceed a transaction's read bounds: it makes the bot's
+other Topic writes wait until it finishes, with no time limit. A write behind
 several such calls waits for all of them. Reads never wait, other bots' writes
 never wait, and message search keeps answering. A waiting write is not refused:
-it runs when the add
-finishes and answers as it would have without the wait. An add of 500 distinct
-values or fewer is staged only when its checks would read more than one
-transaction may (rare), and otherwise makes no write wait.
+it runs when the add finishes and answers as it would have without the wait. An add whose checks
+fit the read bounds uses one transaction.
 
 A staged add answers exactly as a smaller add does: the same result, the same
 positions, and the same errors in the same order. Nothing it stores is visible
@@ -5764,13 +5794,13 @@ Waiting is per bot. How the waiting is built and bounded is in
 
 ### Staged alias adds
 
-An alias add naming more than 1,000 distinct keys (compared folded) is staged
-like a [large add](#large-adds): it makes the bot's other Topic writes wait for
-it, with no time limit, while reads never wait and other bots' writes never wait.
+A permitted alias add whose checks would exceed a transaction's read bounds
+is staged like a [large add](#large-adds): it makes the bot's other Topic writes
+wait for it, with no time limit, while reads never wait and other bots' writes
+never wait.
 A waiting write is not refused: it runs when the alias add finishes and answers
-as it would have without the wait. An alias add of 1,000 distinct keys or fewer
-is staged only when its checks would read more than one transaction may (rare),
-and otherwise makes no write wait. A staged alias add returns the results,
+as it would have without the wait. An alias add whose checks fit the read
+bounds uses one transaction. A staged alias add returns the results,
 positions and errors, in the same order, that the same call would as a single
 transaction. None of its new keys is visible until it finishes, and one that is
 interrupted leaves every key as it was, with the cancelling and holding rules of
@@ -5781,8 +5811,8 @@ interrupted leaves every key as it was, with the cancelling and holding rules of
 A merge of a from-Topic holding more than 1,000 live values is staged like a
 [large add](#large-adds): the bot's other Topic writes wait until it finishes,
 with no time limit, while reads never wait and other bots' writes never wait.
-A write behind several staged writes waits for all of them, as in the timing
-example there; the cancellation and killed-process rules apply to merge too.
+A write behind several staged writes waits for all of them; the cancellation
+and killed-process rules apply to merge too.
 Merges at or below 1,000 source values can also stage when their
 checks would exceed a transaction's read bounds. Staged and single-transaction
 merges have the same results and refusals; neither Topic changes in any read

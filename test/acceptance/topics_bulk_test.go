@@ -1,113 +1,17 @@
 package acceptance
 
-// Staged Topic adds across processes (Topics SRD SR-8.3, SR-7.5, SR-17.5;
-// PRD sprint demo item 2; Epic 6b): an add of more than 500 distinct values
-// is staged under the owner's write lease, and what happens to a stage whose
-// writer dies, whose caller goes away or whose process crashes is observed
-// through real processes and the real transports. This file is the staged
-// add's cross-process file; later Epics add staged remove, merge and alias
-// add here. Every deployment is a static connector deployment started with
-// testkit.StartStatusDeployment, the caller is the roster's accepted bot, and
-// every launched process records its Topic transactions
-// (RECALL_TOPIC_TX_LOG), checked at cleanup for the row budget and the
-// 150 ms spacing. Holds come from the pause seam
-// (testkit.TopicPauseEnv), waits poll the stage and lease state
-// (testkit/topic_state.go), and no test sleeps a fixed time.
+// Topic mutations across processes: permitted read-bound staged adds, removes
+// and alias adds; killed CLI holders, dropped HTTP clients and stdio bridge
+// disconnects; expiry, startup recovery and resident sweep; atomic publication,
+// held-stage read/status invisibility and message isolation. Full large merge
+// and delete workloads still exercise multiple cleanup batches and restarts.
 //
-// Covered here:
-//
-//   - TestTopicsBulk_StagedAddOverThresholdOnBothSurfaces: an add of
-//     testkit.TopicStoreOverThreshold distinct values, on each surface in a
-//     fresh deployment, gives the same bytes on both, equal to the
-//     single-transaction expectation (every value added), through a
-//     published stage; usage is exact; the repeat gives every value
-//     already_present and changes nothing.
-//   - TestTopicsBulk_KilledCLIStageLeavesItsLeaseToExpire: a CLI staged add
-//     held by the pause seam and killed with SIGKILL before publish leaves
-//     nothing visible and usage unchanged on both surfaces, and an unexpired
-//     lease; the owner's next add, over MCP and from another CLI process,
-//     waits for the lease's expiry and then succeeds; re-adding the held
-//     values reports added.
-//   - TestTopicsBulk_McpDisconnectAbandonsStageAtOnce: an MCP staged add held
-//     before publish whose caller goes away (a real dropped TCP connection
-//     to serve, the stdio bridge's client closing stdin, the bridge process
-//     killed) has its stage abandoned and its lease released at once, under
-//     a lease period no wait could outlast; nothing is visible and the
-//     owner's next write proceeds without waiting.
-//   - TestTopicsBulk_MessageSearchAnswersDuringHeldStage: while a stage is
-//     held, message search answers on both surfaces as before.
-//   - TestTopicsBulk_CrashAfterPublishKeepsEveryValue: once a held add
-//     returns success after release, killing serve and starting it again
-//     keeps every value; the values re-add as already_present.
-//
-//   - TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedAtServeStart: a CLI
-//     staged add killed with SIGKILL, its lease left to expire, is abandoned
-//     by the sweep serve runs at start; nothing of it was ever visible, its
-//     rows are cleaned up once the clean-up hold file (the pause seam,
-//     RECALL_TOPIC_CLEANUP_PAUSE) is created, and its key is free.
-//   - TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedWhileServeRuns: the
-//     same kill while serve runs, with no write after it: the periodic sweep
-//     abandons the stage and clean-up removes its rows.
-//   - TestTopicsBulk_KilledServeMidCleanupIsFinishedByTheNextServe: serve
-//     killed after at least one clean-up batch and while clean-up is still
-//     outstanding leaves every read unchanged; a restarted serve finishes
-//     clean-up, with no orphan rows and usage equal to the stored data.
-//   - TestTopicsBulk_UpgradeHoldsCleanupButNotTheSweep: a serve on the
-//     message-upgrade route, parked before the flip, records no clean-up
-//     batch, still abandons an expired stage, and cleans up once the upgrade
-//     completes.
-//   - TestTopicsBulk_CleanupHoldFileHoldsBatchesUntilItExists: with the
-//     clean-up hold file absent, serve records no clean-up batch whatever is
-//     outstanding; creating the file lets clean-up complete.
-//
-// Every process of these tests writes the Topic transaction record
-// (RECALL_TOPIC_TX_LOG); the clean-up tests check the merged record against
-// the limits and the 150 ms spacing across processes (the lock holds are
-// logged, not asserted: the untagged tier asserts no latency). The waits
-// are on the clean-up reads, the transaction record and the stage records
-// only, and no test asserts what is inside a batch or the loop's schedule.
-//
-// Staged remove and the deferred physical work of remove and delete (Epic 8,
-// Task t2.f43.6i.3j; SR-8.2, SR-8.3, SR-8.4, SR-5.4, SR-5.5, RS-10), in the
-// section at the end of the file:
-//
-//   - TestTopicsBulk_RemoveMatchesSingleTransactionOnBothSurfaces: removes of
-//     just under, at and just over the 1,000-distinct-value limit, on the CLI
-//     and over MCP, give one result, the one worked out by hand, whether they
-//     run as one visible commit or staged (the transaction record says which).
-//   - TestTopicsBulk_StagedRemoveIsInvisibleUntilPublished: a staged remove
-//     held before publish changes nothing a get, a list, usage or status
-//     reads; after the release everything reads final.
-//   - TestTopicsBulk_KilledCLIStagedRemoveLeavesEveryValueLive.
-//   - TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld: a delete past the
-//     inline limit, a remove past it of at most 1,000 values and a staged
-//     remove read final (get, list, usage, status) while the clean-up hold
-//     keeps their rows outstanding, and the release changes no read.
-//   - TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe (SR-8.4).
-//
-// Staged alias add (Epic 10, Task t2.f43.fz.mb; SR-8.2, SR-8.3, SR-17.5), in
-// the section at the end of the file. An alias add of more than
-// testkit.TopicAliasAtThreshold distinct folded keys is staged under the
-// owner's lease but writes no staging batch (it reads under the lease, then
-// publishes once), so a hold is waited for on the stage alone:
-//
-//   - TestTopicsBulk_StagedAliasAddOverThresholdOnBothSurfaces: the same bytes
-//     on both surfaces, one publish and no staging batch in the record, exact
-//     usage, and a repeat giving every alias already_key.
-//   - TestTopicsBulk_HeldStagedAliasAddIsInvisibleAndHoldsTheOwnersWrites: a
-//     held CLI call shows no alias to get, list, usage or lexical search, and
-//     the owner's writes naming the Topic by one of its aliases, over MCP and
-//     from another CLI process, wait for it and, once published, add to the
-//     Topic found by the new key.
-//   - TestTopicsBulk_KilledCLIStagedAliasAddLeavesNoAliasAndItsLeaseToExpire.
-//   - TestTopicsBulk_AliasRemoveOverThresholdIsOneCommitAndWaitsForNoLease: an
-//     alias remove of more than 1,000 keys is one visible commit with no stage,
-//     and another owner's held staged alias add does not delay it.
-//
-// Not covered here: the in-process visibility and waiting rules (core and
-// store tests), the clean-up loop's own schedule and failure handling (the
-// worker tests), and the add's keys, values and caps
-// (topics_keys_values_test.go, topics_caps_test.go).
+// All populations are test-owned and successful public setup uses explicit
+// bounded calls. Staging proofs observe real stages and leases for actual
+// mutations, rather than treating independently committed chunks as staging.
+// Every process records transaction limits and cross-process spacing; waits
+// observe stage, lease, gate or cleanup state. Untagged lock holds are recorded
+// without a latency assertion. No real sidecar is used.
 
 import (
 	"context"
@@ -133,6 +37,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/topickey"
 	"github.com/gabemahoney/recall/internal/upgrade"
 	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
@@ -256,10 +161,10 @@ func bulkStages(t *testing.T, d *testkit.MatrixDeployment) []store.TopicStageRec
 	return testkit.TopicStageStates(t, d.StateDir)
 }
 
-func TestTopicsBulk_StagedAddOverThresholdOnBothSurfaces(t *testing.T) {
+func TestTopicsBulk_ReadBoundStagedAddOnBothSurfaces(t *testing.T) {
 	t.Parallel()
 	key := testkit.TopicKeyPlaceholder
-	vals := testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
+	vals := testkit.TopicStoreBulkValues(testkit.TopicReadBoundMutationValues)
 	caps := testkit.TopicsConfigDefaults()
 	var mu sync.Mutex
 	results := map[string]testkit.TopicResult{}
@@ -270,10 +175,11 @@ func TestTopicsBulk_StagedAddOverThresholdOnBothSurfaces(t *testing.T) {
 				ctx := bulkCtx(t)
 				d := startUnseededTopicDeployment(t, nil)
 				bot := d.Caller(testkit.RosterBotFresh)
+				seed := bulkPrepareReadBound(t, d, key, nil, vals...)
 				req := topicAddReq(key, testkit.TopicItemStrings(vals)...)
 
 				first := d.TopicOn(t, ctx, surface, req, bot)
-				requireAddResult(t, "the staged add", first, bulkAddWant(true, core.TopicOutcomeAdded, len(vals)))
+				requireAddResult(t, "the staged add", first, bulkAddWant(false, core.TopicOutcomeAdded, len(vals)))
 				mu.Lock()
 				results[surface] = first
 				mu.Unlock()
@@ -281,7 +187,7 @@ func TestTopicsBulk_StagedAddOverThresholdOnBothSurfaces(t *testing.T) {
 				if len(stages) != 1 || stages[0].Kind != store.TopicStageAdd || stages[0].State != store.TopicStagePublished {
 					t.Errorf("stages after the add: %+v; want exactly one published add stage", stages)
 				}
-				want := testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: vals})
+				want := testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: slices.Concat(seed, vals)})
 				requireUsage(t, ctx, d, bot, "usage after the add", want)
 
 				repeat := d.TopicOn(t, ctx, surface, req, bot)
@@ -302,7 +208,9 @@ func TestTopicsBulk_KilledCLIStageLeavesItsLeaseToExpire(t *testing.T) {
 	bot := d.Caller(testkit.RosterBotFresh)
 	caps := testkit.TopicsConfigDefaults()
 	keys := testkit.TopicAddKeys(3)
-	held := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
+	held := testkit.TopicBulkValues(testkit.TopicReadBoundMutationValues, 0)
+	seed := bulkPrepareReadBound(t, d, keys[0], nil, held...)
+	baseline := testkit.TopicBulkAdd{Key: keys[0], Values: seed}
 	viaMCP := testkit.TopicBulkAdd{Key: keys[1], Values: testkit.TopicBulkValues(testkit.TopicStoreAtThreshold/100, 1)}
 	viaCLI := testkit.TopicBulkAdd{Key: keys[2], Values: testkit.TopicBulkValues(testkit.TopicStoreAtThreshold/100, 2)}
 	period := testkit.TopicBulkKilledLeasePeriod
@@ -326,7 +234,7 @@ func TestTopicsBulk_KilledCLIStageLeavesItsLeaseToExpire(t *testing.T) {
 	if !testkit.TopicStagedWrite(t, d.StateDir) {
 		t.Errorf("the killed process's stage is not still staging")
 	}
-	requireUsage(t, ctx, d, bot, "usage after the kill", testkit.TopicBulkUsage(caps))
+	requireUsage(t, ctx, d, bot, "usage after the kill", testkit.TopicBulkUsage(caps, baseline))
 
 	// The owner's next adds, from serve over MCP and from another CLI
 	// process, wait for the lease to expire, then succeed.
@@ -361,7 +269,7 @@ func TestTopicsBulk_KilledCLIStageLeavesItsLeaseToExpire(t *testing.T) {
 			t.Errorf("the next add on %s returned %s after the kill; want it to wait at least %s for the lease to expire", name, out.elapsed, floor)
 		}
 	}
-	requireUsage(t, ctx, d, bot, "usage after the next adds", testkit.TopicBulkUsage(caps, viaMCP, viaCLI))
+	requireUsage(t, ctx, d, bot, "usage after the next adds", testkit.TopicBulkUsage(caps, baseline, viaMCP, viaCLI))
 
 	// The held values were never stored: adding them reports added, then
 	// already_present.
@@ -370,14 +278,14 @@ func TestTopicsBulk_KilledCLIStageLeavesItsLeaseToExpire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-adding the held values: %v", err)
 	}
-	requireAddResult(t, "re-adding the held values", mcp, bulkAddWant(true, core.TopicOutcomeAdded, len(held)))
+	requireAddResult(t, "re-adding the held values", mcp, bulkAddWant(false, core.TopicOutcomeAdded, len(held)))
 	cli, err := testkit.RunCLITopic(ctx, d.CLI, readd, bot)
 	if err != nil {
 		t.Fatalf("repeating the held values: %v", err)
 	}
 	requireAddResult(t, "repeating the held values", cli, bulkAddWant(false, core.TopicOutcomeAlreadyPresent, len(held)))
 	requireUsage(t, ctx, d, bot, "usage after the re-add", testkit.TopicBulkUsage(caps,
-		testkit.TopicBulkAdd{Key: keys[0], Values: held}, viaMCP, viaCLI))
+		testkit.TopicBulkAdd{Key: keys[0], Values: slices.Concat(seed, held)}, viaMCP, viaCLI))
 	requireBulkRecord(t, d, 2*testkit.TopicBulkBatches(len(held)))
 }
 
@@ -481,7 +389,9 @@ func TestTopicsBulk_McpDisconnectAbandonsStageAtOnce(t *testing.T) {
 			bot := d.Caller(testkit.RosterBotFresh)
 			caps := testkit.TopicsConfigDefaults()
 			keys := testkit.TopicAddKeys(3)
-			held := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
+			held := testkit.TopicBulkValues(testkit.TopicReadBoundMutationValues, 0)
+			seed := bulkPrepareReadBound(t, d, keys[0], nil, held...)
+			baseline := testkit.TopicBulkAdd{Key: keys[0], Values: seed}
 			next := testkit.TopicBulkAdd{Key: keys[1], Values: testkit.TopicBulkValues(testkit.TopicStoreAtThreshold/100, 1)}
 			nextCLI := testkit.TopicBulkAdd{Key: keys[2], Values: testkit.TopicBulkValues(testkit.TopicStoreAtThreshold/100, 2)}
 
@@ -501,7 +411,7 @@ func TestTopicsBulk_McpDisconnectAbandonsStageAtOnce(t *testing.T) {
 			if out := testkit.WaitTopicCall(t, call); out.Err == nil && !out.Result.IsError {
 				t.Errorf("the held add reported success to a caller that went away: %q", out.Result.Output)
 			}
-			requireUsage(t, ctx, d, bot, "usage after the caller went away", testkit.TopicBulkUsage(caps))
+			requireUsage(t, ctx, d, bot, "usage after the caller went away", testkit.TopicBulkUsage(caps, baseline))
 
 			// The owner's next writes proceed without waiting for a lease.
 			nextCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
@@ -516,15 +426,16 @@ func TestTopicsBulk_McpDisconnectAbandonsStageAtOnce(t *testing.T) {
 				t.Fatalf("the owner's next add from the CLI: %v", err)
 			}
 			requireAddResult(t, "the next add", cli, bulkAddWant(true, core.TopicOutcomeAdded, len(nextCLI.Values)))
-			requireUsage(t, ctx, d, bot, "usage after the next adds", testkit.TopicBulkUsage(caps, next, nextCLI))
+			requireUsage(t, ctx, d, bot, "usage after the next adds", testkit.TopicBulkUsage(caps, baseline, next, nextCLI))
 		})
 	}
 }
 
 // bulkHold starts a held staged add of the values under key over MCP as bot
 // and waits until its stage is held; it returns the call's channel.
-func bulkHold(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string, vals [][]byte) <-chan testkit.TopicCallOutcome {
+func bulkHold(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string, vals [][]byte) (<-chan testkit.TopicCallOutcome, [][]byte) {
 	t.Helper()
+	seed := bulkPrepareReadBound(t, d, key, nil, vals...)
 	s, err := testkit.DialMCPHTTPCaller(ctx, d.Serve.MCPURL, bot)
 	if err != nil {
 		t.Fatalf("dial serve: %v", err)
@@ -532,7 +443,7 @@ func bulkHold(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bo
 	t.Cleanup(func() { _ = s.Close() })
 	ch := testkit.StartTopicMCPCall(ctx, s.ClientSession, topicAddReq(key, testkit.TopicItemStrings(vals)...))
 	testkit.WaitTopicStageHeld(t, d.StateDir, testkit.TopicBulkBatches(len(vals)), testkit.TopicTxLogSource(testkit.TopicTxLogPath(d.Env)))
-	return ch
+	return ch, seed
 }
 
 func TestTopicsBulk_MessageSearchAnswersDuringHeldStage(t *testing.T) {
@@ -540,7 +451,7 @@ func TestTopicsBulk_MessageSearchAnswersDuringHeldStage(t *testing.T) {
 	ctx := bulkCtx(t)
 	d, pause := startHeldDeployment(t, testkit.TopicBulkLongLeasePeriod)
 	bot := d.Caller(testkit.RosterBotFresh)
-	vals := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
+	vals := testkit.TopicBulkValues(testkit.TopicReadBoundMutationValues, 0)
 	req := testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse), Caller: bot}
 
 	pages := func(what string) map[string]int {
@@ -558,7 +469,7 @@ func TestTopicsBulk_MessageSearchAnswersDuringHeldStage(t *testing.T) {
 		return out
 	}
 	before := pages("before the hold")
-	call := bulkHold(t, ctx, d, bot, testkit.TopicKeyPlaceholder, vals)
+	call, _ := bulkHold(t, ctx, d, bot, testkit.TopicKeyPlaceholder, vals)
 	during := pages("during the hold")
 	for surface, n := range before {
 		if during[surface] != n {
@@ -571,7 +482,7 @@ func TestTopicsBulk_MessageSearchAnswersDuringHeldStage(t *testing.T) {
 	if out.Err != nil || out.Result.Rejected() {
 		t.Fatalf("the held add after release: err %v, rejected %v (%q)", out.Err, out.Result.Rejected(), out.Result.ErrorText)
 	}
-	requireAddResult(t, "the held add", out.Result, bulkAddWant(true, core.TopicOutcomeAdded, len(vals)))
+	requireAddResult(t, "the held add", out.Result, bulkAddWant(false, core.TopicOutcomeAdded, len(vals)))
 }
 
 func TestTopicsBulk_CrashAfterPublishKeepsEveryValue(t *testing.T) {
@@ -581,15 +492,15 @@ func TestTopicsBulk_CrashAfterPublishKeepsEveryValue(t *testing.T) {
 	bot := d.Caller(testkit.RosterBotFresh)
 	caps := testkit.TopicsConfigDefaults()
 	key := testkit.TopicKeyPlaceholder
-	vals := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
+	vals := testkit.TopicBulkValues(testkit.TopicReadBoundMutationValues, 0)
 
-	call := bulkHold(t, ctx, d, bot, key, vals)
+	call, seed := bulkHold(t, ctx, d, bot, key, vals)
 	testkit.ReleaseTopicPause(t, pause)
 	out := testkit.WaitTopicCall(t, call)
 	if out.Err != nil {
 		t.Fatalf("the held add after release: %v", out.Err)
 	}
-	requireAddResult(t, "the held add", out.Result, bulkAddWant(true, core.TopicOutcomeAdded, len(vals)))
+	requireAddResult(t, "the held add", out.Result, bulkAddWant(false, core.TopicOutcomeAdded, len(vals)))
 
 	// Kill serve (SIGKILL) after the add returned, and start it again.
 	if err := d.Serve.Cmd.Process.Kill(); err != nil {
@@ -599,7 +510,7 @@ func TestTopicsBulk_CrashAfterPublishKeepsEveryValue(t *testing.T) {
 	d.Serve = nil
 	d.Start(t)
 
-	requireUsage(t, ctx, d, bot, "usage after the crash", testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: vals}))
+	requireUsage(t, ctx, d, bot, "usage after the crash", testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: slices.Concat(seed, vals)}))
 	res := d.Topic(t, ctx, topicAddReq(key, testkit.TopicItemStrings(vals)...), bot)
 	if err := testkit.CheckTopicEquivalence(res); err != nil {
 		t.Error(err)
@@ -741,9 +652,10 @@ func bulkLeaseEnv(period time.Duration) string {
 // bulkKillCLIStage starts a CLI staged add of the held values under key
 // held before its publish, waits for the stage, kills the process and
 // requires that the stage is still staging and that nothing is visible.
-func bulkKillCLIStage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string, period time.Duration) {
+func bulkKillCLIStage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string, period time.Duration) [][]byte {
 	t.Helper()
-	held := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
+	held := testkit.TopicBulkValues(testkit.TopicReadBoundMutationValues, 0)
+	seed := bulkPrepareReadBound(t, d, key, nil, held...)
 	pause := testkit.TopicPauseFile(t)
 	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
 	req := topicAddReq(key)
@@ -754,7 +666,8 @@ func bulkKillCLIStage(t *testing.T, ctx context.Context, d *testkit.MatrixDeploy
 	if !testkit.TopicStagedWrite(t, d.StateDir) {
 		t.Fatalf("the killed process's stage is not still staging")
 	}
-	requireUsageOn(t, ctx, d, testkit.StatusSurfaceCLI, bot, "usage after the kill", testkit.TopicBulkUsage(testkit.TopicsConfigDefaults()))
+	requireUsageOn(t, ctx, d, testkit.StatusSurfaceCLI, bot, "usage after the kill", testkit.TopicBulkUsage(testkit.TopicsConfigDefaults(), testkit.TopicBulkAdd{Key: key, Values: seed}))
+	return seed
 }
 
 func TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedAtServeStart(t *testing.T) {
@@ -766,7 +679,7 @@ func TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedAtServeStart(t *testing.T
 	caps := testkit.TopicsConfigDefaults()
 	key := testkit.TopicKeyPlaceholder
 
-	bulkKillCLIStage(t, ctx, d, bot, key, period)
+	seed := bulkKillCLIStage(t, ctx, d, bot, key, period)
 	testkit.WaitTopicCondition(t, "the killed stage's lease expired", func() (bool, string) {
 		held := testkit.TopicLeaseUnexpired(t, d.StateDir, time.Now(), period)
 		return !held, "the lease is still unexpired"
@@ -786,13 +699,13 @@ func TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedAtServeStart(t *testing.T
 	if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
 		t.Errorf("no clean-up outstanding for the abandoned stage")
 	}
-	requireUsage(t, ctx, d, bot, "usage with the abandoned stage not yet cleaned up", testkit.TopicBulkUsage(caps))
+	requireUsage(t, ctx, d, bot, "usage with the abandoned stage not yet cleaned up", testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: seed}))
 
 	testkit.ReleaseTopicCleanupHold(t, hold)
 	testkit.WaitTopicCleanupDone(t, d.StateDir)
 	requireNoStages(t, d, "after clean-up")
 	testkit.CheckTopicConsistency(t, d.StateDir)
-	requireKeyFree(t, ctx, d, bot, key)
+	kvRequireItems(t, "seed survives reclamation", kvChain(t, ctx, d, kvGetReq(key), bot), testkit.TopicItemStrings(seed))
 	requireCleanupRecord(t, testkit.TopicTxLogPath(d.Env), 1)
 }
 
@@ -805,7 +718,7 @@ func TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedWhileServeRuns(t *testing
 	caps := testkit.TopicsConfigDefaults()
 	key := testkit.TopicKeyPlaceholder
 
-	bulkKillCLIStage(t, ctx, d, bot, key, period)
+	seed := bulkKillCLIStage(t, ctx, d, bot, key, period)
 
 	// No write follows the kill: the sweep alone abandons the stage once its
 	// lease expires, and clean-up removes the rows.
@@ -815,38 +728,25 @@ func TestTopicsBulk_KilledCLIStageIsAbandonedAndCleanedWhileServeRuns(t *testing
 		return len(stages) == 0 && !outstanding, fmt.Sprintf("stages %+v, clean-up outstanding %v (%q)", stages, outstanding, kind)
 	})
 	testkit.CheckTopicConsistency(t, d.StateDir)
-	requireUsage(t, ctx, d, bot, "usage after clean-up", testkit.TopicBulkUsage(caps))
-	requireKeyFree(t, ctx, d, bot, key)
+	requireUsage(t, ctx, d, bot, "usage after clean-up", testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: seed}))
+	kvRequireItems(t, "seed survives reclamation", kvChain(t, ctx, d, kvGetReq(key), bot), testkit.TopicItemStrings(seed))
 	requireCleanupRecord(t, testkit.TopicTxLogPath(d.Env), 1)
 }
 
 func TestTopicsBulk_KilledServeMidCleanupIsFinishedByTheNextServe(t *testing.T) {
 	t.Parallel()
 	ctx := bulkCtx(t)
-	period := testkit.TopicBulkLongLeasePeriod
-	pause := testkit.TopicPauseFile(t)
 	hold := testkit.TopicCleanupHoldFile(t)
-	d := startUnseededTopicDeployment(t, nil, append(testkit.TopicPauseEnv(pause, period), testkit.TopicCleanupHoldEnv(hold))...)
-	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
 	t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
-	bot := d.Caller(testkit.RosterBotFresh)
-	caps := testkit.TopicsConfigDefaults()
 	key := testkit.TopicKeyPlaceholder
 	vals := testkit.TopicBulkValues(bulkCleanupBatches*testkit.TopicStoreAtThreshold, 0)
+	d := bulkSeeded(t, []testkit.TopicCoreSeed{{Key: key, Values: vals}}, testkit.TopicCleanupHoldEnv(hold))
+	bot := d.Caller(testkit.RosterBotFresh)
 	txLog := testkit.TopicTxLogPath(d.Env)
-
-	// A stage big enough for several clean-up batches, abandoned at once by
-	// its caller going away, with clean-up held until the test is ready.
-	s := testkit.DialTopicDroppable(ctx, t, d.Serve, bot)
-	call := testkit.StartTopicMCPCall(ctx, s.Session, topicAddReq(key, testkit.TopicItemStrings(vals)...))
-	testkit.WaitTopicStageHeld(t, d.StateDir, testkit.TopicBulkBatches(len(vals)), testkit.TopicTxLogSource(txLog))
-	if n := s.Drop(); n == 0 {
-		t.Fatalf("the session had no connection to drop")
-	}
-	testkit.WaitTopicStageAbandoned(t, d.StateDir, period)
-	_ = testkit.WaitTopicCall(t, call)
-	want := testkit.TopicBulkUsage(caps)
-	requireUsage(t, ctx, d, bot, "usage before clean-up", want)
+	res := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicDeleteReq(key), bot)
+	requireCanonical(t, "large delete", res, core.TopicDeleteResult{Found: true, ValuesRemoved: int64(len(vals))})
+	want := testkit.TopicBulkUsage(testkit.TopicsConfigDefaults())
+	requireUsage(t, ctx, d, bot, "usage before cleanup", want)
 
 	// Release clean-up and kill serve after its first batch, while work is
 	// still outstanding.
@@ -1143,9 +1043,8 @@ func TestTopicsBulk_RemoveMatchesSingleTransactionOnBothSurfaces(t *testing.T) {
 		n      int
 		staged bool
 	}{
-		{"just under the limit", testkit.TopicStoreRemoveUnderLimit, false},
-		{"at the limit", testkit.TopicStoreRemoveAtLimit, false},
-		{"just over the limit", testkit.TopicStoreRemoveOverLimit, true},
+		{"just under the limit", core.TopicPerCallItemLimit - 2, false},
+		{"at the limit", core.TopicPerCallItemLimit - 1, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -1209,7 +1108,8 @@ func bulkStartHeldRemove(t *testing.T, ctx context.Context, key string, n, kept 
 	vals = testkit.TopicReadValues(n + kept)
 	pause = testkit.TopicPauseFile(t)
 	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
-	d = bulkSeeded(t, testkit.TopicReadValueSeeds(key, n+kept), testkit.TopicPauseEnv(pause, testkit.TopicBulkLongLeasePeriod)...)
+	d = bulkSeeded(t, nil, testkit.TopicPauseEnv(pause, testkit.TopicBulkLongLeasePeriod)...)
+	vals = bulkPrepareReadBound(t, d, key, vals[:n])
 	bot := d.Caller(testkit.RosterBotFresh)
 	s, err := testkit.DialMCPHTTPCaller(ctx, d.Serve.MCPURL, bot)
 	if err != nil {
@@ -1225,7 +1125,7 @@ func TestTopicsBulk_StagedRemoveIsInvisibleUntilPublished(t *testing.T) {
 	t.Parallel()
 	ctx := bulkCtx(t)
 	const kept = 3
-	n := testkit.TopicStoreRemoveOverLimit
+	n := testkit.TopicReadBoundMutationValues
 	key := testkit.TopicKeyPlaceholder
 	d, vals, pause, call := bulkStartHeldRemove(t, ctx, key, n, kept)
 	bot := d.Caller(testkit.RosterBotFresh)
@@ -1253,7 +1153,7 @@ func TestTopicsBulk_StagedRemoveIsInvisibleUntilPublished(t *testing.T) {
 	left := vals[n:]
 	kvRequireItems(t, "get after publish", kvChain(t, ctx, d, kvGetReq(key), bot), testkit.TopicItemStrings(left))
 	final := testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: left})
-	bulkRead(t, ctx, d, bot, "after publish", final, testkit.TopicListItem(key, nil, kept))
+	bulkRead(t, ctx, d, bot, "after publish", final, testkit.TopicListItem(key, nil, int64(len(left))))
 	if stages := bulkStages(t, d); len(stages) > 1 || (len(stages) == 1 && stages[0].State != store.TopicStagePublished) {
 		t.Errorf("stages after publish: %+v; want one published remove stage or none", stages)
 	}
@@ -1272,10 +1172,11 @@ func TestTopicsBulk_KilledCLIStagedRemoveLeavesEveryValueLive(t *testing.T) {
 	ctx := bulkCtx(t)
 	period := testkit.TopicBulkKilledLeasePeriod
 	const kept = 3
-	n := testkit.TopicStoreRemoveOverLimit
+	n := testkit.TopicReadBoundMutationValues
 	key := testkit.TopicKeyPlaceholder
 	vals := testkit.TopicReadValues(n + kept)
-	d := bulkSeeded(t, testkit.TopicReadValueSeeds(key, n+kept), bulkLeaseEnv(period))
+	d := bulkSeeded(t, nil, bulkLeaseEnv(period))
+	vals = bulkPrepareReadBound(t, d, key, vals[:n])
 	bot := d.Caller(testkit.RosterBotFresh)
 	caps := testkit.TopicsConfigDefaults()
 	whole := testkit.TopicBulkUsage(caps, testkit.TopicBulkAdd{Key: key, Values: vals})
@@ -1320,8 +1221,9 @@ type bulkDeferredKind struct {
 	stored int
 	// removed is how many of the first values the write removes (all of them
 	// for a delete).
-	removed int
-	del     bool
+	removed   int
+	del       bool
+	readBound bool
 }
 
 func bulkDeferredKinds(currentModel bool) []bulkDeferredKind {
@@ -1329,11 +1231,15 @@ func bulkDeferredKinds(currentModel bool) []bulkDeferredKind {
 	if currentModel {
 		deleteCount, removeCount = testkit.TopicStoreDeleteVectorDeferredValues, testkit.TopicStoreRemoveVectorDeferredValues
 	}
-	return []bulkDeferredKind{
+	rows := []bulkDeferredKind{
 		{name: "delete past the inline limit", stored: deleteCount, removed: deleteCount, del: true},
 		{name: "remove past the inline limit", stored: removeCount + 3, removed: removeCount},
-		{name: "staged remove", stored: testkit.TopicStoreRemoveOverLimit + 3, removed: testkit.TopicStoreRemoveOverLimit},
+		{name: "read-bound staged remove", stored: testkit.TopicReadBoundMutationValues, removed: testkit.TopicReadBoundMutationValues, readBound: true},
 	}
+	if !currentModel {
+		rows = append(rows[:1], rows[2])
+	}
+	return rows
 }
 
 // bulkWrite is the kind's write to key.
@@ -1362,7 +1268,17 @@ func TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld(t *testing.T) {
 			vals := testkit.TopicReadValues(kind.stored)
 			hold := testkit.TopicCleanupHoldFile(t)
 			t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
-			d := bulkSeeded(t, append(testkit.TopicReadValueSeeds(keys[0], kind.stored), testkit.TopicReadValueSeeds(keys[1], kind.stored)...), testkit.TopicCleanupHoldEnv(hold))
+			seeds := append(testkit.TopicReadValueSeeds(keys[0], kind.stored), testkit.TopicReadValueSeeds(keys[1], kind.stored)...)
+			if kind.readBound {
+				seeds = nil
+			}
+			d := bulkSeeded(t, seeds, testkit.TopicCleanupHoldEnv(hold))
+			if kind.readBound {
+				requested := vals[:kind.removed]
+				vals = bulkPrepareReadBound(t, d, keys[0], requested)
+				bulkPrepareReadBound(t, d, keys[1], requested)
+				kind.stored = len(vals)
+			}
 			bot := d.Caller(testkit.RosterBotFresh)
 			txLog := testkit.TopicTxLogPath(d.Env)
 			caps := testkit.TopicsConfigDefaults()
@@ -1431,14 +1347,19 @@ func TestTopicsBulk_DeferredWorkIsFinalWhileCleanupIsHeld(t *testing.T) {
 
 func TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe(t *testing.T) {
 	t.Parallel()
-	for _, kind := range bulkDeferredKinds(false)[:2] {
+	for _, kind := range bulkDeferredKinds(false) {
 		t.Run(kind.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := bulkCtx(t)
 			key := testkit.TopicKeyPlaceholder
 			vals := testkit.TopicReadValues(kind.stored)
 			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
-			d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicReadValueSeeds(key, kind.stored)})
+			if kind.readBound {
+				vals = bulkPrepareReadBound(t, d, key, vals)
+				kind.stored = len(vals)
+			} else {
+				d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicReadValueSeeds(key, kind.stored)})
+			}
 			bot := d.Caller(testkit.RosterBotFresh)
 			txLog := testkit.TopicTxLogPath(d.Env)
 			caps := testkit.TopicsConfigDefaults()
@@ -1489,7 +1410,7 @@ func TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe(t *testing.T) {
 // the word matches a Topic only once the call has published.
 func bulkAliasItems(t testing.TB) []string {
 	t.Helper()
-	items := testkit.TopicAliasKeysOfSize(testkit.TopicAliasOverThreshold-1, testkit.TopicAliasRouteKeySize)
+	items := testkit.TopicAliasKeysOfSize(testkit.TopicReadBoundMutationValues, testkit.TopicAliasRouteKeySize)
 	return append(items, amWord(t))
 }
 
@@ -1560,8 +1481,13 @@ func bulkDial(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bo
 // before its publish under a lease of period, and waits until its stage is
 // held (the owner's lease taken). It returns the process, its request and the file whose creation
 // releases the hold.
-func bulkHeldAliasAdd(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string, items []string, period time.Duration) (*testkit.TopicCLIProc, testkit.TopicRequest, string) {
+func bulkHeldAliasAdd(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, key string, items []string, period time.Duration, owners ...string) (*testkit.TopicCLIProc, testkit.TopicRequest, string) {
 	t.Helper()
+	owner := testkit.RosterBotFresh.Poster
+	if len(owners) > 0 {
+		owner = owners[0]
+	}
+	bulkPrepareAliasReadBound(t, d, key, owner)
 	pause := testkit.TopicPauseFile(t)
 	t.Cleanup(func() { testkit.ReleaseTopicPause(t, pause) })
 	req := capAliasInputReq(testkit.TopicOpAliasAdd, key, testkit.TopicInputStdin, items)
@@ -1582,7 +1508,7 @@ func requireOnlyHeldAliasStage(t *testing.T, d *testkit.MatrixDeployment, what s
 	}
 }
 
-func TestTopicsBulk_StagedAliasAddOverThresholdOnBothSurfaces(t *testing.T) {
+func TestTopicsBulk_ReadBoundStagedAliasAddOnBothSurfaces(t *testing.T) {
 	t.Parallel()
 	key, value := testkit.TopicKeyPlaceholder, testkit.TopicAddValueFirst
 	var mu sync.Mutex
@@ -1596,6 +1522,7 @@ func TestTopicsBulk_StagedAliasAddOverThresholdOnBothSurfaces(t *testing.T) {
 				bot := kvBot(d)
 				items := bulkAliasItems(t)
 				capCreate(t, ctx, d, surface, key, value)
+				bulkPrepareAliasReadBound(t, d, key, testkit.RosterBotFresh.Poster)
 				base := bulkAliasUsage(key, []string{value}, nil)
 				requireUsage(t, ctx, d, bot, "usage before the alias add", base)
 
@@ -1745,7 +1672,7 @@ func TestTopicsBulk_KilledCLIStagedAliasAddLeavesNoAliasAndItsLeaseToExpire(t *t
 	bulkTxCounts(t, testkit.TopicTxLogPath(d.Env))
 }
 
-func TestTopicsBulk_AliasRemoveOverThresholdIsOneCommitAndWaitsForNoLease(t *testing.T) {
+func TestTopicsBulk_BoundedAliasRemovesWaitForNoOtherOwnersLease(t *testing.T) {
 	t.Parallel()
 	ctx := bulkCtx(t)
 	// Serve reads a lease as held only within two of its own periods, so it
@@ -1769,13 +1696,14 @@ func TestTopicsBulk_AliasRemoveOverThresholdIsOneCommitAndWaitsForNoLease(t *tes
 			t.Fatalf("create %q: %+v (%q)", c.key, r.Add, r.ErrorText)
 		}
 	}
-	for _, items := range [][]string{owned[:testkit.TopicAliasAtThreshold], owned[testkit.TopicAliasAtThreshold:]} {
+	for _, batch := range testkit.TopicValueBatches(testkit.TopicAddBytes(owned...)) {
+		items := testkit.TopicItemStrings(batch)
 		r := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, capAliasInputReq(testkit.TopicOpAliasAdd, keys[1], testkit.TopicInputFile, items), botB)
 		requireCanonical(t, "building B's aliases", r, bulkAliasAddedOf(len(items)))
 	}
 
 	// Owner A's staged alias add is held under a lease no wait outlasts.
-	proc, req, pause := bulkHeldAliasAdd(t, ctx, d, botA, keys[0], bulkAliasItems(t), testkit.TopicBulkLongLeasePeriod)
+	proc, req, pause := bulkHeldAliasAdd(t, ctx, d, botA, keys[0], bulkAliasItems(t), testkit.TopicBulkLongLeasePeriod, testkit.TopicUsageBotOne.Owner)
 	requireOnlyHeldAliasStage(t, d, "while A is held")
 	path := testkit.TopicTxLogPath(d.Env)
 	before := bulkTxCounts(t, path)
@@ -1783,13 +1711,25 @@ func TestTopicsBulk_AliasRemoveOverThresholdIsOneCommitAndWaitsForNoLease(t *tes
 	// B's remove of 1,001 aliases and one absent key is one visible commit: no
 	// stage, no lease and no wait for A's.
 	remove := capAliasInputReq(testkit.TopicOpAliasRemove, keys[1], testkit.TopicInputFile, append(slices.Clone(owned), absent))
-	callCtx, cancel := context.WithTimeout(ctx, topicStepTimeout)
-	defer cancel()
-	got := d.TopicOn(t, callCtx, testkit.StatusSurfaceMCP, remove, botB)
-	requireCanonical(t, "B's remove", got, core.TopicAliasRemoveResult{Found: true,
-		Outcomes: append(testkit.TopicOutcomes(core.TopicOutcomeRemoved, len(owned)), core.TopicOutcomeNotAKey)})
+	refused := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, remove, botB)
+	if !refused.Rejected() || refused.ErrorText != core.TopicAliasesOverItemLimitError(int64(len(owned)+1)).Error() {
+		t.Fatal("oversized alias remove was not refused")
+	}
+	bulkWantAliasesAs(t, ctx, d, botB, "after oversized refusal", keys[1], owned, []string{value})
+	batches := testkit.TopicValueBatches(testkit.TopicAddBytes(owned...))
+	for i, batch := range batches {
+		items := testkit.TopicItemStrings(batch)
+		want := testkit.TopicRemovedOutcomes(len(items))
+		if i == len(batches)-1 {
+			items = append(slices.Clone(items), absent)
+			want = append(want, core.TopicOutcomeNotAKey)
+		}
+		got := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, capAliasInputReq(testkit.TopicOpAliasRemove, keys[1], testkit.TopicInputFile, items), botB)
+		requireCanonical(t, "bounded B remove", got, core.TopicAliasRemoveResult{Found: true, Outcomes: want})
+	}
+
 	after := bulkTxCounts(t, path)
-	for kind, want := range map[store.TopicTxKind]int{store.TopicTxVisibleCommit: 1, store.TopicTxStaging: 0, store.TopicTxPublish: 0} {
+	for kind, want := range map[store.TopicTxKind]int{store.TopicTxVisibleCommit: len(batches), store.TopicTxStaging: 0, store.TopicTxPublish: 0} {
 		if delta := after[kind] - before[kind]; delta != want {
 			t.Errorf("the remove committed %d %s transaction(s); want %d", delta, kind, want)
 		}
@@ -1802,7 +1742,7 @@ func TestTopicsBulk_AliasRemoveOverThresholdIsOneCommitAndWaitsForNoLease(t *tes
 	requireUsage(t, ctx, d, botB, "B's usage after the remove", bulkAliasUsage(keys[1], []string{value}, nil))
 
 	testkit.ReleaseTopicPause(t, pause)
-	requireCanonical(t, "A's alias add after the release", proc.Result(t, req), bulkAliasAddedOf(testkit.TopicAliasOverThreshold))
+	requireCanonical(t, "A's alias add after the release", proc.Result(t, req), bulkAliasAddedOf(testkit.TopicReadBoundMutationValues+1))
 }
 
 // bulkMergeSeeded uses legitimate store seeding while serve is stopped, so
@@ -2118,5 +2058,55 @@ func TestTopicsBulk_MergeCollapsePurgeCountWithVectors(t *testing.T) {
 			}
 			testkit.CheckTopicConsistency(t, d.StateDir)
 		})
+	}
+}
+
+// Seed only while serve is stopped. The returned complete baseline makes
+// invisibility assertions cover the existing Topic as well as the mutation.
+func bulkPrepareReadBound(t *testing.T, d *testkit.MatrixDeployment, key string, present [][]byte, absent ...[]byte) [][]byte {
+	t.Helper()
+	running := d.Serve != nil
+	if running {
+		d.Stop(t)
+	}
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.RecordTopicTx(t, s)
+	parsed, err := topickey.Parse(topickey.ParamKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := testkit.SeedTopicReadBoundSplit(t, s, testkit.RosterBotFresh.Poster, store.TopicSeedKey{Written: parsed.Written, Folded: parsed.Folded}, present, absent...)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if running {
+		d.Start(t)
+	}
+	return all
+}
+
+func bulkPrepareAliasReadBound(t *testing.T, d *testkit.MatrixDeployment, key, owner string) {
+	t.Helper()
+	running := d.Serve != nil
+	if running {
+		d.Stop(t)
+	}
+	hold := testkit.TopicCleanupHoldFile(t)
+	t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
+	d.SetEnv(t, testkit.TopicCleanupHoldEnv(hold))
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.RecordTopicTx(t, s)
+	testkit.SeedTopicAliasReadBound(t, s, owner, key, []byte(testkit.TopicAddValueFirst))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if running {
+		d.Start(t)
 	}
 }

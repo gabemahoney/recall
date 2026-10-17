@@ -811,9 +811,11 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	requireCanonical(t, "message separation inline merge", amMergeOn(t, d, testkit.StatusSurfaceCLI, keys3[0], keys3[1]), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 2, KeysMoved: 2})
 	requireSnapshot(t, "message pages after inline merge", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
 	deferred := topicAddKey(t)
-	add := topicAddReq(deferred)
-	add.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: testkit.TopicItemStrings(testkit.TopicStoreBulkValues(testkit.TopicMergeDeferredCount))}
-	kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, add)
+	for _, batch := range testkit.TopicValueBatches(testkit.TopicStoreBulkValues(testkit.TopicMergeDeferredCount)) {
+		add := topicAddReq(deferred)
+		add.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: testkit.TopicItemStrings(batch)}
+		kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, add)
+	}
 	merged := amMergeOn(t, d, testkit.StatusSurfaceMCP, keys3[0], deferred)
 	if merged.Rejected() || merged.Merge == nil || merged.Merge.Outcome != core.TopicOutcomeMerged {
 		t.Fatal("deferred separation merge failed")
@@ -1064,64 +1066,6 @@ func TestTopicReadBack_ListIsInFoldedKeyOrder(t *testing.T) {
 	kvRequireItems(t, "list", kvChain(t, ctx, d, testkit.TopicRequest{Op: testkit.TopicOpList}, bot), want)
 }
 
-func TestTopicReadBack_StagedAddIsInvisibleUntilPublish(t *testing.T) {
-	t.Parallel()
-	ctx := bulkCtx(t)
-	d, pause := startHeldDeployment(t, testkit.TopicBulkLongLeasePeriod)
-	bot := d.Caller(testkit.RosterBotFresh)
-	caps := testkit.TopicsConfigDefaults()
-	existing := testkit.TopicAddKeys(1)[0]
-	stored := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
-	staged := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
-	key := testkit.TopicKeyPlaceholder
-	kvWantAdd(t, "the existing Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(existing, stored...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(stored)))
-
-	list := testkit.TopicRequest{Op: testkit.TopicOpList}
-	wantBefore := []string{testkit.TopicListItem(existing, nil, int64(len(stored)))}
-	usage := testkit.TopicBulkUsage(caps)
-	usage.TopicsUsed, usage.ValuesUsed, usage.BytesUsed = 1, int64(len(stored)), int64(len(existing)+len(stored[0])+len(stored[1]))
-
-	call := bulkHold(t, ctx, d, bot, key, staged)
-	// While the stage is held: the new Topic is not found and not listed,
-	// the existing one is whole, and usage counts neither.
-	notFound := d.Topic(t, ctx, kvGetReq(key), bot)
-	if err := testkit.CheckTopicEquivalence(notFound); err != nil {
-		t.Errorf("get of the staged key: %v", err)
-	}
-	for surface, r := range notFound {
-		if r.Rejected() || r.Get == nil || r.Get.Found || len(r.Get.Results) != 0 {
-			t.Errorf("get of the staged key on %s: rejected %v (%q), %+v; want Topic not found", surface, r.Rejected(), r.ErrorText, r.Get)
-		}
-	}
-	kvRequireItems(t, "list during the hold", kvChain(t, ctx, d, list, bot), wantBefore)
-	kvRequireItems(t, "get of the existing Topic during the hold", kvChain(t, ctx, d, kvGetReq(existing), bot), stored)
-	requireUsage(t, ctx, d, bot, "usage during the hold", usage)
-	// Search sees the same: none of the staged values, the stored ones whole.
-	word := testkit.TopicStoreValueWord()
-	kvRequireSearch(t, ctx, d, "search of the staged values during the hold", word, "")
-	kvRequireSearch(t, ctx, d, "search within the staged key during the hold", word, key)
-	kvRequireSearch(t, ctx, d, "search of a stored value during the hold", stored[0], "", kvHits(existing, stored[0])...)
-
-	testkit.ReleaseTopicPause(t, pause)
-	out := testkit.WaitTopicCall(t, call)
-	if out.Err != nil || out.Result.Rejected() {
-		t.Fatalf("the held add after release: err %v, rejected %v (%q)", out.Err, out.Result.Rejected(), out.Result.ErrorText)
-	}
-
-	// After the publish every value is there, in the order sent.
-	var want []string
-	for _, v := range staged {
-		want = append(want, string(v))
-	}
-	kvRequireItems(t, "get after the publish", kvChain(t, ctx, d, kvGetReq(key), bot), want)
-	kvRequireSearch(t, ctx, d, "search after the publish", word, "", kvHits(key, want...)...)
-	kvRequireSearch(t, ctx, d, "search within the key after the publish", word, key, kvHits(key, want...)...)
-	kvRequireSearch(t, ctx, d, "search of a stored value after the publish", stored[0], "", kvHits(existing, stored[0])...)
-	// The list is sorted by folded key: the placeholder key, then the numbered.
-	kvRequireItems(t, "list after the publish", kvChain(t, ctx, d, list, bot),
-		[]string{testkit.TopicListItem(key, nil, int64(len(staged))), testkit.TopicListItem(existing, nil, int64(len(stored)))})
-}
-
 // A staged add to a Topic that already exists is as invisible as one that
 // creates it: until the publish a get and a list show only the old values,
 // after it the old values and then the appended ones in the order sent.
@@ -1129,34 +1073,25 @@ func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
 	t.Parallel()
 	ctx := bulkCtx(t)
 	d, pause := startHeldDeployment(t, testkit.TopicBulkLongLeasePeriod)
-	bot := d.Caller(testkit.RosterBotFresh)
-	key := testkit.TopicAddKeys(1)[0]
-	stored := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
-	staged := testkit.TopicBulkValues(testkit.TopicStoreOverThreshold, 0)
-	kvWantAdd(t, "the existing Topic", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(key, stored...)), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(stored)))
-	list := testkit.TopicRequest{Op: testkit.TopicOpList}
-
-	call := bulkHold(t, ctx, d, bot, key, staged)
-	kvRequireItems(t, "get during the hold", kvChain(t, ctx, d, kvGetReq(key), bot), stored)
-	kvRequireItems(t, "list during the hold", kvChain(t, ctx, d, list, bot), []string{testkit.TopicListItem(key, nil, int64(len(stored)))})
-	word := testkit.TopicStoreValueWord()
-	kvRequireSearch(t, ctx, d, "search of the staged values during the hold", word, "")
-	kvRequireSearch(t, ctx, d, "search of a stored value during the hold", stored[0], key, kvHits(key, stored[0])...)
-
+	bot := kvBot(d)
+	key := testkit.TopicKeyPlaceholder
+	staged := testkit.TopicBulkValues(testkit.TopicReadBoundMutationValues, 0)
+	call, seed := bulkHold(t, ctx, d, bot, key, staged)
+	want := testkit.TopicItemStrings(seed)
+	kvRequireItems(t, "get held", kvChain(t, ctx, d, kvGetReq(key), bot), want)
+	kvRequireItems(t, "list held", kvChain(t, ctx, d, testkit.TopicRequest{Op: testkit.TopicOpList}, bot), []string{testkit.TopicListItem(key, nil, int64(len(want)))})
+	held := bulkSnapshot(t, ctx, d, bot, key)
+	requireSnapshot(t, "held reads stable", bulkSnapshot(t, ctx, d, bot, key), held)
 	testkit.ReleaseTopicPause(t, pause)
 	out := testkit.WaitTopicCall(t, call)
-	if out.Err != nil || out.Result.Rejected() {
-		t.Fatalf("the held append after release: err %v, rejected %v (%q)", out.Err, out.Result.Rejected(), out.Result.ErrorText)
+	requireAddResult(t, "permitted staged mutation", out.Result, bulkAddWant(false, core.TopicOutcomeAdded, len(staged)))
+	if out.Err != nil {
+		t.Fatal(out.Err)
 	}
-
-	want := slices.Clone(stored)
-	for _, v := range staged {
-		want = append(want, string(v))
-	}
-	kvRequireItems(t, "get after the publish", kvChain(t, ctx, d, kvGetReq(key), bot), want)
-	kvRequireItems(t, "list after the publish", kvChain(t, ctx, d, list, bot), []string{testkit.TopicListItem(key, nil, int64(len(want)))})
-	kvRequireSearch(t, ctx, d, "search of the staged values after the publish", word, "", kvHits(key, want[len(stored):]...)...)
-	kvRequireSearch(t, ctx, d, "search of a stored value after the publish", stored[0], "", kvHits(key, stored[0])...)
+	want = append(want, testkit.TopicItemStrings(staged)...)
+	kvRequireItems(t, "get published", kvChain(t, ctx, d, kvGetReq(key), bot), want)
+	kvRequireItems(t, "list published", kvChain(t, ctx, d, testkit.TopicRequest{Op: testkit.TopicOpList}, bot), []string{testkit.TopicListItem(key, nil, int64(len(want)))})
+	requireBulkRecord(t, d, 1)
 }
 
 // Remove and delete (Epic 6c; KV-3, KV-8, KV-9, KV-10, RS-10), end to end on

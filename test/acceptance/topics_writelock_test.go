@@ -355,7 +355,12 @@ func (r *topicLockRun) foreground(t *testing.T) {
 		r.shape(t, h, len(f.Value), testkit.TopicLockMergeOne)
 		req := topicLockKeyRequest(testkit.TopicOpAliasAdd, h)
 		req.Aliases = f.Aliases
-		r.call(t, w, h.Owner, req, true, "")
+		r.call(t, w, h.Owner, req, false, core.TopicAliasesOverItemLimitError(int64(len(req.Aliases))).Error())
+		r.shape(t, h, len(f.Value), testkit.TopicLockMergeOne)
+		for _, batch := range f.Batches {
+			req.Aliases = batch
+			r.call(t, w, h.Owner, req, false, "")
+		}
 		r.wait(t, "maximum-key vector replacement", false)
 		r.shape(t, h, testkit.TopicLockMergeOne, len(f.Keys))
 	})
@@ -366,18 +371,29 @@ func (r *topicLockRun) foreground(t *testing.T) {
 		if len(req.Aliases) != testkit.TopicLockAliasCount {
 			t.Fatal("bulk alias premise was reduced")
 		}
-		r.call(t, w, h.Owner, req, true, testkit.TopicLockAliasRefusal())
-		r.wait(t, "refused staged alias lease released", false)
+		r.call(t, w, h.Owner, req, false, testkit.TopicLockAliasRefusal())
+		r.wait(t, "count refusal leaves no lease", false)
 		r.shape(t, h, testkit.TopicLockMergeOne, len(testkit.TopicAliasFullSetOf().Keys))
 	})
-	r.window(t, "bulk-alias-inline-remove", nil, func(t *testing.T, w *topicLockWindow) {
+	r.window(t, "bulk-alias-bounded-remove", nil, func(t *testing.T, w *topicLockWindow) {
 		h := r.d.Handles[testkit.TopicLockMaxKeys]
 		req := topicLockKeyRequest(testkit.TopicOpAliasRemove, h)
 		req.Aliases = testkit.TopicLockRemoveAliases()
-		res := r.call(t, w, h.Owner, req, false, "")
-		if res.AliasRemove == nil || len(res.AliasRemove.Outcomes) != testkit.TopicLockAliasCount || countTopicLockOutcome(res.AliasRemove.Outcomes, core.TopicOutcomeRemoved) != len(testkit.TopicAliasFullSetOf().Aliases) {
-			t.Fatal("bulk alias remove did not carry the full input or remove every alias")
+		r.call(t, w, h.Owner, req, false, core.TopicAliasesOverItemLimitError(int64(len(req.Aliases))).Error())
+		r.shape(t, h, testkit.TopicLockMergeOne, len(testkit.TopicAliasFullSetOf().Keys))
+		removed := 0
+		for _, batch := range testkit.TopicAliasFullSetOf().Batches {
+			req.Aliases = batch
+			res := r.call(t, w, h.Owner, req, false, "")
+			if res.AliasRemove == nil || countTopicLockOutcome(res.AliasRemove.Outcomes, core.TopicOutcomeRemoved) != len(batch) {
+				t.Fatal("bounded remove did not remove every supplied alias")
+			}
+			removed += len(batch)
 		}
+		if removed != len(testkit.TopicAliasFullSetOf().Aliases) {
+			t.Fatal("bounded removal lost aliases")
+		}
+
 		r.wait(t, "bulk alias removal current-key vector", false)
 		r.shape(t, h, testkit.TopicLockMergeOne, testkit.TopicLockMergeOne)
 	})
@@ -387,28 +403,95 @@ func (r *topicLockRun) foreground(t *testing.T) {
 			values := testkit.TopicLockValuesOf(scenario)
 			req := topicLockKeyRequest(testkit.TopicOpAdd, h)
 			req.Values = values
-			res := r.call(t, w, h.Owner, req, scenario == testkit.TopicLockStagedAdd, "")
-			if res.Add == nil || countTopicLockOutcome(res.Add.Outcomes, core.TopicOutcomeAdded) != len(values) {
-				t.Fatal("add did not write every stated payload value")
+			if scenario == testkit.TopicLockStagedAdd {
+				r.call(t, w, h.Owner, req, false, core.TopicValuesOverItemLimitError(int64(len(values))).Error())
+				r.shape(t, h, 0, 0)
 			}
+			for _, batch := range testkit.TopicValueBatches(testkit.TopicAddBytes(values...)) {
+				req.Values = testkit.TopicItemStrings(batch)
+				res := r.call(t, w, h.Owner, req, false, "")
+				if res.Add == nil || countTopicLockOutcome(res.Add.Outcomes, core.TopicOutcomeAdded) != len(batch) {
+					t.Fatal("bounded add lost values")
+				}
+			}
+
 			r.wait(t, "every added value embedded", false)
 			r.shape(t, h, len(values), testkit.TopicLockMergeOne)
 			w.workerInserts = int64(len(values))
 		})
 	}
-	r.window(t, "full-staged-remove", nil, func(t *testing.T, w *topicLockWindow) {
+	r.window(t, "full-bounded-remove", nil, func(t *testing.T, w *topicLockWindow) {
 		h := r.d.Handles[testkit.TopicLockStagedAdd]
 		req := topicLockKeyRequest(testkit.TopicOpRemove, h)
 		req.Values = testkit.TopicLockValuesOf(testkit.TopicLockStagedAdd)
-		res := r.call(t, w, h.Owner, req, true, "")
-		if res.Remove == nil || !res.Remove.Deleted || countTopicLockOutcome(res.Remove.Outcomes, core.TopicOutcomeRemoved) != testkit.TopicLockValues {
-			t.Fatal("staged remove did not remove all full-scale values")
+		r.call(t, w, h.Owner, req, false, core.TopicValuesOverItemLimitError(int64(len(req.Values))).Error())
+		r.shape(t, h, testkit.TopicLockValues, testkit.TopicLockMergeOne)
+		removed := 0
+		deleted := false
+		for _, batch := range testkit.TopicValueBatches(testkit.TopicAddBytes(req.Values...)) {
+			req.Values = testkit.TopicItemStrings(batch)
+			res := r.call(t, w, h.Owner, req, false, "")
+			if res.Remove == nil || countTopicLockOutcome(res.Remove.Outcomes, core.TopicOutcomeRemoved) != len(batch) {
+				t.Fatal("bounded full removal lost values")
+			}
+			removed += len(batch)
+			deleted = res.Remove.Deleted
 		}
-		r.wait(t, "staged remove physical cleanup", false)
+		if !deleted || removed != testkit.TopicLockValues {
+			t.Fatal("full-scale removal did not delete its Topic")
+		}
+
+		r.wait(t, "bounded removes physical cleanup", false)
 		r.shape(t, h, 0, 0)
 		w.purgeValues = int64(testkit.TopicLockValues)
 	})
 	r.window(t, "killed-cli-expired-lease-sweep", nil, r.killedCLI)
+	r.window(t, "permitted-read-bound-add-remove", nil, func(t *testing.T, w *topicLockWindow) {
+		h := r.d.Handles[testkit.TopicLockKilledAdd]
+		values := testkit.TopicLockValuesOf(testkit.TopicLockKilledAdd)[:testkit.TopicReadBoundMutationValues]
+		req := topicLockKeyRequest(testkit.TopicOpAdd, h)
+		req.Values = values
+		added := r.call(t, w, h.Owner, req, true, "")
+		if added.Add == nil || countTopicLockOutcome(added.Add.Outcomes, core.TopicOutcomeAdded) != len(values) {
+			t.Fatal("read-bound add was not a real mutation")
+		}
+		r.wait(t, "read-bound values embedded", false)
+		r.shape(t, h, h.Values+len(values), testkit.TopicLockMergeOne)
+		req.Op = testkit.TopicOpRemove
+		removed := r.call(t, w, h.Owner, req, true, "")
+		if removed.Remove == nil || countTopicLockOutcome(removed.Remove.Outcomes, core.TopicOutcomeRemoved) != len(values) {
+			t.Fatal("read-bound remove was not a real mutation")
+		}
+		r.wait(t, "read-bound remove cleanup", false)
+		r.shape(t, h, h.Values, testkit.TopicLockMergeOne)
+		w.workerInserts = int64(len(values))
+		w.purgeValues = int64(len(values))
+	})
+	r.window(t, "permitted-read-bound-alias-check", func(t *testing.T) {
+		r.closeSessions(t)
+		r.d.HoldCleanup(t)
+		h := r.d.Handles[testkit.TopicLockMaxKeys]
+		r.d.WithStoppedStore(t, r.h, func(ctx context.Context, s *store.Store, _ core.Deployment) {
+			testkit.SeedTopicAliasReadBound(t, s, h.Owner, h.Key, testkit.TopicAliasFullSetOf().Value)
+		})
+		r.restart(t)
+	}, func(t *testing.T, w *topicLockWindow) {
+		h := r.d.Handles[testkit.TopicLockMaxKeys]
+		req := topicLockKeyRequest(testkit.TopicOpAliasAdd, h)
+		req.Aliases = []string{testkit.TopicPerfExtraAlias}
+		res := r.call(t, w, h.Owner, req, true, "")
+		if res.AliasAdd == nil || countTopicLockOutcome(res.AliasAdd.Outcomes, core.TopicOutcomeAdded) != len(req.Aliases) {
+			t.Fatal("read-bound alias check did not publish its new key")
+		}
+		testkit.ReleaseTopicCleanupHold(t, r.d.CleanupGate)
+		r.wait(t, "read-bound alias cleanup and embedding", false)
+		req.Op = testkit.TopicOpAliasRemove
+		r.call(t, w, h.Owner, req, false, "")
+		r.wait(t, "read-bound alias restoration", false)
+		r.shape(t, h, testkit.TopicLockMergeOne, testkit.TopicLockMergeOne)
+		w.workerReplacements = 2 * int64(testkit.TopicLockMergeOne)
+	})
+
 }
 
 func countTopicLockOutcome(out []string, want string) int {
@@ -429,7 +512,7 @@ func (r *topicLockRun) killedCLI(t *testing.T, w *topicLockWindow) {
 	}
 	defer checkpoint.Close()
 	req := topicLockKeyRequest(testkit.TopicOpAdd, h)
-	req.Values = testkit.TopicLockValuesOf(testkit.TopicLockKilledAdd)
+	req.Values = testkit.TopicLockValuesOf(testkit.TopicLockKilledAdd)[:testkit.TopicReadBoundMutationValues]
 	req.Input = testkit.TopicInput{Mode: testkit.TopicInputStdin, Items: req.Values}
 	req.Values = nil
 	pause := r.d.PauseFile()
@@ -439,7 +522,7 @@ func (r *topicLockRun) killedCLI(t *testing.T, w *topicLockWindow) {
 		if err := checkpoint.Poll(); err != nil {
 			t.Fatal(err)
 		}
-		return checkpoint.StagedValues == int64(testkit.TopicLockValues) && testkit.TopicStagedWrite(t, r.d.StateDir), fmt.Sprintf("staged-values=%d exited=%t", checkpoint.StagedValues, proc.Exited())
+		return checkpoint.StagedValues == int64(testkit.TopicReadBoundMutationValues) && checkpoint.Renewals > 0 && testkit.TopicStagedWrite(t, r.d.StateDir), fmt.Sprintf("staged-values=%d exited=%t", checkpoint.StagedValues, proc.Exited())
 	})
 	var stage int64
 	for _, s := range testkit.TopicStageStates(t, r.d.StateDir) {
@@ -479,9 +562,9 @@ func (r *topicLockRun) killedCLI(t *testing.T, w *topicLockWindow) {
 		case <-time.After(testkit.TopicPerfPoll):
 		}
 	}
-	r.shape(t, h, 0, 0)
+	r.shape(t, h, h.Values, testkit.TopicLockMergeOne)
 	w.sweep = true
-	w.purgeValues = int64(testkit.TopicLockValues)
+	w.purgeValues = int64(testkit.TopicReadBoundMutationValues)
 }
 
 func (r *topicLockRun) background(t *testing.T) {
@@ -866,7 +949,11 @@ func (r *topicLockRun) checkCalls(t *testing.T, recs []store.TopicTxStats) {
 		if call.inlineDeletes > 0 && inlineDeletes != call.inlineDeletes {
 			err = fmt.Errorf("inline vector deletes=%d want=%d", inlineDeletes, call.inlineDeletes)
 		}
-		if call.staged {
+		if call.refused {
+			if kinds[store.TopicTxVisibleCommit] != 0 || kinds[store.TopicTxLease] != 0 || kinds[store.TopicTxPublish] != 0 || kinds[store.TopicTxStaging] != 0 {
+				err = errors.New("count-refused call mutated or took a lease")
+			}
+		} else if call.staged {
 			if kinds[store.TopicTxLease] == 0 {
 				err = errors.New("staged call took no lease")
 			}

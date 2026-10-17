@@ -37,6 +37,7 @@ func TestTopicAddTexts_FiguresAreTheSRDs(t *testing.T) {
 		got, want int
 	}{
 		{"per-call limit (bytes)", core.TopicPerCallLimit, 1048576},
+		{"per-call limit (items)", core.TopicPerCallItemLimit, 500},
 		{"embedding bound (bytes)", core.TopicEmbeddingBound, 8000},
 		{"embedding overhead (bytes)", core.TopicEmbeddingOverhead, 64},
 		{"row budget of one transaction", store.TopicRowBudget, 1000},
@@ -97,6 +98,8 @@ func TestTopicAddTexts_CatalogueWording(t *testing.T) {
 		{"value U+0000", core.TopicValueError(i, core.TopicValueHasNUL).Text(), "values[3]: contains U+0000"},
 		// Tier 7.
 		{"per-call limit", core.TopicValuesOverCallLimitError(n).Text(), "values: 11 bytes in this call exceeds the 1048576-byte per-call limit"},
+		{"supplied values", core.TopicValuesOverItemLimitError(n).Text(), "values: 11 items in this call exceeds the 500-item per-call limit; split into separate calls"},
+		{"supplied aliases", core.TopicAliasesOverItemLimitError(n).Text(), "aliases: 11 items in this call exceeds the 500-item per-call limit; split into separate calls"},
 		{"key size", core.TopicKeyTooLargeError(n, limit).Text(), "key: 11 bytes exceeds the 22-byte key limit"},
 		{"value size", core.TopicValueTooLargeError(i, n, limit).Text(), "values[3]: 11 bytes exceeds the 22-byte value limit"},
 		{"embedding bound", core.TopicValueBoundError(i, n).Text(), "values[3]: 11 bytes with the Topic's keys exceeds the 8000-byte embedding bound"},

@@ -314,6 +314,7 @@ func describeAddQuoted() []string {
 		names.Replace(core.TopicValueError(i, core.TopicValueHasNUL).Text()),
 		core.TopicTextOwnerMalformed,
 		names.Replace(core.TopicValuesOverCallLimitError(n).Text()),
+		names.Replace(core.TopicValuesOverItemLimitError(n).Text()),
 		names.Replace(core.TopicKeyTooLargeError(n, limit).Text()),
 		names.Replace(core.TopicValueTooLargeError(i, n, limit).Text()),
 		names.Replace(core.TopicValueBoundError(i, size).Text()),
@@ -414,12 +415,8 @@ func TestTopicsDescribe_AddDescription(t *testing.T) {
 		{"a staged add makes other writes wait, reads never", func(s string) error {
 			return describeContainsFold(s, "staged", "wait", "reads never wait")
 		}},
-		{"above 500 distinct values stages; at or below stages on read bounds, otherwise one transaction", func(s string) error {
-			return describeInOrder(s,
-				"more than 500 distinct values is staged",
-				"Adds at or below that size can also be staged",
-				"when their checks would exceed a transaction's read bounds",
-				"otherwise they use one transaction")
+		{"permitted calls stage on read bounds", func(s string) error {
+			return describeContainsFold(s, "An add is staged when its checks would exceed a transaction's read bounds", "otherwise it uses one transaction")
 		}},
 		{"staged and single-transaction adds return equivalent results", func(s string) error {
 			return describeContainsFold(s, "Results are the same either way")

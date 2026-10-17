@@ -848,7 +848,7 @@ func TestTopicsLogging_BoundsAndCaps(t *testing.T) {
 		r := testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(sc.Key), Values: []string{string(testkit.TopicAddValueOfSize(1, sc.RefusedSize))}}
 		loggingRefusalPair(t, d, r, d.Caller(testkit.RosterBotFresh), core.TopicTierLimit, false, core.TopicValueBoundError(0, sc.RefusedBound).Error())
 	})
-	for _, c := range testkit.TopicAliasRefusals(testkit.TopicStoreKeys[0].Written, testkit.TopicAliasOverThreshold) {
+	for _, c := range testkit.TopicAliasRefusals(testkit.TopicStoreKeys[0].Written, core.TopicPerCallItemLimit-2) {
 		t.Run("aliasAdd/"+c.Name, func(t *testing.T) {
 			f := testkit.TopicsConfigOfCaps(c.Caps)
 			d := loggingDeployment(t, true, &f)

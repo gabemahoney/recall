@@ -38,12 +38,12 @@ func TopicReadValues(n int) [][]byte { return TopicStoreValues(n, TopicStoreValu
 
 // TopicReadValueSeeds returns seeds that, added in order, give one Topic of
 // key the n values of TopicReadValues: each seed is one add of at most
-// TopicStoreAtThreshold values, so none runs staged.
+// core.TopicPerCallItemLimit values, so none runs staged.
 func TopicReadValueSeeds(key string, n int) []TopicCoreSeed {
 	values := TopicReadValues(n)
 	var out []TopicCoreSeed
 	for len(values) > 0 {
-		m := min(len(values), TopicStoreAtThreshold)
+		m := min(len(values), core.TopicPerCallItemLimit)
 		out = append(out, TopicCoreSeed{Key: key, Values: values[:m]})
 		values = values[m:]
 	}

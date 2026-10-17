@@ -49,7 +49,7 @@ package core
 //	     streaming check finds them for an item whose bytes were not kept);
 //	  3. owner: the well-formed owner check;
 //	  4. intent: accepted, with no effect;
-//	tier 7, before any database work: the per-call limit.
+//	tier 7, before any database work: total text bytes, then supplied count.
 //
 // Alias remove checks nothing more of tiers 7 and 9: no size cap, bound, Topic
 // cap, value cap or storage cap. In its visible commit it refuses, at tier 8, a
@@ -77,15 +77,13 @@ package core
 //
 // # Staging
 //
-// An alias add naming more than store.TopicInlineAliasKeys (1,000) distinct
-// folded keys, and one whose single commit reports store.ErrTopicMustStage (its
-// reads would pass a read bound), is a staged write that stages nothing
-// (SR-8.2). topicAliasAdd is the one place both are routed, to
+// An alias add whose single commit reports store.ErrTopicMustStage (its reads
+// would pass a read bound) is a staged write that stages nothing (SR-8.2).
+// The supplied-item limit prevents public calls from passing the store's
+// count threshold. topicAliasAdd routes read-bound fallback to
 // topicAliasAddStaged (topics_staged.go): the shared staged-write flow over the
-// store's StagedTopicAliasAdd, which takes the owner's lease first (so a
-// not-found call naming more than 1,000 distinct keys briefly holds it and may
-// create an empty owner record, which SR-7.1 allows), then reads in snapshots
-// what the visible commit reads, makes the same checks through
+// store's StagedTopicAliasAdd, which takes the owner's lease first, then reads
+// in snapshots what the visible commit reads, makes the same checks through
 // checkTopicAliasAdd, holds for the pause seam and publishes the key rows, the
 // key document and the key version in one transaction. Results, outcomes,
 // positions, errors and their order are identical to the single commit's.
@@ -315,9 +313,12 @@ func topicAliasAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending
 	}
 	// intent has no rule.
 
-	// Tier 7, before any database work: the per-call limit.
+	// Tier 7, before any database work: text bytes, then supplied items.
 	if req.Aliases.OverLimit() {
 		return TopicAliasAddResult{}, TopicAliasesOverCallLimitError(req.Aliases.Total())
+	}
+	if req.Aliases.OverItemLimit() {
+		return TopicAliasAddResult{}, TopicAliasesOverItemLimitError(req.Aliases.Count())
 	}
 	items, err := newTopicAliasItems(req.Aliases.Items())
 	if err != nil {
@@ -439,9 +440,12 @@ func topicAliasRemove(ctx context.Context, s *store.Store, pending PendingTopicT
 	}
 	// intent has no rule.
 
-	// Tier 7, before any database work: the per-call limit, and no other.
+	// Tier 7, before any database work: text bytes, then supplied items.
 	if req.Aliases.OverLimit() {
 		return TopicAliasRemoveResult{}, TopicAliasesOverCallLimitError(req.Aliases.Total())
+	}
+	if req.Aliases.OverItemLimit() {
+		return TopicAliasRemoveResult{}, TopicAliasesOverItemLimitError(req.Aliases.Count())
 	}
 	items, err := newTopicAliasItems(req.Aliases.Items())
 	if err != nil {

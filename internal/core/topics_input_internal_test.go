@@ -112,3 +112,26 @@ func TestTopicValueInputInternal_AliasLoggingKeepsBoundedRetention(t *testing.T)
 		}
 	}
 }
+
+func TestTopicValueInputInternal_CountOverflowDropsAliasLogging(t *testing.T) {
+	a := NewTopicAliasInput()
+	for range TopicPerCallItemLimit {
+		a.AddItem([]byte{'x'})
+	}
+	if len(a.items) != TopicPerCallItemLimit {
+		t.Fatal("exact boundary discarded")
+	}
+	a.BeginItem()
+	if a.items != nil || a.cur != nil {
+		t.Fatal("item overflow retained old or current input")
+	}
+	a.Write([]byte{'x'})
+	a.EndItem()
+	for _, req := range []any{TopicAliasAddRequest{Aliases: a, AliasesSupplied: true}, TopicAliasRemoveRequest{Aliases: a, AliasesSupplied: true}} {
+		call := &topicQueryCall{}
+		call.capture(req)
+		if !call.aliasesOverLimit || call.params.Aliases != nil {
+			t.Fatal("logging recovered discarded over-count aliases")
+		}
+	}
+}

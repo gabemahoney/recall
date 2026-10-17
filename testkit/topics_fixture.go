@@ -439,10 +439,11 @@ func TopicStoreValues(count, size int) [][]byte {
 	return out
 }
 
-// The single-transaction threshold's named counts (SR-8.2, SR-17.4): an add
-// of at most TopicStoreAtThreshold distinct values is one visible commit, one
-// of TopicStoreOverThreshold or more runs staged. A call's items may exceed
-// the threshold while its distinct values do not (TopicStoreRepeatedItems).
+// The store's single-transaction threshold counts (SR-8.2, SR-17.4).
+// TopicStoreAtThreshold fits the store's row budget; TopicStoreOverThreshold
+// exceeds it. Public input acceptance is independently bounded before
+// deduplication, so oversized public lists are refusal cases. Successful core
+// staging uses the read-bound fixture, not an over-threshold public call.
 const (
 	// TopicStoreBulkValueSize is the size of every bulk value
 	// (TopicStoreBulkValues).
@@ -498,6 +499,7 @@ func TopicMergeCollapseSet(moved, collapsed int) (into, from, want [][]byte) {
 // TopicStoreRepeatedItems builds an add's items that number more than the
 // threshold and hold exactly TopicStoreAtThreshold distinct values: that
 // many distinct values, then the first TopicStoreRepeatedTail of them again.
+// This is store-threshold data; the unsplit public call exceeds the item bound.
 func TopicStoreRepeatedItems() [][]byte {
 	items := TopicStoreBulkValues(TopicStoreAtThreshold)
 	return append(items, items[:TopicStoreRepeatedTail]...)
@@ -1081,7 +1083,7 @@ func TopicSearchOverBudgetSeeds(key string) []TopicCoreSeed {
 	values := TopicSearchBulkValues(TopicSearchWordE, TopicSearchOverBudgetCount)
 	var out []TopicCoreSeed
 	for len(values) > 0 {
-		m := min(len(values), TopicStoreAtThreshold)
+		m := min(len(values), core.TopicPerCallItemLimit)
 		out = append(out, TopicCoreSeed{Key: key, Values: values[:m]})
 		values = values[m:]
 	}
@@ -1512,3 +1514,7 @@ func TopicVectorSpaceMessage(index int) coretype.Item {
 		ExternalID: JSONLScratchMessageID(index + 1), Timestamp: TopicStoreClockBase,
 		Author: JSONLBotOne, Text: "Example vector-space message " + strconv.Itoa(index)}
 }
+
+// TopicReadBoundMutationValues is a small permitted mutation split across
+// collision buckets: their combined reads exceed one transaction's bound.
+const TopicReadBoundMutationValues = 2
