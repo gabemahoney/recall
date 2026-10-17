@@ -811,9 +811,11 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	requireCanonical(t, "message separation inline merge", amMergeOn(t, d, testkit.StatusSurfaceCLI, keys3[0], keys3[1]), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 2, KeysMoved: 2})
 	requireSnapshot(t, "message pages after inline merge", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
 	deferred := topicAddKey(t)
-	add := topicAddReq(deferred)
-	add.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: testkit.TopicItemStrings(testkit.TopicStoreBulkValues(testkit.TopicMergeDeferredCount))}
-	kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, add)
+	for _, batch := range testkit.TopicValueBatches(testkit.TopicStoreBulkValues(testkit.TopicMergeDeferredCount)) {
+		add := topicAddReq(deferred)
+		add.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: testkit.TopicItemStrings(batch)}
+		kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, add)
+	}
 	merged := amMergeOn(t, d, testkit.StatusSurfaceMCP, keys3[0], deferred)
 	if merged.Rejected() || merged.Merge == nil || merged.Merge.Outcome != core.TopicOutcomeMerged {
 		t.Fatal("deferred separation merge failed")

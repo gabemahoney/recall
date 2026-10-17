@@ -761,13 +761,15 @@ func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 		}
 	}
 	// Use the real CLI removal before serve starts, then drain only row work.
-	result := run(testkit.StatusSurfaceCLI, topicRemoveReq(key, removed...))
-	if result.Rejected() || result.Remove == nil || len(result.Remove.Outcomes) != len(removed) {
-		t.Fatalf("remove: %+v", result)
-	}
-	for _, outcome := range result.Remove.Outcomes {
-		if outcome != core.TopicOutcomeRemoved {
-			t.Fatalf("remove outcome=%q", outcome)
+	for _, batch := range testkit.TopicValueBatches(testkit.TopicAddBytes(removed...)) {
+		result := run(testkit.StatusSurfaceCLI, topicRemoveReq(key, testkit.TopicItemStrings(batch)...))
+		if result.Rejected() || result.Remove == nil || len(result.Remove.Outcomes) != len(batch) {
+			t.Fatalf("remove: %+v", result)
+		}
+		for _, outcome := range result.Remove.Outcomes {
+			if outcome != core.TopicOutcomeRemoved {
+				t.Fatalf("remove outcome=%q", outcome)
+			}
 		}
 	}
 	func() {
