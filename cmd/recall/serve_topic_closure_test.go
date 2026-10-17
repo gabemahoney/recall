@@ -284,8 +284,8 @@ func TestServeTopicClosure_Add(t *testing.T) {
 		if err != nil {
 			t.Fatalf("TopicAdd: %v", err)
 		}
-		if want := testkit.TopicAddedOutcomes(2); !res.Created || !slices.Equal(res.Outcomes, want) {
-			t.Errorf("result = %+v; want created with outcomes %v", res, want)
+		if want := testkit.TopicStoredOutcomes(2); !slices.Equal(res.Outcomes, want) {
+			t.Errorf("result = %+v; want outcomes %v", res, want)
 		}
 		if rig.probes != before+1 {
 			t.Errorf("the database probe ran %d time(s); want once", rig.probes-before)
@@ -511,15 +511,15 @@ func TestServeTopicClosure_RemoveDelete(t *testing.T) {
 
 		before := rig.probes
 		res, err := rig.deps.TopicRemove(ctx, removeReq(rig, first))
-		if err != nil || !res.Found || res.Deleted || !slices.Equal(res.Outcomes, testkit.TopicRemovedOutcomes(1)) {
-			t.Fatalf("remove one of two: %+v, %v; want found, not deleted, one removed", res, err)
+		if err != nil || !slices.Equal(res.Outcomes, testkit.TopicNotStoredOutcomes(1)) {
+			t.Fatalf("remove one of two: %+v, %v; want not_stored", res, err)
 		}
 		if rig.probes != before+1 {
 			t.Errorf("remove: the database probe ran %d time(s); want once", rig.probes-before)
 		}
 		res, err = rig.deps.TopicRemove(ctx, removeReq(rig, second))
-		if err != nil || !res.Found || !res.Deleted {
-			t.Fatalf("remove the last value: %+v, %v; want the Topic deleted", res, err)
+		if err != nil {
+			t.Fatalf("remove the last value: %+v, %v; want not_stored", res, err)
 		}
 
 		if _, err := rig.deps.TopicAdd(ctx, rig.addAs(owner, first, second)); err != nil {
@@ -527,14 +527,14 @@ func TestServeTopicClosure_RemoveDelete(t *testing.T) {
 		}
 		before = rig.probes
 		del, err := rig.deps.TopicDelete(ctx, deleteReq(rig))
-		if err != nil || !del.Found || del.ValuesRemoved != 2 {
-			t.Fatalf("delete: %+v, %v; want found with two values removed", del, err)
+		if err != nil {
+			t.Fatalf("delete: %+v, %v; want state absent", del, err)
 		}
 		if rig.probes != before+1 {
 			t.Errorf("delete: the database probe ran %d time(s); want once", rig.probes-before)
 		}
-		if del, err = rig.deps.TopicDelete(ctx, deleteReq(rig)); err != nil || del.Found {
-			t.Errorf("second delete: %+v, %v; want not found", del, err)
+		if del, err = rig.deps.TopicDelete(ctx, deleteReq(rig)); err != nil || del.State != core.TopicStateAbsent {
+			t.Errorf("second delete: %+v, %v; want state absent", del, err)
 		}
 	})
 

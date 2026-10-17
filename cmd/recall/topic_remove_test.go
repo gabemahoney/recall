@@ -14,9 +14,9 @@ package main
 //   - the fixed parse texts and core's key and value texts for both
 //     commands; delete takes at most one positional and has no
 //     --values-file;
-//   - the tables (found, deleted, POSITION and OUTCOME rows; found and values
-//     removed) and --json (core's encoding plus one newline), a Topic that
-//     is not found, removing the last value, deleting a Topic and a second
+//   - the tables (POSITION and OUTCOME rows for remove; state: absent for
+//     delete) and --json (core's encoding plus one newline), a missing Topic,
+//     removing the last value, deleting a Topic and a second
 //     delete.
 //
 // Not here: rejection rows (rejection_topic_test.go), the secrets-file reads
@@ -25,7 +25,6 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -53,9 +52,9 @@ func seedTopicTT(t *testing.T, dir, key string, values ...string) {
 
 // removeJSONTT is the --json output of a remove result: core's encoding plus
 // a newline.
-func removeJSONTT(t *testing.T, found, deleted bool, outcomes []string) string {
+func removeJSONTT(t *testing.T, outcomes []string) string {
 	t.Helper()
-	b, err := core.EncodeTopicResult(core.TopicRemoveResult{Found: found, Deleted: deleted, Outcomes: outcomes})
+	b, err := core.EncodeTopicResult(core.TopicRemoveResult{Outcomes: outcomes})
 	if err != nil {
 		t.Fatalf("EncodeTopicResult: %v", err)
 	}
@@ -63,29 +62,17 @@ func removeJSONTT(t *testing.T, found, deleted bool, outcomes []string) string {
 }
 
 // deleteJSONTT is the --json output of a delete result.
-func deleteJSONTT(t *testing.T, found bool, removed int64) string {
+func deleteJSONTT(t *testing.T) string {
 	t.Helper()
-	b, err := core.EncodeTopicResult(core.TopicDeleteResult{Found: found, ValuesRemoved: removed})
+	b, err := core.EncodeTopicResult(core.TopicDeleteResult{State: core.TopicStateAbsent})
 	if err != nil {
 		t.Fatalf("EncodeTopicResult: %v", err)
 	}
 	return string(b) + "\n"
 }
 
-// distinctOutcomesTT is remove's outcomes for items: removed at the first
-// position of each distinct item, not_present at a repeat.
-func distinctOutcomesTT(items []string) []string {
-	seen := map[string]bool{}
-	out := make([]string, len(items))
-	for i, it := range items {
-		out[i] = core.TopicOutcomeRemoved
-		if seen[it] {
-			out[i] = core.TopicOutcomeNotPresent
-		}
-		seen[it] = true
-	}
-	return out
-}
+// notStoredOutcomesTT preserves the full supplied list length.
+func notStoredOutcomesTT(items []string) []string { return testkit.TopicNotStoredOutcomes(len(items)) }
 
 // runRemoveInputTT runs `topic remove <key> <positionals...> --values-file
 // <src>` with content as the file or standard input.
@@ -102,21 +89,21 @@ func runRemoveInputTT(t *testing.T, kind inputKindTT, dir, key string, positiona
 }
 
 // TestTopicRemove_InputForms: the values come from the positionals, a file or
-// standard input, one 0-based list; a repeat is not_present at its position;
+// standard input, one 0-based list; a repeat is not_stored at its position;
 // removing every value deletes the Topic.
 func TestTopicRemove_InputForms(t *testing.T) {
 	topicSecretsTT(t)
 	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
 	key := testkit.TopicAddKeys(1)[0]
 	first, second, third := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
-	removed, absent := core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent
+	removed, absent := core.TopicOutcomeNotStored, core.TopicOutcomeNotStored
 	asJSON := testkit.TopicJSONFlag
 
 	t.Run("positionals only", func(t *testing.T) {
 		dir := copyStateTT(t, tpl)
 		seedTopicTT(t, dir, key, first, second, third)
 		code, stdout, stderr := runBounded(t, opArgvTT(testkit.TopicOpRemove, dir, declBotTT, key, first, second, asJSON)...)
-		if want := removeJSONTT(t, true, false, []string{removed, removed}); code != 0 || stderr != "" || stdout != want {
+		if want := removeJSONTT(t, []string{removed, removed}); code != 0 || stderr != "" || stdout != want {
 			t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 		}
 	})
@@ -130,7 +117,7 @@ func TestTopicRemove_InputForms(t *testing.T) {
 	}{
 		{"input only", nil, []byte(first + "\x00" + second), false, []string{removed, removed}},
 		{"positionals then input, positions continue", []string{first}, []byte(second + "\x00" + third), true, []string{removed, removed, removed}},
-		{"a repeat across the sources is not_present at its position", []string{first, second}, []byte(second + "\x00" + third), true,
+		{"a repeat across the sources is not_stored at its position", []string{first, second}, []byte(second + "\x00" + third), true,
 			[]string{removed, removed, absent, removed}},
 		{"a repeat inside the input", nil, []byte(first + "\x00" + first + "\x00"), false, []string{removed, absent}},
 		{"a value the Topic does not hold", nil, []byte(testkit.TopicAddValueFirst + "-other"), false, []string{absent}},
@@ -142,7 +129,7 @@ func TestTopicRemove_InputForms(t *testing.T) {
 				seedTopicTT(t, dir, key, first, second, third)
 				code, stdout, stderr := runRemoveInputTT(t, kind, dir, key, tc.positionals, tc.content, asJSON)
 				// Every value gone is the last-value remove: the Topic is deleted.
-				if want := removeJSONTT(t, true, tc.deleted, tc.want); code != 0 || stderr != "" || stdout != want {
+				if want := removeJSONTT(t, tc.want); code != 0 || stderr != "" || stdout != want {
 					t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 				}
 			})
@@ -172,7 +159,7 @@ func TestTopicRemove_InputFileContents(t *testing.T) {
 					assertRefusedTT(t, tc.Name, code, stdout, stderr, tc.WantText, w)
 					return
 				}
-				if want := removeJSONTT(t, true, true, distinctOutcomesTT(tc.Items)); code != 0 || stderr != "" || stdout != want {
+				if want := removeJSONTT(t, notStoredOutcomesTT(tc.Items)); code != 0 || stderr != "" || stdout != want {
 					t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 				}
 			})
@@ -392,74 +379,31 @@ func assertLinesTT(t *testing.T, stdout string, want ...string) {
 	}
 }
 
-// assertRemoveTableTT checks stdout is the remove table: `found: yes|no` and
-// `deleted: yes|no`, then a POSITION and OUTCOME header and one row per
-// outcome, with the cells aligned and no trailing space.
-func assertRemoveTableTT(t *testing.T, stdout string, found, deleted bool, outcomes []string) {
+// assertRemoveTableTT checks per-position absence states and table alignment.
+func assertRemoveTableTT(t *testing.T, stdout string, outcomes []string) {
 	t.Helper()
-	yesNo := func(b bool) string {
-		if b {
-			return "yes"
-		}
-		return "no"
-	}
-	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
-	if !strings.HasSuffix(stdout, "\n") || len(lines) != len(outcomes)+3 {
-		t.Fatalf("remove table = %q, want %d newline-terminated lines", stdout, len(outcomes)+3)
-	}
-	if lines[0] != "found: "+yesNo(found) || lines[1] != "deleted: "+yesNo(deleted) {
-		t.Errorf("first lines = %q, %q; want found: %s and deleted: %s", lines[0], lines[1], yesNo(found), yesNo(deleted))
-	}
-	wantRows := [][]string{{"POSITION", "OUTCOME"}}
-	for i, o := range outcomes {
-		wantRows = append(wantRows, []string{strconv.Itoa(i), o})
-	}
-	var starts [][]int
-	for i, line := range lines[2:] {
-		if strings.TrimRight(line, " ") != line {
-			t.Errorf("line %q has trailing space", line)
-		}
-		if got := cellTT.FindAllString(line, -1); strings.Join(got, "|") != strings.Join(wantRows[i], "|") {
-			t.Errorf("row %d cells = %q, want %q", i, got, wantRows[i])
-		}
-		var s []int
-		for _, loc := range cellTT.FindAllStringIndex(line, -1) {
-			s = append(s, loc[0])
-		}
-		starts = append(starts, s)
-	}
-	for i, s := range starts[1:] {
-		if fmtInts(s) != fmtInts(starts[0]) {
-			t.Errorf("row %d cells start at %v, header's at %v: not aligned", i+1, s, starts[0])
-		}
-	}
+	assertAddTableTT(t, stdout, outcomes)
 }
 
-// TestTopicRemove_RendersTableAndJSON: found and deleted lines and one
-// POSITION row per call position; a Topic that is not found prints
-// found: no with not_present rows; the last value's remove prints
-// deleted: yes; --json is core's encoding plus one newline with SR-5.2's keys
-// in order; --intent changes nothing.
+// TestTopicRemove_RendersTableAndJSON checks state-only results for present, missing and last-value requests.
 func TestTopicRemove_RendersTableAndJSON(t *testing.T) {
 	w := topicSecretsTT(t)
 	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
 	key := testkit.TopicAddKeys(1)[0]
 	first, second, third := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
 	intent := testkit.TopicFlag(testkit.TopicParamIntent)
-	removed, absent := core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent
+	removed, absent := core.TopicOutcomeNotStored, core.TopicOutcomeNotStored
 
 	calls := []struct {
 		name     string
 		seeded   bool
 		extra    []string
-		found    bool
-		deleted  bool
 		outcomes []string
 	}{
-		{"some values", true, []string{key, first, second, first}, true, false, []string{removed, removed, absent}},
-		{"a value the Topic does not hold", true, []string{key, "no-" + third + "-here", intent, runToken(t)}, true, false, []string{absent}},
-		{"the last values", true, []string{key, first, second, third}, true, true, []string{removed, removed, removed}},
-		{"a Topic that is not found", false, []string{key, first, second}, false, false, []string{absent, absent}},
+		{"some values", true, []string{key, first, second, first}, []string{removed, removed, absent}},
+		{"a value the Topic does not hold", true, []string{key, "no-" + third + "-here", intent, runToken(t)}, []string{absent}},
+		{"the last values", true, []string{key, first, second, third}, []string{removed, removed, removed}},
+		{"a Topic that is not found", false, []string{key, first, second}, []string{absent, absent}},
 	}
 	for _, c := range calls {
 		t.Run(c.name, func(t *testing.T) {
@@ -472,13 +416,13 @@ func TestTopicRemove_RendersTableAndJSON(t *testing.T) {
 			if code != 0 || stderr != "" {
 				t.Fatalf("table: exit %d, stderr %q; want exit 0 and empty stderr", code, stderr)
 			}
-			assertRemoveTableTT(t, stdout, c.found, c.deleted, c.outcomes)
+			assertRemoveTableTT(t, stdout, c.outcomes)
 
 			code, stdout, stderr = runBounded(t, opArgvTT(testkit.TopicOpRemove, jsonDir, declBotTT, append(c.extra, testkit.TopicJSONFlag)...)...)
 			if code != 0 || stderr != "" {
 				t.Fatalf("--json: exit %d, stderr %q; want exit 0 and empty stderr", code, stderr)
 			}
-			if want := removeJSONTT(t, c.found, c.deleted, c.outcomes); stdout != want {
+			if want := removeJSONTT(t, c.outcomes); stdout != want {
 				t.Errorf("--json stdout = %q, want %q", stdout, want)
 			}
 			if keys := topLevelKeysInOrderSR(t, stdout); strings.Join(keys, ",") != strings.Join(testkit.TopicRemoveResultKeys, ",") {
@@ -492,19 +436,16 @@ func TestTopicRemove_RendersTableAndJSON(t *testing.T) {
 		dir := copyStateTT(t, tpl)
 		seedTopicTT(t, dir, key, first, second)
 		args := opArgvTT(testkit.TopicOpRemove, dir, declBotTT, key, first, testkit.TopicJSONFlag)
-		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != removeJSONTT(t, true, false, []string{removed}) {
+		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != removeJSONTT(t, []string{removed}) {
 			t.Fatalf("first remove: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 		}
-		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != removeJSONTT(t, true, false, []string{absent}) {
-			t.Errorf("second remove: exit %d, stdout %q, stderr %q; want found with not_present", code, stdout, stderr)
+		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != removeJSONTT(t, []string{absent}) {
+			t.Errorf("second remove: exit %d, stdout %q, stderr %q; want not_stored", code, stdout, stderr)
 		}
 	})
 }
 
-// TestTopicDelete_RendersTableAndJSON: found and values removed lines; a
-// Topic that is not found prints found: no and 0; a second delete is
-// not found; --json is core's encoding plus one newline with SR-5.2's keys in
-// order; --intent changes nothing.
+// TestTopicDelete_RendersTableAndJSON checks state: absent for both first and repeated deletes.
 func TestTopicDelete_RendersTableAndJSON(t *testing.T) {
 	w := topicSecretsTT(t)
 	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
@@ -521,24 +462,24 @@ func TestTopicDelete_RendersTableAndJSON(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("table: exit %d, stderr %q; want exit 0 and empty stderr", code, stderr)
 	}
-	assertLinesTT(t, stdout, "found: yes", "values removed: 3")
+	assertLinesTT(t, stdout, "state: "+core.TopicStateAbsent)
 
 	again := opArgvTT(testkit.TopicOpDelete, dir, declBotTT, key)
 	code, stdout, stderr = runBounded(t, again...)
 	if code != 0 || stderr != "" {
 		t.Fatalf("second delete: exit %d, stderr %q", code, stderr)
 	}
-	assertLinesTT(t, stdout, "found: no", "values removed: 0")
+	assertLinesTT(t, stdout, "state: "+core.TopicStateAbsent)
 
 	code, stdout, stderr = runBounded(t, opArgvTT(testkit.TopicOpDelete, jsonDir, declBotTT, key, asJSON)...)
-	if want := deleteJSONTT(t, true, 3); code != 0 || stderr != "" || stdout != want {
+	if want := deleteJSONTT(t); code != 0 || stderr != "" || stdout != want {
 		t.Errorf("--json: exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 	}
 	if keys := topLevelKeysInOrderSR(t, stdout); strings.Join(keys, ",") != strings.Join(testkit.TopicDeleteResultKeys, ",") {
 		t.Errorf("--json keys = %v, want %v", keys, testkit.TopicDeleteResultKeys)
 	}
 	code, stdout, stderr = runBounded(t, opArgvTT(testkit.TopicOpDelete, jsonDir, declBotTT, key, asJSON)...)
-	if want := deleteJSONTT(t, false, 0); code != 0 || stderr != "" || stdout != want {
+	if want := deleteJSONTT(t); code != 0 || stderr != "" || stdout != want {
 		t.Errorf("--json of a second delete: exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 	}
 	testkit.AssertNoSecrets(t, "stdout", []byte(stdout), w.AdminSecret)

@@ -1159,7 +1159,7 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 			return core.TopicRemoveResult{}, nil
 		},
 		TopicDelete: func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
-			return core.TopicDeleteResult{}, nil
+			return core.TopicDeleteResult{State: core.TopicStateAbsent}, nil
 		},
 		TopicGet: func(context.Context, core.TopicGetRequest) (core.TopicGetResult, error) {
 			return core.TopicGetResult{}, nil

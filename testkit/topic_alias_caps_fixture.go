@@ -182,9 +182,7 @@ func TopicAliasListWithout(aliases []string, drop ...string) []string {
 // line says whether the key named one of the owner's Topics, then the header
 // and one row per position, which are the add's (TopicAddTableHeader).
 const (
-	TopicAliasTableFoundYes = "found: yes"
-	TopicAliasTableFoundNo  = "found: no"
-	TopicAliasTableHeader   = TopicAddTableHeader
+	TopicAliasTableHeader = TopicAddTableHeader
 )
 
 // TopicRawArgsAliasBytes returns the exact arguments of an alias add or alias

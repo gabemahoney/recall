@@ -46,7 +46,7 @@ const (
 
 // TopicAliasResultKeys are the alias add and alias remove results' keys in
 // SR-5.2's order: the whole object, nothing else.
-var TopicAliasResultKeys = []string{"found", "outcomes"}
+var TopicAliasResultKeys = []string{"outcomes"}
 
 // TopicAliasPaddedAddress surrounds a caller-provided alias with non-ASCII
 // White_Space, for AM-2 addressing through every key-taking operation.
@@ -350,14 +350,8 @@ func TopicAliasRouteItems(ownKey string, distinct, size int) []string {
 	return append(items, fresh[0], strings.ToUpper(fresh[1]))
 }
 
-// TopicAliasRouteOutcomes returns the outcomes of TopicAliasRouteItems with
-// distinct distinct keys against a Topic of ownKey with no other key (SR-5.2):
-// already_key, then added for each fresh alias, then duplicate_in_call twice.
-func TopicAliasRouteOutcomes(distinct int) []string {
-	out := []string{core.TopicOutcomeAlreadyKey}
-	out = append(out, slices.Repeat([]string{core.TopicOutcomeAdded}, distinct-1)...)
-	return append(out, core.TopicOutcomeDuplicateInCall, core.TopicOutcomeDuplicateInCall)
-}
+// TopicAliasRouteOutcomes includes the supplied addressing key and two repeats.
+func TopicAliasRouteOutcomes(distinct int) []string { return TopicSetOutcomes(distinct + 2) }
 
 // TopicAliasRepeated is an alias list of more items than the single-transaction
 // threshold whose distinct folded forms stay within it (SR-8.2): Distinct
@@ -505,7 +499,7 @@ func SeedTopicAliasReadBound(tb testing.TB, s *store.Store, owner, key string, l
 	}
 	for _, dead := range [][][]byte{sc.DeadLarge, sc.DeadMid} {
 		res, err := s.RemoveTopicValues(ctx, store.TopicRemoveRequest{Owner: owner, FoldedKey: k.Folded, Values: dead})
-		if err != nil || !res.Found || res.Deleted || slices.Contains(res.Removed, false) {
+		if err != nil || !res.Found || slices.Contains(res.Removed, false) {
 			tb.Fatalf("testkit.SeedTopicAliasReadBound: remove %d dead values = (%+v, %v)", len(dead), res, err)
 		}
 	}

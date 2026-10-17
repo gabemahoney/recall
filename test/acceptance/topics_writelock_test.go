@@ -275,16 +275,17 @@ func (r *topicLockRun) foreground(t *testing.T) {
 		}
 		res := r.call(t, w, h.Owner, topicLockKeyRequest(testkit.TopicOpDelete, h), false, "")
 		r.calls[len(r.calls)-1].inlineDeletes = testkit.TopicLockEndValues
-		if res.Delete == nil || res.Delete.ValuesRemoved != testkit.TopicLockEndValues {
+		if res.Delete == nil || res.Delete.State != core.TopicStateAbsent {
 			t.Fatal("inline delete did not delete every end-slot value")
 		}
 		r.wait(t, "end-slot delete cleanup", false)
+		r.shape(t, h, 0, 0)
 	})
 	r.window(t, "delete-full-topic", nil, func(t *testing.T, w *topicLockWindow) {
 		h := r.d.Handles[testkit.TopicLockDelete]
 		r.shape(t, h, testkit.TopicLockValues, testkit.TopicLockMergeOne)
 		res := r.call(t, w, h.Owner, topicLockKeyRequest(testkit.TopicOpDelete, h), false, "")
-		if res.Delete == nil || res.Delete.ValuesRemoved != int64(testkit.TopicLockValues) {
+		if res.Delete == nil || res.Delete.State != core.TopicStateAbsent {
 			t.Fatal("full delete did not remove the stated workload")
 		}
 		r.wait(t, "full delete purge and chunk deletion", false)
@@ -308,7 +309,7 @@ func (r *topicLockRun) foreground(t *testing.T) {
 			}
 			req := testkit.TopicRequest{Op: testkit.TopicOpMerge, IntoKey: testkit.TopicKeyArg(h.Key), FromKey: testkit.TopicKeyArg(h.OtherKey)}
 			res := r.call(t, w, h.Owner, req, scenario == testkit.TopicLockMergeIntoSmall, "")
-			if res.Merge == nil || res.Merge.ValuesMoved != int64(from) || res.Merge.ValuesCollapsed != 0 {
+			if res.Merge == nil {
 				t.Fatal("merge did not physically move the disjoint source population")
 			}
 			keys := testkit.TopicLockMergeOne + testkit.TopicLockMergeOne
@@ -317,9 +318,10 @@ func (r *topicLockRun) foreground(t *testing.T) {
 				// row move through foreground merge_completion batches. Its one
 				// duplicate value collapses, preserving the full live count.
 				completion := r.d.Handles[testkit.TopicLockMergeCompletion]
+				r.shape(t, completion, testkit.TopicLockMergeOne, testkit.TopicLockMergeOne)
 				next := testkit.TopicRequest{Op: testkit.TopicOpMerge, IntoKey: testkit.TopicKeyArg(h.Key), FromKey: testkit.TopicKeyArg(completion.Key)}
 				done := r.call(t, w, h.Owner, next, false, "")
-				if done.Merge == nil || done.Merge.ValuesMoved != 0 || done.Merge.ValuesCollapsed != testkit.TopicLockMergeOne {
+				if done.Merge == nil {
 					t.Fatal("foreground completion trigger changed the full population")
 				}
 				keys += testkit.TopicLockMergeOne
@@ -385,7 +387,7 @@ func (r *topicLockRun) foreground(t *testing.T) {
 		for _, batch := range testkit.TopicAliasFullSetOf().Batches {
 			req.Aliases = batch
 			res := r.call(t, w, h.Owner, req, false, "")
-			if res.AliasRemove == nil || countTopicLockOutcome(res.AliasRemove.Outcomes, core.TopicOutcomeRemoved) != len(batch) {
+			if res.AliasRemove == nil || countTopicLockOutcome(res.AliasRemove.Outcomes, core.TopicOutcomeNotSet) != len(batch) {
 				t.Fatal("bounded remove did not remove every supplied alias")
 			}
 			removed += len(batch)
@@ -410,7 +412,7 @@ func (r *topicLockRun) foreground(t *testing.T) {
 			for _, batch := range testkit.TopicValueBatches(testkit.TopicAddBytes(values...)) {
 				req.Values = testkit.TopicItemStrings(batch)
 				res := r.call(t, w, h.Owner, req, false, "")
-				if res.Add == nil || countTopicLockOutcome(res.Add.Outcomes, core.TopicOutcomeAdded) != len(batch) {
+				if res.Add == nil || countTopicLockOutcome(res.Add.Outcomes, core.TopicOutcomeStored) != len(batch) {
 					t.Fatal("bounded add lost values")
 				}
 			}
@@ -427,17 +429,15 @@ func (r *topicLockRun) foreground(t *testing.T) {
 		r.call(t, w, h.Owner, req, false, core.TopicValuesOverItemLimitError(int64(len(req.Values))).Error())
 		r.shape(t, h, testkit.TopicLockValues, testkit.TopicLockMergeOne)
 		removed := 0
-		deleted := false
 		for _, batch := range testkit.TopicValueBatches(testkit.TopicAddBytes(req.Values...)) {
 			req.Values = testkit.TopicItemStrings(batch)
 			res := r.call(t, w, h.Owner, req, false, "")
-			if res.Remove == nil || countTopicLockOutcome(res.Remove.Outcomes, core.TopicOutcomeRemoved) != len(batch) {
+			if res.Remove == nil || countTopicLockOutcome(res.Remove.Outcomes, core.TopicOutcomeNotStored) != len(batch) {
 				t.Fatal("bounded full removal lost values")
 			}
 			removed += len(batch)
-			deleted = res.Remove.Deleted
 		}
-		if !deleted || removed != testkit.TopicLockValues {
+		if removed != testkit.TopicLockValues {
 			t.Fatal("full-scale removal did not delete its Topic")
 		}
 
@@ -452,14 +452,14 @@ func (r *topicLockRun) foreground(t *testing.T) {
 		req := topicLockKeyRequest(testkit.TopicOpAdd, h)
 		req.Values = values
 		added := r.call(t, w, h.Owner, req, true, "")
-		if added.Add == nil || countTopicLockOutcome(added.Add.Outcomes, core.TopicOutcomeAdded) != len(values) {
+		if added.Add == nil || countTopicLockOutcome(added.Add.Outcomes, core.TopicOutcomeStored) != len(values) {
 			t.Fatal("read-bound add was not a real mutation")
 		}
 		r.wait(t, "read-bound values embedded", false)
 		r.shape(t, h, h.Values+len(values), testkit.TopicLockMergeOne)
 		req.Op = testkit.TopicOpRemove
 		removed := r.call(t, w, h.Owner, req, true, "")
-		if removed.Remove == nil || countTopicLockOutcome(removed.Remove.Outcomes, core.TopicOutcomeRemoved) != len(values) {
+		if removed.Remove == nil || countTopicLockOutcome(removed.Remove.Outcomes, core.TopicOutcomeNotStored) != len(values) {
 			t.Fatal("read-bound remove was not a real mutation")
 		}
 		r.wait(t, "read-bound remove cleanup", false)
@@ -480,7 +480,7 @@ func (r *topicLockRun) foreground(t *testing.T) {
 		req := topicLockKeyRequest(testkit.TopicOpAliasAdd, h)
 		req.Aliases = []string{testkit.TopicPerfExtraAlias}
 		res := r.call(t, w, h.Owner, req, true, "")
-		if res.AliasAdd == nil || countTopicLockOutcome(res.AliasAdd.Outcomes, core.TopicOutcomeAdded) != len(req.Aliases) {
+		if res.AliasAdd == nil || countTopicLockOutcome(res.AliasAdd.Outcomes, core.TopicOutcomeSet) != len(req.Aliases) {
 			t.Fatal("read-bound alias check did not publish its new key")
 		}
 		testkit.ReleaseTopicCleanupHold(t, r.d.CleanupGate)
@@ -595,7 +595,7 @@ func (r *topicLockRun) background(t *testing.T) {
 			}
 			req := testkit.TopicRequest{Op: testkit.TopicOpRemove, Key: testkit.TopicKeyArg(topic.Key), Values: remove}
 			res := r.call(t, w, owner.Owner, req, false, "")
-			if res.Remove == nil || countTopicLockOutcome(res.Remove.Outcomes, core.TopicOutcomeRemoved) != len(remove) {
+			if res.Remove == nil || countTopicLockOutcome(res.Remove.Outcomes, core.TopicOutcomeNotStored) != len(remove) {
 				t.Fatal("three-in-four remove omitted values")
 			}
 		}

@@ -369,6 +369,36 @@ are private to their owner, and that Topics are unrelated to the
 `topic_summary` field. Every refusal text it quotes is the catalogue's
 constant, never retyped. Examples use placeholders only.
 
+### Atomic write completion
+
+The six public write shapes and exact vocabulary live in
+[Topic write results and retries](../reference/surfaces.md#topic-write-results-and-retries).
+Public core results describe the state at the attempt's atomic completion,
+including missing and already-satisfied inputs; list positions preserve order
+and duplicates. No surface reconstructs historical effects from store counters.
+Concurrent complete writes must admit a valid serial order; later writes can
+immediately change the state just reported.
+
+Each attempt rechecks owner/admin authorization and resolves keys within the
+owner's current state. A repeated key can address a recreated or reassigned
+Topic; it never selects an old target. Unchanged relevant state yields identical
+results without extra values, key changes, usage charges or embedding work.
+An intervening writer can require reassertion under ordinary caps, alias
+conflicts and last-key refusals. Add can recreate a missing Topic with supplied
+values; remove, delete and aliases never create one. Last-value removal deletes
+the Topic even though its result only confirms value absence. Removing the
+addressing alias leaves the survivor; a repeat through the missing key confirms
+per-input `not_set` and cannot alter an alias of another Topic. Missing-target
+alias add also reports per-input `not_set`: the requested addition was not
+achieved, without claiming those folded keys are globally unused.
+
+Merge confirms `merged` only when both supplied keys currently resolve to the
+same live survivor, including retained deferred relationships, complete inline
+source retirement and completed deferred cleanup (§23). Missing keys report
+`not_found`; reassigned keys resolve to their new live Topics and follow the
+ordinary merge checks and effects. Physical source records are retired when
+work permits and never retained as receipts.
+
 ## 7. The CLI binding
 
 `recall topic` is a command group with the subcommands `add`, `remove`,
@@ -571,17 +601,13 @@ order, and never the name given, whether the parse otherwise succeeded or
 met a flag error after the name. All of these are `cli_parse` rejections.
 
 Errors print as `recall: <text>` on stderr and exit 1, with nothing on
-stdout. Success prints the usage table (columns `USAGE`, `USED`, `LIMIT`;
-rows `topics`, `values`, `bytes`), or for add a `created: yes|no` line and a
-table (columns `POSITION`, `OUTCOME`, one row per call position), or for remove
-the lines `found: yes|no` and `deleted: yes|no` and the same table, or for
-delete the lines `found: yes|no` and `values removed: <n>`, or a read's
-table (above), or with
-`--json` `core.EncodeTopicResult`'s bytes plus one newline, the text the
-matching MCP tool returns.
-Merge uses `renderTopicMergeTable` for the outcome, optional missing parameter
-and three counts, or the same JSON renderer; its caller contract is in
-[surfaces.md](../reference/surfaces.md#recall-topic-merge).
+stdout. Successful write rendering follows the canonical
+[state result catalogue](../reference/surfaces.md#topic-write-results-and-retries):
+only `POSITION`/`OUTCOME` rows for add, remove and aliases, `state: absent` for
+delete, and outcome plus applicable missing parameter for merge. Reads retain
+their tables described above. With `--json`, `core.EncodeTopicResult`'s bytes
+plus one newline match the MCP tool's text. The binding derives no historical
+flags or change counts from internal store results.
 
 ### Rejection records
 
@@ -752,12 +778,21 @@ retries it.
 
 The `recall mcp-stdio` bridge cancels its forwarded call when its client
 closes stdin, and a killed bridge drops its HTTP connection, which this tie
-notices. The bridge never retries a Topic write (`mcp.IsTopicWriteTool`: add,
-remove, delete, alias add or alias remove) after serve dies mid-call: the
-earlier attempt may or may not have taken effect, so
-its caller gets the bridge's unavailable tool error. Reads, the four paged
-Topic reads (search included) keep the one retry: repeating a read is safe, and a
-cursor is stateless, so the retried page is the same page.
+notices. Cancellation is not a retry trigger. After a connection-level failure,
+the bridge reconnects and retries all six Topic writes once with unchanged
+arguments and caller declaration. Ordinary tool refusals are not retried; a
+second connection failure returns the existing unavailable tool error without
+a third attempt. Reads also retain one reconnection retry; a cursor is
+stateless and continues the same requested page.
+
+The write result is the attempt's atomic state, so a post-commit lost reply
+can be confirmed or its requested state reasserted by the retry. A pre-commit
+death publishes nothing. Exhaustion cannot establish that neither attempt
+committed. Every attempt resolves keys and authorization again in current
+owner state; no request ID, receipt or retained source record recovers the
+historical effects. The request-end token above and query-log IDs (§24) are
+internal bookkeeping, not replay identities. Lease checks, abandonment,
+renewal, expiry and recovery still apply to each attempt (§9).
 
 ### Classification and the snapshot
 
@@ -963,7 +998,7 @@ the single-transaction commit, or when that attempt rolls back because a read
 would pass a read bound (`store.ErrTopicMustStage`, §23). Exactly 1,000 source
 values can therefore stage too: source rows and duplicate-probe entries share
 one 1,000-entry allowance. The staged and single-transaction forms return the
-same outcomes, counts, positions, keys, errors and error order. The code is
+same state results, keys, errors and error order. The code is
 `StagedTopicMerge` in
 [`internal/store/topic_merge.go`](../../internal/store/topic_merge.go) and
 `topicMergeStaged` in `internal/core/topics_merge.go`, through the shared flow
@@ -2192,6 +2227,23 @@ its sleep seam, which a test replaces beside the clock.
 
 ## 16. How it is verified
 
+The six-write state contract is checked in the shared core, CLI/MCP and
+acceptance suites using exact key sets and state-only outcome builders in
+`testkit/`. `testkit/topic_retry_fixture.go` supplies every operation and
+intervening-state cases. `cmd/recall/mcpstdio_retry_test.go` checks unchanged
+actual arguments and declaration, one retry, exhaustion without a third
+attempt, and no retries on ordinary refusal or cancellation.
+`test/acceptance/topics_retry_test.go` uses the real bridge, recording proxy
+and owned serve restarts with observed pre-commit and post-commit boundaries,
+then checks exact durable values, key order and usage before any repeat can
+repair state. Current-key reassertion and reassignment, merge confirmation
+through all three source-retirement states, owner/admin isolation and
+concurrency retain their independent state oracles. The owned commit controls
+are never enabled for performance measurements; a `state_confirmation`
+acknowledgement cannot establish a mutation commit. Fixture/control interfaces
+and review requirements are in the [test conventions](../guides/test-writing-guide.md#topics)
+and [testkit package documentation](../../testkit/doc.go).
+
 `internal/store/topics_test.go` covers vector-space batches through churn,
 removals, emptied owners and models, stale discovery, concurrent replacements,
 rollback, message-shadow isolation and free-page reuse. Exact vector bytes,
@@ -2305,7 +2357,7 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   pages, whole-input rejection and singleton `truncate: false` wire calls
   outside the embedder gate.
 - `test/acceptance/topics_bulk_test.go`: deferred remove/delete and merge
-  counts, exact semantic results and scores before and after clean-up, and
+  state results, exact semantic results and scores before and after clean-up, and
   persisted counts checked against independent recomputation.
 - `test/acceptance/topics_embedding_test.go`: worker-produced semantic/hybrid
   membership and exact cross-owner scores, drain to admin pending zero,
@@ -2388,7 +2440,7 @@ Its surface-specific coverage is:
 - **[`internal/mcp/topics_merge_test.go`](../../internal/mcp/topics_merge_test.go)**:
   the types-only schema, shared description, unrepaired string bytes, presence
   flags, bare errors, exact result encoding and required dependency. Merge also
-  joins the registration, rejection, panic, request-end and bridge no-retry
+  joins the registration, rejection, panic, request-end and bridge retry
   tables, with serve's closure checked against the database probe alone.
 - **[`test/acceptance/topics_aliases_merge_test.go`](../../test/acceptance/topics_aliases_merge_test.go)**:
   the merge demo, former-source keys, both arguments addressing aliases,
@@ -2574,7 +2626,8 @@ Its surface-specific coverage is:
   core's bytes, a Deps without either closure refused at construction, the
   caller taken from the header and never an argument, and raw bytes surviving
   the HTTP path. The Topic write set (add, remove, delete, alias add, alias
-  remove and merge: cancelled when the request ends, never retried by the bridge) is
+  remove and merge: cancelled when the request ends, retried once after a
+  connection-level failure) is
   held by `requestend_test.go`
   and `cmd/recall/mcpstdio_retry_test.go`.
 - **`internal/mcp/topics_read_test.go`**: `recall_topic_get`, `_list` and
@@ -3037,7 +3090,7 @@ the rows:
   and its display key is the written form of its first add (§12).
 
 Results never depend on whether rows were deleted or left behind: the same
-outcomes, counts and usage come back either way.
+state results and usage come back either way.
 
 ### Remove
 
@@ -3764,12 +3817,13 @@ result is identical to the single commit's.
 
 ### Waiting and visibility
 
-Each operation ends in one visible commit (an alias add that stages, §9, ends in
-its publish), each through the owner's write-lease retry like every Topic write,
+A changing operation ends in one visible commit (an alias add that stages, §9,
+ends in its publish), each through the owner's write-lease retry like every Topic write,
 so while another write of the owner holds the lease they wait for it. Neither
-creates a Topic: a key that resolves to no live Topic gives `found: false` and
-no key or Topic is written. A single-transaction alias add or remove never
-creates an owner record; a staged alias add's lease take creates an empty one for
+creates a Topic: a missing addressing key gives per-input `not_set` for both
+alias operations and no key or Topic is written. Alias add's result means the
+addition was not achieved; alias remove leaves keys of other Topics untouched.
+A single-transaction alias add or remove never creates an owner record; a staged alias add's lease take creates an empty one for
 an owner with none, as any staged write's does (§9).
 
 ## 23. Merge placement
@@ -3839,14 +3893,19 @@ status applies the shared liveness rule (§18).
 
 ### One level deep
 
-A successful merge never commits while an earlier move into or out of either
-Topic remains. Core completes earlier moves first with spaced
+A merge joining two distinct live Topics never commits while an earlier move
+into or out of either Topic remains. Core completes earlier moves first with spaced
 `merge_completion` batches, re-resolving until the commit can proceed, and the
 store checks again inside the commit. Reads follow at most one redirect;
 unbounded merge chains never enter a read path. A staged merge repeats the
 completion under its renewed lease before its checks (§9), and publish verifies
-that no move remains. `same_topic` and `not_found` complete no earlier move and
-change no visible state. A bound refusal can follow earlier physical completion,
+that no move remains. When both keys already identify the same live survivor,
+`merged` confirms that state without completing earlier physical moves or
+changing visible state; `not_found` also completes no move. This confirmation
+works while a deferred source relationship remains and after either inline
+retirement or deferred cleanup. Resolution uses the supplied keys' current
+owner-scoped targets; missing or reassigned keys cannot receive success from
+stale merge metadata. A bound refusal can follow earlier physical completion,
 which changes no visible values, keys or usage.
 
 Foreground completion and serve's clean-up use the same `RunTopicMergeBatch`,
@@ -4055,7 +4114,9 @@ Within-Topic searches use the IN-set form throughout. See
 [cleanup](#20-clean-up-and-the-expired-lease-sweep) and
 [vector space](#vector-space). Every condition retains the full live workload;
 held cleanup restores deleted live Topics before timing while obsolete rows
-remain. Timed merges join disjoint 250-value Topics, so duplicate collapse
+remain. Every mutation sample verifies independent exact before/after state
+outside the timed RPC, so a successful state-only result cannot admit a no-op. Timed merges
+join disjoint 250-value Topics, so duplicate collapse
 does not add physical deletion work; the [merge rules](#23-merge-placement) and
 [inline vector limit](#19-remove-delete-and-deferred-physical-work) still
 govern physical work rather than a blanket assumption about non-delete writes.

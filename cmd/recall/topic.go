@@ -617,7 +617,7 @@ func newTopicAliasAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comm
 			if asJSON {
 				return renderTopicJSON(stdout, res)
 			}
-			return renderTopicAliasTable(stdout, res.Found, res.Outcomes)
+			return renderTopicAliasTable(stdout, res.Outcomes)
 		},
 	}
 
@@ -678,7 +678,7 @@ func newTopicAliasRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.C
 			if asJSON {
 				return renderTopicJSON(stdout, res)
 			}
-			return renderTopicAliasTable(stdout, res.Found, res.Outcomes)
+			return renderTopicAliasTable(stdout, res.Outcomes)
 		},
 	}
 
@@ -695,13 +695,8 @@ func newTopicAliasRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.C
 	return cmd
 }
 
-// renderTopicAliasTable writes the alias-add and alias-remove table: the line
-// `found: yes|no`, then columns POSITION and OUTCOME with one row per call
-// position (no rows when the Topic was not found).
-func renderTopicAliasTable(w io.Writer, found bool, outcomes []string) error {
-	if _, err := fmt.Fprintf(w, "found: %s\n", topicYesNo(found)); err != nil {
-		return err
-	}
+// renderTopicAliasTable writes POSITION and OUTCOME at every supplied position.
+func renderTopicAliasTable(w io.Writer, outcomes []string) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	if _, err := fmt.Fprintln(tw, "POSITION\tOUTCOME"); err != nil {
 		return err
@@ -771,17 +766,8 @@ func feedTopicValuesFileAs(in *core.TopicValueInput, path string, stdin io.Reade
 	return nil
 }
 
-// renderTopicAddTable writes the add table: a line `created: yes` or
-// `created: no`, then columns POSITION and OUTCOME with one row per call
-// position, aligned as render.go's tables are.
+// renderTopicAddTable writes POSITION and OUTCOME at every supplied position.
 func renderTopicAddTable(w io.Writer, res core.TopicAddResult) error {
-	created := "no"
-	if res.Created {
-		created = "yes"
-	}
-	if _, err := fmt.Fprintf(w, "created: %s\n", created); err != nil {
-		return err
-	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	if _, err := fmt.Fprintln(tw, "POSITION\tOUTCOME"); err != nil {
 		return err
@@ -794,21 +780,8 @@ func renderTopicAddTable(w io.Writer, res core.TopicAddResult) error {
 	return tw.Flush()
 }
 
-// topicYesNo is the yes/no word of the remove and delete lines.
-func topicYesNo(b bool) string {
-	if b {
-		return "yes"
-	}
-	return "no"
-}
-
-// renderTopicRemoveTable writes the remove table: the lines `found: yes|no`
-// and `deleted: yes|no`, then columns POSITION and OUTCOME with one row per
-// call position.
+// renderTopicRemoveTable writes POSITION and OUTCOME at every supplied position.
 func renderTopicRemoveTable(w io.Writer, res core.TopicRemoveResult) error {
-	if _, err := fmt.Fprintf(w, "found: %s\ndeleted: %s\n", topicYesNo(res.Found), topicYesNo(res.Deleted)); err != nil {
-		return err
-	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	if _, err := fmt.Fprintln(tw, "POSITION\tOUTCOME"); err != nil {
 		return err
@@ -821,10 +794,9 @@ func renderTopicRemoveTable(w io.Writer, res core.TopicRemoveResult) error {
 	return tw.Flush()
 }
 
-// renderTopicDeleteTable writes the delete table: the lines `found: yes|no`
-// and `values removed: <n>`.
+// renderTopicDeleteTable writes the resulting state.
 func renderTopicDeleteTable(w io.Writer, res core.TopicDeleteResult) error {
-	_, err := fmt.Fprintf(w, "found: %s\nvalues removed: %d\n", topicYesNo(res.Found), res.ValuesRemoved)
+	_, err := fmt.Fprintf(w, "state: %s\n", res.State)
 	return err
 }
 
@@ -889,7 +861,7 @@ func newTopicMergeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 }
 
 // renderTopicMergeTable writes the outcome, the missing parameter only for
-// not_found, and all three counts. No submitted key is rendered.
+// not_found. No submitted key is rendered.
 func renderTopicMergeTable(w io.Writer, res core.TopicMergeResult) error {
 	if _, err := fmt.Fprintf(w, "outcome: %s\n", res.Outcome); err != nil {
 		return err
@@ -899,9 +871,7 @@ func renderTopicMergeTable(w io.Writer, res core.TopicMergeResult) error {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(w, "values moved: %d\nvalues collapsed: %d\nkeys moved: %d\n",
-		res.ValuesMoved, res.ValuesCollapsed, res.KeysMoved)
-	return err
+	return nil
 }
 
 // newTopicUsageCmd registers `recall topic usage` (SR-5.9).

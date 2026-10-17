@@ -545,7 +545,7 @@ func TestTopicRemoveDeleteClosurePanicAnsweredWithoutArgumentText(t *testing.T) 
 				if rec.topicDeleteCalls == 1 {
 					raisePanic(func() { panic(injectedPanic) })
 				}
-				return core.TopicDeleteResult{}, nil
+				return core.TopicDeleteResult{State: core.TopicStateAbsent}, nil
 			}
 			diag := &diagWrites{}
 			deps := rec.baseDeps()

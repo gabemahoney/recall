@@ -15,8 +15,8 @@ package main
 //     only the command and the flag, and its place in the read order;
 //   - the fixed parse texts and core's key and alias texts, an alias that
 //     begins with "-" after "--", and the unknown subcommand list;
-//   - the table (found, POSITION and OUTCOME rows, none when the Topic is not
-//     found) and --json (core's encoding plus one newline);
+//   - the table (POSITION and OUTCOME rows, including not_set for each input
+//     when the Topic is missing) and --json (core's encoding plus one newline);
 //   - the long help, which is core's description.
 //
 // Not here: rejection rows (rejection_topic_test.go), the secrets-file reads
@@ -26,7 +26,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -41,8 +40,7 @@ import (
 // position of the same key.
 type aliasOpTT struct {
 	op          testkit.TopicOp
-	fresh       string
-	again       string
+	state       string
 	description string
 }
 
@@ -51,36 +49,25 @@ func (o aliasOpTT) command() string { return strings.Join(testkit.TopicCommand(o
 func (o aliasOpTT) isAdd() bool { return o.op == testkit.TopicOpAliasAdd }
 
 var aliasOpsTT = []aliasOpTT{
-	{testkit.TopicOpAliasAdd, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall, core.TopicAliasAddDescription()},
-	{testkit.TopicOpAliasRemove, core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey, core.TopicAliasRemoveDescription()},
+	{testkit.TopicOpAliasAdd, core.TopicOutcomeSet, core.TopicAliasAddDescription()},
+	{testkit.TopicOpAliasRemove, core.TopicOutcomeNotSet, core.TopicAliasRemoveDescription()},
 }
 
-// outcomesTT is the outcomes of a call whose items are the keys named by
-// index into names: the first position of each is fresh, later ones again.
+// outcomesTT preserves one state per supplied position, including duplicates.
 func (o aliasOpTT) outcomesTT(names ...string) []string {
-	seen := map[string]bool{}
-	out := make([]string, len(names))
-	for i, n := range names {
-		out[i] = o.fresh
-		if k := strings.ToLower(strings.TrimSpace(n)); seen[k] {
-			out[i] = o.again
-		} else {
-			seen[k] = true
-		}
-	}
-	return out
+	return testkit.TopicOutcomes(o.state, len(names))
 }
 
 // aliasJSONTT is the --json output of an alias result: core's encoding plus a
 // newline.
-func aliasJSONTT(t *testing.T, o aliasOpTT, found bool, outcomes []string) string {
+func aliasJSONTT(t *testing.T, o aliasOpTT, outcomes []string) string {
 	t.Helper()
 	if outcomes == nil {
 		outcomes = []string{}
 	}
-	var res core.TopicResult = core.TopicAliasRemoveResult{Found: found, Outcomes: outcomes}
+	var res core.TopicResult = core.TopicAliasRemoveResult{Outcomes: outcomes}
 	if o.isAdd() {
-		res = core.TopicAliasAddResult{Found: found, Outcomes: outcomes}
+		res = core.TopicAliasAddResult{Outcomes: outcomes}
 	}
 	b, err := core.EncodeTopicResult(res)
 	if err != nil {
@@ -120,9 +107,9 @@ func runAliasInputTT(t *testing.T, kind inputKindTT, o aliasOpTT, dir, key strin
 }
 
 // TestTopicAlias_InputForms: the aliases come from the positionals after the
-// key, a file or standard input, one 0-based list; a repeat in any casing is
-// the later-position outcome; the key itself is an alias add's already_key and
-// an alias remove's removed.
+// key, a file or standard input, one 0-based list; repeats in any casing
+// report the same state. The key itself is set for alias add; its removal
+// reports not_set when another key remains.
 func TestTopicAlias_InputForms(t *testing.T) {
 	topicSecretsTT(t)
 	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
@@ -142,7 +129,7 @@ func TestTopicAlias_InputForms(t *testing.T) {
 		t.Run(o.command()+"/positionals only", func(t *testing.T) {
 			dir := setup(t)
 			code, stdout, stderr := runBounded(t, opArgvTT(o.op, dir, declBotTT, key, aliasOne, aliasTwo, asJSON)...)
-			if want := aliasJSONTT(t, o, true, o.outcomesTT(aliasOne, aliasTwo)); code != 0 || stderr != "" || stdout != want {
+			if want := aliasJSONTT(t, o, o.outcomesTT(aliasOne, aliasTwo)); code != 0 || stderr != "" || stdout != want {
 				t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 			}
 		})
@@ -164,7 +151,7 @@ func TestTopicAlias_InputForms(t *testing.T) {
 				t.Run(o.command()+"/"+kind.String()+": "+tc.name, func(t *testing.T) {
 					dir := setup(t)
 					code, stdout, stderr := runAliasInputTT(t, kind, o, dir, key, tc.positionals, tc.content, asJSON)
-					if want := aliasJSONTT(t, o, true, o.outcomesTT(tc.names...)); code != 0 || stderr != "" || stdout != want {
+					if want := aliasJSONTT(t, o, o.outcomesTT(tc.names...)); code != 0 || stderr != "" || stdout != want {
 						t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 					}
 				})
@@ -172,12 +159,12 @@ func TestTopicAlias_InputForms(t *testing.T) {
 		}
 		t.Run(o.command()+"/the key itself", func(t *testing.T) {
 			dir := setup(t)
-			want := []string{core.TopicOutcomeAlreadyKey}
+			want := []string{core.TopicOutcomeSet}
 			if !o.isAdd() {
-				want = []string{core.TopicOutcomeRemoved}
+				want = []string{core.TopicOutcomeNotSet}
 			}
 			code, stdout, stderr := runBounded(t, opArgvTT(o.op, dir, declBotTT, key, key, asJSON)...)
-			if wantOut := aliasJSONTT(t, o, true, want); code != 0 || stderr != "" || stdout != wantOut {
+			if wantOut := aliasJSONTT(t, o, want); code != 0 || stderr != "" || stdout != wantOut {
 				t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, wantOut)
 			}
 		})
@@ -217,7 +204,7 @@ func TestTopicAlias_InputFileContents(t *testing.T) {
 						assertRefusedTT(t, tc.Name, code, stdout, stderr, want, w)
 						return
 					}
-					if want := aliasJSONTT(t, o, true, o.outcomesTT(tc.Items...)); code != 0 || stderr != "" || stdout != want {
+					if want := aliasJSONTT(t, o, o.outcomesTT(tc.Items...)); code != 0 || stderr != "" || stdout != want {
 						t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 					}
 				})
@@ -477,49 +464,13 @@ func TestTopicAlias_ParseAndAliasTexts(t *testing.T) {
 	}
 }
 
-// assertAliasTableTT checks stdout is the alias table: `found: yes|no`, then a
-// POSITION and OUTCOME header and one row per outcome (none when the Topic was
-// not found), with the cells aligned and no trailing space.
-func assertAliasTableTT(t *testing.T, stdout string, found bool, outcomes []string) {
+// assertAliasTableTT checks per-position key states and table alignment.
+func assertAliasTableTT(t *testing.T, stdout string, outcomes []string) {
 	t.Helper()
-	yesNo := map[bool]string{true: "yes", false: "no"}
-	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
-	if !strings.HasSuffix(stdout, "\n") || len(lines) != len(outcomes)+2 {
-		t.Fatalf("alias table = %q, want %d newline-terminated lines", stdout, len(outcomes)+2)
-	}
-	if lines[0] != "found: "+yesNo[found] {
-		t.Errorf("first line = %q; want found: %s", lines[0], yesNo[found])
-	}
-	wantRows := [][]string{{"POSITION", "OUTCOME"}}
-	for i, o := range outcomes {
-		wantRows = append(wantRows, []string{strconv.Itoa(i), o})
-	}
-	var starts [][]int
-	for i, line := range lines[1:] {
-		if strings.TrimRight(line, " ") != line {
-			t.Errorf("line %q has trailing space", line)
-		}
-		if got := cellTT.FindAllString(line, -1); strings.Join(got, "|") != strings.Join(wantRows[i], "|") {
-			t.Errorf("row %d cells = %q, want %q", i, got, wantRows[i])
-		}
-		var s []int
-		for _, loc := range cellTT.FindAllStringIndex(line, -1) {
-			s = append(s, loc[0])
-		}
-		starts = append(starts, s)
-	}
-	for i, s := range starts[1:] {
-		if fmtInts(s) != fmtInts(starts[0]) {
-			t.Errorf("row %d cells start at %v, header's at %v: not aligned", i+1, s, starts[0])
-		}
-	}
+	assertAddTableTT(t, stdout, outcomes)
 }
 
-// TestTopicAlias_RendersTableAndJSON: the found line and one POSITION row per
-// call position; a Topic that is not found prints found: no, the header and
-// no rows with exit 0; --json is core's encoding plus one newline with
-// SR-5.2's keys in order; --intent changes nothing; a second call finds the
-// state the first left.
+// TestTopicAlias_RendersTableAndJSON checks exact JSON/text states, including missing targets and duplicates.
 func TestTopicAlias_RendersTableAndJSON(t *testing.T) {
 	w := topicSecretsTT(t)
 	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
@@ -532,12 +483,11 @@ func TestTopicAlias_RendersTableAndJSON(t *testing.T) {
 			name     string
 			seeded   bool
 			extra    []string
-			found    bool
 			outcomes []string
 		}{
-			{"some aliases", true, []string{key, aliasOne, aliasTwo, aliasOne}, true, o.outcomesTT(aliasOne, aliasTwo, aliasOne)},
-			{"--intent changes nothing", true, []string{key, aliasOne, intent, runToken(t)}, true, o.outcomesTT(aliasOne)},
-			{"a key that names no Topic", false, []string{other, aliasOne, aliasTwo}, false, []string{}},
+			{"some aliases", true, []string{key, aliasOne, aliasTwo, aliasOne}, o.outcomesTT(aliasOne, aliasTwo, aliasOne)},
+			{"--intent changes nothing", true, []string{key, aliasOne, intent, runToken(t)}, o.outcomesTT(aliasOne)},
+			{"a key that names no Topic", false, []string{other, aliasOne, aliasTwo}, testkit.TopicNotSetOutcomes(2)},
 		}
 		for _, c := range calls {
 			t.Run(o.command()+"/"+c.name, func(t *testing.T) {
@@ -555,13 +505,13 @@ func TestTopicAlias_RendersTableAndJSON(t *testing.T) {
 				if code != 0 || stderr != "" {
 					t.Fatalf("table: exit %d, stderr %q; want exit 0 and empty stderr", code, stderr)
 				}
-				assertAliasTableTT(t, stdout, c.found, c.outcomes)
+				assertAliasTableTT(t, stdout, c.outcomes)
 
 				code, stdout, stderr = runBounded(t, opArgvTT(o.op, jsonDir, declBotTT, append(c.extra, testkit.TopicJSONFlag)...)...)
 				if code != 0 || stderr != "" {
 					t.Fatalf("--json: exit %d, stderr %q; want exit 0 and empty stderr", code, stderr)
 				}
-				if want := aliasJSONTT(t, o, c.found, c.outcomes); stdout != want {
+				if want := aliasJSONTT(t, o, c.outcomes); stdout != want {
 					t.Errorf("--json stdout = %q, want %q", stdout, want)
 				}
 				if keys := topLevelKeysInOrderSR(t, stdout); strings.Join(keys, ",") != strings.Join(testkit.TopicAliasResultKeys, ",") {
@@ -577,7 +527,7 @@ func TestTopicAlias_RendersTableAndJSON(t *testing.T) {
 		for _, o := range aliasOpsTT {
 			dir := aliasTopicTT(t, tpl, key, aliasOne)
 			code, stdout, stderr := runBounded(t, opArgvTT(o.op, dir, declAdminTT, key, aliasOne, owner, testkit.RosterBotFresh.Poster, testkit.TopicJSONFlag)...)
-			want := aliasJSONTT(t, o, true, []string{map[bool]string{true: core.TopicOutcomeAlreadyKey, false: core.TopicOutcomeRemoved}[o.isAdd()]})
+			want := aliasJSONTT(t, o, []string{map[bool]string{true: core.TopicOutcomeSet, false: core.TopicOutcomeNotSet}[o.isAdd()]})
 			if code != 0 || stderr != "" || stdout != want {
 				t.Errorf("%s: exit %d, stdout %q, stderr %q; want exit 0, stdout %q", o.command(), code, stdout, stderr, want)
 			}
@@ -587,22 +537,22 @@ func TestTopicAlias_RendersTableAndJSON(t *testing.T) {
 		dir := aliasTopicTT(t, tpl, key)
 		args := opArgvTT(testkit.TopicOpAliasAdd, dir, declBotTT, key, aliasOne, testkit.TopicJSONFlag)
 		first := aliasOpsTT[0]
-		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != aliasJSONTT(t, first, true, []string{core.TopicOutcomeAdded}) {
+		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != aliasJSONTT(t, first, []string{core.TopicOutcomeSet}) {
 			t.Fatalf("first add: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 		}
-		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != aliasJSONTT(t, first, true, []string{core.TopicOutcomeAlreadyKey}) {
-			t.Errorf("second add: exit %d, stdout %q, stderr %q; want already_key", code, stdout, stderr)
+		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != aliasJSONTT(t, first, []string{core.TopicOutcomeSet}) {
+			t.Errorf("second add: exit %d, stdout %q, stderr %q; want set", code, stdout, stderr)
 		}
 	})
 	t.Run("alias-remove, then again: the second call finds the key gone", func(t *testing.T) {
 		dir := aliasTopicTT(t, tpl, key, aliasOne)
 		args := opArgvTT(testkit.TopicOpAliasRemove, dir, declBotTT, key, aliasOne, testkit.TopicJSONFlag)
 		second := aliasOpsTT[1]
-		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != aliasJSONTT(t, second, true, []string{core.TopicOutcomeRemoved}) {
+		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != aliasJSONTT(t, second, []string{core.TopicOutcomeNotSet}) {
 			t.Fatalf("first remove: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 		}
-		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != aliasJSONTT(t, second, true, []string{core.TopicOutcomeNotAKey}) {
-			t.Errorf("second remove: exit %d, stdout %q, stderr %q; want not_a_key", code, stdout, stderr)
+		if code, stdout, stderr := runBounded(t, args...); code != 0 || stderr != "" || stdout != aliasJSONTT(t, second, []string{core.TopicOutcomeNotSet}) {
+			t.Errorf("second remove: exit %d, stdout %q, stderr %q; want not_set", code, stdout, stderr)
 		}
 	})
 }

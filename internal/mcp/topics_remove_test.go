@@ -309,8 +309,8 @@ func TestTopicRemoveDelete_Rendering(t *testing.T) {
 				}
 			},
 			succeed: func(rec *enforcementDeps) (core.TopicResult, func([]byte) (any, error)) {
-				want := core.TopicRemoveResult{Found: true, Deleted: true, Outcomes: []string{
-					core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent,
+				want := core.TopicRemoveResult{Outcomes: []string{
+					core.TopicOutcomeNotStored, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored,
 				}}
 				rec.topicRemove = func(context.Context, core.TopicRemoveRequest) (core.TopicRemoveResult, error) { return want, nil }
 				return want, func(raw []byte) (any, error) {
@@ -325,11 +325,11 @@ func TestTopicRemoveDelete_Rendering(t *testing.T) {
 			args: `{"key":"k"}`,
 			fail: func(rec *enforcementDeps, err error) {
 				rec.topicDelete = func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
-					return core.TopicDeleteResult{}, err
+					return core.TopicDeleteResult{State: core.TopicStateAbsent}, err
 				}
 			},
 			succeed: func(rec *enforcementDeps) (core.TopicResult, func([]byte) (any, error)) {
-				want := core.TopicDeleteResult{Found: true, ValuesRemoved: 3}
+				want := core.TopicDeleteResult{State: core.TopicStateAbsent}
 				rec.topicDelete = func(context.Context, core.TopicDeleteRequest) (core.TopicDeleteResult, error) { return want, nil }
 				return want, func(raw []byte) (any, error) {
 					var got core.TopicDeleteResult

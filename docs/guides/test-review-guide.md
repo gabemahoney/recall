@@ -222,6 +222,24 @@ meaningful. Coverage comes from cases, not test count.
       `TopicMergeBoundScenario` and `SeedTopicMergeBoundState`, including each
       lowered cap. The helper and coverage
       locations are in [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
+      Exact write schemas and ordered duplicate states use shared key sets and
+      state-only builders from [testkit](../../testkit/doc.go); no historical
+      fields or mutation counts remain. Verify CLI text/JSON, HTTP MCP and stdio
+      MCP text/structured equality, missing-target aliases and last-value or
+      addressing-alias removal. Require independent durable key/value/usage
+      observations before repeats, unchanged-repeat effects, current-key
+      reassertion/reassignment and merge confirmation through retained deferred,
+      retired inline and cleaned deferred sources. Concurrent results and final
+      state must match a valid serial order with owner/admin checks preserved.
+      Six-write retry cases reuse the shared fixture and owned phase controls,
+      bridge/proxy/serve launchers, hermetic environments, registered teardown and
+      bounded observable waits. Actual `visible_commit` acknowledgements plus
+      independent snapshots establish pre-commit death or post-commit lost reply;
+      transport loss or no-op `state_confirmation` alone cannot. Check exactly
+      two unchanged upstream payloads/declarations for one retry, exhaustion
+      without a third attempt, and one attempt on cancellation or ordinary
+      refusal. Keep all six request-end cancellation rows and reads outside
+      the write set. Never enable commit holds during performance measurement.
       Query-log checks use `QueryLogEntry.Operation` and `TopicParamsJSON`
       (both SQL NULL for message rows), `DecodeTopicLogParams` for presence,
       `CountTopicQueryLog` / `CountTopicQueryLogStateDir` for whole-table
@@ -322,7 +340,9 @@ meaningful. Coverage comes from cases, not test count.
       freshness or ranking result. Measurements belong only in the ticket.
       SR-16.1 timing uses the shared full-workload performance dataset and
       constants, restores full live state while cleanup is held, and restores
-      every destructive sample outside timing. Attribute only complete
+      every destructive sample outside timing. All six mutation classes require
+      exact independent before/after keys, values and usage outside the timed
+      RPC, rejecting no-ops even when a state-only result is correct. Attribute only complete
       foreground transaction spans inside the reused-session RPC interval
       after joined shutdown; assert per-operation p95 holds, give reads no
       hold samples, and log the absolute transaction ceiling only. Follow the

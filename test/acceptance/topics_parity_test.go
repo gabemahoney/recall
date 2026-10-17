@@ -480,7 +480,7 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		// stay what they were.
 		owner := topicFreshOwner(t)
 		res, _ := tg.addEach(t, ctx, admin, testkit.TopicOwnerArg(owner), topicAddValues())
-		requireCreated(t, res, topicAddValues())
+		requireStoredValues(t, res, topicAddValues())
 		// Remove and delete are served the same way, writing to an owner of
 		// their own.
 		tg.topicWriteCycle(t, ctx, admin, testkit.TopicOwnerArg(topicFreshOwner(t)), topicAddValues())
@@ -592,7 +592,7 @@ func TestTopicParity_AddOutcomesAndRefusals(t *testing.T) {
 		}
 		return keys
 	}
-	addBoth := func(t *testing.T, keys map[string]string, req func(key string) testkit.TopicRequest, created bool, outcomes []string) {
+	addBoth := func(t *testing.T, keys map[string]string, req func(key string) testkit.TopicRequest, outcomes []string) {
 		t.Helper()
 		res := map[string]testkit.TopicResult{}
 		for _, name := range tg.names {
@@ -602,8 +602,8 @@ func TestTopicParity_AddOutcomesAndRefusals(t *testing.T) {
 			t.Errorf("add: %v", err)
 		}
 		for surface, r := range res {
-			if r.Rejected() || r.Add == nil || r.Add.Created != created || !slices.Equal(r.Add.Outcomes, outcomes) {
-				t.Errorf("%s: rejected %v (%q), add %+v; want created %v, outcomes %v", surface, r.Rejected(), r.ErrorText, r.Add, created, outcomes)
+			if r.Rejected() || r.Add == nil || !slices.Equal(r.Add.Outcomes, outcomes) {
+				t.Errorf("%s: rejected %v (%q), add %+v; want outcomes %v", surface, r.Rejected(), r.ErrorText, r.Add, outcomes)
 			}
 		}
 	}
@@ -620,12 +620,11 @@ func TestTopicParity_AddOutcomesAndRefusals(t *testing.T) {
 
 	keys := newKeys()
 	t.Run("a creating add and an appending add", func(t *testing.T) {
-		addBoth(t, keys, values(first, second), true, testkit.TopicAddedOutcomes(2))
+		addBoth(t, keys, values(first, second), testkit.TopicStoredOutcomes(2))
 		// A value already in the Topic at two positions, and a new value
 		// repeated in the call.
-		addBoth(t, keys, values(first, third, first, third), false,
-			[]string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent, core.TopicOutcomeDuplicateInCall})
-		addBoth(t, keys, values(second, first), false, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAlreadyPresent})
+		addBoth(t, keys, values(first, third, first, third), []string{core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored})
+		addBoth(t, keys, values(second, first), []string{core.TopicOutcomeStored, core.TopicOutcomeStored})
 		for _, name := range tg.names {
 			topics = append(topics, []string{keys[name], first, second, third})
 		}
@@ -633,7 +632,7 @@ func TestTopicParity_AddOutcomesAndRefusals(t *testing.T) {
 	})
 	t.Run("a creating add with a repeated new value", func(t *testing.T) {
 		repeat := newKeys()
-		addBoth(t, repeat, values(first, first), true, []string{core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall})
+		addBoth(t, repeat, values(first, first), []string{core.TopicOutcomeStored, core.TopicOutcomeStored})
 		for _, name := range tg.names {
 			topics = append(topics, []string{repeat[name], first})
 		}
@@ -742,7 +741,7 @@ func TestTopicParity_AddCapRefusals(t *testing.T) {
 			var topics [][]string
 			for _, s := range c.Fill {
 				strs := testkit.TopicItemStrings(s.Values)
-				requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(s.Key, strs...), bot, true, testkit.TopicAddedOutcomes(len(strs)))
+				requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(s.Key, strs...), bot, testkit.TopicStoredOutcomes(len(strs)))
 				topics = append(topics, append([]string{s.Key}, strs...))
 			}
 			want := topicUsageAfter(c.Caps, topics...)
@@ -1159,7 +1158,7 @@ func TestTopicParity_RemoveDeleteRefusals(t *testing.T) {
 	for _, name := range tg.names {
 		keys[name] = topicAddKey(t)
 	}
-	requireCreated(t, tg.eachOn(t, ctx, bot, func(s string) testkit.TopicRequest { return topicAddReq(keys[s], first, second) }), []string{first, second})
+	requireStoredValues(t, tg.eachOn(t, ctx, bot, func(s string) testkit.TopicRequest { return topicAddReq(keys[s], first, second) }), []string{first, second})
 	key := keys[tg.names[0]]
 	empty := core.TopicValueError(1, core.TopicValueEmpty).Error()
 
@@ -1216,7 +1215,7 @@ func TestTopicParity_RemoveDeleteRefusals(t *testing.T) {
 		for _, name := range tg.names {
 			plain, with := topicAddKey(t), topicAddKey(t)
 			for _, k := range []string{plain, with} {
-				requireAddOutcome(t, ctx, tg, name, topicAddReq(k, first, second), bot, true, testkit.TopicAddedOutcomes(2))
+				requireAddOutcome(t, ctx, tg, name, topicAddReq(k, first, second), bot, testkit.TopicStoredOutcomes(2))
 			}
 			run := func(req testkit.TopicRequest, withIntent bool) string {
 				if withIntent {
@@ -1305,9 +1304,9 @@ func TestTopicParity_RemoveDeleteRawText(t *testing.T) {
 				if c.WantText == "" {
 					switch set.op {
 					case testkit.TopicOpRemove:
-						requireRemoveResult(t, map[string]testkit.TopicResult{"cli": cliRes, "http": httpRes}, false, false, c.WantOutcomes)
+						requireRemoveResult(t, map[string]testkit.TopicResult{"cli": cliRes, "http": httpRes}, c.WantOutcomes)
 					default:
-						requireDeleteResult(t, map[string]testkit.TopicResult{"cli": cliRes, "http": httpRes}, false, 0)
+						requireDeleteResult(t, map[string]testkit.TopicResult{"cli": cliRes, "http": httpRes})
 					}
 				}
 			})
@@ -1329,8 +1328,8 @@ func TestTopicParity_RemoveDeleteRawText(t *testing.T) {
 // binaries.
 //
 //   - TestTopicParity_AliasOutcomesAndRefusals: every outcome word of both
-//     operations, found false, and a refusal at tiers 3, 4, 5, 7 and 8 (the
-//     last-key refusal included), with identical text on both surfaces, the
+//     operations, missing-target not_set, and refusals at tiers 3, 4, 5, 7
+//     and 8 (the last-key refusal included), with identical text on both surfaces, the
 //     usage unchanged, no submitted text (key, alias or owner) in any error
 //     (CE-25), the lowest failing position reported (CE-24), and an `intent`
 //     changing nothing (RS-9).
@@ -1371,8 +1370,8 @@ func TestTopicParity_AliasOutcomesAndRefusals(t *testing.T) {
 	owner := testkit.RosterBotFresh.Poster
 	first := testkit.TopicAddValueFirst
 	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
-	added, already, dup := core.TopicOutcomeAdded, core.TopicOutcomeAlreadyKey, core.TopicOutcomeDuplicateInCall
-	removed, notAKey := core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey
+	added, already, dup := core.TopicOutcomeSet, core.TopicOutcomeSet, core.TopicOutcomeSet
+	removed, notAKey := core.TopicOutcomeNotSet, core.TopicOutcomeNotSet
 
 	// Each surface gets Topics of its own, so the results are comparable.
 	type world struct{ key, a, b, absent, missing string }
@@ -1394,14 +1393,14 @@ func TestTopicParity_AliasOutcomesAndRefusals(t *testing.T) {
 
 	t.Run("outcomes", func(t *testing.T) {
 		ctx := topicStepCtx(t)
-		requireCreated(t, tg.eachOn(t, ctx, bot, func(s string) testkit.TopicRequest { return topicAddReq(worlds[s].key, first) }), []string{first})
-		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, keyOf), true, added)
-		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, keyOf), true, already)
-		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{strings.ToUpper(w.a), w.b, w.b, w.key} }, keyOf), true, already, added, dup, already)
-		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a, w.absent} }, keyOf), true, removed, notAKey)
-		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a} }, keyOf), true, notAKey)
-		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, missingOf), false)
-		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a} }, missingOf), false)
+		requireStoredValues(t, tg.eachOn(t, ctx, bot, func(s string) testkit.TopicRequest { return topicAddReq(worlds[s].key, first) }), []string{first})
+		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, keyOf), added)
+		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, keyOf), already)
+		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{strings.ToUpper(w.a), w.b, w.b, w.key} }, keyOf), already, added, dup, already)
+		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a, w.absent} }, keyOf), removed, notAKey)
+		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a} }, keyOf), notAKey)
+		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, missingOf), core.TopicOutcomeNotSet)
+		requireAliasResults(t, each(t, ctx, remove, func(w world) []string { return []string{w.a} }, missingOf), core.TopicOutcomeNotSet)
 		// The Topic holds its key and the one alias still; the usage counts the
 		// alias bytes once each.
 		want := topicUsageAfter(tg.caps, topics...)
@@ -1466,9 +1465,9 @@ func TestTopicParity_AliasOutcomesAndRefusals(t *testing.T) {
 
 	t.Run("refusals", func(t *testing.T) {
 		ctx := topicStepCtx(t)
-		requireCreated(t, map[string]testkit.TopicResult{"mcp": tg.on(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, first), bot)}, []string{first})
-		requireCreated(t, map[string]testkit.TopicResult{"cli": tg.on(t, ctx, testkit.StatusSurfaceCLI, topicAddReq(taken, first), bot)}, []string{first})
-		amWant(t, "the held alias", tg.on(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, key, held), bot), true, added)
+		requireStoredValues(t, map[string]testkit.TopicResult{"mcp": tg.on(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, first), bot)}, []string{first})
+		requireStoredValues(t, map[string]testkit.TopicResult{"cli": tg.on(t, ctx, testkit.StatusSurfaceCLI, topicAddReq(taken, first), bot)}, []string{first})
+		amWant(t, "the held alias", tg.on(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, key, held), bot), added)
 		before := tg.snapshot(t, ctx, owner)
 		for _, row := range rows {
 			t.Run(row.name, func(t *testing.T) {
@@ -1506,7 +1505,7 @@ func TestTopicParity_AliasOutcomesAndRefusals(t *testing.T) {
 		for _, name := range tg.names {
 			plainKey, intentKey := topicAddKey(t), topicAddKey(t)
 			for _, k := range []string{plainKey, intentKey} {
-				requireAddOutcome(t, ctx, tg, name, topicAddReq(k, first), bot, true, testkit.TopicAddedOutcomes(1))
+				requireAddOutcome(t, ctx, tg, name, topicAddReq(k, first), bot, testkit.TopicStoredOutcomes(1))
 			}
 			// An alias is unique among the owner's keys: each Topic has its own.
 			aliasOf := map[string]string{plainKey: topicAddKey(t), intentKey: topicAddKey(t)}
@@ -1559,9 +1558,9 @@ func TestTopicParity_AliasTierPairs(t *testing.T) {
 	// The bound scenario's Topic at the bound with its largest value, and another
 	// Topic keyed with the fixture alias holding the long key.
 	capCreate(t, setup, d, testkit.StatusSurfaceMCP, sc.Key, value)
-	amWant(t, "the key set", amAliasOn(t, setup, d, testkit.StatusSurfaceCLI, add, sc.Key, sc.Aliases...), true, testkit.TopicOutcomes(core.TopicOutcomeAdded, len(sc.Aliases))...)
+	amWant(t, "the key set", amAliasOn(t, setup, d, testkit.StatusSurfaceCLI, add, sc.Key, sc.Aliases...), testkit.TopicOutcomes(core.TopicOutcomeSet, len(sc.Aliases))...)
 	capCreate(t, setup, d, testkit.StatusSurfaceCLI, testkit.TopicAliasWombat, testkit.TopicAliasValue)
-	amWant(t, "the other Topic's long key", amAliasOn(t, setup, d, testkit.StatusSurfaceMCP, add, testkit.TopicAliasWombat, sc.LongKey), true, core.TopicOutcomeAdded)
+	amWant(t, "the other Topic's long key", amAliasOn(t, setup, d, testkit.StatusSurfaceMCP, add, testkit.TopicAliasWombat, sc.LongKey), core.TopicOutcomeSet)
 	before := kvUsage(t, setup, d)
 	unchanged := func(t *testing.T, ctx context.Context, label string) {
 		t.Helper()
@@ -1587,7 +1586,7 @@ func TestTopicParity_AliasTierPairs(t *testing.T) {
 	t.Run("the alias that fits the bound exactly", func(t *testing.T) {
 		ctx := topicStepCtx(t)
 		capRestart(t, d, sc.Caps)
-		amWant(t, "the fitting alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, sc.Key, sc.FitAlias), true, core.TopicOutcomeAdded)
+		amWant(t, "the fitting alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, sc.Key, sc.FitAlias), core.TopicOutcomeSet)
 		testkit.CheckTopicConsistency(t, d.StateDir)
 	})
 }
@@ -1626,7 +1625,7 @@ func TestTopicParity_AliasRefusalsOnTheStagedRoute(t *testing.T) {
 	t.Run("nothing is held afterwards", func(t *testing.T) {
 		ctx := topicStepCtx(t)
 		capRestart(t, d, testkit.TopicsConfigDefaults())
-		amWant(t, "an alias add once the refusals are over", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, add, key, testkit.TopicAliasCapybara), true, core.TopicOutcomeAdded)
+		amWant(t, "an alias add once the refusals are over", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, add, key, testkit.TopicAliasCapybara), core.TopicOutcomeSet)
 		testkit.CheckTopicConsistency(t, d.StateDir)
 	})
 }
@@ -1821,17 +1820,16 @@ func TestTopicParity_SuppliedItemLimits(t *testing.T) {
 			return d.TopicOn(t, ctx, surface, req, bot)
 		}
 		add := call(capInputReq(key, testkit.TopicInputFile, values.KiBAt))
-		requireAddResult(t, "500 KiB values", add, bulkAddWant(true, core.TopicOutcomeAdded, len(values.KiBAt)))
+		requireAddResult(t, "500 KiB values", add, bulkAddWant(len(values.KiBAt)))
 		added := call(capAliasInputReq(testkit.TopicOpAliasAdd, key, testkit.TopicInputFile, aliases.ItemAt))
 		requireCanonical(t, "500 aliases", added, bulkAliasAddedOf(len(aliases.ItemAt)))
 		repeat := call(capAliasInputReq(testkit.TopicOpAliasAdd, key, testkit.TopicInputStdin, aliases.RepeatedAt))
-		expected := testkit.TopicOutcomes(core.TopicOutcomeDuplicateInCall, len(aliases.RepeatedAt))
-		expected[0] = core.TopicOutcomeAdded
-		requireCanonical(t, "500 repeated aliases", repeat, core.TopicAliasAddResult{Found: true, Outcomes: expected})
+		expected := testkit.TopicSetOutcomes(len(aliases.RepeatedAt))
+		requireCanonical(t, "500 repeated aliases", repeat, core.TopicAliasAddResult{Outcomes: expected})
 		removed := call(capAliasInputReq(testkit.TopicOpAliasRemove, key, testkit.TopicInputFile, aliases.ItemAt))
-		requireCanonical(t, "500 removed aliases", removed, core.TopicAliasRemoveResult{Found: true, Outcomes: testkit.TopicRemovedOutcomes(len(aliases.ItemAt))})
+		requireCanonical(t, "500 removed aliases", removed, core.TopicAliasRemoveResult{Outcomes: testkit.TopicNotSetOutcomes(len(aliases.ItemAt))})
 		rm := call(capRemoveInputReq(key, testkit.TopicInputFile, values.KiBAt))
-		requireCanonical(t, "500 removed values", rm, core.TopicRemoveResult{Found: true, Deleted: true, Outcomes: testkit.TopicRemovedOutcomes(len(values.KiBAt))})
+		requireCanonical(t, "500 removed values", rm, core.TopicRemoveResult{Outcomes: testkit.TopicNotStoredOutcomes(len(values.KiBAt))})
 	}
 
 	key, missing := testkit.TopicAddKeys(2)[0], testkit.TopicAddKeys(2)[1]

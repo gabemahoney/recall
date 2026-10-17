@@ -7,22 +7,11 @@ package core
 //
 // # What they do
 //
-// Remove takes values out of one of the acting owner's live Topics, matching
-// each by exact bytes among the Topic's live values. Removing the Topic's
-// last live value deletes the Topic in the same commit (`deleted: true`).
-// Delete deletes a Topic, through any of its keys, with every key and value.
-// Neither creates anything: a key that resolves to no live Topic gives
-// `found: false` and no Topic data changes.
-//
-// # Results
-//
-// RemoveResult is `{"found", "deleted", "outcomes"}`: one outcome per call
-// position, `removed` for the first position of a value the call removed and
-// `not_present` at every other position (a repeated value after its first
-// position, a value the Topic does not hold, and every position when the Topic
-// is not found). DeleteResult is `{"found", "values_removed"}`: the live value
-// count the Topic held, 0 when it is not found. Deleting twice gives the same
-// end state.
+// Remove ensures exact values are absent from the addressed live Topic;
+// removing its last live value deletes the Topic. Delete ensures the addressed
+// Topic and all its keys are absent. Neither operation creates a Topic.
+// Every remove position reports not_stored, including duplicates and missing
+// Topics. Delete reports state absent, including an already missing Topic.
 //
 // # Two forms
 //
@@ -78,16 +67,12 @@ import (
 
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/topickey"
+	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 )
 
-// The remove outcomes, one per call position (SR-5.2).
 const (
-	// TopicOutcomeRemoved: the value was live in the Topic, this position is
-	// its first in the call, and it is removed.
-	TopicOutcomeRemoved = "removed"
-	// TopicOutcomeNotPresent: the value was not live in the Topic, or
-	// repeated an earlier position of the call, or the Topic was not found.
-	TopicOutcomeNotPresent = "not_present"
+	TopicOutcomeNotStored = "not_stored"
+	TopicStateAbsent      = "absent"
 )
 
 // TopicRemoveRequest is the remove operation's request (SR-5.1). A parameter
@@ -107,17 +92,8 @@ type TopicRemoveRequest struct {
 	Values *TopicValueInput
 }
 
-// TopicRemoveResult is the remove result (SR-5.2): exactly the keys `found`,
-// `deleted` and `outcomes`, in that order.
+// TopicRemoveResult confirms exact values are absent, in supplied order.
 type TopicRemoveResult struct {
-	// Found is true when the key resolved to one of the owner's live Topics.
-	Found bool `json:"found"`
-
-	// Deleted is true when the call removed the Topic's last live value and
-	// so deleted the Topic.
-	Deleted bool `json:"deleted"`
-
-	// Outcomes holds one outcome per call position, in call order.
 	Outcomes []string `json:"outcomes"`
 }
 
@@ -134,14 +110,9 @@ type TopicDeleteRequest struct {
 	KeySupplied bool
 }
 
-// TopicDeleteResult is the delete result (SR-5.2): exactly the keys `found`
-// and `values_removed`, in that order.
+// TopicDeleteResult confirms the addressed Topic is absent.
 type TopicDeleteResult struct {
-	// Found is true when the key resolved to one of the owner's live Topics.
-	Found bool `json:"found"`
-
-	// ValuesRemoved is the number of live values the Topic held.
-	ValuesRemoved int64 `json:"values_removed"`
+	State string `json:"state"`
 }
 
 func (TopicDeleteResult) isTopicResult() {}
@@ -149,6 +120,7 @@ func (TopicDeleteResult) isTopicResult() {}
 // TopicRemove is the remove operation over the open store s, the form
 // serve's closure calls (see the file comment).
 func TopicRemove(ctx context.Context, s *store.Store, req TopicRemoveRequest, opts ...TopicOption) (TopicRemoveResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "remove")
 	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicRemoveResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -162,6 +134,7 @@ func TopicRemove(ctx context.Context, s *store.Store, req TopicRemoveRequest, op
 // the form the one-shot CLI calls. The store is opened for writing only after
 // tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicRemoveStateDir(ctx context.Context, stateDir string, req TopicRemoveRequest, opts ...TopicOption) (TopicRemoveResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "remove")
 	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicRemoveResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -179,6 +152,7 @@ func TopicRemoveStateDir(ctx context.Context, stateDir string, req TopicRemoveRe
 // TopicDelete is the delete operation over the open store s, the form
 // serve's closure calls (see the file comment).
 func TopicDelete(ctx context.Context, s *store.Store, req TopicDeleteRequest, opts ...TopicOption) (TopicDeleteResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "delete")
 	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicDeleteResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -192,6 +166,7 @@ func TopicDelete(ctx context.Context, s *store.Store, req TopicDeleteRequest, op
 // the form the one-shot CLI calls. The store is opened for writing only after
 // tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicDeleteStateDir(ctx context.Context, stateDir string, req TopicDeleteRequest, opts ...TopicOption) (TopicDeleteResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "delete")
 	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicDeleteResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -255,7 +230,7 @@ func topicRemove(ctx context.Context, s *store.Store, pending PendingTopicTarget
 	}
 
 	rem := newTopicAddValues(req.Values.Items())
-	res, err := s.RemoveTopicValues(ctx, store.TopicRemoveRequest{
+	_, err = s.RemoveTopicValues(ctx, store.TopicRemoveRequest{
 		Owner:     target.Owner(),
 		FoldedKey: key.Folded,
 		Values:    rem.distinct,
@@ -270,22 +245,7 @@ func topicRemove(ctx context.Context, s *store.Store, pending PendingTopicTarget
 		// store's error is dropped (SR-13.2).
 		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
 	}
-	return TopicRemoveResult{Found: res.Found, Deleted: res.Deleted, Outcomes: rem.removeOutcomes(res.Removed)}, nil
-}
-
-// removeOutcomes builds the per-position outcomes from which distinct values
-// the Topic held live and the call removed: the first position of such a value
-// is `removed`, every other position `not_present`.
-func (a topicAddValues) removeOutcomes(removed []bool) []string {
-	out := make([]string, len(a.of))
-	for pos, d := range a.of {
-		if removed[d] && a.firstPos[d] == int64(pos) {
-			out[pos] = TopicOutcomeRemoved
-		} else {
-			out[pos] = TopicOutcomeNotPresent
-		}
-	}
-	return out
+	return TopicRemoveResult{Outcomes: topicStateOutcomes(rem.count, TopicOutcomeNotStored)}, nil
 }
 
 // topicDelete is the part both forms share: tier 5 and the visible commit,
@@ -302,10 +262,10 @@ func topicDelete(ctx context.Context, s *store.Store, pending PendingTopicTarget
 	}
 	// intent has no rule.
 
-	res, err := s.DeleteTopic(ctx, store.TopicDeleteRequest{Owner: target.Owner(), FoldedKey: key.Folded})
+	_, err = s.DeleteTopic(ctx, store.TopicDeleteRequest{Owner: target.Owner(), FoldedKey: key.Folded})
 	if err != nil {
 		// Nothing is visible; the store's error is dropped (SR-13.2).
 		return TopicDeleteResult{}, ErrTopicDatabaseUnavailable
 	}
-	return TopicDeleteResult{Found: res.Found, ValuesRemoved: res.ValuesRemoved}, nil
+	return TopicDeleteResult{State: TopicStateAbsent}, nil
 }

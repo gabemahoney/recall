@@ -284,11 +284,11 @@ func TestTopicAlias_AliasesFeedTheAccumulator(t *testing.T) {
 // text content equal to core's encoding and to the structured content.
 func TestTopicAlias_Rendering(t *testing.T) {
 	const args = `{"key":"k","aliases":["a","b","a"]}`
-	wantAdd := core.TopicAliasAddResult{Found: true, Outcomes: []string{
-		core.TopicOutcomeAdded, core.TopicOutcomeAlreadyKey, core.TopicOutcomeDuplicateInCall,
+	wantAdd := core.TopicAliasAddResult{Outcomes: []string{
+		core.TopicOutcomeSet, core.TopicOutcomeSet, core.TopicOutcomeSet,
 	}}
-	wantRemove := core.TopicAliasRemoveResult{Found: true, Outcomes: []string{
-		core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey, core.TopicOutcomeNotAKey,
+	wantRemove := core.TopicAliasRemoveResult{Outcomes: []string{
+		core.TopicOutcomeNotSet, core.TopicOutcomeNotSet, core.TopicOutcomeNotSet,
 	}}
 	fail := func(tool string, rec *enforcementDeps, err error) {
 		if tool == topicAliasAddToolName {

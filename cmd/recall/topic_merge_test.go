@@ -52,8 +52,8 @@ func TestTopicMerge_TableAndJSON(t *testing.T) {
 		seed       bool
 		want       core.TopicMergeResult
 	}{
-		{"merged", keys[0], keys[1], true, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: 1, KeysMoved: 1}},
-		{"same", keys[0], keys[0], true, core.TopicMergeResult{Outcome: core.TopicOutcomeSameTopic}},
+		{"merged", keys[0], keys[1], true, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}},
+		{"same", keys[0], keys[0], true, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}},
 		{"missing into", keys[2], keys[1], true, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingIntoKey}},
 		{"missing from", keys[0], keys[2], true, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingFromKey}},
 		{"missing both", keys[0], keys[1], false, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth}},
@@ -89,7 +89,6 @@ func TestTopicMerge_TableAndJSON(t *testing.T) {
 					if tc.want.Missing != "" {
 						want += "missing: " + tc.want.Missing + "\n"
 					}
-					want += fmt.Sprintf("values moved: %d\nvalues collapsed: %d\nkeys moved: %d\n", tc.want.ValuesMoved, tc.want.ValuesCollapsed, tc.want.KeysMoved)
 				}
 				if out != want {
 					t.Errorf("output %q; want %q", out, want)

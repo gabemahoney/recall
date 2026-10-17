@@ -101,6 +101,14 @@ const TopicUsageDescription = "Show Topic usage and limits: how many Topics, val
 	"Topics are private to their owner and readable by admin. " +
 	"Topics are unrelated to the topic_summary field of message search results."
 
+// topicWriteStateRules is the shared completion and retry contract for all writes.
+const topicWriteStateRules = "Results describe the atomic completion state and reveal no historical creation, addition, removal or merge signal. " +
+	"Repeat unchanged arguments to confirm or reassert the desired state; every attempt rechecks authorization and resolves " +
+	"the owner's current keys, so a reused key addresses its current Topic. An unchanged repeat creates no extra values, " +
+	"keys, usage charges or embedding work. The stdio bridge reconnects and retries once after a connection failure; " +
+	"ordinary refusals and caller cancellation are not retried. A second failure returns unavailable and does not prove " +
+	"that neither attempt committed. Later writes may immediately change the resulting state."
+
 // TopicAddShort is `recall topic add`'s one-line summary.
 const TopicAddShort = "Add values to a Topic, creating it on its first add"
 
@@ -123,11 +131,7 @@ var topicAddDescription = "Add values to one of the caller's Topics, named by ke
 	"work:U0EXAMPLE01, which need not be known to recall. An admin add counts against the target's caps. No default.\n" +
 	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
 	topicValueInputRules + " Positions are 0-based over the arguments, then the file or standard input.\n\n" +
-	"Result: {\"created\", \"outcomes\"}: created is true exactly when this call created the Topic, and outcomes " +
-	"holds one word per call position, in order: \"" + TopicOutcomeAdded + "\" (new to the Topic and stored), \"" +
-	TopicOutcomeAlreadyPresent + "\" (already in the Topic) or \"" + TopicOutcomeDuplicateInCall +
-	"\" (new, but an earlier position of this call repeats it). On the CLI, --json prints exactly this object; " +
-	"otherwise a line created: yes or created: no, then a table with columns POSITION and OUTCOME.\n\n" +
+	"Result: {\"outcomes\"}. Every supplied position reports \"stored\": that exact value is live in the addressed Topic. The list preserves supplied order and duplicates. On the CLI, --json prints exactly this object; otherwise only a table with columns POSITION and OUTCOME. " + topicWriteStateRules + "\n\n" +
 	"An add is all or nothing: one refusal rejects the whole call and changes no Topic data. " +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
@@ -167,7 +171,7 @@ func TopicRemoveDescription() string { return topicRemoveDescription }
 
 var topicRemoveDescription = "Remove values from one of the caller's Topics, named by key. Each value is matched by its exact bytes " +
 	"against the Topic's values: there is no removal by position, and no trimming or case folding. " +
-	"Removing the Topic's last value deletes the Topic, with its keys. A key that names no Topic gives found false " +
+	"Removing the Topic's last value deletes the Topic, with its keys. A key that names no Topic reports not_stored at every position " +
 	"and changes no Topic data; remove never creates a Topic.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
@@ -177,13 +181,7 @@ var topicRemoveDescription = "Remove values from one of the caller's Topics, nam
 	"work:U0EXAMPLE01. No default.\n" +
 	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
 	topicValueInputRules + " Positions are 0-based over the arguments, then the file or standard input.\n\n" +
-	"Result: {\"found\", \"deleted\", \"outcomes\"}: found is true when the key named one of the owner's Topics, " +
-	"deleted is true exactly when this call removed the last value and so deleted the Topic, and outcomes " +
-	"holds one word per call position, in order: \"" + TopicOutcomeRemoved + "\" (the first position of a value the " +
-	"Topic held, now removed) or \"" + TopicOutcomeNotPresent + "\" (the Topic did not hold the value, an earlier " +
-	"position of this call already named it, or the Topic was not found). On the CLI, --json prints exactly this object; " +
-	"otherwise the lines found: yes or found: no and deleted: yes or deleted: no, then a table with columns " +
-	"POSITION and OUTCOME. A removed value is gone from every read and from usage the moment the call returns.\n\n" +
+	"Result: {\"outcomes\"}. Every supplied position reports \"not_stored\": that exact value is absent from the addressed Topic, including when no Topic resolves. The list preserves supplied order and duplicates. On the CLI, --json prints exactly this object; otherwise only a table with columns POSITION and OUTCOME. " + topicWriteStateRules + "\n\n" +
 	"No Topic cap, value cap, storage cap, size cap or embedding bound is checked on remove, so a bot over every limit can remove. " +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
@@ -217,16 +215,14 @@ func TopicDeleteDescription() string { return topicDeleteDescription }
 
 var topicDeleteDescription = "Delete one of the caller's Topics, named by any of its keys, together with every key and value it holds. " +
 	"The Topic's values vanish from every read and from usage the moment the call returns. " +
-	"A key that names no Topic gives found false and changes no Topic data, so deleting twice ends in the same state. " +
+	"A key that names no Topic is already absent, so deleting twice ends in the same state. " +
 	"The keys are free for a new Topic, whose first add sets its own display key.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
 	"- owner (--owner): admin only, and then required: the bot whose Topic to delete, a poster ID such as " +
 	"work:U0EXAMPLE01. Admin reclaims a retired bot's space by deleting its Topics one at a time. No default.\n" +
 	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
-	"Result: {\"found\", \"values_removed\"}: found is true when the key named one of the owner's Topics, and " +
-	"values_removed is the number of values the Topic held (0 when not found). On the CLI, --json prints exactly " +
-	"this object; otherwise the lines found: yes or found: no and values removed: <n>.\n\n" +
+	"Result: {\"state\":\"absent\"}. The addressed Topic and its keys are absent, including when already missing. On the CLI, --json prints exactly this object; otherwise state: absent. " + topicWriteStateRules + "\n\n" +
 	"No Topic cap, value cap, storage cap, size cap or embedding bound is checked on delete. " +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
@@ -252,7 +248,7 @@ func TopicAliasAddDescription() string { return topicAliasAddDescription }
 
 var topicAliasAddDescription = "Give one of the caller's Topics more keys, named by any of its keys. Each alias becomes a key " +
 	"equal to the Topic's others: any key addresses the Topic in every operation, in any case, and the display key does not change. " +
-	"Aliases are compared case-insensitively. A key that names no Topic gives found false and changes no Topic data; " +
+	"Aliases are compared case-insensitively. A key that names no Topic reports not_set at every position and changes no Topic data; " +
 	"alias add never creates a Topic. A new alias is matched by lexical search the moment the call returns.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
@@ -262,12 +258,7 @@ var topicAliasAddDescription = "Give one of the caller's Topics more keys, named
 	"work:U0EXAMPLE01. An admin alias add counts against the target's caps. No default.\n" +
 	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
 	topicValueInputRules + " Positions are 0-based over the arguments, then the file or standard input.\n\n" +
-	"Result: {\"found\", \"outcomes\"}: found is true when the key named one of the owner's Topics, and outcomes " +
-	"holds one word per call position, in order: \"" + TopicOutcomeAdded + "\" (the first position of a new alias, now a key), \"" +
-	TopicOutcomeAlreadyKey + "\" (already a key of this Topic, in any case) or \"" + TopicOutcomeDuplicateInCall +
-	"\" (new, but an earlier position of this call repeats it); outcomes is empty when the Topic was not found. " +
-	"On the CLI, --json prints exactly this object; otherwise the line found: yes or found: no, then a table with " +
-	"columns POSITION and OUTCOME.\n\n" +
+	"Result: {\"outcomes\"}. Every supplied position reports \"set\" when its folded key belongs to the addressed Topic. If the addressing key resolves no Topic, every position reports \"not_set\": the desired addition was not achieved and no Topic is created. The list preserves supplied order and duplicates. On the CLI, --json prints exactly this object; otherwise only a table with columns POSITION and OUTCOME. " + topicWriteStateRules + "\n\n" +
 	"An alias add is all or nothing: one refusal rejects the whole call and changes no Topic data. " +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
@@ -303,7 +294,7 @@ func TopicAliasRemoveDescription() string { return topicAliasRemoveDescription }
 var topicAliasRemoveDescription = "Remove keys from one of the caller's Topics, named by any of its keys; the key that names " +
 	"the Topic may be among those removed. Keys are matched case-insensitively. A key of another Topic is never touched. " +
 	"Removing the display key promotes the Topic's next key, in order, to display key. " +
-	"A key that names no Topic gives found false and changes no Topic data; alias remove never creates a Topic.\n\n" +
+	"A key that names no Topic changes no Topic data; alias remove never creates a Topic.\n\n" +
 	"Parameters, in order:\n" +
 	"- key (the first argument): required. Any key of the Topic, in any case.\n" +
 	"- aliases (the arguments after the key, and --aliases-file): the keys to remove. At least one is required. " +
@@ -312,12 +303,7 @@ var topicAliasRemoveDescription = "Remove keys from one of the caller's Topics, 
 	"work:U0EXAMPLE01. No default.\n" +
 	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
 	topicValueInputRules + " Positions are 0-based over the arguments, then the file or standard input.\n\n" +
-	"Result: {\"found\", \"outcomes\"}: found is true when the key named one of the owner's Topics, and outcomes " +
-	"holds one word per call position, in order: \"" + TopicOutcomeRemoved + "\" (the first position of a key of the Topic, " +
-	"now removed) or \"" + TopicOutcomeNotAKey + "\" (not a key of the Topic, an earlier position of this call already " +
-	"named it); outcomes is empty when the Topic was not found. " +
-	"On the CLI, --json prints exactly this object; otherwise the line found: yes or found: no, then a table with " +
-	"columns POSITION and OUTCOME.\n\n" +
+	"Result: {\"outcomes\"}. Every supplied position reports \"not_set\": the supplied folded key is absent from the addressed Topic, including a missing addressing Topic or a repeat after removing the addressing alias itself. A key belonging to another Topic is untouched. The list preserves supplied order and duplicates. On the CLI, --json prints exactly this object; otherwise only a table with columns POSITION and OUTCOME. " + topicWriteStateRules + "\n\n" +
 	"No Topic cap, value cap, storage cap, size cap or embedding bound is checked on alias remove. " +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
@@ -358,14 +344,7 @@ var topicMergeDescription = "Merge the from-Topic into the into-Topic atomically
 	"work:U0EXAMPLE01. No default.\n" +
 	"- intent (--intent): free text saying why the call is made. No default; it has no effect on the result.\n\n" +
 	topicValueInputRules + "\n\n" +
-	"Result: {\"outcome\", \"missing\", \"values_moved\", \"values_collapsed\", \"keys_moved\"}. outcome is \"" +
-	TopicOutcomeMerged + "\" when two Topics merged, \"" + TopicOutcomeSameTopic + "\" when both keys name one Topic, or \"" +
-	TopicOutcomeNotFound + "\" when either key names no Topic. missing appears only for not_found and is \"" +
-	TopicMissingIntoKey + "\", \"" + TopicMissingFromKey + "\" or \"" + TopicMissingBoth + "\", never a submitted key. " +
-	"values_moved counts the from-Topic's values appended, values_collapsed its duplicates of the into-Topic's values, " +
-	"and keys_moved its keys appended. same_topic and not_found change no Topic data, check no bound, and return all counts as zero. " +
-	"On the CLI, --json prints exactly this object; otherwise the lines outcome: <outcome>, missing: <parameter> " +
-	"(only for not_found), values moved: <n>, values collapsed: <n> and keys moved: <n>.\n\n" +
+	"Result: {\"outcome\":\"merged\"} when both keys now identify the same live Topic, whether joined by this attempt or already together. Otherwise {\"outcome\":\"not_found\",\"missing\":...}, with missing equal to \"into_key\", \"from_key\" or \"both\". missing is omitted for merged. On the CLI, --json prints exactly this object; otherwise outcome: <outcome> and the applicable missing: <parameter> line. " + topicWriteStateRules + "\n\n" +
 	"Refusals, earliest first: " +
 	"\"" + TopicTextDatabaseUnavailable + "\"; " +
 	"\"" + RefusalAcceptedCallerIdentityRequired + "\" (no accepted caller identity and not admin); " +

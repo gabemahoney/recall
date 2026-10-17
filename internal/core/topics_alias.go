@@ -6,24 +6,13 @@ package core
 //
 // # What they do
 //
-// Alias add gives one of the acting owner's live Topics more keys, in the
-// written form of the call that added them, after its existing keys and in
-// call order. Alias remove takes keys away from one. Neither creates a Topic:
-// a key that resolves to no live Topic gives `found: false`, empty outcomes
-// and nothing written. When at least one key is added or removed the visible
-// commit gives the Topic a new key version and rewrites its key document (the
-// store's topic_keys.go), and no value row changes.
-//
-// # Results
-//
-// Both results are `{"found", "outcomes"}`. Alias add's outcomes, one per call
-// position and compared by folded form: `added` at the first position of a
-// new alias; `already_key` at every position of an alias that is already a key
-// of this Topic in any casing; `duplicate_in_call` at every later position of a
-// new alias. Alias remove's: `removed` at the first position of a key of the
-// Topic that the call removed, `not_a_key` at every other position (a key of
-// another Topic, which is never touched, an unknown key, and the second copy of
-// a repeated key). The key used to address the Topic may be among the removed.
+// Alias add appends new folded keys to an existing live Topic in call order.
+// Every position reports set, or not_set if the addressing Topic is missing.
+// Alias remove ensures the supplied keys are absent from the addressed Topic
+// and reports not_set at every position. Other Topics' keys are untouched.
+// Both preserve duplicate positions and never create a Topic. Removing the
+// addressing key itself is repeatable. Actual key changes still advance the
+// key version and rewrite the key document without changing value rows.
 //
 // # Two forms
 //
@@ -98,20 +87,12 @@ import (
 
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/topickey"
+	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 )
 
-// The alias outcomes, one per call position (SR-5.2). Alias add also uses
-// TopicOutcomeAdded and TopicOutcomeDuplicateInCall; alias remove also uses
-// TopicOutcomeRemoved.
 const (
-	// TopicOutcomeAlreadyKey: the alias was already a key of the Topic, in
-	// any casing.
-	TopicOutcomeAlreadyKey = "already_key"
-	// TopicOutcomeNotAKey: the listed key was not a key of the Topic (an
-	// unknown key, a key of another Topic, or a repeat of an earlier
-	// position). It is never returned when the Topic was not found: the
-	// outcomes are then empty.
-	TopicOutcomeNotAKey = "not_a_key"
+	TopicOutcomeSet    = "set"
+	TopicOutcomeNotSet = "not_set"
 )
 
 // TopicAliasAddRequest is the alias add operation's request (SR-5.1). A
@@ -136,14 +117,8 @@ type TopicAliasAddRequest struct {
 	AliasesSupplied bool
 }
 
-// TopicAliasAddResult is the alias add result (SR-5.2): exactly the keys
-// `found` and `outcomes`, in that order.
+// TopicAliasAddResult confirms alias state at every supplied position.
 type TopicAliasAddResult struct {
-	// Found is true when the key resolved to one of the owner's live Topics.
-	Found bool `json:"found"`
-
-	// Outcomes holds one outcome per call position, in call order; empty
-	// (not null) when the Topic was not found.
 	Outcomes []string `json:"outcomes"`
 }
 
@@ -169,14 +144,8 @@ type TopicAliasRemoveRequest struct {
 	AliasesSupplied bool
 }
 
-// TopicAliasRemoveResult is the alias remove result (SR-5.2): exactly the keys
-// `found` and `outcomes`, in that order.
+// TopicAliasRemoveResult confirms alias state at every supplied position.
 type TopicAliasRemoveResult struct {
-	// Found is true when the key resolved to one of the owner's live Topics.
-	Found bool `json:"found"`
-
-	// Outcomes holds one outcome per call position, in call order; empty
-	// (not null) when the Topic was not found.
 	Outcomes []string `json:"outcomes"`
 }
 
@@ -185,6 +154,7 @@ func (TopicAliasRemoveResult) isTopicResult() {}
 // TopicAliasAdd is the alias add operation over the open store s, the form
 // serve's closure calls (see the file comment).
 func TopicAliasAdd(ctx context.Context, s *store.Store, req TopicAliasAddRequest, opts ...TopicOption) (TopicAliasAddResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "alias_add")
 	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAliasAddResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -198,6 +168,7 @@ func TopicAliasAdd(ctx context.Context, s *store.Store, req TopicAliasAddRequest
 // stateDir, the form the one-shot CLI calls. The store is opened for writing
 // only after tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicAliasAddStateDir(ctx context.Context, stateDir string, req TopicAliasAddRequest, opts ...TopicOption) (TopicAliasAddResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "alias_add")
 	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAliasAddResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -215,6 +186,7 @@ func TopicAliasAddStateDir(ctx context.Context, stateDir string, req TopicAliasA
 // TopicAliasRemove is the alias remove operation over the open store s, the
 // form serve's closure calls (see the file comment).
 func TopicAliasRemove(ctx context.Context, s *store.Store, req TopicAliasRemoveRequest, opts ...TopicOption) (TopicAliasRemoveResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "alias_remove")
 	return runTopicCall(ctx, s, nil, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAliasRemoveResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -228,6 +200,7 @@ func TopicAliasRemove(ctx context.Context, s *store.Store, req TopicAliasRemoveR
 // stateDir, the form the one-shot CLI calls. The store is opened for writing
 // only after tier 4 has passed; a failure to open it is the tier-2 error.
 func TopicAliasRemoveStateDir(ctx context.Context, stateDir string, req TopicAliasRemoveRequest, opts ...TopicOption) (TopicAliasRemoveResult, error) {
+	ctx = topicwritecontrol.WithOperation(ctx, "alias_remove")
 	return runTopicCall(ctx, nil, &stateDir, req, opts, func(cfg topicConfig, caller TopicCaller, call *topicQueryCall) (TopicAliasRemoveResult, error) {
 		pending, err := caller.Target(req.targeting())
 		if err != nil {
@@ -250,29 +223,27 @@ type topicAliasItems struct {
 	// occurrence.
 	keys     []topickey.Key
 	firstPos []int64
-	// of maps a call position to its distinct index.
-	of []int
+	// count retains supplied positions, including duplicates.
+	count int
 }
 
 // newTopicAliasItems runs the key pipeline over the call's retained items.
 // Tier 5 has passed, so every item parses; a refusal here is a bug and is the
 // tier-2 error.
 func newTopicAliasItems(items [][]byte) (topicAliasItems, error) {
-	a := topicAliasItems{of: make([]int, len(items))}
-	seen := make(map[string]int, len(items))
+	a := topicAliasItems{count: len(items)}
+	seen := make(map[string]struct{}, len(items))
 	for pos, it := range items {
 		k, err := topickey.Parse(topickey.AliasParam(pos), string(it))
 		if err != nil {
 			return topicAliasItems{}, ErrTopicDatabaseUnavailable // unreachable: the accumulator checked every item
 		}
-		d, ok := seen[k.Folded]
+		_, ok := seen[k.Folded]
 		if !ok {
-			d = len(a.keys)
-			seen[k.Folded] = d
+			seen[k.Folded] = struct{}{}
 			a.keys = append(a.keys, k)
 			a.firstPos = append(a.firstPos, int64(pos))
 		}
-		a.of[pos] = d
 	}
 	return a, nil
 }
@@ -347,9 +318,9 @@ func topicAliasAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending
 		return TopicAliasAddResult{}, ErrTopicDatabaseUnavailable
 	}
 	if !res.Found {
-		return TopicAliasAddResult{Outcomes: []string{}}, nil
+		return TopicAliasAddResult{Outcomes: topicStateOutcomes(items.count, TopicOutcomeNotSet)}, nil
 	}
-	return TopicAliasAddResult{Found: true, Outcomes: items.addOutcomes(res.Class)}, nil
+	return TopicAliasAddResult{Outcomes: topicStateOutcomes(items.count, TopicOutcomeSet)}, nil
 }
 
 // storeAliasKeys is the distinct aliases in the store's form.
@@ -357,26 +328,6 @@ func storeAliasKeys(keys []topickey.Key) []store.TopicAddKey {
 	out := make([]store.TopicAddKey, len(keys))
 	for i, k := range keys {
 		out[i] = store.TopicAddKey{Written: k.Written, Folded: k.Folded}
-	}
-	return out
-}
-
-// addOutcomes builds the per-position outcomes from the class of each distinct
-// alias: `added` at the first position of a new one, `duplicate_in_call` at
-// each later position, `already_key` at every position of a key the Topic
-// already has. A key of another Topic never reaches an outcome: the call was
-// refused.
-func (a topicAliasItems) addOutcomes(class []store.TopicAliasClass) []string {
-	out := make([]string, len(a.of))
-	for pos, d := range a.of {
-		switch {
-		case class[d] == store.TopicAliasOwnKey:
-			out[pos] = TopicOutcomeAlreadyKey
-		case a.firstPos[d] == int64(pos):
-			out[pos] = TopicOutcomeAdded
-		default:
-			out[pos] = TopicOutcomeDuplicateInCall
-		}
 	}
 	return out
 }
@@ -456,7 +407,7 @@ func topicAliasRemove(ctx context.Context, s *store.Store, pending PendingTopicT
 		folded[i] = k.Folded
 	}
 
-	res, err := s.RemoveTopicAliases(ctx, store.TopicAliasRemoveRequest{
+	_, err = s.RemoveTopicAliases(ctx, store.TopicAliasRemoveRequest{
 		Owner:     target.Owner(),
 		FoldedKey: key.Folded,
 		Keys:      folded,
@@ -469,23 +420,5 @@ func topicAliasRemove(ctx context.Context, s *store.Store, pending PendingTopicT
 		// Nothing is visible; the store's error is dropped (SR-13.2).
 		return TopicAliasRemoveResult{}, ErrTopicDatabaseUnavailable
 	}
-	if !res.Found {
-		return TopicAliasRemoveResult{Outcomes: []string{}}, nil
-	}
-	return TopicAliasRemoveResult{Found: true, Outcomes: items.removeOutcomes(res.Removed)}, nil
-}
-
-// removeOutcomes builds the per-position outcomes from which distinct keys the
-// Topic held and the call removed: the first position of such a key is
-// `removed`, every other position `not_a_key`.
-func (a topicAliasItems) removeOutcomes(removed []bool) []string {
-	out := make([]string, len(a.of))
-	for pos, d := range a.of {
-		if removed[d] && a.firstPos[d] == int64(pos) {
-			out[pos] = TopicOutcomeRemoved
-		} else {
-			out[pos] = TopicOutcomeNotAKey
-		}
-	}
-	return out
+	return TopicAliasRemoveResult{Outcomes: topicStateOutcomes(items.count, TopicOutcomeNotSet)}, nil
 }

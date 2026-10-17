@@ -176,22 +176,22 @@ func (r *isolationRun) script(t *testing.T, c testkit.SurfaceCaller, steps []tes
 				if !res.Rejected() || res.ErrorText == "" || !strings.HasSuffix(res.ErrorText, step.WantRefusal.Error()) {
 					t.Errorf("%s: %s: rejected %v, text %q; want the refusal %q", r.surface, step.Name, res.Rejected(), res.ErrorText, step.WantRefusal.Error())
 				}
-			case res.Rejected() || res.Add == nil || res.Add.Created != step.WantCreated || !slices.Equal(res.Add.Outcomes, step.WantOutcomes):
-				t.Errorf("%s: %s: rejected %v (%q), add %+v; want created %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Add, step.WantCreated, step.WantOutcomes)
+			case res.Rejected() || res.Add == nil || !slices.Equal(res.Add.Outcomes, step.WantOutcomes):
+				t.Errorf("%s: %s: rejected %v (%q), add %+v; want outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Add, step.WantOutcomes)
 			}
 		case testkit.TopicIsolationAliasAdd, testkit.TopicIsolationAliasRemove:
-			op, got := testkit.TopicOpAliasAdd, func(res testkit.TopicResult) (bool, []string, bool) {
+			op, got := testkit.TopicOpAliasAdd, func(res testkit.TopicResult) ([]string, bool) {
 				if res.AliasAdd == nil {
-					return false, nil, false
+					return nil, false
 				}
-				return res.AliasAdd.Found, res.AliasAdd.Outcomes, true
+				return res.AliasAdd.Outcomes, true
 			}
 			if step.Op == testkit.TopicIsolationAliasRemove {
-				op, got = testkit.TopicOpAliasRemove, func(res testkit.TopicResult) (bool, []string, bool) {
+				op, got = testkit.TopicOpAliasRemove, func(res testkit.TopicResult) ([]string, bool) {
 					if res.AliasRemove == nil {
-						return false, nil, false
+						return nil, false
 					}
-					return res.AliasRemove.Found, res.AliasRemove.Outcomes, true
+					return res.AliasRemove.Outcomes, true
 				}
 			}
 			res = r.run(t, testkit.TopicAliasReq(op, step.Key, step.Aliases...), c, false)
@@ -202,21 +202,21 @@ func (r *isolationRun) script(t *testing.T, c testkit.SurfaceCaller, steps []tes
 				}
 				break
 			}
-			found, outcomes, ok := got(res)
-			if res.Rejected() || !ok || found != step.WantFound || !slices.Equal(outcomes, step.WantOutcomes) {
-				t.Errorf("%s: %s: rejected %v (%q), found %v, outcomes %v; want found %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, found, outcomes, step.WantFound, step.WantOutcomes)
+			outcomes, ok := got(res)
+			if res.Rejected() || !ok || !slices.Equal(outcomes, step.WantOutcomes) {
+				t.Errorf("%s: %s: rejected %v (%q), outcomes %v; want %v", r.surface, step.Name, res.Rejected(), res.ErrorText, outcomes, step.WantOutcomes)
 			}
 		case testkit.TopicIsolationRemove:
 			res = r.run(t, topicRemoveReq(step.Key, testkit.TopicItemStrings(step.Items)...), c, false)
 			r.settle(t, step)
-			if res.Rejected() || res.Remove == nil || res.Remove.Found != step.WantFound || res.Remove.Deleted != step.WantDeleted || !slices.Equal(res.Remove.Outcomes, step.WantOutcomes) {
-				t.Errorf("%s: %s: rejected %v (%q), remove %+v; want found %v, deleted %v, outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Remove, step.WantFound, step.WantDeleted, step.WantOutcomes)
+			if res.Rejected() || res.Remove == nil || !slices.Equal(res.Remove.Outcomes, step.WantOutcomes) {
+				t.Errorf("%s: %s: rejected %v (%q), remove %+v; want outcomes %v", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Remove, step.WantOutcomes)
 			}
 		case testkit.TopicIsolationDelete:
 			res = r.run(t, topicDeleteReq(step.Key), c, false)
 			r.settle(t, step)
-			if res.Rejected() || res.Delete == nil || res.Delete.Found != step.WantFound || res.Delete.ValuesRemoved != step.WantValuesRemoved {
-				t.Errorf("%s: %s: rejected %v (%q), delete %+v; want found %v, %d values removed", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Delete, step.WantFound, step.WantValuesRemoved)
+			if res.Rejected() || res.Delete == nil || res.Delete.State != core.TopicStateAbsent {
+				t.Errorf("%s: %s: rejected %v (%q), delete %+v; want absent", r.surface, step.Name, res.Rejected(), res.ErrorText, res.Delete)
 			}
 		case testkit.TopicIsolationUsage:
 			res = r.run(t, topicUsageReq(), c, false)
@@ -469,7 +469,7 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 					addWorld := func(c testkit.SurfaceCaller) {
 						for _, seed := range testkit.TopicSemanticSeeds() {
 							out := r.run(t, topicAddReq(seed.Key, testkit.TopicItemStrings(seed.Values)...), c, false)
-							requireAddResult(t, "semantic isolation seed", out, bulkAddWant(true, core.TopicOutcomeAdded, len(seed.Values)))
+							requireAddResult(t, "semantic isolation seed", out, bulkAddWant(len(seed.Values)))
 						}
 						// The running worker supplies all current-model vectors below.
 					}

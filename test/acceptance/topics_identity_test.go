@@ -820,13 +820,13 @@ func (tg topicTarget) addEach(t *testing.T, ctx context.Context, c testkit.Surfa
 	return res, keyBytes
 }
 
-// requireCreated fails t unless every result is an accepted add that created
-// its Topic with every value added.
-func requireCreated(t *testing.T, res map[string]testkit.TopicResult, values []string) {
+// requireStoredValues fails t unless every result is an accepted add with
+// stored at every supplied position.
+func requireStoredValues(t *testing.T, res map[string]testkit.TopicResult, values []string) {
 	t.Helper()
 	for surface, r := range res {
-		if r.Rejected() || r.Add == nil || !r.Add.Created || !slices.Equal(r.Add.Outcomes, testkit.TopicAddedOutcomes(len(values))) {
-			t.Errorf("%s: rejected %v (%q), add %+v; want created with %d added", surface, r.Rejected(), r.ErrorText, r.Add, len(values))
+		if r.Rejected() || r.Add == nil || !slices.Equal(r.Add.Outcomes, testkit.TopicStoredOutcomes(len(values))) {
+			t.Errorf("%s: rejected %v (%q), add %+v; want %d stored outcomes", surface, r.Rejected(), r.ErrorText, r.Add, len(values))
 		}
 	}
 }
@@ -927,7 +927,7 @@ func checkTopicAddRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRost
 		own := want.Owner
 		before := tg.snapshot(t, ctx, own, botA, botB, probe)
 		res, keyBytes := tg.addEach(t, ctx, c, nil, values)
-		requireCreated(t, res, values)
+		requireStoredValues(t, res, values)
 		tg.requireAdded(t, ctx, own, before[own], keyBytes, values)
 		for _, o := range []string{botA, botB, probe} {
 			if o != own && !sameUsage(before[o], tg.usageOf(t, ctx, o)) {
@@ -947,7 +947,7 @@ func checkTopicAddRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRost
 		tg.refusal(t, ctx, topicAddOwnerReq(topicAddKey(t), testkit.CallerMalformedPosterID, values...), c, core.TopicTextOwnerMalformed)
 		tg.requireUnchanged(t, ctx, "an admin add that names no valid owner", before)
 		res, keyBytes := tg.addEach(t, ctx, c, testkit.TopicOwnerArg(probe), values)
-		requireCreated(t, res, values)
+		requireStoredValues(t, res, values)
 		tg.requireAdded(t, ctx, probe, before[probe], keyBytes, values)
 		for _, o := range []string{botA, botB} {
 			if !sameUsage(before[o], tg.usageOf(t, ctx, o)) {
@@ -1159,11 +1159,11 @@ func topicUsageAfter(caps testkit.TopicsCaps, topics ...[]string) core.TopicUsag
 }
 
 // requireAddOutcome runs req on surface for c and requires the add result.
-func requireAddOutcome(t *testing.T, ctx context.Context, tg topicTarget, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller, created bool, outcomes []string) {
+func requireAddOutcome(t *testing.T, ctx context.Context, tg topicTarget, surface string, req testkit.TopicRequest, c testkit.SurfaceCaller, outcomes []string) {
 	t.Helper()
 	r := tg.on(t, ctx, surface, req, c)
-	if r.Rejected() || r.Add == nil || r.Add.Created != created || !slices.Equal(r.Add.Outcomes, outcomes) {
-		t.Errorf("%s: rejected %v (%q), add %+v; want created %v, outcomes %v", surface, r.Rejected(), r.ErrorText, r.Add, created, outcomes)
+	if r.Rejected() || r.Add == nil || !slices.Equal(r.Add.Outcomes, outcomes) {
+		t.Errorf("%s: rejected %v (%q), add %+v; want outcomes %v", surface, r.Rejected(), r.ErrorText, r.Add, outcomes)
 	}
 }
 
@@ -1180,10 +1180,8 @@ func TestTopicIdentity_AddOneIdentityOneSet(t *testing.T) {
 	key := topicAddKey(t)
 	first, second, third := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
 
-	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, first, second), botA, true,
-		testkit.TopicAddedOutcomes(2))
-	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceMCP, topicAddReq(key, second, third), botA, false,
-		[]string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded})
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, first, second), botA, testkit.TopicStoredOutcomes(2))
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceMCP, topicAddReq(key, second, third), botA, []string{core.TopicOutcomeStored, core.TopicOutcomeStored})
 	tg.usage(t, ctx, topicUsageReq(), botA, topicUsageAfter(tg.caps, []string{key, first, second, third}))
 	tg.usage(t, ctx, topicUsageReq(), botB, topicUsageAfter(tg.caps))
 }
@@ -1206,7 +1204,7 @@ func TestTopicIdentity_AddOneBotTwoInstances(t *testing.T) {
 	}
 	for i, in := range instances {
 		surface := tg.names[i%len(tg.names)]
-		requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, in.owner, in.value), admin, true, testkit.TopicAddedOutcomes(1))
+		requireAddOutcome(t, ctx, tg, surface, topicAddOwnerReq(key, in.owner, in.value), admin, testkit.TopicStoredOutcomes(1))
 	}
 	for _, in := range instances {
 		tg.usage(t, ctx, topicOwnerReq(in.owner), admin, topicUsageAfter(tg.caps, []string{key, in.value}))
@@ -1216,7 +1214,7 @@ func TestTopicIdentity_AddOneBotTwoInstances(t *testing.T) {
 }
 
 // TestTopicIdentity_AddSameKeyTwoBots (II-6, part): two bots each create a
-// Topic of the same key with different values; each gets created: true and
+// Topic of the same key with different values; each gets stored at every position and
 // each usage shows only its own.
 func TestTopicIdentity_AddSameKeyTwoBots(t *testing.T) {
 	t.Parallel()
@@ -1228,8 +1226,8 @@ func TestTopicIdentity_AddSameKeyTwoBots(t *testing.T) {
 	key := testkit.TopicKeyPlaceholder
 	first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
 
-	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, first), botA, true, testkit.TopicAddedOutcomes(1))
-	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceMCP, topicAddReq(key, second), botB, true, testkit.TopicAddedOutcomes(1))
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, first), botA, testkit.TopicStoredOutcomes(1))
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceMCP, topicAddReq(key, second), botB, testkit.TopicStoredOutcomes(1))
 	tg.usage(t, ctx, topicUsageReq(), botA, topicUsageAfter(tg.caps, []string{key, first}))
 	tg.usage(t, ctx, topicUsageReq(), botB, topicUsageAfter(tg.caps, []string{key, second}))
 }
@@ -1420,7 +1418,7 @@ func TestTopicIdentity_SearchBotsDoNotShareTopics(t *testing.T) {
 	}
 	tsRequireHits(t, "bot B across", tsSearch(t, ctx, tg, acrossReq, botB), false, nil)
 
-	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(within.Key, testkit.TopicAddValueFirst), botB, true, testkit.TopicAddedOutcomes(1))
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(within.Key, testkit.TopicAddValueFirst), botB, testkit.TopicStoredOutcomes(1))
 	own := []testkit.TopicSearchHit{{DisplayKey: within.Key, Value: testkit.TopicAddValueFirst}}
 	tsRequireHits(t, "bot B within its own Topic", tsSearch(t, ctx, tg, withinReq, botB), true, own)
 	tsRequireHits(t, "bot B across", tsSearch(t, ctx, tg, acrossReq, botB), false, own)
@@ -1470,23 +1468,23 @@ func (tg topicTarget) eachOn(t *testing.T, ctx context.Context, c testkit.Surfac
 }
 
 // requireRemoveResult fails t unless every result is the accepted remove
-// result found, deleted, outcomes.
-func requireRemoveResult(t *testing.T, res map[string]testkit.TopicResult, found, deleted bool, outcomes []string) {
+// result with not_stored outcomes.
+func requireRemoveResult(t *testing.T, res map[string]testkit.TopicResult, outcomes []string) {
 	t.Helper()
 	for surface, r := range res {
-		if r.Rejected() || r.Remove == nil || r.Remove.Found != found || r.Remove.Deleted != deleted || !slices.Equal(r.Remove.Outcomes, outcomes) {
-			t.Errorf("%s remove: rejected %v (%q), result %+v; want found %v, deleted %v, outcomes %v", surface, r.Rejected(), r.ErrorText, r.Remove, found, deleted, outcomes)
+		if r.Rejected() || r.Remove == nil || !slices.Equal(r.Remove.Outcomes, outcomes) {
+			t.Errorf("%s remove: %+v, want outcomes %v", surface, r, outcomes)
 		}
 	}
 }
 
 // requireDeleteResult fails t unless every result is the accepted delete
-// result found, values.
-func requireDeleteResult(t *testing.T, res map[string]testkit.TopicResult, found bool, values int64) {
+// result with state absent.
+func requireDeleteResult(t *testing.T, res map[string]testkit.TopicResult) {
 	t.Helper()
 	for surface, r := range res {
-		if r.Rejected() || r.Delete == nil || r.Delete.Found != found || r.Delete.ValuesRemoved != values {
-			t.Errorf("%s delete: rejected %v (%q), result %+v; want found %v, %d values removed", surface, r.Rejected(), r.ErrorText, r.Delete, found, values)
+		if r.Rejected() || r.Delete == nil || r.Delete.State != core.TopicStateAbsent {
+			t.Errorf("%s delete: %+v, want absent", surface, r)
 		}
 	}
 }
@@ -1504,24 +1502,23 @@ func (tg topicTarget) topicWriteCycle(t *testing.T, ctx context.Context, c testk
 	add := func(surface string) testkit.TopicRequest {
 		return topicNaming(topicAddReq(keys[surface], values...), owner)
 	}
-	requireCreated(t, tg.eachOn(t, ctx, c, add), values)
+	requireStoredValues(t, tg.eachOn(t, ctx, c, add), values)
 
-	rest := int64(len(values) - 1)
 	one := func(surface string) testkit.TopicRequest {
 		return topicNaming(topicRemoveReq(keys[surface], values[0]), owner)
 	}
-	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), true, false, testkit.TopicRemovedOutcomes(1))
-	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), true, false, testkit.TopicNotPresentOutcomes(1))
+	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), testkit.TopicNotStoredOutcomes(1))
+	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), testkit.TopicNotStoredOutcomes(1))
 	del := func(surface string) testkit.TopicRequest { return topicNaming(topicDeleteReq(keys[surface]), owner) }
-	requireDeleteResult(t, tg.eachOn(t, ctx, c, del), true, rest)
-	requireDeleteResult(t, tg.eachOn(t, ctx, c, del), false, 0)
-	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), false, false, testkit.TopicNotPresentOutcomes(1))
+	requireDeleteResult(t, tg.eachOn(t, ctx, c, del))
+	requireDeleteResult(t, tg.eachOn(t, ctx, c, del))
+	requireRemoveResult(t, tg.eachOn(t, ctx, c, one), testkit.TopicNotStoredOutcomes(1))
 
-	requireCreated(t, tg.eachOn(t, ctx, c, add), values)
+	requireStoredValues(t, tg.eachOn(t, ctx, c, add), values)
 	all := func(surface string) testkit.TopicRequest {
 		return topicNaming(topicRemoveReq(keys[surface], values...), owner)
 	}
-	requireRemoveResult(t, tg.eachOn(t, ctx, c, all), true, true, testkit.TopicRemovedOutcomes(len(values)))
+	requireRemoveResult(t, tg.eachOn(t, ctx, c, all), testkit.TopicNotStoredOutcomes(len(values)))
 }
 
 // checkTopicRemoveDeleteRosterEntry runs entry e's remove and delete rows
@@ -1573,7 +1570,7 @@ func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.C
 		for _, name := range tg.names {
 			kept[name] = topicAddKey(t)
 		}
-		requireCreated(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest { return topicAddReq(kept[s], values...) }), values)
+		requireStoredValues(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest { return topicAddReq(kept[s], values...) }), values)
 		after := tg.snapshot(t, ctx, own, botB)
 		for _, owner := range []string{own, botB, ""} {
 			for _, req := range shapes(testkit.TopicOwnerArg(owner)) {
@@ -1581,7 +1578,7 @@ func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.C
 			}
 		}
 		tg.requireUnchanged(t, ctx, "a remove or delete naming an owner", after)
-		requireDeleteResult(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest { return topicDeleteReq(kept[s]) }), true, int64(len(values)))
+		requireDeleteResult(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest { return topicDeleteReq(kept[s]) }))
 	case testkit.TopicAdmin:
 		before := tg.snapshot(t, ctx, botA, botB, probe)
 		// The owner is checked after the values, so the empty-value shape
@@ -1610,11 +1607,11 @@ func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.C
 // well-formed `owner` and then changes that owner's Topics.
 
 // requireAliasResults fails t unless every result is the accepted alias result
-// found, outcomes.
-func requireAliasResults(t *testing.T, res map[string]testkit.TopicResult, found bool, outcomes ...string) {
+// with the expected state outcomes.
+func requireAliasResults(t *testing.T, res map[string]testkit.TopicResult, outcomes ...string) {
 	t.Helper()
 	for surface, r := range res {
-		amWant(t, surface+" "+string(r.Op), r, found, outcomes...)
+		amWant(t, surface+" "+string(r.Op), r, outcomes...)
 	}
 }
 
@@ -1622,8 +1619,8 @@ func requireAliasResults(t *testing.T, res map[string]testkit.TopicResult, found
 // owner), each under a key and an alias of its own (an alias is unique among
 // an owner's keys, and the surfaces' Topics coexist), adds the alias by two
 // spellings, removes it twice, adds it twice in one call, then deletes the
-// Topic and finds both operations answer found false. It returns once every
-// Topic is gone, so the caller compares the usage.
+// Topic and finds both operations report not_set at every supplied position.
+// It returns once every Topic is gone, so the caller compares the usage.
 func (tg topicTarget) topicAliasCycle(t *testing.T, ctx context.Context, c testkit.SurfaceCaller, owner *string, values []string) {
 	t.Helper()
 	keys, aliases := map[string]string{}, map[string]string{}
@@ -1640,20 +1637,20 @@ func (tg topicTarget) topicAliasCycle(t *testing.T, ctx context.Context, c testk
 		}
 	}
 	same := func(s string) string { return s }
-	added, already := core.TopicOutcomeAdded, core.TopicOutcomeAlreadyKey
-	requireCreated(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest {
+	added, already := core.TopicOutcomeSet, core.TopicOutcomeSet
+	requireStoredValues(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest {
 		return topicNaming(topicAddReq(keys[s], values...), owner)
 	}), values)
-	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 1)), true, added)
-	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, strings.ToUpper, 1)), true, already)
-	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), true, core.TopicOutcomeRemoved)
-	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), true, core.TopicOutcomeNotAKey)
-	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 2)), true, added, core.TopicOutcomeDuplicateInCall)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 1)), added)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, strings.ToUpper, 1)), already)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), core.TopicOutcomeNotSet)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), core.TopicOutcomeNotSet)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 2)), added, core.TopicOutcomeSet)
 	requireDeleteResult(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest {
 		return topicNaming(topicDeleteReq(keys[s]), owner)
-	}), true, int64(len(values)))
-	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 1)), false)
-	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), false)
+	}))
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasAdd, same, 1)), core.TopicOutcomeNotSet)
+	requireAliasResults(t, tg.eachOn(t, ctx, c, alias(testkit.TopicOpAliasRemove, same, 1)), core.TopicOutcomeNotSet)
 }
 
 // checkTopicAliasRosterEntry runs entry e's alias add and alias remove rows
@@ -1733,7 +1730,7 @@ var topicAliasOps = []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAl
 
 // TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing (II-5): bot A naming a
 // key only bot B holds, with an alias add and an alias remove of an alias bot
-// B holds, gets found false on both surfaces and changes nothing; bot B's
+// B holds, gets not_set on both surfaces and changes nothing; bot B's
 // Topic keeps its key set and its usage, and bot A's usage is unchanged.
 func TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing(t *testing.T) {
 	t.Parallel()
@@ -1745,9 +1742,9 @@ func TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing(t *testing.T) {
 	key, alias := topicAddKey(t), topicAddKey(t)
 	values := topicAddValues()
 
-	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, values...), botB, true, testkit.TopicAddedOutcomes(len(values)))
+	requireAddOutcome(t, ctx, tg, testkit.StatusSurfaceCLI, topicAddReq(key, values...), botB, testkit.TopicStoredOutcomes(len(values)))
 	r := tg.on(t, ctx, testkit.StatusSurfaceMCP, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, alias), botB)
-	amWant(t, "bot B's own alias add", r, true, core.TopicOutcomeAdded)
+	amWant(t, "bot B's own alias add", r, core.TopicOutcomeSet)
 	bUsage := topicUsageAfter(tg.caps, []string{key, values[0], values[1]})
 	bUsage.BytesUsed += int64(len(alias))
 	tg.usage(t, ctx, topicUsageReq(), botB, bUsage)
@@ -1763,7 +1760,7 @@ func TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing(t *testing.T) {
 		testkit.TopicAliasReq(testkit.TopicOpAliasRemove, alias, key),
 		testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, key),
 	} {
-		requireAliasResults(t, tg.results(t, ctx, req, botA), false)
+		requireAliasResults(t, tg.results(t, ctx, req, botA), testkit.TopicNotSetOutcomes(len(req.Aliases))...)
 	}
 	tg.usage(t, ctx, topicUsageReq(), botA, aUsage)
 	tg.usage(t, ctx, topicUsageReq(), botB, bUsage)

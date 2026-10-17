@@ -483,9 +483,9 @@ func joinItemsTT(items [][]byte) []byte {
 
 // addJSONTT is the --json output of an add result: core's encoding plus a
 // newline.
-func addJSONTT(t *testing.T, created bool, outcomes []string) string {
+func addJSONTT(t *testing.T, outcomes []string) string {
 	t.Helper()
-	b, err := core.EncodeTopicResult(core.TopicAddResult{Created: created, Outcomes: outcomes})
+	b, err := core.EncodeTopicResult(core.TopicAddResult{Outcomes: outcomes})
 	if err != nil {
 		t.Fatalf("EncodeTopicResult: %v", err)
 	}
@@ -532,13 +532,13 @@ func TestTopicAdd_InputForms(t *testing.T) {
 	tpl := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
 	key := testkit.TopicAddKeys(1)[0]
 	first, second, third := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
-	added, dup := core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall
+	added, dup := core.TopicOutcomeStored, core.TopicOutcomeStored
 	asJSON := testkit.TopicJSONFlag
 
 	t.Run("positionals only", func(t *testing.T) {
 		dir := copyStateTT(t, tpl)
 		code, stdout, stderr := runBounded(t, addArgvTT(dir, declBotTT, key, first, second, asJSON)...)
-		if want := addJSONTT(t, true, testkit.TopicAddedOutcomes(2)); code != 0 || stderr != "" || stdout != want {
+		if want := addJSONTT(t, testkit.TopicStoredOutcomes(2)); code != 0 || stderr != "" || stdout != want {
 			t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 		}
 	})
@@ -560,7 +560,7 @@ func TestTopicAdd_InputForms(t *testing.T) {
 			t.Run(kind.String()+": "+tc.name, func(t *testing.T) {
 				dir := copyStateTT(t, tpl)
 				code, stdout, stderr := runAddInputTT(t, kind, dir, declBotTT, key, tc.positionals, tc.content, asJSON)
-				if want := addJSONTT(t, true, tc.want); code != 0 || stderr != "" || stdout != want {
+				if want := addJSONTT(t, tc.want); code != 0 || stderr != "" || stdout != want {
 					t.Errorf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 				}
 			})
@@ -587,11 +587,11 @@ func TestTopicAdd_InputFileContents(t *testing.T) {
 					assertRefusedTT(t, tc.Name, code, stdout, stderr, tc.WantText, w)
 					return
 				}
-				if want := addJSONTT(t, true, testkit.TopicAddedOutcomes(len(tc.Items))); code != 0 || stderr != "" || stdout != want {
+				if want := addJSONTT(t, testkit.TopicStoredOutcomes(len(tc.Items))); code != 0 || stderr != "" || stdout != want {
 					t.Fatalf("exit %d, stdout %q, stderr %q; want exit 0, stdout %q", code, stdout, stderr, want)
 				}
 				again := runAgainTT(t, dir, key, tc.Items)
-				if want := addJSONTT(t, false, alreadyPresentTT(len(tc.Items))); again != want {
+				if want := addJSONTT(t, storedOutcomesTT(len(tc.Items))); again != want {
 					t.Errorf("re-adding the items as positionals = %q, want %q: bytes were not kept exactly", again, want)
 				}
 			})
@@ -611,11 +611,11 @@ func runAgainTT(t *testing.T, dir, key string, items []string) string {
 	return stdout
 }
 
-// alreadyPresentTT returns n already-present outcomes.
-func alreadyPresentTT(n int) []string {
+// storedOutcomesTT returns one stored state per position.
+func storedOutcomesTT(n int) []string {
 	out := make([]string, n)
 	for i := range out {
-		out[i] = core.TopicOutcomeAlreadyPresent
+		out[i] = core.TopicOutcomeStored
 	}
 	return out
 }
@@ -803,27 +803,19 @@ func TestTopicAdd_ParseAndValueTexts(t *testing.T) {
 	}
 }
 
-// assertAddTableTT checks stdout is the add table: `created: yes|no`, then
-// a POSITION and OUTCOME header and one row per outcome, aligned.
-func assertAddTableTT(t *testing.T, stdout string, created bool, outcomes []string) {
+// assertAddTableTT checks the list table header, per-position states and alignment.
+func assertAddTableTT(t *testing.T, stdout string, outcomes []string) {
 	t.Helper()
-	wantCreated := "created: no"
-	if created {
-		wantCreated = "created: yes"
-	}
 	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
-	if !strings.HasSuffix(stdout, "\n") || len(lines) != len(outcomes)+2 {
-		t.Fatalf("add table = %q, want %d newline-terminated lines", stdout, len(outcomes)+2)
-	}
-	if lines[0] != wantCreated {
-		t.Errorf("first line = %q, want %q", lines[0], wantCreated)
+	if !strings.HasSuffix(stdout, "\n") || len(lines) != len(outcomes)+1 {
+		t.Fatalf("add table = %q, want %d newline-terminated lines", stdout, len(outcomes)+1)
 	}
 	wantRows := [][]string{{"POSITION", "OUTCOME"}}
 	for i, o := range outcomes {
 		wantRows = append(wantRows, []string{strconv.Itoa(i), o})
 	}
 	var starts [][]int
-	for i, line := range lines[1:] {
+	for i, line := range lines {
 		if strings.TrimRight(line, " ") != line {
 			t.Errorf("line %q has trailing space", line)
 		}
@@ -843,10 +835,7 @@ func assertAddTableTT(t *testing.T, stdout string, created bool, outcomes []stri
 	}
 }
 
-// TestTopicAdd_RendersTableAndJSON: a new Topic prints `created: yes`, a
-// later add `created: no`; every call position has a row; --json is core's
-// encoding plus one newline and carries the keys in SR-5.2's order;
-// --intent changes nothing.
+// TestTopicAdd_RendersTableAndJSON checks exact state-only JSON and list text for fresh and repeated adds.
 func TestTopicAdd_RendersTableAndJSON(t *testing.T) {
 	w := topicSecretsTT(t)
 	dir := prepareTopicStateSeedTT(t, deployEnforcedTT, false)
@@ -858,13 +847,12 @@ func TestTopicAdd_RendersTableAndJSON(t *testing.T) {
 	calls := []struct {
 		name     string
 		extra    []string
-		created  bool
 		outcomes []string
 	}{
-		{"a new Topic", []string{key, first, second, first}, true,
-			[]string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}},
-		{"values already present", []string{key, second, first, intent, runToken(t)}, false,
-			[]string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAlreadyPresent}},
+		{"a new Topic", []string{key, first, second, first},
+			[]string{core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored}},
+		{"values already present", []string{key, second, first, intent, runToken(t)},
+			[]string{core.TopicOutcomeStored, core.TopicOutcomeStored}},
 	}
 	for _, c := range calls {
 		t.Run(c.name, func(t *testing.T) {
@@ -875,13 +863,13 @@ func TestTopicAdd_RendersTableAndJSON(t *testing.T) {
 			if code != 0 || stderr != "" {
 				t.Fatalf("table: exit %d, stderr %q; want exit 0 and empty stderr", code, stderr)
 			}
-			assertAddTableTT(t, stdout, c.created, c.outcomes)
+			assertAddTableTT(t, stdout, c.outcomes)
 
 			code, stdout, stderr = runBounded(t, addArgvTT(jsonDir, declBotTT, append(c.extra, asJSON)...)...)
 			if code != 0 || stderr != "" {
 				t.Fatalf("--json: exit %d, stderr %q; want exit 0 and empty stderr", code, stderr)
 			}
-			if want := addJSONTT(t, c.created, c.outcomes); stdout != want {
+			if want := addJSONTT(t, c.outcomes); stdout != want {
 				t.Errorf("--json stdout = %q, want %q", stdout, want)
 			}
 			if keys := topLevelKeysInOrderSR(t, stdout); strings.Join(keys, ",") != strings.Join(testkit.TopicAddResultKeys, ",") {

@@ -1,45 +1,8 @@
 package core_test
 
-// Scope: Topic alias add and alias remove, in core (Topics SRD SR-1.3, SR-1.4,
-// SR-3.3, SR-4.3 to SR-4.5, SR-5.1, SR-5.2, SR-5.6, SR-5.7, SR-7.1, SR-7.2,
-// SR-8.1, SR-10.6, SR-17.5). Every case runs on both core forms (talFormsTO:
-// serve's open-store form and the CLI's state-directory form), acting as admin
-// for a fresh owner over the enforced deployment of addEnvTO, with Topics
-// seeded through core's add.
-//
-//   - TestTopicsAlias_OutcomesAndResultShape: the outcome of each call position
-//     of both operations, found false with empty (not null) outcomes and no
-//     write for an unknown key, and exactly the keys `found` and `outcomes`.
-//   - TestTopicsAlias_KeyChangeGivesANewVersionAndRewritesTheDocument: every key
-//     change takes a fresh version from the one counter and rewrites the one
-//     key-document row; a call that changes no key changes neither; no value row
-//     changes; usage equals the recomputed total.
-//   - TestTopicsAlias_AnyKeyAddressesTheTopic: get, add, remove, delete and
-//     search find the Topic by any of its keys, in any casing.
-//   - TestTopicsAlias_SearchFollowsTheKeys: a new alias is matched by search at
-//     once, a removed key no longer is.
-//   - TestTopicsAlias_DisplayKeyPromotionAndTheLastKey: removing the display key
-//     promotes the lowest remaining key; removing every key is refused.
-//   - TestTopicsAlias_ConflictWithAnotherTopicsKey: an alias that is another
-//     Topic's key in any casing is refused with the merge advice and nothing is
-//     written; another owner's key is free.
-//   - TestTopicsAlias_EmbeddingBound: the exact edge of the bound, and a key of
-//     another Topic left out of it.
-//   - TestTopicsAlias_KeySizeAndStorageCaps: the key-size cap on each new alias,
-//     the storage cap on the new bytes only.
-//   - TestTopicsAlias_PerCallLimitAndInlineAliasCount: the per-call limit (and
-//     only it, for remove), exactly the inline alias count in one commit, and
-//     repeats beyond it in one commit.
-//   - TestTopicsAlias_MissingTopicOfAnOwnerWithTopicsChangesNothing: aliases
-//     that would conflict or break a cap or the bound, addressed to a missing
-//     Topic of an owner that has Topics, give found false and change nothing.
-//   - TestTopicsAlias_NonASCIIWhiteSpaceAroundAnAliasIsTrimmed.
-//   - TestTopicsAlias_IntentHasNoEffect.
-//
-// Not here: the error tiers' order (topics_errors_test.go), the identity matrix
-// (topics_identity_test.go), isolation (topics_isolation_test.go) and the
-// staged routing point, which Task 2 replaces. Every key, alias, value and
-// figure comes from testkit or core's and the store's constants (SR-17.6).
+// Alias operation contracts through both core forms: per-position set/not_set,
+// missing targets, folded keys, conflicts, last-key refusal, caps, key versions,
+// lexical documents, embedding metadata and independent complete state reads.
 
 import (
 	"context"
@@ -109,12 +72,12 @@ func (e *addEnvTO) talSeed(t *testing.T, f talFormTO, owner, key string, aliases
 	}
 }
 
-// talAdded runs an alias add that must add every alias (all distinct).
+// talAdded runs an alias add that must report set for every supplied alias.
 func (e *addEnvTO) talAdded(t *testing.T, f talFormTO, owner, key string, aliases ...string) {
 	t.Helper()
 	res, err := e.talAddCall(f, owner, key, aliases)
-	if err != nil || !res.Found || len(res.Outcomes) != len(aliases) || slices.ContainsFunc(res.Outcomes, func(o string) bool { return o != core.TopicOutcomeAdded }) {
-		t.Fatalf("premise: alias add of %d aliases = (%+v, %v), want every one added", len(aliases), res, err)
+	if err != nil || len(res.Outcomes) != len(aliases) || slices.ContainsFunc(res.Outcomes, func(o string) bool { return o != core.TopicOutcomeSet }) {
+		t.Fatalf("premise: alias add of %d aliases = (%+v, %v), want set at every position", len(aliases), res, err)
 	}
 }
 
@@ -207,9 +170,9 @@ func TestTopicsAlias_OutcomesAndResultShape(t *testing.T) {
 
 			res, err := e.talAddCall(f, owner, key, []string{
 				testkit.TopicAliasPlatypus, testkit.TopicAliasPlatypusUpper, testkit.TopicAliasCapybara, upperOwn, testkit.TopicAliasPlatypus})
-			want := []string{core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall, core.TopicOutcomeAdded, core.TopicOutcomeAlreadyKey, core.TopicOutcomeDuplicateInCall}
-			if err != nil || !res.Found || !slices.Equal(res.Outcomes, want) {
-				t.Fatalf("alias add = (%+v, %v), want found with outcomes %v", res, err, want)
+			want := []string{core.TopicOutcomeSet, core.TopicOutcomeSet, core.TopicOutcomeSet, core.TopicOutcomeSet, core.TopicOutcomeSet}
+			if err != nil || !slices.Equal(res.Outcomes, want) {
+				t.Fatalf("alias add = (%+v, %v), want outcomes %v", res, err, want)
 			}
 			raw := encodeResultTO(t, res)
 			if got := topKeysTO(t, raw); !slices.Equal(got, testkit.TopicAliasResultKeys) {
@@ -218,8 +181,8 @@ func TestTopicsAlias_OutcomesAndResultShape(t *testing.T) {
 
 			// Again: every alias is now a key of the Topic, in any casing.
 			res, err = e.talAddCall(f, owner, key, []string{testkit.TopicAliasCapybara, testkit.TopicAliasPlatypusUpper, upperOwn})
-			want = []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAlreadyKey, core.TopicOutcomeAlreadyKey}
-			if err != nil || !res.Found || !slices.Equal(res.Outcomes, want) {
+			want = []string{core.TopicOutcomeSet, core.TopicOutcomeSet, core.TopicOutcomeSet}
+			if err != nil || !slices.Equal(res.Outcomes, want) {
 				t.Errorf("repeated alias add = (%+v, %v), want outcomes %v", res, err, want)
 			}
 
@@ -227,27 +190,27 @@ func TestTopicsAlias_OutcomesAndResultShape(t *testing.T) {
 			// unknown key and a repeat.
 			rm, err := e.talRemoveCall(f, owner, testkit.TopicAliasCapybara, []string{
 				testkit.TopicAliasCapybara, testkit.TopicAliasWombat, testkit.TopicAliasCapybara, testkit.TopicAliasPlatypusUpper})
-			want = []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey, core.TopicOutcomeNotAKey, core.TopicOutcomeRemoved}
-			if err != nil || !rm.Found || !slices.Equal(rm.Outcomes, want) {
-				t.Fatalf("alias remove = (%+v, %v), want found with outcomes %v", rm, err, want)
+			want = []string{core.TopicOutcomeNotSet, core.TopicOutcomeNotSet, core.TopicOutcomeNotSet, core.TopicOutcomeNotSet}
+			if err != nil || !slices.Equal(rm.Outcomes, want) {
+				t.Fatalf("alias remove = (%+v, %v), want outcomes %v", rm, err, want)
 			}
 			if got := topKeysTO(t, encodeResultTO(t, rm)); !slices.Equal(got, testkit.TopicAliasResultKeys) {
 				t.Errorf("alias remove result keys %v, want exactly %v", got, testkit.TopicAliasResultKeys)
 			}
 			rm, err = e.talRemoveCall(f, owner, key, []string{testkit.TopicAliasCapybara})
-			if err != nil || !rm.Found || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeNotAKey}) {
-				t.Errorf("alias remove of a removed key = (%+v, %v), want found and not_a_key", rm, err)
+			if err != nil || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeNotSet}) {
+				t.Errorf("alias remove of a removed key = (%+v, %v), want not_set", rm, err)
 			}
 
-			// An unknown key is not found: empty, non-null outcomes, nothing created.
+			// An unknown addressing key returns per-input not_set and creates nothing.
 			other := distinctPosterTE(t)
 			ad, err := e.talAddCall(f, other, testkit.TopicAliasWombat, []string{testkit.TopicAliasPlatypus})
-			if err != nil || ad.Found || ad.Outcomes == nil || len(ad.Outcomes) != 0 {
-				t.Errorf("alias add to an unknown key = (%+v, %v), want found false and empty outcomes", ad, err)
+			if err != nil || !slices.Equal(ad.Outcomes, testkit.TopicOutcomes(core.TopicOutcomeNotSet, 1)) {
+				t.Errorf("alias add to an unknown key = (%+v, %v), want not_set at every supplied position", ad, err)
 			}
 			rm, err = e.talRemoveCall(f, other, testkit.TopicAliasWombat, []string{testkit.TopicAliasPlatypus})
-			if err != nil || rm.Found || rm.Outcomes == nil || len(rm.Outcomes) != 0 {
-				t.Errorf("alias remove of an unknown key = (%+v, %v), want found false and empty outcomes", rm, err)
+			if err != nil || !slices.Equal(rm.Outcomes, testkit.TopicOutcomes(core.TopicOutcomeNotSet, 1)) {
+				t.Errorf("alias remove of an unknown key = (%+v, %v), want not_set at every supplied position", rm, err)
 			}
 			if got := e.usageTO(t, other); got != (store.TopicUsage{}) {
 				t.Errorf("usage %+v after calls on an unknown key, want none: they create nothing", got)
@@ -291,17 +254,17 @@ func TestTopicsAlias_KeyChangeGivesANewVersionAndRewritesTheDocument(t *testing.
 
 			// A call that changes no key: neither version nor document.
 			res, err := e.talAddCall(f, owner, key, []string{strings.ToUpper(testkit.TopicAliasCapybara), key})
-			if err != nil || !res.Found {
+			if err != nil {
 				t.Fatalf("alias add of own keys = (%+v, %v)", res, err)
 			}
 			e.talWantUnchanged(t, "an alias add of the Topic's own keys", added, owner, key)
-			if rm, err := e.talRemoveCall(f, owner, key, []string{testkit.TopicAliasWombat, otherKey}); err != nil || !rm.Found {
+			if rm, err := e.talRemoveCall(f, owner, key, []string{testkit.TopicAliasWombat, otherKey}); err != nil {
 				t.Fatalf("alias remove of no key of the Topic = (%+v, %v)", rm, err)
 			}
 			e.talWantUnchanged(t, "an alias remove of no key of the Topic", added, owner, key)
 
 			// A remove: a fresh version again, the document rewritten from the rows left.
-			if rm, err := e.talRemoveCall(f, owner, key, []string{testkit.TopicAliasPlatypus}); err != nil || !rm.Found {
+			if rm, err := e.talRemoveCall(f, owner, key, []string{testkit.TopicAliasPlatypus}); err != nil {
 				t.Fatalf("alias remove = (%+v, %v)", rm, err)
 			}
 			removed := e.talSnap(t, owner, key)
@@ -340,8 +303,8 @@ func TestTopicsAlias_AnyKeyAddressesTheTopic(t *testing.T) {
 	}
 	// Add a value, and then an alias, addressing the Topic by an alias.
 	res := e.okTO(t, "value add by an alias", addFormsTO[0], owner, testkit.TopicAliasPlatypusUpper, [][]byte{second})
-	if res.Created || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
-		t.Errorf("add by an alias = %+v, want the existing Topic's value added", res)
+	if !slices.Equal(res.Outcomes, []string{core.TopicOutcomeStored}) {
+		t.Errorf("add by an alias = %+v, want stored", res)
 	}
 	e.talAdded(t, f, owner, testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara)
 	// Search limited to the Topic by a key it was just given.
@@ -350,11 +313,11 @@ func TestTopicsAlias_AnyKeyAddressesTheTopic(t *testing.T) {
 	}
 	// Remove a value by an alias.
 	rm, err := rmFormsTO[0].remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, testkit.TopicAliasCapybara, second))
-	rmWantRemoveTO(t, "remove by an alias", rm, err, true, false, core.TopicOutcomeRemoved)
+	rmWantRemoveTO(t, "remove by an alias", rm, err, core.TopicOutcomeNotStored)
 	// Delete by an alias.
 	del, err := rmFormsTO[0].del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, testkit.TopicAliasPlatypusUpper))
-	if err != nil || !del.Found {
-		t.Fatalf("delete by an alias = (%+v, %v), want found", del, err)
+	if err != nil || del.State != core.TopicStateAbsent {
+		t.Fatalf("delete by an alias = (%+v, %v), want state absent", del, err)
 	}
 	for _, k := range []string{key, testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara} {
 		if g := e.talGet(t, owner, k); g.Found {
@@ -382,7 +345,7 @@ func TestTopicsAlias_SearchFollowsTheKeys(t *testing.T) {
 			if len(s.Results) != 1 || s.Results[0].DisplayKey != key || s.Results[0].Value != testkit.TopicAliasValue {
 				t.Errorf("search of the new alias's word = %+v, want the Topic's value under its display key at once", s.Results)
 			}
-			if rm, err := e.talRemoveCall(f, owner, key, []string{testkit.TopicAliasPlatypusUpper}); err != nil || !rm.Found {
+			if rm, err := e.talRemoveCall(f, owner, key, []string{testkit.TopicAliasPlatypusUpper}); err != nil {
 				t.Fatalf("alias remove = (%+v, %v)", rm, err)
 			}
 			if s := e.talSearch(t, owner, word, ""); len(s.Results) != 0 {
@@ -404,7 +367,7 @@ func TestTopicsAlias_DisplayKeyPromotionAndTheLastKey(t *testing.T) {
 			e.talSeed(t, f, owner, key, testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara)
 
 			// The display key goes: the lowest remaining key takes its place.
-			if rm, err := e.talRemoveCall(f, owner, key, []string{key}); err != nil || !rm.Found || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeRemoved}) {
+			if rm, err := e.talRemoveCall(f, owner, key, []string{key}); err != nil || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeNotSet}) {
 				t.Fatalf("alias remove of the display key = (%+v, %v)", rm, err)
 			}
 			g := e.talGet(t, owner, testkit.TopicAliasCapybara)
@@ -426,7 +389,7 @@ func TestTopicsAlias_DisplayKeyPromotionAndTheLastKey(t *testing.T) {
 			e.talWantUnchanged(t, "a refused alias remove", before, owner, testkit.TopicAliasCapybara)
 
 			// One key at a time down to the last one.
-			if rm, err := e.talRemoveCall(f, owner, testkit.TopicAliasCapybara, []string{testkit.TopicAliasPlatypus}); err != nil || !rm.Found {
+			if rm, err := e.talRemoveCall(f, owner, testkit.TopicAliasCapybara, []string{testkit.TopicAliasPlatypus}); err != nil {
 				t.Fatalf("alias remove of the display key again = (%+v, %v)", rm, err)
 			}
 			before = e.talSnap(t, owner, testkit.TopicAliasCapybara)
@@ -464,12 +427,12 @@ func TestTopicsAlias_ConflictWithAnotherTopicsKey(t *testing.T) {
 			// Another owner's Topic with the same key is no conflict; once the
 			// owner's Topic is deleted its keys are free.
 			e.talAdded(t, f, other, theirs, testkit.TopicAliasPlatypus)
-			if del, err := rmFormsTO[0].del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, theirs)); err != nil || !del.Found {
+			if del, err := rmFormsTO[0].del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, theirs)); err != nil || del.State != core.TopicStateAbsent {
 				t.Fatalf("delete = (%+v, %v)", del, err)
 			}
 			res, err := e.talAddCall(f, owner, key, []string{theirs, testkit.TopicAliasCapybara})
-			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded}) {
-				t.Errorf("alias add of a deleted Topic's keys = (%+v, %v), want both added", res, err)
+			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet, core.TopicOutcomeSet}) {
+				t.Errorf("alias add of a deleted Topic's keys = (%+v, %v), want set at both positions", res, err)
 			}
 		})
 	}
@@ -506,13 +469,13 @@ func TestTopicsAlias_EmbeddingBound(t *testing.T) {
 			// Exactly the bound, on another copy.
 			owner = copyOf()
 			res, err := e.talAddCall(f, owner, sc.Key, []string{sc.FitAlias}, capOptTO(sc.Caps))
-			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
-				t.Fatalf("alias add at the bound (%d bytes) = (%+v, %v), want added", sc.FitSize, res, err)
+			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet}) {
+				t.Fatalf("alias add at the bound (%d bytes) = (%+v, %v), want set", sc.FitSize, res, err)
 			}
 			// At the edge now: an alias already a key is no growth, any other is.
 			res, err = e.talAddCall(f, owner, sc.Key, []string{sc.FitAlias, strings.ToUpper(sc.Key)}, capOptTO(sc.Caps))
-			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAlreadyKey}) {
-				t.Errorf("alias add of own keys at the edge = (%+v, %v), want already_key twice", res, err)
+			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet, core.TopicOutcomeSet}) {
+				t.Errorf("alias add of own keys at the edge = (%+v, %v), want set twice", res, err)
 			}
 			if _, err = e.talAddCall(f, owner, sc.Key, []string{testkit.TopicAliasCapybara}, capOptTO(sc.Caps)); err == nil {
 				t.Errorf("a further alias past the edge was added")
@@ -544,13 +507,13 @@ func TestTopicsAlias_KeySizeAndStorageCaps(t *testing.T) {
 			_, err := e.talAddCall(f, owner, key, []string{fit, overMore, over}, keyCap)
 			e.talWantRefusal(t, "a new alias over the cap", err, core.TopicAliasTooLargeError(1, int64(len(overMore)), int64(len(fit))), over, overMore)
 			e.talWantUnchanged(t, "an alias add over the key cap", before, owner, key)
-			if res, err := e.talAddCall(f, owner, key, []string{fit}, keyCap); err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
-				t.Errorf("alias add at the cap = (%+v, %v), want added", res, err)
+			if res, err := e.talAddCall(f, owner, key, []string{fit}, keyCap); err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet}) {
+				t.Errorf("alias add at the cap = (%+v, %v), want set", res, err)
 			}
 			// A key the cap has since fallen below is no new alias: it is a key already.
 			lowered := capOptTO(testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxKeyBytes, int64(len(key)-1)))
-			if res, err := e.talAddCall(f, owner, key, []string{key, fit}, lowered); err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAlreadyKey}) {
-				t.Errorf("alias add of own keys over a lowered cap = (%+v, %v), want already_key twice", res, err)
+			if res, err := e.talAddCall(f, owner, key, []string{key, fit}, lowered); err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet, core.TopicOutcomeSet}) {
+				t.Errorf("alias add of own keys over a lowered cap = (%+v, %v), want set twice", res, err)
 			}
 		})
 		t.Run(f.name+"/storage", func(t *testing.T) {
@@ -565,17 +528,17 @@ func TestTopicsAlias_KeySizeAndStorageCaps(t *testing.T) {
 			_, err := e.talAddCall(f, owner, key, []string{fit}, capOf(exact-1))
 			e.talWantRefusal(t, "one byte over the storage cap", err, core.TopicCapStorageError(used, exact-1), fit)
 			e.talWantUnchanged(t, "an alias add over the storage cap", before, owner, key)
-			if res, err := e.talAddCall(f, owner, key, []string{fit}, capOf(exact)); err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
-				t.Fatalf("alias add exactly at the storage cap = (%+v, %v), want added", res, err)
+			if res, err := e.talAddCall(f, owner, key, []string{fit}, capOf(exact)); err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet}) {
+				t.Fatalf("alias add exactly at the storage cap = (%+v, %v), want set", res, err)
 			}
 			// Nothing new to store: no cap is checked, however low it is now.
 			before = e.talSnap(t, owner, key)
-			if res, err := e.talAddCall(f, owner, key, []string{fit, key}, capOf(0)); err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAlreadyKey}) {
-				t.Errorf("alias add of own keys under a zero storage cap = (%+v, %v), want already_key twice", res, err)
+			if res, err := e.talAddCall(f, owner, key, []string{fit, key}, capOf(0)); err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet, core.TopicOutcomeSet}) {
+				t.Errorf("alias add of own keys under a zero storage cap = (%+v, %v), want set twice", res, err)
 			}
 			// And remove checks no cap either, and frees the bytes.
-			if rm, err := e.talRemoveCall(f, owner, key, []string{fit}, capOf(0)); err != nil || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeRemoved}) {
-				t.Errorf("alias remove under a zero storage cap = (%+v, %v), want removed", rm, err)
+			if rm, err := e.talRemoveCall(f, owner, key, []string{fit}, capOf(0)); err != nil || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeNotSet}) {
+				t.Errorf("alias remove under a zero storage cap = (%+v, %v), want not_set", rm, err)
 			}
 			if got := e.usageTO(t, owner).BytesUsed; got != before.usage.BytesUsed-int64(len(fit)) {
 				t.Errorf("usage %d bytes after the remove, want %d", got, before.usage.BytesUsed-int64(len(fit)))
@@ -606,16 +569,16 @@ func TestTopicsAlias_PerCallLimitAndInlineAliasCount(t *testing.T) {
 
 			// Alias remove has no other limit: a key far over the key cap is just not a key.
 			rm, err := e.talRemoveCall(f, owner, key, []string{huge})
-			if err != nil || !rm.Found || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeNotAKey}) {
-				t.Errorf("alias remove of a huge key = (%+v, %v), want not_a_key", rm, err)
+			if err != nil || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeNotSet}) {
+				t.Errorf("alias remove of a huge key = (%+v, %v), want not_set", rm, err)
 			}
 			e.talWantUnchanged(t, "an alias remove that removes nothing", before, owner, key)
 
 			// Exactly the inline alias count, in one commit: one version for all.
 			many := lim.ItemAt
 			res, err := e.talAddCall(f, owner, key, many)
-			if err != nil || !res.Found || len(res.Outcomes) != len(many) || slices.ContainsFunc(res.Outcomes, func(o string) bool { return o != core.TopicOutcomeAdded }) {
-				t.Fatalf("alias add of %d aliases = (%d outcomes, %v), want every one added", len(many), len(res.Outcomes), err)
+			if err != nil || len(res.Outcomes) != len(many) || slices.ContainsFunc(res.Outcomes, func(o string) bool { return o != core.TopicOutcomeSet }) {
+				t.Fatalf("alias add of %d aliases = (%d outcomes, %v), want set at every position", len(many), len(res.Outcomes), err)
 			}
 			after := e.talSnap(t, owner, key)
 			if got, want := len(after.state.Written), 1+len(many); got != want {
@@ -629,10 +592,10 @@ func TestTopicsAlias_PerCallLimitAndInlineAliasCount(t *testing.T) {
 			// More items than that, of one repeated alias, are still one distinct key.
 			same := lim.RepeatedAt
 			res, err = e.talAddCall(f, owner, key, same)
-			want := slices.Repeat([]string{core.TopicOutcomeDuplicateInCall}, len(same))
-			want[0] = core.TopicOutcomeAdded
+			want := slices.Repeat([]string{core.TopicOutcomeSet}, len(same))
+			want[0] = core.TopicOutcomeSet
 			if err != nil || !slices.Equal(res.Outcomes, want) {
-				t.Errorf("alias add of one alias repeated %d times = (%d outcomes, %v), want added then duplicate_in_call", len(same), len(res.Outcomes), err)
+				t.Errorf("alias add of one alias repeated %d times = (%d outcomes, %v), want set at every position", len(same), len(res.Outcomes), err)
 			}
 			if again := e.talSnap(t, owner, key); again.state.Version != after.counter+1 || len(again.state.Written) != len(after.state.Written)+1 {
 				t.Errorf("after the repeated alias: version %d, %d keys, want one more key and version %d", again.state.Version, len(again.state.Written), after.counter+1)
@@ -654,14 +617,14 @@ func TestTopicsAlias_MissingTopicOfAnOwnerWithTopicsChangesNothing(t *testing.T)
 				ad, err := e.talAddCall(f, owner, missing, p.Aliases, capOptTO(p.Caps))
 				if len(p.Aliases) > core.TopicPerCallItemLimit {
 					e.talWantRefusal(t, p.Name, err, core.TopicAliasesOverItemLimitError(int64(len(p.Aliases))))
-				} else if err != nil || ad.Found || ad.Outcomes == nil || len(ad.Outcomes) != 0 {
-					t.Errorf("%s: alias add to a missing Topic = (%+v, %v), want found false and empty outcomes", p.Name, ad, err)
+				} else if err != nil || !slices.Equal(ad.Outcomes, testkit.TopicOutcomes(core.TopicOutcomeNotSet, len(p.Aliases))) {
+					t.Errorf("%s: alias add to a missing Topic = (%+v, %v), want not_set at every supplied position", p.Name, ad, err)
 				}
 				rm, err := e.talRemoveCall(f, owner, missing, p.Aliases, capOptTO(p.Caps))
 				if len(p.Aliases) > core.TopicPerCallItemLimit {
 					e.talWantRefusal(t, p.Name, err, core.TopicAliasesOverItemLimitError(int64(len(p.Aliases))))
-				} else if err != nil || rm.Found || rm.Outcomes == nil || len(rm.Outcomes) != 0 {
-					t.Errorf("%s: alias remove from a missing Topic = (%+v, %v), want found false and empty outcomes", p.Name, rm, err)
+				} else if err != nil || !slices.Equal(rm.Outcomes, testkit.TopicOutcomes(core.TopicOutcomeNotSet, len(p.Aliases))) {
+					t.Errorf("%s: alias remove from a missing Topic = (%+v, %v), want not_set at every supplied position", p.Name, rm, err)
 				}
 			}
 			if g := e.talGet(t, owner, missing); g.Found {
@@ -682,8 +645,8 @@ func TestTopicsAlias_NonASCIIWhiteSpaceAroundAnAliasIsTrimmed(t *testing.T) {
 			e.talSeed(t, f, owner, key)
 			before := e.talSnap(t, owner, key)
 			res, err := e.talAddCall(f, owner, key, []string{testkit.TopicAliasPadded})
-			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
-				t.Fatalf("alias add of a padded alias = (%+v, %v), want added", res, err)
+			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet}) {
+				t.Fatalf("alias add of a padded alias = (%+v, %v), want set", res, err)
 			}
 			after := e.talSnap(t, owner, key)
 			if want := []string{key, testkit.TopicAliasWombat}; !slices.Equal(after.state.Written, want) {
@@ -702,13 +665,13 @@ func TestTopicsAlias_NonASCIIWhiteSpaceAroundAnAliasIsTrimmed(t *testing.T) {
 			}
 			// Again, padded: already a key.
 			res, err = e.talAddCall(f, owner, key, []string{testkit.TopicAliasPadded})
-			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAlreadyKey}) {
-				t.Errorf("alias add of the padded alias again = (%+v, %v), want already_key", res, err)
+			if err != nil || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeSet}) {
+				t.Errorf("alias add of the padded alias again = (%+v, %v), want set", res, err)
 			}
 			// Remove by the padded form removes the trimmed key.
 			rm, err := e.talRemoveCall(f, owner, key, []string{testkit.TopicAliasPadded})
-			if err != nil || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeRemoved}) {
-				t.Errorf("alias remove of the padded alias = (%+v, %v), want removed", rm, err)
+			if err != nil || !slices.Equal(rm.Outcomes, []string{core.TopicOutcomeNotSet}) {
+				t.Errorf("alias remove of the padded alias = (%+v, %v), want not_set", rm, err)
 			}
 			if got := e.talSnap(t, owner, key).state.Written; !slices.Equal(got, []string{key}) {
 				t.Errorf("keys %q after the remove, want only %q", got, key)

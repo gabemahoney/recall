@@ -3,6 +3,7 @@ package testkit
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -76,7 +77,7 @@ func SeedTopicAwaiting(tb testing.TB, ctx context.Context, h *ServeHarness, admi
 	for _, seed := range seeds {
 		req := TopicRequest{Op: TopicOpAliasAdd, Owner: TopicOwnerArg(seed.Owner), Key: TopicKeyArg(seed.Key), Aliases: []string{seed.Alias}}
 		out, err := RunCLITopic(ctx, h, req, admin)
-		if err != nil || out.Rejected() || out.AliasAdd == nil || !out.AliasAdd.Found {
+		if err != nil || out.Rejected() || out.AliasAdd == nil || !slices.Equal(out.AliasAdd.Outcomes, []string{core.TopicOutcomeSet}) {
 			return fmt.Errorf("awaiting alias add: %v %+v", err, out)
 		}
 	}

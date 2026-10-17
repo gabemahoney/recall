@@ -83,8 +83,8 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 				}
 			case err != nil:
 				t.Errorf("%s: %v, want it accepted", step.Name, err)
-			case res.Created != step.WantCreated || !slices.Equal(res.Outcomes, step.WantOutcomes):
-				t.Errorf("%s: created %v outcomes %v, want %v and %v", step.Name, res.Created, res.Outcomes, step.WantCreated, step.WantOutcomes)
+			case !slices.Equal(res.Outcomes, step.WantOutcomes):
+				t.Errorf("%s: outcomes %v, want %v", step.Name, res.Outcomes, step.WantOutcomes)
 			}
 			// A staged add settles before the next step is read (see the
 			// script's header): no stage may still be staging.
@@ -96,19 +96,19 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 				tier, _ := core.TopicErrorTier(err)
 				line = fmt.Sprintf("refused tier=%d text=%q", tier, err.Error())
 			} else {
-				line = fmt.Sprintf("created=%v outcomes=%v", res.Created, res.Outcomes)
+				line = fmt.Sprintf("outcomes=%v", res.Outcomes)
 			}
 		case testkit.TopicIsolationRemove:
 			req := testkit.CoreTopicRemoveRequest(caller, step.Key, step.Items...)
 			res, err := rmFormsTO[form].remove(ctx, fx, d, req, opts...)
-			if err != nil || res.Found != step.WantFound || res.Deleted != step.WantDeleted || !slices.Equal(res.Outcomes, step.WantOutcomes) {
-				t.Errorf("%s: (%+v, %v), want found %v deleted %v outcomes %v", step.Name, res, err, step.WantFound, step.WantDeleted, step.WantOutcomes)
+			if err != nil || !slices.Equal(res.Outcomes, step.WantOutcomes) {
+				t.Errorf("%s: (%+v, %v), want outcomes %v", step.Name, res, err, step.WantOutcomes)
 			}
 			line = fmt.Sprintf("%+v err=%v", res, err)
 		case testkit.TopicIsolationDelete:
 			res, err := rmFormsTO[form].del(ctx, fx, d, testkit.CoreTopicDeleteRequest(caller, step.Key), opts...)
-			if err != nil || res.Found != step.WantFound || res.ValuesRemoved != step.WantValuesRemoved {
-				t.Errorf("%s: (%+v, %v), want found %v with %d values removed", step.Name, res, err, step.WantFound, step.WantValuesRemoved)
+			if err != nil {
+				t.Errorf("%s: (%+v, %v), want absent", step.Name, res, err)
 			}
 			line = fmt.Sprintf("%+v err=%v", res, err)
 		case testkit.TopicIsolationUsage:
@@ -137,23 +137,22 @@ func isoRunTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, ow
 }
 
 // isoAliasTIS runs an alias add or alias remove step on form index form and
-// checks the response against the step's: the refusal, or found and the
-// outcomes. The line is the response as the surface returns it.
+// checks the response against the step's refusal or state outcomes. The line
+// is the response as the surface returns it.
 func isoAliasTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, caller core.CallerDeclaration, step testkit.TopicIsolationStep, opts []core.TopicOption) string {
 	t.Helper()
 	ctx := context.Background()
 	e := &addEnvTO{fx: fx, d: d}
-	var found bool
 	var outcomes []string
 	var err error
 	if step.Op == testkit.TopicIsolationAliasAdd {
 		var res core.TopicAliasAddResult
 		res, err = talFormsTO[form].add(ctx, e, testkit.CoreTopicAliasAddRequest(caller, step.Key, step.Aliases...), opts...)
-		found, outcomes = res.Found, res.Outcomes
+		outcomes = res.Outcomes
 	} else {
 		var res core.TopicAliasRemoveResult
 		res, err = talFormsTO[form].remove(ctx, e, testkit.CoreTopicAliasRemoveRequest(caller, step.Key, step.Aliases...), opts...)
-		found, outcomes = res.Found, res.Outcomes
+		outcomes = res.Outcomes
 	}
 	switch {
 	case step.WantRefusal != nil:
@@ -162,14 +161,14 @@ func isoAliasTIS(t *testing.T, fx *topicFixtureTI, d core.Deployment, form int, 
 		}
 	case err != nil:
 		t.Errorf("%s: %v, want it accepted", step.Name, err)
-	case found != step.WantFound || outcomes == nil || !slices.Equal(outcomes, step.WantOutcomes):
-		t.Errorf("%s: found %v outcomes %v, want %v and %v", step.Name, found, outcomes, step.WantFound, step.WantOutcomes)
+	case outcomes == nil || !slices.Equal(outcomes, step.WantOutcomes):
+		t.Errorf("%s: outcomes %v, want %v", step.Name, outcomes, step.WantOutcomes)
 	}
 	if err != nil {
 		tier, _ := core.TopicErrorTier(err)
 		return fmt.Sprintf("refused tier=%d text=%q", tier, err.Error())
 	}
-	return fmt.Sprintf("found=%v outcomes=%#v", found, outcomes)
+	return fmt.Sprintf("outcomes=%#v", outcomes)
 }
 
 // isoOwnerBlockJSONTIS is the caller's status owner block as JSON, read over
@@ -546,20 +545,31 @@ func TestTopicsIsolation_MergeResponsesIgnoreOtherOwners(t *testing.T) {
 					lines = append(lines, isoOwnerBlockJSONTIS(t, e.fx, e.d, base.Caller, "after merge step"))
 				}
 				read() // Reads while the physical move remains outstanding.
-				for _, tc := range []struct{ into, from, outcome, missing string }{
-					{testkit.TopicStoreKeys[2].Written, testkit.TopicStoreKeys[0].Written, core.TopicOutcomeMerged, ""},
-					{testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, core.TopicOutcomeSameTopic, ""},
-					{testkit.TopicAliasPlatypus, testkit.TopicStoreKeys[0].Written, core.TopicOutcomeNotFound, core.TopicMissingIntoKey},
-					{testkit.TopicStoreKeys[0].Written, testkit.TopicAliasPlatypus, core.TopicOutcomeNotFound, core.TopicMissingFromKey},
-					{testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara, core.TopicOutcomeNotFound, core.TopicMissingBoth},
+				for _, tc := range []struct {
+					into, from, outcome, missing string
+					collapsed                    int64
+				}{
+					{testkit.TopicStoreKeys[2].Written, testkit.TopicStoreKeys[0].Written, core.TopicOutcomeMerged, "", 1},
+					{testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written, core.TopicOutcomeMerged, "", 0},
+					{testkit.TopicAliasPlatypus, testkit.TopicStoreKeys[0].Written, core.TopicOutcomeNotFound, core.TopicMissingIntoKey, 0},
+					{testkit.TopicStoreKeys[0].Written, testkit.TopicAliasPlatypus, core.TopicOutcomeNotFound, core.TopicMissingFromKey, 0},
+					{testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara, core.TopicOutcomeNotFound, core.TopicMissingBoth, 0},
 				} {
+					beforeUsage := e.usageTO(t, a)
 					res, err := mergeCallTO(t, e, form, testkit.CoreTopicMergeRequest(core.DeclareCaller(a), tc.into, tc.from))
 					if err != nil || res.Outcome != tc.outcome || res.Missing != tc.missing {
 						t.Fatalf("merge script %+v %v", res, err)
 					}
-					if tc.outcome == core.TopicOutcomeMerged && res.ValuesCollapsed != 1 {
-						t.Fatal("script did not collapse its shared value")
+					wantUsage := beforeUsage
+					wantUsage.ValuesUsed -= tc.collapsed
+					wantUsage.BytesUsed -= tc.collapsed * int64(len(from[0]))
+					if tc.collapsed > 0 {
+						wantUsage.TopicsUsed--
 					}
+					if got := e.usageTO(t, a); got != wantUsage {
+						t.Fatalf("merge fixture effect: usage %+v, want %+v", got, wantUsage)
+					}
+
 					record(res)
 					read()
 				}

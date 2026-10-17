@@ -71,7 +71,7 @@ var TopicMistypedBotOneOwner = TopicUsageBotOne.Owner + "X"
 
 // TopicAddResultKeys are the add result's keys in SR-5.2's order: the whole
 // object, nothing else.
-var TopicAddResultKeys = []string{"created", "outcomes"}
+var TopicAddResultKeys = []string{"outcomes"}
 
 // topicAddFiller is a byte used to pad builders' output: valid UTF-8,
 // not a control character, and a letter so it reads as text.
@@ -465,11 +465,7 @@ func TopicAddCallLimitCases() TopicAddCallLimit {
 	}
 	each := limit / parts
 	repeated := TopicAddRepeated(each, parts)
-	outcomes := make([]string, parts)
-	outcomes[0] = core.TopicOutcomeAdded
-	for i := 1; i < parts; i++ {
-		outcomes[i] = core.TopicOutcomeDuplicateInCall
-	}
+	outcomes := TopicStoredOutcomes(parts)
 	far := TopicAddRepeated(each, 4*parts)
 	return TopicAddCallLimit{
 		Distinct:         TopicStoreValues(parts, each),
@@ -638,8 +634,8 @@ func checkTopicCoreSeed(tb testing.TB, seed TopicCoreSeed, res core.TopicAddResu
 		tb.Fatalf("seed a Topic through core add: %v", err)
 	}
 	for i, o := range res.Outcomes {
-		if o != core.TopicOutcomeAdded {
-			tb.Fatalf("seed a Topic through core add: value %d reported %q, want %q", i, o, core.TopicOutcomeAdded)
+		if o != core.TopicOutcomeStored {
+			tb.Fatalf("seed a Topic through core add: value %d reported %q, want %q", i, o, core.TopicOutcomeStored)
 		}
 	}
 	if len(res.Outcomes) != len(seed.Values) {
@@ -756,11 +752,11 @@ func TopicInputFileCases() []TopicInputFileCase {
 	}
 }
 
-// TopicAddedOutcomes returns n outcomes, each TopicOutcomeAdded.
-func TopicAddedOutcomes(n int) []string {
+// TopicStoredOutcomes returns n outcomes, each TopicOutcomeStored.
+func TopicStoredOutcomes(n int) []string {
 	out := make([]string, n)
 	for i := range out {
-		out[i] = core.TopicOutcomeAdded
+		out[i] = core.TopicOutcomeStored
 	}
 	return out
 }
@@ -768,24 +764,15 @@ func TopicAddedOutcomes(n int) []string {
 // TopicRemoveResultKeys and TopicDeleteResultKeys are the remove and delete
 // results' keys in SR-5.2's order: the whole of each result.
 var (
-	TopicRemoveResultKeys = []string{"found", "deleted", "outcomes"}
-	TopicDeleteResultKeys = []string{"found", "values_removed"}
+	TopicRemoveResultKeys = []string{"outcomes"}
+	TopicDeleteResultKeys = []string{"state"}
 )
 
-// TopicRemovedOutcomes returns n outcomes, each TopicOutcomeRemoved.
-func TopicRemovedOutcomes(n int) []string {
+// TopicNotStoredOutcomes returns n outcomes, each TopicOutcomeNotStored.
+func TopicNotStoredOutcomes(n int) []string {
 	out := make([]string, n)
 	for i := range out {
-		out[i] = core.TopicOutcomeRemoved
-	}
-	return out
-}
-
-// TopicNotPresentOutcomes returns n outcomes, each TopicOutcomeNotPresent.
-func TopicNotPresentOutcomes(n int) []string {
-	out := make([]string, n)
-	for i := range out {
-		out[i] = core.TopicOutcomeNotPresent
+		out[i] = core.TopicOutcomeNotStored
 	}
 	return out
 }

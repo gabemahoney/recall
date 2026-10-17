@@ -526,7 +526,7 @@ func TestTopicCLIArgs_Alias(t *testing.T) {
 // fields.
 func TestTopicAliasResult_Decodes(t *testing.T) {
 	for _, op := range []TopicOp{TopicOpAliasAdd, TopicOpAliasRemove} {
-		res := TopicResult{Op: op, Output: []byte(`{"found":true,"outcomes":["x","y"]}`)}
+		res := TopicResult{Op: op, Output: []byte(`{"outcomes":["x","y"]}`)}
 		if err := decodeTopicOutput(&res); err != nil {
 			t.Fatalf("%s: %v", op, err)
 		}
@@ -539,7 +539,7 @@ func TestTopicAliasResult_Decodes(t *testing.T) {
 		if !slicesEqual(got, []string{"x", "y"}) {
 			t.Errorf("%s: outcomes %q", op, got)
 		}
-		bad := TopicResult{Op: op, Output: []byte(`{"found":true,"outcomes":[],"extra":1}`)}
+		bad := TopicResult{Op: op, Output: []byte(`{"outcomes":[],"extra":1}`)}
 		if err := decodeTopicOutput(&bad); err == nil {
 			t.Errorf("%s: an unknown field must be refused", op)
 		}

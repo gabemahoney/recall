@@ -110,7 +110,7 @@ package testkit
 // alias-only word, list), the removal of the display key (promoting the lowest
 // remaining key) with a key only bot B's Topic holds, the refusal of removing
 // every key, reads showing the removed key gone, and an alias add and remove on
-// a key only bot B has (found false). TopicIsolationBotBAliasScript is bot B's
+// a key only bot B has (per-input not_set). TopicIsolationBotBAliasScript is bot B's
 // script with its own aliases written before its last step: the same aliases
 // on the same Topics' counterparts, and the key bot A will add as an alias.
 // A cross-owner key conflict check, key fold, key index or usage count makes a
@@ -175,18 +175,14 @@ type TopicIsolationStep struct {
 	// Caps, when set, are the caps of this one call.
 	Caps *TopicsCaps
 
-	// Add success: whether the call created the Topic, and the outcomes.
-	WantCreated  bool
+	// Add success: the state at every supplied position.
 	WantOutcomes []string
 
 	// Add refusal: the exact error; nil when the step succeeds.
 	WantRefusal *core.TopicError
 
-	// Remove: whether the key found a Topic (WantFound, below), whether the
-	// call deleted it, and the outcomes (WantOutcomes). Delete: WantFound and
-	// the live values the Topic held.
-	WantDeleted       bool
-	WantValuesRemoved int64
+	// Remove: the state at every supplied position (WantOutcomes). Delete:
+	// state absent; following reads and usage steps verify the effects.
 
 	// Usage: the counts of Topics and values the caller must read.
 	WantTopics, WantValues int64
@@ -210,8 +206,7 @@ type TopicIsolationStep struct {
 	WantHits []TopicSearchHit
 
 	// Alias add and remove: the aliases (the keys to remove), with Key the
-	// key addressing the Topic; WantFound, WantOutcomes and WantRefusal state
-	// the response.
+	// key addressing the Topic; WantOutcomes and WantRefusal state the response.
 	Aliases []string
 }
 
@@ -253,14 +248,14 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 	invalidKey := TopicKeyRefusedInvalidUTF8[0].Input
 	return []TopicIsolationStep{
 		{Name: "create the Topic", Op: TopicIsolationAdd, Key: keyA, Items: [][]byte{isoValue1, isoValue2},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored, core.TopicOutcomeStored}},
 		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 2},
 		{Name: "append with an already-present value and a duplicate in the call", Op: TopicIsolationAdd, Key: keyA,
 			Items:        [][]byte{isoValue2, isoValue3, isoValue3},
-			WantOutcomes: []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}},
+			WantOutcomes: []string{core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored}},
 		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 3},
 		{Name: "add through a fold-equal key", Op: TopicIsolationAdd, Key: keyFold, Items: [][]byte{isoValue4},
-			WantOutcomes: []string{core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4},
 		{Name: "refused at tier 5 (an invalid key)", Op: TopicIsolationAdd, Key: invalidKey, Items: [][]byte{isoValue1},
 			WantRefusal: core.ErrTopicKeyInvalidUTF8},
@@ -275,9 +270,9 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 			WantOutcomes: isoStagedOutcomes()},
 		{Name: "usage after the staged add", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4 + TopicStoreOverThreshold},
 		{Name: "a second Topic, a value bot B holds too", Op: TopicIsolationAdd, Key: capKeys[1], Items: [][]byte{isoValue1},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "a third Topic", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "usage after three Topics", Op: TopicIsolationUsage, WantTopics: 3, WantValues: 6 + TopicStoreOverThreshold},
 		{Name: "get chain over the multi-page Topic", Op: TopicIsolationGetChain, Key: keyFold, K: isoGetK(),
 			WantPages: 4, WantFound: true, WantItems: isoAValues()},
@@ -308,17 +303,17 @@ func TopicIsolationBotACoreScript() []TopicIsolationStep {
 	return append(TopicIsolationBotAScript(), []TopicIsolationStep{
 		{Name: "remove a value, its repeat and an absent value", Op: TopicIsolationRemove, Key: keyFold,
 			Items: [][]byte{isoValue3, isoValue3, isoValue7}, WantFound: true,
-			WantOutcomes: []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotPresent, core.TopicOutcomeNotPresent}},
+			WantOutcomes: []string{core.TopicOutcomeNotStored, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored}},
 		{Name: "usage after the remove", Op: TopicIsolationUsage, WantTopics: 3, WantValues: 5 + over},
 		{Name: "remove the last value of the second Topic, which bot B holds too", Op: TopicIsolationRemove, Key: capKeys[1],
-			Items: [][]byte{isoValue1}, WantFound: true, WantDeleted: true, WantOutcomes: []string{core.TopicOutcomeRemoved}},
+			Items: [][]byte{isoValue1}, WantFound: true, WantOutcomes: []string{core.TopicOutcomeNotStored}},
 		{Name: "usage after the Topic went", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
 		{Name: "remove from a key only bot B has", Op: TopicIsolationRemove, Key: isoKeyAfter,
-			Items: [][]byte{isoValue1}, WantOutcomes: []string{core.TopicOutcomeNotPresent}},
+			Items: [][]byte{isoValue1}, WantOutcomes: []string{core.TopicOutcomeNotStored}},
 		{Name: "delete a key only bot B has", Op: TopicIsolationDelete, Key: isoKeyBefore},
 		{Name: "create the freed key again", Op: TopicIsolationAdd, Key: capKeys[1], Items: [][]byte{isoValue1},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
-		{Name: "delete the third Topic", Op: TopicIsolationDelete, Key: capKeys[2], WantFound: true, WantValuesRemoved: 1},
+			WantOutcomes: []string{core.TopicOutcomeStored}},
+		{Name: "delete the third Topic", Op: TopicIsolationDelete, Key: capKeys[2], WantFound: true},
 		{Name: "delete it again", Op: TopicIsolationDelete, Key: capKeys[2]},
 		{Name: "usage after the delete", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
 		{Name: "get chain over the Topic after the remove", Op: TopicIsolationGetChain, Key: keyFold, K: k,
@@ -441,9 +436,9 @@ func isoStagedItems() [][]byte {
 
 // isoStagedOutcomes is the outcomes isoStagedItems must get.
 func isoStagedOutcomes() []string {
-	out := []string{core.TopicOutcomeAlreadyPresent}
+	out := []string{core.TopicOutcomeStored}
 	for range TopicStoreOverThreshold {
-		out = append(out, core.TopicOutcomeAdded)
+		out = append(out, core.TopicOutcomeStored)
 	}
 	return out
 }
@@ -460,23 +455,23 @@ func TopicIsolationBotBScript() []TopicIsolationStep {
 	capKeys := TopicAddCapKeys()
 	return []TopicIsolationStep{
 		{Name: "the fold-equal key, bot A's values", Op: TopicIsolationAdd, Key: keyFold, Items: [][]byte{isoValue1, isoValue2},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored, core.TopicOutcomeStored}},
 		{Name: "bot A's own spelling, different values", Op: TopicIsolationAdd, Key: keyA, Items: [][]byte{isoValue5, isoValue6},
-			WantOutcomes: []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored, core.TopicOutcomeStored}},
 		{Name: "another Topic, one of bot A's values", Op: TopicIsolationAdd, Key: capKeys[1], Items: [][]byte{isoValue1},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "refused at bot B's Topic cap", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
 			Caps: isoCaps(TopicsConfigKeyMaxTopics, 2), WantRefusal: core.TopicCapTopicsError(2, 2)},
 		{Name: "bulk add through bounded calls to bot A's spelling", Op: TopicIsolationAdd, Key: keyA, Items: isoBStagedItems(),
-			WantOutcomes: append(isoStagedOutcomes(), core.TopicOutcomeAdded)},
+			WantOutcomes: append(isoStagedOutcomes(), core.TopicOutcomeStored)},
 		{Name: "a Topic sorting before bot A's", Op: TopicIsolationAdd, Key: isoKeyBefore, Items: [][]byte{isoValue1},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "a Topic sorting between bot A's", Op: TopicIsolationAdd, Key: capKeys[0], Items: [][]byte{isoValue1, isoValue2},
-			WantCreated: true, WantOutcomes: isoAdded(2)},
+			WantOutcomes: isoAdded(2)},
 		{Name: "bot A's third key, another value", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "a Topic sorting after bot A's", Op: TopicIsolationAdd, Key: isoKeyAfter, Items: [][]byte{isoValue1},
-			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 6, WantValues: 11 + TopicStoreOverThreshold},
 	}
 }
@@ -488,11 +483,11 @@ func isoBStagedItems() [][]byte {
 	return append(isoStagedItems(), isoValue7)
 }
 
-// isoAdded is n outcomes of "added".
+// isoAdded is n outcomes of "stored".
 func isoAdded(n int) []string {
 	out := make([]string, n)
 	for i := range out {
-		out[i] = core.TopicOutcomeAdded
+		out[i] = core.TopicOutcomeStored
 	}
 	return out
 }
@@ -516,10 +511,10 @@ func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
 	aliasBytes := int64(len(TopicAliasWombat) + len(TopicAliasPlatypus) + len(isoKeyAfter) + len(TopicAliasCapybara))
 	return append(TopicIsolationBotACoreSearchScript(), []TopicIsolationStep{
 		{Name: "alias add: a free alias, a key only bot B's Topic holds, and one more", Op: TopicIsolationAliasAdd, Key: companion,
-			Aliases: []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter}, WantFound: true, WantOutcomes: isoAdded(3)},
+			Aliases: []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter}, WantFound: true, WantOutcomes: topicIsolationSet(3)},
 		{Name: "alias add through an alias in another casing: already a key, new, a duplicate", Op: TopicIsolationAliasAdd,
 			Key: TopicAliasPlatypusUpper, Aliases: []string{TopicAliasWombatUpper, TopicAliasCapybara, TopicAliasCapybara},
-			WantFound: true, WantOutcomes: []string{core.TopicOutcomeAlreadyKey, core.TopicOutcomeAdded, core.TopicOutcomeDuplicateInCall}},
+			WantFound: true, WantOutcomes: []string{core.TopicOutcomeSet, core.TopicOutcomeSet, core.TopicOutcomeSet}},
 		{Name: "alias add refused: a key of another Topic of bot A", Op: TopicIsolationAliasAdd, Key: companion,
 			Aliases: []string{keyA}, WantRefusal: core.TopicAliasConflictError(0)},
 		{Name: "get by an alias in another casing", Op: TopicIsolationGetChain, Key: TopicAliasWombatUpper, K: k,
@@ -539,7 +534,7 @@ func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
 			WantRefusal: core.TopicCapStorageError(isoAliasStatus(aliasBytes).BytesUsed, topicAliasTinyStorage)},
 		{Name: "alias remove: the display key and a key only bot B's Topic holds", Op: TopicIsolationAliasRemove, Key: TopicAliasWombat,
 			Aliases: []string{companion, isoKeyBefore}, WantFound: true,
-			WantOutcomes: []string{core.TopicOutcomeRemoved, core.TopicOutcomeNotAKey}},
+			WantOutcomes: []string{core.TopicOutcomeNotSet, core.TopicOutcomeNotSet}},
 		{Name: "alias remove refused: every key of the Topic", Op: TopicIsolationAliasRemove, Key: TopicAliasWombatUpper,
 			Aliases:     []string{TopicAliasWombatUpper, TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara},
 			WantRefusal: core.ErrTopicAliasesLastKey},
@@ -554,9 +549,9 @@ func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
 				TopicListItem(TopicAliasWombat, []string{TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara}, 1),
 			}},
 		{Name: "alias add to a key only bot B holds", Op: TopicIsolationAliasAdd, Key: isoKeyBefore,
-			Aliases: []string{TopicAliasWombat}, WantOutcomes: []string{}},
+			Aliases: []string{TopicAliasWombat}, WantOutcomes: []string{core.TopicOutcomeNotSet}},
 		{Name: "alias remove from a key only bot B holds", Op: TopicIsolationAliasRemove, Key: isoKeyBefore,
-			Aliases: []string{isoKeyBefore}, WantOutcomes: []string{}},
+			Aliases: []string{isoKeyBefore}, WantOutcomes: []string{core.TopicOutcomeNotSet}},
 		{Name: "usage after the alias removes", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
 		{Name: "status owner block after the alias removes", Op: TopicIsolationStatusOwner,
 			WantTopicsStatus: isoAliasStatus(aliasBytes - int64(len(companion)))},
@@ -583,19 +578,18 @@ func TopicIsolationBotBAliasScript() []TopicIsolationStep {
 	out := append([]TopicIsolationStep{}, b[:last]...)
 	out = append(out,
 		TopicIsolationStep{Name: "aliases on the companion Topic", Op: TopicIsolationAliasAdd, Key: capKeys[1],
-			Aliases: []string{TopicAliasWombat, TopicAliasPlatypus}, WantFound: true, WantOutcomes: isoAdded(2)},
+			Aliases: []string{TopicAliasWombat, TopicAliasPlatypus}, WantFound: true, WantOutcomes: topicIsolationSet(2)},
 		TopicIsolationStep{Name: "an alias bot A adds, on the multi-value Topic", Op: TopicIsolationAliasAdd, Key: TopicKeyAccented,
-			Aliases: []string{TopicAliasCapybara}, WantFound: true, WantOutcomes: isoAdded(1)},
+			Aliases: []string{TopicAliasCapybara}, WantFound: true, WantOutcomes: topicIsolationSet(1)},
 	)
 	return append(out, b[last])
 }
 
 // TopicIsolationBotAMergeScript extends the existing alias script with a
-// collapse, same-Topic/missing outcomes and the deferred move's reads.
+// collapse, merged/not_found states and the deferred move's reads.
 func TopicIsolationBotAMergeScript() []TopicIsolationStep {
 	vals := isoACoreValues()
 	keys := []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara, TopicKeyAccented}
-	count := int64(len(vals) - 1)
 	status := *isoAliasStatus(int64(len(TopicAliasWombat) + len(TopicAliasPlatypus) + len(isoKeyAfter) + len(TopicAliasCapybara) - len(TopicAddCapKeys()[1])))
 	status.TopicsUsed--
 	status.ValuesUsed--
@@ -603,8 +597,8 @@ func TopicIsolationBotAMergeScript() []TopicIsolationStep {
 	status.BytesUsed -= int64(len(isoValue1))
 	return append(TopicIsolationBotACoreAliasScript(), []TopicIsolationStep{
 		{Name: "merge missing other-owner key", Op: TopicIsolationMerge, Key: keys[0], FromKey: isoKeyBefore, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingFromKey}},
-		{Name: "merge aliases of same Topic", Op: TopicIsolationMerge, Key: keys[0], FromKey: keys[1], WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeSameTopic}},
-		{Name: "merge with collapse and deferred placement", Op: TopicIsolationMerge, Key: keys[0], FromKey: TopicKeyAccented, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeMerged, ValuesMoved: count, ValuesCollapsed: 1, KeysMoved: 1}},
+		{Name: "merge aliases of same Topic", Op: TopicIsolationMerge, Key: keys[0], FromKey: keys[1], WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}},
+		{Name: "merge with collapse and deferred placement", Op: TopicIsolationMerge, Key: keys[0], FromKey: TopicKeyAccented, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}},
 		{Name: "merged usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: int64(len(vals))},
 		{Name: "merged list", Op: TopicIsolationListChain, K: 1, WantPages: 1, WantItems: []string{TopicListItem(keys[0], keys[1:], int64(len(vals)))}},
 		{Name: "merged owner status", Op: TopicIsolationStatusOwner, WantTopicsStatus: &status},
@@ -685,12 +679,11 @@ func TopicIsolationBoundedSteps(steps []TopicIsolationStep) []TopicIsolationStep
 			part.Name = fmt.Sprintf("%s bounded call %d", step.Name, i+1)
 			part.Items = batch
 			part.WantOutcomes = step.WantOutcomes[offset : offset+len(batch)]
-			if i > 0 {
-				part.WantCreated = false
-			}
 			offset += len(batch)
 			out = append(out, part)
 		}
 	}
 	return out
 }
+
+func topicIsolationSet(n int) []string { return TopicOutcomes(core.TopicOutcomeSet, n) }

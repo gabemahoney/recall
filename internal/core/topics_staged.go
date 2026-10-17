@@ -256,7 +256,6 @@ func topicAddStaged(ctx context.Context, s *store.Store, cfg topicConfig, owner 
 	if err != nil {
 		return TopicAddResult{}, ErrTopicDatabaseUnavailable
 	}
-	var res store.TopicAddResult
 	_, err = runTopicStaged(ctx, s, topicStagedSteps{
 		lease:   sa.Lease(),
 		release: sa.Release,
@@ -274,14 +273,14 @@ func topicAddStaged(ctx context.Context, s *store.Store, cfg topicConfig, owner 
 		stage: sa.Stage,
 		publish: func(ctx context.Context) error {
 			var err error
-			res, err = sa.Publish(ctx)
+			_, err = sa.Publish(ctx)
 			return err
 		},
 	})
 	if err != nil {
 		return TopicAddResult{}, err
 	}
-	return TopicAddResult{Created: res.Created, Outcomes: add.outcomes(res.Present)}, nil
+	return TopicAddResult{Outcomes: topicStateOutcomes(add.count, TopicOutcomeStored)}, nil
 }
 
 // topicRemoveStaged is the staged remove (see topics_remove.go, "One commit,
@@ -300,8 +299,7 @@ func topicRemoveStaged(ctx context.Context, s *store.Store, owner string, key to
 	if err != nil {
 		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
 	}
-	var res store.TopicRemoveResult
-	published, err := runTopicStaged(ctx, s, topicStagedSteps{
+	_, err = runTopicStaged(ctx, s, topicStagedSteps{
 		lease:   sr.Lease(),
 		release: sr.Release,
 		check:   func(ctx context.Context) (error, error) { return nil, sr.Check(ctx) },
@@ -309,17 +307,14 @@ func topicRemoveStaged(ctx context.Context, s *store.Store, owner string, key to
 		stage:   sr.Stage,
 		publish: func(ctx context.Context) error {
 			var err error
-			res, err = sr.Publish(ctx)
+			_, err = sr.Publish(ctx)
 			return err
 		},
 	})
 	if err != nil {
 		return TopicRemoveResult{}, err
 	}
-	if !published {
-		res = sr.Result()
-	}
-	return TopicRemoveResult{Found: res.Found, Deleted: res.Deleted, Outcomes: rem.removeOutcomes(res.Removed)}, nil
+	return TopicRemoveResult{Outcomes: topicStateOutcomes(rem.count, TopicOutcomeNotStored)}, nil
 }
 
 // topicAliasAddStaged is the staged alias add (see topics_alias.go,
@@ -364,7 +359,7 @@ func topicAliasAddStaged(ctx context.Context, s *store.Store, cfg topicConfig, o
 	}
 	res := sa.Result()
 	if !res.Found {
-		return TopicAliasAddResult{Outcomes: []string{}}, nil
+		return TopicAliasAddResult{Outcomes: topicStateOutcomes(items.count, TopicOutcomeNotSet)}, nil
 	}
-	return TopicAliasAddResult{Found: true, Outcomes: items.addOutcomes(res.Class)}, nil
+	return TopicAliasAddResult{Outcomes: topicStateOutcomes(items.count, TopicOutcomeSet)}, nil
 }

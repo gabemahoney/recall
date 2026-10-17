@@ -14,7 +14,7 @@ package mcp
 //     client's value with its own on POST.
 //   - IsTopicWriteTool names the Topic write tools only.
 //
-// The bridge's no-retry of a Topic write is cmd/recall's. This package cannot
+// The bridge's one reconnection retry is cmd/recall's. This package cannot
 // import testkit.
 
 import (
@@ -154,7 +154,7 @@ func startGatedHTTP(t *testing.T, keys ...string) *gatedServer {
 	}
 	deps.TopicDelete = func(ctx context.Context, req core.TopicDeleteRequest) (core.TopicDeleteResult, error) {
 		gs.gates[req.Key].run(ctx)
-		return core.TopicDeleteResult{}, nil
+		return core.TopicDeleteResult{State: core.TopicStateAbsent}, nil
 	}
 	deps.TopicAliasAdd = func(ctx context.Context, req core.TopicAliasAddRequest) (core.TopicAliasAddResult, error) {
 		gs.gates[req.Key].run(ctx)
@@ -386,7 +386,7 @@ func TestRequestEnd_NoTokenRunsUnchanged(t *testing.T) {
 	var ctxErr error
 	rec.topicAdd = func(ctx context.Context, _ core.TopicAddRequest) (core.TopicAddResult, error) {
 		ctxErr = ctx.Err()
-		return core.TopicAddResult{Created: true, Outcomes: []string{"added"}}, nil
+		return core.TopicAddResult{Outcomes: []string{core.TopicOutcomeStored}}, nil
 	}
 	res := callTool(t, session, topicAddToolName, map[string]any{"key": "k", "values": []string{"v"}})
 	if res.IsError {

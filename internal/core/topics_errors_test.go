@@ -937,8 +937,8 @@ func TestTopicsErrors_AddBoundUsesTheTopicsStoredKeys(t *testing.T) {
 				[][]byte{testkit.TopicAddValueOfSize(1, fit+1)},
 				core.TopicValueBoundError(0, int64(fit+1+len(short)+core.TopicEmbeddingOverhead)), capOptTO(caps))
 			res := e.okTO(t, "exactly the bound through the longer key", f, owner, long, [][]byte{testkit.TopicAddValueOfSize(2, fit)}, capOptTO(caps))
-			if res.Created || !slices.Equal(res.Outcomes, []string{core.TopicOutcomeAdded}) {
-				t.Errorf("result %+v, want the value added to the existing Topic", res)
+			if !slices.Equal(res.Outcomes, []string{core.TopicOutcomeStored}) {
+				t.Errorf("result %+v, want stored", res)
 			}
 		})
 	}
@@ -2123,10 +2123,10 @@ func TestTopicsErrors_RemoveAndDeleteCheckNoCap(t *testing.T) {
 			owner, key := distinctPosterTE(t), testkit.TopicKeyPlaceholder
 			e.rmSeedTO(t, owner, key, first, second)
 			res, err := f.remove(context.Background(), e.fx, e.d, e.rmRemoveReqTO(owner, key, first), tiny)
-			rmWantRemoveTO(t, "remove under every cap", res, err, true, false, core.TopicOutcomeRemoved)
+			rmWantRemoveTO(t, "remove under every cap", res, err, core.TopicOutcomeNotStored)
 			dres, err := f.del(context.Background(), e.fx, e.d, e.rmDeleteReqTO(owner, key), tiny)
-			if err != nil || dres != (core.TopicDeleteResult{Found: true, ValuesRemoved: 1}) {
-				t.Errorf("delete under every cap: (%+v, %v), want found with 1 value", dres, err)
+			if err != nil || dres != (core.TopicDeleteResult{State: core.TopicStateAbsent}) {
+				t.Errorf("delete under every cap: (%+v, %v), want state absent", dres, err)
 			}
 		})
 	}

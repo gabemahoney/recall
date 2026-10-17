@@ -47,7 +47,7 @@ func TestTopicsEmbedding_FirstRunRestartAndOneShotCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireCanonical(t, "one-shot add", result, core.TopicAddResult{Created: true, Outcomes: []string{core.TopicOutcomeAdded}})
+	requireCanonical(t, "one-shot add", result, core.TopicAddResult{Outcomes: []string{core.TopicOutcomeStored}})
 	if _, err := testkit.RunCLITopic(ctx, d.CLI, testkit.TopicRequest{Op: testkit.TopicOpUsage}, bot); err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 	ctx := topicStepCtx(t)
 	key := testkit.TopicSemanticKeyA
 	r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, testkit.TopicSemanticQuery), kvBot(d))
-	if r.Rejected() || r.Add == nil || !r.Add.Created {
+	if r.Rejected() || r.Add == nil {
 		t.Fatal("outage add failed")
 	}
 	if counts := testkit.TopicEmbeddingCounts(t, d.StateDir); counts.Pending != testkit.TopicEmbedSingle || counts.Failed != 0 {
@@ -435,7 +435,7 @@ func TestTopicsEmbedding_ServeWithoutResolvedEmbedder(t *testing.T) {
 	ctx := topicStepCtx(t)
 	key := testkit.TopicSemanticKeyA
 	r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, testkit.TopicSemanticQuery), kvBot(d))
-	if r.Rejected() || r.Add == nil || !r.Add.Created {
+	if r.Rejected() || r.Add == nil {
 		t.Fatal("add without an embedder failed")
 	}
 	for _, boot := range []string{"first run", "normal restart"} {
@@ -767,7 +767,7 @@ func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 			t.Fatalf("remove: %+v", result)
 		}
 		for _, outcome := range result.Remove.Outcomes {
-			if outcome != core.TopicOutcomeRemoved {
+			if outcome != core.TopicOutcomeNotStored {
 				t.Fatalf("remove outcome=%q", outcome)
 			}
 		}
@@ -798,7 +798,7 @@ func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 	added := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
 	for i, value := range added {
 		result := run(testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyB, value))
-		requireAddResult(t, "prime then hold embedding", result, bulkAddWant(i == 0, core.TopicOutcomeAdded, testkit.TopicEmbedSingle))
+		requireAddResult(t, "prime then hold embedding", result, bulkAddWant(testkit.TopicEmbedSingle))
 		if i == 0 {
 			testkit.WaitTopicEmbedded(t, d.StateDir)
 		}

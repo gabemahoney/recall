@@ -220,7 +220,7 @@ func TopicRawAddCases() []TopicRawAddCase {
 	pair := rawUEsc("d83d") + rawUEsc("de00")
 	return []TopicRawAddCase{
 		{Name: "valid escapes", Args: TopicRawArgsAdd(key, []string{`a\n\t\"\\\/b`, "x" + rawUEsc("00e9") + "y", pair}),
-			WantOutcomes: []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded, core.TopicOutcomeAdded}},
+			WantOutcomes: []string{core.TopicOutcomeStored, core.TopicOutcomeStored, core.TopicOutcomeStored}},
 		{Name: "invalid bytes in the key", Args: TopicRawArgsAdd("a\xff\xfeb", []string{TopicAddValueFirst}), WantText: keyInvalid},
 		{Name: "a lone high surrogate in the key", Args: TopicRawArgsAdd("x"+rawUEsc("d800")+"y", []string{TopicAddValueFirst}), WantText: keyInvalid},
 		{Name: "a lone low surrogate in the key", Args: TopicRawArgsAdd("x"+rawUEsc("dc00")+"y", []string{TopicAddValueFirst}), WantText: keyInvalid},
@@ -251,7 +251,7 @@ func TopicRawArgsDelete(keyBody string) json.RawMessage {
 
 // TopicRawRemoveCases is the raw-decoding table for remove: add's cases with
 // the same payloads and refusal texts. A payload that is valid text reaches a
-// Topic the owner does not have, so each position is not_present.
+// Topic the owner does not have, so each position is not_stored.
 func TopicRawRemoveCases() []TopicRawAddCase {
 	cases := TopicRawAddCases()
 	for i := range cases {
@@ -259,14 +259,14 @@ func TopicRawRemoveCases() []TopicRawAddCase {
 			continue
 		}
 		for j := range cases[i].WantOutcomes {
-			cases[i].WantOutcomes[j] = core.TopicOutcomeNotPresent
+			cases[i].WantOutcomes[j] = core.TopicOutcomeNotStored
 		}
 	}
 	return cases
 }
 
 // TopicRawDeleteCases is the raw-decoding table for delete: valid escapes in
-// the key (a Topic the owner does not have: found false, so no text) and the
+// the key (a missing Topic reports state absent) and the
 // invalid-UTF-8 keys of add's table, with the same refusal text.
 func TopicRawDeleteCases() []TopicRawAddCase {
 	pair := rawUEsc("d83d") + rawUEsc("de00")

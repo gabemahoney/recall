@@ -342,7 +342,7 @@ func TestTopicsDescribe_AddDescription(t *testing.T) {
 		keysQuoted = append(keysQuoted, describeQuoted(tag))
 		allowedQuotes = append(allowedQuotes, tag)
 	}
-	outcomes := []string{core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent, core.TopicOutcomeDuplicateInCall}
+	outcomes := []string{core.TopicOutcomeStored}
 	var outcomesQuoted []string
 	for _, o := range outcomes {
 		outcomesQuoted = append(outcomesQuoted, describeQuoted(o))
@@ -397,8 +397,8 @@ func TestTopicsDescribe_AddDescription(t *testing.T) {
 		{"outcome words in order, from the constants", func(s string) error {
 			return describeInOrder(s, outcomesQuoted...)
 		}},
-		{"output forms: --json is the object, else created and a table", func(s string) error {
-			return describeContainsExact(s, "--json", "created: yes", "created: no", "POSITION", "OUTCOME")
+		{"output forms: --json is the object, else a state table", func(s string) error {
+			return describeContainsExact(s, "--json", "POSITION", "OUTCOME")
 		}},
 		{"all or nothing", func(s string) error {
 			return describeContainsFold(s, "all or nothing", "changes no Topic data")

@@ -3147,6 +3147,18 @@ not shrink the database file: freed pages go to SQLite's freelist and later
 writes reuse them, so the file stays at its high-water mark; returning that
 space to the filesystem requires VACUUM.
 
+### Topic write results
+
+CLI and MCP Topic writes report their atomic completion state. Add confirms
+`stored` values; remove confirms `not_stored` values; delete confirms `absent`;
+alias add confirms `set` and alias remove confirms `not_set`; merge confirms
+`merged`. With unchanged relevant state, repeating a request gives the same
+result without extra values, keys, usage or embedding work. The stdio bridge
+reconnects and retries each of these six writes once after connection loss,
+keeping the arguments and caller declaration unchanged. The complete
+[current-key result and retry contract](../reference/surfaces.md#topic-write-results-and-retries)
+covers missing targets and concurrent writes.
+
 ### How Topic writes are bounded
 
 Topic writes never hold up message search, and the bounds need no setting:
@@ -3220,8 +3232,8 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
 Repeat the `delete` for each Topic the `list` shows, and run `list` again until
 it returns no rows. A `list` page holds 25 Topics unless `--k` says otherwise,
 so a bot with more Topics needs the delete-and-list cycle more than once. A
-`delete` that finds no Topic reports `found: no` and changes nothing, so a
-repeat is safe. The commands are in
+`delete` reports `state: absent`, including when the Topic is already missing.
+With unchanged relevant state, a repeat returns the same result. The commands are in
 [`recall topic delete`](../reference/surfaces.md#recall-topic-delete).
 
 ---
@@ -4803,6 +4815,7 @@ changes nothing. Each takes effect only with the setting its row names.
 | `RECALL_FAKE_INJECTION_RELEASE_FILE` | `RECALL_EMBEDDER=fake` | File path | Once a file exists at this path, both markers stop for good and marked inputs embed normally. |
 | `RECALL_EMBED_GATE_LOG` | `recall serve`, any embedder tier | File path | Serve appends one line to this file for each embed batch its embedder gate admitted, written when the batch's embed call returns, and one for each embedding stretch's start or end. A path that cannot be written gets no lines, and serve runs as normal. It changes nothing else. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_TX_LOG` | `recall serve` and every `recall` command that writes Topics | File path; empty counts as unset | Each process appends one compact JSON line to this file for every Topic write transaction it runs (a rolled-back one and a batch's early attempt included): the transaction's kind, its begin and end times, its rows per table class, its statements, and its write-lock hold. A line holds no key, alias, value, owner or cursor text. The file is created when missing (mode 0600), always appended to and never truncated, and each process reads the variable once, when it opens the store. A path that cannot be opened or written gets one line on that process's stderr naming the variable, and no record of that process after the failure; the Topic transaction itself is unaffected. The supervisor never passes it to serve. |
+| `RECALL_TOPIC_WRITE_CONTROL_DIR` | Selected test-owned `recall serve` or Topic-writing child | Directory path; empty counts as unset | Six-write commit-phase test control. An operation-specific arm file selects one attempt and a before/after commit phase; claimed/reached/release files coordinate bounded observation. A reached acknowledgement distinguishes an actual `visible_commit` from no-op `state_confirmation`. Before-commit holds keep a write lock: never enable this control for release timing or lock measurements. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` | `recall serve` and every `recall topic add`, `recall topic remove`, `recall topic alias-add` and `recall topic merge` run | File path; empty counts as unset | A staged Topic write that has finished its staging (an alias add has none) holds before it publishes, with its lease still renewed, until a file exists at this path, the call ends or the lease is lost, so a test can observe a written, unpublished stage. The write polls for the file every 50 ms and reads the variable at each call, in the process that runs the write. Unset, a staged write publishes at once. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_LEASE_TTL_MS` | `recall serve` and every `recall` command that opens the store; a read-only open ignores it | Positive whole number of milliseconds in base 10; empty, malformed, zero, negative or too large counts as unset, with nothing printed | Replaces the 30-second Topic owner lease period, and with it the renewal and sweep intervals derived from that period, so a test that launches processes can expire a lease in milliseconds. Unset, the period is 30 seconds. Each process reads the variable once, when it opens the store, so every process that should agree on the period needs the same value. The supervisor never passes it to serve. |
 | `RECALL_TOPIC_CLEANUP_PAUSE` | `recall serve` | File path; empty counts as unset | Holds Topic clean-up while the file does not exist: while this variable names a file that is missing, serve's background clean-up of removed values, deleted Topics, merges and abandoned stages, including vector chunk deletions and compaction batches, runs no batch, and once a file exists at the path the batches run, so a test can observe the rows before they are reclaimed. Serve polls the file about every 50 ms and reads the variable at each pass. The expired-lease sweep ignores it and keeps running. Unset, nothing pauses and clean-up runs as normal. The supervisor never passes it to serve. |
@@ -4817,7 +4830,10 @@ its line format included, are in the comments of
 in the comments of `internal/store/topic_lease.go`, and those for
 `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH` are in the comments of
 `internal/core/topics_staged.go`, and those for `RECALL_TOPIC_CLEANUP_PAUSE`
-are in the comments of `internal/worker/topic_cleanup.go`.
+are in the comments of `internal/worker/topic_cleanup.go`. The commit-phase
+control's file protocol and boundary rules are in the package comment of
+`internal/topicwritecontrol/control.go`; tests use the owned helpers in
+`testkit/topic_retry_fixture.go`.
 
 ---
 
