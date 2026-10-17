@@ -1,84 +1,18 @@
 package core_test
 
-// Scope: the staged Topic add in core (Epic 6b, SR-7.1, SR-7.2, SR-7.5,
-// SR-8.2, SR-8.3 and SR-17.3; internal/core/topics_staged.go).
+// Scope: permitted Topic staged mutations through read-bound fallback. Add,
+// remove and alias add retain the same outcomes and publication semantics as
+// inline writes while respecting the public supplied-item limit. Store tests
+// retain the lower-level count thresholds independently.
 //
-// Semantic and hybrid readers also poll a paused add: existing vectors stay
-// visible and pending counts and hybrid matches change only at publish.
-//
-// Covered:
-//   - the threshold is invisible: an add of 500 distinct values (one
-//     transaction), one of 501 (staged), and one whose by-bytes reads would
-//     pass the read bound (the visible commit's fallback to staging) give the
-//     same outcomes, stored positions, usage and refusals, in the same error
-//     order (tier 7 before tier 9, Topic cap before value cap), on both the
-//     open-store and state-directory forms;
-//   - a refusal under the lease leaves no stage staging and no lease held;
-//   - a paused stage (the pause seam) is invisible to every read, which never
-//     wait, until the publish, which makes it all visible at once; the owner's
-//     other write waits and then runs against the published state; another
-//     owner never waits;
-//   - the holder renews its lease through a hold longer than the lease
-//     period, and through a long checks step (the checks-step hook, SR-8.3),
-//     after which the add succeeds with its values visible;
-//   - a holder that loses its lease (expired, cleared, abandoned by the
-//     owner's next write after it expired or was recorded more than two
-//     periods ahead) or whose stage is abandoned fails with exactly the
-//     tier-2 error, with nothing it staged visible and its created key free;
-//   - a call cancelled before the publish, held at the pause gate or in the
-//     checks step, abandons its stage and releases its lease at once;
-//   - Epic 12: status joins the readers of a held stage: the Topic block's
-//     owner figures and admin's totals, polled through a held stage, show
-//     none of it until the publish, then all of it in one step, and show
-//     none of an abandoned stage's values. Epics 8 and 11 (removed, deleted
-//     and collapsed values) are not on this branch, so status joins no
-//     liveness row of theirs here; the store's liveness rule is exercised
-//     by status in internal/store/topics_test.go.
-//
-//   - Epic 8: remove and delete are writes of the owner: a held lease makes
-//     them wait (and run against the published state), another owner's never
-//     wait, and an expired lease is abandoned in their own transaction.
-//
-//   - Epic 8 (the staged remove, topics_staged.go topicRemoveStaged): a remove of
-//     999, 1,000 and 1,001 distinct values, of every value (which deletes the
-//     Topic) and one whose by-bytes reads pass the read bound gives the same
-//     results, outcomes and usage on both forms, staging only above the
-//     threshold; the refusals come first, in the same order, with nothing
-//     staged; a held stage is invisible to every read, which never wait,
-//     until the publish makes it all visible at once, while the owner's other
-//     write waits and another owner's never does; a lost lease or abandoned
-//     stage, and a call cancelled at the pause gate or in the checks step,
-//     fail with exactly the tier-2 error, nothing taking effect and the
-//     lease released at once; every transaction is within the row budget and
-//     the batch spacing.
-//
-//   - Epic 4 (the staged alias add, topics_staged.go topicAliasAddStaged, which
-//     stages nothing): an alias add of 1,000 and 1,001 distinct keys, of
-//     1,000 whose reads would pass the read bound, and of more items than 1,000
-//     over 1,000 distinct keys gives the same results, outcomes, key order, key
-//     version and document, and usage on both forms, staging only above the
-//     threshold, with the refusals the same and in the same order on every
-//     route; a not-found staged call releases its lease; a held one is
-//     invisible to get, list and search, which never wait, until the publish
-//     makes every key visible at once, while the owner's other write waits and
-//     another owner's never does; a lost lease or abandoned stage, and a call
-//     cancelled at the pause gate or in the checks step, fail with exactly the
-//     tier-2 error, nothing taking effect; the holder renews its lease through
-//     a long hold; the 2,668-key set is reached through a staged call and one
-//     key past it is refused with the bound's error. The staged add and remove
-//     tests above run through the flow the alias add now shares
-//     (runTopicStaged), and so keep their behaviour pinned.
-//
-// Not here: the store's staging, publish and lease primitives and their
-// transaction records (internal/store/topics_test.go, topic_lease_test.go);
-// the single-transaction add's own semantics (topics_ops_test.go); the
-// staged step of the isolation script (topics_isolation_test.go); the
-// subprocess forms (the acceptance tests).
-//
-// The pause seam is a process environment variable and the lease clock is the
-// fixture handle's (testkit.TopicOffsetClock), so these tests do not run in
-// parallel. Every wait polls under a deadline; none sleeps a fixed time.
-// Helpers use the TS suffix; the fixture and forms are topics_ops_test.go's.
+// Covered: complete before/after get, list, owners, usage and status views;
+// cursor continuation; semantic/hybrid visibility; same-owner serialization
+// and other-owner progress; cancellation at publish and in checks; lease
+// renewal, expiry, loss, abandonment and successful subsequent writes; alias
+// key/version/document publication; and large staged/deferred merges.
+// Real process death, disconnection, recovery and resident sweep are exercised
+// in test/acceptance/topics_bulk_test.go. All recorded transaction limits and
+// spacing remain strict; untagged lock durations are observational.
 
 import (
 	"context"
@@ -247,22 +181,16 @@ type stRouteTS struct {
 	seedSplit bool
 	// staged is whether the call is staged.
 	staged bool
-	// repeated gives the call testkit.TopicStoreRepeatedItems: more items
-	// than the inline limit, exactly that many distinct values, none of them
-	// the Topic's.
-	repeated bool
 }
 
 var stRoutesTS = []stRouteTS{
-	{"inline limit", testkit.TopicStoreAtThreshold, false, false, false},
-	{"over the inline limit", testkit.TopicStoreOverThreshold, false, true, false},
-	{"read-bound fallback", testkit.TopicStoreAtThreshold, true, true, false},
-	{"items over the limit, distinct values within it", testkit.TopicStoreAtThreshold, false, false, true},
+	{"bounded inline", core.TopicPerCallItemLimit - 3, false, false},
+	{"read-bound fallback", core.TopicPerCallItemLimit - 3, true, true},
 }
 
-// TestTopicsStaging_ThresholdIsInvisible: whichever way a call reaches the
-// store (500 distinct values in one transaction; 501, staged; 500 whose reads
-// pass the read bound, falling back to staging) it gets the same outcomes
+// TestTopicsStaging_ThresholdIsInvisible: whichever way a permitted call
+// reaches the store (inline or falling back to staging for its reads), it
+// gets the same outcomes
 // from the one oracle, stores the new values at the positions after the
 // Topic's in first-occurrence order, moves usage by the new values, and is
 // refused with the same error in the same order: the value-size cap (tier 7)
@@ -279,20 +207,14 @@ func TestTopicsStaging_ThresholdIsInvisible(t *testing.T) {
 		for _, r := range stRoutesTS {
 			t.Run(f.name+"/"+r.name, func(t *testing.T) {
 				owner := distinctPosterTE(t)
+				fresh := testkit.TopicStoreBulkValues(r.distinct - len(have))
+				items := slices.Concat([][]byte{have[0], fresh[0], fresh[0], fresh[1], have[1]}, fresh[2:])
 				if r.seedSplit {
-					testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, key, have)
+					testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, key, have, fresh[0], fresh[1])
 				} else {
 					e.okTO(t, "create the Topic", f, owner, key.Written, have)
 				}
 				before := e.usageTO(t, owner)
-				var fresh, items [][]byte
-				if r.repeated {
-					items = testkit.TopicStoreRepeatedItems()
-					fresh = items[:r.distinct]
-				} else {
-					fresh = testkit.TopicStoreBulkValues(r.distinct - len(have))
-					items = slices.Concat([][]byte{have[0], fresh[0], fresh[0], fresh[1], have[1]}, fresh[2:])
-				}
 				publishedBefore := stagesTS(t, e, store.TopicStagePublished)
 
 				// The refusals, in order, change nothing.
@@ -355,175 +277,24 @@ func stPausedTS(t *testing.T, e *addEnvTO, ctx context.Context) (owner, key stri
 	return stPausedOwnerTS(t, e, ctx, distinctPosterTE(t))
 }
 
-// stPausedOwnerTS starts a staged add (more distinct values than the inline
-// limit) by admin for owner's created Topic, held at the pause gate with its
+// stPausedOwnerTS starts a permitted read-bound staged add by admin for
+// owner's existing Topic, held at the pause gate with its
 // stage fully written. It returns the owner, the key, the values and the held
-// call; release lets it publish.
-func stPausedOwnerTS(t *testing.T, e *addEnvTO, ctx context.Context, owner string) (_, key string, vals [][]byte, call *stCallTS, release func()) {
+// call; release lets it publish. Optional seed values are added through core
+// before the stage starts, alongside the read-bound collision padding.
+func stPausedOwnerTS(t *testing.T, e *addEnvTO, ctx context.Context, owner string, seed ...[]byte) (_, key string, vals [][]byte, call *stCallTS, release func()) {
 	t.Helper()
-	pause := testkit.SetTopicPause(t)
 	key = testkit.TopicStoreKeys[0].Written
-	vals = testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
+	vals = testkit.TopicStoreBulkValues(2)
+	testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0], nil, vals...)
+	if len(seed) != 0 {
+		e.okTO(t, "seed existing Topic", addFormsTO[0], owner, key, seed)
+	}
+	pause := testkit.SetTopicPause(t)
+	before := e.valueRowsTS(t, owner)
 	call = e.startTS(ctx, owner, key, vals)
-	e.waitHeldTS(t, owner, int64(len(vals)))
+	e.waitHeldTS(t, owner, before+int64(len(vals)))
 	return owner, key, vals, call, func() { testkit.ReleaseTopicPause(t, pause) }
-}
-
-// TestTopicsStaging_PausedStageIsInvisibleUntilPublishAllAtOnce: while a
-// staged add is held before its publish with every value written, usage,
-// served by reads that never wait, shows nothing of it; the lease is held and
-// the stage is staging. After the pause is released, polled reads see either
-// nothing or all of it, never a part, and the end state is every value live.
-func TestTopicsStaging_PausedStageIsInvisibleUntilPublishAllAtOnce(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	ctx := context.Background()
-	owner, _, vals, call, release := stPausedTS(t, e, ctx)
-
-	readCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
-	defer cancel()
-	u, err := e.fx.h.Store.TopicUsage(readCtx, owner)
-	if err != nil || u != (store.TopicUsage{}) {
-		t.Fatalf("usage while held = (%+v, %v), want zero from a read that did not wait", u, err)
-	}
-	if call.finished() {
-		t.Fatalf("the call returned while held at its gate")
-	}
-	if !testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
-		t.Errorf("the holder's lease is not held")
-	}
-
-	var mu sync.Mutex
-	var seen []int64
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			if u, err := e.fx.h.Store.TopicUsage(ctx, owner); err == nil {
-				mu.Lock()
-				seen = append(seen, u.ValuesUsed)
-				mu.Unlock()
-			}
-			select {
-			case <-stop:
-				return
-			default:
-			}
-		}
-	}()
-	release()
-	call.wait(t, "publish")
-	close(stop)
-	wg.Wait()
-
-	if call.err != nil || !call.res.Created || len(call.res.Outcomes) != len(vals) {
-		t.Fatalf("staged add = (%+v, %v), want it created with %d outcomes", call.res, call.err, len(vals))
-	}
-	for _, n := range seen {
-		if n != 0 && n != int64(len(vals)) {
-			t.Fatalf("a read saw %d of %d values, want none or all", n, len(vals))
-		}
-	}
-	if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(vals)) {
-		t.Errorf("values after the publish = %d, want %d", got, len(vals))
-	}
-	if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
-		t.Errorf("a stage or lease remains after the publish")
-	}
-}
-
-// TestTopicsStaging_OwnersOtherWriteWaitsOthersNever: while a stage is held,
-// another write by the same owner does not return (it polls: the store's
-// transaction record shows its attempt rolled back on the held lease), and
-// once the stage publishes it runs against the published state, a value the
-// stage stored being already present; another owner's write is not delayed.
-// The owner is a bot and is waited on both as admin and as itself (the owner
-// caller).
-func TestTopicsStaging_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	ctx := context.Background()
-	owner, key, vals, call, release := stPausedOwnerTS(t, e, ctx, testkit.TopicUsageBotOne.Owner)
-	extra := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+2)[0]
-	extraOwn := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+4)[0]
-
-	other := distinctPosterTE(t)
-	freeCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
-	res, err := core.TopicAdd(freeCtx, e.fx.h.Store, e.adminReqTO(other, key, extra), core.WithTopicDeployment(e.d))
-	cancel()
-	if err != nil || !res.Created {
-		t.Fatalf("another owner's add while held = (%+v, %v), want it created without waiting", res, err)
-	}
-
-	waiter := e.startTS(ctx, owner, key, [][]byte{vals[0], extra})
-	ownWaiter := &stCallTS{done: make(chan struct{})}
-	ownReq := testkit.CoreTopicAddRequest(core.DeclareCaller(owner), key, vals[1], extraOwn)
-	go func() {
-		defer close(ownWaiter.done)
-		ownWaiter.res, ownWaiter.err = core.TopicAdd(ctx, e.fx.h.Store, ownReq, core.WithTopicDeployment(e.d))
-	}()
-	testkit.WaitTopicCondition(t, "the owner's second write polling the held lease", func() (bool, string) {
-		n := 0
-		for _, r := range e.rec.Records() {
-			if r.Kind == store.TopicTxVisibleCommit && !r.Committed {
-				n++
-			}
-		}
-		return n >= 2, fmt.Sprintf("%d rolled-back attempts recorded", n)
-	})
-	if waiter.finished() || ownWaiter.finished() {
-		t.Fatalf("the owner's second write returned while its stage was held: (%+v, %v), (%+v, %v)", waiter.res, waiter.err, ownWaiter.res, ownWaiter.err)
-	}
-
-	release()
-	call.wait(t, "the staged add")
-	waiter.wait(t, "the waiting write")
-	ownWaiter.wait(t, "the owner caller's waiting write")
-	if call.err != nil || waiter.err != nil || ownWaiter.err != nil {
-		t.Fatalf("errors: staged %v, waiting %v, waiting as the owner %v", call.err, waiter.err, ownWaiter.err)
-	}
-	if ownWaiter.res.Created || !slices.Equal(ownWaiter.res.Outcomes, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded}) {
-		t.Errorf("the owner caller's waiting write = %+v, want an existing Topic, its first value present", ownWaiter.res)
-	}
-	want := []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded}
-	if waiter.res.Created || !slices.Equal(waiter.res.Outcomes, want) {
-		t.Errorf("waiting write = %+v, want an existing Topic and %v: it ran against the published state", waiter.res, want)
-	}
-	if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(vals))+2 {
-		t.Errorf("values = %d, want %d", got, len(vals)+2)
-	}
-}
-
-// TestTopicsStaging_HolderRenewsThroughAHoldLongerThanThePeriod: with a short
-// lease period, a staged add held before its publish past the time its lease
-// would have expired still holds an unexpired lease (renewed), and publishes
-// when released. The stage's first expiry is no later than one period after
-// the call was first seen held, so the lease is read as unexpired once the
-// wall clock is past that bound.
-func TestTopicsStaging_HolderRenewsThroughAHoldLongerThanThePeriod(t *testing.T) {
-	const period = testkit.TopicStoreShortLeasePeriod
-	e, _ := stEnvTS(t, period)
-	ctx := context.Background()
-	owner, _, vals, call, release := stPausedTS(t, e, ctx)
-
-	firstExpiryBound := time.Now().Add(period)
-	testkit.WaitTopicCondition(t, "the wall clock past the lease's first expiry", func() (bool, string) {
-		return time.Now().After(firstExpiryBound), "not yet"
-	})
-	if call.finished() {
-		t.Fatalf("the call returned while held: (%+v, %v)", call.res, call.err)
-	}
-	if !testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), period) {
-		t.Errorf("the lease expired during the hold, past its first expiry")
-	}
-	release()
-	call.wait(t, "publish")
-	if call.err != nil || !call.res.Created {
-		t.Fatalf("add after a long hold = (%+v, %v), want it created", call.res, call.err)
-	}
-	if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(vals)) {
-		t.Errorf("values = %d, want %d", got, len(vals))
-	}
 }
 
 // stCheckHookTS installs a checks-step hook that reports the call has reached
@@ -552,89 +323,6 @@ func waitEnteredTS(t *testing.T, entered <-chan struct{}) {
 	case <-entered:
 	case <-time.After(testkit.TopicPauseWaitDeadline):
 		t.Fatalf("the call did not reach the checks step within %s", testkit.TopicPauseWaitDeadline)
-	}
-}
-
-// TestTopicsStaging_HolderRenewsThroughALongChecksStep (SR-8.3): with a short
-// lease period, a staged add held in its checks step past the lease's first
-// expiry still holds an unexpired lease (renewed) with its stage staging and
-// nothing of it visible, and once the step proceeds the add succeeds with
-// every value visible.
-func TestTopicsStaging_HolderRenewsThroughALongChecksStep(t *testing.T) {
-	const period = testkit.TopicStoreShortLeasePeriod
-	e, _ := stEnvTS(t, period)
-	entered, release := stCheckHookTS(t)
-	owner, key := distinctPosterTE(t), testkit.TopicStoreKeys[0].Written
-	vals := testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
-	call := e.startTS(context.Background(), owner, key, vals)
-	waitEnteredTS(t, entered)
-
-	// The lease was taken before the call reached the step, so it expires no
-	// later than one period from now unless renewed.
-	firstExpiryBound := time.Now().Add(period)
-	testkit.WaitTopicCondition(t, "the wall clock past the lease's first expiry", func() (bool, string) {
-		return time.Now().After(firstExpiryBound), "not yet"
-	})
-	if call.finished() {
-		t.Fatalf("the call returned while held in its checks step: (%+v, %v)", call.res, call.err)
-	}
-	if !testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), period) {
-		t.Errorf("the lease expired during the checks step")
-	}
-	if !testkit.TopicStagedWrite(t, e.fx.h.StateDir) {
-		t.Errorf("the stage is not staging during the checks step")
-	}
-	if u := e.usageTO(t, owner); u != (store.TopicUsage{}) {
-		t.Errorf("usage during the checks step = %+v, want zero", u)
-	}
-
-	release()
-	call.wait(t, "the add")
-	if call.err != nil || !call.res.Created || len(call.res.Outcomes) != len(vals) {
-		t.Fatalf("add after a long checks step = (%+v, %v), want it created with %d outcomes", call.res, call.err, len(vals))
-	}
-	if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(vals)) {
-		t.Errorf("values = %d, want %d", got, len(vals))
-	}
-	if stored := e.storedTS(t, owner); len(stored) != len(vals) {
-		t.Errorf("visible stored values = %d, want %d", len(stored), len(vals))
-	}
-	if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), period) {
-		t.Errorf("a stage or lease remains after the publish")
-	}
-}
-
-// TestTopicsStaging_CancelledInTheChecksStepAbandonsItsStage: a call
-// cancelled while held in its checks step returns exactly the tier-2 error,
-// abandons its stage, releases its lease (the period is the default, so it
-// was released, not expired) and shows nothing of it.
-func TestTopicsStaging_CancelledInTheChecksStepAbandonsItsStage(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	entered, _ := stCheckHookTS(t)
-	callCtx, cancelCall := context.WithCancel(context.Background())
-	defer cancelCall()
-	owner, key := distinctPosterTE(t), testkit.TopicStoreKeys[0].Written
-	vals := testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
-	call := e.startTS(callCtx, owner, key, vals)
-	waitEnteredTS(t, entered)
-
-	cancelCall()
-	call.wait(t, "the cancelled call")
-	assertAddErrorTO(t, "the call cancelled in its checks step", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
-	if testkit.TopicStagedWrite(t, e.fx.h.StateDir) {
-		t.Errorf("the cancelled call left a stage staging")
-	}
-	if testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
-		t.Errorf("the cancelled call left its lease held")
-	}
-	if got := stagesTS(t, e, store.TopicStageAbandoned); got != 1 {
-		t.Errorf("abandoned stages = %d, want 1", got)
-	}
-	if u := e.usageTO(t, owner); u != (store.TopicUsage{}) {
-		t.Errorf("usage after the cancelled call = %+v, want zero", u)
-	}
-	if stored := e.storedTS(t, owner); len(stored) != 0 {
-		t.Errorf("visible stored values = %d, want none", len(stored))
 	}
 }
 
@@ -667,94 +355,6 @@ var stLossesTS = []stLossTS{
 			t.Fatalf("abandon the stage: %v", err)
 		}
 	}, false},
-}
-
-// TestTopicsStaging_HolderThatLosesItsStageFailsDatabaseUnavailable: a
-// holder whose lease expired, was cleared, or was abandoned (by the owner's
-// next write, once expired or recorded more than two periods ahead, which
-// frees its created key at once; or the stage itself) fails with exactly the
-// tier-2 error, nothing it staged is visible, and the owner's next add
-// creates the key afresh with every value new and does not wait.
-func TestTopicsStaging_HolderThatLosesItsStageFailsDatabaseUnavailable(t *testing.T) {
-	for _, loss := range stLossesTS {
-		t.Run(loss.name, func(t *testing.T) {
-			e, clock := stEnvTS(t, 0)
-			ctx := context.Background()
-			owner, key, vals, call, release := stPausedTS(t, e, ctx)
-			loss.cause(t, e, clock, owner)
-
-			var between core.TopicAddResult
-			if loss.nextWrite {
-				extra := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+3)[0]
-				nextCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
-				var err error
-				between, err = core.TopicAdd(nextCtx, e.fx.h.Store, e.adminReqTO(owner, key, extra), core.WithTopicDeployment(e.d))
-				cancel()
-				if err != nil || !between.Created {
-					t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and create the freed key", between, err)
-				}
-			}
-			release()
-			call.wait(t, "the holder")
-			assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
-
-			if testkit.TopicStagedWrite(t, e.fx.h.StateDir) {
-				t.Errorf("a stage is still staging")
-			}
-			stored := e.storedTS(t, owner)
-			wantStored := 0
-			if loss.nextWrite {
-				wantStored = 1
-			}
-			if len(stored) != wantStored {
-				t.Errorf("visible stored values = %d, want %d: nothing the holder staged", len(stored), wantStored)
-			}
-			if got := e.usageTO(t, owner).ValuesUsed; got != int64(wantStored) {
-				t.Errorf("usage values = %d, want %d", got, wantStored)
-			}
-			if loss.nextWrite {
-				return
-			}
-			next := e.okTO(t, "the next add", addFormsTO[0], owner, key, vals[:2])
-			if !next.Created || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeAdded, core.TopicOutcomeAdded}) {
-				t.Errorf("next add = %+v, want the key created afresh with both values new", next)
-			}
-		})
-	}
-}
-
-// TestTopicsStaging_CancelledCallAbandonsItsStageAtOnce: a call cancelled
-// while held before its publish returns exactly the tier-2 error, leaves no
-// stage staging and no lease held (the lease period is the default, so it was
-// released, not expired), shows nothing it staged, and the owner's next add
-// runs at once and creates the freed key.
-func TestTopicsStaging_CancelledCallAbandonsItsStageAtOnce(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	callCtx, cancelCall := context.WithCancel(context.Background())
-	defer cancelCall()
-	owner, key, vals, call, _ := stPausedTS(t, e, callCtx)
-
-	cancelCall()
-	call.wait(t, "the cancelled call")
-	assertAddErrorTO(t, "the cancelled call", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
-	if testkit.TopicStagedWrite(t, e.fx.h.StateDir) {
-		t.Errorf("the cancelled call left a stage staging")
-	}
-	if testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
-		t.Errorf("the cancelled call left its lease held")
-	}
-	if got := stagesTS(t, e, store.TopicStageAbandoned); got != 1 {
-		t.Errorf("abandoned stages = %d, want 1", got)
-	}
-	if u := e.usageTO(t, owner); u != (store.TopicUsage{}) {
-		t.Errorf("usage after the cancelled call = %+v, want zero", u)
-	}
-	nextCtx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
-	defer cancel()
-	next, err := core.TopicAdd(nextCtx, e.fx.h.Store, e.adminReqTO(owner, key, vals[0]), core.WithTopicDeployment(e.d))
-	if err != nil || !next.Created || !slices.Equal(next.Outcomes, []string{core.TopicOutcomeAdded}) {
-		t.Errorf("next add = (%+v, %v), want the freed key created with the value new", next, err)
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -913,19 +513,6 @@ func checkViewTS(t *testing.T, what string, v stViewTS, key string, want []strin
 	}
 }
 
-// stPausedExistingTS is stPausedOwnerTS for an owner whose Topic key already
-// holds seed (stored through core): the held add stages more values to it.
-func stPausedExistingTS(t *testing.T, e *addEnvTO, owner string, seed [][]byte) (key string, vals [][]byte, call *stCallTS, release func()) {
-	t.Helper()
-	key = testkit.TopicStoreKeys[0].Written
-	testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, []testkit.TopicCoreSeed{{Key: key, Values: seed}})
-	pause := testkit.SetTopicPause(t)
-	vals = testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
-	call = e.startTS(context.Background(), owner, key, vals)
-	e.waitHeldTS(t, owner, int64(len(seed)+len(vals)))
-	return key, vals, call, func() { testkit.ReleaseTopicPause(t, pause) }
-}
-
 // stSeedTS is n small seed values from index from up.
 func stSeedTS(from, n int) [][]byte {
 	var out [][]byte
@@ -935,239 +522,8 @@ func stSeedTS(from, n int) [][]byte {
 	return out
 }
 
-// TestTopicsStaging_ReadsDoNotSeeAHeldNewTopicAndSeeItWholeAfterPublish:
-// while a staged add that creates its Topic is held with every value
-// written, get finds nothing, list and the usage in it hold nothing, and
-// owners does not list the owner (its first Topic), each read returning
-// within its deadline. Reads polled across the publish see either nothing or
-// all of the Topic, and after it every value is in call order.
-func TestTopicsStaging_ReadsDoNotSeeAHeldNewTopicAndSeeItWholeAfterPublish(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	owner, key, vals, call, release := stPausedTS(t, e, context.Background())
-	checkViewTS(t, "held", e.viewTS(t, owner, key), key, nil)
-	if call.finished() {
-		t.Fatalf("the call returned while held at its gate")
-	}
-
-	var mu sync.Mutex
-	var seen []stViewTS
-	var errs []error
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			v, err := e.viewErrTS(owner, key)
-			mu.Lock()
-			seen, errs = append(seen, v), append(errs, err)
-			mu.Unlock()
-			select {
-			case <-stop:
-				return
-			default:
-			}
-		}
-	}()
-	release()
-	call.wait(t, "publish")
-	close(stop)
-	wg.Wait()
-
-	if call.err != nil || !call.res.Created {
-		t.Fatalf("staged add = (%+v, %v), want it created", call.res, call.err)
-	}
-	n := len(vals)
-	for i, v := range seen {
-		if errs[i] != nil {
-			t.Fatalf("a read beside the publish failed: %v", errs[i])
-		}
-		if c := len(v.values); c != 0 && c != n {
-			t.Fatalf("get saw %d of %d values, want none or all", c, n)
-		}
-		if len(v.rows) > 1 || (len(v.rows) == 1 && v.rows[0].Values != int64(n)) {
-			t.Fatalf("list saw %+v, want no Topic or one of %d values", v.rows, n)
-		}
-		if v.owner != nil && (v.owner.Topics != 1 || v.owner.ValuesUsed != int64(n)) {
-			t.Fatalf("owners saw %+v, want no row or one Topic of %d values", v.owner, n)
-		}
-	}
-	checkViewTS(t, "after the publish", e.viewTS(t, owner, key), key, stringsTS(vals))
-}
-
-// TestTopicsStaging_ReadsOfAnExistingTopicSeeOnlyPublishedValuesWhileHeld:
-// a staged add to a Topic that already holds values leaves get at the
-// published values and list's count, usage and owners' row unchanged while
-// held; after the publish get has the old values then the new in call order
-// and the counts cover them all.
-func TestTopicsStaging_ReadsOfAnExistingTopicSeeOnlyPublishedValuesWhileHeld(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	owner := distinctPosterTE(t)
-	seed := stSeedTS(0, 2)
-	key, vals, call, release := stPausedExistingTS(t, e, owner, seed)
-	checkViewTS(t, "held", e.viewTS(t, owner, key), key, stringsTS(seed))
-	release()
-	call.wait(t, "publish")
-	if call.err != nil || call.res.Created {
-		t.Fatalf("staged add = (%+v, %v), want it into the existing Topic", call.res, call.err)
-	}
-	checkViewTS(t, "after the publish", e.viewTS(t, owner, key), key, append(stringsTS(seed), stringsTS(vals)...))
-}
-
 // stWalkListTS reads list pages from first (k=1) to the last, calling
 // between after each page that has more, and returns the Topics read in order.
-func stWalkListTS(t *testing.T, e *addEnvTO, owner string, between func(page int)) []string {
-	t.Helper()
-	var keys []string
-	pg := core.TopicPageParams{K: 1, KSupplied: true}
-	for page := 1; page <= 2*len(testkit.TopicReadOrderKeys)+2; page++ {
-		res, err := e.listPageTS(owner, pg)
-		if err != nil {
-			t.Fatalf("list page %d: %v", page, err)
-		}
-		for _, r := range res.Results {
-			keys = append(keys, r.DisplayKey)
-		}
-		if !res.HasMore {
-			return keys
-		}
-		if between != nil {
-			between(page)
-		}
-		pg = core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true}
-	}
-	t.Fatalf("the list chain does not end")
-	return nil
-}
-
-// TestTopicsStaging_ListChainAcrossAPublish: a list chain begun while a
-// staged add to a new Topic is held reads every Topic that existed exactly
-// once, in read order, across the publish. The staged Topic reads once when
-// its place in the order is after the cursor the publish found, and not at
-// all when it is before: its page was read before it was published.
-func TestTopicsStaging_ListChainAcrossAPublish(t *testing.T) {
-	staged := testkit.TopicStoreKeys[0].Written
-	for _, tc := range []struct {
-		name string
-		// publishAfter is the page after which the stage publishes.
-		publishAfter int
-		want         []string
-	}{
-		{"staged Topic after the cursor", 1, []string{
-			testkit.TopicReadOrderKeys[0].Written, testkit.TopicReadOrderKeys[1].Written, staged,
-			testkit.TopicReadOrderKeys[2].Written, testkit.TopicReadOrderKeys[3].Written}},
-		{"staged Topic before the cursor", 3, []string{
-			testkit.TopicReadOrderKeys[0].Written, testkit.TopicReadOrderKeys[1].Written,
-			testkit.TopicReadOrderKeys[2].Written, testkit.TopicReadOrderKeys[3].Written}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e, _ := stEnvTS(t, 0)
-			owner := distinctPosterTE(t)
-			var seeds []testkit.TopicCoreSeed
-			for i, k := range testkit.TopicReadOrderKeyWritten() {
-				seeds = append(seeds, testkit.TopicCoreSeed{Key: k, Values: stSeedTS(i, 1)})
-			}
-			testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, seeds)
-			pause := testkit.SetTopicPause(t)
-			vals := testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)
-			call := e.startTS(context.Background(), owner, staged, vals)
-			e.waitHeldTS(t, owner, int64(len(seeds)+len(vals)))
-
-			got := stWalkListTS(t, e, owner, func(page int) {
-				if page == tc.publishAfter {
-					testkit.ReleaseTopicPause(t, pause)
-					call.wait(t, "publish")
-				}
-			})
-			if call.err != nil || !call.res.Created {
-				t.Fatalf("staged add = (%+v, %v), want it created", call.res, call.err)
-			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("chain read %q, want %q", got, tc.want)
-			}
-			if rows := e.viewTS(t, owner, staged).rows; len(rows) != len(seeds)+1 {
-				t.Errorf("a fresh list after the publish holds %d Topics, want %d", len(rows), len(seeds)+1)
-			}
-		})
-	}
-}
-
-// TestTopicsStaging_GetChainAcrossAPublish: a get chain begun on a Topic
-// while a staged add to it is held reads the values it held exactly once and
-// in order, then the staged values in call order, as the publish put them
-// after the cursor.
-func TestTopicsStaging_GetChainAcrossAPublish(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	owner := distinctPosterTE(t)
-	seed := stSeedTS(0, 2)
-	key, vals, call, release := stPausedExistingTS(t, e, owner, seed)
-
-	var got []string
-	pg := stFullTS()
-	pg.K = 1
-	for page := 1; ; page++ {
-		res, err := e.getPageTS(owner, key, pg)
-		if err != nil {
-			t.Fatalf("get page %d: %v", page, err)
-		}
-		for _, r := range res.Results {
-			got = append(got, r.Value)
-		}
-		if !res.HasMore {
-			break
-		}
-		if page == 1 {
-			release()
-			call.wait(t, "publish")
-		}
-		pg = core.TopicPageParams{Cursor: res.Cursor, CursorSupplied: true}
-	}
-	if call.err != nil || call.res.Created {
-		t.Fatalf("staged add = (%+v, %v), want it into the existing Topic", call.res, call.err)
-	}
-	if want := append(stringsTS(seed), stringsTS(vals)...); !slices.Equal(got, want) {
-		t.Errorf("chain read %d values, want the %d published in order, each once", len(got), len(want))
-	}
-}
-
-// TestTopicsStaging_AbandonedStageIsAbsentFromReads: once the held stage's
-// lease expires and the owner's next write (a value into another Topic)
-// abandons it, get, list and owners show only that write, and still only that
-// after the holder is released and fails.
-func TestTopicsStaging_AbandonedStageIsAbsentFromReads(t *testing.T) {
-	e, clock := stEnvTS(t, 0)
-	owner, key, _, call, release := stPausedTS(t, e, context.Background())
-	clock.Step(e.fx.h.Store.TopicLeasePeriod())
-
-	otherKey := testkit.TopicStoreKeys[1].Written
-	extra := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+3)
-	ctx, cancel := readCtxTS()
-	defer cancel()
-	if res, err := core.TopicAdd(ctx, e.fx.h.Store, e.adminReqTO(owner, otherKey, extra...), core.WithTopicDeployment(e.d)); err != nil || !res.Created {
-		t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and run", res, err)
-	}
-	if got := stagesTS(t, e, store.TopicStageAbandoned); got != 1 {
-		t.Fatalf("abandoned stages = %d, want 1", got)
-	}
-	check := func(what string) {
-		t.Helper()
-		v := e.viewTS(t, owner, key)
-		if v.found || len(v.values) != 0 {
-			t.Errorf("%s: get of the stage's Topic = (found %v, %d values), want not found", what, v.found, len(v.values))
-		}
-		if len(v.rows) != 1 || v.rows[0].DisplayKey != otherKey || v.rows[0].Values != 1 || v.usage.TopicsUsed != 1 || v.usage.ValuesUsed != 1 {
-			t.Errorf("%s: list = %+v with usage %+v, want only the written Topic of one value", what, v.rows, v.usage)
-		}
-		if v.owner == nil || v.owner.Topics != 1 || v.owner.ValuesUsed != 1 {
-			t.Errorf("%s: owners row = %+v, want one Topic of one value", what, v.owner)
-		}
-	}
-	check("abandoned, holder held")
-	release()
-	call.wait(t, "the holder")
-	assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
-	check("abandoned, holder failed")
-}
 
 // ---------------------------------------------------------------------------
 // Status beside a staged add (Epic 12): the Topic block's owner figures and
@@ -1213,133 +569,6 @@ func (e *addEnvTO) statusTS(t *testing.T, owner string) stFiguresTS {
 		t.Fatalf("status beside a held stage: %v", err)
 	}
 	return f
-}
-
-// TestTopicsStaging_StatusSeesNoPartOfAHeldStageAndAllOfItAtPublish: while a
-// staged add that creates its Topic is held with every value written, the
-// owner's figures and admin's totals are the empty state, from reads that did
-// not wait (a status read that waited would omit its block). Reads of each
-// block polled across the publish see either that or every value, never a part, and after
-// it the figures equal the usage the add kept, every value pending.
-func TestTopicsStaging_StatusSeesNoPartOfAHeldStageAndAllOfItAtPublish(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	owner, _, vals, call, release := stPausedOwnerTS(t, e, context.Background(), testkit.TopicUsageBotOne.Owner)
-	if got := e.statusTS(t, owner); got != (stFiguresTS{}) {
-		t.Fatalf("held: figures %+v, want none of the stage", got)
-	}
-	if call.finished() {
-		t.Fatalf("the call returned while held at its gate")
-	}
-
-	var mu sync.Mutex
-	var seen []stFiguresTS
-	var errs []error
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			f, err := e.statusErrTS(owner)
-			mu.Lock()
-			seen, errs = append(seen, f), append(errs, err)
-			mu.Unlock()
-			select {
-			case <-stop:
-				return
-			default:
-			}
-		}
-	}()
-	release()
-	call.wait(t, "publish")
-	close(stop)
-	wg.Wait()
-
-	if call.err != nil || !call.res.Created {
-		t.Fatalf("staged add = (%+v, %v), want it created", call.res, call.err)
-	}
-	after := stFiguresOfTS(e.usageTO(t, owner))
-	if after.owner.ValuesUsed != int64(len(vals)) || after.owner.TopicsUsed != 1 {
-		t.Fatalf("premise: usage after the publish %+v, want one Topic of %d values", after.owner, len(vals))
-	}
-	for i, f := range seen {
-		if errs[i] != nil {
-			t.Fatalf("a status read beside the publish failed: %v", errs[i])
-		}
-		// The owner's block and admin's are two reads, so each is checked
-		// alone against the empty state and the whole.
-		if f.owner != (availability.TopicsOwnerStatus{}) && f.owner != after.owner {
-			t.Fatalf("an owner block read %+v, want the empty state or every value (%+v)", f.owner, after.owner)
-		}
-		if f.admin != (availability.TopicsAdminStatus{}) && f.admin != after.admin {
-			t.Fatalf("an admin block read %+v, want the empty state or every value (%+v)", f.admin, after.admin)
-		}
-	}
-	if got := e.statusTS(t, owner); got != after {
-		t.Errorf("after the publish: figures %+v, want %+v", got, after)
-	}
-}
-
-// TestTopicsStaging_StatusOfAnExistingTopicCountsOnlyPublishedValuesWhileHeld:
-// a staged add to a Topic that already holds values leaves the owner's
-// figures and admin's totals at the published values while held; after the
-// publish they cover every value.
-func TestTopicsStaging_StatusOfAnExistingTopicCountsOnlyPublishedValuesWhileHeld(t *testing.T) {
-	e, _ := stEnvTS(t, 0)
-	owner := testkit.TopicUsageBotOne.Owner
-	seed := stSeedTS(0, 2)
-	_, vals, call, release := stPausedExistingTS(t, e, owner, seed)
-	held := stFiguresOfTS(e.usageTO(t, owner))
-	if held.owner.ValuesUsed != int64(len(seed)) || held.owner.TopicsUsed != 1 {
-		t.Fatalf("premise: usage while held %+v, want one Topic of the %d seeded values", held.owner, len(seed))
-	}
-	if got := e.statusTS(t, owner); got != held {
-		t.Errorf("held: figures %+v, want the published values' %+v", got, held)
-	}
-	release()
-	call.wait(t, "publish")
-	if call.err != nil || call.res.Created {
-		t.Fatalf("staged add = (%+v, %v), want it into the existing Topic", call.res, call.err)
-	}
-	after := stFiguresOfTS(e.usageTO(t, owner))
-	if after.owner.ValuesUsed != int64(len(seed)+len(vals)) {
-		t.Fatalf("premise: usage after the publish %+v, want %d values", after.owner, len(seed)+len(vals))
-	}
-	if got := e.statusTS(t, owner); got != after {
-		t.Errorf("after the publish: figures %+v, want %+v", got, after)
-	}
-}
-
-// TestTopicsStaging_AbandonedStageIsAbsentFromStatus: once the held stage's
-// lease expires and the owner's next write (a value into another Topic)
-// abandons it, the owner's figures and admin's totals cover only that write,
-// and still only that after the holder is released and fails.
-func TestTopicsStaging_AbandonedStageIsAbsentFromStatus(t *testing.T) {
-	e, clock := stEnvTS(t, 0)
-	owner, _, _, call, release := stPausedOwnerTS(t, e, context.Background(), testkit.TopicUsageBotOne.Owner)
-	clock.Step(e.fx.h.Store.TopicLeasePeriod())
-
-	otherKey := testkit.TopicStoreKeys[1].Written
-	extra := testkit.TopicStoreValues(1, testkit.TopicStoreBulkValueSize+3)
-	ctx, cancel := readCtxTS()
-	defer cancel()
-	if res, err := core.TopicAdd(ctx, e.fx.h.Store, e.adminReqTO(owner, otherKey, extra...), core.WithTopicDeployment(e.d)); err != nil || !res.Created {
-		t.Fatalf("the owner's next write = (%+v, %v), want it to abandon the stage and run", res, err)
-	}
-	want := stFiguresOfTS(e.usageTO(t, owner))
-	if want.owner.TopicsUsed != 1 || want.owner.ValuesUsed != int64(len(extra)) {
-		t.Fatalf("premise: usage %+v, want only the written Topic of %d value(s)", want.owner, len(extra))
-	}
-	if got := e.statusTS(t, owner); got != want {
-		t.Errorf("abandoned, holder held: figures %+v, want only the written Topic's %+v", got, want)
-	}
-	release()
-	call.wait(t, "the holder")
-	assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
-	if got := e.statusTS(t, owner); got != want {
-		t.Errorf("abandoned, holder failed: figures %+v, want only the written Topic's %+v", got, want)
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,128 +632,119 @@ func stWantRmTS(t *testing.T, what, op string, res any, err error, values int64)
 	}
 }
 
-// TestTopicsStaging_RemoveAndDeleteWaitOnTheOwnersHeldLease: while a staged
-// add of an existing Topic is held with every value written, the same owner's
-// remove and delete of that Topic do not return (they poll: the store's
-// transaction record shows their attempts rolled back on the held lease); once
-// the stage publishes they run against the published state (delete counts the
-// stage's values). Another owner's remove and delete, under the same key, are
-// not delayed.
 func TestTopicsStaging_RemoveAndDeleteWaitOnTheOwnersHeldLease(t *testing.T) {
 	for _, op := range []string{"remove", "delete"} {
 		t.Run(op, func(t *testing.T) {
 			e, _ := stEnvTS(t, 0)
-			ctx := context.Background()
+			ctx, cancel := readCtxTS()
+			defer cancel()
 			owner, other := testkit.TopicUsageBotOne.Owner, distinctPosterTE(t)
-			seed := stSeedTS(0, 3)
-			otherSeed := stSeedTS(10, 2)
 			key := testkit.TopicStoreKeys[0].Written
-			testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), other, []testkit.TopicCoreSeed{{Key: key, Values: otherSeed}})
-			_, vals, call, release := stPausedExistingTS(t, e, owner, seed)
+			otherSeed := stSeedTS(10, 2)
+			e.rmSeedTO(t, other, key, otherSeed...)
+			_, _, vals, holder, release := stPausedOwnerTS(t, e, ctx, owner)
+			defer release()
+			before := e.viewTS(t, owner, key)
+			beforeUsage := e.usageTO(t, owner)
 
-			freeCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
-			free := e.startRmTS(freeCtx, op, other, key, otherSeed[0])
+			free := e.startRmTS(ctx, op, other, key, otherSeed[0])
 			free.wait(t, "another owner's call while held")
-			cancel()
 			stWantRmTS(t, "another owner's call while held", op, free.res, free.err, int64(len(otherSeed)))
+			otherWant := otherSeed[1:]
+			if op == "delete" {
+				otherWant = nil
+			}
+			checkViewTS(t, "other owner", e.viewTS(t, other, key), key, stringsTS(otherWant))
 
-			waiter := e.startRmTS(ctx, op, owner, key, seed[0])
+			base := e.rolledBackTS()
+			// Remove a staged value: success proves the waiter reads the
+			// published state, rather than the state before the held add.
+			waiter := e.startRmTS(ctx, op, owner, key, vals[0])
 			testkit.WaitTopicCondition(t, "the owner's call polling the held lease", func() (bool, string) {
-				n := 0
-				for _, r := range e.rec.Records() {
-					if r.Kind == store.TopicTxVisibleCommit && !r.Committed {
-						n++
-					}
-				}
-				return n >= 1, fmt.Sprintf("%d rolled-back attempts recorded", n)
+				n := e.rolledBackTS()
+				return n > base, fmt.Sprintf("%d rolled-back attempts after %d", n, base)
 			})
-			if waiter.finished() {
-				t.Fatalf("the owner's %s returned while its stage was held: (%+v, %v)", op, waiter.res, waiter.err)
+			if waiter.finished() || !reflect.DeepEqual(e.viewTS(t, owner, key), before) {
+				t.Fatal("remove/delete escaped the held lease or changed visible state")
 			}
-			if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(seed)) {
-				t.Errorf("values while held = %d, want %d: nothing of the stage and nothing removed", got, len(seed))
-			}
-
 			release()
-			call.wait(t, "the staged add")
+			holder.wait(t, "the staged add")
 			waiter.wait(t, "the waiting "+op)
-			if call.err != nil {
-				t.Fatalf("staged add: %v", call.err)
+			if holder.err != nil || holder.res.Created || !slices.Equal(holder.res.Outcomes, testkit.TopicAddedOutcomes(len(vals))) {
+				t.Fatalf("staged add = (%+v, %v)", holder.res, holder.err)
 			}
-			total := int64(len(seed) + len(vals))
-			stWantRmTS(t, "the waiting "+op, op, waiter.res, waiter.err, total)
-			want := store.TopicUsage{}
+			stWantRmTS(t, "the waiting "+op, op, waiter.res, waiter.err, int64(len(before.values)+len(vals)))
+			var want []string
 			if op == "remove" {
-				want = e.usageTO(t, owner)
-				if want.ValuesUsed != total-1 || want.TopicsUsed != 1 {
-					t.Errorf("usage after the waiting remove = %+v, want one Topic of %d values", want, total-1)
-				}
-			} else if got := e.usageTO(t, owner); got != want {
-				t.Errorf("usage after the waiting delete = %+v, want none", got)
+				want = append(slices.Clone(before.values), stringsTS(vals[1:])...)
 			}
+			checkViewTS(t, "after the waiting "+op, e.viewTS(t, owner, key), key, want)
+			wantUsage := store.TopicUsage{}
+			if op == "remove" {
+				wantUsage = beforeUsage
+				wantUsage.ValuesUsed += int64(len(vals) - 1)
+				for _, v := range vals[1:] {
+					wantUsage.BytesUsed += int64(len(v))
+				}
+			}
+			if got := e.usageTO(t, owner); got != wantUsage {
+				t.Fatalf("usage after waiting %s = %+v, want %+v", op, got, wantUsage)
+			}
+			e.stAliasNoStageLeftTS(t, "after the waiting "+op)
 		})
 	}
 }
 
-func TestTopicsStaging_MergeWaitsForOwnersPublishedState(t *testing.T) {
-	for form, f := range addFormsTO {
-		t.Run(f.name, func(t *testing.T) {
-			e, _ := stEnvTS(t, 0)
-			owner, other := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
-			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+func TestTopicsStaging_RemoveAndDeleteAbandonAnExpiredLeaseInTheirOwnTransaction(t *testing.T) {
+	for _, op := range []string{"remove", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			e, clock := stEnvTS(t, 0)
+			ctx, cancel := readCtxTS()
 			defer cancel()
+			owner := testkit.TopicUsageBotOne.Owner
 			seed := stSeedTS(0, 3)
-			keys := testkit.TopicStoreKeys
-			for _, who := range []string{owner, other} {
-				testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), who, []testkit.TopicCoreSeed{{Key: keys[1].Written, Values: [][]byte{[]byte(testkit.TopicAddValueThird)}}})
-			}
-			testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), other, []testkit.TopicCoreSeed{{Key: keys[0].Written, Values: seed}})
-			_, vals, holder, release := stPausedExistingTS(t, e, owner, seed)
+			_, key, _, holder, release := stPausedOwnerTS(t, e, ctx, owner, seed...)
 			defer release()
-			free := testkit.CoreTopicMergeRequest(core.DeclareCaller(other), keys[1].Written, keys[0].Written)
-			if res, err := mergeCallTO(t, e, form, free); err != nil || res.Outcome != core.TopicOutcomeMerged {
-				t.Fatalf("other owner blocked/refused: %+v %v", res, err)
+			before := e.viewTS(t, owner, key)
+			beforeUsage := e.usageTO(t, owner)
+			clock.Step(e.fx.h.Store.TopicLeasePeriod())
+			base := e.txBaseTS(0)
+			successor := e.startRmTS(ctx, op, owner, key, seed[0])
+			successor.wait(t, "the call over an expired lease")
+			stWantRmTS(t, "the call over an expired lease", op, successor.res, successor.err, int64(len(before.values)))
+			if stagesTS(t, e, store.TopicStageAbandoned) != 1 {
+				t.Fatal("successor did not abandon the held stage")
 			}
-			base := len(e.rec.Records())
-			done := make(chan struct{})
-			var res core.TopicMergeResult
-			var err error
-			req := testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), keys[1].Written, keys[0].Written)
-			go func() {
-				opts := []core.TopicOption{core.WithTopicDeployment(e.d)}
-				if form == 0 {
-					res, err = core.TopicMerge(ctx, e.fx.h.Store, req, opts...)
-				} else {
-					res, err = core.TopicMergeStateDir(ctx, e.fx.h.StateDir, req, opts...)
-				}
-				close(done)
-			}()
-			testkit.WaitTopicCondition(t, "merge polls owner's held lease", func() (bool, string) {
-				recs := e.rec.Records()[base:]
-				if form == 1 {
-					recs, _ = testkit.ReadTopicTxLog(e.txLog)
-				}
-				for _, r := range recs {
-					if r.Kind == store.TopicTxVisibleCommit && !r.Committed {
-						return true, "rolled back"
-					}
-				}
-				return false, "no rolled-back writer yet"
-			})
-			select {
-			case <-done:
-				t.Fatalf("merge returned while stage held: %+v %v", res, err)
-			default:
+			e.stAliasNoStageLeftTS(t, "before releasing the expired holder")
+			recs := e.txSinceTS(t, 0, base)
+			if committedOfTS(recs, store.TopicTxVisibleCommit) != 1 {
+				t.Fatal("successor did not perform exactly one visible commit")
 			}
+			for _, tx := range recs {
+				if tx.Committed && tx.Kind != store.TopicTxVisibleCommit {
+					t.Fatalf("abandonment used a separate %s transaction", tx.Kind)
+				}
+			}
+			var want []string
+			if op == "remove" {
+				want = slices.DeleteFunc(slices.Clone(before.values), func(v string) bool { return v == string(seed[0]) })
+			}
+			checkViewTS(t, "successor while holder is paused", e.viewTS(t, owner, key), key, want)
 			release()
-			holder.wait(t, "staged add publish")
-			select {
-			case <-done:
-			case <-ctx.Done():
-				t.Fatal("merge did not resume after publish")
+			holder.wait(t, "the holder whose lease expired")
+			assertAddErrorTO(t, "the holder that lost its stage", holder.res, holder.err, core.ErrTopicDatabaseUnavailable, nil)
+			checkViewTS(t, "after the holder failed", e.viewTS(t, owner, key), key, want)
+			wantUsage := store.TopicUsage{}
+			if op == "remove" {
+				wantUsage = beforeUsage
+				wantUsage.ValuesUsed--
+				wantUsage.BytesUsed -= int64(len(seed[0]))
 			}
-			if err != nil || res.ValuesMoved != int64(len(seed)+len(vals)) {
-				t.Fatalf("merge did not see published state: %+v %v", res, err)
+			if got := e.usageTO(t, owner); got != wantUsage {
+				t.Fatalf("usage after expired holder = %+v, want %+v", got, wantUsage)
+			}
+			if stagesTS(t, e, store.TopicStagePublished) != 0 {
+				t.Fatal("expired holder published its values")
 			}
 		})
 	}
@@ -1532,66 +752,53 @@ func TestTopicsStaging_MergeWaitsForOwnersPublishedState(t *testing.T) {
 
 func TestTopicsStaging_MergeAbandonsExpiredLeaseInOwnCommit(t *testing.T) {
 	e, clock := stEnvTS(t, 0)
+	ctx, cancel := readCtxTS()
+	defer cancel()
 	owner := testkit.TopicUsageBotOne.Owner
-	key := testkit.TopicStoreKeys[1].Written
-	testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, []testkit.TopicCoreSeed{{Key: key, Values: [][]byte{[]byte(testkit.TopicAddValueThird)}}})
-	_, _, holder, release := stPausedExistingTS(t, e, owner, stSeedTS(0, 3))
+	from := testkit.TopicStoreKeys[1].Written
+	source := []byte(testkit.TopicAddValueThird)
+	e.rmSeedTO(t, owner, from, source)
+	_, into, _, holder, release := stPausedOwnerTS(t, e, ctx, owner)
 	defer release()
+	before := e.viewTS(t, owner, into)
+	beforeUsage := e.usageTO(t, owner)
 	clock.Step(e.fx.h.Store.TopicLeasePeriod())
-	base := len(e.rec.Records())
-	res, err := mergeCallTO(t, e, 0, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), key, testkit.TopicStoreKeys[0].Written))
-	if err != nil || res.ValuesMoved != 3 {
-		t.Fatalf("expired lease merge %+v %v", res, err)
+	base := e.txBaseTS(0)
+	// Keep the source small so the successor and its abandonment fit one
+	// visible transaction, even though the held target has read-bound padding.
+	res, err := mergeCallTO(t, e, 0, testkit.CoreTopicMergeRequest(core.DeclareCaller(owner), into, from))
+	if err != nil || res.Outcome != core.TopicOutcomeMerged || res.ValuesMoved != 1 || res.ValuesCollapsed != 0 || res.KeysMoved != 1 {
+		t.Fatalf("expired lease merge = (%+v, %v)", res, err)
 	}
 	if stagesTS(t, e, store.TopicStageAbandoned) != 1 {
-		t.Fatal("expired stage not abandoned")
+		t.Fatal("merge did not abandon the expired stage")
 	}
-	for _, tx := range e.rec.Records()[base:] {
+	e.stAliasNoStageLeftTS(t, "before releasing the expired merge holder")
+	recs := e.txSinceTS(t, 0, base)
+	if committedOfTS(recs, store.TopicTxVisibleCommit) != 1 {
+		t.Fatal("merge did not perform exactly one visible commit")
+	}
+	for _, tx := range recs {
 		if tx.Committed && tx.Kind != store.TopicTxVisibleCommit {
-			t.Fatal("abandonment used a separate transaction")
+			t.Fatalf("merge abandonment used a separate %s transaction", tx.Kind)
 		}
+	}
+	want := append(slices.Clone(before.values), string(source))
+	checkViewTS(t, "merged target", e.viewTS(t, owner, into), into, want)
+	if got := e.viewTS(t, owner, from); !slices.Equal(got.values, want) {
+		t.Fatal("transferred source key does not resolve to the complete merged target")
+	}
+	after := e.viewTS(t, owner, into)
+	wantUsage := beforeUsage
+	wantUsage.TopicsUsed--
+	if got := e.usageTO(t, owner); got != wantUsage {
+		t.Fatalf("merged usage = %+v, want %+v", got, wantUsage)
 	}
 	release()
 	holder.wait(t, "holder whose lease expired")
-	if !errorsIsTopicTIS(holder.err, core.ErrTopicDatabaseUnavailable) {
-		t.Fatalf("expired holder: %v", holder.err)
-	}
-}
-
-// TestTopicsStaging_RemoveAndDeleteAbandonAnExpiredLeaseInTheirOwnTransaction:
-// once the held stage's lease has expired, the owner's remove or delete runs
-// without waiting, abandons the stage, and sees only the values published
-// before it; the holder, released afterwards, fails with exactly the tier-2
-// error, and nothing it staged is ever visible.
-func TestTopicsStaging_RemoveAndDeleteAbandonAnExpiredLeaseInTheirOwnTransaction(t *testing.T) {
-	for _, op := range []string{"remove", "delete"} {
-		t.Run(op, func(t *testing.T) {
-			e, clock := stEnvTS(t, 0)
-			owner := distinctPosterTE(t)
-			seed := stSeedTS(0, 3)
-			key, _, call, release := stPausedExistingTS(t, e, owner, seed)
-			clock.Step(e.fx.h.Store.TopicLeasePeriod())
-
-			callCtx, cancel := context.WithTimeout(context.Background(), testkit.TopicPauseWaitDeadline)
-			defer cancel()
-			c := e.startRmTS(callCtx, op, owner, key, seed[0])
-			c.wait(t, "the call over an expired lease")
-			stWantRmTS(t, "the call over an expired lease", op, c.res, c.err, int64(len(seed)))
-			if got := stagesTS(t, e, store.TopicStageAbandoned); got != 1 {
-				t.Errorf("abandoned stages = %d, want 1", got)
-			}
-
-			release()
-			call.wait(t, "the holder")
-			assertAddErrorTO(t, "the holder that lost its stage", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
-			if op == "remove" {
-				if got, want := e.usageTO(t, owner), rmUsageWantTO(key, seed[1], seed[2]); got != want {
-					t.Errorf("usage after the holder failed = %+v, want %+v", got, want)
-				}
-			} else if got := e.usageTO(t, owner); got != (store.TopicUsage{}) {
-				t.Errorf("usage after the holder failed = %+v, want none", got)
-			}
-		})
+	assertAddErrorTO(t, "the expired merge holder", holder.res, holder.err, core.ErrTopicDatabaseUnavailable, nil)
+	if !reflect.DeepEqual(e.viewTS(t, owner, into), after) || stagesTS(t, e, store.TopicStagePublished) != 0 {
+		t.Fatal("expired holder changed the merged state")
 	}
 }
 
@@ -1712,18 +919,14 @@ type stRmRouteTS struct {
 }
 
 var stRmRoutesTS = []stRmRouteTS{
-	{"under the threshold", testkit.TopicStoreRemoveUnderLimit, false, false, false},
-	{"at the threshold", testkit.TopicStoreRemoveAtLimit, false, false, false},
-	{"over the threshold", testkit.TopicStoreRemoveOverLimit, false, false, true},
-	{"every value, at the threshold", testkit.TopicStoreRemoveAtLimit, true, false, false},
-	{"every value, over the threshold", testkit.TopicStoreRemoveOverLimit, true, false, true},
+	{"below supplied limit", core.TopicPerCallItemLimit - 2, false, false, false},
+	{"at supplied limit", core.TopicPerCallItemLimit - 1, false, false, false},
+	{"every value", core.TopicPerCallItemLimit - 1, true, false, false},
 	{"read-bound fallback", 3, false, true, true},
 }
 
-// TestTopicsStagedRemove_ThresholdIsInvisible: whichever way a remove reaches
-// the store (999 or 1,000 distinct values in one transaction; 1,001, staged;
-// a few whose reads pass the read bound, falling back to staging; every value,
-// deleting the Topic, on each side) it gets the same outcomes from the one
+// TestTopicsStagedRemove_ThresholdIsInvisible: a permitted remove, inline
+// or falling back to staging for its reads, gets the same outcomes from the one
 // oracle (removed at a held value's first position, not_present at its repeats
 // and at the value the Topic lacks), the same result, the same usage and the
 // same reads, repeated, a second time, the same not_present everywhere. A
@@ -1866,28 +1069,30 @@ func stSeedStoreTS(t *testing.T, e *addEnvTO, owner string, vals [][]byte) {
 	}
 }
 
-// stHeldRmTS seeds owner's Topic of key with removing and two more values, then starts a remove of removing (more than the threshold, so
-// staged) held at the pause gate with every batch committed. It returns the
+// stHeldRmTS seeds requested present values and collision buckets, then
+// starts a permitted read-bound remove held at the publish gate. It returns the
 // Topic's values, the call and the release; the recorded transactions from
 // base are the call's.
 func stHeldRmTS(t *testing.T, e *addEnvTO, ctx context.Context, owner, key string) (seed, removing [][]byte, base int, call *stRmCallTS, release func()) {
 	t.Helper()
-	seed = testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveOverLimit + 2)
-	removing = seed[:testkit.TopicStoreRemoveOverLimit]
-	stSeedStoreTS(t, e, owner, seed)
+	removing = testkit.TopicStoreBulkValues(2)
+	seed = testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0], removing)
+	kept := stSeedTS(200, 2)
+	stSeedStoreTS(t, e, owner, kept)
+	seed = append(seed, kept...)
 	base = len(e.rec.Records())
 	pause := testkit.SetTopicPause(t)
 	call = e.startRmItemsTS(ctx, owner, key, removing)
 	testkit.WaitTopicCondition(t, "the staged remove held at its gate", func() (bool, string) {
 		n, staged := committedOfTS(e.rec.Records()[base:], store.TopicTxStaging), testkit.TopicStagedWrite(t, e.fx.h.StateDir)
-		return n == 2 && staged, fmt.Sprintf("%d staging batches committed, staging %v", n, staged)
+		return n == 1 && staged, fmt.Sprintf("%d staging batches committed, staging %v", n, staged)
 	})
 	return seed, removing, base, call, func() { testkit.ReleaseTopicPause(t, pause) }
 }
 
 // TestTopicsStagedRemove_HeldStageIsInvisibleUntilPublishAllAtOnce: while a
-// staged remove of 1,001 values is held before its publish with every mark
-// written (two batches, of 1,000 and 1, within the row budget and spacing),
+// permitted read-bound remove is held before its publish with every mark
+// written within the row budget and spacing,
 // get, list and owners show the Topic whole (its values, count and usage), the
 // reads never waiting; reads polled across the publish see either all of
 // it or none of the removed values, never a part, with the count and usage of
@@ -1948,8 +1153,8 @@ func TestTopicsStagedRemove_HeldStageIsInvisibleUntilPublishAllAtOnce(t *testing
 			marks = append(marks, r.BudgetRows())
 		}
 	}
-	if !slices.Equal(marks, []int64{store.TopicRowBudget, 1}) || committedOfTS(recs, store.TopicTxPublish) != 1 {
-		t.Errorf("staging batches' budgeted rows %v, publishes %d, want [%d 1] and 1", marks, committedOfTS(recs, store.TopicTxPublish), store.TopicRowBudget)
+	if !slices.Equal(marks, []int64{int64(len(removing))}) || committedOfTS(recs, store.TopicTxPublish) != 1 {
+		t.Errorf("staging batches' budgeted rows %v, publishes %d, want [%d] and 1", marks, committedOfTS(recs, store.TopicTxPublish), len(removing))
 	}
 	if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, time.Now(), 0) {
 		t.Errorf("a stage or lease remains after the publish")
@@ -1987,7 +1192,7 @@ func TestTopicsStagedRemove_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
 	stWantRmTS(t, "another owner's remove while held", "remove", free.res, free.err, int64(len(otherSeed)))
 
 	rolledBack := e.rolledBackTS()
-	waiter := e.startTS(ctx, owner, key, [][]byte{removing[0], seed[len(removing)]})
+	waiter := e.startTS(ctx, owner, key, [][]byte{removing[0], seed[len(seed)-1]})
 	testkit.WaitTopicCondition(t, "the owner's add polling the held lease", func() (bool, string) {
 		n := e.rolledBackTS()
 		return n > rolledBack, fmt.Sprintf("%d rolled-back attempts recorded, was %d", n, rolledBack)
@@ -2006,8 +1211,8 @@ func TestTopicsStagedRemove_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
 	if want := []string{core.TopicOutcomeAdded, core.TopicOutcomeAlreadyPresent}; waiter.err != nil || waiter.res.Created || !slices.Equal(waiter.res.Outcomes, want) {
 		t.Errorf("waiting add = (%+v, %v), want an existing Topic and %v: it ran against the published state", waiter.res, waiter.err, want)
 	}
-	if got := e.usageTO(t, owner).ValuesUsed; got != 3 {
-		t.Errorf("values = %d, want the two kept and the one added again", got)
+	if got := e.usageTO(t, owner).ValuesUsed; got != int64(len(seed)-len(removing)+1) {
+		t.Errorf("values = %d, want the kept values and the one added again", got)
 	}
 }
 
@@ -2069,9 +1274,8 @@ func TestTopicsStagedRemove_CancelledCallAbandonsItsStageAtOnce(t *testing.T) {
 			if where == "at the pause gate" {
 				seed, removing, _, call, _ = stHeldRmTS(t, e, callCtx, owner, key)
 			} else {
-				seed = testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveOverLimit + 2)
-				removing = seed[:testkit.TopicStoreRemoveOverLimit]
-				stSeedStoreTS(t, e, owner, seed)
+				removing = testkit.TopicStoreBulkValues(2)
+				seed = testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0], removing)
 				entered, _ := stCheckHookTS(t)
 				call = e.startRmItemsTS(callCtx, owner, key, removing)
 				waitEnteredTS(t, entered)
@@ -2098,9 +1302,8 @@ func TestTopicsStagedRemove_CancelledCallAbandonsItsStageAtOnce(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// The staged alias add (Epic 4, Part 10): an alias add naming more distinct
-// folded keys than store.TopicInlineAliasKeys, or whose reads pass the read
-// bound, stages nothing: it holds the owner's lease, reads in snapshots and
+// The staged alias add: a permitted call whose checks exceed the read
+// bound stages no values: it holds the owner's lease, reads in snapshots and
 // publishes the key rows, the key version and the key document in one
 // transaction.
 // ---------------------------------------------------------------------------
@@ -2164,7 +1367,7 @@ func (e *addEnvTO) stAliasWorldTS(t *testing.T, owner, key string, readBound boo
 // the alias the reads look for (testkit.TopicAliasPlatypus), every key new to
 // a Topic that holds none of them.
 func stAliasHeldItemsTS() []string {
-	return append(testkit.TopicAliasKeys(testkit.TopicAliasOverThreshold-1), testkit.TopicAliasPlatypus)
+	return append(testkit.TopicAliasKeys(2), testkit.TopicAliasPlatypus)
 }
 
 // stAliasHeldTS starts a staged alias add of stAliasHeldItemsTS to owner's key
@@ -2194,27 +1397,16 @@ type stAliasRouteTS struct {
 	readBound bool
 	// staged is whether the call is staged.
 	staged bool
-	// repeated gives the call testkit.TopicAliasRepeatedItems: more items than
-	// the inline limit, exactly that many distinct keys, none of the Topic's.
-	repeated bool
 }
 
 var stAliasRoutesTS = []stAliasRouteTS{
-	{"inline limit", testkit.TopicAliasAtThreshold, false, false, false},
-	{"over the inline limit", testkit.TopicAliasOverThreshold, false, true, false},
-	{"read-bound fallback", testkit.TopicAliasAtThreshold, true, true, false},
-	{"items over the limit, distinct keys within it", testkit.TopicAliasAtThreshold, false, false, true},
+	{"bounded inline", core.TopicPerCallItemLimit - 2, false, false},
+	{"read-bound fallback", core.TopicPerCallItemLimit - 2, true, true},
 }
 
 // stAliasShapeTS is the items of a route's call to key, the outcomes they must
 // get against a Topic of key alone, and the keys the call adds, in order.
 func stAliasShapeTS(r stAliasRouteTS, key string) (items, outcomes, added []string) {
-	if r.repeated {
-		rep := testkit.TopicAliasRepeatedItems()
-		outcomes = slices.Repeat([]string{core.TopicOutcomeAdded}, rep.Distinct)
-		outcomes = append(outcomes, slices.Repeat([]string{core.TopicOutcomeDuplicateInCall}, len(rep.Items)-rep.Distinct)...)
-		return rep.Items, outcomes, rep.Items[:rep.Distinct]
-	}
 	items = testkit.TopicAliasRouteItems(key, r.distinct, testkit.TopicAliasRouteKeySize)
 	return items, testkit.TopicAliasRouteOutcomes(r.distinct), items[1:r.distinct]
 }
@@ -2264,10 +1456,8 @@ func assertAliasErrorTS(t *testing.T, what string, res core.TopicAliasAddResult,
 	}
 }
 
-// TestTopicsStagedAliasAdd_ThresholdIsInvisible: whichever way an alias add
-// reaches the store (1,000 distinct keys in one transaction; 1,001, staged; 1,000
-// whose reads would pass the read bound, falling back to staging; more items
-// than that over 1,000 distinct keys, one transaction) it gets the same
+// TestTopicsStagedAliasAdd_ThresholdIsInvisible: a permitted alias add, inline
+// or falling back to staging for its reads, gets the same
 // outcomes (already_key for the Topic's own key, added at a key's first
 // position, duplicate_in_call at its repeats), stores the new keys in call order
 // with one fresh key version and one rewritten key document, moves usage by the
@@ -2333,15 +1523,14 @@ func TestTopicsStagedAliasAdd_ThresholdIsInvisible(t *testing.T) {
 }
 
 // TestTopicsStagedAliasAdd_RefusalsAreTheSameOnEveryRoute: a call that the
-// checks refuse gets the same error whichever way it reaches the store (1,000
-// distinct keys, 1,001, and 1,000 whose reads would pass the read bound), in the
+// checks refuse gets the same error on the inline and read-bound routes, in the
 // error order of the tiers: the key cap by lowest position, the embedding bound,
 // the conflict with another Topic's key, the storage cap. A refusal changes
 // nothing, leaves no stage staging and no lease held. Both forms.
 func TestTopicsStagedAliasAdd_RefusalsAreTheSameOnEveryRoute(t *testing.T) {
 	key := testkit.TopicKeyPlaceholder
 	for _, f := range talFormsTO {
-		for _, r := range stAliasRoutesTS[:3] {
+		for _, r := range stAliasRoutesTS {
 			for _, refusal := range testkit.TopicAliasRefusals(key, r.distinct) {
 				t.Run(f.name+"/"+r.name+"/"+refusal.Name, func(t *testing.T) {
 					e, _ := stEnvTS(t, 0)
@@ -2368,14 +1557,14 @@ func TestTopicsStagedAliasAdd_RefusalsAreTheSameOnEveryRoute(t *testing.T) {
 	}
 }
 
-// TestTopicsStagedAliasAdd_NotFoundReleasesTheLease: a staged alias add to a
+// TestTopicsAlias_MissingTargetTakesNoLease: a permitted alias add to a
 // key that is no live Topic's (of an owner with Topics, and of an owner with
 // none) gives found false and empty (not null) outcomes, as the single
-// transaction does, changes nothing, abandons its stage and releases its
-// lease, so the owner's next write runs at once. Both forms.
-func TestTopicsStagedAliasAdd_NotFoundReleasesTheLease(t *testing.T) {
+// transaction does, changes nothing and takes no stage or lease, so the
+// owner's next write runs at once. Both forms.
+func TestTopicsAlias_MissingTargetTakesNoLease(t *testing.T) {
 	key, missing := testkit.TopicKeyPlaceholder, testkit.TopicAliasCapybara
-	items := testkit.TopicAliasKeys(testkit.TopicAliasOverThreshold)
+	items := testkit.TopicAliasCallLimitCases().ItemAt
 	for _, f := range talFormsTO {
 		for _, withTopics := range []bool{true, false} {
 			name := f.name + "/an owner with no Topic"
@@ -2387,7 +1576,7 @@ func TestTopicsStagedAliasAdd_NotFoundReleasesTheLease(t *testing.T) {
 				owner := distinctPosterTE(t)
 				var before talSnapshot
 				if withTopics {
-					e.stAliasWorldTS(t, owner, key, false)
+					e.stAliasWorldTS(t, owner, key, true)
 					before = e.talSnap(t, owner, key)
 				}
 				abandoned, published := stagesTS(t, e, store.TopicStageAbandoned), stagesTS(t, e, store.TopicStagePublished)
@@ -2396,8 +1585,8 @@ func TestTopicsStagedAliasAdd_NotFoundReleasesTheLease(t *testing.T) {
 				if err != nil || res.Found || res.Outcomes == nil || len(res.Outcomes) != 0 {
 					t.Fatalf("alias add to a missing Topic = (%+v, %v), want found false and empty outcomes", res, err)
 				}
-				if got := stagesTS(t, e, store.TopicStageAbandoned); got != abandoned+1 {
-					t.Errorf("abandoned stages = %d, want %d: the stage taken for the lease", got, abandoned+1)
+				if got := stagesTS(t, e, store.TopicStageAbandoned); got != abandoned {
+					t.Errorf("abandoned stages = %d, want %d: missing targets take no lease", got, abandoned)
 				}
 				if got := stagesTS(t, e, store.TopicStagePublished); got != published {
 					t.Errorf("published stages = %d, want %d", got, published)
@@ -2500,7 +1689,7 @@ func (e *addEnvTO) stAliasViewErrTS(owner, key string) (v stAliasViewTS, err err
 }
 
 // TestTopicsStagedAliasAdd_HeldStageIsInvisibleUntilPublishAllAtOnce: while a
-// staged alias add of 1,001 keys is held with its lease, get (by the new alias
+// permitted read-bound staged alias add is held with its lease, get (by the new alias
 // and by the display key), list and search show none of its keys and never
 // wait; reads polled across the publish see either none of the keys or all of
 // them (each read atomic on its own), and after it every read
@@ -2509,7 +1698,7 @@ func TestTopicsStagedAliasAdd_HeldStageIsInvisibleUntilPublishAllAtOnce(t *testi
 	e, _ := stEnvTS(t, 0)
 	ctx := context.Background()
 	owner, key := distinctPosterTE(t), testkit.TopicKeyPlaceholder
-	e.stAliasWorldTS(t, owner, key, false)
+	e.stAliasWorldTS(t, owner, key, true)
 	aliases, call, release := stAliasHeldTS(t, e, ctx, owner, key)
 
 	if got := e.stAliasViewTS(t, owner, key); got != (stAliasViewTS{listRows: 2}) {
@@ -2577,7 +1766,7 @@ func TestTopicsStagedAliasAdd_OwnersOtherWriteWaitsOthersNever(t *testing.T) {
 	e, _ := stEnvTS(t, 0)
 	ctx := context.Background()
 	owner, other, key := distinctPosterTE(t), distinctPosterTE(t), testkit.TopicKeyPlaceholder
-	e.stAliasWorldTS(t, owner, key, false)
+	e.stAliasWorldTS(t, owner, key, true)
 	e.stAliasWorldTS(t, other, key, false)
 	aliases, call, release := stAliasHeldTS(t, e, ctx, owner, key)
 
@@ -2665,13 +1854,14 @@ func TestTopicsStagedAliasAdd_HolderThatLosesItsStageFailsDatabaseUnavailable(t 
 			e, clock := stEnvTS(t, 0)
 			ctx := context.Background()
 			owner := distinctPosterTE(t)
-			e.stAliasWorldTS(t, owner, key, false)
+			e.stAliasWorldTS(t, owner, key, true)
 			before := e.talSnap(t, owner, key)
 			_, call, release := stAliasHeldTS(t, e, ctx, owner, key)
 			loss.cause(t, e, clock, owner)
 
 			wantKeys := before.state.Written
 			if loss.nextWrite {
+				release()
 				nextCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
 				req := testkit.CoreTopicAliasAddRequest(e.talAdmin(), key, testkit.TopicAliasCapybara)
 				req.Owner, req.OwnerSupplied = owner, true
@@ -2692,7 +1882,11 @@ func TestTopicsStagedAliasAdd_HolderThatLosesItsStageFailsDatabaseUnavailable(t 
 			if got := e.talSnap(t, owner, key); !slices.Equal(got.state.Written, wantKeys) || !slices.Equal(got.values, before.values) {
 				t.Errorf("%d keys after the loss, want %d: nothing the holder staged", len(got.state.Written), len(wantKeys))
 			}
-			if got := stagesTS(t, e, store.TopicStagePublished); got != 0 {
+			wantPublished := 0
+			if loss.nextWrite {
+				wantPublished = 1
+			}
+			if got := stagesTS(t, e, store.TopicStagePublished); got != wantPublished {
 				t.Errorf("published stages = %d, want none", got)
 			}
 			nextCtx, cancel := context.WithTimeout(ctx, testkit.TopicPauseWaitDeadline)
@@ -2721,13 +1915,15 @@ func TestTopicsStagedAliasAdd_CancelledCallAbandonsItsStageAtOnce(t *testing.T) 
 			callCtx, cancelCall := context.WithCancel(context.Background())
 			defer cancelCall()
 			owner := distinctPosterTE(t)
-			e.stAliasWorldTS(t, owner, key, false)
+			e.stAliasWorldTS(t, owner, key, true)
 			before := e.talSnap(t, owner, key)
 			var call *stAliasCallTS
+			var release func()
 			if where == "while held" {
-				_, call, _ = stAliasHeldTS(t, e, callCtx, owner, key)
+				_, call, release = stAliasHeldTS(t, e, callCtx, owner, key)
 			} else {
-				entered, _ := stCheckHookTS(t)
+				var entered <-chan struct{}
+				entered, release = stCheckHookTS(t)
 				call = e.startAliasTS(callCtx, owner, key, stAliasHeldItemsTS())
 				waitEnteredTS(t, entered)
 			}
@@ -2735,6 +1931,7 @@ func TestTopicsStagedAliasAdd_CancelledCallAbandonsItsStageAtOnce(t *testing.T) 
 
 			cancelCall()
 			call.wait(t, "the cancelled call")
+			release()
 			assertAliasErrorTS(t, "the cancelled call", call.res, call.err, core.ErrTopicDatabaseUnavailable)
 			e.stAliasNoStageLeftTS(t, "after the cancelled call")
 			if got := stagesTS(t, e, store.TopicStageAbandoned); got != abandoned+1 {
@@ -2766,7 +1963,7 @@ func TestTopicsStagedAliasAdd_HolderRenewsThroughALongHold(t *testing.T) {
 			e, _ := stEnvTS(t, period)
 			ctx := context.Background()
 			owner := distinctPosterTE(t)
-			e.stAliasWorldTS(t, owner, key, false)
+			e.stAliasWorldTS(t, owner, key, true)
 			before := e.talSnap(t, owner, key)
 			var aliases []string
 			var call *stAliasCallTS
@@ -2813,46 +2010,32 @@ func TestTopicsStagedAliasAdd_HolderRenewsThroughALongHold(t *testing.T) {
 	}
 }
 
-// TestTopicsStagedAliasAdd_TheFullKeySetAtTheBound: a Topic seeded with only
-// its display key reaches the full key set of 2,668 keys
-// (testkit.TopicAliasFullSetOf), the edge of the embedding bound, through one
-// staged alias add of all the set's 2,667 aliases, and holds every key in order
-// with its document; with the display key and the first batch of aliases
-// seeded, one more key than the set is refused with the bound's error, computed
-// over the whole set, through a staged call as well, and changes nothing. Both
-// forms.
+// TestTopicsStagedAliasAdd_TheFullKeySetAtTheBound: explicit bounded calls
+// reach the unchanged maximum keyset and embedding bound. The original
+// oversized call refuses, as does one more key after the full set is stored.
 func TestTopicsStagedAliasAdd_TheFullKeySetAtTheBound(t *testing.T) {
 	set := testkit.TopicAliasFullSetOf()
-	seeded := len(set.Batches[0])
-	rest := set.Aliases[seeded:]
-	if len(set.Aliases) <= testkit.TopicAliasAtThreshold || len(rest) <= testkit.TopicAliasAtThreshold {
-		t.Fatalf("premise: %d aliases, %d after the seeded batch, are no staged call", len(set.Aliases), len(rest))
-	}
 	for _, f := range talFormsTO {
-		t.Run(f.name+"/the last key to fit", func(t *testing.T) {
+		t.Run(f.name, func(t *testing.T) {
 			e, _ := stEnvTS(t, 0)
 			owner := distinctPosterTE(t)
 			e.rmSeedTO(t, owner, set.Display, set.Value)
+			before := e.talSnap(t, owner, set.Display)
 			res, err := e.talAddCall(f, owner, set.Display, set.Aliases)
-			if err != nil || !res.Found || !slices.Equal(res.Outcomes, slices.Repeat([]string{core.TopicOutcomeAdded}, len(set.Aliases))) {
-				t.Fatalf("alias add of %d keys to the bound = (found %v, %d outcomes, %v), want every key added", len(set.Aliases), res.Found, len(res.Outcomes), err)
+			assertAliasErrorTS(t, "oversized original", res, err, core.TopicAliasesOverItemLimitError(int64(len(set.Aliases))))
+			e.talWantUnchanged(t, "oversized original", before, owner, set.Display)
+			for _, batch := range set.Batches {
+				e.talAdded(t, f, owner, set.Display, batch...)
 			}
 			state := testkit.ReadTopicKeyState(t, e.fx.h.Store, owner, set.Display)
 			if !slices.Equal(state.Written, set.Keys) || state.Document != strings.Join(set.Keys, "\n") {
-				t.Errorf("the Topic holds %d keys, want the set's %d in order with their document", len(state.Written), len(set.Keys))
+				t.Fatal("bounded calls did not retain full keyset")
 			}
+			before = e.talSnap(t, owner, set.Display)
+			res, err = e.talAddCall(f, owner, set.Display, []string{set.Extra})
+			assertAliasErrorTS(t, "one key past bound", res, err, core.TopicAliasesBoundError(set.OverSize))
+			e.talWantUnchanged(t, "bound refusal", before, owner, set.Display)
 			e.stAliasConsistentTS(t)
-		})
-		t.Run(f.name+"/one key past it", func(t *testing.T) {
-			e, _ := stEnvTS(t, 0)
-			owner := distinctPosterTE(t)
-			e.rmSeedTO(t, owner, set.Display, set.Value)
-			e.talAdded(t, f, owner, set.Display, set.Batches[0]...)
-			before := e.talSnap(t, owner, set.Display)
-			res, err := e.talAddCall(f, owner, set.Display, append(slices.Clone(rest), set.Extra))
-			assertAliasErrorTS(t, "an alias add past the bound", res, err, core.TopicAliasesBoundError(set.OverSize))
-			e.talWantUnchanged(t, "an alias add past the bound", before, owner, set.Display)
-			e.stAliasNoStageLeftTS(t, "after the refusal")
 		})
 	}
 }
@@ -3205,14 +2388,19 @@ func TestTopicsStaging_EmbeddingReadersSeePublishAllAtOnce(t *testing.T) {
 			}
 			testkit.SeedTopicsThroughCore(t, e.fx.h.Store, e.d, e.fx.secrets.admin.Reveal(), owner, []testkit.TopicCoreSeed{{Key: testkit.TopicSemanticKeyA, Values: [][]byte{[]byte(testkit.TopicSemanticMeaning)}}})
 			testkit.SeedTopicVectors(t, e.fx.h.Store, owner, fake, nil)
-			_, _, values, call, release := stPausedOwnerTS(t, e, context.Background(), owner)
+			values := [][]byte{[]byte(testkit.TopicSemanticMeaning + testkit.TopicAddValueFirst), []byte(testkit.TopicSemanticMeaning + testkit.TopicAddValueSecond)}
+			seed := testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0], nil, values...)
+			pause := testkit.SetTopicPause(t)
+			release := func() { testkit.ReleaseTopicPause(t, pause) }
+			call := e.startTS(context.Background(), owner, testkit.TopicStoreKeys[0].Written, values)
+			e.waitHeldTS(t, owner, int64(len(seed)+len(values)+1))
 			defer release()
 			searchEnv := &searchEnvTQ{addEnvTO: e, owner: owner}
 			read := func(mode string) int64 {
 				t.Helper()
 				ctx, cancel := readCtxTS()
 				defer cancel()
-				req := reqTQ(owner, testkit.TopicStoreValueWord(), modeTQ(mode), pagingTQ(int64(len(values)+1), int64(len(values)+1)))
+				req := reqTQ(owner, testkit.TopicSemanticMeaning, modeTQ(mode), pagingTQ(int64(len(values)+1), int64(len(values)+1)))
 				var res core.TopicSearchResult
 				var err error
 				opts := []core.TopicOption{core.WithTopicDeployment(e.d), core.WithTopicSearchEmbedder(fake, nil)}
@@ -3224,13 +2412,13 @@ func TestTopicsStaging_EmbeddingReadersSeePublishAllAtOnce(t *testing.T) {
 				if err != nil || res.NotYetSearchable == nil {
 					t.Fatalf("staged embedding read %+v, %v", res, err)
 				}
-				n := *res.NotYetSearchable
+				n := *res.NotYetSearchable - int64(len(seed))
 				if n != 0 && n != int64(len(values)) {
 					t.Fatalf("partial staged count %d of %d", n, len(values))
 				}
 				staged := 0
 				for _, row := range res.Results {
-					if row.Value != testkit.TopicSemanticMeaning {
+					if slices.Contains(stringsTS(values), row.Value) {
 						staged++
 					}
 				}
@@ -3258,5 +2446,219 @@ func TestTopicsStaging_EmbeddingReadersSeePublishAllAtOnce(t *testing.T) {
 				t.Fatal(call.err)
 			}
 		})
+	}
+}
+
+// A permitted add can stage only against an existing Topic. These cases use
+// two absent requested values whose collision buckets exceed one read snapshot.
+func TestTopicsStaging_ReadBoundAddLifecycle(t *testing.T) {
+	for _, where := range []string{"publish", "cancel at publish", "cancel in checks", "renew at publish", "renew in checks"} {
+		t.Run(where, func(t *testing.T) {
+			e, clock := stEnvTS(t, testkit.TopicStoreShortLeasePeriod)
+			owner := testkit.TopicUsageBotOne.Owner
+			key := testkit.TopicStoreKeys[0]
+			vals := testkit.TopicStoreBulkValues(2)
+			seed := testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, key, nil, vals...)
+			before := e.viewTS(t, owner, key.Written)
+			status := e.statusTS(t, owner)
+			if want := stFiguresOfTS(rmUsageWantTO(key.Written, seed...)); status != want {
+				t.Fatalf("seed status = %+v, want %+v", status, want)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var release func()
+			var entered <-chan struct{}
+			checks := strings.Contains(where, "checks")
+			if checks {
+				entered, release = stCheckHookTS(t)
+			} else {
+				pause := testkit.SetTopicPause(t)
+				release = func() { testkit.ReleaseTopicPause(t, pause) }
+			}
+			defer release()
+			call := e.startTS(ctx, owner, key.Written, vals)
+			if checks {
+				waitEnteredTS(t, entered)
+			} else {
+				e.waitHeldTS(t, owner, int64(len(seed)+len(vals)))
+			}
+			if !reflect.DeepEqual(e.viewTS(t, owner, key.Written), before) || e.statusTS(t, owner) != status {
+				t.Fatal("held add changed get/list/owners/usage/status")
+			}
+			if call.finished() || !testkit.TopicStagedWrite(t, e.fx.h.StateDir) || !testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, clock.Now(), 0) {
+				t.Fatal("add did not hold a real stage and lease")
+			}
+			if strings.HasPrefix(where, "cancel") {
+				cancel()
+				call.wait(t, "cancelled add")
+				assertAddErrorTO(t, "cancelled", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
+				if !reflect.DeepEqual(e.viewTS(t, owner, key.Written), before) || e.statusTS(t, owner) != status {
+					t.Fatal("abandoned add changed visible state")
+				}
+				if stagesTS(t, e, store.TopicStageAbandoned) != 1 || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, clock.Now(), 0) {
+					t.Fatal("cancel did not abandon and release")
+				}
+				return
+			}
+			if strings.HasPrefix(where, "renew") {
+				// Move the store clock past the initial expiry; the real renewal loop
+				// must renew on that clock before the holder is allowed to publish.
+				period := e.fx.h.Store.TopicLeasePeriod()
+				horizon := clock.Now().Add(period + period/4)
+				clock.Step(period / 2)
+				testkit.WaitTopicCondition(t, "renewed lease beyond original expiry", func() (bool, string) {
+					ok := testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, horizon, period)
+					return ok, fmt.Sprint(ok)
+				})
+			}
+			if where == "publish" {
+				after := stFiguresOfTS(rmUsageWantTO(key.Written, slices.Concat(seed, vals)...))
+				ready, stop, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+				go func() {
+					first := true
+					for {
+						figures, err := e.statusErrTS(owner)
+						if err != nil {
+							done <- err
+							return
+						}
+						// Owner and admin are independent snapshots. Each must
+						// show its complete old or new figures, never a partial add.
+						if figures.owner != status.owner && figures.owner != after.owner {
+							done <- fmt.Errorf("partial owner status %+v, want %+v or %+v", figures.owner, status.owner, after.owner)
+							return
+						}
+						if figures.admin != status.admin && figures.admin != after.admin {
+							done <- fmt.Errorf("partial admin status %+v, want %+v or %+v", figures.admin, status.admin, after.admin)
+							return
+						}
+						if first {
+							close(ready)
+							first = false
+						}
+						select {
+						case <-stop:
+							done <- nil
+							return
+						default:
+						}
+					}
+				}()
+				defer func() {
+					close(stop)
+					if err := <-done; err != nil {
+						t.Errorf("status across staged publish: %v", err)
+					}
+				}()
+				waitEnteredTS(t, ready)
+			}
+			release()
+			call.wait(t, "published add")
+			if call.err != nil || call.res.Created || !slices.Equal(call.res.Outcomes, testkit.TopicAddedOutcomes(len(vals))) {
+				t.Fatalf("add %+v %v", call.res, call.err)
+			}
+			checkViewTS(t, "published", e.viewTS(t, owner, key.Written), key.Written, stringsTS(slices.Concat(seed, vals)))
+			if got, want := e.statusTS(t, owner), stFiguresOfTS(rmUsageWantTO(key.Written, slices.Concat(seed, vals)...)); got != want {
+				t.Fatalf("published status = %+v, want %+v", got, want)
+			}
+			if testkit.TopicStagedWrite(t, e.fx.h.StateDir) || testkit.TopicLeaseUnexpired(t, e.fx.h.StateDir, clock.Now(), 0) {
+				t.Fatal("published add retained stage/lease")
+			}
+		})
+	}
+}
+
+func TestTopicsStaging_ReadBoundAddLeaseLoss(t *testing.T) {
+	for _, loss := range stLossesTS {
+		t.Run(loss.name, func(t *testing.T) {
+			e, clock := stEnvTS(t, 0)
+			owner, key, vals, call, release := stPausedTS(t, e, context.Background())
+			defer release()
+			before := e.viewTS(t, owner, key)
+			loss.cause(t, e, clock, owner)
+			if loss.nextWrite {
+				extra := stSeedTS(100, 1)
+				res, err := core.TopicAdd(context.Background(), e.fx.h.Store, e.adminReqTO(owner, key, extra...), core.WithTopicDeployment(e.d))
+				if err != nil || res.Created || !slices.Equal(res.Outcomes, testkit.TopicAddedOutcomes(1)) {
+					t.Fatalf("waiting add %+v %v", res, err)
+				}
+				before = e.viewTS(t, owner, key)
+			}
+			release()
+			call.wait(t, "lost lease")
+			assertAddErrorTO(t, "lost lease", call.res, call.err, core.ErrTopicDatabaseUnavailable, nil)
+			if !reflect.DeepEqual(e.viewTS(t, owner, key), before) {
+				t.Fatal("lost stage published values")
+			}
+			next, err := core.TopicAdd(context.Background(), e.fx.h.Store, e.adminReqTO(owner, key, vals...), core.WithTopicDeployment(e.d))
+			if err != nil || next.Created || !slices.Equal(next.Outcomes, testkit.TopicAddedOutcomes(len(vals))) {
+				t.Fatalf("retry %+v %v", next, err)
+			}
+		})
+	}
+}
+
+func TestTopicsStaging_ReadBoundAddSerializesOwner(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	ctx := context.Background()
+	owner, key, vals, call, release := stPausedTS(t, e, ctx)
+	defer release()
+	before := e.viewTS(t, owner, key)
+	other := distinctPosterTE(t)
+	free := e.startTS(ctx, other, key, stSeedTS(100, 1))
+	free.wait(t, "other owner")
+	if free.err != nil || !free.res.Created {
+		t.Fatalf("other owner %+v %v", free.res, free.err)
+	}
+	base := e.rolledBackTS()
+	extra := stSeedTS(200, 1)
+	waiter := e.startTS(ctx, owner, key, [][]byte{vals[0], extra[0]})
+	testkit.WaitTopicCondition(t, "same-owner write polls held lease", func() (bool, string) { n := e.rolledBackTS(); return n > base, fmt.Sprint(n) })
+	if waiter.finished() || !reflect.DeepEqual(e.viewTS(t, owner, key), before) {
+		t.Fatal("waiting write escaped lease")
+	}
+	release()
+	call.wait(t, "held add")
+	waiter.wait(t, "waiting add")
+	if call.err != nil || waiter.err != nil || !slices.Equal(waiter.res.Outcomes, []string{core.TopicOutcomeAlreadyPresent, core.TopicOutcomeAdded}) {
+		t.Fatalf("held %v waiting %+v %v", call.err, waiter.res, waiter.err)
+	}
+}
+
+// A cursor opened on the existing Topic before publish still walks every
+// original value once, followed by the newly published values in call order.
+func TestTopicsStaging_ReadBoundGetChainAcrossPublish(t *testing.T) {
+	e, _ := stEnvTS(t, 0)
+	owner, key, values, call, release := stPausedTS(t, e, context.Background())
+	defer release()
+	before := e.viewTS(t, owner, key).values
+	pg := stFullTS()
+	pg.K = 1
+	first, err := e.getPageTS(owner, key, pg)
+	if err != nil || len(first.Results) != 1 || !first.HasMore {
+		t.Fatalf("first page %+v %v", first, err)
+	}
+	got := []string{first.Results[0].Value}
+	cursor := first.Cursor
+	release()
+	call.wait(t, "cursor publish")
+	if call.err != nil {
+		t.Fatal(call.err)
+	}
+	for cursor != "" {
+		page, err := e.getPageTS(owner, key, core.TopicPageParams{Cursor: cursor, CursorSupplied: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range page.Results {
+			got = append(got, row.Value)
+		}
+		if !page.HasMore {
+			break
+		}
+		cursor = page.Cursor
+	}
+	if want := append(slices.Clone(before), stringsTS(values)...); !slices.Equal(got, want) {
+		t.Fatalf("cursor read %d values, want %d without loss or repeats", len(got), len(want))
 	}
 }

@@ -27,7 +27,12 @@ Concretely:
   caller's input (a file or standard input) and stream it into core's
   accumulator (`core.TopicValueInput`), which computes every fact about it,
   so both surfaces judge the same bytes the same way; it does not hold a
-  whole large input, and reports an unreadable file with one fixed text that
+  whole large input. Shared core enforces raw-byte and supplied-item bounds
+  before deduplication; it validates every item even after discarding input
+  beyond either bound. Review byte-before-count-before-size/embedding
+  precedence, including duplicates, no-ops, missing targets and combined CLI
+  inputs, against [Topic input](../reference/surfaces.md#topic-input).
+  The binding reports an unreadable file with one fixed text that
   names only the flag, never the path or any content
   ([topics.md §7](topics.md#7-the-cli-binding)).
 - Deliberate exceptions (e.g. `recall secrets check-exposure` being
@@ -888,7 +893,8 @@ figure.
   (it invalidates every stored hash).
 - **Key reads are bounded by what a Topic can hold, and alias add's lookups by
   named keys.** A Topic's key rows are read whole (at most 2,668), an alias add
-  names at most `TopicInlineAliasKeys` (1,000) distinct folded keys, its
+  supplies at most the public call limit, below the store's
+  `TopicInlineAliasKeys` probe threshold; its
   largest-live-value lookup counts every entry against the read bound, and alias
   remove compares in memory ([topics.md §22](topics.md#22-keys-aliases-and-key-versions)).
   Flag a key read that scans the owner's keys, and any key write
@@ -1036,7 +1042,12 @@ contents [§13](topics.md#13-the-row-budget).
   whole Topic.
 - **Results do not depend on the threshold.** The staged flow reuses the
   visible commit's check function, so results, positions and errors match
-  across it. A test of a new add check covers both sides.
+  across it. A test of a new add, remove or alias check covers permitted
+  inline and read-bound staged routes. Public acceptance limits are separate
+  from store count thresholds: over-limit calls are refusal tests. Bounded
+  setup calls cannot replace stage visibility, renewal, cancellation,
+  abandonment, expiry/sweep and recovery proofs. Reuse the fixtures in the
+  [test writing guide](../guides/test-writing-guide.md#topics).
 - **An alias add stages nothing.** Its staged form (`StagedTopicAliasAdd`) takes
   the lease, reads in snapshots within the read bounds and writes only at its
   publish; all four staged kinds share `runTopicStaged`, so a new staged kind

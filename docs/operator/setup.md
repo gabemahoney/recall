@@ -3151,21 +3151,28 @@ space to the filesystem requires VACUUM.
 
 Topic writes never hold up message search, and the bounds need no setting:
 
-- No Topic transaction changes more than 1,000 value, index and vector rows
-  or holds the database's write lock more than 250 ms.
+- No Topic transaction changes more than 1,000 value, index and vector rows.
+  The 250 ms write-lock ceiling remains a release measurement target until an
+  authorized real-model check records it on final code.
 - Topic batch transactions leave at least 150 ms between them, across every
   process that writes Topics.
-- An add of more than 500 distinct values, and a remove of more than 1,000
-  distinct values, an alias add naming more than 1,000 distinct keys, or a
-  merge whose from-Topic holds more than 1,000 live values, is
+- Add/remove accept at most 500 supplied values per call, and alias
+  add/remove accept at most 500 supplied aliases, duplicates included. Keep
+  each call within 1 MiB of raw text too. Use explicit bounded calls for
+  larger lists; each is independently atomic. Delete and merge are exempt
+  from the supplied-item limit. The complete input rules are in
+  [Topic input](../reference/surfaces.md#topic-input).
+- A permitted add, remove or alias add whose checks exceed the read bounds,
+  or a merge whose from-Topic holds more than 1,000 live values, is
   staged under the bot's write lease: it runs in batches,
   then becomes visible in one small commit. That
   bot's other Topic writes wait for it, with no time limit; a write queued
   behind several staged calls waits for all of them. A delete is one
   transaction and never makes another write wait. Reads never wait, other
   bots' writes never wait, and message search keeps answering throughout.
-  Adds, alias adds and merges can also stage at or below their thresholds
-  when their checks would exceed a transaction's read bounds.
+  Merges can also stage below their source-count threshold when their checks
+  exceed a transaction's read bounds. The public input limit does not bound
+  alias re-embedding or merge/delete work to 500 existing values.
 - A staged add, remove, alias add or merge that is interrupted leaves nothing visible. One that is
   killed holds that bot's other writes for about 30 seconds after its last
   renewal of the lease, then they proceed.

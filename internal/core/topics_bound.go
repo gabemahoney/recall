@@ -29,3 +29,9 @@ const TopicEmbeddingOverhead = 64
 // single source for the bindings, the value-input accumulator
 // (TopicValueInput) and testkit's size builders.
 const TopicPerCallLimit = 1048576
+
+// TopicPerCallItemLimit is the most supplied values or aliases one add,
+// remove, alias add or alias remove accepts. Every item counts before
+// deduplication, including no-ops and items addressing a missing Topic. This
+// fixed bound is independent of TopicPerCallLimit; delete and merge are exempt.
+const TopicPerCallItemLimit = 500

@@ -11,7 +11,7 @@ package core
 // --values-file or standard input, possibly far past 1 MiB; the MCP handler
 // passes decoded items. Bindings only feed bytes: they never check
 // emptiness, UTF-8, U+0000 or sizes (SR-14.1). Because tier 5 outranks tier
-// 7, an empty or invalid item beyond the per-call limit must still be
+// 7, an empty or invalid item beyond either per-call limit must still be
 // reported at its position, so the accumulator checks every item whether or
 // not it keeps its bytes.
 //
@@ -20,12 +20,12 @@ package core
 //   - the true total of bytes fed, counted as received (duplicates
 //     included), overflow-safe for any input size (it saturates at the
 //     largest int64);
-//   - the item count;
+//   - the item count, duplicates included;
 //   - the exact bytes of every item while the running total is at most
-//     TopicPerCallLimit; once the total passes it, the retained bytes are
-//     dropped and nothing more is kept, so memory stays bounded at about
-//     the limit whatever the input size or item count: no per-item record
-//     exists for an unretained item;
+//     TopicPerCallLimit and the count at most TopicPerCallItemLimit; once
+//     either limit is passed, the retained bytes are dropped and nothing
+//     more is kept. Both bytes and per-item records stay bounded whatever
+//     the input size or item count;
 //   - the lowest-position tier-5 failure and its rule. Each item is checked
 //     in SR-3.4's order: empty, then not valid UTF-8 (validated correctly
 //     across chunk boundaries), then contains U+0000. One predicate set
@@ -49,7 +49,7 @@ package core
 // same; only the per-item rules differ: an alias item is checked by the key
 // pipeline's rules (empty after trimming, not valid UTF-8, a Cc or Cf
 // character; internal/topickey's streaming Validator, so an item past the
-// per-call limit still gets its verdict at its position), and Failure returns
+// either per-call limit still gets its verdict at its position), and Failure returns
 // the `aliases[<i>]: <rule text>` error. The retained items are the raw,
 // untrimmed bytes; the caller runs topickey.Parse on them.
 //
@@ -67,7 +67,7 @@ type TopicValueInput struct {
 	count int64
 	over  bool
 
-	// The retained items, nil once over the limit.
+	// The retained items, nil once over either limit.
 	items [][]byte
 
 	// The item in progress.
@@ -103,7 +103,11 @@ func (a *TopicValueInput) BeginItem() {
 	a.curNUL = false
 	a.curUTF8 = utf8Stream{}
 	a.curKey.Reset()
-	if !a.over {
+	if a.count >= TopicPerCallItemLimit {
+		// The next item is beyond the count bound. Keep validating it, but
+		// release all retained input before accepting any more bytes.
+		a.items = nil
+	} else if !a.over {
 		a.cur = []byte{}
 	}
 }
@@ -133,9 +137,6 @@ func (a *TopicValueInput) Write(p []byte) {
 		}
 		a.curUTF8.write(p)
 	}
-	if a.over {
-		return
-	}
 	if a.total > TopicPerCallLimit {
 		// Past the limit: stop retaining, drop what is held.
 		a.over = true
@@ -143,11 +144,14 @@ func (a *TopicValueInput) Write(p []byte) {
 		a.cur = nil
 		return
 	}
+	if a.count >= TopicPerCallItemLimit {
+		return
+	}
 	a.cur = append(a.cur, p...)
 }
 
 // EndItem ends the open item: it counts it, checks its rules and retains
-// its bytes while the total is within the limit. It does nothing when no
+// its bytes while both totals are within their limits. It does nothing when no
 // item is open.
 func (a *TopicValueInput) EndItem() {
 	if !a.open {
@@ -170,7 +174,7 @@ func (a *TopicValueInput) EndItem() {
 			a.fail(pos, TopicValueHasNUL)
 		}
 	}
-	if !a.over {
+	if !a.over && !a.OverItemLimit() {
 		a.items = append(a.items, a.cur)
 	}
 	a.cur = nil
@@ -196,6 +200,10 @@ func (a *TopicValueInput) Total() int64 { return a.total }
 // OverLimit reports that the total passed TopicPerCallLimit.
 func (a *TopicValueInput) OverLimit() bool { return a.over }
 
+// OverItemLimit reports that the supplied count passed TopicPerCallItemLimit.
+// Byte overflow is checked separately so it can take precedence.
+func (a *TopicValueInput) OverItemLimit() bool { return a.count > TopicPerCallItemLimit }
+
 // Failure returns the tier-5 error of the lowest-position item that broke
 // a value rule (in alias mode, a key rule), or nil when every item is valid.
 func (a *TopicValueInput) Failure() *TopicError {
@@ -209,10 +217,10 @@ func (a *TopicValueInput) Failure() *TopicError {
 }
 
 // Items returns the retained items, byte for byte, in order, when the call
-// is within the limit. Over the limit it returns nil: the bytes were not
+// is within both limits. Over either limit it returns nil: the bytes were not
 // kept. The slice and its items belong to the accumulator.
 func (a *TopicValueInput) Items() [][]byte {
-	if a.over {
+	if a.over || a.OverItemLimit() {
 		return nil
 	}
 	return a.items

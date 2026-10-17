@@ -150,7 +150,7 @@ func (r *isolationRun) waitEmbedded(t *testing.T, c testkit.SurfaceCaller) {
 func (r *isolationRun) script(t *testing.T, c testkit.SurfaceCaller, steps []testkit.TopicIsolationStep) []string {
 	t.Helper()
 	var transcript []string
-	for _, step := range steps {
+	for _, step := range testkit.TopicIsolationBoundedSteps(steps) {
 		r.setCaps(t, step)
 		r.waitEmbedded(t, c)
 		var res testkit.TopicResult
@@ -426,7 +426,7 @@ func (r *isolationRun) status(t *testing.T, c testkit.SurfaceCaller, step testki
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.
 func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	t.Parallel()
-	scriptA, scriptB := testkit.TopicIsolationBotADrainedScript(), testkit.TopicIsolationBotBAliasScript()
+	scriptA, scriptB := testkit.TopicIsolationBoundedSteps(testkit.TopicIsolationBotADrainedScript()), testkit.TopicIsolationBoundedSteps(testkit.TopicIsolationBotBAliasScript())
 	names := make([]string, 0, len(scriptA))
 	for _, step := range scriptA {
 		names = append(names, step.Name)

@@ -138,6 +138,8 @@ func (call *topicQueryCall) capture(req any) {
 			rec.ResultCount = sql.NullInt64{Int64: input.Count(), Valid: true}
 			if input.OverLimit() {
 				call.perCallRefusal = TopicValuesOverCallLimitError(input.Total()).Error()
+			} else if input.OverItemLimit() {
+				call.perCallRefusal = TopicValuesOverItemLimitError(input.Count()).Error()
 			}
 		}
 	}
@@ -199,7 +201,7 @@ func (call *topicQueryCall) capture(req any) {
 	}
 	if aliases != nil {
 		rec.ResultCount = sql.NullInt64{Int64: aliases.Count(), Valid: true}
-		call.aliasesOverLimit = aliases.OverLimit()
+		call.aliasesOverLimit = aliases.OverLimit() || aliases.OverItemLimit()
 		if !call.aliasesOverLimit {
 			items := []string{}
 			for _, item := range aliases.Items() {

@@ -28,19 +28,20 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/topickey"
 	"github.com/gabemahoney/recall/testkit"
 )
 
 // factsTIN is everything the accumulator knows after a feed.
 type factsTIN struct {
-	count, total int64
-	over         bool
-	items        [][]byte
-	failure      string // the error text, "" when none
+	count, total    int64
+	over, overItems bool
+	items           [][]byte
+	failure         string // the error text, "" when none
 }
 
 func factsOfTIN(a *core.TopicValueInput) factsTIN {
-	f := factsTIN{count: a.Count(), total: a.Total(), over: a.OverLimit(), items: a.Items()}
+	f := factsTIN{count: a.Count(), total: a.Total(), over: a.OverLimit(), overItems: a.OverItemLimit(), items: a.Items()}
 	if err := a.Failure(); err != nil {
 		f.failure = err.Text()
 	}
@@ -48,7 +49,7 @@ func factsOfTIN(a *core.TopicValueInput) factsTIN {
 }
 
 func (f factsTIN) equal(o factsTIN) bool {
-	return f.count == o.count && f.total == o.total && f.over == o.over && f.failure == o.failure &&
+	return f.count == o.count && f.total == o.total && f.over == o.over && f.overItems == o.overItems && f.failure == o.failure &&
 		len(f.items) == len(o.items) && slices.EqualFunc(f.items, o.items, bytes.Equal)
 }
 
@@ -300,4 +301,49 @@ func TestTopicsInput_ItemsPastTheLimitAreStillChecked(t *testing.T) {
 			t.Errorf("over %v, failure %v, want a valid rune cut by a chunk end past the limit to pass", a.OverLimit(), a.Failure())
 		}
 	})
+}
+
+// Count and bytes are independent facts; retention stops at either boundary,
+// while the lowest invalid item after the boundary is still reported.
+func TestTopicsInput_SuppliedItemLimit(t *testing.T) {
+	c := testkit.TopicAddCallLimitCases()
+	for _, alias := range []bool{false, true} {
+		for _, split := range []func([]byte) [][]byte{wholeTIN, bytewiseTIN} {
+			a := &core.TopicValueInput{}
+			if alias {
+				a = core.NewTopicAliasInput()
+			}
+			for _, it := range c.ItemRepeatedAt {
+				a.BeginItem()
+				for _, chunk := range split(it) {
+					a.Write(chunk)
+				}
+				a.EndItem()
+			}
+			if a.OverItemLimit() || a.OverLimit() || len(a.Items()) != core.TopicPerCallItemLimit {
+				t.Fatal("exact item boundary was not retained")
+			}
+			a.BeginItem()
+			a.Write([]byte(testkit.TopicAddValueSecond))
+			a.EndItem()
+			if !a.OverItemLimit() || a.OverLimit() || a.Items() != nil || a.Count() != core.TopicPerCallItemLimit+1 {
+				t.Fatal("count overflow did not discard input independently of bytes")
+			}
+			a.BeginItem()
+			a.Write([]byte{0xff})
+			a.EndItem()
+			if a.Failure() == nil {
+				t.Fatal("validation stopped after count overflow")
+			}
+			if alias {
+				if want := core.TopicAliasError(core.TopicPerCallItemLimit+1, topickey.RuleInvalidUTF8); a.Failure().Error() != want.Error() {
+					t.Fatalf("%v, want %v", a.Failure(), want)
+				}
+			} else {
+				if want := core.TopicValueError(core.TopicPerCallItemLimit+1, core.TopicValueInvalidUTF8); !a.Failure().Is(want) {
+					t.Fatalf("%v, want %v", a.Failure(), want)
+				}
+			}
+		}
+	}
 }

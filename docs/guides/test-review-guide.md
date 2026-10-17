@@ -305,7 +305,7 @@ meaningful. Coverage comes from cases, not test count.
       `not_yet_searchable`, then compares settled CLI/MCP pages. Check idle and
       backfill gate windows, the seven-owner population ceiling and display-key
       target-before-control ranking. Review the alias/merge fixture and strict
-      ordering, byte-bounded stopped-serve awaiting seed, same-state restart
+      ordering, count-and-byte-bounded stopped-serve awaiting seed, same-state restart
       and key-change timing against the [release Topic conventions](test-writing-guide.md#topics).
       Check each measured interval for actual message activity, qualified
       semantic/hybrid completions in the freshness and shared windows, and
@@ -368,8 +368,15 @@ meaningful. Coverage comes from cases, not test count.
       raw SQL, except in `internal/store`'s own tests, which query the stage
       and owner tables directly. An acceptance test of an add takes its
       inputs from `testkit/topic_accept_values.go`, `topic_parity_add.go` and
-      `topic_bulk.go`, with sizes computed from core's constants; a staged
-      add held across processes uses `StartTopicCLI`, `StartTopicMCPCall`,
+      `topic_bulk.go`, with sizes computed from core's constants. Public
+      500/501 cases count duplicates, no-ops and missing targets, combine CLI
+      inputs and validate every item beyond either bound. Byte overflow wins
+      before count, then item-size/embedding checks. Successful bulk setup
+      uses `TopicValueBatches` or established store seeds, preserving full
+      populations; oversized originals verify atomic refusal. A permitted
+      staged mutation uses `SeedTopicReadBoundSplit` with explicit present
+      and absent requested values and checks its returned complete seed. A
+      staged add held across processes uses `StartTopicCLI`, `StartTopicMCPCall`,
       `DialTopicDroppable` and `WaitTopicStageAbandoned`, never a fixed
       sleep; and a launched Topic process records `RECALL_TOPIC_TX_LOG`
       through `testkit/topic_launch.go` (the 250 ms hold is recorded, not
@@ -396,14 +403,15 @@ meaningful. Coverage comes from cases, not test count.
       `TopicAliasBoundScenario`, `TopicAliasCallLimitCases`, `TopicAliasPairs`),
       and extends the isolation alias scripts
       (`TopicIsolationBotACoreAliasScript`, `TopicIsolationBotBAliasScript`)
-      rather than copying them. A staged alias add test takes its threshold
-      counts (`TopicAliasAtThreshold`, `TopicAliasOverThreshold`), call items
-      and outcomes (`TopicAliasRouteItems`, `TopicAliasRouteOutcomes`,
-      `TopicAliasRepeatedItems`), refusal cases (`TopicAliasRefusals`) and
-      read-bound Topic (`SeedTopicAliasReadBound`, `TopicAliasReadBound`) from
-      the same alias fixtures, covers both sides of the threshold and the
-      read-bound fallback, and compares the staged and single-transaction
-      results whole. See [test-writing-guide.md](test-writing-guide.md#topics).
+      rather than copying them. A staged alias add uses
+      `SeedTopicAliasReadBound` / `TopicAliasReadBound` with a permitted list,
+      and compares its whole result to the same inline call. Internal store
+      thresholds are not public acceptance limits. Chunked setup never
+      replaces visibility, cancellation, renewal, abandonment, expiry,
+      resident sweep, killed-CLI or recovery proofs. Full release populations,
+      maximum-key bounded setup/removal, the 256 × 4 KiB add and large exempt
+      merge/delete remain intact; oversized original release calls are
+      count-limit refusals, with no lease or mutation. See [test-writing-guide.md](test-writing-guide.md#topics).
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

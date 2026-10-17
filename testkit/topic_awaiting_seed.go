@@ -18,7 +18,9 @@ type TopicAwaitingSeed struct {
 }
 
 // SeedTopicAwaiting adds every value before seeding vectors, then changes the
-// keys through real CLI/core alias writes. No resident worker may be running.
+// keys through real CLI/core alias writes. Stdin batches respect both the raw
+// UTF-8 byte limit and supplied-item limit, preserving the full population.
+// No resident worker may be running.
 func SeedTopicAwaiting(tb testing.TB, ctx context.Context, h *ServeHarness, admin SurfaceCaller, model string, seeds []TopicAwaitingSeed) error {
 	tb.Helper()
 	s, err := store.Open(h.StateDir)
@@ -34,7 +36,7 @@ func SeedTopicAwaiting(tb testing.TB, ctx context.Context, h *ServeHarness, admi
 	for _, seed := range seeds {
 		for start := 0; start < len(seed.Values); {
 			end, bytes := start, 0
-			for end < len(seed.Values) && len(seed.Values[end]) <= core.TopicPerCallLimit-bytes {
+			for end < len(seed.Values) && end-start < core.TopicPerCallItemLimit && len(seed.Values[end]) <= core.TopicPerCallLimit-bytes {
 				bytes += len(seed.Values[end])
 				end++
 			}

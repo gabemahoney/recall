@@ -48,6 +48,8 @@ const TopicGroupHelp = "A Topic is a named list of text values that one bot keep
 	"does not tell callers apart.\n\n" +
 	"Subcommands: add, remove, delete, get, search, list, usage, alias-add, alias-remove, merge, owners.\n\n" +
 	topicValueInputRules + "\n\n" +
+	"Add/remove and alias-add/alias-remove have independent per-call item and raw-text limits; see each command's help. " +
+	topicWriteChunkRules + "\n\n" +
 	"Topics are unrelated to the topic_summary field of message search results."
 
 // topicValueInputRules is the value-input guidance (SR-14.6): in the
@@ -60,6 +62,19 @@ const topicValueInputRules = "Value input: a value is exact text, kept byte for 
 	"while printf '%s\\0' ... writes items exactly. " +
 	"A value that starts with - goes after --. " +
 	"When reading values back to remove them, use --json, which keeps each value exact."
+
+const topicWriteChunkRules = "Split larger lists into explicit calls. Each chunk is independently atomic; " +
+	"recall does not split calls automatically or make several calls atomic together. " +
+	"Delete and merge are exempt from the supplied-item limit. Alias changes may re-embed more existing values than that limit."
+
+var topicWriteInputLimits = "Each add/remove accepts at most " + strconv.Itoa(TopicPerCallItemLimit) +
+	" supplied values, and each alias-add/alias-remove at most " + strconv.Itoa(TopicPerCallItemLimit) +
+	" supplied aliases. Duplicates and no-ops count, including when the addressing Topic is missing. " +
+	"Positional and file/standard-input items form one ordered list. The independent " + strconv.Itoa(TopicPerCallLimit) +
+	"-byte per-call limit counts every item's raw text, duplicates included; transport-envelope limits are separate. " +
+	"Every item is validated even beyond either limit. Total text bytes are checked before item count, " +
+	"then applicable per-item and embedding limits, conflicts and caps. " +
+	topicWriteChunkRules
 
 // TopicUsageShort is `recall topic usage`'s one-line summary.
 const TopicUsageShort = "Show a bot's Topic usage and limits"
@@ -125,16 +140,17 @@ var topicAddDescription = "Add values to one of the caller's Topics, named by ke
 	TopicValueRuleTextInvalidUTF8 + "\", \"values[<i>]: " + TopicValueRuleTextHasNUL + "\" (the lowest position first), \"" +
 	TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
 	"then the limits: \"values: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
-	"-byte per-call limit\", \"key: <n> bytes exceeds the <limit>-byte key limit\", " +
+	"-byte per-call limit\", \"" + topicOverItemLimitText("values", "<n>") +
+	"\", \"key: <n> bytes exceeds the <limit>-byte key limit\", " +
 	"\"values[<i>]: <n> bytes exceeds the <limit>-byte value limit\", " +
 	"\"values[<i>]: <size> bytes with the Topic's keys exceeds the " + strconv.Itoa(TopicEmbeddingBound) +
 	"-byte embedding bound\"; " +
 	"then the caps: \"Topic cap reached: <n> of <limit> Topics; delete or merge Topics to make room\", " +
 	"\"value cap reached: <n> of <limit> values\", \"storage cap reached: <n> of <limit> bytes\". " +
 	"No refusal repeats what was submitted.\n\n" +
-	"An add of more than " + strconv.Itoa(store.TopicInlineAddValues) + " distinct values is staged: it makes the bot's other Topic writes wait for it, " +
-	"with no time limit, while reads never wait. Adds at or below that size can also be staged when their checks would exceed " +
-	"a transaction's read bounds; otherwise they use one transaction. Results are the same either way. " +
+	topicWriteInputLimits + "\n\n" +
+	"An add is staged when its checks would exceed a transaction's read bounds: it makes the bot's other Topic writes wait for it, " +
+	"with no time limit, while reads never wait. Otherwise it uses one transaction. Results are the same either way. " +
 	"An add of any size waits behind the bot's earlier staged writes, with no time limit; " +
 	"a write behind several such calls waits for all of them.\n\n" +
 	"Topics are private to their owner and readable by admin. " +
@@ -179,10 +195,12 @@ var topicRemoveDescription = "Remove values from one of the caller's Topics, nam
 	TopicTextValuesNoneGiven + "\", \"values[<i>]: " + TopicValueRuleTextEmpty + "\", \"values[<i>]: " +
 	TopicValueRuleTextInvalidUTF8 + "\", \"values[<i>]: " + TopicValueRuleTextHasNUL + "\" (the lowest position first), \"" +
 	TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
-	"then the one limit, \"values: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
-	"-byte per-call limit\". No refusal repeats what was submitted.\n\n" +
-	"A remove is all or nothing. A remove of more than " + strconv.Itoa(store.TopicInlineRemoveValues) +
-	" distinct values is staged: it makes the bot's other Topic writes wait for it, with no time limit, " +
+	"then the limits, \"values: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
+	"-byte per-call limit\", \"" + topicOverItemLimitText("values", "<n>") +
+	"\". No refusal repeats what was submitted.\n\n" +
+	topicWriteInputLimits + "\n\n" +
+	"A remove is all or nothing. A remove is staged when its checks would exceed a transaction's read bounds: " +
+	"it makes the bot's other Topic writes wait for it, with no time limit, " +
 	"while reads never wait; results are the same either way. " +
 	"Admin can remove from any bot's Topic, naming it with owner.\n\n" +
 	"Topics are private to their owner and readable by admin. " +
@@ -262,14 +280,15 @@ var topicAliasAddDescription = "Give one of the caller's Topics more keys, named
 	topickey.RuleTextInvalidUTF8 + "\", \"aliases[<i>]: " + topickey.RuleTextControlOrFormat +
 	"\" (the lowest position first), \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
 	"then the limits: \"aliases: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
-	"-byte per-call limit\", \"aliases[<i>]: <n> bytes exceeds the <limit>-byte key limit\", " +
+	"-byte per-call limit\", \"" + topicOverItemLimitText(TopicAliasesParam, "<n>") +
+	"\", \"aliases[<i>]: <n> bytes exceeds the <limit>-byte key limit\", " +
 	"\"aliases: <size> bytes with the Topic's keys exceeds the " + strconv.Itoa(TopicEmbeddingBound) +
 	"-byte embedding bound\"; " +
 	"then the conflict, \"aliases[<i>]: " + topicTextAliasConflict + "\" (an alias that is already a key of another of the bot's Topics); " +
 	"then the cap, \"storage cap reached: <n> of <limit> bytes\". No refusal repeats what was submitted.\n\n" +
-	"An alias add naming more than " + strconv.Itoa(store.TopicInlineAliasKeys) + " distinct keys is staged: it makes the bot's other Topic writes wait for it, " +
-	"with no time limit, while reads never wait; results are the same either way. Smaller alias adds are staged only when " +
-	"their checks would exceed a transaction's read bounds; otherwise they do not make other writes wait.\n\n" +
+	topicWriteInputLimits + "\n\n" +
+	"An alias add is staged when its checks would exceed a transaction's read bounds: it makes the bot's other Topic writes wait for it, " +
+	"with no time limit, while reads never wait; results are the same either way.\n\n" +
 	"Topics are private to their owner and readable by admin. " +
 	"Topics are unrelated to the topic_summary field of message search results."
 
@@ -310,9 +329,11 @@ var topicAliasRemoveDescription = "Remove keys from one of the caller's Topics, 
 	TopicTextAliasesNoneGiven + "\", \"aliases[<i>]: " + topickey.RuleTextEmpty + "\", \"aliases[<i>]: " +
 	topickey.RuleTextInvalidUTF8 + "\", \"aliases[<i>]: " + topickey.RuleTextControlOrFormat +
 	"\" (the lowest position first), \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
-	"then the one limit, \"aliases: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
-	"-byte per-call limit\"; then \"" + TopicTextAliasesLastKey + "\" (the call would leave the Topic with no keys). " +
+	"then the limits, \"aliases: <n> bytes in this call exceeds the " + strconv.Itoa(TopicPerCallLimit) +
+	"-byte per-call limit\", \"" + topicOverItemLimitText(TopicAliasesParam, "<n>") +
+	"\"; then \"" + TopicTextAliasesLastKey + "\" (the call would leave the Topic with no keys). " +
 	"No refusal repeats what was submitted.\n\n" +
+	topicWriteInputLimits + "\n\n" +
 	"An alias remove is all or nothing and one transaction; it never makes the bot's other writes wait. " +
 	"Admin can remove keys from any bot's Topic, naming it with owner.\n\n" +
 	"Topics are private to their owner and readable by admin. " +

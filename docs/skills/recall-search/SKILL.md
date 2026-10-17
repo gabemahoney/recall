@@ -148,3 +148,17 @@ Anti-patterns: `"ECONNREFUSED build failure error" --mode hybrid` (diluted, buri
 on an enumeration (silently drops other conversations).
 Answering "Do we have Topics?" from repo docs, then `"topics feature list browse topics" --mode hybrid`
 (missed; bare `"topics" --mode lexical` found the request at once).
+
+## Topic input limits
+
+When a task separately authorizes Topic writes, CLI `topic add`/`remove` and
+MCP `recall_topic_add`/`recall_topic_remove` take at most 500 supplied values;
+`topic alias-add`/`alias-remove` and `recall_topic_alias_add`/
+`recall_topic_alias_remove` take at most 500 supplied aliases. Count duplicates
+and no-ops, including missing targets. CLI positionals plus file or standard
+input form one list. Keep raw text within 1 MiB as well. Split larger lists
+into explicit calls within both bounds; each call is independently atomic.
+Delete and merge are exempt, and alias changes can re-embed more than 500
+existing values. For sizes and validation details, run `recall topic add --help`,
+`recall topic remove --help`, `recall topic alias-add --help`, or
+`recall topic alias-remove --help` for the operation you need.

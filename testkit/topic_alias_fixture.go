@@ -91,7 +91,9 @@ func CoreTopicAliasRemoveRequest(caller core.CallerDeclaration, key string, keys
 
 // TopicAliasKeys returns n distinct short keys that stay distinct once
 // folded and are none of the other fixtures' keys: decimal numbers, so a
-// call of TopicInlineAliasKeys of them stays within the embedding bound.
+// set of TopicInlineAliasKeys of them stays within the embedding bound.
+// Public calls still obey core.TopicPerCallItemLimit; use explicit chunks for
+// larger successful setup and retain unsplit lists only as refusal cases.
 func TopicAliasKeys(n int) []string {
 	out := make([]string, n)
 	for i := range out {
@@ -189,7 +191,7 @@ const (
 // edge): Display (one byte) and Aliases (the other 2,667), distinct by folded
 // form, every one a valid key, 68 of one byte and 2,600 of two, with Value, a
 // one-byte value. Batches cut Aliases into calls of at most
-// store.TopicInlineAliasKeys. Extra is one more valid key, free; OverSize the
+// core.TopicPerCallItemLimit. Extra is one more valid key, free; OverSize the
 // size an alias add of it reports against the bound (the value, the key size
 // after the call and the overhead).
 type TopicAliasFullSet struct {
@@ -237,21 +239,27 @@ func TopicAliasFullSetOf() TopicAliasFullSet {
 	}
 	set.OverSize = int64(len(set.Value)) + set.KeySize + 1 + int64(len(extra)) + core.TopicEmbeddingOverhead
 	for rest := set.Aliases; len(rest) > 0; {
-		n := min(len(rest), store.TopicInlineAliasKeys)
+		n := min(len(rest), core.TopicPerCallItemLimit)
 		set.Batches, rest = append(set.Batches, rest[:n]), rest[n:]
 	}
 	return set
 }
 
-// TopicAliasCallLimit is the alias lists of the per-call limit: Over passes it
+// TopicAliasCallLimit holds independent supplied-item and raw-byte cases.
+// ItemAt/ItemOver use distinct keys; RepeatedAt/RepeatedOver count duplicates.
+// Both exceeds both limits, proving byte-before-count precedence.
+// Over passes the byte limit
 // by exactly one byte (two aliases, the second one byte longer than half the
 // limit) with true total OverTotal, and Far is four aliases of half the limit,
 // far over, with total FarTotal.
 type TopicAliasCallLimit struct {
-	Over      []string
-	OverTotal int64
-	Far       []string
-	FarTotal  int64
+	ItemAt, ItemOver, RepeatedAt, RepeatedOver []string
+	Both                                       []string
+	BothTotal                                  int64
+	Over                                       []string
+	OverTotal                                  int64
+	Far                                        []string
+	FarTotal                                   int64
 }
 
 // TopicAliasCallLimitCases returns the per-call limit lists, built from
@@ -260,7 +268,11 @@ func TopicAliasCallLimitCases() TopicAliasCallLimit {
 	half := core.TopicPerCallLimit / 2
 	over := []string{TopicAliasOfSize(half), TopicAliasOfSize(half + 1)}
 	far := slices.Repeat([]string{TopicAliasOfSize(half)}, 4)
+	both := append(slices.Clone(over), slices.Repeat([]string{TopicAliasPlatypus}, core.TopicPerCallItemLimit-1)...)
 	return TopicAliasCallLimit{
+		Both: both, BothTotal: int64(len(over[0]) + len(over[1]) + (core.TopicPerCallItemLimit-1)*len(TopicAliasPlatypus)),
+		ItemAt: TopicAliasKeys(core.TopicPerCallItemLimit), ItemOver: TopicAliasKeys(core.TopicPerCallItemLimit + 1),
+		RepeatedAt: slices.Repeat([]string{TopicAliasPlatypus}, core.TopicPerCallItemLimit), RepeatedOver: slices.Repeat([]string{TopicAliasPlatypus}, core.TopicPerCallItemLimit+1),
 		Over: over, OverTotal: int64(len(over[0]) + len(over[1])),
 		Far: far, FarTotal: int64(4 * len(far[0])),
 	}
@@ -289,7 +301,11 @@ func TopicAliasPairs() []TopicAliasPair {
 	tooLarge := func(pos int64, alias string, caps TopicsCaps) *core.TopicError {
 		return core.TopicAliasTooLargeError(pos, int64(len(alias)), caps.MaxKeyBytes)
 	}
+	countItems := slices.Repeat([]string{sc.OverAlias}, core.TopicPerCallItemLimit+1)
+	countItems[0] = other
 	return []TopicAliasPair{
+		{"count before key, embedding, conflict and storage", countItems, storageTiny.With(TopicsConfigKeyMaxKeyBytes, 1), core.TopicAliasesOverItemLimitError(int64(len(countItems)))},
+
 		{"an oversized alias beside a conflicting alias", []string{other, sc.OverAlias}, keyCap, tooLarge(1, sc.OverAlias, keyCap)},
 		{"a conflicting alias in a call that would also break the storage cap", []string{other, sc.FitAlias}, storageTiny, core.TopicAliasConflictError(0)},
 		{"an oversized alias in a call that would also break the bound", []string{sc.OverAlias}, keyCap, tooLarge(0, sc.OverAlias, keyCap)},
@@ -299,10 +315,10 @@ func TopicAliasPairs() []TopicAliasPair {
 	}
 }
 
-// The staged alias add's threshold (SR-8.2, SR-17.4), the counts either side of
-// it: an alias add naming at most TopicAliasAtThreshold distinct folded keys is
-// one visible commit, one naming TopicAliasOverThreshold or more is staged. Both
-// come from the store's constant.
+// The internal store alias-add probe threshold and the counts either side
+// of it. These exceed the public supplied-item bound: public calls at those
+// counts are refusal cases. Accepted staged alias checks use the read-bound
+// fixture below; both threshold counts derive from the store's constant.
 const (
 	// TopicAliasAtThreshold is the most distinct folded aliases a single-transaction
 	// alias add takes (SR-8.2).
@@ -346,8 +362,8 @@ func TopicAliasRouteOutcomes(distinct int) []string {
 // TopicAliasRepeated is an alias list of more items than the single-transaction
 // threshold whose distinct folded forms stay within it (SR-8.2): Distinct
 // distinct keys (TopicAliasAtThreshold), then repeats of them by exact copy and
-// by upper-case spelling, so Items has more than Distinct entries and the call
-// is still one visible commit.
+// by upper-case spelling, so Items has more than Distinct entries. This is a
+// store-threshold fixture; its unsplit public call exceeds the item bound.
 type TopicAliasRepeated struct {
 	Items    []string
 	Distinct int
@@ -363,8 +379,9 @@ func TopicAliasRepeatedItems() TopicAliasRepeated {
 }
 
 // TopicAliasRefusal is an alias add that the checks refuse (SR-7), built to
-// fall on either side of the staging threshold: the same call at every
-// distinct count gets the same error.
+// compare permitted inline and read-bound staged routes: the same call at
+// each permitted distinct count gets the same error. Oversized public lists
+// receive the earlier count-limit error instead.
 type TopicAliasRefusal struct {
 	Name  string
 	Items []string
@@ -435,8 +452,9 @@ const (
 // TopicAliasReadBound is the read-bound scenario's Topic (SR-8.2, Resolution 61):
 // one live value, Live, below DeadLarge and DeadMid, each a list of removed
 // values, together more than store.TopicValueReadBound of them, so the largest
-// live value cannot be found within one transaction's reads (an alias add of
-// any count stages) and is found by the continued walk's second read snapshot.
+// live value cannot be found within one transaction's reads. A permitted
+// alias add with a free key stages and finds it through the continued walk's
+// next read snapshot.
 type TopicAliasReadBound struct {
 	Live      []byte
 	DeadLarge [][]byte
@@ -444,11 +462,13 @@ type TopicAliasReadBound struct {
 }
 
 // SeedTopicAliasReadBound seeds owner's Topic of key with the scenario: the live
-// value (TopicAliasValue) and the dead values, which are then removed in two
-// calls of more than half the inline remove limit each, so their rows are
+// value (TopicAliasValue) and the dead values, which are then removed through
+// two direct store calls above half the inline remove capacity. These are
+// store setup, independent of the public supplied-item limit; their rows are
 // marked removed and kept (not purged) and the owner's counters stay
-// consistent.
-func SeedTopicAliasReadBound(tb testing.TB, s *store.Store, owner, key string) TopicAliasReadBound {
+// consistent. An optional live value preserves an existing caller fixture;
+// an existing Topic is extended without seeding its live value again.
+func SeedTopicAliasReadBound(tb testing.TB, s *store.Store, owner, key string, live ...[]byte) TopicAliasReadBound {
 	tb.Helper()
 	k, err := topickey.Parse(topickey.ParamKey, key)
 	if err != nil {
@@ -463,8 +483,17 @@ func SeedTopicAliasReadBound(tb testing.TB, s *store.Store, owner, key string) T
 		DeadLarge: TopicStoreValues(half, topicAliasDeadLarge),
 		DeadMid:   TopicStoreValues(half, topicAliasDeadMid),
 	}
-	seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{{Written: k.Written, Folded: k.Folded}},
-		Values: []store.TopicSeedValue{{Bytes: sc.Live}}}
+	if len(live) > 0 {
+		sc.Live = live[0]
+	}
+	seed := store.TopicSeed{Owner: owner, Keys: []store.TopicSeedKey{{Written: k.Written, Folded: k.Folded}}}
+	page, err := s.ReadTopicGet(context.Background(), store.TopicGetQuery{Owner: owner, FoldedKey: k.Folded, AfterPosition: -1, Limit: 1})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if !page.Found {
+		seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: sc.Live})
+	}
 	for _, dead := range [][][]byte{sc.DeadLarge, sc.DeadMid} {
 		for _, v := range dead {
 			seed.Values = append(seed.Values, store.TopicSeedValue{Bytes: v})

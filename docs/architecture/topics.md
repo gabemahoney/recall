@@ -219,8 +219,12 @@ order:
    cursor exclusivity when the operation takes a cursor (SR-9.4).
 6. **Embedder.** Embedding backend unavailable (semantic and hybrid
    search only).
-7. **Limits.** The per-call limit, then the key and value (or alias)
-   size caps by position, then the embedding bound (SR-4.5's order).
+7. **Limits.** Total raw text bytes, then supplied-item count, then the
+   applicable key and value (or alias) size caps by position, then the
+   embedding bound. Both call limits apply before deduplication, including
+   no-ops and missing targets. Every item's tier-5 validation runs first,
+   even beyond either limit. The caller contract and exact refusals are in
+   [Topic input](../reference/surfaces.md#topic-input).
 8. **Conflict.** The key conflict and the last-key refusal.
 9. **Caps.** Topic, then value, then storage.
 
@@ -473,9 +477,12 @@ caller-facing input contract is [Topic input](../reference/surfaces.md#topic-inp
 
 - **Streaming.** The file is read in fixed-size chunks and handed to the
   accumulator as it goes; the binding never holds the whole input, and the
-  accumulator retains nothing past the per-call limit, so memory does not
-  grow with the input. The total is still counted to the true size, so a
-  refusal past the limit names the real total.
+  accumulator drops retained bytes and per-item records once either call
+  limit is passed, so memory does not grow with the input. Byte and item
+  totals and every item's validation still run, so refusals retain their
+  true totals, positional order and tier precedence. The fixed shared-core
+  constants are `TopicPerCallLimit` and `TopicPerCallItemLimit`; bindings
+  enforce no separate limits and configuration adds no setting.
 - **NUL splitting.** Items are separated by U+0000. One trailing U+0000 is
   dropped, so empty content adds nothing, content with no U+0000 is one
   item, and a lone U+0000 is one empty item (core refuses it by position).
@@ -819,13 +826,20 @@ nothing of the stage until the publish commits, then all of it at once.
 
 ### When an add is staged
 
-An add runs staged when it carries more than 500 distinct values, or when its
-single-transaction attempt rolls back because its by-bytes reads would pass the
-read bound (`store.ErrTopicMustStage`). Tier 5 and the per-call limit have
-passed before the choice. The caller cannot tell which side fell where:
-results, outcomes, positions and errors, and their order, are identical.
-The 500-value threshold is the row budget (1,000) over the two rows a value
-costs.
+A permitted add runs staged when its single-transaction attempt rolls back
+because its by-bytes reads would pass the read bound
+(`store.ErrTopicMustStage`). Tier 5 and both public call limits have passed
+before the choice. The caller cannot tell which route was taken: results,
+outcomes, positions and errors, and their order, are identical.
+
+The public bound is 500 supplied items before deduplication. It fits the
+store's 500-distinct-value inline capacity (the row budget divided by two
+rows per added value), so count alone never sends an accepted add to staging.
+Read-bound checks can still require several snapshots, lease renewal and
+staging of real new values under an existing Topic. Explicit bounded calls
+used to populate a large Topic are independently atomic; they do not replace
+this flow or provide atomicity across calls. Delete and merge are exempt from
+the supplied-item limit.
 
 A known limit: one value's hash bucket is read whole under the 1,000-entry read
 bound, and the by-bytes lookup reads every row stored under the Topic with that
@@ -837,11 +851,12 @@ in pages across snapshots under the lease.
 
 ### The staged remove
 
-A remove runs staged, on the same lease and flow, when it carries more than
-1,000 distinct values (the row budget, one marked value costing one row), or
-when its single-transaction attempt rolls back because its by-bytes lookups
-would pass the read bound (`store.ErrTopicMustStage`, §19). Tier 5 and the
-per-call limit have passed before the choice. As for an add, the caller cannot
+A permitted remove runs staged, on the same lease and flow, when its
+single-transaction attempt rolls back because its by-bytes lookups would
+pass the read bound (`store.ErrTopicMustStage`, §19). The public supplied-item
+limit is below the store's 1,000-distinct-value capacity (one marked value
+costs one budgeted row), so count alone cannot select staging. Tier 5 and
+both call limits have passed before the choice. As for an add, the caller cannot
 tell which side fell where: results, outcomes and errors, and their order, are
 identical. The code is `StagedTopicRemove` in
 [`internal/store/topic_remove.go`](../../internal/store/topic_remove.go) and
@@ -888,12 +903,13 @@ same way, with `database unavailable`, nothing changed and the lease released.
 
 ### The staged alias add
 
-An alias add runs staged, on the same lease and flow, when it names more than
-1,000 distinct folded keys (`TopicInlineAliasKeys`, the most one statement
-probes), or when its single-transaction attempt rolls back because its reads
-would pass a read bound (`store.ErrTopicMustStage`; in practice the walk for
-the Topic's largest live value passing 1,000 entries, §22). Tier 5 and the
-per-call limit have passed before the choice, and, as for an add, the caller
+A permitted alias add runs staged, on the same lease and flow, when its
+single-transaction attempt rolls back because its reads would pass a read
+bound (`store.ErrTopicMustStage`; in practice the walk for the Topic's largest
+live value passing 1,000 entries, §22). The public limit of 500 supplied
+aliases is below the store's `TopicInlineAliasKeys` probe threshold; count
+alone cannot select this route. Tier 5 and both call limits have passed
+before the choice, and, as for an add, the caller
 cannot tell which side fell where: results, outcomes, positions and errors, and
 their order, are identical. The code is `StagedTopicAliasAdd` in
 [`internal/store/topic_keys_staged.go`](../../internal/store/topic_keys_staged.go)
@@ -926,9 +942,10 @@ steps are the lease, the checks and the publish.
 3. **Publish.** One small spaced transaction is the visible commit. It confirms
    the lease and the stage, marks the stage published, reads the Topic's key
    rows for the next place and the key document, appends the new key rows in
-   call order, in chunks of at most 1,000 per statement (a Topic can still take
-   up to 2,667 new keys, §22; key rows are bookkeeping and do not count against
-   the row budget, §13), rewrites the key document, draws the key version and
+   call order, within the internal 1,000-key statement bound (a public call
+   supplies at most 500 aliases; a Topic can accumulate 2,668 keys across
+   calls, §22). Key rows are bookkeeping and do not count against the row
+   budget (§13). It rewrites the key document, draws the key version and
    updates the owner's storage usage by the new keys' bytes (§22), and clears the
    lease. A reader sees none of the new keys until the publish commits, then all
    of them at once.
@@ -1918,8 +1935,9 @@ synchronously, so a Topic transaction that held the lock for long would delay
 message search. Bounding the rows is designed to keep every hold within
 250 ms (`TopicHoldLimit`), checked at the 25,000-value scale by the
 [release check](#26-performance-targets). This remains a design target until
-an authorized real run records its result. An add of up to 500 distinct values
-fits one transaction because a value costs two budgeted rows; more is staged (§9).
+an authorized real run records its result. Every accepted add fits the row
+budget because a value costs two budgeted rows and the supplied-item limit
+is 500; a read-bound fallback can still require staging (§9).
 
 **Vectors.** Vector rows are deleted only by primary key, so a transaction
 removes at most 250 vectors that exist, and a visible commit at most 64 (the
@@ -2427,8 +2445,10 @@ Its surface-specific coverage is:
   group help.
 - **`internal/core/topics_input_test.go`**, **`topics_input_internal_test.go`**:
   the value accumulator, which both surfaces feed: chunk splits and whole
-  items give the same facts, positions and the per-call limit counted to the
-  true total, and nothing retained past the limit.
+  items give the same facts and positions, byte and supplied-item totals stay
+  exact, every item is validated beyond either bound, and nothing is retained
+  past either limit. 500/501 cases include duplicates, missing targets,
+  byte-before-count and count-before-size/embedding precedence.
 - **`internal/core/cursor_test.go`**: each Topic cursor's round trip, every other
   decoder refusing it, the binding rules and the unchanged message cursors; the
   `topic_search` rows hold the frozen mode, text and scope and the score's
@@ -2444,8 +2464,9 @@ Its surface-specific coverage is:
   nothing, the state-directory form matching an open store, a scale guard and a
   cancelled context leaving later searches working; and the tokenizer check
   healing a lost connection.
-- **`internal/core/topics_staging_test.go`**: the staged add in core: the
-  threshold being invisible, refusals under the lease, a paused stage that
+- **`internal/core/topics_staging_test.go`**: permitted read-bound add, remove
+  and alias-add mutations, matched against inline results; refusals under the
+  lease, a paused stage that
   reads never wait for, the owner's other write waiting while another owner
   never does, renewal through a long hold, a lost lease, and cancellation
   releasing the lease at once.
@@ -2629,16 +2650,16 @@ Its surface-specific coverage is:
   adds and deletes); and get and list delivering everything, to the bot
   and to admin naming it, over caps lowered below what is stored (a read never
   checks a cap), and lexical search finding every value over the lowered caps.
-- **`test/acceptance/topics_bulk_test.go`**: staged adds across processes: an
-  add just over the threshold giving the results of a smaller one on both
-  surfaces; a killed CLI add leaving nothing visible and the owner's writes
+- **`test/acceptance/topics_bulk_test.go`**: permitted read-bound staged adds
+  across processes giving the results of inline calls on both surfaces; a
+  killed CLI add leaving nothing visible and the owner's writes
   waiting until the lease expires; an MCP add whose connection drops
   abandoning its stage and releasing its lease at once; message search
   answering during a held stage; and a crash after the publish keeping every
   value. Every process records its transactions (`RECALL_TOPIC_TX_LOG`); the
   250 ms hold is recorded, not asserted. It also holds the remove rows: a
-  remove just over the threshold giving a smaller one's results on both
-  surfaces and invisible until it publishes, a killed CLI remove leaving every
+  permitted read-bound remove matching inline results on both surfaces and
+  invisible until it publishes, a killed CLI remove leaving every
   value live, and the deferred rows of removes and deletes left to the next
   serve by the one-shot CLI and final while clean-up is held.
 - **`test/acceptance/topics_admin_test.go`**: an admin add acting on the
@@ -3032,17 +3053,18 @@ remove and delete create no owner record; only a staged remove's lease take does
 - **The last value deletes the Topic.** When the values removed are every live
   value of the Topic, the commit deletes the Topic exactly as a delete does, so
   a Topic never stays live with no value.
-- **One transaction, at most 1,000 distinct values,** because marking costs a
-  budgeted row each (§13). Beyond that, or when the by-bytes lookups (or the
-  liveness checks of their matches) would pass the read bound, the commit rolls
-  back having changed nothing and reports that it must stage, and core runs the
+- **Accepted input fits the marking budget.** The supplied-item limit is
+  below the store's 1,000-distinct-value capacity, because marking costs one
+  budgeted row (§13). When the by-bytes lookups or the liveness checks of
+  their matches would pass the read bound, the commit rolls back having
+  changed nothing and reports that it must stage, and core runs the
   remove staged on the owner's lease (§9, The staged remove) with identical
   results. A last-value remove also reads the stored values for the inline
   decision (below); if that read meets the bound it does not stage, but leaves
   the rows to clean-up, as delete does, and the Topic is still deleted. A staged
   remove that takes the Topic's last live value retires the Topic at its
   publish the same way, and a staged remove of every live value marks no value.
-- **Only the per-call limit applies.** Remove checks no size cap, Topic cap,
+- **Both per-call limits apply.** Remove checks no size cap, Topic cap,
   value cap, storage cap or embedding bound, so an owner over every lowered cap
   can still remove and delete.
 
@@ -3698,9 +3720,10 @@ sees the database-unavailable error (tier 2).
 
 ### Validating an alias past the per-call limit
 
-An alias add's items together carry at most 1,048,576 bytes (`TopicPerCallLimit`),
-and the tier-5 verdict of every item is reported at its position before the limit
-is, so an item past the limit is judged although its bytes were not kept. The
+Alias add and remove share the raw-byte and supplied-item bounds
+(`TopicPerCallLimit` and `TopicPerCallItemLimit`). The tier-5 verdict of every
+item is reported at its position before either limit, so an item beyond
+either bound is judged although its bytes were not kept. The
 `internal/topickey` package's streaming `Validator` gives that verdict: fed an
 item in chunks split anywhere, it reports the same first rule as `Parse` does for
 the concatenated bytes, in constant memory, because both classify each character
@@ -3719,8 +3742,8 @@ through one function. It produces no written or folded form.
   and 2,600 two-byte keys total 7,935 bytes, 2,668 keys.
 - **Named keys.** An alias add looks up the owner's keys of at most 1,000 distinct
   folded forms (`TopicInlineAliasKeys`) in one statement of at most 1,000 probes of
-  the unique `(owner, folded)` index. An alias add naming more distinct keys is
-  not a single commit: it changes nothing and takes the staged path.
+  the unique `(owner, folded)` index. This internal threshold exceeds the
+  public supplied-item limit; larger lists are refused before store routing.
 - **The largest live value.** The bound needs the Topic's largest live value, read
   from the length index of the Topic's values from the largest down, skipping
   entries that are no longer live (the shared liveness definition, §11) and
@@ -3728,11 +3751,12 @@ through one function. It produces no written or folded form.
   bound. An alias add whose lookup would pass it changes nothing and takes the
   staged path.
 - **Alias remove.** It compares its named keys with the Topic's key rows in
-  memory, so it reads no more than the key rows, takes any number of keys and
-  never stages.
+  memory, so it reads no more than the key rows and never stages. Its supplied
+  aliases still obey both public call limits.
 
-The staged path of an alias add is one routing point in core, reached by both of
-the last two limits: it runs the shared staged flow (§9, The staged alias add).
+The staged path of a permitted alias add is one routing point in core,
+reached by the largest-live-value read bound: it runs the shared staged flow
+(§9, The staged alias add).
 There the named keys are classified in read snapshots of at most 1,000 folded
 forms each and the largest-live-value walk is continued across snapshots (§14,
 The continued walk), so every snapshot stays within the same bounds and the
@@ -3913,9 +3937,9 @@ record a read or refusal, including a refused write that created an empty
 database for its checks.
 
 The approved deviation from retaining submitted aliases is deliberately
-bounded: any otherwise-loggable refusal with alias input over 1,048,576
-bytes records `{}` for parameters, even if a tier-4 or tier-5 error precedes
-the per-call-limit check. Counting and validation continue while excess
+bounded: any otherwise-loggable refusal with alias input over either the
+raw-byte or supplied-item bound records `{}` for parameters, even if a tier-4
+or tier-5 error precedes the per-call-limit check. Counting and validation continue while excess
 input is discarded. Bounded memory takes precedence over logging
 pathological input; retaining discarded bytes would violate that bound.
 The actual error text and tier, every limit, within-bound alias logging and
@@ -4059,12 +4083,16 @@ result until the authorized release run is performed.
 
 The foreground classes cover full-Topic delete and asymmetric merges in both
 directions, small alias writes on a full Topic, the maximum-key Topic, bulk
-aliases, maximum-byte inline/staged add and staged remove, an abandoned fully
-staged CLI add reclaimed by the resident expired-lease sweep, and the
-costliest inline vector delete. The 314,432-alias add takes the staged path
-and is refused at tier 7; the 314,432-key alias remove is single-transaction
-and includes all existing aliases. Staged alias add takes a lease and performs
-checks without staging rows. The 64-value, 1 KiB inline delete runs first and
+aliases, the maximum-byte 256 × 4,096-byte add, and the full 25,000-value
+add/remove population through bounded calls. Maximum-key setup/removal uses
+bounded calls preserving all 2,667 aliases. The unsplit 2,667/314,432-alias
+and 25,000-value calls are atomic count-limit refusal cases, with no lease or
+mutation. Separate permitted read-bound add/remove and alias-add checks
+retain actual staged work; a read-bound CLI add is killed after renewal and
+reclaimed by the resident expired-lease sweep, preserving the pre-existing
+Topic. Staged alias add takes a lease and performs checks without staging
+rows. The full workloads and fixture interfaces are in the
+[test writing guide](../guides/test-writing-guide.md#topics). The 64-value, 1 KiB inline delete runs first and
 proves its vectors occupy a chunk's final slots through the numeric read-only
 slot reader before deleting exactly the inline limit. Ordinary one-alias
 writes and the reverse one-value merge remain single-transaction. A

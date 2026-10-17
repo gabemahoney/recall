@@ -1509,8 +1509,9 @@ repeat them.
     placeholder bot records and their identities.
   - `TopicReleaseValue`, `TopicReleaseKey` and `TopicReleaseBacklog`: distinct
     English values of at most 1 KiB, small keys within the 768-byte key-size
-    condition, and owner-grouped add requests for up to 1,000 values.
-    Include the measured value in that population ceiling.
+    condition, and owner-grouped backlog populations up to 1,000 values.
+    Populate through explicit calls within both public input bounds. Include
+    the measured value in that population ceiling.
   - `SeedTopicReleaseMessageBackfill`: 50,000 real queued message embed items,
     seeded and checked before serve starts; it composes with the owner hook.
   - `TopicReleaseDisplayRanking` and `TopicReleaseRankingFixture`: 250 target
@@ -1529,7 +1530,8 @@ repeat them.
     serve to record its resolved model, then stop it. The untagged
     `SeedTopicAwaiting` helper in `testkit/topic_awaiting_seed.go` adds values
     through the real CLI/core path in stdin batches bounded by the sum of
-    actual UTF-8 value bytes against `core.TopicPerCallLimit`. Finish all adds,
+    actual UTF-8 value bytes against `core.TopicPerCallLimit` and the supplied
+    count against `core.TopicPerCallItemLimit`. Finish all adds,
     seed all current-model vectors at the live keys' versions through
     `TestOnlySeedTopicVectors`, then make real alias adds. This avoids one call
     per value without exceeding the per-call limit. Check exact awaiting,
@@ -1679,16 +1681,26 @@ repeat them.
     The one-alias calls and reverse one-value merge are single-transaction.
     A held-cleanup follow-up merge of one duplicate forces foreground
     completion of the outstanding large move while retaining 25,000 values.
-  - The one-byte key/value Topic gains 2,667 aliases. An add of all 314,432
-    distinct three-byte aliases (943,296 input bytes) is staged and refused at
-    tier 7 through the core catalogue. A remove naming 314,432 keys, including
-    all existing aliases, is single-transaction. Staged alias add stages no
-    rows; its lease and checks still run.
-  - A single-transaction add of 256 values of 4,096 bytes, a staged add/remove
-    of 25,000 values of 40 bytes, and a separate fully staged 25,000-value CLI
-    add killed before publish. Observe renewal, expiry, the resident sweep
-    and exact stage reclamation before another foreground write. Only that
-    killed CLI receives the short lease TTL.
+  - The one-byte key/value Topic gains and loses all 2,667 aliases through
+    `TopicAliasFullSetOf().Batches`, with embedding settled at the required
+    boundaries. The original 2,667-alias add and 314,432-key add/remove lists
+    remain count-limit refusals: no visible commit, lease, publish or staging
+    transaction, and no shape change. The 314,432 distinct three-byte aliases
+    still total 943,296 bytes, independently of their count overflow.
+  - A single-transaction add of 256 values of 4,096 bytes and the full
+    25,000-value add/remove population of 40-byte values remain. Successful
+    population changes use `TopicValueBatches`; the original unsplit add and
+    remove verify atomic count-limit refusals. No population is reduced.
+  - Separate permitted read-bound add/remove calls make real mutations through
+    `SeedTopicReadBoundSplit`. The killed CLI stages
+    `TopicReadBoundMutationValues` absent values under that existing Topic;
+    observe renewal before killing it, then expiry, the resident sweep and
+    exact stage reclamation before another foreground write. Preserve the
+    complete pre-existing seed and its current vectors. Only that killed CLI
+    receives the short lease TTL. A permitted alias add uses
+    `SeedTopicAliasReadBound` under held cleanup to prove continued checks,
+    publication and re-embedding. Chunked setup never substitutes for these
+    stage and lease lifecycle proofs.
   - A 64-value delete of exact 1 KiB values runs first, before compaction can
     move its vectors. Filler insertion places them in a chunk's final slots;
     `TopicVectorSlots` verifies the actual layout before the visible commit
@@ -1930,20 +1942,44 @@ repeat them.
   vector-only reclaim, then release embedding and check final chunk/vector
   totals, missing vectors and usage/index consistency. Keep transaction limits
   and 150 ms spacing strict; lock-hold durations remain observational.
-- **Staged-add inputs are named counts.** `TopicStoreAtThreshold`,
-  `TopicStoreOverThreshold`, `TopicStoreBulkValues` and
-  `TopicStoreRepeatedItems` (`testkit/topics_fixture.go`) give the add sizes
-  either side of the single-transaction limit, so a test never writes the
-  figure; `SeedTopicReadBoundSplit` (`testkit/topic_add_fixture.go`) seeds a
-  Topic whose single-commit reads pass the read bound.
+- **Public input limits and store thresholds are separate fixtures.**
+  `TopicAddCallLimitCases` and `TopicAliasCallLimitCases` cover 500/501 supplied
+  items, duplicates/no-ops, exact byte boundaries and competing errors. Use
+  core's constants for counts and expected catalogue errors; preserve raw
+  builders, the fixture literal roster and equivalence on CLI, HTTP MCP and
+  stdio MCP. Combine positionals with file/stdin items and validate invalid
+  items beyond either bound. Assert byte-before-count and
+  count-before-item-size/embedding precedence, including missing targets.
+  Preserve 500 × 1 KiB and 256 × default-maximum 4 KiB acceptance.
+  `TopicStoreAtThreshold`, `TopicStoreOverThreshold` and
+  `TopicStoreRepeatedItems` remain lower-level store fixtures; they do not
+  authorize over-limit public calls.
+- **Successful bulk setup uses bounded calls or established store seeds.**
+  `TopicValueBatches` bounds both count and raw bytes;
+  `SeedTopicsThroughCore` and `SeedTopicsThroughCoreStateDir` use those
+  independently atomic calls and check every part. Alias maximum-key setup
+  uses `TopicAliasFullSetOf().Batches`. Keep original oversized lists as
+  whole-call refusal cases, and keep full population, cleanup, embedding and
+  merge/delete coverage. No helper supplies multi-call atomicity.
+- **Staged-add mutations use permitted read-bound requests.**
+  `SeedTopicReadBoundSplit(tb, store, owner, key, present, absent...)` seeds
+  collision buckets whose combined reads exceed one transaction's bound but
+  each individually fits. `present` values are live; optional absent values
+  receive collision padding without their exact value row, so add can make a
+  real mutation. The helper returns the complete visible seed in position
+  order, present values first. Keep the requested present/absent list within
+  both public limits and use at least two requested buckets. Compare complete
+  before/after reads, usage, status and cursor continuation, and retain
+  semantic/hybrid visibility. Use `TopicReadBoundMutationValues` for small
+  real stage mutations; bounded setup alone proves no staging lifecycle.
 - **Remove and delete inputs are named counts and a collision set.**
   `TopicStoreRemoveInlineValues` and `TopicStoreRemoveDeferredValues` (the most
   values a remove's visible commit deletes inline, with no current or listed model, and
   one more), `TopicStoreDeleteInlineValues` and `TopicStoreDeleteDeferredValues`
   (the same for the stored values of a delete, removed-but-unpurged ones
-  included) and `TopicStoreRemoveAtLimit` / `TopicStoreRemoveOverLimit` (the
-  most distinct values a single-transaction remove carries, and one more)
-  derive from the store's limits in `testkit/topics_fixture.go`, so a test never
+  included) derive from the store's limits in `testkit/topics_fixture.go`.
+  `TopicStoreRemoveAtLimit` / `TopicStoreRemoveOverLimit` describe internal
+  store capacity and exceed the public supplied-item limit, so a test never
   writes the figure; assert the outcome from the transaction record (rows
   deleted, marks, one transaction), not from counts the test computes.
   `TopicStoreHashCollisions` builds a value set that reaches the read bound
@@ -1960,13 +1996,11 @@ repeat them.
   embedder have a current model after normal or first-run startup; they use
   the vector counts. `TopicCurrentModel` reads that fact through the store's
   read-only accessor without creating or migrating a database.
-- **Staged-remove inputs are the same named counts.** A remove of
-  `TopicStoreRemoveAtLimit` distinct values is one visible commit and one of
-  `TopicStoreRemoveOverLimit` runs staged; `TopicStoreRemoveUnderLimit` and
-  those two in `testkit/topics_fixture.go` give the sizes either side of the
-  threshold, so a bulk remove never writes a figure. A remove that stages for
-  the read bound builds its Topic with `SeedTopicReadBoundSplit`, not
-  `SeedTopicHashCollisions`: that seed puts one value's bucket past the bound,
+- **Staged removes use permitted read-bound requests.** Remove selected
+  present values from `SeedTopicReadBoundSplit` through a call within both
+  public limits. The store's count thresholds remain lower-level tests;
+  over-limit public lists are refusals. Do not use `SeedTopicHashCollisions`
+  to prove successful staged removal: it puts one bucket past the bound,
   which the staged remove's check cannot split. Observe a staged remove as a staged add
   (the pause seam and `testkit/topic_state.go`), and assert that before the
   publish no read, count or usage shows its marks, from the transaction record
@@ -1999,8 +2033,11 @@ repeat them.
   header comments list each helper.
 - **Staged-add tests across processes use `testkit/topic_bulk.go`.**
   `TopicBulkValues`, `TopicBulkBatches`, `TopicOutcomes` and
-  `TopicBulkUsage` build a bulk add and the results and usage it must give.
-  `StartTopicCLI` starts `recall topic add` as a child the test can kill
+  `TopicBulkUsage` build bulk data and expected results and usage. Successful
+  large populations use explicit bounded calls; held-stage cases seed the
+  permitted read-bound fixtures above, retaining complete pre-existing
+  contents. Multi-batch cleanup restart uses a large exempt delete rather
+  than an over-limit add. `StartTopicCLI` starts `recall topic add` as a child the test can kill
   (`TopicCLIProc.Kill`) while its stage is held; `StartTopicMCPCall` runs an
   MCP add without waiting and `WaitTopicCall` collects it;
   `DialTopicDroppable` gives an MCP session over Streamable HTTP whose
@@ -2087,25 +2124,23 @@ repeat them.
   after the hold is released. The isolation alias scripts are
   `TopicIsolationBotACoreAliasScript`
   and `TopicIsolationBotBAliasScript` in `testkit/topic_isolation_script.go`.
-- **Staged alias add inputs are named counts from the same alias fixtures.** An
-  alias add naming `TopicInlineAliasKeys` distinct keys is one visible commit and
-  one naming a key more runs staged (design: [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
-  The staged alias add); a test takes both counts (`TopicAliasAtThreshold`,
-  `TopicAliasOverThreshold`), the call that has exactly a given count of
-  distinct folded keys and its expected outcomes (`TopicAliasRouteItems`,
-  `TopicAliasRouteOutcomes`), the call with more items than distinct keys that
-  stays one commit (`TopicAliasRepeatedItems`), the error-order cases that fall
-  the same on both sides (`TopicAliasRefusals`), and the Topic whose
-  largest-live-value walk passes the read bound (so a small alias add stages for
-  the read bound, and the walk is continued across snapshots:
-  `SeedTopicAliasReadBound`, `TopicAliasReadBound`), from the
-  `testkit/topic_alias_fixture.go` fixtures, never a figure of its own. An alias
-  add stages nothing, so a test that holds one before its publish (the pause
-  seam, as for a staged add) asserts no read, key or usage shows any new alias
-  until the publish. The staged and the single-transaction alias add are compared
-  for identical whole results: the same call, run once on each side of the
-  threshold over equal Topics, gives the same outcomes, positions, errors and
-  final keys, key order, key document and usage.
+- **Staged alias add checks use the permitted read-bound fixture.**
+  `SeedTopicAliasReadBound` and `TopicAliasReadBound` create a Topic whose
+  largest-live-value walk crosses the read bound and continues across
+  snapshots. The optional live value preserves an existing caller fixture;
+  extending an existing Topic does not seed its live value again. Removed
+  large values are prepared through the store path, where public list limits
+  do not apply. Hold cleanup when resident serve must retain those rows.
+  `TopicAliasRouteItems`, `TopicAliasRouteOutcomes` and `TopicAliasRefusals`
+  build identical permitted calls for inline and read-bound routes; keep the
+  supplied count within core's public bound. The internal
+  `TopicAliasAtThreshold` / `TopicAliasOverThreshold` counts remain store
+  capacity fixtures, and larger public lists assert count refusal. An alias
+  add stages no rows: hold before publish and prove that no read, key version,
+  key document or usage shows its new keys. Compare whole results, errors and
+  final key order/document/usage with the same inline call. Retain owner
+  serialization, other-owner progress, renewal, cancellation, lease loss,
+  killed CLI and subsequent-write recovery coverage.
 - **Merge counts and collapse inputs come from `testkit/topics_fixture.go`.**
   Use `TopicMergeUnderLimit`, `TopicMergeAtLimit` and `TopicMergeOverLimit`
   around the source-count threshold, `TopicMergeCollapseAtBudget` and

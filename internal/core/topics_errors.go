@@ -308,6 +308,28 @@ func topicOverCallLimitError(label string, n int64) *TopicError {
 		" bytes in this call exceeds the "+strconv.Itoa(TopicPerCallLimit)+"-byte per-call limit")
 }
 
+// TopicValuesOverItemLimitError returns the tier-7 refusal for more than
+// TopicPerCallItemLimit supplied values, with guidance to split the call.
+func TopicValuesOverItemLimitError(n int64) *TopicError {
+	return topicOverItemLimitError("values", n)
+}
+
+// TopicAliasesOverItemLimitError is the same refusal for supplied aliases.
+func TopicAliasesOverItemLimitError(n int64) *TopicError {
+	return topicOverItemLimitError(TopicAliasesParam, n)
+}
+
+func topicOverItemLimitError(label string, n int64) *TopicError {
+	return newTopicError(TopicTierLimit, topicOverItemLimitText(label, strconv.FormatInt(n, 10)))
+}
+
+// topicOverItemLimitText also supplies the placeholder form quoted in help.
+func topicOverItemLimitText(label, n string) string {
+	return label + ": " + n +
+		" items in this call exceeds the " + strconv.Itoa(TopicPerCallItemLimit) +
+		"-item per-call limit; split into separate calls"
+}
+
 // TopicKeyTooLargeError returns the tier-7 error of a created Topic's key
 // of n bytes over the key-size cap limit: `key: <n> bytes exceeds the
 // <limit>-byte key limit`.

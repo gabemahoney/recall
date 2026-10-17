@@ -477,7 +477,11 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   `recall_topic_alias_remove` tools) give a Topic more keys or take them away,
   `recall topic merge` (and `recall_topic_merge`) combines two Topics while
   keeping the into-Topic's display key, and `recall topic owners` lets admin
-  list the bots that hold Topics. A bot sees
+  list the bots that hold Topics. Add/remove accept up to 500 supplied values
+  per call; alias add/remove accept up to 500 supplied aliases, counting
+  duplicates. Keep raw text within 1 MiB too, and split larger lists into
+  explicit, independently atomic calls. Delete and merge can affect larger
+  Topics. A bot sees
   only its own Topics. Except for `owners`, admin must
   name one bot with `--owner` (MCP `owner`). Every caller that is neither an
   accepted bot nor admin, and every call in open mode, gets

@@ -17,11 +17,11 @@ package core
 //
 // # When an add is staged
 //
-// An add runs staged, on its owner's write lease, when it carries more than
-// store.TopicInlineAddValues (500) distinct values, or when its single
-// visible commit reports store.ErrTopicMustStage (its reads would pass a read
-// bound). Tier 5 and the per-call limit have passed before the choice. The
-// caller cannot tell which side of the threshold a call fell on: the staged
+// An add runs staged, on its owner's write lease, when its single visible
+// commit reports store.ErrTopicMustStage (its reads would pass a read bound).
+// The supplied-item limit prevents public calls from passing the store's
+// count threshold. Tier 5 and both per-call limits have passed before the
+// choice. The caller cannot tell which path a call took: the staged
 // flow makes its database-dependent checks through the one check function the
 // visible commit uses (checkTopicAdd), on the facts the store reads in read
 // snapshots under the lease (store.TopicAddFacts), and builds the result

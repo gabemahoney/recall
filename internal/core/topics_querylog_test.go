@@ -400,7 +400,7 @@ func TestTopicsQueryLog_OtherStagedCallsPublishOnePair(t *testing.T) {
 				}
 				logWantDeltaTQ(t, e, a, b, 1)
 			case "aliasAdd":
-				e.stAliasWorldTS(t, owner, key, false)
+				e.stAliasWorldTS(t, owner, key, true)
 				a, b := logCountsTQ(t, e)
 				_, call, release := stAliasHeldTS(t, e, ctx, owner, key)
 				defer release()
@@ -425,8 +425,10 @@ func TestTopicsQueryLog_OtherStagedCallsPublishOnePair(t *testing.T) {
 				}
 				logWantDeltaTQ(t, e, a, b, 1)
 			case "capRefusal":
-				caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxValues, int64(testkit.TopicStoreAtThreshold))
-				req := e.adminReqTO(owner, key, testkit.TopicStoreBulkValues(testkit.TopicStoreOverThreshold)...)
+				values := testkit.TopicStoreBulkValues(testkit.TopicReadBoundMutationValues)
+				testkit.SeedTopicReadBoundSplit(t, e.fx.h.Store, owner, testkit.TopicStoreKeys[0], nil, values...)
+				caps := testkit.TopicsConfigDefaults().With(testkit.TopicsConfigKeyMaxValues, 1)
+				req := e.adminReqTO(owner, key, values...)
 				a, b := logCountsTQ(t, e)
 				_, err := core.TopicAdd(ctx, e.fx.h.Store, req, core.WithTopicDeployment(e.d), core.WithTopicsConfig(caps.Config()))
 				if tier, ok := core.TopicErrorTier(err); !ok || tier != core.TopicTierCap {

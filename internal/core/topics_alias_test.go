@@ -51,6 +51,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/topickey"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -611,7 +612,7 @@ func TestTopicsAlias_PerCallLimitAndInlineAliasCount(t *testing.T) {
 			e.talWantUnchanged(t, "an alias remove that removes nothing", before, owner, key)
 
 			// Exactly the inline alias count, in one commit: one version for all.
-			many := testkit.TopicAliasKeys(store.TopicInlineAliasKeys)
+			many := lim.ItemAt
 			res, err := e.talAddCall(f, owner, key, many)
 			if err != nil || !res.Found || len(res.Outcomes) != len(many) || slices.ContainsFunc(res.Outcomes, func(o string) bool { return o != core.TopicOutcomeAdded }) {
 				t.Fatalf("alias add of %d aliases = (%d outcomes, %v), want every one added", len(many), len(res.Outcomes), err)
@@ -626,7 +627,7 @@ func TestTopicsAlias_PerCallLimitAndInlineAliasCount(t *testing.T) {
 			testkit.CheckTopicConsistency(t, e.fx.h.StateDir)
 
 			// More items than that, of one repeated alias, are still one distinct key.
-			same := slices.Repeat([]string{testkit.TopicAliasPlatypus}, store.TopicInlineAliasKeys+1)
+			same := lim.RepeatedAt
 			res, err = e.talAddCall(f, owner, key, same)
 			want := slices.Repeat([]string{core.TopicOutcomeDuplicateInCall}, len(same))
 			want[0] = core.TopicOutcomeAdded
@@ -651,11 +652,15 @@ func TestTopicsAlias_MissingTopicOfAnOwnerWithTopicsChangesNothing(t *testing.T)
 			bound, other := e.talSnap(t, owner, sc.Key), e.talSnap(t, owner, testkit.TopicAliasWombat)
 			for _, p := range testkit.TopicAliasPairs() {
 				ad, err := e.talAddCall(f, owner, missing, p.Aliases, capOptTO(p.Caps))
-				if err != nil || ad.Found || ad.Outcomes == nil || len(ad.Outcomes) != 0 {
+				if len(p.Aliases) > core.TopicPerCallItemLimit {
+					e.talWantRefusal(t, p.Name, err, core.TopicAliasesOverItemLimitError(int64(len(p.Aliases))))
+				} else if err != nil || ad.Found || ad.Outcomes == nil || len(ad.Outcomes) != 0 {
 					t.Errorf("%s: alias add to a missing Topic = (%+v, %v), want found false and empty outcomes", p.Name, ad, err)
 				}
 				rm, err := e.talRemoveCall(f, owner, missing, p.Aliases, capOptTO(p.Caps))
-				if err != nil || rm.Found || rm.Outcomes == nil || len(rm.Outcomes) != 0 {
+				if len(p.Aliases) > core.TopicPerCallItemLimit {
+					e.talWantRefusal(t, p.Name, err, core.TopicAliasesOverItemLimitError(int64(len(p.Aliases))))
+				} else if err != nil || rm.Found || rm.Outcomes == nil || len(rm.Outcomes) != 0 {
 					t.Errorf("%s: alias remove from a missing Topic = (%+v, %v), want found false and empty outcomes", p.Name, rm, err)
 				}
 			}
@@ -746,5 +751,34 @@ func TestTopicsAlias_IntentHasNoEffect(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTopicsAlias_SuppliedItemLimit(t *testing.T) {
+	e := newAddEnvTO(t)
+	c := testkit.TopicAliasCallLimitCases()
+	key := testkit.TopicKeyPlaceholder
+	for _, f := range talFormsTO {
+		for _, items := range [][]string{c.ItemOver, c.RepeatedOver} {
+			owner := distinctPosterTE(t)
+			e.talSeed(t, f, owner, key, testkit.TopicAliasPlatypus)
+			before := e.talSnap(t, owner, key)
+			for _, target := range []string{key, testkit.TopicStoreKeys[1].Written} {
+				_, err := e.talAddCall(f, owner, target, items)
+				e.talWantRefusal(t, "alias add count", err, core.TopicAliasesOverItemLimitError(int64(len(items))))
+				_, err = e.talRemoveCall(f, owner, target, items)
+				e.talWantRefusal(t, "alias remove count", err, core.TopicAliasesOverItemLimitError(int64(len(items))))
+				e.talWantUnchanged(t, "count refusals", before, owner, key)
+			}
+			_, bothErr := e.talAddCall(f, owner, key, c.Both)
+			e.talWantRefusal(t, "bytes before count", bothErr, core.TopicAliasesOverCallLimitError(c.BothTotal))
+			_, bothErr = e.talRemoveCall(f, owner, key, c.Both)
+			e.talWantRefusal(t, "remove bytes before count", bothErr, core.TopicAliasesOverCallLimitError(c.BothTotal))
+
+			invalid := append(slices.Clone(items), "")
+			_, err := e.talAddCall(f, owner, key, invalid)
+			e.talWantRefusal(t, "invalid after count", err, core.TopicAliasError(int64(len(items)), topickey.RuleEmpty))
+			e.talWantUnchanged(t, "invalid past count", before, owner, key)
+		}
 	}
 }

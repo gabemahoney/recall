@@ -57,8 +57,9 @@ func TopicReleaseValue(n int) string {
 func TopicReleaseKey(n int) string { return fmt.Sprintf("Example research notes %02d", n) }
 
 // TopicReleaseBacklog is grouped by owner to avoid one call per value.
-// count includes only the backlog; a caller adding a measured value leaves
-// room for it within TopicReleaseBacklogSize.
+// Each owner-grouped request fits both public call bounds. count includes
+// only the complete backlog population; a caller adding a measured value
+// leaves room for it within TopicReleaseBacklogSize.
 func TopicReleaseBacklog(count int) []TopicRequest {
 	if count < 0 || count > TopicReleaseBacklogSize {
 		panic("Topic release backlog exceeds the freshness population")

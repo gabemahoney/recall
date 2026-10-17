@@ -32,11 +32,12 @@ package testkit
 // another owner) in the order the run must execute it; give it its expected
 // response through the Want fields and, for an operation this file does not name
 // yet, a new TopicIsolationOp. Keep bot A's expectations independent of bot B's
-// data: that is what the comparison asserts. The staged add step (more
-// distinct values than the inline limit) returns once its publish has
-// committed, but the runner still waits for the state directory to hold no
-// stage in staging (TopicStagedWrite) before the next read, identically in
-// both runs, so a read sees a settled owner.
+// data: that is what the comparison asserts. TopicIsolationBoundedSteps
+// expands successful bulk-add steps into explicit permitted calls, preserving
+// population, order and expectations. Real staging is exercised separately
+// through read-bound fixtures. Both runners still wait for the state
+// directory to hold no stage in staging (TopicStagedWrite) before the next
+// read, identically in both runs, so a read sees a settled owner.
 //
 // # The read steps (get and list)
 //
@@ -120,6 +121,7 @@ package testkit
 // text (REQ-0).
 
 import (
+	"fmt"
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 )
@@ -241,7 +243,7 @@ func isoCaps(key string, n int64) *TopicsCaps {
 // TopicIsolationBotAScript is bot A's steps: a Topic created, appended to
 // (with an already-present value and a duplicate in the call), written through
 // a fold-equal key, a refusal at tier 5, two refusals at lowered caps, and a
-// usage read after each write, a staged add (Epic 6b), two more Topics, and
+// usage read after each write, a bulk population through bounded adds, two more Topics, and
 // last the reads: a get chain over the multi-page Topic, a get of a missing
 // key and a list chain at one Topic a page. Bot A ends with three Topics and
 // 6 + TopicStoreOverThreshold values.
@@ -268,7 +270,7 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 		{Name: "refused at the value cap", Op: TopicIsolationAdd, Key: keyA, Items: [][]byte{isoValue7},
 			Caps: isoCaps(TopicsConfigKeyMaxValues, 4), WantRefusal: core.TopicCapValuesError(4, 4)},
 		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4},
-		{Name: "staged add (more distinct values than the inline limit, one already present)", Op: TopicIsolationAdd, Key: keyA,
+		{Name: "bulk add through bounded calls, one already present", Op: TopicIsolationAdd, Key: keyA,
 			Items:        isoStagedItems(),
 			WantOutcomes: isoStagedOutcomes()},
 		{Name: "usage after the staged add", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4 + TopicStoreOverThreshold},
@@ -420,7 +422,7 @@ func isoAStatus() *availability.TopicsOwnerStatus {
 }
 
 // isoAValues is bot A's values under its Topic, in add order: the four
-// written one by one, then the staged call's, the already-present first
+// written one by one, then the bounded bulk calls', the already-present first
 // skipped.
 func isoAValues() []string {
 	out := []string{string(isoValue1), string(isoValue2), string(isoValue3), string(isoValue4)}
@@ -430,9 +432,9 @@ func isoAValues() []string {
 	return out
 }
 
-// isoStagedItems is the staged step's items: bot A's first value, already
-// present, then more new distinct values than the single-transaction limit
-// holds, so the call stages.
+// isoStagedItems is the bulk step's complete input: bot A's first value,
+// already present, then the full additional population. The script runners
+// expand it with TopicIsolationBoundedSteps before public execution.
 func isoStagedItems() [][]byte {
 	return append([][]byte{isoValue1}, TopicStoreBulkValues(TopicStoreOverThreshold)...)
 }
@@ -449,7 +451,7 @@ func isoStagedOutcomes() []string {
 // TopicIsolationBotBScript is bot B's data: the key whose spelling folds equal
 // to bot A's, with bot A's first two values; bot A's own spelling of that key
 // with different values; another Topic holding one of the same values; and a
-// refusal at bot B's Topic cap (two Topics); then a staged add to bot A's
+// refusal at bot B's Topic cap (two Topics); then bounded bulk adds to bot A's
 // spelling, and Topics whose folded keys sort before, between and after bot
 // A's, one of them bot A's third key. Bot B ends with six Topics and
 // 11 + TopicStoreOverThreshold values: more of each than bot A.
@@ -465,7 +467,7 @@ func TopicIsolationBotBScript() []TopicIsolationStep {
 			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
 		{Name: "refused at bot B's Topic cap", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
 			Caps: isoCaps(TopicsConfigKeyMaxTopics, 2), WantRefusal: core.TopicCapTopicsError(2, 2)},
-		{Name: "staged add to bot A's spelling, more values", Op: TopicIsolationAdd, Key: keyA, Items: isoBStagedItems(),
+		{Name: "bulk add through bounded calls to bot A's spelling", Op: TopicIsolationAdd, Key: keyA, Items: isoBStagedItems(),
 			WantOutcomes: append(isoStagedOutcomes(), core.TopicOutcomeAdded)},
 		{Name: "a Topic sorting before bot A's", Op: TopicIsolationAdd, Key: isoKeyBefore, Items: [][]byte{isoValue1},
 			WantCreated: true, WantOutcomes: []string{core.TopicOutcomeAdded}},
@@ -479,8 +481,9 @@ func TopicIsolationBotBScript() []TopicIsolationStep {
 	}
 }
 
-// isoBStagedItems is bot B's staged step: a value bot A holds, the staged
-// call's bulk and one more, none yet present in bot B's Topic.
+// isoBStagedItems is bot B's complete bulk step: a value bot A holds, the
+// bulk population and one more, none yet present in bot B's Topic. The runner
+// expands it into bounded calls.
 func isoBStagedItems() [][]byte {
 	return append(isoStagedItems(), isoValue7)
 }
@@ -665,4 +668,29 @@ func TopicIsolationBotADrainedScript() []TopicIsolationStep {
 		}
 	}
 	return steps
+}
+
+// TopicIsolationBoundedSteps preserves the full isolation population through
+// explicit public calls. Real staging is covered by the read-bound fixtures.
+func TopicIsolationBoundedSteps(steps []TopicIsolationStep) []TopicIsolationStep {
+	var out []TopicIsolationStep
+	for _, step := range steps {
+		if step.Op != TopicIsolationAdd || step.WantRefusal != nil || len(step.Items) <= core.TopicPerCallItemLimit {
+			out = append(out, step)
+			continue
+		}
+		offset := 0
+		for i, batch := range TopicValueBatches(step.Items) {
+			part := step
+			part.Name = fmt.Sprintf("%s bounded call %d", step.Name, i+1)
+			part.Items = batch
+			part.WantOutcomes = step.WantOutcomes[offset : offset+len(batch)]
+			if i > 0 {
+				part.WantCreated = false
+			}
+			offset += len(batch)
+			out = append(out, part)
+		}
+	}
+	return out
 }

@@ -423,12 +423,18 @@ func TopicAddValidValueCases() []TopicAddValueCase {
 // so every other check passes and the add runs in one transaction.
 const topicAddCallParts = 256
 
-// TopicAddCallLimit are the per-call-limit cases (SR-4.3): the limit counts
-// the bytes of every item as received, duplicates included.
+// TopicAddCallLimit holds independent raw-byte and supplied-item boundary
+// cases. Both limits count every item as received, duplicates included; tier-5
+// validation of every item precedes bytes, count and per-item/embedding checks.
 type TopicAddCallLimit struct {
 	// Distinct holds topicAddCallParts distinct values totalling exactly the
 	// limit.
 	Distinct [][]byte
+
+	// ItemAt and ItemOver surround the supplied-item bound; ItemRepeatedAt
+	// and ItemRepeatedOver do so with duplicates. KiBAt proves count-boundary
+	// acceptance below the byte bound, subject to the applicable owner caps.
+	ItemAt, ItemOver, ItemRepeatedAt, ItemRepeatedOver, KiBAt [][]byte
 
 	// Repeated holds one value, repeated, totalling exactly the limit;
 	// RepeatedOutcomes are the outcomes of adding it to a new Topic.
@@ -467,6 +473,11 @@ func TopicAddCallLimitCases() TopicAddCallLimit {
 	far := TopicAddRepeated(each, 4*parts)
 	return TopicAddCallLimit{
 		Distinct:         TopicStoreValues(parts, each),
+		ItemAt:           TopicStoreBulkValues(core.TopicPerCallItemLimit),
+		ItemOver:         TopicStoreBulkValues(core.TopicPerCallItemLimit + 1),
+		ItemRepeatedAt:   TopicAddRepeated(TopicStoreValueMinSize, core.TopicPerCallItemLimit),
+		ItemRepeatedOver: TopicAddRepeated(TopicStoreValueMinSize, core.TopicPerCallItemLimit+1),
+		KiBAt:            TopicStoreValues(core.TopicPerCallItemLimit, 1<<10),
 		Repeated:         repeated,
 		RepeatedOutcomes: outcomes,
 		OverByOne:        append(slices.Clone(repeated), TopicAddSplitBytes(1, 1)...),
@@ -646,8 +657,14 @@ func SeedTopicsThroughCore(tb testing.TB, s *store.Store, d core.Deployment, adm
 	tb.Helper()
 	opts = append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)
 	for _, seed := range seeds {
-		res, err := core.TopicAdd(context.Background(), s, topicCoreSeedRequest(admin, owner, seed), opts...)
-		checkTopicCoreSeed(tb, seed, res, err)
+		if len(seed.Values) == 0 {
+			tb.Fatal("Topic core seed must contain values")
+		}
+		for _, batch := range TopicValueBatches(seed.Values) {
+			part := TopicCoreSeed{Key: seed.Key, Values: batch}
+			res, err := core.TopicAdd(context.Background(), s, topicCoreSeedRequest(admin, owner, part), opts...)
+			checkTopicCoreSeed(tb, part, res, err)
+		}
 	}
 }
 
@@ -658,25 +675,41 @@ func SeedTopicsThroughCoreStateDir(tb testing.TB, stateDir string, d core.Deploy
 	tb.Helper()
 	opts = append([]core.TopicOption{core.WithTopicDeployment(d)}, opts...)
 	for _, seed := range seeds {
-		res, err := core.TopicAddStateDir(context.Background(), stateDir, topicCoreSeedRequest(admin, owner, seed), opts...)
-		checkTopicCoreSeed(tb, seed, res, err)
+		if len(seed.Values) == 0 {
+			tb.Fatal("Topic core seed must contain values")
+		}
+		for _, batch := range TopicValueBatches(seed.Values) {
+			part := TopicCoreSeed{Key: seed.Key, Values: batch}
+			res, err := core.TopicAddStateDir(context.Background(), stateDir, topicCoreSeedRequest(admin, owner, part), opts...)
+			checkTopicCoreSeed(tb, part, res, err)
+		}
 	}
 }
 
 // SeedTopicReadBoundSplit seeds owner's Topic of key with each of values and,
 // under each one's hash, enough other values that the buckets together pass
 // the read bound while each alone stays within it: a single-transaction add
-// of all of values must stage, and a staged add's check reads them in smaller
-// snapshots and still finds every value present.
-func SeedTopicReadBoundSplit(tb testing.TB, s *store.Store, owner string, key store.TopicSeedKey, values [][]byte) {
+// of the requested values must stage, and staged add/remove checks read them
+// in smaller snapshots. Keep the requested list within both public input
+// bounds and provide at least two requested buckets. Optional absent requested
+// values get populated collision buckets without their own value row, so an
+// accepted add makes a real mutation. The returned complete seed is in visible
+// position order, with present requested values first.
+func SeedTopicReadBoundSplit(tb testing.TB, s *store.Store, owner string, key store.TopicSeedKey, values [][]byte, absent ...[]byte) [][]byte {
 	tb.Helper()
-	pad := TopicStoreValues(store.TopicValueReadBound/len(values), TopicStoreValueMinSize)
+	requested := slices.Concat(values, absent)
+	if len(requested) < 2 {
+		tb.Fatal("split read-bound seed needs at least two requested buckets")
+	}
+	pad := TopicStoreValues(store.TopicValueReadBound/len(requested)+1, TopicStoreValueMinSize)
 	var seed []store.TopicSeedValue
 	for _, value := range values {
-		hash := store.TopicValueHash(value)
 		seed = append(seed, store.TopicSeedValue{Bytes: value})
+	}
+	for bucket, value := range requested {
+		hash := store.TopicValueHash(value)
 		for _, p := range pad {
-			seed = append(seed, store.TopicSeedValue{Bytes: append(value[:len(value):len(value)], p...), Hash: &hash})
+			seed = append(seed, store.TopicSeedValue{Bytes: append(TopicAddValueOfSize(bucket, TopicStoreValueMinSize), p...), Hash: &hash})
 		}
 	}
 	if _, err := s.TestOnlySeedTopicValues(context.Background(), store.TopicSeed{
@@ -684,6 +717,11 @@ func SeedTopicReadBoundSplit(tb testing.TB, s *store.Store, owner string, key st
 	}); err != nil {
 		tb.Fatalf("seed the split read-bound buckets: %v", err)
 	}
+	all := make([][]byte, len(seed))
+	for i, v := range seed {
+		all[i] = v.Bytes
+	}
+	return all
 }
 
 // TopicInputFileCase is one input-file content (a --values-file or standard
@@ -748,6 +786,25 @@ func TopicNotPresentOutcomes(n int) []string {
 	out := make([]string, n)
 	for i := range out {
 		out[i] = core.TopicOutcomeNotPresent
+	}
+	return out
+}
+
+// TopicValueBatches splits successful setup into explicit independently atomic
+// calls satisfying both public bounds. It does not provide a staging proof.
+func TopicValueBatches(values [][]byte) [][][]byte {
+	var out [][][]byte
+	for len(values) > 0 {
+		n, total := 0, 0
+		for n < len(values) && n < core.TopicPerCallItemLimit && total+len(values[n]) <= core.TopicPerCallLimit {
+			total += len(values[n])
+			n++
+		}
+		if n == 0 {
+			panic("testkit.TopicValueBatches: one value exceeds the byte bound")
+		}
+		out = append(out, values[:n])
+		values = values[n:]
 	}
 	return out
 }

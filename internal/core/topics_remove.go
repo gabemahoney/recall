@@ -46,7 +46,7 @@ package core
 //	     lowest-position failure (empty, not valid UTF-8, contains U+0000);
 //	  3. owner: the well-formed owner check;
 //	  4. intent: accepted, with no effect;
-//	remove, tier 7: the per-call limit, and nothing else;
+//	remove, tier 7: total text bytes, then supplied count, and nothing else;
 //	delete, tier 5: key, then owner, then intent.
 //
 // No size cap, Topic cap, value cap, storage cap or embedding bound is checked
@@ -54,14 +54,14 @@ package core
 //
 // # One commit, or staged
 //
-// A remove of at most store.TopicInlineRemoveValues (1,000) distinct values
-// is the store's single-transaction remove. More than that, and a remove the
-// store reports must stage (its lookups would pass the read bound), run as the
+// A remove first attempts the store's single-transaction remove. A remove the
+// store reports must stage (its lookups would pass the read bound) runs as the
 // staged remove (topicRemoveStaged, topics_staged.go) on the owner's lease. The
-// caller cannot tell which side of the threshold a call fell on: the staged
+// supplied-item limit prevents public calls from passing the store's count
+// threshold, but read-bound fallback remains possible. The staged
 // flow matches by the same by-bytes lookups and builds the result from the same
 // outcomes, so results, outcomes and errors are identical (SR-8.2). Tier 5 and
-// the per-call limit have passed before the choice, so no lease is taken for a
+// both per-call limits have passed before the choice, so no lease is taken for a
 // call they refuse. Delete is always one transaction.
 //
 // A database failure at any point, a constraint failure, a lock wait past
@@ -246,15 +246,15 @@ func topicRemove(ctx context.Context, s *store.Store, pending PendingTopicTarget
 	}
 	// intent has no rule.
 
-	// Tier 7, before any database work: the per-call limit, and no other.
+	// Tier 7, before any database work: text bytes, then supplied items.
 	if req.Values.OverLimit() {
 		return TopicRemoveResult{}, TopicValuesOverCallLimitError(req.Values.Total())
 	}
+	if req.Values.OverItemLimit() {
+		return TopicRemoveResult{}, TopicValuesOverItemLimitError(req.Values.Count())
+	}
 
 	rem := newTopicAddValues(req.Values.Items())
-	if len(rem.distinct) > store.TopicInlineRemoveValues {
-		return topicRemoveStaged(ctx, s, target.Owner(), key, rem)
-	}
 	res, err := s.RemoveTopicValues(ctx, store.TopicRemoveRequest{
 		Owner:     target.Owner(),
 		FoldedKey: key.Folded,

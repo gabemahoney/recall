@@ -333,3 +333,13 @@ func TopicRawAliasCases(op TopicOp) []TopicRawAliasCase {
 		row("a lone low surrogate in the second alias", "x"+rawUEsc("dc00")+"y", "x\xed\xb0\x80y"),
 	}
 }
+
+// TopicRawArgsOf preserves the same ordered input assembly for a bridge call
+// as the CLI and direct HTTP runners.
+func TopicRawArgsOf(req TopicRequest) json.RawMessage {
+	raw, err := topicMCPWireArgs(req)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}

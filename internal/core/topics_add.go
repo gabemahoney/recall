@@ -56,7 +56,7 @@ package core
 //	     contains U+0000, in that order within one value);
 //	  3. owner: the well-formed owner check (PendingTopicTarget.CheckOwner);
 //	  4. intent: accepted, with no effect.
-//	tier 7, before any database work: the per-call limit.
+//	tier 7, before any database work: total text bytes, then supplied count.
 //	inside the visible commit, tier 7 then tier 9, in this order:
 //	  the key-size cap (only when the add creates the Topic); then, per
 //	  newly stored value in call order, the value-size cap and then the
@@ -74,13 +74,13 @@ package core
 //
 // # Staging
 //
-// An add of more than store.TopicInlineAddValues (500) distinct values, and
-// one the store reports must stage (its reads would pass a read bound),
-// cannot commit in one visible commit. It runs the staged flow
-// (topics_staged.go) on the owner's write lease, with results, outcomes,
+// An add the store reports must stage (its reads would pass a read bound)
+// runs the staged flow (topics_staged.go) on the owner's write lease, with results, outcomes,
 // positions and errors identical to a single visible commit's. While another
 // write of the owner holds the lease, either form waits for it
 // (store.RetryTopicWrite).
+// The supplied-item limit prevents public calls from passing the store's
+// count threshold; read-bound fallback remains possible within both limits.
 //
 // # Liveness
 //
@@ -200,16 +200,16 @@ func topicAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending Pend
 	}
 	// intent has no rule.
 
-	// Tier 7, before any database work.
+	// Tier 7, before any database work: text bytes, then supplied items.
 	if req.Values.OverLimit() {
 		return TopicAddResult{}, TopicValuesOverCallLimitError(req.Values.Total())
+	}
+	if req.Values.OverItemLimit() {
+		return TopicAddResult{}, TopicValuesOverItemLimitError(req.Values.Count())
 	}
 
 	items := req.Values.Items()
 	add := newTopicAddValues(items)
-	if len(add.distinct) > store.TopicInlineAddValues {
-		return topicAddStaged(ctx, s, cfg, target.Owner(), key, add)
-	}
 
 	var refusal error
 	res, err := s.AddTopicValues(ctx, store.TopicAddRequest{

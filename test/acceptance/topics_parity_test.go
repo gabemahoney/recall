@@ -1605,7 +1605,7 @@ func TestTopicParity_AliasRefusalsOnTheStagedRoute(t *testing.T) {
 
 	// A call either side of the staging threshold gets the same refusal.
 	const small = 40
-	counts := []int{small, testkit.TopicAliasOverThreshold}
+	counts := []int{small, core.TopicPerCallItemLimit - 2}
 	var tables [][]testkit.TopicAliasRefusal
 	for _, n := range counts {
 		tables = append(tables, testkit.TopicAliasRefusals(key, n))
@@ -1797,6 +1797,92 @@ func TestTopicParity_SemanticHybridIntentAndValidation(t *testing.T) {
 			}(), d.Admin(), core.TopicSearchTextTooLargeError(int64(len(tsOverBound(t)))).Error()},
 		} {
 			t.Run(mode+"/"+row.name, func(t *testing.T) { tg.refusal(t, ctx, row.req, row.caller, row.want) })
+		}
+	}
+}
+
+// The shared cases cross all public bindings. A refusal snapshots get, list,
+// usage, including missing-target and duplicate/no-op requests.
+func TestTopicParity_SuppliedItemLimits(t *testing.T) {
+	t.Parallel()
+	ctx := bulkCtx(t)
+	d := startUnseededTopicDeployment(t, nil)
+	bot := kvBot(d)
+	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareLiteral(testkit.RosterBotFresh.Poster))
+	values, aliases := testkit.TopicAddCallLimitCases(), testkit.TopicAliasCallLimitCases()
+	// Each transport gets its own keys, so successful mutations are comparable.
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP, "stdio"} {
+		key := topicAddKey(t)
+		call := func(req testkit.TopicRequest) testkit.TopicResult {
+			if surface == "stdio" {
+				operation, _ := testkit.TopicOperationFor(req.Op)
+				return callBridgeRaw(t, ctx, bridge.Session, operation, testkit.TopicRawArgsOf(req))
+			}
+			return d.TopicOn(t, ctx, surface, req, bot)
+		}
+		add := call(capInputReq(key, testkit.TopicInputFile, values.KiBAt))
+		requireAddResult(t, "500 KiB values", add, bulkAddWant(true, core.TopicOutcomeAdded, len(values.KiBAt)))
+		added := call(capAliasInputReq(testkit.TopicOpAliasAdd, key, testkit.TopicInputFile, aliases.ItemAt))
+		requireCanonical(t, "500 aliases", added, bulkAliasAddedOf(len(aliases.ItemAt)))
+		repeat := call(capAliasInputReq(testkit.TopicOpAliasAdd, key, testkit.TopicInputStdin, aliases.RepeatedAt))
+		expected := testkit.TopicOutcomes(core.TopicOutcomeDuplicateInCall, len(aliases.RepeatedAt))
+		expected[0] = core.TopicOutcomeAdded
+		requireCanonical(t, "500 repeated aliases", repeat, core.TopicAliasAddResult{Found: true, Outcomes: expected})
+		removed := call(capAliasInputReq(testkit.TopicOpAliasRemove, key, testkit.TopicInputFile, aliases.ItemAt))
+		requireCanonical(t, "500 removed aliases", removed, core.TopicAliasRemoveResult{Found: true, Outcomes: testkit.TopicRemovedOutcomes(len(aliases.ItemAt))})
+		rm := call(capRemoveInputReq(key, testkit.TopicInputFile, values.KiBAt))
+		requireCanonical(t, "500 removed values", rm, core.TopicRemoveResult{Found: true, Deleted: true, Outcomes: testkit.TopicRemovedOutcomes(len(values.KiBAt))})
+	}
+
+	key, missing := testkit.TopicAddKeys(2)[0], testkit.TopicAddKeys(2)[1]
+	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, key, testkit.TopicAddValueFirst)
+	before := bulkSnapshot(t, ctx, d, bot, key, missing)
+	for _, op := range []testkit.TopicOp{testkit.TopicOpAdd, testkit.TopicOpRemove, testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
+		operation, _ := testkit.TopicOperationFor(op)
+		for _, target := range []string{key, missing} {
+			for _, repeated := range []bool{false, true} {
+				for _, mode := range []testkit.TopicInputMode{testkit.TopicInputFile, testkit.TopicInputStdin} {
+					items := testkit.TopicItemStrings(values.ItemOver)
+					want := core.TopicValuesOverItemLimitError(int64(len(items)))
+					if repeated {
+						items = testkit.TopicItemStrings(values.ItemRepeatedOver)
+					}
+					alias := op == testkit.TopicOpAliasAdd || op == testkit.TopicOpAliasRemove
+					if alias {
+						items = aliases.ItemOver
+						if repeated {
+							items = aliases.RepeatedOver
+						}
+						want = core.TopicAliasesOverItemLimitError(int64(len(items)))
+					}
+					req := testkit.TopicRequest{Op: op, Key: testkit.TopicKeyArg(target)}
+					// One positional plus a file/stdin list of exactly the maximum: together
+					// they exceed it, even when every item is the same.
+					if alias {
+						req.Aliases = items[:1]
+						req.AliasInput = testkit.TopicInput{Mode: mode, Items: items[1:]}
+					} else {
+						req.Values = items[:1]
+						req.Input = testkit.TopicInput{Mode: mode, Items: items[1:]}
+					}
+					results := d.Topic(t, ctx, req, bot)
+					results["stdio"] = callBridgeRaw(t, ctx, bridge.Session, operation, testkit.TopicRawArgsOf(req))
+					if err := testkit.CheckTopicEquivalence(results); err != nil {
+						t.Fatal(err)
+					}
+					for surface, r := range results {
+						text, rejected, _, err := testkit.TopicCanonical(r)
+						if err != nil || !rejected || text != want.Error() {
+							t.Fatalf("%s %s: %q %v %v", op, surface, text, rejected, err)
+						}
+					}
+					plain, err := testkit.RunCLITopicTable(ctx, d.CLI, req, bot)
+					if err != nil || plain.ExitCode == 0 || !strings.Contains(plain.Stderr, want.Error()) {
+						t.Fatalf("CLI text refusal %+v %v", plain, err)
+					}
+					requireSnapshot(t, "count refusal", bulkSnapshot(t, ctx, d, bot, key, missing), before)
+				}
+			}
 		}
 	}
 }

@@ -526,7 +526,9 @@
 // no actual Topic embeds in no-worker pass windows.
 //
 // The full workload and layout premises are in the Topics test-writing guide:
-// foreground bulk/inline/staged writes and killed-lease sweep, four full-owner
+// full bulk populations through bounded calls, oversized original lists as
+// atomic refusals, permitted read-bound staged mutations and killed-lease
+// sweep, four full-owner
 // key-change rounds, global three-in-four removal, independent full-scale
 // phase-end/steady-start passes and non-live stale-current vectors. Stable
 // anchors force compaction without reducing the base population; a duplicate
@@ -580,6 +582,31 @@
 // AllPosterFilterIDLiterals and AllPosterFilterTextLiterals. Parity runs
 // put the filter on SurfaceRequest.Poster; CheckEquivalence compares
 // matched_posters.
+//
+// # Bounded Topic input and retained staging
+//
+// TopicAddCallLimitCases and TopicAliasCallLimitCases centralize supplied-item
+// and raw-byte boundaries, duplicates and competing-error data. Raw builders
+// preserve input bytes on CLI and both MCP transports. New distinctive text
+// belongs in AllTopicFixtureLiterals; sizes and errors come from core/store.
+// TopicValueBatches bounds successful setup by both call limits;
+// SeedTopicsThroughCore and SeedTopicsThroughCoreStateDir check every explicit
+// independently atomic part. TopicAliasFullSetOf().Batches preserves the full
+// maximum-key population. Chunking provides no staging or multi-call atomicity
+// proof; over-limit public calls assert refusal with no visible mutation.
+//
+// SeedTopicReadBoundSplit takes present values and optional absent requested
+// values, at least two requested buckets and a permitted combined input count.
+// Each bucket fits the read bound but their combined reads exceed it, so add
+// can stage real new values and remove can stage real removals. It returns the
+// complete visible seed in position order, present requested values first.
+// SeedTopicAliasReadBound uses removed large rows to force a continued
+// largest-live-value check; its optional live value preserves caller data.
+// Store setup may exceed public list bounds. Pause/cleanup holds, recorded
+// transactions and observable stage/lease waits retain cancellation, renewal,
+// abandonment, expiry/sweep, killed-process recovery and cleanup coverage.
+// Internal store count thresholds remain separate from public acceptance;
+// large merge/delete work and alias re-embedding can exceed the item bound.
 //
 // # The Topic runners
 //
