@@ -79,7 +79,7 @@ type OneshotAvailability struct {
 
 // OpenOneshotAvailability opens the store at stateDir and assembles
 // an availability.Probes over the four one-shot-relevant signals: DB
-// (via *store.Store.DB()), TEI embedder health (via tei.Client.Probe),
+// (via *store.Store.DB()), TEI embedder health (via tei.Client.Health),
 // llama-server chunker health (via llm.HTTPClient.Health), and the
 // canonical upgrade-state reader. A sidecar whose client constructor
 // rejects the configured endpoint (mis-configured RECALL_TEI_ENDPOINT
@@ -237,8 +237,9 @@ func (o *OneshotAvailability) Close() error {
 // Tier semantics:
 //
 //   - Empty or "tei": resolve the TEI endpoint through the standard
-//     config precedence and use tei.Client.Probe as the health seam
-//     (the pre-fix behaviour).
+//     config precedence and use tei.Client.Health as the health seam.
+//     It reads metadata without submitting inference, so a busy backend
+//     does not spend the availability deadline waiting in its queue.
 //   - "fake":         the fake concept-basis embedder serves embeds
 //     in-process — no network dependency to be down. When the concept
 //     table loads successfully (matches what the CLI's resolveEmbedder
@@ -284,10 +285,7 @@ func resolveEmbedderHealth(logSink io.Writer) availability.HealthChecker {
 			warn(logSink, "status: TEI health seam disabled: %v", cerr)
 			return nil
 		}
-		return availability.HealthCheckFunc(func(ctx context.Context) error {
-			_, perr := c.Probe(ctx)
-			return perr
-		})
+		return c
 	default:
 		warn(logSink, "status: embedder health seam disabled: unknown %s=%q",
 			config.EmbedderEnvVar, tier)

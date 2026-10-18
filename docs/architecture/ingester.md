@@ -2217,7 +2217,9 @@ and the ingest-path rules are in
   upgrade's re-embed loop and coverage check
   ([Model upgrade §4](model-upgrade.md#4-the-upgrade-engine)). The
   tier-2 Resolver and the summary worker do not pass it. Query embeds and
-  availability probes use the raw embedder and never pass it. A batch waiting at the gate when its
+  availability probes never pass it; TEI availability uses
+  [metadata without inference](topics.md#query-embedding-and-refusals).
+  A batch waiting at the gate when its
   context is cancelled returns at once with the context's error, so the
   gate does not delay shutdown: in the embed and chunk workers it takes
   the same path as a cancelled embed call, and in the upgrade it is

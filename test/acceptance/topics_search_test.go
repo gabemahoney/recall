@@ -886,17 +886,15 @@ func TestTopicSearch_QueryWireAndWholeInputRefusalOutsideGate(t *testing.T) {
 					t.Fatalf("truncation permitted: %+v", entry)
 				}
 			}
-			wantProbes := 0
-			if surface == testkit.StatusSurfaceMCP {
-				wantProbes = 1
-			}
-			if queries != 1 || probes != wantProbes {
+			// Runtime availability checks use /info only on both surfaces;
+			// the query itself must be the only inference request.
+			if queries != 1 || probes != 0 {
 				t.Fatalf("%s/%s query wire: %+v", surface, mode, log[n:])
 			}
 		}
 	}
 	tsSearch(t, ctx, tg, tsLexical(testkit.TopicSearchWordA), bot)
-	if tei.EmbedRequests() != before+6 {
+	if tei.EmbedRequests() != before+4 {
 		t.Fatal("lexical embedded or a query embedded more than once")
 	}
 	if !bytes.Equal(gateBefore, readGate()) {

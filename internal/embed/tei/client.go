@@ -25,14 +25,13 @@
 //	GET /info
 //	  response : {"model_id": "...", ...}           // served model identity
 //
-// TEI's /info does NOT report the embedding dimension, so Probe
-// obtains the dimension by embedding a single-token probe string and
-// measuring the response. This is deliberate: the dimension read
-// and the "backend is alive" read collapse into one round-trip, and
-// the reported dimension is the actual production dimension (rather
-// than a metadata claim that could disagree). SR-1.4's dimension
-// gate lives in the E15 config loader, which consumes ProbeResult
-// verbatim.
+// Health uses only /info so runtime availability checks never queue
+// inference behind production embeddings. TEI's /info does NOT report
+// the embedding dimension, so the startup Probe additionally embeds a
+// single-token probe string and measures the response. The reported
+// dimension is the actual production dimension rather than a metadata
+// claim. SR-1.4's dimension gate lives in the E15 config loader, which
+// consumes ProbeResult verbatim.
 package tei
 
 import (
@@ -241,38 +240,46 @@ func (c *Client) EmbedOne(ctx context.Context, text string) ([]float32, error) {
 	return vecs[0], nil
 }
 
-// Probe returns the served model identity (from /info) and the
-// dimension the backend produces (measured by embedding probeText).
-// Probe does NOT refuse a non-1024 dimension — that refusal is
-// owned by the E15 config loader (t3.o7w.zn.3b.fy).
-func (c *Client) Probe(ctx context.Context) (core.ProbeResult, error) {
+// Health checks that TEI serves valid model metadata without submitting
+// inference. Unlike Probe, it does not spend the runtime availability
+// budget waiting for queued embeddings. It checks HTTP availability;
+// startup Probe and actual embedding calls validate inference correctness.
+// TEI's /health can invoke the backend, so it is not used here.
+func (c *Client) Health(ctx context.Context) error {
+	_, err := c.readInfo(ctx, "health")
+	return err
+}
+
+// readInfo shares metadata validation between runtime health and startup
+// probing, preserving the calling operation in typed backend errors.
+func (c *Client) readInfo(ctx context.Context, op string) (infoResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/info", nil)
 	if err != nil {
-		return core.ProbeResult{}, fmt.Errorf("tei.Client.Probe: build request: %w", err)
+		return infoResponse{}, fmt.Errorf("tei.Client.%s: build request: %w", op, err)
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return core.ProbeResult{}, &core.BackendUnreachableError{Op: "probe", Err: err}
+		return infoResponse{}, &core.BackendUnreachableError{Op: op, Err: err}
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return core.ProbeResult{}, &core.BackendUnreachableError{
-			Op: "probe", Err: fmt.Errorf("read /info body: %w", err),
+		return infoResponse{}, &core.BackendUnreachableError{
+			Op: op, Err: fmt.Errorf("read /info body: %w", err),
 		}
 	}
 	if resp.StatusCode >= 500 {
-		return core.ProbeResult{}, &core.BackendUnreachableError{
-			Op:  "probe",
+		return infoResponse{}, &core.BackendUnreachableError{
+			Op:  op,
 			Err: fmt.Errorf("HTTP %d from /info: %s", resp.StatusCode, decodeErrorMessage(raw)),
 		}
 	}
 	if resp.StatusCode >= 400 {
-		return core.ProbeResult{}, &core.BackendRejectedInputError{
-			Op:         "probe",
+		return infoResponse{}, &core.BackendRejectedInputError{
+			Op:         op,
 			StatusCode: resp.StatusCode,
 			Err:        fmt.Errorf("HTTP %d from /info: %s", resp.StatusCode, decodeErrorMessage(raw)),
 		}
@@ -280,16 +287,29 @@ func (c *Client) Probe(ctx context.Context) (core.ProbeResult, error) {
 
 	var info infoResponse
 	if err := json.Unmarshal(raw, &info); err != nil {
-		return core.ProbeResult{}, &core.BackendRejectedInputError{
-			Op:  "probe",
+		return infoResponse{}, &core.BackendRejectedInputError{
+			Op:  op,
 			Err: fmt.Errorf("decode /info: %w", err),
 		}
 	}
 	if info.ModelID == "" {
-		return core.ProbeResult{}, &core.BackendRejectedInputError{
-			Op:  "probe",
+		return infoResponse{}, &core.BackendRejectedInputError{
+			Op:  op,
 			Err: errors.New("/info response missing model_id"),
 		}
+	}
+	return info, nil
+}
+
+// Probe returns the served model identity (from /info) and the
+// dimension the backend produces (measured by embedding probeText).
+// This full startup validation submits inference; runtime availability
+// uses Health instead. Probe does NOT refuse a non-1024 dimension —
+// that refusal is owned by the E15 config loader (t3.o7w.zn.3b.fy).
+func (c *Client) Probe(ctx context.Context) (core.ProbeResult, error) {
+	info, err := c.readInfo(ctx, "probe")
+	if err != nil {
+		return core.ProbeResult{}, err
 	}
 
 	// Measure served dimension by embedding a stable probe input.

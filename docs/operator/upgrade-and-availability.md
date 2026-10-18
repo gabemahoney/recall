@@ -482,8 +482,9 @@ initialization and Topic reconciliation.
 
 `recall status` reports two independent path states, each binary:
 
-- `operational` — the path is fully functional.
-- `not_operational` — one or more required dependencies are unavailable.
+- `operational` — the path's availability checks pass, allowing requests
+  through its availability gate.
+- `not_operational` — one or more required dependencies are reported unavailable.
 
 The path state is always one of the two. When the query path is
 `not_operational`, every mode it refuses fails with the path's reason. In open
@@ -493,7 +494,16 @@ deployment whose embedder alone is down, browse and lexical keep serving
 The query path still reports `not_operational` with the embedder's reason
 then; the served modes are listed in status as additional information
 (`query_modes_served`, see [JSON shape](#json-shape)), not as a third state.
-Status and behavior come from the same rule, so they always agree.
+Status and request admission use the same availability rule. Passing that gate
+does not guarantee that an admitted request succeeds.
+
+TEI availability checks read model metadata without submitting an embedding,
+so a busy inference queue alone does not mark the embedder down. This applies
+to status and message and Topic searches on CLI and MCP, including standalone
+CLI calls. A successful metadata request (`GET /info`) establishes the gate's
+TEI availability decision; the actual query embedding (`POST /embed`) can still
+fail. The [health and inference contract](../architecture/topics.md#query-embedding-and-refusals)
+describes the distinction from startup model validation.
 
 ### Status is always responsive
 

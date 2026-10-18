@@ -658,9 +658,9 @@ func TestStatus_EmbedderDown_ConnectorDeployment(t *testing.T) {
 		})
 	})
 
-	// The embed outage ends with the while-down reads: once /info
-	// answers, the embedder probe embeds a probe text, so the spanning
-	// chain's operational phase needs /embed back.
+	// End the embed outage after the while-down reads, so the spanning
+	// chain below changes only /info availability. Runtime health checks
+	// do not submit embedding requests.
 	d.TEI.SetEmbedOutage(false)
 
 	// Last, alone: it flips the health switch the reads above rely on.
