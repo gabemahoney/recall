@@ -129,3 +129,50 @@ func TestTopicPerfResultChecksFullSuppliedBatch(t *testing.T) {
 		})
 	}
 }
+
+// Scoped pages omit display keys; their values still have to belong to the
+// requested Topic and owner. All-Topics pages identify each hit by display key.
+func TestTopicPerfSearchReadScope(t *testing.T) {
+	d := TopicPerfDataset{Plan: PlanTopicPerf(TopicPerfSeed)}
+	topic := d.Plan.Owners[0].Topics[TopicPerfFirstTopic]
+	otherTopic := d.Plan.Owners[0].Topics[TopicPerfSecondTopic]
+	otherOwner := d.Plan.Owners[1].Topics[TopicPerfFirstTopic]
+	for _, tc := range []struct {
+		name      string
+		scope     string
+		display   string
+		base      int
+		duplicate bool
+		wantError bool
+	}{
+		{name: "scoped", scope: TopicPerfWithin, base: topic.ValueBase},
+		{name: "scoped unexpected display key", scope: TopicPerfWithin, display: topic.Key, base: topic.ValueBase, wantError: true},
+		{name: "scoped other Topic", scope: TopicPerfWithin, base: otherTopic.ValueBase, wantError: true},
+		{name: "scoped other owner", scope: TopicPerfWithin, base: otherOwner.ValueBase, wantError: true},
+		{name: "scoped duplicate", scope: TopicPerfWithin, base: topic.ValueBase, duplicate: true, wantError: true},
+		{name: "all Topics", display: topic.Key, base: topic.ValueBase},
+		{name: "all missing display key", base: topic.ValueBase, wantError: true},
+		{name: "all other owner", display: otherOwner.Key, base: otherOwner.ValueBase, wantError: true},
+		{name: "all wrong Topic value", display: topic.Key, base: otherTopic.ValueBase, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []string{core.TopicSearchModeLexical, core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+				t.Run(mode, func(t *testing.T) {
+					req := d.ReadRequest(0, TopicOpSearch, mode, tc.scope)
+					notYet := int64(0)
+					res := TopicResult{Op: TopicOpSearch, Search: &core.TopicSearchResult{NotYetSearchable: &notYet}}
+					for i := 0; i < core.DefaultK; i++ {
+						n := tc.base + i
+						if tc.duplicate {
+							n = tc.base
+						}
+						res.Search.Results = append(res.Search.Results, core.TopicSearchRow{DisplayKey: tc.display, Value: TopicReleaseValue(n)})
+					}
+					if err := d.CheckReadResult(0, req, res); (err != nil) != tc.wantError {
+						t.Fatalf("CheckReadResult error=%v, wantError=%t", err, tc.wantError)
+					}
+				})
+			}
+		})
+	}
+}

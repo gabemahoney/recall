@@ -72,6 +72,25 @@ import (
 // test instead of passing slowly.
 const topicStateReadTimeout = 2 * time.Second
 
+// WaitTopicMessageUpgrade waits for durable entry, independently of HTTP
+// readiness. A failure to enter, a wrong target or an already-drained upgrade
+// never satisfies the waiting-work premise.
+func WaitTopicMessageUpgrade(tb testing.TB, stateDir, model string) {
+	tb.Helper()
+	insp, err := store.OpenReadOnly(stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.WaitTopicMessageUpgrade: %v", err)
+	}
+	defer insp.Close()
+	WaitTopicCondition(tb, "durable message upgrade entry with waiting work", func() (bool, string) {
+		row := ReadUpgradeStateRow(tb, insp.DB())
+		state := TopicEmbeddingSnapshot(tb, stateDir)
+		return row.InProgress && row.Done < row.Total && row.TargetModelID == model &&
+				state.Phase == store.TopicPhaseMessageUpgrade && state.CurrentModel == model,
+			fmt.Sprintf("message=%+v Topic=%+v", row, state)
+	})
+}
+
 // TopicEmbeddingSnapshot reads the complete durable embedding record through
 // the read-only store accessor. No database is created or migrated.
 func TopicEmbeddingSnapshot(tb testing.TB, stateDir string) store.TopicEmbeddingState {

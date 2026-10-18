@@ -405,6 +405,8 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 	if h.StateDir != initial.StateDir {
 		t.Fatal("upgrade discarded fake-model state")
 	}
+	// MCP readiness can precede the engine's asynchronous durable entry.
+	testkit.WaitTopicMessageUpgrade(t, h.StateDir, h.TEIModelID)
 	insp := testkit.OpenStateForInspection(t, h.StateDir)
 	upgradeWaiting := func() {
 		t.Helper()

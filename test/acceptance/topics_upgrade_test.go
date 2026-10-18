@@ -261,6 +261,36 @@ func TestTopicsUpgrade_Lifecycle(t *testing.T) {
 	tuStatus(t, u, false)
 }
 
+// The fake holds a real message batch with durable work remaining. HTTP
+// readiness alone is deliberately not the premise for inspecting upgrade state.
+func TestTopicsUpgrade_DurableEntryWithWaitingWork(t *testing.T) {
+	t.Parallel()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := testkit.SeedUpgradeCorpus(t, d.StateDir, ct, testkit.UpgradeFakeModelIDAlpha, buildDurableProgressCorpus(durableProgressCorpusSize))
+	tuModel(t, d, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeSeedBeta)
+	pause := testkit.NewTopicEmbedPause(t)
+	d.SetEnv(t, pause.Env...)
+	d.Start(t)
+	testkit.WaitTopicMessageUpgrade(t, d.StateDir, testkit.UpgradeFakeModelIDBeta)
+	pause.Wait(t)
+	insp := testkit.OpenStateForInspection(t, d.StateDir)
+	row := testkit.ReadUpgradeStateRow(t, insp.DB())
+	if !row.InProgress || row.Done <= 0 || row.Done >= row.Total || row.Total < seed.EmbeddingCount || row.TargetModelID != testkit.UpgradeFakeModelIDBeta {
+		t.Fatalf("fake upgrade did not enter with durable waiting work: %+v, seeded at least=%d", row, seed.EmbeddingCount)
+	}
+	pause.Release(t)
+	testkit.WaitTopicEmbeddingState(t, d.StateDir, "completed fake upgrade", func(s store.TopicEmbeddingState) bool {
+		return s.Phase == store.TopicPhaseSteady && s.CurrentModel == testkit.UpgradeFakeModelIDBeta
+	})
+	if final := testkit.ReadUpgradeStateRow(t, insp.DB()); final.InProgress {
+		t.Fatalf("fake upgrade did not finish: %+v", final)
+	}
+}
+
 func TestTopicsUpgrade_CallsAndCurrentModelSearch(t *testing.T) {
 	t.Parallel()
 	u := tuPrepare(t)

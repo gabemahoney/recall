@@ -1177,8 +1177,12 @@ repeat them.
   [topics.md](../architecture/topics.md#vector-pass-store-apis).
   `store.TestOnlyTopicVectorCountFromDir` counts one model's existing vectors;
   `store.TestOnlyTopicMissingVectorCountFromDir` counts rows recording absent
-  derived keys in one snapshot. Both return counts only, open read-only,
-  create or migrate nothing, and return zero for missing or pre-Topics
+  derived keys in one snapshot, across owners and liveness states. Its single
+  aggregate uses indexed exact-key lookups in the pinned sqlite-vec row-id
+  mapping; a vector under another model does not satisfy the recorded model.
+  It does not materialize embeddings or issue a WASM query per value.
+  Both return counts only, open read-only, create or migrate nothing, and
+  return zero for missing or pre-Topics
   databases. They are test support only, with no production callers.
 - **Store KNN tests assert the selected form.**
   [`internal/store/topic_knn.go`](../../internal/store/topic_knn.go) exposes
@@ -1194,6 +1198,11 @@ repeat them.
   the accepted state; the named condition and last complete snapshot identify
   a timeout. `TopicCurrentModel` is the narrower read when only the model
   matters. Store tests can use `Store.ReadTopicEmbeddingState` directly.
+  `WaitTopicMessageUpgrade(tb, stateDir, model)` waits under the shared
+  deadline for durable message-upgrade entry with the requested target model,
+  waiting message work and the matching Topic message-upgrade phase. Use it
+  before assertions that require an active upgrade: HTTP readiness alone
+  does not establish that entry, and a drained upgrade cannot satisfy it.
 - **Pass observations use the shared read-only helpers.** The same snapshot
   carries `DeletionPassProgress` and `StalePassProgress`: NULL means no row
   completed, otherwise the value number is the last fully completed row,
@@ -1657,8 +1666,12 @@ repeat them.
   [testkit package comment](../../testkit/doc.go) describes its API.
 
   `TestTopicsPerf_SR161` completes search timings before write timings, with
-  the full live workload and current vectors in all three conditions. For held cleanup,
-  restore each deleted Topic while serve is stopped, restart with the same
+  the full live workload and current vectors in all three conditions.
+  `CheckReadResult` requires scoped search hits to omit the display key and
+  validates their values against the requested Topic and owner; all-Topics
+  hits instead identify their Topic by display key. Both reject duplicates.
+  For held cleanup, restore each deleted Topic while serve is stopped,
+  restart with the same
   hold, and require positive awaiting-purge alongside the full live workload.
   Timed merges use disjoint value sets; restore every delete/merge sample
   outside its RPC window. Every one of the six mutation sample types must have
