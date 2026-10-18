@@ -273,6 +273,8 @@ func TestOnlyTopicVectorCountFromDir(ctx context.Context, stateDir, model string
 // whose derived vector key is absent, across all owners and liveness states.
 // It retains no full-table slice, never takes a write lock, creates or migrates
 // nothing, and returns zero for a missing or pre-Topics database.
+// The pinned sqlite-vec row-id mapping provides indexed key existence without
+// materializing embeddings or making a separate WASM query for every value.
 func TestOnlyTopicMissingVectorCountFromDir(ctx context.Context, stateDir string) (int64, error) {
 	var count int64
 	_, err := withReadOnlyDB(ctx, stateDir, func(ctx context.Context, db *sql.DB, version int) error {
@@ -284,29 +286,21 @@ func TestOnlyTopicMissingVectorCountFromDir(ctx context.Context, stateDir string
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
-		rows, err := tx.QueryContext(ctx, `SELECT value_number, vector_model FROM topic_values WHERE vector_model IS NOT NULL`)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var number int64
-			var model string
-			if err := rows.Scan(&number, &model); err != nil {
-				return err
-			}
-			var exists bool
-			if err := tx.QueryRowContext(ctx, topicVectorExistsSQL, topicVectorKey(number, model)).Scan(&exists); err != nil {
-				return err
-			}
-			if !exists {
-				count++
-			}
-		}
-		return rows.Err()
+		return tx.QueryRowContext(ctx, testOnlyTopicMissingVectorCountSQL()).Scan(&count)
 	})
 	if err != nil {
 		return 0, fmt.Errorf("store.TestOnlyTopicMissingVectorCountFromDir: %w", err)
 	}
 	return count, nil
+}
+
+// Test-only diagnostic: the SQL key expression matches topicVectorKey. The
+// regression compares the recorded model's exact key, including colon-bearing
+// model IDs, for live and no-longer-live values alike.
+func testOnlyTopicMissingVectorCountSQL() string {
+	_, _, rowids, _ := topicVectorShadowTables()
+	return `SELECT count(*) FROM topic_values v
+		WHERE v.vector_model IS NOT NULL AND NOT EXISTS (
+			SELECT 1 FROM ` + rowids + ` r
+			WHERE r.id = CAST(v.value_number AS TEXT) || ':' || v.vector_model)`
 }

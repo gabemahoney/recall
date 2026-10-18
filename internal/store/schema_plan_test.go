@@ -1024,6 +1024,19 @@ func TestTopicPlan_PassVectorPointProbe(t *testing.T) {
 	}
 }
 
+// This test-only whole-population diagnostic may scan value metadata, but
+// each physical-vector existence check must seek the pinned mapping's ID index.
+func TestTopicPlan_MissingVectorDiagnostic(t *testing.T) {
+	db := cs015SeededStore(t)
+	plan := topicPlan(t, db, testOnlyTopicMissingVectorCountSQL())
+	for _, line := range plan {
+		if strings.HasPrefix(line, "SEARCH r USING COVERING INDEX ") && strings.HasSuffix(line, "(id=?)") {
+			return
+		}
+	}
+	t.Fatalf("missing-vector diagnostic lacks indexed ID lookup: %v", plan)
+}
+
 // TestTopicPlan_AdminStatusCountsFromIndexes asserts the plan of admin's
 // status totals (topicAdminStatusSQL), the one cross-owner count (SR-2.3).
 // Missing-model totals use disjoint covering model seeks. Only the owners'

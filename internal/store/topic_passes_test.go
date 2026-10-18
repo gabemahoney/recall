@@ -828,6 +828,58 @@ func TestTopicPass_ReadersMissingDatabaseAndHeldWriter(t *testing.T) {
 	testkit.CheckTopicTxUntagged(t, rec.Records())
 }
 
+func TestTopicPass_MissingVectorDiagnosticModelsAndLiveness(t *testing.T) {
+	dir := t.TempDir()
+	s, rec, _ := tpTimedIn(t, dir)
+	ctx := context.Background()
+	for _, owner := range []string{tpOwnerA, tpOwnerB} {
+		model := testkit.TopicStoreModelWithColons
+		teModel(t, s, model)
+		seed := tpDistinct(t, s, owner, tpKeyOne, testkit.TopicEmbedSmallPopulation)
+		if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(owner, model, seed.ValueNumbers, tpVectorOf)); err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, n := range seed.ValueNumbers[:4] {
+			keys = append(keys, store.TopicVectorKey(n, model))
+		}
+		if _, _, err := tpDelete(t, s, keys); err != nil {
+			t.Fatal(err)
+		}
+		// A physical vector under another model cannot satisfy the recorded
+		// model, even when that model contains the key separator.
+		other := testkit.UpgradeFakeModelIDAlpha
+		teModel(t, s, other)
+		if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(owner, other, seed.ValueNumbers[:1], tpVectorOf)); err != nil {
+			t.Fatal(err)
+		}
+		for _, update := range []struct {
+			sql  string
+			args []any
+		}{
+			{`UPDATE topic_values SET vector_model=? WHERE value_number=?`, []any{model, seed.ValueNumbers[0]}},
+			{`UPDATE topic_values SET removed=1 WHERE value_number=?`, []any{seed.ValueNumbers[1]}},
+			{`UPDATE topic_values SET collapsed=1 WHERE value_number=?`, []any{seed.ValueNumbers[2]}},
+			{`UPDATE topic_values SET vector_model=NULL,vector_key_version=NULL WHERE value_number=?`, []any{seed.ValueNumbers[3]}},
+		} {
+			if _, err := s.DB().ExecContext(ctx, update.sql, update.args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if owner == tpOwnerB {
+			if _, err := s.DB().ExecContext(ctx, `UPDATE topics SET state='deleted' WHERE topic_id=?`, tpTopicID(t, s, owner, tpKeyOne)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Live, removed, collapsed and deleted-Topic records all count; NULL
+	// recorded models and present exact-model vectors do not.
+	if got, err := store.TestOnlyTopicMissingVectorCountFromDir(ctx, dir); err != nil || got != 6 {
+		t.Fatalf("missing vectors=%d want 6: %v", got, err)
+	}
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
 func TestTopicPass_LongSparseModelListChargesOnlyExistingVectors(t *testing.T) {
 	dir := t.TempDir()
 	s, rec, _ := tpTimedIn(t, dir)

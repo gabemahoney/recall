@@ -649,8 +649,15 @@ func (d *TopicPerfDataset) CheckReadResult(ownerIndex int, req TopicRequest, res
 	case TopicOpSearch:
 		seen := map[string]bool{}
 		for _, row := range res.Search.Results {
-			topic, ok := byKey[row.DisplayKey]
-			if !ok || (req.Key != nil && row.DisplayKey != *req.Key) {
+			key := row.DisplayKey
+			if req.Key != nil {
+				if row.DisplayKey != "" {
+					return fmt.Errorf("scoped search hit has a display key")
+				}
+				key = *req.Key
+			}
+			topic, ok := byKey[key]
+			if !ok {
 				return fmt.Errorf("search hit outside owner/scope")
 			}
 			text, ok := strings.CutPrefix(row.Value, "Example note number ")
