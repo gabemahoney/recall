@@ -44,18 +44,16 @@ type UpgradeProbeResult struct {
 }
 
 // HealthChecker is the narrow interface a probe uses for a sidecar
-// health check. The TEI client's Probe method and the llama-server
-// client's Health method are adapted through this interface at the
-// wiring layer so the availability package holds no HTTP concern
+// health check. The TEI and llama-server clients' Health methods satisfy
+// this interface at the wiring layer, so this package holds no HTTP concern
 // itself. Any error → down; nil error → up.
 type HealthChecker interface {
 	Health(ctx context.Context) error
 }
 
 // HealthCheckFunc adapts an ordinary function into a HealthChecker.
-// The wiring layer uses this to expose tei.Client.Probe (whose signature
-// returns a ProbeResult rather than a bare error) through the same
-// narrow shape as llm.Client.Health.
+// The wiring layer uses this for in-process health checks through the
+// same narrow shape as the sidecar clients' Health methods.
 type HealthCheckFunc func(ctx context.Context) error
 
 // Health implements HealthChecker.

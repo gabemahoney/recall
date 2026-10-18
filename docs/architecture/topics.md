@@ -2347,6 +2347,13 @@ with explicitly supplied embedding inputs. Surface coverage includes:
 - `cmd/recall/topic_search_test.go`: lazy resolution, semantic/hybrid count
   lines before the trailer (empty pages included), lexical omission, JSON
   parity and no invocation rows for tier 6 or whole-query refusals.
+- `internal/serve/embedder_availability_test.go`: resident and one-shot
+  providers keep status operational and semantic/hybrid Topic and message
+  searches successful with inference delayed beyond the default availability
+  deadline. Request counts prove status submits no inference and each search
+  submits only its query embedding; metadata outage and recovery exercise the
+  same providers. `internal/embed/tei/client_test.go` pins metadata validation,
+  health's metadata-only wire request and startup's dimension-measuring probe.
 - `cmd/recall/serve_startup_scale_test.go`: comparative real-HTTP startup
   coverage for a small control, many Topics under one owner and many owners,
   including a steady restart, model records, logical data and per-owner indexes.
@@ -4034,11 +4041,23 @@ while hybrid can return its lexical match.
 
 ### Query embedding and refusals
 
+The shared runtime availability resolver uses `tei.Client.Health`: a
+`GET /info` with valid JSON and a nonempty `model_id`, with no inference
+request. Serve and one-shot status, message queries and semantic/hybrid Topic
+search use this metadata check under the availability probe deadline (500 ms
+by default). It establishes HTTP and model-metadata availability, not inference
+correctness, so queued embeddings do not consume the health budget. Actual
+embedding calls still detect inference failures. Startup validation uses
+`tei.Client.Probe`, which also embeds a probe input to measure the served
+dimension for the model-config gate; the runtime health check does not replace
+that validation.
+
 After all tier-5 checks, absent inputs, failed resolution, a down probe or no
 recorded current Topic model give `embedding backend unavailable` without an
 embed call. Backend details never reach the caller. An available query is
-embedded once per page as one input with `WithNoTruncation`, directly outside
-the embedder gate, so it is not queued behind background embedding. Embedding
+embedded once per page as one input with `WithNoTruncation`, bypassing recall's
+background embedder gate. The query can still queue behind background inference
+inside TEI; metadata health requests avoid that inference queue. Embedding
 precedes the page's read snapshot to avoid holding that snapshot during a slow
 backend call; the snapshot re-reads the current Topic model and refuses if none
 is recorded.
@@ -4227,7 +4246,8 @@ while a backlog batch waits.
 
 Query embeds (message and Topic searches, in serve and on the CLI)
 and availability probes never pass the gate and are never counted as
-batches: Runtime.Embedder and every probe use the raw embedder.
+batches. Query embeds use Runtime.Embedder; TEI availability checks use
+[metadata without inference](#query-embedding-and-refusals).
 The tier-2 Resolver and the summary worker do not pass it either.
 
 The gate is optional on every producer: a producer built without one

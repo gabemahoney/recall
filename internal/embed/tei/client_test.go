@@ -454,6 +454,60 @@ func TestNew_DefaultRequestTimeout(t *testing.T) {
 	}
 }
 
+// Health reads validated metadata without submitting inference; startup's
+// Probe still measures the dimension (TestProbe_WireShape below).
+func TestHealth_WireShape(t *testing.T) {
+	c, requests := newCaptureServer(t)
+	if err := c.Health(context.Background()); err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	reqs := requests()
+	if len(reqs) != 1 {
+		t.Fatalf("Health sent %d requests, want only GET /info: %+v", len(reqs), reqs)
+	}
+	got := reqs[0]
+	if got.Method != http.MethodGet || got.Path != "/info" || got.Accept != "application/json" || got.Body != "" {
+		t.Errorf("Health request = %+v, want GET /info with JSON Accept and empty body", got)
+	}
+}
+
+func TestHealth_InfoValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		unreachable bool
+	}{
+		{"backend outage", http.StatusServiceUnavailable, `{"error":"unavailable"}`, true},
+		{"rejected metadata request", http.StatusForbidden, `{"error":"forbidden"}`, false},
+		{"malformed metadata", http.StatusOK, `{`, false},
+		{"missing model identity", http.StatusOK, `{"max_input_length":512}`, false},
+		{"empty model identity", http.StatusOK, `{"model_id":""}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/info" {
+					t.Errorf("invalid metadata must not submit inference: %s", r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			err := c.Health(context.Background())
+			if tc.unreachable {
+				var backend *core.BackendUnreachableError
+				if !errors.As(err, &backend) || backend.Op != "health" {
+					t.Fatalf("Health error = %v, want BackendUnreachableError with health operation", err)
+				}
+			} else {
+				var rejected *core.BackendRejectedInputError
+				if !errors.As(err, &rejected) || rejected.Op != "health" {
+					t.Fatalf("Health error = %v, want BackendRejectedInputError with health operation", err)
+				}
+			}
+		})
+	}
+}
+
 // TestProbe_WireShape pins Probe's wire behaviour: GET /info with no
 // body, then exactly one POST /embed for dimension measurement whose
 // raw body is {"inputs":["probe"]}, byte-identical to before the
