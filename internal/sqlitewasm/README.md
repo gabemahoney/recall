@@ -21,13 +21,28 @@ allocation as sufficient; otherwise each insertion beyond the growth threshold
 can rebuild the whole table. The patch preserves source line counts because
 SQLite uses `__LINE__` in internal error codes.
 
-The bundle retains the upstream compiler flags, exports, extensions and
-sqlite-vec registration recipe. The patch changes schema hash allocation
-only; database formats, SQL behavior, connection pooling and pragmas retain
-their existing contracts. Serve still reconciles the Topic model synchronously
-before starting Topic background work and the MCP listener. Startup scaling
+The guard changes schema hash allocation only. Serve still reconciles the
+Topic model synchronously before starting Topic background work and the MCP
+listener. Startup scaling
 verification and measurement instructions are in the
 [test writing guide](../../docs/guides/test-writing-guide.md#startup-schema-scaling).
+
+## Topic BM25 scorer
+
+[build/topic-bm25.patch](build/topic-bm25.patch) registers `recall_bm25` for
+Topic lexical reads that rank directly from a value FTS cursor. It uses the
+same BM25 statistics, auxiliary-data cache, formula and column-weight addition
+order as native `bm25`. Its frequency calculation walks each phrase's
+position list directly, avoiding the merged occurrence array. Native `bm25`
+retains its own occurrence enumeration and remains the score-bit oracle.
+Topic matching, ranking and cursor invariants are in
+[topics.md §21](../../docs/architecture/topics.md#21-lexical-matching-and-scoring).
+
+Both local patches preserve existing source line numbers because SQLite uses
+`__LINE__` in internal error codes; the scorer helper is appended to the
+amalgamation. The bundle retains the upstream compiler flags, exports,
+extensions and sqlite-vec registration recipe. Database formats, connection
+pooling and pragmas retain their contracts; no schema migration is required.
 
 ## Rebuild and verify
 
@@ -49,14 +64,15 @@ cmp internal/sqlitewasm/sqlite3.wasm "$sqlite_scratch/patched.wasm"
 ```
 
 The build applies the upstream ncruces patches and sqlite-vec binding patch,
-then the local C patch, before running the pinned upstream `embed/build.sh`.
+then `hash-no-shrink.patch` and `topic-bm25.patch`, in that order, before
+running the pinned upstream `embed/build.sh`.
 It uses the release's fixed sqlite-vec version header and limits Binaryen to
 four threads. The script rejects a mismatched input or output hash and
 replaces the output only after verification. Omitting `--output` writes the
 verified patched bundle to `internal/sqlitewasm/sqlite3.wasm`.
 
-To verify the upstream reproduction independently, build without the local
-guard patch. This mode requires an explicit output path:
+To verify the upstream reproduction independently, build without either local
+patch. This mode requires an explicit output path:
 
 ```sh
 python3 internal/sqlitewasm/build/rebuild.py \
@@ -68,10 +84,9 @@ python3 internal/sqlitewasm/build/rebuild.py \
 
 This output must match the manifest's `unpatched_sha256`, which identifies
 the upstream sqlite-vec-go-bindings v0.1.6 bundle. A second patched build in a
-different fresh work directory must reproduce the shipped artifact. Both
-artifacts are 1,502,823 bytes; their only compiled difference is the guard's
-comparison instruction. Downloads, extracted sources and build products stay
-in the supplied directories for inspection.
+different fresh work directory must reproduce the shipped artifact and the
+manifest's `patched_sha256`. Downloads, extracted sources and build products
+stay in the supplied directories for inspection.
 
 ## Maintaining the bundle
 
@@ -82,11 +97,15 @@ helpers. Both embedded blobs remain linked, adding roughly 1.5 MB of raw bundle
 data to the executable. Ordinary Go builds use the checked-in artifact and
 need no WASM toolchain or network access for this step.
 
-Keep the Go dependency pins, archive manifest, patch and artifact consistent.
-An upstream version or build-option change requires reviewing the guard,
+Keep the Go dependency pins, archive manifest, patches and artifact consistent.
+An upstream version or build-option change requires reviewing both patches,
 reproducing that upstream bundle, then building and validating the patched
 artifact with updated expected hashes. Check WAL and concurrent reader/writer
 behavior, FTS insert/delete/rollback/match, sqlite-vec KNN forms and partitions,
 Topic model transitions, and startup ordering/failure behavior as well as the
-linked startup scaling regression. A checksum alone does not establish those
-behavioral contracts.
+linked startup scaling regression. Run `TestTopicBM25NativeEquivalence` against
+the shipped bundle to compare exact score bits with native `bm25`, including
+FTS detail modes, phrases, repeated terms and column weights. Topic lexical
+result and cursor equivalence checks are described in the
+[test writing guide](../../docs/guides/test-writing-guide.md#topics).
+A checksum alone does not establish those behavioral contracts.

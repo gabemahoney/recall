@@ -3645,8 +3645,15 @@ refusal. Lexical search consults no embedder.
 
 ### The read bound
 
-Search is not under §14's 1,000-value-row bound. Across Topics, matching covers
-the owner's indexes and counts distinct matched words per value. Within one
+Search is not under §14's 1,000-value-row bound. Across Topics, one combined
+value MATCH joins the quoted phrases with AND for all words or OR for any word.
+Topics whose key document matches query words add key-assisted candidates:
+indexed Topic/source reads enumerate their stored values, including sources
+awaiting physical merge completion. For all-word queries, a rowid-bounded
+value MATCH checks the phrases not satisfied by the key document and exact
+membership in that Topic's stored values. A key document that satisfies the
+query alone adds all its stored values directly; for any-word queries, any
+key match does so. Candidate IDs are deduplicated before ranking. Within one
 Topic, a separate statement enumerates its stored value IDs through the Topic
 index, including sources awaiting physical merge completion. Value matching
 and scoring seek that set's minimum-to-maximum FTS rowid range and check exact
@@ -3655,11 +3662,21 @@ The shared key document is checked once per query word; the remaining phrases
 form one value MATCH with AND for all words or OR for any word. When the key
 document satisfies the query alone, every scoped value is a candidate.
 
-Scoring runs once per statement, one materialized `bm25()` pass per index,
-never once per candidate (which would repeatedly scan posting lists). Within
-one Topic the scoring cursors use the same value range and the target's key
-row, retaining owner-wide BM25 statistics. Both scopes share liveness,
-merge placement, score arithmetic, ranking and cursor order; scoped ranking
+An across-Topic read first probes the owner's key index for any query phrase
+in the same read snapshot as ranking. When none matches, ranking uses the
+combined value FTS cursor directly, without materializing candidate IDs or
+score tables. The bundled `recall_bm25` scorer shares native BM25 statistics,
+cache and arithmetic while counting each phrase's occurrences directly; it
+avoids constructing a merged occurrence array. Its exact score bits are
+checked against native `bm25`, whose occurrence enumeration remains independent
+([SQLite bundle](../../internal/sqlitewasm/README.md#topic-bm25-scorer)).
+The score retains the value-plus-zero addition for a missing key score.
+
+When a key document matches, scoring uses one materialized `bm25()` pass per
+index, never a separate FTS cursor per candidate (which would repeatedly scan
+posting lists). Within one Topic the scoring cursors use the same value range
+and the target's key row, retaining owner-wide BM25 statistics. Both scopes
+share liveness, merge placement, score arithmetic, ranking and cursor order; scoped ranking
 seeks each candidate value by primary key.
 
 The per-bot value cap bounds live values, not physical search work (§14).
@@ -3675,10 +3692,11 @@ Separate value rows and shared key documents keep key changes cheap. Scoped
 reads avoid owner-wide candidate expansion, but cost still depends on the
 rowid span and matching population; a single Topic holding the owner's entire
 population remains a broad read. The store-only timing check in the
-[test writing guide](../guides/test-writing-guide.md#topics) observes both
-workload shapes without asserting latency. It does not establish the 200 ms
-lexical target in [§26](#26-performance-targets), which requires the real
-release gate. Measured results belong in the ticket.
+[test writing guide](../guides/test-writing-guide.md#topics) covers both
+workload shapes and asserts the 200 ms lexical and 1 s hybrid store-call
+targets on the seven-owner release shape with seeded fake vectors. It excludes
+real inference, RPC and hybrid fusion; compliance with [§26](#26-performance-targets)
+requires the real release gate. Measured results belong in the ticket.
 
 ## 22. Keys, aliases and key versions
 

@@ -91,8 +91,9 @@ def main():
         "-i", str(vec / "bindings/go/ncruces/go-sqlite3.patch"), cwd=ncruces)
     if not args.unpatched:
         # Preserve source line counts: SQLite uses __LINE__ in error codes.
-        run("patch", "--batch", "--fuzz=0", "--no-backup-if-mismatch",
-            "-i", str(HERE / "hash-no-shrink.patch"), cwd=sqlite)
+        for patch in ("hash-no-shrink.patch", "topic-bm25.patch"):
+            run("patch", "--batch", "--fuzz=0", "--no-backup-if-mismatch",
+                "-i", str(HERE / patch), cwd=sqlite)
 
     # The release header contains its original fixed date and source commit;
     # using it avoids generating version metadata from the local clock or git.

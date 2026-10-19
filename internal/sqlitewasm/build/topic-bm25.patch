@@ -1,0 +1,71 @@
+--- sqlite3.c
++++ sqlite3.c
+@@ -236702,7 +236702,7 @@
+   *ppData = p;
+   return rc;
+ }
+-
++static int fts5RecallBm25Freq(const Fts5ExtensionApi*, Fts5Context*, Fts5Bm25Data*, int, sqlite3_value**);
+ /*
+ ** Implementation of bm25() function.
+ */
+@@ -236729,7 +236729,7 @@
+   if( rc==SQLITE_OK ){
+     aFreq = pData->aFreq;
+     memset(aFreq, 0, sizeof(double) * pData->nPhrase);
+-    rc = pApi->xInstCount(pFts, &nInst);
++    rc = pApi->xUserData(pFts) ? fts5RecallBm25Freq(pApi, pFts, pData, nVal, apVal) : pApi->xInstCount(pFts, &nInst);
+   }
+   for(i=0; rc==SQLITE_OK && i<nInst; i++){
+     int ip; int ic; int io;
+@@ -236818,7 +236818,7 @@
+   } aBuiltin [] = {
+     { "snippet",         0, fts5SnippetFunction,   0 },
+     { "highlight",       0, fts5HighlightFunction, 0 },
+-    { "bm25",            0, fts5Bm25Function,      0 },
++    { "bm25",            0, fts5Bm25Function,      0 }, { "recall_bm25", (void*)1, fts5Bm25Function, 0 },
+     { "fts5_get_locale", 0, fts5GetLocaleFunction, 0 },
+   };
+   int rc = SQLITE_OK;             /* Return code */
+@@ -260436,3 +260436,41 @@
+ /* Return the source-id for this library */
+ SQLITE_API const char *sqlite3_sourceid(void){ return SQLITE_SOURCE_ID; }
+ /************************** End of sqlite3.c ******************************/
++
++#ifdef SQLITE_ENABLE_FTS5
++/* Recall shares native BM25 statistics and arithmetic. Each phrase has an
++** independent frequency accumulator, so its column/offset order is enough:
++** no cross-phrase merge or occurrence array is needed. The original bm25
++** registration retains xInstCount/xInst as an independent frequency oracle. */
++static int fts5RecallBm25Freq(
++  const Fts5ExtensionApi *pApi,
++  Fts5Context *pFts,
++  Fts5Bm25Data *pData,
++  int nVal,
++  sqlite3_value **apVal
++){
++  int rc = SQLITE_OK;
++  int nCol = pApi->xColumnCount(pFts);
++  int i;
++  for(i=0; rc==SQLITE_OK && i<pData->nPhrase; i++){
++    const u8 *a;
++    int n;
++    Fts5PoslistReader iter;
++    rc = fts5CsrPoslist((Fts5Cursor*)pFts, i, &a, &n);
++    if( rc!=SQLITE_OK ) break;
++    sqlite3Fts5PoslistReaderInit(a, n, &iter);
++    while( iter.bEof==0 ){
++      int ic = FTS5_POS2COLUMN(iter.iPos);
++      double w;
++      if( ic>=nCol ){
++        rc = FTS5_CORRUPT;
++        break;
++      }
++      w = (nVal > ic) ? sqlite3_value_double(apVal[ic]) : 1.0;
++      pData->aFreq[i] += w;
++      sqlite3Fts5PoslistReaderNext(&iter);
++    }
++  }
++  return rc;
++}
++#endif

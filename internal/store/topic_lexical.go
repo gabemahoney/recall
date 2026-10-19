@@ -36,12 +36,13 @@ package store
 // matches its value-index row or its Topic's key-document row. Any-word form
 // (the OR form Epic 15a's hybrid leg calls): when any remaining word matches
 // either row. A word that tokenizes to several tokens is one phrase and
-// matches inside a single row, never across the two. Across Topics, the hits
-// CTE pairs each word index with the values whose own row or Topic key row
-// matches it, and counts distinct words per value. Within one Topic, every
-// value shares the same key document: key_words finds the words it satisfies,
-// then one value MATCH combines the remaining phrases with AND or OR. If the
-// key document alone satisfies the query, every scoped value is a candidate.
+// matches inside a single row, never across the two. Across Topics, one value
+// MATCH combines every phrase; Topics whose key document matches a word add
+// candidates using only the phrases their keys do not satisfy. Within one
+// Topic, every value shares the same key document: key_words finds the words
+// it satisfies, then one value MATCH combines the remaining phrases with AND
+// or OR. If the key document alone satisfies the query, every scoped value is
+// a candidate.
 // Both forms include values still stored under merged sources; shared
 // placement joins them to the survivor's keys and reports visible positions.
 //
@@ -88,8 +89,9 @@ package store
 // tests exact membership before adding a match.
 // Search is bounded by the owner's value cap, not the 1,000-row read bound of
 // Topic transactions (topics.md, "The read bounds and the hash index").
-// Scoring is once per statement (the two materialized CTEs below), never per
-// candidate. A word in a Topic's keys makes each of that Topic's live
+// Scoring uses one index cursor per statement, never a separate cursor per
+// candidate. When no key document matches, the value MATCH supplies the score
+// directly; otherwise the two materialized score CTEs below supply it. A word in a Topic's keys makes each of that Topic's live
 // values a match, and the statement ranks them all and
 // returns only the top Depth.
 // While a physical merge is outstanding, the shared placement rule supplies
@@ -124,29 +126,53 @@ import (
 // owner's alone. Scores come from one MATERIALIZED CTE per index (vscore,
 // kscore), each running -bm25() once over the index's OR match, so bm25() runs
 // over the owner's own statistics and the cost is linear in the matches; the
-// ranking reads them by correlated scalar subqueries (SQLite builds an
+// general ranking reads them by correlated scalar subqueries (SQLite builds an
 // automatic index on the materialized rows for those, but scans them for each
 // row when they are LEFT JOINed). A
 // correlated per-candidate bm25() subquery is not an option: FTS5 frees its
 // bm25 aux data on every re-filter, so each candidate would rescan every
 // phrase's posting list, quadratic in the match count.
+// The usual value-only match needs one FTS cursor, not one row per matching
+// query word and value followed by grouping. Only key-matching Topics need
+// supplemental candidates. Their stored sources are enumerated by Topic,
+// including pending merges, and missing-word MATCH cursors seek each Topic's
+// rowid bounds and check exact membership. A key that satisfies the query
+// alone adds its stored values directly. UNION deduplicates candidates that
+// match both the value-only and key-assisted branches.
 const topicLexicalSQLTemplate = `
-	WITH hits(vn, i) AS (
-		SELECT {V}.rowid, w.key
-		FROM json_each(?2) AS w CROSS JOIN {V} WHERE {V} MATCH w.value
-		UNION
-		SELECT v.value_number, w.key
-		FROM json_each(?2) AS w CROSS JOIN {K} CROSS JOIN topic_values AS v
-			ON v.topic_id = {K}.rowid AND v.owner_id = ?1
-		WHERE {K} MATCH w.value AND (?5 = 1 OR {K}.rowid = ?6)
-		UNION
-		SELECT v.value_number, w.key
-		FROM json_each(?2) AS w CROSS JOIN {K}
-		CROSS JOIN topics tp ON tp.merged_into = {K}.rowid AND tp.owner_id = ?1
+	WITH key_words(tid, i) AS MATERIALIZED (
+		SELECT {K}.rowid, w.key
+		FROM json_each(?2) AS w CROSS JOIN {K} WHERE {K} MATCH w.value
+	), key_queries(tid, text) AS MATERIALIZED (
+		SELECT tid, (
+			SELECT group_concat(w.value, ' AND ') FROM json_each(?2) AS w
+			WHERE NOT EXISTS (SELECT 1 FROM key_words kw WHERE kw.tid = kt.tid AND kw.i = w.key)
+		) FROM (SELECT DISTINCT tid FROM key_words) kt
+	), key_values(tid, vn) AS MATERIALIZED (
+		SELECT q.tid, v.value_number FROM key_queries q
+		CROSS JOIN topic_values v ON v.topic_id = q.tid AND v.owner_id = ?1
+		UNION ALL
+		SELECT q.tid, v.value_number FROM key_queries q
+		CROSS JOIN topics tp ON tp.merged_into = q.tid AND tp.owner_id = ?1
 		CROSS JOIN topic_values v ON v.topic_id = tp.topic_id AND v.owner_id = ?1
-		WHERE {K} MATCH w.value AND (?5 = 1 OR {K}.rowid = ?6)
-	), cand(vn) AS (
-		SELECT vn FROM hits GROUP BY vn HAVING COUNT(*) >= ?3
+	), key_ranges(tid, lo, hi) AS MATERIALIZED (
+		SELECT tid, min(vn), max(vn) FROM key_values GROUP BY tid
+	), cand(vn) AS MATERIALIZED (
+		SELECT {V}.rowid FROM {V} WHERE {V} MATCH (
+			SELECT group_concat(w.value, CASE WHEN ?3 = 1 THEN ' OR ' ELSE ' AND ' END)
+			FROM json_each(?2) AS w
+		)
+		UNION
+		SELECT {V}.rowid FROM key_queries q
+		CROSS JOIN key_ranges r ON r.tid = q.tid
+		CROSS JOIN {V}
+		WHERE ?3 > 1 AND q.text IS NOT NULL AND {V} MATCH COALESCE(q.text, '""')
+		AND {V}.rowid >= r.lo AND {V}.rowid <= r.hi
+		AND EXISTS (SELECT 1 FROM key_values kv WHERE kv.tid = q.tid AND kv.vn = {V}.rowid)
+		UNION
+		SELECT kv.vn FROM key_queries q
+		CROSS JOIN key_values kv ON kv.tid = q.tid
+		WHERE ?3 = 1 OR q.text IS NULL
 	), vscore(rid, s) AS MATERIALIZED (
 		SELECT rowid, -bm25({V}) FROM {V} WHERE {V} MATCH ?4
 	), kscore(rid, s) AS MATERIALIZED (
@@ -154,19 +180,17 @@ const topicLexicalSQLTemplate = `
 	), ` + topicLexicalRankedSQLTemplate
 
 // Both scopes use the same liveness, placement, score arithmetic and cursor
-// order. The scoped form fixes the join order so ranking seeks each candidate
-// by primary key instead of walking all of the owner's Topics and values.
+// order. The candidate source fixes the join order so ranking seeks each
+// value by primary key instead of walking the owner's Topics and values.
 const topicLexicalRankedSQLTemplate = `ranked AS (
 		SELECT v.bytes AS bytes, target.topic_number AS topic_number, k.written AS display_key,
 		       k.folded AS folded, ` + topicValuePositionSQL + ` AS position,
-		       COALESCE((SELECT s FROM vscore WHERE rid = v.value_number), 0.0)
-		     + COALESCE((SELECT s FROM kscore WHERE rid = target.topic_id), 0.0) AS score
-		FROM cand c
-		{CANDIDATE_JOIN} topic_values v ON v.value_number = c.vn
+		       {SCORE} AS score
+		FROM {SOURCE}
 		JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
 		JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
 		JOIN topic_keys k ON k.topic_id = target.topic_id AND k.owner_id = target.owner_id AND k.place = 0
-		WHERE v.owner_id = ?1 AND (?5 = 1 OR target.topic_id = ?6) AND ` + topicValueLiveSQL + `
+		WHERE v.owner_id = ?1 AND (?5 = 1 OR target.topic_id = ?6) AND ` + topicValueLiveSQL + ` {MATCH}
 		ORDER BY score DESC, folded, position LIMIT ?7
 	)
 	SELECT bytes, score, topic_number, display_key, folded, position FROM ranked
@@ -221,13 +245,38 @@ const topicLexicalScopedSQLTemplate = `
 
 // topicLexicalSQL is the across-Topic statement for the indexes named by names.
 func topicLexicalSQL(names topicIndexNames) string {
-	return strings.NewReplacer("{V}", names.Value, "{K}", names.Key,
-		"{CANDIDATE_JOIN}", "JOIN").Replace(topicLexicalSQLTemplate)
+	return topicLexicalRankedSQL(names, topicLexicalSQLTemplate)
 }
 
 func topicLexicalScopedSQL(names topicIndexNames) string {
-	return strings.NewReplacer("{V}", names.Value, "{K}", names.Key,
-		"{CANDIDATE_JOIN}", "CROSS JOIN").Replace(topicLexicalScopedSQLTemplate)
+	return topicLexicalRankedSQL(names, topicLexicalScopedSQLTemplate)
+}
+
+// topicLexicalRankedSQL supplies the common candidate and score expressions.
+func topicLexicalRankedSQL(names topicIndexNames, template string) string {
+	return strings.NewReplacer(
+		"{V}", names.Value, "{K}", names.Key,
+		"{SCORE}", "COALESCE((SELECT s FROM vscore WHERE rid = v.value_number), 0.0) + COALESCE((SELECT s FROM kscore WHERE rid = target.topic_id), 0.0)",
+		"{SOURCE}", "cand c CROSS JOIN topic_values v ON v.value_number = c.vn",
+		"{MATCH}", "",
+	).Replace(template)
+}
+
+// With no key-document match, all matching words belong to the value row.
+// Ranking can stream that MATCH directly, without materializing candidate IDs
+// or looking scores up again. AND and OR have the same ordered phrases and
+// owner-wide phrase statistics; every phrase of an AND hit occurs in that
+// value, so its BM25 arithmetic is identical to the original OR score. The
+// explicit zero addition retains the shared value-plus-key score arithmetic.
+// recall_bm25 shares SQLite's native statistics and formula, counting each
+// phrase's occurrences directly instead of merging every phrase's positions.
+// The bundled implementation preserves the same per-phrase addition order.
+func topicLexicalValueOnlySQL(names topicIndexNames) string {
+	return strings.NewReplacer(
+		"{SCORE}", "-recall_bm25("+names.Value+") + 0.0",
+		"{SOURCE}", names.Value+" CROSS JOIN topic_values v ON v.value_number = "+names.Value+".rowid",
+		"{MATCH}", "AND "+names.Value+" MATCH (SELECT group_concat(w.value, CASE WHEN ?3 = 1 THEN ' OR ' ELSE ' AND ' END) FROM json_each(?2) AS w)",
+	).Replace("WITH " + topicLexicalRankedSQLTemplate)
 }
 
 // TopicLexicalPosition is a place in SR-6.5's order: a result's score, folded
@@ -343,9 +392,21 @@ func readTopicLexicalOn(ctx context.Context, tx rowQueryer, q TopicLexicalQuery,
 		resume = 1
 	}
 	names := topicIndexTables(rec.OwnerID)
-	stmt := topicLexicalSQL(names)
+	var stmt string
 	if !q.AllTopics {
 		stmt = topicLexicalScopedSQL(names)
+	} else {
+		// The probe and ranking share this read snapshot. It checks the full
+		// owner key index, including keys needed by pending merged sources.
+		var keyMatch bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+names.Key+" WHERE "+names.Key+" MATCH ?)", strings.Join(quoted, " OR ")).Scan(&keyMatch); err != nil {
+			return TopicLexicalPage{}, fmt.Errorf("topic lexical keys: %w", err)
+		}
+		if keyMatch {
+			stmt = topicLexicalSQL(names)
+		} else {
+			stmt = topicLexicalValueOnlySQL(names)
+		}
 	}
 	rows, err := tx.QueryContext(ctx, stmt,
 		rec.OwnerID, string(phrases), minWords, strings.Join(quoted, " OR "), all, topicID,

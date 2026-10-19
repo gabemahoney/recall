@@ -1655,7 +1655,7 @@ repeat them.
   Compilation and vetting do not establish real-backend freshness or ranking.
   Put measured results and release wall time in the ticket only, never in
   tracked files; an unperformed measurement stays explicitly unperformed.
-- **Scoped lexical plans and local timings have store-only checks.**
+- **Lexical plans, score equivalence and local timings have store-only checks.**
   `TestTopicPlan_LexicalScopedRead` captures the statement dispatched by the
   production read for both all-word and any-word matching. It pins bounded
   value FTS cursors, point key cursors, exact scope membership, single scoring
@@ -1663,24 +1663,49 @@ repeat them.
   `TestTopicLexicalScopedMatchesAcrossTopics` compares scoped results, exact
   score bits and cursor pages against filtered across-Topic results, with
   interleaved outsiders, pending merges and unpublished values.
+  `TestTopicPlan_LexicalAcrossRead` pins combined value matching, bounded
+  key-assisted matching and indexed Topic/source and candidate reads.
+  `TestTopicPlan_LexicalAcrossValueOnlyRead` captures the production read
+  after its key probe and requires a single direct matching/scoring cursor,
+  without candidate or score-table materialization.
+
+  `TestTopicBM25NativeEquivalence` compares `recall_bm25` with native `bm25`
+  on the shipped WASM bundle, checking exact score bits across FTS detail
+  modes, phrase and repeated-term queries, column filters and weights.
+  Keep native occurrence enumeration independent of the optimized scorer.
+  The lexical fixtures compare results with the frozen SQL oracle in
+  `topic_lexical_legacy_test.go`; `TestTopicLexicalValueOnlyLegacyEquivalence`
+  exercises the direct path's owner-wide statistics, duplicate and
+  token-equivalent words, bounded ranking and cursor boundaries. Compare
+  exact score bits and independently derived cursor boundaries, so a missing
+  candidate cannot be hidden by resuming only from the new query's results.
 
   `TestTopicLexicalLocalPerf` is opt-in and uses a test-owned temporary store
-  without workers, vectors or sidecars. Run serially on an idle host, with
-  identical commands on compared revisions:
+  with seeded fake vectors and no workers or sidecars. Run serially on an idle
+  host, with identical commands on compared revisions:
 
   ```sh
   RECALL_TOPIC_LEXICAL_PERF=release-shape go test ./internal/store -run '^TestTopicLexicalLocalPerf$' -count=1 -v -timeout=15m
   RECALL_TOPIC_LEXICAL_PERF=single-topic go test ./internal/store -run '^TestTopicLexicalLocalPerf$' -count=1 -v -timeout=15m
   ```
 
-  Both shapes seed one owner with 25,000 values and collect 100 samples per
-  search form. `release-shape` uses 100 Topics of 250 values with the release
-  workload's text and query; `single-topic` puts the population in one Topic
-  to expose broad-scope cost. The check measures lexical store reads, including
-  hybrid's any-word lexical leg, within and across Topics. Its timings are
-  observational, with no latency assertion; they establish neither end-to-end
-  hybrid performance nor SR-16.1 compliance. Keep measurements in the ticket;
-  the release gate retains its 200 ms lexical target.
+  `release-shape` seeds seven owners, each with 100 Topics of 250 values and
+  recorded fake vectors: 175,000 values and vectors in total. Keep the release
+  workload's text, query, keys, aliases and seed unchanged. It collects 100
+  samples per search form, rotating owners through the actual
+  `ReadTopicLexical` and `ReadTopicKNN` APIs and checking result stability.
+  It measures within- and across-Topic lexical reads, the any-word lexical
+  leg, and both hybrid store legs. It fails when p95 exceeds 200 ms for
+  lexical reads or 1 s for both hybrid store legs. A ticket's stricter margin
+  requirement needs a separate validation assertion; these are the unchanged
+  release latency targets.
+
+  `single-topic` seeds one owner with 25,000 values and fake vectors in one
+  Topic to expose broad-scope cost; its 100-sample timings are diagnostic,
+  without latency assertions. Neither shape includes real inference, RPC or
+  hybrid fusion, so neither establishes end-to-end hybrid performance or
+  SR-16.1 compliance. Keep measurements in the ticket; the real-model release
+  gate remains required.
 - **Topic timing and write-lock tests use the shared performance dataset.**
   The release-only
   `testkit/topic_perf_dataset.go` supplies SR-16.1's seven-owner workload at

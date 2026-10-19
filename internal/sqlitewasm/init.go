@@ -1,5 +1,5 @@
-// Package sqlitewasm embeds SQLite 3.47.0 with sqlite-vec v0.1.6 and a fix
-// for repeated hash-table rebuilding while loading large database schemas.
+// Package sqlitewasm embeds SQLite 3.47.0 with sqlite-vec v0.1.6, a schema
+// hash-table fix and a Topic scorer that counts phrase occurrences directly.
 // build/rebuild.py reproduces the bundle from pinned upstream C sources.
 package sqlitewasm
 

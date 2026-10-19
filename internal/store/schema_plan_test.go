@@ -1268,6 +1268,135 @@ func TestTopicPlan_LexicalScopedRead(t *testing.T) {
 	}
 }
 
+// b.ctw: capture production's across-Topics dispatch. The ordinary value
+// branch must use one combined MATCH, with no word-by-value expansion and
+// grouping. Only key-assisted candidates may enumerate indexed stored sources;
+// ranking must start from candidates and point-seek each value.
+func TestTopicPlan_LexicalAcrossRead(t *testing.T) {
+	s := openStoreB(t)
+	const owner = "plan-owner"
+	if _, err := s.TestOnlySeedTopicValues(t.Context(), TopicSeed{
+		Owner: owner, Keys: []TopicSeedKey{{Written: "Plan Key", Folded: "plan key"}},
+		Values: []TopicSeedValue{{Bytes: []byte("a value")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec, found, err := s.LookupTopicOwner(t.Context(), owner)
+	if err != nil || !found {
+		t.Fatalf("owner found=%t: %v", found, err)
+	}
+	names := topicIndexTables(rec.OwnerID)
+	for _, anyWord := range []bool{false, true} {
+		t.Run(fmt.Sprintf("any=%t", anyWord), func(t *testing.T) {
+			capture := &topicLexicalPlanQueryer{DB: s.DB()}
+			page, err := readTopicLexicalOn(t.Context(), capture, TopicLexicalQuery{
+				Owner: owner, AllTopics: true, Text: "value plan", Any: anyWord, Depth: 10, Take: 10,
+			}, []string{"value", "plan"})
+			if err != nil || len(page.Hits) != 1 {
+				t.Fatalf("across read hits=%d: %v", len(page.Hits), err)
+			}
+			plan := topicPlan(t, s.DB(), capture.statement)
+			t.Logf("across lexical plan:\n%s", strings.Join(plan, "\n"))
+			if slices.Contains(plan, "CO-ROUTINE hits") || slices.Contains(plan, "MATERIALIZE hits") {
+				t.Error("per-word hit expansion returned")
+			}
+			for _, cte := range []string{"cand", "key_words", "key_queries", "key_values", "key_ranges", "vscore", "kscore"} {
+				count := 0
+				for _, line := range plan {
+					if line == "MATERIALIZE "+cte {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Errorf("%s materialized %d times, want once", cte, count)
+				}
+			}
+			valueMatch, valueRange, keyMatch := 0, 0, 0
+			for _, line := range plan {
+				if strings.HasPrefix(line, "SCAN "+names.Value+" VIRTUAL TABLE INDEX ") {
+					if strings.HasSuffix(line, ":M1><") {
+						valueRange++
+					} else if strings.HasSuffix(line, ":M1") {
+						valueMatch++
+					} else {
+						t.Errorf("unexpected value FTS access: %s", line)
+					}
+				}
+				if strings.HasPrefix(line, "SCAN "+names.Key+" VIRTUAL TABLE INDEX ") && strings.HasSuffix(line, ":M1") {
+					keyMatch++
+				}
+			}
+			if valueMatch != 2 || valueRange != 1 || keyMatch != 2 {
+				t.Errorf("FTS cursors: combined/scoring=%d key-assisted-range=%d key=%d; want 2/1/2", valueMatch, valueRange, keyMatch)
+			}
+			if !slices.Contains(plan, "SEARCH v USING INTEGER PRIMARY KEY (rowid=?)") {
+				t.Error("ranking lost candidate primary-key seeks")
+			}
+			_, problems := topicPlanProblems(t, s.DB(), capture.statement, topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)", "topics_by_merged_into (merged_into=?)", "INTEGER PRIMARY KEY (rowid=?)"}})
+			if len(problems) != 0 {
+				t.Errorf("across access paths: %v", problems)
+			}
+		})
+	}
+}
+
+// b.ctw: when no owner key matches, capture production's actual direct value
+// cursor. Merely retaining an unused fast SQL builder must not satisfy this pin.
+func TestTopicPlan_LexicalAcrossValueOnlyRead(t *testing.T) {
+	s := openStoreB(t)
+	const owner = "plan-owner"
+	if _, err := s.TestOnlySeedTopicValues(t.Context(), TopicSeed{
+		Owner: owner, Keys: []TopicSeedKey{{Written: "Plan Key", Folded: "plan key"}},
+		Values: []TopicSeedValue{{Bytes: []byte("a value")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec, found, err := s.LookupTopicOwner(t.Context(), owner)
+	if err != nil || !found {
+		t.Fatalf("owner found=%t: %v", found, err)
+	}
+	names := topicIndexTables(rec.OwnerID)
+	for _, anyWord := range []bool{false, true} {
+		t.Run(fmt.Sprintf("any=%t", anyWord), func(t *testing.T) {
+			capture := &topicLexicalPlanQueryer{DB: s.DB()}
+			page, err := readTopicLexicalOn(t.Context(), capture, TopicLexicalQuery{
+				Owner: owner, AllTopics: true, Text: "a value", Any: anyWord, Depth: 10, Take: 10,
+			}, []string{"a", "value"})
+			if err != nil || len(page.Hits) != 1 {
+				t.Fatalf("value-only read hits=%d: %v", len(page.Hits), err)
+			}
+			if capture.statement != topicLexicalValueOnlySQL(names) {
+				t.Fatal("production did not dispatch direct value scoring")
+			}
+			plan := topicPlan(t, s.DB(), capture.statement)
+			t.Logf("across value-only lexical plan:\n%s", strings.Join(plan, "\n"))
+			valueCursors := 0
+			for _, line := range plan {
+				if strings.HasPrefix(line, "SCAN "+names.Value+" VIRTUAL TABLE INDEX ") {
+					valueCursors++
+					if !strings.HasSuffix(line, ":M1") {
+						t.Errorf("lost combined value MATCH: %s", line)
+					}
+				}
+				for _, cte := range []string{"cand", "hits", "vscore", "kscore"} {
+					if line == "MATERIALIZE "+cte || line == "CO-ROUTINE "+cte {
+						t.Errorf("direct cursor materializes intermediate %s", cte)
+					}
+				}
+			}
+			if valueCursors != 1 {
+				t.Errorf("value FTS cursors=%d, want one combined matching/scoring pass", valueCursors)
+			}
+			_, problems := topicPlanProblems(t, s.DB(), capture.statement, topicPlanWant{uses: []string{
+				"INTEGER PRIMARY KEY (rowid=?)", "sqlite_autoindex_topic_keys_2 (topic_id=? AND place=?)",
+			}})
+			if len(problems) != 0 {
+				t.Errorf("value-only access paths: %v", problems)
+			}
+		})
+	}
+}
+
 // Cleanup candidates must stream the bounded raw read, just like purge.
 func TestTopicPlan_MergeCleanupCandidateStreams(t *testing.T) {
 	db := cs015SeededStore(t)

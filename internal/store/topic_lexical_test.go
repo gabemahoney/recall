@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -86,6 +87,13 @@ func tlxRead(t *testing.T, s *store.Store, q store.TopicLexicalQuery) store.Topi
 	if err != nil {
 		t.Fatalf("ReadTopicLexical(%q): %v", q.Text, err)
 	}
+	// Every existing matching, liveness, statistics, owner and cursor fixture
+	// also checks the frozen pre-b.ctw statement, including unchanged score bits.
+	legacy, err := store.ReadLegacyTopicLexicalForTest(t.Context(), s, q)
+	if err != nil {
+		t.Fatalf("legacy lexical oracle: %v", err)
+	}
+	tlxEqualBits(t, p, legacy)
 	return p
 }
 
@@ -199,7 +207,7 @@ func TestTopicLexicalScopeByNumber(t *testing.T) {
 
 // b.62o's rowid range can contain other Topics and owners. Exact membership,
 // pending-source placement and owner-wide BM25 statistics must survive the
-// seek. The unchanged across-Topics read supplies an independent scope oracle.
+// seek. The frozen pre-b.ctw query independently checks both optimized scopes.
 func TestTopicLexicalScopedMatchesAcrossTopics(t *testing.T) {
 	s := tpOpen(t)
 	seeds := testkit.TopicSearchSeeds()
@@ -217,6 +225,11 @@ func TestTopicLexicalScopedMatchesAcrossTopics(t *testing.T) {
 	for _, tc := range []struct{ name, text string }{
 		{"value", testkit.TopicSearchWordA},
 		{"two value words", testkit.TopicSearchWordA + " " + testkit.TopicSearchWordB},
+		{"duplicate value words", testkit.TopicSearchWordA + " " + testkit.TopicSearchWordA},
+		{"duplicate key words", testkit.TopicSearchWordC + " " + testkit.TopicSearchWordC},
+		{"duplicate key and value", testkit.TopicSearchWordC + " " + testkit.TopicSearchWordA + " " + testkit.TopicSearchWordA},
+		{"tokenless and value", testkit.TopicSearchWordA + " ..."},
+		{"nul phrase", testkit.TopicSearchWordA + "\x00" + testkit.TopicSearchWordB},
 		{"merged key", testkit.TopicSearchWordC},
 		{"keys alone", keys[0].Written + " " + keys[1].Written},
 		{"key and value", testkit.TopicSearchWordA + " " + testkit.TopicSearchWordC},
@@ -232,6 +245,33 @@ func TestTopicLexicalScopedMatchesAcrossTopics(t *testing.T) {
 				q := tlxQuery(tpOwnerA, tc.text)
 				q.Any = anyWord
 				all := tlxRead(t, s, q)
+				legacy, err := store.ReadLegacyTopicLexicalForTest(t.Context(), s, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Compare bounded ranking and every cursor boundary independently:
+				// using the new query's own cursor can hide a missing candidate.
+				for _, depth := range []int64{1, 3, int64(len(legacy.Hits)) + 1} {
+					bounded := q
+					bounded.Depth, bounded.Take = depth, 1
+					for i := int64(0); i <= depth; i++ {
+						oldPage, err := store.ReadLegacyTopicLexicalForTest(t.Context(), s, bounded)
+						if err != nil {
+							t.Fatal(err)
+						}
+						current, err := s.ReadTopicLexical(t.Context(), bounded)
+						if err != nil {
+							t.Fatal(err)
+						}
+						tlxEqualBits(t, current, oldPage)
+						if len(oldPage.Hits) == 0 {
+							break
+						}
+						h := oldPage.Hits[0]
+						bounded.Resume = true
+						bounded.After = store.TopicLexicalPosition{Score: h.Score, FoldedKey: h.FoldedKey, Position: h.Position}
+					}
+				}
 				want := slices.DeleteFunc(tlxHits(all), func(h tlxHit) bool { return h.Display != keys[0].Written })
 				q.AllTopics, q.FoldedKey = false, keys[0].Folded
 				p := tlxRead(t, s, q)
@@ -742,8 +782,17 @@ func TestTopicLexicalScaleGuard(t *testing.T) {
 			q := tlxQuery(tpOwnerA, c.text)
 			q.Any, q.Depth, q.Take = c.any, depth, take
 			start := time.Now()
-			p := tlxRead(t, s, q)
+			p, err := s.ReadTopicLexical(t.Context(), q)
 			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Keep the frozen oracle outside the production read's timing.
+			legacy, err := store.ReadLegacyTopicLexicalForTest(t.Context(), s, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tlxEqualBits(t, p, legacy)
 			t.Logf("%d values, %q: %d hits in %v", tlxScaleValues+1, c.text, len(p.Hits), elapsed)
 			if elapsed > tlxScaleCeiling {
 				t.Errorf("read took %v, over the %v ceiling: the score is no longer computed once per statement", elapsed, tlxScaleCeiling)
@@ -795,6 +844,66 @@ func TestTopicLexicalCancelledContextLeavesLaterSearchesWorking(t *testing.T) {
 		got := tlxHits(tlxRead(t, s, q))
 		if !slices.Equal(got, want[i]) {
 			t.Errorf("search %q after cancelled searches = %v, want %v", q.Text, got, want[i])
+		}
+	}
+}
+
+// tlxEqualBits checks every observable field, including folded-key ordering
+// and the score bits persisted in cursors (float equality alone misses -0).
+func tlxEqualBits(t *testing.T, got, want store.TopicLexicalPage) {
+	t.Helper()
+	if got.Found != want.Found || got.TopicNumber != want.TopicNumber || len(got.Hits) != len(want.Hits) {
+		t.Fatalf("page shape got=%+v want=%+v", got, want)
+	}
+	for i, h := range got.Hits {
+		w := want.Hits[i]
+		if string(h.Bytes) != string(w.Bytes) || h.TopicNumber != w.TopicNumber || h.DisplayKey != w.DisplayKey || h.FoldedKey != w.FoldedKey || h.Position != w.Position || math.Float64bits(h.Score) != math.Float64bits(w.Score) {
+			t.Fatalf("hit %d got=%+v scorebits=%x want=%+v scorebits=%x", i, h, math.Float64bits(h.Score), w, math.Float64bits(w.Score))
+		}
+	}
+}
+
+// b.ctw's direct value cursor must preserve owner-wide phrase statistics,
+// duplicate/token-equivalent words, ranking depth and every cursor boundary.
+// Keys deliberately contain no vocabulary word, so production selects that
+// path. Expected pages and resume positions come from the frozen old SQL.
+func TestTopicLexicalValueOnlyLegacyEquivalence(t *testing.T) {
+	s := tpOpen(t)
+	rng := rand.New(rand.NewSource(37))
+	vocab := []string{"the", "team", "café", "cafe", "alpha-beta", "alpha", "beta", "coöperate", "123", "αβ"}
+	for topic := range 3 {
+		values := make([]store.TopicSeedValue, 80)
+		for i := range values {
+			words := make([]string, 4+rng.Intn(35))
+			for j := range words {
+				words[j] = vocab[rng.Intn(len(vocab))]
+			}
+			values[i].Bytes = []byte(strings.Join(words, " "))
+		}
+		tpSeed(t, s, tpOwnerA, tlxFold(fmt.Sprintf("unrelated-key-%d", topic)), values)
+	}
+	for i := range 160 {
+		words := make([]string, 1+rng.Intn(5))
+		for j := range words {
+			words[j] = vocab[rng.Intn(len(vocab))]
+		}
+		q := store.TopicLexicalQuery{Owner: tpOwnerA, AllTopics: true, Text: strings.Join(words, " "), Any: i%2 == 0, Depth: 19, Take: 7}
+		for page := range 4 {
+			want, err := store.ReadLegacyTopicLexicalForTest(t.Context(), s, q)
+			if err != nil {
+				t.Fatalf("case=%d page=%d query=%q: %v", i, page, q.Text, err)
+			}
+			got, err := s.ReadTopicLexical(t.Context(), q)
+			if err != nil {
+				t.Fatalf("case=%d page=%d query=%q: %v", i, page, q.Text, err)
+			}
+			tlxEqualBits(t, got, want)
+			if len(want.Hits) == 0 {
+				break
+			}
+			h := want.Hits[len(want.Hits)-1]
+			q.Resume = true
+			q.After = store.TopicLexicalPosition{Score: h.Score, FoldedKey: h.FoldedKey, Position: h.Position}
 		}
 	}
 }
