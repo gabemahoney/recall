@@ -23,6 +23,40 @@ import (
 
 var txlogBase = time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
 
+func TestTopicWindowPurgedValues_CountsPhysicalDeletesAcrossRoutes(t *testing.T) {
+	end := txlogBase.Add(time.Second)
+	for _, tc := range []struct {
+		name string
+		rec  store.TopicTxStats
+		want int64
+	}{
+		{"inline remove", txOf(store.TopicTxVisibleCommit, rows(store.TopicTableValues, store.TopicStmtDelete, 2)), 2},
+		{"background cleanup", txOf(store.TopicTxCleanup, rows(store.TopicTableValues, store.TopicStmtDelete, 3)), 3},
+		{"merge completion", txOf(store.TopicTxMergeEnd, rows(store.TopicTableValues, store.TopicStmtDelete, 4)), 4},
+		{"index deletes are not values", txOf(store.TopicTxCleanup, rows(store.TopicTableValueIndex, store.TopicStmtDelete, 5)), 0},
+		{"logical removal is not a purge", txOf(store.TopicTxVisibleCommit, rows(store.TopicTableValues, store.TopicStmtUpdate, 6)), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TopicWindowPurgedValues([]store.TopicTxStats{tc.rec}, txlogBase, end); got != tc.want {
+				t.Fatalf("purged=%d want=%d", got, tc.want)
+			}
+		})
+	}
+	inline := txOf(store.TopicTxVisibleCommit, rows(store.TopicTableValues, store.TopicStmtDelete, 2))
+	background := txOf(store.TopicTxCleanup, rows(store.TopicTableValues, store.TopicStmtDelete, 3))
+	rollback := background
+	rollback.Committed = false
+	before := background
+	before.Began = txlogBase.Add(-time.Nanosecond)
+	after := background
+	after.Ended = end.Add(time.Nanosecond)
+	boundary := background
+	boundary.Ended = end
+	if got := TopicWindowPurgedValues([]store.TopicTxStats{inline, background, rollback, before, after, boundary}, txlogBase, end); got != 8 {
+		t.Fatalf("mixed committed window purged=%d want=8 (include exact boundaries, exclude rollback and straddlers)", got)
+	}
+}
+
 // Only physical merge work receives the approved UPDATE + DELETE exception.
 // Rollbacks still obey the statement rule; unrelated limits remain enforced.
 func TestTopicTxLogChecks_MergeSetStatementException(t *testing.T) {

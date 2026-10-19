@@ -5373,11 +5373,24 @@ func tmCounters(t *testing.T, s *store.Store) {
 		t.Fatal(err)
 	}
 	defer rows.Close()
+	var topics [][3]int64
 	for rows.Next() {
 		var id, count, size int64
 		if err := rows.Scan(&id, &count, &size); err != nil {
 			t.Fatal(err)
 		}
+		topics = append(topics, [3]int64{id, count, size})
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Recomputations must not need another connection while rows is open:
+	// SQL trace tests intentionally retain one connection for their clock.
+	for _, topic := range topics {
+		id, count, size := topic[0], topic[1], topic[2]
 		predicate := ` FROM topic_values v JOIN topics tp ON tp.topic_id = v.topic_id WHERE v.owner_id = ? AND (tp.topic_id = ? OR tp.merged_into = ?) AND ` + store.TopicValueLiveSQL
 		if got := tpInt(t, db, `SELECT count(*)`+predicate, owner, id, id); got != count {
 			t.Errorf("topic count=%d, rows=%d", count, got)
@@ -5385,9 +5398,6 @@ func tmCounters(t *testing.T, s *store.Store) {
 		if got := tpInt(t, db, `SELECT coalesce(sum(v.byte_length),0)`+predicate, owner, id, id); got != size {
 			t.Errorf("topic bytes=%d, rows=%d", size, got)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -6700,8 +6710,8 @@ func TestTopicCleanup_MergeMoveVectorCap(t *testing.T) {
 		if batch.Kind != store.TopicCleanupMoves {
 			t.Fatalf("unexpected kind %s", batch.Kind)
 		}
-		if removed == 0 && batch.Tx.VectorsRemoved != store.TopicVectorCap {
-			t.Fatalf("first vector allowance unused: %+v", batch.Tx)
+		if removed == 0 && (batch.Tx.VectorsRemoved <= 0 || batch.Tx.VectorsRemoved >= store.TopicVectorCap) {
+			t.Fatalf("first merge batch lacks progress or lock-hold headroom: %+v", batch.Tx)
 		}
 		removed += batch.Tx.VectorsRemoved
 		if !reflect.DeepEqual(tcuReads(t, s, tpOwnerA), before) {
@@ -7251,16 +7261,22 @@ func TestTopicCurrentModel_PurgeBacklogNeedsSeveralVectorBoundedBatches(t *testi
 			if tx := trmDelete(t, s, tpOwnerA, tpKeyOne).Tx; tx.VectorsRemoved != 0 {
 				t.Fatal("deferred delete removed vectors")
 			}
-			for _, want := range []int{boundary.PurgeValues, 1} {
+			var purged, batches int64
+			for purged < int64(len(seeded.ValueNumbers)) {
 				_, batch, found := tcuStep(t, s)
-				if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != int64(want) || batch.Tx.VectorsRemoved != int64(want*len(boundary.Models)) {
-					t.Fatalf("purge=%+v found=%v, want %d values", batch, found, want)
+				if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows <= 0 || batch.Tx.VectorsRemoved != batch.Rows*int64(len(boundary.Models)) {
+					t.Fatalf("purge=%+v found=%v, want progress and every model vector deleted", batch, found)
 				}
+				purged += batch.Rows
+				batches++
 				for _, st := range batch.Tx.Statements {
 					if st.Table == store.TopicTableVectors && st.Kind == store.TopicStmtDelete && st.Form != store.TopicVectorPointDelete {
 						t.Fatalf("nonpoint vector delete: %+v", st)
 					}
 				}
+			}
+			if purged != int64(len(seeded.ValueNumbers)) || batches <= 1 {
+				t.Fatalf("purged=%d in %d batches, want all %d values over several batches", purged, batches, len(seeded.ValueNumbers))
 			}
 			tpAwaiting(t, s, tpOwnerA, 0)
 			if tpVectorCount(t, s.DB()) != 0 {
@@ -7742,13 +7758,21 @@ func TestTopicAwaitingPurge_InlineDeletesEarlierAwaitingAndUnderflowRollsBack(t 
 	tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(values))
 	trmRemove(t, s, tpOwnerA, tpKeyOne, values[:len(values)-1])
 	tpAwaiting(t, s, tpOwnerA, int64(len(values)-1))
-	_, batch, found := tcuStep(t, s)
-	if !found || batch.Kind != store.TopicCleanupPurge {
-		t.Fatal("missing first purge")
+	var purged int64
+	for int64(len(values))-purged > int64(testkit.TopicStoreDeleteVectorInlineValues) {
+		_, batch, found := tcuStep(t, s)
+		if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows <= 0 {
+			t.Fatal("purge did not reach inline remainder")
+		}
+		purged += batch.Rows
+		tpAwaiting(t, s, tpOwnerA, int64(len(values)-1)-purged)
 	}
-	tpAwaiting(t, s, tpOwnerA, int64(len(values)-1)-batch.Rows)
+	remaining := int64(len(values)) - purged
+	if remaining <= 1 {
+		t.Fatal("premise: no earlier awaiting rows remain for inline deletion")
+	}
 	tx := trmDelete(t, s, tpOwnerA, tpKeyOne).Tx
-	if trmDeletedRows(tx, store.TopicTableValues) != int64(len(values))-batch.Rows {
+	if trmDeletedRows(tx, store.TopicTableValues) != remaining {
 		t.Fatal("premise: earlier awaiting rows were not deleted inline")
 	}
 	tpAwaiting(t, s, tpOwnerA, 0)

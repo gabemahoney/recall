@@ -69,8 +69,8 @@ func TestTopicPerfDataset_RetainsSuiteDeadlineMargin(t *testing.T) {
 }
 
 // Evaluate make's effective default, without running a release recipe.
-// b.afv's aborted 88m19s run establishes only a lower bound, so reserve
-// SR-16.2's complete independent budget plus the other workloads and cleanup.
+// b.9hn's aborted 2h54m run establishes only a lower bound. Reserve at least
+// 1.5x that observed runtime, including the independent fixture and cleanup.
 func TestTopicLockDataset_ReleaseTimeoutReservesSuiteMargins(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
 	defer cancel()
@@ -90,8 +90,8 @@ func TestTopicLockDataset_ReleaseTimeoutReservesSuiteMargins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("release timeout %q: %v", out, err)
 	}
-	if budget < 135*time.Minute || budget < 2*TopicLockFixtureTimeout {
-		t.Fatalf("release timeout %s must cover >=135m observed lower bound and %s fixture plus other workloads/cleanup", budget, TopicLockFixtureTimeout)
+	if budget < 262*time.Minute || budget < 2*TopicLockFixtureTimeout {
+		t.Fatalf("release timeout %s must cover >=4h22m observed lower bound and %s fixture plus other workloads/cleanup", budget, TopicLockFixtureTimeout)
 	}
 }
 
