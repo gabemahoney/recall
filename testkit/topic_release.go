@@ -366,6 +366,11 @@ func TopicTimeToSearchable(tb testing.TB, h *ServeHarness, owner, key, value str
 // measured foreground window; it is independent of the new-value benchmark.
 const TopicReleaseUpgradeBacklog = TopicReleaseOwnerCount * (int(TopicsConfigDefaultMaxValues) - 3)
 const TopicReleaseUpgradeWait = 30 * time.Minute
+
+// TopicReleasePhaseDrainWait is the test-only budget for reaching SR-11.5's
+// phase-completion condition; SR-11.5 specifies no drain-time target.
+const TopicReleasePhaseDrainWait = 105 * time.Minute
+
 const TopicReleaseWindowPoll = 25 * time.Millisecond
 
 // SeedTopicReleaseUpgradeCorpus writes actual English messages and fake-model

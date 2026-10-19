@@ -32,7 +32,7 @@ The code is in `internal/core` (`topics_caller.go`, `topics_errors.go`,
 `status_topics.go`, `cursor.go`'s Topic cursors), `internal/store` (`topic_read.go`,
 `topic_add.go`, `topic_keys.go`, `topic_merge.go`, `topic_lexical.go`, `topic_knn.go`, `topic_awaiting.go`, `topic_remove.go`, `topic_purge.go`, `topic_embedstate.go`,
 `topic_lease.go`, `topic_live.go`, `topic_owner.go`, `topic_lookup.go`,
-`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`, `topic_embedwork.go`,
+`topic_txrecord.go`, `topic_spacing.go`, `topic_status.go`, `topic_embedwork.go`, `topic_embedselect.go`,
 `topic_passes.go`, `topic_vecspace.go`), `internal/worker`
 (`topic_cleanup.go`, `topic_model.go`, `topic_embed.go`, `topic_passes.go`), `internal/serve` (`runtime.go`'s `StartTopicBackground`),
 `internal/topickey`,
@@ -1149,16 +1149,16 @@ connection. In prose:
   counter. An add never writes a vector.
 
 [`017_topic_worker_selection.sql`](../../internal/store/migrations/017_topic_worker_selection.sql)
-provides `topic_values_by_owner_number`, the index used by backlog selection
-and phase checks on `(owner_id, value_number)`, partial on `failed IN (0, 1)`.
+provides `topic_values_by_owner_number`, the index used by phase checks
+on `(owner_id, value_number)`, partial on `failed IN (0, 1)`.
 That predicate covers
 the entire CHECK-constrained failed-state domain. Each traversal states it
 explicitly so this access path serves its owner-qualified ordered pass while
 other Topic reads retain their point, length and count plans. This forward
-migration supports the approved background read-only checks exception in §14;
-backlog selection and phase checking reuse it without another migration.
+migration supports the approved background read-only checks exception in §14.
 [`018_topic_keychange_selection.sql`](../../internal/store/migrations/018_topic_keychange_selection.sql)
-and [`019_topic_seek_paths.sql`](../../internal/store/migrations/019_topic_seek_paths.sql)
+and [`019_topic_seek_paths.sql`](../../internal/store/migrations/019_topic_seek_paths.sql),
+with [`020_topic_embed_ranges.sql`](../../internal/store/migrations/020_topic_embed_ranges.sql),
 provide the selection and sparse-state indexes below. Together with the
 owner-prefixed failed index, the nonfailed indexes partition ordinary selection
 into disjoint ranges (§14).
@@ -1166,6 +1166,7 @@ into disjoint ranges (§14).
 | Index | Columns, in order | Partial predicate |
 |---|---|---|
 | `topic_values_nonfailed_by_owner_model` | `owner_id, vector_model, value_number` | `failed = 0 AND owner_id IS NOT NULL` |
+| `topic_values_nonfailed_by_owner_model_outcome` | `owner_id, vector_model, first_outcome_phase, value_number` | `failed = 0 AND owner_id IS NOT NULL` |
 | `topic_values_nonfailed_by_topic_model` | `topic_id, vector_model, vector_key_version, position` | `failed = 0 AND vector_key_version IS NOT NULL` |
 | `topic_values_failed_by_state` | `failed, retry_due_ms, owner_id` | `failed = 1` |
 | `topic_values_failed_by_phase` | `failed, latest_attempt_phase, owner_id` | `failed = 1 AND latest_attempt_phase IS NOT NULL` |
@@ -1179,6 +1180,9 @@ retain model-range seeks through 015's indexes. The separate failed-phase
 index requires a non-NULL latest-attempt range, keeping failed retries on their
 due-time order without an added sort. Sparse state predicates seek directly
 to failed, removed or collapsed entries; 015's owner indexes remain available.
+Migration 020 adds the owner/model/outcome index for upgrade priority checks
+and ordered backlog prefixes (§14). Its owner guard likewise keeps unqualified
+model reads on their model-prefixed indexes.
 
 **Recorded SRD deviation.** The authorized index repair permits 019 to rebuild
 these two existing E7 indexes despite the SRD's no-existing-object-change
@@ -1383,12 +1387,13 @@ is needed.
 The Topic embed worker selects ordinary Topic work first and backlog only
 when that selection is empty. Backlog selection runs only in `topic_reembed`.
 It takes nonfailed members without a current-model vector first, in
-`topic_values_by_model` order: model (NULL first), first-outcome phase number,
+model-index order: model (NULL first), first-outcome phase number,
 then value number. This is not global value-number order. Due failed members
 follow, earliest retry due first, with value number breaking ties. A bounded
-heap produces this order from the owner streams described in §14; it does
-not rescan model ranges or retain every row. Retry eligibility uses the
-store clock.
+heap produces this order from the owner ranges described in §14; each owner
+stops after enough eligible nonfailed candidates for the requested limit.
+Current-model successes leave those ranges immediately. Retry eligibility
+uses the store clock.
 
 Backlog batches use the new current model and the effective Topic's current
 keys, with the [conditional outcome rules](#background-embedding-store-apis)
@@ -1427,6 +1432,11 @@ records and durable retries).
   remains in the nonfailed backlog state.
 - Every failed value's latest attempt is in the current phase number,
   including failed nonmembers and retries that are not yet due.
+
+SR-11.4/11.5 specify phase behavior and completion conditions without a
+phase-drain deadline. The release test's
+[phase-drain budget](../guides/test-writing-guide.md#topics) is independent of
+the foreground freshness targets.
 
 A value failed at phase start therefore holds the phase open until attempted
 in that phase. Failing again does not hold it open, even before its next
@@ -1580,7 +1590,8 @@ process.
 ### Background embedding store APIs
 
 `internal/store/topic_embedwork.go` supplies `SelectTopicEmbedWork`,
-`SelectTopicEmbedBacklog`, `CheckTopicReembedPhase` and `WriteTopicEmbedOutcomes`;
+`SelectTopicEmbedBacklog`, `CheckTopicReembedPhase` and `WriteTopicEmbedOutcomes`,
+with indexed selection ranges in `topic_embedselect.go`;
 `topic_embedstate.go` supplies `EndTopicReembedPhase`. They are used by the
 [Topic embed worker](#the-topic-embed-worker).
 The store accepts already-classified outcomes; selection and durable writes
@@ -2097,9 +2108,9 @@ only indexed ordinary-work selection, backlog selection and the phase-end
 check. Each traversal is scoped to **one owner**, outside any write
 transaction, with no write lock or owner lease. Each owner-qualified traversal
 inspects at most one entry per stored value; a phase check may stop at its first
-blocker. Backlog selection and phase checking use migration 017's value-number
-stream. Ordinary selection uses the disjoint ranges below; its bounded heap
-supplies order, so its traversal need not follow value-number order. Each
+blocker. Phase checking uses migration 017's value-number stream. Ordinary
+and backlog selection use the disjoint ranges below; a bounded heap supplies
+global order, so traversal need not follow value-number order. Each
 traversal's worst-case raw-entry count is that owner's stored rows: capped live values plus all rows not yet purged. The live
 cap is not a fixed 25,000-row physical limit; deferred rows can add to it.
 Excluded rows count too, and no ranges or model/phase groups are reread.
@@ -2133,8 +2144,30 @@ path: adding an awaiting pass to a whole-owner stream would reread values, and
 migration 015's full Topic/model/key-version index includes failed old-key rows
 already read by the failed range. Excluding failures in the awaiting index and
 partitioning the remaining owner/model ranges preserves the existing one-entry
-bound without a new read-budget exception. Backlog and phase-check paths keep
-migration 017's index.
+bound without a new read-budget exception.
+
+**Upgrade priority checks.** During an upgrade with a recorded start number,
+ordinary selection uses migration 020's owner/model/outcome index. For NULL
+and noncurrent models, it reads only NULL first outcomes or outcomes at or
+after upgrade start, apart from one raw candidate used to discover each
+noncurrent model. The indexed model seeks skip older outcome groups without
+walking the old backlog. Each discovery candidate is evaluated and counted
+once; continuation starts strictly after its exact model/outcome/value tuple.
+There is no cap on discovered models or outcome groups. Failed rows and,
+outside `message_upgrade`, awaiting rows retain their separate disjoint ranges
+and ordinary selection order.
+
+**Backlog prefixes.** Nonfailed backlog selection seeks the owner/model/outcome
+index in NULL, lower-than-current and higher-than-current model order. Each
+owner stops after the requested number of eligible nonfailed candidates;
+later candidates from that owner cannot improve the global bounded heap.
+Liveness exclusions still reach selection and count as raw reads, so an
+excluded prefix may require a longer traversal. If fewer nonfailed candidates
+exist, the owner's failed range is exhausted to rank due retries by due time
+and value number. Failed entries count even when not eligible. No cursor or
+cached progress is needed: a successful current-model outcome removes that
+value from subsequent nonfailed backlog seeks, regardless of model-name sort
+direction. Phase checks retain their independent owner stream.
 
 **Query-plan contract.** Every pinned access to the real `topic_values` table
 must be a `SEARCH`; a `SCAN` through any index, including a partial or covering
@@ -2292,13 +2325,17 @@ cancellation, lease changes before cleanup and guard rechecks after cleanup.
 `testkit/topic_txlog_test.go` rejects invalid read-only records while retaining
 all write checks; `internal/store/schema_plan_test.go` pins the production
 selection/outcome, phase-check and phase-end SQL, migration 017's index and
-migrations 018–019's guarded disjoint ranges without temporary sorts or
+migrations 018–020's guarded disjoint ranges without temporary sorts or
 materialization. The plan helper rejects every real value-table `SCAN`, even
 through a partial or covering index. Regression checks preserve the canonical
 pre-E7 `ORDER BY` sort profiles, exercise sparse state/model paths with VM
 full-scan and sort counters, and cover the 018-to-019 upgrade's row preservation
-and idempotence. Status cases cover counts with no current model as well as
-current and other models. The [Topics test conventions](../guides/test-writing-guide.md#topics) describe
+and idempotence, plus migration 020's additive index and idempotence. Upgrade
+selection regressions assert exact raw counts at early, middle and late
+completed prefixes in both model-name directions, and disjoint model probes
+across NULL, old and new first-outcome groups. Status cases cover counts with
+no current model as well as current and other models. The
+[Topics test conventions](../guides/test-writing-guide.md#topics) describe
 fixtures, placement and the explicitly requested performance regression.
 
 `internal/worker/topic_embed_test.go` covers classification, bounded batches,
@@ -2315,6 +2352,12 @@ foreground work remains pending. Real-backend backlog progress and timing
 still require the complete authorized release gate. Worker-clock checks cover
 the independent 10-second checker while processing is blocked or unavailable,
 guarded spaced state-only end and shutdown joining both loops.
+`internal/worker/topic_backlog_measure_test.go` provides an opt-in full-size
+fixed-latency fake measurement through real worker rounds, vector replacement,
+the shared gate and real clocks. Its seeded progress windows and complete
+drain modes have different evidentiary scope; the
+[Topics test conventions](../guides/test-writing-guide.md#topics) describe
+their use and the inference floor.
 `internal/worker/embed_worker_test.go` checks actual concurrent no-op item
 producers alongside Topic progress and the message wait bound.
 `internal/store/topics_test.go` checks visible-commit-only notifications,
