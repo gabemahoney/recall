@@ -26,9 +26,9 @@ With the supervisor and its sidecars running (see the
 make release-validate
 ```
 
-The gate runs under `RELEASE_TEST_TIMEOUT`, provisionally `4h` in the Makefile,
-and ends with `release-validate: OK`. This reserves two hours for SR-16.2's
-independent fixture budget and two hours for the other workloads and cleanup.
+The gate runs under `RELEASE_TEST_TIMEOUT`, provisionally `5h` in the Makefile,
+and ends with `release-validate: OK`. This ceiling covers SR-16.2's independent
+two-hour fixture budget, the other workloads and cleanup.
 The complete Topic workload has no measured run-time or free-disk guidance
 yet; the timeout is a ceiling, not a duration estimate. Reconcile it after a
 complete authorized run; a runtime over 60 minutes requires a ceiling at least

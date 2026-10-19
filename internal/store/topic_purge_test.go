@@ -38,7 +38,10 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
@@ -260,7 +263,7 @@ func TestTopicCleanup_LiveMergedSourceDoesNotExpandCandidateWork(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != 1 || batch.Tx.ValueRowsRead != int64(len(numbers)) || trmDeletedRows(batch.Tx, store.TopicTableValueIndex) != 1 {
+			if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != 1 || batch.Tx.ValueRowsRead < batch.Rows || batch.Tx.ValueRowsRead > int64(len(numbers)) || trmDeletedRows(batch.Tx, store.TopicTableValueIndex) != 1 {
 				t.Fatalf("duplicate candidate batch = %+v, found %v", batch, found)
 			}
 			if got := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id = ?`, source); got != int64(count) {
@@ -286,7 +289,7 @@ func TestTopicCleanup_LiveMergedSourceDoesNotExpandCandidateWork(t *testing.T) {
 
 // TestTopicCleanup_ProtectedPrefixIsBoundedAndDiscoverySeedMakesProgress keeps
 // several read windows of active marks ahead of final collapse rows. Every
-// transaction examines exactly one window, purges its rechecked seed, and
+// transaction examines at most one window, purges its rechecked seed, and
 // preserves the active stage, lease and marks while draining the final rows.
 func TestTopicCleanup_ProtectedPrefixIsBoundedAndDiscoverySeedMakesProgress(t *testing.T) {
 	dir, s, rec, _ := tlOpen(t)
@@ -317,7 +320,7 @@ func TestTopicCleanup_ProtectedPrefixIsBoundedAndDiscoverySeedMakesProgress(t *t
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != 1 || batch.Tx.ValueRowsRead != store.TopicValueReadBound {
+		if !found || batch.Kind != store.TopicCleanupPurge || batch.Rows != 1 || batch.Tx.ValueRowsRead < batch.Rows || batch.Tx.ValueRowsRead > store.TopicValueReadBound {
 			t.Fatalf("protected-prefix batch = %+v, found %v", batch, found)
 		}
 		if got := tsrMarks(t, s.DB(), source, stage); got != testkit.TopicPurgeProtectedPrefix {
@@ -338,6 +341,76 @@ func TestTopicCleanup_ProtectedPrefixIsBoundedAndDiscoverySeedMakesProgress(t *t
 		t.Fatalf("cleanup did not finish final rows: %+v, %v, %v", work, found, err)
 	}
 	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+// An elapsed admission budget still admits the safe discovery seed, then
+// stops before reading duplicate/protected candidates. SQLite's statement trace
+// advances only the synctest clock; no wall-clock delay or source seam is used.
+func TestTopicCleanup_ExpiredPurgeHoldStopsAfterSafeSeed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir, s, rec, _ := tlOpen(t)
+		into, from, _ := testkit.TopicMergeCollapseSet(testkit.TopicPurgeProtectedPrefix, tcuWork)
+		_, source := testkit.SeedTopicOutstandingMerge(t, s, tpOwnerA, into, from)
+		r, stage := tsrReady(t, s, tpKeyOne, from[:testkit.TopicPurgeProtectedPrefix])
+		defer r.Release(tmContext(t))
+		before := tcuReads(t, s, tpOwnerA)
+		stages := testkit.TopicStageStates(t, dir)
+		lease, err := s.ReadTopicLease(tmContext(t), tpOwnerA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.DB().SetMaxOpenConns(1)
+		conn, err := s.DB().Conn(tmContext(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var traced int
+		err = conn.Raw(func(dc any) error {
+			return dc.(sqlite3driver.Conn).Raw().Trace(sqlite3.TRACE_STMT, func(_ sqlite3.TraceEvent, stmt, _ any) error {
+				if stmt, ok := stmt.(*sqlite3.Stmt); ok && strings.HasPrefix(stmt.ExpandedSQL(), strings.Split(store.TopicPurgeCandidatesSQL, "?")[0]) {
+					traced++
+					// Fake time advances only while the bubble is durably blocked.
+					time.Sleep(store.TopicHoldLimit / 2)
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var total int64
+		for range tcuWork {
+			work, found, err := s.FindTopicPurgeWork(tmContext(t))
+			if err != nil || !found {
+				t.Fatalf("discover guarded purge: found=%v err=%v", found, err)
+			}
+			batch, err := s.RunTopicCleanupBatch(tmContext(t), work)
+			if err != nil || !batch.Tx.Committed || batch.Rows != 1 || batch.Tx.ValueRowsRead != 1 || trmDeletedRows(batch.Tx, store.TopicTableValueIndex) != 1 {
+				t.Fatalf("expired purge hold batch=%+v err=%v; want one safe seed read and deleted", batch, err)
+			}
+			total += batch.Rows
+			if tsrMarks(t, s.DB(), source, stage) != testkit.TopicPurgeProtectedPrefix || !reflect.DeepEqual(tcuReads(t, s, tpOwnerA), before) {
+				t.Fatal("guarded purge changed protected marks or live reads")
+			}
+			tmCounters(t, s)
+		}
+		if total != tcuWork || traced != tcuWork {
+			t.Fatalf("guarded purge deleted=%d traces=%d want=%d each", total, traced, tcuWork)
+		}
+		if _, found, err := s.FindTopicPurgeWork(tmContext(t)); err != nil || found {
+			t.Fatalf("guarded purge did not finish: found=%v err=%v", found, err)
+		}
+		if got := testkit.TopicStageStates(t, dir); !reflect.DeepEqual(got, stages) {
+			t.Fatal("guarded purge changed active stage")
+		}
+		if got, err := s.ReadTopicLease(tmContext(t), tpOwnerA); err != nil || !reflect.DeepEqual(got, lease) {
+			t.Fatal("guarded purge changed active lease")
+		}
+		testkit.CheckTopicTxUntagged(t, rec.Records())
+	})
 }
 
 // TestTopicCleanup_RechecksSeedAndKeepsSparseStageCandidates changes a
@@ -413,7 +486,7 @@ func TestTopicCleanup_RechecksSeedAndKeepsSparseStageCandidates(t *testing.T) {
 			before := tcuReads(t, s, tpOwnerA)
 			digest := tcuDigest(t, s)
 			batch, err := s.RunTopicCleanupBatch(tmContext(t), work)
-			if err != nil || !batch.Tx.Committed || batch.Rows != tc.wantRows || batch.Tx.ValueRowsRead != int64(len(numbers)) {
+			if err != nil || !batch.Tx.Committed || batch.Rows != tc.wantRows || batch.Tx.ValueRowsRead < batch.Rows || batch.Tx.ValueRowsRead > int64(len(numbers)) || (tc.wantRows == 0 && batch.Tx.ValueRowsRead != int64(len(numbers))) {
 				t.Fatalf("rechecked seed batch = %+v, %v; want rows=%d, reads=%d", batch, err, tc.wantRows, len(numbers))
 			}
 			if tc.wantRows == 0 && tcuDigest(t, s) != digest {
@@ -473,17 +546,31 @@ func TestTopicCleanup_MergedSourceWithNoLiveOwnedTarget(t *testing.T) {
 				t.Fatalf("non-live target candidates: rows=%d, verdicts=%v", len(numbers), verdicts)
 			}
 			otherBefore := trmSnap(t, s, tpOwnerB)
-			for range tcuMaxBatches {
-				work, found, err := s.FindTopicPurgeWork(tmContext(t))
-				if err != nil {
-					t.Fatal(err)
+			ctx := tmContext(t)
+			purge, err := s.ReadTopicAwaitingPurge(ctx, tpOwnerA)
+			if err != nil || purge.Count != purge.Recomputed || purge.Count < testkit.TopicMergeDeferredCount {
+				t.Fatalf("premise: purge backlog=%+v, err=%v", purge, err)
+			}
+			remaining := purge.Count
+			rows := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE owner_id = ?`, owner)
+			for remaining > 0 {
+				work, found, err := s.FindTopicPurgeWork(ctx)
+				if err != nil || !found {
+					t.Fatalf("discover purge with %d rows remaining: found=%v, err=%v", remaining, found, err)
 				}
-				if !found {
-					break
+				batch, err := s.RunTopicCleanupBatch(ctx, work)
+				if err != nil || !batch.Tx.Committed || batch.Rows <= 0 || batch.Rows > remaining {
+					t.Fatalf("purge with %d rows remaining: batch=%+v, err=%v", remaining, batch, err)
 				}
-				if _, err := s.RunTopicCleanupBatch(tmContext(t), work); err != nil {
-					t.Fatal(err)
+				remaining -= batch.Rows
+				rows -= batch.Rows
+				if got := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE owner_id = ?`, owner); got != rows {
+					t.Fatalf("owner rows=%d, want %d after committed purge", got, rows)
 				}
+				tmCounters(t, s)
+			}
+			if work, found, err := s.FindTopicPurgeWork(ctx); err != nil || found {
+				t.Fatalf("purge remains after exact backlog drained: work=%+v, found=%v, err=%v", work, found, err)
 			}
 			if got := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id = ?`, source); got != 0 {
 				t.Fatalf("%d rows remain under the merged source", got)
@@ -712,7 +799,7 @@ func tcuStagedRemove(t *testing.T, s *store.Store) *store.StagedTopicRemove {
 }
 
 // tcuCases is each kind's way in: a state a real commit or stage leaves, and
-// the batches draining it takes, in order, with the rows each changes. The
+// the work totals draining it takes, in order, with the rows each kind changes. The
 // work Topic is tpKeyTwo of owner A; keptRows is the value rows of owner A
 // that remain at the end (its base Topic's, and the work Topic's when the
 // Topic is kept).
@@ -722,15 +809,14 @@ var tcuCases = []struct {
 	batches  []tcuBatch
 	keptRows int64
 }{
-	{"values removed by a visible commit: a backlog of two batches",
+	{"values removed by a visible commit: a deferred backlog",
 		func(t *testing.T, s *store.Store) {
 			vals := testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveDeferredValues + 1)
 			tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues(vals))
 			trmRemove(t, s, tpOwnerA, tpKeyTwo, vals[:testkit.TopicStoreRemoveDeferredValues])
 		},
 		[]tcuBatch{
-			{store.TopicCleanupPurge, int64(testkit.TopicStoreRemoveInlineValues)},
-			{store.TopicCleanupPurge, int64(testkit.TopicStoreRemoveDeferredValues - testkit.TopicStoreRemoveInlineValues)}},
+			{store.TopicCleanupPurge, int64(testkit.TopicStoreRemoveDeferredValues)}},
 		tcuKept + 1},
 	{"values removed by a published remove stage over the inline limit",
 		func(t *testing.T, s *store.Store) {
@@ -742,18 +828,16 @@ var tcuCases = []struct {
 			}
 		},
 		[]tcuBatch{
-			{store.TopicCleanupPurge, int64(testkit.TopicStoreRemoveInlineValues)},
-			{store.TopicCleanupPurge, int64(testkit.TopicStoreRemoveDeferredValues - testkit.TopicStoreRemoveInlineValues)},
+			{store.TopicCleanupPurge, int64(testkit.TopicStoreRemoveDeferredValues)},
 			{store.TopicCleanupStages, 1}},
 		tcuKept + 1},
-	{"values stored under a deleted Topic: a backlog of two batches",
+	{"values stored under a deleted Topic: a deferred backlog",
 		func(t *testing.T, s *store.Store) {
 			tpSeed(t, s, tpOwnerA, tpKeyTwo, tpSeedValues(testkit.TopicStoreBulkValues(testkit.TopicStoreDeleteDeferredValues)))
 			trmDelete(t, s, tpOwnerA, tpKeyTwo)
 		},
 		[]tcuBatch{
-			{store.TopicCleanupPurge, int64(testkit.TopicStoreDeleteInlineValues)},
-			{store.TopicCleanupPurge, int64(testkit.TopicStoreDeleteDeferredValues - testkit.TopicStoreDeleteInlineValues)},
+			{store.TopicCleanupPurge, int64(testkit.TopicStoreDeleteDeferredValues)},
 			{store.TopicCleanupTopics, 1}},
 		tcuKept},
 	{"values staged by an abandoned add stage",
@@ -793,10 +877,10 @@ var tcuCases = []struct {
 }
 
 // TestTopicCleanup_OneBatchOfEachKindDrainsItsWorkInOrder: each state a
-// commit or stage leaves is drained by exactly the batches the case lists, in
+// commit or stage leaves is drained to the exact per-kind totals listed, in
 // discovery order, each one committed spaced clean-up transaction within the
 // row budget with one set statement per table, writing only in its kind's
-// tables, changing exactly the rows listed (at most one batch's worth), and
+// tables, making bounded progress until the listed total has changed, and
 // changing no read: get, list, usage and status equal what they were before
 // the first batch and counters equal recomputed totals after every one. At the
 // end nothing is outstanding, only the kept rows remain, and every batch's
@@ -812,47 +896,55 @@ func TestTopicCleanup_OneBatchOfEachKindDrainsItsWorkInOrder(t *testing.T) {
 			before := tcuReads(t, s, owners...)
 
 			var works []store.TopicCleanupWork
-			for i, want := range c.batches {
-				beforePurge, err := s.ReadTopicAwaitingPurge(ctx, tpOwnerA)
-				if err != nil {
-					t.Fatal(err)
+			for _, want := range c.batches {
+				var changed int64
+				for changed < want.rows {
+					i := len(works)
+					beforePurge, err := s.ReadTopicAwaitingPurge(ctx, tpOwnerA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					work, b, found := tcuStep(t, s)
+					if !found {
+						t.Fatalf("batch %d: nothing outstanding, want a %s batch", i, want.kind)
+					}
+					works = append(works, work)
+					if b.Kind != want.kind || b.Rows <= 0 || b.Rows > want.rows-changed {
+						t.Fatalf("batch %d = %s changing %d rows, want %s progressing within %d remaining rows", i, b.Kind, b.Rows, want.kind, want.rows-changed)
+					}
+					changed += b.Rows
+					if b.Tx.ValueRowsRead > store.TopicValueReadBound {
+						t.Fatalf("batch %d read %d values, over the read bound", i, b.Tx.ValueRowsRead)
+					}
+					if !b.Tx.Committed || b.Tx.Kind != store.TopicTxCleanup || !b.Tx.Batch {
+						t.Errorf("batch %d transaction = kind %q, batch %v, committed %v, want a committed clean-up batch", i, b.Tx.Kind, b.Tx.Batch, b.Tx.Committed)
+					}
+					if b.Tx.BudgetRows() > store.TopicRowBudget {
+						t.Errorf("batch %d changed %d budgeted rows, over the budget", i, b.Tx.BudgetRows())
+					}
+					if err := testkit.CheckTopicTxOneSetStatement(b.Tx); err != nil {
+						t.Errorf("batch %d: %v", i, err)
+					}
+					afterPurge, err := s.ReadTopicAwaitingPurge(ctx, tpOwnerA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if afterPurge.Count != afterPurge.Recomputed {
+						t.Fatal("cleanup count differs from recomputation")
+					}
+					writes := slices.Clone(tcuWantWrites[want.kind])
+					if beforePurge.Count > afterPurge.Count {
+						writes = append(writes, string(store.TopicTableBookkeeping)+":"+string(store.TopicBookOwner))
+						slices.Sort(writes)
+					}
+					if got := tcuWrites(b.Tx); !slices.Equal(got, writes) {
+						t.Errorf("batch %d wrote to %v, want only %v", i, got, writes)
+					}
+					if got := tcuReads(t, s, owners...); !reflect.DeepEqual(got, before) {
+						t.Errorf("batch %d changed a read:\n got %+v\nwant %+v", i, got, before)
+					}
+					tcuCheckCounters(t, s)
 				}
-				work, b, found := tcuStep(t, s)
-				if !found {
-					t.Fatalf("batch %d: nothing outstanding, want a %s batch", i, want.kind)
-				}
-				works = append(works, work)
-				if b.Kind != want.kind || b.Rows != want.rows {
-					t.Errorf("batch %d = %s changing %d rows, want %s changing %d", i, b.Kind, b.Rows, want.kind, want.rows)
-				}
-				if !b.Tx.Committed || b.Tx.Kind != store.TopicTxCleanup || !b.Tx.Batch {
-					t.Errorf("batch %d transaction = kind %q, batch %v, committed %v, want a committed clean-up batch", i, b.Tx.Kind, b.Tx.Batch, b.Tx.Committed)
-				}
-				if b.Tx.BudgetRows() > store.TopicRowBudget {
-					t.Errorf("batch %d changed %d budgeted rows, over the budget", i, b.Tx.BudgetRows())
-				}
-				if err := testkit.CheckTopicTxOneSetStatement(b.Tx); err != nil {
-					t.Errorf("batch %d: %v", i, err)
-				}
-				afterPurge, err := s.ReadTopicAwaitingPurge(ctx, tpOwnerA)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if afterPurge.Count != afterPurge.Recomputed {
-					t.Fatal("cleanup count differs from recomputation")
-				}
-				writes := slices.Clone(tcuWantWrites[want.kind])
-				if beforePurge.Count > afterPurge.Count {
-					writes = append(writes, string(store.TopicTableBookkeeping)+":"+string(store.TopicBookOwner))
-					slices.Sort(writes)
-				}
-				if got := tcuWrites(b.Tx); !slices.Equal(got, writes) {
-					t.Errorf("batch %d wrote to %v, want only %v", i, got, writes)
-				}
-				if got := tcuReads(t, s, owners...); !reflect.DeepEqual(got, before) {
-					t.Errorf("batch %d changed a read:\n got %+v\nwant %+v", i, got, before)
-				}
-				tcuCheckCounters(t, s)
 			}
 
 			if work, found, err := s.FindTopicCleanup(ctx); err != nil || found {
@@ -939,10 +1031,9 @@ func TestTopicCleanup_ADeletedTopicBacklogIsCleanedTwoRecordsAtATime(t *testing.
 
 // TestTopicCleanup_PurgeBatchHoldsTheVectorCapUnderTwoModels: with a current
 // and a listed model every value may have two vectors, so a purge batch takes
-// the most values whose rows and vectors both fit: half the vector cap, not
-// the row budget's share. Each batch removes exactly its values' two vectors
-// each by point deletes, within the cap and the budget, and the last batch
-// takes the rest.
+// fewer values than the hard vector cap allows, leaving lock-hold headroom.
+// Every batch removes exactly its values' two vectors by point deletes,
+// within the cap and budget, until the full original backlog drains.
 func TestTopicCleanup_PurgeBatchHoldsTheVectorCapUnderTwoModels(t *testing.T) {
 	ctx := context.Background()
 	_, s, rec, _ := tlOpen(t)
@@ -968,7 +1059,8 @@ func TestTopicCleanup_PurgeBatchHoldsTheVectorCapUnderTwoModels(t *testing.T) {
 	if _, err := s.TestOnlyReconcileTopicAwaitingPurge(ctx, tpOwnerA); err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []int64{int64(perBatch), 1} {
+	var purged int64
+	for i := 0; purged < int64(len(seeded.ValueNumbers)); i++ {
 		work, found, err := s.FindTopicCleanup(ctx)
 		if err != nil || !found || work.Kind != store.TopicCleanupPurge {
 			t.Fatalf("batch %d: found %v, kind %q, err %v, want purge work", i, found, work.Kind, err)
@@ -977,12 +1069,19 @@ func TestTopicCleanup_PurgeBatchHoldsTheVectorCapUnderTwoModels(t *testing.T) {
 		if err != nil {
 			t.Fatalf("batch %d: %v", i, err)
 		}
-		if b.Rows != want || b.Tx.VectorsRemoved != 2*want {
-			t.Errorf("batch %d purged %d values and %d vectors, want %d values and %d vectors", i, b.Rows, b.Tx.VectorsRemoved, want, 2*want)
+		if b.Rows <= 0 || b.Tx.VectorsRemoved != 2*b.Rows {
+			t.Fatalf("batch %d purged %d values and %d vectors, want progress with two vectors per value", i, b.Rows, b.Tx.VectorsRemoved)
+		}
+		purged += b.Rows
+		if b.Tx.VectorsRemoved >= store.TopicVectorCap {
+			t.Errorf("batch %d exhausted the hard vector cap without lock-hold headroom: %d", i, b.Tx.VectorsRemoved)
 		}
 		if b.Tx.VectorsRemoved > store.TopicVectorCap || b.Tx.BudgetRows() > store.TopicRowBudget {
 			t.Errorf("batch %d removed %d vectors and changed %d budgeted rows, over the cap or the budget", i, b.Tx.VectorsRemoved, b.Tx.BudgetRows())
 		}
+	}
+	if purged != int64(len(seeded.ValueNumbers)) {
+		t.Fatalf("purged=%d want=%d", purged, len(seeded.ValueNumbers))
 	}
 	if left := tpVectorCount(t, s.DB()); left != 0 {
 		t.Errorf("%d vectors remain after the purge", left)

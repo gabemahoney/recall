@@ -68,6 +68,21 @@ func (x *TopicTx) DeleteVectors(ctx context.Context, keys []string) (int64, erro
 	return x.t.deleteTopicVectors(ctx, keys)
 }
 
+// DeletePassVectorsAfterHold runs the production vector-prefix deletion with
+// an already elapsed monotonic hold, then restores the real acquisition time
+// for transaction recording. Only the guard test uses this deterministic seam.
+func (x *TopicTx) DeletePassVectorsAfterHold(ctx context.Context, keys []string, elapsed time.Duration) (int, int64, error) {
+	stmt, err := x.t.tx.PrepareContext(ctx, deleteTopicVectorSQL)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer stmt.Close()
+	lockedAt := x.t.lockedAt
+	x.t.lockedAt = time.Now().Add(-elapsed)
+	defer func() { x.t.lockedAt = lockedAt }()
+	return deleteTopicPassVectors(ctx, x.t, stmt, keys)
+}
+
 // InsertKeyDocument writes one key document (rowid and text) into the
 // owner's key index through execKeyIndex, so the statement is recorded as a
 // key-index insert.

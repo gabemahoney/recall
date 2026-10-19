@@ -70,6 +70,9 @@ func tpassBatch(t *testing.T, s *store.Store, rec *testkit.TopicTxRecorder, stal
 		t.Fatalf("active batch=%+v committed=%d", r, len(committed))
 	}
 	tx := committed[0]
+	if tx.VectorsRemoved >= store.TopicVectorCap || tx.ValueRowsRead >= store.TopicValueReadBound {
+		t.Fatalf("pass left no operating headroom: vectors=%d hard-cap=%d reads=%d hard-bound=%d", tx.VectorsRemoved, store.TopicVectorCap, tx.ValueRowsRead, store.TopicValueReadBound)
+	}
 	if tx.Rows(store.TopicTableVectors) != r.VectorsRemoved || tx.Rows(store.TopicTableValues) != r.RecordsCleared {
 		t.Fatalf("counts disagree: result=%+v record=%+v", r, tx)
 	}
@@ -265,8 +268,8 @@ func tpassMissing(t *testing.T, dir string) {
 	}
 }
 
-// A reachable single row must finish in exactly two data batches, followed by
-// the separate empty end write. NULL progress must survive the partial commit.
+// A reachable 251-vector row spans bounded data batches, followed by the
+// separate empty end write. NULL progress survives every partial commit.
 func TestTopicPass_DeletionSingleRowBeyondVectorCapMakesProgress(t *testing.T) {
 	dir := t.TempDir()
 	s, rec, _ := tpTimedIn(t, dir)
@@ -286,31 +289,146 @@ func TestTopicPass_DeletionSingleRowBeyondVectorCapMakesProgress(t *testing.T) {
 	checkReads := tpassPreserveReads(t, s, dir, seed.ValueNumbers, models[len(models)-1])
 	checkReads(s)
 	var removed int64
-	for i, want := range []store.TopicPassBatch{
-		{DidWork: true, VectorsRemoved: store.TopicVectorCap},
-		{DidWork: true, RowsCovered: 1, VectorsRemoved: 1},
-		{DidWork: true, Ended: true},
-	} {
-		if got := tpassBatch(t, s, rec, false); got != want {
-			t.Fatalf("batch %d=%+v want %+v", i, got, want)
+	wantState := before
+	for removed < int64(len(before.ModelList)) {
+		got := tpassBatch(t, s, rec, false)
+		if got.VectorsRemoved <= 0 || got.Ended || got.RecordsCleared != 0 {
+			t.Fatalf("no bounded data progress after %d deletes: %+v", removed, got)
 		}
-		removed += want.VectorsRemoved
-		state := tpassState(t, s)
-		wantState := before
-		if want.RowsCovered != 0 {
+		removed += got.VectorsRemoved
+		wantCovered := int64(0)
+		if removed == int64(len(before.ModelList)) {
+			wantCovered = 1
 			wantState.DeletionPassProgress = &seed.ValueNumbers[0]
 		}
-		if want.Ended {
-			wantState.ModelList = []string{}
-		}
-		if !reflect.DeepEqual(state, wantState) {
-			t.Fatalf("batch %d state=%+v want %+v", i, state, wantState)
+		if got.RowsCovered != wantCovered || !reflect.DeepEqual(tpassState(t, s), wantState) {
+			t.Fatalf("after %d deletes batch=%+v state=%+v want %+v", removed, got, tpassState(t, s), wantState)
 		}
 		if got := tpVectorCount(t, s.DB()); got != int64(len(models))-removed {
-			t.Fatalf("batch %d remaining vectors=%d removed=%d", i, got, removed)
+			t.Fatalf("remaining vectors=%d removed=%d", got, removed)
 		}
 		checkReads(s)
-		testkit.CheckTopicTxUntagged(t, rec.Records())
+	}
+	if got := tpassBatch(t, s, rec, false); got != (store.TopicPassBatch{DidWork: true, Ended: true}) {
+		t.Fatalf("separate final empty batch=%+v", got)
+	}
+	wantState.ModelList, wantState.DeletionPassProgress = []string{}, nil
+	if state := tpassState(t, s); !reflect.DeepEqual(state, wantState) {
+		t.Fatalf("final state=%+v want %+v", state, wantState)
+	}
+	checkReads(s)
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+// A sparse over-cap model list must filter membership even when the protected
+// current key falls inside the obsolete keys' indexed binary range.
+func TestTopicPass_SparseListedModelsPreserveInterleavedCurrentVector(t *testing.T) {
+	dir := t.TempDir()
+	s, rec, _ := tpTimedIn(t, dir)
+	ctx := context.Background()
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle)
+	models := testkit.TopicPassRetainedModels()
+	for _, model := range models {
+		teModel(t, s, model)
+	}
+	current := models[len(models)/2]
+	teModel(t, s, current)
+	obsolete := []string{models[0], models[len(models)-1]}
+	for _, model := range obsolete {
+		if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, current, seed.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	before := tpassState(t, s)
+	if len(before.ModelList) != store.TopicVectorCap+1 || slices.Contains(before.ModelList, current) {
+		t.Fatalf("sparse retained-model fixture=%+v", before)
+	}
+	checkReads := tpassPreserveReads(t, s, dir, seed.ValueNumbers, current)
+	var removed int64
+	for removed < int64(len(obsolete)) {
+		got := tpassBatch(t, s, rec, false)
+		if got.VectorsRemoved <= 0 || got.Ended || got.RecordsCleared != 0 {
+			t.Fatalf("sparse oversized-row batch=%+v", got)
+		}
+		removed += got.VectorsRemoved
+		wantState := before
+		var covered int64
+		if removed == int64(len(obsolete)) {
+			covered = 1
+			wantState.DeletionPassProgress = &seed.ValueNumbers[0]
+		}
+		if got.RowsCovered != covered || !reflect.DeepEqual(tpassState(t, s), wantState) {
+			t.Fatalf("sparse row progress=%+v batch=%+v want %+v", tpassState(t, s), got, wantState)
+		}
+		if got := tpVectorCount(t, s.DB()); got != int64(len(obsolete)+len(seed.ValueNumbers))-removed {
+			t.Fatalf("sparse pass vector total=%d after %d removals", got, removed)
+		}
+		checkReads(s)
+	}
+	if got := tpassBatch(t, s, rec, false); got != (store.TopicPassBatch{DidWork: true, Ended: true}) {
+		t.Fatalf("sparse pass final empty batch=%+v", got)
+	}
+	checkReads(s)
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+// Expiring the guard cannot strand a row on an absent prefix: at least one
+// actual delete must commit, but later existing vectors remain for continuation.
+func TestTopicPass_ExpiredHoldStopsAfterActualProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		first, last, admitted int
+		removed               int64
+		allAbsent             bool
+	}{
+		{name: "existing keys stop after one", first: 1, last: 3, admitted: 1, removed: 1},
+		{name: "absent prefix still reaches an existing key", first: 0, last: 3, admitted: 2, removed: 1},
+		{name: "entire absent prefix completes", first: 0, last: 1, admitted: 1},
+		{name: "large entirely absent model list completes", last: len(testkit.TopicPassRetainedModels()), admitted: len(testkit.TopicPassRetainedModels()), allAbsent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec, _ := tpTimedIn(t, t.TempDir())
+			ctx := context.Background()
+			seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle)
+			models := testkit.TopicPassModels(tc.last)
+			for _, model := range models[1:] {
+				if tc.allAbsent {
+					break
+				}
+				if _, err := s.TestOnlySeedUnrecordedTopicVectors(ctx, tpVectorSeed(tpOwnerA, model, seed.ValueNumbers, tpVectorOf)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			keys := make([]string, 0, tc.last-tc.first)
+			for _, model := range models[tc.first:] {
+				keys = append(keys, store.TopicVectorKey(seed.ValueNumbers[0], model))
+			}
+			wantKeys := slices.Clone(keys)
+			slices.Sort(wantKeys)
+			slices.Reverse(keys) // Model-list order must not change the binary prefix.
+			// The fixture spacing clock is fixed; only monotonic elapsed hold
+			// may trigger the guard. No real delay or latency assertion.
+			stats, err := s.RunTopicTx(ctx, store.TopicTxVectorPass, func(tx *store.TopicTx) error {
+				admitted, removed, err := tx.DeletePassVectorsAfterHold(ctx, keys, store.TopicHoldLimit)
+				if err == nil && (admitted != tc.admitted || removed != tc.removed) {
+					t.Errorf("expired hold admitted=%d removed=%d want %d/%d", admitted, removed, tc.admitted, tc.removed)
+				}
+				return err
+			})
+			if err != nil || !stats.Committed || stats.VectorsRemoved != tc.removed {
+				t.Fatalf("guard transaction=%+v: %v", stats, err)
+			}
+			for i, key := range wantKeys {
+				_, exists := tpVector(t, s.DB(), key)
+				if want := i >= tc.admitted; exists != want {
+					t.Fatalf("key %d present=%t want=%t after expired hold", i, exists, want)
+				}
+			}
+			testkit.CheckTopicTxUntagged(t, rec.Records())
+		})
 	}
 }
 
@@ -413,12 +531,20 @@ func TestTopicPass_DeletionCrashMidRowClearsRecordsAtomicallyBeforeLaterRows(t *
 	checkReads(s)
 	var removed, covered, cleared int64
 	var prior []store.TopicTxStats
-	for removed < int64(len(deletionOrder)) {
-		wantRemoved := min(int64(store.TopicVectorCap), int64(len(deletionOrder))-removed)
+	for covered < int64(len(seed.ValueNumbers)) {
+		got := tpassBatch(t, s, rec, false)
+		if got.VectorsRemoved < 0 || (got.VectorsRemoved == 0 && got.RowsCovered == 0) || got.Ended {
+			t.Fatalf("no bounded data progress after %d deletes: %+v", removed, got)
+		}
+		wantRemoved := got.VectorsRemoved
 		completed := (removed + wantRemoved) / int64(len(obsolete))
 		wantCovered := completed + 1 // The preceding guard is fully completed.
 		if completed == int64(len(cases)) {
-			wantCovered++ // Only now may the final current row be processed.
+			// The elapsed-work guard may leave the final current row for
+			// another batch, but cannot visit it before all deletes finish.
+			if total := covered + got.RowsCovered; total == wantCovered+1 {
+				wantCovered++
+			}
 		}
 		var wantCleared int64
 		for row, c := range cases {
@@ -431,7 +557,7 @@ func TestTopicPass_DeletionCrashMidRowClearsRecordsAtomicallyBeforeLaterRows(t *
 			}
 		}
 		want := store.TopicPassBatch{DidWork: true, RowsCovered: wantCovered - covered, VectorsRemoved: wantRemoved, RecordsCleared: wantCleared}
-		if got := tpassBatch(t, s, rec, false); got != want {
+		if got != want {
 			t.Fatalf("after %d deletions batch=%+v want %+v", removed, got, want)
 		}
 		removed += wantRemoved
@@ -470,7 +596,7 @@ func TestTopicPass_DeletionCrashMidRowClearsRecordsAtomicallyBeforeLaterRows(t *
 			testkit.CheckTopicTxUntagged(t, append(slices.Clone(prior), rec.Records()...))
 		}
 		checkBoundary()
-		if removed == store.TopicVectorCap {
+		if len(prior) == 0 && removed > 0 && removed < int64(len(obsolete)) {
 			// Only committed database state reaches the new production handle.
 			prior = rec.Records()
 			at := clock.Now()
@@ -482,7 +608,10 @@ func TestTopicPass_DeletionCrashMidRowClearsRecordsAtomicallyBeforeLaterRows(t *
 			checkBoundary()
 		}
 	}
-	if cleared != int64(len(cases)) || covered != int64(len(seed.ValueNumbers)) {
+	if len(prior) == 0 {
+		t.Fatal("no unfinished committed row was reopened")
+	}
+	if removed != int64(len(deletionOrder)) || cleared != int64(len(cases)) || covered != int64(len(seed.ValueNumbers)) {
 		t.Fatalf("inexact final totals: removed=%d cleared=%d covered=%d", removed, cleared, covered)
 	}
 	if got := tpassBatch(t, s, rec, false); got != (store.TopicPassBatch{DidWork: true, Ended: true}) {

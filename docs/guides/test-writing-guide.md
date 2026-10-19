@@ -11,6 +11,7 @@ alike; the companion self-review checklist is
 | Unit tests | Next to the code (`internal/<pkg>/*_test.go`) | `go test ./...` |
 | Acceptance tests | `test/acceptance/` | `go test ./...` (untagged tier) |
 | Release-tier acceptance | `test/acceptance/` with `//go:build release` | `make release-validate` only |
+| Full-scale seeded Topic regression | `testkit/topic_lock_seeded_test.go` with `//go:build release` | Scoped command under [Topics](#topics); no sidecars |
 | Live llama-server probes | `internal/llm/`, `test/acceptance/` with `//go:build integration` | `go test -tags integration`, against the server `RECALL_LLM_INTEGRATION_URL` names (see below) |
 | Shared scaffolding | `testkit/` | imported by the above |
 
@@ -1156,7 +1157,10 @@ repeat them.
   `TopicListedModelBoundaries()` returns the one- and two-listed-model cases
   as `TopicListedModelBoundary`: `Models` gives the production switch order
   (last current, earlier models listed), and `InlineValues`, `DeferredValues`
-  and `PurgeValues` give the conservative limits. `Values(deferred bool)`
+  and `PurgeValues` give the hard-cap fixture boundaries. `PurgeValues` is
+  not a promised operational batch size: cleanup uses the smaller
+  [operating allowances](../architecture/topics.md#batches).
+  `Values(deferred bool)`
   builds either the inline population or its first deferred neighbor for
   remove, delete and merge-collapse tests. The underlying counts are
   `TopicStoreOneListedInlineValues`, `TopicStoreOneListedDeferredValues`,
@@ -1175,6 +1179,15 @@ repeat them.
   atomic early/late obsolete-record clears and current-vector/live-read
   preservation at every boundary. The approved exception is in
   [topics.md](../architecture/topics.md#vector-pass-store-apis).
+  Assert exact total deletions and per-batch bounds across variable prefixes,
+  without assuming a fixed batch count or a full allowance. Cover large absent
+  and sparse model lists, including a protected current-model key inside the obsolete keys'
+  binary range. Pin the bounded indexed existing-key enumeration and its
+  membership filter; absent models must not cause a per-model SQL probe
+  sequence. Exercise an expired monotonic work guard through the test seam,
+  with the spacing clock held fixed: a batch must still make an actual
+  deletion or finish an entirely absent prefix before stopping. Use no real
+  delay or latency assertion for that control-flow proof.
   `store.TestOnlyTopicVectorCountFromDir` counts one model's existing vectors;
   `store.TestOnlyTopicMissingVectorCountFromDir` counts rows recording absent
   derived keys in one snapshot, across owners and liveness states. Its single
@@ -1226,6 +1239,11 @@ repeat them.
   for the strict read, row, vector and shared spacing bounds. A productive
   partial batch can have `RowsCovered == 0`; the loop must continue on
   `DidWork`, without an idle wait or progress advance past that row.
+  Charge every prefetched value row in `ValueRowsRead`, including rows read
+  again after the work guard leaves them unfinished or unprocessed. Durable
+  progress and exact vector totals prove coverage; raw read totals need not
+  equal the distinct population. The operating budgets and monotonic guards
+  are specified once in the [store contract](../architecture/topics.md#vector-pass-store-apis).
   Test homes separate the proofs: `internal/store/topic_passes_test.go`
   owns per-batch effects, partial-row durability and KNN form;
   `internal/worker/topic_passes_test.go` owns scheduling, holds, restart and
@@ -1793,6 +1811,10 @@ repeat them.
     and exactly those stale vectors deleted, then release cleanup. Recorded
     current vectors and the no-missing-vector premise remain intact.
 
+  `SeedPass` totals valid vectors across `TopicVectorPartitions` for the
+  current and listed models. `TopicVectorCount` always filters by its literal
+  model argument; an empty string does not request an all-model total.
+
   Reuse release-only `StartTopicLockProbe` for message-availability lock
   observations. It opens its own `store.Open` handle on the immutable owned
   dataset and writes only distinctive placeholder message query-log rows
@@ -1822,10 +1844,50 @@ repeat them.
   named changed transaction kind, exact scenario work and query-log counts,
   final no-work/lease/stage/pass state and every partition's chunk bound,
   including one chunk per empty partition.
+  Keep the 30-minute `TopicPerfWait` phase backstop and independent two-hour
+  `TopicLockFixtureTimeout`, along with the absolute 250 ms hold ceiling and
+  real 150 ms batch spacing. Smaller batches increase spacing overhead; the
+  operating budgets alone do not prove the full workload fits those limits.
+  The outer release timeout does not extend either fixture deadline.
+  Count physical value reclamation with `TopicWindowPurgedValues`: include
+  value-table DELETE statements from every committed transaction wholly
+  inside the window, including `visible_commit` and merge completion as well
+  as background cleanup. Logical removal marks and index deletes do not count.
 
   Topic release-tier timing tests run only through the `Makefile`'s release
   gate after its pre-flight, never overlap any other release timing work on
   the shared embedder, and record measured results only in the ticket.
+- **The full-scale seeded write-lock regression runs without sidecars.**
+  `testkit/topic_lock_seeded_test.go` keeps seven owners and 175,000 live
+  values with seeded 1,024-dimensional vectors. It physically purges another
+  25,000 values, then exercises steady deletion, phase-end deletion and stale
+  passes, each starting with 350,000 vectors. It checks exact deletions,
+  preserved current vectors, cleared pass state and final quiescence through
+  production store transactions. Production vector-space maintenance between
+  passes makes obsolete blob pages reusable while retaining every full pass
+  population.
+
+  Run this release-tagged, stopped-store regression separately from the real
+  release gate, after the long-suite disk pre-flight:
+
+  ```sh
+  go test -tags release ./testkit -run '^TestTopicLockDataset_SeededFullScalePassesAndPurge$' -count=1 -v -timeout=3h
+  ```
+
+  The fixture steps only the batch-spacing clock; it measures actual monotonic
+  write-lock holds and asserts the 250 ms ceiling. It establishes neither real
+  inference behavior nor performance under the full concurrent release load,
+  and cannot satisfy the real-model release gate.
+
+  Its disk pre-flight reserves the full `seededTopicLockProjection`
+  (4,505,165,824 bytes) above an 8 GiB free-space floor. Default local execution
+  also enforces the 70% host disk watchdog. On a scheduler with shared Docker
+  filesystem usage, explicitly prefix the command with
+  `RECALL_TOPIC_SEEDED_DISK_POLICY=scheduler-reservation` to treat 70% as an
+  alert. This opt-in applies only to this seeded regression. Both policies
+  sample after production batches, enforce an owned-allocation ceiling equal
+  to the projection, and retain free space for the floor plus the unspent
+  reservation. The existing real SR-16.2 disk watchdog remains strict.
 - **Prove the background read-only checks exception from raw work and read-only facts.**
   Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-read-only-checks):
   assert exact per-owner `ValueRowsRead`, including exclusions, and retain
@@ -2308,6 +2370,11 @@ repeat them.
   leases. Recheck seeds that became protected or disappeared; cover sparse
   finished-stage branches and deleted or missing owner-scoped targets. Compare
   reads and counters before and after; duplicate candidates delete once.
+  Purge's monotonic candidate-admission guard may stop the stream after the
+  first safe candidate; assert actual examined counts and eventual exact
+  reclamation without assuming every productive batch fills its read or
+  vector allowance. The operating and hard limits are in
+  [topics.md](../architecture/topics.md#batches).
   Move, abandoned-mark and published-stage-reference batches also charge every
   raw candidate before filtering; verify protected-prefix progress, stale seeds
   and fixed VM work for their bounded production streams.

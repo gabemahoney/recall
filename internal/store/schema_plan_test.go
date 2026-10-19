@@ -1025,6 +1025,26 @@ func TestTopicPlan_PassVectorPointProbe(t *testing.T) {
 	}
 }
 
+// Large sparse lists must retain the indexed key range and test requested
+// membership inside that range, without a probe for every absent model.
+func TestTopicPlan_PassExistingKeysUsesOrderedRange(t *testing.T) {
+	db := cs015SeededStore(t)
+	_, _, rowids, _ := topicVectorShadowTables()
+	plan := topicPlan(t, db, topicPassExistingKeysSQL())
+	var ranges int
+	for _, line := range plan {
+		if strings.HasPrefix(line, "SEARCH "+rowids+" USING COVERING INDEX ") && strings.HasSuffix(line, "(id>? AND id<?)") {
+			ranges++
+		}
+		if strings.HasPrefix(line, "SCAN "+rowids) || strings.Contains(line, "TEMP B-TREE") || strings.HasPrefix(line, "MATERIALIZE ") {
+			t.Fatalf("pass key range materialized, sorted or scanned: %v", plan)
+		}
+	}
+	if ranges != 1 {
+		t.Fatalf("pass key admission lacks one ordered ID range: %v", plan)
+	}
+}
+
 // This test-only whole-population diagnostic may scan value metadata, but
 // each physical-vector existence check must seek the pinned mapping's ID index.
 func TestTopicPlan_MissingVectorDiagnostic(t *testing.T) {
