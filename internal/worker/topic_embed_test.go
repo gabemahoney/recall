@@ -1470,6 +1470,62 @@ func TestTopicEmbedBacklog_SplitAndTopicPriority(t *testing.T) {
 	}
 }
 
+// b.afv: completion evidence must describe old values actually re-embedded
+// while new foreground values arrive, rather than a drain after arrivals stop.
+func TestTopicEmbedBacklog_CompletesAndEndsPhaseWithForegroundArrivals(t *testing.T) {
+	w := tweNew(t)
+	values := tweStrings(testkit.TopicStoreBulkValues(3 * worker.TopicEmbedMaxInputs))
+	w.seed(t, tweOwner(), values)
+	wk := w.worker(t, w.gate, nil)
+	for remaining := len(values); remaining > 0; {
+		r := tweRound(t, wk)
+		if r.Applied == 0 {
+			t.Fatal("old-model preparation stalled")
+		}
+		remaining -= r.Applied
+	}
+	tweUpgrade(t, w, testkit.UpgradeFakeModelIDBeta, true)
+	start := len(testkit.ReadGateRecord(t, w.gate).Batches)
+	foreground := testkit.TopicStoreBulkValues(len(values) / worker.TopicEmbedMaxInputs)
+	wantKinds := []embedgate.Kind{}
+	for i, value := range foreground {
+		// Arrival happens inside the fake backend call: the backlog batch is
+		// admitted but has neither completed nor committed its new vectors.
+		w.e.hooks(func(ctx context.Context, in []string) ([][]float32, error) {
+			if _, err := w.s.AddTopicValues(ctx, store.TopicAddRequest{Owner: tweOtherOwner(), Key: store.TopicAddKey(testkit.TopicStoreKeys[0]), Values: [][]byte{value}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			return w.e.Embedder.Embed(ctx, in)
+		}, nil)
+		if r := tweRound(t, wk); r.Applied != worker.TopicEmbedMaxInputs {
+			t.Fatalf("backlog batch %d did not complete: %+v", i, r)
+		}
+		w.e.hooks(nil, nil)
+		wantKinds = append(wantKinds, embedgate.KindBacklog)
+		counts := testkit.TopicEmbeddingCounts(t, w.dir)
+		if counts.Pending != 1 || counts.Failed != 0 {
+			t.Fatalf("batch %d lost in-flight foreground arrival: %+v", i, counts)
+		}
+		last := i == len(foreground)-1
+		twePhaseCheck(t, wk, last)
+		if last {
+			state := testkit.TopicEmbeddingSnapshot(t, w.dir)
+			if state.Phase != store.TopicPhaseSteady || counts.AwaitingReembed != 0 {
+				t.Fatalf("phase did not drain with foreground still pending: state=%+v counts=%+v", state, counts)
+			}
+		}
+		if r := tweRound(t, wk); r.Applied != 1 {
+			t.Fatalf("foreground batch %d did not complete: %+v", i, r)
+		}
+		wantKinds = append(wantKinds, embedgate.KindTopicWork)
+	}
+	tweGateKinds(t, w, start, wantKinds...)
+	testkit.WaitTopicEmbedded(t, w.dir)
+	if got := testkit.TopicVectorCount(t, w.dir, testkit.UpgradeFakeModelIDBeta); got != int64(len(values)+len(foreground)) {
+		t.Fatalf("new-model vectors=%d, want old backlog plus all foreground=%d", got, len(values)+len(foreground))
+	}
+}
+
 func TestTopicEmbedPhase_EndCases4And5(t *testing.T) {
 	for _, success := range []bool{false, true} {
 		t.Run(fmt.Sprintf("case 4 attempt succeeds=%t", success), func(t *testing.T) {

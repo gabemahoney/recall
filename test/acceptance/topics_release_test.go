@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/gabemahoney/recall/internal/embedgate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/proctmp"
 )
 
 // Freshness uses the full seven-owner backlog in two deliberately separate
@@ -358,9 +360,28 @@ func requireTEIVectors(t *testing.T, vecs [][]float32, err error, want, dim int)
 // Serial: the release upgrade owns the real sidecars for its complete
 // message-work and phase windows. Merely compiling this code proves no target.
 func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
+	// Keep failed state and both residents' logs outside the process temp
+	// reaper so an unresolved backlog stall remains inspectable after exit.
+	fixtureDir, err := os.MkdirTemp(proctmp.Base(), "recall-topic-upgrade-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("failed upgrade fixture retained at %s (state, fake/upgrade gate logs and transactions); remove after investigation", fixtureDir)
+			return
+		}
+		if err := os.RemoveAll(fixtureDir); err != nil {
+			t.Error(err)
+		}
+	})
 	opts, admin := testkit.TopicReleaseDeployment(t)
-	gatePath := embedGateLogPath(t)
-	txPath := filepath.Join(t.TempDir(), store.TopicTxLogEnvVar)
+	opts.StateDir = filepath.Join(fixtureDir, "state")
+	if err := os.Mkdir(opts.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gatePath := filepath.Join(fixtureDir, "fake-gate.log")
+	txPath := filepath.Join(fixtureDir, store.TopicTxLogEnvVar)
 	t.Cleanup(func() { trCheckTx(t, txPath) })
 	opts.ExtraEnv = []string{embedgate.EnvLog + "=" + gatePath, store.TopicTxLogEnvVar + "=" + txPath}
 	prepare := opts.BeforeStart
@@ -393,7 +414,7 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 	}
 	// Each resident has its own sequence; the fake ranking setup now embeds
 	// real Topic work, so its log must not share the upgrade sequence.
-	gatePath = embedGateLogPath(t)
+	gatePath = filepath.Join(fixtureDir, "upgrade-gate.log")
 	opts.ExtraEnv = []string{embedgate.EnvLog + "=" + gatePath, store.TopicTxLogEnvVar + "=" + txPath}
 	// Start before the launcher/probe: a conservative baseline includes the
 	// complete interval during which pending work can first become eligible.
@@ -462,6 +483,26 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 			t.Fatalf("message queue during phase %s: %+v", kind, c)
 		}
 	}
+	// Batch.Done writes the gate record only on completion. A phase flag
+	// alone proves no backlog admission, and new Topic work has priority.
+	// Establish actual old-value progress before introducing the measured add.
+	backlogDeadline := time.Now().Add(testkit.TopicReleaseUpgradeWait)
+	for {
+		rec, readErr := testkit.ReadGateLogFile(gatePath)
+		completed := false
+		for _, b := range rec.Batches {
+			completed = completed || (b.Kind == embedgate.KindBacklog && b.Inputs > 0 && !b.Completed.IsZero() && !b.Completed.Before(phaseStart))
+		}
+		if readErr == nil && completed {
+			break
+		}
+		state := testkit.TopicEmbeddingSnapshot(t, h.StateDir)
+		if state.Phase != store.TopicPhaseReembed || !time.Now().Before(backlogDeadline) {
+			t.Errorf("no completed old-value backlog batch before foreground add: state=%+v gate=%s readErr=%v", state, embedGateLogSummary(rec), readErr)
+			break // Retain the existing foreground and phase-drain diagnostics.
+		}
+		<-time.After(testkit.TopicReleaseWindowPoll)
+	}
 	phaseKey := testkit.TopicReleaseKey(len(owners) + testkit.TopicEmbedSingle + testkit.TopicEmbedSingle)
 	phaseValue := testkit.TopicReleaseValue(testkit.TopicReleaseUpgradeBacklog + testkit.TopicEmbedSingle + testkit.TopicEmbedSingle)
 	req = topicAddReq(phaseKey, phaseValue)
@@ -477,11 +518,11 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 		t.Fatalf("phase freshness %s", phaseElapsed)
 	}
 	if s := testkit.TopicEmbeddingSnapshot(t, h.StateDir); s.Phase != store.TopicPhaseReembed {
-		t.Fatalf("phase ended before measured value was searchable: %+v", s)
+		t.Errorf("phase ended before measured value was searchable: %+v", s)
 	}
 	rec, err := testkit.ReadGateLogFile(gatePath)
 	if err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
 	backlog, work := false, false
 	for _, b := range rec.Batches {
@@ -492,16 +533,16 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 			work = true
 		}
 		if b.Kind == embedgate.KindMessage && !b.Completed.Before(phaseStart) && !b.Reached.After(phaseFound) {
-			t.Fatalf("message batch overlaps no-message phase window: %+v", b)
+			t.Errorf("message batch overlaps no-message phase window: %+v", b)
 		}
 	}
 	for _, stretch := range rec.Stretches {
 		if !stretch.Start.After(phaseFound) && (stretch.Open() || !stretch.End.Before(phaseStart)) {
-			t.Fatalf("message stretch overlaps phase freshness: %+v", stretch)
+			t.Errorf("message stretch overlaps phase freshness: %+v", stretch)
 		}
 	}
 	if !backlog || !work {
-		t.Fatalf("phase freshness lacks backlog/foreground evidence: %s", embedGateLogSummary(rec))
+		t.Errorf("phase freshness lacks backlog/foreground evidence: %s", embedGateLogSummary(rec))
 	}
 	testkit.CheckGate(t, rec, testkit.GateTopicChecks...)
 	testkit.CheckGate(t, rec, testkit.GateTopicInputViolations)

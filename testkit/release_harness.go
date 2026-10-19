@@ -309,7 +309,8 @@ func probeTEIModelID(ctx context.Context, baseURL string) (string, error) {
 
 // StartReleaseFakeServe prepares the first leg of a fake-to-real upgrade.
 // Both release endpoints are required before any expensive fixture setup.
-// Its state lives under tb.TempDir and is removed exactly once by tb cleanup.
+// It seeds the fake model configuration in the caller-owned StateDir when set;
+// otherwise its state lives under tb.TempDir and is removed by tb cleanup.
 func StartReleaseFakeServe(tb testing.TB, opts ReleaseHarnessOptions) (*ServeHarness, error) {
 	tb.Helper()
 	for _, key := range ReleaseEndpointEnvVars {
@@ -317,7 +318,18 @@ func StartReleaseFakeServe(tb testing.TB, opts ReleaseHarnessOptions) (*ServeHar
 			return nil, err
 		}
 	}
-	dir := tb.TempDir()
+	dir := opts.StateDir
+	if dir == "" {
+		dir = tb.TempDir()
+	} else {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return nil, fmt.Errorf("release fake harness: existing test-owned StateDir required: %w", err)
+		}
+		if !info.IsDir() {
+			return nil, errors.New("release fake harness: StateDir must be an existing test-owned directory")
+		}
+	}
 	WithConfigModel(tb, dir, UpgradeFakeModelIDAlpha)
 	if opts.BeforeStart != nil {
 		opts.BeforeStart(tb, dir)

@@ -197,6 +197,13 @@ func CheckTopicPerfDisk(tb testing.TB, parent string) error {
 // fixture, then owns exactly one directory with failure/interrupt cleanup.
 func NewTopicPerfDataset(tb testing.TB) *TopicPerfDataset {
 	tb.Helper()
+	return newTopicPerfDataset(tb, 0)
+}
+
+// A positive budget starts with this fixture, independently of time spent in
+// earlier tests. Zero retains the suite-bound SR-16.1 measurement deadline.
+func newTopicPerfDataset(tb testing.TB, budget time.Duration) *TopicPerfDataset {
+	tb.Helper()
 	tb.Setenv(topicwritecontrol.EnvVar, "")
 	for _, key := range ReleaseEndpointEnvVars {
 		if _, err := requiredEnv(key); err != nil {
@@ -207,7 +214,10 @@ func NewTopicPerfDataset(tb testing.TB) *TopicPerfDataset {
 		tb.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	if deadline, ok := tb.(interface{ Deadline() (time.Time, bool) }); ok {
+	if budget > 0 {
+		cancel()
+		ctx, cancel = context.WithTimeout(context.Background(), budget)
+	} else if deadline, ok := tb.(interface{ Deadline() (time.Time, bool) }); ok {
 		if at, yes := deadline.Deadline(); yes {
 			cancel()
 			ctx, cancel = context.WithDeadline(context.Background(), at.Add(-visibilityPerfDeadlineMargin))
@@ -907,6 +917,12 @@ const (
 	TopicLockAnchorChunks           = (TopicLockValues + store.TopicChunkSlots - 1) / store.TopicChunkSlots
 	TopicLockAnchorValues           = (TopicLockValues+store.TopicChunkSlots-2)/(store.TopicChunkSlots-1) + 1
 	TopicLockProjectionBytes uint64 = TopicPerfProjectionBytes + 3*TopicPerfDatasetBytes + 1024*1024*1024
+	// The failed gate consumed over 50 minutes before reaching the four
+	// full-owner replacement rounds and three full-population vector passes.
+	// Allow two hours from fixture creation for that unchanged workload. This
+	// is a provisional safety budget, to reconcile after a complete real run;
+	// the Makefile's outer suite timeout also reserves time for other tests.
+	TopicLockFixtureTimeout = 2 * time.Hour
 )
 
 // TopicLockHandle records the actual owner-local Topic number after seeding.
@@ -958,7 +974,7 @@ func NewTopicLockDataset(tb testing.TB) *TopicLockDataset {
 	if err := CheckTopicLockDisk(tb, os.TempDir()); err != nil {
 		tb.Fatal(err)
 	}
-	d := NewTopicPerfDataset(tb)
+	d := newTopicPerfDataset(tb, TopicLockFixtureTimeout)
 	// In-process seed records are collected by the existing observer. Strip a
 	// shell's file override so it cannot write outside this owned directory;
 	// every child receives the one explicit owned file through Deployment.

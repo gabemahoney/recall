@@ -2,14 +2,98 @@
 
 package testkit
 
-// Pure workload-proof checks: no process or real backend is started.
+// Fixture-budget and workload-proof checks: no recall process or real backend
+// is started. The timeout check evaluates make without running a release recipe.
 import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
 )
+
+// Override only the outer deadline. Fixture construction does not start a
+// process, seed the full population, or dial either required endpoint.
+type topicPerfDeadlineTB struct {
+	*testing.T
+	at time.Time
+	ok bool
+}
+
+func (tb topicPerfDeadlineTB) Deadline() (time.Time, bool) { return tb.at, tb.ok }
+
+func TestTopicLockDataset_OwnBudgetNearSuiteDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		left time.Duration
+		ok   bool
+	}{
+		{"inside suite cleanup margin", time.Minute, true},
+		{"ample suite time", 6 * time.Hour, true},
+		{"no suite deadline", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetClosedSidecarEnv(t)
+			tb := topicPerfDeadlineTB{T: t, at: time.Now().Add(tc.left), ok: tc.ok}
+			started := time.Now()
+			d := NewTopicLockDataset(tb)
+			created := time.Now()
+			deadline, ok := d.Context.Deadline()
+			if !ok || deadline.Before(started.Add(TopicLockFixtureTimeout)) || deadline.After(created.Add(TopicLockFixtureTimeout)) {
+				t.Fatalf("fixture deadline=%v (set=%t), want its own %s from construction [%v, %v]", deadline, ok, TopicLockFixtureTimeout, started, created)
+			}
+			if err := d.Context.Err(); err != nil {
+				t.Fatalf("fixture inherited exhausted suite remainder: %v", err)
+			}
+			d.cancel()
+			if err := d.Context.Err(); err != context.Canceled {
+				t.Fatalf("fixture cancellation=%v", err)
+			}
+		})
+	}
+}
+
+func TestTopicPerfDataset_RetainsSuiteDeadlineMargin(t *testing.T) {
+	SetClosedSidecarEnv(t)
+	at := time.Now().Add(time.Hour)
+	d := NewTopicPerfDataset(topicPerfDeadlineTB{T: t, at: at, ok: true})
+	if deadline, ok := d.Context.Deadline(); !ok || !deadline.Equal(at.Add(-visibilityPerfDeadlineMargin)) {
+		t.Fatalf("SR-16.1 deadline=%v (set=%t), want suite deadline minus %s", deadline, ok, visibilityPerfDeadlineMargin)
+	}
+}
+
+// Evaluate make's effective default, without running a release recipe.
+// b.afv's aborted 88m19s run establishes only a lower bound, so reserve
+// SR-16.2's complete independent budget plus the other workloads and cleanup.
+func TestTopicLockDataset_ReleaseTimeoutReservesSuiteMargins(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "make", "--no-print-directory", "-f", filepath.Join(moduleRoot(t), "Makefile"), "-f", "-", "afv-print-timeout")
+	cmd.Stdin = strings.NewReader(".PHONY: afv-print-timeout\nafv-print-timeout:\n\t@echo $(RELEASE_TEST_TIMEOUT)\n")
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if key != "MAKEFLAGS" && key != "MFLAGS" && key != "GNUMAKEFLAGS" && key != "RELEASE_TEST_TIMEOUT" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("read make release timeout: %v: %s", err, out)
+	}
+	budget, err := time.ParseDuration(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("release timeout %q: %v", out, err)
+	}
+	if budget < 135*time.Minute || budget < 2*TopicLockFixtureTimeout {
+		t.Fatalf("release timeout %s must cover >=135m observed lower bound and %s fixture plus other workloads/cleanup", budget, TopicLockFixtureTimeout)
+	}
+}
 
 func TestTopicPerfMutationProofRejectsSatisfiedRequests(t *testing.T) {
 	plan := PlanTopicPerf(TopicPerfSeed)
