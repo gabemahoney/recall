@@ -11,14 +11,24 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
 
 // Leave room for the vector cap even if every covered row needs its vector
-// record cleared. The row limit also bounds absent-key work and lock hold.
-const topicPassBatchRows = min(TopicValueReadBound, TopicRowBudget-TopicVectorCap, TopicVectorCap)
+// record cleared. Reads have their own small allowance: stale-pass rows that
+// record the current model require no deletion, so they can advance faster
+// without admitting more vec0 work or reading rows left for the next batch.
+const topicPassBatchRows = min(TopicValueReadBound, TopicRowBudget-TopicVectorCap, TopicVectorCap, 64)
+
+// Stop scheduling more pass work halfway through the hold allowance, leaving
+// the rest for the record/progress updates and commit. Like the transaction's
+// LockHold measurement, this uses monotonic elapsed time, not the spacing
+// clock. A single database operation cannot be preempted by this allowance.
+const topicPassWorkHoldLimit = TopicHoldLimit / 2
 
 const (
 	selectTopicPassValuesSQL = `SELECT value_number, vector_model FROM topic_values
@@ -34,6 +44,18 @@ const (
 	writeTopicStaleProgressSQL    = `UPDATE topic_embedding_state SET stale_pass_progress = ? WHERE id = 1`
 	topicVectorExistsSQL          = `SELECT EXISTS (SELECT 1 FROM topic_vectors WHERE vector_key = ?)`
 )
+
+// Enumerate only existing requested keys in their indexed binary order. The
+// unary + keeps the IN membership test from replacing the ID range seek with
+// one index probe per requested (possibly absent) model. The pinned vec0
+// mapping contains exactly the keys in the vector table; it is read only.
+// LIMIT bounds retained keys, including one key proving a row is unfinished.
+func topicPassExistingKeysSQL() string {
+	_, _, rowids, _ := topicVectorShadowTables()
+	return `SELECT id FROM ` + rowids + `
+		WHERE id >= ? AND id <= ? AND +id IN (SELECT value FROM json_each(?))
+		ORDER BY id LIMIT ?`
+}
 
 var errTopicPassInactive = errors.New("topic vector pass inactive")
 
@@ -106,7 +128,7 @@ func (s *Store) runTopicPassBatch(ctx context.Context, kind TopicTxKind) (TopicP
 			}
 			progress, models = state.StalePassProgress, []string{state.CurrentModel}
 		}
-		values, err := readTopicPassValues(ctx, t, progress)
+		values, err := readTopicPassValues(ctx, t, progress, state.CurrentModel, kind, len(models))
 		if err != nil {
 			return err
 		}
@@ -135,14 +157,10 @@ func (s *Store) runTopicPassBatch(ctx context.Context, kind TopicTxKind) (TopicP
 			if kind == TopicTxVectorPass || v.model != state.CurrentModel {
 				keys = topicPurgeVectorKeys([]int64{v.number}, topicModels{Listed: models})
 			}
-			// Usually all keys fit without a read. Near the cap, point probes
-			// admit a prefix by existing vectors, so even one oversized row
-			// makes progress without exceeding the cap.
-			admitted, err := topicPassVectorPrefix(ctx, t, keys)
-			if err != nil {
-				return err
-			}
-			n, err := t.deleteTopicVectorsPrepared(ctx, stmt, keys[:admitted])
+			// Small key lists need no admission read. Large, possibly sparse
+			// lists use an indexed range of existing keys rather than a SQL
+			// call for every absent model.
+			admitted, n, err := deleteTopicPassVectors(ctx, t, stmt, keys)
 			if err != nil {
 				return err
 			}
@@ -158,6 +176,9 @@ func (s *Store) runTopicPassBatch(ctx context.Context, kind TopicTxKind) (TopicP
 			}
 			out.RowsCovered++
 			last = v.number
+			if time.Since(t.lockedAt) >= topicPassWorkHoldLimit {
+				break
+			}
 		}
 		if len(cleared) != 0 {
 			arg, err := topicNumbersJSON(cleared)
@@ -189,7 +210,7 @@ func (s *Store) runTopicPassBatch(ctx context.Context, kind TopicTxKind) (TopicP
 
 // readTopicPassValues bounds the actual primary-key walk before any deletes.
 // Retaining this small slice closes the read cursor before mutating vec0.
-func readTopicPassValues(ctx context.Context, t *topicTx, progress *int64) ([]topicPassValue, error) {
+func readTopicPassValues(ctx context.Context, t *topicTx, progress *int64, current string, kind TopicTxKind, models int) ([]topicPassValue, error) {
 	var after int64
 	if progress != nil {
 		after = *progress
@@ -200,6 +221,7 @@ func readTopicPassValues(ctx context.Context, t *topicTx, progress *int64) ([]to
 	}
 	defer func() { _ = rows.Close() }()
 	var out []topicPassValue
+	var possibleDeletes int
 	for rows.Next() {
 		if err := t.reads.charge(); err != nil {
 			return nil, err
@@ -211,6 +233,14 @@ func readTopicPassValues(ctx context.Context, t *topicTx, progress *int64) ([]to
 		}
 		v.model = model.String
 		out = append(out, v)
+		if kind == TopicTxVectorPass || v.model != current {
+			possibleDeletes += models
+		}
+		// Do not prefetch rows that a full deletion allowance would leave
+		// unfinished. One oversized value still enters the partial-row path.
+		if possibleDeletes >= topicVectorDeleteBatchLimit {
+			break
+		}
 	}
 	return out, rows.Err()
 }
@@ -225,29 +255,77 @@ func writeTopicPassProgress(ctx context.Context, t *topicTx, kind TopicTxKind, l
 	return err
 }
 
-// topicPassVectorPrefix returns the longest key prefix within the remaining
-// actual-vector cap. Probes and deletes share the write lock. Deleted keys
-// are absent on continuation, so no per-model cursor or model-list bound is
-// needed to resume an unfinished row without leaks or double counting.
-func topicPassVectorPrefix(ctx context.Context, t *topicTx, keys []string) (int, error) {
-	remaining := int64(TopicVectorCap) - t.stats.VectorsRemoved
-	if int64(len(keys)) <= remaining {
-		return len(keys), nil
+// deleteTopicPassVectors sorts the derived keys and deletes a prefix within
+// both operating allowances. Large lists are filtered to existing keys by one
+// indexed read, so an unbounded absent prefix schedules no per-key SQL calls.
+// Attempt at least one existing deletion or complete the prefix: stopping
+// after only absent keys could repeatedly revisit them without progress.
+// The caller uses the same sorted slice to clear only records in the returned
+// prefix and keeps an unfinished row ahead of all later rows.
+func deleteTopicPassVectors(ctx context.Context, t *topicTx, stmt *sql.Stmt, keys []string) (int, int64, error) {
+	slices.Sort(keys)
+	remaining := int64(min(topicVectorDeleteBatchLimit, TopicVectorCap)) - t.stats.VectorsRemoved
+	deletes := keys
+	if int64(len(keys)) > remaining {
+		var err error
+		deletes, err = readTopicPassExistingKeys(ctx, t, keys, remaining+1)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
-	var existing int64
-	for i, key := range keys {
+	var removed int64
+	for i, key := range deletes {
+		if int64(i) >= remaining || removed > 0 && time.Since(t.lockedAt) >= topicPassWorkHoldLimit {
+			// Keys preceding this existing key are either already deleted or
+			// absent. They can be included in the completed prefix for free.
+			at, _ := slices.BinarySearch(keys, key)
+			return at, removed, nil
+		}
+		n, err := t.deleteTopicVectorsPrepared(ctx, stmt, deletes[i:i+1])
+		if err != nil {
+			return 0, 0, err
+		}
+		removed += n
+	}
+	return len(keys), removed, nil
+}
+
+// readTopicPassExistingKeys closes its bounded cursor before vec0 mutation.
+// Absent requested keys require no returned row and no subsequent point delete.
+// Model-list parsing and a single SQL operation cannot be preempted by the
+// elapsed-work guard, but neither causes an unbounded sequence of SQL calls.
+func readTopicPassExistingKeys(ctx context.Context, t *topicTx, keys []string, limit int64) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if len(keys) == 1 {
 		var found bool
-		if err := t.QueryRowContext(ctx, topicVectorExistsSQL, key).Scan(&found); err != nil {
-			return 0, err
+		if err := t.QueryRowContext(ctx, topicVectorExistsSQL, keys[0]).Scan(&found); err != nil {
+			return nil, err
 		}
 		if found {
-			existing++
-			if existing > remaining {
-				return i, nil
-			}
+			return keys, nil
 		}
+		return nil, nil
 	}
-	return len(keys), nil
+	arg, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := t.QueryContext(ctx, topicPassExistingKeysSQL(), keys[0], keys[len(keys)-1], string(arg), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var existing []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		existing = append(existing, key)
+	}
+	return existing, rows.Err()
 }
 
 // TestOnlyTopicVectorCountFromDir is test support for testkit and store tests

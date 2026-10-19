@@ -41,6 +41,25 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
+// TopicWindowPurgedValues counts physical value deletes from complete committed
+// transactions inside a measurement window. Inline visible commits and merge
+// completion use the same purge primitive as background cleanup; transaction
+// kind does not determine whether a physical deletion happened.
+func TopicWindowPurgedValues(recs []store.TopicTxStats, began, ended time.Time) int64 {
+	var total int64
+	for _, rec := range recs {
+		if !rec.Committed || rec.Began.Before(began) || rec.Ended.After(ended) {
+			continue
+		}
+		for _, st := range rec.Statements {
+			if st.Table == store.TopicTableValues && st.Kind == store.TopicStmtDelete {
+				total += st.Rows
+			}
+		}
+	}
+	return total
+}
+
 // The rules a TopicTxViolation names.
 const (
 	TopicRuleRowBudget       = "row budget"

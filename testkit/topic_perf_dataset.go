@@ -960,7 +960,7 @@ func CheckTopicLockDisk(tb testing.TB, parent string) error {
 		return fmt.Errorf("Topic write-lock disk shortfall: %s", line)
 	}
 	if u.Total > 0 && u.Total >= u.Free && 100*float64(u.Total-u.Free+TopicLockProjectionBytes)/float64(u.Total) > drainrun.WatchdogPercent {
-		return fmt.Errorf("Topic write-lock projection exceeds disk watchdog: %s", line)
+		return fmt.Errorf("Topic write-lock projected use %.2f%% exceeds disk watchdog %.2f%% (total=%s): %s", 100*float64(u.Total-u.Free+TopicLockProjectionBytes)/float64(u.Total), drainrun.WatchdogPercent, gib(u.Total), line)
 	}
 	tb.Logf("Topic write-lock disk: %s", line)
 	return nil
@@ -1467,7 +1467,10 @@ func (d *TopicLockDataset) SeedPass(tb testing.TB, h *ReleaseHarness, phaseEnd, 
 	if err != nil || !bytes.Equal(before, after) {
 		tb.Fatalf("Topic lock pass changed model configuration: %v", err)
 	}
-	d.PassStartVectors = TopicVectorCount(tb, d.StateDir, "")
+	d.PassStartVectors = 0
+	for _, partition := range TopicVectorPartitions(tb, d.StateDir, "") {
+		d.PassStartVectors += partition.ValidVectors
+	}
 	if d.PassStartVectors < 2*TopicPerfTotalValues {
 		tb.Fatalf("Topic lock pass vectors=%d below full current+extra workload", d.PassStartVectors)
 	}
