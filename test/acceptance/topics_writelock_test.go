@@ -32,7 +32,7 @@ type topicLockWindow struct {
 	queryError                                    error
 	workerReplacements, passDeletes, staleDeletes int64
 	workerInserts, purgeValues                    int64
-	staleRows                                     int64
+	stalePopulationRows                           int64
 	noWorker                                      bool
 	mergeMove, mergeCompletion                    bool
 	compaction, chunks, sweep                     bool
@@ -666,7 +666,7 @@ func (r *topicLockRun) background(t *testing.T) {
 		testkit.ReleaseTopicCleanupHold(t, r.d.CleanupGate)
 		r.wait(t, "stale row cleanup and final chunk bounds", false)
 		w.staleDeletes = testkit.TopicPerfTotalValues
-		w.staleRows = testkit.TopicPerfTotalValues + testkit.TopicPerfTotalValues
+		w.stalePopulationRows = testkit.TopicPerfTotalValues + testkit.TopicPerfTotalValues
 		w.noWorker = true
 	})
 }
@@ -850,7 +850,8 @@ func (r *topicLockRun) checkWindows(t *testing.T, recs []store.TopicTxStats) {
 	churnCompactions, churnChunks := 0, 0
 	for _, w := range r.windows {
 		kinds := map[store.TopicTxKind]int{}
-		var replacements, passDeletes, staleDeletes, inserts, purged, staleRows int64
+		var replacements, passDeletes, staleDeletes, inserts, staleRowsRead int64
+		purged := testkit.TopicWindowPurgedValues(recs, w.began, w.ended)
 		mergeMove := false
 		for _, rec := range recs {
 			if rec.Began.Before(w.began) || rec.Ended.After(w.ended) || !rec.Committed || !topicLockChanged(rec) {
@@ -865,23 +866,16 @@ func (r *topicLockRun) checkWindows(t *testing.T, recs []store.TopicTxStats) {
 					}
 				}
 			}
-			if rec.Kind == store.TopicTxCleanup {
-				for _, st := range rec.Statements {
-					if st.Table == store.TopicTableValues && st.Kind == store.TopicStmtDelete {
-						purged += st.Rows
-					}
-				}
-			}
 			if rec.Kind == store.TopicTxVectorPass {
 				passDeletes += rec.VectorsRemoved
 			}
 			if rec.Kind == store.TopicTxStalePass {
 				staleDeletes += rec.VectorsRemoved
-				staleRows += rec.ValueRowsRead
+				staleRowsRead += rec.ValueRowsRead
 			}
 			mergeMove = mergeMove || (rec.MergeWork && rec.Rows(store.TopicTableValues) > 0)
 		}
-		t.Logf("write-lock phase=%s kinds=%v worker-replaced=%d worker-inserted=%d purged=%d old-model-deleted=%d stale-deleted=%d stale-rows-covered=%d message-error=%v", w.name, kinds, replacements, inserts, purged, passDeletes, staleDeletes, staleRows, w.queryError)
+		t.Logf("write-lock phase=%s kinds=%v worker-replaced=%d worker-inserted=%d purged=%d old-model-deleted=%d stale-deleted=%d stale-population-rows=%d stale-raw-rows-read=%d message-error=%v", w.name, kinds, replacements, inserts, purged, passDeletes, staleDeletes, w.stalePopulationRows, staleRowsRead, w.queryError)
 		if w.reembedChurn {
 			churnCompactions += kinds[store.TopicTxCompaction]
 			churnChunks += kinds[store.TopicTxChunkDeletion]
@@ -904,8 +898,12 @@ func (r *topicLockRun) checkWindows(t *testing.T, recs []store.TopicTxStats) {
 		if w.staleDeletes > 0 && staleDeletes != w.staleDeletes {
 			t.Errorf("phase=%s stale deleted=%d want=%d", w.name, staleDeletes, w.staleDeletes)
 		}
-		if w.staleRows > 0 && staleRows != w.staleRows {
-			t.Errorf("phase=%s stale rows covered=%d want=%d", w.name, staleRows, w.staleRows)
+		// The pass may stop after prefetching its bounded value batch and
+		// re-read the uncompleted suffix on continuation. Raw work must cover
+		// the full held population; exact removals and pass completion above
+		// establish its outcome. Each transaction retains its strict read bound.
+		if w.stalePopulationRows > 0 && staleRowsRead < w.stalePopulationRows {
+			t.Errorf("phase=%s stale raw rows read=%d below held population=%d", w.name, staleRowsRead, w.stalePopulationRows)
 		}
 		if w.noWorker && kinds[store.TopicTxWorker] != 0 {
 			t.Errorf("phase=%s unexpectedly embedded values", w.name)

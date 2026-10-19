@@ -64,6 +64,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // topicPurgeCount is the rows a set of values may have.
@@ -231,9 +232,9 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 //     deleted Topic, staged by an abandoned stage, or finally collapsed by
 //     a merge. Merged-source candidates pass the shared purge rule, so live
 //     merged-in rows and all in-flight stage references/marks are retained.
-//     A batch takes as many
-//     values as fit the row budget and the vector cap together
-//     (topicPurgeBatchValues), counting every vector a value may have;
+//     A batch bounds values by the row budget and the smaller operational
+//     vector limit (topicPurgeBatchValues), counting every vector a value
+//     may have;
 //   - TopicCleanupRemoveMarks clears the marks of abandoned remove stages
 //     (removed = 0, removed_by NULL): the values stay live, as they have been
 //     since the stage was abandoned;
@@ -513,14 +514,20 @@ const topicCleanupRecordBatch = TopicRowBudget
 // stage rows, which are not Topic records.)
 const topicCleanupTopicBatch = 2
 
-// topicPurgeBatchValues is the most values one purge batch takes under
-// models: the row budget and the vector cap both hold counting every vector a
-// value may have (one value row, one index row and one vector per model).
+// Stop admitting purge candidates early enough to leave most of the hold for
+// the atomic set deletions, vector point deletes and commit. The discovered
+// seed comes first, so admitting at least one safe value preserves progress.
+const topicPurgeReadHoldLimit = TopicHoldLimit / 4
+
+// topicPurgeBatchValues bounds one purge or physical merge batch under models.
+// Count every possible vector, even absent keys, against the smaller operating
+// limit as well as the hard row/vector caps. Always admit one value so a large
+// model list cannot prevent progress; the transaction still enforces hard caps.
 func topicPurgeBatchValues(models topicModels) int64 {
 	m := models.count()
 	n := int64(TopicRowBudget) / (2 + m)
 	if m > 0 {
-		n = min(n, int64(TopicVectorCap)/m)
+		n = min(n, int64(min(topicVectorDeleteBatchLimit, TopicVectorCap))/m)
 	}
 	return max(n, 1)
 }
@@ -712,6 +719,9 @@ func (s *Store) purgeTopicValuesBatch(ctx context.Context, ownerID, seed int64) 
 					if int64(len(numbers)) == limit {
 						break
 					}
+				}
+				if len(numbers) != 0 && time.Since(t.lockedAt) >= topicPurgeReadHoldLimit {
+					break
 				}
 			}
 			if err := rows.Err(); err != nil {

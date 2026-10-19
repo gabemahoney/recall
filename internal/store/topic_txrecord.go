@@ -77,6 +77,13 @@ const (
 	TopicHoldLimit = 250 * time.Millisecond
 )
 
+// topicVectorDeleteBatchLimit leaves write-lock headroom below the hard
+// vector cap for purge, physical merge and vector-pass batches. vec0 reads
+// each vector before deleting it; batches near the hard cap exceeded the
+// hold limit on a full Topic population. This operating allowance is
+// independent of the visible-commit inline limit.
+const topicVectorDeleteBatchLimit = 32
+
 // The vector-space figures (SR-8.4) a compaction check needs. A chunk is
 // TopicChunkSlots vector slots of one partition. A partition is over the
 // compaction threshold when its slots exceed TopicCompactionFactor times

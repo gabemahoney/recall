@@ -1488,14 +1488,24 @@ commit. `Start` launches one loop; `Stop` cancels its waits and store work
 and joins it within the caller's stop context. Runtime close stops optional
 Topic embedding, passes, then clean-up, before closing the store.
 
-Each batch reads the embedding state and at most 250 value rows,
+Each batch reads the embedding state and at most 64 value rows,
 live or not and across owners, in value-number order through the primary-key
 range after its progress. Every selected row counts against the ordinary
 1,000-value read bound (§14); the background read-only checks exception does
-not apply. The retained row slice closes the cursor before vector mutation.
+not apply. Prefetch stops earlier once possible deletions reach the shared
+32-vector operating allowance (`topicVectorDeleteBatchLimit`), admitting one
+oversized row for partial processing. Stale-pass rows recording the current
+model need no deletion and can use the full read allowance. The retained row
+slice closes the cursor before vector mutation. A monotonic elapsed-work guard
+at 125 ms (`topicPassWorkHoldLimit`) stops further work after progress,
+reserving headroom for record/progress updates and commit. Prefetched rows
+left unfinished or unprocessed are read again in a later batch; raw read
+counts therefore need not equal distinct rows covered.
 Each active batch uses its own transaction kind (`vector_deletion_pass_batch`
 or `stale_pass_batch`), the row budget (§13), point deletes of derived keys
-and the 150 ms spacing (§15).
+and the 150 ms spacing (§15). Operating allowances are backstops: they cannot
+preempt model-list parsing or a single database operation, and do not establish
+compliance with the hard 250 ms hold limit under release load.
 
 **The deletion pass.** A deletion batch acts only in `steady` with a nonempty
 model list, after the Topic phase's steady commit. It rejects a listed current
@@ -1512,13 +1522,21 @@ first-outcome phase number; a failed value retains its first outcome.
 list has no size bound. Across 252 models, one value can retain 251 obsolete
 vectors alongside its current vector. Whole-row admission cannot
 make progress on that value within the unchanged 250-vector cap. The deletion
-pass therefore admits the longest derived-key prefix within the remaining
-cap of actual existing vectors, using primary-key existence probes when
-needed. Absent keys cost zero. This narrow exception permits one value's
+pass therefore sorts derived keys in binary order and admits a prefix within
+the remaining 32-vector operating allowance and elapsed-work guard. Large key
+lists use one indexed range read of existing requested keys from vec0's pinned
+row-id mapping, retaining at most the remaining allowance plus one existing
+key to prove the row is unfinished. Membership filtering preserves unlisted
+vectors within that range, including the current model. Absent keys require
+no per-model probe sequence and count zero actual deletions. Small lists go
+directly to bounded point deletes. The guard permits at least one actual
+deletion, or completion of an entirely absent prefix, so it cannot strand a
+row on absent keys. This narrow exception permits one value's
 obsolete vectors to span batches; it preserves every read, row, vector,
 inline and spacing limit, and the one-set-statement, one-JSON-array and
-point-delete rules. In particular, the 251 obsolete vectors take two data
-batches, removing 250 then 1; final state completion is a separate empty batch.
+point-delete rules. The 251 obsolete vectors require multiple data batches,
+each removing at most 32; the elapsed-work guard can make a batch smaller.
+Final state completion is a separate empty batch.
 
 A partial batch atomically clears an obsolete vector's record in the batch
 that deletes its key, including when the row remains unfinished. If the
@@ -1837,11 +1855,9 @@ not leave the store.
 Every KNN statement reads every chunk of its partition, so depth paging repeats
 that scan. [Vector-space clean-up](#vector-space) bounds the retained chunks;
 its outstanding-work verdict is separate from the awaiting-purge count and
-never selects the KNN form. Design measurements on recall's linked runtime
-give about 44 ms p95
-for partition-only k = 100, about 212 ms for a 25,000-key IN-set, and about
-327 ms at k = 4,096, within the 1 s target. These are design measurements,
-not a latency guarantee for an arbitrary number of deep-read statements.
+never selects the KNN form. The 1 s search target (§26) does not guarantee
+latency for an arbitrary number of deep-read statements. Measured results
+belong only in the ticket.
 
 ## 11. Liveness
 
@@ -1977,9 +1993,11 @@ is 500; a read-bound fallback can still require staging (§9).
 **Vectors.** Vector rows are deleted only by primary key, so a transaction
 removes at most 250 vectors that exist, and a visible commit at most 64 (the
 inline vector limit, §19) because it does the rest of its write in the same
-transaction. Compaction has an independent ceiling of 64 moved vectors per
-batch. A chunk deletion's two shadow rows count as vector-table rows toward
-the row budget. A single add never writes a vector.
+transaction. Purge and physical merge batches use a smaller
+[operating allowance](#batches) to leave write-lock headroom. Compaction has
+an independent ceiling of 64 moved vectors per batch. A chunk deletion's two
+shadow rows count as vector-table rows toward the row budget. A single add
+never writes a vector.
 
 **The wrapper.** Topic writes use the transaction wrapper, except the flip's
 singleton write described below. Each wrapped statement declares its table
@@ -2260,11 +2278,14 @@ in the [Topics test conventions](../guides/test-writing-guide.md#topics).
 `internal/store/topic_passes_test.go` covers both store passes, phase guards,
 end writes, bounded records, rollback, current-vector protection and read-only
 support readers. Its partial-row regressions use real model transitions,
-exact 250-plus-1 deletion counts and a real store close/reopen between batches.
+exact actual deletion totals across variable bounded batches and a real store
+close/reopen between batches.
 Early and late obsolete records, failed and nonfailed outcomes, later-row
 ordering, current-vector bytes, live reads and zero missing records are
-checked at every boundary. Production plan assertions pin the value-number
-range, point probes and set clear. These tests cover store primitives;
+checked at every boundary. Sparse and absent model lists exercise indexed
+membership filtering and progress after the elapsed-work guard. Production
+plan assertions pin the value-number range, existing-key range and set clear.
+These tests cover store primitives;
 worker scheduling is separate.
 
 `internal/worker/topic_passes_test.go` covers the running loops, hold and
@@ -2420,9 +2441,10 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   The shared release fixtures, helper catalogue and measured
   window rules are in the [test writing guide](../guides/test-writing-guide.md#topics).
   These assertions retain the declared 60/120-second freshness targets;
-  compilation and vetting provide no real-backend measurement. Freshness,
-  ranking, write-lock holds and release wall time remain unmeasured until an
-  authorized release run, with results recorded only in its ticket.
+  compilation and vetting provide no real-backend measurement. Successful
+  validation of the current implementation's freshness, ranking, write-lock
+  holds and release wall time under the complete real-model release workload
+  remains pending. Measurements and run history belong only in the tickets.
 - The shared identity, admin, parity, liveness, isolation, query-log and
   never-exposed tables cover semantic and hybrid, counts and scores included.
   Query text remains allowed only in the query log's designated field;
@@ -3009,10 +3031,9 @@ existing bounded recovering probe. This status read uses no background
 read-bound exception.
 
 The read's cost grows with the number of value rows awaiting clean-up (rows of
-deleted Topics and removed values not yet purged), measured at about 1.5 ms per
-1,000 such rows, so serve's clean-up keeps it small. A CLI-only deployment that
-deletes very large Topics without ever running serve can push it toward the
-probe deadline, which then omits the block.
+deleted Topics and removed values not yet purged), so serve's clean-up limits
+that cost. A CLI-only deployment that deletes very large Topics without ever
+running serve can push it toward the probe deadline, which then omits the block.
 
 - **States.** The [embedding state rules](#background-embedding-store-apis)
   make pending, failed and awaiting re-embedding mutually exclusive. These do
@@ -3331,10 +3352,23 @@ qualified statement exception in [§19](#the-purge-primitive).
 
 - **Within the limits.** A batch changes at most 1,000 budgeted rows (§13) and
   deletes at most 250 existing vectors (`TopicVectorCap`), by point deletes
-  (§19). A purge batch counts every vector a value may have, whether or not it
-  exists, and takes as many values as fit both limits (at least one). Both are
-  ceilings: a batch may take fewer. A stage-deleting batch deletes at most 1,000
-  records; a Topic-deleting batch deletes at most two Topic records.
+  (§19). Purge and physical merge batches size their value population against
+  the shared operating allowance of 32 possible vectors
+  (`topicVectorDeleteBatchLimit`). Each value charges one possible vector per
+  current or listed model, even when that vector is absent, plus its value and
+  index rows. Batch sizing targets the operating allowance and row budget,
+  admitting at least one value for progress; the transaction enforces the hard
+  row and vector caps. The smaller operating allowance leaves headroom for
+  vec0's read before each vector deletion and is independent of the
+  visible-commit inline limit (§19). Purge also stops admitting candidates once
+  62.5 ms of monotonic lock-hold time has elapsed
+  (`topicPurgeReadHoldLimit`), after admitting at least one safe value. This
+  reserves time for atomic set deletions, vector point deletes and commit;
+  protected candidates still charge the read bound. Read bounds and
+  eligibility can reduce a batch further. These operating guards cannot
+  preempt a single database operation or guarantee the hard 250 ms hold limit.
+  A stage-deleting batch deletes at most 1,000 records; a Topic-deleting batch
+  deletes at most two Topic records.
 - **Spaced.** Each batch is a batch transaction (§15): one at a time across
   owners, at least 150 ms after the previous one ended, in any process.
 - **Idempotent.** Run twice, or stopped by a crash at any point, a batch leaves
@@ -4195,8 +4229,9 @@ SR-16.2's release-tagged `TestTopicsWriteLock_SR162` in
 Seeding/restoration are stopped setup: their deterministic records remain
 checked, while hold and cross-process recorded-end spacing assertions cover
 the measured non-seed windows. Untagged tests record holds without asserting
-this release ceiling. The prepared checks establish no measured performance
-result until the authorized release run is performed.
+this release ceiling. Successful validation of the current implementation
+under the complete real-model release workload remains pending; measurements
+and run history belong only in the tickets.
 
 The foreground classes cover full-Topic delete and asymmetric merges in both
 directions, small alias writes on a full Topic, the maximum-key Topic, bulk
