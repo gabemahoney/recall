@@ -36,14 +36,14 @@ package store
 // matches its value-index row or its Topic's key-document row. Any-word form
 // (the OR form Epic 15a's hybrid leg calls): when any remaining word matches
 // either row. A word that tokenizes to several tokens is one phrase and
-// matches inside a single row, never across the two, because each (word,
-// row) pair is its own MATCH. The statement is topicLexicalSQL: the hits CTE
-// pairs each word index with the value rows that match it (value index) or
-// that belong to a Topic whose key document matches it, including values
-// still stored under its merged sources. Shared placement joins those values
-// to the survivor's keys and reports their visible positions. The candidates
-// are the values with enough distinct words
-// (every remaining word, or one).
+// matches inside a single row, never across the two. Across Topics, the hits
+// CTE pairs each word index with the values whose own row or Topic key row
+// matches it, and counts distinct words per value. Within one Topic, every
+// value shares the same key document: key_words finds the words it satisfies,
+// then one value MATCH combines the remaining phrases with AND or OR. If the
+// key document alone satisfies the query, every scoped value is a candidate.
+// Both forms include values still stored under merged sources; shared
+// placement joins them to the survivor's keys and reports visible positions.
 //
 // # Score
 //
@@ -82,14 +82,15 @@ package store
 // # Reads
 //
 // The read runs in one read-only transaction (the read_snapshot.go idiom),
-// resolving the single-Topic scope and ranking in one snapshot. The statement
-// is driven from the owner's key set and reads the owner's live values
-// linearly, so it is bounded by the per-bot value cap, not by the matches
-// alone and not by the 1,000-row read bound of Topic transactions (topics.md,
-// "The read bounds and the hash index"): measured, about 100 ms at 25,000
-// values on this build. Scoring is once per statement (the two materialized
-// CTEs below), never per candidate. A word in a Topic's keys makes each of
-// that Topic's live values a match, and the statement ranks them all and
+// resolving the single-Topic scope and ranking in one snapshot. Across Topics,
+// matching covers the owner's indexes. Within one Topic, matching seeks the
+// rowid range of its indexed stored sources, including pending merges, and
+// tests exact membership before adding a match.
+// Search is bounded by the owner's value cap, not the 1,000-row read bound of
+// Topic transactions (topics.md, "The read bounds and the hash index").
+// Scoring is once per statement (the two materialized CTEs below), never per
+// candidate. A word in a Topic's keys makes each of that Topic's live
+// values a match, and the statement ranks them all and
 // returns only the top Depth.
 // While a physical merge is outstanding, the shared placement rule supplies
 // each value's Topic and position. Both key matching and scoring use the
@@ -150,13 +151,18 @@ const topicLexicalSQLTemplate = `
 		SELECT rowid, -bm25({V}) FROM {V} WHERE {V} MATCH ?4
 	), kscore(rid, s) AS MATERIALIZED (
 		SELECT rowid, -bm25({K}) FROM {K} WHERE {K} MATCH ?4
-	), ranked AS (
+	), ` + topicLexicalRankedSQLTemplate
+
+// Both scopes use the same liveness, placement, score arithmetic and cursor
+// order. The scoped form fixes the join order so ranking seeks each candidate
+// by primary key instead of walking all of the owner's Topics and values.
+const topicLexicalRankedSQLTemplate = `ranked AS (
 		SELECT v.bytes AS bytes, target.topic_number AS topic_number, k.written AS display_key,
 		       k.folded AS folded, ` + topicValuePositionSQL + ` AS position,
 		       COALESCE((SELECT s FROM vscore WHERE rid = v.value_number), 0.0)
 		     + COALESCE((SELECT s FROM kscore WHERE rid = target.topic_id), 0.0) AS score
 		FROM cand c
-		JOIN topic_values v ON v.value_number = c.vn
+		{CANDIDATE_JOIN} topic_values v ON v.value_number = c.vn
 		JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
 		JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
 		JOIN topic_keys k ON k.topic_id = target.topic_id AND k.owner_id = target.owner_id AND k.place = 0
@@ -167,9 +173,61 @@ const topicLexicalSQLTemplate = `
 	WHERE ?8 = 0 OR score < ?9 OR (score = ?9 AND (folded > ?10 OR (folded = ?10 AND position > ?11)))
 	ORDER BY score DESC, folded, position LIMIT ?12`
 
-// topicLexicalSQL is topicLexicalSQLTemplate for the indexes named by names.
+// The single-Topic form enumerates only its indexed stored sources. Each
+// MATCH seeks their rowid range and tests exact membership for interleaved
+// values and merged sources. Matching uses one cursor for the phrases the
+// shared key document does not satisfy; scoring uses one cursor for the
+// original OR expression. Do not replace the scoring range with
+// rowid IN or a per-value join: both re-filter FTS5 per value, discarding
+// bm25's auxiliary data and repeatedly scanning the owner's phrase posting
+// lists. The range narrows the cursor, not the owner's BM25 statistics.
+const topicLexicalValueScopeSQL = `
+		AND {V}.rowid >= (SELECT min(vn) FROM scoped_values)
+		AND {V}.rowid <= (SELECT max(vn) FROM scoped_values)
+		AND EXISTS (SELECT 1 FROM scoped_values WHERE vn = {V}.rowid)`
+
+// Key matches are common to every candidate in this scope, including pending
+// merged sources. Removing satisfied words before matching values avoids the
+// per-word hit expansion and grouping cost even when one Topic holds the
+// owner's entire value population. The two candidate branches are disjoint.
+// Materializing them keeps the shared ranking and scoring outside the UNION.
+// MATCH still receives a valid empty phrase when all words matched the key;
+// SQLite may evaluate its expression before the key-count guard.
+const topicLexicalScopedSQLTemplate = `
+	WITH scoped_values(vn) AS MATERIALIZED (
+		SELECT v.value_number FROM topic_values v
+		WHERE v.topic_id = ?6 AND v.owner_id = ?1
+		UNION ALL
+		SELECT v.value_number FROM topics tp
+		CROSS JOIN topic_values v ON v.topic_id = tp.topic_id AND v.owner_id = ?1
+		WHERE tp.merged_into = ?6 AND tp.owner_id = ?1
+	), key_words(i) AS MATERIALIZED (
+		SELECT w.key FROM json_each(?2) AS w CROSS JOIN {K}
+		WHERE {K} MATCH w.value AND {K}.rowid = ?6
+	), value_query(text) AS (
+		SELECT group_concat(w.value, CASE WHEN ?3 = 1 THEN ' OR ' ELSE ' AND ' END)
+		FROM json_each(?2) AS w WHERE w.key NOT IN (SELECT i FROM key_words)
+	), cand(vn) AS MATERIALIZED (
+		SELECT {V}.rowid FROM {V}
+		WHERE (SELECT count(*) FROM key_words) < ?3
+		AND {V} MATCH COALESCE((SELECT text FROM value_query), '""')` + topicLexicalValueScopeSQL + `
+		UNION ALL
+		SELECT vn FROM scoped_values WHERE (SELECT count(*) FROM key_words) >= ?3
+	), vscore(rid, s) AS MATERIALIZED (
+		SELECT rowid, -bm25({V}) FROM {V} WHERE {V} MATCH ?4` + topicLexicalValueScopeSQL + `
+	), kscore(rid, s) AS MATERIALIZED (
+		SELECT rowid, -bm25({K}) FROM {K} WHERE {K} MATCH ?4 AND rowid = ?6
+	), ` + topicLexicalRankedSQLTemplate
+
+// topicLexicalSQL is the across-Topic statement for the indexes named by names.
 func topicLexicalSQL(names topicIndexNames) string {
-	return strings.NewReplacer("{V}", names.Value, "{K}", names.Key).Replace(topicLexicalSQLTemplate)
+	return strings.NewReplacer("{V}", names.Value, "{K}", names.Key,
+		"{CANDIDATE_JOIN}", "JOIN").Replace(topicLexicalSQLTemplate)
+}
+
+func topicLexicalScopedSQL(names topicIndexNames) string {
+	return strings.NewReplacer("{V}", names.Value, "{K}", names.Key,
+		"{CANDIDATE_JOIN}", "CROSS JOIN").Replace(topicLexicalScopedSQLTemplate)
 }
 
 // TopicLexicalPosition is a place in SR-6.5's order: a result's score, folded
@@ -284,7 +342,12 @@ func readTopicLexicalOn(ctx context.Context, tx rowQueryer, q TopicLexicalQuery,
 	if q.Resume {
 		resume = 1
 	}
-	rows, err := tx.QueryContext(ctx, topicLexicalSQL(topicIndexTables(rec.OwnerID)),
+	names := topicIndexTables(rec.OwnerID)
+	stmt := topicLexicalSQL(names)
+	if !q.AllTopics {
+		stmt = topicLexicalScopedSQL(names)
+	}
+	rows, err := tx.QueryContext(ctx, stmt,
 		rec.OwnerID, string(phrases), minWords, strings.Join(quoted, " OR "), all, topicID,
 		q.Depth, resume, q.After.Score, q.After.FoldedKey, q.After.Position, q.Take)
 	if err != nil {

@@ -1647,6 +1647,32 @@ repeat them.
   Compilation and vetting do not establish real-backend freshness or ranking.
   Put measured results and release wall time in the ticket only, never in
   tracked files; an unperformed measurement stays explicitly unperformed.
+- **Scoped lexical plans and local timings have store-only checks.**
+  `TestTopicPlan_LexicalScopedRead` captures the statement dispatched by the
+  production read for both all-word and any-word matching. It pins bounded
+  value FTS cursors, point key cursors, exact scope membership, single scoring
+  passes and indexed Topic/source and candidate reads.
+  `TestTopicLexicalScopedMatchesAcrossTopics` compares scoped results, exact
+  score bits and cursor pages against filtered across-Topic results, with
+  interleaved outsiders, pending merges and unpublished values.
+
+  `TestTopicLexicalLocalPerf` is opt-in and uses a test-owned temporary store
+  without workers, vectors or sidecars. Run serially on an idle host, with
+  identical commands on compared revisions:
+
+  ```sh
+  RECALL_TOPIC_LEXICAL_PERF=release-shape go test ./internal/store -run '^TestTopicLexicalLocalPerf$' -count=1 -v -timeout=15m
+  RECALL_TOPIC_LEXICAL_PERF=single-topic go test ./internal/store -run '^TestTopicLexicalLocalPerf$' -count=1 -v -timeout=15m
+  ```
+
+  Both shapes seed one owner with 25,000 values and collect 100 samples per
+  search form. `release-shape` uses 100 Topics of 250 values with the release
+  workload's text and query; `single-topic` puts the population in one Topic
+  to expose broad-scope cost. The check measures lexical store reads, including
+  hybrid's any-word lexical leg, within and across Topics. Its timings are
+  observational, with no latency assertion; they establish neither end-to-end
+  hybrid performance nor SR-16.1 compliance. Keep measurements in the ticket;
+  the release gate retains its 200 ms lexical target.
 - **Topic timing and write-lock tests use the shared performance dataset.**
   The release-only
   `testkit/topic_perf_dataset.go` supplies SR-16.1's seven-owner workload at

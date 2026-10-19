@@ -197,6 +197,74 @@ func TestTopicLexicalScopeByNumber(t *testing.T) {
 	}
 }
 
+// b.62o's rowid range can contain other Topics and owners. Exact membership,
+// pending-source placement and owner-wide BM25 statistics must survive the
+// seek. The unchanged across-Topics read supplies an independent scope oracle.
+func TestTopicLexicalScopedMatchesAcrossTopics(t *testing.T) {
+	s := tpOpen(t)
+	seeds := testkit.TopicSearchSeeds()
+	keys := [2]store.TopicSeedKey{tlxFold(seeds[0].Key), tlxFold(seeds[1].Key)}
+	testkit.SeedTopicOutstandingMergeKeys(t, s, tpOwnerA, keys, seeds[0].Values, seeds[1].Values)
+	// Insert outsiders before extending the target: their rowids lie inside
+	// its min/max range. The source retains a collapsed duplicate as well.
+	tpSeed(t, s, tpOwnerA, tlxFold(testkit.TopicSearchKeyOrchard), tpSeedValues(seeds[0].Values))
+	tlxSeedWorld(t, s, tpOwnerB)
+	tpAdd(t, s, tpOwnerA, keys[0], testkit.TopicSearchBulkValues(testkit.TopicSearchWordA, 1))
+	stage := tsBegin(t, s, keys[0], testkit.TopicSearchBulkValues(testkit.TopicSearchWordE, 1))
+	tsReady(t, stage)
+	t.Cleanup(func() { _ = stage.Release(context.Background()) })
+
+	for _, tc := range []struct{ name, text string }{
+		{"value", testkit.TopicSearchWordA},
+		{"two value words", testkit.TopicSearchWordA + " " + testkit.TopicSearchWordB},
+		{"merged key", testkit.TopicSearchWordC},
+		{"keys alone", keys[0].Written + " " + keys[1].Written},
+		{"key and value", testkit.TopicSearchWordA + " " + testkit.TopicSearchWordC},
+		{"key and two value words", testkit.TopicSearchWordC + " " + testkit.TopicSearchWordA + " " + testkit.TopicSearchWordB},
+		{"key and absent value", testkit.TopicSearchWordC + " " + testkit.TopicSearchWordE},
+		{"phrase", testkit.TopicSearchMultiTokenWord},
+		{"phrase and value word", testkit.TopicSearchMultiTokenWord + " " + testkit.TopicSearchWordB},
+		{"key and reversed phrase", testkit.TopicSearchWordC + " " + testkit.TopicSearchMultiTokenReversed},
+		{"unpublished", testkit.TopicSearchWordE},
+	} {
+		for _, anyWord := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/any=%t", tc.name, anyWord), func(t *testing.T) {
+				q := tlxQuery(tpOwnerA, tc.text)
+				q.Any = anyWord
+				all := tlxRead(t, s, q)
+				want := slices.DeleteFunc(tlxHits(all), func(h tlxHit) bool { return h.Display != keys[0].Written })
+				q.AllTopics, q.FoldedKey = false, keys[0].Folded
+				p := tlxRead(t, s, q)
+				if !p.Found || !slices.Equal(tlxHits(p), want) {
+					t.Fatalf("scoped=%+v; filtered across=%+v; found=%t", tlxHits(p), want, p.Found)
+				}
+				for i, h := range p.Hits {
+					if math.Float64bits(h.Score) != math.Float64bits(want[i].Score) {
+						t.Fatalf("score bits changed for hit %d", i)
+					}
+				}
+				// Resolve the same merged Topic through its source key and its
+				// owner-local number; page by the actual score/key/position tuple.
+				q.FoldedKey, q.Take = keys[1].Folded, 1
+				var paged []tlxHit
+				for range len(want) + 1 {
+					page := tlxRead(t, s, q)
+					if len(page.Hits) == 0 {
+						break
+					}
+					paged = append(paged, tlxHits(page)...)
+					h := page.Hits[len(page.Hits)-1]
+					q.ByNumber, q.TopicNumber, q.Resume = true, p.TopicNumber, true
+					q.After = store.TopicLexicalPosition{Score: h.Score, FoldedKey: h.FoldedKey, Position: h.Position}
+				}
+				if !slices.Equal(paged, want) {
+					t.Errorf("cursor chain=%+v; want %+v", paged, want)
+				}
+			})
+		}
+	}
+}
+
 // TestTopicLexicalMatching is the all-words form over the fixture's cases:
 // each word must match the value's row or its Topic's key document, a word
 // only a key holds returns every value of its Topic, and a multi-token word
@@ -497,6 +565,7 @@ func TestTopicLexicalStatistics(t *testing.T) {
 		var out [][]tlxHit
 		for _, text := range texts {
 			out = append(out, tlxHits(tlxRead(t, s, tlxQuery(owner, text))))
+			out = append(out, tlxHits(tlxRead(t, s, tlxIn(owner, harbor.Written, text))))
 		}
 		return out
 	}
@@ -510,13 +579,13 @@ func TestTopicLexicalStatistics(t *testing.T) {
 	// equalWithout fails unless got is want with the extra values left out.
 	equalWithout := func(t *testing.T, got, want [][]tlxHit, extra [][]byte, what string) {
 		t.Helper()
-		for i := range texts {
+		for i := range got {
 			if w := tlxWithout(want[i], extra); !slices.Equal(got[i], w) {
-				t.Errorf("%s: %q = %+v, want the twin's results without the extra values, %+v", what, texts[i], got[i], w)
+				t.Errorf("%s: %q scoped=%t = %+v, want the twin's results without the extra values, %+v", what, texts[i/2], i%2 != 0, got[i], w)
 			}
 			for _, h := range got[i] {
 				if slices.ContainsFunc(extra, func(v []byte) bool { return string(v) == h.Bytes }) {
-					t.Errorf("%s: %q matched the extra value %q", what, texts[i], h.Bytes)
+					t.Errorf("%s: %q matched the extra value %q", what, texts[i/2], h.Bytes)
 				}
 			}
 		}

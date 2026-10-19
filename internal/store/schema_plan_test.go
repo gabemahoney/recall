@@ -45,6 +45,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -1175,6 +1176,95 @@ func TestTopicPlan_LexicalRead(t *testing.T) {
 		if n != 1 {
 			t.Errorf("score CTE %s is materialized %d times in the plan, want once:\n  %s", cte, n, strings.Join(plan, "\n  "))
 		}
+	}
+}
+
+// Record the statement the production scope dispatch actually executes. This
+// keeps the b.62o regression effective if scoped SQL exists but is not selected.
+type topicLexicalPlanQueryer struct {
+	*sql.DB
+	statement string
+}
+
+func (q *topicLexicalPlanQueryer) QueryContext(ctx context.Context, stmt string, args ...any) (*sql.Rows, error) {
+	q.statement = stmt
+	return q.DB.QueryContext(ctx, stmt, args...)
+}
+
+// b.62o: both matching and scoring must seek the scoped FTS rowid range;
+// an owner-wide MATCH followed by a Topic filter misses the latency target.
+func TestTopicPlan_LexicalScopedRead(t *testing.T) {
+	s := openStoreB(t)
+	const owner = "plan-owner"
+	if _, err := s.TestOnlySeedTopicValues(t.Context(), TopicSeed{
+		Owner: owner, Keys: []TopicSeedKey{{Written: "Plan Key", Folded: "plan key"}},
+		Values: []TopicSeedValue{{Bytes: []byte("a value")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec, found, err := s.LookupTopicOwner(t.Context(), owner)
+	if err != nil || !found {
+		t.Fatalf("owner found=%t: %v", found, err)
+	}
+	names := topicIndexTables(rec.OwnerID)
+	for _, anyWord := range []bool{false, true} {
+		t.Run(fmt.Sprintf("any=%t", anyWord), func(t *testing.T) {
+			capture := &topicLexicalPlanQueryer{DB: s.DB()}
+			page, err := readTopicLexicalOn(t.Context(), capture, TopicLexicalQuery{
+				Owner: owner, FoldedKey: "plan key", Text: "value", Any: anyWord, Depth: 10, Take: 10,
+			}, []string{"value"})
+			if err != nil || len(page.Hits) != 1 {
+				t.Fatalf("scoped read hits=%d: %v", len(page.Hits), err)
+			}
+			plan := topicPlan(t, s.DB(), capture.statement)
+			t.Logf("scoped lexical plan:\n%s", strings.Join(plan, "\n"))
+			for _, index := range []struct {
+				name, suffix string
+				count        int
+			}{{names.Value, ":M1><", 2}, {names.Key, ":=M1", 2}} {
+				n := 0
+				for _, line := range plan {
+					if strings.HasPrefix(line, "SCAN "+index.name+" VIRTUAL TABLE INDEX ") {
+						n++
+						if !strings.HasSuffix(line, index.suffix) {
+							t.Errorf("FTS seek lost: %s; want suffix %s", line, index.suffix)
+						}
+					}
+				}
+				if n != index.count {
+					t.Errorf("%s has %d FTS cursors, want %d (one scoring pass)", index.name, n, index.count)
+				}
+			}
+			for _, cte := range []string{"scoped_values", "vscore", "kscore"} {
+				n := 0
+				for _, line := range plan {
+					if line == "MATERIALIZE "+cte {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Errorf("%s materialized %d times, want once", cte, n)
+				}
+			}
+			if !slices.Contains(plan, "SEARCH v USING INTEGER PRIMARY KEY (rowid=?)") {
+				t.Error("ranking no longer seeks each candidate value by primary key")
+			}
+			membershipSeeks := 0
+			for _, line := range plan {
+				if strings.HasPrefix(line, "SEARCH scoped_values USING ") && strings.HasSuffix(line, "(vn=?)") {
+					membershipSeeks++
+				}
+			}
+			if membershipSeeks != 2 {
+				t.Errorf("exact scope membership has %d seeks, want one for matching and one for scoring", membershipSeeks)
+			}
+			_, problems := topicPlanProblems(t, s.DB(), capture.statement, topicPlanWant{uses: []string{
+				"topic_values_by_length (topic_id=?)", "topics_by_merged_into (merged_into=?)", "INTEGER PRIMARY KEY (rowid=?)",
+			}})
+			if len(problems) != 0 {
+				t.Errorf("scoped access paths: %v", problems)
+			}
+		})
 	}
 }
 
