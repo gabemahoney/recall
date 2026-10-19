@@ -26,12 +26,15 @@ With the supervisor and its sidecars running (see the
 make release-validate
 ```
 
-The gate runs under `RELEASE_TEST_TIMEOUT`, currently `90m` in the Makefile,
-and ends with `release-validate: OK`. The complete Topic workload has no
-measured run-time or free-disk guidance yet; the timeout is a ceiling, not a
-duration estimate. Scratch is written below `TMPDIR`, or the system temporary
-directory when it is unset. Reserve space on that filesystem. Measurements
-must cover the complete workload on the GPU embedder and sidecar setup in
+The gate runs under `RELEASE_TEST_TIMEOUT`, provisionally `4h` in the Makefile,
+and ends with `release-validate: OK`. This reserves two hours for SR-16.2's
+independent fixture budget and two hours for the other workloads and cleanup.
+The complete Topic workload has no measured run-time or free-disk guidance
+yet; the timeout is a ceiling, not a duration estimate. Reconcile it after a
+complete authorized run; a runtime over 60 minutes requires a ceiling at least
+1.5 times the measured duration. Scratch is written below `TMPDIR`, or the
+system temporary directory when it is unset. Reserve space on that filesystem.
+Measurements must cover the complete workload on the GPU embedder and sidecar setup in
 [Provisioning](operator/setup.md#provisioning), including its
 [shared-GPU limit](operator/setup.md#topic-query-deployment-rule), before
 rounded duration, free-disk and timeout sizing can be stated.

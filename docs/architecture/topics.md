@@ -2309,9 +2309,12 @@ old vectors, refusal and clock-driven retry, removal and deletion, upgrade
 suspension, phase priority and mixed-tier bounds. Backlog cases cover current
 keys/model, input and byte limits, split-kind
 preservation, priority withdrawal, actual failed outcomes and durable retries,
-restart and superseding starts. Worker-clock checks cover the independent
-10-second checker while processing is blocked or unavailable, guarded spaced
-state-only end and shutdown joining both loops.
+restart and superseding starts. A fake-backend regression completes three old
+backlog batches with foreground arrivals during each and ends the phase while
+foreground work remains pending. Real-backend backlog progress and timing
+still require the complete authorized release gate. Worker-clock checks cover
+the independent 10-second checker while processing is blocked or unavailable,
+guarded spaced state-only end and shutdown joining both loops.
 `internal/worker/embed_worker_test.go` checks actual concurrent no-op item
 producers alongside Topic progress and the message wait bound.
 `internal/store/topics_test.go` checks visible-commit-only notifications,

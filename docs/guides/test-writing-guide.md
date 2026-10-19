@@ -1578,7 +1578,9 @@ repeat them.
   pending zero, then checks both surfaces for every target ahead of any control.
   `StartReleaseFakeServe` and `StartReleaseUpgrade` run the fake-to-real
   upgrade on the same test-owned state directory; the initial `BeforeStart`
-  hook is not repeated. `SeedTopicReleaseUpgradeCorpus` seeds actual messages
+  hook is not repeated. `StartReleaseFakeServe` accepts an existing caller-owned
+  `StateDir`, whose cleanup remains the caller's responsibility; otherwise it
+  uses `tb.TempDir`. `SeedTopicReleaseUpgradeCorpus` seeds actual messages
   with fake-model vectors, and `SeedTopicReleaseUpgradeBacklog` supplies the
   seven-owner Topic backlog using `TopicReleaseUpgradeBacklog`, with room for
   measured additions. `TestTopicsRelease_ModelUpgradeFreshness` covers
@@ -1586,6 +1588,12 @@ repeat them.
   It keeps message work waiting through the complete 120-second upgrade
   window. The phase measurement requires no message work and retains the
   60-second target, with the phase still running when the new value is found.
+  Wait for a completed old-value backlog batch before adding the measured
+  foreground value: the phase flag alone proves no backlog progress, and gate
+  batches are logged only on completion. Record overlap-evidence failures
+  without skipping the phase-drain check. On failure, retain the test-owned
+  state, both residents' separate gate logs and transaction log at the logged
+  fixture path for investigation; remove that directory after investigation.
   After phase end it checks alias-only ranking from a pre-upgrade alias on a
   separate ranking owner. Keep the original seven-owner upgrade population
   and message workload intact when adding that ranking population.
@@ -1690,7 +1698,12 @@ repeat them.
   for operation classes and the status probe contract.
 
   SR-16.2's `NewTopicLockDataset` extends that same base plan with independent
-  worst-case fixtures. `CheckTopicLockDisk` checks the disk floor plus
+  worst-case fixtures. Its context has a provisional two-hour
+  `TopicLockFixtureTimeout` from fixture creation, independent of earlier suite
+  time. SR-16.1 retains the suite deadline minus its two-minute cleanup margin.
+  The outer Go test timeout still bounds the entire process; size it according
+  to the [release procedure](../release.md#2-validate-that-exact-commit).
+  `CheckTopicLockDisk` checks the disk floor plus
   `TopicLockProjectionBytes` and the disk watchdog before creating anything;
   reserve several GB for the full projection. The dataset owns one exact
   temporary directory, including state, pause files and logs. Starts, stopped
