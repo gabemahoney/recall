@@ -3580,7 +3580,7 @@ names.
   The internal hybrid path uses it (§25).
 - **A word never spans the two rows.** A word that tokenizes to several tokens is
   one phrase and matches inside a single row; its tokens are not split between
-  the value and the key document, because each (word, row) pair is its own match.
+  the value and the key document. Combining words preserves each quoted phrase.
 - **A key-only query matches every live value of its Topic.** Every word is in
   the key document, so each value of the Topic matches.
 - **Case and accents.** Matching is case- and accent-insensitive through the
@@ -3645,24 +3645,40 @@ refusal. Lexical search consults no embedder.
 
 ### The read bound
 
-Search is not under §14's 1,000-value-row bound. The lexical statement is driven
-from the owner's key set and reads the owner's live values linearly, so it is
-bounded by the per-bot value cap, not by the matches alone: it ranks every live
-value that matches (a word in a Topic's keys matches all of that Topic's values)
-and returns only the top `max_total` + 1. Scoring runs once per statement, one
-`bm25()` pass over each of the owner's two indexes, never once per candidate
-(which would rescan every posting list for each candidate). Measured on this
-build the statement takes about 100 ms at 25,000 values. It is a read snapshot
-that writes nothing, and it is not a by-bytes lookup, so it charges no read
-counter.
+Search is not under §14's 1,000-value-row bound. Across Topics, matching covers
+the owner's indexes and counts distinct matched words per value. Within one
+Topic, a separate statement enumerates its stored value IDs through the Topic
+index, including sources awaiting physical merge completion. Value matching
+and scoring seek that set's minimum-to-maximum FTS rowid range and check exact
+membership, so interleaved values outside the scope cannot become candidates.
+The shared key document is checked once per query word; the remaining phrases
+form one value MATCH with AND for all words or OR for any word. When the key
+document satisfies the query alone, every scoped value is a candidate.
+
+Scoring runs once per statement, one materialized `bm25()` pass per index,
+never once per candidate (which would repeatedly scan posting lists). Within
+one Topic the scoring cursors use the same value range and the target's key
+row, retaining owner-wide BM25 statistics. Both scopes share liveness,
+merge placement, score arithmetic, ranking and cursor order; scoped ranking
+seeks each candidate value by primary key.
+
+The per-bot value cap bounds live values, not physical search work (§14).
+Scoped enumeration also includes staged and unpurged rows; FTS work depends
+on the retained rows and rowid span, which may include other Topics.
+A key match can require ranking every live value of the scoped Topic.
+Only the top `max_total` + 1 are retained. The read snapshot writes nothing,
+and it is not a by-bytes lookup, so it charges no read counter.
 
 ### Cost
 
-Two rows per value, rather than one document per value holding its keys and its
-text, keep a key change cheap at the price of a heavier read. The measured cost of
-the all-words form with key documents, over a population of tens of thousands of
-values (about 100 ms at 25,000), stays well inside the 200 ms search budget, and the any-word form costs
-somewhat more than message-style search over one combined document.
+Separate value rows and shared key documents keep key changes cheap. Scoped
+reads avoid owner-wide candidate expansion, but cost still depends on the
+rowid span and matching population; a single Topic holding the owner's entire
+population remains a broad read. The store-only timing check in the
+[test writing guide](../guides/test-writing-guide.md#topics) observes both
+workload shapes without asserting latency. It does not establish the 200 ms
+lexical target in [§26](#26-performance-targets), which requires the real
+release gate. Measured results belong in the ticket.
 
 ## 22. Keys, aliases and key versions
 
