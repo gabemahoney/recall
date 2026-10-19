@@ -8272,10 +8272,127 @@ func TestTopicEmbedWork_ExcludedDuePrefixAndManyPhaseGroups(t *testing.T) {
 			if got := teNumbers(teWork(t, s, testkit.TopicEmbedSingle)); !slices.Equal(got, []int64{last}) {
 				t.Fatalf("%s failed=%t eligible tail %v", phase, failed, got)
 			}
+			records := tsOfKind(rec, store.TopicTxWorkerSelection)
+			wantRead := int64(testkit.TopicEmbedSingle)
+			if failed {
+				wantRead = int64(len(seed.ValueNumbers))
+			}
+			if got := records[len(records)-1].ValueRowsRead; got != wantRead {
+				t.Fatalf("%s failed=%t raw reads=%d want %d", phase, failed, got, wantRead)
+			}
 			teExec(t, s, `UPDATE topic_values SET first_outcome_phase=0 WHERE value_number=?`, last)
 			if got := teWork(t, s, testkit.TopicEmbedSingle); len(got.Candidates) != 0 {
 				t.Fatal("backlog selected")
 			}
+		}
+	}
+}
+
+// Completed values must leave both the backlog prefix and ordinary upgrade
+// probes immediately, regardless of the lexical direction of the new model.
+// Exact raw counts catch the original per-batch owner scan without a timer.
+func TestTopicEmbedWork_UpgradeSkipsCompletedPrefixes(t *testing.T) {
+	for _, current := range []string{testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDGamma} {
+		t.Run(current, func(t *testing.T) {
+			s, rec, _ := tpOpenTimed(t)
+			ctx := context.Background()
+			teModel(t, s, testkit.UpgradeFakeModelIDBeta)
+			seeds := []store.TopicSeedResult{
+				tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedPrefix+testkit.TopicEmbedMixedBatch),
+				tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicEmbedPrefix+testkit.TopicEmbedMixedBatch),
+			}
+			teExec(t, s, `UPDATE topic_values SET vector_model=?,vector_key_version=(SELECT key_version FROM topics WHERE topics.topic_id=topic_values.topic_id),first_outcome_phase=0`, testkit.UpgradeFakeModelIDBeta)
+			if err := s.RecordTopicModelAtUpgradeStart(ctx, current); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.StartTopicReembedPhase(ctx, current); err != nil {
+				t.Fatal(err)
+			}
+			for _, completed := range []int{0, testkit.TopicEmbedPrefix / 2, testkit.TopicEmbedPrefix} {
+				for _, seed := range seeds {
+					teExec(t, s, `UPDATE topic_values SET vector_model=? WHERE value_number>=? AND value_number<?`, current, seed.ValueNumbers[0], seed.ValueNumbers[0]+int64(completed))
+				}
+				before := len(tsOfKind(rec, store.TopicTxWorkerSelection))
+				if got := teWork(t, s, testkit.TopicEmbedMixedBatch); len(got.Candidates) != 0 {
+					t.Fatal("old backlog leaked into ordinary work")
+				}
+				ordinary := tsOfKind(rec, store.TopicTxWorkerSelection)[before:]
+				work, err := s.SelectTopicEmbedBacklog(ctx, testkit.TopicEmbedMixedBatch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := seeds[0].ValueNumbers[completed : completed+testkit.TopicEmbedMixedBatch]
+				if !slices.Equal(teNumbers(work), want) {
+					t.Fatalf("completed=%d got %v want %v", completed, teNumbers(work), want)
+				}
+				backlog := tsOfKind(rec, store.TopicTxWorkerSelection)[before+len(ordinary):]
+				if len(ordinary) != len(seeds) || len(backlog) != len(seeds) {
+					t.Fatalf("owner records ordinary=%d backlog=%d", len(ordinary), len(backlog))
+				}
+				for i := range seeds {
+					if ordinary[i].ValueRowsRead != 1 || backlog[i].ValueRowsRead != testkit.TopicEmbedMixedBatch {
+						t.Errorf("completed=%d owner=%d ordinary raw=%d backlog raw=%d", completed, i, ordinary[i].ValueRowsRead, backlog[i].ValueRowsRead)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTopicEmbedWork_UpgradeModelProbesAreDisjoint(t *testing.T) {
+	models := []string{testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeModelIDGamma}
+	for _, current := range models {
+		for _, first := range []string{"null", "old", "new"} {
+			t.Run(current+"/"+first, func(t *testing.T) {
+				s, rec, _ := tpOpenTimed(t)
+				ctx := context.Background()
+				teModel(t, s, current)
+				if err := s.RecordTopicModelAtUpgradeStart(ctx, current); err != nil {
+					t.Fatal(err)
+				}
+				state, err := s.ReadTopicEmbeddingState(ctx)
+				if err != nil || state.UpgradeStartNumber == nil {
+					t.Fatalf("upgrade state %+v: %v", state, err)
+				}
+				start := *state.UpgradeStartNumber
+				want := []int64{}
+				var wantRaw int64
+				for _, model := range models {
+					seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSmallPopulation)
+					for i, number := range seed.ValueNumbers {
+						var phase any = start + int64(i/2)
+						eligible := true
+						if first != "new" && i < 4 {
+							phase, eligible = start-1, false
+							if first == "null" && i < 2 {
+								phase, eligible = nil, true
+							}
+						}
+						teExec(t, s, `UPDATE topic_values SET vector_model=?,vector_key_version=1,first_outcome_phase=? WHERE value_number=?`, model, phase, number)
+						if model != current && eligible {
+							want = append(want, number)
+						}
+					}
+					if model != current {
+						switch first {
+						case "null":
+							wantRaw += 6
+						case "old":
+							wantRaw += 5 // one excluded discovery plus four eligible rows
+						default:
+							wantRaw += int64(len(seed.ValueNumbers))
+						}
+					}
+				}
+				before := len(tsOfKind(rec, store.TopicTxWorkerSelection))
+				if got := teNumbers(teWork(t, s, store.TopicValueReadBound)); !slices.Equal(got, want) {
+					t.Fatalf("got %v want %v", got, want)
+				}
+				records := tsOfKind(rec, store.TopicTxWorkerSelection)[before:]
+				if len(records) != 1 || records[0].ValueRowsRead != wantRaw {
+					t.Fatalf("raw entries %+v want %d, every probe counted once", records, wantRaw)
+				}
+			})
 		}
 	}
 }

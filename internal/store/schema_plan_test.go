@@ -1449,7 +1449,7 @@ func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
 		{"owner enumeration", selectTopicEmbedOwnerSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
 		{"disjoint noncurrent and failed owner ranges", selectTopicEmbedValuesSQL, topicPlanWant{uses: []string{"topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model=?)", "topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model<?)", "topic_values_nonfailed_by_owner_model (owner_id=? AND vector_model>?)", "topic_values_failed_by_owner (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
 		{"narrow nonfailed awaiting range", selectTopicEmbedAwaitingSQL, topicPlanWant{uses: []string{"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)", "sqlite_autoindex_topics_1 (owner_id=?)"}, ordered: true}},
-		{"backlog owner stream", selectTopicEmbedBacklogSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+		{"backlog null-model prefix", selectTopicEmbedBacklogSQL, topicPlanWant{uses: []string{"topic_values_nonfailed_by_owner_model_outcome (owner_id=? AND vector_model=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
 		{"phase check owner stream", checkTopicReembedOwnerSQL, topicPlanWant{uses: []string{"topic_values_by_owner_number (owner_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
 		{"guarded phase end", endTopicReembedPhaseSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 		{"guarded outcome", readTopicEmbedOutcomeSQL, topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
@@ -1465,6 +1465,40 @@ func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Exercise the range shapes against the pinned WASM SQLite used in production.
+// Facts and joins come from the production statement constants; suffixes cover
+// the model-discovery and exact-tuple continuation paths as well as prefixes.
+func TestTopicPlan_UpgradeEmbedRanges(t *testing.T) {
+	db := cs015SeededStore(t)
+	for _, facts := range []struct{ name, sql string }{
+		{"priority", topicEmbedRangeFactsSQL},
+		{"backlog", topicEmbedBacklogFactsSQL},
+	} {
+		for _, tail := range []string{
+			`v.vector_model IS NULL`,
+			`v.vector_model < ?`,
+			`v.vector_model > ?`,
+			`v.vector_model < ? AND v.vector_model > ?`,
+			`v.vector_model IS NULL AND v.first_outcome_phase IS NULL`,
+			`v.vector_model IS NULL AND v.first_outcome_phase >= ?`,
+			`v.vector_model = ? AND v.first_outcome_phase IS NULL AND v.value_number > ?`,
+			`v.vector_model = ? AND v.first_outcome_phase >= ?`,
+			`v.vector_model = ? AND v.first_outcome_phase = ? AND v.value_number > ?`,
+			`v.vector_model = ? AND v.first_outcome_phase > ?`,
+		} {
+			t.Run(facts.name+"/"+tail, func(t *testing.T) {
+				stmt := facts.sql + topicEmbedOutcomeIndex + topicEmbedRangeJoinsSQL + ` WHERE v.owner_id = ? AND v.failed = 0 AND ` + tail + topicEmbedRangeOrderSQL
+				assertTopicPlan(t, db, tail, stmt, topicPlanWant{uses: []string{topicEmbedOutcomeIndex, "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true})
+				for _, line := range topicPlan(t, db, stmt) {
+					if strings.HasPrefix(line, "SCAN v ") || strings.Contains(line, "TEMP B-TREE") || strings.HasPrefix(line, "MATERIALIZE ") {
+						t.Fatalf("range lost indexed streaming: %v", topicPlan(t, db, stmt))
+					}
+				}
+			})
+		}
 	}
 }
 

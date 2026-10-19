@@ -948,8 +948,12 @@ figure.
   every write-record checker remains strict. Ordinary selection uses disjoint
   noncurrent-model, failed and narrow nonfailed awaiting ranges; verify that
   exclusions count once and effective key version and merge placement determine
-  heap order. Migrations 018–019 supply the guarded partial indexes; backlog
-  and phase checks retain migration 017's stream. Flag an overlapping
+  heap order. Migrations 018–020 supply the guarded partial indexes. Upgrade
+  priority checks seek model/outcome ranges and count each model-discovery
+  candidate once before continuing strictly past its tuple. Backlog selection
+  stops at each owner's eligible ordered prefix; phase checks retain migration
+  017's stream. Preserve the owner guards so global model reads keep their
+  model-prefixed access paths. Flag an overlapping
   whole-owner pass or an unbounded awaiting sort; the rationale is in the
   linked design.
 - **Every Topic test proves the budget from the transaction record.** The

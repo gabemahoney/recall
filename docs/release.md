@@ -26,9 +26,11 @@ With the supervisor and its sidecars running (see the
 make release-validate
 ```
 
-The gate runs under `RELEASE_TEST_TIMEOUT`, provisionally `5h` in the Makefile,
-and ends with `release-validate: OK`. This ceiling covers SR-16.2's independent
-two-hour fixture budget, the other workloads and cleanup.
+The gate runs under `RELEASE_TEST_TIMEOUT`, provisionally `6h` in the Makefile,
+and ends with `release-validate: OK`. The ceiling accommodates the
+[Topic phase-drain wait](guides/test-writing-guide.md#topics), message upgrade,
+SR-16.2's independent two-hour fixture budget, and the remaining workloads and
+cleanup. These waits do not change the foreground freshness targets.
 The complete Topic workload has no measured run-time or free-disk guidance
 yet; the timeout is a ceiling, not a duration estimate. Reconcile it after a
 complete authorized run; a runtime over 60 minutes requires a ceiling at least

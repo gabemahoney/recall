@@ -16,7 +16,8 @@ package store
 // read; selection's bounded heap retains only the requested best candidates.
 // No vector table is read. Foreground and write-transaction bounds are intact.
 // Ordinary work partitions disjoint indexed noncurrent-model, failed and
-// awaiting ranges; backlog and phase checks retain the owner-number stream.
+// awaiting ranges; upgrade checks seek model/outcome ranges, and backlog
+// selection stops at an ordered prefix. Phase checks retain the owner stream.
 // Design: docs/architecture/topics.md, the read bounds and background embedding.
 //
 // A spaced worker transaction conditionally applies mixed successes,
@@ -101,19 +102,6 @@ var selectTopicEmbedAwaitingSQL = `SELECT v.value_number, target.topic_id, targe
 	WHERE tp.owner_id = ?`
 
 const topicEmbedBacklogDueSQL = `(` + topicValueBacklogSQL + ` AND ` + topicValueFailedSQL + ` AND v.retry_due_ms <= ?)`
-
-// Use 017's owner stream once rather than rereading global 015 model ranges
-// for every owner. The bounded heap compares the same model/outcome/value
-// tuple as 015's model index; no scan or sort retains an owner's whole rows.
-const selectTopicEmbedBacklogSQL = `SELECT v.value_number, target.topic_id, target.key_version,
-	CASE WHEN ` + topicValueBacklogStateSQL + ` OR ` + topicEmbedBacklogDueSQL + ` THEN v.bytes END,
-	coalesce(` + topicValueBacklogStateSQL + `, 0),
-	coalesce(` + topicEmbedBacklogDueSQL + `, 0), v.retry_due_ms,
-	v.vector_model, v.first_outcome_phase
-	FROM topic_values v INDEXED BY topic_values_by_owner_number
-	LEFT JOIN topics tp ON tp.topic_id = v.topic_id AND tp.owner_id = v.owner_id
-	LEFT JOIN topics target ON target.topic_id = ` + topicValueTopicSQL + ` AND target.owner_id = v.owner_id
-	WHERE v.owner_id = ? AND v.failed IN (0, 1) ORDER BY v.value_number`
 
 type topicEmbedRanked struct {
 	candidate TopicEmbedCandidate
@@ -224,7 +212,7 @@ func (s *Store) selectTopicEmbed(ctx context.Context, limit int, backlog bool) (
 			return TopicEmbedWork{}, fmt.Errorf("select topic work owner: %w", err)
 		}
 		lastOwner = ownerID
-		if err := s.selectTopicEmbedOwner(ctx, tx, ownerID, owner, now, limit, &best, backlog, state.Phase); err != nil {
+		if err := s.selectTopicEmbedOwner(ctx, tx, ownerID, owner, now, limit, &best, backlog, state); err != nil {
 			return TopicEmbedWork{}, err
 		}
 	}
@@ -247,18 +235,26 @@ func (s *Store) selectTopicEmbed(ctx context.Context, limit int, backlog bool) (
 	return out, nil
 }
 
-func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID int64, owner string, now int64, limit int, best *topicEmbedHeap, backlog bool, phase string) error {
+func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID int64, owner string, now int64, limit int, best *topicEmbedHeap, backlog bool, state TopicEmbeddingState) error {
 	stats := TopicTxStats{Kind: TopicTxWorkerSelection, ReadOnly: true, Began: s.now()}
 	defer func() {
 		stats.Ended = s.now()
 		s.publishTopicTx(stats)
 	}()
+	if backlog {
+		return selectTopicBacklogOwner(ctx, tx, ownerID, owner, now, limit, best, &stats, state.CurrentModel)
+	}
+	if state.Phase != TopicPhaseSteady && state.UpgradeStartNumber != nil {
+		if err := selectTopicUpgradeWorkOwner(ctx, tx, ownerID, owner, now, limit, best, &stats, state); err != nil {
+			return err
+		}
+		if state.Phase == TopicPhaseMessageUpgrade {
+			return nil
+		}
+		return selectTopicEmbedAwaiting(ctx, tx, ownerID, owner, limit, best, &stats)
+	}
 	query := selectTopicEmbedValuesSQL
 	args := []any{ownerID, ownerID, ownerID, ownerID, now, now}
-	if backlog {
-		query = selectTopicEmbedBacklogSQL
-		args = []any{now, now, ownerID}
-	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("select topic work values: %w", err)
@@ -287,7 +283,7 @@ func (s *Store) selectTopicEmbedOwner(ctx context.Context, tx *sql.Tx, ownerID i
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	if backlog || phase == TopicPhaseMessageUpgrade {
+	if state.Phase == TopicPhaseMessageUpgrade {
 		return nil
 	}
 	return selectTopicEmbedAwaiting(ctx, tx, ownerID, owner, limit, best, &stats)

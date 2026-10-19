@@ -1507,6 +1507,28 @@ repeat them.
   runs while gate admission, embedding, probes or availability block processing.
   Stop must join all loops before store close, with no later record or sleeper.
 
+  `internal/worker/topic_backlog_measure_test.go` contains the opt-in
+  `TestTopicEmbedBacklogFullShapeMeasurement` regression for backlog throughput.
+  It uses seven owners at the default 25,000-value cap, 1 KiB values, actual
+  old-model vectors and a fixed 660 ms fake embedder. Worker rounds, gate
+  admission, vector replacement and spacing use real clocks; seeding is outside
+  the measured windows. Both lexical directions of the model change are covered.
+  Set `RECALL_TOPIC_BACKLOG_MEASURE=windows` for eight-batch samples at seeded
+  early, middle and late progress; these samples preserve all 175,000 value
+  rows and old-model vectors, but do not demonstrate a complete drain.
+  Set it to `drain` to process every value and check that the phase ends.
+  `RECALL_TOPIC_BACKLOG_MODEL` can select one of the fixture's current-model
+  IDs. The measurement is skipped when its mode is unset and needs no sidecars.
+  Report elapsed time, raw selection reads, gate admission/wait time and write
+  lock holds in the Bug, distinguishing sampled projections from measured full
+  completion. Preserve the transaction and gate checks, including the input cap.
+  With one Topic call in flight, 32 inputs per call and 660 ms per call, 175,000
+  values require at least 5,469 calls, about 60.2 minutes before database or
+  spacing overhead. Use measured full completion, with at least 1.5 times its
+  duration, to size a phase-drain test budget; sampled projections cannot
+  establish that budget. A fake measurement does not establish real-model
+  release-gate success or change the gate contract.
+
   Test the guard by calling `Store.CheckTopicReembedPhase` and
   `Store.EndTopicReembedPhase` separately, putting a superseding start between
   them, never by timing a race. Prove both blocking predicates and removed
@@ -1609,7 +1631,15 @@ repeat them.
   Wait for a completed old-value backlog batch before adding the measured
   foreground value: the phase flag alone proves no backlog progress, and gate
   batches are logged only on completion. Record overlap-evidence failures
-  without skipping the phase-drain check. On failure, retain the test-owned
+  without skipping the phase-drain check. Its final EA-13 phase-completion
+  wait uses the test-owned 105-minute `TopicReleasePhaseDrainWait`.
+  SR-11.4/11.5 define backlog priority, completion predicates and the
+  10-second condition check, with no phase-drain deadline. Other startup and
+  progress waits retain the 30-minute `TopicReleaseUpgradeWait`; the 60/120-second
+  foreground freshness targets remain independent. Size the whole release
+  ceiling separately according to the
+  [release procedure](../release.md#2-validate-that-exact-commit).
+  On failure, retain the test-owned
   state, both residents' separate gate logs and transaction log at the logged
   fixture path for investigation; remove that directory after investigation.
   After phase end it checks alias-only ranking from a pre-upgrade alias on a
@@ -1927,6 +1957,13 @@ repeat them.
   read-only fact intact;
   fabricated negative records belong to the existing checker tests, and all
   write checks remain strict.
+  Upgrade selection regressions must cover completed prefixes in both
+  model-name directions and exact raw counts for disjoint model/outcome
+  probes. Count the model-discovery candidate once, then continue strictly
+  beyond its tuple; retain coverage across NULL, pre-upgrade and later first
+  outcomes. Assert indexed streaming plans without value-table scans or new
+  temporary sorts, including unqualified model reads whose plans depend on
+  the owner guard of the new partial index.
   `TestTopicEmbedWork_RemovedCapProgressAndReadFacts` is an explicitly
   user-requested exception to the ordinary latency-assertion rule: seed the
   default live cap's worth of finally removed rows followed by one eligible

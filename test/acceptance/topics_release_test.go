@@ -546,7 +546,7 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 	}
 	testkit.CheckGate(t, rec, testkit.GateTopicChecks...)
 	testkit.CheckGate(t, rec, testkit.GateTopicInputViolations)
-	phaseDeadline := time.Now().Add(testkit.TopicReleaseUpgradeWait)
+	phaseDeadline := time.Now().Add(testkit.TopicReleasePhaseDrainWait)
 	for {
 		state := testkit.TopicEmbeddingSnapshot(t, h.StateDir)
 		if state.Phase == store.TopicPhaseSteady {
