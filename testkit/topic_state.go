@@ -60,6 +60,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,15 +106,52 @@ func TopicEmbeddingSnapshot(tb testing.TB, stateDir string) store.TopicEmbedding
 }
 
 // WaitTopicEmbeddingState waits for a named condition and reports the last
-// complete snapshot if its wall-clock deadline expires.
+// complete snapshot and numeric pass progress over time if its wall-clock
+// deadline expires.
 func WaitTopicEmbeddingState(tb testing.TB, stateDir, condition string, accepts func(store.TopicEmbeddingState) bool) store.TopicEmbeddingState {
 	tb.Helper()
+	return waitTopicEmbeddingState(tb, stateDir, condition, TopicPauseWaitDeadline, accepts)
+}
+
+func waitTopicEmbeddingState(tb testing.TB, stateDir, condition string, timeout time.Duration, accepts func(store.TopicEmbeddingState) bool) store.TopicEmbeddingState {
+	tb.Helper()
 	var last store.TopicEmbeddingState
-	WaitTopicCondition(tb, condition, func() (bool, string) {
+	progress := topicPassObservations{started: time.Now()}
+	waitTopicCondition(tb, condition, timeout, func() (bool, string) {
 		last = TopicEmbeddingSnapshot(tb, stateDir)
-		return accepts(last), fmt.Sprintf("last embedding state: %+v", last)
+		diagnostic := progress.observe(time.Now(), last)
+		return accepts(last), diagnostic
 	})
 	return last
+}
+
+// Keep the first observation and recent ten-second samples, plus the latest
+// read. This exposes cursor movement and resets without growing diagnostics
+// with every poll or printing pointer addresses instead of rows.
+type topicPassObservations struct {
+	started    time.Time
+	samples    []string
+	lastSample time.Time
+}
+
+func (p *topicPassObservations) observe(now time.Time, s store.TopicEmbeddingState) string {
+	position := func(n *int64) string {
+		if n == nil {
+			return "NULL"
+		}
+		return fmt.Sprint(*n)
+	}
+	latest := fmt.Sprintf("elapsed=%s deletion_row=%s stale_row=%s obsolete_models=%d stale_note=%t",
+		now.Sub(p.started).Round(time.Millisecond), position(s.DeletionPassProgress), position(s.StalePassProgress), len(s.ModelList), s.StaleVectorModel != "")
+	if len(p.samples) == 0 || now.Sub(p.lastSample) >= 10*time.Second {
+		p.samples = append(p.samples, latest)
+		p.lastSample = now
+		if len(p.samples) > 12 {
+			p.samples = append(p.samples[:1], p.samples[2:]...)
+		}
+	}
+	return fmt.Sprintf("last embedding state: current_model=%q phase=%q phase_number=%d upgrade_start_number=%s model_list=%q stale_vector_model=%q; pass observations: [%s; latest: %s]",
+		s.CurrentModel, s.Phase, s.PhaseNumber, position(s.UpgradeStartNumber), s.ModelList, s.StaleVectorModel, strings.Join(p.samples, "; "), latest)
 }
 
 // TopicVectorCount reads existing vectors for model across all owners without
@@ -143,11 +181,12 @@ func TopicMissingVectorCount(tb testing.TB, stateDir string) int64 {
 }
 
 // WaitTopicPassesDone waits for both the obsolete-model list and stale note to
-// clear. The existing snapshot includes both last-completed-row positions;
-// timeout diagnostics name the condition and print that last full snapshot.
+// clear under the served workload's backstop. Globally spaced vector batches
+// can outlast the generic condition wait even with fake models. Diagnostics
+// include the full snapshot and numeric cursor history.
 func WaitTopicPassesDone(tb testing.TB, stateDir string) store.TopicEmbeddingState {
 	tb.Helper()
-	return WaitTopicEmbeddingState(tb, stateDir, "Topic vector passes finished", func(s store.TopicEmbeddingState) bool {
+	return waitTopicEmbeddingState(tb, stateDir, "Topic vector passes finished", TopicPassServedUpgradeWait, func(s store.TopicEmbeddingState) bool {
 		return len(s.ModelList) == 0 && s.StaleVectorModel == ""
 	})
 }

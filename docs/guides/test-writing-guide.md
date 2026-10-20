@@ -1209,7 +1209,10 @@ repeat them.
   or migrates nothing. `WaitTopicEmbeddingState(tb, stateDir, condition,
   accepts)` polls that snapshot under `TopicPauseWaitDeadline` and returns
   the accepted state; the named condition and last complete snapshot identify
-  a timeout. `TopicCurrentModel` is the narrower read when only the model
+  a timeout. Diagnostics render pass positions numerically or as `NULL`,
+  with elapsed time, the first observation, bounded recent ten-second samples
+  and the latest read, so cursor movement and resets remain visible.
+  `TopicCurrentModel` is the narrower read when only the model
   matters. Store tests can use `Store.ReadTopicEmbeddingState` directly.
   `WaitTopicMessageUpgrade(tb, stateDir, model)` waits under the shared
   deadline for durable message-upgrade entry with the requested target model,
@@ -1224,9 +1227,13 @@ repeat them.
   `TopicMissingVectorCount(tb, stateDir)` counts value rows recording an
   absent derived vector. They call the store's read-only readers, create or
   migrate nothing and retain no transaction between observations.
-  `WaitTopicPassesDone(tb, stateDir)` polls the existing snapshot under its
-  wall-clock deadline until **both** the model list is empty and the stale
-  note is clear; its timeout names the condition and last full snapshot.
+  `WaitTopicPassesDone(tb, stateDir)` polls the existing snapshot under the
+  three-minute `TopicPassServedUpgradeWait` backstop until **both** the model
+  list is empty and the stale note is clear. Small vector batches and global
+  recorded-end spacing can require longer than the generic 30-second
+  `TopicPauseWaitDeadline`, even with fake models. Generic condition and
+  embedding-state waits retain that 30-second backstop. Pass timeout
+  diagnostics include the same complete state and numeric cursor history.
 - **Pass tests reach state through real writes and wait on evidence.** Seed
   earlier-model and stale vectors only through the `TestOnly` vector-seeding
   entry points described below. Reach model state through
@@ -1261,8 +1268,19 @@ repeat them.
   unfinished committed prefix before killing, keep `RECALL_TOPIC_TX_LOG`
   in every child, compare searches through `RunTopic` and
   `CheckTopicEquivalence`, then require obsolete-vector and missing-record
-  counts of zero. Vector-row counts prove deletion; they do not prove
-  chunk reclamation or file-size reduction.
+  counts of zero. Log remaining obsolete vectors before restart, elapsed
+  restart-to-completion time, removed and remaining counts, measured rate and
+  committed resumed batches; startup readiness overlaps pass processing.
+  Vector-row counts prove deletion; they do not prove chunk reclamation or
+  file-size reduction.
+- **The served pass restart regression asserts worker holds by explicit request.**
+  `TestTopicsPasses_UpgradeKillAndNormalRestart` is the narrow untagged
+  exception to observational transaction holds: require at least one
+  `worker_write` record and apply `CheckTopicTxHolds` to those records alone,
+  enforcing the 250 ms `TopicHoldLimit`. Log the slowest worker and other
+  transaction records with numeric accounting and statements. Other kinds
+  retain ordinary hold reporting. This fake-model workload does not establish
+  compliance under the full real-model release load.
 - **Reach model state through production transitions.** Use normal-start,
   upgrade-start, phase-start and abandonment paths for records they can
   produce. `Store.TestOnlySeedTopicEmbeddingState(ctx, state)` is only for
@@ -1891,7 +1909,8 @@ repeat them.
   after joined shutdown. Check deterministic limits over setup too; assert
   the absolute non-seed hold ceiling and cross-process recorded-end spacing
   only over measured windows. Untagged tests record holds and fail on
-  deterministic limits, without asserting the release hold ceiling.
+  deterministic limits, with the narrow served pass `worker_write` exception
+  described above for hold assertions.
   `TopicLockDataset.GateRecords` reads each joined serve's gate log separately
   because sequences restart; `TopicLockEmbeddingInputs` includes straddlers
   when proving zero actual Topic admissions/inputs in no-worker pass windows.
@@ -2249,9 +2268,10 @@ repeat them.
   one test-owned record file; at the launching test's cleanup the merged
   record is read and the test fails on any row-budget, vector-cap,
   inline-limit, point-delete, chunk or batch-spacing violation. The 250 ms
-  lock hold is recorded, not asserted. The only comparative startup timing
-  exception is described under [Startup schema scaling](#startup-schema-scaling);
-  it does not permit transaction hold-time assertions. A caller that already
+  lock hold is recorded, with the narrow served pass `worker_write` assertion
+  described above. The comparative startup timing exception is described under
+  [Startup schema scaling](#startup-schema-scaling); it does not permit
+  transaction hold-time assertions. A caller that already
   sets the variable keeps its own file
   (`TopicTxLogPath` finds it). `testkit.StartStatusDeployment` honours
   `MatrixOptions.TopicsConfig` as `StartVisibilityMatrix` does.
@@ -2520,6 +2540,12 @@ Create a private evidence directory before running either test. Both require
 `small`. The harness caches stopped fixture files and copies them to fresh
 test state outside each startup timer. It uses fake sidecars and hermetic
 test environments.
+
+The measurement runner owns every evidence directory it creates and removes
+each exact directory after the investigation and required evidence capture
+are complete, including its copied databases, logs and profiles. Follow the
+[artifact cleanup rules](../architecture/engineering-best-practices.md#requirement-a--delete-test-artifacts-once-no-longer-needed);
+never sweep shared temporary directories.
 
 On Linux, choose four CPUs allowed by the current affinity and use that same
 set for every comparison. The following example uses CPUs 0–3:

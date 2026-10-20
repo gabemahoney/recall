@@ -8907,6 +8907,48 @@ func TestTopicEmbedWork_OrderedWrittenKeysAndNoVectorReads(t *testing.T) {
 	}
 }
 
+// SQL compilation runs while worker_write owns the global write lock. The
+// authorizer observes compilation rather than execution, so this regression
+// checks bounded preparation work without a host-dependent timing assertion.
+func TestTopicEmbedOutcomes_PreparesBatchStatementsOnce(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	model := testkit.UpgradeFakeModelIDAlpha
+	teModel(t, s, model)
+	tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedMixedBatch)
+	work := teWork(t, s, testkit.TopicEmbedMixedBatch)
+	batch := make([]store.TopicEmbedOutcome, len(work.Candidates))
+	for i, candidate := range work.Candidates {
+		batch[i] = teOutcome(candidate, model, store.TopicEmbedSuccess)
+	}
+	var guards, inserts int
+	tpAuthorizer(t, s, func(action sqlite3.AuthorizerActionCode, table, column, _, _ string) sqlite3.AuthorizerReturnCode {
+		if action == sqlite3.AUTH_READ && table == "topic_values" && column == "charged_failures" {
+			guards++
+		}
+		if action == sqlite3.AUTH_INSERT && table == "topic_vectors" {
+			inserts++
+		}
+		return sqlite3.AUTH_OK
+	})
+	got, err := s.WriteTopicEmbedOutcomes(context.Background(), batch)
+	tpAuthorizer(t, s, nil)
+	if err != nil || got.Applied != testkit.TopicEmbedMixedBatch || got.Discarded != 0 || !got.Transaction.Committed {
+		t.Fatalf("batch outcomes: %+v error=%v", got, err)
+	}
+	if guards != 1 || inserts != 1 {
+		t.Errorf("batch statement compilations: guards=%d vector_inserts=%d; want one each", guards, inserts)
+	}
+	if got.Transaction.ValueRowsRead != int64(len(batch)) || tpVectorCount(t, s.DB()) != int64(len(batch)) {
+		t.Fatalf("batch lost row accounting or vectors: %+v", got.Transaction)
+	}
+	for _, outcome := range batch {
+		blob, found := tpVector(t, s.DB(), store.TopicVectorKey(outcome.ValueNumber, model))
+		if !found || !bytes.Equal(blob, tpBlob(t, outcome.Vector)) {
+			t.Fatalf("value %d lost its own vector", outcome.ValueNumber)
+		}
+	}
+}
+
 func TestTopicEmbedOutcomes_ReplacementReaderAndRollback(t *testing.T) {
 	for _, refuse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("insert denied=%t", refuse), func(t *testing.T) {
