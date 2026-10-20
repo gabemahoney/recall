@@ -230,9 +230,14 @@ func (r *topicLockRun) wait(t *testing.T, what string, holdCleanup bool) {
 
 func (r *topicLockRun) call(t *testing.T, w *topicLockWindow, owner string, req testkit.TopicRequest, staged bool, refusal string) testkit.TopicResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(r.d.Context, testkit.TopicPerfCallTimeout)
+	return r.callWithTimeout(t, w, owner, req, staged, refusal, testkit.TopicPerfCallTimeout)
+}
+
+func (r *topicLockRun) callWithTimeout(t *testing.T, w *topicLockWindow, owner string, req testkit.TopicRequest, staged bool, refusal string, timeout time.Duration) testkit.TopicResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(r.d.Context, timeout)
 	defer cancel()
-	res, timing, err := r.sessions[owner].CallTopicTimed(ctx, req)
+	res, timing, err := r.sessions[owner].CallTopicTimedWithTimeout(ctx, req, timeout)
 	r.calls = append(r.calls, topicLockCall{window: w.name, op: req.Op, timing: timing, staged: staged, refused: refusal != ""})
 	if err != nil {
 		t.Fatalf("operation=%s: %v", req.Op, err)
@@ -320,7 +325,7 @@ func (r *topicLockRun) foreground(t *testing.T) {
 				completion := r.d.Handles[testkit.TopicLockMergeCompletion]
 				r.shape(t, completion, testkit.TopicLockMergeOne, testkit.TopicLockMergeOne)
 				next := testkit.TopicRequest{Op: testkit.TopicOpMerge, IntoKey: testkit.TopicKeyArg(h.Key), FromKey: testkit.TopicKeyArg(completion.Key)}
-				done := r.call(t, w, h.Owner, next, false, "")
+				done := r.callWithTimeout(t, w, h.Owner, next, false, "", testkit.TopicLockMergeCompletionCallTimeout)
 				if done.Merge == nil {
 					t.Fatal("foreground completion trigger changed the full population")
 				}

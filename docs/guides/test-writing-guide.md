@@ -1904,6 +1904,19 @@ repeat them.
   real 150 ms batch spacing. Smaller batches increase spacing overhead; the
   operating budgets alone do not prove the full workload fits those limits.
   The outer release timeout does not extend either fixture deadline.
+  Ordinary timed calls retain the 120-second `TopicSessionCallTimeout`.
+  The held-cleanup follow-up merge uses
+  `TopicLockMergeCompletionCallTimeout` from `testkit/topic_call_budget.go`:
+  its earlier 24,999-row move needs 782 batches at the 32-vector delete cap.
+  The budget allows each batch's spacing and full hold, doubles that allowance
+  for work outside the lock and competing writers, then adds the ordinary
+  call backstop: 745.6 seconds in total. Pass this budget through
+  `CallTopicTimedWithTimeout`; extending only the caller's context leaves the
+  nested ordinary call backstop in effect. An earlier parent deadline still
+  applies. This is a completion backstop, not a latency assertion; retain all
+  workload, hold and spacing checks. The untagged HTTP deadline regression in
+  `testkit/topicrunner_test.go` checks ordinary and completion calls, each
+  with and without an earlier parent deadline, at the outgoing `tools/call`.
   Count physical value reclamation with `TopicWindowPurgedValues`: include
   value-table DELETE statements from every committed transaction wholly
   inside the window, including `visible_commit` and merge completion as well
