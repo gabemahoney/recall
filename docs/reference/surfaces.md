@@ -8,9 +8,17 @@ through one core package; the bindings only parse arguments and render
 results.
 
 recall is designed to be used by LLM agents, via a skill: agents call the MCP
-tools directly, or invoke the CLI from a skill's shell commands. CLI and MCP
-are the two co-equal logical surfaces; both expose the same core operations
-and semantics, with deliberate signature exceptions documented here.
+tools directly, or invoke the CLI from a skill's shell commands. The REST
+endpoints that once existed have been removed; the two surfaces above are the
+only ones real clients use.
+
+> **Amendment note.** The original three-surface requirement set (SR-7.x) —
+> defined by historical SRD t1.iib.mv and plan b.o7w — is amended to two
+> surfaces by idea b.256, which removed the REST surface. b.256 cites the
+> b.ext/b.8ym Unix-socket retirement as the same "keep only the surfaces real
+> clients use" precedent, and points to SRD t1.256.jq as the forward-looking
+> normative statement of the two-surface contract. SRD t1.iib.mv and plan
+> b.o7w remain byte-untouched historical records; t1.256.jq governs.
 
 Pagination and cursor semantics are described once in the
 [Shared pagination contract](#shared-pagination-contract) section and cross-
@@ -827,7 +835,7 @@ are shown in full):
 
 ```json
 {
-  "score": 0.42,
+  "score": -0.42,
   "mode": "lexical",
   "source": "slack",
   "text": "...",
@@ -848,7 +856,7 @@ discriminator between the two envelope types:
 
 ```json
 {
-  "score": 1.23,
+  "score": -1.23,
   "mode": "lexical",
   "source": "slack",
   "text": "...",
@@ -968,19 +976,19 @@ retrieval mode:
 | Mode | Score meaning | Range | Notes |
 |------|--------------|-------|-------|
 | `browse` | Always `0` | exactly `0` | Browse is timestamp-ordered; no ranking signal. |
-| `lexical` | BM25 relevance, negated (`−bm25(...)`) | `[0, +∞)` | SQLite's BM25 is non-positive; negating it makes stronger matches score higher. |
-| `semantic` | Negated L2 distance (`−distance`) | `(-∞, 0]` | Higher (less negative) is more similar. A query that returns `"score": -0.70` is more relevant than one returning `"score": -1.20`. |
-| `hybrid` | Reciprocal-rank fusion (RRF) score | `(0, 2/61 ≈ 0.033]` | Sum of `1 / (60 + rank)` over the legs where a hit appears. Higher is better. Maximum is reached when a hit ranks first in both legs simultaneously (`1/61 + 1/61`). Chunk aggregation is described below. |
+| `lexical` | BM25 relevance, negated (`−bm25(...)`) | `(-∞, 0]` | Higher (less negative) is more relevant. Value is `0` only at the exact BM25 zero boundary. |
+| `semantic` | Negated cosine distance (`−distance`) | `(-∞, 0]` | Higher (less negative) is more similar. A query that returns `"score": -0.70` is more relevant than one returning `"score": -1.20`. |
+| `hybrid` | Reciprocal-rank fusion (RRF) score | `(0, 2/61 ≈ 0.033]` | Sum of `1 / (60 + rank)` over the legs where the item appears. Higher is better. Maximum is reached when an item ranks first in both legs simultaneously (`1/61 + 1/61`); in practice most items appear in only one leg, so scores cluster well below the maximum. |
 
 These rules apply to CLI `recall query` (`--mode`) and MCP `recall_query`
 (`mode`), before any recency bias. A chunk reached through individual
 messages takes the maximum of their scores. In lexical and semantic modes,
 its merged score is the maximum of that folded score and its direct chunk
 score, when both retrieval paths find it. In hybrid mode, the direct chunk
-lexical and semantic legs are
-RRF-fused separately from the item legs; the chunk takes the maximum of its
-direct RRF score and folded item RRF score. Raw BM25 and distance scores
-are never compared with RRF scores. A score merge preserves the existing
+lexical and semantic legs are RRF-fused separately from the item legs;
+the chunk takes the maximum of its direct RRF score and folded item RRF
+score. Raw BM25 and distance scores are never compared with RRF scores.
+A score merge preserves the existing
 chunk envelope's `matched_constituents` and other metadata, and emits the
 chunk only once.
 
