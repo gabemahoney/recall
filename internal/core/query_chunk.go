@@ -29,9 +29,11 @@ package core
 //
 // Chunk envelopes enter the pipeline BEFORE resortRankedEnvelopes, so the
 // final sort places them correctly relative to item envelopes. Chunk↔item
-// dedup (dedupChunkVsConstituent) runs as usual. fuseRRF (hybrid) uses
-// smallestConstituentID as the merge key so chunk envelopes participate
-// correctly.
+// dedup (dedupChunkVsConstituent) runs as usual. Duplicate chunk scores
+// merge by MAX, preserving the existing envelope's matched constituents.
+// Hybrid fuses the two direct chunk legs separately before MAX-merging
+// their RRF scores with folded item RRF scores; raw scores never cross
+// into the fused pool. smallestConstituentID is the stable chunk key.
 //
 // # MatchedConstituents policy for direct chunk FTS hits
 //
@@ -137,8 +139,8 @@ import (
 )
 
 // appendChunkLexicalHits adds direct FTS chunk hits to the envelope list,
-// deduplicating against chunk envelopes already present (from the item→chunk
-// chunkify fold, foldItemHits). The anyToken flag controls the FTS match
+// MAX-merging scores into chunk envelopes already present (from the
+// item→chunk chunkify fold, foldItemHits). The anyToken flag controls the FTS match
 // semantics: true = OR (all callers — lexical and hybrid — pass true for
 // recall-oriented chunk matching); false = AND is never used by callers but
 // remains available for completeness. All production call sites pass true:
@@ -210,10 +212,9 @@ func appendChunkLexicalHits(
 		return envs, nil
 	}
 
-	// Build the set of smallest-constituent-IDs for chunk envelopes already
-	// in envs (from the item→chunk chunkify fold, foldItemHits) so we don't
-	// double-count the same chunk.
-	existingChunkMinIDs := existingChunkMinIDSet(envs)
+	// Retain existing envelopes so a duplicate direct hit can improve its
+	// score without rehydrating or changing its matched constituents.
+	existingChunks := existingChunkEnvelopes(envs)
 
 	// Query tokens for MatchedConstituents precision filtering (case-insensitive).
 	queryTokens := strings.Fields(strings.ToLower(req.Text))
@@ -222,7 +223,7 @@ func appendChunkLexicalHits(
 	slots := k
 	for start := 0; start < len(ftsHits) && slots > 0; start += k {
 		window := ftsHits[start:min(start+k, len(ftsHits))]
-		newEnvs, slots, err = appendChunkLexicalWindow(ctx, s, req, mode, window, existingChunkMinIDs, queryTokens, newEnvs, slots, restr)
+		newEnvs, slots, err = appendChunkLexicalWindow(ctx, s, req, mode, window, existingChunks, queryTokens, newEnvs, slots, restr)
 		if err != nil {
 			return nil, err
 		}
@@ -237,7 +238,8 @@ func appendChunkLexicalHits(
 // appendChunkLexicalWindow hydrates one rank-ordered window of chunk FTS
 // hits and appends each admitted hit's envelope to newEnvs, spending one of
 // the remaining slots per hit that is admitted or already represented in
-// existingChunkMinIDs, in rank order, and stopping when none remain. It
+// existingChunks, in rank order, and stopping when none remain. Duplicate
+// hits MAX-merge their scores into the existing envelopes. It
 // returns the extended newEnvs and the slots left. restr restricts every
 // chunk and item read (see appendChunkLexicalHits).
 func appendChunkLexicalWindow(
@@ -246,7 +248,7 @@ func appendChunkLexicalWindow(
 	req QueryRequest,
 	mode coretype.RetrievalMode,
 	window []store.ChunkLexicalHit,
-	existingChunkMinIDs map[int64]struct{},
+	existingChunks map[int64]*coretype.Envelope,
 	queryTokens []string,
 	newEnvs []coretype.Envelope,
 	slots int,
@@ -271,7 +273,7 @@ func appendChunkLexicalWindow(
 	// same chunk, already folded by the chunkify fold, foldItemHits) are not
 	// re-emitted.
 	isDup := func(chunkID int64) bool {
-		_, dup := existingChunkMinIDs[smallestInt64(allChunks[chunkID].ConstituentItemIDs)]
+		_, dup := existingChunks[smallestInt64(allChunks[chunkID].ConstituentItemIDs)]
 		return dup
 	}
 	newChunkIDs := make([]int64, 0, len(windowIDs))
@@ -307,6 +309,8 @@ func appendChunkLexicalWindow(
 			continue
 		}
 		if isDup(h.ChunkID) {
+			env := existingChunks[smallestInt64(allChunks[h.ChunkID].ConstituentItemIDs)]
+			env.Score = max(env.Score, h.Score)
 			slots--
 			continue
 		}
@@ -416,7 +420,7 @@ func appendChunkSemanticHits(
 		return envs, nil
 	}
 
-	existingChunkMinIDs := existingChunkMinIDSet(envs)
+	existingChunks := existingChunkEnvelopes(envs)
 
 	allChunkIDs := make([]int64, 0, len(knnHits))
 	scoreByChunkID := make(map[int64]float64, len(knnHits))
@@ -434,7 +438,8 @@ func appendChunkSemanticHits(
 		return nil, fmt.Errorf("core.appendChunkSemanticHits: hydrate chunk rows: %w", err)
 	}
 
-	// Filter out chunks already represented in envs.
+	// MAX-merge scores for chunks already represented in envs, retaining
+	// their metadata and avoiding duplicate constituent hydration.
 	newChunkIDs := make([]int64, 0, len(allChunkIDs))
 	for _, chunkID := range allChunkIDs {
 		ch, ok := allChunks[chunkID]
@@ -442,7 +447,9 @@ func appendChunkSemanticHits(
 			continue
 		}
 		minID := smallestInt64(ch.ConstituentItemIDs)
-		if _, exists := existingChunkMinIDs[minID]; !exists {
+		if env, exists := existingChunks[minID]; exists {
+			env.Score = max(env.Score, scoreByChunkID[chunkID])
+		} else {
 			newChunkIDs = append(newChunkIDs, chunkID)
 		}
 	}
@@ -491,23 +498,40 @@ func appendChunkSemanticHits(
 	return append(envs, newEnvs...), nil
 }
 
-// existingChunkMinIDSet returns the set of smallest-constituent-IDs for
-// all chunk envelopes already in envs. Used to skip new chunk hits that
-// are already represented via the item→chunk chunkify fold (foldItemHits).
+// existingChunkEnvelopes indexes chunk envelopes by smallest constituent
+// ID so direct hits can MAX-merge scores into an already-folded chunk.
+// Callers must finish using the pointers before appending to envs, since
+// an append can reallocate its backing array.
 //
 // The smallest constituent ID is the stable, unique per-chunk key used
 // throughout the pagination pipeline (smallestConstituentID in
 // pagination_engine.go). The non-overlapping constituent policy (SR-1.3)
 // guarantees two different chunks never share a smallest constituent ID.
-func existingChunkMinIDSet(envs []coretype.Envelope) map[int64]struct{} {
-	set := make(map[int64]struct{})
-	for _, e := range envs {
-		if !isChunkEnvelope(e) {
+func existingChunkEnvelopes(envs []coretype.Envelope) map[int64]*coretype.Envelope {
+	byID := make(map[int64]*coretype.Envelope)
+	for i := range envs {
+		if !isChunkEnvelope(envs[i]) {
 			continue
 		}
-		set[smallestConstituentID(e)] = struct{}{}
+		byID[smallestConstituentID(envs[i])] = &envs[i]
 	}
-	return set
+	return byID
+}
+
+// mergeChunkScores combines scores on the same scale, preserving the
+// existing envelope and its matched constituents when both paths hit it.
+// New chunk envelopes retain the direct legs' admission and metadata.
+func mergeChunkScores(envs, chunks []coretype.Envelope) []coretype.Envelope {
+	existing := existingChunkEnvelopes(envs)
+	var newEnvs []coretype.Envelope
+	for _, ch := range chunks {
+		if env, ok := existing[smallestConstituentID(ch)]; ok {
+			env.Score = max(env.Score, ch.Score)
+		} else {
+			newEnvs = append(newEnvs, ch)
+		}
+	}
+	return append(envs, newEnvs...)
 }
 
 // smallestInt64 returns the smallest value in a non-empty int64 slice,

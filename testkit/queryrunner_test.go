@@ -636,3 +636,39 @@ func TestRunEntriesInCategory_WiresLoadAndRun(t *testing.T) {
 		}
 	}
 }
+
+// b.kvm: the runner uses single-shot core.Query, so k=3 must deliver the
+// standup chunk and both singletons even when constituent hits crowd the
+// first three item ranks. This is also the query path score-probe uses.
+func TestRunEntry_ChunkFoldingDoesNotSpendResultSlots(t *testing.T) {
+	ct, err := NewFakeConceptTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Load(t, Options{
+		Channels: []string{ChannelRecallStandup},
+		Embedder: &EmbedderOptions{Kind: EmbedderFake, ConceptTable: ct},
+		Drain:    &DrainOptions{Mode: DrainFull},
+		Chunker:  &ChunkerOptions{Kind: LLMFake, FakeOptions: StandupSummaryFakeOptions()},
+	})
+	DrainChunkQueue(t, h)
+	DrainSummaryQueue(t, h)
+	ext := append([]string{StandupChunkConstituentsInOrder[0]}, StandupSingletons...)
+	var ids []int64
+	for _, id := range ext {
+		ids = append(ids, h.Item(id).ID)
+	}
+	for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
+		t.Run(string(mode), func(t *testing.T) {
+			res := RunEntry(context.Background(), h, QueryEntry{
+				File: "synthetic/folded-envelope-count.jsonl", Line: 1, Name: "folded-envelope-count",
+				Mode: mode, Text: StandupConstituentPhrase, K: 3,
+				FilterSpec: core.FilterSpec{Source: SourceSlackfake, Scope: ChannelRecallStandup},
+				Expected:   ExpectedResult{Ordering: OrderingSet, Items: ext, ItemIDs: ids},
+			})
+			if !res.Passed || len(res.Envelopes) != 3 {
+				t.Fatalf("RunEntry returned %d envelopes, passed=%v: %s", len(res.Envelopes), res.Passed, res.FailureMessage)
+			}
+		})
+	}
+}
