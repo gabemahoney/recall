@@ -133,14 +133,19 @@ func WaitTopicStageHeld(tb testing.TB, stateDir string, batches int, records fun
 // and, if not, what it saw, which the failure names (what).
 func WaitTopicCondition(tb testing.TB, what string, cond func() (bool, string)) {
 	tb.Helper()
-	deadline := time.Now().Add(TopicPauseWaitDeadline)
+	waitTopicCondition(tb, what, TopicPauseWaitDeadline, cond)
+}
+
+func waitTopicCondition(tb testing.TB, what string, timeout time.Duration, cond func() (bool, string)) {
+	tb.Helper()
+	deadline := time.Now().Add(timeout)
 	for {
 		ok, saw := cond()
 		if ok {
 			return
 		}
 		if time.Now().After(deadline) {
-			tb.Fatalf("testkit.WaitTopicCondition: after %s, %s did not hold; last saw %s", TopicPauseWaitDeadline, what, saw)
+			tb.Fatalf("testkit.WaitTopicCondition: after %s, %s did not hold; last saw %s", timeout, what, saw)
 		}
 		time.Sleep(topicPausePoll)
 	}

@@ -9,12 +9,13 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// TopicPassServedValuesPerOwner requires twelve full vector-deletion batches
-// per owner, while keeping the served re-embedding fixture below store scale.
+// TopicPassServedValuesPerOwner retains the multibatch served workload for
+// each of two owners; deletion uses a smaller per-batch vector allowance.
 const TopicPassServedValuesPerOwner = 12 * store.TopicVectorCap
 
-// TopicPassServedUpgradeWait allows the production-spaced backlog batches and
-// phase checker to finish; it is a wall-clock backstop, never a timing assertion.
+// TopicPassServedUpgradeWait allows production-spaced re-embedding, vector
+// passes and the phase checker to finish. It is a wall-clock backstop, never a
+// timing assertion.
 const TopicPassServedUpgradeWait = 3 * time.Minute
 
 // SeedTopicPassUpgrade seeds recorded model-A vectors for two owners before

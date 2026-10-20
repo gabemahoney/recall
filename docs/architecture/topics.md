@@ -1677,7 +1677,12 @@ deletes/inserts only. It runs as a spaced `worker_write` transaction under the
 [row budget and vector cap](#13-the-row-budget) and
 [batch-spacing rule](#15-batch-spacing). It checks every affected owner's
 lease through the shared write retry, waiting with no transaction held.
-Embedding and network calls occur outside this store write.
+Embedding, network calls and successful-vector serialization occur outside
+this store write. Serialized vectors are reused across lease retries; every
+attempt still rechecks the durable guards under the write lock. Within an
+attempt, one prepared guard-read statement serves all outcomes and one
+prepared vector-insert statement serves all accepted successes, avoiding
+per-outcome SQL compilation.
 
 The mixed transaction only reads leases. Finding an expired lease rolls back
 the entire attempt before any outcome or vector changes. A separate spaced
@@ -2035,7 +2040,11 @@ end it wrote into the batch-spacing record. Every field is a number, a time, a
 boolean or a member of a closed enumeration, so no key, value, owner or cursor text can leak
 through it. Tests prove the row budget, the vector cap and the spacing from
 the record, never from counts they compute themselves. Untagged tests record
-the hold; the absolute hold ceiling is asserted by the release check (§26).
+the hold, with the narrow 250 ms assertion for served pass restart
+`worker_write` records defined in the
+[Topics test conventions](../guides/test-writing-guide.md#topics).
+The release check (§26) asserts the absolute hold ceiling under the full
+real-model workload.
 
 The `chunk_deletion` record carries each deleted chunk's id, valid-slot count
 and the partition's newest chunk id. Tests require exactly one chunk for a
@@ -2335,8 +2344,11 @@ the read-only pass helpers and the approved test-placement deviations.
 
 `internal/store/topics_test.go` tests embedding work order, eligibility,
 effective merge placement, conditional mixed outcomes, atomic replacement,
-durable retries and the key-version seeder. It proves the owner-qualified
-read exception for ordinary/backlog selection and phase checking with exact
+durable retries and the key-version seeder. A compilation-count regression
+requires one guard-read preparation and one vector-insert preparation per
+successful batch, while checking row accounting and each vector's bytes.
+It proves the owner-qualified read exception for ordinary/backlog selection
+and phase checking with exact
 raw-entry counts, removed-row prefixes, a writer committing while each
 snapshot stays open and a held owner lease. Phase tests cover both blockers
 at entry 1,001, the all-removed case and a stale phase-number guard.
@@ -2464,7 +2476,9 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   normal restart from durable progress. Both surfaces return the same
   current-model search page during and after deletion; final vector and
   missing-record counts prove completion. Every launched process records
-  its transactions for the strict budget and spacing checks.
+  its transactions for the strict budget and spacing checks. Its restart
+  diagnostics and explicitly requested worker-hold assertion follow the
+  [Topics test conventions](../guides/test-writing-guide.md#topics).
 - `test/acceptance/topics_release_test.go`: real-backend acceptance assertions
   for new-value freshness with seven owners, idle or during a 50,000-item
   message backfill, and display-key semantic ranking with every target value
@@ -4271,8 +4285,11 @@ SR-16.2's release-tagged `TestTopicsWriteLock_SR162` in
 25,000-value worst cases against running serve with the real backend.
 Seeding/restoration are stopped setup: their deterministic records remain
 checked, while hold and cross-process recorded-end spacing assertions cover
-the measured non-seed windows. Untagged tests record holds without asserting
-this release ceiling. Successful validation of the current implementation
+the measured non-seed windows. Untagged tests record holds, with the narrow
+250 ms assertion for served pass restart `worker_write` records defined in the
+[Topics test conventions](../guides/test-writing-guide.md#topics). This
+fake-model assertion does not establish compliance under the full real-model
+release workload. Successful validation of the current implementation
 under the complete real-model release workload remains pending; measurements
 and run history belong only in the tickets.
 

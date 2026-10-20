@@ -37,6 +37,8 @@ import (
 	"math"
 	"sort"
 	"time"
+
+	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
 )
 
 // TopicEmbedCandidate contains the snapshot facts needed to build one input.
@@ -504,6 +506,9 @@ func (s *Store) WriteTopicEmbedOutcomes(ctx context.Context, outcomes []TopicEmb
 		return out, ErrTopicReadBound
 	}
 	seen := make(map[int64]bool, len(outcomes))
+	// Serialization does not depend on durable guards. Keep it outside the
+	// write lock, including on retries for a held or expired owner lease.
+	vectors := make(map[int64][]byte, len(outcomes))
 	for _, outcome := range outcomes {
 		if outcome.Owner == "" || outcome.Model == "" || outcome.ValueNumber < 1 || outcome.KeyVersion < 1 || seen[outcome.ValueNumber] {
 			return out, errors.New("store.WriteTopicEmbedOutcomes: invalid or duplicate outcome")
@@ -519,6 +524,11 @@ func (s *Store) WriteTopicEmbedOutcomes(ctx context.Context, outcomes []TopicEmb
 					return out, errors.New("store.WriteTopicEmbedOutcomes: non-finite vector")
 				}
 			}
+			blob, err := sqlitevec.SerializeFloat32(outcome.Vector)
+			if err != nil {
+				return out, fmt.Errorf("store.WriteTopicEmbedOutcomes: serialize vector: %w", err)
+			}
+			vectors[outcome.ValueNumber] = blob
 		case TopicEmbedRefused, TopicEmbedChargedFailure:
 		default:
 			return out, errors.New("store.WriteTopicEmbedOutcomes: unknown outcome kind")
@@ -529,7 +539,7 @@ func (s *Store) WriteTopicEmbedOutcomes(ctx context.Context, outcomes []TopicEmb
 		err := s.RetryTopicWrite(ctx, waitOwner, func() error {
 			out.Applied, out.Discarded = 0, 0
 			stats, err := s.runTopicTx(ctx, TopicTxWorker, func(t *topicTx) error {
-				return s.writeTopicEmbedOutcomes(ctx, t, outcomes, waitOwner, &out)
+				return s.writeTopicEmbedOutcomes(ctx, t, outcomes, vectors, waitOwner, &out)
 			})
 			out.Transaction = stats
 			return err
@@ -560,7 +570,7 @@ func (s *Store) WriteTopicEmbedOutcomes(ctx context.Context, outcomes []TopicEmb
 	}
 }
 
-func (s *Store) writeTopicEmbedOutcomes(ctx context.Context, t *topicTx, outcomes []TopicEmbedOutcome, waitOwner string, out *TopicEmbedWriteResult) error {
+func (s *Store) writeTopicEmbedOutcomes(ctx context.Context, t *topicTx, outcomes []TopicEmbedOutcome, vectors map[int64][]byte, waitOwner string, out *TopicEmbedWriteResult) error {
 	state, err := ReadTopicEmbeddingState(ctx, t)
 	if err != nil {
 		return err
@@ -570,6 +580,15 @@ func (s *Store) writeTopicEmbedOutcomes(ctx context.Context, t *topicTx, outcome
 	successes := make([]TopicEmbedOutcome, 0, len(outcomes))
 	vectorKeys := []string{}
 	checkedOwners := map[int64]bool{}
+	var guards *sql.Stmt
+	defer func() {
+		if guards != nil {
+			// QueryRow.Scan closes the rows, resetting the ncruces statement
+			// and reporting read/reset errors. Finalizing this reset statement
+			// cannot add an execution error or supersede the checked error.
+			_ = guards.Close()
+		}
+	}()
 	for _, outcome := range outcomes {
 		if outcome.Model != state.CurrentModel {
 			out.Discarded++
@@ -578,10 +597,16 @@ func (s *Store) writeTopicEmbedOutcomes(ctx context.Context, t *topicTx, outcome
 		if err := t.reads.charge(); err != nil {
 			return err
 		}
+		if guards == nil {
+			guards, err = t.tx.PrepareContext(ctx, readTopicEmbedOutcomeSQL)
+			if err != nil {
+				return fmt.Errorf("prepare topic outcome guards: %w", err)
+			}
+		}
 		row := topicEmbedRowOutcome{Number: outcome.ValueNumber, Model: outcome.Model, Version: outcome.KeyVersion}
 		var owner string
 		var version int64
-		err := t.QueryRowContext(ctx, readTopicEmbedOutcomeSQL, outcome.ValueNumber, outcome.Owner).Scan(
+		err := guards.QueryRowContext(ctx, outcome.ValueNumber, outcome.Owner).Scan(
 			&row.OwnerID, &owner, &version, &row.Failed, &row.Charges, &row.Retries)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && version != outcome.KeyVersion) {
 			out.Discarded++
@@ -646,9 +671,24 @@ func (s *Store) writeTopicEmbedOutcomes(ctx context.Context, t *topicTx, outcome
 			return err
 		}
 	}
-	for _, success := range successes {
-		if err := t.insertTopicVector(ctx, success.Owner, success.Model, success.ValueNumber, success.Vector); err != nil {
-			return err
+	if len(successes) != 0 {
+		// Reusing the statement avoids compiling the vec0 insert once for
+		// every success while the transaction holds the global write lock.
+		insert, err := t.tx.PrepareContext(ctx, insertTopicVectorSQL)
+		if err != nil {
+			return fmt.Errorf("prepare topic outcome vector insert: %w", err)
+		}
+		defer func() {
+			// ncruces Exec resets the statement and returns execution/reset
+			// errors, checked below. Finalization cannot add an execution
+			// error after that reset, including when an insert failed.
+			_ = insert.Close()
+		}()
+		for _, success := range successes {
+			if _, err := t.execVectorPrepared(ctx, insert, TopicStmtInsert, TopicVectorInsert,
+				topicVectorKey(success.ValueNumber, success.Model), success.Owner, success.Model, vectors[success.ValueNumber]); err != nil {
+				return fmt.Errorf("insert topic outcome vector: %w", err)
+			}
 		}
 	}
 	if len(rows) != 0 {
