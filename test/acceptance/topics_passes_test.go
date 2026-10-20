@@ -105,6 +105,39 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// b.cda explicitly enforces SR-16.2 for this served worker workload.
+	// Other transaction kinds retain the ordinary hold reporting.
+	defer func() {
+		all, err := testkit.ReadTopicTxLog(path)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		worker, other := -1, -1
+		var workerRecords []store.TopicTxStats
+		for i, r := range all {
+			if r.Kind == store.TopicTxWorker {
+				workerRecords = append(workerRecords, r)
+				if worker < 0 || r.LockHold > all[worker].LockHold {
+					worker = i
+				}
+			} else if other < 0 || r.LockHold > all[other].LockHold {
+				other = i
+			}
+		}
+		for _, i := range []int{worker, other} {
+			if i >= 0 {
+				r := all[i]
+				t.Logf("slowest transaction kind=%s index=%d began=%s hold=%s committed=%t read_rows=%d budget_rows=%d vectors_removed=%d statements=%+v", r.Kind, i, r.Began.Format(time.RFC3339Nano), r.LockHold, r.Committed, r.ValueRowsRead, r.BudgetRows(), r.VectorsRemoved, r.Statements)
+			}
+		}
+		if worker < 0 {
+			t.Error("served upgrade recorded no worker_write transactions")
+		}
+		if err := testkit.CheckTopicTxHolds(workerRecords); err != nil {
+			t.Error(err)
+		}
+	}()
 	var committed int
 	for _, r := range before {
 		if r.Kind == store.TopicTxVectorPass && r.Committed {
@@ -115,6 +148,18 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 		t.Fatalf("kill record has only %d committed deletion batches", committed)
 	}
 	testkit.CheckTopicTxUntagged(t, before)
+	remaining := testkit.TopicVectorCount(t, d.StateDir, a)
+	t.Logf("normal restart: obsolete_vectors=%d deletion_row=%d total_values=%d", remaining, *killed.DeletionPassProgress, total)
+	restartStarted := time.Now()
+	var restartElapsed time.Duration
+	defer func() {
+		elapsed := restartElapsed
+		if elapsed == 0 {
+			elapsed = time.Since(restartStarted)
+		}
+		left := testkit.TopicVectorCount(t, d.StateDir, a)
+		t.Logf("normal restart deletion: elapsed=%s removed=%d remaining=%d vectors_per_second=%.1f", elapsed.Round(time.Millisecond), remaining-left, left, float64(remaining-left)/elapsed.Seconds())
+	}()
 	d.Start(t)
 	resumed := testkit.TopicEmbeddingSnapshot(t, d.StateDir)
 	if resumed.PhaseNumber != killed.PhaseNumber || resumed.CurrentModel != b {
@@ -124,6 +169,7 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 		t.Fatalf("restart reset durable coverage: %+v -> %+v", killed, resumed)
 	}
 	final := testkit.WaitTopicPassesDone(t, d.StateDir)
+	restartElapsed = time.Since(restartStarted)
 	if final.DeletionPassProgress != nil || final.StalePassProgress != nil {
 		t.Fatalf("completed progress retained: %+v", final)
 	}
@@ -145,13 +191,17 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var resumedBatches int
 	for _, r := range records[len(before):] {
 		if r.Kind == store.TopicTxEmbeddingState && r.Committed {
 			t.Fatal("normal reconciliation rewrote pass state")
 		}
+		if r.Kind == store.TopicTxVectorPass && r.Committed {
+			resumedBatches++
+		}
 	}
 	testkit.CheckTopicTxUntagged(t, records)
-	t.Logf("served deletion covered %d values, minimum %d capped data batches", total, total/int64(store.TopicVectorCap))
+	t.Logf("served deletion covered %d values; normal restart committed %d vector-pass batches", total, resumedBatches)
 	// An ordinary read after shutdown observes the same final singleton.
 	read, err := store.ReadTopicEmbeddingStateFromDir(context.Background(), d.StateDir)
 	if err != nil || !reflect.DeepEqual(read, final) {

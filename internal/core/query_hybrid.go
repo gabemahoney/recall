@@ -19,8 +19,9 @@ package core
 //     population identically because it does so from the same filter
 //     value. This file does NOT re-implement filter evaluation —
 //     that would violate SR-1.6's "one shared evaluation site".
-//  4. Fuse via fuseRRF (pure function) and cap at k AFTER fusion, per
-//     SR-5.1's hybrid-k contract.
+//  4. Fuse via fuseRRF (pure function), preserving the full pool for the
+//     chunkify fold. Query caps single-shot k after envelope construction;
+//     QueryPage slices its pages from the full envelope pool.
 //
 // # Empty-text short-circuit
 //
@@ -52,9 +53,8 @@ import (
 // upstream, so this file never has to re-check).
 //
 // Leg-depth policy: rank runs BOTH legs at the same depth (uniform
-// depth), fuseRRF merges their union, and the k cap (single-shot only)
-// applies AFTER fusion. Single-shot calls rank once at the request's own
-// k. Paginated calls rank at the cursor-frozen maxTotal+1 depth
+// depth), and fuseRRF merges their full union. Single-shot starts at the
+// request's own k; pagination starts at cursor-frozen maxTotal+1 depth
 // (saturating at math.MaxInt; see QueryPage), deepened uniformly when the
 // fused hits fold into too few envelopes (foldItemHits; deep fusion — see
 // SR-5.1's fusion-depth clarification). Each leg runs at that depth and
@@ -79,14 +79,10 @@ import (
 type hybridLegs struct {
 	sem *semanticLeg
 	lex *lexicalLeg
-	// capAtK applies the single-shot hybrid-k contract: the fused list is
-	// cut to the ranking depth k. Paginated hybrid keeps the full pool.
-	capAtK bool
 }
 
-// newHybridLegs resolves both legs for req. capAtK is true on the
-// single-shot path (Query without a retrieval limit).
-func newHybridLegs(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, restr store.ConversationRestriction, capAtK bool) (*hybridLegs, error) {
+// newHybridLegs resolves both legs for req.
+func newHybridLegs(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, restr store.ConversationRestriction) (*hybridLegs, error) {
 	// Both legs receive the SAME request. That is how SR-5.2's
 	// "one pre-filtered candidate population per query" is enforced:
 	// each leg resolves the filtered population identically because
@@ -113,7 +109,7 @@ func newHybridLegs(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 	// (PRD mixed-query criterion), which degenerates fusion to
 	// semantic-only. E2's exact-token AND contract is preserved for pure
 	// lexical mode. Decision recorded on t2.o7w.id.ot.
-	return &hybridLegs{sem: sem, lex: newLexicalLeg(req, restr, true), capAtK: capAtK}, nil
+	return &hybridLegs{sem: sem, lex: newLexicalLeg(req, restr, true)}, nil
 }
 
 // rank runs both legs at depth k and fuses them. The fused hits are
@@ -132,18 +128,9 @@ func (h *hybridLegs) rank(ctx context.Context, s *store.Store, k int) ([]coretyp
 	// deterministically ordered by fused score desc, ItemID asc.
 	fused := fuseRRF(semHits, lexHits)
 
-	// Apply k AFTER fusion, per SR-5.1's hybrid-k contract. Doing so
-	// AFTER (rather than pre-capping each leg to k/2 or similar)
-	// preserves the invariant that an item strongly favored by one
-	// leg can still appear in the top-k even if the other leg missed
-	// it entirely (the one-leg-only degeneration in the RRF formula).
-	//
-	// Paginated hybrid skips this final cap: the pagination engine
-	// slices the fused pool page-by-page under the cursor-frozen k.
-	// Capping here would truncate the pool to k items and starve every
-	// page past the first, defeating pagination.
-	if h.capAtK && len(fused) > k {
-		fused = fused[:k]
-	}
+	// Preserve the union: foldItemHits needs every shallower ranking to
+	// be a subset of a deeper one, and all=true must mean the full pool.
+	// A fused-item cap can violate both properties as RRF order changes
+	// with depth. Single-shot k is applied to the final envelopes instead.
 	return fused, semAll && lexAll, nil
 }

@@ -765,6 +765,11 @@ rank correctly alongside item results. The existing chunk↔item deduplication
 (`dedupChunkVsConstituent`) prevents a chunk and its constituent items from
 both appearing in the same result set.
 
+When both retrieval paths find the same chunk, its scores MAX-merge on the
+mode's scale while preserving the existing envelope's matched constituents
+and other metadata. Hybrid fuses the direct chunk legs separately before
+merging; see the [score field convention](../reference/surfaces.md#score-field-convention).
+
 **In short:** without the ChunkWorker draining `pending_chunk` rows, the
 chunks table stays empty and the chunk retrieval legs return nothing. A
 `recall serve` that comes up with the ChunkWorker disabled silently degrades

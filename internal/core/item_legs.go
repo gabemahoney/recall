@@ -64,7 +64,8 @@ package core
 // snapshot covers every shallower hit, so a shallower ranking is counted
 // and folded against it, and fold counts only grow with depth.
 //
-// Single-shot Query (no retrieval limit) ranks once at its k, unchanged.
+// Single-shot Query uses the same envelope-counted depth with k as its
+// target, and caps the final envelope list after the direct chunk legs.
 
 import (
 	"context"
@@ -122,7 +123,7 @@ func newItemLegs(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 		}
 		return sem, depth, sem.vec, sem.candIDs, nil
 	case coretype.RetrievalModeHybrid:
-		hyb, err := newHybridLegs(ctx, s, emb, req, restr, retrievalLimit == 0)
+		hyb, err := newHybridLegs(ctx, s, emb, req, restr)
 		if err != nil {
 			return nil, 0, nil, nil, err
 		}
@@ -136,8 +137,8 @@ func newItemLegs(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 // foldItemHits ranks legs and folds the hits into chunk envelopes (the
 // chunkify fold: readChunkifySnapshot, then chunkifySnapshot.fold,
 // chunkify.go), deepening the ranking until the fold holds want
-// envelopes (file header). want is the paginated retrieval limit; 0, the
-// single-shot path, ranks once at depth.
+// envelopes (file header). want is the paginated retrieval limit or
+// single-shot k; zero disables deepening.
 func foldItemHits(ctx context.Context, s *store.Store, legs itemLegs, mode coretype.RetrievalMode, restr store.ConversationRestriction, depth, want int) ([]coretype.Envelope, error) {
 	hits, all, err := legs.rank(ctx, s, depth)
 	if err != nil {

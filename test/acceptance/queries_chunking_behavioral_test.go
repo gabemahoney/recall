@@ -269,28 +269,32 @@ func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ChunkFirst(t *testing.T) {
 }
 
 // TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst pins
-// the mirror scenario: pick a query where the chunk envelope trails
-// singletons — the chunk ends up on a later page. We use browse on
-// scope=standup so browse's contract "always singletons, never
-// chunks" holds; the mirror-direction chunk case is exercised by
-// TokenChunkable + author filter where per-constituent BM25 stays
-// even across items, leaving item-ID tiebreak in charge. Since the
-// chunkify fold uses the SMALLEST constituent ID for the chunk's
-// tiebreak, the chunk trails S1/S2 (whose IDs are strictly greater).
+// the mirror scenario: the singleton's complete body gives it a strong
+// lexical match, while the direct chunk leg's OR-token match still
+// admits the chunk at a lower score. Unlike TokenChunkable's former
+// item-score tie, this ordering holds with b.qu7's MAX merge of direct
+// and folded chunk scores. SR-5.4 requires dedup in either direction;
+// it does not prescribe singleton-first ordering for TokenChunkable.
 func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst(t *testing.T) {
 	t.Parallel()
 	h := loadChunkingHandle(t)
 	extByID := testkit.ExternalIDsByInternalID(h)
 	ctx := context.Background()
 
-	// K=2 splits the 3-envelope population {chunk, S1, S2} across two
-	// pages. The chunk envelope, ordered by smallest-constituent-ID
-	// under lexical tiebreak, trails both singletons.
+	singleton := h.Item(testkit.ItemStandupSingleAlpha)
+	// K=1 puts the stronger singleton on page 1 and the chunk on page 2.
 	req := standupPageReq(t, core.FilterSpec{},
-		testkit.TokenChunkable, coretype.RetrievalModeLexical, 2)
+		singleton.Text, coretype.RetrievalModeLexical, 1)
 	pages := testkit.WalkAllPages(ctx, t, h, req, testkit.OpenVisibility, 8)
-	if len(pages) < 2 {
-		t.Fatalf("constituent-first: expected multi-page walk, got %d page(s)", len(pages))
+	if len(pages) != 2 || len(pages[0].Results) != 1 || len(pages[1].Results) != 1 {
+		t.Fatalf("constituent-first: want two one-result pages; got %+v", pages)
+	}
+	first, second := pages[0].Results[0], pages[1].Results[0]
+	if testkit.IsChunkEnvelope(first) || len(first.Constituents) != 1 || first.Constituents[0].ItemID != singleton.ID || !testkit.IsChunkEnvelope(second) {
+		t.Fatalf("constituent-first: want SingleAlpha on page 1 and chunk on page 2; got %+v then %+v", first, second)
+	}
+	if first.Score <= second.Score {
+		t.Fatalf("constituent-first: singleton score %g must exceed chunk score %g", first.Score, second.Score)
 	}
 	union := testkit.UnionEnvelopes(pages)
 	// Assert the chunk envelope actually landed on a page STRICTLY

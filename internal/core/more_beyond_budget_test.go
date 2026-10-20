@@ -475,12 +475,10 @@ const (
 	foldControlMBB
 	// adverseMBB: the read also holds a chunk envelope whose constituents
 	// crowd a singleton out of the head of the item ranking, so the row
-	// fails without the b.vwm fix. Single-shot Query at k=n ranks n items
-	// once, as the paginated read at max_total n-1 did before the fix, and
-	// must fold them into fewer than n envelopes. For lexical and semantic
-	// that is exactly the pre-fix failure; for hybrid it is a necessary
-	// condition only, since paginated hybrid fuses the legs' whole union
-	// where single-shot keeps its first k.
+	// failed without the b.vwm fix. Single-shot Query now deepens too
+	// (b.kvm), so also check that it returns the whole envelope population
+	// at k=n. The designed fixture below independently pins the crowded
+	// item ranking that caused the original pagination failure.
 	adverseMBB
 )
 
@@ -542,9 +540,9 @@ func checkBudgetBoundaryMBB(t *testing.T, s *store.Store, base core.PageRequest,
 		if err != nil {
 			t.Fatalf("single-shot Query(k=%d): %v", n, err)
 		}
-		if len(single) >= n {
-			t.Fatalf("premise: single-shot Query at k=%d folds its item hits into %d envelopes %v, not fewer than %d: no chunk constituents crowd a singleton out of the item ranking's head, so this row passes without the b.vwm fix",
-				n, len(single), envIdentitiesMBB(single), n)
+		if got := envIdentitiesMBB(single); len(single) != n || !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(wholeIDs))) {
+			t.Fatalf("single-shot Query(k=%d) delivered %d envelopes %v; want all %d envelopes %v (b.kvm)",
+				n, len(single), got, n, wholeIDs)
 		}
 	}
 
@@ -602,9 +600,8 @@ func checkBudgetBoundaryMBB(t *testing.T, s *store.Store, base core.PageRequest,
 //
 // The fake embedder ranks these texts by its hash component, not by
 // design (neither carries a concept keyword), so a small fixture edit can
-// reorder the semantic leg. The adverse rows therefore assert their
-// adverse ranking as a premise (adverseMBB) and fail loudly, rather than
-// pass as no regression, when it goes;
+// reorder the semantic leg. The historically adverse rows also check
+// single-shot completeness (adverseMBB, b.kvm);
 // TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary is the regression
 // that holds by construction. Browse (no fold), lexical, whose BM25 order
 // puts the singletons above most constituents here, and hybrid on the

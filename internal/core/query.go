@@ -435,12 +435,10 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// browse branch returned above so it never lands here — browse
 	// always synthesizes singletons (SR-5.5).
 	//
-	// foldItemHits ranks the legs and folds the hits. On the paginated
-	// path it counts the retrieval depth in envelopes, not items (b.vwm):
-	// it deepens the ranking until the fold holds cfg.retrievalLimit
-	// envelopes or the legs run out, so the has-more probe and the
-	// max_total budget are never spent on a chunk's extra constituents.
-	// Single-shot (cfg.retrievalLimit == 0) ranks once at k.
+	// foldItemHits counts the retrieval depth in envelopes, not items:
+	// it deepens until the fold holds depth envelopes or the legs run
+	// out. depth is the paginated retrieval limit (including its probe)
+	// or single-shot k, so extra constituents never spend result slots.
 	//
 	// After folding, MAX aggregation may have promoted a chunk whose
 	// first hit was mid-list; resortRankedEnvelopes re-establishes the
@@ -454,14 +452,14 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// appendChunkLexicalHits, appendChunkSemanticHits), each of which
 	// applies it in store query construction (SR-12.4 items 6-8), as the
 	// item legs above do.
-	envs, cerr := foldItemHits(ctx, s, legs, mode, restr, depth, cfg.retrievalLimit)
+	envs, cerr := foldItemHits(ctx, s, legs, mode, restr, depth, depth)
 	if cerr != nil {
 		return nil, cerr
 	}
 
 	// Chunk-direct retrieval legs (b.dog). Run AFTER the chunkify fold
-	// (foldItemHits) so existingChunkMinIDSet correctly identifies chunks
-	// already folded from item hits, avoiding double-counting.
+	// (foldItemHits) so direct scores can merge into chunks already folded
+	// from item hits, without emitting duplicate envelopes.
 	//
 	// Retrieval depth for chunk legs: the item legs' base depth from
 	// newItemLegs — cfg.retrievalLimit (paginated) or the validated req.K
@@ -504,19 +502,25 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 			}
 		}
 	case coretype.RetrievalModeHybrid:
-		// Chunk FTS leg with OR semantics (mirrors hybrid's item lexical leg).
-		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true, cf, restr)
+		// Rank chunk legs independently, then RRF-fuse before MAX-merging
+		// with the folded item RRF scores. Raw BM25 and KNN scores are
+		// incomparable with RRF (and with one another).
+		var chunkLex, chunkSem []coretype.Envelope
+		chunkLex, cerr = appendChunkLexicalHits(ctx, s, req, mode, nil, chunkK, true, cf, restr)
 		if cerr != nil {
 			return nil, cerr
 		}
 		// Chunk KNN leg using the vector from hybridLegs' semantic leg (zero
 		// additional EmbedOne calls — SR-9 single-embed invariant).
 		if queryVec != nil {
-			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf, restr)
+			chunkSem, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, nil, chunkK, cf, restr)
 			if cerr != nil {
 				return nil, cerr
 			}
 		}
+		// Keep FTS precision metadata when both chunk legs match, as the
+		// previous lexical-then-semantic append order did.
+		envs = mergeChunkScores(envs, fuseRRF(chunkLex, chunkSem))
 	}
 
 	resortRankedEnvelopes(envs, mode)
@@ -548,6 +552,11 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// Order-preserving; the paginator just sees a shorter list. See dedup.go
 	// for the tie policy (chunk on tie) and the SR-5.4 rationale.
 	envs = dedupChunkVsConstituent(envs)
+	// Single-shot k counts final envelopes, after chunk-direct additions,
+	// decay and dedup. Paginated callers slice their full pool themselves.
+	if cfg.retrievalLimit == 0 && len(envs) > depth {
+		envs = envs[:depth]
+	}
 	return envs, nil
 }
 

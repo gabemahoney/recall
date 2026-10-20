@@ -8,11 +8,10 @@ package acceptance
 //
 // # Setup
 //
-// A chunk-drained state dir is shared by both surfaces through a
-// single `recall serve` subprocess. The chunk drain runs through
-// testkit.DrainChunkQueue BEFORE the handle is closed, so the SQLite
-// file carries chunk rows when the subprocess opens it (WAL journal mode
-// lets the subprocess read the committed chunk data without locking).
+// A settled state dir is shared by both surfaces through a single
+// `recall serve` subprocess. loadSettled drains every work queue before
+// closing the handle, so background workers cannot change ranking
+// statistics between the surfaces' reads.
 //
 // # Coverage
 //
@@ -35,12 +34,12 @@ package acceptance
 //     on the same page.
 //
 //  4. chunk_dedup_across_pages — two-page walk (k=2) using TokenChunkable
-//     where singletons land on page 1 and the chunk on page 2. Assert
+//     over the chunk and both singletons. Assert
 //     both pages agree across both surfaces AND that no constituent of the
 //     chunk reappears as a singleton anywhere in the union (cross-page
 //     dedup SR-5.4).
 //
-//  5. chunk_dedup_constituent_first_cross_surface — mirror of case 4
+//  5. chunk_dedup_constituent_first_cross_surface — singleton-body query
 //     with an explicit ordering assertion: the chunk must appear strictly
 //     after at least one singleton in the two-page union. Covers the
 //     constituent-first dedup direction across both surfaces.
@@ -55,33 +54,12 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// startChunkParityHarness prepares a state dir with:
-//   - fake embedder drained (embed queue empty before serve starts)
-//   - chunk queue drained (chunk rows present before serve starts)
-//
-// Closes the handle before starting the subprocess so the subprocess
-// gets exclusive WAL access.
-func startChunkParityHarness(t *testing.T) *testkit.ServeHarness {
+// startChunkParityHarness starts serve on a settled state dir and returns
+// the singleton's full text for the singleton-first ranking fixture.
+func startChunkParityHarness(t *testing.T) (*testkit.ServeHarness, string) {
 	t.Helper()
-	ct, err := testkit.NewFakeConceptTable()
-	if err != nil {
-		t.Fatalf("testkit.NewFakeConceptTable: %v", err)
-	}
-	h := testkit.Load(t, testkit.Options{
-		Embedder: &testkit.EmbedderOptions{
-			Kind:         testkit.EmbedderFake,
-			ConceptTable: ct,
-		},
-		Drain: &testkit.DrainOptions{Mode: testkit.DrainFull},
-	})
-	// Drain the chunk queue so chunk rows are in the SQLite file before
-	// the subprocess opens it. DrainChunkQueue requires the embedder to
-	// embed the derived chunk_text.
-	testkit.DrainChunkQueue(t, h)
-
-	if err := h.Close(); err != nil {
-		t.Fatalf("testkit.Handle.Close: %v", err)
-	}
+	h := loadSettled(t)
+	singletonText := h.Item(testkit.ItemStandupSingleAlpha).Text
 	stateDir := h.StateDir
 	ctPath := testkit.WriteFakeConceptTableJSON(t)
 
@@ -95,7 +73,7 @@ func startChunkParityHarness(t *testing.T) *testkit.ServeHarness {
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
 	}
-	return harness
+	return harness, singletonText
 }
 
 // chunkParityEpsilon is the per-score tolerance for chunk parity
@@ -106,11 +84,11 @@ func startChunkParityHarness(t *testing.T) *testkit.ServeHarness {
 const chunkParityEpsilon = 1e-9
 
 // TestCrossSurfaceChunkParity is the load-bearing b.dog acceptance pin.
-// One chunk-drained serve subprocess, five query cases covering the b.dog
+// One settled serve subprocess, five query cases covering the b.dog
 // acceptance criteria: chunk hit, cursor continuation, dedup.
 func TestCrossSurfaceChunkParity(t *testing.T) {
 	t.Parallel()
-	h := startChunkParityHarness(t)
+	h, singletonText := startChunkParityHarness(t)
 	ctx := context.Background()
 
 	all := []string{"cli", "mcp"}
@@ -299,16 +277,10 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	// the two singletons trail on the same or next page (k=2 means two
 	// per page).
 	//
-	// The fixture under TokenChunkable + k=2 splits the 3-envelope
-	// population across two pages: page 1 carries the two singletons
-	// (they rank first because per-constituent score under chunkify is
-	// 1× TF, identical; chunk envelope scores via MAX of its
-	// constituents, but chunkify uses 1× TF from the existing item
-	// hits — single item-side hit per constituent). In practice, the
-	// chunk's smallest-constituent-ID tiebreak trails both singleton
-	// IDs, so singletons land on page 1 and the chunk on page 2.
-	// See TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst
-	// in queries_chunking_behavioral_test.go for the single-surface pin.
+	// TokenChunkable + k=2 splits the three-envelope population across
+	// two pages. b.qu7's MAX merge can promote the direct chunk score
+	// above the singleton scores; this case checks dedup for that order.
+	// Case 5 explicitly exercises singleton-first ordering separately.
 	//
 	// This subtest asserts the cross-surface mirror:
 	//   1. Both surfaces agree on both pages.
@@ -391,14 +363,15 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	// ----------------------------------------------------------------
 	// Case 5: chunk_dedup_constituent_first_cross_surface
 	// Mirror of TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst
-	// but across both surfaces. TokenChunkable + k=2: singletons
-	// rank first (page 1), chunk envelope on page 2. Assert cross-surface
+	// but across both surfaces. The singleton's complete body gives it
+	// a strong lexical match; the direct chunk's OR-token match scores
+	// lower, including after b.qu7's MAX merge. With k=1 the singleton
+	// lands on page 1 and the chunk on page 2. Assert cross-surface
 	// parity on both pages AND that no chunk constituent appears as a
 	// singleton in the union (SR-5.4 cross-page dedup, constituent-first
 	// direction).
 	//
-	// This exercises the dedup direction that case 4 also covers at k=2;
-	// the named distinction is that this case explicitly verifies the
+	// This case explicitly verifies the
 	// constituent-first ordering on the union — the chunk MUST appear
 	// strictly after at least one singleton — so the scenario is not
 	// trivially collapsed to a single-page result.
@@ -406,10 +379,10 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	t.Run("chunk_dedup_constituent_first_cross_surface", func(t *testing.T) {
 		req := testkit.SurfaceRequest{
 			Mode:   "lexical",
-			Text:   testkit.TokenChunkable,
+			Text:   singletonText,
 			Source: testkit.SourceSlackfake,
 			Scope:  testkit.ChannelRecallStandup,
-			K:      &kTwo,
+			K:      &kOne,
 		}
 
 		// Walk both pages on both surfaces.
@@ -425,6 +398,15 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			}
 			resumeReq := testkit.SurfaceRequest{Cursor: *p1.NextCursor}
 			p2 := runSurface(ctx, t, s, h, resumeReq)
+			if len(p1.Results) != 1 || len(p2.Results) != 1 || p1.Results[0].TimestampRange != nil || p2.Results[0].TimestampRange == nil {
+				t.Fatalf("constituent_first: surface %q: want singleton on page 1 and chunk on page 2; got %+v then %+v", s, p1.Results, p2.Results)
+			}
+			if p1.Results[0].Score <= p2.Results[0].Score {
+				t.Errorf("constituent_first: surface %q: singleton score %g must exceed chunk score %g", s, p1.Results[0].Score, p2.Results[0].Score)
+			}
+			if p2.HasMore || p2.NextCursor != nil {
+				t.Errorf("constituent_first: surface %q page 2: want terminal page, got has_more=%v cursor=%v", s, p2.HasMore, p2.NextCursor)
+			}
 			walks[s] = surfaceWalk{page1: p1, page2: p2}
 		}
 

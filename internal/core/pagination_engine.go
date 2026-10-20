@@ -373,9 +373,9 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	//     sits ~rank 14 instead of top-10 on the seed corpus; the
 	//     SR-10.4 trio pin is top-20 accordingly) and buy back a fully
 	//     paginable hybrid pool (~maxTotal envelopes instead of ~2k).
-	//     Single-shot hybrid is unchanged (hybridLegs retains its
-	//     final `fused[:k]` cap when retrievalLimit==0). Deepening runs
-	//     both legs at the same depth, so the depth stays uniform.
+	//     Single-shot hybrid likewise folds the full fused pool, then
+	//     caps final envelopes at k. Deepening runs both legs at the
+	//     same depth, so the depth stays uniform.
 	//
 	// The +1 SATURATES at math.MaxInt (b.im2). An unsaturated
 	// maxTotal+1 wraps negative for max_total == MaxInt, every mode's

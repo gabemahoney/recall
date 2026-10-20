@@ -980,6 +980,18 @@ retrieval mode:
 | `semantic` | Negated cosine distance (`−distance`) | `(-∞, 0]` | Higher (less negative) is more similar. A query that returns `"score": -0.70` is more relevant than one returning `"score": -1.20`. |
 | `hybrid` | Reciprocal-rank fusion (RRF) score | `(0, 2/61 ≈ 0.033]` | Sum of `1 / (60 + rank)` over the legs where the item appears. Higher is better. Maximum is reached when an item ranks first in both legs simultaneously (`1/61 + 1/61`); in practice most items appear in only one leg, so scores cluster well below the maximum. |
 
+These rules apply to CLI `recall query` (`--mode`) and MCP `recall_query`
+(`mode`), before any recency bias. A chunk reached through individual
+messages takes the maximum of their scores. In lexical and semantic modes,
+its merged score is the maximum of that folded score and its direct chunk
+score, when both retrieval paths find it. In hybrid mode, the direct chunk
+lexical and semantic legs are RRF-fused separately from the item legs;
+the chunk takes the maximum of its direct RRF score and folded item RRF
+score. Raw BM25 and distance scores are never compared with RRF scores.
+A score merge preserves the existing
+chunk envelope's `matched_constituents` and other metadata, and emits the
+chunk only once.
+
 **Why semantic scores are negative:** vec0's KNN distance is lower-is-better.
 `recall` negates it (`score = −distance`) to produce a consistent higher-is-better
 ordering across all modes. The practical result: semantic scores are always `≤ 0`,

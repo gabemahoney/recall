@@ -19,6 +19,25 @@ commit 6135f7a, **[measured]** = experiment run against the eval corpus
 (commands and output shown in the appendix), **[lit]** = outside literature,
 with URL.
 
+## Current behavior: b.kvm and b.qu7
+
+This update supersedes the single-shot and dropped chunk-score descriptions
+below; the original research is preserved.
+
+Ranked depth counts envelopes. Paginated queries already deepen item legs to
+`max_total + 1` envelopes (or exhaustion). Single-shot `core.Query` also
+deepens to its validated `k` (default 25) envelopes or exhaustion, then caps
+at `k` after direct chunk scoring, sorting, recency decay and deduplication.
+Hybrid retains the full item-leg union before folding; the envelope target
+is not a hard cap on that union or on the pool before pagination.
+
+Direct chunk legs keep their starting depth. When a chunk is already folded,
+lexical and semantic scores MAX-merge on the mode's scale. Hybrid separately
+RRF-fuses the direct chunk legs, then MAX-merges with folded item RRF; raw
+scores are never compared with RRF. Merging preserves existing matched
+constituents and other envelope metadata. CLI and MCP use the paginated path;
+testkit runners and the eval `score-probe` use single-shot `core.Query`.
+
 ---
 
 ## 1. Why 101 today

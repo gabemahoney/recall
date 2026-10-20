@@ -101,7 +101,9 @@ meaningful. Coverage comes from cases, not test count.
       [Topics conventions](test-writing-guide.md#topics) has its separate
       generous CI allowance, measured only around production selection with
       real time and reported on the Task;
-      untagged transaction hold times remain observational. A harness or test that
+      untagged transaction hold times remain observational except for the
+      explicitly requested served pass restart `worker_write` assertion in
+      [Topics conventions](test-writing-guide.md#topics). A harness or test that
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
       deadline, including the default a zero `Probes.Timeout` selects)
@@ -399,8 +401,9 @@ meaningful. Coverage comes from cases, not test count.
       staged add held across processes uses `StartTopicCLI`, `StartTopicMCPCall`,
       `DialTopicDroppable` and `WaitTopicStageAbandoned`, never a fixed
       sleep; and a launched Topic process records `RECALL_TOPIC_TX_LOG`
-      through `testkit/topic_launch.go` (the 250 ms hold is recorded, not
-      asserted). A search test takes its query words, seeds, tie sets and sizes
+      through `testkit/topic_launch.go` (holds are recorded, with the narrow
+      served pass `worker_write` assertion described in the writing guide).
+      A search test takes its query words, seeds, tie sets and sizes
       from the search fixtures in `testkit/topics_fixture.go`, and a test that
       compares lexical scores first waits for the owner's staged writes and
       clean-up to finish. Semantic tests seed through `SeedTopicVectors` or
@@ -411,8 +414,10 @@ meaningful. Coverage comes from cases, not test count.
       paths cannot produce (pass progress or an earlier model off the list);
       snapshots and bounded waits use the shared state helpers.
       Pass completion uses `WaitTopicPassesDone` (both list empty and note
-      clear); a served kill confirms an unfinished committed prefix and never
-      retries with a larger fixture.
+      clear) with its three-minute backstop; generic waits remain at 30 seconds.
+      Timeout diagnostics show numeric cursor history and elapsed time. A
+      served kill confirms an unfinished committed prefix and never retries
+      with a larger fixture; restart logs show actual deletion counts and rate.
       Model/vector boundary/count helpers and store KNN form assertions follow
       the [writing guide](test-writing-guide.md#topics). Deferred-purge checks
       compare persisted and recomputed counts without repair; outage rows
