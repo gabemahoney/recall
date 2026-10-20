@@ -89,7 +89,9 @@ git rev-parse v1.0.0^{commit}
 ```
 
 Both SHAs must equal the validated commit. Then install and start the
-supervisor so it runs the new binary:
+supervisor so it runs the new binary. Full clones and linked Git worktrees
+are supported; prepare the [Go toolchain](operator/setup.md#go-toolchain)
+on each host, including its cache if the host will be offline:
 
 ```
 make install
@@ -100,6 +102,9 @@ git checkout main
 `make install` accepts a detached HEAD at the release tag on any host,
 whatever commit local `main` is at, so `main` need not be updated first
 (see [Checkout state](operator/setup.md#checkout-state)).
+
+An older release tag may need `GOTOOLCHAIN=go1.27.1 make install` in place
+of `make install` above; see [Go toolchain](operator/setup.md#go-toolchain).
 
 The supervisor restart does not reach the bots: a bot gets the new
 `recall mcp-stdio` bridge only when its MCP client relaunches it, in a new
