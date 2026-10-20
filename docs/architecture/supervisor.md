@@ -439,14 +439,6 @@ the config template alongside the binary. The assets are tracked files in
 `deploy/`, also embedded by the `deploy` package so tests check the same
 bytes install copies.
 
-- **Build provenance before replacement.** The build toolchain must stamp
-  linked Git worktrees as well as full clones. `go.mod` recommends a
-  toolchain with that support; explicit Go toolchain overrides remain
-  honored (see [Go toolchain](../operator/setup.md#go-toolchain)). Install
-  forces VCS stamping and verifies the embedded revision against the
-  accepted HEAD and the modified flag against the checkout verdict before
-  replacing any installed file. A successful build with a missing or
-  mismatched stamp still aborts.
 - **Write-then-rename.** Each script, the autostart entry and the binary is
   written in full to a temporary file beside its destination and renamed
   over it. Rationale: bash reads a script incrementally while it runs, so
