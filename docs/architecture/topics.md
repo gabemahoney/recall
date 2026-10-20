@@ -3744,8 +3744,12 @@ in the same read snapshot as ranking. When none matches, ranking uses the
 combined value FTS cursor directly, without materializing candidate IDs or
 score tables. The bundled `recall_bm25` scorer shares native BM25 statistics,
 cache and arithmetic while counting each phrase's occurrences directly; it
-avoids constructing a merged occurrence array. Its exact score bits are
-checked against native `bm25`, whose occurrence enumeration remains independent
+avoids constructing a merged occurrence array. Topic indexes have one column
+and use default weights, so the scorer counts position-varint terminating
+bytes rather than decoding offsets. Explicit weights and multi-column indexes
+retain the position-list iterator and weight-addition order. Its exact score
+bits are checked against native `bm25`, whose occurrence enumeration remains
+independent
 ([SQLite bundle](../../internal/sqlitewasm/README.md#topic-bm25-scorer)).
 The score retains the value-plus-zero addition for a missing key score.
 
@@ -3768,12 +3772,11 @@ and it is not a by-bytes lookup, so it charges no read counter.
 Separate value rows and shared key documents keep key changes cheap. Scoped
 reads avoid owner-wide candidate expansion, but cost still depends on the
 rowid span and matching population; a single Topic holding the owner's entire
-population remains a broad read. The store-only timing check in the
-[test writing guide](../guides/test-writing-guide.md#topics) covers both
-workload shapes and asserts the 200 ms lexical and 1 s hybrid store-call
-targets on the seven-owner release shape with seeded fake vectors. It excludes
-real inference, RPC and hybrid fusion; compliance with [§26](#26-performance-targets)
-requires the real release gate. Measured results belong in the ticket.
+population remains a broad read. The
+[test writing guide](../guides/test-writing-guide.md#topics) defines the local
+timing regression protocol, workload shapes, paging depths, concurrency
+evidence and headroom thresholds. Compliance with
+[§26](#26-performance-targets) requires the real release gate.
 
 ## 22. Keys, aliases and key versions
 

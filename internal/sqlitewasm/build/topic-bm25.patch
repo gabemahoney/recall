@@ -27,7 +27,7 @@
      { "fts5_get_locale", 0, fts5GetLocaleFunction, 0 },
    };
    int rc = SQLITE_OK;             /* Return code */
-@@ -260436,3 +260436,41 @@
+@@ -260436,3 +260436,54 @@
  /* Return the source-id for this library */
  SQLITE_API const char *sqlite3_sourceid(void){ return SQLITE_SOURCE_ID; }
  /************************** End of sqlite3.c ******************************/
@@ -53,6 +53,19 @@
 +    Fts5PoslistReader iter;
 +    rc = fts5CsrPoslist((Fts5Cursor*)pFts, i, &a, &n);
 +    if( rc!=SQLITE_OK ) break;
++    if( nCol==1 && nVal==0 ){
++      int j;
++      int nHit = 0;
++      /* A single-column position list has no column markers. Each
++      ** occurrence is one varint: count its terminating byte. With the
++      ** default unit weight these integer frequencies equal repeated
++      ** double additions exactly (the list length is bounded by int). */
++      for(j=0; j<n; j++){
++        nHit += (a[j] & 0x80)==0;
++      }
++      pData->aFreq[i] = (double)nHit;
++      continue;
++    }
 +    sqlite3Fts5PoslistReaderInit(a, n, &iter);
 +    while( iter.bEof==0 ){
 +      int ic = FTS5_POS2COLUMN(iter.iPos);

@@ -80,3 +80,87 @@ func TestTopicBM25NativeEquivalence(t *testing.T) {
 		})
 	}
 }
+
+// The Topic indexes have one column and use default weights. In particular,
+// large gaps need two- and three-byte position varints, whereas repeated and
+// overlapping phrases contribute multiple occurrences to a phrase frequency.
+func TestTopicBM25SingleColumnNativeEquivalence(t *testing.T) {
+	s := openStoreB(t)
+	for _, detail := range []string{"full", "column", "none"} {
+		t.Run(detail, func(t *testing.T) {
+			table := "bm25_single_" + detail
+			if _, err := s.DB().ExecContext(t.Context(), "CREATE VIRTUAL TABLE "+table+" USING fts5(value,detail="+detail+")"); err != nil {
+				t.Fatal(err)
+			}
+			for _, text := range []string{
+				"alpha alpha alpha beta alpha beta beta café",
+				"alpha " + strings.Repeat("gap ", 128) + "alpha beta alpha",
+				"alpha " + strings.Repeat("gap ", 16384) + "alpha beta alpha beta",
+				strings.Repeat("gap ", 16384) + "alpha alpha beta",
+				"alpha", "beta", "cafe", "", "unrelated document",
+			} {
+				if _, err := s.DB().ExecContext(t.Context(), "INSERT INTO "+table+" VALUES(?)", text); err != nil {
+					t.Fatal(err)
+				}
+			}
+			queries := []struct {
+				name, match string
+				empty       bool
+			}{
+				{"term-with-large-position-gaps", "alpha", false},
+				{"and", "alpha AND beta", false},
+				{"or", "alpha OR beta", false},
+				{"not", "alpha NOT beta", false},
+				{"repeated-and", "alpha AND alpha", false},
+				{"repeated-or", "alpha OR alpha", false},
+				{"unicode-tokenization", "café OR cafe", false},
+				{"no-match", "absent", true},
+			}
+			if detail == "full" {
+				queries = append(queries, []struct {
+					name, match string
+					empty       bool
+				}{
+					{"repeated-phrase", `"alpha beta" OR "alpha beta"`, false},
+					{"overlapping-phrase", `"alpha alpha" OR alpha`, false},
+					{"phrase-and", `"alpha beta" AND alpha`, false},
+					{"phrase-not", `alpha NOT "alpha beta"`, false},
+					{"near", `NEAR(alpha beta, 2)`, false},
+					{"wide-near", `NEAR(alpha beta, 20000)`, false},
+				}...)
+			}
+			for _, query := range queries {
+				for _, weight := range []struct{ name, sql string }{
+					{"default", ""}, {"explicit-unit", ",1.0"},
+					{"fractional", ",0.1"}, {"zero", ",0.0"}, {"negative", ",-0.25"},
+				} {
+					t.Run(query.name+"/"+weight.name, func(t *testing.T) {
+						rows, err := s.DB().QueryContext(t.Context(), "SELECT rowid,bm25("+table+weight.sql+"),recall_bm25("+table+weight.sql+") FROM "+table+" WHERE "+table+" MATCH ? ORDER BY rowid", query.match)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer rows.Close()
+						count := 0
+						for rows.Next() {
+							var rowid int64
+							var native, recall float64
+							if err := rows.Scan(&rowid, &native, &recall); err != nil {
+								t.Fatal(err)
+							}
+							if math.Float64bits(native) != math.Float64bits(recall) {
+								t.Fatalf("rowid=%d native=%x recall=%x", rowid, math.Float64bits(native), math.Float64bits(recall))
+							}
+							count++
+						}
+						if err := rows.Err(); err != nil {
+							t.Fatal(err)
+						}
+						if (count == 0) != query.empty {
+							t.Fatalf("compared %d scores; empty=%t", count, query.empty)
+						}
+					})
+				}
+			}
+		})
+	}
+}

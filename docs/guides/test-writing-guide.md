@@ -1703,7 +1703,7 @@ repeat them.
   Compilation and vetting do not establish real-backend freshness or ranking.
   Put measured results and release wall time in the ticket only, never in
   tracked files; an unperformed measurement stays explicitly unperformed.
-- **Lexical plans, score equivalence and local timings have store-only checks.**
+- **Lexical plans, score equivalence and concurrent timings have focused checks.**
   `TestTopicPlan_LexicalScopedRead` captures the statement dispatched by the
   production read for both all-word and any-word matching. It pins bounded
   value FTS cursors, point key cursors, exact scope membership, single scoring
@@ -1720,6 +1720,10 @@ repeat them.
   `TestTopicBM25NativeEquivalence` compares `recall_bm25` with native `bm25`
   on the shipped WASM bundle, checking exact score bits across FTS detail
   modes, phrase and repeated-term queries, column filters and weights.
+  `TestTopicBM25SingleColumnNativeEquivalence` covers the single-column
+  default-weight fast path across full, column and no-detail indexes, large
+  position gaps requiring multi-byte varints, repeated and overlapping
+  phrases, Boolean and NEAR queries, no matches, and explicit weights.
   Keep native occurrence enumeration independent of the optimized scorer.
   The lexical fixtures compare results with the frozen SQL oracle in
   `topic_lexical_legacy_test.go`; `TestTopicLexicalValueOnlyLegacyEquivalence`
@@ -1729,24 +1733,45 @@ repeat them.
   candidate cannot be hidden by resuming only from the new query's results.
 
   `TestTopicLexicalLocalPerf` is opt-in and uses a test-owned temporary store
-  with seeded fake vectors and no workers or sidecars. Run serially on an idle
-  host, with identical commands on compared revisions:
+  with seeded fake vectors and fake inference. Run serially in the scheduler
+  with Go 1.26, identical commands and resources on compared bundles:
 
   ```sh
-  RECALL_TOPIC_LEXICAL_PERF=release-shape go test ./internal/store -run '^TestTopicLexicalLocalPerf$' -count=1 -v -timeout=15m
-  RECALL_TOPIC_LEXICAL_PERF=single-topic go test ./internal/store -run '^TestTopicLexicalLocalPerf$' -count=1 -v -timeout=15m
+  RECALL_TOPIC_LEXICAL_PERF=release-shape go test ./internal/store -run '^TestTopicLexicalLocalPerf$' -count=1 -v -timeout=30m
+  RECALL_TOPIC_LEXICAL_PERF=single-topic go test ./internal/store -run '^TestTopicLexicalLocalPerf$' -count=1 -v -timeout=30m
   ```
 
   `release-shape` seeds seven owners, each with 100 Topics of 250 values and
   recorded fake vectors: 175,000 values and vectors in total. Keep the release
   workload's text, query, keys, aliases and seed unchanged. It collects 100
   samples per search form, rotating owners through the actual
-  `ReadTopicLexical` and `ReadTopicKNN` APIs and checking result stability.
-  It measures within- and across-Topic lexical reads, the any-word lexical
-  leg, and both hybrid store legs. It fails when p95 exceeds 200 ms for
-  lexical reads or 1 s for both hybrid store legs. A ticket's stricter margin
-  requirement needs a separate validation assertion; these are the unchanged
-  release latency targets.
+  `ReadTopicLexical`, `ReadTopicKNN` and logged `core.TopicSearch` APIs,
+  checking stable result bytes, keys and exact score bits. Store reads use
+  `Depth=DefaultMaxTotal+1` (101) and `Take=DefaultK+1` (26); logged core
+  searches use those paging defaults and return 25 results with a cursor.
+  This stricter control exercises core's default paging. The real release
+  timing fixture explicitly sets `max_total=DefaultK`
+  (25), giving depth 26.
+
+  Idle measurements cover within- and across-Topic lexical reads, the
+  any-word lexical leg, both hybrid store legs, and logged core lexical
+  search. Across-Topic store and logged core lexical reads also run during
+  production Topic re-embedding and message embedding workers sharing one
+  real embedding gate. Fake inference is paced to allow interleaved
+  message and backlog admissions. Each concurrent window must prove Topic
+  and durable message progress, completed admissions of both kinds, and
+  committed Topic worker transactions overlapping measured reads. After both
+  workers stop, validate the full final gate record with `GateTopicChecks`
+  and `GateTopicInputViolations` through `CheckGate`, outside timed intervals.
+  Keep lexical results stable during this load by retaining live FTS rows and
+  old fake vectors through the model change.
+
+  The seven-owner shape fails when p95 exceeds 120 ms for idle store
+  lexical reads, 200 ms for concurrent store or idle/concurrent logged core
+  lexical reads, or 1 s for both hybrid store legs. The idle 120 ms bound
+  reserves headroom beneath the real gate's 200 ms target. Reports include
+  GC collections, pause time and allocation deltas; logged core calls also
+  report query-log latency before insertion and the remaining call time.
 
   `single-topic` seeds one owner with 25,000 values and fake vectors in one
   Topic to expose broad-scope cost; its 100-sample timings are diagnostic,

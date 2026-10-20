@@ -32,9 +32,15 @@ verification and measurement instructions are in the
 [build/topic-bm25.patch](build/topic-bm25.patch) registers `recall_bm25` for
 Topic lexical reads that rank directly from a value FTS cursor. It uses the
 same BM25 statistics, auxiliary-data cache, formula and column-weight addition
-order as native `bm25`. Its frequency calculation walks each phrase's
-position list directly, avoiding the merged occurrence array. Native `bm25`
-retains its own occurrence enumeration and remains the score-bit oracle.
+order as native `bm25`. Its frequency calculation reads each phrase's
+position list directly, avoiding the merged occurrence array. For a
+single-column index with no explicit weights, each occurrence is one position
+varint: the scorer counts terminating bytes without decoding offsets. Such a
+list has no column markers, and its bounded integer count is exactly equal to
+native BM25's repeated unit-weight additions. Explicit weights and
+multi-column indexes use the position-list iterator and preserve column-weight
+addition order. Native `bm25` retains its own occurrence enumeration and
+remains the score-bit oracle.
 Topic matching, ranking and cursor invariants are in
 [topics.md §21](../../docs/architecture/topics.md#21-lexical-matching-and-scoring).
 
@@ -103,9 +109,11 @@ reproducing that upstream bundle, then building and validating the patched
 artifact with updated expected hashes. Check WAL and concurrent reader/writer
 behavior, FTS insert/delete/rollback/match, sqlite-vec KNN forms and partitions,
 Topic model transitions, and startup ordering/failure behavior as well as the
-linked startup scaling regression. Run `TestTopicBM25NativeEquivalence` against
-the shipped bundle to compare exact score bits with native `bm25`, including
-FTS detail modes, phrases, repeated terms and column weights. Topic lexical
+linked startup scaling regression. Run `TestTopicBM25NativeEquivalence` and
+`TestTopicBM25SingleColumnNativeEquivalence` against the shipped bundle to
+compare exact score bits with native `bm25`, including FTS detail modes,
+multi-byte position varints, repeated and overlapping phrases, Boolean and
+NEAR queries, and default and explicit column weights. Topic lexical
 result and cursor equivalence checks are described in the
 [test writing guide](../../docs/guides/test-writing-guide.md#topics).
 A checksum alone does not establish those behavioral contracts.
