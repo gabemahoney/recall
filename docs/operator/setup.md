@@ -141,41 +141,6 @@ when it is safe to (see [Empty `visibility.yaml`](#empty-visibilityyaml)).
 The command ends by printing the read-back command for the installed binary
 and the restart step (see [Reinstall](#reinstall)).
 
-### Go toolchain
-
-`go.mod` keeps the minimum Go version at 1.26.1 and recommends Go 1.27.1
-with its `toolchain` directive. With the standard `GOTOOLCHAIN=auto`, Go
-selects the recommended toolchain when the bundled version is older; it
-finds `go1.27.1` on `PATH` or downloads and caches it. A newer bundled
-toolchain stays selected. See [Go toolchain selection](https://go.dev/doc/toolchain#select).
-
-For an offline host, provision Go 1.27.1, or prepare the cache on that host
-while connected, before the install:
-
-```
-GOTOOLCHAIN=go1.27.1 go version
-GOTOOLCHAIN=go1.27.1 go mod download
-```
-
-Explicit `GOTOOLCHAIN=local` or a fixed version overrides the recommendation.
-Check the effective setting and selected version from the checkout:
-
-```
-go env GOTOOLCHAIN
-go version
-```
-
-For a linked Git worktree, use Go 1.27.1 for its VCS stamp. If an explicit
-override selects Go 1.26.1, or the checked-out release tag has no toolchain
-recommendation, select the toolchain for just the install command:
-
-```
-GOTOOLCHAIN=go1.27.1 make install
-```
-
-Each release tag uses its own `go.mod`. Keep the tag's tracked files intact;
-the command-only override also works when restoring a release.
-
 ### Supervisor assets
 
 Alongside the binary, install puts in place everything the

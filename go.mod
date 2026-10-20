@@ -2,8 +2,6 @@ module github.com/gabemahoney/recall
 
 go 1.26.1
 
-toolchain go1.27.1
-
 require (
 	github.com/asg017/sqlite-vec-go-bindings v0.1.6
 	github.com/google/jsonschema-go v0.4.3
