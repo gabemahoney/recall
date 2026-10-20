@@ -25,7 +25,7 @@ package config
 //                                fires BEFORE any upgrade state is
 //                                written; a dimension-changing model
 //                                requires a vec0 table rebuild which is
-//                                out of scope for v1.
+//                                currently unsupported.
 //
 // # Why in internal/config
 //
@@ -60,7 +60,7 @@ func ModelConfigPath(stateDir string) string {
 	return filepath.Join(stateDir, ModelConfigFileName)
 }
 
-// ModelConfig is the parsed model_config.yaml body. v1 carries exactly
+// ModelConfig is the parsed model_config.yaml body. It carries exactly
 // the active embedding model name; future fields (e.g. rerank model)
 // land here as additional YAML keys without a schema-version dance.
 type ModelConfig struct {
@@ -291,7 +291,7 @@ func LoadModelConfig(ctx context.Context, stateDir string, requiredDim int, prob
 	}
 
 	// Fault iv — dimension mismatch. A dimension-changing model
-	// requires a vec0 table rebuild, out of scope for v1 (documented as
+	// requires a vec0 table rebuild, currently unsupported (documented as
 	// an operator limitation in the E16 upgrade runbook). This fires
 	// BEFORE any upgrade state is written.
 	if probedDim != requiredDim {
@@ -300,7 +300,7 @@ func LoadModelConfig(ctx context.Context, stateDir string, requiredDim int, prob
 			Msg: fmt.Sprintf(
 				"embedding model %q produces dimension %d but the embeddings table requires dimension %d: "+
 					"a dimension-changing model requires rebuilding the vec0 embeddings table, "+
-					"which is out of scope for v1 — pick a model with dimension %d or plan a full rebuild",
+					"which is currently unsupported — pick a model with dimension %d or plan a full rebuild",
 				mc.EmbeddingModel, probedDim, requiredDim, requiredDim,
 			),
 		}

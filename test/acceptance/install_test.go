@@ -118,15 +118,15 @@ func TestInstallProceedingStates(t *testing.T) {
 		// The reported state: stale main still at the older release.
 		{name: "stale main, HEAD detached at a newer annotated release tag",
 			states:  []testkit.InstallState{testkit.InstallDetachedDifferentCommit},
-			tags:    []testkit.InstallTag{{Name: "v1.0.0", Annotated: true, Target: "main"}, release},
+			tags:    []testkit.InstallTag{{Name: "v0.1.0", Annotated: true, Target: "main"}, release},
 			wantTag: testkit.InstallReleaseTag},
 		{name: "no main branch, HEAD at an annotated release tag",
 			states: []testkit.InstallState{testkit.InstallNoMainBranch},
-			tags:   []testkit.InstallTag{{Name: "v1.10.0", Annotated: true}}, wantTag: "v1.10.0"},
+			tags:   []testkit.InstallTag{{Name: "v0.10.0", Annotated: true}}, wantTag: "v0.10.0"},
 		{name: "stale main, HEAD at an annotated release tag beside tags that do not qualify",
 			states: []testkit.InstallState{testkit.InstallDetachedDifferentCommit},
 			// Both sort before the release tag in refname order.
-			tags:    []testkit.InstallTag{{Name: "v1.0", Annotated: true}, {Name: "v1.0.0"}, release},
+			tags:    []testkit.InstallTag{{Name: "v0.1", Annotated: true}, {Name: "v0.1.0"}, release},
 			wantTag: testkit.InstallReleaseTag},
 	}
 	for _, tc := range cases {

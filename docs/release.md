@@ -1,8 +1,11 @@
 # Release procedure
 
 A release is an annotated `vX.Y.Z` tag on a commit of `main` that passed
-`make release-validate`. The examples use `v1.0.0`; run every command from
-the repo checkout.
+`make release-validate`. The examples use `v0.1.0`; substitute the tag being
+released throughout the examples. Run every command from the repo checkout.
+
+recall is pre-1.0 and uses `v0.x.y` release tags. Minor releases may break
+compatibility until 1.0.
 
 ## 1. Pick the commit
 
@@ -49,8 +52,8 @@ If `main` moves before you tag, start again at step 1.
 Create an annotated tag on the validated commit, then push only that tag:
 
 ```
-git tag -a v1.0.0 -m "recall v1.0.0" <sha>
-git push origin v1.0.0
+git tag -a v0.1.0 -m "recall v0.1.0" <sha>
+git push origin v0.1.0
 ```
 
 ## 4. Stop and back up
@@ -67,7 +70,7 @@ directory whose parent exists; the backup path itself must not exist.
 ```
 recall supervise stop
 state_dir=/absolute/path/to/recall-state
-backup_dir=/absolute/path/to/backups/recall-before-v1.0.0
+backup_dir=/absolute/path/to/backups/recall-before-v0.1.0
 cp -a -- "$state_dir" "$backup_dir"
 ```
 
@@ -83,9 +86,9 @@ On each stopped, backed-up host, fetch the tags, check out the validated tag
 
 ```
 git fetch --tags
-git checkout v1.0.0
+git checkout v0.1.0
 git rev-parse HEAD
-git rev-parse v1.0.0^{commit}
+git rev-parse v0.1.0^{commit}
 ```
 
 Both SHAs must equal the validated commit. Then install and start the
@@ -109,7 +112,7 @@ session or after a bot restart. See [Reinstall](operator/setup.md#reinstall).
 
 ```
 go version -m ~/.local/bin/recall
-git rev-parse v1.0.0^{commit}
+git rev-parse v0.1.0^{commit}
 ```
 
 The `build vcs.revision=` line must equal the tag's commit SHA, and

@@ -494,8 +494,8 @@ fmt-check:
 #              (type commit; a tag of a tag never qualifies, whatever
 #              the git version), where <name> is strictly
 #              vMAJOR.MINOR.PATCH (digits only, no leading zeros, no
-#              prerelease or build suffix: v1.0.1 qualifies; v1.0,
-#              v01.0.1, v1.0.1-rc1 and release-1.0.1 do not).
+#              prerelease or build suffix: v0.1.1 qualifies; v0.1,
+#              v00.1.1, v0.1.1-rc1 and release-0.1.1 do not).
 #        (a) is checked first; (b) is the upgrade path on a host whose
 #        local `main` is older than the tag, and also accepts when local
 #        `main` does not exist. Any qualifying tag on the commit accepts;
