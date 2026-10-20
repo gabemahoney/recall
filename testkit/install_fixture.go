@@ -518,7 +518,7 @@ func (f *InstallFixture) MainCommit(t testing.TB) string {
 // InstallReleaseTag is a release tag name `make install` accepts when an
 // annotated tag of that name points at HEAD's commit: strictly
 // vMAJOR.MINOR.PATCH (Bug b.f5v).
-const InstallReleaseTag = "v1.0.1"
+const InstallReleaseTag = "v0.1.1"
 
 // InstallTag is one tag InstallFixture.Tag creates.
 type InstallTag struct {

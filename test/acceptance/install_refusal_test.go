@@ -82,10 +82,10 @@ func TestInstallRefusals(t *testing.T) {
 		{"no main branch", []testkit.InstallState{testkit.InstallNoMainBranch}, noMain, nil},
 		{"HEAD detached past main at a lightweight release-named tag", detached, offMain, []testkit.InstallTag{lightweight}},
 		{"HEAD detached past main at annotated tags that are not release tags", detached, offMain, []testkit.InstallTag{
-			annotated("v1.0", ""), annotated("release-1.0.3", ""), annotated("v01.0.1", ""), annotated("v1.0.1-rc1", ""),
+			annotated("v0.1", ""), annotated("release-0.1.3", ""), annotated("v00.1.1", ""), annotated("v0.1.1-rc1", ""),
 			// The ref and the name the tag object records must both be
 			// the release name.
-			annotated("release-1.0.2", "v1.0.2"), annotated("v1.0.3", "release-1.0.3-ref"),
+			annotated("release-0.1.2", "v0.1.2"), annotated("v0.1.3", "release-0.1.3-ref"),
 		}},
 		{"HEAD detached past an annotated release tag on main", detached, offMain, []testkit.InstallTag{
 			{Name: testkit.InstallReleaseTag, Annotated: true, Target: "main"}}},

@@ -463,7 +463,7 @@ full error text):
 
 Case (iv) is a documented limitation: changing to a model that produces a
 different embedding dimension requires rebuilding the `vec0` embeddings table,
-which is not supported in v1. Pick a replacement model with dimension 1024, or
+which is currently unsupported. Pick a replacement model with dimension 1024, or
 plan a full table rebuild before attempting the upgrade.
 
 An unavailable backend, including an embedder that cannot be resolved, gives

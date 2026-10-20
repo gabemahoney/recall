@@ -268,8 +268,8 @@ Install checks the checkout before it writes anything:
 HEAD's commit is accepted when local `main` points to it or when an
 annotated release tag points to it, as
 [release step 3](../release.md#3-tag-and-push) creates: a `git tag -a` tag
-named exactly `vMAJOR.MINOR.PATCH` (`v1.0.1`, not `v1.0.1-rc1` or
-`v01.0.1`). A lightweight tag does not count, and neither does a tag of
+named exactly `vMAJOR.MINOR.PATCH` (`v0.1.1`, not `v0.1.1-rc1` or
+`v00.1.1`). A lightweight tag does not count, and neither does a tag of
 another tag: the annotated tag must tag the commit directly. With the tag,
 local `main` may be older or missing. HEAD may sit on the accepted commit
 under any branch name or detached. Once the checkout passes, install names
@@ -1262,7 +1262,7 @@ to the database.
 | (ii) Unparsable | File exists but is not valid YAML, or `embedding_model` is missing or empty | `model_config.yaml at <path> is unparsable: <reason>` |
 | (iii) Unservable | The embedder responds with a different model than configured | `embedding model "<name>" is not servable: backend is serving "<other-name>"` |
 | (iii) Unservable | The embedder responds with an error | `embedding model "<name>" is not servable: backend responded: <error>` |
-| (iv) Dimension mismatch | Probed dimension differs from the required 1024 | `embedding model "<name>" produces dimension <N> but the embeddings table requires dimension 1024: a dimension-changing model requires rebuilding the vec0 embeddings table, which is out of scope for v1 — pick a model with dimension 1024 or plan a full rebuild` |
+| (iv) Dimension mismatch | Probed dimension differs from the required 1024 | `embedding model "<name>" produces dimension <N> but the embeddings table requires dimension 1024: a dimension-changing model requires rebuilding the vec0 embeddings table, which is currently unsupported — pick a model with dimension 1024 or plan a full rebuild` |
 
 An unreachable backend (connection refused, 5xx or timeout), or an embedder
 that cannot be resolved, gives no definitive model or dimension verdict.
