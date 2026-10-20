@@ -2,16 +2,19 @@
 
 package testkit
 
-// Fixture-budget and workload-proof checks: no recall process or real backend
-// is started. The timeout check evaluates make without running a release recipe.
+// Fixture-budget, message-load lifecycle and workload-proof checks: no recall
+// process or real backend is started. The timeout check evaluates make without
+// running a release recipe.
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -68,9 +71,28 @@ func TestTopicPerfDataset_RetainsSuiteDeadlineMargin(t *testing.T) {
 	}
 }
 
-// Evaluate make's effective default, without running a release recipe.
-// b.9hn's aborted 2h54m run establishes only a lower bound. Reserve at least
-// 1.5x that observed runtime, including the independent fixture and cleanup.
+// All three full deletion passes, the stale pass's live-row reads, and
+// terminal state batches must fit alongside measured churn/merge/other work.
+// Keep the calculation independent of the implementation's private counters.
+func TestTopicLockDataset_FullWorkloadBudget(t *testing.T) {
+	deletionBatches := (TopicPerfTotalValues + 31) / 32
+	liveReadBatches := (TopicPerfTotalValues + 63) / 64
+	batches := 3*deletionBatches + liveReadBatches + 4
+	if TopicPerfTotalValues != 175000 || batches != 19146 {
+		t.Fatalf("full workload population=%d batches=%d", TopicPerfTotalValues, batches)
+	}
+	passBudget := time.Duration(batches) * (store.TopicBatchSpacing + store.TopicHoldLimit)
+	measuredPhases := 4*12*time.Minute + 2*13*time.Minute + 45*time.Minute
+	want := 3 * (passBudget + measuredPhases) / 2
+	if TopicLockFixtureTimeout != want {
+		t.Fatalf("fixture timeout=%s, want %s for %d full pass batches (%s), measured phases (%s), and 1.5x margin", TopicLockFixtureTimeout, want, batches, passBudget, measuredPhases)
+	}
+	t.Logf("full pass batches=%d pass=%s other phases=%s fixture=%s", batches, passBudget, measuredPhases, TopicLockFixtureTimeout)
+}
+
+// Evaluate make's effective default without running a release recipe. Gate #5
+// spent 2h35m50.974s outside this fixture; reserve that work with a 1.5x margin
+// in addition to the fixture's independently margined complete workload.
 func TestTopicLockDataset_ReleaseTimeoutReservesSuiteMargins(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
 	defer cancel()
@@ -90,9 +112,12 @@ func TestTopicLockDataset_ReleaseTimeoutReservesSuiteMargins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("release timeout %q: %v", out, err)
 	}
-	if budget < 262*time.Minute || budget < 2*TopicLockFixtureTimeout {
-		t.Fatalf("release timeout %s must cover >=4h22m observed lower bound and %s fixture plus other workloads/cleanup", budget, TopicLockFixtureTimeout)
+	const gate5Rest = 2*time.Hour + 35*time.Minute + 50974*time.Millisecond
+	reserved := TopicLockFixtureTimeout + 3*gate5Rest/2
+	if budget != 12*time.Hour || budget < reserved {
+		t.Fatalf("release timeout=%s, require 12h default covering fixture=%s plus 1.5x remaining gate work=%s (total=%s)", budget, TopicLockFixtureTimeout, 3*gate5Rest/2, reserved)
 	}
+	t.Logf("release=%s fixture+remaining=%s spare=%s", budget, reserved, budget-reserved)
 }
 
 func TestTopicPerfMutationProofRejectsSatisfiedRequests(t *testing.T) {
@@ -257,6 +282,88 @@ func TestTopicPerfSearchReadScope(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+// Hermetic lifecycle regression: no serve or sidecar is started. Bubble time
+// expires the fixture while a query is in flight, then proves stop joins it.
+func TestTopicLockMessageLoad_IndependentDeadlineAndJoinedStop(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fixture, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		started, reply := make(chan context.Context, 1), make(chan struct{})
+		closed := false
+		result, ready, join := StartTopicLockMessageLoad(fixture, func(ctx context.Context) error {
+			started <- ctx
+			<-reply
+			return ctx.Err()
+		}, func() error { closed = true; return nil })
+		call := <-started
+		<-fixture.Done()
+		callErr := call.Err()
+		deadline, hasDeadline := call.Deadline()
+		wantDeadline := time.Now().Add(TopicPerfCallTimeout - time.Second)
+		joined := make(chan struct{})
+		go func() { join(); close(joined) }()
+		synctest.Wait()
+		if closed {
+			t.Fatal("session closed before in-flight query completed")
+		}
+		select {
+		case <-joined:
+			t.Fatal("stop returned before in-flight query completed")
+		default:
+		}
+		close(reply)
+		<-joined
+		join() // repeated owner cleanup remains safe
+		if callErr != nil {
+			t.Fatalf("fixture deadline canceled message query: %v", callErr)
+		}
+		if !hasDeadline || !deadline.Equal(wantDeadline) {
+			t.Fatalf("query lost its own backstop: deadline=%s set=%t", deadline, hasDeadline)
+		}
+		if err := <-ready; err != nil || result.Queries != 1 || result.Failures != 0 || result.Err != nil || !closed {
+			t.Fatalf("joined message load: first=%v queries=%d failures=%d error=%v closed=%t", err, result.Queries, result.Failures, result.Err, closed)
+		}
+	})
+}
+
+func TestTopicLockMessageLoad_RetainsFailures(t *testing.T) {
+	t.Parallel()
+	queryErr, closeErr := errors.New("message query failed"), errors.New("session close failed")
+	for _, tc := range []struct {
+		name  string
+		query error
+		close error
+	}{
+		{"query error", queryErr, nil},
+		{"query timeout", context.DeadlineExceeded, nil},
+		{"query and session close errors", queryErr, closeErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				result, ready, join := StartTopicLockMessageLoad(context.Background(), func(ctx context.Context) error {
+					if tc.query == context.DeadlineExceeded {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					return tc.query
+				}, func() error { return tc.close })
+				if err := <-ready; !errors.Is(err, tc.query) {
+					t.Fatalf("first query error=%v want=%v", err, tc.query)
+				}
+				join()
+				failures := 1
+				if tc.close != nil {
+					failures++
+				}
+				if result.Failures != failures || !errors.Is(result.Err, tc.query) || (tc.close != nil && !errors.Is(result.Err, tc.close)) {
+					t.Fatalf("message failures=%d error=%v want %d failures retaining query=%v close=%v", result.Failures, result.Err, failures, tc.query, tc.close)
+				}
+			})
 		})
 	}
 }

@@ -917,12 +917,6 @@ const (
 	TopicLockAnchorChunks           = (TopicLockValues + store.TopicChunkSlots - 1) / store.TopicChunkSlots
 	TopicLockAnchorValues           = (TopicLockValues+store.TopicChunkSlots-2)/(store.TopicChunkSlots-1) + 1
 	TopicLockProjectionBytes uint64 = TopicPerfProjectionBytes + 3*TopicPerfDatasetBytes + 1024*1024*1024
-	// The failed gate consumed over 50 minutes before reaching the four
-	// full-owner replacement rounds and three full-population vector passes.
-	// Allow two hours from fixture creation for that unchanged workload. This
-	// is a provisional safety budget, to reconcile after a complete real run;
-	// the Makefile's outer suite timeout also reserves time for other tests.
-	TopicLockFixtureTimeout = 2 * time.Hour
 )
 
 // TopicLockHandle records the actual owner-local Topic number after seeding.

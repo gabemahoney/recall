@@ -29,16 +29,21 @@ With the supervisor and its sidecars running (see the
 make release-validate
 ```
 
-The gate runs under `RELEASE_TEST_TIMEOUT`, provisionally `6h` in the Makefile,
-and ends with `release-validate: OK`. The ceiling accommodates the
-[Topic phase-drain wait](guides/test-writing-guide.md#topics), message upgrade,
-SR-16.2's independent two-hour fixture budget, and the remaining workloads and
-cleanup. These waits do not change the foreground freshness targets.
-The complete Topic workload has no measured run-time or free-disk guidance
-yet; the timeout is a ceiling, not a duration estimate. Reconcile it after a
-complete authorized run; a runtime over 60 minutes requires a ceiling at least
-1.5 times the measured duration. Scratch is written below `TMPDIR`, or the
-system temporary directory when it is unset. Reserve space on that filesystem.
+The gate runs under `RELEASE_TEST_TIMEOUT`, default `12h` in the Makefile,
+and ends with `release-validate: OK`. The ceiling covers SR-16.2's independent
+[workload-derived fixture budget](guides/test-writing-guide.md#topics), which
+includes its own 1.5x margin, plus 1.5 times the observed remaining gate work
+and additional headroom. The combined reservation is about 10h4m within the
+12h ceiling, including the Topic phase-drain wait, message upgrade, other
+workloads and cleanup. These waits do not change the foreground freshness
+targets.
+The complete Topic workload has no successful complete run duration or free-disk
+guidance yet; the timeout is a ceiling, not a duration estimate. Reconcile it
+after a complete authorized run; a runtime over 60 minutes requires a ceiling
+at least 1.5 times the measured duration, while retaining enough time for the
+independent fixture and remaining gate work. Scratch is written below `TMPDIR`,
+or the system temporary directory when it is unset. Reserve space on that
+filesystem.
 Measurements must cover the complete workload on the GPU embedder and sidecar setup in
 [Provisioning](operator/setup.md#provisioning), including its
 [shared-GPU limit](operator/setup.md#topic-query-deployment-rule), before

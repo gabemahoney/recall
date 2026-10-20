@@ -1861,9 +1861,21 @@ repeat them.
   for operation classes and the status probe contract.
 
   SR-16.2's `NewTopicLockDataset` extends that same base plan with independent
-  worst-case fixtures. Its context has a provisional two-hour
+  worst-case fixtures. Its context uses the workload-derived
   `TopicLockFixtureTimeout` from fixture creation, independent of earlier suite
-  time. SR-16.1 retains the suite deadline minus its two-minute cleanup margin.
+  time. The release-only `testkit/topic_fixture_budget.go` derives this safety
+  deadline from three full 175,000-vector deletion passes at 32 vectors per
+  batch, the stale pass's retained-live scan at 64 rows per batch, and four
+  completion/state batches: `3 × ceil(175000 / 32) + ceil(175000 / 64) + 4 =
+  19146` batches. Allow each batch 150 ms spacing plus the full permitted
+  250 ms hold, then add four 12-minute churn rounds, two 13-minute merge
+  windows and 45 minutes for setup and other work. Applying a 1.5x margin to
+  that total yields `6h9m57.6s`. These are safety allowances based on the
+  workload and observed phases, not performance assertions or a measured
+  complete runtime. Budget regressions independently check the arithmetic and
+  the outer release timeout's coverage of the fixture plus 1.5 times the
+  observed remaining gate work.
+  SR-16.1 retains the suite deadline minus its two-minute cleanup margin.
   The outer Go test timeout still bounds the entire process; size it according
   to the [release procedure](../release.md#2-validate-that-exact-commit).
   `CheckTopicLockDisk` checks the disk floor plus
@@ -1948,7 +1960,14 @@ repeat them.
 
   Each measured window also runs `TopicLockMessageQuery` on a separate reused
   MCP session, requiring successful logged responses with request IDs; message
-  load pauses only across deliberate serve stops/restarts. Use
+  load pauses only across deliberate serve stops/restarts. Session dialing
+  and queries use a context detached from fixture cancellation, with the
+  ordinary per-call backstop. Stopping the loop prevents its next query,
+  joins any in-flight call and then closes the session; it never cancels an
+  in-flight query to finish shutdown. A fixture deadline must not count as a
+  message-query failure, while genuine query errors, per-call timeouts and
+  session-close errors still fail the test. Hermetic lifecycle regressions
+  cover deadline independence, joined shutdown and retained errors. Use
   `NewTopicLockRecordCursor` for killed-CLI progress: `Poll` consumes only new
   complete lines into bounded staging/renewal/sweep counters, retaining no
   full record list; `Close` releases it. Read complete transaction logs only
@@ -1964,7 +1983,7 @@ repeat them.
   named changed transaction kind, exact scenario work and query-log counts,
   final no-work/lease/stage/pass state and every partition's chunk bound,
   including one chunk per empty partition.
-  Keep the 30-minute `TopicPerfWait` phase backstop and independent two-hour
+  Keep the 30-minute `TopicPerfWait` phase backstop and independent derived
   `TopicLockFixtureTimeout`, along with the absolute 250 ms hold ceiling and
   real 150 ms batch spacing. Smaller batches increase spacing overhead; the
   operating budgets alone do not prove the full workload fits those limits.

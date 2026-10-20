@@ -356,6 +356,13 @@ meaningful. Coverage comes from cases, not test count.
       successful message/probe calls and exact query-log counts, incremental
       live progress reads, separate restarted gate logs for zero-input proofs,
       and final partition bounds against the same linked conventions.
+      Check the fixture deadline against the full pass batch calculation and
+      phase allowances, and the outer release deadline against the fixture
+      plus remaining gate work with margin. Concurrent message queries keep
+      independent per-call deadlines; stopping the loop joins its in-flight
+      call before closing the session. Fixture cancellation must not become a
+      query failure, and genuine query, timeout and close errors must remain
+      failures. Require hermetic regressions for that lifecycle.
       Merge tests use the named counts and collapse builder in the writing
       guide; cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and

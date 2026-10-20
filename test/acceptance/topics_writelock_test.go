@@ -154,46 +154,23 @@ func (r *topicLockRun) window(t *testing.T, name string, restart func(*testing.T
 
 func (r *topicLockRun) startLoad(t *testing.T, w *topicLockWindow) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(r.d.Context, testkit.TopicPerfCallTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.d.Context), testkit.TopicPerfCallTimeout)
 	s, err := testkit.DialMCPHTTPCaller(ctx, r.h.MCPURL, testkit.CallerLiteral(testkit.TopicReleaseOwners()[testkit.TopicLockChangeOwner]))
 	cancel()
 	if err != nil {
 		t.Fatal(err)
 	}
-	loop, stop := context.WithCancel(r.d.Context)
-	done, ready := make(chan struct{}), make(chan error, 1)
-	go func() {
-		defer close(done)
-		defer func() {
-			if err := s.Close(); err != nil {
-				w.queryFailures++
-				w.queryError = errors.Join(w.queryError, err)
-			}
-		}()
-		first := true
-		for loop.Err() == nil {
-			call, cancel := context.WithTimeout(r.d.Context, testkit.TopicPerfCallTimeout)
-			err := testkit.TopicLockMessageQuery(call, s)
-			cancel()
-			if err != nil {
-				w.queryFailures++
-				w.queryError = errors.Join(w.queryError, err)
-			} else {
-				w.queries++
-			}
-			if first {
-				ready <- err
-				first = false
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	var once sync.Once
-	join := func() { once.Do(stop); <-done }
-	r.d.OwnStopWork(join)
-	r.stopLoad = join
+	result, ready, join := testkit.StartTopicLockMessageLoad(r.d.Context, func(ctx context.Context) error {
+		return testkit.TopicLockMessageQuery(ctx, s)
+	}, s.Close)
+	var stopped sync.Once
+	r.stopLoad = func() {
+		stopped.Do(func() {
+			join()
+			w.queries, w.queryFailures, w.queryError = result.Queries, result.Failures, result.Err
+		})
+	}
+	r.d.OwnStopWork(r.stopLoad)
 	select {
 	case err := <-ready:
 		if err != nil {

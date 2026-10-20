@@ -63,12 +63,14 @@ RELEASE_PROBE_TIMEOUT ?= 5
 # query so the budget is generous; a wedged test still surfaces via this
 # ceiling rather than hanging CI indefinitely. The target requires real local
 # sidecars and is NOT part of untagged CI runs (untagged `go test ./...`
-# never dials backends). Provisionally allow six hours for a 105-minute
-# Topic phase drain, a 30-minute message upgrade, SR-16.2's independent
-# two-hour fixture budget, and the remaining workloads and cleanup. This is
-# a ceiling, not a measured complete runtime. Reconcile it to >=1.5x a
-# COMPLETE authorized run before establishing the final full-workload budget.
-RELEASE_TEST_TIMEOUT ?= 6h
+# never dials backends). SR-16.2's workload-derived fixture budget is about
+# 6h10m, including its own 1.5x margin. Gate #5 measured about 2h36m for the
+# rest of the command; reserving 1.5x that remainder brings the combined
+# reservation to about 10h4m. Twelve hours leaves nearly two further hours
+# for probes, build, slower backends and cleanup. This is a ceiling, not a
+# measured complete runtime. Reconcile it to >=1.5x a COMPLETE authorized run
+# before establishing the final full-workload budget.
+RELEASE_TEST_TIMEOUT ?= 12h
 
 # The release-tagged acceptance package.
 RELEASE_TEST_PKG ?= ./test/acceptance/

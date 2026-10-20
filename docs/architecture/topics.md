@@ -4387,8 +4387,15 @@ duration, an upper bound on lock wait with no wait ceiling; every write or
 message-query failure fails the test. Joined final checks retain all required
 changed transaction kinds, exact work/query-log counts, deterministic record
 limits and every partition's chunk bound, including one chunk for empty
-partitions. The shared dataset/probe APIs, full workload premises and exact
-directory cleanup ownership are described once in the
+partitions. The fixture's independent safety deadline is derived from the
+full deletion and retained-live scan batch counts, batch spacing and permitted
+hold, plus churn, merge and other-work allowances with a 1.5x margin. It does
+not relax any workload, hold, spacing or per-operation requirement. Concurrent
+message queries have their own per-call deadlines, independent of fixture
+cancellation. Stopping their loop prevents another call and joins the current
+one before closing the session; genuine query, timeout and close errors
+remain failures. The shared dataset/probe APIs, budget calculation, full
+workload premises and exact directory cleanup ownership are described once in the
 [test conventions](../guides/test-writing-guide.md#topics) and testkit package
 comment. This timing test runs serially through the same authorized release
 gate and pre-flight; measured waits, holds, gaps and verdicts belong only in
