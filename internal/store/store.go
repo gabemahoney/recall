@@ -174,6 +174,11 @@ func Open(stateDir string) (*Store, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	// vec0 opens the chunk's vector blob for each point insert. A chunk
+	// exceeds SQLite's default page cache, repeatedly evicting overflow
+	// pages while the write lock is held. Leave room for two chunks, with
+	// the same bounded cache allowance on every pooled connection.
+	q.Add("_pragma", fmt.Sprintf("cache_size(-%d)", 2*TopicChunkSlots*EmbeddingDim*4/1024))
 	q.Set("_txlock", "immediate")
 	dsn := "file:" + dbPath + "?" + q.Encode()
 

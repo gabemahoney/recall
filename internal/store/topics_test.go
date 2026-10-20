@@ -68,6 +68,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11041,5 +11042,99 @@ func TestTopicEmbedWork_KeyChangeBacklogFailureAndNextPhase(t *testing.T) {
 	}
 	if len(teWork(t, s, 1).Candidates) != 0 || len(teBacklog(t, s, 1).Candidates) != 1 {
 		t.Fatal("new phase failed membership lost")
+	}
+}
+
+// Serial: captures process-wide os.Stderr while a real checkpoint sync fails.
+func TestTopicWorkerCheckpoint_MaintenanceFailurePreservesCommittedOutcomes(t *testing.T) {
+	ctx := tmContext(t)
+	failure := errors.New("private checkpoint storage error")
+	s, syncEntered, armFailure := store.OpenCheckpointFailureTestStore(t, failure)
+	rec := testkit.RecordTopicTx(t, s)
+	if err := store.Migrate(ctx, s.DB()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordTopicModelAtNormalStart(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+		t.Fatal(err)
+	}
+	values := testkit.TopicStoreValues(3, testkit.TopicStoreValueMinSize)
+	seed, err := s.TestOnlySeedTopicValues(ctx, store.TopicSeed{Owner: tpOwnerA, Keys: []store.TopicSeedKey{tpKeyOne}, Values: tpSeedValues(values)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, err := s.SelectTopicEmbedWork(ctx, len(seed.ValueNumbers))
+	if err != nil || len(work.Candidates) != len(seed.ValueNumbers) {
+		t.Fatalf("select seeded outcomes: candidates=%d err=%v", len(work.Candidates), err)
+	}
+	batch := make([]store.TopicEmbedOutcome, len(work.Candidates))
+	for i, c := range work.Candidates {
+		batch[i] = store.TopicEmbedOutcome{Owner: c.Owner, ValueNumber: c.ValueNumber, KeyVersion: c.KeyVersion, Model: work.Model, Kind: store.TopicEmbedChargedFailure}
+	}
+	batch[0].Kind, batch[0].Vector = store.TopicEmbedSuccess, testkit.TopicStoreVector(0)
+	batch[2].KeyVersion++ // A stale guard must remain a reported discard.
+	if _, err := s.DB().ExecContext(ctx, `PRAGMA wal_autocheckpoint=1`); err != nil {
+		t.Fatal(err)
+	}
+	stderr := tpCaptureStderr(t)
+	armFailure()
+	got, err := s.WriteTopicEmbedOutcomes(ctx, batch)
+	if err != nil || got.Applied != 2 || got.Discarded != 1 || !got.Transaction.Committed {
+		t.Errorf("checkpoint failure changed committed outcomes: applied=%d discarded=%d committed=%v err=%v", got.Applied, got.Discarded, got.Transaction.Committed, err)
+	}
+	tpPublished(t, rec, got.Transaction)
+	if got.Transaction.Rows(store.TopicTableValues) != 2 || got.Transaction.Rows(store.TopicTableVectors) != 1 || got.Transaction.BudgetRows() != 3 {
+		t.Error("committed record did not account for the two value updates and vector insert")
+	}
+	select {
+	case syncAt := <-syncEntered:
+		if got.Transaction.Ended.After(syncAt) {
+			t.Error("failed checkpoint sync ran before the transaction record ended")
+		}
+	default:
+		t.Fatal("checkpoint did not reach the injected main-database sync failure")
+	}
+	out := stderr()
+	if !strings.Contains(out, "checkpoint maintenance failed") || strings.Count(out, "\n") != 1 {
+		t.Error("checkpoint maintenance failure did not emit one warning")
+	}
+	for _, private := range []string{tpOwnerA, tpKeyOne.Written, tpKeyOne.Folded, string(values[0]), string(values[1]), string(values[2]), testkit.UpgradeFakeModelIDAlpha, failure.Error()} {
+		if strings.Contains(out, private) {
+			t.Error("checkpoint maintenance warning exposed private input or storage error text")
+		}
+	}
+	var threshold int
+	err = s.DB().QueryRowContext(ctx, `PRAGMA wal_autocheckpoint`).Scan(&threshold)
+	if err != nil || threshold != 1 {
+		t.Fatalf("checkpoint failure did not restore the connection: threshold=%d err=%v", threshold, err)
+	}
+	// Reopen through a fresh pool: both the successful vector and exactly
+	// one charged failure must survive the maintenance error. Retrying the
+	// committed batch as a write failure would charge it a second time.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open(store.DriverName, "file:"+s.Path()+"?_pragma="+url.QueryEscape(fmt.Sprintf("busy_timeout(%d)", store.BusyTimeout.Milliseconds())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var model string
+	var version int64
+	if err := db.QueryRowContext(ctx, `SELECT vector_model, vector_key_version FROM topic_values WHERE value_number=?`, batch[0].ValueNumber).Scan(&model, &version); err != nil || model != batch[0].Model || version != batch[0].KeyVersion {
+		t.Fatalf("committed success was not durable: version=%d err=%v", version, err)
+	}
+	var blob []byte
+	if err := db.QueryRowContext(ctx, `SELECT embedding FROM topic_vectors WHERE vector_key=?`, store.TopicVectorKey(batch[0].ValueNumber, batch[0].Model)).Scan(&blob); err != nil {
+		t.Fatal("committed vector was not durable: ", err)
+	}
+	want, err := sqlitevec.SerializeFloat32(batch[0].Vector)
+	if err != nil || !reflect.DeepEqual(blob, want) {
+		t.Fatal("committed vector differs after reopening")
+	}
+	for i, expected := range []int{0, 1, 0} {
+		var charges int
+		if err := db.QueryRowContext(ctx, `SELECT charged_failures FROM topic_values WHERE value_number=?`, batch[i].ValueNumber).Scan(&charges); err != nil || charges != expected {
+			t.Errorf("outcome %d durable failure charges=%d want=%d err=%v", i, charges, expected, err)
+		}
 	}
 }

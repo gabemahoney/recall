@@ -3147,6 +3147,12 @@ not shrink the database file: freed pages go to SQLite's freelist and later
 writes reuse them, so the file stays at its high-water mark; returning that
 space to the filesystem requires VACUUM.
 
+SQLite also allows an 8 MiB page cache per pooled database connection,
+allocated as needed; this is per connection, not per Topic owner. Include
+these caches alongside other SQLite and WASM allocations when sizing process
+memory. The [storage design](../architecture/topics.md#10-storage-and-isolation)
+explains the vector-work allowance.
+
 ### Topic write results
 
 CLI and MCP Topic writes report their atomic completion state. Add confirms
@@ -3161,7 +3167,8 @@ covers missing targets and concurrent writes.
 
 ### How Topic writes are bounded
 
-Topic writes never hold up message search, and the bounds need no setting:
+Topic work uses bounded transactions and batch spacing to limit how long it
+holds SQLite's shared write lock. These bounds need no setting:
 
 - No Topic transaction changes more than 1,000 value, index and vector rows.
   The 250 ms write-lock ceiling remains a release measurement target until an
@@ -3180,8 +3187,10 @@ Topic writes never hold up message search, and the bounds need no setting:
   then becomes visible in one small commit. That
   bot's other Topic writes wait for it, with no time limit; a write queued
   behind several staged calls waits for all of them. A delete is one
-  transaction and never makes another write wait. Reads never wait, other
-  bots' writes never wait, and message search keeps answering throughout.
+  transaction and takes no owner lease. Reads and other bots' writes do not
+  wait for this bot's lease. Writes still share SQLite's writer lock, including
+  message search's synchronous query-log write, so they can wait for a Topic
+  transaction to finish.
   Merges can also stage below their source-count threshold when their checks
   exceed a transaction's read bounds. The public input limit does not bound
   alias re-embedding or merge/delete work to 500 existing values.

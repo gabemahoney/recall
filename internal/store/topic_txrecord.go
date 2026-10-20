@@ -605,9 +605,31 @@ func (s *Store) runTopicTx(ctx context.Context, kind TopicTxKind, fn func(*topic
 // when fn returns nil and rolls back when it errs. The record is
 // published, and returned.
 func (s *Store) runTopicAttempt(ctx context.Context, kind TopicTxKind, gate func(*topicTx) (early bool, err error), fn func(*topicTx) error) (stats TopicTxStats, early bool, err error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, after, err := s.beginTopicAttempt(ctx, kind)
 	if err != nil {
 		return TopicTxStats{Kind: kind}, false, fmt.Errorf("begin topic tx: %w", err)
+	}
+	cleanup := func() {
+		if after == nil {
+			return
+		}
+		fn := after
+		after = nil
+		if err := fn(); err != nil {
+			// Maintenance cannot change whether the transaction committed.
+			// In particular, returning it as a write error would discard the
+			// worker's committed outcome counts. Never print SQLite's text:
+			// Topic diagnostics must not contain submitted data.
+			fmt.Fprintln(os.Stderr, "recall: topic worker checkpoint maintenance failed; check database storage health")
+		}
+	}
+	if after != nil {
+		defer func() {
+			// Also release the pinned connection when the body panics.
+			// A finished transaction returns sql.ErrTxDone here.
+			_ = tx.Rollback()
+			cleanup()
+		}()
 	}
 	// Began is sampled before the hold clock starts, and Ended after it
 	// stops, so the hold always lies within the began-to-ended span.
@@ -623,6 +645,7 @@ func (s *Store) runTopicAttempt(ctx context.Context, kind TopicTxKind, gate func
 			t.stats.SpacingEnd = time.Time{} // nothing recorded it
 		}
 		t.stats.ValueRowsRead = t.reads.n
+		cleanup()
 		// An idempotent reconciliation is only a locked read. Decide under
 		// the same lock as a change, without emitting an empty state write.
 		if !(committed && kind == TopicTxEmbeddingState && len(t.stats.Statements) == 0) {

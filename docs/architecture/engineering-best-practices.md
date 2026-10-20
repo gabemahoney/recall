@@ -843,8 +843,12 @@ comments of `internal/store/topic_*.go` hold the code-level facts.
 ### Why Topic transactions are bounded by design
 
 SQLite has one write lock. A Topic write that holds it for long delays every
-other writer, so Topic work is split into bounded transactions and never
-holds up message search. The bounds are constants in
+other writer, including message search's synchronous query-log write, so
+Topic work is split into bounded transactions. Skipping the Topic owner lease
+does not avoid ordinary SQLite writer-lock waits. The write-lock ceiling
+remains a release measurement target pending an authorized real-model check
+on final code, as described in [the row budget](topics.md#13-the-row-budget).
+The bounds are constants in
 `internal/store/topic_txrecord.go` (and `topic_spacing.go` for the batch
 spacing), the only places they are defined: reuse them, never restate a
 figure.
@@ -991,6 +995,19 @@ figure.
   of value rows. Its vector replacements keep the row budget and vector cap;
   read-only selection consumes no spacing. The conditional-write and retry
   rules are in [topics.md](topics.md#background-embedding-store-apis).
+- **Preserve the worker checkpoint boundary and pooled cache policy.** Open
+  worker attempts through the transaction runner so their due passive
+  checkpoint runs after commit and hold measurement. Restore the connection's
+  original automatic-checkpoint policy and return it before invoking an
+  observer, including on unsuccessful exits. Post-transaction maintenance
+  failures must preserve the transaction result and committed outcome counts;
+  report them through the fixed, data-free stderr diagnostic. An already
+  discarded connection needs no restoration or maintenance warning. Keep the
+  vector-sized page cache in connection initialization so later pooled
+  connections receive it too.
+  The cache rationale is in [storage and isolation](topics.md#10-storage-and-isolation),
+  and checkpoint and hold-metric semantics are in
+  [the transaction record](topics.md#13-the-row-budget).
 - **Phase end uses the spaced `phase_end` batch kind.** After the independent
   read-only check, it changes only the embedding singleton's phase under a
   phase-number guard, plus normal spacing bookkeeping. It is not a visible

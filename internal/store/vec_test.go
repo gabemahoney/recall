@@ -35,6 +35,7 @@ import (
 	"time"
 
 	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
+	"github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -1086,6 +1087,84 @@ func insertTopicSpaceVec(t *testing.T, db *sql.DB, first, count int) {
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("%s: %v", topicSpaceDependencyVec, err)
+	}
+}
+
+// A cold pooled connection must read a vector chunk once, rather than
+// rereading its overflow pages for every point insert near its last slot.
+// Page misses measure work in the shipped SQLite runtime, independently of
+// the host speed that made b.b1p's small worker writes exceed their hold bound.
+func TestTopicVectorSpace_BoundedColdBatchPageReads(t *testing.T) {
+	s, _ := openVecStore(t)
+	ctx := checkpointContext(t)
+	const batch = 32
+	insertTopicSpaceVec(t, s.DB(), 1, TopicChunkSlots-2*batch)
+	conns := make([]*sql.Conn, 2)
+	for i := range conns {
+		conn, err := s.DB().Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns[i] = conn
+		t.Cleanup(func() { _ = conn.Close() })
+	}
+	for i, conn := range conns {
+		if _, err := conn.ExecContext(ctx, `PRAGMA wal_autocheckpoint=0`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA shrink_memory`); err != nil {
+			t.Fatal(err)
+		}
+		var pageSize int
+		if err := conn.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Raw(func(dc any) error {
+			_, _, err := dc.(sqlite3driver.Conn).Raw().Status(sqlite3.DBSTATUS_CACHE_MISS, true)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := TopicChunkSlots - (2-i)*batch + 1
+		for n := first; n < first+batch; n++ {
+			blob, err := sqlitevec.SerializeFloat32(mkVec(0, float32(n)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO topic_vectors(vector_key, owner, model_id, embedding) VALUES (?, ?, ?, ?)`,
+				topicVectorKey(int64(n), testModelVec), topicSpaceOwnerVec, testModelVec, blob); err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Raw(func(dc any) error {
+			misses, _, err := dc.(sqlite3driver.Conn).Raw().Status(sqlite3.DBSTATUS_CACHE_MISS, false)
+			// Allow a whole cold chunk plus another chunk's worth of schema,
+			// rowid and btree pages. Repeated chunk reads exceed this widely.
+			bound := 2 * TopicChunkSlots * EmbeddingDim * 4 / pageSize
+			t.Logf("connection %d: %d cold page misses for %d vector inserts (bound %d)", i+1, misses, batch, bound)
+			if misses > bound {
+				t.Errorf("connection %d rereads vector chunk pages: misses %d > %d", i+1, misses, bound)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var offset int
+		if err := conn.QueryRowContext(ctx, `SELECT chunk_offset FROM topic_vectors_rowids WHERE id=?`,
+			topicVectorKey(int64(first+batch-1), testModelVec)).Scan(&offset); err != nil {
+			t.Fatal(err)
+		}
+		if want := first + batch - 2; offset != want {
+			t.Fatalf("last inserted slot %d, want %d: fixture did not reach chunk end", offset, want)
+		}
 	}
 }
 

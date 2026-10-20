@@ -1281,6 +1281,27 @@ repeat them.
   transaction records with numeric accounting and statements. Other kinds
   retain ordinary hold reporting. This fake-model workload does not establish
   compliance under the full real-model release load.
+- **Worker lock regressions also need deterministic work and boundary checks.**
+  `TestTopicVectorSpace_BoundedColdBatchPageReads` in
+  `internal/store/vec_test.go` inserts near a vector chunk's last slots through
+  two separately held cold pooled connections. It bounds SQLite cache misses
+  from the chunk size and page size, so a fast host cannot hide repeated
+  overflow-page reads. Keep automatic checkpoints disabled in that fixture to
+  isolate insert work. `internal/store/topic_checkpoint_test.go` checks the
+  original checkpoint threshold and one-connection observer reentry after
+  commit, rollback, early spacing exit and cancellation, plus panic cleanup,
+  disabled checkpoints and an ordinary non-worker transaction. Its controlled
+  VFS blocks real checkpoint sync while another connection commits a write;
+  require the transaction record's end to precede sync and the observer to
+  run after cleanup. Its injected sync failure must preserve the committed
+  applied/discarded counts, vector and single failure charge after reopening,
+  while emitting one fixed diagnostic without private inputs or storage error
+  text. Ordinary exits, including cancellation that discards a connection,
+  must emit no maintenance warning. Use synchronization and bounded contexts
+  rather than adding a latency assertion. These checks establish cache work and the
+  checkpoint boundary; they do not prove the wall-clock hold ceiling under
+  arbitrary host scheduling. The metric's scope is in
+  [the transaction record](../architecture/topics.md#13-the-row-budget).
 - **Reach model state through production transitions.** Use normal-start,
   upgrade-start, phase-start and abandonment paths for records they can
   produce. `Store.TestOnlySeedTopicEmbeddingState(ctx, state)` is only for

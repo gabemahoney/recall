@@ -1236,6 +1236,16 @@ whose hash guard avoids rebuilding an already sufficient capped allocation;
 its provenance, maintenance constraints and rebuild procedure live in
 [internal/sqlitewasm](../../internal/sqlitewasm/README.md).
 
+**Connection page cache.** `store.Open` configures every pooled connection,
+including connections opened later, with an 8 MiB SQLite page-cache allowance
+(`cache_size=-8192`). It is derived from two `TopicChunkSlots` vector chunks
+of `EmbeddingDim` four-byte floats. One chunk is 4 MiB; retaining its overflow
+pages avoids repeated reads when vec0 reopens the vector blob for each point
+insert near the chunk's last slots. The allowance belongs to each connection,
+not each owner or store, and is allocated as needed. It is about 6 MiB above
+SQLite's default allowance per active connection; other SQLite and WASM memory
+is additional.
+
 **Who touches the tables.** Only the Topic operations, status's Topic
 figures (§18), serve's Topic model reconciliation and its clean-up and
 expired-lease sweep (§20), the Topic vector passes, and the Topic embed
@@ -2045,6 +2055,40 @@ the hold, with the narrow 250 ms assertion for served pass restart
 [Topics test conventions](../guides/test-writing-guide.md#topics).
 The release check (§26) asserts the absolute hold ceiling under the full
 real-model workload.
+
+`LockHold` uses elapsed wall time from a successful transaction begin through
+commit or rollback; time waiting to begin is excluded. `Began` and `Ended`
+enclose that interval. For `worker_write`, the deferred checkpoint described
+below runs after both timers stop. The record therefore measures the
+transaction, not the whole store call or subsequent maintenance. Host
+descheduling while the transaction is open still counts: bounded database
+work cannot guarantee an absolute wall-clock ceiling under arbitrary OS
+scheduling.
+
+**Worker checkpoints.** A `worker_write` attempt pins its actual pooled
+connection and replaces that connection's automatic checkpoint hook while
+the transaction runs. The hook records whether a successful main-database
+commit reaches the connection's original `wal_autocheckpoint` threshold.
+After commit or rollback and the hold measurement, the runner restores that
+threshold, runs a due passive checkpoint and returns the connection to the
+pool before publishing the transaction record. An observer may therefore
+borrow the connection even with a one-connection pool. Early spacing exits,
+errors, cancellation and panics also release the pinned connection and
+restore its policy if the connection survives; a discarded connection is
+replaced through normal store initialization. A disabled automatic
+checkpoint stays disabled. Other transaction kinds keep their ordinary
+checkpoint behavior.
+
+The passive checkpoint does not wait for readers or writers or hold the WAL
+writer lock, so another writer can commit during its database sync. It can
+still delay the worker call and its observer. A busy checkpointer is tolerated;
+post-transaction maintenance failures emit a fixed stderr diagnostic without
+submitted data or SQLite error text. They do not change the transaction's
+error, committed state or applied/discarded outcome counts, so a committed
+embedding outcome is not retried as a failed write. A connection already
+discarded after cancellation needs no restoration and emits no maintenance
+warning.
+WAL mode and `synchronous=NORMAL` remain the store's durability policy.
 
 The `chunk_deletion` record carries each deleted chunk's id, valid-slot count
 and the partition's newest chunk id. Tests require exactly one chunk for a
