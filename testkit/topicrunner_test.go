@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,115 @@ func topicMCPOK(text string) TopicResult {
 
 func topicMCPRefused(text string) TopicResult {
 	return TopicResult{Surface: StatusSurfaceMCP, Op: TopicOpUsage, IsError: true, ErrorText: text}
+}
+
+// Observe the actual tools/call HTTP request rather than just an outer
+// context: a nested harness or transport timeout can silently shorten it.
+type topicDeadlineTransport struct {
+	base     http.RoundTripper
+	observed chan time.Time
+}
+
+func (rt topicDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && req.Body != nil {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		_ = req.Body.Close()
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		var envelope struct{ Method string }
+		if json.Unmarshal(body, &envelope) == nil && envelope.Method == "tools/call" {
+			deadline, _ := req.Context().Deadline()
+			rt.observed <- deadline
+		}
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func TestCallTopicTimed_CallDeadlineReachesHTTP(t *testing.T) {
+	tool, _ := TopicOperationFor(TopicOpMerge)
+	server := sdk.NewServer(&sdk.Implementation{Name: "topic-deadline", Version: "0"}, nil)
+	server.AddTool(&sdk.Tool{Name: tool.Tool, InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: core.TopicTextOwnerRequired}}}, nil
+		})
+	srv := httptest.NewServer(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, nil))
+	t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+	for _, tc := range []struct {
+		name   string
+		custom bool
+		parent bool
+	}{
+		{name: "ordinary call keeps 120 second backstop"},
+		{name: "completion call exceeds ordinary backstop", custom: true},
+		{name: "completion call retains earlier parent deadline", custom: true, parent: true},
+		{name: "ordinary call retains earlier parent deadline", parent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observed := make(chan time.Time, 1)
+			rt := &callerRoundTripper{base: topicDeadlineTransport{base: http.DefaultTransport, observed: observed}}
+			client, err := dialMCP(t.Context(), srv.URL, &http.Client{Transport: rt})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			session := &MCPCallerSession{ClientSession: client, rt: rt}
+			ctx := t.Context()
+			var parentDeadline time.Time
+			if tc.parent {
+				parentDeadline = time.Now().Add(TopicSessionCallTimeout / 2)
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, parentDeadline)
+				defer cancel()
+			}
+			started := time.Now()
+			budget := TopicSessionCallTimeout
+			var result TopicResult
+			var timing TopicCallTiming
+			if tc.custom {
+				budget = TopicLockMergeCompletionCallTimeout
+				result, timing, err = session.CallTopicTimedWithTimeout(ctx, TopicRequest{Op: TopicOpMerge}, budget)
+			} else {
+				result, timing, err = session.CallTopicTimed(ctx, TopicRequest{Op: TopicOpMerge})
+			}
+			ended := time.Now()
+			if err != nil || !result.Rejected() || result.ErrorText != core.TopicTextOwnerRequired {
+				t.Fatalf("timed merge: result=%+v error=%v", result, err)
+			}
+			if timing.Began.Before(started) || timing.Ended.After(ended) || timing.Duration != timing.Ended.Sub(timing.Began) {
+				t.Fatalf("tool timing no longer encloses just the RPC: %+v", timing)
+			}
+			select {
+			case deadline := <-observed:
+				if tc.parent {
+					if !deadline.Equal(parentDeadline) {
+						t.Fatalf("HTTP deadline=%s want parent=%s", deadline, parentDeadline)
+					}
+				} else if deadline.Before(started.Add(budget)) || deadline.After(ended.Add(budget)) {
+					t.Fatalf("HTTP call budget=%s want=%s; a nested deadline clipped the call", deadline.Sub(started), budget)
+				}
+				t.Logf("HTTP call backstop=%s parent-limited=%t", budget, tc.parent)
+			default:
+				t.Fatal("no outgoing tools/call request observed")
+			}
+		})
+	}
+}
+
+func TestTopicLockMergeCompletionCallBudget(t *testing.T) {
+	if TopicSessionCallTimeout != 120*time.Second {
+		t.Fatal("ordinary Topic call backstop changed")
+	}
+	if topicLockMergeCompletionBatches != 782 {
+		t.Fatalf("full 24,999-row move needs 782 batches, got %d", topicLockMergeCompletionBatches)
+	}
+	// Even the mandated gaps alone nearly exhaust the ordinary call budget.
+	spacing := time.Duration(topicLockMergeCompletionBatches-1) * 150 * time.Millisecond
+	if spacing != 117150*time.Millisecond || TopicLockMergeCompletionCallTimeout < 2*(spacing+782*250*time.Millisecond)+TopicSessionCallTimeout {
+		t.Fatalf("completion budget=%s does not cover spacing=%s plus full holds and contention margin", TopicLockMergeCompletionCallTimeout, spacing)
+	}
+	t.Logf("rows=%d batches=%d minimum-spacing=%s generic=%s completion=%s", TopicLockMergeMany, topicLockMergeCompletionBatches, spacing, TopicSessionCallTimeout, TopicLockMergeCompletionCallTimeout)
 }
 
 // adminSecretLines are the two fixed admin-secret messages a secrets

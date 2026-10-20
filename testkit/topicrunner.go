@@ -1016,6 +1016,13 @@ const TopicSessionCallTimeout = 120 * time.Second
 // session. Parameters use the shared name tables and byte-preserving encoder.
 // Refusals remain decoded results; a measurement must reject them as samples.
 func (s *MCPCallerSession) CallTopicTimed(ctx context.Context, req TopicRequest) (TopicResult, TopicCallTiming, error) {
+	return s.CallTopicTimedWithTimeout(ctx, req, TopicSessionCallTimeout)
+}
+
+// CallTopicTimedWithTimeout is CallTopicTimed with an explicit call backstop
+// for workloads that must finish earlier spaced batches before returning.
+// The parent context can still cancel or impose an earlier deadline.
+func (s *MCPCallerSession) CallTopicTimedWithTimeout(ctx context.Context, req TopicRequest, timeout time.Duration) (TopicResult, TopicCallTiming, error) {
 	var timing TopicCallTiming
 	o, err := TopicOperationFor(req.Op)
 	if err != nil {
@@ -1025,7 +1032,7 @@ func (s *MCPCallerSession) CallTopicTimed(ctx context.Context, req TopicRequest)
 	if err != nil {
 		return TopicResult{}, timing, err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, TopicSessionCallTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	timing.Began = time.Now()
 	call, err := s.CallTool(callCtx, &sdk.CallToolParams{Name: o.Tool, Arguments: args})
