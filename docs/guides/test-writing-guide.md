@@ -1,7 +1,7 @@
 # Test writing guide
 
-How to write tests in this repo. Used by test-writing agents and humans
-alike; the companion self-review checklist is
+How to write tests in this repo. It adds to the Project's
+`.apiary/test-guide.md`, which wins on any conflict. The review checklist is
 [test-review-guide.md](test-review-guide.md).
 
 ## Where tests live

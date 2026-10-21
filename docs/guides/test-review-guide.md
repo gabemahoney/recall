@@ -1,11 +1,8 @@
 # Test review guide
 
-Checklist for reviewing test changes (used by /test-review and for
-self-review before completing test work). Writing conventions live in
-[test-writing-guide.md](test-writing-guide.md).
-
-Goal: keep test suite lines of code low while keeping coverage
-meaningful. Coverage comes from cases, not test count.
+recall's checklist for reviewing test changes. It adds to the Project's
+`.apiary/test-guide.md`, which wins on any conflict. Writing conventions live
+in [test-writing-guide.md](test-writing-guide.md).
 
 ## Checklist
 

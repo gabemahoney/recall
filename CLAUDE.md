@@ -1,16 +1,10 @@
 # recall — semantic search service
 
-## Best Practices
+## Workflow and guides
 
-Project-specific engineering best practices live in
-[docs/architecture/engineering-best-practices.md](docs/architecture/engineering-best-practices.md).
-Review passes (/code-review, /doc-review) should check changes against that
-document. Key rule: CLI and MCP are two co-equal logical surfaces (MCP is
-served over both the stdio and Streamable HTTP transports) — every capability
-must present identical signatures and semantics on both (see the
-Surface parity section). Intended consumers are LLM agents, via a skill:
-agents use MCP (tool calls) and the CLI (skill shell commands); REST has been
-removed (per idea bee b.256).
+Work follows the Apiary workflow. Its seven guides (engineering, test, doc writing, build commands, bug writing, release, research) are in the Project Folder's `.apiary/`, one level up from this repo, and win on any conflict with the docs below.
+
+Key rule: CLI and MCP are co-equal surfaces (MCP over both stdio and Streamable HTTP), with identical signatures and semantics for every capability. Consumers are LLM agents, through a skill.
 
 ## Documentation Locations
 
@@ -26,4 +20,3 @@ removed (per idea bee b.256).
 - **Test writing guide**: docs/guides/test-writing-guide.md
 - **Test review guide**: docs/guides/test-review-guide.md
 - **Doc writing guide**: docs/guides/doc-writing-guide.md
-- **Bug writing guide**: docs/guides/bug-writing.md

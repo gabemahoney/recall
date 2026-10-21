@@ -1,9 +1,7 @@
 # Engineering best practices
 
-Cross-cutting engineering rules for this repo. Each section below is one
-practice; new practices get their own section as they are adopted. These are
-review-time rules: /code-review and /doc-review passes check changed code and
-docs against this document.
+recall's own engineering rules, one practice per section. They add to the
+Project's `.apiary/engineering-best-practices.md`, which wins on any conflict.
 
 ---
 
@@ -742,13 +740,11 @@ such a host until the disk is full.
 
 ### Requirement A — delete test artifacts once no longer needed
 
-Artifacts that orchestrators and workers generate during Apiary work are in
-scope too, not just the Go suites' temp trees.
+Agent runs' scratch is in scope too, not just the Go suites' temp trees.
 
-- **Ad-hoc scratch outside the repo.** Probe output, dispatch prompts, and
-  analysis files written to `/tmp` during grooming/implementation runs must be
-  deleted once the run that produced them is done. They accumulate silently
-  and no skill otherwise removes them.
+- **Ad-hoc scratch outside the repo.** Probe output, prompts and analysis
+  files written to `/tmp` must be deleted once the run that wrote them is
+  done.
 - **The agent harness's live session-state directory must NEVER be touched
   by any sweep,** even when it sits under `/tmp`. It is not scratch — every
   running agent session on the host keeps its state there. Exclude it
@@ -794,19 +790,6 @@ monotonically unless pruned. The rule:
   must stay exactly as they are. Never
   delete, move, regenerate or hand-edit these six files: any change breaks
   `go test ./...`. No other JSON under `test/eval/results/` is a test input.
-
-### Abandoned worktrees
-
-`teardown_worktree` is the only thing that removes a `/do-bee` worktree, and
-it is skipped whenever a run is killed or interrupted — so orphans persist.
-
-- **The orchestrator that spawned a run owns its orphans.** During its next
-  session on a given repo, it checks for and removes worktrees it created that
-  no longer have a live run.
-- **Confirm with the owner before removing,** and **never delete a worktree
-  with uncommitted work without surfacing it first** — a killed run may have
-  left in-progress edits worth recovering (deliberately preserved worktrees
-  exist for exactly this reason).
 
 ### Requirement B — pre-flight disk check before a long suite
 
