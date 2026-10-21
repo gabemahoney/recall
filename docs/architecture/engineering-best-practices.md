@@ -1,7 +1,6 @@
 # Engineering best practices
 
-recall's own engineering rules, one practice per section. They add to the
-Project's `.apiary/engineering-best-practices.md`, which wins on any conflict.
+recall's own engineering rules, one practice per section.
 
 ---
 
@@ -263,6 +262,15 @@ good/bad example, a changed mode recommendation — update all four locations in
 the same change, and before considering the change complete, grep the repo for
 the guidance's key phrases (e.g. the old recommendation's distinctive wording)
 to confirm no stale copy remains.
+
+---
+
+## Go toolchain
+
+**Rule:** build and test recall only with Go 1.26.x, the version `go.mod`
+names. Go 1.27 ships Unicode 17 tables and breaks the Unicode 15 freeze
+([topics.md §12](topics.md#12-the-key-pipeline-and-the-unicode-freeze)).
+Never let `GOTOOLCHAIN` switch versions.
 
 ---
 
@@ -595,7 +603,7 @@ through a named environment variable (`--principal-env`), never argv.
 
 ## Test artifact & disk hygiene
 
-**Rule:** Every artifact a test run or an Apiary run writes must have a named
+**Rule:** Every artifact a test run or an agent run writes must have a named
 owner that removes it, or must live in a single reused location that cannot
 accumulate. Treat the development host's home filesystem as finite and shared
 with other bots: test scratch that assumes a cleaner that isn't there fills

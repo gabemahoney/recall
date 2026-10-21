@@ -1,8 +1,7 @@
 # Test review guide
 
-recall's checklist for reviewing test changes. It adds to the Project's
-`.apiary/test-guide.md`, which wins on any conflict. Writing conventions live
-in [test-writing-guide.md](test-writing-guide.md).
+recall's checklist for reviewing test changes. Writing conventions live in
+[test-writing-guide.md](test-writing-guide.md).
 
 ## Checklist
 

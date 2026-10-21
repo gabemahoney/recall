@@ -1,7 +1,6 @@
 # Doc writing guide
 
-Where recall's docs go and its doc rules. It adds to the Project's
-`.apiary/doc-writing-guide.md`, which wins on any conflict.
+Where recall's docs go and its doc rules.
 
 ## Where things go
 

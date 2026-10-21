@@ -1,7 +1,6 @@
 # Test writing guide
 
-How to write tests in this repo. It adds to the Project's
-`.apiary/test-guide.md`, which wins on any conflict. The review checklist is
+How to write tests in this repo. The review checklist is
 [test-review-guide.md](test-review-guide.md).
 
 ## Where tests live
@@ -2671,7 +2670,9 @@ shipped bundle, with build overlays and bundle overrides cleared.
 ## Running
 
 ```
+go build ./... && go vet ./...   # compile and vet
 go test ./...          # unit + untagged acceptance; no sidecars needed
+go test -tags integration ./...  # live llama-server probes; set RECALL_LLM_INTEGRATION_URL
 make fmt-check          # fail if any Go file is not gofmt-clean or does not parse, repo-wide
 make release-validate  # release-tagged suite; requires real TEI + llama-server
 ```
