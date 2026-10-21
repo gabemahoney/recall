@@ -274,18 +274,6 @@ Never let `GOTOOLCHAIN` switch versions.
 
 ---
 
-## Dead & obsolete code
-
-**Rule:** Remove it; don't comment it out or leave it "just in case." Version
-control is the safety net.
-
-- No commented-out code blocks, unused functions/variables/imports, or old
-  implementations left behind after a refactor.
-- No debugging artifacts: stray `fmt.Println`/`log.Printf` debug lines, dead
-  build tags, orphaned TODO comments.
-
----
-
 ## Error handling
 
 **Rule:** Errors are a first-class concern. Check every error; make messages
@@ -407,28 +395,8 @@ actionable.
 
 ## Testing
 
-**Rule:** Keep the suite's line count low while keeping coverage meaningful.
-Coverage comes from cases, not from test count. Full conventions live in
-[docs/guides/test-writing-guide.md](../guides/test-writing-guide.md) and the
-review checklist in [docs/guides/test-review-guide.md](../guides/test-review-guide.md).
-
-- Test behavior, not implementation — assert on outputs and observable state,
-  not on which internal calls were made.
-- 3+ tests differing only in inputs → one table-driven test with descriptive
-  case names.
-- Prefer real dependencies over mocks: use the `testkit` harnesses, real
-  filesystem state and the testkit fake sidecars. A test needing heavy
-  mocking is usually testing at the wrong level — move it up to an
-  acceptance test.
-- Untagged tests never reach a live sidecar: every test environment pins
-  both sidecar endpoints to a closed loopback port, and a test that wants a
-  sidecar points it at a fake (the rule and its helpers are in the
-  [test writing guide](../guides/test-writing-guide.md#where-tests-live)).
-- No meta-tests: don't test fixtures or helpers; real tests validate them.
-  (Exception: `testkit` harness code complex enough to have its own bugs may
-  keep its existing `_test.go` coverage.)
-- Before adding a test file, search for an existing file covering the same
-  area and extend it.
+Test rules live in [docs/guides/test-writing-guide.md](../guides/test-writing-guide.md)
+and the review checklist in [docs/guides/test-review-guide.md](../guides/test-review-guide.md).
 
 ---
 

@@ -127,9 +127,7 @@ binds or dials port 8080 or 8081.
 
 ## Core principles
 
-- **Test behavior, not implementation.** Assert on outputs, persisted
-  state, and returned errors — not on which internal functions were called.
-- **Real dependencies over mocks.** Use `testkit` harnesses, the fake
+- **Use the testkit fakes.** Use `testkit` harnesses, the fake
   embedder (`testkit.EmbedderFake`), and real filesystem state directories.
   To prove an operation sends the embedder nothing (as name lookup must),
   read `FakeTEIServer.EmbedRequests()` before and after it.
@@ -158,14 +156,6 @@ binds or dials port 8080 or 8081.
   the `RECALL_FAKE_*` variables in setup.md's
   [test seams](../operator/setup.md#test-seams); the fake's package
   comment gives each failure's class and the order of the checks.
-  If a test needs heavy mocking, it is probably written at the wrong level —
-  move it up to an acceptance test.
-- **Table-driven tests.** 3+ cases differing only in inputs become one
-  table-driven test with descriptive case names (the name appears in
-  failure output — make it say what broke).
-- **Coverage through cases, not count.** Cover positive, negative
-  (expected-error), and edge/empty cases. Don't multiply near-identical
-  happy-path tests.
 - **Wait on an observable condition under a wall-clock deadline.** A test
   that waits for a goroutine, a process or a file blocks on a signal the
   code exposes, or else polls the condition it needs (a flag, a count, a

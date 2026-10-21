@@ -27,11 +27,6 @@ recall's checklist for reviewing test changes. Writing conventions live in
       the variable at a testkit fake; none sets either variable to empty,
       and none binds or dials port 8080 or 8081; see
       [test-writing-guide.md](test-writing-guide.md#where-tests-live).
-- [ ] **Tests behavior.** Asserts on outputs/persisted state/errors, not
-      on internal call patterns. Minimal mocking — heavy mocking means the
-      test belongs at a higher tier.
-- [ ] **Table-driven where 3+ similar cases exist,** with descriptive case
-      names.
 - [ ] **Uses testkit.** Shared harnesses/fixtures/factories instead of
       copy-pasted setup; new reusable setup was promoted into `testkit/`.
 - [ ] **No corpus literals (SR-10.1).** Scope: the testkit acceptance
@@ -65,14 +60,9 @@ recall's checklist for reviewing test changes. Writing conventions live in
       from the loaded fixture by a stable human-readable key at setup, not
       hardcoded as raw external IDs (even via constants); the resolver
       fails loudly on zero/multiple matches.
-- [ ] **Covers negative and edge cases,** not just the happy path;
-      expected-error paths assert the error, not just non-nil.
 - [ ] **Placed correctly.** Added to an existing file whose scope
       docstring matches, rather than a new near-duplicate file; new files
       open with a scope docstring.
-- [ ] **No meta-tests.** Doesn't test fixtures/helpers — real tests
-      validate them. (Exception: `testkit` harness code complex enough to
-      have its own bugs keeps its own `_test.go` coverage.)
 - [ ] **Acceptance tests run in parallel.** Every untagged top-level test
       in `test/acceptance/` calls `t.Parallel()` first, or its doc
       comment states which serial reason applies (`t.Setenv`, a port it
@@ -440,9 +430,6 @@ recall's checklist for reviewing test changes. Writing conventions live in
       maximum-key bounded setup/removal, the 256 × 4 KiB add and large exempt
       merge/delete remain intact; oversized original release calls are
       count-limit refusals, with no lease or mutation. See [test-writing-guide.md](test-writing-guide.md#topics).
-- [ ] **Stale tests updated, not appended around.** When behavior changes,
-      the old assertions change with it; no dead or skipped tests left
-      behind without a tracked reason.
 
 ## Red flags
 
